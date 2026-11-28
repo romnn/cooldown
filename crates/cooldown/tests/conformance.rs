@@ -3285,6 +3285,27 @@ async fn upgrade_plans_bundler_gems_inside_their_gemfile_requirements() -> eyre:
             held.skipped.as_ref().map(|skip| skip.reason),
             Some(SkipReason::PinHeld)
         );
+
+        // An offline `outdated` judges each row on its own, and reads `--rewrite` as the pass
+        // would: the bound still holds the adoptable target inside it.
+        let TmpRoot { guard: _g, root } = tmp_root();
+        let report = workspace(bundler_requirements_fake(root).await?, Baseline::default())
+            .outdated(&RunOpts {
+                rewrite,
+                offline: true,
+                ..opts()
+            })
+            .await;
+        let bounded = report
+            .items
+            .iter()
+            .find(|item| item.name == "bounded")
+            .ok_or_else(|| eyre::eyre!("{rewrite:?}: no bounded row: {:?}", report.items))?;
+        assert_eq!(
+            bounded.adoptable_target.as_deref(),
+            Some("1.8.5"),
+            "{rewrite:?}: {bounded:?}"
+        );
     }
     Ok(())
 }
