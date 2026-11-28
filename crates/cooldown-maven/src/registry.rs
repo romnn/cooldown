@@ -2,6 +2,9 @@
 //! from the Central search API. A package is identified by its `group:artifact` coordinate; the
 //! `gav` search returns every version with its `timestamp` (epoch milliseconds).
 //!
+//! The search runs at `central.sonatype.com`, whose index follows Central within minutes, rather
+//! than at `search.maven.org`, whose index can lag it by months and then misses mature releases.
+//!
 //! [Maven Central]: https://central.sonatype.org/search/rest-api-guide/
 
 use async_trait::async_trait;
@@ -9,7 +12,10 @@ use cooldown_core::{ArtifactId, CoreError, PackageId, PackageRegistry, RawReleas
 use cooldown_registry::{SharedHttp, ttl};
 use jiff::Timestamp;
 
-const DEFAULT_BASE: &str = "https://search.maven.org";
+const DEFAULT_BASE: &str = "https://central.sonatype.com";
+
+/// The most rows the search returns for one request.
+const PAGE_ROWS: usize = 200;
 
 /// The registry name used to tag Maven-sourced [`PackageId`]s.
 pub const MAVEN_CENTRAL: &str = "maven-central";
@@ -37,6 +43,9 @@ struct SolrResponse {
 
 #[derive(serde::Deserialize)]
 struct SolrBody {
+    /// How many documents match the query across every page.
+    #[serde(rename = "numFound")]
+    num_found: usize,
     #[serde(default)]
     docs: Vec<SolrDoc>,
 }
@@ -75,6 +84,12 @@ impl MavenCentral {
         }
     }
 
+    /// A client against the search API at `base`, for tests that serve it locally.
+    #[cfg(test)]
+    fn with_base(http: SharedHttp, base: String) -> Self {
+        MavenCentral { http, base }
+    }
+
     /// Returns this registry's name, [`MAVEN_CENTRAL`], for tagging [`PackageId`]s.
     #[must_use]
     pub fn registry_name(&self) -> String {
@@ -91,32 +106,97 @@ impl MavenCentral {
         )
     }
 
-    async fn get_versions(&self, coord: &str) -> Result<Option<Vec<SolrDoc>>, CoreError> {
-        let Some(Coordinate { group, artifact }) = split_coord(coord) else {
-            return Err(CoreError::Parse(format!(
-                "{coord}: expected a `group:artifact` coordinate"
-            )));
-        };
-        // The `gav` core lists one document per version, newest first; 200 rows covers a deep
-        // release history while staying a single request.
+    /// Runs the `gav` search for `query` and returns page `page` of its results.
+    ///
+    /// The search numbers pages from zero in `start`, rather than counting rows.
+    async fn search(&self, query: &str, rows: usize, page: usize) -> Result<SolrBody, CoreError> {
         let url = format!(
-            "{}/solrsearch/select?q=g:%22{group}%22+AND+a:%22{artifact}%22&core=gav&rows=200&wt=json",
-            self.base.trim_end_matches('/')
+            "{}/solrsearch/select?q={}&core=gav&rows={rows}&start={page}&wt=json",
+            self.base.trim_end_matches('/'),
+            encode(query)
         );
-        let resp = self.http.get(&url, ttl::LISTING).await?;
-        if resp.is_not_found() {
-            return Ok(None);
-        }
+        let resp = self.http.get_document(&url, ttl::LISTING).await?;
+        // The search answers a page it cannot serve with a 404 or a 500, even one it served
+        // before, so any failure here is worth a later retry.
         if !resp.is_success() {
             return Err(CoreError::transient(format!("{url}: HTTP {}", resp.status)));
         }
         let parsed: SolrResponse = serde_json::from_str(&resp.body)
-            .map_err(|e| CoreError::Parse(format!("{coord}: {e}")))?;
-        if parsed.response.docs.is_empty() {
+            .map_err(|e| CoreError::Parse(format!("{url}: {e}")))?;
+        Ok(parsed.response)
+    }
+
+    /// Every version of `coord` with its publish time, or `None` when the index has none.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreError::Transient`] when the pages do not add up to one complete listing,
+    /// as when the index changed while they were read.
+    async fn get_versions(&self, coord: &str) -> Result<Option<Vec<SolrDoc>>, CoreError> {
+        let Coordinate { group, artifact } = coordinate(coord)?;
+        let query = format!("g:\"{group}\" AND a:\"{artifact}\"");
+        let first = self.search(&query, PAGE_ROWS, 0).await?;
+        let total = first.num_found;
+        if total == 0 {
             return Ok(None);
         }
-        Ok(Some(parsed.response.docs))
+        let mut docs = first.docs;
+        let mut page = 1;
+        while docs.len() < total && page < total.div_ceil(PAGE_ROWS) {
+            let next = self.search(&query, PAGE_ROWS, page).await?;
+            if next.num_found != total {
+                return Err(incomplete(coord, "its version count changed between pages"));
+            }
+            docs.extend(next.docs);
+            page += 1;
+        }
+        let mut versions: Vec<&str> = docs.iter().map(|doc| doc.v.as_str()).collect();
+        versions.sort_unstable();
+        versions.dedup();
+        if versions.len() != total || docs.len() != total {
+            return Err(incomplete(coord, "its pages repeat or miss versions"));
+        }
+        Ok(Some(docs))
     }
+
+    /// The publish time of `version` of `coord`, from one search for exactly that version.
+    async fn get_version(&self, coord: &str, version: &str) -> Result<Option<i64>, CoreError> {
+        let Coordinate { group, artifact } = coordinate(coord)?;
+        let query = format!("g:\"{group}\" AND a:\"{artifact}\" AND v:\"{version}\"");
+        let found = self.search(&query, 1, 0).await?;
+        Ok(found
+            .docs
+            .into_iter()
+            .find(|doc| doc.v == version)
+            .and_then(|doc| doc.timestamp))
+    }
+}
+
+/// Splits `coord`, or says why it is not a `group:artifact` coordinate.
+fn coordinate(coord: &str) -> Result<Coordinate<'_>, CoreError> {
+    split_coord(coord)
+        .ok_or_else(|| CoreError::Parse(format!("{coord}: expected a `group:artifact` coordinate")))
+}
+
+/// The transient failure for a listing of `coord` whose pages did not add up, for `reason`.
+fn incomplete(coord: &str, reason: &str) -> CoreError {
+    CoreError::transient(format!(
+        "{coord}: Maven Central's search returned an incomplete version list, as {reason}"
+    ))
+}
+
+/// `value` percent-encoded for a URL query, every byte but the unreserved ones escaped.
+fn encode(value: &str) -> String {
+    value
+        .bytes()
+        .map(|byte| {
+            if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'.' | b'_' | b'~') {
+                char::from(byte).to_string()
+            } else {
+                format!("%{byte:02X}")
+            }
+        })
+        .collect()
 }
 
 fn epoch_ms(ms: Option<i64>) -> Option<Timestamp> {
@@ -149,15 +229,151 @@ impl PackageRegistry for MavenCentral {
         version: &Version,
         _artifacts: &[ArtifactId],
     ) -> Result<Option<Timestamp>, CoreError> {
-        let Some(docs) = self.get_versions(&pkg.name).await? else {
-            return Ok(None);
+        let millis = self.get_version(&pkg.name, version.as_str()).await?;
+        Ok(self.guard(&pkg.name, version.as_str(), epoch_ms(millis)))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{MavenCentral, PAGE_ROWS};
+    use cooldown_core::{CoreError, PackageId, PackageRegistry, ToolId, Version};
+    use cooldown_registry::{HttpOptions, SharedHttp};
+    use std::sync::{Arc, Mutex};
+
+    /// Serves Central's search on a loopback port: `reply` gets the request's query string and
+    /// returns the JSON body. Every request's query string is recorded.
+    async fn serve(
+        reply: impl Fn(&str) -> String + Send + Sync + 'static,
+    ) -> (String, Arc<Mutex<Vec<String>>>) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let base = format!("http://{}", listener.local_addr().expect("addr"));
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let log = seen.clone();
+        let reply = Arc::new(reply);
+        tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+                let mut head = Vec::new();
+                let mut buf = [0u8; 4096];
+                while !head.windows(4).any(|window| window == b"\r\n\r\n") {
+                    match stream.read(&mut buf).await {
+                        Ok(0) | Err(_) => break,
+                        Ok(read) => head.extend_from_slice(&buf[..read]),
+                    }
+                }
+                let head = String::from_utf8_lossy(&head).into_owned();
+                let query = head
+                    .split_whitespace()
+                    .nth(1)
+                    .and_then(|target| target.split_once('?'))
+                    .map(|(_, query)| query.to_string())
+                    .unwrap_or_default();
+                log.lock().expect("log").push(query.clone());
+                let body = reply(&query);
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.write_all(response.as_bytes()).await;
+            }
+        });
+        (base, seen)
+    }
+
+    /// One search page: `num_found` in total, holding versions `range`.
+    fn page(num_found: usize, range: std::ops::Range<usize>) -> String {
+        let docs: Vec<String> = range
+            .map(|n| {
+                format!(
+                    r#"{{"v":"1.0.{n}","timestamp":{}}}"#,
+                    1_600_000_000_000_i64 + n as i64
+                )
+            })
+            .collect();
+        format!(
+            r#"{{"response":{{"numFound":{num_found},"docs":[{}]}}}}"#,
+            docs.join(",")
+        )
+    }
+
+    /// The page number a query string asks for.
+    fn start(query: &str) -> usize {
+        query
+            .split('&')
+            .find_map(|pair| pair.strip_prefix("start="))
+            .and_then(|page| page.parse().ok())
+            .unwrap_or(0)
+    }
+
+    fn client(base: String, cache: &tempfile::TempDir) -> MavenCentral {
+        let http = SharedHttp::new(cache.path(), HttpOptions::default()).expect("http");
+        MavenCentral::with_base(http, base)
+    }
+
+    fn package() -> PackageId {
+        PackageId::new(ToolId("maven"), "software.amazon.awssdk:s3", None)
+    }
+
+    /// An artifact with more versions than one page holds is read page by page, by page number,
+    /// to its last version (#216).
+    #[tokio::test]
+    async fn every_version_is_read_across_pages() {
+        let total = 2 * PAGE_ROWS + 50;
+        let (base, seen) = serve(move |query| {
+            let first = start(query) * PAGE_ROWS;
+            page(total, first..total.min(first + PAGE_ROWS))
+        })
+        .await;
+        let cache = tempfile::tempdir().expect("cache");
+
+        let releases = client(base, &cache)
+            .releases(&package())
+            .await
+            .expect("every page");
+
+        assert_eq!(releases.len(), total);
+        let pages: Vec<usize> = seen.lock().expect("log").iter().map(|q| start(q)).collect();
+        assert_eq!(pages, [0, 1, 2]);
+    }
+
+    /// Pages that disagree on the version count describe no single listing, so the lookup fails
+    /// as worth a retry rather than returning a partial history.
+    #[tokio::test]
+    async fn pages_from_a_changing_index_are_refused() {
+        let (base, _) = serve(|query| match start(query) {
+            0 => page(PAGE_ROWS + 1, 0..PAGE_ROWS),
+            _ => page(PAGE_ROWS + 2, PAGE_ROWS..PAGE_ROWS + 2),
+        })
+        .await;
+        let cache = tempfile::tempdir().expect("cache");
+
+        let error = client(base, &cache)
+            .releases(&package())
+            .await
+            .expect_err("an incomplete listing");
+
+        assert!(matches!(error, CoreError::Transient(_)), "{error}");
+    }
+
+    /// One version's publish time comes from a search for exactly that version.
+    #[tokio::test]
+    async fn one_version_is_looked_up_on_its_own() {
+        let (base, seen) = serve(|_| page(1, 7..8)).await;
+        let cache = tempfile::tempdir().expect("cache");
+
+        let published = client(base, &cache)
+            .published_at(&package(), &Version::new("1.0.7"), &[])
+            .await
+            .expect("lookup");
+
+        assert!(published.is_some());
+        let queries = seen.lock().expect("log").clone();
+        let [query] = queries.as_slice() else {
+            panic!("one request: {queries:?}");
         };
-        Ok(self.guard(
-            &pkg.name,
-            version.as_str(),
-            docs.iter()
-                .find(|doc| doc.v == version.as_str())
-                .and_then(|doc| epoch_ms(doc.timestamp)),
-        ))
+        assert!(query.contains("v%3A%221.0.7%22"), "{query}");
     }
 }
