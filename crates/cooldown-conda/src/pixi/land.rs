@@ -13,8 +13,9 @@ use camino::{Utf8Path, Utf8PathBuf};
 use cooldown_adapter_util::tree::utf8;
 use cooldown_adapter_util::{Driver, canonical_path};
 use cooldown_core::{
-    ApplyReport, Change, CoreError, PackageId, Plan, Project, ProjectMutationFile,
-    ProjectMutationState, Result, SkipReason, Skipped, UpdateKind, Version, failure_detail,
+    ApplyReport, Change, CoreError, LockStatus, LockVerifyReport, PackageId, Plan, Project,
+    ProjectMutationFile, ProjectMutationState, Result, SkipReason, Skipped, UpdateKind, Version,
+    failure_detail,
 };
 use cooldown_uv::version;
 use jiff::Timestamp;
@@ -234,6 +235,76 @@ pub(super) async fn relock(
         .extend(targets.iter().map(|target| target.change.clone()));
     report.applied.extend(collateral);
     Ok(report)
+}
+
+/// pixi's error for a lock that no longer satisfies the workspace, the one failure of
+/// `pixi lock --check` that says the lock is stale.
+const STALE: &str = "× lock file not up-to-date with the workspace";
+
+/// Asks pixi whether the `pixi.lock` of `project` is current, with `pixi lock --check` in a
+/// scratch copy of what pixi locks the project from, so the project itself is never written.
+///
+/// The lock is [`LockStatus::Stale`] only on pixi's own refusal of a lock that no longer
+/// satisfies the workspace, and [`LockStatus::Unknown`] when the copy cannot hold the project or
+/// its inputs changed while pixi checked them.
+/// pixi solves the workspace again to show what a stale lock would become, so that verdict needs
+/// the network, while a current lock needs none.
+///
+/// # Errors
+///
+/// Returns [`CoreError::ToolSpawn`] if pixi cannot be spawned, [`CoreError::Tool`] for any other
+/// failure of the check, and the error of a project file that cannot be read or copied.
+pub(super) async fn lock_current(pixi: &Driver, project: &Project) -> Result<LockVerifyReport> {
+    let unknown = |reason: &str| LockVerifyReport {
+        status: LockStatus::Unknown,
+        detail: format!("{LOCKFILE} currency cannot be verified: {reason}"),
+    };
+    let root = canonical_path(&project.root)?;
+    let Some(manifest) = Manifest::read(&root)? else {
+        return Ok(unknown(&format!("{root} holds no pixi manifest")));
+    };
+    let lock_path = root.join(LOCKFILE);
+    let lock = std::fs::read_to_string(&lock_path)
+        .map_err(|err| CoreError::LockUnreadable(format!("{lock_path}: {err}")))?;
+    let links = match find_links(&root, &manifest) {
+        Ok(links) => links,
+        Err(reason) => return Ok(unknown(&reason)),
+    };
+    let files = inputs(&root, &manifest, &links)?;
+    let scratch = Scratch::stage(&root, &manifest, &files, &links, &lock)?;
+    let args = ["lock".to_string(), "--check".to_string()];
+    let output = pixi.output_with_env(&scratch.root, &args, &[]).await?;
+    let lock_unchanged = std::fs::read_to_string(&lock_path).is_ok_and(|now| now == lock);
+    if !lock_unchanged || !scratch.inputs_unchanged(&root, &manifest)? {
+        return Ok(unknown(&format!(
+            "{LOCKFILE} or its inputs changed while pixi checked them"
+        )));
+    }
+    if output.status.success() {
+        return Ok(LockVerifyReport {
+            status: LockStatus::Current,
+            detail: format!("{LOCKFILE} is current"),
+        });
+    }
+    // pixi prints the changes a stale lock would see, then its errors, each marked `×`.
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let mut errors = stderr
+        .lines()
+        .map(str::trim)
+        .filter(|line| line.contains('×'));
+    let only_stale =
+        errors.next().is_some_and(|line| line.ends_with(STALE)) && errors.next().is_none();
+    if output.status.code() == Some(1) && only_stale {
+        return Ok(LockVerifyReport {
+            status: LockStatus::Stale,
+            detail: format!(
+                "{LOCKFILE} is stale in {}: {}",
+                project.root,
+                failure_detail(&output)
+            ),
+        });
+    }
+    Err(pixi.failure(&output))
 }
 
 /// The cutoff the project's own window puts on every package, which the scratch manifest sets,

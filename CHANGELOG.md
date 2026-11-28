@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- **`check` can now pass for pixi projects.** It proves `pixi.lock` current with
+  `pixi lock --check` in a scratch copy, and reports a lock the manifest outgrew as `stale_lock`,
+  which `--allow-stale-lock` waives, instead of `lock_unknown`.
 - **A move the resolve did not land at its planned target is no longer blamed on a requirement
   that caps it.** The row reads `resolver_conflict` with what the lock holds instead, such as
   `requested 4.1.0, resolved 4.1.2`, and `outdated` reports it blocked with the same detail. Deno

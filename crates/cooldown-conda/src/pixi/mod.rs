@@ -14,7 +14,7 @@ use crate::registry::{CONDA, Conda};
 use crate::tool::build_releases;
 use async_trait::async_trait;
 use camino::{Utf8Path, Utf8PathBuf};
-use cooldown_adapter_util::{Driver, canonical_path, single_lock_journal, verify_current_unknown};
+use cooldown_adapter_util::{Driver, canonical_path, single_lock_journal};
 use cooldown_core::{
     ApplyAttempt, ApplyObserver, ApplyReport, ArtifactId, CandidateScope, Capabilities, Change,
     CoreError, DepScope, Dependency, FetchContext, LockVerifyReport, NativePolicyLayer, PackageId,
@@ -247,8 +247,9 @@ impl ToolRead for PixiTool {
         Ok(Manifest::read(&project.root)?.and_then(|manifest| manifest.native_policy()))
     }
 
-    async fn verify_lock_current(&self, _project: &Project) -> Result<LockVerifyReport> {
-        Ok(verify_current_unknown(LOCKFILE))
+    /// pixi proves its lock with `pixi lock --check`, run in a scratch copy.
+    async fn verify_lock_current(&self, project: &Project) -> Result<LockVerifyReport> {
+        land::lock_current(&self.driver, project).await
     }
 }
 

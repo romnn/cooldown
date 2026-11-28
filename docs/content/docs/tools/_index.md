@@ -400,6 +400,11 @@ A conda package's age is the upload of the newest build the lock holds, unknown 
 records none; a PyPI package's is the newest upload of its version's files.
 The workspace's `exclude-newer` and `pypi-exclude-newer` are read as native cooldown windows, a span
 in pixi's units such as `1month`; one cooldown cannot read is ignored with a warning.
+`check` proves `pixi.lock` current with `pixi lock --check` in the same scratch copy, so the
+project is never written. The lock is stale only on pixi's own `lock file not up-to-date with the
+workspace` refusal, which `--allow-stale-lock` waives; pixi solves the workspace again to show
+what a stale lock would become, so that verdict needs the network. A `find-links` directory the
+copy cannot hold, or an input that changes while pixi checks it, leaves the lock `lock_unknown`.
 `--build` runs `pixi install --locked --all`.
 
 When `PATH` leads to a [mise](https://mise.jdx.dev) shim, every command first runs mise, which picks

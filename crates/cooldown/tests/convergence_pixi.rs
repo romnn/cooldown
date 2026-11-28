@@ -385,15 +385,33 @@ fn assert_pixi_accepts(fixture: &Fixture) -> eyre::Result<()> {
     Ok(())
 }
 
-/// `check` cannot evaluate a pixi project yet: the adapter asks pixi for no verdict on the lock,
-/// so it fails closed with `lock_unknown` alone, checks nothing, and leaves every file as it was,
-/// although pixi itself just wrote the lock and finds it current.
-///
-/// This pins today's behavior; it flips once pixi's own `pixi lock --check` backs `check`.
+/// `check` proves a lock pixi wrote current with pixi's own `pixi lock --check`, run in a copy,
+/// and evaluates it, leaving every file of the project as it was.
 #[test]
-fn check_fails_closed_on_an_unverifiable_pixi_lock() -> eyre::Result<()> {
+fn check_proves_a_pixi_lock_current_without_writing_the_project() -> eyre::Result<()> {
     skip_if_missing!(PIXI, Ok(()));
     let fixture = pcre2_behind()?;
+    let before = project_files(fixture.root());
+
+    let check = fixture.cooldown_json(&["check", "--freeze", FREEZE]);
+
+    assert!(check.ok(), "{check:#?}");
+    assert!(check.summary_checked() > 0, "{check:#?}");
+    assert_eq!(
+        changed(&before, &project_files(fixture.root())),
+        Vec::<String>::new()
+    );
+    Ok(())
+}
+
+/// A manifest the lock no longer satisfies is pixi's own stale verdict, which
+/// `--allow-stale-lock` waives, and the check still writes nothing.
+#[test]
+fn check_reports_a_lock_the_manifest_outgrew_as_stale() -> eyre::Result<()> {
+    skip_if_missing!(PIXI, Ok(()));
+    let fixture = pcre2_behind()?;
+    let raised = PCRE2_DEPENDENCIES.replace(">=10.40,<11", ">=10.42,<11");
+    fixture.write("pixi.toml", &manifest(&[host_platform()], &raised, None)?);
     let before = project_files(fixture.root());
 
     let check = fixture.cooldown_json(&["check", "--freeze", FREEZE]);
@@ -401,10 +419,12 @@ fn check_fails_closed_on_an_unverifiable_pixi_lock() -> eyre::Result<()> {
     assert!(!check.ok(), "{check:#?}");
     assert_eq!(
         check.error_kinds(),
-        BTreeSet::from(["lock_unknown".to_owned()]),
+        BTreeSet::from(["stale_lock".to_owned()]),
         "{check:#?}"
     );
-    assert_eq!(check.summary_checked(), 0, "{check:#?}");
+    let waived = fixture.cooldown_json(&["check", "--freeze", FREEZE, "--allow-stale-lock"]);
+    assert!(waived.ok(), "{waived:#?}");
+    assert!(waived.warning_kinds().contains("stale_lock"), "{waived:#?}");
     assert_eq!(
         changed(&before, &project_files(fixture.root())),
         Vec::<String>::new()
