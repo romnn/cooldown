@@ -223,10 +223,8 @@ fn unreached_hold(change: &Change, after: &HashMap<String, (&'static str, String
         .filter(|(registry, _)| change.package.registry.as_deref() == Some(*registry));
     let detail = match landed {
         Some((_, landed)) => format!("requested {to}, resolved {landed}"),
-        None => format!(
-            "requested {to}, but the resolve left no {} in the lock",
-            change.package.name
-        ),
+        // Absent, or only another registry's entry is known: nothing shows what this move left.
+        None => format!("requested {to}, which the resolve did not land"),
     };
     Skipped {
         change: change.clone(),
@@ -771,13 +769,13 @@ mod tests {
         let dropped = unreached_hold(&change("ms", NPM, "2.1.3", false), &after);
         assert_eq!(
             dropped.detail.as_deref(),
-            Some("requested 2.1.3, but the resolve left no ms in the lock")
+            Some("requested 2.1.3, which the resolve did not land")
         );
         // A same-named entry from the other registry is not what the move left.
         let other = unreached_hold(&change("debug", JSR, "4.4.0", false), &after);
         assert_eq!(
             other.detail.as_deref(),
-            Some("requested 4.4.0, but the resolve left no debug in the lock")
+            Some("requested 4.4.0, which the resolve did not land")
         );
     }
 
