@@ -18,20 +18,15 @@ use cooldown_uv::UvTool;
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-/// The directory the invocation names, `-C` or the working directory, made absolute.
-pub(super) fn raw_dir(global: &GlobalArgs) -> Result<Utf8PathBuf, CoreError> {
-    Ok(match &global.dir {
+pub(super) fn workdir(global: &GlobalArgs) -> Result<Utf8PathBuf, CoreError> {
+    let dir = match &global.dir {
         Some(dir) if dir.is_absolute() => dir.clone(),
         Some(dir) => Utf8PathBuf::from_path_buf(std::env::current_dir().map_err(CoreError::from)?)
             .map_err(|_| CoreError::PathEncoding("current dir is not valid UTF-8".into()))?
             .join(dir),
         None => Utf8PathBuf::from_path_buf(std::env::current_dir().map_err(CoreError::from)?)
             .map_err(|_| CoreError::PathEncoding("current dir is not valid UTF-8".into()))?,
-    })
-}
-
-pub(super) fn workdir(global: &GlobalArgs) -> Result<Utf8PathBuf, CoreError> {
-    let dir = raw_dir(global)?;
+    };
     let canonical = std::fs::canonicalize(&dir)
         .map_err(|error| CoreError::Config(format!("--dir {dir}: {error}")))
         .and_then(|path| {

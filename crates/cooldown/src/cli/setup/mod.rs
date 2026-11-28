@@ -87,7 +87,7 @@ pub(crate) async fn prepare_run(
     command: SetupCommand,
 ) -> Result<PreparedRun, CoreError> {
     let workdir = detect::workdir(global)?;
-    reject_managed_workdir(&detect::raw_dir(global)?)?;
+    reject_managed_workdir(&workdir)?;
     let repo_root = discovery::find_repo_root(&workdir);
     let scan_root = scan_root_for(&workdir, &repo_root);
     // A workdir below the scan root — `-C <dir>`, or simply running from inside a subdirectory —
@@ -277,42 +277,15 @@ fn note_overridden_excludes(
 ///
 /// A fetched checkout can carry its own `.git` and lock, so the run would otherwise scan it, and
 /// upgrade it, as a project of its own.
-/// The path is followed as the filesystem resolves it, one entry at a time: an entry counts
-/// where it sits, so a linked `deps` beside `mix.exs` counts although it leads elsewhere, and
-/// `..` leaves for the directory that holds where the path has led, which counts only by what
-/// sits above it on disk.
-fn reject_managed_workdir(dir: &camino::Utf8Path) -> Result<(), CoreError> {
-    let resolve = |path: &camino::Utf8Path| {
-        path.canonicalize_utf8()
-            .map_err(|error| CoreError::Config(format!("--dir {dir}: {error}")))
-    };
-    let managed_above = |path: &camino::Utf8Path| {
-        path.ancestors()
-            .find(|tree| crate::scan::is_managed_tree(tree))
-            .map(camino::Utf8Path::to_owned)
-    };
-    let mut current = Utf8PathBuf::new();
-    let mut inside: Option<Utf8PathBuf> = None;
-    for component in dir.components() {
-        match component {
-            camino::Utf8Component::CurDir => {}
-            camino::Utf8Component::ParentDir => {
-                current.pop();
-                inside = managed_above(&current);
-            }
-            camino::Utf8Component::Normal(name) => {
-                let entry = current.join(name);
-                current = resolve(&entry)?;
-                inside = inside
-                    .or_else(|| crate::scan::is_managed_tree(&entry).then_some(entry))
-                    .or_else(|| managed_above(&current));
-            }
-            root => current.push(root),
-        }
-    }
-    match inside {
+/// `workdir` is resolved, so a tree reached through a link counts where it sits on disk, as the
+/// scan sees it.
+fn reject_managed_workdir(workdir: &camino::Utf8Path) -> Result<(), CoreError> {
+    match workdir
+        .ancestors()
+        .find(|dir| crate::scan::is_managed_tree(dir))
+    {
         Some(tree) => Err(CoreError::Config(format!(
-            "{dir} is inside {tree}, where a package manager keeps fetched dependencies or \
+            "{workdir} is inside {tree}, where a package manager keeps fetched dependencies or \
              build output, which cooldown never scans; run it from the project that owns {tree}"
         ))),
         None => Ok(()),
@@ -408,37 +381,6 @@ mod tests {
 
         let Err(error) = prepare(&fetched, "check", SetupCommand::Check).await else {
             color_eyre::eyre::bail!("a run inside deps/ must be refused");
-        };
-        // Stepping back out of `deps` names the project itself.
-        prepare(&root.join("deps/.."), "check", SetupCommand::Check).await?;
-        assert!(
-            error.to_string().contains("which cooldown never scans"),
-            "{error}"
-        );
-        Ok(())
-    }
-
-    /// A run named through a linked `deps` is refused too, although the link resolves to a
-    /// directory beside no `mix.exs`.
-    #[cfg(unix)]
-    #[tokio::test]
-    async fn a_linked_mix_deps_is_refused_as_named() -> color_eyre::eyre::Result<()> {
-        let tempdir = tempfile::tempdir()?;
-        let root = crate::test_support::canonical_root(&tempdir)?;
-        let project = root.join("app");
-        let cache = root.join("cache");
-        std::fs::create_dir_all(cache.join("nimble_options/.git"))?;
-        std::fs::create_dir_all(project.join(".git"))?;
-        std::fs::write(project.join("mix.exs"), "")?;
-        std::os::unix::fs::symlink(&cache, project.join("deps"))?;
-
-        // `..` steps back from where the link led, as the filesystem resolves it, to a directory
-        // above no managed tree.
-        prepare(&project.join("deps/.."), "check", SetupCommand::Check).await?;
-
-        let named = project.join("deps/nimble_options");
-        let Err(error) = prepare(&named, "check", SetupCommand::Check).await else {
-            color_eyre::eyre::bail!("a run named inside a linked deps/ must be refused");
         };
         assert!(
             error.to_string().contains("which cooldown never scans"),
