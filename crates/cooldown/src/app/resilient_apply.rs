@@ -1443,44 +1443,6 @@ mod tests {
         assert_eq!(skipped_names(&report), names(&plan.changes));
     }
 
-    /// Writes `edit` to `path` as the `nth` checked restore of the run completes, the way another
-    /// writer's edit could land before cooldown's next step.
-    struct EditAfterRestore {
-        path: camino::Utf8PathBuf,
-        edit: &'static str,
-        nth: usize,
-        restores: AtomicUsize,
-    }
-
-    impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for EditAfterRestore {
-        fn on_event(
-            &self,
-            event: &tracing::Event<'_>,
-            _: tracing_subscriber::layer::Context<'_, S>,
-        ) {
-            struct Payload {
-                record: Option<serde_json::Value>,
-            }
-            impl tracing::field::Visit for Payload {
-                fn record_str(&mut self, field: &tracing::field::Field, value: &str) {
-                    if field.name() == "trace_event" {
-                        self.record = serde_json::from_str(value).ok();
-                    }
-                }
-
-                fn record_debug(&mut self, _: &tracing::field::Field, _: &dyn std::fmt::Debug) {}
-            }
-            let mut payload = Payload { record: None };
-            event.record(&mut payload);
-            let restored = payload.record.is_some_and(|record| {
-                record.pointer("/transition/kind") == Some(&serde_json::json!("rolled_back"))
-            });
-            if restored && self.restores.fetch_add(1, Ordering::SeqCst) + 1 == self.nth {
-                std::fs::write(&self.path, self.edit).expect("write the concurrent edit");
-            }
-        }
-    }
-
     /// The restore that ends a recovery accepting nothing leaves the journal's preimage, which is
     /// the state the apply returns: an edit made right after that restore is someone else's, so a
     /// later restore refuses it as a conflict instead of writing over it.
@@ -1489,6 +1451,41 @@ mod tests {
     -> eyre::Result<()> {
         use tracing::instrument::WithSubscriber as _;
         use tracing_subscriber::prelude::*;
+
+        /// Edits `path` as the second checked restore completes: the recovery restores before its
+        /// one trial and again once that trial fails, which ends it with nothing accepted.
+        struct EditAfterSecondRestore {
+            path: camino::Utf8PathBuf,
+            restores: AtomicUsize,
+        }
+
+        /// Whether an event is the trace record of a completed restore.
+        struct RolledBack {
+            seen: bool,
+        }
+
+        impl tracing::field::Visit for RolledBack {
+            fn record_str(&mut self, field: &tracing::field::Field, value: &str) {
+                self.seen |=
+                    field.name() == "trace_event" && value.contains(r#""kind":"rolled_back""#);
+            }
+
+            fn record_debug(&mut self, _: &tracing::field::Field, _: &dyn std::fmt::Debug) {}
+        }
+
+        impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for EditAfterSecondRestore {
+            fn on_event(
+                &self,
+                event: &tracing::Event<'_>,
+                _: tracing_subscriber::layer::Context<'_, S>,
+            ) {
+                let mut rolled_back = RolledBack { seen: false };
+                event.record(&mut rolled_back);
+                if rolled_back.seen && self.restores.fetch_add(1, Ordering::SeqCst) == 1 {
+                    std::fs::write(&self.path, "edited").expect("write the concurrent edit");
+                }
+            }
+        }
 
         let writer = MockWriter::new(|_| false);
         let TempProject {
@@ -1499,12 +1496,8 @@ mod tests {
         std::fs::write(&path, "original")?;
         let plan = plan(&["a"]);
         let mutation = PreparedMutation::prepare(&writer, &project, &plan).await?;
-        // The recovery restores before its one trial and again once that trial fails, which
-        // ends the recovery with nothing accepted.
-        let edit = EditAfterRestore {
+        let edit = EditAfterSecondRestore {
             path: path.clone(),
-            edit: "edited",
-            nth: 2,
             restores: AtomicUsize::new(0),
         };
         let applied = apply_resilient_with_observer(&writer, &mutation, &(), &project.root)

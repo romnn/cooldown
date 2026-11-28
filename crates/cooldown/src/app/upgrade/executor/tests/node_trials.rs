@@ -13,12 +13,12 @@ use cooldown_core::{
     AdvisoryFetch, AdvisoryPolicy, AdvisorySource, AdvisorySourceId, ApplyReport, CandidateScope,
     Capabilities, Change, CoreError, DepScope, Dependency, Diagnostic, FetchContext,
     GeneratedMembers, GraphHoldEdge, GraphHoldKind, JudgedPin, LockStatus, LockVerifyReport,
-    LockedVersion, MajorKey, MemberRef, MutationBaseline, NativeAdmissionQuery, NativeAssessment,
-    NativeEdit, NativeGateQuery, NativeGateRefusal, NativePolicyLayer, PackageAdvisories,
-    PackageId, Plan, PolicyLayer, PolicyStack, PreparedMutation, Project, ProjectMarker,
-    ProjectMutationJournal, RawAdvisory, Release, ReleaseFetcher, ReleaseOrder, ReleaseQuality,
-    ResolveInputs, SkipReason, Skipped, TargetFallback, ToolId, ToolRead, ToolTermination,
-    ToolWrite, UpdateKind, VerifyReport, Version,
+    LockedVersion, MajorKey, MemberRef, NativeAdmissionQuery, NativeAssessment, NativeEdit,
+    NativeGateQuery, NativeGateRefusal, NativePolicyLayer, PackageAdvisories, PackageId, Plan,
+    PolicyLayer, PolicyStack, PreparedMutation, Project, ProjectMarker, ProjectMutationJournal,
+    RawAdvisory, Release, ReleaseFetcher, ReleaseOrder, ReleaseQuality, ResolveInputs, SkipReason,
+    Skipped, TargetFallback, ToolId, ToolRead, ToolTermination, ToolWrite, UpdateKind,
+    VerifyReport, Version,
 };
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
@@ -648,26 +648,17 @@ impl ToolWrite for FakeNode {
         _plan: &Plan,
     ) -> cooldown_core::Result<ProjectMutationJournal> {
         let native = self.native.as_ref().map(|_| Utf8Path::new(NATIVE));
-        ProjectMutationJournal::capture_with_external(
+        let journal = ProjectMutationJournal::capture_with_external(
             &project.root,
             [Utf8Path::new(LOCKFILE), Utf8Path::new(MANIFEST)]
                 .into_iter()
                 .chain(native),
             self.shared.iter().map(|shared| &shared.path),
-        )
-    }
-
-    /// The run reads the baseline right after it captures the batch's journal, which makes this
-    /// the moment between that capture and the trial preserving it.
-    async fn mutation_baseline(
-        &self,
-        project: &Project,
-        _plan: &Plan,
-    ) -> cooldown_core::Result<MutationBaseline> {
+        )?;
         if self.script.edit_at_prepare {
             std::fs::write(project.root.join(MANIFEST), EDITED_MANIFEST)?;
         }
-        Ok(MutationBaseline::default())
+        Ok(journal)
     }
 
     fn accepts_native_admissions(&self, _project: &Project) -> bool {

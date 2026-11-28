@@ -1064,6 +1064,9 @@ impl<'a, 'b> ProjectUpgradeExecutor<'a, 'b> {
         {
             return Ok(());
         }
+        // The probe runs the native tool in the project before any adapter dispatch revalidates
+        // it, so a checkout replaced since the journal was captured must stop it here.
+        journal.validate_project(&project.root)?;
         self.ctx
             .progress
             .phase("verifying the starting lock against the native release-age policy");
