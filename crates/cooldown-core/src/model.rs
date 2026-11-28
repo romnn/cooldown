@@ -1169,11 +1169,12 @@ skip_reasons! {
     TransitiveInCooldown = "transitive_in_cooldown",
     /// The resolver/MVS rejected the change outright: the joint resolve failed with this candidate
     /// in it and the tool's own explanation, when it gave one, travels on the [`Skipped`] row.
-    /// Also a resolve that succeeded without landing the requested target, which it may have
-    /// overshot or ignored: the row's detail then says what the lock holds instead.
+    /// Also a resolve that succeeded without landing the requested target when nothing shows a
+    /// requirement capping it, so it may as well have overshot or ignored the target: the row's
+    /// detail then says what the resolved graph shows instead.
     ResolverConflict = "resolver_conflict",
-    /// The joint resolve succeeded but left the candidate below its target: another package's
-    /// requirement caps it there, so the resolver kept the current version rather than regress
+    /// The joint resolve succeeded but left the candidate below its target, and the adapter has
+    /// evidence that another package's requirement caps it there, so the resolver kept the current version rather than regress
     /// that package.
     /// The capping package is named on the [`Skipped`] row when the adapter can attribute it.
     /// This is a different situation from [`ResolverConflict`](Self::ResolverConflict): a

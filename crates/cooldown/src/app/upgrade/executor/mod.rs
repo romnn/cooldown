@@ -5037,15 +5037,20 @@ fn unreached_target_hold(change: &Change, deps: &[Dependency]) -> Skipped {
             held.push(dep.current.as_str());
         }
     }
+    // Sorted, since some adapters read the graph in no stable order.
+    held.sort_unstable();
     let held = held.join(", ");
+    let from = &change.from;
     let detail = match (declaring.is_some(), held.is_empty()) {
         (false, false) => format!("requested {to}, resolved {held}"),
-        (false, true) => format!("requested {to}, but the lock no longer holds {name}"),
+        (false, true) => format!("requested {to}, but the resolved graph shows no {name}"),
         (true, false) => format!(
-            "requested {to} in every member that declares {name}, but there the lock holds {held}"
+            "{name} {from} did not move to {to} in every member that declares it; there the \
+             resolved graph shows {held}"
         ),
         (true, true) => format!(
-            "requested {to} in every member that declares {name}, but none of them still holds it"
+            "{name} {from} did not move to {to} in every member that declares it; the resolved \
+             graph shows no {name} there"
         ),
     };
     Skipped {

@@ -1008,8 +1008,8 @@ fn verify_applied_targets_rejects_a_target_reached_through_a_sibling_entry() {
     assert_eq!(
         verified.skipped[0].detail.as_deref(),
         Some(
-            "requested 1.1.2 in every member that declares toml, but there the lock holds \
-             0.5.11, 1.1.2"
+            "toml 0.5.11 did not move to 1.1.2 in every member that declares it; there the \
+             resolved graph shows 0.5.11, 1.1.2"
         )
     );
 
