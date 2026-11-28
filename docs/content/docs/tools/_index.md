@@ -333,6 +333,11 @@ each gem at exactly its planned version.
 They need a Bundler `>= 2.7.2, < 5` and refuse while a mirror is configured for rubygems.org.
 cooldown plans only gems Bundler fetches from rubygems.org itself, so none from a private, Git or
 path source.
+It reads each gem's `Gemfile` requirement from the lock's `DEPENDENCIES` section, so an exact
+`= 1.2.3` pin holds the gem as `pinned` and a `~>`, `<` or `<=` bound keeps its target inside the
+bound; run `bundle lock` after editing a requirement.
+The relock never edits the `Gemfile`, so neither `--rewrite` nor `--downgrade-pinned` lifts such a
+pin or bound; loosen the requirement yourself.
 Hex's `upgrade` and `fix` relock with `mix` in a scratch directory and publish only `mix.lock`,
 so `deps/` and `_build/` stay as they were until the next `mix deps.get`.
 They need Elixir `>= 1.15.6` and Hex `>= 2.5.2`, exercised with Elixir 1.20 and Hex 2.5 to 2.7,

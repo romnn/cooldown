@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- **Bundler `outdated`, `upgrade` and `fix` honour the `Gemfile`'s exact pins and upper bounds.**
+  A gem pinned `= 1.2.3` is reported `pin_held`, and one bounded `~> 1.8.0` moves to its newest
+  matured 1.8.x instead of being held for a newer release outside the bound. Closes #207.
 - **A move the resolve did not land at its planned target is no longer blamed on a requirement
   that caps it.** The row reads `resolver_conflict` with what the lock holds instead, such as
   `requested 4.1.0, resolved 4.1.2`, and `outdated` reports it blocked with the same detail. Deno

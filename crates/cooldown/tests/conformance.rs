@@ -380,6 +380,9 @@ impl ToolRead for FakeEco {
             // other test because no other test's policy stack enables `[advisories]`.
             advisory_ecosystem: Some("Go"),
             honors_generated_members: false,
+            // The fake rewrites declarations unless a `fixed-declarations` marker under its root
+            // makes it stand in for an adapter that cannot, such as Bundler.
+            rewrites_declarations: !self.root.join("fixed-declarations").exists(),
             ..Default::default()
         }
     }
@@ -3109,6 +3112,134 @@ async fn upgrade_applies_an_in_bound_update_and_reports_the_bound_held_major() {
     }));
 }
 
+/// A fake whose direct gems the real Bundler adapter reads from a lock declaring
+/// `bounded (~> 1.8.0, != 1.8.9)` and `exact (= 1.2.3)`, with every candidate matured and
+/// classified by the adapter's own declared-bound hook.
+async fn bundler_requirements_fake(root: Utf8PathBuf) -> eyre::Result<FakeEco> {
+    // Bundler's relock never edits the `Gemfile`.
+    std::fs::write(root.join("fixed-declarations"), "")?;
+    std::fs::write(
+        root.join("Gemfile.lock"),
+        indoc::indoc! {"
+            GEM
+              remote: https://rubygems.org/
+              specs:
+                bounded (1.8.0)
+                exact (1.2.3)
+
+            DEPENDENCIES
+              bounded (~> 1.8.0, != 1.8.9)
+              exact (= 1.2.3)
+        "},
+    )?;
+    let cache = tempfile::tempdir()?;
+    let bundler = cooldown_rubygems::BundlerTool::from_http(cooldown_registry::SharedHttp::new(
+        cache.path(),
+        cooldown_registry::HttpOptions::default(),
+    )?);
+    let project = Project {
+        root: root.clone(),
+        kind: cooldown_rubygems::BUNDLER_ID,
+        manifest: root.join("Gemfile"),
+        exclude_newer: None,
+        exclude_newer_package: BTreeMap::new(),
+        generated_members: GeneratedMembers::undeclared(),
+    };
+    let direct = bundler.dependencies(&project, DepScope::Direct).await?;
+
+    let locked = |version| rel(version, 0, Some("2026-01-01T00:00:00Z"), None);
+    let matured =
+        |version, order, published, kind| rel(version, order, Some(published), Some(kind));
+    let mut releases = HashMap::from([
+        (
+            "bounded".to_string(),
+            vec![
+                locked("1.8.0"),
+                matured("1.8.5", 1, "2026-01-05T00:00:00Z", UpdateKind::Patch),
+                matured("1.8.9", 2, "2026-01-10T00:00:00Z", UpdateKind::Patch),
+                matured("1.14.5", 3, "2026-01-15T00:00:00Z", UpdateKind::Minor),
+            ],
+        ),
+        (
+            "exact".to_string(),
+            vec![
+                locked("1.2.3"),
+                matured("1.3.0", 1, "2026-01-15T00:00:00Z", UpdateKind::Minor),
+            ],
+        ),
+    ]);
+    for dependency in &direct {
+        if let Some(candidates) = releases.get_mut(&dependency.package.name) {
+            bundler.classify_declared_bound(dependency, candidates);
+        }
+    }
+    let locked = HashMap::from([
+        ("bounded".to_string(), locked("1.8.0")),
+        ("exact".to_string(), locked("1.2.3")),
+    ]);
+    Ok(fake(root, direct, Vec::new(), releases, locked))
+}
+
+/// A Bundler lock's `Gemfile` requirements steer planning through the adapter's own
+/// declared-bound classification, with or without `--rewrite`, which cannot lift them.
+/// `~> 1.8.0, != 1.8.9` plans the newest matured release inside the line, neither the excluded
+/// 1.8.9 nor the 1.14.5 above the line, which the bound is reported to hold.
+/// An exact pin reports its matured target as `pin_held` instead of planning it.
+#[tokio::test]
+async fn upgrade_plans_bundler_gems_inside_their_gemfile_requirements() -> eyre::Result<()> {
+    for rewrite in [RewriteMode::Auto, RewriteMode::Always] {
+        let TmpRoot { guard: _g, root } = tmp_root();
+        let out = workspace(bundler_requirements_fake(root).await?, Baseline::default())
+            .upgrade(&RunOpts { rewrite, ..opts() })
+            .await;
+
+        assert_eq!(out.exit, Exit::Ok, "{:?}", out.errors);
+        // The bounded gem lands inside its line.
+        assert!(
+            out.items
+                .iter()
+                .any(|item| item.name == "bounded" && item.applied && item.to == "1.8.5"),
+            "{rewrite:?}: {:?}",
+            out.items
+        );
+        // The bound is named for the newer release, and the row tells the reader to loosen the
+        // requirement rather than to pass `--rewrite`.
+        let bound_held = out
+            .items
+            .iter()
+            .filter(|item| item.name == "bounded" && item.to == "1.14.5")
+            .find_map(|item| item.skipped.as_ref());
+        assert_eq!(
+            bound_held,
+            Some(&SkippedInfo {
+                reason: SkipReason::DeclaredBoundHeld,
+                message: "held by the declared requirement `~> 1.8.0, != 1.8.9` in its manifest; \
+                          loosen the requirement to adopt 1.14.5"
+                    .to_string(),
+                offending: None,
+            }),
+            "{rewrite:?}: {:?}",
+            out.items
+        );
+        // The pinned gem is never planned, and its only row names the matured target the pin
+        // holds back.
+        let pinned: Vec<_> = out
+            .items
+            .iter()
+            .filter(|item| item.name == "exact")
+            .collect();
+        let [held] = pinned.as_slice() else {
+            panic!("{rewrite:?}: one pin-held row: {:?}", out.items);
+        };
+        assert_eq!(held.to, "1.3.0");
+        assert_eq!(
+            held.skipped.as_ref().map(|skip| skip.reason),
+            Some(SkipReason::PinHeld)
+        );
+    }
+    Ok(())
+}
+
 /// Package `name` locked at `v1.0.0` with a matured in-line `v1.1.0`, declared exactly by the
 /// members `app` and `cli`.
 fn exactly_pinned(name: &str) -> Dependency {
@@ -3726,6 +3857,34 @@ async fn fix_warns_and_leaves_exact_pin_unless_opted_in() {
     assert_eq!(out.warnings.len(), 1);
     assert_eq!(out.warnings[0].kind, DiagnosticKind::Held);
     assert!(out.warnings[0].message.contains("--downgrade-pinned"));
+}
+
+/// Where the adapter cannot rewrite declarations, the pin warning says to lower the pin instead of
+/// recommending `--downgrade-pinned`, which could not land the downgrade.
+#[tokio::test]
+async fn fix_never_recommends_downgrade_pinned_where_pins_cannot_be_rewritten() {
+    let TmpRoot { guard: _g, root } = tmp_root();
+    std::fs::write(root.join("fixed-declarations"), "").expect("write fixed-declarations marker");
+    let package_releases = too_fresh_fix_releases();
+    let releases = HashMap::from([("a".to_string(), package_releases.clone())]);
+    let locked = HashMap::from([("a".to_string(), release_named(&package_releases, "v1.0.2"))]);
+    let mut pinned = dep("a", "v1.0.2", true);
+    pinned.pinned = true;
+    let ws = workspace(
+        fake(root, vec![pinned], Vec::new(), releases, locked),
+        Baseline::default(),
+    );
+
+    let out = ws.fix(&opts()).await;
+
+    assert_eq!(out.summary.applied, 0);
+    let [warning] = out.warnings.as_slice() else {
+        panic!("one pin warning: {:?}", out.warnings);
+    };
+    assert_eq!(
+        warning.message,
+        "a@v1.0.2 is pinned and younger than its cooldown; lower the pin in its manifest to downgrade it"
+    );
 }
 
 #[tokio::test]

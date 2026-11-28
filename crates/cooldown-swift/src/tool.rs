@@ -113,6 +113,7 @@ impl ToolRead for SwiftTool {
             artifact_granular: false,
             advisory_ecosystem: Some("SwiftURL"),
             honors_generated_members: false,
+            rewrites_declarations: false,
         }
     }
 

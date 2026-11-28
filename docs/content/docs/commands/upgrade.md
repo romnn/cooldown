@@ -337,7 +337,8 @@ When `upgrade` holds a cross-major update back, it explains the required action:
 
 - `needs --major` means re-run with `--major`.
 - `declared_bound_held` means pass `--rewrite` to cross and rewrite the manifest's explicit
-  `<`/`<=` bound.
+  `<`/`<=` bound. Bundler never rewrites the `Gemfile`, so there the row asks you to loosen the
+  requirement yourself, and `--rewrite` leaves the bound in place.
 - `max_major_held` means raise the package's `max-major` in `cooldown.toml`; no CLI flag overrides
   this ceiling. When the row names another package, adopting the candidate would lift that package
   above its own ceiling.

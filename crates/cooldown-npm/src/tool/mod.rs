@@ -688,6 +688,7 @@ impl<L: NodeLock> ToolRead for NpmTool<L> {
             artifact_granular: false,
             advisory_ecosystem: Some("npm"),
             honors_generated_members: false,
+            rewrites_declarations: true,
         }
     }
 

@@ -55,6 +55,11 @@ pub struct Capabilities {
     /// declarations follow the lock rather than drive candidates (cargo, for a cargo-hakari
     /// workspace-hack). `config` reports the declaration only where it is honored.
     pub honors_generated_members: bool,
+    /// The apply can rewrite a manifest declaration, so `upgrade --rewrite` can lift a declared
+    /// upper bound and `fix --downgrade-pinned` can repin an exact pin.
+    /// Without it, planning honors every declared bound whatever `--rewrite` says, and hold
+    /// messages tell the reader to loosen the requirement.
+    pub rewrites_declarations: bool,
 }
 
 /// The run's clock — the single source of the evaluation instant ("now").

@@ -282,6 +282,7 @@ impl ToolRead for UvTool {
             artifact_granular: true,
             advisory_ecosystem: Some("PyPI"),
             honors_generated_members: false,
+            rewrites_declarations: true,
         }
     }
 

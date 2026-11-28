@@ -239,6 +239,7 @@ fn fix_hold_warning(
     effective: &EffectiveHold,
     transitive: TransitiveGate,
     downgrade_pinned: bool,
+    rewrites_declarations: bool,
 ) -> Option<FixWarning> {
     // `--transitive allow`: leave a too-fresh transitive in place (still reported), only
     // downgrade direct deps.
@@ -266,9 +267,15 @@ fn fix_hold_warning(
             ),
         }
     } else if dep.pinned && !downgrade_pinned {
-        // An exact pin is a deliberate choice: warn and leave it unless `--downgrade-pinned`.
+        // An exact pin is a deliberate choice: warn and leave it unless `--downgrade-pinned`,
+        // which is no remedy where the adapter's apply cannot rewrite the pin.
+        let remedy = if rewrites_declarations {
+            "downgrade it manually or rerun with --downgrade-pinned"
+        } else {
+            "lower the pin in its manifest to downgrade it"
+        };
         format!(
-            "{}@{} is pinned and younger than its cooldown; downgrade it manually or rerun with --downgrade-pinned",
+            "{}@{} is pinned and younger than its cooldown; {remedy}",
             dep.package.name, dep.current
         )
     } else {
@@ -2568,7 +2575,7 @@ impl<'a, 'b> ProjectUpgradeExecutor<'a, 'b> {
 
     async fn plan_upgrade_changes(&mut self, deps: &[Dependency]) -> PlannedUpgrade {
         let judged = self.judge_upgrade_releases(deps).await;
-        let rctx = upgrade_resolve_ctx(self.ctx.pctx, self.ctx.opts);
+        let rctx = upgrade_resolve_ctx(self.ctx.reader, self.ctx.pctx, self.ctx.opts);
         let advisories = self.advisories.clone();
         let leaving = Self::line_leaving(deps, &judged);
         let mut planned = Vec::new();
@@ -2778,11 +2785,20 @@ impl<'a, 'b> ProjectUpgradeExecutor<'a, 'b> {
                 crate::app::workspace::security_info(relevance, &change.to),
             );
         }
+        // `--rewrite` cannot lift a bound the adapter's apply never rewrites, so the row says to
+        // loosen the requirement instead.
+        let message = if reason == SkipReason::DeclaredBoundHeld
+            && !self.ctx.reader.capabilities().rewrites_declarations
+        {
+            fixed_bound_hold_message(dep, &change.to)
+        } else {
+            reason.message().to_string()
+        };
         self.record_change_skip(
             &change,
             Some(SkippedInfo {
                 reason,
-                message: reason.message().to_string(),
+                message,
                 offending: None,
             }),
         );
@@ -3009,6 +3025,7 @@ impl<'a, 'b> ProjectUpgradeExecutor<'a, 'b> {
             deps.len()
         ));
         let rctx = Workspace::resolve_ctx(self.ctx.pctx, self.ctx.opts);
+        let rewrites = self.ctx.reader.capabilities().rewrites_declarations;
         let advisories = self.advisories.clone();
         let mut planned = Vec::new();
         let mut warnings = Vec::new();
@@ -3048,9 +3065,14 @@ impl<'a, 'b> ProjectUpgradeExecutor<'a, 'b> {
             } else {
                 fix
             };
-            if let Some(warning) =
-                fix_hold_warning(&dep, &fix, &effective, transitive, downgrade_pinned)
-            {
+            if let Some(warning) = fix_hold_warning(
+                &dep,
+                &fix,
+                &effective,
+                transitive,
+                downgrade_pinned,
+                rewrites,
+            ) {
                 warnings.push(warning);
                 continue;
             }
@@ -4822,6 +4844,19 @@ fn pin_hold_message(dep: &Dependency, target: &Version) -> String {
         "pinned to exactly {current} in {declared_in}; loosen the requirement to adopt {target}",
         current = dep.current,
     )
+}
+
+/// The message of a declared-bound hold the adapter's apply cannot rewrite, naming the
+/// requirement the reader has to loosen.
+fn fixed_bound_hold_message(dep: &Dependency, target: &Version) -> String {
+    match &dep.declared_bound {
+        Some(bound) => format!(
+            "held by the declared requirement `{bound}` in its manifest; loosen the requirement to adopt {target}"
+        ),
+        None => format!(
+            "held by a declared requirement in its manifest; loosen the requirement to adopt {target}"
+        ),
+    }
 }
 
 /// Whether `changes` holds `change` itself: the same target from the same version.

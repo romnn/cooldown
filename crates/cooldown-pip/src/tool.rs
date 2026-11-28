@@ -300,6 +300,7 @@ impl<L: PyLayout> ToolRead for PyTool<L> {
             artifact_granular: false,
             advisory_ecosystem: Some("PyPI"),
             honors_generated_members: false,
+            rewrites_declarations: false,
         }
     }
 

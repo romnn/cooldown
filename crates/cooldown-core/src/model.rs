@@ -398,8 +398,11 @@ pub struct Dependency {
     pub graph_ceiling: Option<Version>,
     /// The verbatim declared requirement carrying an explicit `<` or `<=` upper bound.
     ///
-    /// The core treats this as display-only opaque text. The declaring adapter parses it and marks
-    /// each [`Release::beyond_declared_bound`]. Implicit caret and tilde ceilings are not recorded.
+    /// The core treats this as display-only opaque text.
+    /// The declaring adapter parses it and marks each [`Release::beyond_declared_bound`].
+    /// Implicit caret and tilde ceilings are not recorded.
+    /// An adapter whose apply must honor a computed ceiling records that requirement too, as
+    /// Bundler does for a `~>` requirement, since its relock never edits the `Gemfile`.
     pub declared_bound: Option<String>,
     /// The workspace member package(s) that declare this dependency at this resolved version — e.g.
     /// cargo member crates, pnpm/npm workspace packages, the uv project itself. Reports attribute the
@@ -1189,7 +1192,8 @@ skip_reasons! {
     /// need `--major`), but unlike a real skip it never fails a `--strict` run — you chose not to
     /// take it, the run did not fail to.
     NeedsMajor = "needs_major",
-    /// An explicit manifest upper bound holds the dependency below the newer major.
+    /// A declared manifest upper bound holds the dependency below a newer matured release, in
+    /// the same major or a later one.
     DeclaredBoundHeld = "declared_bound_held",
     /// A configured package `max-major` holds the dependency below the candidate.
     MaxMajorHeld = "max_major_held",
@@ -1254,7 +1258,7 @@ impl SkipReason {
             }
             SkipReason::NeedsMajor => "needs --major to adopt",
             SkipReason::DeclaredBoundHeld => {
-                "declared upper bound holds this below the newer major; pass --rewrite to cross and rewrite it"
+                "declared upper bound holds this below the target; pass --rewrite to cross and rewrite it"
             }
             SkipReason::MaxMajorHeld => {
                 "config max-major ceiling holds this; raise it in cooldown.toml to adopt"

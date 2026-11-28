@@ -537,6 +537,7 @@ impl ToolRead for CargoTool {
             artifact_granular: false,
             advisory_ecosystem: Some("crates.io"),
             honors_generated_members: true,
+            rewrites_declarations: true,
         }
     }
 

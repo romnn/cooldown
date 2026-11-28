@@ -231,6 +231,7 @@ impl ToolRead for MavenTool {
             artifact_granular: false,
             advisory_ecosystem: Some("Maven"),
             honors_generated_members: false,
+            rewrites_declarations: false,
         }
     }
 
