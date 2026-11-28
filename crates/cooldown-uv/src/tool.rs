@@ -282,7 +282,6 @@ impl ToolRead for UvTool {
             artifact_granular: true,
             advisory_ecosystem: Some("PyPI"),
             honors_generated_members: false,
-            rewrites_declarations: true,
         }
     }
 
@@ -818,6 +817,12 @@ impl ToolWrite for UvTool {
 
     fn supports_transitive_advance(&self) -> bool {
         // `uv lock --upgrade-package name==version` re-pins any locked package, declared or not.
+        true
+    }
+
+    fn widens_declared_bounds(&self) -> bool {
+        // `RewriteMode::Always` widens each candidate's `pyproject.toml` requirement before the
+        // resolve.
         true
     }
 

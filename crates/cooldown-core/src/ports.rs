@@ -55,11 +55,6 @@ pub struct Capabilities {
     /// declarations follow the lock rather than drive candidates (cargo, for a cargo-hakari
     /// workspace-hack). `config` reports the declaration only where it is honored.
     pub honors_generated_members: bool,
-    /// The apply can rewrite a manifest declaration, so `upgrade --rewrite` can lift a declared
-    /// upper bound and `fix --downgrade-pinned` can repin an exact pin.
-    /// Without it, planning honors every declared bound whatever `--rewrite` says, and hold
-    /// messages tell the reader to loosen the requirement.
-    pub rewrites_declarations: bool,
 }
 
 /// The run's clock — the single source of the evaluation instant ("now").
@@ -1021,6 +1016,26 @@ pub trait ToolWrite: Send + Sync {
     /// `fix` is unaffected — a too-fresh transitive is a policy violation that must at least be
     /// reported.
     fn supports_transitive_advance(&self) -> bool {
+        false
+    }
+
+    /// Whether this tool's apply widens a declared upper bound
+    /// ([`Dependency::declared_bound`](crate::Dependency::declared_bound)) when
+    /// [`Plan::rewrite`](crate::Plan::rewrite) is [`RewriteMode::Always`](crate::RewriteMode::Always).
+    ///
+    /// Only then may `upgrade --rewrite` plan past such a bound.
+    /// Otherwise the run plans under [`RewriteMode::Auto`](crate::RewriteMode::Auto), the bound
+    /// holds, and its row tells the reader to loosen the requirement.
+    fn widens_declared_bounds(&self) -> bool {
+        false
+    }
+
+    /// Whether this tool's apply repins a direct dependency's exact pin to a downgrade target when
+    /// [`Plan::rewrite_pins`](crate::Plan::rewrite_pins) asks.
+    ///
+    /// Only then may `fix --downgrade-pinned` plan such a downgrade.
+    /// Otherwise the pin is left in place with a warning to lower it by hand.
+    fn repins_exact_pins(&self) -> bool {
         false
     }
 

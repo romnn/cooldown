@@ -537,7 +537,6 @@ impl ToolRead for CargoTool {
             artifact_granular: false,
             advisory_ecosystem: Some("crates.io"),
             honors_generated_members: true,
-            rewrites_declarations: true,
         }
     }
 
@@ -5509,6 +5508,17 @@ impl ToolWrite for CargoTool {
     fn supports_transitive_advance(&self) -> bool {
         // The per-spec `update -p name@from --precise to` pin addresses any locked crate, declared
         // or not.
+        true
+    }
+
+    fn widens_declared_bounds(&self) -> bool {
+        // `RewriteMode::Always` widens every candidate's owning requirements up front.
+        true
+    }
+
+    fn repins_exact_pins(&self) -> bool {
+        // The widen rewrites a member's own requirement that excludes the target, an exact `=`
+        // pin included, keeping its operator.
         true
     }
 

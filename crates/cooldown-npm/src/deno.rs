@@ -464,7 +464,6 @@ impl ToolRead for DenoTool {
             // here rather than half-right.
             advisory_ecosystem: None,
             honors_generated_members: false,
-            rewrites_declarations: false,
         }
     }
 

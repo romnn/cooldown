@@ -733,7 +733,6 @@ mod tests {
             Capabilities {
                 advisory_ecosystem: self.advisory_ecosystem,
                 honors_generated_members: false,
-                rewrites_declarations: false,
                 ..Capabilities::default()
             }
         }

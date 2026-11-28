@@ -153,16 +153,15 @@ pub struct DirectGem {
 /// `DEPENDENCIES` section.
 ///
 /// A trailing `!` (a gem pinned to a git/path source) is stripped.
-/// Bundler 4.1 and later records each `Gemfile` `override` in an `OVERRIDES` section, as
-/// `"name", version: …` or, for every gem, `:all, version: …`; a gem one of these names is marked
-/// [`overridden`](DirectGem::overridden).
-/// An `override … with: …, in: …` line rewrites another gem's dependencies, not a `Gemfile`
-/// requirement, so it marks nothing.
+/// Bundler 4.1 and later records each `Gemfile` `override` in an `OVERRIDES` section; a
+/// `"name", version: …` line marks that gem [`overridden`](DirectGem::overridden).
+/// Every other line marks nothing: an `:all` override cannot name `version:` (Bundler's DSL
+/// refuses it), and a `with: …, in: …` line rewrites another gem's dependencies, not a `Gemfile`
+/// requirement.
 #[must_use]
 pub fn parse_direct(content: &str) -> HashMap<String, DirectGem> {
     let mut direct = HashMap::new();
     let mut overridden = HashSet::new();
-    let mut override_all = false;
     let mut section = "";
     for line in content.lines() {
         if !line.starts_with(' ') && !line.trim().is_empty() {
@@ -197,9 +196,7 @@ pub fn parse_direct(content: &str) -> HashMap<String, DirectGem> {
                 if !fields.starts_with("version: ") {
                     continue;
                 }
-                if target == ":all" {
-                    override_all = true;
-                } else if let Some(name) = target
+                if let Some(name) = target
                     .strip_prefix('"')
                     .and_then(|name| name.strip_suffix('"'))
                 {
@@ -210,7 +207,7 @@ pub fn parse_direct(content: &str) -> HashMap<String, DirectGem> {
         }
     }
     for (name, gem) in &mut direct {
-        gem.overridden = override_all || overridden.contains(name);
+        gem.overridden = overridden.contains(name);
     }
     direct
 }
@@ -280,8 +277,8 @@ mod tests {
         assert_eq!(direct.len(), 4);
     }
 
-    /// A version override marks only the gem it names, and `:all` marks every gem; a dependency
-    /// rewrite (`with:`/`in:`) marks none.
+    /// A version override marks only the gem it names; neither a dependency rewrite
+    /// (`with:`/`in:`) nor an `:all` override of another field marks any.
     #[test]
     fn direct_marks_gems_with_a_version_override() {
         let lock = indoc! {r#"
@@ -295,6 +292,7 @@ mod tests {
               "ignored", version: :ignore_upper
               "loose", version: nil
               "rewritten", with: "other", in: "parent", version: ">= 1, < 2"
+              :all, required_ruby_version: :ignore_upper
         "#};
         let direct = parse_direct(lock);
         let overridden = |name: &str| direct.get(name).map(|gem| gem.overridden);
@@ -302,9 +300,6 @@ mod tests {
         assert_eq!(overridden("ignored"), Some(true));
         assert_eq!(overridden("rewritten"), Some(false));
         assert_eq!(overridden("plain"), Some(false));
-
-        let all = parse_direct(&format!("{lock}  :all, version: :ignore_upper\n"));
-        assert!(all.values().all(|gem| gem.overridden));
     }
 
     #[test]

@@ -145,7 +145,6 @@ impl ToolRead for CondaTool {
             // Conda and PyPI packages share this graph, so no single OSV ecosystem is safe.
             advisory_ecosystem: None,
             honors_generated_members: false,
-            rewrites_declarations: false,
         }
     }
 

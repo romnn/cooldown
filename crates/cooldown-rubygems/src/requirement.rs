@@ -4,7 +4,7 @@
 use crate::version;
 use std::cmp::Ordering;
 
-/// A comparison operator of one constraint.
+/// A comparison operator of one plain constraint.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Op {
     Eq,
@@ -13,13 +13,10 @@ enum Op {
     Ge,
     Lt,
     Le,
-    /// `~>`: at least the version, and a release version below its [`version::bump`].
-    Pessimistic,
 }
 
-/// The operator spellings, two-character ones first so `>=` is never read as `>`.
-const OPS: [(&str, Op); 7] = [
-    ("~>", Op::Pessimistic),
+/// The plain operator spellings, two-character ones first so `>=` is never read as `>`.
+const OPS: [(&str, Op); 6] = [
     ("!=", Op::Ne),
     (">=", Op::Ge),
     ("<=", Op::Le),
@@ -28,29 +25,56 @@ const OPS: [(&str, Op); 7] = [
     ("<", Op::Lt),
 ];
 
-/// One `op version` constraint of a requirement.
+/// One constraint of a requirement.
 #[derive(Debug, PartialEq)]
-struct Constraint {
-    op: Op,
-    version: String,
+enum Constraint {
+    /// `op version`.
+    Compare { op: Op, version: String },
+    /// `~> floor`: at least `floor`, with a release version below `ceiling`, the
+    /// [`version::bump`] of `floor`.
+    Pessimistic { floor: String, ceiling: String },
 }
 
 impl Constraint {
+    /// Parses one `[op] version` constraint, `None` when its version does not start with a digit.
+    fn parse(text: &str) -> Option<Self> {
+        let text = text.trim();
+        let is_version = |version: &str| version.starts_with(|c: char| c.is_ascii_digit());
+        if let Some(floor) = text.strip_prefix("~>").map(str::trim) {
+            return is_version(floor).then(|| Constraint::Pessimistic {
+                floor: floor.to_string(),
+                ceiling: version::bump(floor),
+            });
+        }
+        // A constraint without an operator means `=`, as in `RubyGems`.
+        let (op, version) = OPS
+            .iter()
+            .find_map(|&(spelling, op)| text.strip_prefix(spelling).map(|rest| (op, rest.trim())))
+            .unwrap_or((Op::Eq, text));
+        is_version(version).then(|| Constraint::Compare {
+            op,
+            version: version.to_string(),
+        })
+    }
+
     fn matches(&self, candidate: &str) -> bool {
-        let ordering = version::compare(candidate, &self.version);
-        match self.op {
-            Op::Eq => ordering == Ordering::Equal,
-            Op::Ne => ordering != Ordering::Equal,
-            Op::Gt => ordering == Ordering::Greater,
-            Op::Ge => ordering != Ordering::Less,
-            Op::Lt => ordering == Ordering::Less,
-            Op::Le => ordering != Ordering::Greater,
+        match self {
+            Constraint::Compare { op, version } => {
+                let ordering = version::compare(candidate, version);
+                match op {
+                    Op::Eq => ordering == Ordering::Equal,
+                    Op::Ne => ordering != Ordering::Equal,
+                    Op::Gt => ordering == Ordering::Greater,
+                    Op::Ge => ordering != Ordering::Less,
+                    Op::Lt => ordering == Ordering::Less,
+                    Op::Le => ordering != Ordering::Greater,
+                }
+            }
             // The ceiling is checked against the candidate's release version, so `~> 1.8.0`
             // rejects `1.9.0.rc1` although a literal `< 1.9` admits it.
-            Op::Pessimistic => {
-                ordering != Ordering::Less
-                    && version::compare(&version::release(candidate), &version::bump(&self.version))
-                        == Ordering::Less
+            Constraint::Pessimistic { floor, ceiling } => {
+                version::compare(candidate, floor) != Ordering::Less
+                    && version::compare(&version::release(candidate), ceiling) == Ordering::Less
             }
         }
     }
@@ -70,23 +94,7 @@ impl Requirement {
     pub fn parse(text: &str) -> Option<Self> {
         let constraints = text
             .split(',')
-            .map(|constraint| {
-                let constraint = constraint.trim();
-                let (op, version) = OPS
-                    .iter()
-                    .find_map(|&(spelling, op)| {
-                        constraint
-                            .strip_prefix(spelling)
-                            .map(|version| (op, version.trim()))
-                    })
-                    .unwrap_or((Op::Eq, constraint));
-                version
-                    .starts_with(|c: char| c.is_ascii_digit())
-                    .then(|| Constraint {
-                        op,
-                        version: version.to_string(),
-                    })
-            })
+            .map(Constraint::parse)
             .collect::<Option<Vec<_>>>()?;
         Some(Requirement { constraints })
     }
@@ -101,15 +109,23 @@ impl Requirement {
     /// Whether an explicit `= X` constraint pins the requirement to exactly `locked`.
     pub fn pins(&self, locked: &str) -> bool {
         self.constraints.iter().any(|constraint| {
-            constraint.op == Op::Eq && version::compare(locked, &constraint.version).is_eq()
+            matches!(constraint, Constraint::Compare { op: Op::Eq, version }
+                if version::compare(locked, version).is_eq())
         })
     }
 
     /// Whether a constraint caps the version from above: `~>`, `<` or `<=`.
     pub fn has_upper_bound(&self) -> bool {
-        self.constraints
-            .iter()
-            .any(|constraint| matches!(constraint.op, Op::Pessimistic | Op::Lt | Op::Le))
+        self.constraints.iter().any(|constraint| {
+            matches!(
+                constraint,
+                Constraint::Pessimistic { .. }
+                    | Constraint::Compare {
+                        op: Op::Lt | Op::Le,
+                        ..
+                    }
+            )
+        })
     }
 }
 

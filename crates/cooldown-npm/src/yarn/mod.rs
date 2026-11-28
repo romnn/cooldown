@@ -670,6 +670,14 @@ impl ToolWrite for YarnTool {
         self.classic.supports_transitive_advance()
     }
 
+    fn widens_declared_bounds(&self) -> bool {
+        self.classic.widens_declared_bounds()
+    }
+
+    fn repins_exact_pins(&self) -> bool {
+        self.classic.repins_exact_pins()
+    }
+
     fn target_fallback(&self) -> TargetFallback {
         self.classic.target_fallback()
     }

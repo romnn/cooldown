@@ -325,6 +325,10 @@ impl Workspace {
         else {
             return;
         };
+        // Plan only what this writer can carry out, so planning, the held rows, and the plan the
+        // writer receives agree on what `--rewrite` and `--downgrade-pinned` may change.
+        let opts = &opts_for_writer(opts, writer);
+        let mode = mode.for_writer(writer);
         if let MutationExecution::Isolated(strategy) = writer.mutation_execution() {
             self.run_isolated_source_project(pctx, opts, mode, strategy, acc, progress)
                 .await;
@@ -796,6 +800,24 @@ const fn combine_lock_status(
         }
         (None, None) => None,
     }
+}
+
+/// `opts` as `writer` can carry them out: `--rewrite` lifts a declared bound only for a writer that
+/// [widens one](ToolWrite::widens_declared_bounds), and `--downgrade-pinned` repins only for a
+/// writer that [repins](ToolWrite::repins_exact_pins).
+///
+/// The options are boxed because the pass's future holds them across every trial, and a
+/// `RunOpts` inline in that future overflows a small thread stack.
+fn opts_for_writer(opts: &RunOpts, writer: &dyn ToolWrite) -> Box<RunOpts> {
+    Box::new(RunOpts {
+        rewrite: if writer.widens_declared_bounds() {
+            opts.rewrite
+        } else {
+            cooldown_core::RewriteMode::Auto
+        },
+        downgrade_pinned: opts.downgrade_pinned && writer.repins_exact_pins(),
+        ..opts.clone()
+    })
 }
 
 async fn build_published_project(

@@ -688,7 +688,6 @@ impl<L: NodeLock> ToolRead for NpmTool<L> {
             artifact_granular: false,
             advisory_ecosystem: Some("npm"),
             honors_generated_members: false,
-            rewrites_declarations: true,
         }
     }
 
@@ -5210,6 +5209,16 @@ impl<L: NodeLock> ToolWrite for NpmTool<L> {
 
     fn supports_transitive_advance(&self) -> bool {
         L::SUPPORTS_TRANSITIVE_ADVANCE
+    }
+
+    fn widens_declared_bounds(&self) -> bool {
+        // Each landing widens the declaring ranges under `RewriteMode::Always`.
+        true
+    }
+
+    fn repins_exact_pins(&self) -> bool {
+        // A landing rewrites an exact pin for a downgrade `Plan::rewrite_pins` authorizes.
+        true
     }
 
     fn target_fallback(&self) -> TargetFallback {

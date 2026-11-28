@@ -133,7 +133,6 @@ impl ToolRead for GoTool {
             artifact_granular: false,
             advisory_ecosystem: Some("Go"),
             honors_generated_members: false,
-            rewrites_declarations: false,
         }
     }
 

@@ -18,15 +18,9 @@ pub(crate) struct Judged {
 
 /// The resolve context the forward upgrade plans under: the run's, except that a declared upper
 /// bound holds only under the default rewrite mode, since `--rewrite` rewrites it.
-/// A bound `reader`'s apply cannot rewrite holds under `--rewrite` too.
-pub(super) fn upgrade_resolve_ctx<'a>(
-    reader: &dyn ToolRead,
-    pctx: &'a ProjectCtx,
-    opts: &RunOpts,
-) -> ResolveContext<'a> {
+pub(super) fn upgrade_resolve_ctx<'a>(pctx: &'a ProjectCtx, opts: &RunOpts) -> ResolveContext<'a> {
     ResolveContext {
-        honor_declared_bounds: opts.rewrite == RewriteMode::Auto
-            || !reader.capabilities().rewrites_declarations,
+        honor_declared_bounds: opts.rewrite == RewriteMode::Auto,
         ..Workspace::resolve_ctx(pctx, opts)
     }
 }
@@ -52,7 +46,7 @@ pub(crate) fn upgrade_verdict(
         releases,
         advisory_ctx.as_ref(),
         &pctx.policy.layers,
-        &dep_resolve_ctx(&upgrade_resolve_ctx(reader, pctx, opts), dep),
+        &dep_resolve_ctx(&upgrade_resolve_ctx(pctx, opts), dep),
         now,
     )
 }

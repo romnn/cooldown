@@ -353,11 +353,15 @@ struct DeclaredConstraint {
 /// A transitive gem has none.
 /// Nor does a gem a version override covers, since Bundler resolves it against the override
 /// instead of the recorded requirement.
+/// Nor does a requirement the locked version does not satisfy, such as `= 1.2.3, > 1.2.3`: the
+/// snapshot is inconsistent, so it proves neither a pin nor a bound.
 fn declared_constraint(gem: Option<&lock::DirectGem>, locked: &str) -> DeclaredConstraint {
     let Some(gem) = gem.filter(|gem| !gem.overridden) else {
         return DeclaredConstraint::default();
     };
-    let Some(requirement) = Requirement::parse(&gem.requirement) else {
+    let Some(requirement) =
+        Requirement::parse(&gem.requirement).filter(|requirement| requirement.matches(locked))
+    else {
         return DeclaredConstraint::default();
     };
     if requirement.pins(locked) {
@@ -442,7 +446,6 @@ impl ToolRead for BundlerTool {
             artifact_granular: false,
             advisory_ecosystem: Some("RubyGems"),
             honors_generated_members: false,
-            rewrites_declarations: false,
         }
     }
 
@@ -1008,6 +1011,7 @@ mod tests {
     /// The lock's `DEPENDENCIES` requirements reach the planner: an exact pin is `pinned` and
     /// takes precedence over a requirer's exact pin, an upper-bounded requirement is the declared
     /// bound, and a gem a version override covers carries neither.
+    /// Nor does a requirement its locked version fails, which an inconsistent snapshot records.
     #[tokio::test]
     async fn dependencies_read_gemfile_pins_and_bounds() -> Result<()> {
         /// The planner-facing constraints of one gem.
@@ -1031,7 +1035,9 @@ mod tests {
                   specs:
                     bounded (1.8.0)
                     exact (1.2.3)
+                    inconsistent (1.2.3)
                     loose (1.8.0)
+                    outgrown (1.9.0)
                     parent (2.0.0)
                       exact (= 1.2.3)
                     ranged (1.5.0)
@@ -1039,7 +1045,9 @@ mod tests {
                 DEPENDENCIES
                   bounded (~> 1.8.0, != 1.8.9)
                   exact (= 1.2.3)
+                  inconsistent (= 1.2.3, > 1.2.3)
                   loose (~> 1.8.0)
+                  outgrown (~> 1.8.0)
                   parent
                   ranged (>= 1.0)
 
@@ -1075,7 +1083,9 @@ mod tests {
             [
                 held("bounded", false, Some("~> 1.8.0, != 1.8.9")),
                 held("exact", true, None),
+                held("inconsistent", false, None),
                 held("loose", false, None),
+                held("outgrown", false, None),
                 held("parent", false, None),
                 held("ranged", false, None),
             ]

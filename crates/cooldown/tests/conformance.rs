@@ -149,6 +149,10 @@ struct FakeEco {
     /// simulating an adapter's feed-time veto (npm's effective-registry query), so the
     /// conformance tests can prove the app confirms before identities are queried or matched.
     confirm_strips: Option<String>,
+    /// What [`ToolWrite::widens_declared_bounds`] reports; most tests model a writer that does.
+    widens_declared_bounds: bool,
+    /// What [`ToolWrite::repins_exact_pins`] reports; most tests model a writer that does.
+    repins_exact_pins: bool,
     state: Mutex<State>,
     root: Utf8PathBuf,
 }
@@ -380,9 +384,6 @@ impl ToolRead for FakeEco {
             // other test because no other test's policy stack enables `[advisories]`.
             advisory_ecosystem: Some("Go"),
             honors_generated_members: false,
-            // The fake rewrites declarations unless a `fixed-declarations` marker under its root
-            // makes it stand in for an adapter that cannot, such as Bundler.
-            rewrites_declarations: !self.root.join("fixed-declarations").exists(),
             ..Default::default()
         }
     }
@@ -567,6 +568,14 @@ impl ReleaseFetcher for FakeEco {
 impl ToolWrite for FakeEco {
     fn mutation_tool(&self) -> ToolId {
         GO
+    }
+
+    fn widens_declared_bounds(&self) -> bool {
+        self.widens_declared_bounds
+    }
+
+    fn repins_exact_pins(&self) -> bool {
+        self.repins_exact_pins
     }
 
     fn supports_transitive_advance(&self) -> bool {
@@ -984,6 +993,8 @@ fn fake(
         stale_lock_after_apply: false,
         build_fails_after_apply: false,
         confirm_strips: None,
+        widens_declared_bounds: true,
+        repins_exact_pins: true,
         state: Mutex::new(State::default()),
         root,
     }
@@ -1498,6 +1509,8 @@ async fn outdated_splits_adoptable_and_in_cooldown() {
         stale_lock_after_apply: false,
         build_fails_after_apply: false,
         confirm_strips: None,
+        widens_declared_bounds: true,
+        repins_exact_pins: true,
         state: Mutex::new(State::default()),
         root,
     };
@@ -1898,6 +1911,8 @@ async fn outdated_transitive_scopes_in_indirect_deps() {
             stale_lock_after_apply: false,
             build_fails_after_apply: false,
             confirm_strips: None,
+            widens_declared_bounds: true,
+            repins_exact_pins: true,
             state: Mutex::new(State::default()),
             root: root.clone(),
         };
@@ -1960,6 +1975,8 @@ async fn per_tool_exclude_prunes_workspace_member_dependencies() {
         stale_lock_after_apply: false,
         build_fails_after_apply: false,
         confirm_strips: None,
+        widens_declared_bounds: true,
+        repins_exact_pins: true,
         state: Mutex::default(),
         root: root.clone(),
     };
@@ -2031,6 +2048,8 @@ async fn per_tool_exclude_packages_prunes_workspace_member_dependencies() {
         stale_lock_after_apply: false,
         build_fails_after_apply: false,
         confirm_strips: None,
+        widens_declared_bounds: true,
+        repins_exact_pins: true,
         state: Mutex::default(),
         root,
     };
@@ -2106,6 +2125,8 @@ async fn global_exclude_packages_prunes_workspace_member_dependencies() {
         stale_lock_after_apply: false,
         build_fails_after_apply: false,
         confirm_strips: None,
+        widens_declared_bounds: true,
+        repins_exact_pins: true,
         state: Mutex::default(),
         root,
     };
@@ -2159,6 +2180,8 @@ async fn check_flags_fresh_transitive_and_baseline_acknowledges() {
         stale_lock_after_apply: false,
         build_fails_after_apply: false,
         confirm_strips: None,
+        widens_declared_bounds: true,
+        repins_exact_pins: true,
         state: Mutex::new(State::default()),
         root: root.clone(),
     };
@@ -2222,6 +2245,8 @@ async fn check_transitive_allow_and_hide_modes() {
         stale_lock_after_apply: false,
         build_fails_after_apply: false,
         confirm_strips: None,
+        widens_declared_bounds: true,
+        repins_exact_pins: true,
         state: Mutex::new(State::default()),
         root: root.clone(),
     };
@@ -2272,6 +2297,8 @@ async fn check_fails_closed_on_stale_lock() {
         stale_lock_after_apply: false,
         build_fails_after_apply: false,
         confirm_strips: None,
+        widens_declared_bounds: true,
+        repins_exact_pins: true,
         state: Mutex::new(State::default()),
         root,
     };
@@ -2331,6 +2358,8 @@ async fn upgrade_applies_clean_change() -> eyre::Result<()> {
         stale_lock_after_apply: false,
         build_fails_after_apply: false,
         confirm_strips: None,
+        widens_declared_bounds: true,
+        repins_exact_pins: true,
         state: Mutex::new(State::default()),
         root,
     };
@@ -2384,6 +2413,8 @@ async fn upgrade_warns_when_final_lock_currency_is_unknown() {
         stale_lock_after_apply: false,
         build_fails_after_apply: false,
         confirm_strips: None,
+        widens_declared_bounds: true,
+        repins_exact_pins: true,
         state: Mutex::new(State::default()),
         root,
     };
@@ -2437,6 +2468,8 @@ async fn upgrade_honors_allow_stale_lock_after_apply() {
         stale_lock_after_apply: true,
         build_fails_after_apply: false,
         confirm_strips: None,
+        widens_declared_bounds: true,
+        repins_exact_pins: true,
         state: Mutex::new(State::default()),
         root: root.clone(),
     };
@@ -2582,6 +2615,8 @@ async fn upgrade_surfaces_a_forced_non_candidate_downgrade_never_silent() {
         stale_lock_after_apply: false,
         build_fails_after_apply: false,
         confirm_strips: None,
+        widens_declared_bounds: true,
+        repins_exact_pins: true,
         state: Mutex::new(State::default()),
         root,
     };
@@ -2655,6 +2690,8 @@ fn edge_reporting_fake(root: Utf8PathBuf, edge_rebinds_on_apply: Vec<EdgeRebind>
         stale_lock_after_apply: false,
         build_fails_after_apply: false,
         confirm_strips: None,
+        widens_declared_bounds: true,
+        repins_exact_pins: true,
         state: Mutex::new(State::default()),
         root,
     }
@@ -2980,6 +3017,8 @@ fn major_update_fake(root: camino::Utf8PathBuf, direct: bool, a_releases: Vec<Re
         stale_lock_after_apply: false,
         build_fails_after_apply: false,
         confirm_strips: None,
+        widens_declared_bounds: true,
+        repins_exact_pins: true,
         state: Mutex::new(State::default()),
         root,
     }
@@ -3112,26 +3151,16 @@ async fn upgrade_applies_an_in_bound_update_and_reports_the_bound_held_major() {
     }));
 }
 
-/// A fake whose direct gems the real Bundler adapter reads from a lock declaring
-/// `bounded (~> 1.8.0, != 1.8.9)` and `exact (= 1.2.3)`, with every candidate matured and
-/// classified by the adapter's own declared-bound hook.
-async fn bundler_requirements_fake(root: Utf8PathBuf) -> eyre::Result<FakeEco> {
-    // Bundler's relock never edits the `Gemfile`.
-    std::fs::write(root.join("fixed-declarations"), "")?;
-    std::fs::write(
-        root.join("Gemfile.lock"),
-        indoc::indoc! {"
-            GEM
-              remote: https://rubygems.org/
-              specs:
-                bounded (1.8.0)
-                exact (1.2.3)
-
-            DEPENDENCIES
-              bounded (~> 1.8.0, != 1.8.9)
-              exact (= 1.2.3)
-        "},
-    )?;
+/// A fake whose direct gems the real Bundler adapter reads from the Gemfile `lock`, whose
+/// candidate `releases` the adapter's own declared-bound hook classifies, and whose writer
+/// abilities are the real Bundler writer's.
+async fn bundler_fake(
+    root: Utf8PathBuf,
+    lock: &str,
+    mut releases: HashMap<String, Vec<Release>>,
+    locked: HashMap<String, Release>,
+) -> eyre::Result<FakeEco> {
+    std::fs::write(root.join("Gemfile.lock"), lock)?;
     let cache = tempfile::tempdir()?;
     let bundler = cooldown_rubygems::BundlerTool::from_http(cooldown_registry::SharedHttp::new(
         cache.path(),
@@ -3146,11 +3175,36 @@ async fn bundler_requirements_fake(root: Utf8PathBuf) -> eyre::Result<FakeEco> {
         generated_members: GeneratedMembers::undeclared(),
     };
     let direct = bundler.dependencies(&project, DepScope::Direct).await?;
+    for dependency in &direct {
+        if let Some(candidates) = releases.get_mut(&dependency.package.name) {
+            bundler.classify_declared_bound(dependency, candidates);
+        }
+    }
+    Ok(FakeEco {
+        widens_declared_bounds: bundler.widens_declared_bounds(),
+        repins_exact_pins: bundler.repins_exact_pins(),
+        ..fake(root, direct, Vec::new(), releases, locked)
+    })
+}
 
+/// A Bundler fake declaring `bounded (~> 1.8.0, != 1.8.9)` and `exact (= 1.2.3)`, with every
+/// candidate matured.
+async fn bundler_requirements_fake(root: Utf8PathBuf) -> eyre::Result<FakeEco> {
+    let lock = indoc::indoc! {"
+        GEM
+          remote: https://rubygems.org/
+          specs:
+            bounded (1.8.0)
+            exact (1.2.3)
+
+        DEPENDENCIES
+          bounded (~> 1.8.0, != 1.8.9)
+          exact (= 1.2.3)
+    "};
     let locked = |version| rel(version, 0, Some("2026-01-01T00:00:00Z"), None);
     let matured =
         |version, order, published, kind| rel(version, order, Some(published), Some(kind));
-    let mut releases = HashMap::from([
+    let releases = HashMap::from([
         (
             "bounded".to_string(),
             vec![
@@ -3168,16 +3222,11 @@ async fn bundler_requirements_fake(root: Utf8PathBuf) -> eyre::Result<FakeEco> {
             ],
         ),
     ]);
-    for dependency in &direct {
-        if let Some(candidates) = releases.get_mut(&dependency.package.name) {
-            bundler.classify_declared_bound(dependency, candidates);
-        }
-    }
     let locked = HashMap::from([
         ("bounded".to_string(), locked("1.8.0")),
         ("exact".to_string(), locked("1.2.3")),
     ]);
-    Ok(fake(root, direct, Vec::new(), releases, locked))
+    bundler_fake(root, lock, releases, locked).await
 }
 
 /// A Bundler lock's `Gemfile` requirements steer planning through the adapter's own
@@ -3237,6 +3286,64 @@ async fn upgrade_plans_bundler_gems_inside_their_gemfile_requirements() -> eyre:
             Some(SkipReason::PinHeld)
         );
     }
+    Ok(())
+}
+
+/// Bundler's relock cannot repin a `Gemfile` pin, so even `fix --downgrade-pinned` leaves a
+/// too-fresh `= 1.2.3` pin in place: the writer receives no downgrade, and the warning says to
+/// lower the pin rather than to pass `--downgrade-pinned`.
+#[tokio::test]
+async fn fix_leaves_a_bundler_pin_it_cannot_repin_with_a_manual_hold_warning() -> eyre::Result<()> {
+    let TmpRoot { guard: _g, root } = tmp_root();
+    let lock = indoc::indoc! {"
+        GEM
+          remote: https://rubygems.org/
+          specs:
+            exact (1.2.3)
+
+        DEPENDENCIES
+          exact (= 1.2.3)
+    "};
+    // 1.2.2 has matured; the locked 1.2.3 is a day old.
+    let releases = vec![
+        rel("1.2.2", 0, Some("2026-06-01T00:00:00Z"), None),
+        rel(
+            "1.2.3",
+            1,
+            Some("2026-06-16T00:00:00Z"),
+            Some(UpdateKind::Patch),
+        ),
+    ];
+    let locked = HashMap::from([("exact".to_string(), release_named(&releases, "1.2.3"))]);
+    let fake = bundler_fake(
+        root.clone(),
+        lock,
+        HashMap::from([("exact".to_string(), releases)]),
+        locked,
+    )
+    .await?;
+    std::fs::write(root.join("record-apply-batches"), b"")?;
+
+    let out = workspace(fake, Baseline::default())
+        .fix(&RunOpts {
+            downgrade_pinned: true,
+            ..opts()
+        })
+        .await;
+
+    assert_eq!(out.summary.applied, 0, "{:?}", out.items);
+    assert_eq!(
+        std::fs::read_to_string(root.join("record-apply-batches"))?,
+        "",
+        "the writer must receive no downgrade"
+    );
+    let [warning] = out.warnings.as_slice() else {
+        panic!("one pin warning: {:?}", out.warnings);
+    };
+    assert_eq!(
+        warning.message,
+        "exact@1.2.3 is pinned and younger than its cooldown; lower the pin in its manifest to downgrade it"
+    );
     Ok(())
 }
 
@@ -3859,34 +3966,6 @@ async fn fix_warns_and_leaves_exact_pin_unless_opted_in() {
     assert!(out.warnings[0].message.contains("--downgrade-pinned"));
 }
 
-/// Where the adapter cannot rewrite declarations, the pin warning says to lower the pin instead of
-/// recommending `--downgrade-pinned`, which could not land the downgrade.
-#[tokio::test]
-async fn fix_never_recommends_downgrade_pinned_where_pins_cannot_be_rewritten() {
-    let TmpRoot { guard: _g, root } = tmp_root();
-    std::fs::write(root.join("fixed-declarations"), "").expect("write fixed-declarations marker");
-    let package_releases = too_fresh_fix_releases();
-    let releases = HashMap::from([("a".to_string(), package_releases.clone())]);
-    let locked = HashMap::from([("a".to_string(), release_named(&package_releases, "v1.0.2"))]);
-    let mut pinned = dep("a", "v1.0.2", true);
-    pinned.pinned = true;
-    let ws = workspace(
-        fake(root, vec![pinned], Vec::new(), releases, locked),
-        Baseline::default(),
-    );
-
-    let out = ws.fix(&opts()).await;
-
-    assert_eq!(out.summary.applied, 0);
-    let [warning] = out.warnings.as_slice() else {
-        panic!("one pin warning: {:?}", out.warnings);
-    };
-    assert_eq!(
-        warning.message,
-        "a@v1.0.2 is pinned and younger than its cooldown; lower the pin in its manifest to downgrade it"
-    );
-}
-
 #[tokio::test]
 async fn fix_strict_fails_when_a_violation_is_left_unresolved() {
     let TmpRoot { guard: _g, root } = tmp_root();
@@ -4402,6 +4481,8 @@ async fn fix_round_budget_exhaustion_warns_about_residual_violations() {
         stale_lock_after_apply: false,
         build_fails_after_apply: false,
         confirm_strips: None,
+        widens_declared_bounds: true,
+        repins_exact_pins: true,
         state: Mutex::new(State::default()),
         root,
     };
@@ -4620,6 +4701,8 @@ async fn upgrade_rolls_back_when_change_introduces_fresh_transitive() -> eyre::R
         stale_lock_after_apply: false,
         build_fails_after_apply: false,
         confirm_strips: None,
+        widens_declared_bounds: true,
+        repins_exact_pins: true,
         state: Mutex::new(State::default()),
         root,
     };
@@ -4691,6 +4774,8 @@ async fn upgrade_keeps_earlier_singleton_holds_when_later_selection_aborts() -> 
         stale_lock_after_apply: false,
         build_fails_after_apply: false,
         confirm_strips: None,
+        widens_declared_bounds: true,
+        repins_exact_pins: true,
         state: Mutex::new(State {
             fail_graph_after_attempt: Some(3),
             ..State::default()
@@ -4765,6 +4850,8 @@ async fn upgrade_restores_once_when_reconcile_metadata_fetch_fails() {
         stale_lock_after_apply: false,
         build_fails_after_apply: false,
         confirm_strips: None,
+        widens_declared_bounds: true,
+        repins_exact_pins: true,
         state: Mutex::new(State {
             // `t` enters the graph only after apply (the injected fresh transitive), so its
             // release probe is the one fetch reconciliation performs cold — graph-wide upgrade
@@ -4853,6 +4940,8 @@ async fn partial_outer_restore_reports_no_applied_rows() -> eyre::Result<()> {
         stale_lock_after_apply: false,
         build_fails_after_apply: false,
         confirm_strips: None,
+        widens_declared_bounds: true,
+        repins_exact_pins: true,
         state: Mutex::new(State {
             // Like the reconcile-fetch test above: only the injected fresh transitive `t` is
             // fetch-cold after apply, now that graph-wide upgrade planning pre-fetches (and the
@@ -4932,6 +5021,8 @@ async fn upgrade_reconciles_a_floated_up_transitive_instead_of_rolling_back() {
         stale_lock_after_apply: false,
         build_fails_after_apply: false,
         confirm_strips: None,
+        widens_declared_bounds: true,
+        repins_exact_pins: true,
         state: Mutex::new(State::default()),
         root,
     };
@@ -5010,6 +5101,8 @@ async fn upgrade_reconcile_discounts_a_hold_from_a_co_violating_requirer() {
         stale_lock_after_apply: false,
         build_fails_after_apply: false,
         confirm_strips: None,
+        widens_declared_bounds: true,
+        repins_exact_pins: true,
         state: Mutex::new(State::default()),
         root,
     };
@@ -5081,6 +5174,8 @@ async fn upgrade_attempts_reconcile_without_a_known_floor_prediction() {
         stale_lock_after_apply: false,
         build_fails_after_apply: false,
         confirm_strips: None,
+        widens_declared_bounds: true,
+        repins_exact_pins: true,
         state: Mutex::new(State::default()),
         root,
     };
@@ -5135,6 +5230,8 @@ async fn upgrade_checks_full_graph_even_when_package_filtered() {
         stale_lock_after_apply: false,
         build_fails_after_apply: false,
         confirm_strips: None,
+        widens_declared_bounds: true,
+        repins_exact_pins: true,
         state: Mutex::new(State::default()),
         root,
     };
@@ -5214,6 +5311,8 @@ async fn upgrade_rejects_a_replacement_of_a_pre_existing_violating_version() {
         build_fails_after_apply: false,
         // `t@v0.5.0` is a violation already present in the baseline graph, before any apply.
         confirm_strips: None,
+        widens_declared_bounds: true,
+        repins_exact_pins: true,
         state: Mutex::new(State {
             fresh_transitive_present: true,
             ..State::default()
@@ -5272,6 +5371,8 @@ async fn upgrade_fails_closed_when_post_apply_validation_errors() {
         stale_lock_after_apply: false,
         build_fails_after_apply: false,
         confirm_strips: None,
+        widens_declared_bounds: true,
+        repins_exact_pins: true,
         state: Mutex::new(State::default()),
         root,
     };
@@ -5320,6 +5421,8 @@ async fn upgrade_fails_closed_when_post_apply_locked_release_errors() {
         stale_lock_after_apply: false,
         build_fails_after_apply: false,
         confirm_strips: None,
+        widens_declared_bounds: true,
+        repins_exact_pins: true,
         state: Mutex::new(State::default()),
         root,
     };
@@ -5368,6 +5471,8 @@ async fn upgrade_stops_before_build_when_the_final_lock_is_stale() {
         stale_lock_after_apply: true,
         build_fails_after_apply: false,
         confirm_strips: None,
+        widens_declared_bounds: true,
+        repins_exact_pins: true,
         state: Mutex::new(State::default()),
         root: root.clone(),
     };
@@ -5423,6 +5528,8 @@ async fn upgrade_reports_a_failed_requested_build() {
         stale_lock_after_apply: false,
         build_fails_after_apply: true,
         confirm_strips: None,
+        widens_declared_bounds: true,
+        repins_exact_pins: true,
         state: Mutex::new(State::default()),
         root: root.clone(),
     };
@@ -5487,6 +5594,8 @@ async fn explain_traces_the_default_window() -> eyre::Result<()> {
         stale_lock_after_apply: false,
         build_fails_after_apply: false,
         confirm_strips: None,
+        widens_declared_bounds: true,
+        repins_exact_pins: true,
         state: Mutex::new(State::default()),
         root,
     };
@@ -5543,6 +5652,8 @@ async fn explain_applies_registry_scoped_rule() -> eyre::Result<()> {
         stale_lock_after_apply: false,
         build_fails_after_apply: false,
         confirm_strips: None,
+        widens_declared_bounds: true,
+        repins_exact_pins: true,
         state: Mutex::new(State::default()),
         root,
     };

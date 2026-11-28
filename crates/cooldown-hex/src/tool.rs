@@ -642,7 +642,6 @@ impl ToolRead for HexTool {
             artifact_granular: false,
             advisory_ecosystem: Some("Hex"),
             honors_generated_members: false,
-            rewrites_declarations: false,
         }
     }
 
