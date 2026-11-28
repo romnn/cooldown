@@ -298,7 +298,7 @@ mod tests {
             .map(|n| {
                 format!(
                     r#"{{"v":"1.0.{n}","timestamp":{}}}"#,
-                    1_600_000_000_000_i64 + n as i64
+                    1_600_000_000_000_i64 + i64::try_from(n).expect("a small row number")
                 )
             })
             .collect();
