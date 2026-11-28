@@ -210,12 +210,27 @@ fn collateral_changes(
     changes
 }
 
-fn graph_ceiling_hold(change: &Change) -> Skipped {
+/// The hold for a planned candidate the resolve did not land at its target.
+///
+/// Nothing names a requirement that caps it, so it is a resolver conflict that says what the
+/// resolve left instead.
+fn unreached_hold(change: &Change, after: &HashMap<String, (&'static str, String)>) -> Skipped {
+    let to = &change.to;
+    // The map keeps one registry's entry per name, so a version from another registry is not
+    // what this move left.
+    let landed = after
+        .get(&change.package.name)
+        .filter(|(registry, _)| change.package.registry.as_deref() == Some(*registry));
+    let detail = match landed {
+        Some((_, landed)) => format!("requested {to}, resolved {landed}"),
+        // Absent, or only another registry's entry is known: nothing shows what this move left.
+        None => format!("requested {to}, which the resolve did not land"),
+    };
     Skipped {
         change: change.clone(),
-        reason: SkipReason::GraphCeilingHeld,
-        offending: Some(change.package.clone()),
-        detail: None,
+        reason: SkipReason::ResolverConflict,
+        offending: None,
+        detail: Some(detail),
     }
 }
 
@@ -604,7 +619,7 @@ impl ToolWrite for DenoTool {
                     report.applied.push(change.clone());
                 }
             } else {
-                report.skipped.push(graph_ceiling_hold(change));
+                report.skipped.push(unreached_hold(change, &after));
             }
         }
 
@@ -735,6 +750,33 @@ mod tests {
             direct: true,
             members: Vec::new(),
         }
+    }
+
+    /// A target the resolve fell short of, or dropped, is a resolver conflict naming what the
+    /// resolve left, since nothing shows a requirement capping it (#220).
+    #[test]
+    fn an_unreached_target_says_what_the_resolve_left() {
+        let mut after: HashMap<String, (&'static str, String)> = HashMap::new();
+        after.insert("debug".to_string(), (NPM, "4.3.6".to_string()));
+
+        let short = unreached_hold(&change("debug", NPM, "4.4.0", false), &after);
+        assert_eq!(short.reason, SkipReason::ResolverConflict);
+        assert_eq!(short.offending, None);
+        assert_eq!(
+            short.detail.as_deref(),
+            Some("requested 4.4.0, resolved 4.3.6")
+        );
+        let dropped = unreached_hold(&change("ms", NPM, "2.1.3", false), &after);
+        assert_eq!(
+            dropped.detail.as_deref(),
+            Some("requested 2.1.3, which the resolve did not land")
+        );
+        // A same-named entry from the other registry is not what the move left.
+        let other = unreached_hold(&change("debug", JSR, "4.4.0", false), &after);
+        assert_eq!(
+            other.detail.as_deref(),
+            Some("requested 4.4.0, which the resolve did not land")
+        );
     }
 
     #[test]

@@ -4967,7 +4967,7 @@ fn verify_applied_targets(
         }
 
         if skipped_keys.insert(key) {
-            verified.skipped.push(unreached_target_hold(&change));
+            verified.skipped.push(unreached_target_hold(&change, deps));
         }
     }
     verified
@@ -5020,14 +5020,44 @@ fn line_reached(
 }
 
 /// The hold for a candidate the adapter reported applied whose target the post-apply graph does
-/// not hold: the resolve ran, so the graph capped the candidate short of it rather than rejecting
-/// it, and no requirer can be named from here.
-fn unreached_target_hold(change: &Change) -> Skipped {
+/// not hold.
+///
+/// The miss alone proves only that the target did not land: the resolve may have capped it,
+/// overshot it, or ignored it, and no requirer is known here. So it is a resolver conflict whose
+/// detail says what the graph holds where the target was expected, never a graph ceiling.
+fn unreached_target_hold(change: &Change, deps: &[Dependency]) -> Skipped {
+    let name = &change.package.name;
+    let to = &change.to;
+    let declaring = (change.direct && !change.members.is_empty()).then_some(&change.members);
+    let mut held: Vec<&str> = Vec::new();
+    for dep in deps {
+        let in_scope = declaring
+            .is_none_or(|members| dep.members.iter().any(|member| members.contains(member)));
+        if dep.package == change.package && in_scope && !held.contains(&dep.current.as_str()) {
+            held.push(dep.current.as_str());
+        }
+    }
+    // Sorted, since some adapters read the graph in no stable order.
+    held.sort_unstable();
+    let held = held.join(", ");
+    let from = &change.from;
+    let detail = match (declaring.is_some(), held.is_empty()) {
+        (false, false) => format!("requested {to}, resolved {held}"),
+        (false, true) => format!("requested {to}, but the resolved graph shows no {name}"),
+        (true, false) => format!(
+            "{name} {from} did not move to {to} in every member that declares it; there the \
+             resolved graph shows {held}"
+        ),
+        (true, true) => format!(
+            "{name} {from} did not move to {to} in every member that declares it; the resolved \
+             graph shows no {name} there"
+        ),
+    };
     Skipped {
         change: change.clone(),
-        reason: SkipReason::GraphCeilingHeld,
-        offending: Some(change.package.clone()),
-        detail: None,
+        reason: SkipReason::ResolverConflict,
+        offending: None,
+        detail: Some(detail),
     }
 }
 
