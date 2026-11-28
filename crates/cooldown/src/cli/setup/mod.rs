@@ -87,6 +87,7 @@ pub(crate) async fn prepare_run(
     command: SetupCommand,
 ) -> Result<PreparedRun, CoreError> {
     let workdir = detect::workdir(global)?;
+    reject_managed_workdir(&workdir)?;
     let repo_root = discovery::find_repo_root(&workdir);
     let scan_root = scan_root_for(&workdir, &repo_root);
     // A workdir below the scan root — `-C <dir>`, or simply running from inside a subdirectory —
@@ -272,6 +273,23 @@ fn note_overridden_excludes(
     Ok(())
 }
 
+/// Refuses a run from inside a package manager's fetched or built tree, such as Mix's `deps`.
+///
+/// A fetched checkout can carry its own `.git` and lock, so the run would otherwise scan it, and
+/// upgrade it, as a project of its own.
+fn reject_managed_workdir(workdir: &camino::Utf8Path) -> Result<(), CoreError> {
+    match workdir
+        .ancestors()
+        .find(|dir| crate::scan::is_managed_tree(dir))
+    {
+        Some(tree) => Err(CoreError::Config(format!(
+            "{workdir} is inside {tree}, where a package manager keeps fetched dependencies or \
+             build output, which cooldown never scans; run it from the project that owns {tree}"
+        ))),
+        None => Ok(()),
+    }
+}
+
 fn repo_root_is_anchored(repo_root: &camino::Utf8Path) -> bool {
     repo_root.join(".git").exists() || repo_root.join(discovery::CONFIG_FILE).is_file()
 }
@@ -334,6 +352,39 @@ mod tests {
         let cli = Cli::from_arg_matches(&matches)?;
         let overrides = CliOverrides::from_matches(&matches);
         Ok(prepare_run(&cli.global, &overrides, setup).await?)
+    }
+
+    /// A Git dependency Mix fetched into `deps/` with its own `mix.lock` is neither detected
+    /// beside its owner nor scanned when a run starts inside it (#213).
+    #[tokio::test]
+    async fn a_fetched_mix_dependency_is_never_a_project() -> color_eyre::eyre::Result<()> {
+        let tempdir = tempfile::tempdir()?;
+        let root = utf8(tempdir.path());
+        let fetched = root.join("deps/nimble_options");
+        std::fs::create_dir_all(fetched.join(".git"))?;
+        std::fs::create_dir(root.join(".git"))?;
+        for dir in [&root, &fetched] {
+            std::fs::write(dir.join("mix.exs"), "")?;
+            std::fs::write(dir.join("mix.lock"), "%{}\n")?;
+        }
+
+        let prepared = prepare(&root, "check", SetupCommand::Check).await?;
+        let roots: Vec<_> = prepared
+            .ws
+            .projects()
+            .iter()
+            .map(|project| project.project.root.clone())
+            .collect();
+        assert_eq!(roots, [root.clone()]);
+
+        let Err(error) = prepare(&fetched, "check", SetupCommand::Check).await else {
+            color_eyre::eyre::bail!("a run inside deps/ must be refused");
+        };
+        assert!(
+            error.to_string().contains("which cooldown never scans"),
+            "{error}"
+        );
+        Ok(())
     }
 
     /// Every uv package is a `pypi` package, so a `pypi` floor binds the resolver cutoffs cooldown
