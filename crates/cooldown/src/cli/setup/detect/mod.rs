@@ -18,9 +18,8 @@ use cooldown_uv::UvTool;
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-/// The directory the invocation names, `-C` or the working directory, absolute but not resolved
-/// through links.
-pub(super) fn named_dir(global: &GlobalArgs) -> Result<Utf8PathBuf, CoreError> {
+/// The directory the invocation names, `-C` or the working directory, made absolute.
+fn raw_dir(global: &GlobalArgs) -> Result<Utf8PathBuf, CoreError> {
     Ok(match &global.dir {
         Some(dir) if dir.is_absolute() => dir.clone(),
         Some(dir) => Utf8PathBuf::from_path_buf(std::env::current_dir().map_err(CoreError::from)?)
@@ -31,8 +30,26 @@ pub(super) fn named_dir(global: &GlobalArgs) -> Result<Utf8PathBuf, CoreError> {
     })
 }
 
+/// The directory the invocation names, absolute but not resolved through links.
+pub(super) fn named_dir(global: &GlobalArgs) -> Result<Utf8PathBuf, CoreError> {
+    let dir = raw_dir(global)?;
+    // `..` steps back over the component it follows, as a shell's `cd` does, so `deps/..` names
+    // the directory that holds `deps`.
+    let mut named = Utf8PathBuf::new();
+    for component in dir.components() {
+        match component {
+            camino::Utf8Component::CurDir => {}
+            camino::Utf8Component::ParentDir => {
+                named.pop();
+            }
+            component => named.push(component),
+        }
+    }
+    Ok(named)
+}
+
 pub(super) fn workdir(global: &GlobalArgs) -> Result<Utf8PathBuf, CoreError> {
-    let dir = named_dir(global)?;
+    let dir = raw_dir(global)?;
     let canonical = std::fs::canonicalize(&dir)
         .map_err(|error| CoreError::Config(format!("--dir {dir}: {error}")))
         .and_then(|path| {

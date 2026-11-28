@@ -404,6 +404,10 @@ mod tests {
         std::fs::write(project.join("mix.exs"), "")?;
         std::os::unix::fs::symlink(&cache, project.join("deps"))?;
 
+        // Stepping back out of `deps` names the project itself, which a run may scan.
+        std::fs::write(project.join("mix.lock"), "%{}\n")?;
+        prepare(&project.join("deps/.."), "check", SetupCommand::Check).await?;
+
         let named = project.join("deps/nimble_options");
         let Err(error) = prepare(&named, "check", SetupCommand::Check).await else {
             color_eyre::eyre::bail!("a run named inside a linked deps/ must be refused");
