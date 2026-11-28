@@ -443,6 +443,9 @@ impl<'a> OutdatedRunner<'a> {
         );
         let release_fetch = self.fetch_releases(read, pctx, unjudged);
         let (advisory_fetch, fetched) = tokio::join!(advisory_fetch, release_fetch);
+        // The verdicts judge what a pass could land, so they read the options as the pass over
+        // this tool's writer would.
+        let opts = super::upgrade::opts_for_writer(self.opts, self.ws.mutator(pctx.tool));
         let advisories = advisory_fetch.record(&mut self.acc.warnings, &mut self.acc.errors);
         for FetchedRelease { dependency, result } in fetched {
             // A copy the plan could not judge keeps what the pass settled for it.
@@ -451,7 +454,7 @@ impl<'a> OutdatedRunner<'a> {
                 verdict: upgrade_verdict(
                     read.adapter,
                     pctx,
-                    self.opts,
+                    &opts,
                     self.ws.now(),
                     advisories.as_ref(),
                     &dependency,

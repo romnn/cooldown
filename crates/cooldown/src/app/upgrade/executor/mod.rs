@@ -135,6 +135,21 @@ impl PlanMode {
             PlanMode::Upgrade { transitive } | PlanMode::Fix { transitive, .. } => transitive,
         }
     }
+
+    /// The mode as `writer` can carry it out: `--downgrade-pinned` stays on only for a writer
+    /// that [repins exact pins](cooldown_core::ToolWrite::repins_exact_pins).
+    pub(super) fn for_writer(self, writer: &dyn cooldown_core::ToolWrite) -> Self {
+        match self {
+            PlanMode::Fix {
+                transitive,
+                downgrade_pinned,
+            } => PlanMode::Fix {
+                transitive,
+                downgrade_pinned: downgrade_pinned && writer.repins_exact_pins(),
+            },
+            PlanMode::Upgrade { .. } => self,
+        }
+    }
 }
 
 /// Backstop on the `fix`/reconcile fixpoint loop: a downgrade can lower another dep's floor and
@@ -239,6 +254,7 @@ fn fix_hold_warning(
     effective: &EffectiveHold,
     transitive: TransitiveGate,
     downgrade_pinned: bool,
+    repins_exact_pins: bool,
 ) -> Option<FixWarning> {
     // `--transitive allow`: leave a too-fresh transitive in place (still reported), only
     // downgrade direct deps.
@@ -266,9 +282,15 @@ fn fix_hold_warning(
             ),
         }
     } else if dep.pinned && !downgrade_pinned {
-        // An exact pin is a deliberate choice: warn and leave it unless `--downgrade-pinned`.
+        // An exact pin is a deliberate choice: warn and leave it unless `--downgrade-pinned`,
+        // which is no remedy where the writer cannot repin it.
+        let remedy = if repins_exact_pins {
+            "downgrade it manually or rerun with --downgrade-pinned"
+        } else {
+            "lower the pin in its manifest to downgrade it"
+        };
         format!(
-            "{}@{} is pinned and younger than its cooldown; downgrade it manually or rerun with --downgrade-pinned",
+            "{}@{} is pinned and younger than its cooldown; {remedy}",
             dep.package.name, dep.current
         )
     } else {
@@ -2778,11 +2800,25 @@ impl<'a, 'b> ProjectUpgradeExecutor<'a, 'b> {
                 crate::app::workspace::security_info(relevance, &change.to),
             );
         }
+        // `--rewrite` cannot lift a bound the writer never widens, so the row says to loosen the
+        // requirement instead.
+        let message = match dep.declared_bound.as_deref() {
+            Some(bound)
+                if reason == SkipReason::DeclaredBoundHeld
+                    && !self.ctx.writer.widens_declared_bounds() =>
+            {
+                format!(
+                    "held by the declared requirement `{bound}` in its manifest; loosen the requirement to adopt {}",
+                    change.to
+                )
+            }
+            _ => reason.message().to_string(),
+        };
         self.record_change_skip(
             &change,
             Some(SkippedInfo {
                 reason,
-                message: reason.message().to_string(),
+                message,
                 offending: None,
             }),
         );
@@ -3009,6 +3045,7 @@ impl<'a, 'b> ProjectUpgradeExecutor<'a, 'b> {
             deps.len()
         ));
         let rctx = Workspace::resolve_ctx(self.ctx.pctx, self.ctx.opts);
+        let repins = self.ctx.writer.repins_exact_pins();
         let advisories = self.advisories.clone();
         let mut planned = Vec::new();
         let mut warnings = Vec::new();
@@ -3049,7 +3086,7 @@ impl<'a, 'b> ProjectUpgradeExecutor<'a, 'b> {
                 fix
             };
             if let Some(warning) =
-                fix_hold_warning(&dep, &fix, &effective, transitive, downgrade_pinned)
+                fix_hold_warning(&dep, &fix, &effective, transitive, downgrade_pinned, repins)
             {
                 warnings.push(warning);
                 continue;

@@ -5211,6 +5211,16 @@ impl<L: NodeLock> ToolWrite for NpmTool<L> {
         L::SUPPORTS_TRANSITIVE_ADVANCE
     }
 
+    fn widens_declared_bounds(&self) -> bool {
+        // Each landing widens the declaring ranges under `RewriteMode::Always`.
+        true
+    }
+
+    fn repins_exact_pins(&self) -> bool {
+        // A landing rewrites an exact pin for a downgrade `Plan::rewrite_pins` authorizes.
+        true
+    }
+
     fn target_fallback(&self) -> TargetFallback {
         // A cross-major target is held for reasons the current line escapes (a dependent's peer
         // range, a range split across importers), so the in-line move `--no-major` would take is

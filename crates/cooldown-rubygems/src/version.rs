@@ -44,6 +44,71 @@ fn push_run(out: &mut Vec<Seg>, run: &str, is_digit: Option<bool>) {
     }
 }
 
+/// Tokenises a gem version into `RubyGems`' canonical comparison segments: [`segments`] with the
+/// zeros that end its release part and its prerelease part dropped.
+/// `RubyGems` compares these, so `1.8.0.rc2` and `1.8.rc2` are the same version.
+fn canonical_segments(v: &str) -> Vec<Seg> {
+    let mut release = segments(v);
+    let prerelease_start = release
+        .iter()
+        .position(|segment| matches!(segment, Seg::Str(_)))
+        .unwrap_or(release.len());
+    let mut prerelease = release.split_off(prerelease_start);
+    drop_trailing_zeros(&mut release);
+    drop_trailing_zeros(&mut prerelease);
+    release.append(&mut prerelease);
+    release
+}
+
+fn drop_trailing_zeros(segments: &mut Vec<Seg>) {
+    while segments.last() == Some(&Seg::Num(0)) {
+        segments.pop();
+    }
+}
+
+/// The numeric segments before the first letter run: `RubyGems`' release version, which drops a
+/// prerelease's letters and everything after them (`1.9.0.rc1` → `1.9.0`).
+fn release_numbers(v: &str) -> Vec<u64> {
+    segments(v)
+        .into_iter()
+        .map_while(|segment| match segment {
+            Seg::Num(number) => Some(number),
+            Seg::Str(_) => None,
+        })
+        .collect()
+}
+
+fn join_numbers(numbers: &[u64]) -> String {
+    numbers
+        .iter()
+        .map(u64::to_string)
+        .collect::<Vec<_>>()
+        .join(".")
+}
+
+/// Returns `RubyGems`' release version of `v` (`Gem::Version#release`): `v` itself for a release,
+/// and the numbers before the first letter run for a prerelease (`1.9.0.rc1` → `1.9.0`).
+pub(crate) fn release(v: &str) -> String {
+    join_numbers(&release_numbers(v))
+}
+
+/// Returns `RubyGems`' bumped version of `v` (`Gem::Version#bump`), the exclusive ceiling of a
+/// `~> v` requirement.
+///
+/// The release version's last segment is dropped unless it is the only one, and the new last
+/// segment is incremented, so the bump keeps the requirement's precision: `1.8.0` → `1.9`,
+/// `1.8` → `2`, `1` → `2`.
+pub(crate) fn bump(v: &str) -> String {
+    let mut numbers = release_numbers(v);
+    if numbers.len() > 1 {
+        numbers.pop();
+    }
+    if let Some(last) = numbers.last_mut() {
+        *last = last.saturating_add(1);
+    }
+    join_numbers(&numbers)
+}
+
 /// Returns `true` when `v` is a prerelease — i.e. any segment is a letter run, per `RubyGems`.
 ///
 /// # Examples
@@ -137,9 +202,12 @@ pub fn classify_kind(current: &str, cand: &str) -> Option<UpdateKind> {
     }
 }
 
-/// Compares two gem versions per `RubyGems`' rules: segment by segment, numeric runs numerically,
-/// letter runs lexically, a numeric run outranking a letter run at the same position (a release
-/// beats a prerelease), and a missing segment treated as numeric `0`.
+/// Compares two gem versions per `RubyGems`' rules: canonical segment by segment, numeric runs
+/// numerically, letter runs lexically, a numeric run outranking a letter run at the same position
+/// (a release beats a prerelease), and a missing segment treated as numeric `0`.
+///
+/// The canonical segments drop the zeros that end the release part and the prerelease part, so
+/// `1.8.rc3` is newer than `1.8.0.rc2`.
 ///
 /// # Examples
 ///
@@ -153,7 +221,7 @@ pub fn classify_kind(current: &str, cand: &str) -> Option<UpdateKind> {
 /// ```
 #[must_use]
 pub fn compare(left: &str, right: &str) -> Ordering {
-    let (lefts, rights) = (segments(left), segments(right));
+    let (lefts, rights) = (canonical_segments(left), canonical_segments(right));
     let zero = Seg::Num(0);
     for idx in 0..lefts.len().max(rights.len()) {
         let lhs = lefts.get(idx).unwrap_or(&zero);
@@ -183,6 +251,10 @@ mod tests {
         assert_eq!(compare("1.0.0", "1.0.0.beta1"), Greater); // release beats prerelease
         assert_eq!(compare("1.0", "1.0.0"), Equal); // trailing zero padding
         assert_eq!(compare("1.0.0.rc1", "1.0.0.rc2"), Less);
+        // A zero before the prerelease letters is not a segment of its own.
+        assert_eq!(compare("1.8.rc3", "1.8.0.rc2"), Greater);
+        assert_eq!(compare("1.8.0.rc2", "1.8.rc2"), Equal);
+        assert_eq!(compare("1.9.0.rc1", "1.9"), Less);
         assert!(is_prerelease("5.0.0.rc1"));
         assert!(!is_prerelease("5.0.0"));
     }
@@ -194,5 +266,16 @@ mod tests {
         assert_eq!(classify_kind("1.2.3", "2.0.0"), Some(UpdateKind::Major));
         assert_eq!(classify_kind("1.2.3", "1.3.0"), Some(UpdateKind::Minor));
         assert_eq!(classify_kind("1.2.3", "1.2.4"), Some(UpdateKind::Patch));
+    }
+
+    #[test]
+    fn release_and_bump_follow_rubygems() {
+        assert_eq!(release("1.9.0.rc1"), "1.9.0");
+        assert_eq!(release("1.8.9"), "1.8.9");
+        assert_eq!(bump("1.8.0"), "1.9");
+        assert_eq!(bump("1.8"), "2");
+        assert_eq!(bump("1"), "2");
+        // A prerelease bumps from its release version.
+        assert_eq!(bump("1.0.0.beta"), "1.1");
     }
 }

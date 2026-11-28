@@ -631,10 +631,11 @@ fn a_too_fresh_collateral_move_is_reported_and_matured() {
     assert!(rows(&fix).is_empty(), "{fix:#?}");
 }
 
-/// A target Bundler cannot land is held on its own, while the targets beside it still land:
-/// the `Gemfile` keeps `racc` on 1.6, below the release cooldown plans for it.
+/// A gem its `Gemfile` requirement keeps below every newer matured release is held on its own,
+/// while the targets beside it still land: `~> 1.6.0` keeps `racc` on 1.6, and the row names the
+/// bound rather than a refusal Bundler raised.
 #[test]
-fn a_conflicting_target_is_held_while_the_others_land() {
+fn a_bound_held_gem_is_held_while_the_others_land() {
     skip_if_missing!("bundle");
     let gemfile = indoc! {r#"
         source "https://rubygems.org"
@@ -659,9 +660,10 @@ fn a_conflicting_target_is_held_while_the_others_land() {
         applied.contains("i18n") && !applied.contains("racc"),
         "i18n must land and racc must not\n{upgrade:#?}"
     );
-    assert!(
-        !upgrade.skipped_reasons_for("racc").is_empty(),
-        "racc must be reported held\n{upgrade:#?}"
+    assert_eq!(
+        upgrade.skipped_reasons_for("racc"),
+        BTreeSet::from(["declared_bound_held".to_owned()]),
+        "racc must be reported held by its bound\n{upgrade:#?}"
     );
     let lock = fixture.read_bytes("Gemfile.lock");
     assert_rows_landed_on_target(&upgrade, &lock);

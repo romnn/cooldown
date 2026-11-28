@@ -36,8 +36,9 @@ pub struct ResolveContext<'a> {
     pub allow_major: bool,
     /// Whether explicit manifest upper bounds constrain candidates.
     ///
-    /// This is `false` only for `upgrade --rewrite`, whose contract explicitly permits rewriting
-    /// and crossing such a bound.
+    /// This is `false` only for `upgrade --rewrite` with a writer that
+    /// [widens declared bounds](crate::ToolWrite::widens_declared_bounds), whose contract
+    /// explicitly permits rewriting and crossing such a bound.
     pub honor_declared_bounds: bool,
     /// Whether the registry's `latest` dist-tag caps candidates
     /// ([`Release::beyond_latest_tag`]).

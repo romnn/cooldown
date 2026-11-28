@@ -5511,6 +5511,17 @@ impl ToolWrite for CargoTool {
         true
     }
 
+    fn widens_declared_bounds(&self) -> bool {
+        // `RewriteMode::Always` widens every candidate's owning requirements up front.
+        true
+    }
+
+    fn repins_exact_pins(&self) -> bool {
+        // The widen rewrites a member's own requirement that excludes the target, an exact `=`
+        // pin included, keeping its operator.
+        true
+    }
+
     fn guards_duplicate_copies(&self) -> bool {
         true
     }

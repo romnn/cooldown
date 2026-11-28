@@ -1,7 +1,7 @@
 //! Parsing `Gemfile.lock`. Bundler's lock is an indented, section-based text format: the `GEM`
 //! section's `specs:` block lists every resolved gem as `    name (version)` (with its own
 //! dependencies indented further), and the top-level `DEPENDENCIES` section names the gems the
-//! `Gemfile` declares directly.
+//! `Gemfile` declares directly, each with its requirement.
 
 use std::collections::{HashMap, HashSet};
 
@@ -86,8 +86,7 @@ fn parse_spec(line: &str) -> Option<ResolvedPin> {
 /// `dependency (= X)` line caps that gem at `X` — the upgrade-direction mirror of a floor. Bundler
 /// resolves one version per gem, so a name-keyed map suffices. Only a lone `= X` names a ceiling;
 /// ranges (`~> 1.4`, `>= 1`, `< 2`) and compound requirements impose none and are skipped. Direct
-/// `Gemfile` pins live in the `DEPENDENCIES` section, not here, and are out of scope (a `pinned`
-/// concern).
+/// `Gemfile` pins live in the `DEPENDENCIES` section, not here, and [`parse_direct`] reads them.
 #[must_use]
 pub fn graph_ceilings(content: &str) -> HashMap<String, String> {
     let mut ceilings = HashMap::new();
@@ -139,36 +138,84 @@ fn exact_dep_pin(line: &str) -> Option<ExactDepPin<'_>> {
     (!version.is_empty()).then_some(ExactDepPin { name, version })
 }
 
-/// Returns the set of gem names declared directly in the `Gemfile`, read from the lock's
-/// `DEPENDENCIES` section. A trailing `!` (a gem pinned to a git/path source) is stripped.
+/// A gem the `Gemfile` declares directly, as the lock's `DEPENDENCIES` section records it.
+#[derive(Debug, PartialEq)]
+pub struct DirectGem {
+    /// The `Gemfile` requirement, verbatim from the lock (`~> 1.8.0`, `>= 1.0, < 2`), or `>= 0`
+    /// for a bare row, which declares none.
+    pub requirement: String,
+    /// Whether an `OVERRIDES` version override replaces the requirement when Bundler resolves, so
+    /// the recorded requirement does not bind the resolution.
+    pub overridden: bool,
+}
+
+/// Returns the gems declared directly in the `Gemfile`, keyed by name, read from the lock's
+/// `DEPENDENCIES` section.
+///
+/// A trailing `!` (a gem pinned to a git/path source) is stripped.
+/// Bundler 4.1 and later records each `Gemfile` `override` in an `OVERRIDES` section; a
+/// `"name", version: …` line marks that gem [`overridden`](DirectGem::overridden).
+/// Every other line marks nothing: an `:all` override cannot name `version:` (Bundler's DSL
+/// refuses it), and a `with: …, in: …` line rewrites another gem's dependencies, not a `Gemfile`
+/// requirement.
 #[must_use]
-pub fn parse_direct(content: &str) -> HashSet<String> {
-    let mut out = HashSet::new();
-    let mut in_deps = false;
+pub fn parse_direct(content: &str) -> HashMap<String, DirectGem> {
+    let mut direct = HashMap::new();
+    let mut overridden = HashSet::new();
+    let mut section = "";
     for line in content.lines() {
-        if line == "DEPENDENCIES" {
-            in_deps = true;
-            continue;
-        }
         if !line.starts_with(' ') && !line.trim().is_empty() {
-            in_deps = false;
-        }
-        if !in_deps {
+            section = line;
             continue;
         }
-        if let Some(rest) = line.strip_prefix("  ") {
-            let name = rest.split([' ', '!']).next().unwrap_or("").trim();
-            if !name.is_empty() {
-                out.insert(name.to_string());
+        let Some(row) = line.strip_prefix("  ").filter(|row| !row.starts_with(' ')) else {
+            continue;
+        };
+        let row = row.trim_end();
+        match section {
+            "DEPENDENCIES" => {
+                let row = row.strip_suffix('!').unwrap_or(row);
+                let (name, requirement) = match row.split_once(" (") {
+                    Some((name, rest)) => (name, rest.strip_suffix(')').unwrap_or(rest)),
+                    None => (row, ">= 0"),
+                };
+                if !name.is_empty() {
+                    direct.insert(
+                        name.to_string(),
+                        DirectGem {
+                            requirement: requirement.to_string(),
+                            overridden: false,
+                        },
+                    );
+                }
             }
+            "OVERRIDES" => {
+                let Some((target, fields)) = row.split_once(", ") else {
+                    continue;
+                };
+                if !fields.starts_with("version: ") {
+                    continue;
+                }
+                if let Some(name) = target
+                    .strip_prefix('"')
+                    .and_then(|name| name.strip_suffix('"'))
+                {
+                    overridden.insert(name.to_string());
+                }
+            }
+            _ => {}
         }
     }
-    out
+    for (name, gem) in &mut direct {
+        gem.overridden = overridden.contains(name);
+    }
+    direct
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use indoc::indoc;
 
     const LOCK: &str = "GEM\n  remote: https://rubygems.org/\n  specs:\n    nokogiri (1.13.0)\n      racc (~> 1.4)\n    racc (1.6.0)\n    rake (13.0.6)\n\nPLATFORMS\n  ruby\n\nDEPENDENCIES\n  nokogiri\n  rake (~> 13.0)\n\nBUNDLED WITH\n   2.3.0\n";
 
@@ -194,12 +241,65 @@ mod tests {
         );
     }
 
+    fn declared(requirement: &str) -> DirectGem {
+        DirectGem {
+            requirement: requirement.to_string(),
+            overridden: false,
+        }
+    }
+
     #[test]
     fn direct_reads_dependencies_section() {
         let direct = parse_direct(LOCK);
-        assert!(direct.contains("nokogiri"));
-        assert!(direct.contains("rake"));
-        assert!(!direct.contains("racc")); // transitive only
+        assert_eq!(direct.get("nokogiri"), Some(&declared(">= 0")));
+        assert_eq!(direct.get("rake"), Some(&declared("~> 13.0")));
+        assert!(!direct.contains_key("racc")); // transitive only
+    }
+
+    /// Each row keeps its requirement verbatim, without the `!` source marker.
+    #[test]
+    fn direct_reads_each_requirement() {
+        let lock = indoc! {"
+            DEPENDENCIES
+              exact (= 1.2.3)
+              ranged (>= 1.0, < 2)
+              sourced (~> 7.1)!
+              bare!
+
+            BUNDLED WITH
+               4.1.1
+        "};
+        let direct = parse_direct(lock);
+        assert_eq!(direct.get("exact"), Some(&declared("= 1.2.3")));
+        assert_eq!(direct.get("ranged"), Some(&declared(">= 1.0, < 2")));
+        assert_eq!(direct.get("sourced"), Some(&declared("~> 7.1")));
+        assert_eq!(direct.get("bare"), Some(&declared(">= 0")));
+        assert_eq!(direct.len(), 4);
+    }
+
+    /// A version override marks only the gem it names; neither a dependency rewrite
+    /// (`with:`/`in:`) nor an `:all` override of another field marks any.
+    #[test]
+    fn direct_marks_gems_with_a_version_override() {
+        let lock = indoc! {r#"
+            DEPENDENCIES
+              loose (~> 1.8.0)
+              ignored (< 2)
+              rewritten (~> 3.0)
+              plain (~> 4.0)
+
+            OVERRIDES
+              "ignored", version: :ignore_upper
+              "loose", version: nil
+              "rewritten", with: "other", in: "parent", version: ">= 1, < 2"
+              :all, required_ruby_version: :ignore_upper
+        "#};
+        let direct = parse_direct(lock);
+        let overridden = |name: &str| direct.get(name).map(|gem| gem.overridden);
+        assert_eq!(overridden("loose"), Some(true));
+        assert_eq!(overridden("ignored"), Some(true));
+        assert_eq!(overridden("rewritten"), Some(false));
+        assert_eq!(overridden("plain"), Some(false));
     }
 
     #[test]

@@ -820,6 +820,12 @@ impl ToolWrite for UvTool {
         true
     }
 
+    fn widens_declared_bounds(&self) -> bool {
+        // `RewriteMode::Always` widens each candidate's `pyproject.toml` requirement before the
+        // resolve.
+        true
+    }
+
     fn external_resolve_roots(&self, project: &Project) -> Result<Vec<Utf8PathBuf>> {
         // `uv lock` regenerates metadata for every local source in the lock — editable installs,
         // directory dependencies, and local archives (`path` sources, a wheel/sdist file) — via

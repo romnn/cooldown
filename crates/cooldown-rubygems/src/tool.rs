@@ -4,6 +4,7 @@
 
 use crate::lock;
 use crate::registry::{RUBYGEMS, RubyGems};
+use crate::requirement::Requirement;
 use crate::version;
 use async_trait::async_trait;
 use camino::{Utf8Path, Utf8PathBuf};
@@ -337,6 +338,46 @@ fn relock_moves(before: &str, after: &str, planned: &[Change]) -> Result<Vec<Cha
     Ok(collateral)
 }
 
+/// What a direct gem's `Gemfile` requirement holds its locked version to.
+#[derive(Default)]
+struct DeclaredConstraint {
+    /// An `= X` constraint pins the gem to its locked version.
+    pinned: bool,
+    /// The verbatim requirement, when it caps the version from above (`~>`, `<`, `<=`) and does
+    /// not pin it.
+    declared_bound: Option<String>,
+}
+
+/// The [`DeclaredConstraint`] the lock's record of `gem` imposes on its `locked` version.
+///
+/// A transitive gem has none.
+/// Nor does a gem a version override covers, since Bundler resolves it against the override
+/// instead of the recorded requirement.
+/// Nor does a requirement the locked version does not satisfy, such as `= 1.2.3, > 1.2.3`: the
+/// snapshot is inconsistent, so it proves neither a pin nor a bound.
+fn declared_constraint(gem: Option<&lock::DirectGem>, locked: &str) -> DeclaredConstraint {
+    let Some(gem) = gem.filter(|gem| !gem.overridden) else {
+        return DeclaredConstraint::default();
+    };
+    let Some(requirement) =
+        Requirement::parse(&gem.requirement).filter(|requirement| requirement.matches(locked))
+    else {
+        return DeclaredConstraint::default();
+    };
+    if requirement.pins(locked) {
+        return DeclaredConstraint {
+            pinned: true,
+            declared_bound: None,
+        };
+    }
+    DeclaredConstraint {
+        pinned: false,
+        declared_bound: requirement
+            .has_upper_bound()
+            .then(|| gem.requirement.clone()),
+    }
+}
+
 fn classify_quality(v: &str) -> ReleaseQuality {
     if version::is_prerelease(v) {
         ReleaseQuality::Prerelease
@@ -434,10 +475,12 @@ impl ToolRead for BundlerTool {
             if !resolved.rubygems {
                 continue;
             }
-            let is_direct = direct.contains(&resolved.name);
+            let declared = direct.get(&resolved.name);
+            let is_direct = declared.is_some();
             if scope == DepScope::Direct && !is_direct {
                 continue;
             }
+            let constraint = declared_constraint(declared, &resolved.version);
             deps.push(Dependency {
                 package: PackageId::new(
                     BUNDLER_ID,
@@ -453,14 +496,19 @@ impl ToolRead for BundlerTool {
                 // A requirer pinning this gem `(= X)` caps it at its resolved version. The active
                 // check (pin equals the resolved version) records the canonical resolved form so it
                 // matches a fetched release, mirroring the uv adapter.
-                graph_ceiling: ceilings.get(&resolved.name).and_then(|pin| {
-                    version::compare(pin, &resolved.version)
-                        .is_eq()
-                        .then(|| Version::new(resolved.version.clone()))
-                }),
-                declared_bound: None,
+                // The `Gemfile`'s own exact pin takes precedence, so the gem keeps a repin target
+                // and `upgrade` reports it pinned, as the Cargo adapter does.
+                graph_ceiling: ceilings
+                    .get(&resolved.name)
+                    .filter(|_| !constraint.pinned)
+                    .and_then(|pin| {
+                        version::compare(pin, &resolved.version)
+                            .is_eq()
+                            .then(|| Version::new(resolved.version.clone()))
+                    }),
+                declared_bound: constraint.declared_bound,
                 members: Vec::new(),
-                pinned: false,
+                pinned: constraint.pinned,
                 hold_edges: Vec::new(),
             });
         }
@@ -486,6 +534,15 @@ impl ReleaseFetcher for BundlerTool {
     ) -> Result<Vec<Release>> {
         let raw = self.registry.releases(&dep.package).await?;
         Ok(build_releases(dep.current.as_str(), raw))
+    }
+
+    fn classify_declared_bound(&self, dep: &Dependency, releases: &mut [Release]) {
+        let Some(requirement) = dep.declared_bound.as_deref().and_then(Requirement::parse) else {
+            return;
+        };
+        for release in releases {
+            release.beyond_declared_bound = !requirement.matches(release.version.as_str());
+        }
     }
 
     async fn locked_release(&self, dep: &Dependency, _fetch: &FetchContext<'_>) -> Result<Release> {
@@ -948,6 +1005,91 @@ mod tests {
 
         let names: Vec<&str> = graph.iter().map(|dep| dep.package.name.as_str()).collect();
         assert_eq!(names, ["rake"]);
+        Ok(())
+    }
+
+    /// The lock's `DEPENDENCIES` requirements reach the planner: an exact pin is `pinned` and
+    /// takes precedence over a requirer's exact pin, an upper-bounded requirement is the declared
+    /// bound, and a gem a version override covers carries neither.
+    /// Nor does a requirement its locked version fails, which an inconsistent snapshot records.
+    #[tokio::test]
+    async fn dependencies_read_gemfile_pins_and_bounds() -> Result<()> {
+        /// The planner-facing constraints of one gem.
+        #[derive(Debug, PartialEq)]
+        struct Held<'a> {
+            name: &'a str,
+            pinned: bool,
+            declared_bound: Option<&'a str>,
+            graph_ceiling: Option<&'a str>,
+        }
+
+        let dir = tempfile::tempdir()?;
+        let root = Utf8PathBuf::from_path_buf(dir.path().to_path_buf())
+            .map_err(|path| CoreError::PathEncoding(path.display().to_string()))?;
+        // `parent` pins `exact` too, which alone would make it a graph ceiling.
+        std::fs::write(
+            root.join("Gemfile.lock"),
+            indoc! {r#"
+                GEM
+                  remote: https://rubygems.org/
+                  specs:
+                    bounded (1.8.0)
+                    exact (1.2.3)
+                    inconsistent (1.2.3)
+                    loose (1.8.0)
+                    outgrown (1.9.0)
+                    parent (2.0.0)
+                      exact (= 1.2.3)
+                    ranged (1.5.0)
+
+                DEPENDENCIES
+                  bounded (~> 1.8.0, != 1.8.9)
+                  exact (= 1.2.3)
+                  inconsistent (= 1.2.3, > 1.2.3)
+                  loose (~> 1.8.0)
+                  outgrown (~> 1.8.0)
+                  parent
+                  ranged (>= 1.0)
+
+                OVERRIDES
+                  "loose", version: nil
+            "#},
+        )?;
+        let cache = tempfile::tempdir()?;
+        let tool = BundlerTool::from_http(SharedHttp::new(
+            cache.path(),
+            cooldown_registry::HttpOptions::default(),
+        )?);
+
+        let graph = tool.dependencies(&project(&root), DepScope::Graph).await?;
+
+        let held = |name, pinned, declared_bound| Held {
+            name,
+            pinned,
+            declared_bound,
+            graph_ceiling: None,
+        };
+        let constraints: Vec<Held<'_>> = graph
+            .iter()
+            .map(|dep| Held {
+                name: dep.package.name.as_str(),
+                pinned: dep.pinned,
+                declared_bound: dep.declared_bound.as_deref(),
+                graph_ceiling: dep.graph_ceiling.as_ref().map(Version::as_str),
+            })
+            .collect();
+        assert_eq!(
+            constraints,
+            [
+                held("bounded", false, Some("~> 1.8.0, != 1.8.9")),
+                held("exact", true, None),
+                held("inconsistent", false, None),
+                held("loose", false, None),
+                held("outgrown", false, None),
+                held("parent", false, None),
+                held("ranged", false, None),
+            ]
+        );
         Ok(())
     }
 
