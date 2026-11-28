@@ -18,15 +18,21 @@ use cooldown_uv::UvTool;
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-pub(super) fn workdir(global: &GlobalArgs) -> Result<Utf8PathBuf, CoreError> {
-    let dir = match &global.dir {
+/// The directory the invocation names, `-C` or the working directory, absolute but not resolved
+/// through links.
+pub(super) fn named_dir(global: &GlobalArgs) -> Result<Utf8PathBuf, CoreError> {
+    Ok(match &global.dir {
         Some(dir) if dir.is_absolute() => dir.clone(),
         Some(dir) => Utf8PathBuf::from_path_buf(std::env::current_dir().map_err(CoreError::from)?)
             .map_err(|_| CoreError::PathEncoding("current dir is not valid UTF-8".into()))?
             .join(dir),
         None => Utf8PathBuf::from_path_buf(std::env::current_dir().map_err(CoreError::from)?)
             .map_err(|_| CoreError::PathEncoding("current dir is not valid UTF-8".into()))?,
-    };
+    })
+}
+
+pub(super) fn workdir(global: &GlobalArgs) -> Result<Utf8PathBuf, CoreError> {
+    let dir = named_dir(global)?;
     let canonical = std::fs::canonicalize(&dir)
         .map_err(|error| CoreError::Config(format!("--dir {dir}: {error}")))
         .and_then(|path| {

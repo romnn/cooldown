@@ -87,6 +87,7 @@ pub(crate) async fn prepare_run(
     command: SetupCommand,
 ) -> Result<PreparedRun, CoreError> {
     let workdir = detect::workdir(global)?;
+    reject_managed_workdir(&detect::named_dir(global)?)?;
     reject_managed_workdir(&workdir)?;
     let repo_root = discovery::find_repo_root(&workdir);
     let scan_root = scan_root_for(&workdir, &repo_root);
@@ -277,6 +278,8 @@ fn note_overridden_excludes(
 ///
 /// A fetched checkout can carry its own `.git` and lock, so the run would otherwise scan it, and
 /// upgrade it, as a project of its own.
+/// The caller checks the directory as named and as resolved, since a linked `deps` resolves to a
+/// path that no longer sits beside its `mix.exs`.
 fn reject_managed_workdir(workdir: &camino::Utf8Path) -> Result<(), CoreError> {
     match workdir
         .ancestors()
@@ -359,7 +362,7 @@ mod tests {
     #[tokio::test]
     async fn a_fetched_mix_dependency_is_never_a_project() -> color_eyre::eyre::Result<()> {
         let tempdir = tempfile::tempdir()?;
-        let root = utf8(tempdir.path());
+        let root = crate::test_support::canonical_root(&tempdir)?;
         let fetched = root.join("deps/nimble_options");
         std::fs::create_dir_all(fetched.join(".git"))?;
         std::fs::create_dir(root.join(".git"))?;
@@ -379,6 +382,31 @@ mod tests {
 
         let Err(error) = prepare(&fetched, "check", SetupCommand::Check).await else {
             color_eyre::eyre::bail!("a run inside deps/ must be refused");
+        };
+        assert!(
+            error.to_string().contains("which cooldown never scans"),
+            "{error}"
+        );
+        Ok(())
+    }
+
+    /// A run named through a linked `deps` is refused too, although the link resolves to a
+    /// directory beside no `mix.exs`.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_linked_mix_deps_is_refused_as_named() -> color_eyre::eyre::Result<()> {
+        let tempdir = tempfile::tempdir()?;
+        let root = crate::test_support::canonical_root(&tempdir)?;
+        let project = root.join("app");
+        let cache = root.join("cache");
+        std::fs::create_dir_all(cache.join("nimble_options/.git"))?;
+        std::fs::create_dir_all(project.join(".git"))?;
+        std::fs::write(project.join("mix.exs"), "")?;
+        std::os::unix::fs::symlink(&cache, project.join("deps"))?;
+
+        let named = project.join("deps/nimble_options");
+        let Err(error) = prepare(&named, "check", SetupCommand::Check).await else {
+            color_eyre::eyre::bail!("a run named inside a linked deps/ must be refused");
         };
         assert!(
             error.to_string().contains("which cooldown never scans"),

@@ -28,11 +28,11 @@ Detection never enters a directory a package manager fetches dependencies or bui
 
 - `node_modules/`
 - Mix's `deps/` and `_build/` beside a `mix.exs`
-- `target/` beside a `Cargo.toml` or `pom.xml`
+- the crates `cargo package` unpacks into `target/package/`, and the dependencies a Maven build unpacks into `target/dependency/`
 - a Go `vendor/` holding `modules.txt`
 - Bundler's `vendor/bundle/` and `vendor/cache/` beside a `Gemfile` or `gems.rb`
 
-A relocated tree, such as a custom Mix `deps_path` or `CARGO_TARGET_DIR`, is not recognized; list it in `exclude-folders`. Running cooldown from inside one of these trees is a usage error.
+A relocated tree, such as a custom Mix `deps_path` or `CARGO_TARGET_DIR`, is not recognized; list it in `exclude-folders`. Running a project command, such as `check` or `upgrade`, from inside one of these trees, or through a link into one, is a usage error.
 
 ## `exclude-folders`
 

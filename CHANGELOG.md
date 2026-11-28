@@ -3,9 +3,9 @@
 ## Unreleased
 
 - **Project detection never enters a package manager's fetched or built tree, gitignored or not**,
-  such as Mix's `deps/` and `_build/`, `node_modules/`, a Cargo or Maven `target/`, a Go `vendor/`
-  or Bundler's `vendor/bundle/`, so `upgrade` no longer rewrites a fetched dependency's own lock.
-  Running cooldown from inside one is a usage error.
+  such as Mix's `deps/` and `_build/`, `node_modules/`, a Go `vendor/` or Bundler's
+  `vendor/bundle/`, so `upgrade` no longer rewrites a fetched dependency's own lock. Running a
+  project command from inside one is a usage error.
 - **A trace's evidence snapshots no longer record the values of the environment variables
   adapters read, such as `YARN_NPM_AUTH_TOKEN` or an index URL with a password in it.** Each one is
   recorded by name, length and SHA-256.

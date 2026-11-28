@@ -466,11 +466,6 @@ fn present_markers<'a>(dir: &Utf8Path, markers: &BTreeSet<&'a str>) -> BTreeSet<
         .collect()
 }
 
-/// Whether `path` (a directory) is excluded, matching its path relative to `root` against the
-/// folder globset.
-/// Matching the relative path (rather than the bare name) is what lets a leading
-/// slash anchor to the root: a bare name still prunes at any depth because
-/// [`compile_folder_globset`] gives it the `**/` variant.
 /// Whether `dir` is a tree a package manager fetches dependencies or builds into, whose copies of
 /// other projects' manifests and locks are never the user's own projects.
 ///
@@ -481,27 +476,42 @@ pub(crate) fn is_managed_tree(dir: &Utf8Path) -> bool {
     let (Some(name), Some(parent)) = (dir.file_name(), dir.parent()) else {
         return false;
     };
-    let beside = |manifest: &str| parent.join(manifest).is_file();
+    let beside = |manifests: &[&str]| {
+        manifests
+            .iter()
+            .any(|manifest| parent.join(manifest).is_file())
+    };
+    // Whether `dir` sits in a `holder` directory beside one of `manifests`.
+    let held = |holder: &str, manifests: &[&str]| {
+        parent.file_name() == Some(holder)
+            && parent.parent().is_some_and(|owner| {
+                manifests
+                    .iter()
+                    .any(|manifest| owner.join(manifest).is_file())
+            })
+    };
     match name {
         "node_modules" => true,
         // Mix fetches into `deps` and builds into `_build`, an umbrella's included.
-        "deps" | "_build" => beside("mix.exs"),
-        // A Maven build can unpack dependencies, `pom.xml` and all, under `target/dependency`.
-        "target" => beside("Cargo.toml") || beside("pom.xml"),
+        "deps" | "_build" => beside(&["mix.exs"]),
         // `go mod vendor` and `go work vendor` record what they copied in `modules.txt`.
         "vendor" => dir.join("modules.txt").is_file(),
+        // `cargo package` unpacks each crate it packages, manifest and lock included.
+        "package" => held("target", &["Cargo.toml"]),
+        // A Maven build can unpack dependencies, `pom.xml` and all, under `target/dependency`.
+        "dependency" => held("target", &["pom.xml"]),
         // Bundler installs gems into `vendor/bundle` and caches them, Git sources included, in
         // `vendor/cache`; a gem can ship its own `Gemfile.lock`.
-        "bundle" | "cache" => {
-            parent.file_name() == Some("vendor")
-                && parent.parent().is_some_and(|root| {
-                    root.join("Gemfile").is_file() || root.join("gems.rb").is_file()
-                })
-        }
+        "bundle" | "cache" => held("vendor", &["Gemfile", "gems.rb"]),
         _ => false,
     }
 }
 
+/// Whether `path` (a directory) is excluded, matching its path relative to `root` against the
+/// folder globset.
+/// Matching the relative path (rather than the bare name) is what lets a leading
+/// slash anchor to the root: a bare name still prunes at any depth because
+/// [`compile_folder_globset`] gives it the `**/` variant.
 /// Whether `path` names a dot-directory (`.git`, `.venv`).
 fn is_hidden(path: &Utf8Path) -> bool {
     path.file_name().is_some_and(|name| name.starts_with('.'))
@@ -708,6 +718,9 @@ mod tests {
             "node_modules/left-pad/mix.lock",
             "Cargo.toml",
             "target/package/demo/mix.lock",
+            "target/service/mix.lock",
+            "java/pom.xml",
+            "java/target/dependency/x/mix.lock",
             "vendor/modules.txt",
             "vendor/github.com/x/mix.lock",
             "ruby/Gemfile",
@@ -738,7 +751,11 @@ mod tests {
 
         assert_eq!(
             found[0].primary,
-            vec![root.join("elixir/deps"), root.join("ruby/vendor/tools")]
+            vec![
+                root.join("elixir/deps"),
+                root.join("ruby/vendor/tools"),
+                root.join("target/service"),
+            ]
         );
         Ok(())
     }
