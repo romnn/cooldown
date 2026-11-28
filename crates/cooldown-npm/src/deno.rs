@@ -216,10 +216,15 @@ fn collateral_changes(
 /// resolve left instead.
 fn unreached_hold(change: &Change, after: &HashMap<String, (&'static str, String)>) -> Skipped {
     let to = &change.to;
-    let detail = match after.get(&change.package.name) {
+    // The map keeps one registry's entry per name, so a version from another registry is not
+    // what this move left.
+    let landed = after
+        .get(&change.package.name)
+        .filter(|(registry, _)| change.package.registry.as_deref() == Some(*registry));
+    let detail = match landed {
         Some((_, landed)) => format!("requested {to}, resolved {landed}"),
         None => format!(
-            "requested {to}, but the resolve dropped {} from the lock",
+            "requested {to}, but the resolve left no {} in the lock",
             change.package.name
         ),
     };
@@ -766,7 +771,13 @@ mod tests {
         let dropped = unreached_hold(&change("ms", NPM, "2.1.3", false), &after);
         assert_eq!(
             dropped.detail.as_deref(),
-            Some("requested 2.1.3, but the resolve dropped ms from the lock")
+            Some("requested 2.1.3, but the resolve left no ms in the lock")
+        );
+        // A same-named entry from the other registry is not what the move left.
+        let other = unreached_hold(&change("debug", JSR, "4.4.0", false), &after);
+        assert_eq!(
+            other.detail.as_deref(),
+            Some("requested 4.4.0, but the resolve left no debug in the lock")
         );
     }
 
