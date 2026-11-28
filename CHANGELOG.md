@@ -2,9 +2,9 @@
 
 ## Unreleased
 
-- **Traces no longer record the values of the environment variables adapters read, such as
-  `YARN_NPM_AUTH_TOKEN` or an index URL with a password in it.** Each one is recorded by name,
-  length and SHA-256.
+- **A trace's evidence snapshots no longer record the values of the environment variables
+  adapters read, such as `YARN_NPM_AUTH_TOKEN` or an index URL with a password in it.** Each one is
+  recorded by name, length and SHA-256.
 - **pixi `upgrade` and `fix` land exactly the planned versions, adopt no build uploaded after its
   cutoff, and change only `pixi.lock`.** A target that cannot be pinned from the top-level tables is
   held, `outdated` and `--dry-run` now work on pixi projects, and the workspace's `exclude-newer` is

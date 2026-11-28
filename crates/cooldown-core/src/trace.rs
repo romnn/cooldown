@@ -315,7 +315,7 @@ pub struct AmbientVariable {
     /// The variable name.
     pub name: String,
     /// The value's length and digest, or `None` when the variable is unset.
-    pub summary: Option<ValueSummary>,
+    summary: Option<ValueSummary>,
 }
 
 impl AmbientVariable {
@@ -337,11 +337,11 @@ impl AmbientVariable {
 
 /// The length and digest of a value a trace must not record.
 #[derive(Debug, Clone, Serialize)]
-pub struct ValueSummary {
+struct ValueSummary {
     /// The number of bytes in the value.
-    pub bytes: u64,
+    bytes: u64,
     /// The lowercase hex SHA-256 of the value.
-    pub sha256: String,
+    sha256: String,
 }
 
 /// The actual candidate ceilings enabled for an evaluation or probe.

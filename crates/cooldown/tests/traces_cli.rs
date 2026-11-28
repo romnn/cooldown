@@ -623,6 +623,9 @@ fn trace_directory_environment_and_relative_flag_obey_precedence() -> eyre::Resu
 
 /// An index URL with a registry token in it, which no trace may record.
 const SECRET_INDEX: &str = "https://user:s3cr3t-token@private.invalid/simple";
+/// The SHA-256 of [`SECRET_INDEX`].
+const SECRET_INDEX_SHA256: &str =
+    "92a6bc17bbaff301e52c12e9e7622ec5b55366240ece36f710ba7e5d7d67b794";
 
 #[test]
 fn uv_trace_summarizes_ambient_routing_evidence() -> eyre::Result<()> {
@@ -666,7 +669,7 @@ fn uv_trace_summarizes_ambient_routing_evidence() -> eyre::Result<()> {
                 values.iter().any(|value| {
                     value["name"] == "UV_INDEX_URL"
                         && value["summary"]["bytes"] == SECRET_INDEX.len()
-                        && value["summary"]["sha256"].as_str().map(str::len) == Some(64)
+                        && value["summary"]["sha256"] == SECRET_INDEX_SHA256
                 })
             })
     }));
