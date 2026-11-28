@@ -908,10 +908,38 @@ fn verify_applied_targets_turns_unreached_planned_success_into_skip() {
     let verified = verify_applied_targets(report, &planned, &[dep("serde", "1.0.0")]);
 
     assert_eq!(verified.applied, []);
-    assert_eq!(verified.skipped.len(), 1);
-    // The resolve ran and the graph does not hold the target: a ceiling, not a rejection.
-    assert_eq!(verified.skipped[0].reason, SkipReason::GraphCeilingHeld);
-    assert_eq!(verified.skipped[0].change.package.name, "serde");
+    let [skip] = verified.skipped.as_slice() else {
+        panic!("one skip: {:?}", verified.skipped);
+    };
+    // A miss shows only that the target did not land, so no requirer is blamed for a cap.
+    assert_eq!(skip.reason, SkipReason::ResolverConflict);
+    assert_eq!(skip.change.package.name, "serde");
+    assert_eq!(skip.offending, None);
+    assert_eq!(
+        skip.detail.as_deref(),
+        Some("requested 1.0.1, resolved 1.0.0")
+    );
+}
+
+/// An overshoot is reported as what landed, not as a ceiling below the target (#220).
+#[test]
+fn verify_applied_targets_reports_an_overshoot_as_what_resolved() {
+    let planned = vec![change("lodash", "4.0.0", "4.1.0")];
+    let report = ApplyReport {
+        applied: planned.clone(),
+        ..ApplyReport::default()
+    };
+
+    let verified = verify_applied_targets(report, &planned, &[dep("lodash", "4.1.2")]);
+
+    let [skip] = verified.skipped.as_slice() else {
+        panic!("one skip: {:?}", verified.skipped);
+    };
+    assert_eq!(skip.reason, SkipReason::ResolverConflict);
+    assert_eq!(
+        skip.detail.as_deref(),
+        Some("requested 4.1.0, resolved 4.1.2")
+    );
 }
 
 #[test]
@@ -977,6 +1005,13 @@ fn verify_applied_targets_rejects_a_target_reached_through_a_sibling_entry() {
     assert_eq!(verified.applied, []);
     assert_eq!(verified.skipped.len(), 1);
     assert_eq!(verified.skipped[0].change, planned_change);
+    assert_eq!(
+        verified.skipped[0].detail.as_deref(),
+        Some(
+            "requested 1.1.2 in every member that declares toml, but there the lock holds \
+             0.5.11, 1.1.2"
+        )
+    );
 
     // Once the old line is gone — or survives only transitively (another crate's requirement,
     // not the member's own entry) — the member's move has landed.

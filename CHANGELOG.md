@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- **A move the resolve did not land at its planned target is no longer blamed on a requirement
+  that caps it.** The row reads `resolver_conflict` with what the lock holds instead, such as
+  `requested 4.1.0, resolved 4.1.2`, and `outdated` reports it blocked with the same detail.
 - **A project file edited while `upgrade` or `fix` runs is no longer overwritten by a recovery
   that accepts no change, by a trial's rollback when the edit landed as the trial began, or by a
   Yarn Berry landing's lock write.** Each stops with a lock conflict and leaves the edit as it is.

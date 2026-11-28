@@ -1169,6 +1169,8 @@ skip_reasons! {
     TransitiveInCooldown = "transitive_in_cooldown",
     /// The resolver/MVS rejected the change outright: the joint resolve failed with this candidate
     /// in it and the tool's own explanation, when it gave one, travels on the [`Skipped`] row.
+    /// Also a resolve that succeeded without landing the requested target, which it may have
+    /// overshot or ignored: the row's detail then says what the lock holds instead.
     ResolverConflict = "resolver_conflict",
     /// The joint resolve succeeded but left the candidate below its target: another package's
     /// requirement caps it there, so the resolver kept the current version rather than regress
