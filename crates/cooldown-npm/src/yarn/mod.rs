@@ -485,9 +485,11 @@ impl ToolRead for YarnTool {
                 self.yarn_environment()
                     .variables
                     .into_iter()
-                    .map(|variable| cooldown_core::trace::EnvironmentOverride {
-                        name: variable.name,
-                        value: Some(variable.value),
+                    .map(|variable| {
+                        cooldown_core::trace::AmbientVariable::new(
+                            variable.name,
+                            Some(variable.value.as_ref()),
+                        )
                     }),
             );
         Ok(evidence)

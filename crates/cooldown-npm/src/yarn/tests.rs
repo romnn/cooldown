@@ -579,7 +579,7 @@ mod mutation {
 mod verification {
     use super::{TempProject, tool, yarn_project};
     use crate::lock::yarn_berry_fixtures::{SCHEMA_FILES, SCHEMAS};
-    use crate::manifest::workspaces::YarnEnvironment;
+    use crate::manifest::workspaces::{YarnEnvironment, YarnVariable};
     use crate::yarn::YarnTool;
     use crate::yarn::routing::captures::{
         JSR_ENTRY, MIRROR_REGISTRY, PRIVATE_SCOPE, PUBLIC_REGISTRY,
@@ -827,6 +827,41 @@ mod verification {
             .await;
         assert!(deps.iter().all(|dep| dep.advisory_identity.is_none()));
         assert_eq!(world.runs("config"), 0);
+        Ok(())
+    }
+
+    /// Every `YARN_*` variable reaches the trace by length and digest, so a registry token in
+    /// one never does.
+    #[test]
+    fn evidence_summarizes_yarn_variables() -> eyre::Result<()> {
+        let fixture = yarn_project([("package.json", r#"{ "name": "app" }"#)], "")?;
+        let (_cache, tool) = tool()?;
+        let environment = YarnEnvironment {
+            variables: vec![YarnVariable {
+                name: "yarn_npm_auth_token".to_string(),
+                value: "npm_s3cr3t".to_string(),
+            }],
+            ..YarnEnvironment::default()
+        };
+        let tool = tool.with_verification(environment, Vec::new());
+        let evidence = cooldown_core::ToolRead::evidence(&tool, &fixture.project)?;
+        let recorded = serde_json::to_value(&evidence.environment)?;
+        let token = recorded
+            .as_array()
+            .and_then(|variables| {
+                variables
+                    .iter()
+                    .find(|variable| variable["name"] == "yarn_npm_auth_token")
+            })
+            .ok_or_else(|| eyre::eyre!("no Yarn token in {recorded}"))?;
+        assert_eq!(
+            token["summary"],
+            serde_json::json!({
+                "bytes": 10,
+                "sha256": "128be40c3cbead82dffbee990b92bc99847171c4c413aff203ee37f50710ebff",
+            })
+        );
+        assert!(!recorded.to_string().contains("npm_s3cr3t"));
         Ok(())
     }
 }
