@@ -621,8 +621,11 @@ fn trace_directory_environment_and_relative_flag_obey_precedence() -> eyre::Resu
     Ok(())
 }
 
+/// An index URL with a registry token in it, which no trace may record.
+const SECRET_INDEX: &str = "https://user:s3cr3t-token@private.invalid/simple";
+
 #[test]
-fn uv_trace_preserves_ambient_routing_evidence() -> eyre::Result<()> {
+fn uv_trace_summarizes_ambient_routing_evidence() -> eyre::Result<()> {
     let root = tempfile::tempdir()?;
     std::fs::create_dir(root.path().join(".git"))?;
     std::fs::write(
@@ -645,6 +648,7 @@ fn uv_trace_preserves_ambient_routing_evidence() -> eyre::Result<()> {
         .env("XDG_CONFIG_HOME", &config)
         .env("UV_CONFIG_FILE", &explicit)
         .env("UV_NO_INDEX", "1")
+        .env("UV_INDEX_URL", SECRET_INDEX)
         .env("COOLDOWN_UV", root.path().join("missing-uv"))
         .args(["outdated", "--offline", "--no-advisories", "--no-progress"])
         .output()?;
@@ -654,15 +658,23 @@ fn uv_trace_preserves_ambient_routing_evidence() -> eyre::Result<()> {
             .first()
             .ok_or_else(|| eyre::eyre!("missing uv trace: {output:?}"))?,
     )?;
+    // The index URL carries a token, so the trace records its length and digest alone.
     assert!(events.iter().any(|record| {
         record["event"]["evidence"]["environment"]
             .as_array()
             .is_some_and(|values| {
-                values
-                    .iter()
-                    .any(|value| value["name"] == "UV_NO_INDEX" && value["value"] == "1")
+                values.iter().any(|value| {
+                    value["name"] == "UV_INDEX_URL"
+                        && value["summary"]["bytes"] == SECRET_INDEX.len()
+                        && value["summary"]["sha256"].as_str().map(str::len) == Some(64)
+                })
             })
     }));
+    assert!(
+        events
+            .iter()
+            .all(|record| !record.to_string().contains("s3cr3t-token"))
+    );
     assert!(events.iter().any(|record| {
         record["event"]["source"]["path"]
             .as_str()

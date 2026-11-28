@@ -110,9 +110,6 @@ pub fn candidates(
 /// Records explicitly named ambient native settings without inspecting unrelated variables.
 pub fn environment(evidence: &mut Evidence, names: &[&str]) {
     evidence.environment.extend(names.iter().map(|name| {
-        cooldown_core::trace::EnvironmentOverride {
-            name: (*name).to_string(),
-            value: std::env::var_os(name).map(|value| value.to_string_lossy().into_owned()),
-        }
+        cooldown_core::trace::AmbientVariable::new(*name, std::env::var_os(name).as_deref())
     }));
 }

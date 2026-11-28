@@ -42,6 +42,9 @@ Names contain the actual UTC start time, repository directory name, and an atomi
 random suffix: `upgrade-<time>-<repository>-<suffix>.jsonl.zst` (or `fix-` / `outdated-`). Concurrent commands use separate files.
 Nothing uploads automatically. Inspect a trace before sharing it: native configuration, registry
 URLs, environment settings, local paths, and command output can contain credentials or private data.
+The environment variables an adapter reads as native configuration, such as `UV_INDEX_URL`,
+`GOPROXY` or any `YARN_*` variable, are recorded by name, length and SHA-256 alone, since their
+values can hold a registry token or a password.
 
 ## Reading a trace
 

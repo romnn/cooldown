@@ -181,7 +181,7 @@ pub struct Evidence {
     /// Missing or declined input coverage, never silently represented as complete.
     pub limitations: Vec<String>,
     /// Ambient native configuration variables present during this snapshot.
-    pub environment: Vec<EnvironmentOverride>,
+    pub environment: Vec<AmbientVariable>,
 }
 
 /// A version-only invocation for the adapter's configured native executable.
@@ -304,6 +304,44 @@ pub struct EnvironmentOverride {
     pub name: String,
     /// The supplied value, or `None` when the command removes the variable.
     pub value: Option<String>,
+}
+
+/// One ambient native configuration variable an adapter reads, recorded by length and digest.
+///
+/// Any of these values may hold a credential, such as Yarn's `YARN_NPM_AUTH_TOKEN` or an index
+/// URL with a password in it, so a trace never records the value itself.
+#[derive(Debug, Clone, Serialize)]
+pub struct AmbientVariable {
+    /// The variable name.
+    pub name: String,
+    /// The value's length and digest, or `None` when the variable is unset.
+    pub summary: Option<ValueSummary>,
+}
+
+impl AmbientVariable {
+    /// Summarizes `value`, the variable's value in the environment, if it is set.
+    #[must_use]
+    pub fn new(name: impl Into<String>, value: Option<&std::ffi::OsStr>) -> Self {
+        Self {
+            name: name.into(),
+            summary: value.map(|value| {
+                let bytes = value.as_encoded_bytes();
+                ValueSummary {
+                    bytes: bytes.len() as u64,
+                    sha256: hex_sha256(bytes),
+                }
+            }),
+        }
+    }
+}
+
+/// The length and digest of a value a trace must not record.
+#[derive(Debug, Clone, Serialize)]
+pub struct ValueSummary {
+    /// The number of bytes in the value.
+    pub bytes: u64,
+    /// The lowercase hex SHA-256 of the value.
+    pub sha256: String,
 }
 
 /// The actual candidate ceilings enabled for an evaluation or probe.
