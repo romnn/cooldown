@@ -32,7 +32,7 @@ Detection never enters a directory a package manager fetches dependencies or bui
 - a Go `vendor/` holding `modules.txt`
 - Bundler's `vendor/bundle/` and `vendor/cache/` beside a `Gemfile` or `gems.rb`
 
-A relocated or linked tree, such as a custom Mix `deps_path`, `CARGO_TARGET_DIR` or a `deps` that links elsewhere, is recognized only where it sits on disk; list it in `exclude-folders`. Running a project command, such as `check` or `upgrade`, from inside one of these trees is a usage error.
+A relocated or linked tree, such as a custom Mix `deps_path`, `CARGO_TARGET_DIR` or a `deps` that links elsewhere, is recognized only where it sits on disk; list it in `exclude-folders`. Running a project command, such as `check` or `upgrade`, from inside one of the trees listed here is a usage error; a directory `exclude-folders` lists is only pruned from the walk, so naming it with `-C` still scans it.
 
 ## `exclude-folders`
 
