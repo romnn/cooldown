@@ -215,10 +215,9 @@ which of two things happened, because the way forward differs:
   project depends on litellm==1.91.5, we can conclude that … your project's requirements are
   unsatisfiable.`), so the requirement that conflicts and who declares it are on the row. This
   usually means a constraint you own excludes the candidate: change it, or keep the hold.
-  A resolve that succeeds without landing the requested target, with nothing showing a
-  requirement that caps it, is a `resolver_conflict` too, since a mismatch alone does not show
-  why: the row says what the resolved graph shows instead (`requested 4.1.0, resolved 4.1.2`).
-  Only a cap the adapter can show reads `graph_ceiling_held`.
+  A resolve that succeeds without landing the requested target, when cooldown finds the miss only
+  by reading the resolved graph back, is a `resolver_conflict` too, since a mismatch alone does
+  not show why: the row says what the resolve left instead (`requested 4.1.0, resolved 4.1.2`).
   On Cargo, a refusal over a node a workspace member pins exactly names that pin first (`held by
   the exact pin of gpui-pre = 0.3.9 in a workspace member; failed to select a version for
   gpui-pre …`). A move Cargo resolved but cooldown restored for breaking one of its own rules,
