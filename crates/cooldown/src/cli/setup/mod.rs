@@ -378,7 +378,7 @@ mod tests {
             .iter()
             .map(|project| project.project.root.clone())
             .collect();
-        assert_eq!(roots, [root.clone()]);
+        assert_eq!(roots, std::slice::from_ref(&root));
 
         let Err(error) = prepare(&fetched, "check", SetupCommand::Check).await else {
             color_eyre::eyre::bail!("a run inside deps/ must be refused");
