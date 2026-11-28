@@ -231,10 +231,13 @@ pub(crate) async fn apply_resilient_with_observer(
         .restore_if_unchanged(&trial_state)
         .map_err(ApplyFailure::RestoreConflict)?;
     let (mut report, expected) = if accepted.is_empty() {
+        // The checked restore left the preimage, so that is the state cooldown owns; a capture
+        // here would adopt an edit made since as cooldown's own and let a later restore
+        // overwrite it.
         (
             ApplyReport::default(),
             journal
-                .capture_state()
+                .state_for(journal)
                 .map_err(ApplyFailure::RestoreConflict)?,
         )
     } else {
@@ -1438,6 +1441,86 @@ mod tests {
 
         assert_eq!(report.applied, []);
         assert_eq!(skipped_names(&report), names(&plan.changes));
+    }
+
+    /// Writes `edit` to `path` as the `nth` checked restore of the run completes, the way another
+    /// writer's edit could land before cooldown's next step.
+    struct EditAfterRestore {
+        path: camino::Utf8PathBuf,
+        edit: &'static str,
+        nth: usize,
+        restores: AtomicUsize,
+    }
+
+    impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for EditAfterRestore {
+        fn on_event(
+            &self,
+            event: &tracing::Event<'_>,
+            _: tracing_subscriber::layer::Context<'_, S>,
+        ) {
+            struct Payload {
+                record: Option<serde_json::Value>,
+            }
+            impl tracing::field::Visit for Payload {
+                fn record_str(&mut self, field: &tracing::field::Field, value: &str) {
+                    if field.name() == "trace_event" {
+                        self.record = serde_json::from_str(value).ok();
+                    }
+                }
+
+                fn record_debug(&mut self, _: &tracing::field::Field, _: &dyn std::fmt::Debug) {}
+            }
+            let mut payload = Payload { record: None };
+            event.record(&mut payload);
+            let restored = payload.record.is_some_and(|record| {
+                record.pointer("/transition/kind") == Some(&serde_json::json!("rolled_back"))
+            });
+            if restored && self.restores.fetch_add(1, Ordering::SeqCst) + 1 == self.nth {
+                std::fs::write(&self.path, self.edit).expect("write the concurrent edit");
+            }
+        }
+    }
+
+    /// The restore that ends a recovery accepting nothing leaves the journal's preimage, which is
+    /// the state the apply returns: an edit made right after that restore is someone else's, so a
+    /// later restore refuses it as a conflict instead of writing over it.
+    #[tokio::test]
+    async fn an_edit_after_a_recovery_that_accepts_nothing_survives_a_later_restore()
+    -> eyre::Result<()> {
+        use tracing::instrument::WithSubscriber as _;
+        use tracing_subscriber::prelude::*;
+
+        let writer = MockWriter::new(|_| false);
+        let TempProject {
+            directory: _directory,
+            project,
+        } = temp_project();
+        let path = project.root.join("requirements.txt");
+        std::fs::write(&path, "original")?;
+        let plan = plan(&["a"]);
+        let mutation = PreparedMutation::prepare(&writer, &project, &plan).await?;
+        // The recovery restores before its one trial and again once that trial fails, which
+        // ends the recovery with nothing accepted.
+        let edit = EditAfterRestore {
+            path: path.clone(),
+            edit: "edited",
+            nth: 2,
+            restores: AtomicUsize::new(0),
+        };
+        let applied = apply_resilient_with_observer(&writer, &mutation, &(), &project.root)
+            .with_subscriber(tracing_subscriber::registry().with(edit))
+            .await
+            .map_err(ApplyFailure::into_core_error)?;
+        assert_eq!(applied.report.applied, []);
+
+        // The edit is not cooldown's, so the restore stops at it and leaves it byte for byte.
+        let restored = mutation.journal().restore_if_unchanged(&applied.expected);
+        std::assert_matches!(
+            &restored,
+            Err(CoreError::LockConflict(detail)) if detail.contains("changed independently")
+        );
+        assert_eq!(std::fs::read_to_string(&path)?, "edited");
+        Ok(())
     }
 
     /// Drive `writer` (pre-configured with one injected fault) through `apply_resilient` and assert

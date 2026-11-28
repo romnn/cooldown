@@ -13,12 +13,12 @@ use cooldown_core::{
     AdvisoryFetch, AdvisoryPolicy, AdvisorySource, AdvisorySourceId, ApplyReport, CandidateScope,
     Capabilities, Change, CoreError, DepScope, Dependency, Diagnostic, FetchContext,
     GeneratedMembers, GraphHoldEdge, GraphHoldKind, JudgedPin, LockStatus, LockVerifyReport,
-    LockedVersion, MajorKey, MemberRef, NativeAdmissionQuery, NativeAssessment, NativeEdit,
-    NativeGateQuery, NativeGateRefusal, NativePolicyLayer, PackageAdvisories, PackageId, Plan,
-    PolicyLayer, PolicyStack, PreparedMutation, Project, ProjectMarker, ProjectMutationJournal,
-    RawAdvisory, Release, ReleaseFetcher, ReleaseOrder, ReleaseQuality, ResolveInputs, SkipReason,
-    Skipped, TargetFallback, ToolId, ToolRead, ToolTermination, ToolWrite, UpdateKind,
-    VerifyReport, Version,
+    LockedVersion, MajorKey, MemberRef, MutationBaseline, NativeAdmissionQuery, NativeAssessment,
+    NativeEdit, NativeGateQuery, NativeGateRefusal, NativePolicyLayer, PackageAdvisories,
+    PackageId, Plan, PolicyLayer, PolicyStack, PreparedMutation, Project, ProjectMarker,
+    ProjectMutationJournal, RawAdvisory, Release, ReleaseFetcher, ReleaseOrder, ReleaseQuality,
+    ResolveInputs, SkipReason, Skipped, TargetFallback, ToolId, ToolRead, ToolTermination,
+    ToolWrite, UpdateKind, VerifyReport, Version,
 };
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
@@ -174,6 +174,9 @@ struct Script {
     failures: Vec<(&'static str, Failure)>,
     /// How many trials carrying a failing target resolve normally before its failure starts.
     failing_after: usize,
+    /// Whether the manifest is edited behind cooldown's back once a batch's journal is captured,
+    /// before the trial preserves it, so the apply then declines to run on it.
+    edit_at_prepare: bool,
 }
 
 /// How a trial carrying a scripted target fails.
@@ -370,6 +373,13 @@ impl FakeNode {
 
     /// Fails a trial planning a target scripted to fail, the way [`Failure`] describes.
     fn fail_as_scripted(&self, project: &Project, plan: &Plan) -> cooldown_core::Result<()> {
+        if self.script.edit_at_prepare
+            && std::fs::read_to_string(project.root.join(MANIFEST))? == EDITED_MANIFEST
+        {
+            return Err(CoreError::LockConflict(
+                "package.json was edited before the apply; left it untouched".to_string(),
+            ));
+        }
         // The trial log already holds this trial.
         let carried = |target: &str| {
             self.trials()
@@ -645,6 +655,19 @@ impl ToolWrite for FakeNode {
                 .chain(native),
             self.shared.iter().map(|shared| &shared.path),
         )
+    }
+
+    /// The run reads the baseline right after it captures the batch's journal, which makes this
+    /// the moment between that capture and the trial preserving it.
+    async fn mutation_baseline(
+        &self,
+        project: &Project,
+        _plan: &Plan,
+    ) -> cooldown_core::Result<MutationBaseline> {
+        if self.script.edit_at_prepare {
+            std::fs::write(project.root.join(MANIFEST), EDITED_MANIFEST)?;
+        }
+        Ok(MutationBaseline::default())
     }
 
     fn accepts_native_admissions(&self, _project: &Project) -> bool {
@@ -2855,6 +2878,40 @@ async fn a_backstop_restore_never_writes_over_an_edit_made_during_it() -> eyre::
         fixture.fake.events(),
         ["backstop", "apply", "assess", "backstop"]
     );
+    assert_eq!(
+        std::fs::read_to_string(fixture.project.root.join(MANIFEST))?,
+        EDITED_MANIFEST
+    );
+    assert!(
+        outcome
+            .errors
+            .iter()
+            .chain(outcome.items.iter().filter_map(|item| item.error.as_ref()))
+            .any(|error| error.message.contains("changed independently")),
+        "{:?}",
+        outcome.errors
+    );
+    Ok(())
+}
+
+/// A manifest edited after a batch's journal was captured, before the trial preserved it, is
+/// someone else's: the apply declines to run on it, and the trial's rollback refuses to restore
+/// over it rather than adopting it as the trial's own.
+#[tokio::test]
+async fn a_trial_rollback_never_writes_over_an_edit_made_before_it_preserved_the_batch()
+-> eyre::Result<()> {
+    let fake = FakeNode::new(
+        TargetFallback::None,
+        Script {
+            edit_at_prepare: true,
+            ..Script::default()
+        },
+    )
+    .with_releases("alpha", &[("1.0.0", false), ("1.1.0", false)]);
+    let fixture = fixture(fake, &[("alpha", "1.0.0")])?;
+
+    let outcome = fixture.workspace.upgrade(&RunOpts::default()).await;
+
     assert_eq!(
         std::fs::read_to_string(fixture.project.root.join(MANIFEST))?,
         EDITED_MANIFEST

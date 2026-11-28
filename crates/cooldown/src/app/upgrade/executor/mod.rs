@@ -398,7 +398,9 @@ enum TrialRollback {
 
 impl TrialRollback {
     fn preserve(&mut self, journal: &ProjectMutationJournal) -> cooldown_core::Result<()> {
-        let state = journal.capture_state()?;
+        // The journal's preimage is what cooldown owns, while the disk may already hold an edit
+        // made since the journal was captured, which a rollback must refuse rather than adopt.
+        let state = journal.state_for(journal)?;
         match self {
             TrialRollback::Captured {
                 journal: rollback,
