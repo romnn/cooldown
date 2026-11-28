@@ -209,6 +209,11 @@ impl DirFilter {
         let selected = self.selected.as_deref();
         // The spine is the selection and every ancestor the walk must enter to reach it.
         let on_spine = selected.is_some_and(|selected| selected.starts_with(rel));
+        // A package manager's fetched or built tree is never a project, gitignored or not, and a
+        // selection inside one is refused before the walk starts.
+        if is_managed_tree(path) {
+            return false;
+        }
         // Dot-directories (`.git`, `.venv`) are never scanned unless the invocation named one, or
         // a path through one, or `include-hidden` matches this very directory.
         if is_hidden(path) && !on_spine && !self.includes_hidden(rel) {
@@ -461,6 +466,47 @@ fn present_markers<'a>(dir: &Utf8Path, markers: &BTreeSet<&'a str>) -> BTreeSet<
         .collect()
 }
 
+/// Whether `dir` is a tree a package manager fetches dependencies or builds into, whose copies of
+/// other projects' manifests and locks are never the user's own projects.
+///
+/// Each rule needs the evidence that the tool owns the directory, such as the `mix.exs` beside
+/// Mix's `deps`, so an authored directory of the same name is still scanned.
+/// A relocated tree (a custom Mix `deps_path`, `CARGO_TARGET_DIR`) is not recognized.
+pub(crate) fn is_managed_tree(dir: &Utf8Path) -> bool {
+    let (Some(name), Some(parent)) = (dir.file_name(), dir.parent()) else {
+        return false;
+    };
+    let beside = |manifests: &[&str]| {
+        manifests
+            .iter()
+            .any(|manifest| parent.join(manifest).is_file())
+    };
+    // Whether `dir` sits in a `holder` directory beside one of `manifests`.
+    let held = |holder: &str, manifests: &[&str]| {
+        parent.file_name() == Some(holder)
+            && parent.parent().is_some_and(|owner| {
+                manifests
+                    .iter()
+                    .any(|manifest| owner.join(manifest).is_file())
+            })
+    };
+    match name {
+        "node_modules" => true,
+        // Mix fetches into `deps` and builds into `_build`, an umbrella's included.
+        "deps" | "_build" => beside(&["mix.exs"]),
+        // `go mod vendor` and `go work vendor` record what they copied in `modules.txt`.
+        "vendor" => dir.join("modules.txt").is_file(),
+        // `cargo package` unpacks each crate it packages, manifest and lock included.
+        "package" => held("target", &["Cargo.toml"]),
+        // A Maven build can unpack dependencies, `pom.xml` and all, under `target/dependency`.
+        "dependency" => held("target", &["pom.xml"]),
+        // Bundler installs gems into `vendor/bundle` and caches them, Git sources included, in
+        // `vendor/cache`; a gem can ship its own `Gemfile.lock`.
+        "bundle" | "cache" => held("vendor", &["Gemfile", "gems.rb"]),
+        _ => false,
+    }
+}
+
 /// Whether `path` (a directory) is excluded, matching its path relative to `root` against the
 /// folder globset.
 /// Matching the relative path (rather than the bare name) is what lets a leading
@@ -655,6 +701,62 @@ mod tests {
 
         assert_eq!(found.primary, vec![root.clone()]);
         assert_eq!(found.nested, vec![root.join("incubator")]);
+        Ok(())
+    }
+
+    /// A tree a package manager fetches or builds into is pruned whether or not anything ignores
+    /// it, while an authored directory of the same name, lacking the tool's evidence, is scanned.
+    #[test]
+    fn managed_trees_are_pruned_without_gitignore() -> eyre::Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let root = Utf8PathBuf::from_path_buf(tmp.path().to_path_buf())
+            .map_err(|path| eyre::eyre!("temporary path is not UTF-8: {}", path.display()))?;
+        for file in [
+            "mix.exs",
+            "deps/nimble_options/mix.lock",
+            "_build/dev/lib/x/mix.lock",
+            "node_modules/left-pad/mix.lock",
+            "Cargo.toml",
+            "target/package/demo/mix.lock",
+            "target/service/mix.lock",
+            "java/pom.xml",
+            "java/target/dependency/x/mix.lock",
+            "vendor/modules.txt",
+            "vendor/github.com/x/mix.lock",
+            "ruby/Gemfile",
+            "ruby/vendor/bundle/gems/rake/mix.lock",
+            "ruby/vendor/cache/rack/mix.lock",
+            "ruby/vendor/tools/mix.lock",
+            "elixir/deps/mix.lock",
+        ] {
+            touch(&root.join(file));
+        }
+        let mix = ProjectMarker {
+            marker: "mix.lock",
+            manifest: "mix.exs",
+            alternate_manifests: &[],
+            workspace_root: false,
+        };
+
+        let found = find_project_marker_dirs_batch(
+            &root,
+            &[mix],
+            WalkPolicy {
+                respect_gitignore: false,
+                exclude: &[],
+                include_hidden: &[],
+                selected: None,
+            },
+        )?;
+
+        assert_eq!(
+            found[0].primary,
+            vec![
+                root.join("elixir/deps"),
+                root.join("ruby/vendor/tools"),
+                root.join("target/service"),
+            ]
+        );
         Ok(())
     }
 

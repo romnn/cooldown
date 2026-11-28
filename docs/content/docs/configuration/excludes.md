@@ -22,6 +22,18 @@ exclude-folders = ["e2e"]           # per-ecosystem folder excludes
 exclude-packages = ["@scope/*"]     # package-name format differs per ecosystem
 ```
 
+## Package-manager trees
+
+Detection never enters a directory a package manager fetches dependencies or builds into, whether or not anything ignores it, since the manifests and locks of the projects copied there are not yours to check or upgrade:
+
+- `node_modules/`
+- Mix's `deps/` and `_build/` beside a `mix.exs`
+- the crates `cargo package` unpacks into `target/package/`, and the dependencies a Maven build unpacks into `target/dependency/`
+- a Go `vendor/` holding `modules.txt`
+- Bundler's `vendor/bundle/` and `vendor/cache/` beside a `Gemfile` or `gems.rb`
+
+A relocated or linked tree, such as a custom Mix `deps_path`, `CARGO_TARGET_DIR` or a `deps` that links elsewhere, is recognized only where it sits on disk; list it in `exclude-folders`. Running a project command, such as `check` or `upgrade`, from inside one of the trees listed here is a usage error; a directory `exclude-folders` lists is only pruned from the walk, so naming it with `-C` still scans it.
+
 ## `exclude-folders`
 
 Prunes directories from project detection (in addition to `.gitignore`), and also drops a dependency whose declaring workspace members all sit under an excluded path — handy when one root lockfile covers a whole monorepo.
