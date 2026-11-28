@@ -3,8 +3,8 @@
 ## Unreleased
 
 - **A project file edited while `upgrade` or `fix` runs is no longer overwritten by a recovery
-  that accepts no change, a trial's rollback, or a Yarn Berry landing's lock write.** Each stops
-  with a lock conflict and leaves the edit as it is.
+  that accepts no change, by a trial's rollback when the edit landed as the trial began, or by a
+  Yarn Berry landing's lock write.** Each stops with a lock conflict and leaves the edit as it is.
 - **Project detection never enters a package manager's fetched or built tree, gitignored or not**,
   such as Mix's `deps/` and `_build/`, `node_modules/`, a Go `vendor/` or Bundler's
   `vendor/bundle/`, so `upgrade` no longer rewrites a fetched dependency's own lock. Running a
