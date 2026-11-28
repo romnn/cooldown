@@ -398,7 +398,9 @@ enum TrialRollback {
 
 impl TrialRollback {
     fn preserve(&mut self, journal: &ProjectMutationJournal) -> cooldown_core::Result<()> {
-        let state = journal.capture_state()?;
+        // The journal's preimage is what cooldown owns, while the disk may already hold an edit
+        // made since the journal was captured, which a rollback must refuse rather than adopt.
+        let state = journal.state_for(journal)?;
         match self {
             TrialRollback::Captured {
                 journal: rollback,
@@ -1062,6 +1064,9 @@ impl<'a, 'b> ProjectUpgradeExecutor<'a, 'b> {
         {
             return Ok(());
         }
+        // The probe runs the native tool in the project before any adapter dispatch revalidates
+        // it, so a checkout replaced since the journal was captured must stop it here.
+        journal.validate_project(&project.root)?;
         self.ctx
             .progress
             .phase("verifying the starting lock against the native release-age policy");

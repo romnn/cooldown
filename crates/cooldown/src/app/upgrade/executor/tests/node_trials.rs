@@ -174,6 +174,9 @@ struct Script {
     failures: Vec<(&'static str, Failure)>,
     /// How many trials carrying a failing target resolve normally before its failure starts.
     failing_after: usize,
+    /// Whether the manifest is edited behind cooldown's back once a batch's journal is captured,
+    /// before the trial preserves it, so the apply then declines to run on it.
+    edit_at_prepare: bool,
 }
 
 /// How a trial carrying a scripted target fails.
@@ -370,6 +373,13 @@ impl FakeNode {
 
     /// Fails a trial planning a target scripted to fail, the way [`Failure`] describes.
     fn fail_as_scripted(&self, project: &Project, plan: &Plan) -> cooldown_core::Result<()> {
+        if self.script.edit_at_prepare
+            && std::fs::read_to_string(project.root.join(MANIFEST))? == EDITED_MANIFEST
+        {
+            return Err(CoreError::LockConflict(
+                "package.json was edited before the apply; left it untouched".to_string(),
+            ));
+        }
         // The trial log already holds this trial.
         let carried = |target: &str| {
             self.trials()
@@ -638,13 +648,17 @@ impl ToolWrite for FakeNode {
         _plan: &Plan,
     ) -> cooldown_core::Result<ProjectMutationJournal> {
         let native = self.native.as_ref().map(|_| Utf8Path::new(NATIVE));
-        ProjectMutationJournal::capture_with_external(
+        let journal = ProjectMutationJournal::capture_with_external(
             &project.root,
             [Utf8Path::new(LOCKFILE), Utf8Path::new(MANIFEST)]
                 .into_iter()
                 .chain(native),
             self.shared.iter().map(|shared| &shared.path),
-        )
+        )?;
+        if self.script.edit_at_prepare {
+            std::fs::write(project.root.join(MANIFEST), EDITED_MANIFEST)?;
+        }
+        Ok(journal)
     }
 
     fn accepts_native_admissions(&self, _project: &Project) -> bool {
@@ -2855,6 +2869,40 @@ async fn a_backstop_restore_never_writes_over_an_edit_made_during_it() -> eyre::
         fixture.fake.events(),
         ["backstop", "apply", "assess", "backstop"]
     );
+    assert_eq!(
+        std::fs::read_to_string(fixture.project.root.join(MANIFEST))?,
+        EDITED_MANIFEST
+    );
+    assert!(
+        outcome
+            .errors
+            .iter()
+            .chain(outcome.items.iter().filter_map(|item| item.error.as_ref()))
+            .any(|error| error.message.contains("changed independently")),
+        "{:?}",
+        outcome.errors
+    );
+    Ok(())
+}
+
+/// A manifest edited after a batch's journal was captured, before the trial preserved it, is
+/// someone else's: the apply declines to run on it, and the trial's rollback refuses to restore
+/// over it rather than adopting it as the trial's own.
+#[tokio::test]
+async fn a_trial_rollback_never_writes_over_an_edit_made_before_it_preserved_the_batch()
+-> eyre::Result<()> {
+    let fake = FakeNode::new(
+        TargetFallback::None,
+        Script {
+            edit_at_prepare: true,
+            ..Script::default()
+        },
+    )
+    .with_releases("alpha", &[("1.0.0", false), ("1.1.0", false)]);
+    let fixture = fixture(fake, &[("alpha", "1.0.0")])?;
+
+    let outcome = fixture.workspace.upgrade(&RunOpts::default()).await;
+
     assert_eq!(
         std::fs::read_to_string(fixture.project.root.join(MANIFEST))?,
         EDITED_MANIFEST

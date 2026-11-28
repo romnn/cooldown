@@ -351,14 +351,14 @@ impl CandidateRunner for Landing<'_> {
         }
     }
 
-    /// A landing that fails has written nothing, so its postimage is the `authorized` state
-    /// cooldown's own edits left: restoring it never reaches over a change someone else made to
-    /// the project meanwhile, which the restore then refuses as a conflict.
+    /// The landing publishes the lock through the `authorized` write set, which it leaves holding
+    /// exactly what the landing wrote, as its postimage: restoring it never reaches over a change
+    /// someone else made to the project meanwhile, which the restore then refuses as a conflict.
     async fn land(
         &self,
         project: &Project,
         change: &Change,
-        candidate_journal: &ProjectMutationJournal,
+        _candidate_journal: &ProjectMutationJournal,
         landing: &CandidateLanding,
         authorized: &ProjectMutationState,
     ) -> Result<OwnedStep> {
@@ -367,18 +367,17 @@ impl CandidateRunner for Landing<'_> {
                 "a Yarn Berry landing seeds its descriptors; it runs no other transaction".into(),
             ));
         }
-        match self.seed_target(project, change).await {
-            Ok(()) => OwnedStep::capture(Ok(()), candidate_journal),
-            Err(err) => Ok(OwnedStep {
-                result: Err(err),
-                postimage: authorized.clone(),
-            }),
-        }
+        let mut owned = authorized.clone();
+        let result = self.seed_target(project, change, &mut owned).await;
+        Ok(OwnedStep {
+            result,
+            postimage: owned,
+        })
     }
 }
 
 impl Landing<'_> {
-    /// Lands `change` in a copy of `project` and writes the copy's lock back.
+    /// Lands `change` in a copy of `project` and publishes the copy's lock through `owned`.
     ///
     /// # Errors
     ///
@@ -386,10 +385,16 @@ impl Landing<'_> {
     /// [`CoreError::UnacceptableResolve`] when Yarn does not prove the settled lock current or
     /// newly resolved a release under a scope gate below cooldown's window, each leaving the
     /// project untouched; [`CoreError::LockConflict`] when an input of the copy
-    /// changed in the project while the copy resolved; and [`CoreError::System`] or
+    /// changed in the project while the copy resolved, or a file of `owned` no longer holds what
+    /// it expects when the lock is published; and [`CoreError::System`] or
     /// [`CoreError::LockUnreadable`] when the project cannot be copied or the pinned lock cannot
     /// be seeded.
-    async fn seed_target(&self, project: &Project, change: &Change) -> Result<()> {
+    async fn seed_target(
+        &self,
+        project: &Project,
+        change: &Change,
+        owned: &mut ProjectMutationState,
+    ) -> Result<()> {
         let name = change.package.name.as_str();
         let to = change.to.as_str();
         let ranges = match declared_ranges(&project.root, change)? {
@@ -455,7 +460,7 @@ impl Landing<'_> {
                  so the lock was left as it is; re-run once they have settled"
             )));
         }
-        cooldown_core::fs::atomic_write(lock_path.as_std_path(), settled.as_bytes())
+        owned.write_owned(Utf8Path::new(LOCKFILE), settled.as_bytes())
     }
 
     /// Runs Yarn's lock-only install in `copy` under `overrides`.

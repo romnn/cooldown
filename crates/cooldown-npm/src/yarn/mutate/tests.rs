@@ -997,3 +997,42 @@ async fn a_hold_never_restores_over_a_concurrent_edit() -> eyre::Result<()> {
     assert_eq!(world.lock()?, replacement);
     Ok(())
 }
+
+/// A lock someone else edits after cooldown captured the state it authorized, but before the copy
+/// is made, passes the copy's input check, since the copy resolves the edited lock too, so only
+/// the publication can refuse it: the landing stops with a conflict and the edit stays.
+#[tokio::test]
+async fn a_landing_never_publishes_over_a_lock_edited_after_it_was_authorized() -> eyre::Result<()>
+{
+    let world = single_world()?;
+    let mutation = PreparedMutation::prepare(&world.tool, &world.project, &chalk_plan()).await?;
+    let authorized = mutation.journal().capture_state()?;
+    let edited = format!("{STARTING}\n# edited elsewhere\n");
+    write(&world.project.root.join("yarn.lock"), &edited)?;
+    let landing = super::Landing {
+        driver: &world.tool.driver,
+        context: world.tool.verify_context(),
+        settings: super::Settings {
+            gate: None,
+            isolate_global: false,
+        },
+    };
+
+    let step = landing
+        .land(
+            &world.project,
+            &chalk_change(),
+            mutation.journal(),
+            &CandidateLanding::Seeded,
+            &authorized,
+        )
+        .await?;
+
+    assert!(
+        matches!(&step.result, Err(CoreError::LockConflict(detail)) if detail.contains("changed independently")),
+        "{:?}",
+        step.result
+    );
+    assert_eq!(world.lock()?, edited);
+    Ok(())
+}
