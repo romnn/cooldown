@@ -2,11 +2,10 @@
 
 ## Unreleased
 
-- **Maven and Gradle read every version of an artifact, with its publish time, from Central's
-  current search index.** An artifact with more than 200 versions no longer loses the publish
-  times of its older ones, a release from the last months is no longer missing, and an empty
-  search reply is retried instead of failing the run. The lookups use new URLs, so run once online
-  before relying on `--offline`.
+- **Maven and Gradle read every version of an artifact from Central's search, not only the newest
+  200, and retry an empty search reply instead of failing the run.** A version's own publish time
+  is looked up on its own. These lookups use new URLs, so run once online before relying on
+  `--offline`.
 - **Bundler `outdated`, `upgrade` and `fix` honour the `Gemfile`'s exact pins and upper bounds.**
   A gem pinned `= 1.2.3` is reported `pin_held`, and one bounded `~> 1.8.0` moves to its newest
   matured 1.8.x instead of being held for a newer release outside the bound. Closes #207.

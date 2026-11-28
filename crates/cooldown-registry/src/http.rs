@@ -914,6 +914,28 @@ mod tests {
         assert_eq!(cached.body, "{}");
     }
 
+    /// A server that keeps answering a document with a blank body never replaces the good copy
+    /// already cached, which serves as the stale fallback instead.
+    #[tokio::test]
+    async fn a_persistently_blank_document_keeps_the_cached_copy() {
+        let (base, hits) = serve(Duration::ZERO, |_, _| ok("")).await;
+        let dir = tempfile::tempdir().expect("tempdir");
+        let url = format!("{base}/doc");
+        write_entry(dir.path(), &cache_entry(&url)).expect("cache entry");
+        let http = SharedHttp::new(dir.path(), HttpOptions::default()).expect("shared http");
+
+        let response = http
+            .get_document(&url, Duration::ZERO)
+            .await
+            .expect("stale fallback");
+
+        assert!(response.stale, "{response:?}");
+        assert_eq!(response.body, "cached");
+        assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 2);
+        let cached = read_entry(dir.path(), &url).expect("cached entry");
+        assert_eq!(cached.body, "cached");
+    }
+
     /// Serves each request on a loopback port with the raw HTTP response `reply` builds, after
     /// `delay`, and counts the requests it receives.
     ///
