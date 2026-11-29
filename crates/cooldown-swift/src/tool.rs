@@ -201,19 +201,10 @@ impl ToolRead for SwiftTool {
                     .to_owned(),
             ));
         }
-        let temp = Utf8PathBuf::from_path_buf(std::env::temp_dir()).map_err(|path| {
-            CoreError::PathEncoding(format!("{} is not valid UTF-8", path.display()))
-        })?;
-        let Some(temp) = outside_project(&root, &temp) else {
-            return Ok(unknown(format!(
-                "the temporary directory {temp} leads into the project"
-            )));
+        let (_scratch, scratch_path) = match private_scratch(&root)? {
+            Ok(scratch) => scratch,
+            Err(reason) => return Ok(unknown(reason)),
         };
-        let scratch = tempfile::tempdir_in(&temp)?;
-        let scratch_path =
-            Utf8PathBuf::from_path_buf(scratch.path().to_path_buf()).map_err(|path| {
-                CoreError::PathEncoding(format!("{} is not valid UTF-8", path.display()))
-            })?;
         let build = scratch_path.join("build");
         let cache = scratch_path.join("cache");
         let security = scratch_path.join("security");
@@ -250,6 +241,15 @@ impl ToolRead for SwiftTool {
                 &env,
             )
             .await?;
+        // cooldown evaluates, or waives, the pin file it reads after this, which must be the one
+        // Swift judged.
+        let judged = |report: LockVerifyReport| {
+            if std::fs::read(&lock_path).ok().as_ref() == Some(&lock) {
+                report
+            } else {
+                unknown("Package.resolved changed while Swift checked it".to_owned())
+            }
+        };
         if output.status.success() {
             // The forced resolve accepts a pin the manifest no longer reaches, which cooldown
             // would still evaluate, so the pins must be exactly what Swift resolved.
@@ -262,17 +262,10 @@ impl ToolRead for SwiftTool {
             if let Some(reason) = unreached_pin(&self.swift, &root, &show, &env, &lock).await? {
                 return Ok(unknown(reason));
             }
-            // cooldown evaluates the pin file it reads after this, which must be the one Swift
-            // judged.
-            if std::fs::read(&lock_path).ok().as_ref() != Some(&lock) {
-                return Ok(unknown(
-                    "Package.resolved changed while Swift checked it".to_owned(),
-                ));
-            }
-            return Ok(LockVerifyReport {
+            return Ok(judged(LockVerifyReport {
                 status: LockStatus::Current,
                 detail: "Package.resolved is current".to_owned(),
-            });
+            }));
         }
         let stale = format!("error: an out-of-date resolved file was detected at {lock_path},");
         if output.status.code() == Some(1)
@@ -280,17 +273,38 @@ impl ToolRead for SwiftTool {
                 .lines()
                 .any(|line| line.starts_with(&stale))
         {
-            return Ok(LockVerifyReport {
+            return Ok(judged(LockVerifyReport {
                 status: LockStatus::Stale,
                 detail: format!(
                     "Package.resolved is stale in {}: Swift refuses it as out of date",
                     project.root
                 ),
-            });
+            }));
         }
         // Any other end, such as a repository out of reach, leaves the pins unjudged.
         Ok(unknown(failure_detail(&output)))
     }
+}
+
+/// A fresh scratch directory in a temporary directory outside the package at `root`, with its
+/// path, or why the temporary directory cannot hold one.
+fn private_scratch(
+    root: &Utf8Path,
+) -> Result<std::result::Result<(tempfile::TempDir, Utf8PathBuf), String>> {
+    let utf8 = |path: std::path::PathBuf| {
+        Utf8PathBuf::from_path_buf(path).map_err(|path| {
+            CoreError::PathEncoding(format!("{} is not valid UTF-8", path.display()))
+        })
+    };
+    let temp = utf8(std::env::temp_dir())?;
+    let Some(temp) = outside_project(root, &temp) else {
+        return Ok(Err(format!(
+            "the temporary directory {temp} leads into the project"
+        )));
+    };
+    let scratch = tempfile::tempdir_in(&temp)?;
+    let path = utf8(scratch.path().to_path_buf())?;
+    Ok(Ok((scratch, path)))
 }
 
 /// Why Swift's check of the package at `root` could not stand for the pin file `lock` cooldown
