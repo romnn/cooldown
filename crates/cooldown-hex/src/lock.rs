@@ -121,29 +121,24 @@ fn unquote(element: &str) -> Option<&str> {
     element.strip_prefix('"')?.strip_suffix('"')
 }
 
-/// One exact dependency edge of a `mix.lock` entry: the entry's release requires its
-/// dependency at exactly `version`, which caps that dependency there.
+/// One dependency edge of a `mix.lock` entry: the entry's release requires `dependency`.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ExactEdge {
+pub(crate) struct LockEdge {
     /// The app name of the entry that requires the dependency.
     pub requirer: String,
     /// The version the lock holds of the requirer.
     pub requirer_version: String,
-    /// The requirement as the lock records it, such as `== 1.1.2` or `1.1.2`.
+    /// The app name of the required dependency.
+    pub dependency: String,
+    /// The requirement as the lock records it, such as `~> 1.0` or a bare `1.1.2`.
     pub requirement: String,
-    /// The one version the requirement admits.
-    pub version: String,
 }
 
-/// Every exact dependency edge of `mix.lock`, keyed by the dependency's app name.
+/// Every dependency edge of the Hex entries of `mix.lock`.
 ///
-/// Each Hex entry lists its release's requirements, `[{:dep, "requirement", [hex: :dep, …]}, …]`,
-/// and Hex resolves one version per app, so an exact requirement caps the dependency at the
-/// version it names.
-/// A range or a compound requirement caps nothing.
-#[must_use]
-pub fn exact_edges(content: &str) -> HashMap<String, Vec<ExactEdge>> {
-    let mut edges: HashMap<String, Vec<ExactEdge>> = HashMap::new();
+/// Each Hex entry lists its release's requirements, `[{:dep, "requirement", [hex: :dep, …]}, …]`.
+pub(crate) fn lock_edges(content: &str) -> Vec<LockEdge> {
+    let mut edges = Vec::new();
     for line in content.lines() {
         let Some((requirer, rest)) = line
             .trim()
@@ -170,16 +165,13 @@ pub fn exact_edges(content: &str) -> HashMap<String, Vec<ExactEdge>> {
             let [name, requirement, ..] = parts.as_slice() else {
                 continue;
             };
-            let (Some(name), Some(requirement)) = (name.strip_prefix(':'), unquote(requirement))
-            else {
-                continue;
-            };
-            if let Some(version) = exact_requirement(requirement) {
-                edges.entry(name.to_owned()).or_default().push(ExactEdge {
+            if let (Some(name), Some(requirement)) = (name.strip_prefix(':'), unquote(requirement))
+            {
+                edges.push(LockEdge {
                     requirer: requirer.to_owned(),
                     requirer_version: requirer_version.to_owned(),
+                    dependency: name.to_owned(),
                     requirement: requirement.to_owned(),
-                    version: version.to_owned(),
                 });
             }
         }
@@ -187,39 +179,36 @@ pub fn exact_edges(content: &str) -> HashMap<String, Vec<ExactEdge>> {
     edges
 }
 
-/// The version from a lone exact Hex requirement, `== X` or a bare `X`, or `None` for a range
-/// (`~> 1.0`, `>= 1`), a compound requirement (`>= 1 and < 2`, `1 or 2`), or a wildcard.
-fn exact_requirement(requirement: &str) -> Option<&str> {
-    let requirement = requirement.trim();
-    if requirement.contains(" and ") || requirement.contains(" or ") || requirement.contains(',') {
-        return None;
-    }
-    let version = requirement
-        .strip_prefix("==")
-        .map_or(requirement, str::trim);
-    crate::version::parse(version).is_some().then_some(version)
+/// One dependency `mix.exs` declares.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct Declared {
+    /// The requirement, when the declaration spells it as a string literal.
+    pub requirement: Option<String>,
+    /// The declaration sets `override: true`, so Hex ignores every other requirement on the app.
+    pub overrides: bool,
 }
 
-/// The dependencies `mix.exs` declares in its `deps` function, each with its requirement when the
-/// declaration spells it as a string literal, `{:name, "~> 1.1", …}`.
+/// The dependencies `mix.exs` declares in its `deps` function.
 ///
-/// Each declaration is a tuple of the literal list the function returns; a comment is no
-/// declaration, and an app declared twice has no single requirement.
-/// A requirement that is not a literal, such as a `path:` or `git:` source or a module attribute,
-/// is `None`.
-#[must_use]
-pub fn direct_requirements(manifest: &str) -> HashMap<String, Option<String>> {
-    let mut out: HashMap<String, Option<String>> = HashMap::new();
+/// Every `{:name, …}` tuple in the function names one, a comment none.
+/// The function's requirements and overrides are read only when it returns one literal list,
+/// since anything else, such as a list chosen by `Mix.env()`, may return other declarations than
+/// the ones written first; an app declared twice has no single requirement.
+pub(crate) fn direct_requirements(manifest: &str) -> HashMap<String, Declared> {
     let Some(block) = deps_block(manifest) else {
-        return out;
+        return HashMap::new();
     };
     let code = without_comments(block);
-    let Some(list) = code
-        .find('[')
-        .and_then(|start| list_elements(&code[start..]))
-    else {
-        return out;
+    let names = declared_names(&code);
+    // The function's body follows its `deps do` line.
+    let body = code.split_once('\n').map_or("", |(_, body)| body).trim();
+    let Some(list) = whole_list(body) else {
+        return names
+            .into_iter()
+            .map(|name| (name, Declared::default()))
+            .collect();
     };
+    let mut out: HashMap<String, Declared> = HashMap::new();
     for declaration in list {
         let Some(parts) = tuple_elements(declaration) else {
             continue;
@@ -227,15 +216,74 @@ pub fn direct_requirements(manifest: &str) -> HashMap<String, Option<String>> {
         let Some(app) = parts.first().and_then(|name| name.strip_prefix(':')) else {
             continue;
         };
-        let requirement = parts
-            .get(1)
-            .and_then(|requirement| unquote(requirement))
-            .map(str::to_owned);
+        let declared = Declared {
+            requirement: parts
+                .get(1)
+                .and_then(|requirement| unquote(requirement))
+                .map(str::to_owned),
+            overrides: parts.iter().any(|part| *part == "override: true"),
+        };
         out.entry(app.to_owned())
-            .and_modify(|seen| *seen = None)
-            .or_insert(requirement);
+            .and_modify(|seen| seen.requirement = None)
+            .or_insert(declared);
+    }
+    for name in names {
+        out.entry(name).or_default();
     }
     out
+}
+
+/// Every app a `{:name, …}` tuple in `code` names.
+fn declared_names(code: &str) -> Vec<String> {
+    code.split("{:")
+        .skip(1)
+        .map(|rest| {
+            rest.chars()
+                .take_while(|c| c.is_alphanumeric() || *c == '_')
+                .collect::<String>()
+        })
+        .filter(|name| !name.is_empty())
+        .collect()
+}
+
+/// The elements of `body` when it is one list literal and nothing else.
+fn whole_list(body: &str) -> Option<Vec<&str>> {
+    let end = closing(body, '[', ']')?;
+    body[end + 1..]
+        .trim()
+        .is_empty()
+        .then(|| list_elements(body))
+        .flatten()
+}
+
+/// The byte index of the `close` that ends the `open`…`close` collection `text` opens with.
+fn closing(text: &str, open: char, close: char) -> Option<usize> {
+    if !text.starts_with(open) {
+        return None;
+    }
+    let mut depth = 0_usize;
+    let mut in_string = false;
+    let mut escaped = false;
+    for (index, character) in text.char_indices() {
+        if in_string {
+            match character {
+                _ if escaped => escaped = false,
+                '\\' => escaped = true,
+                '"' => in_string = false,
+                _ => {}
+            }
+        } else if character == '"' {
+            in_string = true;
+        } else if character == open {
+            depth += 1;
+        } else if character == close {
+            depth = depth.checked_sub(1)?;
+            if depth == 0 {
+                return Some(index);
+            }
+        }
+    }
+    None
 }
 
 /// `code` with every `#` comment removed, a `#` inside a string kept.
@@ -337,15 +385,21 @@ mod tests {
         assert_eq!(hexpm, ["parsec", "plug"]);
     }
 
+    fn requirement(direct: &HashMap<String, Declared>, app: &str) -> Option<String> {
+        direct
+            .get(app)
+            .and_then(|declared| declared.requirement.clone())
+    }
+
     #[test]
     fn direct_reads_deps_function() {
         let direct = direct_requirements(MIX_EXS);
-        assert_eq!(direct.get("jason"), Some(&Some("~> 1.4".to_owned())));
-        assert_eq!(direct.get("plug"), Some(&Some("~> 1.14".to_owned())));
+        assert_eq!(requirement(&direct, "jason").as_deref(), Some("~> 1.4"));
+        assert_eq!(requirement(&direct, "plug").as_deref(), Some("~> 1.14"));
         assert!(!direct.contains_key("mime")); // only inside the lock as a transitive
     }
 
-    /// Only the declarations of the list `deps` returns count, each with its literal requirement:
+    /// A function returning one literal list gives each declaration's requirement and override:
     /// a commented-out tuple is none, a multiline one is read whole, a non-literal requirement
     /// is none, and an app declared twice has no single requirement.
     #[test]
@@ -364,6 +418,7 @@ mod tests {
                    "1.4.1",
                    only: :test},
                   {:local, path: "../local"},
+                  {:child, "~> 1.1", override: true},
                   {:twice, "~> 1.0"},
                   {:twice, "~> 2.0", only: :dev}
                 ]
@@ -371,49 +426,63 @@ mod tests {
             end
         "#};
         let direct = direct_requirements(manifest);
-        assert_eq!(direct.get("makeup"), Some(&Some("~> 1.0".to_owned())));
-        assert_eq!(direct.get("jason"), Some(&Some("1.4.1".to_owned())));
-        assert_eq!(direct.get("local"), Some(&None));
-        assert_eq!(direct.get("twice"), Some(&None));
-        assert_eq!(direct.len(), 4);
+        assert_eq!(requirement(&direct, "makeup").as_deref(), Some("~> 1.0"));
+        assert_eq!(requirement(&direct, "jason").as_deref(), Some("1.4.1"));
+        assert_eq!(requirement(&direct, "local"), None);
+        assert_eq!(requirement(&direct, "twice"), None);
+        assert!(
+            direct
+                .get("child")
+                .is_some_and(|declared| declared.overrides)
+        );
+        assert!(
+            !direct
+                .get("makeup")
+                .is_some_and(|declared| declared.overrides)
+        );
+        assert_eq!(direct.len(), 5);
     }
 
-    /// Each exact edge, `== X` or a bare `X`, names its requirer and the version the lock holds of
-    /// it; a range or a compound requirement is no edge.
+    /// A function that does not return one literal list still names every app it declares, but
+    /// gives none a requirement, since the list it returns may hold other declarations.
     #[test]
-    fn exact_edges_name_their_requirer() {
-        let lock = "%{\n  \"app\": {:hex, :app, \"1.0.0\", \"h1\", [:mix], [{:protobuf, \"== 6.33.5\", [hex: :protobuf]}, {:mime, \"~> 1.0\", [hex: :mime]}, {:makeup, \"1.1.2\", [hex: :makeup, repo: \"hexpm\", optional: false]}], \"hexpm\", \"h2\"},\n  \"plug\": {:hex, :plug, \"1.14.0\", \"g\", [:mix], [{:cowboy, \">= 2.7 and < 3.0\", [hex: :cowboy]}], \"hexpm\", \"j\"},\n}\n";
-        let edges = exact_edges(lock);
-        let edge = |name: &str| edges.get(name).map(Vec::as_slice);
+    fn a_computed_deps_list_names_its_apps_without_requirements() {
+        let manifest = indoc! {r#"
+            defmodule Demo.MixProject do
+              use Mix.Project
+              defp deps do
+                [{:a, "~> 1.0"}] ++ [{:b, "1.0.0"}]
+              end
+            end
+        "#};
+        let direct = direct_requirements(manifest);
+        assert_eq!(direct.len(), 2);
+        assert_eq!(requirement(&direct, "a"), None);
+        assert_eq!(requirement(&direct, "b"), None);
+    }
+
+    /// Every edge of a Hex entry names its requirer, the version the lock holds of it, and the
+    /// requirement as recorded.
+    #[test]
+    fn lock_edges_name_their_requirer() {
+        let lock = "%{\n  \"app\": {:hex, :app, \"1.0.0\", \"h1\", [:mix], [{:protobuf, \"== 6.33.5\", [hex: :protobuf]}, {:makeup, \"1.1.2\", [hex: :makeup, repo: \"hexpm\", optional: false]}], \"hexpm\", \"h2\"},\n  \"leaf\": {:hex, :leaf, \"0.1.0\", \"g\", [:mix], [], \"hexpm\", \"j\"},\n}\n";
+        let edges = lock_edges(lock);
         assert_eq!(
-            edge("protobuf"),
-            Some(
-                [ExactEdge {
+            edges,
+            [
+                LockEdge {
                     requirer: "app".to_owned(),
                     requirer_version: "1.0.0".to_owned(),
+                    dependency: "protobuf".to_owned(),
                     requirement: "== 6.33.5".to_owned(),
-                    version: "6.33.5".to_owned(),
-                }]
-                .as_slice()
-            )
+                },
+                LockEdge {
+                    requirer: "app".to_owned(),
+                    requirer_version: "1.0.0".to_owned(),
+                    dependency: "makeup".to_owned(),
+                    requirement: "1.1.2".to_owned(),
+                },
+            ]
         );
-        assert_eq!(
-            edge("makeup").map(|edges| edges[0].version.as_str()),
-            Some("1.1.2")
-        );
-        assert_eq!(edge("mime"), None); // `~> 1.0` is a range
-        assert_eq!(edge("cowboy"), None); // compound requirement
-        assert_eq!(edges.len(), 2);
-    }
-
-    #[test]
-    fn exact_requirement_recognises_a_lone_exact_version() {
-        assert_eq!(exact_requirement("== 6.33.5"), Some("6.33.5"));
-        assert_eq!(exact_requirement("==6.33.5"), Some("6.33.5"));
-        assert_eq!(exact_requirement("6.33.5"), Some("6.33.5"));
-        assert_eq!(exact_requirement("~> 1.0"), None);
-        assert_eq!(exact_requirement(">= 1.0"), None);
-        assert_eq!(exact_requirement(">= 1.0 and < 2.0"), None);
-        assert_eq!(exact_requirement("1.0.0 or 1.0.1"), None);
     }
 }

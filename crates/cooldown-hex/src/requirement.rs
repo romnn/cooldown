@@ -63,12 +63,26 @@ impl Requirement {
         })
     }
 
+    /// The one version the requirement admits, when it is a lone exact version.
+    pub(crate) fn exact(&self) -> Option<&Version> {
+        match self.clauses.as_slice() {
+            [clause] => match clause.as_slice() {
+                [
+                    Comparison {
+                        op: Op::Eq,
+                        version,
+                    },
+                ] => Some(version),
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+
     /// Whether the requirement is one exact version, the `locked` one.
     pub(crate) fn pins(&self, locked: &Version) -> bool {
-        matches!(self.clauses.as_slice(), [clause] if matches!(
-            clause.as_slice(),
-            [Comparison { op: Op::Eq, version }] if version.cmp_precedence(locked).is_eq()
-        ))
+        self.exact()
+            .is_some_and(|version| version.cmp_precedence(locked).is_eq())
     }
 }
 
@@ -103,9 +117,11 @@ fn pessimistic(version: &str) -> Option<Vec<Comparison>> {
             let ceiling = Version::parse(&format!("{}.{}.0-0", floor.major, floor.minor + 1));
             (floor, ceiling.ok()?)
         }
-        // `~> 2.0` names no patch, which a full version needs.
+        // `~> 2.0` names no patch, which a full version needs before any prerelease or build.
         Err(_) => {
-            let floor = Version::parse(&format!("{version}.0")).ok()?;
+            let split = version.find(['-', '+']).unwrap_or(version.len());
+            let (release, suffix) = version.split_at(split);
+            let floor = Version::parse(&format!("{release}.0{suffix}")).ok()?;
             let ceiling = Version::parse(&format!("{}.0.0-0", floor.major + 1)).ok()?;
             (floor, ceiling)
         }
@@ -145,6 +161,8 @@ mod tests {
         assert!(!matches("~> 2.0.1-rc.1", "2.0.0"));
         assert!(matches("~> 2.0.1-rc.1", "2.0.1-rc.2"));
         assert!(matches("< 2.1.0", "2.1.0-rc.1"));
+        assert!(matches("~> 2.0-rc.1", "2.0.0-rc.3"));
+        assert!(!matches("~> 2.0-rc.1", "2.0.0-beta.1"));
     }
 
     /// `or` admits either clause, `and` needs both, and a bare version is exact.

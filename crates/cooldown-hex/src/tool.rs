@@ -663,7 +663,8 @@ impl ToolRead for HexTool {
         let content = std::fs::read_to_string(project.root.join("mix.lock"))?;
         let manifest = std::fs::read_to_string(&project.manifest).unwrap_or_default();
         let requirements = lock::direct_requirements(&manifest);
-        let edges = lock::exact_edges(&content);
+        let edges = lock::lock_edges(&content);
+        let reachable = reachable(requirements.keys(), &edges);
 
         let mut deps = Vec::new();
         for (app, entry) in lock::parse(&content) {
@@ -674,23 +675,31 @@ impl ToolRead for HexTool {
             let Some(pin) = entry.filter(HexPin::is_hexpm) else {
                 continue;
             };
-            let is_direct = requirements.contains_key(&app);
+            let declaration = requirements.get(&app);
+            let is_direct = declaration.is_some();
             if scope == DepScope::Direct && !is_direct {
                 continue;
             }
-            let declared =
-                DeclaredConstraint::of(requirements.get(&app).cloned().flatten(), &pin.version);
-            // A requirer pinning this dep exactly at its locked version caps it there; each such
-            // edge names its requirer, so a move of the requirer in the same batch can free it.
-            // An exact pin of the project's own outranks every requirer's.
-            let hold_edges: Vec<GraphHoldEdge> = if declared.pinned {
+            let declared = DeclaredConstraint::of(
+                declaration.and_then(|declared| declared.requirement.clone()),
+                &pin.version,
+            );
+            let overridden = declaration.is_some_and(|declared| declared.overrides);
+            // A requirer the project still reaches that pins this dep exactly at its locked
+            // version caps it there; each such edge names its requirer, so a move of the
+            // requirer in the same batch can free it. An exact pin of the project's own, or an
+            // override, outranks every requirer's.
+            let hold_edges: Vec<GraphHoldEdge> = if declared.pinned || overridden {
                 Vec::new()
             } else {
                 edges
-                    .get(&app)
-                    .into_iter()
-                    .flatten()
-                    .filter(|edge| version::compare(&edge.version, &pin.version).is_eq())
+                    .iter()
+                    .filter(|edge| edge.dependency == app && reachable.contains(&edge.requirer))
+                    .filter(|edge| {
+                        Requirement::parse(&edge.requirement)
+                            .zip(version::parse(&pin.version))
+                            .is_some_and(|(requirement, locked)| requirement.pins(&locked))
+                    })
                     .map(|edge| GraphHoldEdge {
                         requirer: edge.requirer.clone(),
                         requirer_version: Version::new(edge.requirer_version.clone()),
@@ -725,6 +734,26 @@ impl ToolRead for HexTool {
     async fn verify_lock_current(&self, _project: &Project) -> Result<LockVerifyReport> {
         Ok(verify_current_unknown("mix.lock"))
     }
+}
+
+/// The apps the project reaches from its `direct` declarations along the lock's `edges`.
+///
+/// An entry nothing reaches any more stays in `mix.lock` until `mix deps.unlock --unused`, and
+/// constrains nothing.
+fn reachable<'a>(
+    direct: impl Iterator<Item = &'a String>,
+    edges: &[lock::LockEdge],
+) -> BTreeSet<String> {
+    let mut reached: BTreeSet<String> = direct.cloned().collect();
+    let mut pending: Vec<String> = reached.iter().cloned().collect();
+    while let Some(app) = pending.pop() {
+        for edge in edges.iter().filter(|edge| edge.requirer == app) {
+            if reached.insert(edge.dependency.clone()) {
+                pending.push(edge.dependency.clone());
+            }
+        }
+    }
+    reached
 }
 
 /// What a dependency's `mix.exs` requirement says to planning.
@@ -976,6 +1005,60 @@ mod tests {
         let names: Vec<&str> = direct.iter().map(|dep| dep.package.name.as_str()).collect();
         assert_eq!(names, ["jason"]);
         assert_eq!(graph.len(), 2);
+        Ok(())
+    }
+
+    /// An exact lock edge holds its dependency only while the project still reaches the entry
+    /// that records it, and an override of the project's own outranks it: an entry Mix left in
+    /// the lock after its parent was removed, or a parent's pin the root overrides, holds nothing.
+    #[tokio::test]
+    async fn only_a_reached_unoverridden_exact_edge_holds() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let root = Utf8PathBuf::from_path_buf(dir.path().to_path_buf())
+            .map_err(|path| CoreError::PathEncoding(path.display().to_string()))?;
+        let parent = |app: &str, child: &str| {
+            format!(
+                r#"  "{app}": {{:hex, :{app}, "1.0.0", "inner", [:mix], [{{:{child}, "1.1.2", [hex: :{child}, repo: "hexpm", optional: false]}}], "hexpm", "outer"}},"#
+            )
+        };
+        std::fs::write(
+            root.join("mix.lock"),
+            mix_lock(&[
+                parent("live", "held"),
+                entry("held", "held", "1.1.2", "hexpm"),
+                parent("stale", "orphaned"),
+                entry("orphaned", "orphaned", "1.1.2", "hexpm"),
+                parent("overrider", "overridden"),
+                entry("overridden", "overridden", "1.1.2", "hexpm"),
+            ]),
+        )?;
+        std::fs::write(
+            root.join("mix.exs"),
+            indoc! {r#"
+                defp deps do
+                  [
+                    {:live, "~> 1.0"},
+                    {:orphaned, "~> 1.1"},
+                    {:overrider, "~> 1.0"},
+                    {:overridden, "~> 1.1", override: true}
+                  ]
+                end
+            "#},
+        )?;
+        let (_cache, tool) = tool()?;
+
+        let graph = tool.dependencies(&project(&root), DepScope::Graph).await?;
+
+        let holders = |name: &str| -> Vec<String> {
+            graph
+                .iter()
+                .filter(|dep| dep.package.name == name)
+                .flat_map(|dep| dep.hold_edges.iter().map(|edge| edge.requirer.clone()))
+                .collect()
+        };
+        assert_eq!(holders("held"), ["live"]);
+        assert!(holders("orphaned").is_empty());
+        assert!(holders("overridden").is_empty());
         Ok(())
     }
 

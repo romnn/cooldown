@@ -3505,23 +3505,24 @@ async fn upgrade_plans_hex_deps_inside_their_mix_exs_requirements() -> eyre::Res
     Ok(())
 }
 
-/// A transitive that its parent pins exactly moves with that parent: when both are too fresh,
-/// `fix` matures them together rather than reading the child as held by the parent it is about
-/// to move (#210).
+/// A transitive its parent pins exactly is held by that parent while the parent stays, and moves
+/// with it: with only the child too fresh, the parent's `"2.0.1"` holds it, while with both too
+/// fresh, `fix` matures them together rather than reading the child as held by the parent it is
+/// about to move (#210).
 #[tokio::test]
-async fn fix_matures_a_hex_child_together_with_the_parent_pinning_it() -> eyre::Result<()> {
-    let TmpRoot { guard: _g, root } = tmp_root();
+async fn a_hex_child_pinned_by_its_parent_moves_only_with_that_parent() -> eyre::Result<()> {
     let lock = [
         "%{".to_string(),
-        hex_lock_entry("child", "2.0.0", ""),
+        hex_lock_entry("child", "2.0.1", ""),
         hex_lock_entry(
             "parent",
-            "1.0.0",
-            r#"{:child, "2.0.0", [hex: :child, repo: "hexpm", optional: false]}"#,
+            "1.0.1",
+            r#"{:child, "2.0.1", [hex: :child, repo: "hexpm", optional: false]}"#,
         ),
         "}".to_string(),
     ]
     .join("\n");
+    let mix_exs = hex_mix_exs(r#"{:parent, "~> 1.0"}"#);
     let matured = |version| rel(version, 0, Some("2026-06-01T00:00:00Z"), None);
     let fresh = |version| {
         rel(
@@ -3531,31 +3532,52 @@ async fn fix_matures_a_hex_child_together_with_the_parent_pinning_it() -> eyre::
             Some(UpdateKind::Patch),
         )
     };
-    let releases = HashMap::from([
-        ("parent".to_string(), vec![matured("0.9.0"), fresh("1.0.0")]),
-        ("child".to_string(), vec![matured("1.9.0"), fresh("2.0.0")]),
-    ]);
-    let locked = HashMap::from([
-        ("parent".to_string(), fresh("1.0.0")),
-        ("child".to_string(), fresh("2.0.0")),
-    ]);
-    let mix_exs = hex_mix_exs(r#"{:parent, "~> 0.9 or ~> 1.0"}"#);
+    for parent_fresh in [false, true] {
+        let TmpRoot { guard: _g, root } = tmp_root();
+        let parent_locked = if parent_fresh {
+            fresh("1.0.1")
+        } else {
+            matured("1.0.1")
+        };
+        let releases = HashMap::from([
+            (
+                "parent".to_string(),
+                vec![matured("1.0.0"), parent_locked.clone()],
+            ),
+            ("child".to_string(), vec![matured("2.0.0"), fresh("2.0.1")]),
+        ]);
+        let locked = HashMap::from([
+            ("parent".to_string(), parent_locked),
+            ("child".to_string(), fresh("2.0.1")),
+        ]);
 
-    let out = workspace(
-        hex_fake(root, &mix_exs, &lock, releases, locked).await?,
-        Baseline::default(),
-    )
-    .fix(&opts())
-    .await;
+        let out = workspace(
+            hex_fake(root, &mix_exs, &lock, releases, locked).await?,
+            Baseline::default(),
+        )
+        .fix(&opts())
+        .await;
 
-    for (name, to) in [("parent", "0.9.0"), ("child", "1.9.0")] {
-        assert!(
+        let moved = |name: &str, to: &str| {
             out.items
                 .iter()
-                .any(|item| item.name == name && item.applied && item.to == to),
-            "{name} should mature to {to}: {:?}",
-            out.items
-        );
+                .any(|item| item.name == name && item.applied && item.to == to)
+        };
+        if parent_fresh {
+            assert!(moved("parent", "1.0.0"), "{:?}", out.items);
+            assert!(moved("child", "2.0.0"), "{:?}", out.items);
+        } else {
+            assert!(!moved("child", "2.0.0"), "{:?}", out.items);
+            assert!(
+                out.warnings
+                    .iter()
+                    .chain(&out.errors)
+                    .any(|diagnostic| diagnostic.message.contains("parent")),
+                "the parent must be named as the child's holder: {:?} {:?}",
+                out.warnings,
+                out.errors
+            );
+        }
     }
     Ok(())
 }
