@@ -310,6 +310,21 @@ fn check_reports_a_lock_the_manifest_outgrew_as_stale() {
     assert_eq!(project_files(fixture.root()), before);
 }
 
+/// A lock cut off mid-entry, which Mix would read as empty and resolve afresh, is left unjudged:
+/// `lock_unknown`, which `--allow-stale-lock` does not waive.
+#[test]
+fn check_leaves_a_truncated_mix_lock_unknown() {
+    skip_if_missing!("mix");
+    let fixture = fixture(SEED_OLD);
+    let lock = String::from_utf8(fixture.read_bytes("mix.lock")).expect("a UTF-8 lock");
+    fixture.write("mix.lock", &lock[..lock.len() / 2]);
+
+    let check = fixture.cooldown_json(&["check", "--freeze", FREEZE, "--allow-stale-lock"]);
+
+    assert!(!check.ok(), "{check:#?}");
+    assert!(check.error_kinds().contains("lock_unknown"), "{check:#?}");
+}
+
 /// `outdated` and `upgrade` describe the same plan: what `upgrade` holds `outdated` blocks, and the
 /// unconstrained `makeup` is adoptable at exactly the target `upgrade` plans for it.
 #[test]

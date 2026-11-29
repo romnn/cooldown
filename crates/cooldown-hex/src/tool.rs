@@ -303,9 +303,10 @@ const REFUSED: i32 = 3;
 /// every app cooldown read from `mix.lock`.
 /// It prints [`CHECK_CURRENT`] once Mix accepts the lock, and [`CHECK_STALE`] and exits with
 /// [`CHECK_STALE_STATUS`] on the lock writer's refusal of a lock that would change; it exits with
-/// [`REFUSED`] when it cannot judge: an Elixir too old for `--check-locked`, no Hex, a project that names
-/// another lock, a lock Mix reads other entries from than cooldown did, a missing path
-/// dependency, or a dependency Mix would fetch or build outside the scratch directory.
+/// [`REFUSED`] when it cannot judge: an Elixir too old for `--check-locked`, no Hex, a project that
+/// names another lock, a lock Mix cannot read or reads other entries from than cooldown did, a
+/// missing path dependency or umbrella app, a Git dependency, a Hex home inside the project, or a
+/// dependency Mix would fetch or build outside the scratch directory.
 const CHECK_LOCK: &str = indoc! {r#"
     # Asks Mix whether mix.lock is current, as `mix deps.get --check-locked` decides.
     [root, scratch] = System.argv()
@@ -337,10 +338,14 @@ const CHECK_LOCK: &str = indoc! {r#"
     end
 
     # A path dependency is read where it is, so it has to be there, or Mix judges a smaller graph.
+    # A Git checkout can carry settings that move its own children's checkouts anywhere.
     check_dependencies = fn deps ->
       for %Mix.Dep{app: app, scm: scm, opts: opts} <- deps do
         cond do
-          scm == Mix.SCM.Path and not File.dir?(opts[:dest]) ->
+          scm == Mix.SCM.Git ->
+            unknown.("cooldown cannot check a lock with the Git dependency #{app}")
+
+          scm == Mix.SCM.Path and not match?({:ok, [_ | _]}, File.ls(opts[:dest])) ->
             unknown.("cooldown needs the source of the path dependency #{app}, which is missing")
 
           (scm != Mix.SCM.Path and not in_scratch.(opts[:dest])) or
@@ -370,8 +375,44 @@ const CHECK_LOCK: &str = indoc! {r#"
       end
 
       # Mix reads a lock it cannot parse, such as one cut off before its closing brace, as empty.
-      entries = File.read!(Path.join(scratch, "entries")) |> String.split("
-", trim: true)
+      unless match?({:ok, _}, Code.string_to_quoted(File.read!(lockfile), emit_warnings: false)) do
+        unknown.("mix.lock is not a lock Mix can read")
+      end
+
+      # Mix leaves out an app an umbrella names whose directory is missing.
+      apps_path = Mix.Project.config()[:apps_path]
+
+      for app <- List.wrap(apps_path && Mix.Project.config()[:apps]),
+          not File.regular?(Path.join([apps_path, to_string(app), "mix.exs"])) do
+        unknown.("cooldown needs the umbrella app #{app}, whose mix.exs is missing")
+      end
+
+      # Hex keeps the packages it fetches in its home, which must not be the project, and reads
+      # hex.pm's metadata into a registry cache of the check's own.
+      Mix.Hex.start()
+      prefix = Path.split(Path.expand(root))
+
+      # Hex before 2.6 keeps one `home`; later releases split it into a cache and a data home.
+      homes =
+        Agent.get(Hex.State, fn state ->
+          for key <- [:home, :cache_home, :data_home],
+              {_, home} <- [Map.get(state, key)],
+              is_binary(home),
+              do: home
+        end)
+
+      if homes == [] do
+        unknown.("cooldown cannot tell where Hex #{Hex.version()} keeps its packages")
+      end
+
+      for home <- homes,
+          Enum.take(Path.split(Path.expand(home)), length(prefix)) == prefix do
+        unknown.("Hex keeps its home inside the project, where the check would fetch into")
+      end
+
+      Hex.Registry.Server.open(registry_path: Path.join(scratch, "registry.ets"))
+
+      entries = File.read!(Path.join(scratch, "entries")) |> String.split("\n", trim: true)
       read = Enum.map(Map.keys(Mix.Dep.Lock.read()), &Atom.to_string/1)
 
       unless Enum.sort(entries) == Enum.sort(read) do
@@ -388,7 +429,10 @@ const CHECK_LOCK: &str = indoc! {r#"
         Mix.Task.run("deps.get", ["--check-locked"])
       rescue
         error in Mix.Error ->
-          if error.message == out_of_date do
+          from_lock_write =
+            Enum.any?(__STACKTRACE__, &match?({Mix.Dep.Lock, :write, _, _}, &1))
+
+          if error.message == out_of_date and from_lock_write do
             IO.puts(:stderr, error.message)
             IO.write("\ncooldown-check: stale\n")
             System.halt(4)
@@ -896,12 +940,16 @@ impl ToolRead for HexTool {
         let absent_project = scratch_path.join("mix.exs");
         let deps = scratch_path.join("deps");
         let build = scratch_path.join("_build");
+        // Mix and Hex make their temporary files in the scratch directory too.
         let mut env = vec![
             ("MIX_EXS", absent_project.as_str()),
             ("MIX_DEPS_PATH", deps.as_str()),
             ("MIX_BUILD_PATH", build.as_str()),
             ("HEX_COOLDOWN", "0d"),
             ("HEX_POLICY", ""),
+            ("TMPDIR", scratch_path.as_str()),
+            ("TMP", scratch_path.as_str()),
+            ("TEMP", scratch_path.as_str()),
         ];
         if self.registry.offline() {
             env.push(("HEX_OFFLINE", "1"));
@@ -924,8 +972,9 @@ impl ToolRead for HexTool {
                     project.root
                 ),
             }),
-            Some(REFUSED) => Ok(unknown(failure_detail(&output))),
-            _ => Err(self.mix.failure(&output)),
+            // Any other end, such as a package a cold Hex cache cannot serve offline, leaves the
+            // lock unjudged.
+            _ => Ok(unknown(failure_detail(&output))),
         }
     }
 }
