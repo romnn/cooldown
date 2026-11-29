@@ -199,31 +199,9 @@ pub(crate) struct Declared {
     pub local: bool,
 }
 
-/// The apps an umbrella's root `mix.exs` keeps.
-pub(crate) struct Umbrella {
-    /// The directory holding the apps, relative to the root.
-    pub apps_path: String,
-    /// The apps it names with `apps:`, or `None` for every app under `apps_path`.
-    pub apps: Option<Vec<String>>,
-}
-
-/// The apps the root `manifest` of an umbrella keeps, or `None` for a project that is no
-/// umbrella, or one that spells `apps_path` or `apps` other than as a literal.
-pub(crate) fn umbrella(manifest: &str) -> Option<Umbrella> {
-    let code = without_comments(manifest);
-    let (_, rest) = code.split_once("apps_path:")?;
-    let rest = rest.trim_start().strip_prefix('"')?;
-    let apps_path = rest.split_once('"')?.0.to_owned();
-    let apps = match code.split_once("apps:") {
-        None => None,
-        Some((_, rest)) => Some(
-            list_elements(rest.trim_start())?
-                .into_iter()
-                .map(|app| app.strip_prefix(':').map(str::to_owned))
-                .collect::<Option<Vec<_>>>()?,
-        ),
-    };
-    Some(Umbrella { apps_path, apps })
+/// Whether the root `manifest` makes its project an umbrella, which names its `apps_path`.
+pub(crate) fn is_umbrella(manifest: &str) -> bool {
+    without_comments(manifest).contains("apps_path:")
 }
 
 /// The dependencies `mix.exs` declares in its `deps` function.
@@ -262,11 +240,16 @@ pub(crate) fn direct_requirements(manifest: &str) -> HashMap<String, Declared> {
                 .and_then(|requirement| unquote(requirement))
                 .map(str::to_owned),
             overrides: parts.contains(&"override: true"),
-            local: parts.iter().skip(1).any(|part| {
-                ["path:", "git:", "github:", "in_umbrella:"]
-                    .iter()
-                    .any(|source| part.starts_with(source))
-            }),
+            // The options may be a keyword list in brackets, `[in_umbrella: true]`, too.
+            local: parts
+                .iter()
+                .skip(1)
+                .flat_map(|part| list_elements(part).unwrap_or_else(|| vec![*part]))
+                .any(|option| {
+                    ["path:", "git:", "github:", "in_umbrella:"]
+                        .iter()
+                        .any(|source| option.starts_with(source))
+                }),
         };
         out.entry(app.to_owned())
             .and_modify(|seen| seen.requirement = None)

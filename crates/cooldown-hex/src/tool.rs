@@ -680,7 +680,7 @@ impl ToolRead for HexTool {
             let Some(pin) = entry.filter(HexPin::is_hexpm) else {
                 continue;
             };
-            let declared = declarations.facts(&app, &pin.version, &[]);
+            let declared = declarations.facts(&app, &pin.version);
             if scope == DepScope::Direct && !declared.direct {
                 continue;
             }
@@ -728,23 +728,6 @@ impl ToolRead for HexTool {
         Ok(deps)
     }
 
-    async fn rescope_members(
-        &self,
-        project: &Project,
-        deps: &mut [Dependency],
-        excluded: &[MemberRef],
-    ) -> Result<()> {
-        // An excluded app's pin or bound must neither hold nor loosen a row the run manages.
-        let declarations = Declarations::read(project)?;
-        let excluded: Vec<String> = excluded.iter().map(|member| member.path.clone()).collect();
-        for dep in deps.iter_mut().filter(|dep| dep.direct) {
-            let declared = declarations.facts(&dep.package.name, dep.current.as_str(), &excluded);
-            dep.pinned = declared.pinned;
-            dep.declared_bound = declared.bound;
-        }
-        Ok(())
-    }
-
     async fn native_policy(&self, _project: &Project) -> Result<Option<NativePolicyLayer>> {
         Ok(None)
     }
@@ -754,34 +737,19 @@ impl ToolRead for HexTool {
     }
 }
 
-/// The `mix.exs` of each app of the umbrella at `project`, relative to its root, or none for a
-/// project that is no umbrella.
-///
-/// Mix reads the apps under the root's `apps_path`, or only those its `apps` names; an umbrella
-/// that spells either other than as a literal is read as none.
+/// The `mix.exs` of each app under `apps/`, relative to the project root, where Mix keeps an
+/// umbrella's apps unless its `apps_path` names another directory.
 fn member_manifests(project: &Project) -> Result<Vec<Utf8PathBuf>> {
-    let manifest = std::fs::read_to_string(&project.manifest).unwrap_or_default();
-    let Some(umbrella) = lock::umbrella(&manifest) else {
-        return Ok(Vec::new());
-    };
-    let apps_path = Utf8Path::new(&umbrella.apps_path);
-    let inside = apps_path
-        .components()
-        .all(|component| matches!(component, camino::Utf8Component::Normal(_)));
-    let dir = project.root.join(apps_path);
-    if !inside || !dir.is_dir() {
-        return Ok(Vec::new());
-    }
+    let apps = project.root.join("apps");
     let mut manifests = Vec::new();
-    for entry in dir.read_dir_utf8()? {
-        let app = entry?.file_name().to_owned();
-        let listed = umbrella
-            .apps
-            .as_ref()
-            .is_none_or(|apps| apps.contains(&app));
-        let manifest = apps_path.join(&app).join("mix.exs");
-        if listed && project.root.join(&manifest).is_file() {
-            manifests.push(manifest);
+    if apps.is_dir() {
+        for entry in apps.read_dir_utf8()? {
+            let manifest = Utf8Path::new("apps")
+                .join(entry?.file_name())
+                .join("mix.exs");
+            if project.root.join(&manifest).is_file() {
+                manifests.push(manifest);
+            }
         }
     }
     manifests.sort();
@@ -800,41 +768,42 @@ struct Declarations {
 struct Declared {
     /// Some member declares it from Hex.
     direct: bool,
-    /// The members of an umbrella that declare it, or none for a plain project, which is its own
-    /// one member that reports leave unnamed.
+    /// The apps of an umbrella that declare it, or none for a plain project, which is its own one
+    /// member that reports leave unnamed.
     members: Vec<MemberRef>,
-    /// A declaration is exactly the locked version.
+    /// The root's requirement is exactly the locked version.
     pinned: bool,
-    /// Every other literal requirement, joined, which every target must satisfy.
+    /// The root's requirement, which every target must satisfy, unless it is a pin.
     bound: Option<String>,
-    /// Every declaration overrides the requirements of the packages that require it.
+    /// The root's declaration overrides the requirements of the packages that require it.
     overridden: bool,
 }
 
 impl Declarations {
-    /// Reads the declarations of the root `mix.exs` and of every umbrella app's.
+    /// Reads the declarations of the root `mix.exs`, and of every app's for an umbrella.
     fn read(project: &Project) -> Result<Self> {
         let read = |path: &Utf8Path| std::fs::read_to_string(path).unwrap_or_default();
-        let root = MemberRef {
-            name: project.root.file_name().unwrap_or(".").to_owned(),
-            path: ".".to_owned(),
-        };
-        let mut declarers = vec![(root, read(&project.manifest))];
-        let members = member_manifests(project)?;
-        for manifest in &members {
-            // Mix names each app after its directory.
-            let dir = manifest.parent().unwrap_or(manifest);
-            declarers.push((
-                MemberRef {
-                    name: dir.file_name().unwrap_or(".").to_owned(),
-                    path: dir
-                        .components()
-                        .map(|c| c.as_str())
-                        .collect::<Vec<_>>()
-                        .join("/"),
-                },
-                read(&project.root.join(manifest)),
-            ));
+        let manifest = read(&project.manifest);
+        let umbrella = lock::is_umbrella(&manifest);
+        let mut declarers = vec![(
+            MemberRef {
+                name: project.root.file_name().unwrap_or(".").to_owned(),
+                path: ".".to_owned(),
+            },
+            manifest,
+        )];
+        if umbrella {
+            for manifest in member_manifests(project)? {
+                // Mix names each app after its directory.
+                let dir = manifest.parent().unwrap_or(&manifest);
+                declarers.push((
+                    MemberRef {
+                        name: dir.file_name().unwrap_or(".").to_owned(),
+                        path: format!("apps/{}", dir.file_name().unwrap_or(".")),
+                    },
+                    read(&project.root.join(&manifest)),
+                ));
+            }
         }
         let mut apps: BTreeMap<String, Vec<(MemberRef, lock::Declared)>> = BTreeMap::new();
         for (member, manifest) in declarers {
@@ -844,45 +813,32 @@ impl Declarations {
                     .push((member.clone(), declared));
             }
         }
-        Ok(Declarations {
-            apps,
-            umbrella: !members.is_empty(),
-        })
+        Ok(Declarations { apps, umbrella })
     }
 
-    /// What the declarations of `app`, locked at `locked`, say, leaving out those of the members
-    /// at the `excluded` paths.
+    /// What the declarations of `app`, locked at `locked`, say.
     ///
-    /// Only a declaration from Hex counts, since a path, Git or sibling app merely shares the name
-    /// of a Hex entry the lock may still keep. Mix needs every declaration to admit the version it
-    /// picks, so one pin pins the dependency and every other literal requirement bounds it.
-    fn facts(&self, app: &str, locked: &str, excluded: &[String]) -> Declared {
+    /// Only a declaration from Hex makes it direct, since a path, Git or sibling app merely shares
+    /// the name of a Hex entry the lock may still keep. Its pin, bound and override come from the
+    /// root's declaration alone.
+    fn facts(&self, app: &str, locked: &str) -> Declared {
         let declarations: Vec<&(MemberRef, lock::Declared)> = self
             .apps
             .get(app)
             .into_iter()
             .flatten()
-            .filter(|(member, declared)| !declared.local && !excluded.contains(&member.path))
+            .filter(|(_, declared)| !declared.local)
             .collect();
-        let locked_version = version::parse(locked);
-        let mut pinned = false;
-        let mut bounds = Vec::new();
-        for (_, declared) in &declarations {
-            let Some(requirement) = declared.requirement.as_deref() else {
-                continue;
-            };
-            let Some(parsed) = Requirement::parse(requirement) else {
-                continue;
-            };
-            if locked_version
-                .as_ref()
-                .is_some_and(|locked| parsed.pins(locked))
-            {
-                pinned = true;
-            } else if !bounds.contains(&requirement) {
-                bounds.push(requirement);
-            }
-        }
+        let root = declarations
+            .iter()
+            .find(|(member, _)| member.path == ".")
+            .map(|(_, declared)| declared);
+        let requirement = root.and_then(|declared| declared.requirement.clone());
+        let parsed = requirement.as_deref().and_then(Requirement::parse);
+        let pinned = parsed
+            .as_ref()
+            .zip(version::parse(locked))
+            .is_some_and(|(requirement, locked)| requirement.pins(&locked));
         Declared {
             direct: !declarations.is_empty(),
             members: if self.umbrella {
@@ -894,32 +850,10 @@ impl Declarations {
                 Vec::new()
             },
             pinned,
-            bound: (!pinned && !bounds.is_empty()).then(|| conjunction(&bounds)),
-            overridden: !declarations.is_empty()
-                && declarations.iter().all(|(_, declared)| declared.overrides),
+            bound: requirement.filter(|_| parsed.is_some() && !pinned),
+            overridden: root.is_some_and(|declared| declared.overrides),
         }
     }
-}
-
-/// One Hex requirement every one of `requirements` admits, spelled as Hex spells one: each
-/// combination of their `or` clauses joined by `and`, and those joined by `or`.
-fn conjunction(requirements: &[&str]) -> String {
-    let mut clauses = vec![String::new()];
-    for requirement in requirements {
-        clauses = clauses
-            .iter()
-            .flat_map(|clause| {
-                requirement.split(" or ").map(move |other| {
-                    if clause.is_empty() {
-                        other.trim().to_owned()
-                    } else {
-                        format!("{clause} and {}", other.trim())
-                    }
-                })
-            })
-            .collect();
-    }
-    clauses.join(" or ")
 }
 
 #[async_trait]
@@ -1138,11 +1072,9 @@ mod tests {
         Ok(())
     }
 
-    /// In an umbrella, a dependency only an app declares is direct and attributed to that app,
-    /// named after its directory, and the apps' requirements combine: a pin in any holds, and
-    /// every other requirement bounds the row.
-    /// An app the root's `apps` leaves out declares nothing, a sibling app merely sharing a Hex
-    /// entry's name makes it no direct dependency, and excluding an app drops its pin or bound.
+    /// In an umbrella, a dependency only an app declares is direct and attributed to the apps that
+    /// declare it, named after their directories, while its pin and bound stay the root's.
+    /// A sibling app merely sharing a Hex entry's name makes it no direct dependency.
     #[tokio::test]
     async fn an_umbrella_app_declares_its_own_direct_dependencies() -> Result<()> {
         let dir = tempfile::tempdir()?;
@@ -1154,8 +1086,7 @@ mod tests {
                 entry("jason", "jason", "1.4.0", "hexpm"),
                 entry("plug", "plug", "1.14.0", "hexpm"),
                 entry("shared", "shared", "0.1.0", "hexpm"),
-                entry("telemetry", "telemetry", "1.2.0", "hexpm"),
-                entry("legacy_only", "legacy_only", "1.0.0", "hexpm"),
+                entry("other", "other", "0.1.0", "hexpm"),
             ]),
         )?;
         std::fs::write(
@@ -1164,10 +1095,10 @@ mod tests {
                 defmodule Umbrella.MixProject do
                   use Mix.Project
                   def project do
-                    [apps_path: "apps", apps: [:web, :core], deps: deps()]
+                    [apps_path: "apps", deps: deps()]
                   end
                   defp deps do
-                    []
+                    [{:plug, "~> 1.14"}]
                   end
                 end
             "#},
@@ -1190,43 +1121,30 @@ mod tests {
             )?;
             Ok(())
         };
-        app(
-            "web",
-            r#"{:jason, "~> 1.4"}, {:plug, "~> 1.14.0"}, {:telemetry, "~> 1.0"}"#,
-        )?;
+        app("web", r#"{:jason, "1.4.0"}, {:plug, "1.14.0"}"#)?;
         app(
             "core",
-            r#"{:plug, "1.14.0"}, {:telemetry, "~> 1.2"}, {:shared, in_umbrella: true}"#,
+            "{:shared, in_umbrella: true}, {:other, [only: :test, in_umbrella: true]}",
         )?;
-        app("legacy", r#"{:legacy_only, "~> 1.0"}"#)?;
         let (_cache, tool) = tool()?;
 
-        let mut direct = tool.dependencies(&project(&root), DepScope::Direct).await?;
+        let direct = tool.dependencies(&project(&root), DepScope::Direct).await?;
 
         let names: Vec<&str> = direct.iter().map(|dep| dep.package.name.as_str()).collect();
-        assert_eq!(names, ["jason", "plug", "telemetry"]);
+        assert_eq!(names, ["jason", "plug"]);
         let web = MemberRef {
             name: "web".to_owned(),
             path: "apps/web".to_owned(),
         };
-        let core = MemberRef {
-            name: "core".to_owned(),
-            path: "apps/core".to_owned(),
+        let root_member = MemberRef {
+            name: root.file_name().unwrap_or(".").to_owned(),
+            path: ".".to_owned(),
         };
         assert_eq!(direct[0].members, std::slice::from_ref(&web));
-        assert_eq!(direct[0].declared_bound.as_deref(), Some("~> 1.4"));
-        assert!(direct[1].pinned);
-        assert_eq!(direct[1].members, [core.clone(), web.clone()]);
-        assert_eq!(
-            direct[2].declared_bound.as_deref(),
-            Some("~> 1.2 and ~> 1.0")
-        );
-
-        tool.rescope_members(&project(&root), &mut direct, &[core])
-            .await?;
+        assert!(!direct[0].pinned);
+        assert_eq!(direct[1].members, [root_member, web]);
         assert!(!direct[1].pinned);
-        assert_eq!(direct[1].declared_bound.as_deref(), Some("~> 1.14.0"));
-        assert_eq!(direct[2].declared_bound.as_deref(), Some("~> 1.0"));
+        assert_eq!(direct[1].declared_bound.as_deref(), Some("~> 1.14"));
         Ok(())
     }
 
