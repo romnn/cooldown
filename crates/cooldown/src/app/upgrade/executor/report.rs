@@ -35,7 +35,7 @@ struct CollapsedLeg {
 ///
 /// Returns the indices of the removed rows, ascending, so the caller can keep its batch
 /// boundaries aligned with the rows that remain.
-pub(super) fn collapse_applied_legs(
+pub(in crate::app::upgrade) fn collapse_applied_legs(
     items: &mut Vec<UpgradeItem>,
     project: &str,
     tool: &str,
@@ -220,7 +220,7 @@ pub(super) fn conflict_skip_message(
     }
 }
 
-pub(super) fn plan_item(
+pub(in crate::app::upgrade) fn plan_item(
     change: &Change,
     project: &str,
     tool: &str,

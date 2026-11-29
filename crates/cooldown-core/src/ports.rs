@@ -11,8 +11,8 @@ use crate::error::{CoreError, Result};
 use crate::fs::ManifestFamily;
 use crate::model::{
     ApplyReport, ArtifactId, CandidateScope, Change, DepScope, Dependency, FetchContext,
-    LockVerifyReport, NestedOwnership, PackageId, Plan, Project, ProjectMarker, Release, ToolId,
-    UpdateKind, VerifyReport, Version,
+    LockRefreshDiff, LockVerifyReport, NestedOwnership, Plan, Project, ProjectMarker, Release,
+    ToolId, UpdateKind, VerifyReport, Version,
 };
 use crate::mutation::{
     AcceptedProjectState, MutationBaseline, ProjectMutationJournal, ProjectMutationState,
@@ -21,7 +21,6 @@ use crate::policy::{Origin, PolicyLayer, Rule, Selector, WindowSpec};
 use async_trait::async_trait;
 use camino::{Utf8Path, Utf8PathBuf};
 use jiff::{SignedDuration, Timestamp};
-use std::collections::HashSet;
 use std::sync::Arc;
 
 /// What an adapter can express, so the conformance suite can capability-gate the right invariants.
@@ -340,27 +339,6 @@ pub trait ToolRead: Send + Sync {
     /// Returns a [`CoreError`] when the lock cannot be read.
     async fn lock_inputs(&self, _project: &Project) -> Result<Vec<Utf8PathBuf>> {
         Ok(Vec::new())
-    }
-
-    /// Every version `project`'s lock holds, read even when the lock is stale.
-    ///
-    /// Each pin is spelled as the [`Dependency::package`] and [`Dependency::current`] a
-    /// [`DepScope::Graph`] read reports for it.
-    /// A mutating run reads them just before it refreshes a lock it staled itself, so the
-    /// versions the refresh brings in are reported like the ones its own passes bring in: a row
-    /// never moves a package from a version the user's lock did not have.
-    /// The default reads the graph, which suits an adapter that reads it from the lock file
-    /// alone; an adapter whose graph read refuses a stale lock parses the lock file instead.
-    ///
-    /// # Errors
-    ///
-    /// Returns a [`CoreError`] when the lock cannot be read.
-    async fn locked_pins(&self, project: &Project) -> Result<HashSet<(PackageId, Version)>> {
-        let deps = self.dependencies(project, DepScope::Graph).await?;
-        Ok(deps
-            .into_iter()
-            .map(|dep| (dep.package, dep.current))
-            .collect())
     }
 
     /// Confirms that the inputs the last [`verify_lock_current`](ToolRead::verify_lock_current)
@@ -1242,6 +1220,40 @@ pub trait ToolWrite: Send + Sync {
         &self,
         _project: &Project,
     ) -> Result<Option<LockVerifyReport>> {
+        Ok(None)
+    }
+
+    /// Reads the lock a refresh of `project` starts from, for
+    /// [`refresh_diff`](ToolWrite::refresh_diff) to compare the refreshed lock with.
+    ///
+    /// A mutating run reads it under the refresh's lease, just before it refreshes a lock it
+    /// staled itself, so the lock may be stale and is read from the lock file alone.
+    /// Returns `None` when the adapter does not report what a refresh changed; the run then
+    /// reports the refreshed project's rows as its passes found them.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`CoreError`] if the lock cannot be read.
+    async fn refresh_snapshot(&self, _project: &Project) -> Result<Option<Vec<u8>>> {
+        Ok(None)
+    }
+
+    /// What a refresh changed in `project`'s lock since `snapshot`, which
+    /// [`refresh_snapshot`](ToolWrite::refresh_snapshot) read before it.
+    ///
+    /// The moves pair the two locks the way an [`apply`](ToolWrite::apply) report pairs its
+    /// collateral rows, so the run can chain a refresh's move with the moves its passes make
+    /// afterwards.
+    /// An adapter that returns a snapshot implements this too.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`CoreError`] if either lock cannot be read or parsed.
+    async fn refresh_diff(
+        &self,
+        _project: &Project,
+        _snapshot: &[u8],
+    ) -> Result<Option<LockRefreshDiff>> {
         Ok(None)
     }
 

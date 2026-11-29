@@ -17,7 +17,7 @@ mod run_staled;
 
 pub(super) use self::executor::{CopyOutcome, Judged, PlannedCopy, upgrade_verdict};
 use self::executor::{PlanMode, ProjectRunStatus, ProjectUpgradeExecutor};
-use self::run_staled::{CurrentAtStart, ProjectPass, TurnLock, refresh_gate};
+use self::run_staled::{CurrentAtStart, ProjectPass, TurnLock, refresh_gate, refreshed_report};
 use super::lanes::LaneAccess;
 use super::{
     BuildInfo, Exit, ProjectProgress, RunOpts, SkippedInfo, UpgradeItem, UpgradeMeta,
@@ -25,7 +25,7 @@ use super::{
 };
 use cooldown_core::{
     AcceptedPublication, BaselineViolation, Diagnostic, DiagnosticKind, EdgeBindingAction,
-    IsolatedMutation, LockStatus, MutationExecution, PackageId, ToolRead, ToolWrite, Version,
+    IsolatedMutation, IsolatedMutationStrategy, LockStatus, MutationExecution, ToolRead, ToolWrite,
 };
 use std::collections::HashSet;
 
@@ -96,9 +96,6 @@ pub(super) struct UpgradeCtx<'a> {
     pub(super) source_root: &'a camino::Utf8Path,
     access: ProjectExecution,
     defer_build: bool,
-    /// The pins the project's lock held before the run refreshed it, which the pass takes as the
-    /// lock the user had (see [`run_staled`]); `None` when the run did not refresh it.
-    pins_before_refresh: Option<&'a HashSet<(PackageId, Version)>>,
 }
 
 enum ProjectExecution {
@@ -270,77 +267,82 @@ impl Workspace {
     ) -> UpgradeAccum {
         let mut acc = UpgradeAccum::default();
         let progress = opts.progress.project(pctx.tool, pctx.rel_path.as_str());
-        if self.adapter(pctx.tool).is_none() {
+        let Some(reader) = self.adapter(pctx.tool) else {
             return acc;
-        }
+        };
         let Some(writer) = self.mutator(pctx.tool) else {
             acc.errors.push(read_only_mutator_diag(pctx));
             return acc;
         };
-        let mut pins_before_refresh = None;
         if current_at_start.contains(pctx) {
             match self
                 .refresh_run_staled_lock(pctx, opts, writer, &progress, current_at_start, &mut acc)
                 .await
             {
                 TurnLock::Unchanged => {}
-                TurnLock::Refreshed { pins_before } => {
-                    pins_before_refresh = pins_before;
-                    if !self
+                TurnLock::Refreshed { diff } => {
+                    if self
                         .refresh_kept_ceilings(pctx, opts, current_at_start, &mut acc)
                         .await
                     {
-                        return acc;
-                    }
-                    if let Some(gate) = refresh_gate(mode) {
-                        // Only the requested pass builds, so the project is built once, from the
-                        // state the run leaves it in.
-                        let gate_opts = RunOpts {
-                            build: false,
-                            ..opts.clone()
-                        };
-                        let errors = acc.errors.len();
-                        self.run_plan_pass(
-                            pctx,
-                            &gate_opts,
-                            gate,
-                            &progress,
-                            pins_before_refresh.as_ref(),
-                            &mut acc,
+                        // Boxed so the passes' futures stay off a small thread's stack.
+                        let passes = Box::pin(
+                            self.run_refreshed_passes(pctx, opts, mode, &progress, &mut acc),
                         )
                         .await;
-                        // A project the gate pass could not settle is reported already, and the
-                        // requested pass would start from a state the gate never accepted.
-                        if acc.errors.len() > errors {
-                            return acc;
-                        }
+                        acc.items
+                            .extend(refreshed_report(pctx, reader, diff.as_ref(), passes));
                     }
+                    return acc;
                 }
                 TurnLock::Failed => return acc,
             }
         }
-        self.run_plan_pass(
-            pctx,
-            opts,
-            mode,
-            &progress,
-            pins_before_refresh.as_ref(),
-            &mut acc,
-        )
-        .await;
+        self.run_plan_pass(pctx, opts, mode, &progress, &mut acc)
+            .await;
         acc
     }
 
+    /// Runs a refreshed project's gate pass, then the requested `mode` if the gate settled the
+    /// project, and returns each pass's rows apart, for [`refreshed_report`] to join.
+    async fn run_refreshed_passes(
+        &self,
+        pctx: &super::ProjectCtx,
+        opts: &RunOpts,
+        mode: PlanMode,
+        progress: &ProjectProgress,
+        acc: &mut UpgradeAccum,
+    ) -> Vec<Vec<UpgradeItem>> {
+        let mut passes = Vec::new();
+        if let Some(gate) = refresh_gate(mode) {
+            // Only the requested pass builds, so the project is built once, from the state the
+            // run leaves it in.
+            let gate_opts = RunOpts {
+                build: false,
+                ..opts.clone()
+            };
+            let errors = acc.errors.len();
+            self.run_plan_pass(pctx, &gate_opts, gate, progress, acc)
+                .await;
+            passes.push(std::mem::take(&mut acc.items));
+            // A project the gate pass could not settle is reported already, and the requested
+            // pass would start from a state the gate never accepted.
+            if acc.errors.len() > errors {
+                return passes;
+            }
+        }
+        self.run_plan_pass(pctx, opts, mode, progress, acc).await;
+        passes.push(std::mem::take(&mut acc.items));
+        passes
+    }
+
     /// Runs one `mode` pass over a project, through its adapter's mutation execution, into `acc`.
-    ///
-    /// `pins_before_refresh` holds the pins the project's lock held before the run refreshed it.
     async fn run_plan_pass(
         &self,
         pctx: &super::ProjectCtx,
         opts: &RunOpts,
         mode: PlanMode,
         progress: &ProjectProgress,
-        pins_before_refresh: Option<&HashSet<(PackageId, Version)>>,
         acc: &mut UpgradeAccum,
     ) {
         let (Some(reader), Some(writer)) = (self.adapter(pctx.tool), self.mutator(pctx.tool))
@@ -351,8 +353,8 @@ impl Workspace {
         // writer receives agree on what `--rewrite` and `--downgrade-pinned` may change.
         let opts = &opts_for_writer(opts, Some(writer));
         let mode = mode.for_writer(writer);
-        if matches!(writer.mutation_execution(), MutationExecution::Isolated(_)) {
-            self.run_isolated_source_project(pctx, opts, mode, pins_before_refresh, acc, progress)
+        if let MutationExecution::Isolated(strategy) = writer.mutation_execution() {
+            self.run_isolated_source_project(pctx, opts, mode, strategy, acc, progress)
                 .await;
             return;
         }
@@ -417,7 +419,6 @@ impl Workspace {
                 source_root: &pctx.project.root,
                 access,
                 defer_build: false,
-                pins_before_refresh,
             },
             mode,
             acc,
@@ -456,7 +457,7 @@ impl Workspace {
             facts: Some(PlanFacts::default()),
             ..UpgradeAccum::default()
         };
-        self.run_plan_pass(pctx, &opts, mode, progress, None, &mut acc)
+        self.run_plan_pass(pctx, &opts, mode, progress, &mut acc)
             .await;
         acc
     }
@@ -466,7 +467,7 @@ impl Workspace {
         pctx: &super::ProjectCtx,
         opts: &RunOpts,
         mode: PlanMode,
-        pins_before_refresh: Option<&HashSet<(PackageId, Version)>>,
+        strategy: &dyn IsolatedMutationStrategy,
         acc: &mut UpgradeAccum,
         progress: &ProjectProgress,
     ) {
@@ -474,9 +475,6 @@ impl Workspace {
             return;
         };
         let Some(writer) = self.mutator(pctx.tool) else {
-            return;
-        };
-        let MutationExecution::Isolated(strategy) = writer.mutation_execution() else {
             return;
         };
         let guard = match self
@@ -533,7 +531,6 @@ impl Workspace {
                 source_root: &pctx.project.root,
                 access: execution,
                 defer_build: true,
-                pins_before_refresh,
             },
             mode,
             &mut project_acc,

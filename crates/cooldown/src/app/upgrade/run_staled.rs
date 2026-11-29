@@ -11,9 +11,6 @@
 //! the project is gated with a `fix` pass before the requested one, because the upgrade executor
 //! accepts every violation it finds at its start as baseline and would otherwise wave through
 //! whatever too-fresh release the refresh resolved.
-//! The refresh first reads the pins the stale lock holds, under its own lease, and the project's
-//! passes take them as the lock the user had, so a package the refresh added and the gate then
-//! matured gets no row from a version that lock never held.
 //! A recorded lock a later project stales after its own turn is caught by a re-probe once the
 //! lanes finish, and its project runs again the same way.
 //! A lock that was already stale when the run began keeps the ordinary stale-lock handling.
@@ -25,24 +22,30 @@
 //! whose probe fails after one of those inputs changed gets the adapter's conflicted refresh,
 //! which releases only the locked packages the conflict names, before the same gate.
 //!
+//! The refresh also reads the lock just before and just after it, under its own lease, and the
+//! project's report chains the moves between the two with its passes' rows (see
+//! [`refreshed_report`]), so each row moves from the version the user's lock held.
+//!
 //! A refresh can also lift a package above its configured `max-major`, which no `fix` pass
 //! reverses.
 //! So the run records, for each tracked project with a configured `max-major`, which locked
 //! versions were already outside their ceiling, and a refresh that adds one fails its project.
 
 use super::UpgradeAccum;
-use super::executor::{PlanMode, unauthorized_crossings, violation_identity};
+use super::executor::{
+    PlanMode, collapse_applied_legs, plan_item, unauthorized_crossings, violation_identity,
+};
 use crate::app::lanes::LaneAccess;
 use crate::app::workspace::LockRefreshKind;
 use crate::app::{
-    FetchedRelease, ProjectCtx, ProjectProgress, RunOpts, Workspace, diag_from_error,
+    FetchedRelease, ProjectCtx, ProjectProgress, RunOpts, UpgradeItem, Workspace, diag_from_error,
     stale_evaluation_skipped,
 };
 use camino::Utf8PathBuf;
 use cooldown_core::{
-    BaselineViolation, CoreError, DepScope, Diagnostic, DiagnosticKind, LockStatus,
-    LockVerifyReport, PackageId, ProjectInputSnapshot, ToolId, ToolWrite, Version,
-    exceeds_max_major,
+    BaselineViolation, CoreError, DepScope, Diagnostic, DiagnosticKind, LockRefreshDiff,
+    LockStatus, LockVerifyReport, PackageId, ProjectInputSnapshot, ToolId, ToolRead, ToolWrite,
+    Version, exceeds_max_major,
 };
 use std::collections::{HashMap, HashSet};
 
@@ -172,9 +175,10 @@ pub(super) enum TurnLock {
     Unchanged,
     /// The run staled the lock and it was refreshed; the project needs the gate pass.
     Refreshed {
-        /// The pins the lock held before the refresh, which the project's passes report moves
-        /// from instead of the refreshed lock's, or `None` when they could not be read.
-        pins_before: Option<HashSet<(PackageId, Version)>>,
+        /// What the refresh changed, which the project's report starts from (see
+        /// [`refreshed_report`]), or `None` when the adapter does not report it or it could not be
+        /// read.
+        diff: Option<LockRefreshDiff>,
     },
     /// The refresh failed, and the failure is recorded; the project is not evaluated.
     Failed,
@@ -227,6 +231,54 @@ pub(super) fn refresh_gate(mode: PlanMode) -> Option<PlanMode> {
             downgrade_pinned: false,
         }),
     }
+}
+
+/// A refreshed project's rows: the refresh's moves, then each pass's rows in order, collapsed
+/// into net moves from the lock the project had before the refresh.
+///
+/// Each pass collapses its own rows against the lock it started from, which for the first pass is
+/// the refreshed one, so only here do a pass's rows chain with an earlier pass's.
+/// With the refresh's `diff`, a package the refresh moved gets one row from the version the
+/// user's lock held, and a row from a version that lock never held is dropped, such as the row of
+/// a package the refresh added and a pass then matured.
+/// Without it, the passes' rows still chain with each other.
+pub(super) fn refreshed_report(
+    pctx: &ProjectCtx,
+    reader: &dyn ToolRead,
+    diff: Option<&LockRefreshDiff>,
+    passes: Vec<Vec<UpgradeItem>>,
+) -> Vec<UpgradeItem> {
+    let project = pctx.rel_path.to_string();
+    let tool = pctx.tool.as_str();
+    let mut items: Vec<UpgradeItem> = diff
+        .iter()
+        .flat_map(|diff| &diff.moved)
+        .map(|change| plan_item(change, &project, tool, true, None))
+        .collect();
+    // Each pass is one batch, so its coexisting copies never chain with each other.
+    let mut pass_starts = Vec::new();
+    for pass in passes {
+        pass_starts.push(items.len());
+        items.extend(pass);
+    }
+    let not_in_user_lock = |item: &UpgradeItem| {
+        diff.is_some_and(|diff| {
+            let package = PackageId::new(pctx.tool, item.name.clone(), item.registry.clone());
+            !diff
+                .before
+                .contains(&(package, Version::new(item.from.clone())))
+        })
+    };
+    collapse_applied_legs(
+        &mut items,
+        &project,
+        tool,
+        &HashSet::new(),
+        |idx| pass_starts.partition_point(|&start| start <= idx),
+        |from, to| reader.classify_update_kind(from, to),
+        not_in_user_lock,
+    );
+    items
 }
 
 impl Workspace {
@@ -457,11 +509,8 @@ impl Workspace {
                 .with_project(pctx.rel_path.as_str())
                 .with_path(pctx.manifest_report_path())
         };
-        let refresh = match self
-            .refresh_lock_under_lease(pctx, writer, progress, kind)
-            .await
-        {
-            Ok(refresh) => refresh,
+        let lease = match self.refresh_lease(pctx, writer, progress).await {
+            Ok(lease) => lease,
             Err(err) => {
                 acc.errors.push(
                     diag_from_error(&err, pctx.tool, pctx.rel_path.as_str(), None)
@@ -470,11 +519,36 @@ impl Workspace {
                 return TurnLock::Failed;
             }
         };
+        // Both locks the diff compares are read under the refresh's own lease, so no other
+        // writer's change is taken for the refresh's.
+        // Only the report reads the diff, so a lock it cannot be read from still refreshes.
+        let unread = |err: &CoreError| {
+            tracing::debug!(%err, project = %pctx.rel_path, "refresh diff not read");
+        };
+        let snapshot = writer
+            .refresh_snapshot(&pctx.project)
+            .await
+            .inspect_err(unread)
+            .ok()
+            .flatten();
+        let report = match kind {
+            LockRefreshKind::Stale => writer.refresh_lock(&pctx.project).await,
+            LockRefreshKind::Conflicted => writer.refresh_conflicted_lock(&pctx.project).await,
+        };
+        let diff = match (&report, snapshot) {
+            (Ok(Some(report)), Some(snapshot)) if report.status == LockStatus::Current => writer
+                .refresh_diff(&pctx.project, &snapshot)
+                .await
+                .inspect_err(unread)
+                .ok()
+                .flatten(),
+            _ => None,
+        };
         // The pass that follows takes the lease again, and a same-process conflict on it fails
         // at once, so the refresh gives it up first.
-        drop(refresh.guard);
-        acc.warnings.extend(refresh.warnings);
-        match refresh.report {
+        drop(lease.guard);
+        acc.warnings.extend(lease.warnings);
+        match report {
             Ok(Some(report)) if report.status == LockStatus::Current => {
                 let staled = match kind {
                     LockRefreshKind::Stale => "went stale",
@@ -488,9 +562,7 @@ impl Workspace {
                         cooldown_core::redact::url_secrets(&report.detail)
                     ),
                 )));
-                TurnLock::Refreshed {
-                    pins_before: refresh.pins_before,
-                }
+                TurnLock::Refreshed { diff }
             }
             Ok(Some(report)) => {
                 let diagnostic = project_diag(Diagnostic::new(

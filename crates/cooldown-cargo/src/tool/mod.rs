@@ -52,9 +52,9 @@ use cooldown_adapter_util::{RegistryVersionClassifier, build_registry_releases};
 use cooldown_core::{
     ApplyAttempt, ApplyObserver, ApplyReport, Capabilities, Change, CoreError, DepScope,
     Dependency, Diagnostic, DiagnosticKind, EdgeNormalizationReport, EdgePolicy, EdgeRebind,
-    FetchContext, GeneratedMembers, LockStatus, LockVerifyReport, MemberRef, MutationExecution,
-    NativePolicyLayer, PackageId, PackageRegistry, Plan, PreparedMutation, Project,
-    ProjectMutationFile, ProjectMutationJournal, Release, ReleaseFetcher, ReleaseOrder,
+    FetchContext, GeneratedMembers, LockRefreshDiff, LockStatus, LockVerifyReport, MemberRef,
+    MutationExecution, NativePolicyLayer, PackageId, PackageRegistry, Plan, PreparedMutation,
+    Project, ProjectMutationFile, ProjectMutationJournal, Release, ReleaseFetcher, ReleaseOrder,
     ReleaseQuality, ResolveInputs, ResolvedPolicy, Result, RewriteMode, SkipReason, Skipped,
     SyncReport, SyncScope, TargetFallback, ToolId, ToolRead, ToolWrite, UpdateKind, VerifyReport,
     Version, fs::RecoveryAuthority,
@@ -647,22 +647,6 @@ impl ToolRead for CargoTool {
     async fn lock_inputs(&self, project: &Project) -> Result<Vec<Utf8PathBuf>> {
         edges::enforce::ensure_no_pending(project)?;
         crate::staging::lock_input_manifests(&self.cargo, project).await
-    }
-
-    /// Parses `Cargo.lock` itself: the graph read runs `cargo metadata --locked`, which refuses
-    /// a stale lock.
-    async fn locked_pins(&self, project: &Project) -> Result<HashSet<(PackageId, Version)>> {
-        crate::staging::reject_custom_lockfile(&project.root)?;
-        edges::enforce::ensure_no_pending(project)?;
-        Ok(read_lock(project)?
-            .package
-            .into_iter()
-            .filter(LockPackage::is_crates_io)
-            .filter_map(|LockPackage { name, version, .. }| {
-                let package = PackageId::new(CARGO_ID, name, Some(CRATES_IO.to_string()));
-                Some((package, Version::new(version?)))
-            })
-            .collect())
     }
 }
 
@@ -5645,6 +5629,50 @@ impl ToolWrite for CargoTool {
         true
     }
 
+    async fn refresh_snapshot(&self, project: &Project) -> Result<Option<Vec<u8>>> {
+        crate::staging::reject_custom_lockfile(&project.root)?;
+        edges::enforce::ensure_no_pending(project)?;
+        Ok(Some(std::fs::read(project.root.join("Cargo.lock"))?))
+    }
+
+    async fn refresh_diff(
+        &self,
+        project: &Project,
+        snapshot: &[u8],
+    ) -> Result<Option<LockRefreshDiff>> {
+        let text = std::str::from_utf8(snapshot).map_err(|err| {
+            CoreError::LockUnreadable(format!("Cargo.lock before refresh: {err}"))
+        })?;
+        let before = CargoLock::parse(text)?;
+        let after = read_lock(project)?;
+        let declared = DeclaredSides::of(Some(&before), &after, &project.generated_members);
+        let moved = collateral_changes(
+            &before.locked_versions_by_source(),
+            &after.locked_versions_by_source(),
+            &[],
+            &declared,
+        );
+        // Spelled as the collateral rows spell a registry: the label its lock source resolves to.
+        let before = before
+            .package
+            .iter()
+            .filter(|package| package.is_registry())
+            .filter_map(
+                |LockPackage {
+                     name,
+                     version,
+                     source,
+                     ..
+                 }| {
+                    let registry = cooldown_core::redact::source_label(source.as_deref()?);
+                    let package = PackageId::new(CARGO_ID, name.clone(), Some(registry));
+                    Some((package, Version::new(version.clone()?)))
+                },
+            )
+            .collect();
+        Ok(Some(LockRefreshDiff { before, moved }))
+    }
+
     /// Releases the locked nodes Cargo's version-selection conflict names, round by round, until
     /// the lock resolves: `cargo update --workspace` keeps every node the manifests still admit
     /// on its own, so a raised floor that a locked dependent's requirement also binds (handlebars
@@ -7714,10 +7742,10 @@ mod tests {
         Ok(())
     }
 
-    /// The pins come from `Cargo.lock` itself, which a stale lock still has, and name only the
-    /// crates.io packages a graph read reports.
+    /// A refresh's diff reads the stale lock it started from, pairs a crate's move across a
+    /// major, and gives a crate the refresh added no move.
     #[tokio::test]
-    async fn locked_pins_read_the_crates_io_packages_of_the_lock_file() -> eyre::Result<()> {
+    async fn refresh_diff_pairs_a_moved_crate_and_skips_an_added_one() -> eyre::Result<()> {
         let cache = tempfile::tempdir()?;
         let tool = CargoTool::from_http(SharedHttp::new(
             cache.path(),
@@ -7726,11 +7754,9 @@ mod tests {
         let dir = tempfile::tempdir()?;
         let root = Utf8PathBuf::from_path_buf(dir.path().to_owned())
             .map_err(|path| eyre::eyre!("temporary path is not UTF-8: {}", path.display()))?;
-        // No manifest declares these packages, so Cargo itself would call the lock stale.
         std::fs::write(root.join("Cargo.toml"), "[workspace]\n")?;
-        std::fs::write(
-            root.join("Cargo.lock"),
-            indoc::indoc! {r#"
+        let lock = |packages: &str| {
+            formatdoc! {r#"
                 version = 4
 
                 [[package]]
@@ -7738,34 +7764,68 @@ mod tests {
                 version = "0.1.0"
 
                 [[package]]
-                name = "itoa"
-                version = "1.0.15"
-                source = "registry+https://github.com/rust-lang/crates.io-index"
-
-                [[package]]
                 name = "forked"
                 version = "0.2.0"
                 source = "git+https://example.com/forked#0123456789abcdef"
-            "#},
+                {packages}"#}
+        };
+        std::fs::write(
+            root.join("Cargo.lock"),
+            lock(indoc::indoc! {r#"
+
+                [[package]]
+                name = "itoa"
+                version = "0.4.8"
+                source = "registry+https://github.com/rust-lang/crates.io-index"
+            "#}),
         )?;
         let project = Project {
             manifest: root.join("Cargo.toml"),
-            root,
+            root: root.clone(),
             kind: CARGO_ID,
             exclude_newer: None,
             exclude_newer_package: std::collections::BTreeMap::new(),
             generated_members: cooldown_core::GeneratedMembers::undeclared(),
         };
+        let snapshot = tool
+            .refresh_snapshot(&project)
+            .await?
+            .ok_or_else(|| eyre::eyre!("cargo reads the lock before a refresh"))?;
 
-        let pins = tool.locked_pins(&project).await?;
+        // The refresh moves `itoa` onto its next major and adds `ryu`.
+        std::fs::write(
+            root.join("Cargo.lock"),
+            lock(indoc::indoc! {r#"
 
-        assert_eq!(
-            pins,
-            HashSet::from([(
-                PackageId::new(CARGO_ID, "itoa", Some(CRATES_IO.to_string())),
-                Version::new("1.0.15"),
-            )])
-        );
+                [[package]]
+                name = "itoa"
+                version = "1.0.15"
+                source = "registry+https://github.com/rust-lang/crates.io-index"
+
+                [[package]]
+                name = "ryu"
+                version = "1.0.20"
+                source = "registry+https://github.com/rust-lang/crates.io-index"
+            "#}),
+        )?;
+        let diff = tool
+            .refresh_diff(&project, &snapshot)
+            .await?
+            .ok_or_else(|| eyre::eyre!("cargo reports a refresh's diff"))?;
+
+        // Only the registry crate is a pin, named as a crates.io row names it.
+        let itoa = PackageId::new(CARGO_ID, "itoa", Some(CRATES_IO.to_string()));
+        assert_eq!(diff.before, HashSet::from([(itoa, Version::new("0.4.8"))]));
+        let moved: Vec<String> = diff
+            .moved
+            .iter()
+            .map(|change| {
+                let registry = change.package.registry.as_deref().unwrap_or_default();
+                let name = &change.package.name;
+                format!("{registry}/{name} {} → {}", change.from, change.to)
+            })
+            .collect();
+        assert_eq!(moved, ["crates.io/itoa 0.4.8 → 1.0.15"]);
         Ok(())
     }
 

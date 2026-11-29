@@ -18,10 +18,8 @@ use self::planning::{
     upgrade_view,
 };
 pub(crate) use self::planning::{Judged, target_package_for, upgrade_verdict};
-use self::report::{
-    collapse_applied_legs, combine_lock_status, conflict_skip_message, plan_item,
-    starts_at_introduced_pin,
-};
+pub(super) use self::report::{collapse_applied_legs, plan_item};
+use self::report::{combine_lock_status, conflict_skip_message, starts_at_introduced_pin};
 use self::transitive_gate::{
     TransitiveGateVerdict, admitted_crossings, insert_graph_violation, newly_introduced_violations,
     package_label,
@@ -545,14 +543,11 @@ pub(super) struct ProjectUpgradeExecutor<'a, 'b> {
     /// re-classify its advisories against a full release list; the gate already materialized
     /// exactly that set, so it is kept instead of re-reading the graph.
     last_gate_graph: Vec<Dependency>,
-    /// The lock the user had: the pins the first gate pass read, before this pass mutated
-    /// anything, or the pins the lock held before the run refreshed it.
-    ///
-    /// A refresh of a lock the run staled can add a package at a too-fresh version that this
-    /// pass then matures, so the refreshed lock is not the one the user had.
+    /// The pins the first gate pass read, before this pass mutated anything: the lock the user
+    /// had.
     start_pins: Option<HashSet<(PackageId, Version)>>,
-    /// The pins a gate pass read that the start did not have: versions this pass itself, or the
-    /// refresh before it, brought into the lock.
+    /// The pins a later gate pass read that the start did not have: versions this pass itself
+    /// brought into the lock.
     ///
     /// A collateral row whose `from` is one of them describes a move the user never saw, such as
     /// a crate an upgrade pulled in at its newest version and the reconcile then matured, so the
@@ -648,7 +643,6 @@ impl<'a, 'b> ProjectUpgradeExecutor<'a, 'b> {
             tool: ctx.pctx.tool,
             project: ctx.pctx.rel_path.clone(),
         });
-        let start_pins = ctx.pins_before_refresh.cloned();
         ProjectUpgradeExecutor {
             ws,
             project_label: ctx.pctx.rel_path.to_string(),
@@ -670,7 +664,7 @@ impl<'a, 'b> ProjectUpgradeExecutor<'a, 'b> {
             pin_security: HashMap::new(),
             pin_affected: HashMap::new(),
             last_gate_graph: Vec::new(),
-            start_pins,
+            start_pins: None,
             introduced_pins: HashSet::new(),
             floor_moves: HashSet::new(),
             top_up_declined: HashSet::new(),
@@ -4587,9 +4581,8 @@ impl<'a, 'b> ProjectUpgradeExecutor<'a, 'b> {
         })
     }
 
-    /// Records the pins a gate pass read: the first pass's as the start unless the start is
-    /// already known, and every other pass's pins the start did not have as
-    /// [`introduced_pins`](Self::introduced_pins).
+    /// Records the pins a gate pass read: the first pass's as the start, and every later pass's
+    /// pins the start did not have as [`introduced_pins`](Self::introduced_pins).
     fn record_pins(&mut self, graph: &[Dependency]) {
         let read = graph
             .iter()

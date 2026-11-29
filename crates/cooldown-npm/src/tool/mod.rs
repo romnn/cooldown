@@ -40,7 +40,7 @@ use cooldown_adapter_util::{
 };
 use cooldown_core::{
     ApplyAttempt, ApplyObserver, ApplyReport, CandidateScope, Capabilities, Change, CoreError,
-    Declaration, DepScope, Dependency, Diagnostic, DiagnosticKind, FetchContext, LockStatus,
+    Declaration, DepScope, Dependency, Diagnostic, DiagnosticKind, FetchContext, LockRefreshDiff, LockStatus,
     LockVerifyReport, MemberRef, MutationBaseline, NativeAdmissionQuery, NativeAssessment,
     NativeGateQuery, NativeGateRefusal, NativePolicyLayer, PackageId, Plan, PreparedMutation,
     Project, ProjectMarker, ProjectMutationJournal, ProjectMutationState, RawRelease, Release,
@@ -5369,6 +5369,39 @@ impl<L: NodeLock> ToolWrite for NpmTool<L> {
         L::supports_lock_refresh()
     }
 
+    async fn refresh_snapshot(&self, project: &Project) -> Result<Option<Vec<u8>>> {
+        if !L::supports_lock_refresh() {
+            return Ok(None);
+        }
+        Ok(Some(read_lock::<L>(project)?.into_bytes()))
+    }
+
+    async fn refresh_diff(
+        &self,
+        project: &Project,
+        snapshot: &[u8],
+    ) -> Result<Option<LockRefreshDiff>> {
+        let before = std::str::from_utf8(snapshot).map_err(|err| {
+            CoreError::LockUnreadable(format!("{} before refresh: {err}", L::LOCKFILE))
+        })?;
+        let after = read_lock::<L>(project)?;
+        let ledger = CopyLedger::read::<L>(Some(before), &after)?;
+        let moved = copy_collateral::<L>(
+            &ledger,
+            &locked_versions::<L>(before)?,
+            &locked_versions::<L>(&after)?,
+            &[],
+        );
+        let before = L::parse(before)?
+            .into_iter()
+            .map(|NameVersion { name, version, .. }| {
+                let package = PackageId::new(L::ID, name, Some(NPM.to_string()));
+                (package, Version::new(version))
+            })
+            .collect();
+        Ok(Some(LockRefreshDiff { before, moved }))
+    }
+
     fn successful_apply_proves_lock_current(&self) -> bool {
         true
     }
@@ -9392,6 +9425,118 @@ packages:
             SharedHttp::new(cache_dir.path(), cooldown_registry::HttpOptions::default())
                 .expect("http"),
         )
+    }
+
+    /// A refresh's diff names the stale lock's pins as the graph read of that lock does, and
+    /// pairs each moved copy with its successor while a package the refresh added has no move.
+    #[tokio::test]
+    async fn pnpm_refresh_diff_pairs_moves_and_names_the_pins_the_graph_read_does()
+    -> color_eyre::eyre::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let root = Utf8PathBuf::from_path_buf(dir.path().to_path_buf())
+            .map_err(|path| color_eyre::eyre::eyre!("non-UTF-8 path {}", path.display()))?;
+        std::fs::write(
+            root.join("package.json"),
+            r#"{ "dependencies": { "a": "^1.0.0" } }"#,
+        )?;
+        let before = indoc! {"
+            lockfileVersion: '9.0'
+
+            importers:
+
+              .:
+                dependencies:
+                  a:
+                    specifier: ^1.0.0
+                    version: 1.0.0
+
+            packages:
+
+              a@1.0.0:
+                resolution: {integrity: sha512-a}
+
+              ms@2.1.2:
+                resolution: {integrity: sha512-m}
+
+            snapshots:
+
+              a@1.0.0:
+                dependencies:
+                  ms: 2.1.2
+
+              ms@2.1.2: {}
+        "};
+        let after = indoc! {"
+            lockfileVersion: '9.0'
+
+            importers:
+
+              .:
+                dependencies:
+                  a:
+                    specifier: ^1.0.0
+                    version: 1.1.0
+
+            packages:
+
+              a@1.1.0:
+                resolution: {integrity: sha512-b}
+
+              debug@4.0.0:
+                resolution: {integrity: sha512-d}
+
+              ms@2.1.3:
+                resolution: {integrity: sha512-n}
+
+            snapshots:
+
+              a@1.1.0:
+                dependencies:
+                  debug: 4.0.0
+                  ms: 2.1.3
+
+              debug@4.0.0: {}
+
+              ms@2.1.3: {}
+        "};
+        std::fs::write(root.join("pnpm-lock.yaml"), before)?;
+        let project = Project {
+            root: root.clone(),
+            kind: crate::lock::Pnpm::ID,
+            manifest: root.join("package.json"),
+            exclude_newer: None,
+            exclude_newer_package: std::collections::BTreeMap::new(),
+            generated_members: cooldown_core::GeneratedMembers::undeclared(),
+        };
+        let tool = pnpm_tool();
+        let graph: HashSet<(PackageId, Version)> = tool
+            .dependencies(&project, DepScope::Graph)
+            .await?
+            .into_iter()
+            .map(|dep| (dep.package, dep.current))
+            .collect();
+        let snapshot = tool
+            .refresh_snapshot(&project)
+            .await?
+            .ok_or_else(|| color_eyre::eyre::eyre!("pnpm reads the lock before a refresh"))?;
+
+        // The refresh rewrites the lock in place.
+        std::fs::write(root.join("pnpm-lock.yaml"), after)?;
+        let diff = tool
+            .refresh_diff(&project, &snapshot)
+            .await?
+            .ok_or_else(|| color_eyre::eyre::eyre!("pnpm reports a refresh's diff"))?;
+
+        // The pins match the graph read's identities, so a report row's `from` finds them.
+        assert_eq!(diff.before, graph);
+        // `a` and `ms` moved; `debug` joined the lock and is no move of anything.
+        let moved: Vec<String> = diff
+            .moved
+            .iter()
+            .map(|change| format!("{} {} → {}", change.package.name, change.from, change.to))
+            .collect();
+        assert_eq!(moved, ["a 1.0.0 → 1.1.0", "ms 2.1.2 → 2.1.3"]);
+        Ok(())
     }
 
     #[tokio::test]
