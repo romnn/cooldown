@@ -3408,6 +3408,14 @@ impl<'a, 'b> ProjectUpgradeExecutor<'a, 'b> {
                 return outcome;
             }
         };
+        // A starting verification that could not put the lock back left a file holding bytes
+        // cooldown cannot attribute, so no later native command, a `fix` round's final frozen
+        // check included, may run over it.
+        if let Err(error) = Box::pin(self.judge_starting_lock(prepared.journal())).await {
+            outcome.errors.push(self.restore_conflict_diag(&error));
+            outcome.mark_restore_conflict();
+            return outcome;
+        }
 
         // The apply and the native settlement below are heap-pinned, so their futures do not
         // deepen the batch's own, which every trial nests on a possibly small thread stack.
@@ -3641,9 +3649,7 @@ impl<'a, 'b> ProjectUpgradeExecutor<'a, 'b> {
         );
     }
 
-    /// Captures the journal of the batch `plan` describes, preserves it into `rollback`, and puts
-    /// the starting lock to the native gate with the run's first batch (see
-    /// [`judge_starting_lock`](Self::judge_starting_lock)).
+    /// Captures the journal of the batch `plan` describes and preserves it into `rollback`.
     async fn prepare_batch_journal(
         &mut self,
         plan: &Plan,
@@ -3658,7 +3664,6 @@ impl<'a, 'b> ProjectUpgradeExecutor<'a, 'b> {
         if let Some(rollback) = rollback {
             rollback.preserve(prepared.journal())?;
         }
-        Box::pin(self.judge_starting_lock(prepared.journal())).await?;
         Ok(prepared)
     }
 

@@ -2,7 +2,7 @@
 //! verification, configuration queries, and lock-only installs, and records what each run saw.
 
 use super::{NativeGate, floor_minutes};
-use crate::apply::landing::{CandidateLanding, CandidateRunner, OwnedStep};
+use crate::apply::landing::{CandidateLanding, CandidateRunner};
 use crate::lock::{NodeLock as _, Yarn};
 use crate::manifest::workspaces::YarnEnvironment;
 use crate::registry::NPM;
@@ -693,12 +693,11 @@ impl CandidateRunner for Credentialed {
         _project: &Project,
         _change: &Change,
         _landing: &CandidateLanding,
-        authorized: &cooldown_core::ProjectMutationState,
-    ) -> cooldown_core::Result<OwnedStep> {
-        Ok(OwnedStep {
-            result: Err(CoreError::UnacceptableResolve(CREDENTIALED.to_string())),
-            postimage: authorized.clone(),
-        })
+        _state: &mut cooldown_core::ProjectMutationState,
+    ) -> cooldown_core::Result<cooldown_core::Result<()>> {
+        Ok(Err(CoreError::UnacceptableResolve(
+            CREDENTIALED.to_string(),
+        )))
     }
 }
 
@@ -971,8 +970,8 @@ impl CandidateRunner for ReplacedDuringHold {
         _project: &Project,
         _change: &Change,
         _landing: &CandidateLanding,
-        _authorized: &cooldown_core::ProjectMutationState,
-    ) -> cooldown_core::Result<OwnedStep> {
+        _state: &mut cooldown_core::ProjectMutationState,
+    ) -> cooldown_core::Result<cooldown_core::Result<()>> {
         Err(CoreError::System("a held candidate never lands".into()))
     }
 }
@@ -1013,7 +1012,7 @@ async fn a_landing_never_publishes_over_a_lock_edited_after_it_was_authorized() 
 {
     let world = single_world()?;
     let mutation = PreparedMutation::prepare(&world.tool, &world.project, &chalk_plan()).await?;
-    let authorized = mutation.journal().state_for(mutation.journal())?;
+    let mut state = mutation.journal().state_for(mutation.journal())?;
     let edited = format!("{STARTING}\n# edited elsewhere\n");
     write(&world.project.root.join("yarn.lock"), &edited)?;
     let landing = super::Landing {
@@ -1025,19 +1024,18 @@ async fn a_landing_never_publishes_over_a_lock_edited_after_it_was_authorized() 
         },
     };
 
-    let step = landing
+    let result = landing
         .land(
             &world.project,
             &chalk_change(),
             &CandidateLanding::Seeded,
-            &authorized,
+            &mut state,
         )
         .await?;
 
     assert!(
-        matches!(&step.result, Err(CoreError::LockConflict(detail)) if detail.contains("changed independently")),
-        "{:?}",
-        step.result
+        matches!(&result, Err(CoreError::LockConflict(detail)) if detail.contains("changed independently")),
+        "{result:?}"
     );
     assert_eq!(world.lock()?, edited);
     Ok(())
@@ -1051,8 +1049,8 @@ fn edited_manifest() -> String {
     )
 }
 
-/// A runner that publishes the settled lock through its authorized state, as a landing does,
-/// after which someone else edits the root manifest before the apply returns.
+/// A runner that publishes the settled lock through the apply's state, as a landing does, after
+/// which someone else edits the root manifest before the apply returns.
 struct EditedAfterPublication {
     manifest: Utf8PathBuf,
 }
@@ -1064,51 +1062,46 @@ impl CandidateRunner for EditedAfterPublication {
         _project: &Project,
         _change: &Change,
         _landing: &CandidateLanding,
-        authorized: &cooldown_core::ProjectMutationState,
-    ) -> cooldown_core::Result<OwnedStep> {
-        let mut owned = authorized.clone();
-        let result = owned.write_owned(Utf8Path::new("yarn.lock"), SETTLED.as_bytes());
+        state: &mut cooldown_core::ProjectMutationState,
+    ) -> cooldown_core::Result<cooldown_core::Result<()>> {
+        let result = state.write_owned(Utf8Path::new("yarn.lock"), SETTLED.as_bytes());
         std::fs::write(&self.manifest, edited_manifest())?;
-        Ok(OwnedStep {
-            result,
-            postimage: owned,
-        })
+        Ok(result)
     }
 }
 
-/// The apply's state takes a landing's checked publication and nothing else: a manifest edited
-/// after the lock was published is someone else's, so the restore the caller runs from that state
-/// refuses to write over it, while the published lock stays the apply's own.
+/// The postimage the adapter hands back is the state its landings carried, never a capture of the
+/// project: a root manifest someone else edits while Yarn settles the copy stops the landing, and
+/// the restore the caller runs from that postimage refuses to write over the edit.
 #[tokio::test]
-async fn an_edit_after_a_checked_publication_is_never_the_applys_own() -> eyre::Result<()> {
+async fn the_attempts_postimage_never_takes_an_edit_for_the_applys_own() -> eyre::Result<()> {
+    /// An observer that ignores every notification.
+    struct Silent;
+    impl cooldown_core::ApplyObserver for Silent {}
+
     let world = single_world()?;
+    let manifest = world.project.root.join("package.json");
+    world.answer("edited.json", &edited_manifest())?;
+    world.answer(
+        "meddle2",
+        &format!("cp '{}' '{manifest}'\n", world.top.join("edited.json")),
+    )?;
     let mutation = PreparedMutation::prepare(&world.tool, &world.project, &chalk_plan()).await?;
-    let runner = EditedAfterPublication {
-        manifest: world.project.root.join("package.json"),
+
+    let attempt = world.tool.apply_with_observer(&mutation, &Silent).await?;
+
+    let cooldown_core::ApplyAttemptOutcome::Finished { report, postimage } =
+        attempt.into_outcome_for(&mutation)?
+    else {
+        eyre::bail!("expected a finished attempt");
     };
-    let mut state = mutation.journal().state_for(mutation.journal())?;
-
-    let report = world
-        .tool
-        .berry
-        .apply_with_runner(&mutation, &runner, &mut state)
-        .await?;
-
-    let applied: Vec<&str> = report
-        .applied
-        .iter()
-        .map(|change| change.package.name.as_str())
-        .collect();
-    assert_eq!(applied, ["chalk"]);
+    std::assert_matches!(report, Err(CoreError::LockConflict(_)));
     std::assert_matches!(
-        mutation.journal().restore_if_unchanged(&state),
+        mutation.journal().restore_if_unchanged(&postimage),
         Err(CoreError::LockConflict(_))
     );
-    assert_eq!(
-        std::fs::read_to_string(world.project.root.join("package.json"))?,
-        edited_manifest()
-    );
-    assert_eq!(world.lock()?, SETTLED);
+    assert_eq!(std::fs::read_to_string(&manifest)?, edited_manifest());
+    assert_eq!(world.lock()?, STARTING);
     Ok(())
 }
 

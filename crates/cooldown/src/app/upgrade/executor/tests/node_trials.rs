@@ -260,6 +260,8 @@ struct FakeNode {
     backstop_saw: Mutex<Option<BackstopView>>,
     /// The lock bytes each apply found.
     apply_saw_lock: Mutex<Vec<Vec<u8>>>,
+    /// The lock bytes each lock check found.
+    check_saw_lock: Mutex<Vec<Vec<u8>>>,
     /// Whether the lock probe fails once an apply ran, as npm does offline with a cold cache.
     probe_fails_after_apply: bool,
 }
@@ -295,12 +297,17 @@ impl FakeNode {
             events: Mutex::new(Vec::new()),
             backstop_saw: Mutex::new(None),
             apply_saw_lock: Mutex::new(Vec::new()),
+            check_saw_lock: Mutex::new(Vec::new()),
             probe_fails_after_apply: false,
         }
     }
 
     fn apply_saw_lock(&self) -> Vec<Vec<u8>> {
         self.apply_saw_lock.lock().expect("apply log").clone()
+    }
+
+    fn check_saw_lock(&self) -> Vec<Vec<u8>> {
+        self.check_saw_lock.lock().expect("lock check log").clone()
     }
 
     fn backstop_saw(&self) -> Option<BackstopView> {
@@ -564,6 +571,10 @@ impl ToolRead for FakeNode {
         &self,
         project: &Project,
     ) -> cooldown_core::Result<LockVerifyReport> {
+        self.check_saw_lock
+            .lock()
+            .expect("lock check log")
+            .push(std::fs::read(project.root.join(LOCKFILE)).unwrap_or_default());
         if self.probe_fails_after_apply && self.events().contains(&"apply") {
             return Err(CoreError::Tool {
                 tool: "fakenode".to_string(),
@@ -830,7 +841,7 @@ impl ToolWrite for FakeNode {
         self.apply_saw_lock
             .lock()
             .expect("apply log")
-            .push(std::fs::read(project.root.join(LOCKFILE))?);
+            .push(std::fs::read(project.root.join(LOCKFILE)).unwrap_or_default());
         let mut versions = lock(project)?;
         let targets: Vec<String> = plan
             .changes
@@ -3296,6 +3307,48 @@ async fn a_failed_starting_verification_that_rewrote_the_lock_stops_the_run() ->
             .errors
             .iter()
             .chain(outcome.items.iter().filter_map(|item| item.error.as_ref()))
+            .any(|error| error.message.contains("changed independently")),
+        "{:?}",
+        outcome.errors
+    );
+    assert!(outcome.items.iter().all(|item| !item.applied));
+    Ok(())
+}
+
+/// A `fix` round whose starting verification finds the lock rewritten under it stops the run
+/// there, so no later native command, the final lock check included, runs over the edit the
+/// put-back kept.
+#[tokio::test]
+async fn a_fix_stops_where_the_starting_verification_found_an_edit() -> eyre::Result<()> {
+    let fake = FakeNode::new(TargetFallback::None, Script::default())
+        .with_releases("safe", &[("1.0.0", false), ("1.1.0", true)])
+        .with_releases("child", &[("1.0.0", false)])
+        .with_native(NativeList {
+            starting_probe_skips_over_an_edit: true,
+            ..NativeList::default()
+        });
+    let fixture = fixture(fake, &[("child", "1.0.0"), ("safe", "1.1.0")])?;
+    std::fs::write(fixture.project.root.join(NATIVE), "before")?;
+
+    let outcome = fixture.workspace.fix(&RunOpts::default()).await;
+
+    assert_eq!(fixture.fake.events(), ["backstop"]);
+    assert!(
+        fixture
+            .fake
+            .check_saw_lock()
+            .iter()
+            .all(|lock| lock.as_slice() != EDITED_LOCK.as_bytes()),
+        "a lock check ran over the edit"
+    );
+    assert_eq!(
+        std::fs::read_to_string(fixture.project.root.join(LOCKFILE))?,
+        EDITED_LOCK
+    );
+    assert!(
+        outcome
+            .errors
+            .iter()
             .any(|error| error.message.contains("changed independently")),
         "{:?}",
         outcome.errors

@@ -1,6 +1,5 @@
 //! Peer-feasibility evidence, policy gates, and post-resolve verification.
 
-use crate::apply::landing::restore_after_owned_step;
 use crate::lock::{NameVersion, NodeLock};
 use crate::registry::NPM;
 use crate::version::{self, RangeMatch};
@@ -341,7 +340,7 @@ pub(crate) fn settle_landed_candidate<L: NodeLock>(
             Ok(true)
         }
         Some(violation) => {
-            restore_after_owned_step(candidate_journal, state)?;
+            state.restore_journal(candidate_journal)?;
             let offending = if violation.dependent == change.package.name {
                 violation.package.clone()
             } else {

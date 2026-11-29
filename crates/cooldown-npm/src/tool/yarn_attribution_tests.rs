@@ -727,21 +727,16 @@ impl CandidateRunner for ScriptedLanding<'_> {
         project: &Project,
         change: &Change,
         _landing: &CandidateLanding,
-        authorized: &ProjectMutationState,
-    ) -> Result<OwnedStep> {
+        state: &mut ProjectMutationState,
+    ) -> Result<Result<()>> {
         let args = ["install".to_string(), change.package.name.clone()];
-        let mut owned = authorized.clone();
-        let result = owned
+        state
             .run_native(
                 &[Utf8Path::new("yarn.lock")],
                 self.cmd.run(&project.root, &args),
                 Result::is_ok,
             )
-            .await?;
-        Ok(OwnedStep {
-            result,
-            postimage: owned,
-        })
+            .await
     }
 }
 

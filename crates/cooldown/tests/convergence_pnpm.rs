@@ -2723,7 +2723,9 @@ fn the_override_repair_moves_an_excluded_members_range_only_copy_with_a_warning(
         eyre::bail!("a resolution-only repair: {invocations:#?}");
     };
     let Some(settlement) = invocations.iter().skip(repair_at + 1).find(|invocation| {
-        invocation.args.starts_with("install ") && invocation.args.contains("--trust-lockfile")
+        invocation.args.starts_with("install ")
+            && invocation.args.contains("--trust-lockfile")
+            && !invocation.args.contains("--frozen-lockfile")
     }) else {
         eyre::bail!("a settlement after the repair: {invocations:#?}");
     };

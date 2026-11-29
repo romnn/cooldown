@@ -8,9 +8,8 @@
 
 use crate::admissions::Listed;
 use crate::apply::landing::{
-    CandidateLanding, CandidateRunner, LandingPlan, OwnedStep, absolute_cutoff_from_project,
-    candidate_landing, holds_exact_pins, restore_after_owned_step, target_in_declared_range,
-    window_minutes_from_cutoff,
+    CandidateLanding, CandidateRunner, LandingPlan, absolute_cutoff_from_project,
+    candidate_landing, holds_exact_pins, target_in_declared_range, window_minutes_from_cutoff,
 };
 use crate::exclusions::{MatchSemantics, exact_exclusion};
 use crate::lock::{
@@ -1304,7 +1303,7 @@ fn runner_hold<L: NodeLock>(
     let Some(mut held) = runner.hold(project, plan, change, lock)? else {
         return Ok(None);
     };
-    restore_after_owned_step(candidate_journal, state)?;
+    state.restore_journal(candidate_journal)?;
     held.detail = held.detail.as_deref().map(redact::url_secrets);
     Ok(Some(held))
 }
@@ -2467,7 +2466,7 @@ fn settle_sequential_landing<L: NodeLock>(
         pins.edits,
     );
     if !violations.is_empty() {
-        restore_after_owned_step(journal, state)?;
+        state.restore_journal(journal)?;
         report.skipped.push(Skipped {
             change: change.clone(),
             reason: SkipReason::ResolverConflict,
@@ -2653,11 +2652,8 @@ impl<L: NodeLock> NpmTool<L> {
                 report.skipped.push(held);
                 continue;
             }
-            // The state cooldown's widen left is what the landing starts from.
-            let authorized = state.state_for(&candidate_journal)?;
-            let OwnedStep { result, postimage } =
-                runner.land(project, change, &landing, &authorized).await?;
-            state.replace(postimage)?;
+            // The landing starts from the state cooldown's widen left.
+            let result = runner.land(project, change, &landing, state).await?;
             let settled_edits = accepted_edits.union(&candidate_edits);
             let landed_workspace = workspace.map(|workspace| settled_edits.apply_to(workspace));
             match result {
@@ -2693,15 +2689,15 @@ impl<L: NodeLock> NpmTool<L> {
                 Ok(()) => {
                     // The install ran without landing the target, and no cap is shown to hold it.
                     let unreached = unreached_row::<L>(project, change, landed_workspace.as_ref())?;
-                    restore_after_owned_step(&candidate_journal, state)?;
+                    state.restore_journal(&candidate_journal)?;
                     report.skipped.push(unreached);
                 }
                 Err(error) if error.is_local_environment_failure() => {
-                    restore_after_owned_step(&candidate_journal, state)?;
+                    state.restore_journal(&candidate_journal)?;
                     return Err(error);
                 }
                 Err(error) => {
-                    restore_after_owned_step(&candidate_journal, state)?;
+                    state.restore_journal(&candidate_journal)?;
                     report
                         .skipped
                         .push(failed_landing_row(runner, change, error)?);
@@ -2996,7 +2992,7 @@ impl<L: NodeLock> NpmTool<L> {
                     }
                 });
             }
-            restore_after_owned_step(journal, state)?;
+            state.restore_journal(journal)?;
             if active.changes.is_empty() {
                 // Every candidate was rejected; the restored journal is the result.
                 return Ok(SettledResolve {
@@ -3049,7 +3045,7 @@ impl<L: NodeLock> NpmTool<L> {
         let mut authorized = match resolve_result {
             Ok(authorized) => authorized,
             Err(error) if error.is_local_environment_failure() => {
-                restore_after_owned_step(journal, state)?;
+                state.restore_journal(journal)?;
                 return Err(error);
             }
             Err(error)
@@ -3061,7 +3057,7 @@ impl<L: NodeLock> NpmTool<L> {
                 // the exact pins.
                 // Restore any partial resolver work, then rebuild
                 // through temporary exact overrides while retaining the age floor.
-                restore_after_owned_step(journal, state)?;
+                state.restore_journal(journal)?;
                 self.repair_policy_rejected_graph(
                     project,
                     active,
@@ -3077,7 +3073,7 @@ impl<L: NodeLock> NpmTool<L> {
             // candidate (an unfetchable version or one side of a conflict) instead of holding
             // the complete batch.
             Err(error) => {
-                restore_after_owned_step(journal, state)?;
+                state.restore_journal(journal)?;
                 return Err(error);
             }
         };
@@ -3091,7 +3087,7 @@ impl<L: NodeLock> NpmTool<L> {
             // resolves through a plain install, which provably respects declared ranges, so
             // the same pins are retried through it; only a repair that still leaves a fresh
             // inconsistency is a real stale-lock failure.
-            restore_after_owned_step(journal, state)?;
+            state.restore_journal(journal)?;
             authorized = self
                 .repair_policy_rejected_graph(
                     project,
@@ -3422,7 +3418,7 @@ impl<L: NodeLock> NpmTool<L> {
                 state.write_owned(native, temporary.as_bytes())?;
             }
             state
-                .run_native(&[lock], self.cmd.run(&project.root, &args), pnpm_wrote_lock)
+                .run_native(&[lock], self.cmd.run(&project.root, &args), Result::is_ok)
                 .await?
                 .map_err(propagate_repeated_minimum_age_rejection)
         }
@@ -3434,7 +3430,7 @@ impl<L: NodeLock> NpmTool<L> {
             CoreError::System("pnpm policy settlement command is unavailable".to_string())
         })?;
         state
-            .run_native(&[lock], self.cmd.run(&project.root, &args), pnpm_wrote_lock)
+            .run_native(&[lock], self.cmd.run(&project.root, &args), Result::is_ok)
             .await?
             .map_err(propagate_repeated_minimum_age_rejection)
     }
@@ -3768,6 +3764,49 @@ impl<L: NodeLock> NpmTool<L> {
                 .effective_config(&project.root)
                 .await
                 .is_none_or(|listing| crate::admissions::configures_pnpmfile(&listing))
+    }
+
+    /// Rewrites `project`'s lock in pnpm's own serialization from `expected`, so a frozen
+    /// verification after it has nothing of its own to write.
+    ///
+    /// pnpm's frozen lockfile-only run writes the lock it read back in its own serialization
+    /// while its release-age verdict is still pending, so a valid lock with a comment, or
+    /// another pnpm's formatting, comes back rewritten from a refusal, which no failed run can
+    /// claim ([`ProjectMutationState::run_native`]).
+    /// This run trusts the lock, which skips that verdict, so it fails only before it writes,
+    /// and a rewrite it reports success for is its own.
+    /// A failed run leaves the lock to the verification, which reports what it makes of it.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreError::LockConflict`] when a file changed in a way the run does not explain.
+    async fn canonicalize_lock(
+        &self,
+        project: &Project,
+        expected: &mut ProjectMutationState,
+    ) -> Result<()> {
+        let Some(mut args) = L::verify_current_args() else {
+            return Ok(());
+        };
+        args.extend(
+            [
+                "--trust-lockfile",
+                "--config.optimistic-repeat-install=false",
+                "--no-save",
+            ]
+            .map(String::from),
+        );
+        let rewritten = expected
+            .run_native(
+                &[Utf8Path::new(L::LOCKFILE)],
+                self.cmd.run(&project.root, &args),
+                Result::is_ok,
+            )
+            .await?;
+        if let Err(error) = rewritten {
+            tracing::debug!(%error, "pnpm could not rewrite the lock before verifying it");
+        }
+        Ok(())
     }
 
     /// Runs pnpm's frozen verification of `project`'s lock from `expected` and returns its
@@ -4952,8 +4991,13 @@ fn minimum_age_lock_rejected(error: &CoreError) -> bool {
     )
 }
 
-/// Whether a pnpm lock-only install's `result` shows it wrote the lock: a successful run, or one
-/// pnpm's release-age check refused, which pnpm reports only after writing the lock it resolved.
+/// Whether a pnpm update's `result` shows it wrote the lock: a successful run, or one whose
+/// starting lock pnpm's release-age verification refused.
+///
+/// pnpm verifies the starting lock while it resolves and reports the refusal once both settle, so
+/// a refused update has usually written the lock it resolved, but one whose resolution failed
+/// first reports the same refusal without writing anything.
+/// A lock someone else edits during such a run is then taken for pnpm's write.
 fn pnpm_wrote_lock(result: &Result<()>) -> bool {
     match result {
         Ok(()) => true,
@@ -5516,6 +5560,7 @@ impl<L: NodeLock> ToolWrite for NpmTool<L> {
         if !self.native_gate_may_refuse(query).await? {
             return Ok(None);
         }
+        self.canonicalize_lock(query.project, expected).await?;
         match self
             .verify_native_gate(query.project, &[], expected)
             .await?
@@ -5544,6 +5589,7 @@ impl<L: NodeLock> ToolWrite for NpmTool<L> {
             return Ok(None);
         }
         let project = query.project;
+        self.canonicalize_lock(project, expected).await?;
         // Each run names at least one version the runs before it did not, so the lock's own
         // entries bound how many it takes.
         let entries = L::parse(&read_lock::<L>(project)?)?;
@@ -13289,12 +13335,7 @@ mod whole_graph_tests {
                     );
                 }
             }
-            let verifications = || {
-                legs(&root)
-                    .iter()
-                    .filter(|leg| leg.contains("--frozen-lockfile"))
-                    .count()
-            };
+            let verifications = || verification_legs(&root).len();
             let run = |published: HashMap<LockedVersion, jiff::Timestamp>| {
                 let tool = &tool;
                 let project = &project;
@@ -13398,10 +13439,7 @@ mod whole_graph_tests {
                 .await?;
 
             assert_eq!(verdict, None);
-            let verifications = legs(&root)
-                .iter()
-                .filter(|leg| leg.contains("--frozen-lockfile"))
-                .count();
+            let verifications = verification_legs(&root).len();
             assert_eq!(
                 verifications,
                 usize::from(verifies),
@@ -13582,10 +13620,7 @@ mod whole_graph_tests {
             .map(|index| format!("pkg-{index:02}@1.0.0"))
             .collect();
         assert_eq!(named, expected);
-        let verifications: Vec<String> = legs(&root)
-            .into_iter()
-            .filter(|leg| leg.contains("--frozen-lockfile"))
-            .collect();
+        let verifications = verification_legs(&root);
         assert_eq!(verifications.len(), 2, "{verifications:?}");
         assert!(!verifications[0].contains("minimumReleaseAgeExclude"));
         let exempt: Vec<&str> = verifications[1]
@@ -13646,10 +13681,7 @@ mod whole_graph_tests {
                 verdict,
                 Err(CoreError::System(message)) if message.contains(reason)
             );
-            let verifications = legs(&root)
-                .iter()
-                .filter(|leg| leg.contains("--frozen-lockfile"))
-                .count();
+            let verifications = verification_legs(&root).len();
             assert_eq!(verifications, runs, "{reason}");
         }
         Ok(())
@@ -13688,29 +13720,44 @@ mod whole_graph_tests {
         Ok(())
     }
 
-    /// pnpm's frozen verification may rewrite the lock, which is cooldown's own only when pnpm
-    /// exits successfully: a passing run's bytes are what cooldown expects, so a rollback takes
-    /// them back, while a refusing run that rewrote the lock is a conflict that leaves the lock as
-    /// pnpm left it and refuses the rollback.
+    /// pnpm's frozen verification writes the lock back in its own serialization before its
+    /// verdict, so cooldown first has pnpm rewrite it in a run that trusts the lock and so refuses
+    /// nothing: that rewrite is cooldown's own, the verification finds nothing left to rewrite,
+    /// and a refusal of a lock that carried a comment is a verdict whose rollback brings the
+    /// comment back.
+    /// A pnpm that cannot run the trusting rewrite leaves a refusing verification's rewrite
+    /// unexplained, a conflict that leaves the lock as pnpm left it.
     #[tokio::test]
-    async fn a_verification_owns_the_lock_it_rewrites_only_when_it_passes() -> eyre::Result<()> {
+    async fn a_verification_finds_the_lock_already_rewritten() -> eyre::Result<()> {
+        // pnpm's serialization keeps no comment.
+        let rewrite =
+            "grep -v '^#' pnpm-lock.yaml > rewritten.yaml; mv rewritten.yaml pnpm-lock.yaml";
         let refusal = format!("printf '%s' '{}' >&2; exit 1", age_refusal("pkg", 0..1, 1));
-        for (verdict, passes) in [(RECORDS_AND_PASSES, true), (refusal.as_str(), false)] {
+        let trusts = format!("{rewrite}; exit 0");
+        let unknown = "echo 'Unknown option: trust-lockfile' >&2; exit 1";
+        for (trusting, verdict, refuses, conflicts) in [
+            (trusts.as_str(), RECORDS_AND_PASSES, false, false),
+            (trusts.as_str(), refusal.as_str(), true, false),
+            (unknown, refusal.as_str(), true, true),
+        ] {
             let (_dir, root) = tempdir_root()?;
-            single_direct_dependency(&root)?;
+            let (lock, _) = single_direct_dependency(&root)?;
+            let original = format!("# kept by the user\n{lock}");
+            std::fs::write(root.join("pnpm-lock.yaml"), &original)?;
             let script = fake_pnpm_with_exclusions(
                 &root,
                 &formatdoc! {r#"
                       *"config get minimumReleaseAge "*)
                         echo 1440; exit 0 ;;
+                      *"--trust-lockfile"*)
+                        {trusting} ;;
                       *"--frozen-lockfile"*)
-                        echo '# verified' >> pnpm-lock.yaml; {verdict} ;;
+                        {rewrite}; {verdict} ;;
                 "#},
                 &[],
             )?;
             let tool = tool_with(&script)?;
             let project = project(&root);
-            let original = std::fs::read_to_string(root.join("pnpm-lock.yaml"))?;
             let journal =
                 ProjectMutationJournal::capture(&root, ["pnpm-lock.yaml", "pnpm-workspace.yaml"])?;
             let mut expected = journal.state_for(&journal)?;
@@ -13726,19 +13773,18 @@ mod whole_graph_tests {
                 )
                 .await;
 
-            let rewritten = format!("{original}# verified\n");
-            assert_eq!(read_lock::<Pnpm>(&project)?, rewritten, "passes {passes}");
-            if passes {
-                assert_eq!(verdict?, None);
-                journal.restore_if_unchanged(&expected)?;
-                assert_eq!(read_lock::<Pnpm>(&project)?, original);
-            } else {
+            assert_eq!(read_lock::<Pnpm>(&project)?, lock, "conflicts {conflicts}");
+            if conflicts {
                 std::assert_matches!(verdict, Err(CoreError::LockConflict(_)));
                 std::assert_matches!(
                     journal.restore_if_unchanged(&expected),
                     Err(CoreError::LockConflict(_))
                 );
-                assert_eq!(read_lock::<Pnpm>(&project)?, rewritten);
+                assert_eq!(read_lock::<Pnpm>(&project)?, lock);
+            } else {
+                assert_eq!(verdict?.is_some(), refuses, "refuses {refuses}");
+                journal.restore_if_unchanged(&expected)?;
+                assert_eq!(read_lock::<Pnpm>(&project)?, original);
             }
         }
         Ok(())
@@ -13931,9 +13977,9 @@ mod whole_graph_tests {
                     .collect()
             });
             assert_eq!(named, refused.map(|refused| vec![refused.to_string()]));
-            let verification = legs(&root)
+            let verification = verification_legs(&root)
                 .into_iter()
-                .find(|leg| leg.contains("--frozen-lockfile"))
+                .next()
                 .expect("the backstop runs the frozen verification");
             let cache = verification
                 .split(' ')
@@ -14151,6 +14197,15 @@ mod whole_graph_tests {
             .lines()
             .filter(|line| !line.starts_with("config get "))
             .map(str::to_string)
+            .collect()
+    }
+
+    /// The frozen verifications among the runs logged under `root`, leaving out the run that
+    /// rewrites the lock before them ([`NpmTool::canonicalize_lock`]).
+    fn verification_legs(root: &Utf8Path) -> Vec<String> {
+        legs(root)
+            .into_iter()
+            .filter(|leg| leg.contains("--frozen-lockfile") && !leg.contains("--trust-lockfile"))
             .collect()
     }
 

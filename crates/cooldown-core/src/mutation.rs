@@ -35,8 +35,8 @@ struct SharedMutationFile {
 /// A mutation journal captures the pre-image.
 /// A state that starts from it ([`ProjectMutationJournal::state_for`]) advances only through
 /// cooldown's own steps: a checked write ([`Self::write_owned`]), a checked restore
-/// ([`Self::restore_file`], [`ProjectMutationJournal::restore_if_unchanged`]), or what a native
-/// step wrote to the files it may write ([`Self::run_native`]).
+/// ([`Self::restore_file`], [`Self::restore_journal`]), or what a native step wrote to the files
+/// it may write ([`Self::run_native`]).
 /// Rollback against it therefore refuses to overwrite an independent change.
 /// A state captured from the disk instead ([`ProjectMutationJournal::capture_state`]) cannot
 /// prove authorship for bytes already present when it was captured.
@@ -212,6 +212,8 @@ impl ProjectMutationState {
     /// Returns [`CoreError::LockConflict`] when the path is not in this state, the project changed
     /// identity, or the file no longer holds what this state expects, and a filesystem error when
     /// it cannot be read, replaced, or removed.
+    /// A restore that fails after its replacement landed, as one whose directory entry could not
+    /// be made durable does, still expects `saved` there.
     pub fn restore_file(&mut self, saved: &ProjectMutationFile) -> Result<()> {
         self.project.validate_live()?;
         let root = self.project.path().to_owned();
@@ -226,10 +228,47 @@ impl ProjectMutationState {
             return Err(rollback_drift(&root, &saved.path));
         }
         if !live.matches(saved) {
-            saved.restore_if_unchanged(&root, entry)?;
+            let restored = saved.restore_if_unchanged(&root, entry);
+            if restored.is_err() {
+                follow_restored(&root, entry, saved);
+                return restored;
+            }
         }
         *entry = saved.clone();
         Ok(())
+    }
+
+    /// Puts `journal`'s preimage back while every file of it still holds what this state expects
+    /// there ([`ProjectMutationJournal::restore_if_unchanged`]), then expects the preimage again.
+    ///
+    /// This state may carry more files than `journal`: only the journal's files are restored, and
+    /// only their expectations change.
+    /// A restore that fails partway still expects the preimage of each file that holds it
+    /// afterwards, so a later rollback never mistakes a completed restore for someone else's
+    /// change.
+    ///
+    /// # Errors
+    ///
+    /// Returns what [`ProjectMutationJournal::restore_if_unchanged`] returns, and
+    /// [`CoreError::LockConflict`] when `journal` is not a subset of this state.
+    pub fn restore_journal(&mut self, journal: &ProjectMutationJournal) -> Result<()> {
+        let restored = journal.restore_if_unchanged(&self.state_for(journal)?);
+        let root = self.project.path().to_owned();
+        for preimage in &journal.files {
+            let Some(entry) = self
+                .files
+                .iter_mut()
+                .find(|file| file.path == preimage.path)
+            else {
+                continue;
+            };
+            if restored.is_ok() {
+                *entry = preimage.clone();
+            } else {
+                follow_restored(&root, entry, preimage);
+            }
+        }
+        restored
     }
 
     /// Replaces expected contents for every path carried by `other`.
@@ -1485,6 +1524,16 @@ impl ProjectMutationFile {
     }
 }
 
+/// Expects `saved` at `entry`'s path once a failed restore left the file holding `saved`'s bytes,
+/// whoever wrote them, and keeps `entry` otherwise.
+///
+/// A file that cannot be read keeps its expectation, which a later checked step then refuses.
+fn follow_restored(root: &Utf8Path, entry: &mut ProjectMutationFile, saved: &ProjectMutationFile) {
+    if ProjectMutationFile::capture(root, &saved.path).is_ok_and(|live| live.matches(saved)) {
+        *entry = saved.clone();
+    }
+}
+
 fn rollback_drift(root: &Utf8Path, path: &Utf8Path) -> CoreError {
     CoreError::LockConflict(format!(
         "{} changed independently during rollback; stopped before replacing it",
@@ -1919,6 +1968,12 @@ mod mutation_journal_tests {
         Ok(std::fs::read_to_string(root.join(path))?)
     }
 
+    /// Rewrites the lock under `root`, as a native step's command does.
+    fn rewrite_lock(root: &Utf8Path) -> Result<()> {
+        std::fs::write(root.join(LOCK), "rewritten\n")?;
+        Ok(())
+    }
+
     /// A native step that rewrites its declared output is cooldown's own once it exits
     /// successfully: the rewritten lock is expected, so a rollback takes it back, while a
     /// successful step that leaves its output as it was changes no expectation.
@@ -1964,8 +2019,9 @@ mod mutation_journal_tests {
         Ok(())
     }
 
-    /// A native step never starts over a file that drifted from its expectation, and a step that
-    /// names an output outside the write set never starts either.
+    /// A native step that names an output outside the write set never starts, even over a project
+    /// holding every expected byte, and one never starts over a file that drifted from its
+    /// expectation either.
     #[tokio::test]
     async fn a_native_step_never_runs_over_drift() -> eyre::Result<()> {
         let NativeProject {
@@ -1974,32 +2030,34 @@ mod mutation_journal_tests {
             journal: _journal,
             mut expected,
         } = native_project()?;
-        std::fs::write(root.join(MANIFEST), "{\"edited\": true}\n")?;
 
-        let drifted = expected
-            .run_native(
-                &[Utf8Path::new(LOCK)],
-                async {
-                    std::fs::write(root.join(LOCK), "rewritten\n")?;
-                    Ok::<_, CoreError>(())
-                },
-                Result::is_ok,
-            )
-            .await;
+        // Output outside the write set
         let foreign = expected
             .run_native(
                 &[Utf8Path::new("other.yaml")],
-                async {
-                    std::fs::write(root.join(LOCK), "rewritten\n")?;
-                    Ok::<_, CoreError>(())
-                },
+                async { rewrite_lock(&root) },
                 Result::is_ok,
             )
             .await;
+        std::assert_matches!(
+            foreign,
+            Err(CoreError::LockConflict(detail)) if detail.contains("not in the mutation write set")
+        );
+        assert_eq!(read(&root, LOCK)?, "lock\n");
 
-        // Neither step ran: the lock is as it was, and the edit stays.
-        std::assert_matches!(drifted, Err(CoreError::LockConflict(_)));
-        std::assert_matches!(foreign, Err(CoreError::LockConflict(_)));
+        // Drifted file
+        std::fs::write(root.join(MANIFEST), "{\"edited\": true}\n")?;
+        let drifted = expected
+            .run_native(
+                &[Utf8Path::new(LOCK)],
+                async { rewrite_lock(&root) },
+                Result::is_ok,
+            )
+            .await;
+        std::assert_matches!(
+            drifted,
+            Err(CoreError::LockConflict(detail)) if detail.contains("changed independently")
+        );
         assert_eq!(read(&root, LOCK)?, "lock\n");
         assert_eq!(read(&root, MANIFEST)?, "{\"edited\": true}\n");
         Ok(())
@@ -2168,6 +2226,48 @@ mod mutation_journal_tests {
             Err(CoreError::LockConflict(_))
         );
         assert_eq!(read(&root, LOCK)?, "edited by the user\n");
+        Ok(())
+    }
+
+    /// A journal restore that puts the lock back and then cannot replace the manifest, as in a
+    /// directory it may not write, still expects the restored lock, so the retry once the
+    /// directory is writable again finishes the restore instead of taking the lock for someone
+    /// else's change.
+    #[cfg(unix)]
+    #[test]
+    fn a_partial_restore_expects_what_it_put_back() -> eyre::Result<()> {
+        use std::os::unix::fs::PermissionsExt;
+
+        let directory = tempfile::tempdir()?;
+        let root = root(&directory)?;
+        let lock = Utf8Path::new(LOCK);
+        let manifest = Utf8Path::new("pkgs/a/package.json");
+        let member = root.join("pkgs/a");
+        std::fs::create_dir_all(&member)?;
+        std::fs::write(root.join(lock), "lock\n")?;
+        std::fs::write(root.join(manifest), "{}\n")?;
+        let journal = ProjectMutationJournal::capture(&root, [lock, manifest])?;
+        let mut expected = journal.state_for(&journal)?;
+        expected.write_owned(lock, b"rewritten\n")?;
+        expected.write_owned(manifest, b"{\"rewritten\": true}\n")?;
+
+        std::fs::set_permissions(&member, std::fs::Permissions::from_mode(0o500))?;
+        if std::fs::write(member.join("probe"), "").is_ok() {
+            // Directory permissions do not bind this user, such as root, so the restore cannot
+            // be made to fail this way.
+            return Ok(());
+        }
+        let partial = expected.restore_journal(&journal);
+        std::fs::set_permissions(&member, std::fs::Permissions::from_mode(0o755))?;
+
+        assert!(partial.is_err(), "{partial:?}");
+        assert_eq!(read(&root, LOCK)?, "lock\n");
+        assert_eq!(
+            expected.file(lock).and_then(ProjectMutationFile::contents),
+            Some(b"lock\n".as_slice())
+        );
+        expected.restore_journal(&journal)?;
+        assert_eq!(read(&root, "pkgs/a/package.json")?, "{}\n");
         Ok(())
     }
 

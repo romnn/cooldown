@@ -308,17 +308,36 @@ pub fn install_ranges(manifest: &Utf8Path, name: &str) -> Result<Vec<String>> {
 pub struct Declarations {
     /// Where candidate manifests declare it in install fields.
     pub install: Option<InstallScope>,
-    /// Some candidate manifest declares it in a published-contract field.
-    pub peer: bool,
+    /// Where candidate manifests declare it in a published-contract field.
+    pub peer: Option<InstallScope>,
 }
 
-/// The npm command scope that reaches declarations the root does not install itself.
+/// The npm command scope that reaches declarations the root does not hold itself.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum InstallScope {
-    /// The root manifest has an install declaration, so npm's default scope reaches it.
+    /// The root manifest declares it, so npm's default scope reaches it.
     Root,
-    /// Only workspace members install the dependency.
+    /// Only workspace members declare the dependency.
     Workspaces(Vec<String>),
+}
+
+impl InstallScope {
+    /// Widens `scope` to reach the manifest at project-relative `rel`: the root's takes the
+    /// default scope, which a member's never narrows.
+    fn record(scope: &mut Option<Self>, rel: &Utf8Path) {
+        if rel == Utf8Path::new("package.json") {
+            *scope = Some(InstallScope::Root);
+            return;
+        }
+        let Some(parent) = rel.parent().filter(|path| !path.as_str().is_empty()) else {
+            return;
+        };
+        match scope {
+            Some(InstallScope::Workspaces(paths)) => paths.push(parent.as_str().to_string()),
+            Some(InstallScope::Root) => {}
+            None => *scope = Some(InstallScope::Workspaces(vec![parent.as_str().to_string()])),
+        }
+    }
 }
 
 impl Declarations {
@@ -326,7 +345,7 @@ impl Declarations {
     /// preserve, so the change is not eligible (rewriting would add a spurious root dependency).
     #[must_use]
     pub const fn absent(&self) -> bool {
-        self.install.is_none() && !self.peer
+        self.install.is_none() && self.peer.is_none()
     }
 
     /// Whether at least one candidate manifest has an install declaration.
@@ -335,33 +354,15 @@ impl Declarations {
         self.install.is_some()
     }
 
-    /// Workspace paths needed to scope npm's exact pin, or an empty slice for root and peer-only
-    /// declarations.
+    /// Workspace paths that scope npm's exact pin to the manifests declaring the dependency, so
+    /// the pin saves into those and no other: the installing members, else the members declaring
+    /// it only as a peer.
+    /// Empty when the root declares it, for which npm's default scope saves into the root's.
     #[must_use]
-    pub fn install_workspaces(&self) -> &[String] {
-        match &self.install {
+    pub fn pin_workspaces(&self) -> &[String] {
+        match self.install.as_ref().or(self.peer.as_ref()) {
             Some(InstallScope::Workspaces(paths)) => paths,
             Some(InstallScope::Root) | None => &[],
-        }
-    }
-
-    fn record_install(&mut self, rel: &Utf8Path) {
-        if rel == Utf8Path::new("package.json") {
-            self.install = Some(InstallScope::Root);
-            return;
-        }
-        if matches!(&self.install, Some(InstallScope::Root)) {
-            return;
-        }
-        let Some(parent) = rel.parent().filter(|path| !path.as_str().is_empty()) else {
-            return;
-        };
-        match &mut self.install {
-            Some(InstallScope::Workspaces(paths)) => paths.push(parent.as_str().to_string()),
-            Some(InstallScope::Root) => {}
-            None => {
-                self.install = Some(InstallScope::Workspaces(vec![parent.as_str().to_string()]));
-            }
         }
     }
 }
@@ -374,7 +375,7 @@ impl Declarations {
 pub fn declarations(root: &Utf8Path, members: &[MemberRef], name: &str) -> Result<Declarations> {
     let mut out = Declarations {
         install: None,
-        peer: false,
+        peer: None,
     };
     for rel in manifest_rels(members) {
         let abs = root.join(&rel);
@@ -391,11 +392,12 @@ pub fn declarations(root: &Utf8Path, members: &[MemberRef], name: &str) -> Resul
                 .and_then(Value::as_str)
                 .is_some()
         };
-        let install = WIDENABLE_FIELDS.iter().copied().any(declares);
-        if install {
-            out.record_install(&rel);
+        if WIDENABLE_FIELDS.iter().copied().any(declares) {
+            InstallScope::record(&mut out.install, &rel);
         }
-        out.peer |= declares("peerDependencies");
+        if declares("peerDependencies") {
+            InstallScope::record(&mut out.peer, &rel);
+        }
     }
     Ok(out)
 }

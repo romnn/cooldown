@@ -392,7 +392,7 @@ async fn another_yarn_lands_nothing() -> eyre::Result<()> {
     world.answer("version", "4.18.1\n")?;
     let journal =
         ProjectMutationJournal::capture(&world.project.root, [Utf8Path::new("yarn.lock")])?;
-    let authorized = journal.capture_state()?;
+    let mut state = journal.capture_state()?;
     let landing = Landing {
         driver: &world.tool.driver,
         context: world.tool.verify_context(),
@@ -400,17 +400,17 @@ async fn another_yarn_lands_nothing() -> eyre::Result<()> {
         cache: Some(world.log.clone()),
     };
 
-    let step = landing
+    let result = landing
         .land(
             &world.project,
             &chalk_change("4.0.0", &["."]),
             &CandidateLanding::Seeded,
-            &authorized,
+            &mut state,
         )
         .await?;
 
-    let Err(CoreError::System(message)) = step.result else {
-        eyre::bail!("expected the release to be refused: {:?}", step.result);
+    let Err(CoreError::System(message)) = result else {
+        eyre::bail!("expected the release to be refused: {result:?}");
     };
     assert!(message.contains("4.18.1"), "{message}");
     assert_eq!(world.installs(), Vec::<String>::new());
@@ -488,7 +488,7 @@ async fn an_unreached_target_is_never_published() -> eyre::Result<()> {
     world.answer("lock2", &SETTLED.replace("4.1.0", "4.1.2"))?;
     let journal =
         ProjectMutationJournal::capture(&world.project.root, [Utf8Path::new("yarn.lock")])?;
-    let authorized = journal.capture_state()?;
+    let mut state = journal.capture_state()?;
     let landing = Landing {
         driver: &world.tool.driver,
         context: world.tool.verify_context(),
@@ -496,17 +496,17 @@ async fn an_unreached_target_is_never_published() -> eyre::Result<()> {
         cache: Some(world.log.clone()),
     };
 
-    let step = landing
+    let result = landing
         .land(
             &world.project,
             &chalk_change("4.0.0", &["."]),
             &CandidateLanding::Seeded,
-            &authorized,
+            &mut state,
         )
         .await?;
 
-    let Err(CoreError::UnacceptableResolve(detail)) = step.result else {
-        eyre::bail!("expected the resolver's rejection: {:?}", step.result);
+    let Err(CoreError::UnacceptableResolve(detail)) = result else {
+        eyre::bail!("expected the resolver's rejection: {result:?}");
     };
     assert_eq!(
         detail,

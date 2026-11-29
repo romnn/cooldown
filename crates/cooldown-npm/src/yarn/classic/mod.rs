@@ -41,7 +41,7 @@ mod unconfined_tests;
 use super::executable;
 use super::mutate::{Manifests, pin_in_copy, write};
 use super::verify::{self, Copied, ResolveCopy};
-use crate::apply::landing::{CandidateLanding, CandidateRunner, OwnedStep};
+use crate::apply::landing::{CandidateLanding, CandidateRunner};
 use crate::lock::{
     MemberResolution, WorkspaceDialect, WorkspaceManifests, Yarn, YarnBindings, classic_seed,
     classic_selector,
@@ -173,26 +173,21 @@ impl CandidateRunner for Landing<'_> {
         }
     }
 
-    /// The landing publishes the lock through the `authorized` write set, which it leaves holding
-    /// exactly what the landing wrote, as its postimage.
+    /// The landing publishes the lock through `state`, which then holds exactly what the landing
+    /// wrote.
     async fn land(
         &self,
         project: &Project,
         change: &Change,
         landing: &CandidateLanding,
-        authorized: &ProjectMutationState,
-    ) -> Result<OwnedStep> {
+        state: &mut ProjectMutationState,
+    ) -> Result<Result<()>> {
         if !matches!(landing, CandidateLanding::Seeded) {
             return Err(CoreError::System(
                 "a Yarn Classic landing seeds its selectors; it runs no other transaction".into(),
             ));
         }
-        let mut owned = authorized.clone();
-        let result = self.seed_target(project, change, &mut owned).await;
-        Ok(OwnedStep {
-            result,
-            postimage: owned,
-        })
+        Ok(self.seed_target(project, change, state).await)
     }
 }
 

@@ -41,7 +41,7 @@
 mod tests;
 
 use super::verify::{self, Copied, ResolveCopy};
-use crate::apply::landing::{CandidateLanding, CandidateRunner, OwnedStep};
+use crate::apply::landing::{CandidateLanding, CandidateRunner};
 use crate::lock::berry_seed::{self, Seeding};
 use crate::lock::{NameVersion, NodeLock as _, YarnBerry};
 use crate::manifest;
@@ -358,27 +358,22 @@ impl CandidateRunner for Landing<'_> {
         }
     }
 
-    /// The landing publishes the lock through the `authorized` write set, which it leaves holding
-    /// exactly what the landing wrote, as its postimage: restoring it never reaches over a change
-    /// someone else made to the project meanwhile, which the restore then refuses as a conflict.
+    /// The landing publishes the lock through `state`, which then holds exactly what the landing
+    /// wrote: restoring it never reaches over a change someone else made to the project meanwhile,
+    /// which the restore then refuses as a conflict.
     async fn land(
         &self,
         project: &Project,
         change: &Change,
         landing: &CandidateLanding,
-        authorized: &ProjectMutationState,
-    ) -> Result<OwnedStep> {
+        state: &mut ProjectMutationState,
+    ) -> Result<Result<()>> {
         if !matches!(landing, CandidateLanding::Seeded) {
             return Err(CoreError::System(
                 "a Yarn Berry landing seeds its descriptors; it runs no other transaction".into(),
             ));
         }
-        let mut owned = authorized.clone();
-        let result = self.seed_target(project, change, &mut owned).await;
-        Ok(OwnedStep {
-            result,
-            postimage: owned,
-        })
+        Ok(self.seed_target(project, change, state).await)
     }
 }
 

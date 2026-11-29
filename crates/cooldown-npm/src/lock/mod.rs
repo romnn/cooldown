@@ -2141,9 +2141,13 @@ impl NodeLock for Npm {
     fn relock_args(before: Option<&str>) -> Vec<String> {
         // `--package-lock-only` re-resolves the lock without touching node_modules, keeping apply
         // fast and side-effect-light.
+        // An install that names no package runs the root's lifecycle scripts after saving the lock,
+        // and a `prepare` hook there could write any file, so scripts stay off and the lock is all
+        // the command writes.
         let mut args = vec![
             "install".into(),
             "--package-lock-only".into(),
+            "--ignore-scripts".into(),
             "--no-audit".into(),
             "--no-fund".into(),
         ];
@@ -2184,9 +2188,11 @@ impl NodeLock for Npm {
             pin.push(format!("--workspace={workspace}"));
         }
         // npm saves into each `--workspace` member's manifest, or into the root's without one.
+        // A configured `include-workspace-root` would save into the root's beside the members'.
         let saves = if workspaces.is_empty() {
             vec![Utf8PathBuf::from("package.json")]
         } else {
+            pin.push("--include-workspace-root=false".to_string());
             workspaces
                 .iter()
                 .map(|workspace| Utf8Path::new(workspace).join("package.json"))
