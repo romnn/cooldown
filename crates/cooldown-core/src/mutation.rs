@@ -110,15 +110,19 @@ impl ProjectMutationState {
     }
 
     /// Runs `command`, a native step that writes the project in place, and expects what it left
-    /// in `outputs`, the only files of this state it may write, once it succeeds.
+    /// in `outputs`, the only files of this state it may write, once its result shows it wrote
+    /// them.
     ///
+    /// `wrote` tells from the step's result whether the step counts as having written its
+    /// outputs: a successful run does, and so may a failure whose result cannot show whether the
+    /// tool wrote first, at the cost of taking an edit made meanwhile for the tool's.
     /// Every file of this state must hold its expected bytes when the step starts, so it never
     /// runs over a change someone else made.
-    /// Once the step succeeds, each output whose bytes changed is expected as the step left it,
-    /// and every other file must still hold its expected bytes.
-    /// A failed step must leave every file as expected: one that changed an output may have been
-    /// interrupted midway, or may have left the output alone while someone else changed it, so
-    /// that change is a conflict rather than the step's own.
+    /// Once `wrote` accepts the result, each output whose bytes changed is expected as the step
+    /// left it, and every other file must still hold its expected bytes.
+    /// Otherwise the step must leave every file as expected: a failed step that changed an output
+    /// may have been interrupted midway, or may never have written it at all, so that change is a
+    /// conflict rather than the step's own.
     /// A step that leaves an output unchanged leaves its expectation as it was.
     ///
     /// An edit made to an output between the check before the step and the read after it cannot
@@ -129,15 +133,18 @@ impl ProjectMutationState {
     ///
     /// Returns [`CoreError::LockConflict`] when an output is not in this state, the project changed
     /// identity, a file differs from its expectation before the step, or a file changed during the
-    /// step in a way the step does not explain: an output of a failed step, or any other file.
-    /// Even then, an output a successful step changed is expected as the step left it, while the
-    /// other file keeps its expectation, so a restore still refuses to write over it.
+    /// step in a way the step does not explain: an output of a step `wrote` rejects, or any other
+    /// file.
+    /// Even then, an output changed by a step whose result `wrote` accepts is expected as the step
+    /// left it, while the other file keeps its expectation, so a restore still refuses to write
+    /// over it.
     /// Returns a filesystem error when a file cannot be read safely.
     /// Otherwise returns the step's own result.
     pub async fn run_native<T>(
         &mut self,
         outputs: &[&Utf8Path],
         command: impl std::future::Future<Output = Result<T>>,
+        wrote: impl FnOnce(&Result<T>) -> bool,
     ) -> Result<Result<T>> {
         self.project.validate_live()?;
         let root = self.project.path().to_owned();
@@ -158,7 +165,7 @@ impl ProjectMutationState {
         }
 
         let result = command.await;
-        let written = result.is_ok();
+        let written = wrote(&result);
 
         self.project.validate_live()?;
         let mut unexplained = None;
@@ -220,12 +227,13 @@ impl ProjectMutationState {
         if !live.matches(entry) {
             return Err(rollback_drift(&root, &saved.path));
         }
-        if !live.matches(saved) {
-            let restored = saved.restore_if_unchanged(&root, entry);
-            if restored.is_err() {
-                follow_restored(&root, entry, saved);
-                return restored;
+        if !live.matches(saved)
+            && let Err(error) = saved.restore_if_unchanged(&root, entry)
+        {
+            if matches!(error, crate::fs::DurableWriteError::DurabilityUncertain(_)) {
+                *entry = saved.clone();
             }
+            return Err(error.into_core_error(root.join(&saved.path).as_std_path()));
         }
         *entry = saved.clone();
         Ok(())
@@ -236,32 +244,31 @@ impl ProjectMutationState {
     ///
     /// This state may carry more files than `journal`: only the journal's files are restored, and
     /// only their expectations change.
-    /// A restore that fails partway still expects the preimage of each file that holds it
-    /// afterwards, so a later rollback never mistakes a completed restore for someone else's
-    /// change.
+    /// A restore that fails partway expects the preimage of exactly the files it replaced or
+    /// removed, one whose directory entry may not survive a power loss included, and keeps every
+    /// other expectation, so a later rollback neither takes a completed restore for someone
+    /// else's change nor claims someone else's change for a restore.
     ///
     /// # Errors
     ///
     /// Returns what [`ProjectMutationJournal::restore_if_unchanged`] returns, and
     /// [`CoreError::LockConflict`] when `journal` is not a subset of this state.
     pub fn restore_journal(&mut self, journal: &ProjectMutationJournal) -> Result<()> {
-        let restored = journal.restore_if_unchanged(&self.state_for(journal)?);
-        let root = self.project.path().to_owned();
-        for preimage in &journal.files {
-            let Some(entry) = self
+        let expected = self.state_for(journal)?;
+        let mut restored = Vec::new();
+        let result = journal.restore_traced(&expected, &mut |preimage| {
+            restored.push(preimage.clone());
+        });
+        for preimage in restored {
+            if let Some(entry) = self
                 .files
                 .iter_mut()
                 .find(|file| file.path == preimage.path)
-            else {
-                continue;
-            };
-            if restored.is_ok() {
-                *entry = preimage.clone();
-            } else {
-                follow_restored(&root, entry, preimage);
+            {
+                *entry = preimage;
             }
         }
-        restored
+        result
     }
 
     /// Replaces expected contents for every path carried by `other`.
@@ -798,7 +805,9 @@ impl AcceptedProjectState {
         self.validate_source(root)?;
         let root = self.original.project.path();
         for (original, candidate) in self.changed_files() {
-            candidate.restore_if_unchanged(root, original)?;
+            candidate
+                .restore_if_unchanged(root, original)
+                .map_err(|error| error.into_core_error(root.join(&candidate.path).as_std_path()))?;
         }
         self.validate_candidate(root)
     }
@@ -1091,13 +1100,23 @@ impl ProjectMutationJournal {
     /// Returns a filesystem error if validation or restoration cannot read, replace, or remove a
     /// file.
     pub fn restore_if_unchanged(&self, expected: &ProjectMutationState) -> Result<()> {
+        self.restore_traced(expected, &mut |_| {})
+    }
+
+    /// [`Self::restore_if_unchanged`], calling `restored` with each file's preimage once its
+    /// replacement or removal landed, durably or not.
+    fn restore_traced(
+        &self,
+        expected: &ProjectMutationState,
+        restored: &mut dyn FnMut(&ProjectMutationFile),
+    ) -> Result<()> {
         let project = self.project.path().as_str();
         crate::trace::Event::Mutation {
             project,
             transition: crate::trace::Mutation::RollbackStarted,
         }
         .emit();
-        let result = self.restore_if_unchanged_inner(expected);
+        let result = self.restore_if_unchanged_inner(expected, restored);
         match &result {
             Ok(()) => crate::trace::Event::Mutation {
                 project,
@@ -1115,7 +1134,11 @@ impl ProjectMutationJournal {
         result
     }
 
-    fn restore_if_unchanged_inner(&self, expected: &ProjectMutationState) -> Result<()> {
+    fn restore_if_unchanged_inner(
+        &self,
+        expected: &ProjectMutationState,
+        restored: &mut dyn FnMut(&ProjectMutationFile),
+    ) -> Result<()> {
         self.project.ensure_same(&expected.project)?;
         self.project.validate_live()?;
         self.validate_shared()?;
@@ -1146,7 +1169,11 @@ impl ProjectMutationJournal {
                     root.join(&expected_file.path)
                 )));
             }
-            file.restore_if_unchanged(root, expected_file)?;
+            let replaced = file.restore_if_unchanged(root, expected_file);
+            if !matches!(replaced, Err(crate::fs::DurableWriteError::NotCommitted(_))) {
+                restored(file);
+            }
+            replaced.map_err(|error| error.into_core_error(root.join(&file.path).as_std_path()))?;
         }
         Ok(())
     }
@@ -1484,46 +1511,45 @@ impl ProjectMutationFile {
         Ok(())
     }
 
-    fn restore_if_unchanged(&self, root: &Utf8Path, expected: &ProjectMutationFile) -> Result<()> {
-        validate_mutation_ancestors(root, &self.path)?;
+    /// Puts this file's bytes back, or removes it when it records the file absent, while the file
+    /// still holds `expected`, checking again just before the replacement.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`crate::fs::DurableWriteError::DurabilityUncertain`] when the replacement or removal
+    /// landed but its directory entry could not be made durable, and
+    /// [`crate::fs::DurableWriteError::NotCommitted`] for every failure that left the file as it
+    /// was, a drift from `expected` included.
+    fn restore_if_unchanged(
+        &self,
+        root: &Utf8Path,
+        expected: &ProjectMutationFile,
+    ) -> std::result::Result<(), crate::fs::DurableWriteError> {
+        use crate::fs::DurableWriteError::NotCommitted;
+        let unchanged = || -> Result<()> {
+            let live = ProjectMutationJournal::capture_file(root, &expected.path)?;
+            if live.matches(expected) {
+                Ok(())
+            } else {
+                Err(rollback_drift(root, &expected.path))
+            }
+        };
+        validate_mutation_ancestors(root, &self.path).map_err(NotCommitted)?;
         let path = root.join(&self.path);
         if let Some(bytes) = &self.contents {
             if let Some(parent) = path.parent() {
-                std::fs::create_dir_all(parent)?;
+                std::fs::create_dir_all(parent).map_err(|error| NotCommitted(error.into()))?;
             }
             crate::fs::atomic_write_durable_with_permissions_checked(
                 path.as_std_path(),
                 bytes,
                 self.permissions.as_ref(),
-                || {
-                    let live = ProjectMutationJournal::capture_file(root, &expected.path)?;
-                    if live.matches(expected) {
-                        Ok(())
-                    } else {
-                        Err(rollback_drift(root, &expected.path))
-                    }
-                },
+                unchanged,
             )
-            .map_err(|error| error.into_core_error(path.as_std_path()))?;
         } else {
-            let live = ProjectMutationJournal::capture_file(root, &expected.path)?;
-            if !live.matches(expected) {
-                return Err(rollback_drift(root, &expected.path));
-            }
+            unchanged().map_err(NotCommitted)?;
             crate::fs::remove_file_durable(path.as_std_path())
-                .map_err(|error| error.into_core_error(path.as_std_path()))?;
         }
-        Ok(())
-    }
-}
-
-/// Expects `saved` at `entry`'s path once a failed restore left the file holding `saved`'s bytes,
-/// whoever wrote them, and keeps `entry` otherwise.
-///
-/// A file that cannot be read keeps its expectation, which a later checked step then refuses.
-fn follow_restored(root: &Utf8Path, entry: &mut ProjectMutationFile, saved: &ProjectMutationFile) {
-    if ProjectMutationFile::capture(root, &saved.path).is_ok_and(|live| live.matches(saved)) {
-        *entry = saved.clone();
     }
 }
 
@@ -1982,7 +2008,7 @@ mod mutation_journal_tests {
 
         // Unchanged output
         expected
-            .run_native(&[lock], async { Ok::<_, CoreError>(()) })
+            .run_native(&[lock], async { Ok::<_, CoreError>(()) }, Result::is_ok)
             .await??;
         assert_eq!(
             expected.file(lock).and_then(ProjectMutationFile::contents),
@@ -1991,10 +2017,14 @@ mod mutation_journal_tests {
 
         // Rewritten output
         let written = expected
-            .run_native(&[lock], async {
-                std::fs::write(root.join(LOCK), "rewritten\n")?;
-                Ok::<_, CoreError>("verified")
-            })
+            .run_native(
+                &[lock],
+                async {
+                    std::fs::write(root.join(LOCK), "rewritten\n")?;
+                    Ok::<_, CoreError>("verified")
+                },
+                Result::is_ok,
+            )
             .await??;
         assert_eq!(written, "verified");
         assert_eq!(
@@ -2022,9 +2052,11 @@ mod mutation_journal_tests {
 
         // Output outside the write set
         let foreign = expected
-            .run_native(&[Utf8Path::new("other.yaml")], async {
-                rewrite_lock(&root)
-            })
+            .run_native(
+                &[Utf8Path::new("other.yaml")],
+                async { rewrite_lock(&root) },
+                Result::is_ok,
+            )
             .await;
         std::assert_matches!(
             foreign,
@@ -2035,7 +2067,11 @@ mod mutation_journal_tests {
         // Drifted file
         std::fs::write(root.join(MANIFEST), "{\"edited\": true}\n")?;
         let drifted = expected
-            .run_native(&[Utf8Path::new(LOCK)], async { rewrite_lock(&root) })
+            .run_native(
+                &[Utf8Path::new(LOCK)],
+                async { rewrite_lock(&root) },
+                Result::is_ok,
+            )
             .await;
         std::assert_matches!(
             drifted,
@@ -2062,7 +2098,7 @@ mod mutation_journal_tests {
 
         // Clean failure
         let failed = expected
-            .run_native(&[lock], async { Err::<(), _>(refusal()) })
+            .run_native(&[lock], async { Err::<(), _>(refusal()) }, Result::is_ok)
             .await?;
         std::assert_matches!(failed, Err(CoreError::System(_)));
         assert_eq!(
@@ -2072,10 +2108,14 @@ mod mutation_journal_tests {
 
         // Partial write
         let partial = expected
-            .run_native(&[lock], async {
-                std::fs::write(root.join(LOCK), "partial\n")?;
-                Err::<(), _>(refusal())
-            })
+            .run_native(
+                &[lock],
+                async {
+                    std::fs::write(root.join(LOCK), "partial\n")?;
+                    Err::<(), _>(refusal())
+                },
+                Result::is_ok,
+            )
             .await;
         std::assert_matches!(
             partial,
@@ -2087,6 +2127,40 @@ mod mutation_journal_tests {
             Err(CoreError::LockConflict(_))
         );
         assert_eq!(read(&root, LOCK)?, "partial\n");
+        Ok(())
+    }
+
+    /// A refusal the caller's `wrote` accepts, as for pnpm's supply-chain check, whose refusal may
+    /// follow its write, counts as the tool's write: the output is expected as the tool left it
+    /// and a rollback takes it back, while the refusal stays the step's result.
+    #[tokio::test]
+    async fn a_refusal_reported_after_its_write_owns_the_output() -> eyre::Result<()> {
+        let NativeProject {
+            directory: _directory,
+            root,
+            journal,
+            mut expected,
+        } = native_project()?;
+        let lock = Utf8Path::new(LOCK);
+
+        let refused = expected
+            .run_native(
+                &[lock],
+                async {
+                    std::fs::write(root.join(LOCK), "resolved\n")?;
+                    Err::<(), _>(CoreError::System("refused after writing".to_string()))
+                },
+                Result::is_err,
+            )
+            .await?;
+
+        std::assert_matches!(refused, Err(CoreError::System(_)));
+        assert_eq!(
+            expected.file(lock).and_then(ProjectMutationFile::contents),
+            Some(b"resolved\n".as_slice())
+        );
+        journal.restore_if_unchanged(&expected)?;
+        assert_eq!(read(&root, LOCK)?, "lock\n");
         Ok(())
     }
 
@@ -2103,11 +2177,15 @@ mod mutation_journal_tests {
         } = native_project()?;
 
         let ran = expected
-            .run_native(&[Utf8Path::new(LOCK)], async {
-                std::fs::write(root.join(LOCK), "rewritten\n")?;
-                std::fs::write(root.join(MANIFEST), "{\"edited\": true}\n")?;
-                Ok::<_, CoreError>(())
-            })
+            .run_native(
+                &[Utf8Path::new(LOCK)],
+                async {
+                    std::fs::write(root.join(LOCK), "rewritten\n")?;
+                    std::fs::write(root.join(MANIFEST), "{\"edited\": true}\n")?;
+                    Ok::<_, CoreError>(())
+                },
+                Result::is_ok,
+            )
             .await;
 
         std::assert_matches!(
@@ -2143,10 +2221,14 @@ mod mutation_journal_tests {
             mut expected,
         } = native_project()?;
         expected
-            .run_native(&[Utf8Path::new(LOCK)], async {
-                std::fs::write(root.join(LOCK), "rewritten\n")?;
-                Ok::<_, CoreError>(())
-            })
+            .run_native(
+                &[Utf8Path::new(LOCK)],
+                async {
+                    std::fs::write(root.join(LOCK), "rewritten\n")?;
+                    Ok::<_, CoreError>(())
+                },
+                Result::is_ok,
+            )
             .await??;
 
         std::fs::write(root.join(LOCK), "edited by the user\n")?;
@@ -2163,6 +2245,47 @@ mod mutation_journal_tests {
             Err(CoreError::LockConflict(_))
         );
         assert_eq!(read(&root, LOCK)?, "edited by the user\n");
+        Ok(())
+    }
+
+    /// A restore that fails before writing a file never takes that file's bytes for its own, even
+    /// when they equal the preimage it would have written: a later candidate's restore that stops
+    /// on a lock someone edited leaves the manifest someone else reverted to the earlier
+    /// candidate's bytes unclaimed, so the outer rollback refuses to write the original over the
+    /// revert.
+    #[test]
+    fn a_failed_restore_never_claims_a_revert_to_its_preimage() -> eyre::Result<()> {
+        let NativeProject {
+            directory: _directory,
+            root,
+            journal: outer,
+            mut expected,
+        } = native_project()?;
+        let manifest = Utf8Path::new(MANIFEST);
+        expected.write_owned(manifest, b"{\"candidate\": \"a\"}\n")?;
+        let later = ProjectMutationJournal::capture(&root, [LOCK, MANIFEST])?;
+        expected.ensure_continued_by(&later)?;
+        expected.write_owned(manifest, b"{\"candidate\": \"b\"}\n")?;
+        std::fs::write(root.join(MANIFEST), "{\"candidate\": \"a\"}\n")?;
+        std::fs::write(root.join(LOCK), "edited\n")?;
+
+        std::assert_matches!(
+            expected.restore_journal(&later),
+            Err(CoreError::LockConflict(_))
+        );
+
+        assert_eq!(
+            expected
+                .file(manifest)
+                .and_then(ProjectMutationFile::contents),
+            Some(b"{\"candidate\": \"b\"}\n".as_slice())
+        );
+        std::fs::write(root.join(LOCK), "lock\n")?;
+        std::assert_matches!(
+            outer.restore_if_unchanged(&expected),
+            Err(CoreError::LockConflict(_))
+        );
+        assert_eq!(read(&root, MANIFEST)?, "{\"candidate\": \"a\"}\n");
         Ok(())
     }
 

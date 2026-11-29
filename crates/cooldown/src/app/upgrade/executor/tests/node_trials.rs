@@ -765,51 +765,56 @@ impl ToolWrite for FakeNode {
         // else, and it refuses a young version by failing.
         let mut refusal = None;
         let verified = expected
-            .run_native(&[Utf8Path::new(LOCKFILE)], async {
-                if !after_apply && native.starting_probe_reformats_lock {
-                    reformat()?;
-                }
-                if !after_apply && native.starting_probe_fails {
-                    return Err(CoreError::System(
-                        "pnpm refused only versions its command-line minimumReleaseAgeExclude \
+            .run_native(
+                &[Utf8Path::new(LOCKFILE)],
+                async {
+                    if !after_apply && native.starting_probe_reformats_lock {
+                        reformat()?;
+                    }
+                    if !after_apply && native.starting_probe_fails {
+                        return Err(CoreError::System(
+                            "pnpm refused only versions its command-line minimumReleaseAgeExclude \
                          already exempts"
-                            .to_string(),
-                    ));
-                }
-                if after_apply && native.backstop_edits_manifest {
-                    std::fs::write(project.root.join(MANIFEST), EDITED_MANIFEST)?;
-                }
-                if after_apply && native.backstop_reformats_lock {
-                    reformat()?;
-                }
-                let held = lock(project)?;
-                let listed = std::fs::read_to_string(project.root.join(NATIVE)).unwrap_or_default();
-                refusal = native.backstop_refuses.and_then(|refused| {
-                    let (name, version) = refused.split_once('@')?;
-                    let locked = held
-                        .iter()
-                        .any(|(key, held)| copy_name(key) == name && held == version);
-                    let exempt = !native.backstop_ignores_list
-                        && listed.lines().any(|entry| entry == refused);
-                    (locked && !exempt).then(|| NativeGateRefusal {
-                        versions: vec![LockedVersion {
-                            name: name.to_string(),
-                            version: Version::new(version),
-                        }],
-                        detail: format!(
-                            "{refused} was published within the minimumReleaseAge cutoff"
-                        ),
-                    })
-                });
-                match &refusal {
-                    Some(refused) => Err(CoreError::Tool {
-                        tool: "pnpm".to_string(),
-                        termination: ToolTermination::ExitCode(1),
-                        stderr: refused.detail.clone(),
-                    }),
-                    None => Ok(()),
-                }
-            })
+                                .to_string(),
+                        ));
+                    }
+                    if after_apply && native.backstop_edits_manifest {
+                        std::fs::write(project.root.join(MANIFEST), EDITED_MANIFEST)?;
+                    }
+                    if after_apply && native.backstop_reformats_lock {
+                        reformat()?;
+                    }
+                    let held = lock(project)?;
+                    let listed =
+                        std::fs::read_to_string(project.root.join(NATIVE)).unwrap_or_default();
+                    refusal = native.backstop_refuses.and_then(|refused| {
+                        let (name, version) = refused.split_once('@')?;
+                        let locked = held
+                            .iter()
+                            .any(|(key, held)| copy_name(key) == name && held == version);
+                        let exempt = !native.backstop_ignores_list
+                            && listed.lines().any(|entry| entry == refused);
+                        (locked && !exempt).then(|| NativeGateRefusal {
+                            versions: vec![LockedVersion {
+                                name: name.to_string(),
+                                version: Version::new(version),
+                            }],
+                            detail: format!(
+                                "{refused} was published within the minimumReleaseAge cutoff"
+                            ),
+                        })
+                    });
+                    match &refusal {
+                        Some(refused) => Err(CoreError::Tool {
+                            tool: "pnpm".to_string(),
+                            termination: ToolTermination::ExitCode(1),
+                            stderr: refused.detail.clone(),
+                        }),
+                        None => Ok(()),
+                    }
+                },
+                Result::is_ok,
+            )
             .await?;
         match verified {
             Ok(()) => Ok(None),

@@ -1391,9 +1391,10 @@ pub trait ToolWrite: Send + Sync {
     /// `expected`, the state cooldown expects there.
     /// It runs through [`ProjectMutationState::run_native`], naming only the files the tool may
     /// write, such as the lock a frozen verification rewrites, so `expected` takes their bytes
-    /// only when the tool exits successfully, and a change it cannot explain is a
+    /// only when the run counts as having written them, and a change it cannot explain is a
     /// [`CoreError::LockConflict`].
-    /// A refusal is a failed run, so it establishes no write.
+    /// A run counts as having written them when it succeeds, and also when it refuses, for a tool
+    /// whose refusal cannot show whether it wrote first.
     /// The application asks it of every trial that would commit, once the trial's own exemptions
     /// are written, and treats a refusal as that trial's policy verdict.
     /// Nothing runs when the gate is known to have nothing to refuse, such as when the tool

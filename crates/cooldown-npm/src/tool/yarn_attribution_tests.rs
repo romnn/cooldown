@@ -734,6 +734,7 @@ impl CandidateRunner for ScriptedLanding<'_> {
             .run_native(
                 &[Utf8Path::new("yarn.lock")],
                 self.cmd.run(&project.root, &args),
+                Result::is_ok,
             )
             .await
     }

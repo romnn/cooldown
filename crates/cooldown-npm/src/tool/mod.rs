@@ -3053,10 +3053,10 @@ impl<L: NodeLock> NpmTool<L> {
                     && window_minutes.is_some_and(|minutes| minutes > 0)
                     && L::NATIVE_MIN_AGE_FILE.is_some() =>
             {
-                // pnpm's verification of the starting lock refused it before the update ran
-                // (`check_starting_lock`).
-                // Restore what ran before it, then rebuild through temporary exact overrides
-                // while retaining the age floor.
+                // A persisted minimumReleaseAge validates the starting lock before pnpm applies
+                // the exact pins.
+                // Restore any partial resolver work, then rebuild
+                // through temporary exact overrides while retaining the age floor.
                 state.restore_journal(journal)?;
                 self.repair_policy_rejected_graph(
                     project,
@@ -3267,16 +3267,6 @@ impl<L: NodeLock> NpmTool<L> {
         })
     }
 
-    /// Runs the joint update `update` describes from `state`, once pnpm's verification of the
-    /// starting lock under the same release-age settings passed ([`Self::check_starting_lock`]).
-    ///
-    /// The update itself trusts the starting lock, so it never reports that verdict after it has
-    /// written, and `state` takes the lock it wrote only when it succeeds.
-    ///
-    /// # Errors
-    ///
-    /// Returns the check's refusal, which the caller's repair acts on, a [`CoreError::LockConflict`]
-    /// when a file changed in a way a run does not explain, and the update's failure otherwise.
     async fn joint_resolve(
         &self,
         project: &Project,
@@ -3291,55 +3281,13 @@ impl<L: NodeLock> NpmTool<L> {
         ) else {
             return Ok(());
         };
-        self.check_starting_lock(project, update, state).await?;
         state
             .run_native(
                 &[Utf8Path::new(L::LOCKFILE)],
                 self.cmd.run(&project.root, &args),
+                pnpm_wrote_lock,
             )
             .await?
-    }
-
-    /// Runs pnpm's verification of the starting lock under `update`'s release-age settings on its
-    /// own, in a frozen run that writes nothing the verdict depends on.
-    ///
-    /// pnpm verifies the lock an update starts from while it resolves, and reports a refusal only
-    /// once both settle, so a refused update may or may not have written the lock first; run
-    /// apart, the verdict comes from a run whose only write is the rewrite before it
-    /// ([`Self::canonicalize_lock`]).
-    /// The verification runs under cooldown's own cache, whose records it removes first
-    /// ([`Self::verify_native_gate`]), so no verification pnpm recorded earlier stands in for it.
-    /// A lock the widened manifests outgrew still passes: pnpm reports it stale only once its
-    /// verification passed.
-    ///
-    /// # Errors
-    ///
-    /// Returns the frozen run's failure when it refuses the lock, as a release-age refusal the
-    /// caller's repair acts on or another tool error, and a [`CoreError::LockConflict`] when a
-    /// file changed in a way a run does not explain.
-    async fn check_starting_lock(
-        &self,
-        project: &Project,
-        update: &JointUpdate<'_>,
-        state: &mut ProjectMutationState,
-    ) -> Result<()> {
-        if L::NATIVE_MIN_AGE_FILE.is_none() {
-            return Ok(());
-        }
-        self.canonicalize_lock(project, state).await?;
-        let age =
-            crate::lock::windowed_age_settings(update.window_minutes, update.minimum_age_excludes);
-        match self.verify_native_gate(project, &age, state).await {
-            Ok(None) => Ok(()),
-            Ok(Some(NativeAgeReport { failure, .. })) => Err(failure),
-            // The verification passed, so its record must be where cooldown can see it, as for a
-            // run that passes outright.
-            Err(CoreError::StaleLock(_)) => {
-                let cache_dir = self.verification_cache(project).await?;
-                self.ensure_verification_recorded(project, &cache_dir).await
-            }
-            Err(error) => Err(error),
-        }
     }
 
     /// The release-age exclusions the joint update passes so pnpm's native gate admits every pin.
@@ -3470,7 +3418,7 @@ impl<L: NodeLock> NpmTool<L> {
                 state.write_owned(native, temporary.as_bytes())?;
             }
             state
-                .run_native(&[lock], self.cmd.run(&project.root, &args))
+                .run_native(&[lock], self.cmd.run(&project.root, &args), Result::is_ok)
                 .await?
                 .map_err(propagate_repeated_minimum_age_rejection)
         }
@@ -3482,7 +3430,7 @@ impl<L: NodeLock> NpmTool<L> {
             CoreError::System("pnpm policy settlement command is unavailable".to_string())
         })?;
         state
-            .run_native(&[lock], self.cmd.run(&project.root, &args))
+            .run_native(&[lock], self.cmd.run(&project.root, &args), Result::is_ok)
             .await?
             .map_err(propagate_repeated_minimum_age_rejection)
     }
@@ -3818,56 +3766,13 @@ impl<L: NodeLock> NpmTool<L> {
                 .is_none_or(|listing| crate::admissions::configures_pnpmfile(&listing))
     }
 
-    /// Rewrites `project`'s lock in pnpm's own serialization from `expected`, so a frozen
-    /// verification after it has nothing of its own to write.
-    ///
-    /// pnpm's frozen lockfile-only run writes the lock it read back in its own serialization
-    /// while its release-age verdict is still pending, so a valid lock with a comment, or
-    /// another pnpm's formatting, comes back rewritten from a refusal, which no failed run can
-    /// claim ([`ProjectMutationState::run_native`]).
-    /// This run trusts the lock, which skips that verdict, so it fails only before it writes,
-    /// and a rewrite it reports success for is its own.
-    /// A failed run leaves the lock to the verification, which reports what it makes of it.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`CoreError::LockConflict`] when a file changed in a way the run does not explain.
-    async fn canonicalize_lock(
-        &self,
-        project: &Project,
-        expected: &mut ProjectMutationState,
-    ) -> Result<()> {
-        let Some(mut args) = L::verify_current_args() else {
-            return Ok(());
-        };
-        args.extend(
-            [
-                "--trust-lockfile",
-                "--config.optimistic-repeat-install=false",
-                "--no-save",
-            ]
-            .map(String::from),
-        );
-        let rewritten = expected
-            .run_native(
-                &[Utf8Path::new(L::LOCKFILE)],
-                self.cmd.run(&project.root, &args),
-            )
-            .await?;
-        if let Err(error) = rewritten {
-            tracing::debug!(%error, "pnpm could not rewrite the lock before verifying it");
-        }
-        Ok(())
-    }
-
     /// Runs pnpm's frozen verification of `project`'s lock from `expected` and returns its
     /// refusal of young versions, or `None` when it accepts the lock.
     ///
-    /// `age` is the release-age settings the run takes on its command line, each replacing the
-    /// effective one; empty, the run judges by pnpm's own.
+    /// A non-empty `excludes` replaces pnpm's effective `minimumReleaseAgeExclude` for the run.
     /// The run may write the lock and nothing else, and `expected` takes what it wrote there only
-    /// when pnpm exits successfully: a refusal, a stale lock, and every other failure establish
-    /// no write ([`ProjectMutationState::run_native`]).
+    /// when pnpm passes the lock or refuses it as too young ([`pnpm_wrote_lock`]): a stale lock
+    /// and every other failure establish no write ([`ProjectMutationState::run_native`]).
     ///
     /// # Errors
     ///
@@ -3877,7 +3782,7 @@ impl<L: NodeLock> NpmTool<L> {
     async fn verify_native_gate(
         &self,
         project: &Project,
-        age: &[String],
+        excludes: &[String],
         expected: &mut ProjectMutationState,
     ) -> Result<Option<NativeAgeReport>> {
         let Some(mut args) = L::verify_current_args() else {
@@ -3897,26 +3802,30 @@ impl<L: NodeLock> NpmTool<L> {
         // Without it a frozen install may still save settings, such as the catalogs
         // `cleanupUnusedCatalogs` prunes from pnpm-workspace.yaml.
         args.push("--no-save".to_string());
-        args.extend_from_slice(age);
+        crate::lock::push_minimum_age_excludes(&mut args, excludes);
         let verified = expected
-            .run_native(&[Utf8Path::new(L::LOCKFILE)], async {
-                match self
-                    .cmd
-                    .lock_report(
-                        &project.root,
-                        &args,
-                        L::LOCKFILE,
-                        L::verify_refusal_is_stale,
-                    )
-                    .await?
-                {
-                    LockVerifyReport {
-                        status: LockStatus::Current,
-                        ..
-                    } => Ok(()),
-                    LockVerifyReport { detail, .. } => Err(CoreError::StaleLock(detail)),
-                }
-            })
+            .run_native(
+                &[Utf8Path::new(L::LOCKFILE)],
+                async {
+                    match self
+                        .cmd
+                        .lock_report(
+                            &project.root,
+                            &args,
+                            L::LOCKFILE,
+                            L::verify_refusal_is_stale,
+                        )
+                        .await?
+                    {
+                        LockVerifyReport {
+                            status: LockStatus::Current,
+                            ..
+                        } => Ok(()),
+                        LockVerifyReport { detail, .. } => Err(CoreError::StaleLock(detail)),
+                    }
+                },
+                pnpm_wrote_lock,
+            )
             .await?;
         match verified {
             Ok(()) => {
@@ -5039,6 +4948,23 @@ fn minimum_age_lock_rejected(error: &CoreError) -> bool {
     )
 }
 
+/// Whether a pnpm run in the project counts as having written the lock: when it succeeds, or when
+/// pnpm's release-age verification of the lock it started from refused it.
+///
+/// pnpm verifies that lock while it installs and reports the refusal once both settle, so a
+/// refused run may have written the lock first, as a frozen run writes it back in pnpm's own
+/// serialization and an update writes what it resolved, or may have stopped before writing.
+/// Nothing in the result tells the two apart, so the refusal counts as pnpm's write, which keeps
+/// the lock a refused run left cooldown's to restore.
+/// The cost is that an edit someone else makes to the lock during such a run is taken for pnpm's
+/// as well, and a later rollback can overwrite it.
+fn pnpm_wrote_lock(result: &Result<()>) -> bool {
+    match result {
+        Ok(()) => true,
+        Err(error) => minimum_age_lock_rejected(error),
+    }
+}
+
 /// Keeps a failed repair out of resilient apply's candidate-conflict isolation.
 ///
 /// The retry already grants every known starting violation a narrow exemption.
@@ -5594,7 +5520,6 @@ impl<L: NodeLock> ToolWrite for NpmTool<L> {
         if !self.native_gate_may_refuse(query).await? {
             return Ok(None);
         }
-        self.canonicalize_lock(query.project, expected).await?;
         match self
             .verify_native_gate(query.project, &[], expected)
             .await?
@@ -5623,7 +5548,6 @@ impl<L: NodeLock> ToolWrite for NpmTool<L> {
             return Ok(None);
         }
         let project = query.project;
-        self.canonicalize_lock(project, expected).await?;
         // Each run names at least one version the runs before it did not, so the lock's own
         // entries bound how many it takes.
         let entries = L::parse(&read_lock::<L>(project)?)?;
@@ -5636,9 +5560,10 @@ impl<L: NodeLock> ToolWrite for NpmTool<L> {
         let mut first_detail = None;
         let mut excludes = Vec::new();
         for _ in 0..=runs {
-            let mut age = Vec::new();
-            crate::lock::push_minimum_age_excludes(&mut age, &excludes);
-            let Some(report) = self.verify_native_gate(project, &age, expected).await? else {
+            let Some(report) = self
+                .verify_native_gate(project, &excludes, expected)
+                .await?
+            else {
                 return Ok(first_detail.map(|detail| NativeGateRefusal {
                     versions: refused,
                     detail,
@@ -5997,20 +5922,6 @@ mod tests {
     use color_eyre::eyre;
     use indoc::indoc;
 
-    /// The shell a scripted pnpm runs first, before it logs anything, to answer the joint update's
-    /// starting-lock check ([`NpmTool::check_starting_lock`]): the rewrite before the check finds
-    /// nothing to change, and the check passes and records itself under the cache it was given.
-    #[cfg(unix)]
-    pub(super) const PASSES_THE_STARTING_CHECK: &str = indoc! {r#"
-        case "$*" in
-          *"--frozen-lockfile"*"--trust-lockfile"*)
-            exit 0 ;;
-          *"--frozen-lockfile"*"--config.minimumReleaseAgeStrict=false"*)
-            cache="${*##*--config.cache-dir=}"; cache="${cache%% *}"
-            echo '{}' > "$cache/lockfile-verified.jsonl"; exit 0 ;;
-        esac
-    "#};
-
     #[test]
     fn advisory_ecosystem_matches_osv() {
         let cache = tempfile::tempdir().expect("cache");
@@ -6139,7 +6050,6 @@ mod tests {
                 "@typescript-eslint/eslint-plugin@8.0.0".to_string(),
                 "--lockfile-only".to_string(),
                 "--no-save".to_string(),
-                "--config.trust-lockfile=true".to_string(),
                 "--config.minimumReleaseAgeStrict=false".to_string(),
                 "--config.minimumReleaseAge=20160".to_string(),
                 "--config.minimumReleaseAgeExclude=@typescript-eslint/eslint-plugin@8.0.0"
@@ -6156,7 +6066,6 @@ mod tests {
                 "@typescript-eslint/eslint-plugin@8.0.0".to_string(),
                 "--lockfile-only".to_string(),
                 "--no-save".to_string(),
-                "--config.trust-lockfile=true".to_string(),
                 "--config.minimumReleaseAgeStrict=false".to_string(),
             ])
         );
@@ -10262,9 +10171,8 @@ packages:
         let script = root.join("fake-pnpm.sh");
         std::fs::write(
             &script,
-            indoc::formatdoc! {r#"
+            indoc::indoc! {r#"
                 #!/bin/sh
-                {PASSES_THE_STARTING_CHECK}
                 case "$*" in
                   *"config get"*)
                     echo 'null'; exit 0 ;;
@@ -10445,9 +10353,8 @@ packages:
         // until the interruption terminates it.
         std::fs::write(
             &script,
-            indoc::formatdoc! {r#"
+            indoc! {r#"
                 #!/bin/sh
-                {PASSES_THE_STARTING_CHECK}
                 case "$*" in
                   *"config get"*)
                     echo 'null'; exit 0 ;;
@@ -10541,9 +10448,8 @@ packages:
         // what the config then holds.
         std::fs::write(
             &script,
-            indoc::formatdoc! {r#"
+            indoc! {r#"
                 #!/bin/sh
-                {PASSES_THE_STARTING_CHECK}
                 case "$*" in
                   *"config get"*)
                     echo 'null'; exit 0 ;;
@@ -10594,112 +10500,77 @@ packages:
         Ok(())
     }
 
-    /// The joint update runs only once pnpm's verification of the starting lock, run on its own
-    /// under the update's release-age settings and cooldown's own cache, has passed, and the update
-    /// trusts that lock, so it never reports that verdict after writing.
-    /// A check that refuses the lock sends the plan to the age repair before any update runs, and
-    /// the repair starts from the starting lock byte for byte.
+    /// pnpm writes the lock it resolved before its release-age check refuses it, so a refused
+    /// update's lock is pnpm's own write: it is restored as cooldown's, the repair starts from the
+    /// starting lock byte for byte, and the repaired lock lands.
     #[cfg(unix)]
     #[tokio::test]
-    async fn the_starting_lock_is_verified_before_a_trusting_update() -> eyre::Result<()> {
+    async fn a_refused_update_that_wrote_the_lock_is_repaired_from_the_starting_lock()
+    -> eyre::Result<()> {
         use std::os::unix::fs::PermissionsExt as _;
-        let passes = r#"cache="${*##*--config.cache-dir=}"; cache="${cache%% *}"; echo '{}' > "$cache/lockfile-verified.jsonl"; exit 0"#;
-        let refuses = "echo '[ERR_PNPM_MINIMUM_RELEASE_AGE_VIOLATION] lock rejected' >&2; exit 1";
-        for (verdict, sequence) in [
-            (passes, ["rewrite", "check", "update"].as_slice()),
-            (refuses, ["rewrite", "check", "repair", "settle"].as_slice()),
-        ] {
-            let dir = tempfile::tempdir()?;
-            let root = Utf8PathBuf::from_path_buf(dir.path().to_path_buf())
-                .map_err(|path| eyre::eyre!("temporary path is not UTF-8: {}", path.display()))?;
-            let script = write_floated_lock_fixture(&root, Float::OutOfRange)?;
-            let starting = std::fs::read_to_string(root.join("pnpm-lock.yaml"))?;
-            std::fs::write(
-                &script,
-                indoc::formatdoc! {r#"
-                    #!/bin/sh
-                    case "$*" in
-                      *"config get"*)
-                        echo 'null'; exit 0 ;;
-                      *"--frozen-lockfile"*"--trust-lockfile"*)
-                        echo "rewrite" >> legs.log; exit 0 ;;
-                      *"--frozen-lockfile"*)
-                        echo "check $*" >> legs.log; {verdict} ;;
-                      *" update "*)
-                        echo "update $*" >> legs.log
-                        cp repaired.yaml pnpm-lock.yaml; exit 0 ;;
-                      *"--resolution-only"*)
-                        echo repair >> legs.log
-                        cp pnpm-lock.yaml lock-at-repair.yaml
-                        cp repaired.yaml pnpm-lock.yaml; exit 0 ;;
-                      *"install"*)
-                        echo settle >> legs.log
-                        cp repaired.yaml pnpm-lock.yaml; exit 0 ;;
-                    esac
-                    echo "unexpected args: $*" >&2; exit 1
-                "#},
-            )?;
-            std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755))?;
-            let FloatedApply {
-                _cache,
-                tool,
-                mut project,
-                plan,
-            } = floated_apply(&root, &script)?;
-            // A cutoff gives the update a native age window, the precondition of the age repair.
-            project.exclude_newer = Some("2024-01-01T00:00:00Z".to_string());
-            let journal = tool.mutation_journal(&project, &plan).await?;
-            let evidence =
-                PeerEvidence::gather::<Pnpm>(Some(&root), journaled_lock::<Pnpm>(&journal), &plan);
+        let dir = tempfile::tempdir()?;
+        let root = Utf8PathBuf::from_path_buf(dir.path().to_path_buf())
+            .map_err(|path| eyre::eyre!("temporary path is not UTF-8: {}", path.display()))?;
+        let script = write_floated_lock_fixture(&root, Float::OutOfRange)?;
+        let starting = std::fs::read_to_string(root.join("pnpm-lock.yaml"))?;
+        std::fs::write(
+            &script,
+            indoc! {r#"
+                #!/bin/sh
+                case "$*" in
+                  *"config get"*)
+                    echo 'null'; exit 0 ;;
+                  *" update "*)
+                    cp floated.yaml pnpm-lock.yaml
+                    echo '[ERR_PNPM_MINIMUM_RELEASE_AGE_VIOLATION] lock rejected' >&2; exit 1 ;;
+                  *"--resolution-only"*)
+                    cp pnpm-lock.yaml lock-at-repair.yaml
+                    cp repaired.yaml pnpm-lock.yaml; exit 0 ;;
+                  *"install"*)
+                    cp repaired.yaml pnpm-lock.yaml; exit 0 ;;
+                esac
+                echo "unexpected args: $*" >&2; exit 1
+            "#},
+        )?;
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755))?;
+        let FloatedApply {
+            _cache,
+            tool,
+            mut project,
+            plan,
+        } = floated_apply(&root, &script)?;
+        // A cutoff gives the update a native age window, the precondition of the age repair.
+        project.exclude_newer = Some("2024-01-01T00:00:00Z".to_string());
+        let journal = tool.mutation_journal(&project, &plan).await?;
+        let evidence =
+            PeerEvidence::gather::<Pnpm>(Some(&root), journaled_lock::<Pnpm>(&journal), &plan);
 
-            let report = tool
-                .apply_whole_graph(
-                    &project,
-                    &plan,
-                    &journal,
-                    &evidence,
-                    &ProtectedPins::default(),
-                    Unresolved::default(),
-                    &mut journal.state_for(&journal)?,
-                )
-                .await?;
+        let report = tool
+            .apply_whole_graph(
+                &project,
+                &plan,
+                &journal,
+                &evidence,
+                &ProtectedPins::default(),
+                Unresolved::default(),
+                &mut journal.state_for(&journal)?,
+            )
+            .await?;
 
-            let applied: Vec<&str> = report
-                .applied
-                .iter()
-                .map(|change| change.package.name.as_str())
-                .collect();
-            assert_eq!(applied, ["dep"]);
-            let legs = std::fs::read_to_string(root.join("legs.log"))?;
-            let ran: Vec<&str> = legs
-                .lines()
-                .filter_map(|leg| leg.split(' ').next())
-                .collect();
-            assert_eq!(ran, sequence, "{legs}");
-            let check = legs
-                .lines()
-                .find(|leg| leg.starts_with("check "))
-                .unwrap_or_default();
-            for setting in [
-                "--config.cache-dir=",
-                "--config.minimumReleaseAgeStrict=false",
-                "--config.minimumReleaseAge=",
-            ] {
-                assert!(check.contains(setting), "{check}");
-            }
-            if let Some(update) = legs.lines().find(|leg| leg.starts_with("update ")) {
-                assert!(update.contains("--config.trust-lockfile=true"), "{update}");
-            } else {
-                assert_eq!(
-                    std::fs::read_to_string(root.join("lock-at-repair.yaml"))?,
-                    starting
-                );
-            }
-            assert_eq!(
-                std::fs::read_to_string(root.join("pnpm-lock.yaml"))?,
-                std::fs::read_to_string(root.join("repaired.yaml"))?
-            );
-        }
+        let applied: Vec<&str> = report
+            .applied
+            .iter()
+            .map(|change| change.package.name.as_str())
+            .collect();
+        assert_eq!(applied, ["dep"]);
+        assert_eq!(
+            std::fs::read_to_string(root.join("lock-at-repair.yaml"))?,
+            starting
+        );
+        assert_eq!(
+            std::fs::read_to_string(root.join("pnpm-lock.yaml"))?,
+            std::fs::read_to_string(root.join("repaired.yaml"))?
+        );
         Ok(())
     }
 
@@ -12235,21 +12106,16 @@ mod whole_graph_tests {
     }
 
     /// Like [`fake_pnpm`], with `exclusion_answer` as the shell answering the exclusion query.
-    ///
-    /// The joint update's starting-lock check passes unlogged
-    /// ([`super::tests::PASSES_THE_STARTING_CHECK`]), so `legs.log` holds what the update and the
-    /// steps after it ran.
     fn fake_pnpm_answering_exclusions(
         root: &Utf8Path,
         body: &str,
         exclusion_answer: &str,
     ) -> eyre::Result<Utf8PathBuf> {
-        let check = super::tests::PASSES_THE_STARTING_CHECK;
-        write_fake_pnpm(
-            root,
-            &formatdoc! {r#"
+        let script = root.join("fake-pnpm.sh");
+        std::fs::write(
+            &script,
+            formatdoc! {r#"
                 #!/bin/sh
-                {check}
                 echo "$*" >> legs.log
                 case "$*" in
                   *"config get minimumReleaseAgeExclude"*)
@@ -12260,15 +12126,9 @@ mod whole_graph_tests {
                 esac
                 echo "unexpected args: $*" >&2; exit 1
             "#},
-        )
-    }
-
-    /// Writes `script` as the executable scripted `pnpm` under `root`.
-    fn write_fake_pnpm(root: &Utf8Path, script: &str) -> eyre::Result<Utf8PathBuf> {
-        let path = root.join("fake-pnpm.sh");
-        std::fs::write(&path, script)?;
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755))?;
-        Ok(path)
+        )?;
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755))?;
+        Ok(script)
     }
 
     /// Runs the native backstop on `project` with no publish time known, so no lock reads as
@@ -13433,7 +13293,12 @@ mod whole_graph_tests {
                     );
                 }
             }
-            let verifications = || verification_legs(&root).len();
+            let verifications = || {
+                legs(&root)
+                    .iter()
+                    .filter(|leg| leg.contains("--frozen-lockfile"))
+                    .count()
+            };
             let run = |published: HashMap<LockedVersion, jiff::Timestamp>| {
                 let tool = &tool;
                 let project = &project;
@@ -13537,7 +13402,10 @@ mod whole_graph_tests {
                 .await?;
 
             assert_eq!(verdict, None);
-            let verifications = verification_legs(&root).len();
+            let verifications = legs(&root)
+                .iter()
+                .filter(|leg| leg.contains("--frozen-lockfile"))
+                .count();
             assert_eq!(
                 verifications,
                 usize::from(verifies),
@@ -13718,7 +13586,10 @@ mod whole_graph_tests {
             .map(|index| format!("pkg-{index:02}@1.0.0"))
             .collect();
         assert_eq!(named, expected);
-        let verifications = verification_legs(&root);
+        let verifications: Vec<String> = legs(&root)
+            .into_iter()
+            .filter(|leg| leg.contains("--frozen-lockfile"))
+            .collect();
         assert_eq!(verifications.len(), 2, "{verifications:?}");
         assert!(!verifications[0].contains("minimumReleaseAgeExclude"));
         let exempt: Vec<&str> = verifications[1]
@@ -13779,7 +13650,10 @@ mod whole_graph_tests {
                 verdict,
                 Err(CoreError::System(message)) if message.contains(reason)
             );
-            let verifications = verification_legs(&root).len();
+            let verifications = legs(&root)
+                .iter()
+                .filter(|leg| leg.contains("--frozen-lockfile"))
+                .count();
             assert_eq!(verifications, runs, "{reason}");
         }
         Ok(())
@@ -13818,52 +13692,36 @@ mod whole_graph_tests {
         Ok(())
     }
 
-    /// pnpm's frozen verification writes the lock back in its own serialization before its
-    /// verdict, so cooldown first has pnpm rewrite it in a run that trusts the lock and so refuses
-    /// nothing: that rewrite is cooldown's own, the verification finds nothing left to rewrite,
-    /// and a refusal of a lock that carried a comment is a verdict whose rollback brings the
-    /// comment back.
-    /// A pnpm that cannot run the trusting rewrite leaves a refusing verification's rewrite
-    /// unexplained, a conflict that leaves the lock as pnpm left it.
+    /// pnpm's frozen verification may rewrite the lock before its verdict, which is cooldown's own
+    /// when pnpm passes the lock or refuses it as too young ([`pnpm_wrote_lock`]): cooldown expects
+    /// those bytes, so a rollback takes them back.
+    /// Any other failure that rewrote the lock is a conflict that leaves the lock as pnpm left it
+    /// and refuses the rollback.
     #[tokio::test]
-    async fn a_verification_finds_the_lock_already_rewritten() -> eyre::Result<()> {
-        // pnpm's serialization keeps no comment.
-        let rewrite =
-            "grep -v '^#' pnpm-lock.yaml > rewritten.yaml; mv rewritten.yaml pnpm-lock.yaml";
+    async fn a_verification_owns_the_lock_it_rewrites_when_it_reaches_a_verdict() -> eyre::Result<()>
+    {
         let refusal = format!("printf '%s' '{}' >&2; exit 1", age_refusal("pkg", 0..1, 1));
-        let trusts = format!("{rewrite}; exit 0");
-        let unknown = "echo 'Unknown option: trust-lockfile' >&2; exit 1";
-        for (trusting, verdict, refuses, conflicts) in [
-            (trusts.as_str(), RECORDS_AND_PASSES, false, false),
-            (trusts.as_str(), refusal.as_str(), true, false),
-            (unknown, refusal.as_str(), true, true),
+        let failure = "echo '[ERR_PNPM_META_FETCH_FAIL] registry unreachable' >&2; exit 1";
+        for (verdict, owned) in [
+            (RECORDS_AND_PASSES, true),
+            (refusal.as_str(), true),
+            (failure, false),
         ] {
             let (_dir, root) = tempdir_root()?;
-            let (lock, _) = single_direct_dependency(&root)?;
-            let original = format!("# kept by the user\n{lock}");
-            std::fs::write(root.join("pnpm-lock.yaml"), &original)?;
-            // The shared scripted pnpm answers the rewrite run itself, so this one is written out.
-            let script = write_fake_pnpm(
+            single_direct_dependency(&root)?;
+            let script = fake_pnpm_with_exclusions(
                 &root,
                 &formatdoc! {r#"
-                    #!/bin/sh
-                    case "$*" in
-                      *"config get minimumReleaseAgeExclude"*)
-                        echo '[]'; exit 0 ;;
                       *"config get minimumReleaseAge "*)
                         echo 1440; exit 0 ;;
-                      *"config get"*)
-                        echo 'null'; exit 0 ;;
-                      *"--trust-lockfile"*)
-                        {trusting} ;;
                       *"--frozen-lockfile"*)
-                        {rewrite}; {verdict} ;;
-                    esac
-                    echo "unexpected args: $*" >&2; exit 1
+                        echo '# verified' >> pnpm-lock.yaml; {verdict} ;;
                 "#},
+                &[],
             )?;
             let tool = tool_with(&script)?;
             let project = project(&root);
+            let original = std::fs::read_to_string(root.join("pnpm-lock.yaml"))?;
             let journal =
                 ProjectMutationJournal::capture(&root, ["pnpm-lock.yaml", "pnpm-workspace.yaml"])?;
             let mut expected = journal.state_for(&journal)?;
@@ -13879,18 +13737,19 @@ mod whole_graph_tests {
                 )
                 .await;
 
-            assert_eq!(read_lock::<Pnpm>(&project)?, lock, "conflicts {conflicts}");
-            if conflicts {
+            let rewritten = format!("{original}# verified\n");
+            assert_eq!(read_lock::<Pnpm>(&project)?, rewritten, "owned {owned}");
+            if owned {
+                verdict?;
+                journal.restore_if_unchanged(&expected)?;
+                assert_eq!(read_lock::<Pnpm>(&project)?, original);
+            } else {
                 std::assert_matches!(verdict, Err(CoreError::LockConflict(_)));
                 std::assert_matches!(
                     journal.restore_if_unchanged(&expected),
                     Err(CoreError::LockConflict(_))
                 );
-                assert_eq!(read_lock::<Pnpm>(&project)?, lock);
-            } else {
-                assert_eq!(verdict?.is_some(), refuses, "refuses {refuses}");
-                journal.restore_if_unchanged(&expected)?;
-                assert_eq!(read_lock::<Pnpm>(&project)?, original);
+                assert_eq!(read_lock::<Pnpm>(&project)?, rewritten);
             }
         }
         Ok(())
@@ -14083,9 +13942,9 @@ mod whole_graph_tests {
                     .collect()
             });
             assert_eq!(named, refused.map(|refused| vec![refused.to_string()]));
-            let verification = verification_legs(&root)
+            let verification = legs(&root)
                 .into_iter()
-                .next()
+                .find(|leg| leg.contains("--frozen-lockfile"))
                 .expect("the backstop runs the frozen verification");
             let cache = verification
                 .split(' ')
@@ -14303,14 +14162,6 @@ mod whole_graph_tests {
             .lines()
             .filter(|line| !line.starts_with("config get "))
             .map(str::to_string)
-            .collect()
-    }
-
-    /// The frozen verifications among the runs logged under `root`.
-    fn verification_legs(root: &Utf8Path) -> Vec<String> {
-        legs(root)
-            .into_iter()
-            .filter(|leg| leg.contains("--frozen-lockfile"))
             .collect()
     }
 

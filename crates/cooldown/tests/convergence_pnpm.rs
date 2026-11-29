@@ -2638,10 +2638,6 @@ fn a_filtered_update_leaves_an_excluded_members_range_only_copy_in_place() -> ey
         eyre::bail!("one filtered update: {invocations:#?}");
     };
     assert!(update.succeeded() && !update.age_rejected, "{update:?}");
-    assert!(
-        update.args.contains("--config.trust-lockfile=true"),
-        "the update trusts the starting lock its check verified: {update:?}"
-    );
     assert!(update.args.contains("--filter ./pkgs/b"), "{update:?}");
     assert!(!update.args.contains("pkgs/a"), "{update:?}");
     assert!(
@@ -2683,9 +2679,9 @@ fn a_filtered_update_leaves_an_excluded_members_range_only_copy_in_place() -> ey
 
 /// The path that moves an excluded member's copy is cooldown's override repair, not the filtered
 /// update.
-/// A too-fresh TypeScript makes pnpm's native age gate refuse the starting lock before the
-/// windowed update runs, so cooldown re-resolves the whole workspace under a temporary
-/// `chalk@^4.0.0` override that also matches the excluded member's `^4.1.0`.
+/// A too-fresh TypeScript makes pnpm's native age gate refuse the windowed update, so cooldown
+/// re-resolves the whole workspace under a temporary `chalk@^4.0.0` override that also matches the
+/// excluded member's `^4.1.0`.
 /// That range-only copy follows to the target under one `excluded_moved` warning naming it, with
 /// its manifest untouched, and a second run neither moves it again nor repeats the warning.
 #[cfg(unix)]
@@ -2709,10 +2705,16 @@ fn the_override_repair_moves_an_excluded_members_range_only_copy_with_a_warning(
     let upgrade =
         fixture.cooldown_json_env(EXCLUDED_CHALK_UPGRADE, &[("COOLDOWN_PNPM", &pnpm.path())]);
 
-    // The executed path: pnpm's verification of the starting lock under the update's windowed
-    // settings refuses it, so no update runs, then the repair's resolution-only install runs under
-    // the temporary overrides and its settlement without them.
+    // The executed path: the filtered update is refused by the age gate, then the repair's
+    // resolution-only install runs under the temporary overrides and its settlement without them.
     let invocations = pnpm.invocations()?;
+    let Some((update_at, update)) = invocations
+        .iter()
+        .enumerate()
+        .find(|(_, invocation)| invocation.args.contains(" update "))
+    else {
+        eyre::bail!("an update: {invocations:#?}");
+    };
     let Some((repair_at, repair)) = invocations
         .iter()
         .enumerate()
@@ -2720,31 +2722,17 @@ fn the_override_repair_moves_an_excluded_members_range_only_copy_with_a_warning(
     else {
         eyre::bail!("a resolution-only repair: {invocations:#?}");
     };
-    let before_repair = &invocations[..repair_at];
-    let Some(check) = before_repair.iter().find(|invocation| {
-        invocation.args.contains("--frozen-lockfile")
-            && invocation
-                .args
-                .contains("--config.minimumReleaseAgeStrict=false")
-    }) else {
-        eyre::bail!("a starting-lock check before the repair: {invocations:#?}");
-    };
     let Some(settlement) = invocations.iter().skip(repair_at + 1).find(|invocation| {
-        invocation.args.starts_with("install ")
-            && invocation.args.contains("--trust-lockfile")
-            && !invocation.args.contains("--frozen-lockfile")
+        invocation.args.starts_with("install ") && invocation.args.contains("--trust-lockfile")
     }) else {
         eyre::bail!("a settlement after the repair: {invocations:#?}");
     };
+    assert!(update_at < repair_at, "{invocations:#?}");
+    assert!(update.args.contains("--filter ./pkgs/b"), "{update:?}");
+    assert!(!update.args.contains("pkgs/a"), "{update:?}");
     assert!(
-        !check.succeeded() && check.age_rejected,
-        "the native age gate refuses the starting lock: {check:?}"
-    );
-    assert!(
-        before_repair
-            .iter()
-            .all(|invocation| !invocation.args.contains(" update ")),
-        "no update runs over a refused starting lock: {invocations:#?}"
+        !update.succeeded() && update.age_rejected,
+        "the native age gate refuses the windowed update: {update:?}"
     );
     assert!(
         repair.succeeded() && repair.overrides,

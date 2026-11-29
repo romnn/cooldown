@@ -4,9 +4,10 @@
 
 - **An npm, pnpm or Yarn project file edited while `upgrade` or `fix` runs is no longer taken for
   cooldown's own and overwritten by a later rollback.** A package-manager command's write counts
-  as cooldown's only for the files that command may write, and only when it succeeds; any other
-  change stops the run with a lock conflict and stays as it is. npm's lock-only relock no longer
-  runs the project's lifecycle scripts (`--ignore-scripts`).
+  as cooldown's only for the files that command may write, and only when it succeeds, or for
+  pnpm's lock also when pnpm refuses it as too young; any other change stops the run with a lock
+  conflict and stays as it is. npm's lock-only relock no longer runs the project's lifecycle
+  scripts (`--ignore-scripts`).
 - **`check` can now pass for Yarn Classic projects on Linux.** It lets Yarn Classic rewrite
   `yarn.lock` in a throwaway copy, as an `upgrade` landing does, and reports a lock Yarn would
   change as `stale_lock`, which `--allow-stale-lock` waives, instead of `lock_unknown`.
