@@ -77,7 +77,10 @@ fn diagnostic(kind: &str, project: &str, path: &str) -> [Option<String>; 3] {
     [kind, project, path].map(|field| Some(field.to_string()))
 }
 
-/// A Hex project whose lock cooldown reads but cannot prove current.
+/// A pip project, whose `requirements.txt` cooldown reads but never proves current.
+const REQUIREMENTS: &str = "requests==2.31.0\n";
+
+/// A Hex project, for the commands that read a project without checking its lock.
 const MIX_EXS: &str = indoc! {r#"
     defmodule Web.MixProject do
       use Mix.Project
@@ -94,15 +97,15 @@ const MIX_LOCK: &str = indoc! {r#"
 /// A `check` warning about the project's lock names the manifest relative to the project root.
 #[test]
 fn check_reports_the_manifest_relative_to_the_project() -> eyre::Result<()> {
-    let repository = repository(&[("mix.exs", MIX_EXS), ("mix.lock", MIX_LOCK)])?;
+    let repository = repository(&[("requirements.txt", REQUIREMENTS)])?;
 
     let check = cooldown_json(&repository, &["check", "--offline"])?;
 
-    // The Hex adapter cannot verify lock currency, so the run warns about the lock and points at
-    // the manifest it read, spelled the same on every machine and platform.
+    // pip cannot verify lock currency, so the run warns about the lock and points at the manifest
+    // it read, spelled the same on every machine and platform.
     assert_eq!(
         diagnostics(&check),
-        [diagnostic("lock_unknown", "apps/web", "mix.exs")],
+        [diagnostic("lock_unknown", "apps/web", "requirements.txt")],
         "check envelope: {check:#}"
     );
     Ok(())

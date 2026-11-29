@@ -39,6 +39,11 @@ struct HexRelease {
 }
 
 impl Hex {
+    /// Whether the run is `--offline`, which Mix must honor too.
+    pub(crate) fn offline(&self) -> bool {
+        self.http.options().offline
+    }
+
     /// Creates a client against the public Hex instance (`https://hex.pm`).
     #[must_use]
     pub fn new(http: SharedHttp) -> Self {
