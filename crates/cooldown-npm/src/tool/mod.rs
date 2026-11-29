@@ -8,9 +8,8 @@
 
 use crate::admissions::Listed;
 use crate::apply::landing::{
-    CandidateLanding, CandidateRunner, LandingPlan, OwnedStep, absolute_cutoff_from_project,
-    candidate_landing, holds_exact_pins, restore_after_owned_step, target_in_declared_range,
-    window_minutes_from_cutoff,
+    CandidateLanding, CandidateRunner, LandingPlan, absolute_cutoff_from_project,
+    candidate_landing, holds_exact_pins, target_in_declared_range, window_minutes_from_cutoff,
 };
 use crate::exclusions::{MatchSemantics, exact_exclusion};
 use crate::lock::{
@@ -22,7 +21,7 @@ use crate::lock::{
 use crate::manifest;
 use crate::native::{
     ConfigStringList, EmptyList, NativeAge, NativeSelectors, prune_exclusions,
-    render_yaml_block_list, render_yaml_scalar, set_yaml_string_map, window_minutes,
+    render_yaml_block_list, render_yaml_scalar, render_yaml_string_map, window_minutes,
 };
 use crate::nodecmd::NodeCmd;
 use crate::peers::{
@@ -40,14 +39,14 @@ use cooldown_adapter_util::{
     verify_current_unknown,
 };
 use cooldown_core::{
-    ApplyReport, CandidateScope, Capabilities, Change, CoreError, Declaration, DepScope,
-    Dependency, Diagnostic, DiagnosticKind, FetchContext, LockStatus, LockVerifyReport, MemberRef,
-    MutationBaseline, NativeAdmissionQuery, NativeAssessment, NativeGateQuery, NativeGateRefusal,
-    NativePolicyLayer, PackageId, Plan, PreparedMutation, Project, ProjectMarker,
-    ProjectMutationJournal, ProjectMutationState, RawRelease, Release, ReleaseFetcher,
-    ReleaseOrder, ReleaseQuality, ResolvedPolicy, Result, RewriteMode, SingleCopyPolicy,
-    SkipReason, Skipped, SyncReport, SyncScope, TargetFallback, ToolId, ToolRead, ToolWrite,
-    UpdateKind, VerifyReport, Version, redact,
+    ApplyAttempt, ApplyObserver, ApplyReport, CandidateScope, Capabilities, Change, CoreError,
+    Declaration, DepScope, Dependency, Diagnostic, DiagnosticKind, FetchContext, LockStatus,
+    LockVerifyReport, MemberRef, MutationBaseline, NativeAdmissionQuery, NativeAssessment,
+    NativeGateQuery, NativeGateRefusal, NativePolicyLayer, PackageId, Plan, PreparedMutation,
+    Project, ProjectMarker, ProjectMutationJournal, ProjectMutationState, RawRelease, Release,
+    ReleaseFetcher, ReleaseOrder, ReleaseQuality, ResolvedPolicy, Result, RewriteMode,
+    SingleCopyPolicy, SkipReason, Skipped, SyncReport, SyncScope, TargetFallback, ToolId, ToolRead,
+    ToolWrite, UpdateKind, VerifyReport, Version, redact,
 };
 use cooldown_registry::SharedHttp;
 use serde::de::DeserializeOwned;
@@ -71,13 +70,6 @@ struct WholeGraphInputs {
 struct SettledResolve {
     content: String,
     authorized: AuthorizedPins,
-}
-
-/// One joint-resolve round's settled lock and the write-set state it left, the postimage a
-/// rejection restores from.
-struct Round {
-    settled: SettledResolve,
-    postimage: cooldown_core::ProjectMutationState,
 }
 
 /// One importer-filtered exact-pin update, as [`NodeLock::whole_graph_args`] renders it.
@@ -1295,8 +1287,8 @@ fn versions_in<L: NodeLock>(content: Option<&str>) -> Result<HashMap<String, Str
 
 /// The row `runner` holds `change` with before its landing runs, or `None` to land it.
 ///
-/// A held candidate is restored from `authorized`, the state cooldown's own edits left before the
-/// hold read anything.
+/// A held candidate is restored while the disk holds what `state` expects, the state cooldown's
+/// own edits left before the hold read anything.
 /// The row's detail is redacted, since a runner quotes declarations and tool output, which may
 /// carry registry credentials.
 fn runner_hold<L: NodeLock>(
@@ -1305,13 +1297,13 @@ fn runner_hold<L: NodeLock>(
     plan: &Plan,
     change: &Change,
     candidate_journal: &ProjectMutationJournal,
-    authorized: &ProjectMutationState,
+    state: &mut ProjectMutationState,
 ) -> Result<Option<Skipped>> {
     let lock = journaled_lock::<L>(candidate_journal);
     let Some(mut held) = runner.hold(project, plan, change, lock)? else {
         return Ok(None);
     };
-    restore_after_owned_step(candidate_journal, authorized)?;
+    state.restore_journal(candidate_journal)?;
     held.detail = held.detail.as_deref().map(redact::url_secrets);
     Ok(Some(held))
 }
@@ -1367,11 +1359,14 @@ fn failed_landing_row(
 /// A candidate whose name some member declares through a binding the lock does not prove
 /// ([`MemberIndex::is_unattributed`]) is held before all of these: its row is direct but owned by
 /// no member, so neither a declaration to edit nor a member to judge the landing at is known.
+///
+/// A candidate that lands has its authorized manifest edits written through `state`.
 fn decide_candidate<L: NodeLock>(
     project: &Project,
     plan: &Plan,
     change: &Change,
     baseline: &LandingBaseline,
+    state: &mut ProjectMutationState,
 ) -> Result<CandidateDecision> {
     let skip = |reason, detail| {
         CandidateDecision::Skip(Skipped {
@@ -1420,7 +1415,7 @@ fn decide_candidate<L: NodeLock>(
         return Ok(skip(SkipReason::NotEligible, Some(detail)));
     }
     Ok(
-        match candidate_landing::<L>(project, change, plan.rewrite, plan.rewrite_pins)? {
+        match candidate_landing::<L>(project, change, plan.rewrite, plan.rewrite_pins, state)? {
             LandingPlan::Land {
                 landing,
                 authorized,
@@ -2437,11 +2432,10 @@ fn guard_settled_lock<L: NodeLock>(
     )
 }
 
-/// One sequential candidate whose target landed, with the journal and postimage that roll it back.
+/// One sequential candidate whose target landed, with the journal that rolls it back.
 struct LandedCandidate<'a> {
     change: &'a Change,
     journal: &'a ProjectMutationJournal,
-    postimage: &'a cooldown_core::ProjectMutationState,
 }
 
 /// Accepts a sequential candidate whose target landed, unless its lock newly violates a protected
@@ -2451,8 +2445,9 @@ struct LandedCandidate<'a> {
 /// landings left, so neither an older violation nor an earlier candidate's authorized rewrite is
 /// charged to it, yet it cannot undo either.
 /// Each lock is read through the manifest edits it was resolved under ([`PinGuard::edits`]).
-/// A pin violation restores the candidate and reports a resolver conflict naming the pin; the peer
-/// contracts are then verified by [`settle_landed_candidate`].
+/// A pin violation restores the candidate, while the disk holds what `state` expects, and reports
+/// a resolver conflict naming the pin; the peer contracts are then verified by
+/// [`settle_landed_candidate`].
 fn settle_sequential_landing<L: NodeLock>(
     project: &Project,
     landed: &LandedCandidate<'_>,
@@ -2460,12 +2455,9 @@ fn settle_sequential_landing<L: NodeLock>(
     workspace: &[WorkspacePeer],
     peer_baseline: &mut Option<PeerViolations>,
     report: &mut ApplyReport,
+    state: &mut ProjectMutationState,
 ) -> Result<bool> {
-    let &LandedCandidate {
-        change,
-        journal,
-        postimage,
-    } = landed;
+    let &LandedCandidate { change, journal } = landed;
     let settled = read_lock::<L>(project)?;
     let violations = pins.protected.violations_between::<L>(
         journaled_lock::<L>(journal),
@@ -2474,7 +2466,7 @@ fn settle_sequential_landing<L: NodeLock>(
         pins.edits,
     );
     if !violations.is_empty() {
-        restore_after_owned_step(journal, postimage)?;
+        state.restore_journal(journal)?;
         report.skipped.push(Skipped {
             change: change.clone(),
             reason: SkipReason::ResolverConflict,
@@ -2487,7 +2479,7 @@ fn settle_sequential_landing<L: NodeLock>(
         project,
         change,
         journal,
-        postimage,
+        state,
         workspace,
         peer_baseline,
         report,
@@ -2506,14 +2498,23 @@ impl<L: NodeLock> NpmTool<L> {
     /// Applies `mutation` as [`ToolWrite::apply`] does, with `runner` running each per-package
     /// landing transaction.
     ///
+    /// `state` is the state cooldown expects the mutation's write set to hold, which starts from
+    /// the prepared journal's preimage.
+    /// It advances only through cooldown's own checked writes and restores, and what a native
+    /// command wrote to the files it may write.
+    /// Whether or not the apply succeeds, it holds what cooldown expects the apply left, which
+    /// the caller restores from.
+    ///
     /// # Errors
     ///
-    /// Returns [`CoreError::LockConflict`] when the mutation belongs to another tool family, and
-    /// any error the peer gate, a landing, or a guard on the settled lock raises.
+    /// Returns [`CoreError::LockConflict`] when the mutation belongs to another tool family or a
+    /// file changed in a way no step of the apply explains, and any error the peer gate, a
+    /// landing, or a guard on the settled lock raises.
     pub(crate) async fn apply_with_runner(
         &self,
         mutation: &PreparedMutation,
         runner: &dyn CandidateRunner,
+        state: &mut ProjectMutationState,
     ) -> Result<ApplyReport> {
         let (project, plan, journal) = mutation.parts_for(self)?;
         // The peer-feasibility gate runs against the journaled pre-apply lock, before any resolver
@@ -2563,6 +2564,7 @@ impl<L: NodeLock> NpmTool<L> {
                     held: transitive_held,
                     withheld: mutation.withheld(),
                 },
+                state,
             )
             .await?
         } else {
@@ -2572,6 +2574,7 @@ impl<L: NodeLock> NpmTool<L> {
                 journal,
                 (&evidence.workspace, &protected_pins),
                 runner,
+                state,
             )
             .await?
         };
@@ -2593,6 +2596,8 @@ impl<L: NodeLock> NpmTool<L> {
     /// candidate that moved the pin is rolled back.
     ///
     /// `runner` runs each landing transaction, and may hold a candidate before its landing runs.
+    /// Each candidate starts from `state`, the state the earlier accepted landings left, and
+    /// `state` takes what the candidate's own steps leave.
     async fn apply_per_package(
         &self,
         project: &Project,
@@ -2600,6 +2605,7 @@ impl<L: NodeLock> NpmTool<L> {
         baseline_journal: &ProjectMutationJournal,
         peers: (&[WorkspacePeer], &ProtectedPins),
         runner: &dyn CandidateRunner,
+        state: &mut ProjectMutationState,
     ) -> Result<ApplyReport> {
         let (peer_workspace, protected_pins) = peers;
         // A project without a journaled lock diffs from an empty baseline; a present but
@@ -2619,15 +2625,17 @@ impl<L: NodeLock> NpmTool<L> {
         for change in &plan.changes {
             // A failed later candidate must not leak its widened manifest when an earlier sibling
             // succeeded and makes the outer batch committable.
-            // Capture the state after those earlier successes so this candidate can be restored
-            // independently.
+            // The candidate's journal holds the state after those earlier successes, so this
+            // candidate can be restored independently, and it must hold exactly what `state`
+            // expects, or a restore of it would write back a change made since.
             let candidate_plan = Plan {
                 changes: vec![change.clone()],
                 ..plan.clone()
             };
             let candidate_journal = journal::<L>(project, &candidate_plan)?;
+            state.ensure_continued_by(&candidate_journal)?;
             let (landing, candidate_pins, candidate_edits) =
-                match decide_candidate::<L>(project, plan, change, &landing_baseline)? {
+                match decide_candidate::<L>(project, plan, change, &landing_baseline, state)? {
                     CandidateDecision::Land {
                         landing,
                         authorized,
@@ -2638,26 +2646,17 @@ impl<L: NodeLock> NpmTool<L> {
                         continue;
                     }
                 };
-            // The state cooldown's widen left, captured before anything else reads the project, is
-            // what a hold or a landing that writes nothing rolls back from.
-            let authorized = candidate_journal.capture_state()?;
-            if let Some(held) = runner_hold::<L>(
-                runner,
-                project,
-                plan,
-                change,
-                &candidate_journal,
-                &authorized,
-            )? {
+            if let Some(held) =
+                runner_hold::<L>(runner, project, plan, change, &candidate_journal, state)?
+            {
                 report.skipped.push(held);
                 continue;
             }
-            let attempt = runner
-                .land(project, change, &candidate_journal, &landing, &authorized)
-                .await?;
+            // The landing starts from the state cooldown's widen left.
+            let result = runner.land(project, change, &landing, state).await?;
             let settled_edits = accepted_edits.union(&candidate_edits);
             let landed_workspace = workspace.map(|workspace| settled_edits.apply_to(workspace));
-            match attempt.result {
+            match result {
                 Ok(())
                     if exact_target_reached::<L>(project, change, landed_workspace.as_ref())? =>
                 {
@@ -2665,7 +2664,6 @@ impl<L: NodeLock> NpmTool<L> {
                     let landed = LandedCandidate {
                         change,
                         journal: &candidate_journal,
-                        postimage: &attempt.postimage,
                     };
                     let pins = PinGuard {
                         protected: protected_pins,
@@ -2682,6 +2680,7 @@ impl<L: NodeLock> NpmTool<L> {
                         peer_workspace,
                         &mut violation_baseline,
                         &mut report,
+                        state,
                     )? {
                         accepted_pins = authorized;
                         accepted_edits = settled_edits;
@@ -2690,15 +2689,15 @@ impl<L: NodeLock> NpmTool<L> {
                 Ok(()) => {
                     // The install ran without landing the target, and no cap is shown to hold it.
                     let unreached = unreached_row::<L>(project, change, landed_workspace.as_ref())?;
-                    restore_after_owned_step(&candidate_journal, &attempt.postimage)?;
+                    state.restore_journal(&candidate_journal)?;
                     report.skipped.push(unreached);
                 }
                 Err(error) if error.is_local_environment_failure() => {
-                    restore_after_owned_step(&candidate_journal, &attempt.postimage)?;
+                    state.restore_journal(&candidate_journal)?;
                     return Err(error);
                 }
                 Err(error) => {
-                    restore_after_owned_step(&candidate_journal, &attempt.postimage)?;
+                    state.restore_journal(&candidate_journal)?;
                     report
                         .skipped
                         .push(failed_landing_row(runner, change, error)?);
@@ -2756,6 +2755,12 @@ impl<L: NodeLock> NpmTool<L> {
     /// member manifest's ([`proven_peer_violations`]): pnpm only warns on a peer mismatch, so a
     /// candidate whose landing provably breaks such a contract (its pair held outside the plan) is
     /// rejected `peer_held` and the remainder re-resolved rather than committing the break.
+    /// Every resolve starts from `state`, which takes what the resolve's own steps leave.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "each input is a distinct fact the settled lock is judged against, and `state` is \
+                  the one value the resolve carries; a bundle of them would name no concept"
+    )]
     async fn apply_whole_graph(
         &self,
         project: &Project,
@@ -2764,6 +2769,7 @@ impl<L: NodeLock> NpmTool<L> {
         evidence: &PeerEvidence,
         protected_pins: &ProtectedPins,
         mut unresolved: Unresolved<'_>,
+        state: &mut ProjectMutationState,
     ) -> Result<ApplyReport> {
         let mut report = ApplyReport::default();
         if plan.changes.is_empty() {
@@ -2833,6 +2839,7 @@ impl<L: NodeLock> NpmTool<L> {
                     protected_pins,
                 },
                 &mut rejections,
+                state,
             )
             .await?;
         // Post-resolve content pnpm just wrote: a strict-parse failure fails the batch — an empty
@@ -2930,12 +2937,13 @@ impl<L: NodeLock> NpmTool<L> {
     /// The rounds are bounded by the plan length (each continuing round removes at least one
     /// candidate); when every candidate is rejected, the restored pre-apply lock is the result.
     ///
-    /// Each round's resolve, repair included, is [`Self::resolve_round`].
+    /// Each round's resolve, repair included, is [`Self::resolve_round`], which advances `state`.
     async fn resolve_and_verify(
         &self,
         project: &Project,
         inputs: &JointResolve<'_>,
         rejections: &mut Vec<Skipped>,
+        state: &mut ProjectMutationState,
     ) -> Result<SettledResolve> {
         let &JointResolve {
             plan,
@@ -2948,14 +2956,10 @@ impl<L: NodeLock> NpmTool<L> {
         let baseline = PeerBaseline::gather::<L>(before_content, workspace);
         let mut active = plan.clone();
         loop {
-            let Round {
-                settled:
-                    SettledResolve {
-                        content: after_content,
-                        authorized,
-                    },
-                postimage,
-            } = self.resolve_round(project, inputs, &active).await?;
+            let SettledResolve {
+                content: after_content,
+                authorized,
+            } = self.resolve_round(project, inputs, &active, state).await?;
             let current = proven_peer_violations::<L>(&after_content, workspace);
             let peer = plan_peer_rejections(&baseline, &current, &active, multi_version)?;
             let partial =
@@ -2988,7 +2992,7 @@ impl<L: NodeLock> NpmTool<L> {
                     }
                 });
             }
-            restore_after_owned_step(journal, &postimage)?;
+            state.restore_journal(journal)?;
             if active.changes.is_empty() {
                 // Every candidate was rejected; the restored journal is the result.
                 return Ok(SettledResolve {
@@ -2999,8 +3003,8 @@ impl<L: NodeLock> NpmTool<L> {
         }
     }
 
-    /// Runs one round's joint resolve and returns the lock it settled on with the state to restore
-    /// it from.
+    /// Runs one round's joint resolve from `state` and returns the lock it settled on, leaving in
+    /// `state` what the resolve wrote, which a rejection restores from.
     ///
     /// A starting lock pnpm's native age gate refuses, or a targeted update that floats an entry out
     /// of its declared range, is retried through the override repair from the restored journal.
@@ -3016,7 +3020,8 @@ impl<L: NodeLock> NpmTool<L> {
         project: &Project,
         inputs: &JointResolve<'_>,
         active: &Plan,
-    ) -> Result<Round> {
+        state: &mut ProjectMutationState,
+    ) -> Result<SettledResolve> {
         let &JointResolve {
             journal,
             multi_version,
@@ -3027,18 +3032,20 @@ impl<L: NodeLock> NpmTool<L> {
         } = inputs;
         let before_content = journaled_lock::<L>(journal);
         let resolve_result = self
-            .whole_graph_resolve(project, active, multi_version, advance, window_minutes)
+            .whole_graph_resolve(
+                project,
+                active,
+                multi_version,
+                advance,
+                window_minutes,
+                state,
+            )
             .await;
         // A failed round's records are moot: its edits are restored and nothing is judged.
-        let (resolve_result, mut authorized) = match resolve_result {
-            Ok(authorized) => (Ok(()), authorized),
-            Err(error) => (Err(error), AuthorizedPins::default()),
-        };
-        let mut resolve = OwnedStep::capture(resolve_result, journal)?;
-        match resolve.result {
-            Ok(()) => {}
+        let mut authorized = match resolve_result {
+            Ok(authorized) => authorized,
             Err(error) if error.is_local_environment_failure() => {
-                restore_after_owned_step(journal, &resolve.postimage)?;
+                state.restore_journal(journal)?;
                 return Err(error);
             }
             Err(error)
@@ -3050,27 +3057,26 @@ impl<L: NodeLock> NpmTool<L> {
                 // the exact pins.
                 // Restore any partial resolver work, then rebuild
                 // through temporary exact overrides while retaining the age floor.
-                restore_after_owned_step(journal, &resolve.postimage)?;
-                authorized = self
-                    .repair_policy_rejected_graph(
-                        project,
-                        active,
-                        multi_version,
-                        advance,
-                        window_minutes,
-                    )
-                    .await?;
-                resolve.postimage = journal.capture_state()?;
+                state.restore_journal(journal)?;
+                self.repair_policy_rejected_graph(
+                    project,
+                    active,
+                    multi_version,
+                    advance,
+                    window_minutes,
+                    state,
+                )
+                .await?
             }
             // The joint resolve is unsatisfiable as a whole.
             // Restore its partial work, then let `apply_resilient` isolate the offending
             // candidate (an unfetchable version or one side of a conflict) instead of holding
             // the complete batch.
             Err(error) => {
-                restore_after_owned_step(journal, &resolve.postimage)?;
+                state.restore_journal(journal)?;
                 return Err(error);
             }
-        }
+        };
 
         let mut after_content = read_lock::<L>(project)?;
         if new_lock_inconsistency::<L>(before_content, &after_content).is_some() {
@@ -3081,7 +3087,7 @@ impl<L: NodeLock> NpmTool<L> {
             // resolves through a plain install, which provably respects declared ranges, so
             // the same pins are retried through it; only a repair that still leaves a fresh
             // inconsistency is a real stale-lock failure.
-            restore_after_owned_step(journal, &resolve.postimage)?;
+            state.restore_journal(journal)?;
             authorized = self
                 .repair_policy_rejected_graph(
                     project,
@@ -3089,9 +3095,9 @@ impl<L: NodeLock> NpmTool<L> {
                     multi_version,
                     advance,
                     window_minutes,
+                    state,
                 )
                 .await?;
-            resolve.postimage = journal.capture_state()?;
             after_content = read_lock::<L>(project)?;
             if let Some(detail) = new_lock_inconsistency::<L>(before_content, &after_content) {
                 protected_pins.refuse_new_violations::<L>(
@@ -3103,12 +3109,9 @@ impl<L: NodeLock> NpmTool<L> {
                 return Err(CoreError::StaleLock(detail));
             }
         }
-        Ok(Round {
-            settled: SettledResolve {
-                content: after_content,
-                authorized,
-            },
-            postimage: resolve.postimage,
+        Ok(SettledResolve {
+            content: after_content,
+            authorized,
         })
     }
 
@@ -3145,6 +3148,9 @@ impl<L: NodeLock> NpmTool<L> {
     /// temporary qualified-override engine instead — see
     /// [`Self::resolve_with_temporary_overrides`].
     ///
+    /// Every write starts from `state` and advances it: the widen through checked writes, and the
+    /// resolves by what they write to the lock, the only file their `--no-save` runs may write.
+    ///
     /// Returns the exact pins the widen rewrote with the user's authority.
     async fn whole_graph_resolve(
         &self,
@@ -3153,8 +3159,9 @@ impl<L: NodeLock> NpmTool<L> {
         multi_version: &HashSet<String>,
         advance: &HashMap<AdvanceKey, TransitiveAdvance>,
         window_minutes: Option<i64>,
+        state: &mut ProjectMutationState,
     ) -> Result<AuthorizedPins> {
-        let inputs = Self::prepare_whole_graph_inputs(project, plan, multi_version)?;
+        let inputs = Self::prepare_whole_graph_inputs(project, plan, multi_version, state)?;
         if !inputs.exact_pins.is_empty() {
             let minimum_age_excludes = self
                 .joint_update_exclusions(project, &inputs.exact_pins)
@@ -3167,6 +3174,7 @@ impl<L: NodeLock> NpmTool<L> {
                     window_minutes,
                     minimum_age_excludes: &minimum_age_excludes,
                 },
+                state,
             )
             .await?;
             // The up-front pass already widened every out-of-range exact target, so a candidate the
@@ -3177,16 +3185,19 @@ impl<L: NodeLock> NpmTool<L> {
         }
         let transitive = transitive_override_pins(plan, advance);
         if !transitive.is_empty() {
-            self.resolve_with_temporary_overrides(project, plan, transitive, window_minutes)
+            self.resolve_with_temporary_overrides(project, plan, transitive, window_minutes, state)
                 .await?;
         }
         Ok(inputs.authorized)
     }
 
+    /// The joint update's pins and filters for `plan`, with the manifests their exact pins need
+    /// widened through `state`.
     fn prepare_whole_graph_inputs(
         project: &Project,
         plan: &Plan,
         multi_version: &HashSet<String>,
+        state: &mut ProjectMutationState,
     ) -> Result<WholeGraphInputs> {
         let mut pins: Vec<(String, String)> = Vec::with_capacity(plan.changes.len());
         let mut importer_filters = Some(BTreeSet::new());
@@ -3220,7 +3231,7 @@ impl<L: NodeLock> NpmTool<L> {
             };
             if widen {
                 let rewrite = manifest::widen_constraints(
-                    &project.root,
+                    state,
                     &change.members,
                     &change.package.name,
                     change.to.as_str(),
@@ -3256,7 +3267,12 @@ impl<L: NodeLock> NpmTool<L> {
         })
     }
 
-    async fn joint_resolve(&self, project: &Project, update: &JointUpdate<'_>) -> Result<()> {
+    async fn joint_resolve(
+        &self,
+        project: &Project,
+        update: &JointUpdate<'_>,
+        state: &mut ProjectMutationState,
+    ) -> Result<()> {
         let Some(args) = L::whole_graph_args(
             update.pins,
             update.filters,
@@ -3265,7 +3281,13 @@ impl<L: NodeLock> NpmTool<L> {
         ) else {
             return Ok(());
         };
-        self.cmd.run(&project.root, &args).await
+        state
+            .run_native(
+                &[Utf8Path::new(L::LOCKFILE)],
+                self.cmd.run(&project.root, &args),
+                pnpm_wrote_lock,
+            )
+            .await?
     }
 
     /// The release-age exclusions the joint update passes so pnpm's native gate admits every pin.
@@ -3311,6 +3333,7 @@ impl<L: NodeLock> NpmTool<L> {
     ///
     /// Returns the exact pins its own widen rewrote with the user's authority, which supersede the
     /// records of the attempt it replaces: that attempt's manifest edits were restored first.
+    /// The repair starts from `state` and advances it as [`Self::whole_graph_resolve`] does.
     async fn repair_policy_rejected_graph(
         &self,
         project: &Project,
@@ -3318,6 +3341,7 @@ impl<L: NodeLock> NpmTool<L> {
         multi_version: &HashSet<String>,
         advance: &HashMap<AdvanceKey, TransitiveAdvance>,
         window_minutes: Option<i64>,
+        state: &mut ProjectMutationState,
     ) -> Result<AuthorizedPins> {
         // The repair replays the whole plan through the override engine, so the direct exact pins
         // and the qualified transitive pins ride one temporary config together.
@@ -3325,13 +3349,13 @@ impl<L: NodeLock> NpmTool<L> {
             exact_pins,
             authorized,
             ..
-        } = Self::prepare_whole_graph_inputs(project, plan, multi_version)?;
+        } = Self::prepare_whole_graph_inputs(project, plan, multi_version, state)?;
         let mut pins = qualified_direct_override_pins(exact_pins);
         pins.extend(transitive_override_pins(plan, advance));
         if pins.is_empty() {
             return Ok(authorized);
         }
-        self.resolve_with_temporary_overrides(project, plan, pins, window_minutes)
+        self.resolve_with_temporary_overrides(project, plan, pins, window_minutes, state)
             .await?;
         Ok(authorized)
     }
@@ -3346,57 +3370,68 @@ impl<L: NodeLock> NpmTool<L> {
     /// re-resolves one that does not, so an in-range pin survives at exactly its target while an
     /// out-of-range force (an exact-pinning parent) reverts instead of committing a break — the
     /// caller's lock diff then reports that candidate held.
+    ///
+    /// Both installs run with `--no-save`, so `state` takes only what they write to the lock.
+    /// The temporary config is rendered from the bytes `state` expects and written through a
+    /// checked write, and put back to those bytes, or removed when cooldown created it, while it
+    /// still holds exactly the temporary overrides.
+    /// That cleanup checks the config alone, so it runs even when the repair left the lock in a
+    /// state it cannot explain, and a config someone else changed meanwhile stops it and stays as
+    /// they left it.
     async fn resolve_with_temporary_overrides(
         &self,
         project: &Project,
         plan: &Plan,
         pins: Vec<(String, String)>,
         window_minutes: Option<i64>,
+        state: &mut ProjectMutationState,
     ) -> Result<()> {
-        let native = L::NATIVE_MIN_AGE_FILE.ok_or_else(|| {
+        let native = Utf8Path::new(L::NATIVE_MIN_AGE_FILE.ok_or_else(|| {
             CoreError::System("pnpm native config path is unavailable".to_string())
+        })?);
+        let lock = Utf8Path::new(L::LOCKFILE);
+        let saved = state.file(native).cloned().ok_or_else(|| {
+            CoreError::LockConflict(format!(
+                "{native} is not in the mutation write set; left it untouched"
+            ))
         })?;
-        let native_rel = Utf8PathBuf::from(native);
-        let native_snapshot = ProjectMutationJournal::capture(&project.root, [&native_rel])?;
         let configured_exclusions = self.effective_minimum_age_exclusions(project).await?;
         let exclusions = minimum_age_repair_exclusions(plan, configured_exclusions);
         let mut overrides = self
             .configured_value::<BTreeMap<String, String>>(project, "overrides")
             .await?;
         overrides.extend(pins);
+        let config = saved
+            .contents()
+            .map(std::str::from_utf8)
+            .transpose()
+            .map_err(|error| CoreError::Config(format!("{native}: {error}")))?
+            .unwrap_or_default();
+        let temporary =
+            render_yaml_string_map(config, &project.root.join(native), "overrides", &overrides)?;
+        let args = L::policy_repair_args(window_minutes, &exclusions, true).ok_or_else(|| {
+            CoreError::System("pnpm policy repair command is unavailable".to_string())
+        })?;
 
         let temporary_result = async {
-            set_yaml_string_map(&project.root.join(&native_rel), "overrides", &overrides)?;
-            let args =
-                L::policy_repair_args(window_minutes, &exclusions, true).ok_or_else(|| {
-                    CoreError::System("pnpm policy repair command is unavailable".to_string())
-                })?;
-            self.cmd
-                .run(&project.root, &args)
-                .await
+            if let Some(temporary) = &temporary {
+                state.write_owned(native, temporary.as_bytes())?;
+            }
+            state
+                .run_native(&[lock], self.cmd.run(&project.root, &args), Result::is_ok)
+                .await?
                 .map_err(propagate_repeated_minimum_age_rejection)
         }
         .await;
-        let restore_result = match native_snapshot.capture_state() {
-            Ok(native_postimage) => restore_after_owned_step(&native_snapshot, &native_postimage),
-            // With no readable postimage the unchanged-check is impossible, but the temporary
-            // overrides just written must not leak into the user's config: fall back to the
-            // identity-validated unconditional restore and surface the original failure. Leaving
-            // our own write in place is strictly worse than restoring over it.
-            Err(error) => {
-                native_snapshot.restore()?;
-                Err(error)
-            }
-        };
-        restore_result?;
+        state.restore_file(&saved)?;
         temporary_result?;
 
         let args = L::policy_repair_args(window_minutes, &exclusions, false).ok_or_else(|| {
             CoreError::System("pnpm policy settlement command is unavailable".to_string())
         })?;
-        self.cmd
-            .run(&project.root, &args)
-            .await
+        state
+            .run_native(&[lock], self.cmd.run(&project.root, &args), Result::is_ok)
+            .await?
             .map_err(propagate_repeated_minimum_age_rejection)
     }
 
@@ -3731,19 +3766,23 @@ impl<L: NodeLock> NpmTool<L> {
                 .is_none_or(|listing| crate::admissions::configures_pnpmfile(&listing))
     }
 
-    /// Runs pnpm's frozen verification of `project`'s lock and returns its refusal of young
-    /// versions, or `None` when it accepts the lock.
+    /// Runs pnpm's frozen verification of `project`'s lock from `expected` and returns its
+    /// refusal of young versions, or `None` when it accepts the lock.
     ///
     /// A non-empty `excludes` replaces pnpm's effective `minimumReleaseAgeExclude` for the run.
+    /// The run may write the lock and nothing else, and `expected` takes whatever the run leaves
+    /// there, whatever it returned ([`pnpm_wrote_lock`], [`ProjectMutationState::run_native`]).
     ///
     /// # Errors
     ///
-    /// Returns a [`CoreError`] when the verification fails for any other reason, such as a stale
+    /// Returns [`CoreError::LockConflict`] when a file changed in a way the run does not explain,
+    /// and another [`CoreError`] when the verification fails for any other reason, such as a stale
     /// lock, a registry or configuration failure, or an interruption.
     async fn verify_native_gate(
         &self,
         project: &Project,
         excludes: &[String],
+        expected: &mut ProjectMutationState,
     ) -> Result<Option<NativeAgeReport>> {
         let Some(mut args) = L::verify_current_args() else {
             return Ok(None);
@@ -3763,25 +3802,36 @@ impl<L: NodeLock> NpmTool<L> {
         // `cleanupUnusedCatalogs` prunes from pnpm-workspace.yaml.
         args.push("--no-save".to_string());
         crate::lock::push_minimum_age_excludes(&mut args, excludes);
-        let report = self
-            .cmd
-            .lock_report(
-                &project.root,
-                &args,
-                L::LOCKFILE,
-                L::verify_refusal_is_stale,
+        let verified = expected
+            .run_native(
+                &[Utf8Path::new(L::LOCKFILE)],
+                async {
+                    match self
+                        .cmd
+                        .lock_report(
+                            &project.root,
+                            &args,
+                            L::LOCKFILE,
+                            L::verify_refusal_is_stale,
+                        )
+                        .await?
+                    {
+                        LockVerifyReport {
+                            status: LockStatus::Current,
+                            ..
+                        } => Ok(()),
+                        LockVerifyReport { detail, .. } => Err(CoreError::StaleLock(detail)),
+                    }
+                },
+                pnpm_wrote_lock,
             )
-            .await;
-        match report {
-            Ok(LockVerifyReport {
-                status: LockStatus::Current,
-                ..
-            }) => {
+            .await?;
+        match verified {
+            Ok(()) => {
                 self.ensure_verification_recorded(project, &cache_dir)
                     .await?;
                 Ok(None)
             }
-            Ok(LockVerifyReport { detail, .. }) => Err(CoreError::StaleLock(detail)),
             Err(CoreError::Tool {
                 tool,
                 termination,
@@ -4897,6 +4947,21 @@ fn minimum_age_lock_rejected(error: &CoreError) -> bool {
     )
 }
 
+/// Whether a pnpm run in the project counts as having written the lock: always, whatever it
+/// returned, as before cooldown tracked which command wrote what (#248).
+///
+/// pnpm verifies the lock it started from while it installs and reports a refusal or a fetch
+/// error once both settle, so a failed run may have written the lock first, as a frozen run writes
+/// it back in pnpm's own serialization and an update writes what it resolved, or may have stopped
+/// before writing.
+/// Nothing in the result tells the two apart, so whatever the lock holds after the run is pnpm's,
+/// which keeps it cooldown's to restore.
+/// The cost is that an edit someone else makes to the lock during such a run is taken for pnpm's
+/// as well, and a later rollback can overwrite it.
+fn pnpm_wrote_lock(_result: &Result<()>) -> bool {
+    true
+}
+
 /// Keeps a failed repair out of resilient apply's candidate-conflict isolation.
 ///
 /// The retry already grants every known starting violation a narrow exemption.
@@ -5251,7 +5316,26 @@ impl<L: NodeLock> ToolWrite for NpmTool<L> {
     }
 
     async fn apply(&self, mutation: &PreparedMutation) -> Result<ApplyReport> {
-        self.apply_with_runner(mutation, &self.cmd).await
+        let journal = mutation.journal();
+        let mut state = journal.state_for(journal)?;
+        self.apply_with_runner(mutation, &self.cmd, &mut state)
+            .await
+    }
+
+    /// The postimage is the state the apply carried from the prepared journal's preimage, never a
+    /// capture of the project, so a file someone else changed meanwhile is never taken for the
+    /// apply's own.
+    async fn apply_with_observer(
+        &self,
+        mutation: &PreparedMutation,
+        _observer: &dyn ApplyObserver,
+    ) -> Result<ApplyAttempt> {
+        let journal = mutation.journal();
+        let mut state = journal.state_for(journal)?;
+        let report = self
+            .apply_with_runner(mutation, &self.cmd, &mut state)
+            .await;
+        mutation.finished_attempt(report, &state)
     }
 
     async fn build(&self, project: &Project) -> Result<VerifyReport> {
@@ -5425,23 +5509,18 @@ impl<L: NodeLock> ToolWrite for NpmTool<L> {
         })
     }
 
-    fn native_gate_writes(&self, _project: &Project) -> Vec<Utf8PathBuf> {
-        // A frozen lockfile-only verification writes the lock and nothing else.
-        if L::NATIVE_MIN_AGE_FILE.is_some() && L::verify_current_args().is_some() {
-            vec![Utf8PathBuf::from(L::LOCKFILE)]
-        } else {
-            Vec::new()
-        }
-    }
-
     async fn native_gate_refusal(
         &self,
         query: NativeGateQuery<'_>,
+        expected: &mut ProjectMutationState,
     ) -> Result<Option<NativeGateRefusal>> {
         if !self.native_gate_may_refuse(query).await? {
             return Ok(None);
         }
-        match self.verify_native_gate(query.project, &[]).await? {
+        match self
+            .verify_native_gate(query.project, &[], expected)
+            .await?
+        {
             None => Ok(None),
             Some(NativeAgeReport {
                 refusal: MinimumAgeRefusal { listed, omitted: 0 },
@@ -5460,6 +5539,7 @@ impl<L: NodeLock> ToolWrite for NpmTool<L> {
     async fn native_gate_baseline(
         &self,
         query: NativeGateQuery<'_>,
+        expected: &mut ProjectMutationState,
     ) -> Result<Option<NativeGateRefusal>> {
         if !self.native_gate_may_refuse(query).await? {
             return Ok(None);
@@ -5477,7 +5557,10 @@ impl<L: NodeLock> ToolWrite for NpmTool<L> {
         let mut first_detail = None;
         let mut excludes = Vec::new();
         for _ in 0..=runs {
-            let Some(report) = self.verify_native_gate(project, &excludes).await? else {
+            let Some(report) = self
+                .verify_native_gate(project, &excludes, expected)
+                .await?
+            else {
                 return Ok(first_detail.map(|detail| NativeGateRefusal {
                     versions: refused,
                     detail,
@@ -9697,7 +9780,13 @@ packages:
             ..Plan::default()
         };
 
-        let inputs = NpmTool::<Pnpm>::prepare_whole_graph_inputs(&project, &plan, &HashSet::new())?;
+        let journal = journal::<Pnpm>(&project, &plan)?;
+        let inputs = NpmTool::<Pnpm>::prepare_whole_graph_inputs(
+            &project,
+            &plan,
+            &HashSet::new(),
+            &mut journal.state_for(&journal)?,
+        )?;
 
         assert_eq!(
             inputs.exact_pins,
@@ -10102,6 +10191,51 @@ packages:
         Ok(script)
     }
 
+    /// The pnpm tool running `script`, the root project under `root`, and the plan that moves its
+    /// `dep` to `1.1.0`, as the floated-lock fixture ([`write_floated_lock_fixture`]) lands it.
+    #[cfg(unix)]
+    struct FloatedApply {
+        /// Owns the adapter's HTTP cache; dropping it deletes the cache.
+        _cache: tempfile::TempDir,
+        tool: NpmTool<Pnpm>,
+        project: Project,
+        plan: Plan,
+    }
+
+    #[cfg(unix)]
+    fn floated_apply(root: &Utf8Path, script: &Utf8Path) -> eyre::Result<FloatedApply> {
+        let cache = tempfile::tempdir()?;
+        let mut tool = NpmTool::<Pnpm>::from_http(cooldown_registry::SharedHttp::new(
+            cache.path(),
+            cooldown_registry::HttpOptions::default(),
+        )?);
+        tool.cmd = crate::nodecmd::NodeCmd::with_bin(script.as_str());
+        let project = Project {
+            root: root.to_owned(),
+            kind: Pnpm::ID,
+            manifest: root.join("package.json"),
+            exclude_newer: None,
+            exclude_newer_package: std::collections::BTreeMap::new(),
+            generated_members: cooldown_core::GeneratedMembers::undeclared(),
+        };
+        let mut planned = change("dep", "1.0.0", "1.1.0");
+        planned.members = vec![cooldown_core::MemberRef {
+            name: "app".to_string(),
+            path: ".".to_string(),
+        }];
+        let plan = Plan {
+            changes: vec![planned],
+            rewrite: RewriteMode::Auto,
+            ..Plan::default()
+        };
+        Ok(FloatedApply {
+            _cache: cache,
+            tool,
+            project,
+            plan,
+        })
+    }
+
     /// The floated-lock retry end to end: pnpm's targeted `update` floats an importer entry out
     /// of its declared range, the inconsistency check restores the journal, the same pins are
     /// retried through the override engine (major-line-qualified, written to a temporary
@@ -10131,30 +10265,12 @@ packages:
         let root = Utf8PathBuf::from_path_buf(dir.path().to_path_buf())
             .map_err(|path| eyre::eyre!("temporary path is not UTF-8: {}", path.display()))?;
         let script = write_floated_lock_fixture(&root, float)?;
-        let cache = tempfile::tempdir()?;
-        let mut tool = NpmTool::<Pnpm>::from_http(cooldown_registry::SharedHttp::new(
-            cache.path(),
-            cooldown_registry::HttpOptions::default(),
-        )?);
-        tool.cmd = crate::nodecmd::NodeCmd::with_bin(script.as_str());
-        let project = Project {
-            root: root.clone(),
-            kind: Pnpm::ID,
-            manifest: root.join("package.json"),
-            exclude_newer: None,
-            exclude_newer_package: std::collections::BTreeMap::new(),
-            generated_members: cooldown_core::GeneratedMembers::undeclared(),
-        };
-        let mut planned = change("dep", "1.0.0", "1.1.0");
-        planned.members = vec![cooldown_core::MemberRef {
-            name: "app".to_string(),
-            path: ".".to_string(),
-        }];
-        let plan = Plan {
-            changes: vec![planned],
-            rewrite: RewriteMode::Auto,
-            ..Plan::default()
-        };
+        let FloatedApply {
+            _cache,
+            tool,
+            project,
+            plan,
+        } = floated_apply(&root, &script)?;
         let journal = tool.mutation_journal(&project, &plan).await?;
 
         let evidence =
@@ -10167,6 +10283,7 @@ packages:
                 &evidence,
                 &ProtectedPins::default(),
                 Unresolved::default(),
+                &mut journal.state_for(&journal)?,
             )
             .await?;
 
@@ -10248,34 +10365,17 @@ packages:
             "#},
         )?;
         std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755))?;
-        let cache = tempfile::tempdir()?;
-        let mut tool = NpmTool::<Pnpm>::from_http(cooldown_registry::SharedHttp::new(
-            cache.path(),
-            cooldown_registry::HttpOptions::default(),
-        )?);
-        tool.cmd = crate::nodecmd::NodeCmd::with_bin(script.as_str());
-        let project = Project {
-            root: root.clone(),
-            kind: Pnpm::ID,
-            manifest: root.join("package.json"),
-            exclude_newer: None,
-            exclude_newer_package: std::collections::BTreeMap::new(),
-            generated_members: cooldown_core::GeneratedMembers::undeclared(),
-        };
-        let mut planned = change("dep", "1.0.0", "1.1.0");
-        planned.members = vec![cooldown_core::MemberRef {
-            name: "app".to_string(),
-            path: ".".to_string(),
-        }];
-        let plan = Plan {
-            changes: vec![planned],
-            rewrite: RewriteMode::Auto,
-            ..Plan::default()
-        };
+        let FloatedApply {
+            _cache,
+            tool,
+            project,
+            plan,
+        } = floated_apply(&root, &script)?;
         let journal = tool.mutation_journal(&project, &plan).await?;
         let evidence =
             PeerEvidence::gather::<Pnpm>(Some(&root), journaled_lock::<Pnpm>(&journal), &plan);
         let protected_pins = ProtectedPins::default();
+        let mut state = journal.state_for(&journal)?;
         let apply = tool.apply_whole_graph(
             &project,
             &plan,
@@ -10283,6 +10383,7 @@ packages:
             &evidence,
             &protected_pins,
             Unresolved::default(),
+            &mut state,
         );
         tokio::pin!(apply);
 
@@ -10321,6 +10422,151 @@ packages:
             std::fs::read_to_string(root.join("pnpm-workspace.yaml"))?,
             workspace,
             "the user's overrides block is restored with its comments"
+        );
+        Ok(())
+    }
+
+    /// The temporary overrides' cleanup puts back only bytes it can attribute: a workspace config
+    /// someone edits while the repair install runs is theirs, so the apply stops with a conflict
+    /// and leaves the edit in place rather than restoring the original config over it.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn an_edit_to_the_temporary_workspace_config_is_kept() -> eyre::Result<()> {
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = tempfile::tempdir()?;
+        let root = Utf8PathBuf::from_path_buf(dir.path().to_path_buf())
+            .map_err(|path| eyre::eyre!("temporary path is not UTF-8: {}", path.display()))?;
+        let script = write_floated_lock_fixture(&root, Float::OutOfRange)?;
+        std::fs::write(
+            root.join("pnpm-workspace.yaml"),
+            "overrides:\n  pinned: 1.0.0\n",
+        )?;
+        // The resolution-only install runs while someone else appends to the config, and records
+        // what the config then holds.
+        std::fs::write(
+            &script,
+            indoc! {r#"
+                #!/bin/sh
+                case "$*" in
+                  *"config get"*)
+                    echo 'null'; exit 0 ;;
+                  *" update "*)
+                    cp floated.yaml pnpm-lock.yaml; exit 0 ;;
+                  *"--resolution-only"*)
+                    echo '# edited elsewhere' >> pnpm-workspace.yaml
+                    cp pnpm-workspace.yaml edited.yaml
+                    cp repaired.yaml pnpm-lock.yaml; exit 0 ;;
+                esac
+                echo "unexpected args: $*" >&2; exit 1
+            "#},
+        )?;
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755))?;
+        let FloatedApply {
+            _cache,
+            tool,
+            project,
+            plan,
+        } = floated_apply(&root, &script)?;
+        let journal = tool.mutation_journal(&project, &plan).await?;
+        let evidence =
+            PeerEvidence::gather::<Pnpm>(Some(&root), journaled_lock::<Pnpm>(&journal), &plan);
+
+        let applied = tool
+            .apply_whole_graph(
+                &project,
+                &plan,
+                &journal,
+                &evidence,
+                &ProtectedPins::default(),
+                Unresolved::default(),
+                &mut journal.state_for(&journal)?,
+            )
+            .await;
+
+        let Err(error) = applied else {
+            eyre::bail!("an edited temporary config must stop the apply");
+        };
+        std::assert_matches!(error, CoreError::LockConflict(_));
+        let edited = std::fs::read_to_string(root.join("edited.yaml"))?;
+        assert!(edited.contains("# edited elsewhere"), "{edited}");
+        assert_eq!(
+            std::fs::read_to_string(root.join("pnpm-workspace.yaml"))?,
+            edited,
+            "the config stays as it was edited"
+        );
+        Ok(())
+    }
+
+    /// pnpm writes the lock it resolved before its release-age check refuses it, so a refused
+    /// update's lock is pnpm's own write: it is restored as cooldown's, the repair starts from the
+    /// starting lock byte for byte, and the repaired lock lands.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_refused_update_that_wrote_the_lock_is_repaired_from_the_starting_lock()
+    -> eyre::Result<()> {
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = tempfile::tempdir()?;
+        let root = Utf8PathBuf::from_path_buf(dir.path().to_path_buf())
+            .map_err(|path| eyre::eyre!("temporary path is not UTF-8: {}", path.display()))?;
+        let script = write_floated_lock_fixture(&root, Float::OutOfRange)?;
+        let starting = std::fs::read_to_string(root.join("pnpm-lock.yaml"))?;
+        std::fs::write(
+            &script,
+            indoc! {r#"
+                #!/bin/sh
+                case "$*" in
+                  *"config get"*)
+                    echo 'null'; exit 0 ;;
+                  *" update "*)
+                    cp floated.yaml pnpm-lock.yaml
+                    echo '[ERR_PNPM_MINIMUM_RELEASE_AGE_VIOLATION] lock rejected' >&2; exit 1 ;;
+                  *"--resolution-only"*)
+                    cp pnpm-lock.yaml lock-at-repair.yaml
+                    cp repaired.yaml pnpm-lock.yaml; exit 0 ;;
+                  *"install"*)
+                    cp repaired.yaml pnpm-lock.yaml; exit 0 ;;
+                esac
+                echo "unexpected args: $*" >&2; exit 1
+            "#},
+        )?;
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755))?;
+        let FloatedApply {
+            _cache,
+            tool,
+            mut project,
+            plan,
+        } = floated_apply(&root, &script)?;
+        // A cutoff gives the update a native age window, the precondition of the age repair.
+        project.exclude_newer = Some("2024-01-01T00:00:00Z".to_string());
+        let journal = tool.mutation_journal(&project, &plan).await?;
+        let evidence =
+            PeerEvidence::gather::<Pnpm>(Some(&root), journaled_lock::<Pnpm>(&journal), &plan);
+
+        let report = tool
+            .apply_whole_graph(
+                &project,
+                &plan,
+                &journal,
+                &evidence,
+                &ProtectedPins::default(),
+                Unresolved::default(),
+                &mut journal.state_for(&journal)?,
+            )
+            .await?;
+
+        let applied: Vec<&str> = report
+            .applied
+            .iter()
+            .map(|change| change.package.name.as_str())
+            .collect();
+        assert_eq!(applied, ["dep"]);
+        assert_eq!(
+            std::fs::read_to_string(root.join("lock-at-repair.yaml"))?,
+            starting
+        );
+        assert_eq!(
+            std::fs::read_to_string(root.join("pnpm-lock.yaml"))?,
+            std::fs::read_to_string(root.join("repaired.yaml"))?
         );
         Ok(())
     }
@@ -10384,30 +10630,12 @@ packages:
             "#},
         )?;
         std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755))?;
-        let cache = tempfile::tempdir()?;
-        let mut tool = NpmTool::<Pnpm>::from_http(cooldown_registry::SharedHttp::new(
-            cache.path(),
-            cooldown_registry::HttpOptions::default(),
-        )?);
-        tool.cmd = crate::nodecmd::NodeCmd::with_bin(script.as_str());
-        let project = Project {
-            root: root.clone(),
-            kind: Pnpm::ID,
-            manifest: root.join("package.json"),
-            exclude_newer: None,
-            exclude_newer_package: std::collections::BTreeMap::new(),
-            generated_members: cooldown_core::GeneratedMembers::undeclared(),
-        };
-        let mut planned = change("dep", "1.0.0", "1.1.0");
-        planned.members = vec![cooldown_core::MemberRef {
-            name: "app".to_string(),
-            path: ".".to_string(),
-        }];
-        let plan = Plan {
-            changes: vec![planned],
-            rewrite: RewriteMode::Auto,
-            ..Plan::default()
-        };
+        let FloatedApply {
+            _cache,
+            tool,
+            project,
+            plan,
+        } = floated_apply(&root, &script)?;
         let journal = tool.mutation_journal(&project, &plan).await?;
 
         let evidence =
@@ -10420,6 +10648,7 @@ packages:
                 &evidence,
                 &ProtectedPins::default(),
                 Unresolved::default(),
+                &mut journal.state_for(&journal)?,
             )
             .await
             .expect_err("an unparsable post-resolve lock must fail the batch, not read as held");
@@ -11701,10 +11930,9 @@ packages:
             exclude_newer_package: std::collections::BTreeMap::new(),
             generated_members: cooldown_core::GeneratedMembers::undeclared(),
         };
-        // No manifest declares nanoid, so the candidate is held not-eligible without invoking
-        // npm and the batch still reaches the final before/after diff.
+        // No candidate runs, so the batch goes straight to the final before/after diff; a
+        // candidate would refuse to start from a lock that changed since the journal.
         let plan = Plan {
-            changes: vec![change("nanoid", "3.1.0", "3.3.0")],
             rewrite: RewriteMode::Always,
             ..Plan::default()
         };
@@ -11906,12 +12134,25 @@ mod whole_graph_tests {
         tool: &NpmTool<Pnpm>,
         project: &Project,
     ) -> cooldown_core::Result<Option<NativeGateRefusal>> {
-        tool.native_gate_refusal(NativeGateQuery {
-            project,
-            published: &HashMap::new(),
-            evaluated_at: jiff::Timestamp::now(),
-        })
+        tool.native_gate_refusal(
+            NativeGateQuery {
+                project,
+                published: &HashMap::new(),
+                evaluated_at: jiff::Timestamp::now(),
+            },
+            &mut gate_state(project)?,
+        )
         .await
+    }
+
+    /// The state cooldown expects of `project`'s lock and native config when its native gate
+    /// runs, as a run's journal holds them before any trial.
+    fn gate_state(project: &Project) -> cooldown_core::Result<ProjectMutationState> {
+        let journal = ProjectMutationJournal::capture(
+            &project.root,
+            ["pnpm-lock.yaml", "pnpm-workspace.yaml"],
+        )?;
+        journal.state_for(&journal)
     }
 
     fn tool_with(script: &Utf8Path) -> eyre::Result<NpmTool<Pnpm>> {
@@ -12180,6 +12421,7 @@ mod whole_graph_tests {
                 &evidence,
                 &ProtectedPins::default(),
                 Unresolved::default(),
+                &mut journal.state_for(&journal)?,
             )
             .await?;
 
@@ -13058,11 +13300,14 @@ mod whole_graph_tests {
                 let tool = &tool;
                 let project = &project;
                 async move {
-                    tool.native_gate_refusal(NativeGateQuery {
-                        project,
-                        published: &published,
-                        evaluated_at: now,
-                    })
+                    tool.native_gate_refusal(
+                        NativeGateQuery {
+                            project,
+                            published: &published,
+                            evaluated_at: now,
+                        },
+                        &mut gate_state(project)?,
+                    )
                     .await
                 }
             };
@@ -13143,11 +13388,14 @@ mod whole_graph_tests {
                 .collect();
 
             let verdict = tool
-                .native_gate_refusal(NativeGateQuery {
-                    project: &project,
-                    published: &published,
-                    evaluated_at: now,
-                })
+                .native_gate_refusal(
+                    NativeGateQuery {
+                        project: &project,
+                        published: &published,
+                        evaluated_at: now,
+                    },
+                    &mut gate_state(&project)?,
+                )
                 .await?;
 
             assert_eq!(verdict, None);
@@ -13322,7 +13570,7 @@ mod whole_graph_tests {
         };
 
         let refusal = tool
-            .native_gate_baseline(query)
+            .native_gate_baseline(query, &mut gate_state(&project)?)
             .await?
             .ok_or_else(|| eyre::eyre!("the starting lock is refused"))?;
 
@@ -13350,7 +13598,8 @@ mod whole_graph_tests {
         assert_eq!(exempt, expected_exempt);
 
         std::assert_matches!(
-            tool.native_gate_refusal(query).await,
+            tool.native_gate_refusal(query, &mut gate_state(&project)?)
+                .await,
             Err(CoreError::Tool { .. })
         );
         Ok(())
@@ -13382,12 +13631,16 @@ mod whole_graph_tests {
             )?;
             let tool = tool_with(&script)?;
 
+            let project = project(&root);
             let verdict = tool
-                .native_gate_baseline(NativeGateQuery {
-                    project: &project(&root),
-                    published: &HashMap::new(),
-                    evaluated_at: jiff::Timestamp::now(),
-                })
+                .native_gate_baseline(
+                    NativeGateQuery {
+                        project: &project,
+                        published: &HashMap::new(),
+                        evaluated_at: jiff::Timestamp::now(),
+                    },
+                    &mut gate_state(&project)?,
+                )
                 .await;
 
             std::assert_matches!(
@@ -13432,6 +13685,62 @@ mod whole_graph_tests {
                 "window {window}, pnpm {version}: {:?}",
                 legs(&root)
             );
+        }
+        Ok(())
+    }
+
+    /// pnpm's frozen verification may rewrite the lock before it passes, refuses, or fails, and the
+    /// rewrite is cooldown's own in each case ([`pnpm_wrote_lock`]): cooldown expects those bytes,
+    /// so a rollback takes them back.
+    #[tokio::test]
+    async fn a_verification_owns_the_lock_it_rewrites_whatever_it_returns() -> eyre::Result<()> {
+        let refusal = format!("printf '%s' '{}' >&2; exit 1", age_refusal("pkg", 0..1, 1));
+        let failure = "echo '[ERR_PNPM_META_FETCH_FAIL] registry unreachable' >&2; exit 1";
+        for (verdict, fails) in [
+            (RECORDS_AND_PASSES, false),
+            (refusal.as_str(), false),
+            (failure, true),
+        ] {
+            let (_dir, root) = tempdir_root()?;
+            single_direct_dependency(&root)?;
+            let script = fake_pnpm_with_exclusions(
+                &root,
+                &formatdoc! {r#"
+                      *"config get minimumReleaseAge "*)
+                        echo 1440; exit 0 ;;
+                      *"--frozen-lockfile"*)
+                        echo '# verified' >> pnpm-lock.yaml; {verdict} ;;
+                "#},
+                &[],
+            )?;
+            let tool = tool_with(&script)?;
+            let project = project(&root);
+            let original = std::fs::read_to_string(root.join("pnpm-lock.yaml"))?;
+            let journal =
+                ProjectMutationJournal::capture(&root, ["pnpm-lock.yaml", "pnpm-workspace.yaml"])?;
+            let mut expected = journal.state_for(&journal)?;
+
+            let verdict = tool
+                .native_gate_refusal(
+                    NativeGateQuery {
+                        project: &project,
+                        published: &HashMap::new(),
+                        evaluated_at: jiff::Timestamp::now(),
+                    },
+                    &mut expected,
+                )
+                .await;
+
+            let rewritten = format!("{original}# verified\n");
+            assert_eq!(read_lock::<Pnpm>(&project)?, rewritten, "fails {fails}");
+            // A fetch failure is pnpm's own error, never a lock conflict.
+            if fails {
+                std::assert_matches!(verdict, Err(CoreError::Tool { .. }));
+            } else {
+                verdict?;
+            }
+            journal.restore_if_unchanged(&expected)?;
+            assert_eq!(read_lock::<Pnpm>(&project)?, original);
         }
         Ok(())
     }

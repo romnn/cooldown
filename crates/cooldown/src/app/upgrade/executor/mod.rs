@@ -453,18 +453,6 @@ impl TrialRollback {
         expected.replace(state)
     }
 
-    /// Takes the bytes the `written` files hold now as the trial's own, as a step cooldown owns
-    /// leaves them: an acceptance commits them and a rollback takes them back, while every other
-    /// file keeps its expectation, so a change made to one still stops a restore.
-    fn adopt_live(&mut self, written: &[camino::Utf8PathBuf]) -> cooldown_core::Result<()> {
-        match self {
-            TrialRollback::Empty => Ok(()),
-            TrialRollback::Captured { expected, .. } => written
-                .iter()
-                .try_for_each(|path| expected.adopt_live(path)),
-        }
-    }
-
     fn restore(&mut self) -> cooldown_core::Result<()> {
         match self {
             TrialRollback::Empty => Ok(()),
@@ -1067,15 +1055,21 @@ impl<'a, 'b> ProjectUpgradeExecutor<'a, 'b> {
     /// [`starting_verdict`](Self::starting_verdict).
     ///
     /// The journal has validated the write set by then, so a project it refuses never reaches the
-    /// verification, and the files the verification writes are put back from the journal's
-    /// preimage, so the starting lock stays byte for byte as it was.
+    /// verification.
+    /// The verification starts from the journal's preimage, and each file it is shown to have
+    /// written is put back from that preimage while it still holds what the verification left, so
+    /// the starting lock stays byte for byte as it was.
+    /// A verification that writes nothing leaves every file as it was, which the put-back only
+    /// confirms.
     /// A verification that fails proves nothing about the starting lock, so its verdict is
     /// [`StartingVerdict::Incomplete`]; the final frozen check still judges the lock.
     ///
     /// # Errors
     ///
-    /// Returns a [`CoreError`](cooldown_core::CoreError) when a written file cannot be put back,
-    /// such as one someone else changed meanwhile.
+    /// Returns a [`CoreError`](cooldown_core::CoreError) when a file no longer holds what cooldown
+    /// expects there, such as one someone else changed meanwhile or one a failed verification
+    /// left changed, and leaves that file as it is.
+    /// Returns one as well when a written file cannot be put back.
     async fn judge_starting_lock(
         &mut self,
         journal: &ProjectMutationJournal,
@@ -1092,14 +1086,18 @@ impl<'a, 'b> ProjectUpgradeExecutor<'a, 'b> {
         self.ctx
             .progress
             .phase("verifying the starting lock against the native release-age policy");
+        let mut expected = journal.state_for(journal)?;
         let verdict = self
             .ctx
             .writer
-            .native_gate_baseline(NativeGateQuery {
-                project,
-                published: &self.published_times,
-                evaluated_at: self.ws.now(),
-            })
+            .native_gate_baseline(
+                NativeGateQuery {
+                    project,
+                    published: &self.published_times,
+                    evaluated_at: self.ws.now(),
+                },
+                &mut expected,
+            )
             .await;
         self.starting_verdict = match verdict {
             Ok(refusal) => StartingVerdict::Refused(
@@ -1116,8 +1114,8 @@ impl<'a, 'b> ProjectUpgradeExecutor<'a, 'b> {
                 StartingVerdict::Incomplete
             }
         };
-        for path in self.ctx.writer.native_gate_writes(project) {
-            journal.restore_file(&path)?;
+        for preimage in journal.files() {
+            expected.restore_file(preimage)?;
         }
         Ok(())
     }
@@ -2118,9 +2116,9 @@ impl<'a, 'b> ProjectUpgradeExecutor<'a, 'b> {
     ///
     /// The verification runs in the project itself, since only the real tree carries every input
     /// the tool reads, such as a pnpmfile's own imports.
-    /// It is cooldown's own step, like the resolve: the files it writes, such as a lock a
-    /// pnpmfile hook rewrote, become the trial's state, so an acceptance commits them and a
-    /// restore takes them back, while a change to any other file still stops the restore.
+    /// It starts from the trial's state, and only a successful run's write to a file the tool may
+    /// write, such as a lock a pnpmfile hook rewrote, joins it, so an acceptance commits that
+    /// write and a restore takes it back, while any other change stops the restore.
     /// A verification that passes cannot change a resolution, so the gate's verdict on the graph
     /// still holds.
     async fn native_trial_verdict(
@@ -2131,21 +2129,29 @@ impl<'a, 'b> ProjectUpgradeExecutor<'a, 'b> {
         if !self.ctx.writer.accepts_native_admissions(project) {
             return Ok(None);
         }
+        let TrialRollback::Captured { expected, .. } = rollback else {
+            return Err(cooldown_core::CoreError::System(
+                "cannot verify a trial before preserving its rollback state".to_string(),
+            ));
+        };
         self.ctx
             .progress
             .phase("verifying the lock against the native release-age policy");
-        let verdict = self
+        let refusal = self
             .ctx
             .writer
-            .native_gate_refusal(NativeGateQuery {
-                project,
-                published: &self.published_times,
-                evaluated_at: self.ws.now(),
-            })
-            .await;
-        let written = self.ctx.writer.native_gate_writes(project);
-        let refusal = self.new_native_refusal(rollback.adopt_live(&written).and(verdict)?);
-        Ok(refusal.map(|refusal| self.refused_violations(&refusal)))
+            .native_gate_refusal(
+                NativeGateQuery {
+                    project,
+                    published: &self.published_times,
+                    evaluated_at: self.ws.now(),
+                },
+                expected,
+            )
+            .await?;
+        Ok(self
+            .new_native_refusal(refusal)
+            .map(|refusal| self.refused_violations(&refusal)))
     }
 
     /// The versions the native gate's `refusal` names, as violations of the graph the last gate
@@ -3402,6 +3408,14 @@ impl<'a, 'b> ProjectUpgradeExecutor<'a, 'b> {
                 return outcome;
             }
         };
+        // A starting verification that could not put the lock back left a file holding bytes
+        // cooldown cannot attribute, so no later native command, a `fix` round's final frozen
+        // check included, may run over it.
+        if let Err(error) = Box::pin(self.judge_starting_lock(prepared.journal())).await {
+            outcome.errors.push(self.restore_conflict_diag(&error));
+            outcome.mark_restore_conflict();
+            return outcome;
+        }
 
         // The apply and the native settlement below are heap-pinned, so their futures do not
         // deepen the batch's own, which every trial nests on a possibly small thread stack.
@@ -3556,8 +3570,8 @@ impl<'a, 'b> ProjectUpgradeExecutor<'a, 'b> {
     /// Runs the writer's native backstop on a verified batch that commits on its own, and
     /// returns whether the batch may commit.
     ///
-    /// The verification is cooldown's own step, like the resolve, so `expected` takes the bytes
-    /// of the files it writes, and only theirs.
+    /// The verification starts from `expected`, which takes a successful run's write to a file the
+    /// tool may write, and nothing else.
     /// A refusal of a version the starting lock did not already have refused restores the batch
     /// and holds each change it applied by that version; any other failure restores it and
     /// reports the error, never a hold.
@@ -3582,22 +3596,16 @@ impl<'a, 'b> ProjectUpgradeExecutor<'a, 'b> {
         let verdict = self
             .ctx
             .writer
-            .native_gate_refusal(NativeGateQuery {
-                project,
-                published: &self.published_times,
-                evaluated_at: self.ws.now(),
-            })
+            .native_gate_refusal(
+                NativeGateQuery {
+                    project,
+                    published: &self.published_times,
+                    evaluated_at: self.ws.now(),
+                },
+                expected,
+            )
             .await;
-        let owned = self
-            .ctx
-            .writer
-            .native_gate_writes(project)
-            .iter()
-            .try_for_each(|path| expected.adopt_live(path));
-        match owned
-            .and(verdict)
-            .map(|refusal| self.new_native_refusal(refusal))
-        {
+        match verdict.map(|refusal| self.new_native_refusal(refusal)) {
             Ok(None) => true,
             Ok(Some(refusal)) => {
                 self.restore_journal_into_outcome(journal, expected, outcome);
@@ -3641,9 +3649,7 @@ impl<'a, 'b> ProjectUpgradeExecutor<'a, 'b> {
         );
     }
 
-    /// Captures the journal of the batch `plan` describes, preserves it into `rollback`, and puts
-    /// the starting lock to the native gate with the run's first batch (see
-    /// [`judge_starting_lock`](Self::judge_starting_lock)).
+    /// Captures the journal of the batch `plan` describes and preserves it into `rollback`.
     async fn prepare_batch_journal(
         &mut self,
         plan: &Plan,
@@ -3658,7 +3664,6 @@ impl<'a, 'b> ProjectUpgradeExecutor<'a, 'b> {
         if let Some(rollback) = rollback {
             rollback.preserve(prepared.journal())?;
         }
-        Box::pin(self.judge_starting_lock(prepared.journal())).await?;
         Ok(prepared)
     }
 

@@ -589,7 +589,11 @@ fn workspace_manifest_peer_holds_a_same_line_move_its_narrow_bound_excludes() {
     // The gate holds the move *before* any widen runs, and a widen could not touch the
     // contract anyway: the published field is outside the write set, so the pre-apply
     // snapshot the post-resolve verifier judges against can never go stale.
-    manifest::widen_constraints(&root, &[], "chalk", "5.6.2", RewriteMode::Always).expect("widen");
+    let journal =
+        cooldown_core::ProjectMutationJournal::capture(&root, ["package.json"]).expect("journal");
+    let mut state = journal.state_for(&journal).expect("state");
+    manifest::widen_constraints(&mut state, &[], "chalk", "5.6.2", RewriteMode::Always)
+        .expect("widen");
     let after = std::fs::read_to_string(root.join("package.json")).expect("read manifest");
     assert!(
         after.contains(r#""chalk": ">=5.6.0 <5.6.2""#),

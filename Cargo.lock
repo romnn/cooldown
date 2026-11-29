@@ -526,6 +526,7 @@ dependencies = [
  "sha2",
  "tempfile",
  "thiserror",
+ "tokio",
  "toml",
  "tracing",
  "winapi-util",

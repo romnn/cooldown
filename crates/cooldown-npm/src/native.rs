@@ -481,26 +481,24 @@ pub(crate) fn render_yaml_block_list(
     Ok(Some(text))
 }
 
-/// Sets one top-level YAML string map while preserving the rest of the document.
+/// The document `content`, the text of the file at `path`, with one top-level YAML string map set
+/// while preserving the rest of the document, or `None` when the setting already reads as those
+/// items.
 ///
 /// The repair path restores the original file after using this temporary map, so comments inside
 /// the original block reappear unchanged.
 ///
 /// # Errors
 ///
-/// Returns a [`CoreError`] when values cannot be serialized or the file cannot be read, parsed, or
-/// written, and [`CoreError::Config`] when the line edit would not read back as the intended map
-/// beside the file's other settings ([`verify_top_level_edit`]).
-pub(crate) fn set_yaml_string_map(
+/// Returns a [`CoreError`] when values cannot be serialized or the document cannot be parsed, and
+/// [`CoreError::Config`] when the line edit would not read back as the intended map beside the
+/// document's other settings ([`verify_top_level_edit`]).
+pub(crate) fn render_yaml_string_map(
+    content: &str,
     path: &Utf8Path,
     key: &str,
     items: &BTreeMap<String, String>,
-) -> Result<bool> {
-    let content = match std::fs::read_to_string(path) {
-        Ok(content) => content,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => String::new(),
-        Err(error) => return Err(CoreError::Filesystem(format!("{path}: {error}"))),
-    };
+) -> Result<Option<String>> {
     let intended = (!items.is_empty()).then(|| {
         serde_json::Value::Object(
             items
@@ -511,8 +509,8 @@ pub(crate) fn set_yaml_string_map(
                 .collect(),
         )
     });
-    if top_level_settings(&content, path)?.remove(key) == intended {
-        return Ok(false);
+    if top_level_settings(content, path)?.remove(key) == intended {
+        return Ok(None);
     }
     let mut desired = Vec::new();
     if !items.is_empty() {
@@ -538,13 +536,13 @@ pub(crate) fn set_yaml_string_map(
         !desired.is_empty()
     };
     if !changed {
-        return Ok(false);
+        return Ok(None);
     }
 
     let mut text = if found {
         out.join("\n")
     } else {
-        let mut text = content.clone();
+        let mut text = content.to_string();
         if !text.is_empty() && !text.ends_with('\n') {
             text.push('\n');
         }
@@ -554,10 +552,8 @@ pub(crate) fn set_yaml_string_map(
     if content.ends_with('\n') || !found {
         text.push('\n');
     }
-    verify_top_level_edit(path, &content, &text, key, intended.as_ref())?;
-    std::fs::write(path, text)
-        .map_err(|error| CoreError::Filesystem(format!("{path}: {error}")))?;
-    Ok(true)
+    verify_top_level_edit(path, content, &text, key, intended.as_ref())?;
+    Ok(Some(text))
 }
 
 #[cfg(test)]
@@ -1159,21 +1155,16 @@ mod tests {
     }
 
     #[test]
-    fn set_yaml_string_map_replaces_only_the_requested_block() -> eyre::Result<()> {
-        let dir = tempfile::tempdir()?;
-        let path = Utf8PathBuf::from_path_buf(dir.path().join("pnpm-workspace.yaml"))
-            .map_err(|path| eyre::eyre!("temporary path is not UTF-8: {}", path.display()))?;
-        std::fs::write(
-            &path,
-            "minimumReleaseAge: 20160\noverrides:\n  existing: \"1.0.0\"\npackages:\n  - \"a\"\n# keep me\n",
-        )?;
+    fn render_yaml_string_map_replaces_only_the_requested_block() -> eyre::Result<()> {
+        let path = Utf8Path::new("pnpm-workspace.yaml");
+        let content = "minimumReleaseAge: 20160\noverrides:\n  existing: \"1.0.0\"\npackages:\n  - \"a\"\n# keep me\n";
         let items = BTreeMap::from([
             ("@scope/pkg".to_string(), "2.0.0".to_string()),
             ("existing".to_string(), "1.1.0".to_string()),
         ]);
 
-        assert!(set_yaml_string_map(&path, "overrides", &items)?);
-        let written = std::fs::read_to_string(&path)?;
+        let written = render_yaml_string_map(content, path, "overrides", &items)?
+            .ok_or_else(|| eyre::eyre!("the overrides change"))?;
         assert!(
             written
                 .contains("overrides:\n  \"@scope/pkg\": \"2.0.0\"\n  \"existing\": \"1.1.0\"\n")
@@ -1181,7 +1172,10 @@ mod tests {
         assert!(written.contains("minimumReleaseAge: 20160"));
         assert!(written.contains("packages:\n  - \"a\""));
         assert!(written.contains("# keep me"));
-        assert!(!set_yaml_string_map(&path, "overrides", &items)?);
+        assert_eq!(
+            render_yaml_string_map(&written, path, "overrides", &items)?,
+            None
+        );
         Ok(())
     }
 
@@ -1189,25 +1183,24 @@ mod tests {
     /// entries merged after the desired block would be duplicate mapping keys, which pnpm rejects
     /// — failing the apply that installed the temporary overrides.
     #[test]
-    fn set_yaml_string_map_replaces_a_block_containing_blank_lines() -> eyre::Result<()> {
-        let dir = tempfile::tempdir()?;
-        let path = Utf8PathBuf::from_path_buf(dir.path().join("pnpm-workspace.yaml"))
-            .map_err(|path| eyre::eyre!("temporary path is not UTF-8: {}", path.display()))?;
-        std::fs::write(
-            &path,
-            indoc! {r#"
-                overrides:
-                  existing: "1.0.0"
+    fn render_yaml_string_map_replaces_a_block_containing_blank_lines() -> eyre::Result<()> {
+        let content = indoc! {r#"
+            overrides:
+              existing: "1.0.0"
 
-                  legacy: "0.9.0"
-                packages:
-                  - "a"
-            "#},
-        )?;
+              legacy: "0.9.0"
+            packages:
+              - "a"
+        "#};
         let items = BTreeMap::from([("@scope/pkg".to_string(), "2.0.0".to_string())]);
 
-        assert!(set_yaml_string_map(&path, "overrides", &items)?);
-        let written = std::fs::read_to_string(&path)?;
+        let written = render_yaml_string_map(
+            content,
+            Utf8Path::new("pnpm-workspace.yaml"),
+            "overrides",
+            &items,
+        )?
+        .ok_or_else(|| eyre::eyre!("the overrides change"))?;
         assert!(
             written.contains("overrides:\n  \"@scope/pkg\": \"2.0.0\"\npackages:"),
             "the whole user block is replaced: {written}"

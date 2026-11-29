@@ -1,6 +1,5 @@
 //! Peer-feasibility evidence, policy gates, and post-resolve verification.
 
-use crate::apply::landing::restore_after_owned_step;
 use crate::lock::{NameVersion, NodeLock};
 use crate::registry::NPM;
 use crate::version::{self, RangeMatch};
@@ -302,9 +301,9 @@ pub(crate) fn peer_held_skip<L: NodeLock>(
 /// npm commits a graph that provably breaks a peer contract — reachable here when a held pair's
 /// dependent is applied alone and its *new* peer range admits only the held target's new major.
 /// A candidate whose lock introduces a violation absent from `baseline` is restored from its
-/// journal and reported `peer_held`, blaming the contract's *other* party (the one whose move or
-/// range edit releases the hold) — the break the pre-apply gate exists to prevent must not
-/// persist even between runs.
+/// journal, while the disk still holds what `state` expects, and reported `peer_held`, blaming the
+/// contract's *other* party (the one whose move or range edit releases the hold) — the break the
+/// pre-apply gate exists to prevent must not persist even between runs.
 ///
 /// `baseline` carries the violations of the last *accepted* lock across the candidate loop
 /// (initialized lazily from the first settled candidate's journal snapshot): an accepted
@@ -316,7 +315,7 @@ pub(crate) fn settle_landed_candidate<L: NodeLock>(
     project: &Project,
     change: &Change,
     candidate_journal: &ProjectMutationJournal,
-    candidate_postimage: &cooldown_core::ProjectMutationState,
+    state: &mut cooldown_core::ProjectMutationState,
     workspace: &[WorkspacePeer],
     baseline: &mut Option<PeerViolations>,
     report: &mut ApplyReport,
@@ -341,7 +340,7 @@ pub(crate) fn settle_landed_candidate<L: NodeLock>(
             Ok(true)
         }
         Some(violation) => {
-            restore_after_owned_step(candidate_journal, candidate_postimage)?;
+            state.restore_journal(candidate_journal)?;
             let offending = if violation.dependent == change.package.name {
                 violation.package.clone()
             } else {

@@ -48,9 +48,9 @@ use cooldown_core::{
     DepScope, Dependency, Diagnostic, EdgeNormalizationReport, EdgePolicy, EdgeRebind,
     FetchContext, LockStatus, LockVerifyReport, MemberRef, MutationBaseline, MutationExecution,
     MutationRecovery, NativePolicyLayer, NestedOwnership, Plan, PreparedMutation, Project,
-    ProjectMarker, ProjectMutationJournal, Release, ReleaseFetcher, ResolveInputs, ResolvedPolicy,
-    Result, SyncReport, SyncScope, TargetFallback, Tool, ToolId, ToolRead, ToolWrite, UpdateKind,
-    VerifyReport,
+    ProjectMarker, ProjectMutationJournal, ProjectMutationState, Release, ReleaseFetcher,
+    ResolveInputs, ResolvedPolicy, Result, SyncReport, SyncScope, TargetFallback, Tool, ToolId,
+    ToolRead, ToolWrite, UpdateKind, VerifyReport,
 };
 use cooldown_registry::SharedHttp;
 use std::collections::HashMap;
@@ -385,7 +385,7 @@ impl YarnTool {
     }
 
     /// Applies `mutation` to a Berry project that Yarn `version` runs, landing each candidate by
-    /// descriptor seeding ([`mutate`]).
+    /// descriptor seeding ([`mutate`]) and advancing `state` as the per-package apply does.
     ///
     /// # Errors
     ///
@@ -395,6 +395,7 @@ impl YarnTool {
         &self,
         mutation: &PreparedMutation,
         version: &semver::Version,
+        state: &mut ProjectMutationState,
     ) -> Result<ApplyReport> {
         if version.major != BERRY_MUTATION_MAJOR {
             return Err(CoreError::System(format!(
@@ -410,19 +411,27 @@ impl YarnTool {
             context: self.verify_context(),
             settings,
         };
-        self.berry.apply_with_runner(mutation, &landing).await
+        self.berry
+            .apply_with_runner(mutation, &landing, state)
+            .await
     }
 
     /// Applies `mutation` to a Classic project, landing each candidate by selector seeding
-    /// ([`classic`]).
-    async fn apply_classic(&self, mutation: &PreparedMutation) -> Result<ApplyReport> {
+    /// ([`classic`]) and advancing `state` as the per-package apply does.
+    async fn apply_classic(
+        &self,
+        mutation: &PreparedMutation,
+        state: &mut ProjectMutationState,
+    ) -> Result<ApplyReport> {
         let landing = classic::Landing::new(
             &self.driver,
             self.verify_context(),
             self.classic_declined(),
             mutation.source_root(),
         );
-        self.classic.apply_with_runner(mutation, &landing).await
+        self.classic
+            .apply_with_runner(mutation, &landing, state)
+            .await
     }
 
     /// Verifies that `project`'s Berry lock is current, the state a mutation must start from, and
@@ -738,26 +747,32 @@ impl ToolWrite for YarnTool {
     }
 
     async fn apply(&self, mutation: &PreparedMutation) -> Result<ApplyReport> {
+        let journal = mutation.journal();
+        let mut state = journal.state_for(journal)?;
         match self.applying_backend(mutation).await? {
-            Admitted::Classic => self.apply_classic(mutation).await,
-            Admitted::Berry(version) => self.apply_berry(mutation, &version).await,
+            Admitted::Classic => self.apply_classic(mutation, &mut state).await,
+            Admitted::Berry(version) => self.apply_berry(mutation, &version, &mut state).await,
         }
     }
 
+    /// The postimage is the state the apply carried from the prepared journal's preimage through
+    /// each landing's checked publication, never a capture of the project, so a file someone else
+    /// changed meanwhile is never taken for the apply's own.
     async fn apply_with_observer(
         &self,
         mutation: &PreparedMutation,
         _observer: &dyn ApplyObserver,
     ) -> Result<ApplyAttempt> {
+        let journal = mutation.journal();
+        let mut state = journal.state_for(journal)?;
         let report = match self.applying_backend(mutation).await {
-            Ok(Admitted::Classic) => self.apply_classic(mutation).await,
-            Ok(Admitted::Berry(version)) => self.apply_berry(mutation, &version).await,
+            Ok(Admitted::Classic) => self.apply_classic(mutation, &mut state).await,
+            Ok(Admitted::Berry(version)) => self.apply_berry(mutation, &version, &mut state).await,
             // A refused apply wrote nothing, and it reports like any failed apply, with the
-            // postimage the caller restores from.
+            // prepared preimage as the postimage the caller restores from.
             Err(err) => Err(err),
         };
-        let postimage = mutation.journal().capture_state()?;
-        mutation.finished_attempt(report, &postimage)
+        mutation.finished_attempt(report, &state)
     }
 
     async fn build(&self, project: &Project) -> Result<VerifyReport> {

@@ -2,7 +2,7 @@
 //! verification, configuration queries, and lock-only installs, and records what each run saw.
 
 use super::{NativeGate, floor_minutes};
-use crate::apply::landing::{CandidateLanding, CandidateRunner, OwnedStep};
+use crate::apply::landing::{CandidateLanding, CandidateRunner};
 use crate::lock::{NodeLock as _, Yarn};
 use crate::manifest::workspaces::YarnEnvironment;
 use crate::registry::NPM;
@@ -692,14 +692,12 @@ impl CandidateRunner for Credentialed {
         &self,
         _project: &Project,
         _change: &Change,
-        _candidate_journal: &cooldown_core::ProjectMutationJournal,
         _landing: &CandidateLanding,
-        authorized: &cooldown_core::ProjectMutationState,
-    ) -> cooldown_core::Result<OwnedStep> {
-        Ok(OwnedStep {
-            result: Err(CoreError::UnacceptableResolve(CREDENTIALED.to_string())),
-            postimage: authorized.clone(),
-        })
+        _state: &mut cooldown_core::ProjectMutationState,
+    ) -> cooldown_core::Result<cooldown_core::Result<()>> {
+        Ok(Err(CoreError::UnacceptableResolve(
+            CREDENTIALED.to_string(),
+        )))
     }
 }
 
@@ -714,7 +712,11 @@ async fn a_skip_detail_carries_no_registry_credentials() -> eyre::Result<()> {
         let report = world
             .tool
             .berry
-            .apply_with_runner(&mutation, &Credentialed { hold })
+            .apply_with_runner(
+                &mutation,
+                &Credentialed { hold },
+                &mut mutation.journal().state_for(mutation.journal())?,
+            )
             .await?;
 
         let [skipped] = report.skipped.as_slice() else {
@@ -967,10 +969,9 @@ impl CandidateRunner for ReplacedDuringHold {
         &self,
         _project: &Project,
         _change: &Change,
-        _candidate_journal: &cooldown_core::ProjectMutationJournal,
         _landing: &CandidateLanding,
-        _authorized: &cooldown_core::ProjectMutationState,
-    ) -> cooldown_core::Result<OwnedStep> {
+        _state: &mut cooldown_core::ProjectMutationState,
+    ) -> cooldown_core::Result<cooldown_core::Result<()>> {
         Err(CoreError::System("a held candidate never lands".into()))
     }
 }
@@ -988,7 +989,12 @@ async fn a_hold_never_restores_over_a_concurrent_edit() -> eyre::Result<()> {
         replacement: replacement.clone(),
     };
 
-    let applied = world.tool.berry.apply_with_runner(&mutation, &runner).await;
+    let mut state = mutation.journal().state_for(mutation.journal())?;
+    let applied = world
+        .tool
+        .berry
+        .apply_with_runner(&mutation, &runner, &mut state)
+        .await;
 
     assert!(
         matches!(&applied, Err(CoreError::LockConflict(_))),
@@ -1006,7 +1012,7 @@ async fn a_landing_never_publishes_over_a_lock_edited_after_it_was_authorized() 
 {
     let world = single_world()?;
     let mutation = PreparedMutation::prepare(&world.tool, &world.project, &chalk_plan()).await?;
-    let authorized = mutation.journal().capture_state()?;
+    let mut state = mutation.journal().state_for(mutation.journal())?;
     let edited = format!("{STARTING}\n# edited elsewhere\n");
     write(&world.project.root.join("yarn.lock"), &edited)?;
     let landing = super::Landing {
@@ -1018,21 +1024,125 @@ async fn a_landing_never_publishes_over_a_lock_edited_after_it_was_authorized() 
         },
     };
 
-    let step = landing
+    let result = landing
         .land(
             &world.project,
             &chalk_change(),
-            mutation.journal(),
             &CandidateLanding::Seeded,
-            &authorized,
+            &mut state,
         )
         .await?;
 
     assert!(
-        matches!(&step.result, Err(CoreError::LockConflict(detail)) if detail.contains("changed independently")),
-        "{:?}",
-        step.result
+        matches!(&result, Err(CoreError::LockConflict(detail)) if detail.contains("changed independently")),
+        "{result:?}"
     );
     assert_eq!(world.lock()?, edited);
+    Ok(())
+}
+
+/// The root manifest as someone else edits it once a landing published its lock.
+fn edited_manifest() -> String {
+    MANIFEST.replace(
+        "\"private\": true,",
+        "\"private\": true,\n  \"description\": \"edited elsewhere\",",
+    )
+}
+
+/// A runner that publishes the settled lock through the apply's state, as a landing does, after
+/// which someone else edits the root manifest before the apply returns.
+struct EditedAfterPublication {
+    manifest: Utf8PathBuf,
+}
+
+#[async_trait::async_trait]
+impl CandidateRunner for EditedAfterPublication {
+    async fn land(
+        &self,
+        _project: &Project,
+        _change: &Change,
+        _landing: &CandidateLanding,
+        state: &mut cooldown_core::ProjectMutationState,
+    ) -> cooldown_core::Result<cooldown_core::Result<()>> {
+        let result = state.write_owned(Utf8Path::new("yarn.lock"), SETTLED.as_bytes());
+        std::fs::write(&self.manifest, edited_manifest())?;
+        Ok(result)
+    }
+}
+
+/// The postimage the adapter hands back is the state its landings carried, never a capture of the
+/// project: a root manifest someone else edits while Yarn settles the copy stops the landing, and
+/// the restore the caller runs from that postimage refuses to write over the edit.
+#[tokio::test]
+async fn an_apply_never_takes_an_edit_for_its_own_postimage() -> eyre::Result<()> {
+    /// An observer that ignores every notification.
+    struct Silent;
+    impl cooldown_core::ApplyObserver for Silent {}
+
+    let world = single_world()?;
+    let manifest = world.project.root.join("package.json");
+    world.answer("edited.json", &edited_manifest())?;
+    world.answer(
+        "meddle2",
+        &format!("cp '{}' '{manifest}'\n", world.top.join("edited.json")),
+    )?;
+    let mutation = PreparedMutation::prepare(&world.tool, &world.project, &chalk_plan()).await?;
+
+    let attempt = world.tool.apply_with_observer(&mutation, &Silent).await?;
+
+    let cooldown_core::ApplyAttemptOutcome::Finished { report, postimage } =
+        attempt.into_outcome_for(&mutation)?
+    else {
+        eyre::bail!("expected a finished attempt");
+    };
+    std::assert_matches!(report, Err(CoreError::LockConflict(_)));
+    std::assert_matches!(
+        mutation.journal().restore_if_unchanged(&postimage),
+        Err(CoreError::LockConflict(_))
+    );
+    assert_eq!(std::fs::read_to_string(&manifest)?, edited_manifest());
+    assert_eq!(world.lock()?, STARTING);
+    Ok(())
+}
+
+/// A later candidate starts from the state the earlier accepted landing left, so a manifest
+/// edited after that landing stops the apply with a conflict rather than becoming the later
+/// candidate's preimage, and the edit stays.
+#[tokio::test]
+async fn a_later_candidate_never_starts_from_an_edit_after_an_accepted_one() -> eyre::Result<()> {
+    let world = single_world()?;
+    let later = Change {
+        package: PackageId::new(Yarn::ID, "left-pad", Some(NPM.to_string())),
+        from: Version::new("1.0.0"),
+        to: Version::new("1.1.0"),
+        ..chalk_change()
+    };
+    let plan = Plan {
+        changes: vec![chalk_change(), later],
+        ..Plan::default()
+    };
+    let mutation = PreparedMutation::prepare(&world.tool, &world.project, &plan).await?;
+    let runner = EditedAfterPublication {
+        manifest: world.project.root.join("package.json"),
+    };
+    let mut state = mutation.journal().state_for(mutation.journal())?;
+
+    let applied = world
+        .tool
+        .berry
+        .apply_with_runner(&mutation, &runner, &mut state)
+        .await;
+
+    std::assert_matches!(applied, Err(CoreError::LockConflict(_)));
+    assert_eq!(
+        std::fs::read_to_string(world.project.root.join("package.json"))?,
+        edited_manifest()
+    );
+    // The accepted landing's lock is still what the state expects, and the edit is not.
+    assert_eq!(world.lock()?, SETTLED);
+    std::assert_matches!(
+        mutation.journal().restore_if_unchanged(&state),
+        Err(CoreError::LockConflict(_))
+    );
     Ok(())
 }

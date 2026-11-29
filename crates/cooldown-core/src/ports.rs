@@ -1387,9 +1387,14 @@ pub trait ToolWrite: Send + Sync {
     /// Runs the tool's own lock verification under the persisted native settings, with no trial
     /// override, and returns its refusal of versions too young for its native window.
     ///
-    /// The verification runs in the project itself, which holds the settled graph, and may write
-    /// the files [`native_gate_writes`](ToolWrite::native_gate_writes) names there; the
-    /// application adopts their bytes afterwards as its own, and no other file's.
+    /// The verification runs in the project itself, which holds the settled graph, starting from
+    /// `expected`, the state cooldown expects there.
+    /// It runs through [`ProjectMutationState::run_native`], naming only the files the tool may
+    /// write, such as the lock a frozen verification rewrites, so `expected` takes their bytes
+    /// only when the run counts as having written them, and a change it cannot explain is a
+    /// [`CoreError::LockConflict`].
+    /// A run counts as having written them when it succeeds, and also when it refuses, for a tool
+    /// whose refusal cannot show whether it wrote first.
     /// The application asks it of every trial that would commit, once the trial's own exemptions
     /// are written, and treats a refusal as that trial's policy verdict.
     /// Nothing runs when the gate is known to have nothing to refuse, such as when the tool
@@ -1404,6 +1409,7 @@ pub trait ToolWrite: Send + Sync {
     async fn native_gate_refusal(
         &self,
         _query: NativeGateQuery<'_>,
+        _expected: &mut ProjectMutationState,
     ) -> Result<Option<NativeGateRefusal>> {
         Ok(None)
     }
@@ -1412,8 +1418,8 @@ pub trait ToolWrite: Send + Sync {
     /// from, and naming every version the gate refuses there, where the tool's report names only
     /// some of them, as pnpm's lists at most 20.
     ///
-    /// The application asks it once per run, before any trial, and puts back the files
-    /// [`native_gate_writes`](ToolWrite::native_gate_writes) names afterwards.
+    /// The application asks it once per run, before any trial, and afterwards puts back every
+    /// file whose bytes `expected` took from a verification.
     /// The default asks [`native_gate_refusal`](ToolWrite::native_gate_refusal), for a tool whose
     /// report names every version it refuses.
     ///
@@ -1424,17 +1430,9 @@ pub trait ToolWrite: Send + Sync {
     async fn native_gate_baseline(
         &self,
         query: NativeGateQuery<'_>,
+        expected: &mut ProjectMutationState,
     ) -> Result<Option<NativeGateRefusal>> {
-        self.native_gate_refusal(query).await
-    }
-
-    /// The project files, relative to its root, that
-    /// [`native_gate_refusal`](ToolWrite::native_gate_refusal) and
-    /// [`native_gate_baseline`](ToolWrite::native_gate_baseline) may write, such as the lock a
-    /// frozen verification rewrites.
-    /// The default names none.
-    fn native_gate_writes(&self, _project: &Project) -> Vec<camino::Utf8PathBuf> {
-        Vec::new()
+        self.native_gate_refusal(query, expected).await
     }
 
     /// Writes the resolved policy down into native config (the `sync` operation; opt-in, post-MVP).
