@@ -9,11 +9,11 @@ use crate::version;
 use async_trait::async_trait;
 use camino::{Utf8Path, Utf8PathBuf};
 use cooldown_adapter_util::{
-    Driver, RegistryVersionClassifier, build_registry_releases, verify_current_unknown,
+    Driver, RegistryVersionClassifier, build_registry_releases, canonical_path,
 };
 use cooldown_core::{
     ApplyAttempt, ApplyObserver, ApplyReport, CandidateScope, Capabilities, Change, CoreError,
-    DepScope, Dependency, FetchContext, LockVerifyReport, NativePolicyLayer, PackageId,
+    DepScope, Dependency, FetchContext, LockStatus, LockVerifyReport, NativePolicyLayer, PackageId,
     PackageRegistry, Plan, PreparedMutation, Project, ProjectMarker, ProjectMutationFile,
     ProjectMutationJournal, ProjectMutationState, RawRelease, Release, ReleaseFetcher,
     ReleaseOrder, ReleaseQuality, ResolveInputs, Result, ToolId, ToolRead, ToolWrite, UpdateKind,
@@ -159,8 +159,90 @@ const EXACT_LOCK: &str = indoc! {r#"
     end
 "#};
 
-/// The status [`EXACT_LOCK`] exits with when it cannot vouch for the lock it would write.
+/// The status [`EXACT_LOCK`] exits with when it cannot vouch for the lock it would write, and
+/// [`CHECK_LOCK`] when it cannot judge the lock.
 const UNSUPPORTED_BUNDLER: i32 = 3;
+
+/// A Ruby program that asks Bundler whether a lock is current for its `Gemfile`, as a frozen
+/// `bundle install` would, without installing or writing anything.
+///
+/// No Bundler command gives that verdict alone: `bundle lock` turns frozen mode off, `bundle check`
+/// reports missing installs, and `bundle install` installs.
+/// The program runs the comparison a frozen install starts with,
+/// `Definition#ensure_equivalent_gemfile_and_lockfile`, under the Bundler release the lock names,
+/// which is the one a frozen install would switch to.
+/// Its arguments are the project's `Gemfile` and lock and the lock's `BUNDLED WITH` release.
+/// It prints [`CHECK_CURRENT`] or [`CHECK_STALE`] once Bundler has judged the lock, and exits with
+/// [`CHECK_STALE_STATUS`] on Bundler's refusal, and with [`UNSUPPORTED_BUNDLER`] when it cannot
+/// judge: that release is not the one it loaded, the user configured another, the `Gemfile` names
+/// another lock, or the lock does not fit this host's Ruby or platform.
+const CHECK_LOCK: &str = indoc! {r#"
+    # Asks Bundler whether a lock is current for its Gemfile, as a frozen install would.
+    gemfile, lock, locked = ARGV
+    def unknown(reason)
+      warn "cooldown: #{reason}"
+      exit 3
+    end
+    ENV["BUNDLE_GEMFILE"] = gemfile
+    ENV["BUNDLE_LOCKFILE"] = lock
+
+    begin
+      gem "bundler", "= #{locked}"
+      require "bundler"
+    rescue LoadError
+      unknown "Bundler #{locked}, which the lock names, is not installed"
+    end
+    unless Bundler::VERSION == locked
+      unknown "loaded Bundler #{Bundler::VERSION}, not #{locked}, which the lock names"
+    end
+    unless Gem::Requirement.new(">= 2.4", "< 5").satisfied_by?(Gem::Version.new(locked))
+      unknown "cooldown cannot judge a lock with Bundler #{locked}"
+    end
+    # A frozen install runs the release these name rather than the lock's.
+    [ENV["BUNDLER_VERSION"], Bundler.settings[:version]].each do |selected|
+      next if [nil, "", "lockfile", locked].include?(selected)
+      unknown "Bundler #{selected} is configured in place of #{locked}, which the lock names"
+    end
+
+    # A Gemfile can name another lock, which Bundler would read and judge instead.
+    Bundler::Dsl.prepend(Module.new do
+      define_method(:lockfile) do |file|
+        unless file && File.expand_path(file, File.dirname(gemfile)) == File.expand_path(lock)
+          unknown "the Gemfile names another lock than #{lock}"
+        end
+        super(file)
+      end
+    end)
+
+    Bundler.settings.temporary(frozen: true) do
+      definition = Bundler.definition
+      unless File.expand_path(definition.lockfile.to_s) == File.expand_path(lock)
+        unknown "Bundler reads another lock than #{lock}"
+      end
+      begin
+        definition.validate_runtime!
+      rescue Bundler::BundlerError => error
+        unknown error.message
+      end
+      begin
+        definition.ensure_equivalent_gemfile_and_lockfile(true)
+      rescue Bundler::ProductionError => error
+        warn error.message
+        puts "cooldown-check: stale"
+        exit 4
+      end
+    end
+    puts "cooldown-check: current"
+"#};
+
+/// The line [`CHECK_LOCK`] prints once Bundler accepts the lock.
+const CHECK_CURRENT: &str = "cooldown-check: current";
+
+/// The line [`CHECK_LOCK`] prints once Bundler refuses the lock.
+const CHECK_STALE: &str = "cooldown-check: stale";
+
+/// The status [`CHECK_LOCK`] exits with on Bundler's refusal of the lock.
+const CHECK_STALE_STATUS: i32 = 4;
 
 /// The Ruby/Bundler implementation of the [`Tool`](cooldown_core::Tool) port.
 pub struct BundlerTool {
@@ -251,6 +333,16 @@ impl BundlerTool {
             ..ApplyReport::default()
         })
     }
+}
+
+/// The Bundler release the lock `content` was written with, from its `BUNDLED WITH` section.
+fn bundled_with(content: &str) -> Option<&str> {
+    let mut lines = content.lines();
+    lines.find(|line| *line == "BUNDLED WITH")?;
+    lines
+        .next()
+        .map(str::trim)
+        .filter(|version| !version.is_empty())
 }
 
 /// Runs [`EXACT_LOCK`] as `ruby <args>` in `dir`.
@@ -519,8 +611,74 @@ impl ToolRead for BundlerTool {
         Ok(None)
     }
 
-    async fn verify_lock_current(&self, _project: &Project) -> Result<LockVerifyReport> {
-        Ok(verify_current_unknown("Gemfile.lock"))
+    /// Bundler proves its lock with the comparison a frozen `bundle install` starts with, run by
+    /// [`CHECK_LOCK`] on the project in place, with temporary files kept out of it.
+    async fn verify_lock_current(&self, project: &Project) -> Result<LockVerifyReport> {
+        let unknown = |reason: String| LockVerifyReport {
+            status: LockStatus::Unknown,
+            detail: format!("Gemfile.lock currency cannot be verified: {reason}"),
+        };
+        let root = canonical_path(&project.root)?;
+        let lock_path = root.join("Gemfile.lock");
+        let lock = std::fs::read_to_string(&lock_path)
+            .map_err(|err| CoreError::LockUnreadable(format!("{lock_path}: {err}")))?;
+        // Bundler reads a Git checkout, evaluates a path gem's gemspec, or loads a plugin to
+        // judge such a source.
+        if let Some(section) = lock
+            .lines()
+            .find(|line| ["GIT", "PATH", "PLUGIN SOURCE"].contains(line))
+        {
+            return Ok(unknown(format!(
+                "{lock_path} has a {section} source, which Bundler cannot judge without reading it"
+            )));
+        }
+        let Some(locked) = bundled_with(&lock) else {
+            return Ok(unknown(format!("{lock_path} names no Bundler release")));
+        };
+        let scratch = tempfile::tempdir()?;
+        let scratch_path =
+            Utf8PathBuf::from_path_buf(scratch.path().to_path_buf()).map_err(|path| {
+                CoreError::PathEncoding(format!("{} is not valid UTF-8", path.display()))
+            })?;
+        let helper = scratch_path.join("check_lock.rb");
+        std::fs::write(&helper, CHECK_LOCK)?;
+        let args = [
+            helper.to_string(),
+            root.join("Gemfile").to_string(),
+            lock_path.to_string(),
+            locked.to_owned(),
+        ];
+        // Ruby loads no inherited library, such as `bundler/setup`, ahead of the program, and
+        // Bundler makes its temporary directories outside the project.
+        let env = [
+            ("RUBYOPT", ""),
+            ("RUBYLIB", ""),
+            ("TMPDIR", scratch_path.as_str()),
+            ("TMP", scratch_path.as_str()),
+            ("TEMP", scratch_path.as_str()),
+        ];
+        let output = self.ruby.output_with_env(&root, &args, &env).await?;
+        let printed = |line: &str| {
+            String::from_utf8_lossy(&output.stdout)
+                .lines()
+                .any(|printed| printed == line)
+        };
+        match output.status.code() {
+            Some(0) if printed(CHECK_CURRENT) => Ok(LockVerifyReport {
+                status: LockStatus::Current,
+                detail: "Gemfile.lock is current".to_owned(),
+            }),
+            Some(CHECK_STALE_STATUS) if printed(CHECK_STALE) => Ok(LockVerifyReport {
+                status: LockStatus::Stale,
+                detail: format!(
+                    "Gemfile.lock is stale in {}: {}",
+                    project.root,
+                    failure_detail(&output)
+                ),
+            }),
+            Some(UNSUPPORTED_BUNDLER) => Ok(unknown(failure_detail(&output))),
+            _ => Err(self.ruby.failure(&output)),
+        }
     }
 }
 
