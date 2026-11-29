@@ -337,6 +337,15 @@ const CHECK_LOCK: &str = indoc! {r#"
       Enum.take(Path.split(Path.expand(path)), length(prefix)) == prefix
     end
 
+    # The file a dependency's build tool reads its requirements from.
+    manifest = fn opts ->
+      case opts[:manager] do
+        :rebar3 -> "rebar.config"
+        :make -> "Makefile"
+        _ -> "mix.exs"
+      end
+    end
+
     # A path dependency is read where it is, so it has to be there, or Mix judges a smaller graph.
     # A Git checkout can carry settings that move its own children's checkouts anywhere.
     check_dependencies = fn deps ->
@@ -345,7 +354,7 @@ const CHECK_LOCK: &str = indoc! {r#"
           scm == Mix.SCM.Git ->
             unknown.("cooldown cannot check a lock with the Git dependency #{app}")
 
-          scm == Mix.SCM.Path and not match?({:ok, [_ | _]}, File.ls(opts[:dest])) ->
+          scm == Mix.SCM.Path and not File.regular?(Path.join(opts[:dest], manifest.(opts))) ->
             unknown.("cooldown needs the source of the path dependency #{app}, which is missing")
 
           (scm != Mix.SCM.Path and not in_scratch.(opts[:dest])) or
@@ -375,7 +384,9 @@ const CHECK_LOCK: &str = indoc! {r#"
       end
 
       # Mix reads a lock it cannot parse, such as one cut off before its closing brace, as empty.
-      unless match?({:ok, _}, Code.string_to_quoted(File.read!(lockfile), emit_warnings: false)) do
+      quoted = Code.string_to_quoted(File.read!(lockfile), emit_warnings: false)
+
+      unless match?({:ok, {:%{}, _, _}}, quoted) do
         unknown.("mix.lock is not a lock Mix can read")
       end
 
@@ -395,7 +406,7 @@ const CHECK_LOCK: &str = indoc! {r#"
       # Hex before 2.6 keeps one `home`; later releases split it into a cache and a data home.
       homes =
         Agent.get(Hex.State, fn state ->
-          for key <- [:home, :cache_home, :data_home],
+          for key <- [:home, :cache_home, :data_home, :config_home],
               {_, home} <- [Map.get(state, key)],
               is_binary(home),
               do: home
@@ -911,6 +922,12 @@ impl ToolRead for HexTool {
         let lock_path = root.join("mix.lock");
         let lock = std::fs::read_to_string(&lock_path)
             .map_err(|err| CoreError::LockUnreadable(format!("{lock_path}: {err}")))?;
+        // The check reads hex.pm into a registry cache of its own, which starts empty.
+        if self.registry.offline() {
+            return Ok(unknown(
+                "Mix checks the lock against hex.pm, which `--offline` rules out".to_owned(),
+            ));
+        }
         let temp = Utf8PathBuf::from_path_buf(std::env::temp_dir()).map_err(|path| {
             CoreError::PathEncoding(format!("{} is not valid UTF-8", path.display()))
         })?;
@@ -941,7 +958,7 @@ impl ToolRead for HexTool {
         let deps = scratch_path.join("deps");
         let build = scratch_path.join("_build");
         // Mix and Hex make their temporary files in the scratch directory too.
-        let mut env = vec![
+        let env = [
             ("MIX_EXS", absent_project.as_str()),
             ("MIX_DEPS_PATH", deps.as_str()),
             ("MIX_BUILD_PATH", build.as_str()),
@@ -951,9 +968,6 @@ impl ToolRead for HexTool {
             ("TMP", scratch_path.as_str()),
             ("TEMP", scratch_path.as_str()),
         ];
-        if self.registry.offline() {
-            env.push(("HEX_OFFLINE", "1"));
-        }
         let output = self.mix.output_with_env(&root, &args, &env).await?;
         let printed = |line: &str| {
             String::from_utf8_lossy(&output.stdout)
@@ -972,7 +986,7 @@ impl ToolRead for HexTool {
                     project.root
                 ),
             }),
-            // Any other end, such as a package a cold Hex cache cannot serve offline, leaves the
+            // Any other end, such as hex.pm out of reach or a checksum Mix rejects, leaves the
             // lock unjudged.
             _ => Ok(unknown(failure_detail(&output))),
         }
