@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- **Hex umbrella apps' own dependencies are direct.** A dependency only an app under `apps/`
+  declares is no longer reported as transitive, so `--transitive hide` keeps it.
 - **`check` can now pass for Bundler projects.** It proves `Gemfile.lock` current with the
   comparison a frozen `bundle install` makes, without installing, and reports a lock the `Gemfile`
   outgrew as `stale_lock`, which `--allow-stale-lock` waives, instead of `lock_unknown`.

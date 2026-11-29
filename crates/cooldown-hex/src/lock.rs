@@ -195,6 +195,13 @@ pub(crate) struct Declared {
     pub requirement: Option<String>,
     /// The declaration sets `override: true`, so Hex ignores every other requirement on the app.
     pub overrides: bool,
+    /// The declaration names a path, Git or sibling-app source rather than Hex.
+    pub local: bool,
+}
+
+/// Whether the root `manifest` makes its project an umbrella, which names its `apps_path`.
+pub(crate) fn is_umbrella(manifest: &str) -> bool {
+    without_comments(manifest).contains("apps_path:")
 }
 
 /// The dependencies `mix.exs` declares in its `deps` function.
@@ -212,10 +219,14 @@ pub(crate) fn direct_requirements(manifest: &str) -> HashMap<String, Declared> {
     // The function's body follows its `deps do` line.
     let body = code.split_once('\n').map_or("", |(_, body)| body).trim();
     let Some(list) = whole_list(body) else {
-        return names
-            .into_iter()
-            .map(|name| (name, Declared::default()))
-            .collect();
+        let mut out: HashMap<String, Declared> = HashMap::new();
+        for (name, declared) in names {
+            // An app is local only when no declaration of it names Hex.
+            out.entry(name)
+                .and_modify(|seen| seen.local &= declared.local)
+                .or_insert(declared);
+        }
+        return out;
     };
     let mut out: HashMap<String, Declared> = HashMap::new();
     for declaration in list {
@@ -233,28 +244,52 @@ pub(crate) fn direct_requirements(manifest: &str) -> HashMap<String, Declared> {
                 .and_then(|requirement| unquote(requirement))
                 .map(str::to_owned),
             overrides: parts.contains(&"override: true"),
+            local: is_local(&parts),
         };
         out.entry(app.to_owned())
-            .and_modify(|seen| seen.requirement = None)
+            .and_modify(|seen| {
+                seen.requirement = None;
+                seen.local &= declared.local;
+            })
             .or_insert(declared);
     }
-    for name in names {
-        out.entry(name).or_default();
+    for (name, declared) in names {
+        out.entry(name).or_insert(declared);
     }
     out
 }
 
-/// Every app a `{:name, …}` tuple in `code` names.
-fn declared_names(code: &str) -> Vec<String> {
-    code.split("{:")
-        .skip(1)
-        .map(|rest| {
-            rest.chars()
+/// Every app a `{:name, …}` tuple in `code` names, with whether that tuple names a local source;
+/// its requirement and override are left unread.
+fn declared_names(code: &str) -> Vec<(String, Declared)> {
+    code.match_indices("{:")
+        .filter_map(|(start, _)| {
+            let parts = tuple_elements(&code[start..]);
+            let name: String = code[start + 2..]
+                .chars()
                 .take_while(|c| c.is_alphanumeric() || *c == '_')
-                .collect::<String>()
+                .collect();
+            let declared = Declared {
+                local: parts.as_deref().is_some_and(is_local),
+                ..Declared::default()
+            };
+            (!name.is_empty()).then_some((name, declared))
         })
-        .filter(|name| !name.is_empty())
         .collect()
+}
+
+/// Whether the elements of a dependency tuple name a path, Git or sibling-app source, in options
+/// written bare or as a bracketed keyword list.
+fn is_local(parts: &[&str]) -> bool {
+    parts
+        .iter()
+        .skip(1)
+        .flat_map(|part| list_elements(part).unwrap_or_else(|| vec![*part]))
+        .any(|option| {
+            ["path:", "git:", "github:", "in_umbrella:"]
+                .iter()
+                .any(|source| option.starts_with(source))
+        })
 }
 
 /// `code` with every `#` comment removed, a `#` inside a string kept.

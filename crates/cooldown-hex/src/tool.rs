@@ -21,7 +21,7 @@ use cooldown_core::{
 };
 use cooldown_registry::SharedHttp;
 use indoc::indoc;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 /// The [`ToolId`] for the Elixir/Hex adapter (`"hex"`).
 pub const HEX_ID: ToolId = ToolId("hex");
@@ -622,6 +622,13 @@ impl ToolRead for HexTool {
             GraphCoverage::Resolved,
             &["config/config.exs", "config/runtime.exs"],
         );
+        // An umbrella app's `mix.exs` declares dependencies too.
+        for manifest in member_manifests(project).unwrap_or_default() {
+            evidence.inputs.push(cooldown_core::trace::EvidenceInput {
+                path: project.root.join(manifest),
+                role: cooldown_core::trace::InputRole::Manifest,
+            });
+        }
         cooldown_adapter_util::evidence::ancestors(&mut evidence, &project.root, &[]);
         cooldown_adapter_util::evidence::environment(
             &mut evidence,
@@ -661,8 +668,7 @@ impl ToolRead for HexTool {
 
     async fn dependencies(&self, project: &Project, scope: DepScope) -> Result<Vec<Dependency>> {
         let content = std::fs::read_to_string(project.root.join("mix.lock"))?;
-        let manifest = std::fs::read_to_string(&project.manifest).unwrap_or_default();
-        let requirements = lock::direct_requirements(&manifest);
+        let declarations = Declarations::read(project)?;
         let edges = lock::lock_edges(&content);
 
         let mut deps = Vec::new();
@@ -674,23 +680,17 @@ impl ToolRead for HexTool {
             let Some(pin) = entry.filter(HexPin::is_hexpm) else {
                 continue;
             };
-            let declaration = requirements.get(&app);
-            let is_direct = declaration.is_some();
-            if scope == DepScope::Direct && !is_direct {
+            let declared = declarations.facts(&app, &pin.version);
+            if scope == DepScope::Direct && !declared.direct {
                 continue;
             }
-            let declared = DeclaredConstraint::of(
-                declaration.and_then(|declared| declared.requirement.clone()),
-                &pin.version,
-            );
-            let overridden = declaration.is_some_and(|declared| declared.overrides);
             // A requirer that pins this dep exactly at its locked version caps it there, even an
             // entry nothing requires any more, which Mix keeps until `mix deps.unlock --unused`:
             // the lock cannot tell it apart from one a path dependency or an umbrella member
             // still requires. Each such edge names its requirer, so a move of the
             // requirer in the same batch can free it. An exact pin of the project's own, or an
             // override, outranks every requirer's.
-            let hold_edges: Vec<GraphHoldEdge> = if declared.pinned || overridden {
+            let hold_edges: Vec<GraphHoldEdge> = if declared.pinned || declared.overridden {
                 Vec::new()
             } else {
                 edges
@@ -715,11 +715,13 @@ impl ToolRead for HexTool {
                 advisory_identity: Some(pin.package),
                 current: Version::new(pin.version.clone()),
                 current_quality: classify_quality(&pin.version),
-                direct: is_direct,
+                direct: declared.direct,
                 artifacts: Vec::new(),
                 graph_floor: None,
                 graph_ceiling: (!hold_edges.is_empty()).then(|| Version::new(pin.version.clone())),
                 declared_bound: declared.bound,
+                // An app's sibling and path dependencies are in no lock entry, so which apps reach
+                // a row is unknown, and a row no member claims stays under every selection.
                 members: Vec::new(),
                 pinned: declared.pinned,
                 hold_edges,
@@ -737,27 +739,82 @@ impl ToolRead for HexTool {
     }
 }
 
-/// What a dependency's `mix.exs` requirement says to planning.
-struct DeclaredConstraint {
-    /// The requirement is exactly the locked version.
-    pinned: bool,
-    /// The requirement every target must satisfy, verbatim, unless it is a pin.
-    bound: Option<String>,
+/// The `mix.exs` of each app under `apps/`, relative to the project root, where Mix keeps an
+/// umbrella's apps unless its `apps_path` names another directory.
+fn member_manifests(project: &Project) -> Result<Vec<Utf8PathBuf>> {
+    let apps = project.root.join("apps");
+    let mut manifests = Vec::new();
+    if apps.is_dir() {
+        for entry in apps.read_dir_utf8()? {
+            let manifest = Utf8Path::new("apps")
+                .join(entry?.file_name())
+                .join("mix.exs");
+            if project.root.join(&manifest).is_file() {
+                manifests.push(manifest);
+            }
+        }
+    }
+    manifests.sort();
+    Ok(manifests)
 }
 
-impl DeclaredConstraint {
-    /// The constraint `requirement` puts on a dependency locked at `locked`: none when it is
-    /// absent or unreadable, a pin when it names exactly `locked`, and otherwise a bound on every
-    /// target, so planning stays inside it in either direction.
-    fn of(requirement: Option<String>, locked: &str) -> Self {
+/// The dependencies a project declares: the root's declarations, which say how each is held, and
+/// every app the project declares from Hex in the root or, for an umbrella, in any app's
+/// `mix.exs`.
+struct Declarations {
+    root: HashMap<String, lock::Declared>,
+    direct: HashSet<String>,
+}
+
+/// What the declarations of one dependency say to planning.
+struct Declared {
+    /// The project declares it.
+    direct: bool,
+    /// The root's requirement is exactly the locked version.
+    pinned: bool,
+    /// The root's requirement, which every target must satisfy, unless it is a pin.
+    bound: Option<String>,
+    /// The root's declaration overrides the requirements of the packages that require it.
+    overridden: bool,
+}
+
+impl Declarations {
+    /// Reads the declarations of the root `mix.exs`, and of every app's for an umbrella.
+    ///
+    /// An app's declaration from a path, Git or sibling app merely shares the name of a Hex entry
+    /// the lock may still keep, so it makes no entry direct.
+    fn read(project: &Project) -> Result<Self> {
+        let manifest = std::fs::read_to_string(&project.manifest).unwrap_or_default();
+        let root = lock::direct_requirements(&manifest);
+        let mut direct: HashSet<String> = root.keys().cloned().collect();
+        if lock::is_umbrella(&manifest) {
+            for app in member_manifests(project)? {
+                let manifest = std::fs::read_to_string(project.root.join(app)).unwrap_or_default();
+                direct.extend(
+                    lock::direct_requirements(&manifest)
+                        .into_iter()
+                        .filter(|(_, declared)| !declared.local)
+                        .map(|(name, _)| name),
+                );
+            }
+        }
+        Ok(Declarations { root, direct })
+    }
+
+    /// What the declarations of `app`, locked at `locked`, say.
+    fn facts(&self, app: &str, locked: &str) -> Declared {
+        let root = self.root.get(app);
+        let requirement = root.and_then(|declared| declared.requirement.clone());
         let parsed = requirement.as_deref().and_then(Requirement::parse);
         let pinned = parsed
             .as_ref()
             .zip(version::parse(locked))
             .is_some_and(|(requirement, locked)| requirement.pins(&locked));
-        DeclaredConstraint {
+        Declared {
+            direct: self.direct.contains(app),
             pinned,
             bound: requirement.filter(|_| parsed.is_some() && !pinned),
+            overridden: root.is_some_and(|declared| declared.overrides),
         }
     }
 }
@@ -836,20 +893,9 @@ impl ToolWrite for HexTool {
         project: &Project,
         _plan: &Plan,
     ) -> Result<ProjectMutationJournal> {
-        // The relock reads the requirements of an umbrella's member apps too, which Mix keeps
-        // under `apps/` unless the umbrella names another directory.
+        // The relock reads the requirements of an umbrella's apps too.
         let mut files = vec![Utf8PathBuf::from("mix.exs"), Utf8PathBuf::from("mix.lock")];
-        let apps = project.root.join("apps");
-        if apps.is_dir() {
-            for member in apps.read_dir_utf8()? {
-                let manifest = Utf8Path::new("apps")
-                    .join(member?.file_name())
-                    .join("mix.exs");
-                if project.root.join(&manifest).is_file() {
-                    files.push(manifest);
-                }
-            }
-        }
+        files.extend(member_manifests(project)?);
         ProjectMutationJournal::capture(&project.root, files)
     }
 
@@ -986,6 +1032,113 @@ mod tests {
         let names: Vec<&str> = direct.iter().map(|dep| dep.package.name.as_str()).collect();
         assert_eq!(names, ["jason"]);
         assert_eq!(graph.len(), 2);
+        Ok(())
+    }
+
+    /// In an umbrella, a dependency only an app declares is direct, while its pin and bound stay
+    /// the root's, and a sibling app merely sharing a Hex entry's name makes it no direct
+    /// dependency, in a literal list or a computed one.
+    #[tokio::test]
+    async fn an_umbrella_app_declares_its_own_direct_dependencies() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let root = Utf8PathBuf::from_path_buf(dir.path().to_path_buf())
+            .map_err(|path| CoreError::PathEncoding(path.display().to_string()))?;
+        std::fs::write(
+            root.join("mix.lock"),
+            mix_lock(&[
+                entry("jason", "jason", "1.4.0", "hexpm"),
+                entry("plug", "plug", "1.14.0", "hexpm"),
+                entry("shared", "shared", "0.1.0", "hexpm"),
+                entry("other", "other", "0.1.0", "hexpm"),
+            ]),
+        )?;
+        std::fs::write(
+            root.join("mix.exs"),
+            indoc! {r#"
+                defmodule Umbrella.MixProject do
+                  use Mix.Project
+                  def project do
+                    [apps_path: "apps", deps: deps()]
+                  end
+                  defp deps do
+                    [{:plug, "~> 1.14"}]
+                  end
+                end
+            "#},
+        )?;
+        let app = |dir: &str, deps: &str| -> Result<()> {
+            std::fs::create_dir_all(root.join("apps").join(dir))?;
+            std::fs::write(
+                root.join("apps").join(dir).join("mix.exs"),
+                formatdoc! {"
+                    defmodule M.MixProject do
+                      use Mix.Project
+                      def project do
+                        [app: :{dir}, deps: deps()]
+                      end
+                      defp deps do
+                        [{deps}]
+                      end
+                    end
+                "},
+            )?;
+            Ok(())
+        };
+        app("web", r#"{:jason, "1.4.0"}, {:plug, "1.14.0"}"#)?;
+        app(
+            "core",
+            "{:shared, in_umbrella: true}, {:other, [only: :test, in_umbrella: true]}",
+        )?;
+        let (_cache, tool) = tool()?;
+
+        let direct = tool.dependencies(&project(&root), DepScope::Direct).await?;
+
+        let names: Vec<&str> = direct.iter().map(|dep| dep.package.name.as_str()).collect();
+        assert_eq!(names, ["jason", "plug"]);
+        assert!(direct.iter().all(|dep| dep.members.is_empty()));
+        assert!(!direct[0].pinned);
+        assert!(!direct[1].pinned);
+        assert_eq!(direct[1].declared_bound.as_deref(), Some("~> 1.14"));
+
+        // A computed list still tells a sibling app from a Hex declaration, and one Hex declaration
+        // among local ones keeps its app direct.
+        std::fs::write(
+            root.join("apps/core/mix.exs"),
+            indoc! {r#"
+                defp deps do
+                  [{:shared, in_umbrella: true}] ++
+                    if hex?(), do: [{:other, "~> 0.1"}], else: [{:other, path: "../other"}]
+                end
+            "#},
+        )?;
+        let direct = tool.dependencies(&project(&root), DepScope::Direct).await?;
+        let names: Vec<&str> = direct.iter().map(|dep| dep.package.name.as_str()).collect();
+        assert_eq!(names, ["jason", "other", "plug"]);
+        Ok(())
+    }
+
+    /// A project without `apps_path` is no umbrella, so the projects under an `apps/` directory
+    /// declare none of its dependencies.
+    #[tokio::test]
+    async fn an_apps_directory_alone_makes_no_umbrella() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let root = Utf8PathBuf::from_path_buf(dir.path().to_path_buf())
+            .map_err(|path| CoreError::PathEncoding(path.display().to_string()))?;
+        std::fs::write(
+            root.join("mix.lock"),
+            mix_lock(&[entry("jason", "jason", "1.4.0", "hexpm")]),
+        )?;
+        std::fs::write(root.join("mix.exs"), "defp deps do\n  []\nend\n")?;
+        std::fs::create_dir_all(root.join("apps/tool"))?;
+        std::fs::write(
+            root.join("apps/tool/mix.exs"),
+            "defp deps do\n  [{:jason, \"~> 1.4\"}]\nend\n",
+        )?;
+        let (_cache, tool) = tool()?;
+
+        let direct = tool.dependencies(&project(&root), DepScope::Direct).await?;
+
+        assert!(direct.is_empty(), "{direct:?}");
         Ok(())
     }
 
@@ -1212,7 +1365,7 @@ mod tests {
             let dir = tempfile::tempdir()?;
             let root = Utf8PathBuf::from_path_buf(std::fs::canonicalize(dir.path())?)
                 .map_err(|path| CoreError::PathEncoding(path.display().to_string()))?;
-            let manifest = "defp deps do\n  [\n    {:makeup, \"~> 1.0\"}\n  ]\nend\n";
+            let manifest = "def project, do: [apps_path: \"apps\"]\ndefp deps do\n  [\n    {:makeup, \"~> 1.0\"}\n  ]\nend\n";
             let lock = mix_lock(&[entry("makeup", "makeup", "1.1.0", "hexpm")]);
             std::fs::write(root.join("mix.exs"), manifest)?;
             std::fs::write(root.join("mix.lock"), &lock)?;
