@@ -238,10 +238,7 @@ impl Landing<'_> {
         }
         if let Some(file) = launcher_rc_files(&project.root, &self.context.environment)
             .into_iter()
-            .find(|file| {
-                std::fs::read_to_string(file)
-                    .is_ok_and(|text| text.contains("yarn-path") || text.contains("yarnPath"))
-            })
+            .find(|file| std::fs::read(file).is_ok_and(|rc| may_redirect(&rc)))
         {
             return Ok(unknown(&format!(
                 "{file} may send Yarn to a launcher of its own, which may be no Yarn Classic"
@@ -527,6 +524,13 @@ fn complaints(stderr: &str) -> Vec<String> {
             }
         })
         .collect()
+}
+
+/// Whether the rc file `rc` may set Yarn Classic's launcher's `yarn-path` (or `yarnPath`): it names
+/// the setting, or holds an escape, which could spell it, read as Yarn reads it, lossily as UTF-8.
+fn may_redirect(rc: &[u8]) -> bool {
+    let text = String::from_utf8_lossy(rc);
+    text.contains("yarn-path") || text.contains("yarnPath") || text.contains('\\')
 }
 
 /// Every rc file Yarn Classic's launcher reads a `yarn-path` (or `yarnPath`) from when it starts in

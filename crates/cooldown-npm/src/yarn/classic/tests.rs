@@ -4,7 +4,7 @@
 //! The fake runs confined as Yarn does, so it records into Yarn's default cache folder, the one
 //! place outside the copy a landing lets it write.
 
-use super::{Landing, complaints, entries, selectors, yarn_cache};
+use super::{Landing, complaints, entries, may_redirect, selectors, yarn_cache};
 use crate::apply::landing::{CandidateLanding, CandidateRunner as _};
 use crate::lock::{NodeLock as _, WorkspaceDialect, WorkspaceManifests, Yarn};
 use crate::manifest::workspaces::YarnEnvironment;
@@ -695,4 +695,20 @@ fn entries_ignore_what_yarn_rewrites_on_its_own() {
     let written = "# yarn lockfile v1\n\n\nms@^2.0.0:\n  version \"2.1.3\"\n";
     let checked_out = "\u{feff}# yarn lockfile v1\r\n# yarn v1.22.0\r\n\r\nms@^2.0.0:\r\n  # pinned\r\n  version \"2.1.3\"\r\n";
     assert_eq!(entries(written), entries(checked_out));
+}
+
+/// An rc file may send Yarn to a launcher when it names the setting in either spelling, in a file
+/// that is no UTF-8, or through an escape that could spell it; one that sets something else may
+/// not.
+#[test]
+fn an_rc_file_may_redirect_by_any_spelling_of_yarn_path() {
+    for rc in [
+        &b"yarn-path \"./launcher.js\"\n"[..],
+        b"yarnPath: ./launcher.js\n",
+        b"# Caf\xe9\nyarn-path \"./launcher.js\"\n",
+        b"\"yarn\\u002dpath\" \"./launcher.js\"\n",
+    ] {
+        assert!(may_redirect(rc), "{}", String::from_utf8_lossy(rc));
+    }
+    assert!(!may_redirect(b"registry \"https://registry.npmjs.org\"\n"));
 }
