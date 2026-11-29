@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- **Hex `outdated`, `upgrade` and `fix` honour the requirements `mix.exs` declares.** A
+  `~> 1.1.0` dependency moves to the newest matured 1.1.x instead of being planned past its range
+  and held, an exact `"1.2.3"` reads as `pinned`, and a transitive its parent pins exactly moves
+  together with that parent in one `fix` instead of reading as permanently held.
 - **Maven and Gradle read every version of an artifact from Central's search, not only the newest
   200, and retry an empty search reply instead of failing the run.** A version's own publish time
   is looked up on its own. These lookups use new URLs, so run once online before relying on

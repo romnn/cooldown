@@ -4,6 +4,7 @@
 
 pub mod lock;
 pub mod registry;
+mod requirement;
 pub mod tool;
 pub mod version;
 

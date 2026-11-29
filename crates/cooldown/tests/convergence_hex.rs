@@ -576,11 +576,11 @@ fn a_companion_move_in_the_same_batch_lands_with_its_target() {
     assert_mix_accepts_the_lock(&fixture);
 }
 
-/// A target the project's own requirement excludes is held on its own, while the target beside it
-/// still lands: `mix.exs` keeps `makeup` on 1.1, below the 1.2.1 cooldown plans for it, since
-/// cooldown does not read `mix.exs` bounds yet (#210).
+/// A direct requirement bounds the target: `mix.exs` keeps `makeup` on 1.1, so it upgrades to the
+/// newest matured 1.1.x, 1.1.2, rather than to the 1.2.1 above the bound, beside the target the
+/// other move lands (#210).
 #[test]
-fn a_direct_requirement_conflict_is_held_while_the_others_land() {
+fn a_direct_requirement_bounds_the_target() {
     skip_if_missing!("mix");
     let fixture = fixture_with(&[r#"{:makeup, "~> 1.1.0"}"#.to_owned()], SEED_OLD);
 
@@ -589,18 +589,14 @@ fn a_direct_requirement_conflict_is_held_while_the_others_land() {
     assert!(upgrade.ok(), "{upgrade:#?}");
     assert_eq!(
         upgrade.applied_names(),
-        BTreeSet::from(["nimble_parsec".to_owned()]),
+        BTreeSet::from(["makeup".to_owned(), "nimble_parsec".to_owned()]),
         "{upgrade:#?}"
-    );
-    assert!(
-        !upgrade.skipped_reasons_for("makeup").is_empty(),
-        "makeup must be reported held\n{upgrade:#?}"
     );
     let lock = fixture.read_bytes("mix.lock");
     assert_rows_landed_on_target(&upgrade, &lock);
     assert_eq!(
         mix_lock_pins(&lock).get("makeup").map(String::as_str),
-        Some("1.1.0")
+        Some("1.1.2")
     );
     assert_mix_accepts_the_lock(&fixture);
 }

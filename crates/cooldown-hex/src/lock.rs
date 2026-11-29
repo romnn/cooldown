@@ -8,7 +8,7 @@
 //! `mix.lock` does not record which deps are direct, so that split is recovered from the `deps`
 //! list in `mix.exs`.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap};
 
 /// The Hex release a `mix.lock` entry locks.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -44,10 +44,15 @@ pub fn parse(content: &str) -> BTreeMap<String, Option<HexPin>> {
     content.lines().filter_map(parse_entry).collect()
 }
 
+/// The app name and the tuple elements of one lock line `"app": {…},`.
+fn entry(line: &str) -> Option<(&str, Vec<&str>)> {
+    let (app, rest) = line.trim().strip_prefix('"')?.split_once("\":")?;
+    Some((app, tuple_elements(rest.trim_start())?))
+}
+
 /// Parses one lock line `"app": {…},` into its app name and the Hex release it locks.
 fn parse_entry(line: &str) -> Option<(String, Option<HexPin>)> {
-    let (app, rest) = line.trim().strip_prefix('"')?.split_once("\":")?;
-    let elements = tuple_elements(rest.trim_start())?;
+    let (app, elements) = entry(line)?;
     let hex = match elements.as_slice() {
         [":hex", package, version, rest @ ..] => Some(HexPin {
             package: package.trim_start_matches(':').to_owned(),
@@ -68,7 +73,28 @@ fn parse_entry(line: &str) -> Option<(String, Option<HexPin>)> {
 ///
 /// Commas inside a nested list, tuple or string do not separate elements.
 fn tuple_elements(text: &str) -> Option<Vec<&str>> {
-    let body = text.strip_prefix('{')?;
+    elements(text, '{', '}').map(|(elements, _)| elements)
+}
+
+/// The top-level elements, trimmed, of the tuple `text` is, with nothing after it.
+fn whole_tuple(text: &str) -> Option<Vec<&str>> {
+    elements(text, '{', '}').and_then(|(elements, rest)| rest.trim().is_empty().then_some(elements))
+}
+
+/// The top-level elements, trimmed, of the list that `text` opens with.
+fn list_elements(text: &str) -> Option<Vec<&str>> {
+    elements(text, '[', ']').map(|(elements, _)| elements)
+}
+
+/// The top-level elements, trimmed, of the list `text` is, with nothing after it.
+fn whole_list(text: &str) -> Option<Vec<&str>> {
+    elements(text, '[', ']').and_then(|(elements, rest)| rest.trim().is_empty().then_some(elements))
+}
+
+/// The top-level elements, trimmed, of the `open`…`close` collection that `text` opens with, and
+/// the text after it.
+fn elements(text: &str, open: char, close: char) -> Option<(Vec<&str>, &str)> {
+    let body = text.strip_prefix(open)?;
     let mut elements = Vec::new();
     let mut depth = 0_usize;
     let mut in_string = false;
@@ -87,9 +113,13 @@ fn tuple_elements(text: &str) -> Option<Vec<&str>> {
         match character {
             '"' => in_string = true,
             '{' | '[' => depth += 1,
-            '}' if depth == 0 => {
-                elements.push(body.get(start..index)?.trim());
-                return Some(elements);
+            character if character == close && depth == 0 => {
+                let last = body.get(start..index)?.trim();
+                // A trailing comma leaves no element after it.
+                if !last.is_empty() || elements.is_empty() {
+                    elements.push(last);
+                }
+                return Some((elements, body.get(index + close.len_utf8()..)?));
             }
             '}' | ']' => depth = depth.checked_sub(1)?,
             ',' if depth == 0 => {
@@ -107,90 +137,148 @@ fn unquote(element: &str) -> Option<&str> {
     element.strip_prefix('"')?.strip_suffix('"')
 }
 
-/// The graph ceiling for each dependency some *requirer* pins exactly in `mix.lock`. Every lock
-/// entry's tuple carries the requirer's dependency list `[{:dep, "requirement", [hex: :dep]}, …]`; a
-/// lone `== X` requirement caps that dep at `X` — the upgrade-direction mirror of a floor. Hex
-/// resolves one version per name, so a name-keyed map suffices. Ranges (`~> 1.0`, `>= 1`) and
-/// compound requirements (`>= 1 and < 2`) impose none and are skipped. Direct `mix.exs` pins are out
-/// of scope (a `pinned` concern).
-#[must_use]
-pub fn graph_ceilings(content: &str) -> HashMap<String, String> {
-    let mut ceilings = HashMap::new();
+/// One dependency edge of a `mix.lock` entry: the entry's release requires `dependency`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct LockEdge {
+    /// The app name of the entry that requires the dependency.
+    pub requirer: String,
+    /// The version the lock holds of the requirer.
+    pub requirer_version: String,
+    /// The app name of the required dependency.
+    pub dependency: String,
+    /// The requirement as the lock records it, such as `~> 1.0` or a bare `1.1.2`.
+    pub requirement: String,
+}
+
+/// Every dependency edge of the Hex entries of `mix.lock`.
+///
+/// Each Hex entry lists its release's requirements, `[{:dep, "requirement", [hex: :dep, …]}, …]`.
+pub(crate) fn lock_edges(content: &str) -> Vec<LockEdge> {
+    let mut edges = Vec::new();
     for line in content.lines() {
-        for pin in exact_dep_pins(line.trim()) {
-            ceilings.insert(pin.name.to_string(), pin.version.to_string());
-        }
-    }
-    ceilings
-}
-
-/// An exact (`== X`) dependency edge on a `mix.lock` line, borrowing from that line.
-struct ExactDepPin<'a> {
-    /// The dependency's name (the tuple's leading atom).
-    name: &'a str,
-    /// The version the requirer pins the dependency to.
-    version: &'a str,
-}
-
-/// Every exact (`== X`) dependency edge on a `mix.lock` line.
-/// A dependency tuple is `{:name, "requirement", …}`: an atom immediately followed by a quoted
-/// requirement.
-/// This distinguishes it from the entry's own opening tuple `{:hex, :name, "version", …}` (whose
-/// second element is another atom, not a quoted string), so that is never mistaken for a dependency
-/// edge.
-fn exact_dep_pins(line: &str) -> Vec<ExactDepPin<'_>> {
-    let mut pins = Vec::new();
-    for piece in line.split("{:").skip(1) {
-        let name_len = piece
-            .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
-            .unwrap_or(piece.len());
-        let name = &piece[..name_len];
-        if name.is_empty() {
-            continue;
-        }
-        let Some(after) = piece[name_len..].strip_prefix(", \"") else {
-            continue; // not a `{:name, "requirement"}` edge (e.g. the entry's `{:hex, :name,` open)
-        };
-        let Some(end) = after.find('"') else {
+        let Some((requirer, elements)) = entry(line) else {
             continue;
         };
-        if let Some(version) = exact_requirement(&after[..end]) {
-            pins.push(ExactDepPin { name, version });
+        let [":hex", _, requirer_version, _, _, dependencies, ..] = elements.as_slice() else {
+            continue;
+        };
+        let (Some(requirer_version), Some(dependencies)) =
+            (unquote(requirer_version), list_elements(dependencies))
+        else {
+            continue;
+        };
+        for dependency in dependencies {
+            let Some(parts) = tuple_elements(dependency) else {
+                continue;
+            };
+            let [name, requirement, ..] = parts.as_slice() else {
+                continue;
+            };
+            if let (Some(name), Some(requirement)) = (name.strip_prefix(':'), unquote(requirement))
+            {
+                edges.push(LockEdge {
+                    requirer: requirer.to_owned(),
+                    requirer_version: requirer_version.to_owned(),
+                    dependency: name.to_owned(),
+                    requirement: requirement.to_owned(),
+                });
+            }
         }
     }
-    pins
+    edges
 }
 
-/// The version from a lone exact Hex requirement (`== X`), or `None` for a range (`~> 1.0`, `>= 1`),
-/// a compound requirement (`>= 1 and < 2`, `1 or 2`), or a wildcard.
-fn exact_requirement(requirement: &str) -> Option<&str> {
-    let requirement = requirement.trim();
-    if requirement.contains(" and ") || requirement.contains(" or ") || requirement.contains(',') {
-        return None;
-    }
-    let version = requirement.strip_prefix("==")?.trim();
-    (!version.is_empty() && !version.contains('*')).then_some(version)
+/// One dependency `mix.exs` declares.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct Declared {
+    /// The requirement, when the declaration spells it as a string literal.
+    pub requirement: Option<String>,
+    /// The declaration sets `override: true`, so Hex ignores every other requirement on the app.
+    pub overrides: bool,
 }
 
-/// Returns the set of dependency names declared directly in `mix.exs`, read from its `deps`
-/// function. Each dep is an Elixir tuple `{:name, ...}`, so the names are the atoms opening a tuple
-/// within the `deps do … end` block.
-#[must_use]
-pub fn parse_direct(manifest: &str) -> HashSet<String> {
-    let mut out = HashSet::new();
+/// The dependencies `mix.exs` declares in its `deps` function.
+///
+/// Every `{:name, …}` tuple in the function names one, a comment none.
+/// The function's requirements and overrides are read only when it returns one literal list,
+/// since anything else, such as a list chosen by `Mix.env()`, may return other declarations than
+/// the ones written first; an app declared twice has no single requirement.
+pub(crate) fn direct_requirements(manifest: &str) -> HashMap<String, Declared> {
     let Some(block) = deps_block(manifest) else {
-        return out;
+        return HashMap::new();
     };
-    let mut rest = block;
-    while let Some(pos) = rest.find("{:") {
-        let ident: String = rest[pos + 2..]
-            .chars()
-            .take_while(|c| c.is_alphanumeric() || *c == '_')
+    let code = without_comments(block);
+    let names = declared_names(&code);
+    // The function's body follows its `deps do` line.
+    let body = code.split_once('\n').map_or("", |(_, body)| body).trim();
+    let Some(list) = whole_list(body) else {
+        return names
+            .into_iter()
+            .map(|name| (name, Declared::default()))
             .collect();
-        if !ident.is_empty() {
-            out.insert(ident);
+    };
+    let mut out: HashMap<String, Declared> = HashMap::new();
+    for declaration in list {
+        // A declaration piped or passed through a function call may come out with another
+        // requirement, so only a tuple and nothing else carries one.
+        let Some(parts) = whole_tuple(declaration) else {
+            continue;
+        };
+        let Some(app) = parts.first().and_then(|name| name.strip_prefix(':')) else {
+            continue;
+        };
+        let declared = Declared {
+            requirement: parts
+                .get(1)
+                .and_then(|requirement| unquote(requirement))
+                .map(str::to_owned),
+            overrides: parts.contains(&"override: true"),
+        };
+        out.entry(app.to_owned())
+            .and_modify(|seen| seen.requirement = None)
+            .or_insert(declared);
+    }
+    for name in names {
+        out.entry(name).or_default();
+    }
+    out
+}
+
+/// Every app a `{:name, …}` tuple in `code` names.
+fn declared_names(code: &str) -> Vec<String> {
+    code.split("{:")
+        .skip(1)
+        .map(|rest| {
+            rest.chars()
+                .take_while(|c| c.is_alphanumeric() || *c == '_')
+                .collect::<String>()
+        })
+        .filter(|name| !name.is_empty())
+        .collect()
+}
+
+/// `code` with every `#` comment removed, a `#` inside a string kept.
+fn without_comments(code: &str) -> String {
+    let mut out = String::with_capacity(code.len());
+    for line in code.lines() {
+        let mut in_string = false;
+        let mut escaped = false;
+        for character in line.chars() {
+            if in_string {
+                match character {
+                    _ if escaped => escaped = false,
+                    '\\' => escaped = true,
+                    '"' => in_string = false,
+                    _ => {}
+                }
+            } else if character == '#' {
+                break;
+            } else if character == '"' {
+                in_string = true;
+            }
+            out.push(character);
         }
-        rest = &rest[pos + 2..];
+        out.push('\n');
     }
     out
 }
@@ -268,32 +356,96 @@ mod tests {
         assert_eq!(hexpm, ["parsec", "plug"]);
     }
 
+    fn requirement(direct: &HashMap<String, Declared>, app: &str) -> Option<String> {
+        direct
+            .get(app)
+            .and_then(|declared| declared.requirement.clone())
+    }
+
     #[test]
     fn direct_reads_deps_function() {
-        let direct = parse_direct(MIX_EXS);
-        assert!(direct.contains("jason"));
-        assert!(direct.contains("plug"));
-        assert!(!direct.contains("mime")); // only inside the lock as a transitive
+        let direct = direct_requirements(MIX_EXS);
+        assert_eq!(requirement(&direct, "jason").as_deref(), Some("~> 1.4"));
+        assert_eq!(requirement(&direct, "plug").as_deref(), Some("~> 1.14"));
+        assert!(!direct.contains_key("mime")); // only inside the lock as a transitive
     }
 
+    /// A function returning one literal list gives each declaration's requirement and override:
+    /// a commented-out tuple is none, a multiline one is read whole, a non-literal requirement
+    /// is none, and an app declared twice has no single requirement.
     #[test]
-    fn graph_ceilings_records_only_exact_requirement_edges() {
-        // `app` pins `protobuf` exactly (`== 6.33.5`, a ceiling) and `mime` as a range; `plug` pins
-        // `cowboy` with a compound requirement — neither range names a ceiling.
-        let lock = "%{\n  \"app\": {:hex, :app, \"1.0.0\", \"h1\", [:mix], [{:protobuf, \"== 6.33.5\", [hex: :protobuf]}, {:mime, \"~> 1.0\", [hex: :mime]}], \"hexpm\", \"h2\"},\n  \"plug\": {:hex, :plug, \"1.14.0\", \"g\", [:mix], [{:cowboy, \">= 2.7 and < 3.0\", [hex: :cowboy]}], \"hexpm\", \"j\"},\n}\n";
-        let ceilings = graph_ceilings(lock);
-        assert_eq!(ceilings.get("protobuf").map(String::as_str), Some("6.33.5"));
-        assert_eq!(ceilings.get("mime"), None); // `~> 1.0` is a range
-        assert_eq!(ceilings.get("cowboy"), None); // compound requirement
-        assert_eq!(ceilings.len(), 1);
+    fn direct_requirements_read_the_literal_list_alone() {
+        let manifest = indoc! {r#"
+            defmodule Demo.MixProject do
+              use Mix.Project
+              def project do
+                [app: :demo, deps: deps()]
+              end
+              defp deps do
+                [
+                  {:makeup, "~> 1.0"},
+                  # {:makeup, "1.1.0"},
+                  {:jason,
+                   "1.4.1",
+                   only: :test},
+                  {:local, path: "../local"},
+                  {:child, "~> 1.1", override: true},
+                  {:twice, "~> 1.0"},
+                  {:twice, "~> 2.0", only: :dev}
+                ]
+              end
+            end
+        "#};
+        let direct = direct_requirements(manifest);
+        assert_eq!(requirement(&direct, "makeup").as_deref(), Some("~> 1.0"));
+        assert_eq!(requirement(&direct, "jason").as_deref(), Some("1.4.1"));
+        assert_eq!(requirement(&direct, "local"), None);
+        assert_eq!(requirement(&direct, "twice"), None);
+        assert!(direct["child"].overrides);
+        assert!(!direct["makeup"].overrides);
+        assert_eq!(direct.len(), 5);
     }
 
+    /// A function that does not return one literal list still names every app it declares, but
+    /// gives none a requirement, since the list it returns may hold other declarations.
     #[test]
-    fn exact_requirement_recognises_only_a_lone_double_equals() {
-        assert_eq!(exact_requirement("== 6.33.5"), Some("6.33.5"));
-        assert_eq!(exact_requirement("==6.33.5"), Some("6.33.5"));
-        assert_eq!(exact_requirement("~> 1.0"), None);
-        assert_eq!(exact_requirement(">= 1.0"), None);
-        assert_eq!(exact_requirement(">= 1.0 and < 2.0"), None);
+    fn a_computed_deps_list_names_its_apps_without_requirements() {
+        let manifest = indoc! {r#"
+            defmodule Demo.MixProject do
+              use Mix.Project
+              defp deps do
+                [{:a, "~> 1.0"}] ++ [{:b, "1.0.0"}]
+              end
+            end
+        "#};
+        let direct = direct_requirements(manifest);
+        assert_eq!(direct.len(), 2);
+        assert_eq!(requirement(&direct, "a"), None);
+        assert_eq!(requirement(&direct, "b"), None);
+    }
+
+    /// Every edge of a Hex entry names its requirer, the version the lock holds of it, and the
+    /// requirement as recorded.
+    #[test]
+    fn lock_edges_name_their_requirer() {
+        let lock = "%{\n  \"app\": {:hex, :app, \"1.0.0\", \"h1\", [:mix], [{:protobuf, \"== 6.33.5\", [hex: :protobuf]}, {:makeup, \"1.1.2\", [hex: :makeup, repo: \"hexpm\", optional: false]}], \"hexpm\", \"h2\"},\n  \"leaf\": {:hex, :leaf, \"0.1.0\", \"g\", [:mix], [], \"hexpm\", \"j\"},\n}\n";
+        let edges = lock_edges(lock);
+        assert_eq!(
+            edges,
+            [
+                LockEdge {
+                    requirer: "app".to_owned(),
+                    requirer_version: "1.0.0".to_owned(),
+                    dependency: "protobuf".to_owned(),
+                    requirement: "== 6.33.5".to_owned(),
+                },
+                LockEdge {
+                    requirer: "app".to_owned(),
+                    requirer_version: "1.0.0".to_owned(),
+                    dependency: "makeup".to_owned(),
+                    requirement: "1.1.2".to_owned(),
+                },
+            ]
+        );
     }
 }
