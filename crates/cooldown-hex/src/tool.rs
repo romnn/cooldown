@@ -303,7 +303,7 @@ const REFUSED: i32 = 3;
 /// every app cooldown read from `mix.lock`.
 /// It prints [`CHECK_CURRENT`] once Mix accepts the lock, and [`CHECK_STALE`] and exits with
 /// [`CHECK_STALE_STATUS`] on the lock writer's refusal of a lock that would change; it exits with
-/// [`REFUSED`] when it cannot judge: an Elixir too old for `--check-locked`, a project that names
+/// [`REFUSED`] when it cannot judge: an Elixir too old for `--check-locked`, no Hex, a project that names
 /// another lock, a lock Mix reads other entries from than cooldown did, a missing path
 /// dependency, or a dependency Mix would fetch or build outside the scratch directory.
 const CHECK_LOCK: &str = indoc! {r#"
@@ -320,6 +320,11 @@ const CHECK_LOCK: &str = indoc! {r#"
     unless Version.match?(System.version(), ">= 1.15.0") do
       unknown.("cooldown needs Elixir >= 1.15.0 to check mix.lock, " <>
                  "but runs Elixir #{System.version()}")
+    end
+
+    # Without Hex, Mix asks to install it rather than judge a Hex dependency.
+    unless Code.ensure_loaded?(Hex) do
+      unknown.("cooldown needs Hex to check mix.lock, but Hex is not installed")
     end
 
     # Mix installs tools such as Rebar into its home, so the check gets a home of its own.
