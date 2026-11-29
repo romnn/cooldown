@@ -20,7 +20,7 @@ suite runs cooldown's own `requirements.txt` reader and rewriter against PyPI, s
 lock to verify.
 
 **The tool versions the repository controls are pinned.** CI installs the mise-managed tools at the
-exact versions `mise.toml` pins, so a run does not depend on what a machine has installed. Cargo comes from the exact Rust pin ([0006](0006-exact-rust-toolchain.md)). Swift comes
+exact versions `mise.toml` pins. Cargo comes from the exact Rust pin ([0006](0006-exact-rust-toolchain.md)). Swift comes
 from the Linux and macOS runner images, and the Swift suite does not run on Windows, whose image
 has none. The `conda` executable has no mise backend, so CI does not install it, and the conda
 lock reader is covered by network-free unit tests; pixi, which shares the `cooldown-conda` crate,
