@@ -112,7 +112,24 @@ fn check_proves_deno_lock_current_without_writing_the_project() {
         "{check:#?}"
     );
     assert!(check.summary_checked() > 0, "{check:#?}");
+    assert!(check.ok(), "{check:#?}");
     assert_eq!(project_files(fixture.root()), before);
+}
+
+/// A dependency only a source file imports, which no configuration declares, is part of what Deno
+/// checks too: a code import the lock lacks is Deno's own stale verdict.
+#[test]
+fn check_reports_a_code_import_the_lock_lacks_as_stale() {
+    skip_if_missing!("deno");
+    let fixture = fixture(SEED_EARLY);
+    fixture.write(
+        "main.ts",
+        "import isNumber from \"npm:is-number@7.0.0\";\nconsole.log(isNumber(1));\n",
+    );
+
+    let check = fixture.cooldown_json(&["check", "--freeze", FREEZE]);
+
+    assert!(check.error_kinds().contains("stale_lock"), "{check:#?}");
 }
 
 /// A configuration the lock no longer satisfies is Deno's own stale verdict, which
