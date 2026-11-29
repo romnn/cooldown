@@ -4,7 +4,7 @@
 //! The fake runs confined as Yarn does, so it records into Yarn's default cache folder, the one
 //! place outside the copy a landing lets it write.
 
-use super::{Landing, selectors, yarn_cache};
+use super::{Landing, complaints, entries, may_redirect, selectors, yarn_cache};
 use crate::apply::landing::{CandidateLanding, CandidateRunner as _};
 use crate::lock::{NodeLock as _, WorkspaceDialect, WorkspaceManifests, Yarn};
 use crate::manifest::workspaces::YarnEnvironment;
@@ -296,7 +296,10 @@ async fn a_landing_seeds_the_selector_in_a_copy_and_writes_back_only_the_lock() 
         assert_eq!(ignore_scripts, "true", "{install}");
         assert!(temporary.starts_with(scratch.as_str()), "{install}");
         assert_eq!(cache, world.log, "{install}");
-        assert_eq!(args, "install --force --ignore-scripts --non-interactive");
+        assert_eq!(
+            args,
+            "install --force --ignore-scripts --non-interactive --json"
+        );
     }
     // The version probe ran in the copy too, and no Yarn ran in the project.
     let log = world.read("yarn.log")?;
@@ -664,4 +667,48 @@ fn the_cache_is_granted_only_outside_the_project() -> eyre::Result<()> {
     let holding = environment(home, Some(top.join("caches")));
     assert_eq!(yarn_cache(&holding, &held), None);
     Ok(())
+}
+
+/// Yarn's JSON reporter's warnings are no complaint, its errors are, by their first line, and so
+/// is any line that is no record of Yarn's.
+#[test]
+fn complaints_are_errors_and_stray_lines_never_warnings() {
+    let stderr = indoc! {r#"
+        {"type":"warning","data":"package.json: No license field"}
+        {"type":"error","data":"Error: https://registry.yarnpkg.com/is-odd: ECONNREFUSED\n    at stack"}
+
+        (node:1) Some stray line
+    "#};
+    assert_eq!(
+        complaints(stderr),
+        [
+            "Error: https://registry.yarnpkg.com/is-odd: ECONNREFUSED",
+            "(node:1) Some stray line"
+        ]
+    );
+}
+
+/// A lock's entries leave out what Yarn rewrites on its own: the byte-order mark, line endings,
+/// comments, indented ones included, and blank lines.
+#[test]
+fn entries_ignore_what_yarn_rewrites_on_its_own() {
+    let written = "# yarn lockfile v1\n\n\nms@^2.0.0:\n  version \"2.1.3\"\n";
+    let checked_out = "\u{feff}# yarn lockfile v1\r\n# yarn v1.22.0\r\n\r\nms@^2.0.0:\r\n  # pinned\r\n  version \"2.1.3\"\r\n";
+    assert_eq!(entries(written), entries(checked_out));
+}
+
+/// An rc file may send Yarn to a launcher when it names the setting in either spelling, in a file
+/// that is no UTF-8, or through an escape that could spell it; one that sets something else may
+/// not.
+#[test]
+fn an_rc_file_may_redirect_by_any_spelling_of_yarn_path() {
+    for rc in [
+        &b"yarn-path \"./launcher.js\"\n"[..],
+        b"yarnPath: ./launcher.js\n",
+        b"# \xff\nyarn-path \"./launcher.js\"\n",
+        b"\"yarn\\u002dpath\" \"./launcher.js\"\n",
+    ] {
+        assert!(may_redirect(rc), "{}", String::from_utf8_lossy(rc));
+    }
+    assert!(!may_redirect(b"registry \"https://registry.npmjs.org\"\n"));
 }

@@ -53,8 +53,9 @@ use crate::version::{RangeMatch, range_match};
 use async_trait::async_trait;
 use camino::{Utf8Path, Utf8PathBuf};
 use cooldown_core::{
-    Change, CoreError, Plan, Project, ProjectMutationFile, ProjectMutationJournal,
-    ProjectMutationState, Result, SkipReason, Skipped, ToolTermination, failure_detail,
+    Change, CoreError, LockStatus, LockVerifyReport, Plan, Project, ProjectMutationFile,
+    ProjectMutationJournal, ProjectMutationState, Result, SkipReason, Skipped, ToolTermination,
+    failure_detail,
 };
 
 /// The lockfile Yarn Classic reads and the landing writes back.
@@ -64,12 +65,14 @@ const LOCKFILE: &str = "yarn.lock";
 const MARKER: &str = "# cooldown: Yarn has not written this lock";
 
 /// The install both steps run: the lock written even when Yarn finds it current, no lifecycle
-/// script, and no prompt.
-const INSTALL: [&str; 4] = [
+/// script, no prompt, and every message a JSON record, whatever an rc file selects, so an error
+/// Yarn reports reads as one ([`complaints`]).
+const INSTALL: [&str; 5] = [
     "install",
     "--force",
     "--ignore-scripts",
     "--non-interactive",
+    "--json",
 ];
 
 /// Why a landing holds every candidate before Yarn runs, or `None` when it lands them:
@@ -196,6 +199,106 @@ impl CandidateRunner for Landing<'_> {
 }
 
 impl Landing<'_> {
+    /// Whether `project`'s lock is current, as Yarn Classic decides it by writing the lock: an
+    /// install in a copy, run as a landing's installs are, that writes back the same entries
+    /// proves it current, and one that writes other entries proves it stale.
+    /// The entries are compared without the byte-order mark, line endings, comments, and blank
+    /// lines, which Yarn rewrites on its own, the version stamps it may add among them.
+    ///
+    /// `yarn install --frozen-lockfile` decides no such thing: it accepts a lock that still records
+    /// a dependency the manifests dropped, or a workspace member's old range.
+    /// Yarn Classic fetches every package it installs, so under `offline` the lock is unknown, as it
+    /// is wherever a landing is declined ([`declined`]), the project may run another Yarn than
+    /// Yarn Classic, or Yarn reaches no lock or reports an error.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreError::LockUnreadable`] when the lock cannot be read, and the errors of
+    /// copying the project, such as a filesystem error.
+    pub(super) async fn lock_current(
+        &self,
+        project: &Project,
+        offline: bool,
+    ) -> Result<LockVerifyReport> {
+        let unknown = |reason: &str| LockVerifyReport {
+            status: LockStatus::Unknown,
+            detail: format!("{LOCKFILE} currency cannot be verified: {reason}"),
+        };
+        if let Some(reason) = &self.declined {
+            return Ok(unknown(reason));
+        }
+        if offline {
+            return Ok(unknown(
+                "Yarn Classic fetches every package to write the lock, which `--offline` rules out",
+            ));
+        }
+        // A Berry release the manifest declares, or a launcher an rc file names, would run instead.
+        if let Err(refusal) = executable::ensure_classic_declared(&project.root) {
+            return Ok(unknown(&refusal.to_string()));
+        }
+        if let Some(file) = launcher_rc_files(&project.root, &self.context.environment)
+            .into_iter()
+            .find(|file| std::fs::read(file).is_ok_and(|rc| may_redirect(&rc)))
+        {
+            return Ok(unknown(&format!(
+                "{file} may send Yarn to a launcher of its own, which may be no Yarn Classic"
+            )));
+        }
+        let path = project.root.join(LOCKFILE);
+        let lock = std::fs::read_to_string(&path)
+            .map_err(|err| CoreError::LockUnreadable(format!("{path}: {err}")))?;
+        let copy = match verify::resolve_copy(project, &lock, &self.context)? {
+            Copied::Ready(copy) => copy,
+            Copied::Declined(reason) => return Ok(unknown(&reason)),
+        };
+        let written = match self.classic_install(&copy, &lock).await {
+            Ok(written) => written,
+            Err(
+                CoreError::Tool { stderr: reason, .. }
+                | CoreError::UnacceptableResolve(reason)
+                | CoreError::System(reason),
+            ) => return Ok(unknown(&reason)),
+            Err(other) => return Err(other),
+        };
+        // Yarn judged the project as it was when the copy was made.
+        if verify::live_digest(project, &self.context)?.as_ref() != Some(&copy.digest) {
+            return Ok(unknown("its inputs changed while Yarn checked it"));
+        }
+        Ok(if entries(&written) == entries(&lock) {
+            LockVerifyReport {
+                status: LockStatus::Current,
+                detail: format!("{LOCKFILE} is current"),
+            }
+        } else {
+            LockVerifyReport {
+                status: LockStatus::Stale,
+                detail: format!(
+                    "{LOCKFILE} is stale in {root}: Yarn Classic rewrites it from the manifests",
+                    root = project.root
+                ),
+            }
+        })
+    }
+
+    /// Runs [`Self::install`] on `lock` in `copy` once the Yarn there proves to be Yarn Classic.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreError::System`] when the Yarn found is no Yarn Classic, and the errors of
+    /// [`Self::install`].
+    async fn classic_install(&self, copy: &ResolveCopy, lock: &str) -> Result<String> {
+        let version = self.yarn(copy, &["--version"]).await?;
+        let version = String::from_utf8_lossy(&version.stdout);
+        if !version.trim().starts_with("1.") {
+            return Err(executable::classic_lock_refused(&format!(
+                "`{yarn}` runs Yarn {version}",
+                yarn = self.driver.program(),
+                version = version.trim()
+            )));
+        }
+        self.install(copy, lock).await
+    }
+
     /// Lands `change` in a copy of `project` and publishes the copy's lock through `owned`.
     ///
     /// # Errors
@@ -240,19 +343,10 @@ impl Landing<'_> {
                 )));
             }
         };
-        let version = self.yarn(&copy, &["--version"]).await?;
-        if !version.trim().starts_with("1.") {
-            return Err(executable::classic_lock_refused(&format!(
-                "`{yarn}` runs Yarn {version}",
-                yarn = self.driver.program(),
-                version = version.trim()
-            )));
-        }
-
         // Pinned install, which records the target's entry
         let manifests = Manifests::take(&copy.copy_root)?;
         pin_in_copy(&copy.copy_root, change)?;
-        let pinned_lock = self.install(&copy, &started).await?;
+        let pinned_lock = self.classic_install(&copy, &started).await?;
         let pinned = format!("{name}@{to}");
         let entry = classic_seed::entry(&pinned_lock, &pinned).ok_or_else(|| {
             CoreError::UnacceptableResolve(format!("Yarn recorded no entry for {pinned}"))
@@ -293,7 +387,7 @@ impl Landing<'_> {
     /// # Errors
     ///
     /// Returns [`CoreError::Tool`] when the install fails, and [`CoreError::UnacceptableResolve`]
-    /// when it exits without writing the lock.
+    /// when it reports an error or exits without writing the lock.
     async fn install(&self, copy: &ResolveCopy, lock: &str) -> Result<String> {
         let path = copy.copy_root.join(LOCKFILE);
         // Yarn reads a byte-order mark only at the very start.
@@ -302,7 +396,17 @@ impl Landing<'_> {
             None => ("", lock),
         };
         write(&path, format!("{mark}{MARKER}\n{body}").as_bytes())?;
-        self.yarn(copy, &INSTALL).await?;
+        let output = self.yarn(copy, &INSTALL).await?;
+        // Yarn can report an error, such as a package it failed to fetch, and still exit 0 with
+        // the entry it could not complete written back as it was.
+        let reported = complaints(&String::from_utf8_lossy(&output.stderr));
+        if !reported.is_empty() {
+            return Err(CoreError::UnacceptableResolve(format!(
+                "Yarn reported {reported} and exited as if it had succeeded, so its {LOCKFILE} is \
+                 not trusted",
+                reported = verify::relabel(&reported.join("; "), &copy.copy_root)
+            )));
+        }
         match std::fs::read_to_string(&path) {
             Ok(written) if !written.contains(MARKER) => Ok(written),
             _ => Err(CoreError::UnacceptableResolve(format!(
@@ -315,15 +419,14 @@ impl Landing<'_> {
     /// Runs the admitted Yarn Classic itself with `args` in `copy`, whatever a `yarn-path` names,
     /// with lifecycle scripts off for every install it starts, its temporary files in the scratch
     /// directory, its cache in the landing's cache folder or the scratch directory, and its writes
-    /// confined to those and the devices Node opens ([`confine`]), and returns its standard
-    /// output.
+    /// confined to those and the devices Node opens ([`confine`]), and returns its output.
     ///
     /// # Errors
     ///
     /// Returns [`CoreError::Tool`] with Yarn's output, its paths relative to the project, when
     /// Yarn fails, [`CoreError::ToolSpawn`] when it cannot be spawned, and
     /// [`CoreError::System`] when its writes cannot be confined.
-    async fn yarn(&self, copy: &ResolveCopy, args: &[&str]) -> Result<String> {
+    async fn yarn(&self, copy: &ResolveCopy, args: &[&str]) -> Result<std::process::Output> {
         let scratch = copy.scratch();
         let temporary = scratch.join("tmp");
         std::fs::create_dir_all(&temporary)?;
@@ -346,6 +449,12 @@ impl Landing<'_> {
                 name: "TMPDIR",
                 value: temporary.into_string().into(),
             },
+            // Node's own warnings would be the only lines on standard error that are no JSON
+            // record of Yarn's.
+            EnvOverride {
+                name: "NODE_NO_WARNINGS",
+                value: "1".into(),
+            },
         ];
         let cache = self.cache.clone().unwrap_or_else(|| scratch.join("cache"));
         writable.push(&cache);
@@ -362,14 +471,96 @@ impl Landing<'_> {
         })
         .await?;
         if !output.status.success() {
+            let reported = complaints(&String::from_utf8_lossy(&output.stderr));
+            let detail = if reported.is_empty() {
+                failure_detail(&output)
+            } else {
+                reported.join("; ")
+            };
             return Err(CoreError::Tool {
                 tool: program.to_string(),
                 termination: ToolTermination::from_exit_status(output.status),
-                stderr: verify::relabel(&failure_detail(&output), &copy.copy_root),
+                stderr: verify::relabel(&detail, &copy.copy_root),
             });
         }
-        Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+        Ok(output)
     }
+}
+
+/// The entries of a Classic `lock`: its lines without the byte-order mark, line endings,
+/// comments, and blank lines.
+fn entries(lock: &str) -> Vec<&str> {
+    lock.trim_start_matches('\u{feff}')
+        .lines()
+        .filter(|line| {
+            let line = line.trim();
+            !line.is_empty() && !line.starts_with('#')
+        })
+        .collect()
+}
+
+/// What Yarn's JSON reporter wrote to `stderr` other than warnings: the first line of each error
+/// it reported, and every line that is no record of Yarn's at all.
+fn complaints(stderr: &str) -> Vec<String> {
+    stderr
+        .lines()
+        .filter(|line| !line.trim().is_empty())
+        .filter_map(|line| {
+            let record = serde_json::from_str::<serde_json::Value>(line).ok();
+            match record
+                .as_ref()
+                .and_then(|record| record.get("type")?.as_str())
+            {
+                Some("warning") => None,
+                Some("error") => Some(
+                    record
+                        .as_ref()
+                        .and_then(|record| record.get("data")?.as_str())
+                        .and_then(|data| data.lines().next())
+                        .unwrap_or(line)
+                        .to_owned(),
+                ),
+                _ => Some(line.to_owned()),
+            }
+        })
+        .collect()
+}
+
+/// Whether the rc file `rc` may set Yarn Classic's launcher's `yarn-path` (or `yarnPath`): it names
+/// the setting, or holds an escape, which could spell it, read as Yarn reads it, lossily as UTF-8.
+fn may_redirect(rc: &[u8]) -> bool {
+    let text = String::from_utf8_lossy(rc);
+    text.contains("yarn-path") || text.contains("yarnPath") || text.contains('\\')
+}
+
+/// Every rc file Yarn Classic's launcher reads a `yarn-path` (or `yarnPath`) from when it starts in
+/// `root`, as Yarn 1.22.22 lists them: `/etc`, the user's configuration directories and home, and
+/// `root` and every directory above it, each `.yarnrc` with its `.yarnrc.yml`.
+///
+/// `YARN_CONFIG`, the one further file, declines the check before ([`declined`]).
+fn launcher_rc_files(root: &Utf8Path, environment: &YarnEnvironment) -> Vec<Utf8PathBuf> {
+    let mut files = vec![
+        Utf8PathBuf::from("/etc/yarn/config"),
+        Utf8PathBuf::from("/etc/yarnrc"),
+    ];
+    if let Some(config) = std::env::var_os("XDG_CONFIG_HOME")
+        .and_then(|config| Utf8PathBuf::from_path_buf(config.into()).ok())
+    {
+        files.push(config.join("yarn"));
+    }
+    if let Some(home) = &environment.home {
+        let config = home.join(".config").join("yarn");
+        files.extend([
+            config.join("config"),
+            config,
+            home.join(".yarn").join("config"),
+        ]);
+    }
+    let rc_directories = environment.home.iter().map(Utf8PathBuf::as_path);
+    for directory in rc_directories.chain(root.ancestors()) {
+        files.extend([directory.join(".yarnrc"), directory.join(".yarnrc.yml")]);
+    }
+    files
 }
 
 /// Yarn Classic's default cache folder on Linux, `$XDG_CACHE_HOME/yarn` or `~/.cache/yarn`,

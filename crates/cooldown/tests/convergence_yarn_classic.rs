@@ -7,7 +7,7 @@
 //! `upgrade` or `fix` lands every planned change exactly on cooldown's target, writes nothing but
 //! the lock, moves nothing it did not report, leaves a lock Yarn's own frozen install accepts, and
 //! converges, while its `--dry-run` disposes of every row as the real run does.
-//! `check` asks Yarn for no verdict on a Classic lock, so it fails closed.
+//! `check` proves a Classic lock current or stale by letting Yarn Classic write it in a copy.
 //! Only Linux confines the writes of the Yarn a landing runs, so elsewhere every landing test
 //! asserts instead that cooldown holds its rows and leaves the lock ([`declined_off_linux`]).
 //!
@@ -463,29 +463,111 @@ fn installed_version(
     }
 }
 
-/// `check` cannot evaluate a Yarn Classic project yet: the adapter asks Yarn for no verdict on a
-/// Classic lock, so it fails closed with `lock_unknown` alone, checks nothing, and leaves every
-/// file as it was, although Yarn itself just wrote the lock.
-///
-/// This pins today's behavior; it flips once Yarn's own frozen install backs `check`.
+/// Off Linux, where cooldown confines no Yarn Classic install and so asks Yarn for no verdict,
+/// asserts that `check` failed closed with `lock_unknown` alone, saying why, and returns `true`,
+/// so a check test ends there; on Linux it returns `false`.
+fn unknown_off_linux(check: &Envelope) -> bool {
+    if cfg!(target_os = "linux") {
+        return false;
+    }
+    assert_eq!(
+        check.error_kinds(),
+        BTreeSet::from(["lock_unknown".to_owned()]),
+        "{check:#?}"
+    );
+    true
+}
+
+/// `check` proves a lock Yarn Classic wrote current: an install in a copy writes it back byte for
+/// byte, and the project stays as it was.
 #[test]
-fn check_fails_closed_on_an_unverifiable_classic_lock() -> eyre::Result<()> {
+fn check_proves_a_classic_lock_current() -> eyre::Result<()> {
     skip_if_missing!(YARN_CLASSIC, Ok(()));
     let fixture = locked(&[("package.json", &chalk_project("^4.0.0"))])?;
     let before = project_files(fixture.root());
 
     let check = cooldown(&fixture, &["check", "--freeze", FREEZE])?;
 
-    assert!(!check.ok(), "{check:#?}");
+    assert_eq!(
+        changed(&before, &project_files(fixture.root())),
+        Vec::<String>::new()
+    );
+    if unknown_off_linux(&check) {
+        return Ok(());
+    }
+    // The locked `chalk` is younger than the freeze, a violation, so only the lock's verdict is
+    // asserted.
+    assert_eq!(check.error_kinds(), BTreeSet::new(), "{check:#?}");
+    assert!(check.summary_checked() > 0, "{check:#?}");
+    Ok(())
+}
+
+/// A lock that still records a dependency the manifest dropped is stale, as Yarn Classic rewrites
+/// it, although `yarn install --frozen-lockfile` accepts it; `--allow-stale-lock` waives it.
+#[test]
+fn check_reports_a_lock_the_manifest_dropped_a_dependency_from_as_stale() -> eyre::Result<()> {
+    skip_if_missing!(YARN_CLASSIC, Ok(()));
+    let fixture = locked(&[("package.json", &chalk_project("^4.0.0"))])?;
+    fixture.write(
+        "package.json",
+        &chalk_project("^4.0.0").replace(
+            r#""dependencies": { "chalk": "^4.0.0" }"#,
+            r#""dependencies": {}"#,
+        ),
+    );
+    let before = project_files(fixture.root());
+
+    let check = cooldown(&fixture, &["check", "--freeze", FREEZE])?;
+    let waived = cooldown(
+        &fixture,
+        &["check", "--freeze", FREEZE, "--allow-stale-lock"],
+    )?;
+
+    assert_eq!(
+        changed(&before, &project_files(fixture.root())),
+        Vec::<String>::new()
+    );
+    if unknown_off_linux(&check) {
+        return Ok(());
+    }
+    assert!(check.error_kinds().contains("stale_lock"), "{check:#?}");
+    assert!(waived.warning_kinds().contains("stale_lock"), "{waived:#?}");
+    assert!(!waived.error_kinds().contains("stale_lock"), "{waived:#?}");
+    Ok(())
+}
+
+/// A current lock checked out with CRLF line endings is still current: Yarn rewrites it with LF,
+/// but writes the same entries back.
+#[test]
+fn check_proves_a_crlf_classic_lock_current() -> eyre::Result<()> {
+    skip_if_missing!(YARN_CLASSIC, Ok(()));
+    let fixture = locked(&[("package.json", &chalk_project("^4.0.0"))])?;
+    let lock = String::from_utf8(fixture.read_bytes("yarn.lock"))?;
+    fixture.write("yarn.lock", &lock.replace('\n', "\r\n"));
+
+    let check = cooldown(&fixture, &["check", "--freeze", FREEZE])?;
+
+    if unknown_off_linux(&check) {
+        return Ok(());
+    }
+    assert_eq!(check.error_kinds(), BTreeSet::new(), "{check:#?}");
+    Ok(())
+}
+
+/// A `.yarnrc` that sends Yarn to a launcher of the project's may run another Yarn than Yarn
+/// Classic, which cooldown does not run, so the lock is `lock_unknown`.
+#[test]
+fn check_leaves_a_lock_a_yarn_path_redirects_unknown() -> eyre::Result<()> {
+    skip_if_missing!(YARN_CLASSIC, Ok(()));
+    let fixture = locked(&[("package.json", &chalk_project("^4.0.0"))])?;
+    fixture.write(".yarnrc", "yarn-path \"./launcher.js\"\n");
+
+    let check = cooldown(&fixture, &["check", "--freeze", FREEZE])?;
+
     assert_eq!(
         check.error_kinds(),
         BTreeSet::from(["lock_unknown".to_owned()]),
         "{check:#?}"
-    );
-    assert_eq!(check.summary_checked(), 0, "{check:#?}");
-    assert_eq!(
-        changed(&before, &project_files(fixture.root())),
-        Vec::<String>::new()
     );
     Ok(())
 }
