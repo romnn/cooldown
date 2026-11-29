@@ -418,8 +418,11 @@ pub enum Event<'a> {
     Invocation {
         /// The original argument vector.
         arguments: &'a [String],
-        /// Process-boundary configuration and cooldown environment overrides.
+        /// Process-boundary configuration such as `PATH` and `HOME`.
         environment: &'a [EnvironmentOverride],
+        /// Every `COOLDOWN_*` variable set, by length and digest, since a variable under the
+        /// prefix can hold a secret of its own, such as a CI's `COOLDOWN_DEPLOY_TOKEN`.
+        settings: &'a [AmbientVariable],
         /// The absolute project selection, including an explicit directory option.
         selected_directory: &'a str,
     },

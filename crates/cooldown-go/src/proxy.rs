@@ -93,7 +93,11 @@ impl GoProxy {
                 Ok(resp) if resp.is_not_found() => {} // advance to the next proxy on 404/410
                 Ok(resp) if resp.is_success() => return Ok(Some(resp.body)),
                 Ok(resp) => {
-                    last_err = Some(CoreError::transient(format!("{url}: HTTP {}", resp.status)));
+                    let shown = cooldown_registry::shown_url(&url)?;
+                    last_err = Some(CoreError::transient(format!(
+                        "{shown}: HTTP {}",
+                        resp.status
+                    )));
                     if !base.fallback_on_errors {
                         break;
                     }

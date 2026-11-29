@@ -123,6 +123,36 @@ impl NodeCmd {
         .await
     }
 
+    /// [`Self::stdout`] with `overrides`, for a query whose output can hold a credential, such as
+    /// Yarn's configuration, whose registry URL can carry a password: the trace records the output
+    /// by its length and digest alone.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreError::ToolSpawn`] if the binary cannot be spawned, or [`CoreError::Tool`] if
+    /// it exits non-zero, naming nothing it printed.
+    pub(crate) async fn confidential_stdout(
+        &self,
+        dir: &Utf8Path,
+        args: &[String],
+        overrides: &[EnvOverride],
+    ) -> Result<String> {
+        let mut command = self.command(dir, args, overrides);
+        let output = cooldown_adapter_util::confidential_output(&mut command, &self.bin, || {
+            format!("{} {}", self.bin, args.join(" "))
+        })
+        .await?;
+        if output.status.success() {
+            Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+        } else {
+            Err(CoreError::Tool {
+                tool: self.bin.clone(),
+                termination: ToolTermination::from_exit_status(output.status),
+                stderr: "its output is withheld, since it can hold a credential".to_owned(),
+            })
+        }
+    }
+
     /// The command that runs the driver in `dir` with `args` and `overrides`, as
     /// [`output_overriding`](Self::output_overriding) runs it, for a caller that adjusts it before
     /// running it.

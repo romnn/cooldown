@@ -91,14 +91,11 @@ async fn config_get(driver: &NodeCmd, root: &Utf8Path, setting: &str) -> Option<
         value: OsString::from(value),
     });
     let args = ["config", "get", setting, "--json"].map(ToString::to_string);
-    let output = driver
-        .output_overriding(root, &args, &overrides)
+    // The registry Yarn prints can carry a password.
+    driver
+        .confidential_stdout(root, &args, &overrides)
         .await
-        .ok()?;
-    output
-        .status
-        .success()
-        .then(|| String::from_utf8_lossy(&output.stdout).into_owned())
+        .ok()
 }
 
 /// Real `yarn config get` output, as Yarn 4.18.1 (and, for [`NO_SCOPES`], Yarn 2.4.3 and 3.1.1)

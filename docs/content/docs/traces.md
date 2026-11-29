@@ -45,8 +45,10 @@ URLs, environment settings, local paths, and command output can contain credenti
 An evidence snapshot lists the environment variables an adapter reads as native configuration,
 such as `UV_INDEX_URL` or any `YARN_*` variable, by name and a `summary` of the value's length and
 SHA-256 (`null` when unset), never by value, since a value can hold a registry token or a password.
-Other records still can: a registry request records its URL, which may embed credentials from a
-setting such as `GOPROXY`.
+The `invocation` event records every `COOLDOWN_*` variable the same way, as `settings`. A
+registry request records its URL and cache key without user information, so a `GOPROXY` of
+`https://user:token@proxy.corp/` is recorded as `https://proxy.corp/`, and the output of Yarn's
+configuration queries, which print the registry URL, is recorded by length and digest.
 
 ## Reading a trace
 
@@ -69,7 +71,7 @@ pairs also have their own operation ID and duration.
 The first event is `run_started`; its record contains the actual UTC start `timestamp`, command,
 original working directory, cooldown version, and whether the trace is `compact` or `full`
 (`detail`). The following `invocation` event contains the
-arguments, environment overrides and selected directory, keeping the header small even for large
+arguments, environment overrides, cooldown's own settings and selected directory, keeping the header small even for large
 invocations. Read dates and identity from
 these fields rather than parsing filenames, whose format is only a browsing convenience. A completed recording ends with `run_finished`, including the exit
 code, interruption status, and any dispatch error. A missing terminal record means the recording is

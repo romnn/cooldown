@@ -179,10 +179,9 @@ pub fn read_entry(cache_dir: &Path, url: &str) -> Option<CacheEntry> {
     if entry.url == url {
         Some(entry)
     } else {
+        // Neither URL is named, since either can carry a registry credential.
         tracing::warn!(
             path = %path.display(),
-            requested_url = url,
-            cached_url = entry.url,
             "ignoring cache entry with mismatched URL provenance"
         );
         None
