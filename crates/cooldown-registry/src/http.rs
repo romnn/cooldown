@@ -259,7 +259,27 @@ impl SharedHttp {
     /// network failure has no stale cache to fall back on, or if the host keeps rate-limiting past
     /// the retry budget.
     pub async fn get(&self, url: &str, ttl: Duration) -> Result<HttpResponse, CoreError> {
-        let (response, _) = self.request(url, url, ttl, RequestKind::Get, false).await?;
+        let get = RequestKind::Get {
+            require_body: false,
+        };
+        let (response, _) = self.request(url, url, ttl, get, false).await?;
+        Ok(response)
+    }
+
+    /// Performs a `GET` of `url` as [`get`](Self::get) does, for a document whose body can never
+    /// be blank.
+    ///
+    /// A successful response with a blank body is a server fault, not an answer: it is retried
+    /// like a transport failure and never cached, and a blank copy already in the cache is never
+    /// served.
+    ///
+    /// # Errors
+    ///
+    /// Returns the errors of [`get`](Self::get), and [`CoreError::Transient`] when the retry
+    /// still yields a blank body and no usable cached copy remains.
+    pub async fn get_document(&self, url: &str, ttl: Duration) -> Result<HttpResponse, CoreError> {
+        let get = RequestKind::Get { require_body: true };
+        let (response, _) = self.request(url, url, ttl, get, false).await?;
         Ok(response)
     }
 
@@ -279,7 +299,10 @@ impl SharedHttp {
     ) -> Result<(HttpResponse, Option<DeferredBody>), CoreError> {
         let defer =
             cooldown_core::trace::Detail::current() == Some(cooldown_core::trace::Detail::Compact);
-        self.request(url, url, ttl, RequestKind::Get, defer).await
+        let get = RequestKind::Get {
+            require_body: false,
+        };
+        self.request(url, url, ttl, get, defer).await
     }
 
     /// Performs a `POST` of a JSON `body` to `url`, cached like [`get`](Self::get) under a key
@@ -374,6 +397,7 @@ impl SharedHttp {
             request
                 .body()
                 .is_none_or(|body| entry.request_body.as_deref() == Some(body))
+                && !(request.requires_body() && entry.body.trim().is_empty())
         });
 
         if self.inner.opts.offline {
@@ -487,7 +511,7 @@ impl SharedHttp {
         request: RequestKind<'_>,
     ) -> Result<Fetched, FetchError> {
         let mut outgoing = match request {
-            RequestKind::Get => self.inner.client.get(url),
+            RequestKind::Get { .. } => self.inner.client.get(url),
             RequestKind::PostJson { body } => self
                 .inner
                 .client
@@ -539,6 +563,11 @@ impl SharedHttp {
             None
         };
         let body = read_limited_body(response, url).await?;
+        if request.requires_body() && (200..300).contains(&status) && body.trim().is_empty() {
+            return Err(FetchError::Transient(format!(
+                "{url}: HTTP {status} with an empty body"
+            )));
+        }
         if (200..300).contains(&status) {
             let entry = CacheEntry {
                 url: cache_key.to_string(),
@@ -565,27 +594,37 @@ impl SharedHttp {
 
 #[derive(Clone, Copy)]
 enum RequestKind<'a> {
-    Get,
-    PostJson { body: &'a str },
+    /// A `GET`; `require_body` marks a document that is never blank (see
+    /// [`SharedHttp::get_document`]).
+    Get {
+        require_body: bool,
+    },
+    PostJson {
+        body: &'a str,
+    },
 }
 
 impl<'a> RequestKind<'a> {
     const fn body(self) -> Option<&'a str> {
         match self {
-            Self::Get => None,
+            Self::Get { .. } => None,
             Self::PostJson { body } => Some(body),
         }
     }
 
     const fn method(self) -> &'static str {
         match self {
-            Self::Get => "GET",
+            Self::Get { .. } => "GET",
             Self::PostJson { .. } => "POST",
         }
     }
 
     const fn uses_etag(self) -> bool {
-        matches!(self, Self::Get)
+        matches!(self, Self::Get { .. })
+    }
+
+    const fn requires_body(self) -> bool {
+        matches!(self, Self::Get { require_body: true })
     }
 }
 
@@ -844,6 +883,57 @@ mod tests {
             .expect("cache hit");
         assert!(hit.from_cache);
         assert_eq!(hit.body, "cached");
+    }
+
+    /// A blank success for a document is retried, never cached, and a blank copy already cached
+    /// is never served (#216: Maven Central's search sometimes answers 200 with no body).
+    #[tokio::test]
+    async fn a_blank_document_is_retried_and_never_cached() {
+        let (base, hits) = serve(
+            Duration::ZERO,
+            |hit, _| {
+                if hit == 0 { ok("") } else { ok("{}") }
+            },
+        )
+        .await;
+        let dir = tempfile::tempdir().expect("tempdir");
+        let url = format!("{base}/doc");
+        let mut blank = cache_entry(&url);
+        blank.body = "  ".to_string();
+        write_entry(dir.path(), &blank).expect("cache entry");
+        let http = SharedHttp::new(dir.path(), HttpOptions::default()).expect("shared http");
+
+        let response = http
+            .get_document(&url, Duration::from_hours(1))
+            .await
+            .expect("retried fetch");
+
+        assert_eq!(response.body, "{}");
+        assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 2);
+        let cached = read_entry(dir.path(), &url).expect("cached entry");
+        assert_eq!(cached.body, "{}");
+    }
+
+    /// A server that keeps answering a document with a blank body never replaces the good copy
+    /// already cached, which serves as the stale fallback instead.
+    #[tokio::test]
+    async fn a_persistently_blank_document_keeps_the_cached_copy() {
+        let (base, hits) = serve(Duration::ZERO, |_, _| ok("")).await;
+        let dir = tempfile::tempdir().expect("tempdir");
+        let url = format!("{base}/doc");
+        write_entry(dir.path(), &cache_entry(&url)).expect("cache entry");
+        let http = SharedHttp::new(dir.path(), HttpOptions::default()).expect("shared http");
+
+        let response = http
+            .get_document(&url, Duration::ZERO)
+            .await
+            .expect("stale fallback");
+
+        assert!(response.stale, "{response:?}");
+        assert_eq!(response.body, "cached");
+        assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 2);
+        let cached = read_entry(dir.path(), &url).expect("cached entry");
+        assert_eq!(cached.body, "cached");
     }
 
     /// Serves each request on a loopback port with the raw HTTP response `reply` builds, after
