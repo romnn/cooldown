@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- **`check` can now pass for Deno projects.** It proves `deno.lock` current with
+  `deno install --lockfile-only --frozen`, run with its cache outside the project, and reports a
+  lock the configuration outgrew as `stale_lock`, which `--allow-stale-lock` waives, instead of
+  `lock_unknown`.
 - **`check` can now pass for Swift projects.** It proves `Package.resolved` current with
   `swift package resolve --force-resolved-versions`, run with its checkouts and caches outside the
   package, and reports pins the manifest outgrew as `stale_lock`, which `--allow-stale-lock`

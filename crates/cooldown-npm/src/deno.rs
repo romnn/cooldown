@@ -8,19 +8,19 @@
 
 use crate::jsr::{JSR, JsrRegistry};
 use crate::lock::{NameVersion, split_name_version};
-use crate::nodecmd::NodeCmd;
+use crate::nodecmd::{EnvOverride, NodeCmd};
 use crate::registry::{NPM, NpmRegistry};
 use crate::tool::{build_releases, classify_quality};
 use crate::version;
 use async_trait::async_trait;
 use camino::{Utf8Path, Utf8PathBuf};
-use cooldown_adapter_util::verify_current_unknown;
+use cooldown_adapter_util::{canonical_path, outside_project, supervised_output};
 use cooldown_core::{
-    ApplyReport, CandidateScope, Capabilities, Change, DepScope, Dependency, FetchContext,
-    LockVerifyReport, NativePolicyLayer, PackageId, PackageRegistry, Plan, PreparedMutation,
-    Project, ProjectMarker, ProjectMutationFile, ProjectMutationJournal, Release, ReleaseFetcher,
-    ReleaseOrder, Result, SkipReason, Skipped, ToolId, ToolRead, ToolWrite, UpdateKind,
-    VerifyReport, Version,
+    ApplyReport, CandidateScope, Capabilities, Change, CoreError, DepScope, Dependency,
+    FetchContext, LockStatus, LockVerifyReport, NativePolicyLayer, PackageId, PackageRegistry,
+    Plan, PreparedMutation, Project, ProjectMarker, ProjectMutationFile, ProjectMutationJournal,
+    Release, ReleaseFetcher, ReleaseOrder, Result, SkipReason, Skipped, ToolId, ToolRead,
+    ToolWrite, UpdateKind, VerifyReport, Version, failure_detail,
 };
 use cooldown_registry::SharedHttp;
 use std::collections::hash_map::Entry;
@@ -311,6 +311,111 @@ fn pin_import(root: &Utf8Path, scheme: &str, name: &str, target: &str) -> Result
     Ok(())
 }
 
+/// `report` when `lock_path` still holds `lock`, the lock Deno judged, which cooldown evaluates
+/// or waives after this, or else the `unknown` report of a changed lock.
+fn judged(
+    lock_path: &Utf8Path,
+    lock: &[u8],
+    report: LockVerifyReport,
+    unknown: impl Fn(String) -> LockVerifyReport,
+) -> LockVerifyReport {
+    if std::fs::read(lock_path).ok().as_deref() == Some(lock) {
+        report
+    } else {
+        unknown("deno.lock changed while Deno checked it".to_owned())
+    }
+}
+
+/// Why Deno's check of the project at `root` could not stand for its `deno.lock`, or could write
+/// into it, or `None` when it can.
+fn unjudgeable(root: &Utf8Path) -> Option<String> {
+    // Deno joins a Deno or npm workspace above the project into one, whose lock and settings it
+    // then uses instead.
+    let npm_workspace = |dir: &Utf8Path| {
+        std::fs::read_to_string(dir.join("package.json"))
+            .ok()
+            .and_then(|content| serde_json::from_str::<serde_json::Value>(&content).ok())
+            .is_some_and(|package| package.get("workspaces").is_some())
+    };
+    if let Some(parent) = root.ancestors().skip(1).find(|dir| {
+        npm_workspace(dir)
+            || ["deno.json", "deno.jsonc"]
+                .iter()
+                .any(|manifest| dir.join(manifest).is_file())
+    }) {
+        return Some(format!(
+            "{parent} holds a workspace configuration, which Deno may judge the project under"
+        ));
+    }
+    for manifest in ["deno.json", "deno.jsonc"] {
+        let Ok(content) = std::fs::read_to_string(root.join(manifest)) else {
+            continue;
+        };
+        let Ok(config) = serde_json::from_str::<serde_json::Value>(&content) else {
+            return Some(format!(
+                "cooldown cannot read {manifest}, which may hold comments"
+            ));
+        };
+        // A `lock` setting can name another lock or turn locking off.
+        if config
+            .get("lock")
+            .is_some_and(|lock| lock != &serde_json::Value::Bool(true))
+        {
+            return Some(format!(
+                "{manifest} sets `lock`, which may point Deno at another lock"
+            ));
+        }
+        // Deno writes the remote modules of a vendoring project into its `vendor/` directory.
+        if config.get("vendor").and_then(serde_json::Value::as_bool) == Some(true) {
+            return Some(
+                "the project vendors its dependencies, which Deno would write into it".to_owned(),
+            );
+        }
+    }
+    None
+}
+
+/// The extensions of the source files Deno can import from.
+const SOURCE_EXTENSIONS: [&str; 8] = ["ts", "tsx", "mts", "cts", "js", "jsx", "mjs", "cjs"];
+
+/// More entrypoints than one command line can carry on every platform.
+const MAX_SOURCES: usize = 400;
+
+/// Every source file of the project at `root`, relative to it, outside installed or vendored
+/// trees and hidden directories, or `None` when they are too many to pass Deno, cannot be read, or
+/// sit below a configuration of their own while the root has none.
+fn sources(root: &Utf8Path) -> Option<Vec<String>> {
+    let skipped = |dir: &Utf8Path| {
+        dir.file_name()
+            .is_some_and(|name| name.starts_with('.') || ["node_modules", "vendor"].contains(&name))
+    };
+    let files = cooldown_adapter_util::tree::files_below(root, &skipped).ok()?;
+    // Without a root configuration to name, Deno would take the nearest one to an entrypoint, a
+    // `package.json` included.
+    let configured = ["deno.json", "deno.jsonc"]
+        .iter()
+        .any(|manifest| root.join(manifest).is_file());
+    let nested = files.iter().any(|file| {
+        file.parent() != Some(root)
+            && file
+                .file_name()
+                .is_some_and(|name| ["deno.json", "deno.jsonc", "package.json"].contains(&name))
+    });
+    if nested && !configured {
+        return None;
+    }
+    let sources: Vec<String> = files
+        .iter()
+        .filter(|file| {
+            file.extension()
+                .is_some_and(|ext| SOURCE_EXTENSIONS.contains(&ext))
+        })
+        .filter_map(|file| file.strip_prefix(root).ok())
+        .map(cooldown_adapter_util::tree::slash_path)
+        .collect();
+    (sources.len() <= MAX_SOURCES).then_some(sources)
+}
+
 /// Every `deno.json`/`deno.jsonc` manifest path (relative to the project root) that could declare an
 /// import: the root's, plus each workspace member's. deno lists member directories in the root
 /// manifest's `workspace` array, and a member declares its own imports in its own manifest — so a
@@ -488,8 +593,105 @@ impl ToolRead for DenoTool {
         Ok(None)
     }
 
-    async fn verify_lock_current(&self, _project: &Project) -> Result<LockVerifyReport> {
-        Ok(verify_current_unknown("deno.lock"))
+    /// Deno proves its lock with `install --lockfile-only --frozen`, which fails rather than
+    /// rewrite a `deno.lock` that what it installs outgrew, run on the project in place with its
+    /// cache and temporary files in a scratch directory, so the project is never written: once for
+    /// the configuration's dependencies, and once for everything the project's sources import.
+    async fn verify_lock_current(&self, project: &Project) -> Result<LockVerifyReport> {
+        let unknown = |reason: String| LockVerifyReport {
+            status: LockStatus::Unknown,
+            detail: format!("deno.lock currency cannot be verified: {reason}"),
+        };
+        let root = canonical_path(&project.root)?;
+        let lock_path = root.join("deno.lock");
+        let lock = std::fs::read(&lock_path)
+            .map_err(|err| CoreError::LockUnreadable(format!("{lock_path}: {err}")))?;
+        // The check resolves into a cache of its own, which starts empty.
+        if self.npm.offline() {
+            return Ok(unknown(
+                "Deno checks the lock against its registries, which `--offline` rules out"
+                    .to_owned(),
+            ));
+        }
+        if let Some(reason) = unjudgeable(&root) {
+            return Ok(unknown(reason));
+        }
+        let Some(sources) = sources(&root) else {
+            return Ok(unknown(
+                "cooldown cannot hand Deno every source file of the project".to_owned(),
+            ));
+        };
+        let temp = Utf8PathBuf::from_path_buf(std::env::temp_dir()).map_err(|path| {
+            CoreError::PathEncoding(format!("{} is not valid UTF-8", path.display()))
+        })?;
+        let Some(temp) = outside_project(&root, &temp) else {
+            return Ok(unknown(format!(
+                "the temporary directory {temp} leads into the project"
+            )));
+        };
+        let scratch = tempfile::tempdir_in(&temp)?;
+        let scratch_path = scratch.path();
+        let overrides = [
+            ("DENO_DIR", scratch_path.join("deno").into_os_string()),
+            ("TMPDIR", scratch_path.into()),
+            ("TMP", scratch_path.into()),
+            ("TEMP", scratch_path.into()),
+            ("NO_COLOR", "1".into()),
+        ]
+        .map(|(name, value)| EnvOverride { name, value });
+        // The first run finds the configuration as Deno does. Deno looks for it from the first
+        // entrypoint on, so the second names the root's, which the guards above read.
+        let install = ["install", "--lockfile-only", "--frozen"]
+            .map(String::from)
+            .to_vec();
+        let mut runs = vec![install.clone()];
+        if !sources.is_empty() {
+            let mut run = install;
+            if let Some(config) = ["deno.json", "deno.jsonc"]
+                .into_iter()
+                .find(|manifest| root.join(manifest).is_file())
+            {
+                run.extend(["--config".to_owned(), config.to_owned()]);
+            }
+            run.push("--entrypoint".to_owned());
+            run.extend(sources);
+            runs.push(run);
+        }
+        for args in &runs {
+            let mut command = self.cmd.command(&root, args, &overrides);
+            // Neither diagnostic file the environment may ask for is written by a check.
+            command
+                .env_remove("DENO_AUDIT_PERMISSIONS")
+                .env_remove("SSLKEYLOGFILE");
+            let output = supervised_output(&mut command, self.cmd.program(), || {
+                format!("{} {}", self.cmd.program(), args.join(" "))
+            })
+            .await?;
+            let stale = output.status.code() == Some(1)
+                && String::from_utf8_lossy(&output.stderr)
+                    .lines()
+                    .any(|line| line.starts_with("error: The lockfile is out of date."));
+            let verdict = if stale {
+                LockVerifyReport {
+                    status: LockStatus::Stale,
+                    detail: format!(
+                        "deno.lock is stale in {}: Deno refuses it as out of date",
+                        project.root
+                    ),
+                }
+            } else if output.status.success() {
+                continue;
+            } else {
+                // Any other end, such as a registry out of reach, leaves the lock unjudged.
+                return Ok(unknown(failure_detail(&output)));
+            };
+            return Ok(judged(&lock_path, &lock, verdict, unknown));
+        }
+        let current = LockVerifyReport {
+            status: LockStatus::Current,
+            detail: "deno.lock is current".to_owned(),
+        };
+        Ok(judged(&lock_path, &lock, current, unknown))
     }
 }
 

@@ -37,7 +37,7 @@
 
 mod support;
 
-use support::{ChangeVersions, Fixture, changed_packages, deno_lock_pins};
+use support::{ChangeVersions, Fixture, changed_packages, deno_lock_pins, project_files};
 
 /// The absolute resolution cutoff. The npm registry's release history before this instant is
 /// immutable, so the matured-version set reproduces forever. `debug` 4.3.6 is the newest matured here.
@@ -96,21 +96,56 @@ fn jsonc_fixture(seed_cutoff: &str) -> Fixture {
     fixture
 }
 
+/// `check` proves a lock Deno wrote current with Deno's own `install --lockfile-only --frozen`,
+/// and writes nothing into the project.
 #[test]
-fn check_on_jsonc_only_project_reports_the_jsonc_manifest_path() {
+fn check_proves_deno_lock_current_without_writing_the_project() {
     skip_if_missing!("deno");
-    let fixture = jsonc_fixture(SEED_EARLY);
+    let fixture = fixture(SEED_EARLY);
+    let before = project_files(fixture.root());
 
     let check = fixture.cooldown_json(&["check", "--freeze", FREEZE]);
+
+    let kinds = check.error_kinds();
     assert!(
-        !check.ok(),
-        "Deno lock currency is unknown, so check must fail closed"
+        !kinds.contains("lock_unknown") && !kinds.contains("stale_lock"),
+        "{check:#?}"
     );
-    assert!(
-        check.error_kinds().contains("lock_unknown"),
-        "expected lock_unknown diagnostic, got {:?}",
-        check.error_kinds()
+    assert!(check.summary_checked() > 0, "{check:#?}");
+    assert!(check.ok(), "{check:#?}");
+    assert_eq!(project_files(fixture.root()), before);
+}
+
+/// A dependency only a source file imports, which no configuration declares, is part of what Deno
+/// checks too: a code import the lock lacks is Deno's own stale verdict.
+#[test]
+fn check_reports_a_code_import_the_lock_lacks_as_stale() {
+    skip_if_missing!("deno");
+    let fixture = fixture(SEED_EARLY);
+    fixture.write(
+        "main.ts",
+        "import isNumber from \"npm:is-number@7.0.0\";\nconsole.log(isNumber(1));\n",
     );
+
+    let check = fixture.cooldown_json(&["check", "--freeze", FREEZE]);
+
+    assert!(check.error_kinds().contains("stale_lock"), "{check:#?}");
+}
+
+/// A configuration the lock no longer satisfies is Deno's own stale verdict, which
+/// `--allow-stale-lock` waives, and on a `deno.jsonc`-only project its diagnostic points at
+/// `deno.jsonc`.
+#[test]
+fn check_reports_a_lock_a_jsonc_project_outgrew_as_stale() {
+    skip_if_missing!("deno");
+    let fixture = jsonc_fixture(SEED_EARLY);
+    fixture.write("deno.jsonc", &DENO_JSON.replace("^4.0.0", "^3.0.0"));
+    let before = project_files(fixture.root());
+
+    let check = fixture.cooldown_json(&["check", "--freeze", FREEZE]);
+    let waived = fixture.cooldown_json(&["check", "--freeze", FREEZE, "--allow-stale-lock"]);
+
+    assert!(check.error_kinds().contains("stale_lock"), "{check:#?}");
     assert!(
         check
             .error_paths()
@@ -119,6 +154,9 @@ fn check_on_jsonc_only_project_reports_the_jsonc_manifest_path() {
         "jsonc-only project diagnostics must point at deno.jsonc, got {:?}",
         check.error_paths()
     );
+    assert!(waived.warning_kinds().contains("stale_lock"), "{waived:#?}");
+    assert!(!waived.error_kinds().contains("stale_lock"), "{waived:#?}");
+    assert_eq!(project_files(fixture.root()), before);
 }
 
 #[test]
@@ -136,11 +174,7 @@ fn upgrade_converges_to_a_fixed_point() {
             .cooldown(&["upgrade", "--freeze", FREEZE])
             .stderr_str()
     );
-    assert_eq!(
-        first.lock_status(),
-        Some("unknown"),
-        "deno applies and re-locks, but cooldown cannot prove deno.lock currency yet"
-    );
+    assert_eq!(first.lock_status(), Some("current"), "{first:#?}");
     assert!(
         first.summary_applied() >= 1,
         "first upgrade should apply the matured debug move, got {}",
@@ -269,11 +303,7 @@ fn fix_matures_too_fresh_deps_and_is_idempotent() {
         "fix should succeed: {}",
         fixture.cooldown(&["fix", "--freeze", FREEZE]).stderr_str()
     );
-    assert_eq!(
-        fixed.lock_status(),
-        Some("unknown"),
-        "deno fix re-locks, but cooldown cannot prove deno.lock currency yet"
-    );
+    assert_eq!(fixed.lock_status(), Some("current"), "{fixed:#?}");
     assert_eq!(fixed.summary_errors(), 0, "fix should not error");
     assert!(
         fixed.summary_applied() >= 1,
