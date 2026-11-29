@@ -18,8 +18,8 @@ const MANIFEST: &str = "package.json";
 const LOCKFILE: &str = "yarn.lock";
 
 /// The rc files Yarn Classic reads in the project, each directory above it, and the home
-/// directory.
-const CLASSIC_RC_FILES: [&str; 2] = [".yarnrc", ".npmrc"];
+/// directory: Yarn 1.22 reads a `.yarnrc.yml` beside each `.yarnrc` too.
+const CLASSIC_RC_FILES: [&str; 3] = [".yarnrc", ".yarnrc.yml", ".npmrc"];
 
 /// The environment file Yarn 4 injects by default.
 const ENVIRONMENT_FILE: &str = ".env.yarn";

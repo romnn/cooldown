@@ -218,16 +218,16 @@ async fn executable_version(driver: &NodeCmd, root: &Utf8Path) -> Result<semver:
 }
 
 /// A `yarnPath` setting and the `.yarnrc.yml` that sets it.
-pub(super) struct ConfiguredYarnPath {
+struct ConfiguredYarnPath {
     /// The setting as written.
-    pub(super) yarn_path: String,
+    yarn_path: String,
     /// The file, relative to the project root and `/`-separated (`.yarnrc.yml`, `../.yarnrc.yml`).
-    pub(super) rc_file: String,
+    rc_file: String,
 }
 
 /// The `yarnPath` the nearest `.yarnrc.yml` at or above `root` sets, which Yarn Berry and Yarn 1.22
 /// both follow, or `None` when none sets one or a file cannot be read.
-pub(super) fn configured_yarn_path(root: &Utf8Path) -> Option<ConfiguredYarnPath> {
+fn configured_yarn_path(root: &Utf8Path) -> Option<ConfiguredYarnPath> {
     /// The one setting read from a `.yarnrc.yml`.
     #[derive(Default, serde::Deserialize)]
     struct YarnRc {

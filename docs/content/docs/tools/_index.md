@@ -150,9 +150,10 @@ other entries is stale, which `--allow-stale-lock` waives.
 `yarn install --frozen-lockfile` is no such check: it accepts a lock that still records a
 dependency the manifests dropped, or a workspace member's old range. The install fetches every
 package, so the lock is `lock_unknown` under `--offline`, off Linux, where no Yarn Classic install
-is confined, when `packageManager` names another manager or a `.yarnrc` or `.yarnrc.yml` sends
-Yarn to a launcher, when Yarn fails, reports an error, or exits without writing the lock, and when
-the project's inputs change while Yarn checks it.
+is confined, when `packageManager` names another manager, when an rc file Yarn's launcher reads
+mentions `yarn-path` or `yarnPath`, since the project may then run another Yarn, when Yarn fails,
+reports an error, even one it exits 0 after, or exits without writing the lock, and when the
+project's inputs change while Yarn checks it.
 
 A Berry lock records every workspace Yarn installed, each with the dependencies its manifest
 declared, so cooldown takes the members from the lock and credits each one the registry releases

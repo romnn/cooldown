@@ -65,12 +65,14 @@ const LOCKFILE: &str = "yarn.lock";
 const MARKER: &str = "# cooldown: Yarn has not written this lock";
 
 /// The install both steps run: the lock written even when Yarn finds it current, no lifecycle
-/// script, and no prompt.
-const INSTALL: [&str; 4] = [
+/// script, no prompt, and every message a JSON record, whatever an rc file selects, so an error
+/// Yarn reports reads as one ([`complaints`]).
+const INSTALL: [&str; 5] = [
     "install",
     "--force",
     "--ignore-scripts",
     "--non-interactive",
+    "--json",
 ];
 
 /// Why a landing holds every candidate before Yarn runs, or `None` when it lands them:
@@ -234,11 +236,15 @@ impl Landing<'_> {
         if let Err(refusal) = executable::ensure_classic_declared(&project.root) {
             return Ok(unknown(&refusal.to_string()));
         }
-        if let Some(configured) = executable::configured_yarn_path(&project.root) {
+        if let Some(file) = launcher_rc_files(&project.root, &self.context.environment)
+            .into_iter()
+            .find(|file| {
+                std::fs::read_to_string(file)
+                    .is_ok_and(|text| text.contains("yarn-path") || text.contains("yarnPath"))
+            })
+        {
             return Ok(unknown(&format!(
-                "{rc_file} sends Yarn to `{yarn_path}`, which may be no Yarn Classic",
-                rc_file = configured.rc_file,
-                yarn_path = configured.yarn_path
+                "{file} may send Yarn to a launcher of its own, which may be no Yarn Classic"
             )));
         }
         let path = project.root.join(LOCKFILE);
@@ -248,19 +254,7 @@ impl Landing<'_> {
             Copied::Ready(copy) => copy,
             Copied::Declined(reason) => return Ok(unknown(&reason)),
         };
-        let installed = async {
-            // Yarn reads a `yarn-path` from every `.yarnrc` it finds, which the copy keeps.
-            let redirect = self.yarn(&copy, &["config", "get", "yarn-path"]).await?;
-            let redirect = String::from_utf8_lossy(&redirect.stdout);
-            if redirect.trim() != "undefined" {
-                return Err(CoreError::System(format!(
-                    "a .yarnrc sends Yarn to `{}`, which may be no Yarn Classic",
-                    verify::relabel(redirect.trim(), &copy.copy_root)
-                )));
-            }
-            self.classic_install(&copy, &lock).await
-        };
-        let written = match installed.await {
+        let written = match self.classic_install(&copy, &lock).await {
             Ok(written) => written,
             Err(
                 CoreError::Tool { stderr: reason, .. }
@@ -408,12 +402,12 @@ impl Landing<'_> {
         let output = self.yarn(copy, &INSTALL).await?;
         // Yarn can report an error, such as a package it failed to fetch, and still exit 0 with
         // the entry it could not complete written back as it was.
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        if let Some(error) = stderr.lines().find(|line| line.starts_with("error ")) {
+        let reported = complaints(&String::from_utf8_lossy(&output.stderr));
+        if !reported.is_empty() {
             return Err(CoreError::UnacceptableResolve(format!(
-                "Yarn reported `{error}` and exited as if it had succeeded, so its {LOCKFILE} is \
+                "Yarn reported {reported} and exited as if it had succeeded, so its {LOCKFILE} is \
                  not trusted",
-                error = verify::relabel(error, &copy.copy_root)
+                reported = verify::relabel(&reported.join("; "), &copy.copy_root)
             )));
         }
         match std::fs::read_to_string(&path) {
@@ -458,6 +452,12 @@ impl Landing<'_> {
                 name: "TMPDIR",
                 value: temporary.into_string().into(),
             },
+            // Node's own warnings would be the only lines on standard error that are no JSON
+            // record of Yarn's.
+            EnvOverride {
+                name: "NODE_NO_WARNINGS",
+                value: "1".into(),
+            },
         ];
         let cache = self.cache.clone().unwrap_or_else(|| scratch.join("cache"));
         writable.push(&cache);
@@ -474,10 +474,16 @@ impl Landing<'_> {
         })
         .await?;
         if !output.status.success() {
+            let reported = complaints(&String::from_utf8_lossy(&output.stderr));
+            let detail = if reported.is_empty() {
+                failure_detail(&output)
+            } else {
+                reported.join("; ")
+            };
             return Err(CoreError::Tool {
                 tool: program.to_string(),
                 termination: ToolTermination::from_exit_status(output.status),
-                stderr: verify::relabel(&failure_detail(&output), &copy.copy_root),
+                stderr: verify::relabel(&detail, &copy.copy_root),
             });
         }
         Ok(output)
@@ -489,8 +495,68 @@ impl Landing<'_> {
 fn entries(lock: &str) -> Vec<&str> {
     lock.trim_start_matches('\u{feff}')
         .lines()
-        .filter(|line| !line.trim().is_empty() && !line.starts_with('#'))
+        .filter(|line| {
+            let line = line.trim();
+            !line.is_empty() && !line.starts_with('#')
+        })
         .collect()
+}
+
+/// What Yarn's JSON reporter wrote to `stderr` other than warnings: the first line of each error
+/// it reported, and every line that is no record of Yarn's at all.
+fn complaints(stderr: &str) -> Vec<String> {
+    stderr
+        .lines()
+        .filter(|line| !line.trim().is_empty())
+        .filter_map(|line| {
+            let record = serde_json::from_str::<serde_json::Value>(line).ok();
+            match record
+                .as_ref()
+                .and_then(|record| record.get("type")?.as_str())
+            {
+                Some("warning") => None,
+                Some("error") => Some(
+                    record
+                        .as_ref()
+                        .and_then(|record| record.get("data")?.as_str())
+                        .and_then(|data| data.lines().next())
+                        .unwrap_or(line)
+                        .to_owned(),
+                ),
+                _ => Some(line.to_owned()),
+            }
+        })
+        .collect()
+}
+
+/// Every rc file Yarn Classic's launcher reads a `yarn-path` (or `yarnPath`) from when it starts in
+/// `root`, as Yarn 1.22.22 lists them: `/etc`, the user's configuration directories and home, and
+/// `root` and every directory above it, each `.yarnrc` with its `.yarnrc.yml`.
+///
+/// `YARN_CONFIG`, the one further file, declines the check before ([`declined`]).
+fn launcher_rc_files(root: &Utf8Path, environment: &YarnEnvironment) -> Vec<Utf8PathBuf> {
+    let mut files = vec![
+        Utf8PathBuf::from("/etc/yarn/config"),
+        Utf8PathBuf::from("/etc/yarnrc"),
+    ];
+    if let Some(config) = std::env::var_os("XDG_CONFIG_HOME")
+        .and_then(|config| Utf8PathBuf::from_path_buf(config.into()).ok())
+    {
+        files.push(config.join("yarn"));
+    }
+    if let Some(home) = &environment.home {
+        let config = home.join(".config").join("yarn");
+        files.extend([
+            config.join("config"),
+            config,
+            home.join(".yarn").join("config"),
+        ]);
+    }
+    let rc_directories = environment.home.iter().map(Utf8PathBuf::as_path);
+    for directory in rc_directories.chain(root.ancestors()) {
+        files.extend([directory.join(".yarnrc"), directory.join(".yarnrc.yml")]);
+    }
+    files
 }
 
 /// Yarn Classic's default cache folder on Linux, `$XDG_CACHE_HOME/yarn` or `~/.cache/yarn`,
