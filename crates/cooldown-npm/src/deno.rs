@@ -390,7 +390,8 @@ fn sources(root: &Utf8Path) -> Option<Vec<String>> {
             .is_some_and(|name| name.starts_with('.') || ["node_modules", "vendor"].contains(&name))
     };
     let files = cooldown_adapter_util::tree::files_below(root, &skipped).ok()?;
-    // Without a root configuration to name, Deno would take the nearest one to an entrypoint.
+    // Without a root configuration to name, Deno would take the nearest one to an entrypoint, a
+    // `package.json` included.
     let configured = ["deno.json", "deno.jsonc"]
         .iter()
         .any(|manifest| root.join(manifest).is_file());
@@ -398,7 +399,7 @@ fn sources(root: &Utf8Path) -> Option<Vec<String>> {
         file.parent() != Some(root)
             && file
                 .file_name()
-                .is_some_and(|name| ["deno.json", "deno.jsonc"].contains(&name))
+                .is_some_and(|name| ["deno.json", "deno.jsonc", "package.json"].contains(&name))
     });
     if nested && !configured {
         return None;
@@ -638,20 +639,20 @@ impl ToolRead for DenoTool {
             ("NO_COLOR", "1".into()),
         ]
         .map(|(name, value)| EnvOverride { name, value });
-        // Deno looks for its configuration from the first entrypoint on, so both runs name the
-        // root's, which the guards above read.
-        let mut install = ["install", "--lockfile-only", "--frozen"]
+        // The first run finds the configuration as Deno does. Deno looks for it from the first
+        // entrypoint on, so the second names the root's, which the guards above read.
+        let install = ["install", "--lockfile-only", "--frozen"]
             .map(String::from)
             .to_vec();
-        if let Some(config) = ["deno.json", "deno.jsonc"]
-            .into_iter()
-            .find(|manifest| root.join(manifest).is_file())
-        {
-            install.extend(["--config".to_owned(), config.to_owned()]);
-        }
         let mut runs = vec![install.clone()];
         if !sources.is_empty() {
             let mut run = install;
+            if let Some(config) = ["deno.json", "deno.jsonc"]
+                .into_iter()
+                .find(|manifest| root.join(manifest).is_file())
+            {
+                run.extend(["--config".to_owned(), config.to_owned()]);
+            }
             run.push("--entrypoint".to_owned());
             run.extend(sources);
             runs.push(run);

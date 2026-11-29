@@ -337,10 +337,11 @@ place with its cache and temporary files in a scratch directory, so the project 
 once for the configuration's dependencies, and once with every source file of the project as an
 entrypoint, so an import only code makes is checked too. A lock Deno refuses as out of date is
 stale, which `--allow-stale-lock` waives. The lock is `lock_unknown` under `--offline`, when a
-Deno configuration or an npm workspace sits above the project, when `deno.json` sets `lock` or `vendor`, when
-`deno.jsonc` holds comments cooldown cannot read, when the project has more than 400 source files,
-and when Deno fails any other way. Deno passes a JSR dependency whose metadata it cannot reach, so
-a JSR outage during the check can let a lock that changed only there pass.
+Deno configuration or an npm workspace sits above the project, when `deno.json` sets `lock` or
+`vendor`, when `deno.jsonc` holds comments cooldown cannot read, when a project without a Deno
+configuration nests a `deno.json` or `package.json`, when the project has more than 400 source
+files, and when Deno fails any other way. Deno passes a JSR dependency whose metadata it cannot
+reach, so a JSR outage during the check can let a lock that changed only there pass.
 
 ### Which binary runs
 
