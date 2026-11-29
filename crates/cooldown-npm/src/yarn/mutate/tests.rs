@@ -1074,7 +1074,7 @@ impl CandidateRunner for EditedAfterPublication {
 /// project: a root manifest someone else edits while Yarn settles the copy stops the landing, and
 /// the restore the caller runs from that postimage refuses to write over the edit.
 #[tokio::test]
-async fn the_attempts_postimage_never_takes_an_edit_for_the_applys_own() -> eyre::Result<()> {
+async fn an_apply_never_takes_an_edit_for_its_own_postimage() -> eyre::Result<()> {
     /// An observer that ignores every notification.
     struct Silent;
     impl cooldown_core::ApplyObserver for Silent {}
