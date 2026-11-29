@@ -9,7 +9,7 @@ use crate::version;
 use async_trait::async_trait;
 use camino::{Utf8Path, Utf8PathBuf};
 use cooldown_adapter_util::{
-    Driver, RegistryVersionClassifier, build_registry_releases, canonical_path,
+    Driver, RegistryVersionClassifier, build_registry_releases, canonical_path, outside_project,
 };
 use cooldown_core::{
     ApplyAttempt, ApplyObserver, ApplyReport, CandidateScope, Capabilities, Change, CoreError,
@@ -204,15 +204,18 @@ const CHECK_LOCK: &str = indoc! {r#"
       unknown "Bundler #{selected} is configured in place of #{locked}, which the lock names"
     end
 
-    # A Gemfile can name another lock, which Bundler would read and judge instead.
-    Bundler::Dsl.prepend(Module.new do
-      define_method(:lockfile) do |file|
-        unless file && File.expand_path(file, File.dirname(gemfile)) == File.expand_path(lock)
-          unknown "the Gemfile names another lock than #{lock}"
+    # A Gemfile can name another lock, which Bundler would read and judge instead, on a release
+    # that lets it.
+    if Bundler::Dsl.method_defined?(:lockfile)
+      Bundler::Dsl.prepend(Module.new do
+        define_method(:lockfile) do |file|
+          unless file && File.expand_path(file, File.dirname(gemfile)) == File.expand_path(lock)
+            unknown "the Gemfile names another lock than #{lock}"
+          end
+          super(file)
         end
-        super(file)
-      end
-    end)
+      end)
+    end
 
     Bundler.settings.temporary(frozen: true) do
       definition = Bundler.definition
@@ -228,11 +231,12 @@ const CHECK_LOCK: &str = indoc! {r#"
         definition.ensure_equivalent_gemfile_and_lockfile(true)
       rescue Bundler::ProductionError => error
         warn error.message
-        puts "cooldown-check: stale"
+        # The Gemfile may have printed a line it did not end.
+        print "\ncooldown-check: stale\n"
         exit 4
       end
     end
-    puts "cooldown-check: current"
+    print "\ncooldown-check: current\n"
 "#};
 
 /// The line [`CHECK_LOCK`] prints once Bundler accepts the lock.
@@ -611,8 +615,8 @@ impl ToolRead for BundlerTool {
         Ok(None)
     }
 
-    /// Bundler proves its lock with the comparison a frozen `bundle install` starts with, run by
-    /// [`CHECK_LOCK`] on the project in place, with temporary files kept out of it.
+    /// Bundler proves its lock with the comparison a frozen `bundle install` starts with, run on
+    /// the project in place, with temporary files kept out of it.
     async fn verify_lock_current(&self, project: &Project) -> Result<LockVerifyReport> {
         let unknown = |reason: String| LockVerifyReport {
             status: LockStatus::Unknown,
@@ -635,7 +639,15 @@ impl ToolRead for BundlerTool {
         let Some(locked) = bundled_with(&lock) else {
             return Ok(unknown(format!("{lock_path} names no Bundler release")));
         };
-        let scratch = tempfile::tempdir()?;
+        let temp = Utf8PathBuf::from_path_buf(std::env::temp_dir()).map_err(|path| {
+            CoreError::PathEncoding(format!("{} is not valid UTF-8", path.display()))
+        })?;
+        let Some(temp) = outside_project(&root, &temp) else {
+            return Ok(unknown(format!(
+                "the temporary directory {temp} leads into the project"
+            )));
+        };
+        let scratch = tempfile::tempdir_in(&temp)?;
         let scratch_path =
             Utf8PathBuf::from_path_buf(scratch.path().to_path_buf()).map_err(|path| {
                 CoreError::PathEncoding(format!("{} is not valid UTF-8", path.display()))

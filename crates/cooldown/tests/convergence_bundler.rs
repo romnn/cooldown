@@ -313,12 +313,16 @@ fn check_proves_a_gemfile_lock_current_without_writing_the_project() {
 }
 
 /// A `Gemfile` edit a frozen install refuses is Bundler's own stale verdict, which
-/// `--allow-stale-lock` waives, even when the locked versions still satisfy the new requirement.
+/// `--allow-stale-lock` waives.
 #[test]
 fn check_reports_a_lock_the_gemfile_outgrew_as_stale() {
     skip_if_missing!("bundle");
     let fixture = fixture(SEED_OLD);
-    fixture.write("Gemfile", &format!("{GEMFILE}gem \"rake\"\n"));
+    // A Gemfile that prints a line it does not end leaves the verdict readable.
+    fixture.write(
+        "Gemfile",
+        &format!("{GEMFILE}print \"loading Gemfile... \"\ngem \"rake\"\n"),
+    );
     let before = project_files(fixture.root());
 
     let check = fixture.cooldown_json(&["check", "--freeze", FREEZE]);
