@@ -7,7 +7,7 @@
 //! `upgrade` or `fix` lands every planned change exactly on cooldown's target, writes nothing but
 //! the lock, moves nothing it did not report, leaves a lock Yarn's own frozen install accepts, and
 //! converges, while its `--dry-run` disposes of every row as the real run does.
-//! `check` asks Yarn for no verdict on a Classic lock, so it fails closed.
+//! `check` proves a Classic lock current or stale by letting Yarn Classic write it in a copy.
 //! Only Linux confines the writes of the Yarn a landing runs, so elsewhere every landing test
 //! asserts instead that cooldown holds its rows and leaves the lock ([`declined_off_linux`]).
 //!
@@ -533,6 +533,42 @@ fn check_reports_a_lock_the_manifest_dropped_a_dependency_from_as_stale() -> eyr
     assert!(check.error_kinds().contains("stale_lock"), "{check:#?}");
     assert!(waived.warning_kinds().contains("stale_lock"), "{waived:#?}");
     assert!(!waived.error_kinds().contains("stale_lock"), "{waived:#?}");
+    Ok(())
+}
+
+/// A current lock checked out with CRLF line endings is still current: Yarn rewrites it with LF,
+/// but writes the same entries back.
+#[test]
+fn check_proves_a_crlf_classic_lock_current() -> eyre::Result<()> {
+    skip_if_missing!(YARN_CLASSIC, Ok(()));
+    let fixture = locked(&[("package.json", &chalk_project("^4.0.0"))])?;
+    let lock = String::from_utf8(fixture.read_bytes("yarn.lock"))?;
+    fixture.write("yarn.lock", &lock.replace('\n', "\r\n"));
+
+    let check = cooldown(&fixture, &["check", "--freeze", FREEZE])?;
+
+    if unknown_off_linux(&check) {
+        return Ok(());
+    }
+    assert_eq!(check.error_kinds(), BTreeSet::new(), "{check:#?}");
+    Ok(())
+}
+
+/// A `.yarnrc` that sends Yarn to a launcher of the project's may run another Yarn than Yarn
+/// Classic, which cooldown does not run, so the lock is `lock_unknown`.
+#[test]
+fn check_leaves_a_lock_a_yarn_path_redirects_unknown() -> eyre::Result<()> {
+    skip_if_missing!(YARN_CLASSIC, Ok(()));
+    let fixture = locked(&[("package.json", &chalk_project("^4.0.0"))])?;
+    fixture.write(".yarnrc", "yarn-path \"./launcher.js\"\n");
+
+    let check = cooldown(&fixture, &["check", "--freeze", FREEZE])?;
+
+    assert_eq!(
+        check.error_kinds(),
+        BTreeSet::from(["lock_unknown".to_owned()]),
+        "{check:#?}"
+    );
     Ok(())
 }
 

@@ -198,13 +198,16 @@ impl CandidateRunner for Landing<'_> {
 
 impl Landing<'_> {
     /// Whether `project`'s lock is current, as Yarn Classic decides it by writing the lock: an
-    /// install in a copy, run as a landing's installs are, that writes the lock back byte for byte
-    /// proves it current, and one that writes anything else proves it stale.
+    /// install in a copy, run as a landing's installs are, that writes back the same entries
+    /// proves it current, and one that writes other entries proves it stale.
+    /// The entries are compared without the byte-order mark, line endings, comments, and blank
+    /// lines, which Yarn rewrites on its own, the version stamps it may add among them.
     ///
     /// `yarn install --frozen-lockfile` decides no such thing: it accepts a lock that still records
     /// a dependency the manifests dropped, or a workspace member's old range.
     /// Yarn Classic fetches every package it installs, so under `offline` the lock is unknown, as it
-    /// is wherever a landing is declined ([`declined`]) or Yarn reaches no lock.
+    /// is wherever a landing is declined ([`declined`]), the project may run another Yarn than
+    /// Yarn Classic, or Yarn reaches no lock or reports an error.
     ///
     /// # Errors
     ///
@@ -227,6 +230,17 @@ impl Landing<'_> {
                 "Yarn Classic fetches every package to write the lock, which `--offline` rules out",
             ));
         }
+        // A Berry release the manifest declares, or a launcher an rc file names, would run instead.
+        if let Err(refusal) = executable::ensure_classic_declared(&project.root) {
+            return Ok(unknown(&refusal.to_string()));
+        }
+        if let Some(configured) = executable::configured_yarn_path(&project.root) {
+            return Ok(unknown(&format!(
+                "{rc_file} sends Yarn to `{yarn_path}`, which may be no Yarn Classic",
+                rc_file = configured.rc_file,
+                yarn_path = configured.yarn_path
+            )));
+        }
         let path = project.root.join(LOCKFILE);
         let lock = std::fs::read_to_string(&path)
             .map_err(|err| CoreError::LockUnreadable(format!("{path}: {err}")))?;
@@ -234,7 +248,19 @@ impl Landing<'_> {
             Copied::Ready(copy) => copy,
             Copied::Declined(reason) => return Ok(unknown(&reason)),
         };
-        let written = match self.classic_install(&copy, &lock).await {
+        let installed = async {
+            // Yarn reads a `yarn-path` from every `.yarnrc` it finds, which the copy keeps.
+            let redirect = self.yarn(&copy, &["config", "get", "yarn-path"]).await?;
+            let redirect = String::from_utf8_lossy(&redirect.stdout);
+            if redirect.trim() != "undefined" {
+                return Err(CoreError::System(format!(
+                    "a .yarnrc sends Yarn to `{}`, which may be no Yarn Classic",
+                    verify::relabel(redirect.trim(), &copy.copy_root)
+                )));
+            }
+            self.classic_install(&copy, &lock).await
+        };
+        let written = match installed.await {
             Ok(written) => written,
             Err(
                 CoreError::Tool { stderr: reason, .. }
@@ -247,7 +273,7 @@ impl Landing<'_> {
         if verify::live_digest(project, &self.context)?.as_ref() != Some(&copy.digest) {
             return Ok(unknown("its inputs changed while Yarn checked it"));
         }
-        Ok(if written == lock {
+        Ok(if entries(&written) == entries(&lock) {
             LockVerifyReport {
                 status: LockStatus::Current,
                 detail: format!("{LOCKFILE} is current"),
@@ -271,6 +297,7 @@ impl Landing<'_> {
     /// [`Self::install`].
     async fn classic_install(&self, copy: &ResolveCopy, lock: &str) -> Result<String> {
         let version = self.yarn(copy, &["--version"]).await?;
+        let version = String::from_utf8_lossy(&version.stdout);
         if !version.trim().starts_with("1.") {
             return Err(executable::classic_lock_refused(&format!(
                 "`{yarn}` runs Yarn {version}",
@@ -369,7 +396,7 @@ impl Landing<'_> {
     /// # Errors
     ///
     /// Returns [`CoreError::Tool`] when the install fails, and [`CoreError::UnacceptableResolve`]
-    /// when it exits without writing the lock.
+    /// when it reports an error or exits without writing the lock.
     async fn install(&self, copy: &ResolveCopy, lock: &str) -> Result<String> {
         let path = copy.copy_root.join(LOCKFILE);
         // Yarn reads a byte-order mark only at the very start.
@@ -378,7 +405,17 @@ impl Landing<'_> {
             None => ("", lock),
         };
         write(&path, format!("{mark}{MARKER}\n{body}").as_bytes())?;
-        self.yarn(copy, &INSTALL).await?;
+        let output = self.yarn(copy, &INSTALL).await?;
+        // Yarn can report an error, such as a package it failed to fetch, and still exit 0 with
+        // the entry it could not complete written back as it was.
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        if let Some(error) = stderr.lines().find(|line| line.starts_with("error ")) {
+            return Err(CoreError::UnacceptableResolve(format!(
+                "Yarn reported `{error}` and exited as if it had succeeded, so its {LOCKFILE} is \
+                 not trusted",
+                error = verify::relabel(error, &copy.copy_root)
+            )));
+        }
         match std::fs::read_to_string(&path) {
             Ok(written) if !written.contains(MARKER) => Ok(written),
             _ => Err(CoreError::UnacceptableResolve(format!(
@@ -391,15 +428,14 @@ impl Landing<'_> {
     /// Runs the admitted Yarn Classic itself with `args` in `copy`, whatever a `yarn-path` names,
     /// with lifecycle scripts off for every install it starts, its temporary files in the scratch
     /// directory, its cache in the landing's cache folder or the scratch directory, and its writes
-    /// confined to those and the devices Node opens ([`confine`]), and returns its standard
-    /// output.
+    /// confined to those and the devices Node opens ([`confine`]), and returns its output.
     ///
     /// # Errors
     ///
     /// Returns [`CoreError::Tool`] with Yarn's output, its paths relative to the project, when
     /// Yarn fails, [`CoreError::ToolSpawn`] when it cannot be spawned, and
     /// [`CoreError::System`] when its writes cannot be confined.
-    async fn yarn(&self, copy: &ResolveCopy, args: &[&str]) -> Result<String> {
+    async fn yarn(&self, copy: &ResolveCopy, args: &[&str]) -> Result<std::process::Output> {
         let scratch = copy.scratch();
         let temporary = scratch.join("tmp");
         std::fs::create_dir_all(&temporary)?;
@@ -444,8 +480,17 @@ impl Landing<'_> {
                 stderr: verify::relabel(&failure_detail(&output), &copy.copy_root),
             });
         }
-        Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+        Ok(output)
     }
+}
+
+/// The entries of a Classic `lock`: its lines without the byte-order mark, line endings,
+/// comments, and blank lines.
+fn entries(lock: &str) -> Vec<&str> {
+    lock.trim_start_matches('\u{feff}')
+        .lines()
+        .filter(|line| !line.trim().is_empty() && !line.starts_with('#'))
+        .collect()
 }
 
 /// Yarn Classic's default cache folder on Linux, `$XDG_CACHE_HOME/yarn` or `~/.cache/yarn`,
