@@ -3368,6 +3368,198 @@ async fn fix_leaves_a_bundler_pin_it_cannot_repin_with_a_manual_hold_warning() -
     Ok(())
 }
 
+/// A fake whose dependencies the real Hex adapter reads from `mix_exs` and `mix_lock`, whose
+/// candidate `releases` the adapter's own declared-bound hook classifies, and whose writer
+/// abilities are the real Hex writer's.
+async fn hex_fake(
+    root: Utf8PathBuf,
+    mix_exs: &str,
+    mix_lock: &str,
+    mut releases: HashMap<String, Vec<Release>>,
+    locked: HashMap<String, Release>,
+) -> eyre::Result<FakeEco> {
+    std::fs::write(root.join("mix.exs"), mix_exs)?;
+    std::fs::write(root.join("mix.lock"), mix_lock)?;
+    let cache = tempfile::tempdir()?;
+    let hex = cooldown_hex::HexTool::from_http(cooldown_registry::SharedHttp::new(
+        cache.path(),
+        cooldown_registry::HttpOptions::default(),
+    )?);
+    let project = Project {
+        root: root.clone(),
+        kind: cooldown_hex::HEX_ID,
+        manifest: root.join("mix.exs"),
+        exclude_newer: None,
+        exclude_newer_package: BTreeMap::new(),
+        generated_members: GeneratedMembers::undeclared(),
+    };
+    let (direct, transitive): (Vec<_>, Vec<_>) = hex
+        .dependencies(&project, DepScope::Graph)
+        .await?
+        .into_iter()
+        .partition(|dependency| dependency.direct);
+    for dependency in direct.iter().chain(&transitive) {
+        if let Some(candidates) = releases.get_mut(&dependency.package.name) {
+            hex.classify_declared_bound(dependency, candidates);
+        }
+    }
+    Ok(FakeEco {
+        widens_declared_bounds: hex.widens_declared_bounds(),
+        repins_exact_pins: hex.repins_exact_pins(),
+        ..fake(root, direct, transitive, releases, locked)
+    })
+}
+
+/// A `mix.exs` whose `deps` function returns `deps`.
+fn hex_mix_exs(deps: &str) -> String {
+    indoc::formatdoc! {r#"
+        defmodule Demo.MixProject do
+          use Mix.Project
+          def project do
+            [app: :demo, version: "0.1.0", deps: deps()]
+          end
+          defp deps do
+            [
+              {deps}
+            ]
+          end
+        end
+    "#}
+}
+
+/// The `mix.lock` line locking the hex.pm release `app` at `version` with the dependency list
+/// `deps`.
+fn hex_lock_entry(app: &str, version: &str, deps: &str) -> String {
+    format!(
+        r#"  "{app}": {{:hex, :{app}, "{version}", "inner", [:mix], [{deps}], "hexpm", "outer"}},"#
+    )
+}
+
+/// The `mix.exs` requirements hold planning: a `~> 1.1.0` dependency upgrades inside its line
+/// whatever `--rewrite` says, since the relock never edits `mix.exs`, and a bare exact version
+/// reads as the pin it is (#210).
+#[tokio::test]
+async fn upgrade_plans_hex_deps_inside_their_mix_exs_requirements() -> eyre::Result<()> {
+    for rewrite in [RewriteMode::Auto, RewriteMode::Always] {
+        let TmpRoot { guard: _g, root } = tmp_root();
+        let lock = [
+            "%{".to_string(),
+            hex_lock_entry("bounded", "1.1.0", ""),
+            hex_lock_entry("exact", "1.2.3", ""),
+            "}".to_string(),
+        ]
+        .join("\n");
+        let locked = |version| rel(version, 0, Some("2026-01-01T00:00:00Z"), None);
+        let matured =
+            |version, order, published, kind| rel(version, order, Some(published), Some(kind));
+        let releases = HashMap::from([
+            (
+                "bounded".to_string(),
+                vec![
+                    locked("1.1.0"),
+                    matured("1.1.2", 1, "2026-01-05T00:00:00Z", UpdateKind::Patch),
+                    matured("1.2.1", 2, "2026-01-10T00:00:00Z", UpdateKind::Minor),
+                ],
+            ),
+            (
+                "exact".to_string(),
+                vec![
+                    locked("1.2.3"),
+                    matured("1.3.0", 1, "2026-01-05T00:00:00Z", UpdateKind::Minor),
+                ],
+            ),
+        ]);
+        let locked = HashMap::from([
+            ("bounded".to_string(), locked("1.1.0")),
+            ("exact".to_string(), locked("1.2.3")),
+        ]);
+        let mix_exs = hex_mix_exs(r#"{:bounded, "~> 1.1.0"}, {:exact, "1.2.3"}"#);
+        let out = workspace(
+            hex_fake(root, &mix_exs, &lock, releases, locked).await?,
+            Baseline::default(),
+        )
+        .upgrade(&RunOpts { rewrite, ..opts() })
+        .await;
+
+        assert_eq!(out.exit, Exit::Ok, "{:?}", out.errors);
+        assert!(
+            out.items
+                .iter()
+                .any(|item| item.name == "bounded" && item.applied && item.to == "1.1.2"),
+            "{rewrite:?}: {:?}",
+            out.items
+        );
+        let pinned: Vec<_> = out
+            .items
+            .iter()
+            .filter(|item| item.name == "exact")
+            .collect();
+        let [held] = pinned.as_slice() else {
+            panic!("{rewrite:?}: one pin-held row: {:?}", out.items);
+        };
+        assert_eq!(
+            held.skipped.as_ref().map(|skip| skip.reason),
+            Some(SkipReason::PinHeld)
+        );
+    }
+    Ok(())
+}
+
+/// A transitive that its parent pins exactly moves with that parent: when both are too fresh,
+/// `fix` matures them together rather than reading the child as held by the parent it is about
+/// to move (#210).
+#[tokio::test]
+async fn fix_matures_a_hex_child_together_with_the_parent_pinning_it() -> eyre::Result<()> {
+    let TmpRoot { guard: _g, root } = tmp_root();
+    let lock = [
+        "%{".to_string(),
+        hex_lock_entry("child", "2.0.0", ""),
+        hex_lock_entry(
+            "parent",
+            "1.0.0",
+            r#"{:child, "2.0.0", [hex: :child, repo: "hexpm", optional: false]}"#,
+        ),
+        "}".to_string(),
+    ]
+    .join("\n");
+    let matured = |version| rel(version, 0, Some("2026-06-01T00:00:00Z"), None);
+    let fresh = |version| {
+        rel(
+            version,
+            1,
+            Some("2026-06-16T00:00:00Z"),
+            Some(UpdateKind::Patch),
+        )
+    };
+    let releases = HashMap::from([
+        ("parent".to_string(), vec![matured("0.9.0"), fresh("1.0.0")]),
+        ("child".to_string(), vec![matured("1.9.0"), fresh("2.0.0")]),
+    ]);
+    let locked = HashMap::from([
+        ("parent".to_string(), fresh("1.0.0")),
+        ("child".to_string(), fresh("2.0.0")),
+    ]);
+    let mix_exs = hex_mix_exs(r#"{:parent, "~> 0.9 or ~> 1.0"}"#);
+
+    let out = workspace(
+        hex_fake(root, &mix_exs, &lock, releases, locked).await?,
+        Baseline::default(),
+    )
+    .fix(&opts())
+    .await;
+
+    for (name, to) in [("parent", "0.9.0"), ("child", "1.9.0")] {
+        assert!(
+            out.items
+                .iter()
+                .any(|item| item.name == name && item.applied && item.to == to),
+            "{name} should mature to {to}: {:?}",
+            out.items
+        );
+    }
+    Ok(())
+}
+
 /// Package `name` locked at `v1.0.0` with a matured in-line `v1.1.0`, declared exactly by the
 /// members `app` and `cli`.
 fn exactly_pinned(name: &str) -> Dependency {

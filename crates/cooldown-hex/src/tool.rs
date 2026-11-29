@@ -4,6 +4,7 @@
 
 use crate::lock::{self, HexPin};
 use crate::registry::{HEXPM, Hex};
+use crate::requirement::Requirement;
 use crate::version;
 use async_trait::async_trait;
 use camino::{Utf8Path, Utf8PathBuf};
@@ -12,11 +13,11 @@ use cooldown_adapter_util::{
 };
 use cooldown_core::{
     ApplyAttempt, ApplyObserver, ApplyReport, CandidateScope, Capabilities, Change, CoreError,
-    DepScope, Dependency, FetchContext, LockVerifyReport, NativePolicyLayer, PackageId,
-    PackageRegistry, Plan, PreparedMutation, Project, ProjectMarker, ProjectMutationFile,
-    ProjectMutationJournal, ProjectMutationState, RawRelease, Release, ReleaseFetcher,
-    ReleaseOrder, ReleaseQuality, ResolveInputs, Result, ToolId, ToolRead, ToolWrite, UpdateKind,
-    VerifyReport, Version, failure_detail,
+    DepScope, Dependency, FetchContext, GraphHoldEdge, GraphHoldKind, LockVerifyReport,
+    NativePolicyLayer, PackageId, PackageRegistry, Plan, PreparedMutation, Project, ProjectMarker,
+    ProjectMutationFile, ProjectMutationJournal, ProjectMutationState, RawRelease, Release,
+    ReleaseFetcher, ReleaseOrder, ReleaseQuality, ResolveInputs, Result, ToolId, ToolRead,
+    ToolWrite, UpdateKind, VerifyReport, Version, failure_detail,
 };
 use cooldown_registry::SharedHttp;
 use indoc::indoc;
@@ -661,8 +662,8 @@ impl ToolRead for HexTool {
     async fn dependencies(&self, project: &Project, scope: DepScope) -> Result<Vec<Dependency>> {
         let content = std::fs::read_to_string(project.root.join("mix.lock"))?;
         let manifest = std::fs::read_to_string(&project.manifest).unwrap_or_default();
-        let direct = lock::parse_direct(&manifest);
-        let ceilings = lock::graph_ceilings(&content);
+        let requirements = lock::direct_requirements(&manifest);
+        let edges = lock::exact_edges(&content);
 
         let mut deps = Vec::new();
         for (app, entry) in lock::parse(&content) {
@@ -673,10 +674,32 @@ impl ToolRead for HexTool {
             let Some(pin) = entry.filter(HexPin::is_hexpm) else {
                 continue;
             };
-            let is_direct = direct.contains(&app);
+            let is_direct = requirements.contains_key(&app);
             if scope == DepScope::Direct && !is_direct {
                 continue;
             }
+            let declared =
+                DeclaredConstraint::of(requirements.get(&app).cloned().flatten(), &pin.version);
+            // A requirer pinning this dep exactly at its locked version caps it there; each such
+            // edge names its requirer, so a move of the requirer in the same batch can free it.
+            // An exact pin of the project's own outranks every requirer's.
+            let hold_edges: Vec<GraphHoldEdge> = if declared.pinned {
+                Vec::new()
+            } else {
+                edges
+                    .get(&app)
+                    .into_iter()
+                    .flatten()
+                    .filter(|edge| version::compare(&edge.version, &pin.version).is_eq())
+                    .map(|edge| GraphHoldEdge {
+                        requirer: edge.requirer.clone(),
+                        requirer_version: Version::new(edge.requirer_version.clone()),
+                        requirement: edge.requirement.clone(),
+                        bound: Version::new(pin.version.clone()),
+                        kind: GraphHoldKind::Ceiling,
+                    })
+                    .collect()
+            };
             deps.push(Dependency {
                 package: PackageId::new(HEX_ID, app.clone(), Some(HEXPM.to_string())),
                 advisory_identity: Some(pin.package),
@@ -685,18 +708,11 @@ impl ToolRead for HexTool {
                 direct: is_direct,
                 artifacts: Vec::new(),
                 graph_floor: None,
-                // A requirer pinning this dep `== X` caps it at its resolved version. The active
-                // check (pin equals the resolved version) records the canonical resolved form so it
-                // matches a fetched release, mirroring the uv adapter.
-                graph_ceiling: ceilings.get(&app).and_then(|ceiling| {
-                    version::compare(ceiling, &pin.version)
-                        .is_eq()
-                        .then(|| Version::new(pin.version.clone()))
-                }),
-                declared_bound: None,
+                graph_ceiling: (!hold_edges.is_empty()).then(|| Version::new(pin.version.clone())),
+                declared_bound: declared.bound,
                 members: Vec::new(),
-                pinned: false,
-                hold_edges: Vec::new(),
+                pinned: declared.pinned,
+                hold_edges,
             });
         }
         Ok(deps)
@@ -711,6 +727,31 @@ impl ToolRead for HexTool {
     }
 }
 
+/// What a dependency's `mix.exs` requirement says to planning.
+struct DeclaredConstraint {
+    /// The requirement is exactly the locked version.
+    pinned: bool,
+    /// The requirement every target must satisfy, verbatim, unless it is a pin.
+    bound: Option<String>,
+}
+
+impl DeclaredConstraint {
+    /// The constraint `requirement` puts on a dependency locked at `locked`: none when it is
+    /// absent or unreadable, a pin when it names exactly `locked`, and otherwise a bound on every
+    /// target, so planning stays inside it in either direction.
+    fn of(requirement: Option<String>, locked: &str) -> Self {
+        let parsed = requirement.as_deref().and_then(Requirement::parse);
+        let pinned = parsed
+            .as_ref()
+            .zip(version::parse(locked))
+            .is_some_and(|(requirement, locked)| requirement.pins(&locked));
+        DeclaredConstraint {
+            pinned,
+            bound: requirement.filter(|_| parsed.is_some() && !pinned),
+        }
+    }
+}
+
 #[async_trait]
 impl ReleaseFetcher for HexTool {
     async fn releases(
@@ -721,6 +762,16 @@ impl ReleaseFetcher for HexTool {
     ) -> Result<Vec<Release>> {
         let raw = self.registry.releases(&hex_package(dep)?).await?;
         Ok(build_releases(dep.current.as_str(), raw))
+    }
+
+    fn classify_declared_bound(&self, dep: &Dependency, releases: &mut [Release]) {
+        let Some(requirement) = dep.declared_bound.as_deref().and_then(Requirement::parse) else {
+            return;
+        };
+        for release in releases {
+            release.beyond_declared_bound = version::parse(release.version.as_str())
+                .is_none_or(|version| !requirement.matches(&version));
+        }
     }
 
     async fn locked_release(&self, dep: &Dependency, _fetch: &FetchContext<'_>) -> Result<Release> {
