@@ -1,6 +1,9 @@
 //! Real-`swift` convergence tests: cooldown's `check` against the lock-currency verdict of the
 //! Swift package manager itself, on a `Package.resolved` it wrote.
-
+//!
+//! They run where CI's runner images ship a Swift toolchain, Linux and macOS; the Windows image has
+//! none.
+#![cfg(not(windows))]
 #![allow(
     clippy::unwrap_used,
     clippy::expect_used,
