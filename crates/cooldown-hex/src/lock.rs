@@ -44,10 +44,15 @@ pub fn parse(content: &str) -> BTreeMap<String, Option<HexPin>> {
     content.lines().filter_map(parse_entry).collect()
 }
 
+/// The app name and the tuple elements of one lock line `"app": {…},`.
+fn entry(line: &str) -> Option<(&str, Vec<&str>)> {
+    let (app, rest) = line.trim().strip_prefix('"')?.split_once("\":")?;
+    Some((app, tuple_elements(rest.trim_start())?))
+}
+
 /// Parses one lock line `"app": {…},` into its app name and the Hex release it locks.
 fn parse_entry(line: &str) -> Option<(String, Option<HexPin>)> {
-    let (app, rest) = line.trim().strip_prefix('"')?.split_once("\":")?;
-    let elements = tuple_elements(rest.trim_start())?;
+    let (app, elements) = entry(line)?;
     let hex = match elements.as_slice() {
         [":hex", package, version, rest @ ..] => Some(HexPin {
             package: package.trim_start_matches(':').to_owned(),
@@ -68,16 +73,27 @@ fn parse_entry(line: &str) -> Option<(String, Option<HexPin>)> {
 ///
 /// Commas inside a nested list, tuple or string do not separate elements.
 fn tuple_elements(text: &str) -> Option<Vec<&str>> {
-    elements(text, '{', '}')
+    elements(text, '{', '}').map(|(elements, _)| elements)
+}
+
+/// The top-level elements, trimmed, of the tuple `text` is, with nothing after it.
+fn whole_tuple(text: &str) -> Option<Vec<&str>> {
+    elements(text, '{', '}').and_then(|(elements, rest)| rest.trim().is_empty().then_some(elements))
 }
 
 /// The top-level elements, trimmed, of the list that `text` opens with.
 fn list_elements(text: &str) -> Option<Vec<&str>> {
-    elements(text, '[', ']')
+    elements(text, '[', ']').map(|(elements, _)| elements)
 }
 
-/// The top-level elements, trimmed, of the `open`…`close` collection that `text` opens with.
-fn elements(text: &str, open: char, close: char) -> Option<Vec<&str>> {
+/// The top-level elements, trimmed, of the list `text` is, with nothing after it.
+fn whole_list(text: &str) -> Option<Vec<&str>> {
+    elements(text, '[', ']').and_then(|(elements, rest)| rest.trim().is_empty().then_some(elements))
+}
+
+/// The top-level elements, trimmed, of the `open`…`close` collection that `text` opens with, and
+/// the text after it.
+fn elements(text: &str, open: char, close: char) -> Option<(Vec<&str>, &str)> {
     let body = text.strip_prefix(open)?;
     let mut elements = Vec::new();
     let mut depth = 0_usize;
@@ -103,7 +119,7 @@ fn elements(text: &str, open: char, close: char) -> Option<Vec<&str>> {
                 if !last.is_empty() || elements.is_empty() {
                     elements.push(last);
                 }
-                return Some(elements);
+                return Some((elements, body.get(index + close.len_utf8()..)?));
             }
             '}' | ']' => depth = depth.checked_sub(1)?,
             ',' if depth == 0 => {
@@ -140,14 +156,7 @@ pub(crate) struct LockEdge {
 pub(crate) fn lock_edges(content: &str) -> Vec<LockEdge> {
     let mut edges = Vec::new();
     for line in content.lines() {
-        let Some((requirer, rest)) = line
-            .trim()
-            .strip_prefix('"')
-            .and_then(|line| line.split_once("\":"))
-        else {
-            continue;
-        };
-        let Some(elements) = tuple_elements(rest.trim_start()) else {
+        let Some((requirer, elements)) = entry(line) else {
             continue;
         };
         let [":hex", _, requirer_version, _, _, dependencies, ..] = elements.as_slice() else {
@@ -189,28 +198,43 @@ pub(crate) struct Declared {
 }
 
 /// The dependencies `mix.exs` declares in its `deps` function.
+#[derive(Debug, Default)]
+pub(crate) struct Declarations {
+    /// Every app a `{:name, …}` tuple in the function names, with what its declaration says.
+    pub apps: HashMap<String, Declared>,
+    /// The function returns one literal list, read whole, and the project is no umbrella, whose
+    /// members declare dependencies of their own: `apps` is everything the project declares.
+    pub complete: bool,
+}
+
+/// The dependencies `mix.exs` declares in its `deps` function.
 ///
 /// Every `{:name, …}` tuple in the function names one, a comment none.
 /// The function's requirements and overrides are read only when it returns one literal list,
 /// since anything else, such as a list chosen by `Mix.env()`, may return other declarations than
 /// the ones written first; an app declared twice has no single requirement.
-pub(crate) fn direct_requirements(manifest: &str) -> HashMap<String, Declared> {
+pub(crate) fn direct_requirements(manifest: &str) -> Declarations {
     let Some(block) = deps_block(manifest) else {
-        return HashMap::new();
+        return Declarations::default();
     };
     let code = without_comments(block);
     let names = declared_names(&code);
     // The function's body follows its `deps do` line.
     let body = code.split_once('\n').map_or("", |(_, body)| body).trim();
     let Some(list) = whole_list(body) else {
-        return names
-            .into_iter()
-            .map(|name| (name, Declared::default()))
-            .collect();
+        return Declarations {
+            apps: names
+                .into_iter()
+                .map(|name| (name, Declared::default()))
+                .collect(),
+            complete: false,
+        };
     };
     let mut out: HashMap<String, Declared> = HashMap::new();
     for declaration in list {
-        let Some(parts) = tuple_elements(declaration) else {
+        // A declaration piped or passed through a function call may come out with another
+        // requirement, so only a tuple and nothing else carries one.
+        let Some(parts) = whole_tuple(declaration) else {
             continue;
         };
         let Some(app) = parts.first().and_then(|name| name.strip_prefix(':')) else {
@@ -221,7 +245,7 @@ pub(crate) fn direct_requirements(manifest: &str) -> HashMap<String, Declared> {
                 .get(1)
                 .and_then(|requirement| unquote(requirement))
                 .map(str::to_owned),
-            overrides: parts.iter().any(|part| *part == "override: true"),
+            overrides: parts.contains(&"override: true"),
         };
         out.entry(app.to_owned())
             .and_modify(|seen| seen.requirement = None)
@@ -230,7 +254,10 @@ pub(crate) fn direct_requirements(manifest: &str) -> HashMap<String, Declared> {
     for name in names {
         out.entry(name).or_default();
     }
-    out
+    Declarations {
+        apps: out,
+        complete: !without_comments(manifest).contains("apps_path"),
+    }
 }
 
 /// Every app a `{:name, …}` tuple in `code` names.
@@ -244,46 +271,6 @@ fn declared_names(code: &str) -> Vec<String> {
         })
         .filter(|name| !name.is_empty())
         .collect()
-}
-
-/// The elements of `body` when it is one list literal and nothing else.
-fn whole_list(body: &str) -> Option<Vec<&str>> {
-    let end = closing(body, '[', ']')?;
-    body[end + 1..]
-        .trim()
-        .is_empty()
-        .then(|| list_elements(body))
-        .flatten()
-}
-
-/// The byte index of the `close` that ends the `open`…`close` collection `text` opens with.
-fn closing(text: &str, open: char, close: char) -> Option<usize> {
-    if !text.starts_with(open) {
-        return None;
-    }
-    let mut depth = 0_usize;
-    let mut in_string = false;
-    let mut escaped = false;
-    for (index, character) in text.char_indices() {
-        if in_string {
-            match character {
-                _ if escaped => escaped = false,
-                '\\' => escaped = true,
-                '"' => in_string = false,
-                _ => {}
-            }
-        } else if character == '"' {
-            in_string = true;
-        } else if character == open {
-            depth += 1;
-        } else if character == close {
-            depth = depth.checked_sub(1)?;
-            if depth == 0 {
-                return Some(index);
-            }
-        }
-    }
-    None
 }
 
 /// `code` with every `#` comment removed, a `#` inside a string kept.
@@ -385,8 +372,9 @@ mod tests {
         assert_eq!(hexpm, ["parsec", "plug"]);
     }
 
-    fn requirement(direct: &HashMap<String, Declared>, app: &str) -> Option<String> {
+    fn requirement(direct: &Declarations, app: &str) -> Option<String> {
         direct
+            .apps
             .get(app)
             .and_then(|declared| declared.requirement.clone())
     }
@@ -396,7 +384,8 @@ mod tests {
         let direct = direct_requirements(MIX_EXS);
         assert_eq!(requirement(&direct, "jason").as_deref(), Some("~> 1.4"));
         assert_eq!(requirement(&direct, "plug").as_deref(), Some("~> 1.14"));
-        assert!(!direct.contains_key("mime")); // only inside the lock as a transitive
+        assert!(!direct.apps.contains_key("mime")); // only inside the lock as a transitive
+        assert!(direct.complete);
     }
 
     /// A function returning one literal list gives each declaration's requirement and override:
@@ -430,17 +419,10 @@ mod tests {
         assert_eq!(requirement(&direct, "jason").as_deref(), Some("1.4.1"));
         assert_eq!(requirement(&direct, "local"), None);
         assert_eq!(requirement(&direct, "twice"), None);
-        assert!(
-            direct
-                .get("child")
-                .is_some_and(|declared| declared.overrides)
-        );
-        assert!(
-            !direct
-                .get("makeup")
-                .is_some_and(|declared| declared.overrides)
-        );
-        assert_eq!(direct.len(), 5);
+        assert!(direct.apps["child"].overrides);
+        assert!(!direct.apps["makeup"].overrides);
+        assert_eq!(direct.apps.len(), 5);
+        assert!(direct.complete);
     }
 
     /// A function that does not return one literal list still names every app it declares, but
@@ -456,7 +438,8 @@ mod tests {
             end
         "#};
         let direct = direct_requirements(manifest);
-        assert_eq!(direct.len(), 2);
+        assert_eq!(direct.apps.len(), 2);
+        assert!(!direct.complete);
         assert_eq!(requirement(&direct, "a"), None);
         assert_eq!(requirement(&direct, "b"), None);
     }

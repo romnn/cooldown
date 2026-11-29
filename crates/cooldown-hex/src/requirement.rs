@@ -65,18 +65,19 @@ impl Requirement {
 
     /// The one version the requirement admits, when it is a lone exact version.
     pub(crate) fn exact(&self) -> Option<&Version> {
-        match self.clauses.as_slice() {
-            [clause] => match clause.as_slice() {
-                [
-                    Comparison {
-                        op: Op::Eq,
-                        version,
-                    },
-                ] => Some(version),
-                _ => None,
+        let [clause] = self.clauses.as_slice() else {
+            return None;
+        };
+        let [
+            Comparison {
+                op: Op::Eq,
+                version,
             },
-            _ => None,
-        }
+        ] = clause.as_slice()
+        else {
+            return None;
+        };
+        Some(version)
     }
 
     /// Whether the requirement is one exact version, the `locked` one.
@@ -112,19 +113,16 @@ fn comparisons(text: &str) -> Option<Vec<Comparison>> {
 /// `~> version`: at least `version`, and below the next minor when it names a patch, else below
 /// the next major, a prerelease of that next version excluded too.
 fn pessimistic(version: &str) -> Option<Vec<Comparison>> {
-    let (floor, ceiling) = match Version::parse(version) {
-        Ok(floor) => {
-            let ceiling = Version::parse(&format!("{}.{}.0-0", floor.major, floor.minor + 1));
-            (floor, ceiling.ok()?)
-        }
+    let (floor, ceiling) = if let Ok(floor) = Version::parse(version) {
+        let ceiling = Version::parse(&format!("{}.{}.0-0", floor.major, floor.minor + 1));
+        (floor, ceiling.ok()?)
+    } else {
         // `~> 2.0` names no patch, which a full version needs before any prerelease or build.
-        Err(_) => {
-            let split = version.find(['-', '+']).unwrap_or(version.len());
-            let (release, suffix) = version.split_at(split);
-            let floor = Version::parse(&format!("{release}.0{suffix}")).ok()?;
-            let ceiling = Version::parse(&format!("{}.0.0-0", floor.major + 1)).ok()?;
-            (floor, ceiling)
-        }
+        let split = version.find(['-', '+']).unwrap_or(version.len());
+        let (release, suffix) = version.split_at(split);
+        let floor = Version::parse(&format!("{release}.0{suffix}")).ok()?;
+        let ceiling = Version::parse(&format!("{}.0.0-0", floor.major + 1)).ok()?;
+        (floor, ceiling)
     };
     Some(vec![
         Comparison {
