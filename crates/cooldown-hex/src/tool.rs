@@ -622,6 +622,13 @@ impl ToolRead for HexTool {
             GraphCoverage::Resolved,
             &["config/config.exs", "config/runtime.exs"],
         );
+        // An umbrella app's `mix.exs` declares dependencies too.
+        for manifest in member_manifests(project)? {
+            evidence.inputs.push(cooldown_core::trace::EvidenceInput {
+                path: project.root.join(manifest),
+                role: cooldown_core::trace::InputRole::Manifest,
+            });
+        }
         cooldown_adapter_util::evidence::ancestors(&mut evidence, &project.root, &[]);
         cooldown_adapter_util::evidence::environment(
             &mut evidence,
@@ -661,18 +668,7 @@ impl ToolRead for HexTool {
 
     async fn dependencies(&self, project: &Project, scope: DepScope) -> Result<Vec<Dependency>> {
         let content = std::fs::read_to_string(project.root.join("mix.lock"))?;
-        let declarers = declarers(project)?;
-        // Each app with every member that declares it, and what each declaration says.
-        let mut requirements: BTreeMap<String, Vec<(&MemberRef, lock::Declared)>> = BTreeMap::new();
-        for (member, manifest) in &declarers {
-            for (app, declared) in lock::direct_requirements(manifest) {
-                requirements
-                    .entry(app)
-                    .or_default()
-                    .push((member, declared));
-            }
-        }
-        let umbrella = declarers.len() > 1;
+        let declarations = Declarations::read(project)?;
         let edges = lock::lock_edges(&content);
 
         let mut deps = Vec::new();
@@ -684,25 +680,17 @@ impl ToolRead for HexTool {
             let Some(pin) = entry.filter(HexPin::is_hexpm) else {
                 continue;
             };
-            let declarations = requirements.get(&app).map_or(&[][..], Vec::as_slice);
-            let is_direct = !declarations.is_empty();
-            if scope == DepScope::Direct && !is_direct {
+            let declared = declarations.facts(&app, &pin.version, &[]);
+            if scope == DepScope::Direct && !declared.direct {
                 continue;
             }
-            let declared = DeclaredConstraint::of_all(
-                declarations
-                    .iter()
-                    .map(|(_, declared)| declared.requirement.clone()),
-                &pin.version,
-            );
-            let overridden = declarations.iter().any(|(_, declared)| declared.overrides);
             // A requirer that pins this dep exactly at its locked version caps it there, even an
             // entry nothing requires any more, which Mix keeps until `mix deps.unlock --unused`:
             // the lock cannot tell it apart from one a path dependency or an umbrella member
             // still requires. Each such edge names its requirer, so a move of the
             // requirer in the same batch can free it. An exact pin of the project's own, or an
             // override, outranks every requirer's.
-            let hold_edges: Vec<GraphHoldEdge> = if declared.pinned || overridden {
+            let hold_edges: Vec<GraphHoldEdge> = if declared.pinned || declared.overridden {
                 Vec::new()
             } else {
                 edges
@@ -727,25 +715,34 @@ impl ToolRead for HexTool {
                 advisory_identity: Some(pin.package),
                 current: Version::new(pin.version.clone()),
                 current_quality: classify_quality(&pin.version),
-                direct: is_direct,
+                direct: declared.direct,
                 artifacts: Vec::new(),
                 graph_floor: None,
                 graph_ceiling: (!hold_edges.is_empty()).then(|| Version::new(pin.version.clone())),
                 declared_bound: declared.bound,
-                // A plain project is its own one member, which reports leave unnamed.
-                members: if umbrella {
-                    declarations
-                        .iter()
-                        .map(|(member, _)| (*member).clone())
-                        .collect()
-                } else {
-                    Vec::new()
-                },
+                members: declared.members,
                 pinned: declared.pinned,
                 hold_edges,
             });
         }
         Ok(deps)
+    }
+
+    async fn rescope_members(
+        &self,
+        project: &Project,
+        deps: &mut [Dependency],
+        excluded: &[MemberRef],
+    ) -> Result<()> {
+        // An excluded app's pin or bound must neither hold nor loosen a row the run manages.
+        let declarations = Declarations::read(project)?;
+        let excluded: Vec<String> = excluded.iter().map(|member| member.path.clone()).collect();
+        for dep in deps.iter_mut().filter(|dep| dep.direct) {
+            let declared = declarations.facts(&dep.package.name, dep.current.as_str(), &excluded);
+            dep.pinned = declared.pinned;
+            dep.declared_bound = declared.bound;
+        }
+        Ok(())
     }
 
     async fn native_policy(&self, _project: &Project) -> Result<Option<NativePolicyLayer>> {
@@ -757,95 +754,172 @@ impl ToolRead for HexTool {
     }
 }
 
-/// Every member of `project` that declares dependencies, with its `mix.exs`: the root, and for
-/// an umbrella each app under `apps/`, named by the app it defines, or else by its directory.
-fn declarers(project: &Project) -> Result<Vec<(MemberRef, String)>> {
-    let read = |path: &Utf8Path| std::fs::read_to_string(path).unwrap_or_default();
-    let root_name = project.root.file_name().unwrap_or(".").to_owned();
-    let root_manifest = read(&project.manifest);
-    let mut declarers = vec![(
-        MemberRef {
-            name: app_name(&root_manifest).unwrap_or(root_name),
-            path: ".".to_owned(),
-        },
-        root_manifest,
-    )];
-    let apps = project.root.join("apps");
-    if apps.is_dir() {
-        let mut members = Vec::new();
-        for entry in apps.read_dir_utf8()? {
-            let dir = entry?.file_name().to_owned();
-            let manifest = apps.join(&dir).join("mix.exs");
-            if manifest.is_file() {
-                let manifest = read(&manifest);
-                let name = app_name(&manifest).unwrap_or_else(|| dir.clone());
-                members.push((
-                    MemberRef {
-                        name,
-                        path: format!("apps/{dir}"),
-                    },
-                    manifest,
-                ));
-            }
-        }
-        members.sort_by(|(a, _), (b, _)| a.path.cmp(&b.path));
-        declarers.extend(members);
+/// The `mix.exs` of each app of the umbrella at `project`, relative to its root, or none for a
+/// project that is no umbrella.
+///
+/// Mix reads the apps under the root's `apps_path`, or only those its `apps` names; an umbrella
+/// that spells either other than as a literal is read as none.
+fn member_manifests(project: &Project) -> Result<Vec<Utf8PathBuf>> {
+    let manifest = std::fs::read_to_string(&project.manifest).unwrap_or_default();
+    let Some(umbrella) = lock::umbrella(&manifest) else {
+        return Ok(Vec::new());
+    };
+    let apps_path = Utf8Path::new(&umbrella.apps_path);
+    let inside = apps_path
+        .components()
+        .all(|component| matches!(component, camino::Utf8Component::Normal(_)));
+    let dir = project.root.join(apps_path);
+    if !inside || !dir.is_dir() {
+        return Ok(Vec::new());
     }
-    Ok(declarers)
-}
-
-/// The app a `mix.exs` defines, from its `app: :name` entry.
-fn app_name(manifest: &str) -> Option<String> {
-    let (_, rest) = manifest.split_once("app: :")?;
-    let name: String = rest
-        .chars()
-        .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
-        .collect();
-    (!name.is_empty()).then_some(name)
-}
-
-/// What a dependency's `mix.exs` requirement says to planning.
-struct DeclaredConstraint {
-    /// The requirement is exactly the locked version.
-    pinned: bool,
-    /// The requirement every target must satisfy, verbatim, unless it is a pin.
-    bound: Option<String>,
-}
-
-impl DeclaredConstraint {
-    /// The constraint the `requirements` of every declaration of one dependency put on it: a pin
-    /// when any declaration pins `locked`, since Mix needs them all to agree, and else a bound
-    /// only when every declaration states the same one.
-    fn of_all(requirements: impl Iterator<Item = Option<String>>, locked: &str) -> Self {
-        let constraints: Vec<DeclaredConstraint> = requirements
-            .map(|requirement| DeclaredConstraint::of(requirement, locked))
-            .collect();
-        let pinned = constraints.iter().any(|constraint| constraint.pinned);
-        let bound = match constraints.split_first() {
-            Some((first, rest))
-                if !pinned && rest.iter().all(|other| other.bound == first.bound) =>
-            {
-                first.bound.clone()
-            }
-            _ => None,
-        };
-        DeclaredConstraint { pinned, bound }
-    }
-
-    /// The constraint `requirement` puts on a dependency locked at `locked`: none when it is
-    /// absent or unreadable, a pin when it names exactly `locked`, and otherwise a bound on every
-    /// target, so planning stays inside it in either direction.
-    fn of(requirement: Option<String>, locked: &str) -> Self {
-        let parsed = requirement.as_deref().and_then(Requirement::parse);
-        let pinned = parsed
+    let mut manifests = Vec::new();
+    for entry in dir.read_dir_utf8()? {
+        let app = entry?.file_name().to_owned();
+        let listed = umbrella
+            .apps
             .as_ref()
-            .zip(version::parse(locked))
-            .is_some_and(|(requirement, locked)| requirement.pins(&locked));
-        DeclaredConstraint {
-            pinned,
-            bound: requirement.filter(|_| parsed.is_some() && !pinned),
+            .is_none_or(|apps| apps.contains(&app));
+        let manifest = apps_path.join(&app).join("mix.exs");
+        if listed && project.root.join(&manifest).is_file() {
+            manifests.push(manifest);
         }
     }
+    manifests.sort();
+    Ok(manifests)
+}
+
+/// Every dependency the manifests of a project declare, with each member that declares it and
+/// what its declaration says.
+struct Declarations {
+    apps: BTreeMap<String, Vec<(MemberRef, lock::Declared)>>,
+    /// The project is an umbrella, whose rows name the apps that declare them.
+    umbrella: bool,
+}
+
+/// What the declarations of one dependency say to planning.
+struct Declared {
+    /// Some member declares it from Hex.
+    direct: bool,
+    /// The members of an umbrella that declare it, or none for a plain project, which is its own
+    /// one member that reports leave unnamed.
+    members: Vec<MemberRef>,
+    /// A declaration is exactly the locked version.
+    pinned: bool,
+    /// Every other literal requirement, joined, which every target must satisfy.
+    bound: Option<String>,
+    /// Every declaration overrides the requirements of the packages that require it.
+    overridden: bool,
+}
+
+impl Declarations {
+    /// Reads the declarations of the root `mix.exs` and of every umbrella app's.
+    fn read(project: &Project) -> Result<Self> {
+        let read = |path: &Utf8Path| std::fs::read_to_string(path).unwrap_or_default();
+        let root = MemberRef {
+            name: project.root.file_name().unwrap_or(".").to_owned(),
+            path: ".".to_owned(),
+        };
+        let mut declarers = vec![(root, read(&project.manifest))];
+        let members = member_manifests(project)?;
+        for manifest in &members {
+            // Mix names each app after its directory.
+            let dir = manifest.parent().unwrap_or(manifest);
+            declarers.push((
+                MemberRef {
+                    name: dir.file_name().unwrap_or(".").to_owned(),
+                    path: dir
+                        .components()
+                        .map(|c| c.as_str())
+                        .collect::<Vec<_>>()
+                        .join("/"),
+                },
+                read(&project.root.join(manifest)),
+            ));
+        }
+        let mut apps: BTreeMap<String, Vec<(MemberRef, lock::Declared)>> = BTreeMap::new();
+        for (member, manifest) in declarers {
+            for (app, declared) in lock::direct_requirements(&manifest) {
+                apps.entry(app)
+                    .or_default()
+                    .push((member.clone(), declared));
+            }
+        }
+        Ok(Declarations {
+            apps,
+            umbrella: !members.is_empty(),
+        })
+    }
+
+    /// What the declarations of `app`, locked at `locked`, say, leaving out those of the members
+    /// at the `excluded` paths.
+    ///
+    /// Only a declaration from Hex counts, since a path, Git or sibling app merely shares the name
+    /// of a Hex entry the lock may still keep. Mix needs every declaration to admit the version it
+    /// picks, so one pin pins the dependency and every other literal requirement bounds it.
+    fn facts(&self, app: &str, locked: &str, excluded: &[String]) -> Declared {
+        let declarations: Vec<&(MemberRef, lock::Declared)> = self
+            .apps
+            .get(app)
+            .into_iter()
+            .flatten()
+            .filter(|(member, declared)| !declared.local && !excluded.contains(&member.path))
+            .collect();
+        let locked_version = version::parse(locked);
+        let mut pinned = false;
+        let mut bounds = Vec::new();
+        for (_, declared) in &declarations {
+            let Some(requirement) = declared.requirement.as_deref() else {
+                continue;
+            };
+            let Some(parsed) = Requirement::parse(requirement) else {
+                continue;
+            };
+            if locked_version
+                .as_ref()
+                .is_some_and(|locked| parsed.pins(locked))
+            {
+                pinned = true;
+            } else if !bounds.contains(&requirement) {
+                bounds.push(requirement);
+            }
+        }
+        Declared {
+            direct: !declarations.is_empty(),
+            members: if self.umbrella {
+                declarations
+                    .iter()
+                    .map(|(member, _)| member.clone())
+                    .collect()
+            } else {
+                Vec::new()
+            },
+            pinned,
+            bound: (!pinned && !bounds.is_empty()).then(|| conjunction(&bounds)),
+            overridden: !declarations.is_empty()
+                && declarations.iter().all(|(_, declared)| declared.overrides),
+        }
+    }
+}
+
+/// One Hex requirement every one of `requirements` admits, spelled as Hex spells one: each
+/// combination of their `or` clauses joined by `and`, and those joined by `or`.
+fn conjunction(requirements: &[&str]) -> String {
+    let mut clauses = vec![String::new()];
+    for requirement in requirements {
+        clauses = clauses
+            .iter()
+            .flat_map(|clause| {
+                requirement.split(" or ").map(move |other| {
+                    if clause.is_empty() {
+                        other.trim().to_owned()
+                    } else {
+                        format!("{clause} and {}", other.trim())
+                    }
+                })
+            })
+            .collect();
+    }
+    clauses.join(" or ")
 }
 
 #[async_trait]
@@ -922,20 +996,9 @@ impl ToolWrite for HexTool {
         project: &Project,
         _plan: &Plan,
     ) -> Result<ProjectMutationJournal> {
-        // The relock reads the requirements of an umbrella's member apps too, which Mix keeps
-        // under `apps/` unless the umbrella names another directory.
+        // The relock reads the requirements of an umbrella's apps too.
         let mut files = vec![Utf8PathBuf::from("mix.exs"), Utf8PathBuf::from("mix.lock")];
-        let apps = project.root.join("apps");
-        if apps.is_dir() {
-            for member in apps.read_dir_utf8()? {
-                let manifest = Utf8Path::new("apps")
-                    .join(member?.file_name())
-                    .join("mix.exs");
-                if project.root.join(&manifest).is_file() {
-                    files.push(manifest);
-                }
-            }
-        }
+        files.extend(member_manifests(project)?);
         ProjectMutationJournal::capture(&project.root, files)
     }
 
@@ -1075,11 +1138,13 @@ mod tests {
         Ok(())
     }
 
-    /// In an umbrella, a dependency only a member app declares is direct and attributed to that
-    /// member, and the members' requirements combine: a pin in any holds, and a bound applies only
-    /// when every declaration states it.
+    /// In an umbrella, a dependency only an app declares is direct and attributed to that app,
+    /// named after its directory, and the apps' requirements combine: a pin in any holds, and
+    /// every other requirement bounds the row.
+    /// An app the root's `apps` leaves out declares nothing, a sibling app merely sharing a Hex
+    /// entry's name makes it no direct dependency, and excluding an app drops its pin or bound.
     #[tokio::test]
-    async fn an_umbrella_member_declares_its_own_direct_dependencies() -> Result<()> {
+    async fn an_umbrella_app_declares_its_own_direct_dependencies() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let root = Utf8PathBuf::from_path_buf(dir.path().to_path_buf())
             .map_err(|path| CoreError::PathEncoding(path.display().to_string()))?;
@@ -1088,8 +1153,9 @@ mod tests {
             mix_lock(&[
                 entry("jason", "jason", "1.4.0", "hexpm"),
                 entry("plug", "plug", "1.14.0", "hexpm"),
-                entry("mime", "mime", "2.0.0", "hexpm"),
+                entry("shared", "shared", "0.1.0", "hexpm"),
                 entry("telemetry", "telemetry", "1.2.0", "hexpm"),
+                entry("legacy_only", "legacy_only", "1.0.0", "hexpm"),
             ]),
         )?;
         std::fs::write(
@@ -1098,7 +1164,7 @@ mod tests {
                 defmodule Umbrella.MixProject do
                   use Mix.Project
                   def project do
-                    [apps_path: "apps", deps: deps()]
+                    [apps_path: "apps", apps: [:web, :core], deps: deps()]
                   end
                   defp deps do
                     []
@@ -1106,7 +1172,7 @@ mod tests {
                 end
             "#},
         )?;
-        let member = |dir: &str, app: &str, deps: &str| -> Result<()> {
+        let app = |dir: &str, deps: &str| -> Result<()> {
             std::fs::create_dir_all(root.join("apps").join(dir))?;
             std::fs::write(
                 root.join("apps").join(dir).join("mix.exs"),
@@ -1114,7 +1180,7 @@ mod tests {
                     defmodule M.MixProject do
                       use Mix.Project
                       def project do
-                        [app: :{app}, deps: deps()]
+                        [app: :{dir}, deps: deps()]
                       end
                       defp deps do
                         [{deps}]
@@ -1124,39 +1190,68 @@ mod tests {
             )?;
             Ok(())
         };
-        member(
+        app(
             "web",
-            "web_app",
             r#"{:jason, "~> 1.4"}, {:plug, "~> 1.14.0"}, {:telemetry, "~> 1.0"}"#,
         )?;
-        member(
+        app(
             "core",
-            "core",
-            r#"{:plug, "1.14.0"}, {:telemetry, "~> 1.2"}"#,
+            r#"{:plug, "1.14.0"}, {:telemetry, "~> 1.2"}, {:shared, in_umbrella: true}"#,
+        )?;
+        app("legacy", r#"{:legacy_only, "~> 1.0"}"#)?;
+        let (_cache, tool) = tool()?;
+
+        let mut direct = tool.dependencies(&project(&root), DepScope::Direct).await?;
+
+        let names: Vec<&str> = direct.iter().map(|dep| dep.package.name.as_str()).collect();
+        assert_eq!(names, ["jason", "plug", "telemetry"]);
+        let web = MemberRef {
+            name: "web".to_owned(),
+            path: "apps/web".to_owned(),
+        };
+        let core = MemberRef {
+            name: "core".to_owned(),
+            path: "apps/core".to_owned(),
+        };
+        assert_eq!(direct[0].members, std::slice::from_ref(&web));
+        assert_eq!(direct[0].declared_bound.as_deref(), Some("~> 1.4"));
+        assert!(direct[1].pinned);
+        assert_eq!(direct[1].members, [core.clone(), web.clone()]);
+        assert_eq!(
+            direct[2].declared_bound.as_deref(),
+            Some("~> 1.2 and ~> 1.0")
+        );
+
+        tool.rescope_members(&project(&root), &mut direct, &[core])
+            .await?;
+        assert!(!direct[1].pinned);
+        assert_eq!(direct[1].declared_bound.as_deref(), Some("~> 1.14.0"));
+        assert_eq!(direct[2].declared_bound.as_deref(), Some("~> 1.0"));
+        Ok(())
+    }
+
+    /// A project without `apps_path` is no umbrella, so the projects under an `apps/` directory
+    /// declare none of its dependencies.
+    #[tokio::test]
+    async fn an_apps_directory_alone_makes_no_umbrella() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let root = Utf8PathBuf::from_path_buf(dir.path().to_path_buf())
+            .map_err(|path| CoreError::PathEncoding(path.display().to_string()))?;
+        std::fs::write(
+            root.join("mix.lock"),
+            mix_lock(&[entry("jason", "jason", "1.4.0", "hexpm")]),
+        )?;
+        std::fs::write(root.join("mix.exs"), "defp deps do\n  []\nend\n")?;
+        std::fs::create_dir_all(root.join("apps/tool"))?;
+        std::fs::write(
+            root.join("apps/tool/mix.exs"),
+            "defp deps do\n  [{:jason, \"~> 1.4\"}]\nend\n",
         )?;
         let (_cache, tool) = tool()?;
 
         let direct = tool.dependencies(&project(&root), DepScope::Direct).await?;
 
-        let dep = |name: &str| direct.iter().find(|dep| dep.package.name == name);
-        let names: Vec<&str> = direct.iter().map(|dep| dep.package.name.as_str()).collect();
-        assert_eq!(names, ["jason", "plug", "telemetry"]);
-        let jason = dep("jason").expect("jason");
-        assert_eq!(
-            jason.members,
-            [MemberRef {
-                name: "web_app".to_owned(),
-                path: "apps/web".to_owned(),
-            }]
-        );
-        assert_eq!(jason.declared_bound.as_deref(), Some("~> 1.4"));
-        let plug = dep("plug").expect("plug");
-        assert!(plug.pinned);
-        assert_eq!(plug.members.len(), 2);
-        assert_eq!(
-            dep("telemetry").and_then(|dep| dep.declared_bound.clone()),
-            None
-        );
+        assert!(direct.is_empty(), "{direct:?}");
         Ok(())
     }
 
@@ -1383,7 +1478,7 @@ mod tests {
             let dir = tempfile::tempdir()?;
             let root = Utf8PathBuf::from_path_buf(std::fs::canonicalize(dir.path())?)
                 .map_err(|path| CoreError::PathEncoding(path.display().to_string()))?;
-            let manifest = "defp deps do\n  [\n    {:makeup, \"~> 1.0\"}\n  ]\nend\n";
+            let manifest = "def project, do: [apps_path: \"apps\"]\ndefp deps do\n  [\n    {:makeup, \"~> 1.0\"}\n  ]\nend\n";
             let lock = mix_lock(&[entry("makeup", "makeup", "1.1.0", "hexpm")]);
             std::fs::write(root.join("mix.exs"), manifest)?;
             std::fs::write(root.join("mix.lock"), &lock)?;

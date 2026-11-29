@@ -355,13 +355,14 @@ Two cases stay outside that boundary.
 A Git dependency the relock fetches can have Mix fetch its own dependencies outside the scratch
 directory, as a plain `mix deps.get` would; cooldown then refuses the relock, but cannot undo that
 fetch.
-An umbrella that keeps its apps elsewhere than `apps/` (`apps_path`) can have a member's `mix.exs`
+An umbrella that spells `apps_path` or `apps` other than as a literal can have an app's `mix.exs`
 change while cooldown relocks without cooldown noticing.
 cooldown plans only packages Hex fetches from hex.pm itself, so none from a private organization or
 repository, Git or path source, and reads an aliased dependency, such as
 `{:parsec, "~> 1.2", hex: :nimble_parsec}`, under its Hex package.
-In an umbrella, each app under `apps/` declares its own direct dependencies, and a row names the
-apps that declare it.
+In an umbrella, each app its root's `apps_path` and `apps` keep declares its own direct
+dependencies, and a row names the apps that declare it; a declaration from a path, Git or sibling
+app makes no Hex entry direct.
 It reads each dependency's requirement where a `mix.exs`'s `deps` list spells it as a string
 literal: one exact version, `== 1.2.3` or a bare `"1.2.3"`, holds the dependency as
 `pinned`, and any other requirement keeps its target inside it, `~> 1.1.0` within 1.1. The relock
