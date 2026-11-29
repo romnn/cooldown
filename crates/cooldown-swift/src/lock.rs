@@ -44,13 +44,7 @@ struct PinState {
 ///
 /// Returns a [`CoreError`] if the file is not valid JSON.
 pub fn parse_resolved(content: &str) -> Result<Vec<(String, String)>> {
-    let doc: Resolved = serde_json::from_str(content)
-        .map_err(|e| CoreError::Parse(format!("Package.resolved: {e}")))?;
-    let pins = if doc.pins.is_empty() {
-        doc.object.map(|o| o.pins).unwrap_or_default()
-    } else {
-        doc.pins
-    };
+    let pins = pins(content)?;
     let mut out = Vec::new();
     for pin in pins {
         let location = pin.location.or(pin.repository_url);
@@ -66,7 +60,38 @@ pub fn parse_resolved(content: &str) -> Result<Vec<(String, String)>> {
 
 /// Extracts `owner/repo` from a GitHub git URL (`https://github.com/apple/swift-log.git`,
 /// `git@github.com:apple/swift-log.git`), or `None` for a non-GitHub remote.
-fn github_repo(url: &str) -> Option<String> {
+/// Every pin of the pin file `content`, in either format.
+fn pins(content: &str) -> Result<Vec<Pin>> {
+    let doc: Resolved = serde_json::from_str(content)
+        .map_err(|e| CoreError::Parse(format!("Package.resolved: {e}")))?;
+    Ok(if doc.pins.is_empty() {
+        doc.object.map(|o| o.pins).unwrap_or_default()
+    } else {
+        doc.pins
+    })
+}
+
+/// The first pin of `content` that [`parse_resolved`] leaves out, such as a registry pin or a
+/// branch or revision pin, which cooldown never evaluates, by its location.
+///
+/// # Errors
+///
+/// Returns [`CoreError::Parse`] when `content` is not a pin file.
+pub fn unread_pin(content: &str) -> Result<Option<String>> {
+    Ok(pins(content)?.into_iter().find_map(|pin| {
+        let location = pin.location.or(pin.repository_url).unwrap_or_default();
+        let versioned = pin.state.and_then(|state| state.version).is_some();
+        (!versioned || github_repo(&location).is_none()).then(|| {
+            if location.is_empty() {
+                "a pin without a location".to_owned()
+            } else {
+                location
+            }
+        })
+    }))
+}
+
+pub(crate) fn github_repo(url: &str) -> Option<String> {
     let rest = url
         .strip_prefix("https://github.com/")
         .or_else(|| url.strip_prefix("http://github.com/"))
@@ -106,6 +131,40 @@ pub fn direct_repos(package_swift: &str) -> HashSet<String> {
 
 #[cfg(test)]
 mod tests {
+
+    /// A registry pin, a branch pin and a pin outside GitHub are left unread, a versioned GitHub
+    /// pin is not.
+    #[test]
+    fn unread_pins_are_the_ones_cooldown_does_not_evaluate() {
+        let pin = |location: &str, state: &str| {
+            format!(
+                r#"{{"pins":[{{"identity":"x","kind":"k","location":"{location}","state":{state}}}],"version":2}}"#
+            )
+        };
+        let versioned = r#"{"revision":"abc","version":"1.0.0"}"#;
+        let branch = r#"{"branch":"main","revision":"abc"}"#;
+        assert_eq!(
+            unread_pin(&pin("https://github.com/a/b", versioned)).unwrap(),
+            None
+        );
+        assert_eq!(
+            unread_pin(&pin("https://github.com/a/b", branch))
+                .unwrap()
+                .as_deref(),
+            Some("https://github.com/a/b")
+        );
+        assert_eq!(
+            unread_pin(&pin("https://gitlab.com/a/b", versioned))
+                .unwrap()
+                .as_deref(),
+            Some("https://gitlab.com/a/b")
+        );
+        assert_eq!(
+            unread_pin(&pin("", versioned)).unwrap().as_deref(),
+            Some("a pin without a location")
+        );
+    }
+
     use super::*;
     use indoc::indoc;
 

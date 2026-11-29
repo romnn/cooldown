@@ -1,23 +1,23 @@
 //! The Swift Package Manager [`Tool`](cooldown_core::Tool):
 //! detection by `Package.resolved`, the resolved graph from
 //! that pin file, and GitHub Releases publish times.
-//! The core owns the verdict; `swift` is driven only to apply.
+//! The core owns the verdict; `swift` is driven to apply and to prove the pins current.
 
 use crate::lock;
 use crate::registry::{GITHUB, GitHubReleases};
 use crate::version;
 use async_trait::async_trait;
-use camino::Utf8Path;
+use camino::{Utf8Path, Utf8PathBuf};
 use cooldown_adapter_util::{
-    Driver, RegistryVersionClassifier, build_registry_releases, skipped_on_apply_error,
-    verify_current_unknown,
+    Driver, RegistryVersionClassifier, build_registry_releases, canonical_path, outside_project,
+    skipped_on_apply_error,
 };
 use cooldown_core::{
-    ApplyReport, CandidateScope, Capabilities, DepScope, Dependency, FetchContext,
-    LockVerifyReport, NativePolicyLayer, PackageId, PackageRegistry, Plan, PreparedMutation,
-    Project, ProjectMarker, ProjectMutationJournal, RawRelease, Release, ReleaseFetcher,
-    ReleaseOrder, ReleaseQuality, ResolveInputs, Result, ToolId, ToolRead, ToolWrite, UpdateKind,
-    VerifyReport, Version,
+    ApplyReport, CandidateScope, Capabilities, CoreError, DepScope, Dependency, FetchContext,
+    LockStatus, LockVerifyReport, NativePolicyLayer, PackageId, PackageRegistry, Plan,
+    PreparedMutation, Project, ProjectMarker, ProjectMutationJournal, RawRelease, Release,
+    ReleaseFetcher, ReleaseOrder, ReleaseQuality, ResolveInputs, Result, ToolId, ToolRead,
+    ToolWrite, UpdateKind, VerifyReport, Version, failure_detail,
 };
 use cooldown_registry::SharedHttp;
 
@@ -178,9 +178,236 @@ impl ToolRead for SwiftTool {
         Ok(None)
     }
 
-    async fn verify_lock_current(&self, _project: &Project) -> Result<LockVerifyReport> {
-        Ok(verify_current_unknown("Package.resolved"))
+    /// The Swift package manager proves its pins with `resolve --force-resolved-versions`, which
+    /// fails rather than update a `Package.resolved` the manifest outgrew, run on the project in
+    /// place with its checkouts, caches, fingerprints and temporary files in a scratch directory,
+    /// so the project is never written.
+    async fn verify_lock_current(&self, project: &Project) -> Result<LockVerifyReport> {
+        let unknown = |reason: String| LockVerifyReport {
+            status: LockStatus::Unknown,
+            detail: format!("Package.resolved currency cannot be verified: {reason}"),
+        };
+        let root = canonical_path(&project.root)?;
+        let lock_path = root.join("Package.resolved");
+        let lock = std::fs::read(&lock_path)
+            .map_err(|err| CoreError::LockUnreadable(format!("{lock_path}: {err}")))?;
+        if let Some(reason) = unjudgeable(&root, &lock)? {
+            return Ok(unknown(reason));
+        }
+        // The check fetches every pinned repository into a cache of its own, which starts empty.
+        if self.registry.offline() {
+            return Ok(unknown(
+                "Swift checks the pins against their repositories, which `--offline` rules out"
+                    .to_owned(),
+            ));
+        }
+        let (_scratch, scratch_path) = match private_scratch(&root)? {
+            Ok(scratch) => scratch,
+            Err(reason) => return Ok(unknown(reason)),
+        };
+        let build = scratch_path.join("build");
+        let cache = scratch_path.join("cache");
+        let security = scratch_path.join("security");
+        let module_cache = scratch_path.join("module-cache");
+        let package = |command: &[&str]| -> Vec<String> {
+            let paths = [
+                "package",
+                "--scratch-path",
+                build.as_str(),
+                "--cache-path",
+                cache.as_str(),
+                "--security-path",
+                security.as_str(),
+            ];
+            paths
+                .iter()
+                .chain(command)
+                .map(|arg| (*arg).to_owned())
+                .collect()
+        };
+        // These variables outrank the scratch path and move the manifest's compiled modules.
+        let env = [
+            ("TMPDIR", scratch_path.as_str()),
+            ("TMP", scratch_path.as_str()),
+            ("TEMP", scratch_path.as_str()),
+            ("SWIFTPM_BUILD_DIR", build.as_str()),
+            ("SWIFTPM_MODULECACHE_OVERRIDE", module_cache.as_str()),
+        ];
+        let output = self
+            .swift
+            .output_with_env(
+                &root,
+                &package(&["resolve", "--force-resolved-versions"]),
+                &env,
+            )
+            .await?;
+        // cooldown evaluates, or waives, the pin file it reads after this, which must be the one
+        // Swift judged.
+        let judged = |report: LockVerifyReport| {
+            if std::fs::read(&lock_path).ok().as_ref() == Some(&lock) {
+                report
+            } else {
+                unknown("Package.resolved changed while Swift checked it".to_owned())
+            }
+        };
+        if output.status.success() {
+            // The forced resolve accepts a pin the manifest no longer reaches, which cooldown
+            // would still evaluate, so the pins must be exactly what Swift resolved.
+            let show = package(&[
+                "--disable-automatic-resolution",
+                "show-dependencies",
+                "--format",
+                "json",
+            ]);
+            if let Some(reason) = unreached_pin(&self.swift, &root, &show, &env, &lock).await? {
+                return Ok(unknown(reason));
+            }
+            return Ok(judged(LockVerifyReport {
+                status: LockStatus::Current,
+                detail: "Package.resolved is current".to_owned(),
+            }));
+        }
+        let stale = format!("error: an out-of-date resolved file was detected at {lock_path},");
+        if output.status.code() == Some(1)
+            && String::from_utf8_lossy(&output.stderr)
+                .lines()
+                .any(|line| line.starts_with(&stale))
+        {
+            return Ok(judged(LockVerifyReport {
+                status: LockStatus::Stale,
+                detail: format!(
+                    "Package.resolved is stale in {}: Swift refuses it as out of date",
+                    project.root
+                ),
+            }));
+        }
+        // Any other end, such as a repository out of reach, leaves the pins unjudged.
+        Ok(unknown(failure_detail(&output)))
     }
+}
+
+/// A fresh scratch directory in a temporary directory outside the package at `root`, with its
+/// path, or why the temporary directory cannot hold one.
+fn private_scratch(
+    root: &Utf8Path,
+) -> Result<std::result::Result<(tempfile::TempDir, Utf8PathBuf), String>> {
+    let utf8 = |path: std::path::PathBuf| {
+        Utf8PathBuf::from_path_buf(path).map_err(|path| {
+            CoreError::PathEncoding(format!("{} is not valid UTF-8", path.display()))
+        })
+    };
+    let temp = utf8(std::env::temp_dir())?;
+    let Some(temp) = outside_project(root, &temp) else {
+        return Ok(Err(format!(
+            "the temporary directory {temp} leads into the project"
+        )));
+    };
+    let scratch = tempfile::tempdir_in(&temp)?;
+    let path = utf8(scratch.path().to_path_buf())?;
+    Ok(Ok((scratch, path)))
+}
+
+/// Why Swift's check of the package at `root` could not stand for the pin file `lock` cooldown
+/// evaluates, or could write into the package, or `None` when it can.
+fn unjudgeable(root: &Utf8Path, lock: &[u8]) -> Result<Option<String>> {
+    // Swift checks the pins of the package the nearest `Package.swift` defines, so a pin file
+    // without one beside it, such as an Xcode workspace's, is not the one it would judge.
+    if !root.join("Package.swift").is_file() {
+        return Ok(Some(format!(
+            "{root} holds no Package.swift, so Swift would check another package's pins"
+        )));
+    }
+    // cooldown reads the direct dependencies from `Package.swift`, which a version-specific
+    // manifest replaces for some Swift releases.
+    let versioned_manifest = std::fs::read_dir(root)?
+        .filter_map(std::result::Result::ok)
+        .any(|entry| {
+            entry
+                .file_name()
+                .to_string_lossy()
+                .starts_with("Package@swift-")
+        });
+    if versioned_manifest {
+        return Ok(Some(
+            "the package has a version-specific manifest, which cooldown does not read".to_owned(),
+        ));
+    }
+    if let Some(pin) = lock::unread_pin(&String::from_utf8_lossy(lock))? {
+        return Ok(Some(format!(
+            "Package.resolved pins {pin}, which cooldown does not evaluate"
+        )));
+    }
+    // Swift moves a legacy `.swiftpm/config` into `.swiftpm/configuration` as it starts, and
+    // creates its shared configuration directories.
+    if root.join(".swiftpm").join("config").exists() {
+        return Ok(Some(
+            "the package keeps a legacy .swiftpm/config, which Swift would migrate in place"
+                .to_owned(),
+        ));
+    }
+    let home = std::env::var_os("HOME").map(std::path::PathBuf::from);
+    let config = std::env::var_os("XDG_CONFIG_HOME")
+        .map(std::path::PathBuf::from)
+        .or_else(|| home.as_ref().map(|home| home.join(".config")));
+    let shared = [
+        config.map(|config| config.join("swiftpm")),
+        home.map(|home| home.join(".swiftpm")),
+    ];
+    for dir in shared.into_iter().flatten() {
+        let Ok(dir) = Utf8PathBuf::from_path_buf(dir) else {
+            continue;
+        };
+        if outside_project(root, &dir).is_none() {
+            return Ok(Some(format!(
+                "Swift keeps its shared configuration in {dir}, which leads into the package"
+            )));
+        }
+    }
+    Ok(None)
+}
+
+/// A pin of `lock` that the graph Swift prints with `show` in `root` does not reach, or why that
+/// graph could not be read, or `None` when every pin is part of it.
+async fn unreached_pin(
+    swift: &Driver,
+    root: &Utf8Path,
+    show: &[String],
+    env: &[(&str, &str)],
+    lock: &[u8],
+) -> Result<Option<String>> {
+    let graph = swift.output_with_env(root, show, env).await?;
+    let resolved = serde_json::from_slice::<serde_json::Value>(&graph.stdout)
+        .ok()
+        .filter(|_| graph.status.success())
+        .map(|tree| resolved_repositories(&tree));
+    let Some(resolved) = resolved else {
+        return Ok(Some(failure_detail(&graph)));
+    };
+    let pinned = lock::parse_resolved(&String::from_utf8_lossy(lock))?;
+    Ok(pinned
+        .into_iter()
+        .find(|(repo, _)| !resolved.contains(repo))
+        .map(|(repo, _)| {
+            format!("Package.resolved pins {repo}, which the package no longer reaches")
+        }))
+}
+
+/// The GitHub repository, `owner/repo`, of every package below the root of the dependency `tree`
+/// `swift package show-dependencies --format json` prints.
+fn resolved_repositories(tree: &serde_json::Value) -> std::collections::HashSet<String> {
+    let mut repositories = std::collections::HashSet::new();
+    let mut pending: Vec<&serde_json::Value> = tree["dependencies"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .collect();
+    while let Some(package) = pending.pop() {
+        if let Some(repo) = package["url"].as_str().and_then(lock::github_repo) {
+            repositories.insert(repo);
+        }
+        pending.extend(package["dependencies"].as_array().into_iter().flatten());
+    }
+    repositories
 }
 
 #[async_trait]

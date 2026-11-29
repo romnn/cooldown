@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- **`check` can now pass for Swift projects.** It proves `Package.resolved` current with
+  `swift package resolve --force-resolved-versions`, run with its checkouts and caches outside the
+  package, and reports pins the manifest outgrew as `stale_lock`, which `--allow-stale-lock`
+  waives, instead of `lock_unknown`.
 - **Traces no longer record credentials from registry URLs, Yarn's registry setting or
   `COOLDOWN_*` variables.** Registry requests are recorded without the URL's user information,
   such as a `GOPROXY` token, and Yarn's configuration queries and every `COOLDOWN_*` variable by
