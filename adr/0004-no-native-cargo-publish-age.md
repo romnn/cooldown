@@ -17,8 +17,8 @@ a later step, so a correct stepwise plan can become unresolvable halfway.
 ## Decision
 
 **cooldown imports Cargo's crates.io publish age as a native policy layer** and evaluates it in its
-own evaluator with every other policy. It is the lowest-priority window: cooldown metadata in
-`Cargo.toml`, `cooldown.toml`, and the command line override it. A project that sets
+own evaluator with every other policy. It outranks cooldown's built-in default window,
+and cooldown metadata in `Cargo.toml`, `cooldown.toml`, and the command line override it. A project that sets
 `resolver.incompatible-publish-age = "allow"` turns Cargo's enforcement off, and cooldown then
 imports no age.
 

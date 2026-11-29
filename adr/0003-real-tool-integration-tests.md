@@ -19,20 +19,21 @@ SwiftPM, pixi), the suite runs that tool and holds cooldown to what it reports a
 suite runs cooldown's own `requirements.txt` reader and rewriter against PyPI, since pip keeps no
 lock to verify.
 
-**The tool versions the repository controls are pinned.** `mise.toml` pins each package manager
-exactly, and the integration CI job installs those, so a run does not depend on what a machine has
-installed. Cargo comes from the exact Rust pin ([0006](0006-exact-rust-toolchain.md)). Swift comes
+**The tool versions the repository controls are pinned.** CI installs the mise-managed tools at the
+exact versions `mise.toml` pins, so a run does not depend on what a machine has installed. Cargo comes from the exact Rust pin ([0006](0006-exact-rust-toolchain.md)). Swift comes
 from the Linux and macOS runner images, and the Swift suite does not run on Windows, whose image
 has none. The `conda` executable has no mise backend, so CI does not install it, and the conda
 lock reader is covered by network-free unit tests; pixi, which shares the `cooldown-conda` crate,
-has a live suite. Pinning removes the tools as a source of drift; the registries still change.
+has a live suite. Pinning narrows the tools as a source of drift, though Swift can still vary with the runner image,
+and the registries keep changing.
 
 **The suite is split from the unit tests by nextest, not by `#[ignore]`.** The default profile in
 `.config/nextest.toml` excludes every `convergence_*`, `e2e*`, and `integration_test(s)` binary and
 `integration_test(s)::` module, so `cargo t` and `task test` stay offline and fast. The
-`integration` profile runs exactly those, and `ci` runs everything. A test that needs an
-executable skips through `skip_if_missing!` when it is absent locally, and fails instead whenever
-`CI` is set, since CI must provision every tool it runs.
+`integration` profile runs exactly those, and `ci` runs everything. A test that uses
+`skip_if_missing!` skips when its executable is absent locally, and fails instead whenever `CI` is
+set, since CI must provision every tool it runs; the Yarn Berry suite checks the presence and
+version of its Yarn itself.
 
 ## Consequences
 

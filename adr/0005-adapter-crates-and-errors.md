@@ -28,8 +28,8 @@ alone; library crates use it only in tests. No crate uses `anyhow`, and non-test
 
 ## Consequences
 
-- A caller matches on what went wrong instead of on message text, and an adapter cannot hide a
-  case in an opaque error.
+- A caller matches on the class of error an adapter reports instead of on message text, though an
+  underlying cause, such as a transient one, may stay opaque.
 - Adding an ecosystem means a new crate behind the existing ports, without touching the evaluator.
 - A new failure that callers must tell apart needs a `CoreError` variant, which is a deliberate
   change to the core crate.
