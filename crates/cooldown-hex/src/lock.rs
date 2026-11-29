@@ -219,10 +219,7 @@ pub(crate) fn direct_requirements(manifest: &str) -> HashMap<String, Declared> {
     // The function's body follows its `deps do` line.
     let body = code.split_once('\n').map_or("", |(_, body)| body).trim();
     let Some(list) = whole_list(body) else {
-        return names
-            .into_iter()
-            .map(|name| (name, Declared::default()))
-            .collect();
+        return names.into_iter().collect();
     };
     let mut out: HashMap<String, Declared> = HashMap::new();
     for declaration in list {
@@ -240,38 +237,49 @@ pub(crate) fn direct_requirements(manifest: &str) -> HashMap<String, Declared> {
                 .and_then(|requirement| unquote(requirement))
                 .map(str::to_owned),
             overrides: parts.contains(&"override: true"),
-            // The options may be a keyword list in brackets, `[in_umbrella: true]`, too.
-            local: parts
-                .iter()
-                .skip(1)
-                .flat_map(|part| list_elements(part).unwrap_or_else(|| vec![*part]))
-                .any(|option| {
-                    ["path:", "git:", "github:", "in_umbrella:"]
-                        .iter()
-                        .any(|source| option.starts_with(source))
-                }),
+            local: is_local(&parts),
         };
         out.entry(app.to_owned())
             .and_modify(|seen| seen.requirement = None)
             .or_insert(declared);
     }
-    for name in names {
-        out.entry(name).or_default();
+    for (name, declared) in names {
+        out.entry(name).or_insert(declared);
     }
     out
 }
 
-/// Every app a `{:name, …}` tuple in `code` names.
-fn declared_names(code: &str) -> Vec<String> {
-    code.split("{:")
-        .skip(1)
-        .map(|rest| {
-            rest.chars()
+/// Every app a `{:name, …}` tuple in `code` names, with whether that tuple names a local source;
+/// its requirement and override are left unread.
+fn declared_names(code: &str) -> Vec<(String, Declared)> {
+    code.match_indices("{:")
+        .filter_map(|(start, _)| {
+            let parts = tuple_elements(&code[start..]);
+            let name: String = code[start + 2..]
+                .chars()
                 .take_while(|c| c.is_alphanumeric() || *c == '_')
-                .collect::<String>()
+                .collect();
+            let declared = Declared {
+                local: parts.as_deref().is_some_and(is_local),
+                ..Declared::default()
+            };
+            (!name.is_empty()).then_some((name, declared))
         })
-        .filter(|name| !name.is_empty())
         .collect()
+}
+
+/// Whether the elements of a dependency tuple name a path, Git or sibling-app source, in options
+/// written bare or as a bracketed keyword list.
+fn is_local(parts: &[&str]) -> bool {
+    parts
+        .iter()
+        .skip(1)
+        .flat_map(|part| list_elements(part).unwrap_or_else(|| vec![*part]))
+        .any(|option| {
+            ["path:", "git:", "github:", "in_umbrella:"]
+                .iter()
+                .any(|source| option.starts_with(source))
+        })
 }
 
 /// `code` with every `#` comment removed, a `#` inside a string kept.

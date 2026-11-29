@@ -13,7 +13,7 @@ use cooldown_adapter_util::{
 };
 use cooldown_core::{
     ApplyAttempt, ApplyObserver, ApplyReport, CandidateScope, Capabilities, Change, CoreError,
-    DepScope, Dependency, FetchContext, GraphHoldEdge, GraphHoldKind, LockVerifyReport, MemberRef,
+    DepScope, Dependency, FetchContext, GraphHoldEdge, GraphHoldKind, LockVerifyReport,
     NativePolicyLayer, PackageId, PackageRegistry, Plan, PreparedMutation, Project, ProjectMarker,
     ProjectMutationFile, ProjectMutationJournal, ProjectMutationState, RawRelease, Release,
     ReleaseFetcher, ReleaseOrder, ReleaseQuality, ResolveInputs, Result, ToolId, ToolRead,
@@ -21,7 +21,7 @@ use cooldown_core::{
 };
 use cooldown_registry::SharedHttp;
 use indoc::indoc;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 /// The [`ToolId`] for the Elixir/Hex adapter (`"hex"`).
 pub const HEX_ID: ToolId = ToolId("hex");
@@ -623,7 +623,7 @@ impl ToolRead for HexTool {
             &["config/config.exs", "config/runtime.exs"],
         );
         // An umbrella app's `mix.exs` declares dependencies too.
-        for manifest in member_manifests(project)? {
+        for manifest in member_manifests(project).unwrap_or_default() {
             evidence.inputs.push(cooldown_core::trace::EvidenceInput {
                 path: project.root.join(manifest),
                 role: cooldown_core::trace::InputRole::Manifest,
@@ -720,7 +720,9 @@ impl ToolRead for HexTool {
                 graph_floor: None,
                 graph_ceiling: (!hold_edges.is_empty()).then(|| Version::new(pin.version.clone())),
                 declared_bound: declared.bound,
-                members: declared.members,
+                // An app's sibling and path dependencies are in no lock entry, so which apps reach
+                // a row is unknown, and a row no member claims stays under every selection.
+                members: Vec::new(),
                 pinned: declared.pinned,
                 hold_edges,
             });
@@ -756,21 +758,18 @@ fn member_manifests(project: &Project) -> Result<Vec<Utf8PathBuf>> {
     Ok(manifests)
 }
 
-/// Every dependency the manifests of a project declare, with each member that declares it and
-/// what its declaration says.
+/// The dependencies a project declares: the root's declarations, which say how each is held, and
+/// every app the project declares from Hex in the root or, for an umbrella, in any app's
+/// `mix.exs`.
 struct Declarations {
-    apps: BTreeMap<String, Vec<(MemberRef, lock::Declared)>>,
-    /// The project is an umbrella, whose rows name the apps that declare them.
-    umbrella: bool,
+    root: HashMap<String, lock::Declared>,
+    direct: HashSet<String>,
 }
 
 /// What the declarations of one dependency say to planning.
 struct Declared {
-    /// Some member declares it from Hex.
+    /// The project declares it.
     direct: bool,
-    /// The apps of an umbrella that declare it, or none for a plain project, which is its own one
-    /// member that reports leave unnamed.
-    members: Vec<MemberRef>,
     /// The root's requirement is exactly the locked version.
     pinned: bool,
     /// The root's requirement, which every target must satisfy, unless it is a pin.
@@ -781,58 +780,30 @@ struct Declared {
 
 impl Declarations {
     /// Reads the declarations of the root `mix.exs`, and of every app's for an umbrella.
+    ///
+    /// An app's declaration from a path, Git or sibling app merely shares the name of a Hex entry
+    /// the lock may still keep, so it makes no entry direct.
     fn read(project: &Project) -> Result<Self> {
-        let read = |path: &Utf8Path| std::fs::read_to_string(path).unwrap_or_default();
-        let manifest = read(&project.manifest);
-        let umbrella = lock::is_umbrella(&manifest);
-        let mut declarers = vec![(
-            MemberRef {
-                name: project.root.file_name().unwrap_or(".").to_owned(),
-                path: ".".to_owned(),
-            },
-            manifest,
-        )];
-        if umbrella {
-            for manifest in member_manifests(project)? {
-                // Mix names each app after its directory.
-                let dir = manifest.parent().unwrap_or(&manifest);
-                declarers.push((
-                    MemberRef {
-                        name: dir.file_name().unwrap_or(".").to_owned(),
-                        path: format!("apps/{}", dir.file_name().unwrap_or(".")),
-                    },
-                    read(&project.root.join(&manifest)),
-                ));
+        let manifest = std::fs::read_to_string(&project.manifest).unwrap_or_default();
+        let root = lock::direct_requirements(&manifest);
+        let mut direct: HashSet<String> = root.keys().cloned().collect();
+        if lock::is_umbrella(&manifest) {
+            for app in member_manifests(project)? {
+                let manifest = std::fs::read_to_string(project.root.join(app)).unwrap_or_default();
+                direct.extend(
+                    lock::direct_requirements(&manifest)
+                        .into_iter()
+                        .filter(|(_, declared)| !declared.local)
+                        .map(|(name, _)| name),
+                );
             }
         }
-        let mut apps: BTreeMap<String, Vec<(MemberRef, lock::Declared)>> = BTreeMap::new();
-        for (member, manifest) in declarers {
-            for (app, declared) in lock::direct_requirements(&manifest) {
-                apps.entry(app)
-                    .or_default()
-                    .push((member.clone(), declared));
-            }
-        }
-        Ok(Declarations { apps, umbrella })
+        Ok(Declarations { root, direct })
     }
 
     /// What the declarations of `app`, locked at `locked`, say.
-    ///
-    /// Only a declaration from Hex makes it direct, since a path, Git or sibling app merely shares
-    /// the name of a Hex entry the lock may still keep. Its pin, bound and override come from the
-    /// root's declaration alone.
     fn facts(&self, app: &str, locked: &str) -> Declared {
-        let declarations: Vec<&(MemberRef, lock::Declared)> = self
-            .apps
-            .get(app)
-            .into_iter()
-            .flatten()
-            .filter(|(_, declared)| !declared.local)
-            .collect();
-        let root = declarations
-            .iter()
-            .find(|(member, _)| member.path == ".")
-            .map(|(_, declared)| declared);
+        let root = self.root.get(app);
         let requirement = root.and_then(|declared| declared.requirement.clone());
         let parsed = requirement.as_deref().and_then(Requirement::parse);
         let pinned = parsed
@@ -840,15 +811,7 @@ impl Declarations {
             .zip(version::parse(locked))
             .is_some_and(|(requirement, locked)| requirement.pins(&locked));
         Declared {
-            direct: !declarations.is_empty(),
-            members: if self.umbrella {
-                declarations
-                    .iter()
-                    .map(|(member, _)| member.clone())
-                    .collect()
-            } else {
-                Vec::new()
-            },
+            direct: self.direct.contains(app),
             pinned,
             bound: requirement.filter(|_| parsed.is_some() && !pinned),
             overridden: root.is_some_and(|declared| declared.overrides),
@@ -1072,9 +1035,9 @@ mod tests {
         Ok(())
     }
 
-    /// In an umbrella, a dependency only an app declares is direct and attributed to the apps that
-    /// declare it, named after their directories, while its pin and bound stay the root's.
-    /// A sibling app merely sharing a Hex entry's name makes it no direct dependency.
+    /// In an umbrella, a dependency only an app declares is direct, while its pin and bound stay
+    /// the root's, and a sibling app merely sharing a Hex entry's name makes it no direct
+    /// dependency, in a literal list or a computed one.
     #[tokio::test]
     async fn an_umbrella_app_declares_its_own_direct_dependencies() -> Result<()> {
         let dir = tempfile::tempdir()?;
@@ -1132,19 +1095,19 @@ mod tests {
 
         let names: Vec<&str> = direct.iter().map(|dep| dep.package.name.as_str()).collect();
         assert_eq!(names, ["jason", "plug"]);
-        let web = MemberRef {
-            name: "web".to_owned(),
-            path: "apps/web".to_owned(),
-        };
-        let root_member = MemberRef {
-            name: root.file_name().unwrap_or(".").to_owned(),
-            path: ".".to_owned(),
-        };
-        assert_eq!(direct[0].members, std::slice::from_ref(&web));
+        assert!(direct.iter().all(|dep| dep.members.is_empty()));
         assert!(!direct[0].pinned);
-        assert_eq!(direct[1].members, [root_member, web]);
         assert!(!direct[1].pinned);
         assert_eq!(direct[1].declared_bound.as_deref(), Some("~> 1.14"));
+
+        // A computed list still tells a sibling app from a Hex declaration.
+        std::fs::write(
+            root.join("apps/core/mix.exs"),
+            "defp deps do\n  [{:shared, in_umbrella: true}] ++ test_deps()\nend\n",
+        )?;
+        let direct = tool.dependencies(&project(&root), DepScope::Direct).await?;
+        let names: Vec<&str> = direct.iter().map(|dep| dep.package.name.as_str()).collect();
+        assert_eq!(names, ["jason", "plug"]);
         Ok(())
     }
 
