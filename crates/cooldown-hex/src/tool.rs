@@ -662,21 +662,11 @@ impl ToolRead for HexTool {
     async fn dependencies(&self, project: &Project, scope: DepScope) -> Result<Vec<Dependency>> {
         let content = std::fs::read_to_string(project.root.join("mix.lock"))?;
         let manifest = std::fs::read_to_string(&project.manifest).unwrap_or_default();
-        let declarations = lock::direct_requirements(&manifest);
-        let requirements = &declarations.apps;
-        let entries = lock::parse(&content);
+        let requirements = lock::direct_requirements(&manifest);
         let edges = lock::lock_edges(&content);
-        // The lock records the requirements of its Hex entries alone, so the walk reaches every
-        // app the project needs only when the project declares nothing else; a path or Git
-        // dependency, or an umbrella member, can require an app the walk never reaches.
-        let complete = declarations.complete
-            && requirements
-                .keys()
-                .all(|app| entries.get(app).is_some_and(Option::is_some));
-        let reachable = complete.then(|| reachable(requirements.keys(), &edges));
 
         let mut deps = Vec::new();
-        for (app, entry) in entries {
+        for (app, entry) in lock::parse(&content) {
             // Only a hex.pm release is the package whose releases cooldown reads and OSV's `Hex`
             // ecosystem describes.
             // A private repository's package, or a Git or path source, merely shares the name, so
@@ -694,8 +684,10 @@ impl ToolRead for HexTool {
                 &pin.version,
             );
             let overridden = declaration.is_some_and(|declared| declared.overrides);
-            // A requirer that pins this dep exactly at its locked version caps it there, unless
-            // the project provably no longer reaches it; each such edge names its requirer, so a move of the
+            // A requirer that pins this dep exactly at its locked version caps it there, even an
+            // entry nothing requires any more, which Mix keeps until `mix deps.unlock --unused`:
+            // the lock cannot tell it apart from one a path dependency or an umbrella member
+            // still requires. Each such edge names its requirer, so a move of the
             // requirer in the same batch can free it. An exact pin of the project's own, or an
             // override, outranks every requirer's.
             let hold_edges: Vec<GraphHoldEdge> = if declared.pinned || overridden {
@@ -703,12 +695,7 @@ impl ToolRead for HexTool {
             } else {
                 edges
                     .iter()
-                    .filter(|edge| {
-                        edge.dependency == app
-                            && reachable
-                                .as_ref()
-                                .is_none_or(|reached| reached.contains(&edge.requirer))
-                    })
+                    .filter(|edge| edge.dependency == app)
                     .filter(|edge| {
                         Requirement::parse(&edge.requirement)
                             .zip(version::parse(&pin.version))
@@ -748,26 +735,6 @@ impl ToolRead for HexTool {
     async fn verify_lock_current(&self, _project: &Project) -> Result<LockVerifyReport> {
         Ok(verify_current_unknown("mix.lock"))
     }
-}
-
-/// The apps the project reaches from its `direct` declarations along the lock's `edges`.
-///
-/// An entry nothing reaches any more stays in `mix.lock` until `mix deps.unlock --unused`, and
-/// constrains nothing.
-fn reachable<'a>(
-    direct: impl Iterator<Item = &'a String>,
-    edges: &[lock::LockEdge],
-) -> BTreeSet<String> {
-    let mut reached: BTreeSet<String> = direct.cloned().collect();
-    let mut pending: Vec<String> = reached.iter().cloned().collect();
-    while let Some(app) = pending.pop() {
-        for edge in edges.iter().filter(|edge| edge.requirer == app) {
-            if reached.insert(edge.dependency.clone()) {
-                pending.push(edge.dependency.clone());
-            }
-        }
-    }
-    reached
 }
 
 /// What a dependency's `mix.exs` requirement says to planning.
@@ -1022,12 +989,10 @@ mod tests {
         Ok(())
     }
 
-    /// An exact lock edge holds its dependency unless the project provably no longer reaches the
-    /// entry that records it, and an override of the project's own outranks it: an entry Mix left
-    /// in the lock after its parent was removed, or a parent's pin the root overrides, holds
-    /// nothing, while a path dependency the lock cannot see into may still reach any entry.
+    /// An exact lock edge holds its dependency, unless the project's own declaration overrides
+    /// every requirer's.
     #[tokio::test]
-    async fn only_a_reached_unoverridden_exact_edge_holds() -> Result<()> {
+    async fn an_override_releases_the_exact_edges_on_its_app() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let root = Utf8PathBuf::from_path_buf(dir.path().to_path_buf())
             .map_err(|path| CoreError::PathEncoding(path.display().to_string()))?;
@@ -1041,8 +1006,6 @@ mod tests {
             mix_lock(&[
                 parent("live", "held"),
                 entry("held", "held", "1.1.2", "hexpm"),
-                parent("stale", "orphaned"),
-                entry("orphaned", "orphaned", "1.1.2", "hexpm"),
                 parent("overrider", "overridden"),
                 entry("overridden", "overridden", "1.1.2", "hexpm"),
             ]),
@@ -1053,7 +1016,6 @@ mod tests {
                 defp deps do
                   [
                     {:live, "~> 1.0"},
-                    {:orphaned, "~> 1.1"},
                     {:overrider, "~> 1.0"},
                     {:overridden, "~> 1.1", override: true}
                   ]
@@ -1072,29 +1034,7 @@ mod tests {
                 .collect()
         };
         assert_eq!(holders("held"), ["live"]);
-        assert_eq!(holders("orphaned"), Vec::<String>::new());
         assert_eq!(holders("overridden"), Vec::<String>::new());
-
-        // A path dependency's requirements are in no lock entry, so it may still reach `stale`.
-        std::fs::write(
-            root.join("mix.exs"),
-            indoc! {r#"
-                defp deps do
-                  [
-                    {:live, "~> 1.0"},
-                    {:local, path: "../local"},
-                    {:orphaned, "~> 1.1"}
-                  ]
-                end
-            "#},
-        )?;
-        let graph = tool.dependencies(&project(&root), DepScope::Graph).await?;
-        let orphaned: Vec<&str> = graph
-            .iter()
-            .filter(|dep| dep.package.name == "orphaned")
-            .flat_map(|dep| dep.hold_edges.iter().map(|edge| edge.requirer.as_str()))
-            .collect();
-        assert_eq!(orphaned, ["stale"]);
         Ok(())
     }
 

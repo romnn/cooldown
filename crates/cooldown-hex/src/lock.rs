@@ -198,37 +198,24 @@ pub(crate) struct Declared {
 }
 
 /// The dependencies `mix.exs` declares in its `deps` function.
-#[derive(Debug, Default)]
-pub(crate) struct Declarations {
-    /// Every app a `{:name, …}` tuple in the function names, with what its declaration says.
-    pub apps: HashMap<String, Declared>,
-    /// The function returns one literal list, read whole, and the project is no umbrella, whose
-    /// members declare dependencies of their own: `apps` is everything the project declares.
-    pub complete: bool,
-}
-
-/// The dependencies `mix.exs` declares in its `deps` function.
 ///
 /// Every `{:name, …}` tuple in the function names one, a comment none.
 /// The function's requirements and overrides are read only when it returns one literal list,
 /// since anything else, such as a list chosen by `Mix.env()`, may return other declarations than
 /// the ones written first; an app declared twice has no single requirement.
-pub(crate) fn direct_requirements(manifest: &str) -> Declarations {
+pub(crate) fn direct_requirements(manifest: &str) -> HashMap<String, Declared> {
     let Some(block) = deps_block(manifest) else {
-        return Declarations::default();
+        return HashMap::new();
     };
     let code = without_comments(block);
     let names = declared_names(&code);
     // The function's body follows its `deps do` line.
     let body = code.split_once('\n').map_or("", |(_, body)| body).trim();
     let Some(list) = whole_list(body) else {
-        return Declarations {
-            apps: names
-                .into_iter()
-                .map(|name| (name, Declared::default()))
-                .collect(),
-            complete: false,
-        };
+        return names
+            .into_iter()
+            .map(|name| (name, Declared::default()))
+            .collect();
     };
     let mut out: HashMap<String, Declared> = HashMap::new();
     for declaration in list {
@@ -254,10 +241,7 @@ pub(crate) fn direct_requirements(manifest: &str) -> Declarations {
     for name in names {
         out.entry(name).or_default();
     }
-    Declarations {
-        apps: out,
-        complete: !without_comments(manifest).contains("apps_path"),
-    }
+    out
 }
 
 /// Every app a `{:name, …}` tuple in `code` names.
@@ -372,9 +356,8 @@ mod tests {
         assert_eq!(hexpm, ["parsec", "plug"]);
     }
 
-    fn requirement(direct: &Declarations, app: &str) -> Option<String> {
+    fn requirement(direct: &HashMap<String, Declared>, app: &str) -> Option<String> {
         direct
-            .apps
             .get(app)
             .and_then(|declared| declared.requirement.clone())
     }
@@ -384,8 +367,7 @@ mod tests {
         let direct = direct_requirements(MIX_EXS);
         assert_eq!(requirement(&direct, "jason").as_deref(), Some("~> 1.4"));
         assert_eq!(requirement(&direct, "plug").as_deref(), Some("~> 1.14"));
-        assert!(!direct.apps.contains_key("mime")); // only inside the lock as a transitive
-        assert!(direct.complete);
+        assert!(!direct.contains_key("mime")); // only inside the lock as a transitive
     }
 
     /// A function returning one literal list gives each declaration's requirement and override:
@@ -419,10 +401,9 @@ mod tests {
         assert_eq!(requirement(&direct, "jason").as_deref(), Some("1.4.1"));
         assert_eq!(requirement(&direct, "local"), None);
         assert_eq!(requirement(&direct, "twice"), None);
-        assert!(direct.apps["child"].overrides);
-        assert!(!direct.apps["makeup"].overrides);
-        assert_eq!(direct.apps.len(), 5);
-        assert!(direct.complete);
+        assert!(direct["child"].overrides);
+        assert!(!direct["makeup"].overrides);
+        assert_eq!(direct.len(), 5);
     }
 
     /// A function that does not return one literal list still names every app it declares, but
@@ -438,8 +419,7 @@ mod tests {
             end
         "#};
         let direct = direct_requirements(manifest);
-        assert_eq!(direct.apps.len(), 2);
-        assert!(!direct.complete);
+        assert_eq!(direct.len(), 2);
         assert_eq!(requirement(&direct, "a"), None);
         assert_eq!(requirement(&direct, "b"), None);
     }

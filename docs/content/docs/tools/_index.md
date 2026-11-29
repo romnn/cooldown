@@ -359,7 +359,8 @@ string literal: one exact version, `== 1.2.3` or a bare `"1.2.3"`, holds the dep
 `pinned`, and any other requirement keeps its target inside it, `~> 1.1.0` within 1.1. The relock
 never edits `mix.exs`, so `--rewrite` does not lift such a requirement; loosen it yourself.
 A transitive another package pins exactly is held by that package, and moves when the same batch
-moves it.
+moves it, unless the project's own declaration sets `override: true`. A lock entry nothing requires
+any more still holds until `mix deps.unlock --unused` removes it.
 Maven treats a reactor, the root `pom.xml` and every module its `<modules>` reach, as one
 project, and each row names the module it belongs to.
 Its `upgrade` and `fix` rewrite only the text of each version they move: a literal `<version>`,
