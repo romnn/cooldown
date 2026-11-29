@@ -31,6 +31,7 @@ pub(crate) use yarn_berry::{
 };
 
 use crate::version::{CeilingHold, RangeMatch, is_exact_npm_specifier, range_match};
+use camino::{Utf8Path, Utf8PathBuf};
 use cooldown_core::{CoreError, Result, ToolId};
 use serde::Deserialize;
 use serde::de::{Deserializer, IgnoredAny, Visitor};
@@ -535,6 +536,9 @@ pub trait NodeLock: Send + Sync + 'static {
 pub struct PreservingPin {
     /// The exact pin, which may edit manifests.
     pub pin: Vec<String>,
+    /// The project-relative manifests the pin may save a range into, the only ones besides the
+    /// lock it may write.
+    pub saves: Vec<Utf8PathBuf>,
     /// The manifest-preserving lock synchronization that follows the restore.
     pub resync: Vec<String>,
 }
@@ -2179,8 +2183,17 @@ impl NodeLock for Npm {
         for workspace in workspaces {
             pin.push(format!("--workspace={workspace}"));
         }
+        // npm saves into each `--workspace` member's manifest, or into the root's without one.
+        let saves = if workspaces.is_empty() {
+            vec![Utf8PathBuf::from("package.json")]
+        } else {
+            workspaces
+                .iter()
+                .map(|workspace| Utf8Path::new(workspace).join("package.json"))
+                .collect()
+        };
         let resync = Self::relock_args(before);
-        Some(PreservingPin { pin, resync })
+        Some(PreservingPin { pin, saves, resync })
     }
 
     fn build_args(before: Option<&str>) -> Vec<String> {

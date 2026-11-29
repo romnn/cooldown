@@ -484,7 +484,9 @@ fn berry_unattributed_candidates_are_not_eligible() -> eyre::Result<()> {
             changes: vec![change.clone()],
             ..Plan::default()
         };
-        decide_candidate::<YarnBerry>(&project, &plan, &change, &baseline)
+        let journal = journal::<YarnBerry>(&project, &plan)?;
+        let mut state = journal.state_for(&journal)?;
+        decide_candidate::<YarnBerry>(&project, &plan, &change, &baseline, &mut state)
     };
 
     let CandidateDecision::Skip(skipped) = decide(berry_change("chalk", "4.1.2", "4.1.3", &[]))?

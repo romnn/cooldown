@@ -49,8 +49,8 @@ use crate::nodecmd::{EnvOverride, NodeCmd};
 use async_trait::async_trait;
 use camino::Utf8Path;
 use cooldown_core::{
-    Change, CoreError, Plan, Project, ProjectMutationJournal, ProjectMutationState, Result,
-    SkipReason, Skipped, ToolTermination, failure_detail,
+    Change, CoreError, Plan, Project, ProjectMutationState, Result, SkipReason, Skipped,
+    ToolTermination, failure_detail,
 };
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::ffi::OsString;
@@ -365,7 +365,6 @@ impl CandidateRunner for Landing<'_> {
         &self,
         project: &Project,
         change: &Change,
-        _candidate_journal: &ProjectMutationJournal,
         landing: &CandidateLanding,
         authorized: &ProjectMutationState,
     ) -> Result<OwnedStep> {

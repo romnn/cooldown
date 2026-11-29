@@ -54,8 +54,7 @@ use async_trait::async_trait;
 use camino::{Utf8Path, Utf8PathBuf};
 use cooldown_core::{
     Change, CoreError, LockStatus, LockVerifyReport, Plan, Project, ProjectMutationFile,
-    ProjectMutationJournal, ProjectMutationState, Result, SkipReason, Skipped, ToolTermination,
-    failure_detail,
+    ProjectMutationState, Result, SkipReason, Skipped, ToolTermination, failure_detail,
 };
 
 /// The lockfile Yarn Classic reads and the landing writes back.
@@ -180,7 +179,6 @@ impl CandidateRunner for Landing<'_> {
         &self,
         project: &Project,
         change: &Change,
-        _candidate_journal: &ProjectMutationJournal,
         landing: &CandidateLanding,
         authorized: &ProjectMutationState,
     ) -> Result<OwnedStep> {

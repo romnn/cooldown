@@ -16,9 +16,9 @@ use cooldown_core::{
     LockedVersion, MajorKey, MemberRef, NativeAdmissionQuery, NativeAssessment, NativeEdit,
     NativeGateQuery, NativeGateRefusal, NativePolicyLayer, PackageAdvisories, PackageId, Plan,
     PolicyLayer, PolicyStack, PreparedMutation, Project, ProjectMarker, ProjectMutationJournal,
-    RawAdvisory, Release, ReleaseFetcher, ReleaseOrder, ReleaseQuality, ResolveInputs, SkipReason,
-    Skipped, TargetFallback, ToolId, ToolRead, ToolTermination, ToolWrite, UpdateKind,
-    VerifyReport, Version,
+    ProjectMutationState, RawAdvisory, Release, ReleaseFetcher, ReleaseOrder, ReleaseQuality,
+    ResolveInputs, SkipReason, Skipped, TargetFallback, ToolId, ToolRead, ToolTermination,
+    ToolWrite, UpdateKind, VerifyReport, Version,
 };
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
@@ -211,8 +211,12 @@ struct NativeList {
     /// all name does.
     starting_probe_fails: bool,
     /// Whether the verification of the starting lock rewrites it with the same entries spelled
-    /// otherwise, as pnpm's frozen lockfile-only run can.
+    /// otherwise, as pnpm's frozen lockfile-only run can, before it reaches its verdict, which
+    /// [`starting_probe_fails`](Self::starting_probe_fails) can still make a failure.
     starting_probe_reformats_lock: bool,
+    /// Whether the verification of the starting lock decides it has nothing to refuse and runs
+    /// nothing, while someone else rewrites the lock, as an edit made during the check would.
+    starting_probe_skips_over_an_edit: bool,
     /// The `name@version` the final lock check requires the list to exempt, as a bare pnpm
     /// refuses a lock holding that young version otherwise, and every time under
     /// [`backstop_ignores_list`](Self::backstop_ignores_list).
@@ -227,6 +231,9 @@ struct NativeList {
 
 /// The manifest someone else writes while the native backstop runs.
 const EDITED_MANIFEST: &str = r#"{"name":"app","edited":true}"#;
+
+/// The lock someone else writes while the starting lock is checked.
+const EDITED_LOCK: &str = r#"{"child":"1.0.0","safe":"1.0.0","edited":"true"}"#;
 
 /// The fake's native exemption list file.
 const NATIVE: &str = "native.yaml";
@@ -714,17 +721,10 @@ impl ToolWrite for FakeNode {
         }
     }
 
-    fn native_gate_writes(&self, _project: &Project) -> Vec<Utf8PathBuf> {
-        if self.native.is_some() {
-            vec![Utf8PathBuf::from(LOCKFILE)]
-        } else {
-            Vec::new()
-        }
-    }
-
     async fn native_gate_refusal(
         &self,
         query: NativeGateQuery<'_>,
+        expected: &mut ProjectMutationState,
     ) -> cooldown_core::Result<Option<NativeGateRefusal>> {
         let Some(native) = &self.native else {
             return Ok(None);
@@ -738,47 +738,78 @@ impl ToolWrite for FakeNode {
             root: project.root.clone(),
             list: std::fs::read_to_string(project.root.join(NATIVE)).ok(),
         });
-        if !after_apply && native.starting_probe_fails {
-            return Err(CoreError::System(
-                "pnpm refused only versions its command-line minimumReleaseAgeExclude already \
-                 exempts"
-                    .to_string(),
-            ));
+        if !after_apply && native.starting_probe_skips_over_an_edit {
+            std::fs::write(project.root.join(LOCKFILE), EDITED_LOCK)?;
+            return Ok(None);
         }
-        if !after_apply && native.starting_probe_reformats_lock {
+        let reformat = || -> cooldown_core::Result<()> {
             std::fs::write(
                 project.root.join(LOCKFILE),
                 serde_json::to_vec_pretty(&lock(project)?)
                     .map_err(|error| CoreError::Serialization(error.to_string()))?,
             )?;
+            Ok(())
+        };
+        // The verification runs as pnpm's frozen one does: it may rewrite the lock and nothing
+        // else, and it refuses a young version by failing.
+        let mut refusal = None;
+        let verified = expected
+            .run_native(
+                &[Utf8Path::new(LOCKFILE)],
+                async {
+                    if !after_apply && native.starting_probe_reformats_lock {
+                        reformat()?;
+                    }
+                    if !after_apply && native.starting_probe_fails {
+                        return Err(CoreError::System(
+                            "pnpm refused only versions its command-line minimumReleaseAgeExclude \
+                         already exempts"
+                                .to_string(),
+                        ));
+                    }
+                    if after_apply && native.backstop_edits_manifest {
+                        std::fs::write(project.root.join(MANIFEST), EDITED_MANIFEST)?;
+                    }
+                    if after_apply && native.backstop_reformats_lock {
+                        reformat()?;
+                    }
+                    let held = lock(project)?;
+                    let listed =
+                        std::fs::read_to_string(project.root.join(NATIVE)).unwrap_or_default();
+                    refusal = native.backstop_refuses.and_then(|refused| {
+                        let (name, version) = refused.split_once('@')?;
+                        let locked = held
+                            .iter()
+                            .any(|(key, held)| copy_name(key) == name && held == version);
+                        let exempt = !native.backstop_ignores_list
+                            && listed.lines().any(|entry| entry == refused);
+                        (locked && !exempt).then(|| NativeGateRefusal {
+                            versions: vec![LockedVersion {
+                                name: name.to_string(),
+                                version: Version::new(version),
+                            }],
+                            detail: format!(
+                                "{refused} was published within the minimumReleaseAge cutoff"
+                            ),
+                        })
+                    });
+                    match &refusal {
+                        Some(refused) => Err(CoreError::Tool {
+                            tool: "pnpm".to_string(),
+                            termination: ToolTermination::ExitCode(1),
+                            stderr: refused.detail.clone(),
+                        }),
+                        None => Ok(()),
+                    }
+                },
+                Result::is_ok,
+            )
+            .await?;
+        match verified {
+            Ok(()) => Ok(None),
+            Err(CoreError::Tool { .. }) => Ok(refusal),
+            Err(error) => Err(error),
         }
-        if after_apply && native.backstop_edits_manifest {
-            std::fs::write(project.root.join(MANIFEST), EDITED_MANIFEST)?;
-        }
-        if after_apply && native.backstop_reformats_lock {
-            std::fs::write(
-                project.root.join(LOCKFILE),
-                serde_json::to_vec_pretty(&lock(project)?)
-                    .map_err(|error| CoreError::Serialization(error.to_string()))?,
-            )?;
-        }
-        let held = lock(project)?;
-        let listed = std::fs::read_to_string(project.root.join(NATIVE)).unwrap_or_default();
-        Ok(native.backstop_refuses.and_then(|refused| {
-            let (name, version) = refused.split_once('@')?;
-            let locked = held
-                .iter()
-                .any(|(key, held)| copy_name(key) == name && held == version);
-            let exempt =
-                !native.backstop_ignores_list && listed.lines().any(|entry| entry == refused);
-            (locked && !exempt).then(|| NativeGateRefusal {
-                versions: vec![LockedVersion {
-                    name: name.to_string(),
-                    version: Version::new(version),
-                }],
-                detail: format!("{refused} was published within the minimumReleaseAge cutoff"),
-            })
-        }))
     }
 
     async fn shared_write_files(
@@ -2799,11 +2830,12 @@ async fn a_native_backstop_refusal_rolls_the_written_list_back_and_holds_the_can
     Ok(())
 }
 
-/// The backstop is cooldown's own step, like the resolve: a verification that rewrites the lock
-/// and accepts it lands the trial with the verification's bytes, while one that rewrites it and
-/// refuses restores the lock from before the trial and holds the candidate.
+/// The backstop's write to the lock is cooldown's own only when the verification succeeds: one
+/// that rewrites the lock and accepts it lands the trial with the verification's bytes, while one
+/// that rewrites it and then refuses, a failed run, may have been interrupted midway or never
+/// written it, so the run stops with a conflict and leaves the rewritten lock as it is.
 #[tokio::test]
-async fn a_backstop_that_rewrites_the_lock_owns_its_bytes() -> eyre::Result<()> {
+async fn only_an_accepting_backstop_owns_the_lock_it_rewrites() -> eyre::Result<()> {
     for refuses in [None, Some("safe@1.1.0")] {
         let fixture = native_safe(
             NativeList {
@@ -2815,33 +2847,36 @@ async fn a_backstop_that_rewrites_the_lock_owns_its_bytes() -> eyre::Result<()> 
             },
             None,
         )?;
-        let lock_before = std::fs::read(fixture.project.root.join(LOCKFILE))?;
 
         let outcome = fixture.workspace.upgrade(&RunOpts::default()).await;
 
-        assert!(
-            outcome.errors.is_empty(),
-            "{refuses:?}: {:?}",
-            outcome.errors
-        );
         assert_eq!(
             fixture.fake.events(),
             ["backstop", "apply", "assess", "backstop"]
         );
         let lock_after = std::fs::read(fixture.project.root.join(LOCKFILE))?;
-        let [row] = outcome.items.as_slice() else {
-            panic!("one row: {:?}", outcome.items);
-        };
+        // Either way the lock holds the verification's spelling of the landed graph.
+        let reformatted = serde_json::to_vec_pretty(&lock(&fixture.project)?)?;
+        assert_eq!(lock_after, reformatted, "{refuses:?}");
+        assert_eq!(locked(&fixture, "safe")?.as_deref(), Some("1.1.0"));
         if refuses.is_some() {
-            assert_eq!(lock_after, lock_before);
-            let held = row.skipped.as_ref().expect("the candidate is held");
-            assert_eq!(held.reason, SkipReason::TransitiveInCooldown);
+            assert!(
+                outcome
+                    .errors
+                    .iter()
+                    .chain(outcome.items.iter().filter_map(|item| item.error.as_ref()))
+                    .any(|error| error.message.contains("cannot tell the change")),
+                "{:?}",
+                outcome.errors
+            );
+            assert!(outcome.items.iter().all(|item| !item.applied));
+            assert_ne!(outcome.exit, Exit::Ok);
         } else {
+            assert!(outcome.errors.is_empty(), "{:?}", outcome.errors);
+            let [row] = outcome.items.as_slice() else {
+                panic!("one row: {:?}", outcome.items);
+            };
             assert!(row.applied, "{row:?}");
-            assert_eq!(locked(&fixture, "safe")?.as_deref(), Some("1.1.0"));
-            // The verification's spelling of the lock is what landed.
-            let reformatted = serde_json::to_vec_pretty(&lock(&fixture.project)?)?;
-            assert_eq!(lock_after, reformatted);
         }
     }
     Ok(())
@@ -3198,6 +3233,74 @@ async fn the_starting_verification_leaves_the_lock_byte_identical() -> eyre::Res
     );
     assert_eq!(fixture.fake.apply_saw_lock().first(), Some(&lock_before));
     assert_eq!(locked(&fixture, "safe")?.as_deref(), Some("1.1.0"));
+    Ok(())
+}
+
+/// A verification of the starting lock that decides it has nothing to refuse runs nothing, so it
+/// writes nothing either: a lock someone else rewrites meanwhile is theirs, which the put-back
+/// refuses to restore over, so the run stops before any apply and the edit stays byte for byte.
+#[tokio::test]
+async fn a_skipped_starting_verification_never_restores_over_an_edit() -> eyre::Result<()> {
+    let fixture = native_safe(
+        NativeList {
+            starting_probe_skips_over_an_edit: true,
+            ..NativeList::default()
+        },
+        None,
+    )?;
+
+    let outcome = fixture.workspace.upgrade(&RunOpts::default()).await;
+
+    assert_eq!(fixture.fake.events(), ["backstop"]);
+    assert_eq!(
+        std::fs::read_to_string(fixture.project.root.join(LOCKFILE))?,
+        EDITED_LOCK
+    );
+    assert!(
+        outcome
+            .errors
+            .iter()
+            .chain(outcome.items.iter().filter_map(|item| item.error.as_ref()))
+            .any(|error| error.message.contains("changed independently")),
+        "{:?}",
+        outcome.errors
+    );
+    assert!(outcome.items.iter().all(|item| !item.applied));
+    Ok(())
+}
+
+/// A verification of the starting lock that rewrites the lock and then fails proves no write of
+/// its own, so the run stops with a conflict before any apply and leaves the lock as the failed
+/// verification left it, rather than restoring over bytes it cannot attribute.
+#[tokio::test]
+async fn a_failed_starting_verification_that_rewrote_the_lock_stops_the_run() -> eyre::Result<()> {
+    let fixture = native_safe(
+        NativeList {
+            starting_probe_reformats_lock: true,
+            starting_probe_fails: true,
+            ..NativeList::default()
+        },
+        None,
+    )?;
+
+    let outcome = fixture.workspace.upgrade(&RunOpts::default()).await;
+
+    assert_eq!(fixture.fake.events(), ["backstop"]);
+    let reformatted = serde_json::to_vec_pretty(&lock(&fixture.project)?)?;
+    assert_eq!(
+        std::fs::read(fixture.project.root.join(LOCKFILE))?,
+        reformatted
+    );
+    assert!(
+        outcome
+            .errors
+            .iter()
+            .chain(outcome.items.iter().filter_map(|item| item.error.as_ref()))
+            .any(|error| error.message.contains("changed independently")),
+        "{:?}",
+        outcome.errors
+    );
+    assert!(outcome.items.iter().all(|item| !item.applied));
     Ok(())
 }
 

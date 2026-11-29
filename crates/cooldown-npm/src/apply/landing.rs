@@ -12,19 +12,10 @@ use cooldown_core::{
     RewriteMode, Skipped,
 };
 
-/// The result and exact write-set state observed when an adapter-owned command returned.
+/// The result of an adapter-owned landing and the write-set state cooldown expects it left.
 pub(crate) struct OwnedStep {
     pub(crate) result: Result<()>,
     pub(crate) postimage: ProjectMutationState,
-}
-
-impl OwnedStep {
-    pub(crate) fn capture(result: Result<()>, journal: &ProjectMutationJournal) -> Result<Self> {
-        Ok(OwnedStep {
-            result,
-            postimage: journal.capture_state()?,
-        })
-    }
 }
 
 #[async_trait]
@@ -50,7 +41,7 @@ pub(crate) trait CandidateRunner: Send + Sync {
     ///
     /// It is asked once the change's authorized manifest edits are written, with `lock` the
     /// candidate's starting lock, and the caller restores those edits when it skips, from the
-    /// state it captured before asking.
+    /// state cooldown's own edits left.
     /// The caller redacts URL credentials from the row's detail.
     ///
     /// # Errors
@@ -74,21 +65,23 @@ pub(crate) trait CandidateRunner: Send + Sync {
         None
     }
 
-    /// Runs `landing` for `change`, returning its result and the candidate journal's postimage.
+    /// Runs `landing` for `change`, returning its result and the state it left as the postimage.
     ///
-    /// `authorized` is the journal's state once cooldown's own edits were written, before the
-    /// hold was asked: a runner whose failed landing writes nothing returns it as the postimage,
-    /// so the rollback never takes a change someone else made meanwhile for its own.
+    /// `authorized` is the candidate journal's state once cooldown's own edits were written,
+    /// before the hold was asked.
+    /// The postimage advances from it only through the landing's own checked writes, or what a
+    /// command it runs in place wrote to the files that command may write
+    /// ([`ProjectMutationState::run_native`]), so the rollback never takes a change someone else
+    /// made meanwhile for its own.
     ///
     /// # Errors
     ///
-    /// Returns a [`CoreError`] when the journal's postimage cannot be captured; a failed resolver
-    /// is the step's own result.
+    /// Returns a [`CoreError`] when a file changed in a way the landing does not explain, or a
+    /// file cannot be read; a failed resolver is the step's own result.
     async fn land(
         &self,
         project: &Project,
         change: &Change,
-        candidate_journal: &ProjectMutationJournal,
         landing: &CandidateLanding,
         authorized: &ProjectMutationState,
     ) -> Result<OwnedStep>;
@@ -100,39 +93,42 @@ impl CandidateRunner for NodeCmd {
         &self,
         project: &Project,
         _change: &Change,
-        candidate_journal: &ProjectMutationJournal,
         landing: &CandidateLanding,
-        _authorized: &ProjectMutationState,
+        authorized: &ProjectMutationState,
     ) -> Result<OwnedStep> {
-        run_candidate_landing_with(self, project, candidate_journal, landing).await
+        run_candidate_landing_with(self, project, landing, authorized).await
     }
 }
 
-/// Restores an adapter-owned step only while its exact postimage remains live.
+/// Restores `journal`'s preimage while `state` still expects there what cooldown's own steps
+/// left, then expects the preimage again.
+///
+/// `state` may carry more files than `journal`, as an apply's state carries a candidate's: only
+/// the journal's files are restored, and only their expectations reset.
 pub(crate) fn restore_after_owned_step(
     journal: &ProjectMutationJournal,
-    postimage: &ProjectMutationState,
+    state: &mut ProjectMutationState,
 ) -> Result<()> {
-    journal.restore_if_unchanged(postimage)
+    journal.restore_if_unchanged(&state.state_for(journal)?)?;
+    state.replace(journal.state_for(journal)?)
 }
 
-/// The transaction that lands one candidate after cooldown captures its authorized manifest edits.
+/// The transaction that lands one candidate after cooldown writes its authorized manifest edits.
 pub(crate) enum CandidateLanding {
-    /// The command preserves manifests itself.
-    ///
-    /// The snapshot re-establishes the authorized state if a cutoff fallback first restores the
-    /// candidate baseline.
+    /// The command preserves manifests itself, so it writes `lock` alone.
     Direct {
         command: Vec<String>,
-        authorized_manifests: ProjectMutationJournal,
+        lock: Utf8PathBuf,
     },
-    /// The exact pin may save another range.
+    /// The exact pin may save another range into `saves`, the manifests it may write beside
+    /// `lock`.
     ///
     /// Authorized bytes are restored and the lock is resynchronized before judging the result.
     PinRestoreResync {
         pin: Vec<String>,
-        authorized_manifests: ProjectMutationJournal,
+        saves: Vec<Utf8PathBuf>,
         resync: Vec<String>,
+        lock: Utf8PathBuf,
     },
     /// The declared descriptors are bound to the exact target in the lock itself
     /// ([`NodeLock::SEEDS_EXACT_DESCRIPTORS`]), by a runner of the manager's own that leaves the
@@ -174,7 +170,8 @@ pub(crate) enum LandingPlan {
     },
 }
 
-/// Plans the manifest authorization and resolver command for one candidate.
+/// Plans the manifest authorization and resolver command for one candidate, writing the authorized
+/// edits through `state`.
 ///
 /// A candidate no manifest declares is not eligible, so adding a root dependency is not authorized.
 /// A candidate without members falls back to the root manifest ([`manifest::manifest_rels`]), which
@@ -196,6 +193,7 @@ pub(crate) fn candidate_landing<L: NodeLock>(
     change: &Change,
     mode: RewriteMode,
     rewrite_pins: bool,
+    state: &mut ProjectMutationState,
 ) -> Result<LandingPlan> {
     if holds_exact_pins(change, mode, rewrite_pins)
         && let Some(pin) = manifest::excluding_exact_pin(
@@ -229,7 +227,7 @@ pub(crate) fn candidate_landing<L: NodeLock>(
         mode
     };
     let rewrite = manifest::widen_constraints(
-        &project.root,
+        state,
         &change.members,
         &change.package.name,
         change.to.as_str(),
@@ -248,7 +246,7 @@ pub(crate) fn candidate_landing<L: NodeLock>(
         // Shift those ranges only when no declaration needed widening.
         // If one did, its edit already steers the resync and every compatible sibling stays intact.
         let shifted = manifest::widen_constraints(
-            &project.root,
+            state,
             &change.members,
             &change.package.name,
             change.to.as_str(),
@@ -257,12 +255,14 @@ pub(crate) fn candidate_landing<L: NodeLock>(
         authorized.record(change, mode, rewrite_pins, &shifted);
         edits.record(&shifted);
     }
+    let lock = Utf8PathBuf::from(L::LOCKFILE);
     let landing = match exact {
-        ExactLanding::Pin(crate::lock::PreservingPin { pin, resync }) => {
+        ExactLanding::Pin(crate::lock::PreservingPin { pin, saves, resync }) => {
             CandidateLanding::PinRestoreResync {
                 pin,
-                authorized_manifests: manifest_snapshot(project, change)?,
+                saves,
                 resync,
+                lock,
             }
         }
         ExactLanding::Relock => {
@@ -272,7 +272,7 @@ pub(crate) fn candidate_landing<L: NodeLock>(
             );
             CandidateLanding::Direct {
                 command: L::relock_args(before.as_deref()),
-                authorized_manifests: manifest_snapshot(project, change)?,
+                lock,
             }
         }
         ExactLanding::Seeded => CandidateLanding::Seeded,
@@ -299,14 +299,6 @@ pub(crate) fn preserving_pin<L: NodeLock>(
         before.as_deref(),
         workspaces,
     )
-}
-
-/// Captures only manifests a change can touch.
-///
-/// The lock stays outside this snapshot so a pin can restore authorized manifests and resynchronize
-/// the candidate lock.
-fn manifest_snapshot(project: &Project, change: &Change) -> Result<ProjectMutationJournal> {
-    ProjectMutationJournal::capture(&project.root, manifest::manifest_rels(&change.members))
 }
 
 /// Reports whether the target satisfies every range declared by its possible owning manifests.
@@ -416,79 +408,91 @@ pub(crate) fn without_before(args: &[String]) -> Option<Vec<String>> {
     (filtered.len() != args.len()).then_some(filtered)
 }
 
+/// Runs `landing` with `command` from `authorized`, the candidate's state once cooldown's own edits
+/// were written, returning the landing's result and the state it left.
+///
+/// Each command runs in the project through [`ProjectMutationState::run_native`], with the files
+/// it may write: the relock and the resync the lock alone, the exact pin also the manifests it
+/// may save into.
+/// A failed attempt that wrote nothing leaves the state as authorized, so the retry without npm's
+/// `--before` cutoff starts from the same bytes, while one that left a change behind is a
+/// conflict no retry runs over.
+///
+/// # Errors
+///
+/// Returns [`CoreError::LockConflict`] when a file changed in a way a command does not explain or
+/// no longer holds what cooldown expects when the pin's saves are put back, and a filesystem
+/// error when a file cannot be read or restored.
 pub(crate) async fn run_candidate_landing_with<C: CandidateCommand>(
     command: &C,
     project: &Project,
-    candidate_journal: &ProjectMutationJournal,
     landing: &CandidateLanding,
+    authorized: &ProjectMutationState,
 ) -> Result<OwnedStep> {
-    let (first_command, authorized_manifests) = match landing {
-        CandidateLanding::Direct {
-            command,
-            authorized_manifests,
-        } => (command, authorized_manifests),
+    let (first_command, lock, saves) = match landing {
+        CandidateLanding::Direct { command, lock } => (command, lock, &[][..]),
         CandidateLanding::PinRestoreResync {
-            pin,
-            authorized_manifests,
-            ..
-        } => (pin, authorized_manifests),
+            pin, saves, lock, ..
+        } => (pin, lock, saves.as_slice()),
         CandidateLanding::Seeded => {
             return Err(CoreError::System(
                 "a seeded landing runs only through its package manager's own runner".into(),
             ));
         }
     };
-    let authorized_baseline = candidate_journal.state_for(authorized_manifests)?;
-    let first_result = command.run_candidate(&project.root, first_command).await;
-    let first = OwnedStep::capture(first_result, candidate_journal)?;
-    let (attempt, retried_without_cutoff) = match first.result {
-        Ok(()) => (first, false),
-        Err(error) => {
-            let fallback = matches!(&error, CoreError::Tool { .. })
-                .then(|| without_before(first_command))
-                .flatten();
-            if let Some(fallback) = fallback {
-                // A baselined post-cutoff package can make npm's historical-tree resolve impossible.
-                // Restore the baseline and reapply authorized manifests before retrying without it.
-                restore_after_owned_step(candidate_journal, &first.postimage)?;
-                authorized_manifests.restore_if_unchanged(&authorized_baseline)?;
-                let fallback_result = command.run_candidate(&project.root, &fallback).await;
-                (
-                    OwnedStep::capture(fallback_result, candidate_journal)?,
-                    true,
-                )
-            } else {
-                (
-                    OwnedStep {
-                        result: Err(error),
-                        postimage: first.postimage,
-                    },
-                    false,
-                )
-            }
-        }
-    };
-    match (&attempt.result, landing) {
-        (
-            Ok(()),
-            CandidateLanding::PinRestoreResync {
-                authorized_manifests,
-                resync,
-                ..
-            },
-        ) => {
-            let authorized_postimage = attempt.postimage.state_for(authorized_manifests)?;
-            restore_after_owned_step(authorized_manifests, &authorized_postimage)?;
-            let resync = if retried_without_cutoff {
-                without_before(resync).unwrap_or_else(|| resync.clone())
-            } else {
-                resync.clone()
-            };
-            let result = command.run_candidate(&project.root, &resync).await;
-            OwnedStep::capture(result, candidate_journal)
-        }
-        _ => Ok(attempt),
+    let outputs: Vec<&Utf8Path> = std::iter::once(lock.as_path())
+        .chain(saves.iter().map(Utf8PathBuf::as_path))
+        .collect();
+    let mut owned = authorized.clone();
+    let mut result = owned
+        .run_native(
+            &outputs,
+            command.run_candidate(&project.root, first_command),
+            Result::is_ok,
+        )
+        .await?;
+    let mut retried_without_cutoff = false;
+    if matches!(result, Err(CoreError::Tool { .. }))
+        && let Some(fallback) = without_before(first_command)
+    {
+        // A baselined post-cutoff package can make npm's historical-tree resolve impossible.
+        result = owned
+            .run_native(
+                &outputs,
+                command.run_candidate(&project.root, &fallback),
+                Result::is_ok,
+            )
+            .await?;
+        retried_without_cutoff = true;
     }
+    if let (Ok(()), CandidateLanding::PinRestoreResync { resync, .. }) = (&result, landing) {
+        // The pin may have saved a range of its own, so the authorized bytes go back before the
+        // resync recopies them into the lock.
+        for manifest in saves {
+            let authorized_manifest = authorized.file(manifest).ok_or_else(|| {
+                CoreError::LockConflict(format!(
+                    "{manifest} is not in the mutation write set; left it untouched"
+                ))
+            })?;
+            owned.restore_file(authorized_manifest)?;
+        }
+        let resync = if retried_without_cutoff {
+            without_before(resync).unwrap_or_else(|| resync.clone())
+        } else {
+            resync.clone()
+        };
+        result = owned
+            .run_native(
+                &[lock.as_path()],
+                command.run_candidate(&project.root, &resync),
+                Result::is_ok,
+            )
+            .await?;
+    }
+    Ok(OwnedStep {
+        result,
+        postimage: owned,
+    })
 }
 
 #[cfg(test)]
@@ -497,7 +501,7 @@ mod tests {
     use crate::lock::Npm;
     use crate::registry::NPM;
     use color_eyre::eyre;
-    use cooldown_core::{MemberRef, PackageId, UpdateKind, Version};
+    use cooldown_core::{MemberRef, PackageId, ProjectMutationFile, UpdateKind, Version};
     use std::sync::Mutex;
 
     fn change(name: &str, from: &str, to: &str) -> Change {
@@ -512,6 +516,8 @@ mod tests {
         }
     }
 
+    /// A candidate's rollback restores its journal only while the state cooldown's own write left
+    /// is live, so a change made over that write is refused and kept.
     #[test]
     fn candidate_restore_refuses_drift_after_the_owned_command() -> eyre::Result<()> {
         let directory = tempfile::tempdir()?;
@@ -520,21 +526,51 @@ mod tests {
         let relative = Utf8Path::new("package-lock.json");
         std::fs::write(root.join(relative), "original")?;
         let journal = ProjectMutationJournal::capture(root, [relative])?;
-        std::fs::write(root.join(relative), "candidate")?;
-        let postimage = journal.capture_state()?;
+        let mut state = journal.state_for(&journal)?;
+        state.write_owned(relative, b"candidate")?;
         std::fs::write(root.join(relative), "independent")?;
 
-        let result = restore_after_owned_step(&journal, &postimage);
+        let result = restore_after_owned_step(&journal, &mut state);
 
         std::assert_matches!(result, Err(CoreError::LockConflict(_)));
         assert_eq!(std::fs::read_to_string(root.join(relative))?, "independent");
         Ok(())
     }
 
+    /// The manifest a cutoff-fallback landing starts from, before cooldown's authorized edit.
+    const BASELINE_MANIFEST: &str = r#"{"range":"baseline"}"#;
+
+    /// The manifest cooldown authorizes for the candidate.
+    const AUTHORIZED_MANIFEST: &str = r#"{"range":"authorized"}"#;
+
+    /// The manifest a failed first attempt saves before it fails, when it does.
+    const PARTIAL_SAVE: &str = r#"{"range":"first-attempt-save"}"#;
+
+    /// npm's candidate commands for a landing whose first attempt fails on its `--before` cutoff:
+    /// the retry may save a range of its own, and every command after the first checks that it
+    /// starts from the authorized manifest.
     struct CutoffFallbackCommand {
-        authorized_manifest: String,
+        first_attempt_saves: bool,
         pin_saves_manifest: bool,
         calls: Mutex<Vec<Vec<String>>>,
+    }
+
+    impl CutoffFallbackCommand {
+        fn new(first_attempt_saves: bool, pin_saves_manifest: bool) -> Self {
+            CutoffFallbackCommand {
+                first_attempt_saves,
+                pin_saves_manifest,
+                calls: Mutex::new(Vec::new()),
+            }
+        }
+
+        fn calls(&self) -> eyre::Result<Vec<Vec<String>>> {
+            Ok(self
+                .calls
+                .lock()
+                .map_err(|_| eyre::eyre!("candidate command call log was poisoned"))?
+                .clone())
+        }
     }
 
     #[async_trait]
@@ -551,7 +587,9 @@ mod tests {
             let manifest = root.join("package.json");
             match call_index {
                 0 => {
-                    std::fs::write(&manifest, r#"{"range":"first-attempt-save"}"#)?;
+                    if self.first_attempt_saves {
+                        std::fs::write(&manifest, PARTIAL_SAVE)?;
+                    }
                     Err(CoreError::Tool {
                         tool: "npm".to_string(),
                         termination: cooldown_core::ToolTermination::ExitCode(1),
@@ -560,8 +598,8 @@ mod tests {
                 }
                 1 => {
                     let live = std::fs::read_to_string(&manifest)?;
-                    if live != self.authorized_manifest {
-                        return Err(CoreError::LockConflict(format!(
+                    if live != AUTHORIZED_MANIFEST {
+                        return Err(CoreError::System(format!(
                             "fallback saw `{live}` instead of the authorized manifest"
                         )));
                     }
@@ -572,30 +610,47 @@ mod tests {
                 }
                 2 => {
                     let live = std::fs::read_to_string(&manifest)?;
-                    if live != self.authorized_manifest {
-                        return Err(CoreError::LockConflict(format!(
+                    if live != AUTHORIZED_MANIFEST {
+                        return Err(CoreError::System(format!(
                             "resync saw `{live}` instead of the authorized manifest"
                         )));
                     }
                     Ok(())
                 }
-                _ => Err(CoreError::LockConflict(
+                _ => Err(CoreError::System(
                     "candidate landing ran more commands than expected".to_string(),
                 )),
             }
         }
     }
 
-    fn retry_journals(
-        root: &Utf8Path,
-        authorized_manifest: &str,
-    ) -> eyre::Result<(ProjectMutationJournal, ProjectMutationJournal)> {
-        let relative = Utf8Path::new("package.json");
-        std::fs::write(root.join(relative), r#"{"range":"baseline"}"#)?;
-        let candidate = ProjectMutationJournal::capture(root, [relative])?;
-        std::fs::write(root.join(relative), authorized_manifest)?;
-        let authorized = ProjectMutationJournal::capture(root, [relative])?;
-        Ok((candidate, authorized))
+    /// The candidate state once cooldown wrote [`AUTHORIZED_MANIFEST`] over
+    /// [`BASELINE_MANIFEST`], with no lock yet.
+    fn authorized_state(root: &Utf8Path) -> eyre::Result<ProjectMutationState> {
+        let manifest = Utf8Path::new("package.json");
+        std::fs::write(root.join(manifest), BASELINE_MANIFEST)?;
+        let journal = ProjectMutationJournal::capture(root, [manifest, Utf8Path::new(LOCK)])?;
+        let mut state = journal.state_for(&journal)?;
+        state.write_owned(manifest, AUTHORIZED_MANIFEST.as_bytes())?;
+        Ok(state)
+    }
+
+    const LOCK: &str = "package-lock.json";
+
+    fn direct_landing() -> CandidateLanding {
+        CandidateLanding::Direct {
+            command: vec!["install".to_string(), "--before=2026-01-01".to_string()],
+            lock: Utf8PathBuf::from(LOCK),
+        }
+    }
+
+    fn pin_landing() -> CandidateLanding {
+        CandidateLanding::PinRestoreResync {
+            pin: vec!["install".to_string(), "--before=2026-01-01".to_string()],
+            saves: vec![Utf8PathBuf::from("package.json")],
+            resync: vec!["install".to_string(), "--before=2026-01-01".to_string()],
+            lock: Utf8PathBuf::from(LOCK),
+        }
     }
 
     fn fallback_project(root: &Utf8Path) -> Project {
@@ -609,40 +664,37 @@ mod tests {
         }
     }
 
+    /// A first attempt that fails cleanly on its cutoff leaves the authorized state, so the retry
+    /// without `--before` starts from the authorized manifest and the landing expects it.
     #[tokio::test]
-    async fn direct_cutoff_fallback_reapplies_the_authorized_manifest() -> eyre::Result<()> {
+    async fn a_clean_cutoff_failure_retries_from_the_authorized_state() -> eyre::Result<()> {
         let directory = tempfile::tempdir()?;
         let root = Utf8Path::from_path(directory.path())
             .ok_or_else(|| eyre::eyre!("temporary path is not UTF-8"))?;
-        let authorized_manifest = r#"{"range":"authorized"}"#;
-        let (candidate_journal, authorized_manifests) = retry_journals(root, authorized_manifest)?;
-        let landing = CandidateLanding::Direct {
-            command: vec!["install".to_string(), "--before=2026-01-01".to_string()],
-            authorized_manifests,
-        };
-        let command = CutoffFallbackCommand {
-            authorized_manifest: authorized_manifest.to_string(),
-            pin_saves_manifest: false,
-            calls: Mutex::new(Vec::new()),
-        };
+        let authorized = authorized_state(root)?;
+        let command = CutoffFallbackCommand::new(false, false);
 
         let attempt = run_candidate_landing_with(
             &command,
             &fallback_project(root),
-            &candidate_journal,
-            &landing,
+            &direct_landing(),
+            &authorized,
         )
         .await?;
         attempt.result?;
 
         assert_eq!(
             std::fs::read_to_string(root.join("package.json"))?,
-            authorized_manifest
+            AUTHORIZED_MANIFEST
         );
-        let calls = command
-            .calls
-            .lock()
-            .map_err(|_| eyre::eyre!("candidate command call log was poisoned"))?;
+        assert_eq!(
+            attempt
+                .postimage
+                .file(Utf8Path::new("package.json"))
+                .and_then(ProjectMutationFile::contents),
+            Some(AUTHORIZED_MANIFEST.as_bytes())
+        );
+        let calls = command.calls()?;
         assert_eq!(calls.len(), 2);
         let fallback = calls
             .get(1)
@@ -651,41 +703,38 @@ mod tests {
         Ok(())
     }
 
+    /// The retried exact pin may save its own range, which is cooldown's to put back: the
+    /// authorized bytes are restored against the pin's recorded save before the resync, which
+    /// also runs without the cutoff.
     #[tokio::test]
-    async fn pin_cutoff_fallback_restores_the_final_attempt_before_resync() -> eyre::Result<()> {
+    async fn a_retried_pin_restores_the_authorized_manifest_before_resync() -> eyre::Result<()> {
         let directory = tempfile::tempdir()?;
         let root = Utf8Path::from_path(directory.path())
             .ok_or_else(|| eyre::eyre!("temporary path is not UTF-8"))?;
-        let authorized_manifest = r#"{"range":"authorized"}"#;
-        let (candidate_journal, authorized_manifests) = retry_journals(root, authorized_manifest)?;
-        let landing = CandidateLanding::PinRestoreResync {
-            pin: vec!["install".to_string(), "--before=2026-01-01".to_string()],
-            authorized_manifests,
-            resync: vec!["install".to_string(), "--before=2026-01-01".to_string()],
-        };
-        let command = CutoffFallbackCommand {
-            authorized_manifest: authorized_manifest.to_string(),
-            pin_saves_manifest: true,
-            calls: Mutex::new(Vec::new()),
-        };
+        let authorized = authorized_state(root)?;
+        let command = CutoffFallbackCommand::new(false, true);
 
         let attempt = run_candidate_landing_with(
             &command,
             &fallback_project(root),
-            &candidate_journal,
-            &landing,
+            &pin_landing(),
+            &authorized,
         )
         .await?;
         attempt.result?;
 
         assert_eq!(
             std::fs::read_to_string(root.join("package.json"))?,
-            authorized_manifest
+            AUTHORIZED_MANIFEST
         );
-        let calls = command
-            .calls
-            .lock()
-            .map_err(|_| eyre::eyre!("candidate command call log was poisoned"))?;
+        assert_eq!(
+            attempt
+                .postimage
+                .file(Utf8Path::new("package.json"))
+                .and_then(ProjectMutationFile::contents),
+            Some(AUTHORIZED_MANIFEST.as_bytes())
+        );
+        let calls = command.calls()?;
         assert_eq!(calls.len(), 3);
         let fallback_and_resync = calls
             .get(1..)
@@ -696,6 +745,39 @@ mod tests {
                 .flatten()
                 .all(|arg| !arg.starts_with("--before="))
         );
+        Ok(())
+    }
+
+    /// A first attempt that saved a manifest and then failed may have been interrupted midway, so
+    /// its save is no write of cooldown's: whether the command may write the manifest or not, the
+    /// landing stops with a conflict before any retry, and the save stays byte for byte.
+    #[tokio::test]
+    async fn a_failed_attempt_that_saved_a_manifest_is_a_conflict() -> eyre::Result<()> {
+        for landing in [direct_landing(), pin_landing()] {
+            let directory = tempfile::tempdir()?;
+            let root = Utf8Path::from_path(directory.path())
+                .ok_or_else(|| eyre::eyre!("temporary path is not UTF-8"))?;
+            let authorized = authorized_state(root)?;
+            let command = CutoffFallbackCommand::new(true, true);
+
+            let attempt = run_candidate_landing_with(
+                &command,
+                &fallback_project(root),
+                &landing,
+                &authorized,
+            )
+            .await;
+
+            let Err(error) = attempt else {
+                eyre::bail!("the landing ran over the partial save");
+            };
+            std::assert_matches!(error, CoreError::LockConflict(_));
+            assert_eq!(command.calls()?.len(), 1);
+            assert_eq!(
+                std::fs::read_to_string(root.join("package.json"))?,
+                PARTIAL_SAVE
+            );
+        }
         Ok(())
     }
 
@@ -865,33 +947,81 @@ mod tests {
         Ok(())
     }
 
+    /// The candidate state for `change` in `project` before cooldown's edits: its lock and every
+    /// manifest the change may touch, as the per-package apply's candidate journal holds them.
+    fn candidate_state<L: NodeLock>(
+        project: &Project,
+        change: &Change,
+    ) -> eyre::Result<ProjectMutationState> {
+        let journal = ProjectMutationJournal::capture(
+            &project.root,
+            std::iter::once(Utf8PathBuf::from(L::LOCKFILE))
+                .chain(manifest::manifest_rels(&change.members)),
+        )?;
+        Ok(journal.state_for(&journal)?)
+    }
+
+    /// Plans `change`'s landing in `project` as the per-package apply does.
+    fn landing_plan<L: NodeLock>(
+        project: &Project,
+        change: &Change,
+        mode: RewriteMode,
+        rewrite_pins: bool,
+    ) -> eyre::Result<LandingPlan> {
+        let mut state = candidate_state::<L>(project, change)?;
+        Ok(candidate_landing::<L>(
+            project,
+            change,
+            mode,
+            rewrite_pins,
+            &mut state,
+        )?)
+    }
+
+    /// An exact pin that saves a range of its own over the manifest, as npm's
+    /// `install <name>@<version>` does.
+    struct SavingPin;
+
+    #[async_trait]
+    impl CandidateCommand for SavingPin {
+        async fn run_candidate(&self, root: &Utf8Path, args: &[String]) -> Result<()> {
+            if args.iter().any(|arg| arg == "nanoid@5.1.11") {
+                std::fs::write(
+                    root.join("package.json"),
+                    r#"{ "dependencies": { "nanoid": "^5.1.11-overwritten" } }"#,
+                )?;
+            }
+            Ok(())
+        }
+    }
+
     /// npm's save-capable exact pin is bracketed around the manifest bytes cooldown authorized,
-    /// including when cooldown widened the range before taking the snapshot.
-    #[test]
-    fn npm_restores_the_authorized_widened_range_after_its_exact_pin() -> eyre::Result<()> {
+    /// including the range cooldown widened before the pin, which the landing puts back over the
+    /// pin's own save.
+    #[tokio::test]
+    async fn npm_restores_the_authorized_widened_range_after_its_exact_pin() -> eyre::Result<()> {
         let DeclaredProject {
             guard: _guard,
             mut project,
         } = project_declaring("^3.0.0")?;
         project.exclude_newer = Some("2024-08-01T00:00:00Z".to_string());
         let change = change("nanoid", "3.1.0", "5.1.11");
+        let mut state = candidate_state::<Npm>(&project, &change)?;
 
         let LandingPlan::Land { landing, .. } =
-            candidate_landing::<Npm>(&project, &change, RewriteMode::Auto, false)?
+            candidate_landing::<Npm>(&project, &change, RewriteMode::Auto, false, &mut state)?
         else {
             eyre::bail!("declared candidate had no landing transaction")
         };
         let CandidateLanding::PinRestoreResync {
-            pin,
-            authorized_manifests,
-            resync,
-        } = landing
+            pin, saves, resync, ..
+        } = &landing
         else {
             eyre::bail!("npm's save-capable pin was not bracketed")
         };
         assert_eq!(
             pin,
-            [
+            &[
                 "install",
                 "nanoid@5.1.11",
                 "--package-lock-only",
@@ -900,9 +1030,10 @@ mod tests {
                 "--before=2024-08-01T00:00:00Z"
             ]
         );
+        assert_eq!(saves, &[Utf8PathBuf::from("package.json")]);
         assert_eq!(
             resync,
-            [
+            &[
                 "install",
                 "--package-lock-only",
                 "--no-audit",
@@ -915,15 +1046,12 @@ mod tests {
             "cooldown applies the authorized range before npm runs"
         );
 
-        std::fs::write(
-            &project.manifest,
-            r#"{ "dependencies": { "nanoid": "^5.1.11-overwritten" } }"#,
-        )?;
-        authorized_manifests.restore()?;
+        let attempt = run_candidate_landing_with(&SavingPin, &project, &landing, &state).await?;
+        attempt.result?;
         assert_eq!(
             std::fs::read_to_string(&project.manifest)?,
             r#"{ "dependencies": { "nanoid": "^5.1.11" } }"#,
-            "the snapshot restores cooldown's range, not the pre-widen or npm-authored bytes"
+            "the landing restores cooldown's range, not the pre-widen or npm-authored bytes"
         );
         Ok(())
     }
@@ -964,7 +1092,7 @@ mod tests {
         ];
 
         let LandingPlan::Land { landing, .. } =
-            candidate_landing::<Npm>(&project, &change, RewriteMode::Auto, false)?
+            landing_plan::<Npm>(&project, &change, RewriteMode::Auto, false)?
         else {
             eyre::bail!("declared candidate had no landing transaction")
         };
@@ -1041,7 +1169,7 @@ mod tests {
         // plain resync recopies metadata from the restored manifest.
         let pin = preserving_pin::<Npm>(&project, &change, &[])
             .ok_or_else(|| eyre::eyre!("npm did not provide an exact pin"))?;
-        let crate::lock::PreservingPin { pin, resync } = pin;
+        let crate::lock::PreservingPin { pin, resync, .. } = pin;
         assert_eq!(
             pin,
             [
@@ -1152,7 +1280,7 @@ mod tests {
             let upgrade = change("nanoid", "3.1.0", "3.3.0");
 
             let LandingPlan::PinHeld { detail } =
-                candidate_landing::<L>(&project, &upgrade, RewriteMode::Auto, false)?
+                landing_plan::<L>(&project, &upgrade, RewriteMode::Auto, false)?
             else {
                 eyre::bail!("{}: the hidden pin was rewritten", L::ID.as_str())
             };
@@ -1182,7 +1310,7 @@ mod tests {
                 guard: _guard,
                 project,
             } = project_declaring_twice(second)?;
-            let plan = candidate_landing::<Npm>(&project, change, mode, rewrite_pins)?;
+            let plan = landing_plan::<Npm>(&project, change, mode, rewrite_pins)?;
             eyre::Ok((plan, std::fs::read_to_string(&project.manifest)?))
         };
         let upgrade = change("nanoid", "3.1.0", "3.3.0");
@@ -1255,7 +1383,7 @@ mod tests {
             guard: _guard,
             project,
         } = project_declaring_twice(second)?;
-        let plan = candidate_landing::<Npm>(&project, change, mode, rewrite_pins)?;
+        let plan = landing_plan::<Npm>(&project, change, mode, rewrite_pins)?;
         Ok((plan, std::fs::read_to_string(&project.manifest)?))
     }
 
@@ -1282,7 +1410,7 @@ mod tests {
             let upgrade = change("nanoid", "3.1.0", "3.3.0");
 
             let LandingPlan::PinHeld { detail } =
-                candidate_landing::<L>(&project, &upgrade, RewriteMode::Auto, rewrite_pins)?
+                landing_plan::<L>(&project, &upgrade, RewriteMode::Auto, rewrite_pins)?
             else {
                 eyre::bail!("{} {spelling}: the pin was not held", L::ID.as_str())
             };

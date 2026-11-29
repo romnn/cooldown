@@ -9,7 +9,7 @@
 pub(crate) mod workspaces;
 
 use camino::{Utf8Path, Utf8PathBuf};
-use cooldown_core::{CoreError, MemberRef, Result, RewriteMode};
+use cooldown_core::{CoreError, MemberRef, ProjectMutationState, Result, RewriteMode};
 use serde_json::Value;
 use std::collections::{BTreeSet, HashSet};
 
@@ -591,11 +591,20 @@ pub struct RewrittenDeclaration {
 /// [`RewriteMode::Auto`] preserves declarations that already admit `target` and widens only the
 /// incompatible install declarations. [`RewriteMode::Always`] rewrites every install declaration.
 ///
+/// Each manifest is rendered from the bytes `state` expects there and written through
+/// [`ProjectMutationState::write_owned`], so the widen is cooldown's own write, and a manifest
+/// someone else changed meanwhile is refused rather than rewritten.
+///
 /// An empty write set means no install declaration was authorized to change: the target may already
 /// be compatible, the dependency may be peer-only, or it may be undeclared. Callers use
 /// [`declarations`] to distinguish those eligibility states.
+///
+/// # Errors
+///
+/// Returns [`CoreError::LockConflict`] when a manifest is not in `state` or no longer holds what
+/// it expects, and [`CoreError::Parse`] when a manifest is not a JSON document.
 pub fn widen_constraints(
-    root: &Utf8Path,
+    state: &mut ProjectMutationState,
     members: &[MemberRef],
     name: &str,
     target: &str,
@@ -603,11 +612,22 @@ pub fn widen_constraints(
 ) -> Result<ManifestRewrite> {
     let mut rewrite = ManifestRewrite::default();
     for rel in manifest_rels(members) {
-        let abs = root.join(&rel);
-        let fields = widen_manifest(&abs, name, target, mode)?;
-        if fields.is_empty() {
+        let Some(expected) = state.file(&rel) else {
+            return Err(CoreError::LockConflict(format!(
+                "{rel} is not in the mutation write set; left it untouched"
+            )));
+        };
+        let Some(content) = expected.contents() else {
             continue;
-        }
+        };
+        let content = std::str::from_utf8(content)
+            .map_err(|error| CoreError::Parse(format!("{rel}: {error}")))?;
+        let Some(WidenedManifest { text, fields }) =
+            widen_manifest(content, &rel, name, target, mode)?
+        else {
+            continue;
+        };
+        state.write_owned(&rel, text.as_bytes())?;
         let member = member_of_manifest(&rel);
         rewrite.rewritten.extend(
             fields
@@ -632,20 +652,24 @@ struct FieldRewrite {
     replacement: String,
 }
 
+/// One manifest's widened text and the fields the widen rewrote in it.
+struct WidenedManifest {
+    text: String,
+    fields: Vec<FieldRewrite>,
+}
+
+/// The manifest `content`, the text of `manifest`, with `name` widened as `mode` says, or `None`
+/// when no field changes.
 fn widen_manifest(
+    content: &str,
     manifest: &Utf8Path,
     name: &str,
     target: &str,
     mode: RewriteMode,
-) -> Result<Vec<FieldRewrite>> {
-    let content = match std::fs::read_to_string(manifest) {
-        Ok(content) => content,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
-        Err(e) => return Err(e.into()),
-    };
+) -> Result<Option<WidenedManifest>> {
     let doc: Value =
-        serde_json::from_str(&content).map_err(|e| CoreError::Parse(format!("{manifest}: {e}")))?;
-    let mut rewritten = content;
+        serde_json::from_str(content).map_err(|e| CoreError::Parse(format!("{manifest}: {e}")))?;
+    let mut rewritten = content.to_string();
     let mut changed = Vec::new();
     for field in WIDENABLE_FIELDS {
         let Some(range) = doc
@@ -680,10 +704,10 @@ fn widen_manifest(
             replacement: next,
         });
     }
-    if !changed.is_empty() {
-        std::fs::write(manifest, rewritten)?;
-    }
-    Ok(changed)
+    Ok((!changed.is_empty()).then_some(WidenedManifest {
+        text: rewritten,
+        fields: changed,
+    }))
 }
 
 /// Produce an npm range admitting `target`, preserving safe leading operators.
@@ -907,6 +931,20 @@ fn skip_ws(bytes: &[u8], mut index: usize) -> usize {
 mod tests {
     use super::*;
     use camino::Utf8PathBuf;
+
+    /// Widens `name` in the manifests under `root` as an apply does, from a write set holding
+    /// them.
+    fn widen_in(
+        root: &Utf8Path,
+        members: &[MemberRef],
+        name: &str,
+        target: &str,
+        mode: RewriteMode,
+    ) -> Result<ManifestRewrite> {
+        let journal = cooldown_core::ProjectMutationJournal::capture(root, manifest_rels(members))?;
+        let mut state = journal.state_for(&journal)?;
+        widen_constraints(&mut state, members, name, target, mode)
+    }
 
     /// A `package.json` written into a temporary directory.
     struct ManifestFixture {
@@ -1159,7 +1197,7 @@ mod tests {
         .expect("manifest");
 
         for (name, target) in [("chalk", "5.6.2"), ("react", "19.0.0")] {
-            widen_constraints(&root, &[], name, target, RewriteMode::Always).expect("widen");
+            widen_in(&root, &[], name, target, RewriteMode::Always).expect("widen");
         }
         let after = std::fs::read_to_string(root.join("package.json")).expect("read");
 
@@ -1198,7 +1236,7 @@ mod tests {
 
         for mode in [RewriteMode::Auto, RewriteMode::Always] {
             for name in ["react", "vue", "shared", "renamed", "vendored"] {
-                let rewrite = widen_constraints(&root, &[], name, "99.0.0", mode).expect("widen");
+                let rewrite = widen_in(&root, &[], name, "99.0.0", mode).expect("widen");
                 assert!(
                     rewrite.modified.is_empty(),
                     "{name} under {mode:?} must stay a protocol reference"
@@ -1208,8 +1246,7 @@ mod tests {
         let after = std::fs::read_to_string(root.join("package.json")).expect("read");
         assert_eq!(after, before, "protocol specifiers survive byte-exactly");
 
-        let rewrite =
-            widen_constraints(&root, &[], "chalk", "5.6.2", RewriteMode::Auto).expect("widen");
+        let rewrite = widen_in(&root, &[], "chalk", "5.6.2", RewriteMode::Auto).expect("widen");
         assert!(
             !rewrite.modified.is_empty(),
             "a plain semver range beside them still widens"
@@ -1233,7 +1270,7 @@ mod tests {
         )
         .expect("member manifest");
 
-        let rewrite = widen_constraints(
+        let rewrite = widen_in(
             &root,
             &[member("a", "apps/a")],
             "chalk",
@@ -1374,11 +1411,11 @@ mod tests {
                 "{spelling}: declarations keep their spelling"
             );
 
-            let auto = widen_constraints(&root, &[], "dep", "20.14.5", RewriteMode::Auto)?;
+            let auto = widen_in(&root, &[], "dep", "20.14.5", RewriteMode::Auto)?;
             assert!(auto.rewritten.is_empty(), "{spelling}");
             assert_eq!(std::fs::read_to_string(root.join("package.json"))?, content);
 
-            let always = widen_constraints(&root, &[], "dep", "20.14.6", RewriteMode::Always)?;
+            let always = widen_in(&root, &[], "dep", "20.14.6", RewriteMode::Always)?;
             let replacements: Vec<(&str, &str)> = always
                 .rewritten
                 .iter()
@@ -1438,7 +1475,7 @@ mod tests {
         )
         .expect("manifest b");
 
-        let rewrite = widen_constraints(
+        let rewrite = widen_in(
             &root,
             &[member("a", "apps/a"), member("b", "apps/b")],
             "nanoid",

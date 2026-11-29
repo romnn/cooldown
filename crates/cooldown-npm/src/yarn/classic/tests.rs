@@ -404,7 +404,6 @@ async fn another_yarn_lands_nothing() -> eyre::Result<()> {
         .land(
             &world.project,
             &chalk_change("4.0.0", &["."]),
-            &journal,
             &CandidateLanding::Seeded,
             &authorized,
         )
@@ -501,7 +500,6 @@ async fn an_unreached_target_is_never_published() -> eyre::Result<()> {
         .land(
             &world.project,
             &chalk_change("4.0.0", &["."]),
-            &journal,
             &CandidateLanding::Seeded,
             &authorized,
         )

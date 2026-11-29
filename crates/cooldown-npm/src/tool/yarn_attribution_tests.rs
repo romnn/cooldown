@@ -713,6 +713,7 @@ fn scripted_yarn(
 /// A landing that runs the scripted `yarn install <name>` in the project itself, standing in for
 /// the seeded landing Yarn Classic runs in a copy, so the guards on the settled lock are judged
 /// whatever the landing did.
+/// The install may write the lock alone, which its postimage then expects.
 #[cfg(unix)]
 struct ScriptedLanding<'a> {
     cmd: &'a crate::nodecmd::NodeCmd,
@@ -725,13 +726,22 @@ impl CandidateRunner for ScriptedLanding<'_> {
         &self,
         project: &Project,
         change: &Change,
-        candidate_journal: &ProjectMutationJournal,
         _landing: &CandidateLanding,
-        _authorized: &ProjectMutationState,
+        authorized: &ProjectMutationState,
     ) -> Result<OwnedStep> {
         let args = ["install".to_string(), change.package.name.clone()];
-        let result = self.cmd.run(&project.root, &args).await;
-        OwnedStep::capture(result, candidate_journal)
+        let mut owned = authorized.clone();
+        let result = owned
+            .run_native(
+                &[Utf8Path::new("yarn.lock")],
+                self.cmd.run(&project.root, &args),
+                Result::is_ok,
+            )
+            .await?;
+        Ok(OwnedStep {
+            result,
+            postimage: owned,
+        })
     }
 }
 
@@ -758,7 +768,10 @@ async fn yarn_rolls_back_only_the_candidate_that_moves_an_excluded_members_pin()
 
     let mutation = PreparedMutation::prepare(&tool, &project, &plan).await?;
     let landing = ScriptedLanding { cmd: &tool.cmd };
-    let report = tool.apply_with_runner(&mutation, &landing).await?;
+    let mut state = mutation.journal().state_for(mutation.journal())?;
+    let report = tool
+        .apply_with_runner(&mutation, &landing, &mut state)
+        .await?;
 
     // The accepted candidate stays applied.
     assert_eq!(
@@ -830,7 +843,10 @@ async fn yarn_an_unreached_target_names_only_the_members_own_binding() -> eyre::
 
     let mutation = PreparedMutation::prepare(&tool, &project, &plan).await?;
     let landing = ScriptedLanding { cmd: &tool.cmd };
-    let report = tool.apply_with_runner(&mutation, &landing).await?;
+    let mut state = mutation.journal().state_for(mutation.journal())?;
+    let report = tool
+        .apply_with_runner(&mutation, &landing, &mut state)
+        .await?;
 
     let [skip] = report.skipped.as_slice() else {
         eyre::bail!("one rejected candidate: {report:?}")
@@ -868,7 +884,10 @@ async fn yarn_an_unreached_widened_target_names_the_widened_binding() -> eyre::R
 
     let mutation = PreparedMutation::prepare(&tool, &project, &plan).await?;
     let landing = ScriptedLanding { cmd: &tool.cmd };
-    let report = tool.apply_with_runner(&mutation, &landing).await?;
+    let mut state = mutation.journal().state_for(mutation.journal())?;
+    let report = tool
+        .apply_with_runner(&mutation, &landing, &mut state)
+        .await?;
 
     let [skip] = report.skipped.as_slice() else {
         eyre::bail!("one rejected candidate: {report:?}")
@@ -940,7 +959,10 @@ async fn yarn_protects_an_exact_self_alias_pin() -> eyre::Result<()> {
 
     let mutation = PreparedMutation::prepare(&tool, &project, &plan).await?;
     let landing = ScriptedLanding { cmd: &tool.cmd };
-    let report = tool.apply_with_runner(&mutation, &landing).await?;
+    let mut state = mutation.journal().state_for(mutation.journal())?;
+    let report = tool
+        .apply_with_runner(&mutation, &landing, &mut state)
+        .await?;
 
     // The first candidate leaves the self-alias's copy alone and stays applied.
     assert_eq!(
@@ -1030,7 +1052,10 @@ async fn yarn_keeps_an_earlier_authorized_rewrite_protected() -> eyre::Result<()
 
     let mutation = PreparedMutation::prepare(&tool, &project, &plan).await?;
     let landing = ScriptedLanding { cmd: &tool.cmd };
-    let report = tool.apply_with_runner(&mutation, &landing).await?;
+    let mut state = mutation.journal().state_for(mutation.journal())?;
+    let report = tool
+        .apply_with_runner(&mutation, &landing, &mut state)
+        .await?;
 
     // The rewrite lands under the descriptors it rewrote.
     assert_eq!(
