@@ -434,7 +434,6 @@ pub(crate) async fn run_candidate_landing_with<C: CandidateCommand>(
         .run_native(
             &outputs,
             command.run_candidate(&project.root, first_command),
-            Result::is_ok,
         )
         .await?;
     let mut retried_without_cutoff = false;
@@ -443,11 +442,7 @@ pub(crate) async fn run_candidate_landing_with<C: CandidateCommand>(
     {
         // A baselined post-cutoff package can make npm's historical-tree resolve impossible.
         result = state
-            .run_native(
-                &outputs,
-                command.run_candidate(&project.root, &fallback),
-                Result::is_ok,
-            )
+            .run_native(&outputs, command.run_candidate(&project.root, &fallback))
             .await?;
         retried_without_cutoff = true;
     }
@@ -466,7 +461,6 @@ pub(crate) async fn run_candidate_landing_with<C: CandidateCommand>(
             .run_native(
                 &[lock.as_path()],
                 command.run_candidate(&project.root, &resync),
-                Result::is_ok,
             )
             .await?;
     }

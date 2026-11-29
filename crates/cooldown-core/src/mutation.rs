@@ -110,18 +110,15 @@ impl ProjectMutationState {
     }
 
     /// Runs `command`, a native step that writes the project in place, and expects what it left
-    /// in `outputs`, the only files of this state it may write, once its result shows it wrote
-    /// them.
+    /// in `outputs`, the only files of this state it may write, once it succeeds.
     ///
-    /// `wrote` tells from the step's result whether the step ran far enough to write its outputs,
-    /// as a successful run does, and as a tool that reports a refusal only after writing does.
     /// Every file of this state must hold its expected bytes when the step starts, so it never
     /// runs over a change someone else made.
-    /// Once `wrote` accepts the result, each output whose bytes changed is expected as the step
-    /// left it, and every other file must still hold its expected bytes.
-    /// Otherwise the step must leave every file as expected: a failed step that changed an output
-    /// may have been interrupted midway, or may never have written it at all, so that change is a
-    /// conflict rather than the step's own.
+    /// Once the step succeeds, each output whose bytes changed is expected as the step left it,
+    /// and every other file must still hold its expected bytes.
+    /// A failed step must leave every file as expected: one that changed an output may have been
+    /// interrupted midway, or may have left the output alone while someone else changed it, so
+    /// that change is a conflict rather than the step's own.
     /// A step that leaves an output unchanged leaves its expectation as it was.
     ///
     /// An edit made to an output between the check before the step and the read after it cannot
@@ -132,18 +129,15 @@ impl ProjectMutationState {
     ///
     /// Returns [`CoreError::LockConflict`] when an output is not in this state, the project changed
     /// identity, a file differs from its expectation before the step, or a file changed during the
-    /// step in a way the step does not explain: an output of a step `wrote` rejects, or any other
-    /// file.
-    /// Even then, an output changed by a step whose result `wrote` accepts is expected as the step
-    /// left it, while the other file keeps its expectation, so a restore still refuses to write
-    /// over it.
+    /// step in a way the step does not explain: an output of a failed step, or any other file.
+    /// Even then, an output a successful step changed is expected as the step left it, while the
+    /// other file keeps its expectation, so a restore still refuses to write over it.
     /// Returns a filesystem error when a file cannot be read safely.
     /// Otherwise returns the step's own result.
     pub async fn run_native<T>(
         &mut self,
         outputs: &[&Utf8Path],
         command: impl std::future::Future<Output = Result<T>>,
-        wrote: impl FnOnce(&Result<T>) -> bool,
     ) -> Result<Result<T>> {
         self.project.validate_live()?;
         let root = self.project.path().to_owned();
@@ -164,7 +158,7 @@ impl ProjectMutationState {
         }
 
         let result = command.await;
-        let written = wrote(&result);
+        let written = result.is_ok();
 
         self.project.validate_live()?;
         let mut unexplained = None;
@@ -180,9 +174,8 @@ impl ProjectMutationState {
                 let path = root.join(&expected.path);
                 unexplained = Some(if output {
                     format!(
-                        "{path} changed during a package-manager command that failed without \
-                         writing it, so cooldown cannot tell the change from someone else's; left \
-                         it untouched"
+                        "{path} changed during a package-manager command that failed, so cooldown \
+                         cannot tell the change from someone else's; left it untouched"
                     )
                 } else {
                     format!(
@@ -1989,7 +1982,7 @@ mod mutation_journal_tests {
 
         // Unchanged output
         expected
-            .run_native(&[lock], async { Ok::<_, CoreError>(()) }, Result::is_ok)
+            .run_native(&[lock], async { Ok::<_, CoreError>(()) })
             .await??;
         assert_eq!(
             expected.file(lock).and_then(ProjectMutationFile::contents),
@@ -1998,14 +1991,10 @@ mod mutation_journal_tests {
 
         // Rewritten output
         let written = expected
-            .run_native(
-                &[lock],
-                async {
-                    std::fs::write(root.join(LOCK), "rewritten\n")?;
-                    Ok::<_, CoreError>("verified")
-                },
-                Result::is_ok,
-            )
+            .run_native(&[lock], async {
+                std::fs::write(root.join(LOCK), "rewritten\n")?;
+                Ok::<_, CoreError>("verified")
+            })
             .await??;
         assert_eq!(written, "verified");
         assert_eq!(
@@ -2033,11 +2022,9 @@ mod mutation_journal_tests {
 
         // Output outside the write set
         let foreign = expected
-            .run_native(
-                &[Utf8Path::new("other.yaml")],
-                async { rewrite_lock(&root) },
-                Result::is_ok,
-            )
+            .run_native(&[Utf8Path::new("other.yaml")], async {
+                rewrite_lock(&root)
+            })
             .await;
         std::assert_matches!(
             foreign,
@@ -2048,11 +2035,7 @@ mod mutation_journal_tests {
         // Drifted file
         std::fs::write(root.join(MANIFEST), "{\"edited\": true}\n")?;
         let drifted = expected
-            .run_native(
-                &[Utf8Path::new(LOCK)],
-                async { rewrite_lock(&root) },
-                Result::is_ok,
-            )
+            .run_native(&[Utf8Path::new(LOCK)], async { rewrite_lock(&root) })
             .await;
         std::assert_matches!(
             drifted,
@@ -2079,7 +2062,7 @@ mod mutation_journal_tests {
 
         // Clean failure
         let failed = expected
-            .run_native(&[lock], async { Err::<(), _>(refusal()) }, Result::is_ok)
+            .run_native(&[lock], async { Err::<(), _>(refusal()) })
             .await?;
         std::assert_matches!(failed, Err(CoreError::System(_)));
         assert_eq!(
@@ -2089,14 +2072,10 @@ mod mutation_journal_tests {
 
         // Partial write
         let partial = expected
-            .run_native(
-                &[lock],
-                async {
-                    std::fs::write(root.join(LOCK), "partial\n")?;
-                    Err::<(), _>(refusal())
-                },
-                Result::is_ok,
-            )
+            .run_native(&[lock], async {
+                std::fs::write(root.join(LOCK), "partial\n")?;
+                Err::<(), _>(refusal())
+            })
             .await;
         std::assert_matches!(
             partial,
@@ -2108,40 +2087,6 @@ mod mutation_journal_tests {
             Err(CoreError::LockConflict(_))
         );
         assert_eq!(read(&root, LOCK)?, "partial\n");
-        Ok(())
-    }
-
-    /// A tool that reports a refusal only after writing its output, as pnpm's supply-chain check
-    /// does, still wrote it: when the caller's `wrote` accepts that refusal, the output is expected
-    /// as the tool left it and a rollback takes it back, while the refusal stays the step's result.
-    #[tokio::test]
-    async fn a_refusal_reported_after_its_write_owns_the_output() -> eyre::Result<()> {
-        let NativeProject {
-            directory: _directory,
-            root,
-            journal,
-            mut expected,
-        } = native_project()?;
-        let lock = Utf8Path::new(LOCK);
-
-        let refused = expected
-            .run_native(
-                &[lock],
-                async {
-                    std::fs::write(root.join(LOCK), "resolved\n")?;
-                    Err::<(), _>(CoreError::System("refused after writing".to_string()))
-                },
-                Result::is_err,
-            )
-            .await?;
-
-        std::assert_matches!(refused, Err(CoreError::System(_)));
-        assert_eq!(
-            expected.file(lock).and_then(ProjectMutationFile::contents),
-            Some(b"resolved\n".as_slice())
-        );
-        journal.restore_if_unchanged(&expected)?;
-        assert_eq!(read(&root, LOCK)?, "lock\n");
         Ok(())
     }
 
@@ -2158,15 +2103,11 @@ mod mutation_journal_tests {
         } = native_project()?;
 
         let ran = expected
-            .run_native(
-                &[Utf8Path::new(LOCK)],
-                async {
-                    std::fs::write(root.join(LOCK), "rewritten\n")?;
-                    std::fs::write(root.join(MANIFEST), "{\"edited\": true}\n")?;
-                    Ok::<_, CoreError>(())
-                },
-                Result::is_ok,
-            )
+            .run_native(&[Utf8Path::new(LOCK)], async {
+                std::fs::write(root.join(LOCK), "rewritten\n")?;
+                std::fs::write(root.join(MANIFEST), "{\"edited\": true}\n")?;
+                Ok::<_, CoreError>(())
+            })
             .await;
 
         std::assert_matches!(
@@ -2202,14 +2143,10 @@ mod mutation_journal_tests {
             mut expected,
         } = native_project()?;
         expected
-            .run_native(
-                &[Utf8Path::new(LOCK)],
-                async {
-                    std::fs::write(root.join(LOCK), "rewritten\n")?;
-                    Ok::<_, CoreError>(())
-                },
-                Result::is_ok,
-            )
+            .run_native(&[Utf8Path::new(LOCK)], async {
+                std::fs::write(root.join(LOCK), "rewritten\n")?;
+                Ok::<_, CoreError>(())
+            })
             .await??;
 
         std::fs::write(root.join(LOCK), "edited by the user\n")?;

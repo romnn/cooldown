@@ -2323,6 +2323,10 @@ impl NodeLock for Pnpm {
         // strict pnpm refuses an exact-pinned young sibling outright, since the approval it wants
         // cannot be recorded under `--no-save`, while relaxed pnpm still prefers a mature version
         // wherever one satisfies the request.
+        // The update trusts the starting lock: pnpm reports its verification of that lock only
+        // once the resolve settles, whether or not the resolve wrote the lock, so the caller runs
+        // that verification on its own first. `update` takes no `--trust-lockfile` flag, so the
+        // setting goes in as configuration.
         if pins.is_empty() {
             return None;
         }
@@ -2345,11 +2349,8 @@ impl NodeLock for Pnpm {
         }
         args.push("--lockfile-only".to_string());
         args.push("--no-save".to_string());
-        args.push(RELAXED_MINIMUM_AGE.to_string());
-        if let Some(minutes) = window_minutes {
-            args.push(format!("--config.minimumReleaseAge={minutes}"));
-        }
-        push_minimum_age_excludes(&mut args, minimum_age_excludes);
+        args.push("--config.trust-lockfile=true".to_string());
+        args.extend(windowed_age_settings(window_minutes, minimum_age_excludes));
         Some(args)
     }
 
@@ -2366,11 +2367,7 @@ impl NodeLock for Pnpm {
         // Relaxed pnpm records every young pick in pnpm-workspace.yaml unless saving is off, and
         // cooldown persists only the versions it admitted.
         args.push("--no-save".to_string());
-        args.push(RELAXED_MINIMUM_AGE.to_string());
-        if let Some(minutes) = window_minutes {
-            args.push(format!("--config.minimumReleaseAge={minutes}"));
-        }
-        push_minimum_age_excludes(&mut args, minimum_age_excludes);
+        args.extend(windowed_age_settings(window_minutes, minimum_age_excludes));
         Some(args)
     }
 
@@ -2390,6 +2387,21 @@ impl NodeLock for Pnpm {
 /// Relaxed, it picks a young version only where no mature one satisfies the request, which leaves
 /// cooldown to judge that version against its own per-package window.
 const RELAXED_MINIMUM_AGE: &str = "--config.minimumReleaseAgeStrict=false";
+
+/// The release-age settings of a pnpm resolve under cooldown's window: strictness off
+/// ([`RELAXED_MINIMUM_AGE`]), `window_minutes` as `minimumReleaseAge` when there is one, and
+/// `excludes` as the complete exclusion list ([`push_minimum_age_excludes`]).
+pub(crate) fn windowed_age_settings(
+    window_minutes: Option<i64>,
+    excludes: &[String],
+) -> Vec<String> {
+    let mut args = vec![RELAXED_MINIMUM_AGE.to_string()];
+    if let Some(minutes) = window_minutes {
+        args.push(format!("--config.minimumReleaseAge={minutes}"));
+    }
+    push_minimum_age_excludes(&mut args, excludes);
+    args
+}
 
 /// Appends pnpm's release-age exclusion list as repeated `--config` flags.
 ///
