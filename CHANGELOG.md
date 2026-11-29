@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- **`check` can now pass for Yarn Classic projects on Linux.** It lets Yarn Classic rewrite
+  `yarn.lock` in a throwaway copy, as an `upgrade` landing does, and reports a lock Yarn would
+  change as `stale_lock`, which `--allow-stale-lock` waives, instead of `lock_unknown`.
 - **`check` can now pass for Deno projects.** It proves `deno.lock` current with
   `deno install --lockfile-only --frozen`, run with its cache outside the project, and reports a
   lock the configuration outgrew as `stale_lock`, which `--allow-stale-lock` waives, instead of

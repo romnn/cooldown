@@ -142,6 +142,16 @@ its target's release, a patched package's own npm release as usual, and workspac
 are left out. A lock that is malformed or of another lockfile version is reported
 `lockfile_unreadable`.
 
+`check` proves a Yarn Classic lock current by letting Yarn Classic write it: an install with
+`--force` and `--ignore-scripts` runs in a throwaway copy of the project, made and confined as an
+`upgrade` landing's, with its cache in the copy's scratch directory. A lock Yarn writes back byte
+for byte is current, and one it rewrites is stale, which `--allow-stale-lock` waives.
+`yarn install --frozen-lockfile` is no such check: it accepts a lock that still records a
+dependency the manifests dropped, or a workspace member's old range. The install fetches every
+package, so the lock is `lock_unknown` under `--offline`, off Linux, where no Yarn Classic install
+is confined, when Yarn fails or exits without writing the lock, and when the project's inputs
+change while Yarn checks it.
+
 A Berry lock records every workspace Yarn installed, each with the dependencies its manifest
 declared, so cooldown takes the members from the lock and credits each one the registry releases
 its own declarations bind: the lock entry a member's current declaration of a name resolves to,

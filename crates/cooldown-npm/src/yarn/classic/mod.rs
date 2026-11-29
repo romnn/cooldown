@@ -53,8 +53,9 @@ use crate::version::{RangeMatch, range_match};
 use async_trait::async_trait;
 use camino::{Utf8Path, Utf8PathBuf};
 use cooldown_core::{
-    Change, CoreError, Plan, Project, ProjectMutationFile, ProjectMutationJournal,
-    ProjectMutationState, Result, SkipReason, Skipped, ToolTermination, failure_detail,
+    Change, CoreError, LockStatus, LockVerifyReport, Plan, Project, ProjectMutationFile,
+    ProjectMutationJournal, ProjectMutationState, Result, SkipReason, Skipped, ToolTermination,
+    failure_detail,
 };
 
 /// The lockfile Yarn Classic reads and the landing writes back.
@@ -196,6 +197,90 @@ impl CandidateRunner for Landing<'_> {
 }
 
 impl Landing<'_> {
+    /// Whether `project`'s lock is current, as Yarn Classic decides it by writing the lock: an
+    /// install in a copy, run as a landing's installs are, that writes the lock back byte for byte
+    /// proves it current, and one that writes anything else proves it stale.
+    ///
+    /// `yarn install --frozen-lockfile` decides no such thing: it accepts a lock that still records
+    /// a dependency the manifests dropped, or a workspace member's old range.
+    /// Yarn Classic fetches every package it installs, so under `offline` the lock is unknown, as it
+    /// is wherever a landing is declined ([`declined`]) or Yarn reaches no lock.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreError::LockUnreadable`] when the lock cannot be read, and the errors of
+    /// copying the project, such as a filesystem error.
+    pub(super) async fn lock_current(
+        &self,
+        project: &Project,
+        offline: bool,
+    ) -> Result<LockVerifyReport> {
+        let unknown = |reason: &str| LockVerifyReport {
+            status: LockStatus::Unknown,
+            detail: format!("{LOCKFILE} currency cannot be verified: {reason}"),
+        };
+        if let Some(reason) = &self.declined {
+            return Ok(unknown(reason));
+        }
+        if offline {
+            return Ok(unknown(
+                "Yarn Classic fetches every package to write the lock, which `--offline` rules out",
+            ));
+        }
+        let path = project.root.join(LOCKFILE);
+        let lock = std::fs::read_to_string(&path)
+            .map_err(|err| CoreError::LockUnreadable(format!("{path}: {err}")))?;
+        let copy = match verify::resolve_copy(project, &lock, &self.context)? {
+            Copied::Ready(copy) => copy,
+            Copied::Declined(reason) => return Ok(unknown(&reason)),
+        };
+        let written = match self.classic_install(&copy, &lock).await {
+            Ok(written) => written,
+            Err(
+                CoreError::Tool { stderr: reason, .. }
+                | CoreError::UnacceptableResolve(reason)
+                | CoreError::System(reason),
+            ) => return Ok(unknown(&reason)),
+            Err(other) => return Err(other),
+        };
+        // Yarn judged the project as it was when the copy was made.
+        if verify::live_digest(project, &self.context)?.as_ref() != Some(&copy.digest) {
+            return Ok(unknown("its inputs changed while Yarn checked it"));
+        }
+        Ok(if written == lock {
+            LockVerifyReport {
+                status: LockStatus::Current,
+                detail: format!("{LOCKFILE} is current"),
+            }
+        } else {
+            LockVerifyReport {
+                status: LockStatus::Stale,
+                detail: format!(
+                    "{LOCKFILE} is stale in {root}: Yarn Classic rewrites it from the manifests",
+                    root = project.root
+                ),
+            }
+        })
+    }
+
+    /// Runs [`Self::install`] on `lock` in `copy` once the Yarn there proves to be Yarn Classic.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreError::System`] when the Yarn found is no Yarn Classic, and the errors of
+    /// [`Self::install`].
+    async fn classic_install(&self, copy: &ResolveCopy, lock: &str) -> Result<String> {
+        let version = self.yarn(copy, &["--version"]).await?;
+        if !version.trim().starts_with("1.") {
+            return Err(executable::classic_lock_refused(&format!(
+                "`{yarn}` runs Yarn {version}",
+                yarn = self.driver.program(),
+                version = version.trim()
+            )));
+        }
+        self.install(copy, lock).await
+    }
+
     /// Lands `change` in a copy of `project` and publishes the copy's lock through `owned`.
     ///
     /// # Errors
@@ -240,19 +325,10 @@ impl Landing<'_> {
                 )));
             }
         };
-        let version = self.yarn(&copy, &["--version"]).await?;
-        if !version.trim().starts_with("1.") {
-            return Err(executable::classic_lock_refused(&format!(
-                "`{yarn}` runs Yarn {version}",
-                yarn = self.driver.program(),
-                version = version.trim()
-            )));
-        }
-
         // Pinned install, which records the target's entry
         let manifests = Manifests::take(&copy.copy_root)?;
         pin_in_copy(&copy.copy_root, change)?;
-        let pinned_lock = self.install(&copy, &started).await?;
+        let pinned_lock = self.classic_install(&copy, &started).await?;
         let pinned = format!("{name}@{to}");
         let entry = classic_seed::entry(&pinned_lock, &pinned).ok_or_else(|| {
             CoreError::UnacceptableResolve(format!("Yarn recorded no entry for {pinned}"))

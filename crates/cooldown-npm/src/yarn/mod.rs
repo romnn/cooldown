@@ -581,7 +581,18 @@ impl ToolRead for YarnTool {
 
     async fn verify_lock_current(&self, project: &Project) -> Result<LockVerifyReport> {
         match LockFormat::on_disk(&project.root)? {
-            LockFormat::Classic => self.classic.verify_lock_current(project).await,
+            // The check caches in its own scratch directory: `project` may be a copy, whose root
+            // says nothing about where Yarn's default cache lies.
+            LockFormat::Classic => {
+                classic::Landing::new(
+                    &self.driver,
+                    self.verify_context(),
+                    self.classic_declined(),
+                    None,
+                )
+                .lock_current(project, self.classic.offline())
+                .await
+            }
             LockFormat::Berry => self.verify_berry_lock(project).await,
         }
     }

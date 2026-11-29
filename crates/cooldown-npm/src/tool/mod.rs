@@ -356,6 +356,11 @@ impl<L: NodeLock> NpmTool<L> {
         self.cmd = cmd;
         self
     }
+
+    /// Whether the run stays off the network.
+    pub(crate) fn offline(&self) -> bool {
+        self.registry.offline()
+    }
 }
 
 pub(crate) fn classify_quality(v: &str) -> ReleaseQuality {
