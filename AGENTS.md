@@ -213,7 +213,7 @@ these surfaces stable:
 
 - the CLI: its commands, their flags, and the exit codes;
 - `cooldown.toml`: its keys and what each one means;
-- the `--json` output, whose schema carries its own version.
+- the `--json` output of every command, whose report envelope carries its own schema version.
 
 Traces are diagnostic records, not such a surface: their `schemaVersion` lets a reader notice a
 change, but a patch may change them. The library crates are internal layers of the binary and make
