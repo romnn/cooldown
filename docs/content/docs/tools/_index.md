@@ -338,6 +338,12 @@ It reads each gem's `Gemfile` requirement from the lock's `DEPENDENCIES` section
 bound; run `bundle lock` after editing a requirement.
 The relock never edits the `Gemfile`, so neither `--rewrite` nor `--downgrade-pinned` lifts such a
 pin or bound; loosen the requirement yourself.
+`check` proves `Gemfile.lock` current with the comparison a frozen `bundle install` starts with,
+run in place under the Bundler release the lock's `BUNDLED WITH` names, so it installs and writes
+nothing. A lock that comparison refuses is stale, which `--allow-stale-lock` waives. The lock is
+`lock_unknown` when it has a `GIT`, `PATH` or `PLUGIN SOURCE` section, when that Bundler release is
+not installed or another one is configured, when the `Gemfile` names another lock, or when the lock
+does not fit this host's Ruby or platform.
 Hex's `upgrade` and `fix` relock with `mix` in a scratch directory and publish only `mix.lock`,
 so `deps/` and `_build/` stay as they were until the next `mix deps.get`.
 They need Elixir `>= 1.15.6` and Hex `>= 2.5.2`, exercised with Elixir 1.20 and Hex 2.5 to 2.7,

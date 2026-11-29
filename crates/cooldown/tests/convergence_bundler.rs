@@ -295,26 +295,67 @@ fn assert_nothing_installed(fixture: &Fixture, probe: &InstallProbe) {
     assert!(!probe.installed(), "cooldown started installing a gem");
 }
 
-/// `check` cannot evaluate a Bundler project yet: the adapter has no lock-currency probe (#192), so
-/// it fails closed with `lock_unknown` alone, checks nothing, and leaves every file as it was.
-///
-/// This pins today's behavior; it flips once Bundler's own verdict backs `check`.
+/// `check` proves a lock Bundler wrote current with the comparison a frozen `bundle install`
+/// starts with, and evaluates it, leaving every file as it was and installing nothing.
 #[test]
-fn check_fails_closed_on_an_unverifiable_gemfile_lock() {
+fn check_proves_a_gemfile_lock_current_without_writing_the_project() {
     skip_if_missing!("bundle");
     let fixture = fixture(SEED_OLD);
     let before = project_files(fixture.root());
+    let probe = InstallProbe::new();
+
+    let check = probe.cooldown_json(&fixture, &["check", "--freeze", FREEZE]);
+
+    assert!(check.ok(), "{check:#?}");
+    assert!(check.summary_checked() > 0, "{check:#?}");
+    assert_eq!(project_files(fixture.root()), before);
+    assert_nothing_installed(&fixture, &probe);
+}
+
+/// A `Gemfile` edit a frozen install refuses is Bundler's own stale verdict, which
+/// `--allow-stale-lock` waives.
+#[test]
+fn check_reports_a_lock_the_gemfile_outgrew_as_stale() {
+    skip_if_missing!("bundle");
+    let fixture = fixture(SEED_OLD);
+    // A Gemfile that prints a line it does not end leaves the verdict readable.
+    fixture.write(
+        "Gemfile",
+        &format!("{GEMFILE}print \"loading Gemfile... \"\ngem \"rake\"\n"),
+    );
+    let before = project_files(fixture.root());
 
     let check = fixture.cooldown_json(&["check", "--freeze", FREEZE]);
+    let waived = fixture.cooldown_json(&["check", "--freeze", FREEZE, "--allow-stale-lock"]);
 
     assert!(!check.ok(), "{check:#?}");
     assert_eq!(
         check.error_kinds(),
-        BTreeSet::from(["lock_unknown".to_owned()]),
+        BTreeSet::from(["stale_lock".to_owned()]),
         "{check:#?}"
     );
-    assert_eq!(check.summary_checked(), 0, "{check:#?}");
+    assert!(waived.ok(), "{waived:#?}");
+    assert!(waived.warning_kinds().contains("stale_lock"), "{waived:#?}");
     assert_eq!(project_files(fixture.root()), before);
+}
+
+/// A `Gemfile` that names another lock leaves `Gemfile.lock` unjudged: `lock_unknown`, which
+/// `--allow-stale-lock` does not waive, though the other lock is current.
+#[test]
+fn check_leaves_a_gemfile_naming_another_lock_unknown() {
+    skip_if_missing!("bundle");
+    let fixture = fixture(SEED_OLD);
+    let lock = fixture.read_bytes("Gemfile.lock");
+    fixture.write(
+        "other.lock",
+        std::str::from_utf8(&lock).expect("a UTF-8 lock"),
+    );
+    fixture.write("Gemfile", &format!("{GEMFILE}lockfile \"other.lock\"\n"));
+
+    let check = fixture.cooldown_json(&["check", "--freeze", FREEZE, "--allow-stale-lock"]);
+
+    assert!(!check.ok(), "{check:#?}");
+    assert!(check.error_kinds().contains("lock_unknown"), "{check:#?}");
 }
 
 /// `outdated` and `upgrade` describe the same plan: what `upgrade` holds `outdated` blocks, and the
@@ -376,11 +417,7 @@ fn upgrade_lands_each_planned_change_on_its_target() {
     let upgrade = probe.cooldown_json(&fixture, &["upgrade", "--freeze", FREEZE]);
 
     assert!(upgrade.ok(), "{upgrade:#?}");
-    assert_eq!(
-        upgrade.lock_status(),
-        Some("unknown"),
-        "Bundler re-locks, but cooldown cannot prove Gemfile.lock currency yet (#192)"
-    );
+    assert_eq!(upgrade.lock_status(), Some("current"), "{upgrade:#?}");
     assert!(
         upgrade.applied_names().contains("i18n"),
         "the matured i18n upgrade must apply\n{upgrade:#?}"

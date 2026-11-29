@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- **`check` can now pass for Bundler projects.** It proves `Gemfile.lock` current with the
+  comparison a frozen `bundle install` makes, without installing, and reports a lock the `Gemfile`
+  outgrew as `stale_lock`, which `--allow-stale-lock` waives, instead of `lock_unknown`.
 - **Hex `outdated`, `upgrade` and `fix` honour the requirements `mix.exs` declares.** A
   `~> 1.1.0` dependency moves to the newest matured 1.1.x instead of being planned past its range
   and held, an exact `"1.2.3"` reads as `pinned`, and a transitive its parent pins exactly moves
