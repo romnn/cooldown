@@ -14,7 +14,7 @@ use crate::tool::{build_releases, classify_quality};
 use crate::version;
 use async_trait::async_trait;
 use camino::{Utf8Path, Utf8PathBuf};
-use cooldown_adapter_util::{canonical_path, outside_project};
+use cooldown_adapter_util::{canonical_path, outside_project, supervised_output};
 use cooldown_core::{
     ApplyReport, CandidateScope, Capabilities, Change, CoreError, DepScope, Dependency,
     FetchContext, LockStatus, LockVerifyReport, NativePolicyLayer, PackageId, PackageRegistry,
@@ -329,15 +329,22 @@ fn judged(
 /// Why Deno's check of the project at `root` could not stand for its `deno.lock`, or could write
 /// into it, or `None` when it can.
 fn unjudgeable(root: &Utf8Path) -> Option<String> {
-    // Deno joins a configuration above the project's into one workspace, whose lock and settings
-    // it then uses instead.
+    // Deno joins a Deno or npm workspace above the project into one, whose lock and settings it
+    // then uses instead.
+    let npm_workspace = |dir: &Utf8Path| {
+        std::fs::read_to_string(dir.join("package.json"))
+            .ok()
+            .and_then(|content| serde_json::from_str::<serde_json::Value>(&content).ok())
+            .is_some_and(|package| package.get("workspaces").is_some())
+    };
     if let Some(parent) = root.ancestors().skip(1).find(|dir| {
-        ["deno.json", "deno.jsonc"]
-            .iter()
-            .any(|manifest| dir.join(manifest).is_file())
+        npm_workspace(dir)
+            || ["deno.json", "deno.jsonc"]
+                .iter()
+                .any(|manifest| dir.join(manifest).is_file())
     }) {
         return Some(format!(
-            "{parent} holds a Deno configuration, which Deno may judge the project under"
+            "{parent} holds a workspace configuration, which Deno may judge the project under"
         ));
     }
     for manifest in ["deno.json", "deno.jsonc"] {
@@ -375,13 +382,27 @@ const SOURCE_EXTENSIONS: [&str; 8] = ["ts", "tsx", "mts", "cts", "js", "jsx", "m
 const MAX_SOURCES: usize = 400;
 
 /// Every source file of the project at `root`, relative to it, outside installed or vendored
-/// trees and hidden directories, or `None` when they are too many to pass Deno or cannot be read.
+/// trees and hidden directories, or `None` when they are too many to pass Deno, cannot be read, or
+/// sit below a configuration of their own while the root has none.
 fn sources(root: &Utf8Path) -> Option<Vec<String>> {
     let skipped = |dir: &Utf8Path| {
         dir.file_name()
             .is_some_and(|name| name.starts_with('.') || ["node_modules", "vendor"].contains(&name))
     };
     let files = cooldown_adapter_util::tree::files_below(root, &skipped).ok()?;
+    // Without a root configuration to name, Deno would take the nearest one to an entrypoint.
+    let configured = ["deno.json", "deno.jsonc"]
+        .iter()
+        .any(|manifest| root.join(manifest).is_file());
+    let nested = files.iter().any(|file| {
+        file.parent() != Some(root)
+            && file
+                .file_name()
+                .is_some_and(|name| ["deno.json", "deno.jsonc"].contains(&name))
+    });
+    if nested && !configured {
+        return None;
+    }
     let sources: Vec<String> = files
         .iter()
         .filter(|file| {
@@ -609,37 +630,42 @@ impl ToolRead for DenoTool {
         };
         let scratch = tempfile::tempdir_in(&temp)?;
         let scratch_path = scratch.path();
-        // Diagnostics Deno writes where the environment says go to the scratch directory too.
         let overrides = [
             ("DENO_DIR", scratch_path.join("deno").into_os_string()),
             ("TMPDIR", scratch_path.into()),
             ("TMP", scratch_path.into()),
             ("TEMP", scratch_path.into()),
-            (
-                "DENO_AUDIT_PERMISSIONS",
-                scratch_path.join("audit.jsonl").into_os_string(),
-            ),
-            (
-                "SSLKEYLOGFILE",
-                scratch_path.join("keylog").into_os_string(),
-            ),
             ("NO_COLOR", "1".into()),
         ]
         .map(|(name, value)| EnvOverride { name, value });
-        let mut runs = vec![
-            ["install", "--lockfile-only", "--frozen"]
-                .map(String::from)
-                .to_vec(),
-        ];
+        // Deno looks for its configuration from the first entrypoint on, so both runs name the
+        // root's, which the guards above read.
+        let mut install = ["install", "--lockfile-only", "--frozen"]
+            .map(String::from)
+            .to_vec();
+        if let Some(config) = ["deno.json", "deno.jsonc"]
+            .into_iter()
+            .find(|manifest| root.join(manifest).is_file())
+        {
+            install.extend(["--config".to_owned(), config.to_owned()]);
+        }
+        let mut runs = vec![install.clone()];
         if !sources.is_empty() {
-            let mut run = ["install", "--lockfile-only", "--frozen", "--entrypoint"]
-                .map(String::from)
-                .to_vec();
+            let mut run = install;
+            run.push("--entrypoint".to_owned());
             run.extend(sources);
             runs.push(run);
         }
         for args in &runs {
-            let output = self.cmd.output_overriding(&root, args, &overrides).await?;
+            let mut command = self.cmd.command(&root, args, &overrides);
+            // Neither diagnostic file the environment may ask for is written by a check.
+            command
+                .env_remove("DENO_AUDIT_PERMISSIONS")
+                .env_remove("SSLKEYLOGFILE");
+            let output = supervised_output(&mut command, self.cmd.program(), || {
+                format!("{} {}", self.cmd.program(), args.join(" "))
+            })
+            .await?;
             let stale = output.status.code() == Some(1)
                 && String::from_utf8_lossy(&output.stderr)
                     .lines()
