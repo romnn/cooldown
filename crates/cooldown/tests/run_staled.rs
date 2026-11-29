@@ -18,6 +18,9 @@ use std::sync::{Arc, Mutex};
 
 const FAKE: ToolId = ToolId("fake");
 
+/// The package a refresh adds when the fake is set up to add one.
+const ADDED: &str = "added";
+
 /// How one project's work stales another project's lock.
 enum Staling {
     /// Nothing the run does stales a lock.
@@ -47,6 +50,10 @@ struct StalingFake {
     staling: Staling,
     /// Each project's dependency version, keyed by project root.
     versions: Mutex<HashMap<Utf8PathBuf, String>>,
+    /// The version of [`ADDED`] a refresh adds to the lock it refreshes, if any.
+    refresh_adds: Option<&'static str>,
+    /// The version of [`ADDED`] each lock holds, keyed by project root.
+    added: Mutex<HashMap<Utf8PathBuf, String>>,
     /// The roots whose lock is stale.
     stale: Mutex<HashSet<Utf8PathBuf>>,
     /// The roots whose lock was refreshed, in order.
@@ -104,20 +111,15 @@ impl ToolRead for StalingFake {
             .get(&project.root)
             .cloned()
             .unwrap_or_else(|| "1.0.0".to_owned());
-        Ok(vec![Dependency {
-            package: PackageId::new(FAKE, "dep", Some("registry.example".into())),
-            advisory_identity: None,
-            current: Version::new(&current),
-            current_quality: ReleaseQuality::Stable,
-            direct: true,
-            artifacts: Vec::new(),
-            graph_floor: None,
-            graph_ceiling: None,
-            declared_bound: None,
-            members: Vec::new(),
-            pinned: false,
-            hold_edges: Vec::new(),
-        }])
+        let added = self
+            .added
+            .lock()
+            .map_err(|_| poisoned())?
+            .get(&project.root)
+            .cloned();
+        let mut deps = vec![dependency("dep", &current, true)];
+        deps.extend(added.map(|version| dependency(ADDED, &version, false)));
+        Ok(deps)
     }
 
     async fn native_policy(
@@ -171,37 +173,65 @@ impl ToolRead for StalingFake {
     }
 }
 
-/// The dependency's releases: `1.1.0` matured months before the runs' `now`.
-fn releases() -> Vec<Release> {
-    [
-        ("1.0.0", 0, "2026-01-01T00:00:00Z", None),
-        ("1.1.0", 1, "2026-01-15T00:00:00Z", Some(UpdateKind::Minor)),
-    ]
-    .into_iter()
-    .map(|(version, order, published, kind)| Release {
-        version: Version::new(version),
-        order: ReleaseOrder(vec![order]),
-        major: MajorKey(String::new()),
-        major_number: Some(1),
-        kind_from_current: kind,
-        beyond_declared_bound: false,
-        beyond_latest_tag: false,
-        published_at: published.parse().ok(),
-        yanked: false,
-        quality: ReleaseQuality::Stable,
-    })
-    .collect()
+fn dependency(name: &str, current: &str, direct: bool) -> Dependency {
+    Dependency {
+        package: PackageId::new(FAKE, name, Some("registry.example".into())),
+        advisory_identity: None,
+        current: Version::new(current),
+        current_quality: ReleaseQuality::Stable,
+        direct,
+        artifacts: Vec::new(),
+        graph_floor: None,
+        graph_ceiling: None,
+        declared_bound: None,
+        members: Vec::new(),
+        pinned: false,
+        hold_edges: Vec::new(),
+    }
+}
+
+/// A package's releases.
+///
+/// The dependency's `1.1.0` matured months before the runs' `now`; [`ADDED`]'s `2.1.0` came out
+/// the day before it, so only its `2.0.0` is mature.
+fn releases(name: &str) -> Vec<Release> {
+    let releases = if name == ADDED {
+        [
+            ("2.0.0", 0, "2026-01-01T00:00:00Z", Some(UpdateKind::Minor)),
+            ("2.1.0", 1, "2026-06-16T00:00:00Z", None),
+        ]
+    } else {
+        [
+            ("1.0.0", 0, "2026-01-01T00:00:00Z", None),
+            ("1.1.0", 1, "2026-01-15T00:00:00Z", Some(UpdateKind::Minor)),
+        ]
+    };
+    releases
+        .into_iter()
+        .map(|(version, order, published, kind)| Release {
+            version: Version::new(version),
+            order: ReleaseOrder(vec![order]),
+            major: MajorKey(String::new()),
+            major_number: Some(1),
+            kind_from_current: kind,
+            beyond_declared_bound: false,
+            beyond_latest_tag: false,
+            published_at: published.parse().ok(),
+            yanked: false,
+            quality: ReleaseQuality::Stable,
+        })
+        .collect()
 }
 
 #[async_trait]
 impl cooldown_core::ReleaseFetcher for StalingFake {
     async fn releases(
         &self,
-        _dep: &Dependency,
+        dep: &Dependency,
         _fetch: &cooldown_core::FetchContext<'_>,
         _candidates: cooldown_core::CandidateScope,
     ) -> cooldown_core::Result<Vec<Release>> {
-        Ok(releases())
+        Ok(releases(&dep.package.name))
     }
 
     async fn locked_release(
@@ -209,7 +239,7 @@ impl cooldown_core::ReleaseFetcher for StalingFake {
         dep: &Dependency,
         _fetch: &cooldown_core::FetchContext<'_>,
     ) -> cooldown_core::Result<Release> {
-        releases()
+        releases(&dep.package.name)
             .into_iter()
             .find(|release| release.version == dep.current)
             .ok_or_else(|| CoreError::NotFound(dep.package.name.clone()))
@@ -240,7 +270,12 @@ impl ToolWrite for StalingFake {
         let (project, plan, _) = mutation.parts_for(self)?;
         let mut report = cooldown_core::ApplyReport::default();
         for change in &plan.changes {
-            self.versions
+            let versions = if change.package.name == ADDED {
+                &self.added
+            } else {
+                &self.versions
+            };
+            versions
                 .lock()
                 .map_err(|_| poisoned())?
                 .insert(project.root.clone(), change.to.as_str().to_owned());
@@ -293,6 +328,12 @@ impl ToolWrite for StalingFake {
             .lock()
             .map_err(|_| poisoned())?
             .remove(&project.root);
+        if let Some(version) = self.refresh_adds {
+            self.added
+                .lock()
+                .map_err(|_| poisoned())?
+                .insert(project.root.clone(), version.to_owned());
+        }
         self.refreshes
             .lock()
             .map_err(|_| poisoned())?
@@ -336,6 +377,15 @@ struct Repo {
 }
 
 fn repo(roots: [&str; 2], staling: impl FnOnce(&Utf8PathBuf) -> Staling) -> eyre::Result<Repo> {
+    repo_with_refresh(roots, staling, None)
+}
+
+/// [`repo`], with a refresh adding [`ADDED`] at `refresh_adds` to the lock it refreshes.
+fn repo_with_refresh(
+    roots: [&str; 2],
+    staling: impl FnOnce(&Utf8PathBuf) -> Staling,
+    refresh_adds: Option<&'static str>,
+) -> eyre::Result<Repo> {
     // A non-Git temp directory coordinates project access under its own `.cooldown/locks`, so
     // the leases the run takes are real.
     let dir = tempfile::tempdir()?;
@@ -372,6 +422,8 @@ fn repo(roots: [&str; 2], staling: impl FnOnce(&Utf8PathBuf) -> Staling) -> eyre
     let fake = Arc::new(StalingFake {
         staling: staling(&root),
         versions: Mutex::new(versions),
+        refresh_adds,
+        added: Mutex::new(HashMap::new()),
         stale: Mutex::new(HashSet::new()),
         refreshes: Mutex::new(Vec::new()),
         conflicted: Mutex::new(HashSet::new()),
@@ -438,6 +490,56 @@ async fn a_lock_an_earlier_project_staled_is_refreshed_at_its_turn() -> eyre::Re
     assert_eq!(refreshes(&repo)?, [repo.root.join("zz-fuzz")]);
     // Both projects' upgrades landed: the refresh only cleared the way for the second.
     assert_eq!(out.summary.applied, 2, "{:?}", out.items);
+    Ok(())
+}
+
+/// A refresh that adds a package at a too-fresh version, which the gate pass then matures, reports
+/// no move for it: the user's lock never had the version the refresh resolved.
+#[tokio::test]
+async fn a_package_a_refresh_adds_is_not_reported_as_downgraded() -> eyre::Result<()> {
+    let repo = repo_with_refresh(
+        ["ws", "zz-fuzz"],
+        |root| Staling::OnApply {
+            applied_in: root.join("ws"),
+            stales: root.join("zz-fuzz"),
+        },
+        Some("2.1.0"),
+    )?;
+
+    let out = repo.ws.upgrade(&RunOpts::default()).await;
+
+    assert!(out.errors.is_empty(), "{:?}", out.errors);
+    assert_eq!(refreshes(&repo)?, [repo.root.join("zz-fuzz")]);
+    // The gate pass matured the package the refresh added.
+    let added = repo
+        .fake
+        .added
+        .lock()
+        .map_err(|_| eyre::eyre!("poisoned"))?
+        .get(&repo.root.join("zz-fuzz"))
+        .cloned();
+    assert_eq!(added.as_deref(), Some("2.0.0"));
+    // Neither the gate's `2.1.0 → 2.0.0` nor any later move of it reaches the report, while the
+    // refreshed project's own upgrade still reads from the version the user's lock had.
+    let rows: Vec<_> = out
+        .items
+        .iter()
+        .map(|item| {
+            (
+                item.project.as_str(),
+                item.name.as_str(),
+                item.from.as_str(),
+                item.to.as_str(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        rows,
+        [
+            ("ws", "dep", "1.0.0", "1.1.0"),
+            ("zz-fuzz", "dep", "1.0.0", "1.1.0")
+        ]
+    );
     Ok(())
 }
 

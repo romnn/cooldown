@@ -11,6 +11,9 @@
 //! the project is gated with a `fix` pass before the requested one, because the upgrade executor
 //! accepts every violation it finds at its start as baseline and would otherwise wave through
 //! whatever too-fresh release the refresh resolved.
+//! The refresh first reads the pins the stale lock holds, under its own lease, and the project's
+//! passes take them as the lock the user had, so a package the refresh added and the gate then
+//! matured gets no row from a version that lock never held.
 //! A recorded lock a later project stales after its own turn is caught by a re-probe once the
 //! lanes finish, and its project runs again the same way.
 //! A lock that was already stale when the run began keeps the ordinary stale-lock handling.
@@ -38,7 +41,8 @@ use crate::app::{
 use camino::Utf8PathBuf;
 use cooldown_core::{
     BaselineViolation, CoreError, DepScope, Diagnostic, DiagnosticKind, LockStatus,
-    LockVerifyReport, ProjectInputSnapshot, ToolId, ToolWrite, exceeds_max_major,
+    LockVerifyReport, PackageId, ProjectInputSnapshot, ToolId, ToolWrite, Version,
+    exceeds_max_major,
 };
 use std::collections::{HashMap, HashSet};
 
@@ -167,7 +171,11 @@ pub(super) enum TurnLock {
     /// usual.
     Unchanged,
     /// The run staled the lock and it was refreshed; the project needs the gate pass.
-    Refreshed,
+    Refreshed {
+        /// The pins the lock held before the refresh, which the project's passes report moves
+        /// from instead of the refreshed lock's, or `None` when they could not be read.
+        pins_before: Option<HashSet<(PackageId, Version)>>,
+    },
     /// The refresh failed, and the failure is recorded; the project is not evaluated.
     Failed,
 }
@@ -480,7 +488,9 @@ impl Workspace {
                         cooldown_core::redact::url_secrets(&report.detail)
                     ),
                 )));
-                TurnLock::Refreshed
+                TurnLock::Refreshed {
+                    pins_before: refresh.pins_before,
+                }
             }
             Ok(Some(report)) => {
                 let diagnostic = project_diag(Diagnostic::new(

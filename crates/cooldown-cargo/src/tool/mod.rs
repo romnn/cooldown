@@ -35,8 +35,8 @@ use crate::edges;
 use crate::index::{CRATES_IO, CratesIoIndex};
 use crate::locked_reads::{LockedReader, LockedReads};
 use crate::lockfile::{
-    CargoLock, DeclaredEndpoints, LockPackageId, PlannedNodeMove, SlotKey, SourcedSlotKey,
-    rewrite_planned_nodes,
+    CargoLock, DeclaredEndpoints, LockPackage, LockPackageId, PlannedNodeMove, SlotKey,
+    SourcedSlotKey, rewrite_planned_nodes,
 };
 use crate::manifest;
 use crate::native::native_policy_layer;
@@ -647,6 +647,22 @@ impl ToolRead for CargoTool {
     async fn lock_inputs(&self, project: &Project) -> Result<Vec<Utf8PathBuf>> {
         edges::enforce::ensure_no_pending(project)?;
         crate::staging::lock_input_manifests(&self.cargo, project).await
+    }
+
+    /// Parses `Cargo.lock` itself: the graph read runs `cargo metadata --locked`, which refuses
+    /// a stale lock.
+    async fn locked_pins(&self, project: &Project) -> Result<HashSet<(PackageId, Version)>> {
+        crate::staging::reject_custom_lockfile(&project.root)?;
+        edges::enforce::ensure_no_pending(project)?;
+        Ok(read_lock(project)?
+            .package
+            .into_iter()
+            .filter(LockPackage::is_crates_io)
+            .filter_map(|LockPackage { name, version, .. }| {
+                let package = PackageId::new(CARGO_ID, name, Some(CRATES_IO.to_string()));
+                Some((package, Version::new(version?)))
+            })
+            .collect())
     }
 }
 
@@ -7695,6 +7711,61 @@ mod tests {
             cooldown_core::fs::ManifestFamily::named(crate::CARGO_MANIFEST)
         );
         assert!(!tool.mutation_installs());
+        Ok(())
+    }
+
+    /// The pins come from `Cargo.lock` itself, which a stale lock still has, and name only the
+    /// crates.io packages a graph read reports.
+    #[tokio::test]
+    async fn locked_pins_read_the_crates_io_packages_of_the_lock_file() -> eyre::Result<()> {
+        let cache = tempfile::tempdir()?;
+        let tool = CargoTool::from_http(SharedHttp::new(
+            cache.path(),
+            cooldown_registry::HttpOptions::default(),
+        )?);
+        let dir = tempfile::tempdir()?;
+        let root = Utf8PathBuf::from_path_buf(dir.path().to_owned())
+            .map_err(|path| eyre::eyre!("temporary path is not UTF-8: {}", path.display()))?;
+        // No manifest declares these packages, so Cargo itself would call the lock stale.
+        std::fs::write(root.join("Cargo.toml"), "[workspace]\n")?;
+        std::fs::write(
+            root.join("Cargo.lock"),
+            indoc::indoc! {r#"
+                version = 4
+
+                [[package]]
+                name = "member"
+                version = "0.1.0"
+
+                [[package]]
+                name = "itoa"
+                version = "1.0.15"
+                source = "registry+https://github.com/rust-lang/crates.io-index"
+
+                [[package]]
+                name = "forked"
+                version = "0.2.0"
+                source = "git+https://example.com/forked#0123456789abcdef"
+            "#},
+        )?;
+        let project = Project {
+            manifest: root.join("Cargo.toml"),
+            root,
+            kind: CARGO_ID,
+            exclude_newer: None,
+            exclude_newer_package: std::collections::BTreeMap::new(),
+            generated_members: cooldown_core::GeneratedMembers::undeclared(),
+        };
+
+        let pins = tool.locked_pins(&project).await?;
+
+        assert_eq!(
+            pins,
+            HashSet::from([(
+                PackageId::new(CARGO_ID, "itoa", Some(CRATES_IO.to_string())),
+                Version::new("1.0.15"),
+            )])
+        );
         Ok(())
     }
 

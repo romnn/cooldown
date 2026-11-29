@@ -11,8 +11,8 @@ use crate::error::{CoreError, Result};
 use crate::fs::ManifestFamily;
 use crate::model::{
     ApplyReport, ArtifactId, CandidateScope, Change, DepScope, Dependency, FetchContext,
-    LockVerifyReport, NestedOwnership, Plan, Project, ProjectMarker, Release, ToolId, UpdateKind,
-    VerifyReport, Version,
+    LockVerifyReport, NestedOwnership, PackageId, Plan, Project, ProjectMarker, Release, ToolId,
+    UpdateKind, VerifyReport, Version,
 };
 use crate::mutation::{
     AcceptedProjectState, MutationBaseline, ProjectMutationJournal, ProjectMutationState,
@@ -21,6 +21,7 @@ use crate::policy::{Origin, PolicyLayer, Rule, Selector, WindowSpec};
 use async_trait::async_trait;
 use camino::{Utf8Path, Utf8PathBuf};
 use jiff::{SignedDuration, Timestamp};
+use std::collections::HashSet;
 use std::sync::Arc;
 
 /// What an adapter can express, so the conformance suite can capability-gate the right invariants.
@@ -339,6 +340,27 @@ pub trait ToolRead: Send + Sync {
     /// Returns a [`CoreError`] when the lock cannot be read.
     async fn lock_inputs(&self, _project: &Project) -> Result<Vec<Utf8PathBuf>> {
         Ok(Vec::new())
+    }
+
+    /// Every version `project`'s lock holds, read even when the lock is stale.
+    ///
+    /// Each pin is spelled as the [`Dependency::package`] and [`Dependency::current`] a
+    /// [`DepScope::Graph`] read reports for it.
+    /// A mutating run reads them just before it refreshes a lock it staled itself, so the
+    /// versions the refresh brings in are reported like the ones its own passes bring in: a row
+    /// never moves a package from a version the user's lock did not have.
+    /// The default reads the graph, which suits an adapter that reads it from the lock file
+    /// alone; an adapter whose graph read refuses a stale lock parses the lock file instead.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`CoreError`] when the lock cannot be read.
+    async fn locked_pins(&self, project: &Project) -> Result<HashSet<(PackageId, Version)>> {
+        let deps = self.dependencies(project, DepScope::Graph).await?;
+        Ok(deps
+            .into_iter()
+            .map(|dep| (dep.package, dep.current))
+            .collect())
     }
 
     /// Confirms that the inputs the last [`verify_lock_current`](ToolRead::verify_lock_current)
