@@ -40,7 +40,7 @@ use cooldown_adapter_util::{
 };
 use cooldown_core::{
     ApplyAttempt, ApplyObserver, ApplyReport, CandidateScope, Capabilities, Change, CoreError,
-    Declaration, DepScope, Dependency, Diagnostic, DiagnosticKind, FetchContext, LockRefreshDiff, LockStatus,
+    Declaration, DepScope, Dependency, Diagnostic, DiagnosticKind, FetchContext, LockStatus,
     LockVerifyReport, MemberRef, MutationBaseline, NativeAdmissionQuery, NativeAssessment,
     NativeGateQuery, NativeGateRefusal, NativePolicyLayer, PackageId, Plan, PreparedMutation,
     Project, ProjectMarker, ProjectMutationJournal, ProjectMutationState, RawRelease, Release,
@@ -5376,30 +5376,18 @@ impl<L: NodeLock> ToolWrite for NpmTool<L> {
         Ok(Some(read_lock::<L>(project)?.into_bytes()))
     }
 
-    async fn refresh_diff(
-        &self,
-        project: &Project,
-        snapshot: &[u8],
-    ) -> Result<Option<LockRefreshDiff>> {
+    async fn moves_since(&self, project: &Project, snapshot: &[u8]) -> Result<Option<Vec<Change>>> {
         let before = std::str::from_utf8(snapshot).map_err(|err| {
             CoreError::LockUnreadable(format!("{} before refresh: {err}", L::LOCKFILE))
         })?;
         let after = read_lock::<L>(project)?;
         let ledger = CopyLedger::read::<L>(Some(before), &after)?;
-        let moved = copy_collateral::<L>(
+        Ok(Some(copy_collateral::<L>(
             &ledger,
             &locked_versions::<L>(before)?,
             &locked_versions::<L>(&after)?,
             &[],
-        );
-        let before = L::parse(before)?
-            .into_iter()
-            .map(|NameVersion { name, version, .. }| {
-                let package = PackageId::new(L::ID, name, Some(NPM.to_string()));
-                (package, Version::new(version))
-            })
-            .collect();
-        Ok(Some(LockRefreshDiff { before, moved }))
+        )))
     }
 
     fn successful_apply_proves_lock_current(&self) -> bool {
@@ -9427,17 +9415,17 @@ packages:
         )
     }
 
-    /// A refresh's diff names the stale lock's pins as the graph read of that lock does, and
-    /// pairs each moved copy with its successor while a package the refresh added has no move.
+    /// The moves since a refresh's snapshot pair each moved copy with its successor, one move per
+    /// binding even where two converge on one version, and give a package that joined the lock
+    /// no move.
     #[tokio::test]
-    async fn pnpm_refresh_diff_pairs_moves_and_names_the_pins_the_graph_read_does()
-    -> color_eyre::eyre::Result<()> {
+    async fn pnpm_moves_since_a_snapshot_pair_each_binding() -> color_eyre::eyre::Result<()> {
         let dir = tempfile::tempdir()?;
         let root = Utf8PathBuf::from_path_buf(dir.path().to_path_buf())
             .map_err(|path| color_eyre::eyre::eyre!("non-UTF-8 path {}", path.display()))?;
         std::fs::write(
             root.join("package.json"),
-            r#"{ "dependencies": { "a": "^1.0.0" } }"#,
+            r#"{ "dependencies": { "a": "^1.0.0", "b": "^1.0.0" } }"#,
         )?;
         let before = indoc! {"
             lockfileVersion: '9.0'
@@ -9449,14 +9437,23 @@ packages:
                   a:
                     specifier: ^1.0.0
                     version: 1.0.0
+                  b:
+                    specifier: ^1.0.0
+                    version: 1.0.0
 
             packages:
 
               a@1.0.0:
                 resolution: {integrity: sha512-a}
 
+              b@1.0.0:
+                resolution: {integrity: sha512-b}
+
               ms@2.1.2:
                 resolution: {integrity: sha512-m}
+
+              ms@2.1.3:
+                resolution: {integrity: sha512-n}
 
             snapshots:
 
@@ -9464,7 +9461,13 @@ packages:
                 dependencies:
                   ms: 2.1.2
 
+              b@1.0.0:
+                dependencies:
+                  ms: 2.1.3
+
               ms@2.1.2: {}
+
+              ms@2.1.3: {}
         "};
         let after = indoc! {"
             lockfileVersion: '9.0'
@@ -9476,28 +9479,38 @@ packages:
                   a:
                     specifier: ^1.0.0
                     version: 1.1.0
+                  b:
+                    specifier: ^1.0.0
+                    version: 1.0.0
 
             packages:
 
               a@1.1.0:
+                resolution: {integrity: sha512-c}
+
+              b@1.0.0:
                 resolution: {integrity: sha512-b}
 
               debug@4.0.0:
                 resolution: {integrity: sha512-d}
 
-              ms@2.1.3:
-                resolution: {integrity: sha512-n}
+              ms@2.1.4:
+                resolution: {integrity: sha512-o}
 
             snapshots:
 
               a@1.1.0:
                 dependencies:
                   debug: 4.0.0
-                  ms: 2.1.3
+                  ms: 2.1.4
+
+              b@1.0.0:
+                dependencies:
+                  ms: 2.1.4
 
               debug@4.0.0: {}
 
-              ms@2.1.3: {}
+              ms@2.1.4: {}
         "};
         std::fs::write(root.join("pnpm-lock.yaml"), before)?;
         let project = Project {
@@ -9509,33 +9522,28 @@ packages:
             generated_members: cooldown_core::GeneratedMembers::undeclared(),
         };
         let tool = pnpm_tool();
-        let graph: HashSet<(PackageId, Version)> = tool
-            .dependencies(&project, DepScope::Graph)
-            .await?
-            .into_iter()
-            .map(|dep| (dep.package, dep.current))
-            .collect();
         let snapshot = tool
             .refresh_snapshot(&project)
             .await?
             .ok_or_else(|| color_eyre::eyre::eyre!("pnpm reads the lock before a refresh"))?;
 
-        // The refresh rewrites the lock in place.
+        // The run rewrites the lock in place.
         std::fs::write(root.join("pnpm-lock.yaml"), after)?;
-        let diff = tool
-            .refresh_diff(&project, &snapshot)
+        let moves = tool
+            .moves_since(&project, &snapshot)
             .await?
-            .ok_or_else(|| color_eyre::eyre::eyre!("pnpm reports a refresh's diff"))?;
+            .ok_or_else(|| color_eyre::eyre::eyre!("pnpm reports the moves since a snapshot"))?;
 
-        // The pins match the graph read's identities, so a report row's `from` finds them.
-        assert_eq!(diff.before, graph);
-        // `a` and `ms` moved; `debug` joined the lock and is no move of anything.
-        let moved: Vec<String> = diff
-            .moved
+        // `a` moved, and both `ms` bindings converged on 2.1.4, each with its own move; `debug`
+        // joined the lock and is no move of anything.
+        let shown: Vec<String> = moves
             .iter()
             .map(|change| format!("{} {} → {}", change.package.name, change.from, change.to))
             .collect();
-        assert_eq!(moved, ["a 1.0.0 → 1.1.0", "ms 2.1.2 → 2.1.3"]);
+        assert_eq!(
+            shown,
+            ["a 1.0.0 → 1.1.0", "ms 2.1.2 → 2.1.4", "ms 2.1.3 → 2.1.4"]
+        );
         Ok(())
     }
 

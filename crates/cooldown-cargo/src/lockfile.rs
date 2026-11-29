@@ -269,7 +269,7 @@ impl LockPackage {
     /// Whether this locked package came from a registry (crates.io or an alternate registry), the
     /// only source kind whose version the cooldown diff can move and compare.
     /// Git and path/workspace sources are excluded.
-    pub(crate) fn is_registry(&self) -> bool {
+    fn is_registry(&self) -> bool {
         self.source
             .as_deref()
             .is_some_and(|source| source.starts_with("registry+"))

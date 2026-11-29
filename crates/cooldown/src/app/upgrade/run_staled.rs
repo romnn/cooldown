@@ -22,9 +22,10 @@
 //! whose probe fails after one of those inputs changed gets the adapter's conflicted refresh,
 //! which releases only the locked packages the conflict names, before the same gate.
 //!
-//! The refresh also reads the lock just before and just after it, under its own lease, and the
-//! project's report chains the moves between the two with its passes' rows (see
-//! [`refreshed_report`]), so each row moves from the version the user's lock held.
+//! The refresh first reads the lock as it stands, under its own lease, and once the project's
+//! passes finish, its applied rows are replaced by the net moves from that lock to the one the
+//! run leaves (see [`net_move_rows`]): each row moves from the version the user's lock held, and
+//! a package the run added or dropped gets none.
 //!
 //! A refresh can also lift a package above its configured `max-major`, which no `fix` pass
 //! reverses.
@@ -32,9 +33,7 @@
 //! versions were already outside their ceiling, and a refresh that adds one fails its project.
 
 use super::UpgradeAccum;
-use super::executor::{
-    PlanMode, collapse_applied_legs, plan_item, unauthorized_crossings, violation_identity,
-};
+use super::executor::{PlanMode, plan_item, unauthorized_crossings, violation_identity};
 use crate::app::lanes::LaneAccess;
 use crate::app::workspace::LockRefreshKind;
 use crate::app::{
@@ -43,10 +42,10 @@ use crate::app::{
 };
 use camino::Utf8PathBuf;
 use cooldown_core::{
-    BaselineViolation, CoreError, DepScope, Diagnostic, DiagnosticKind, LockRefreshDiff,
-    LockStatus, LockVerifyReport, PackageId, ProjectInputSnapshot, ToolId, ToolRead, ToolWrite,
-    Version, exceeds_max_major,
+    BaselineViolation, Change, CoreError, DepScope, Diagnostic, DiagnosticKind, LockStatus,
+    LockVerifyReport, ProjectInputSnapshot, ToolId, ToolWrite, UpdateKind, exceeds_max_major,
 };
+use futures::future::BoxFuture;
 use std::collections::{HashMap, HashSet};
 
 /// A project's identity across the run: one tool never detects two projects at one root.
@@ -175,10 +174,10 @@ pub(super) enum TurnLock {
     Unchanged,
     /// The run staled the lock and it was refreshed; the project needs the gate pass.
     Refreshed {
-        /// What the refresh changed, which the project's report starts from (see
-        /// [`refreshed_report`]), or `None` when the adapter does not report it or it could not be
+        /// The lock as it stood just before the refresh, which the project's report measures its
+        /// moves from, or `None` when the adapter cannot report moves from it or it could not be
         /// read.
-        diff: Option<LockRefreshDiff>,
+        snapshot: Option<Vec<u8>>,
     },
     /// The refresh failed, and the failure is recorded; the project is not evaluated.
     Failed,
@@ -233,55 +232,89 @@ pub(super) fn refresh_gate(mode: PlanMode) -> Option<PlanMode> {
     }
 }
 
-/// A refreshed project's rows: the refresh's moves, then each pass's rows in order, collapsed
-/// into net moves from the lock the project had before the refresh.
+/// A refreshed project's rows with its applied version rows replaced by the net `moves` from
+/// the lock before the refresh to the lock the run left.
 ///
-/// Each pass collapses its own rows against the lock it started from, which for the first pass is
-/// the refreshed one, so only here do a pass's rows chain with an earlier pass's.
-/// With the refresh's `diff`, a package the refresh moved gets one row from the version the
-/// user's lock held, and a row from a version that lock never held is dropped, such as the row of
-/// a package the refresh added and a pass then matured.
-/// Without it, the passes' rows still chain with each other.
-pub(super) fn refreshed_report(
-    pctx: &ProjectCtx,
-    reader: &dyn ToolRead,
-    diff: Option<&LockRefreshDiff>,
-    passes: Vec<Vec<UpgradeItem>>,
+/// The passes' rows cannot be chained into those moves by version alone: a package a pass dropped
+/// leaves no row, and two copies that converge on one version share one.
+/// A net move keeps the attribution of the latest pass row that lands its package on the same
+/// version, such as its members and security provenance, and is otherwise a collateral row.
+fn net_move_rows(
+    project: &str,
+    tool: &str,
+    classify_update_kind: impl Fn(&str, &str) -> Option<UpdateKind>,
+    moves: Vec<Change>,
+    rows: Vec<UpgradeItem>,
 ) -> Vec<UpgradeItem> {
-    let project = pctx.rel_path.to_string();
-    let tool = pctx.tool.as_str();
-    let mut items: Vec<UpgradeItem> = diff
-        .iter()
-        .flat_map(|diff| &diff.moved)
-        .map(|change| plan_item(change, &project, tool, true, None))
-        .collect();
-    // Each pass is one batch, so its coexisting copies never chain with each other.
-    let mut pass_starts = Vec::new();
-    for pass in passes {
-        pass_starts.push(items.len());
-        items.extend(pass);
-    }
-    let not_in_user_lock = |item: &UpgradeItem| {
-        diff.is_some_and(|diff| {
-            let package = PackageId::new(pctx.tool, item.name.clone(), item.registry.clone());
-            !diff
-                .before
-                .contains(&(package, Version::new(item.from.clone())))
+    let (pass_moves, mut others): (Vec<UpgradeItem>, Vec<UpgradeItem>) =
+        rows.into_iter().partition(|item| {
+            item.edge.is_none()
+                && item.applied
+                && item.skipped.is_none()
+                && item.error.is_none()
+                && item.project == project
+                && item.tool == tool
+        });
+    let mut net: Vec<UpgradeItem> = moves
+        .into_iter()
+        .map(|change| {
+            let landing = pass_moves.iter().rev().find(|row| {
+                row.name == change.package.name
+                    && row.registry == change.package.registry
+                    && row.to == change.to.as_str()
+            });
+            let mut row = match landing {
+                Some(row) => row.clone(),
+                None => plan_item(&change, project, tool, true, None),
+            };
+            row.from = change.from.to_string();
+            row.to = change.to.to_string();
+            row.downgrade = change.downgrade;
+            row.kind = classify_update_kind(&row.from, &row.to).unwrap_or(change.kind);
+            row
         })
-    };
-    collapse_applied_legs(
-        &mut items,
-        &project,
-        tool,
-        &HashSet::new(),
-        |idx| pass_starts.partition_point(|&start| start <= idx),
-        |from, to| reader.classify_update_kind(from, to),
-        not_in_user_lock,
-    );
-    items
+        .collect();
+    net.append(&mut others);
+    net
 }
 
 impl Workspace {
+    /// Replaces the applied version rows of a project whose lock the run refreshed from
+    /// `snapshot` with the net moves since, read under a shared lease (see [`net_move_rows`]).
+    ///
+    /// A lock the moves cannot be read from keeps the rows as the passes reported them.
+    /// The future is boxed here, where it is built, so the project's future that awaits it
+    /// still fits a small thread stack.
+    pub(super) fn report_moves_since_refresh<'a>(
+        &'a self,
+        pctx: &'a ProjectCtx,
+        writer: &'a dyn ToolWrite,
+        snapshot: &'a [u8],
+        acc: &'a mut UpgradeAccum,
+    ) -> BoxFuture<'a, ()> {
+        Box::pin(async move {
+            let moves = match self.project_read_guard(pctx).await {
+                Ok(_guard) => writer.moves_since(&pctx.project, snapshot).await,
+                Err(err) => Err(err),
+            };
+            let moves = match moves {
+                Ok(Some(moves)) => moves,
+                Ok(None) => return,
+                Err(err) => {
+                    tracing::debug!(%err, project = %pctx.rel_path, "moves since refresh not read");
+                    return;
+                }
+            };
+            let project = pctx.rel_path.to_string();
+            let classify = |from: &str, to: &str| {
+                self.adapter(pctx.tool)
+                    .and_then(|reader| reader.classify_update_kind(from, to))
+            };
+            let rows = std::mem::take(&mut acc.items);
+            acc.items = net_move_rows(&project, pctx.tool.as_str(), classify, moves, rows);
+        })
+    }
+
     /// The in-scope projects whose lock is current before the run mutates anything.
     ///
     /// Only a source mutation can stale a lock, and only a project that shares its tool with
@@ -519,30 +552,19 @@ impl Workspace {
                 return TurnLock::Failed;
             }
         };
-        // Both locks the diff compares are read under the refresh's own lease, so no other
-        // writer's change is taken for the refresh's.
-        // Only the report reads the diff, so a lock it cannot be read from still refreshes.
-        let unread = |err: &CoreError| {
-            tracing::debug!(%err, project = %pctx.rel_path, "refresh diff not read");
-        };
+        // Read under the refresh's own lease, so no other writer's change is taken for the run's.
+        // Only the report reads it, so a lock it cannot be read from still refreshes.
         let snapshot = writer
             .refresh_snapshot(&pctx.project)
             .await
-            .inspect_err(unread)
+            .inspect_err(|err| {
+                tracing::debug!(%err, project = %pctx.rel_path, "lock before refresh not read");
+            })
             .ok()
             .flatten();
         let report = match kind {
             LockRefreshKind::Stale => writer.refresh_lock(&pctx.project).await,
             LockRefreshKind::Conflicted => writer.refresh_conflicted_lock(&pctx.project).await,
-        };
-        let diff = match (&report, snapshot) {
-            (Ok(Some(report)), Some(snapshot)) if report.status == LockStatus::Current => writer
-                .refresh_diff(&pctx.project, &snapshot)
-                .await
-                .inspect_err(unread)
-                .ok()
-                .flatten(),
-            _ => None,
         };
         // The pass that follows takes the lease again, and a same-process conflict on it fails
         // at once, so the refresh gives it up first.
@@ -562,7 +584,7 @@ impl Workspace {
                         cooldown_core::redact::url_secrets(&report.detail)
                     ),
                 )));
-                TurnLock::Refreshed { diff }
+                TurnLock::Refreshed { snapshot }
             }
             Ok(Some(report)) => {
                 let diagnostic = project_diag(Diagnostic::new(
@@ -687,15 +709,16 @@ impl Workspace {
 #[cfg(test)]
 mod tests {
     use super::{
-        CeilingEvidence, CurrentAtStart, PlanMode, ProjectKey, TrackedLock, refresh_gate,
-        tools_with_several_projects,
+        CeilingEvidence, CurrentAtStart, PlanMode, ProjectKey, TrackedLock, net_move_rows,
+        refresh_gate, tools_with_several_projects,
     };
-    use crate::app::TransitiveGate;
     use crate::app::upgrade::UpgradeAccum;
     use crate::app::workspace::tests::project_ctx;
+    use crate::app::{TransitiveGate, UpgradeItem};
     use camino::Utf8PathBuf;
     use cooldown_core::{
-        BaselineViolation, Diagnostic, DiagnosticKind, PackageId, ToolId, Version,
+        BaselineViolation, Change, Diagnostic, DiagnosticKind, MemberRef, PackageId, ToolId,
+        UpdateKind, Version,
     };
     use std::collections::{HashMap, HashSet};
 
@@ -820,5 +843,93 @@ mod tests {
         assert!(tracked.contains(&cargo));
         assert!(!tracked.contains(&project_ctx(GO, "/repo")));
         assert!(!tracked.contains(&project_ctx(CARGO, "/repo/fuzz")));
+    }
+
+    fn net_move(name: &str, from: &str, to: &str) -> Change {
+        Change {
+            package: PackageId::new(CARGO, name, Some("crates.io".to_owned())),
+            from: Version::new(from),
+            to: Version::new(to),
+            kind: UpdateKind::Minor,
+            downgrade: false,
+            direct: false,
+            members: Vec::new(),
+        }
+    }
+
+    fn pass_row(name: &str, from: &str, to: &str, applied: bool) -> UpgradeItem {
+        UpgradeItem {
+            name: name.to_owned(),
+            tool: "cargo".to_owned(),
+            project: "fuzz".to_owned(),
+            direct: true,
+            downgrade: true,
+            members: vec![MemberRef {
+                name: "fuzzish".to_owned(),
+                path: ".".to_owned(),
+            }],
+            registry: Some("crates.io".to_owned()),
+            from: from.to_owned(),
+            to: to.to_owned(),
+            kind: UpdateKind::Patch,
+            applied,
+            skipped: None,
+            error: None,
+            edge: None,
+            security: None,
+        }
+    }
+
+    /// Every net move becomes one row, keeping the attribution of the pass row that lands its
+    /// package on the same version even where two copies converged on it; a move no pass row
+    /// lands is a plain collateral row, and rows that move nothing are kept as they are.
+    #[test]
+    fn net_moves_replace_the_applied_rows_and_keep_their_attribution() {
+        let rows = vec![
+            pass_row("foo", "1.3.0", "1.2.0", true),
+            pass_row("held", "3.0.0", "3.1.0", false),
+        ];
+        let moves = vec![
+            net_move("baz", "2.0.0", "2.1.0"),
+            net_move("foo", "1.0.0", "1.2.0"),
+            net_move("foo", "1.1.0", "1.2.0"),
+        ];
+
+        let net = net_move_rows("fuzz", "cargo", |_, _| Some(UpdateKind::Minor), moves, rows);
+
+        let shown: Vec<String> = net
+            .iter()
+            .map(|item| {
+                let members: Vec<&str> = item
+                    .members
+                    .iter()
+                    .map(|member| member.name.as_str())
+                    .collect();
+                format!(
+                    "{} {} → {} applied={} direct={} members={members:?}",
+                    item.name, item.from, item.to, item.applied, item.direct
+                )
+            })
+            .collect();
+        assert_eq!(
+            shown,
+            [
+                "baz 2.0.0 → 2.1.0 applied=true direct=false members=[]",
+                "foo 1.0.0 → 1.2.0 applied=true direct=true members=[\"fuzzish\"]",
+                "foo 1.1.0 → 1.2.0 applied=true direct=true members=[\"fuzzish\"]",
+                "held 3.0.0 → 3.1.0 applied=false direct=true members=[\"fuzzish\"]",
+            ]
+        );
+        // The net move's direction and kind replace the pass row's.
+        assert!(
+            net.iter()
+                .filter(|item| item.applied)
+                .all(|item| !item.downgrade)
+        );
+        assert!(
+            net.iter()
+                .filter(|item| item.applied)
+                .all(|item| item.kind == UpdateKind::Minor)
+        );
     }
 }

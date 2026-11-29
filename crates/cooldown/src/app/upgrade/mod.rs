@@ -17,7 +17,7 @@ mod run_staled;
 
 pub(super) use self::executor::{CopyOutcome, Judged, PlannedCopy, upgrade_verdict};
 use self::executor::{PlanMode, ProjectRunStatus, ProjectUpgradeExecutor};
-use self::run_staled::{CurrentAtStart, ProjectPass, TurnLock, refresh_gate, refreshed_report};
+use self::run_staled::{CurrentAtStart, ProjectPass, TurnLock, refresh_gate};
 use super::lanes::LaneAccess;
 use super::{
     BuildInfo, Exit, ProjectProgress, RunOpts, SkippedInfo, UpgradeItem, UpgradeMeta,
@@ -267,73 +267,60 @@ impl Workspace {
     ) -> UpgradeAccum {
         let mut acc = UpgradeAccum::default();
         let progress = opts.progress.project(pctx.tool, pctx.rel_path.as_str());
-        let Some(reader) = self.adapter(pctx.tool) else {
+        if self.adapter(pctx.tool).is_none() {
             return acc;
-        };
+        }
         let Some(writer) = self.mutator(pctx.tool) else {
             acc.errors.push(read_only_mutator_diag(pctx));
             return acc;
         };
+        // The lock before the refresh, for a project the run refreshed.
+        let mut before_refresh = None;
         if current_at_start.contains(pctx) {
             match self
                 .refresh_run_staled_lock(pctx, opts, writer, &progress, current_at_start, &mut acc)
                 .await
             {
                 TurnLock::Unchanged => {}
-                TurnLock::Refreshed { diff } => {
-                    if self
+                TurnLock::Refreshed { snapshot } => {
+                    if !self
                         .refresh_kept_ceilings(pctx, opts, current_at_start, &mut acc)
                         .await
                     {
-                        // Boxed so the passes' futures stay off a small thread's stack.
-                        let passes = Box::pin(
-                            self.run_refreshed_passes(pctx, opts, mode, &progress, &mut acc),
-                        )
-                        .await;
-                        acc.items
-                            .extend(refreshed_report(pctx, reader, diff.as_ref(), passes));
+                        return acc;
                     }
-                    return acc;
+                    if let Some(gate) = refresh_gate(mode) {
+                        // Only the requested pass builds, so the project is built once, from the
+                        // state the run leaves it in.
+                        let gate_opts = RunOpts {
+                            build: false,
+                            ..opts.clone()
+                        };
+                        let errors = acc.errors.len();
+                        self.run_plan_pass(pctx, &gate_opts, gate, &progress, &mut acc)
+                            .await;
+                        // A project the gate pass could not settle is reported already, and the
+                        // requested pass would start from a state the gate never accepted.
+                        if acc.errors.len() > errors {
+                            if let Some(snapshot) = &snapshot {
+                                self.report_moves_since_refresh(pctx, writer, snapshot, &mut acc)
+                                    .await;
+                            }
+                            return acc;
+                        }
+                    }
+                    before_refresh = snapshot;
                 }
                 TurnLock::Failed => return acc,
             }
         }
         self.run_plan_pass(pctx, opts, mode, &progress, &mut acc)
             .await;
-        acc
-    }
-
-    /// Runs a refreshed project's gate pass, then the requested `mode` if the gate settled the
-    /// project, and returns each pass's rows apart, for [`refreshed_report`] to join.
-    async fn run_refreshed_passes(
-        &self,
-        pctx: &super::ProjectCtx,
-        opts: &RunOpts,
-        mode: PlanMode,
-        progress: &ProjectProgress,
-        acc: &mut UpgradeAccum,
-    ) -> Vec<Vec<UpgradeItem>> {
-        let mut passes = Vec::new();
-        if let Some(gate) = refresh_gate(mode) {
-            // Only the requested pass builds, so the project is built once, from the state the
-            // run leaves it in.
-            let gate_opts = RunOpts {
-                build: false,
-                ..opts.clone()
-            };
-            let errors = acc.errors.len();
-            self.run_plan_pass(pctx, &gate_opts, gate, progress, acc)
+        if let Some(snapshot) = &before_refresh {
+            self.report_moves_since_refresh(pctx, writer, snapshot, &mut acc)
                 .await;
-            passes.push(std::mem::take(&mut acc.items));
-            // A project the gate pass could not settle is reported already, and the requested
-            // pass would start from a state the gate never accepted.
-            if acc.errors.len() > errors {
-                return passes;
-            }
         }
-        self.run_plan_pass(pctx, opts, mode, progress, acc).await;
-        passes.push(std::mem::take(&mut acc.items));
-        passes
+        acc
     }
 
     /// Runs one `mode` pass over a project, through its adapter's mutation execution, into `acc`.

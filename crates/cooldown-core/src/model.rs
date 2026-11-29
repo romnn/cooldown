@@ -1480,19 +1480,6 @@ pub struct LockVerifyReport {
     pub detail: String,
 }
 
-/// What refreshing a lock changed, read from the lock before and after the refresh.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct LockRefreshDiff {
-    /// Every version the lock held before the refresh, spelled as a report row names the
-    /// package and version it moves from.
-    pub before: std::collections::HashSet<(PackageId, Version)>,
-    /// The refresh's moves of package lines the lock already held, as collateral
-    /// [`ApplyReport::applied`] rows.
-    ///
-    /// A package the refresh added has no move.
-    pub moved: Vec<Change>,
-}
-
 /// The result of an opt-in `build`/`sync` verification step.
 #[derive(Debug, Clone)]
 pub struct VerifyReport {

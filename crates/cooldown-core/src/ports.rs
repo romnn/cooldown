@@ -11,8 +11,8 @@ use crate::error::{CoreError, Result};
 use crate::fs::ManifestFamily;
 use crate::model::{
     ApplyReport, ArtifactId, CandidateScope, Change, DepScope, Dependency, FetchContext,
-    LockRefreshDiff, LockVerifyReport, NestedOwnership, Plan, Project, ProjectMarker, Release,
-    ToolId, UpdateKind, VerifyReport, Version,
+    LockVerifyReport, NestedOwnership, Plan, Project, ProjectMarker, Release, ToolId, UpdateKind,
+    VerifyReport, Version,
 };
 use crate::mutation::{
     AcceptedProjectState, MutationBaseline, ProjectMutationJournal, ProjectMutationState,
@@ -1224,12 +1224,12 @@ pub trait ToolWrite: Send + Sync {
     }
 
     /// Reads the lock a refresh of `project` starts from, for
-    /// [`refresh_diff`](ToolWrite::refresh_diff) to compare the refreshed lock with.
+    /// [`moves_since`](ToolWrite::moves_since) to measure the run's moves from.
     ///
     /// A mutating run reads it under the refresh's lease, just before it refreshes a lock it
     /// staled itself, so the lock may be stale and is read from the lock file alone.
-    /// Returns `None` when the adapter does not report what a refresh changed; the run then
-    /// reports the refreshed project's rows as its passes found them.
+    /// Returns `None` when the adapter cannot report moves from a snapshot; the run then reports
+    /// the refreshed project's rows as its passes found them.
     ///
     /// # Errors
     ///
@@ -1238,22 +1238,22 @@ pub trait ToolWrite: Send + Sync {
         Ok(None)
     }
 
-    /// What a refresh changed in `project`'s lock since `snapshot`, which
-    /// [`refresh_snapshot`](ToolWrite::refresh_snapshot) read before it.
+    /// The net moves from the lock `snapshot` holds, as
+    /// [`refresh_snapshot`](ToolWrite::refresh_snapshot) read it, to `project`'s lock now.
     ///
     /// The moves pair the two locks the way an [`apply`](ToolWrite::apply) report pairs its
-    /// collateral rows, so the run can chain a refresh's move with the moves its passes make
-    /// afterwards.
+    /// collateral rows, so a package that joined or left the lock has none, and a refreshed
+    /// project's report states what changed since the lock the user had.
     /// An adapter that returns a snapshot implements this too.
     ///
     /// # Errors
     ///
     /// Returns a [`CoreError`] if either lock cannot be read or parsed.
-    async fn refresh_diff(
+    async fn moves_since(
         &self,
         _project: &Project,
         _snapshot: &[u8],
-    ) -> Result<Option<LockRefreshDiff>> {
+    ) -> Result<Option<Vec<Change>>> {
         Ok(None)
     }
 

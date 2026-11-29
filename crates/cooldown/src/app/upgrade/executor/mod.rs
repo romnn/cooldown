@@ -18,8 +18,10 @@ use self::planning::{
     upgrade_view,
 };
 pub(crate) use self::planning::{Judged, target_package_for, upgrade_verdict};
-pub(super) use self::report::{collapse_applied_legs, plan_item};
-use self::report::{combine_lock_status, conflict_skip_message, starts_at_introduced_pin};
+pub(super) use self::report::plan_item;
+use self::report::{
+    collapse_applied_legs, combine_lock_status, conflict_skip_message, starts_at_introduced_pin,
+};
 use self::transitive_gate::{
     TransitiveGateVerdict, admitted_crossings, insert_graph_violation, newly_introduced_violations,
     package_label,

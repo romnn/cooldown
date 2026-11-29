@@ -11,7 +11,7 @@ use color_eyre::eyre;
 use cooldown::app::{AdapterSet, Baseline, Exit, ProjectCtx, RunOpts, Workspace};
 use cooldown_core::config::builtin_default_layer;
 use cooldown_core::{
-    Capabilities, Change, CoreError, DepScope, Dependency, Diagnostic, LockRefreshDiff, LockStatus,
+    Capabilities, Change, CoreError, DepScope, Dependency, Diagnostic, LockStatus,
     LockVerifyReport, MajorKey, NativePolicyLayer, PackageId, PolicyStack, Project, ProjectMarker,
     Release, ReleaseOrder, ReleaseQuality, ToolId, ToolRead, ToolWrite, UpdateKind, Version,
 };
@@ -59,6 +59,14 @@ struct LockScript {
     /// The pins a staling apply writes into the lock it stales, as a writer other than the
     /// refresh.
     staling_apply: &'static [Pin],
+    /// The packages an apply drops from the lock when it lands another one on a version.
+    removals: &'static [Removal],
+}
+
+/// A package that leaves the lock once another lands on a version that no longer requires it.
+struct Removal {
+    landing: Pin,
+    dropped: &'static str,
 }
 
 /// A tool whose projects each lock `dep`, which has one matured update, and whatever else the
@@ -230,6 +238,15 @@ fn release_table(name: &str) -> &'static [(&'static str, &'static str)] {
             ("3.1.0", "2026-02-01T00:00:00Z"),
             ("3.2.0", "2026-06-16T00:00:00Z"),
         ],
+        "parent" => &[
+            ("1.0.0", "2026-01-01T00:00:00Z"),
+            ("1.2.0", "2026-02-01T00:00:00Z"),
+            ("1.3.0", "2026-06-16T00:00:00Z"),
+        ],
+        "foo" => &[
+            ("1.0.0", "2026-01-01T00:00:00Z"),
+            ("1.2.0", "2026-02-01T00:00:00Z"),
+        ],
         "climbs" => &[
             ("4.0.0", "2026-01-01T00:00:00Z"),
             ("4.1.0", "2026-02-01T00:00:00Z"),
@@ -317,6 +334,16 @@ impl ToolWrite for StalingFake {
                 .or_default()
                 .insert(change.package.name.clone(), change.to.as_str().to_owned());
             report.applied.push(change.clone());
+            for Removal { landing, dropped } in self.script.removals {
+                if change.package.name == landing.name && change.to.as_str() == landing.version {
+                    self.locks
+                        .lock()
+                        .map_err(|_| poisoned())?
+                        .entry(project.root.clone())
+                        .or_default()
+                        .remove(*dropped);
+                }
+            }
         }
         if let Staling::OnApply { applied_in, stales } = &self.staling
             && *applied_in == project.root
@@ -387,34 +414,31 @@ impl ToolWrite for StalingFake {
             .map_err(|err| CoreError::System(err.to_string()))
     }
 
-    async fn refresh_diff(
+    async fn moves_since(
         &self,
         project: &Project,
         snapshot: &[u8],
-    ) -> cooldown_core::Result<Option<LockRefreshDiff>> {
+    ) -> cooldown_core::Result<Option<Vec<Change>>> {
         let before: BTreeMap<String, String> =
             serde_json::from_slice(snapshot).map_err(|err| CoreError::System(err.to_string()))?;
         let after = self.lock_of(&project.root)?;
-        let moved = before
-            .iter()
-            .filter_map(|(name, from)| {
-                let to = after.get(name).filter(|to| *to != from)?;
-                Some(Change {
-                    package: package(name),
-                    from: Version::new(from),
-                    to: Version::new(to),
-                    kind: UpdateKind::Minor,
-                    downgrade: to < from,
-                    direct: true,
-                    members: Vec::new(),
+        Ok(Some(
+            before
+                .iter()
+                .filter_map(|(name, from)| {
+                    let to = after.get(name).filter(|to| *to != from)?;
+                    Some(Change {
+                        package: package(name),
+                        from: Version::new(from),
+                        to: Version::new(to),
+                        kind: UpdateKind::Minor,
+                        downgrade: to < from,
+                        direct: true,
+                        members: Vec::new(),
+                    })
                 })
-            })
-            .collect();
-        let before = before
-            .into_iter()
-            .map(|(name, version)| (package(&name), Version::new(version)))
-            .collect();
-        Ok(Some(LockRefreshDiff { before, moved }))
+                .collect(),
+        ))
     }
 
     async fn refresh_conflicted_lock(
@@ -653,6 +677,57 @@ async fn a_package_a_refresh_moves_reports_one_row_from_the_users_version() -> e
             "climbs 4.0.0 → 4.3.0".to_owned(),
             "dep 1.0.0 → 1.1.0".to_owned(),
             "moved 3.0.0 → 3.1.0".to_owned(),
+        ])
+    );
+    Ok(())
+}
+
+/// A package the refresh moved and a later pass dropped from the lock gets no row: the refresh
+/// moves `parent` to a too-fresh version that pulls `foo` up, and the gate matures `parent` to a
+/// version that no longer requires `foo`.
+#[tokio::test]
+async fn a_package_a_pass_drops_after_the_refresh_moved_it_gets_no_row() -> eyre::Result<()> {
+    let repo = refreshed_fuzz_repo(LockScript {
+        start: &[
+            Pin {
+                name: "parent",
+                version: "1.0.0",
+            },
+            Pin {
+                name: "foo",
+                version: "1.0.0",
+            },
+        ],
+        refresh: &[
+            Pin {
+                name: "parent",
+                version: "1.3.0",
+            },
+            Pin {
+                name: "foo",
+                version: "1.2.0",
+            },
+        ],
+        removals: &[Removal {
+            landing: Pin {
+                name: "parent",
+                version: "1.2.0",
+            },
+            dropped: "foo",
+        }],
+        ..LockScript::default()
+    })?;
+
+    let out = repo.ws.upgrade(&RunOpts::default()).await;
+
+    assert!(out.errors.is_empty(), "{:?}", out.errors);
+    let lock = repo.fake.lock_of(&repo.root.join("zz-fuzz"))?;
+    assert_eq!(lock.get("foo"), None);
+    assert_eq!(
+        rows_of(&out.items, "zz-fuzz"),
+        BTreeSet::from([
+            "dep 1.0.0 → 1.1.0".to_owned(),
+            "parent 1.0.0 → 1.2.0".to_owned(),
         ])
     );
     Ok(())
