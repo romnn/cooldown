@@ -337,24 +337,22 @@ const CHECK_LOCK: &str = indoc! {r#"
       Enum.take(Path.split(Path.expand(path)), length(prefix)) == prefix
     end
 
-    # The file a dependency's build tool reads its requirements from.
-    manifest = fn opts ->
-      case opts[:manager] do
-        :rebar3 -> "rebar.config"
-        :make -> "Makefile"
-        _ -> "mix.exs"
-      end
+    # A Mix dependency reads its requirements from its `mix.exs`, and any other needs its files.
+    sourced? = fn %Mix.Dep{manager: manager, opts: opts} ->
+      if manager == :mix,
+        do: File.regular?(Path.join(opts[:dest], "mix.exs")),
+        else: match?({:ok, [_ | _]}, File.ls(opts[:dest]))
     end
 
     # A path dependency is read where it is, so it has to be there, or Mix judges a smaller graph.
     # A Git checkout can carry settings that move its own children's checkouts anywhere.
     check_dependencies = fn deps ->
-      for %Mix.Dep{app: app, scm: scm, opts: opts} <- deps do
+      for %Mix.Dep{app: app, scm: scm, opts: opts} = dep <- deps do
         cond do
           scm == Mix.SCM.Git ->
             unknown.("cooldown cannot check a lock with the Git dependency #{app}")
 
-          scm == Mix.SCM.Path and not File.regular?(Path.join(opts[:dest], manifest.(opts))) ->
+          scm == Mix.SCM.Path and not sourced?.(dep) ->
             unknown.("cooldown needs the source of the path dependency #{app}, which is missing")
 
           (scm != Mix.SCM.Path and not in_scratch.(opts[:dest])) or
