@@ -91,10 +91,13 @@ async fn config_get(driver: &NodeCmd, root: &Utf8Path, setting: &str) -> Option<
         value: OsString::from(value),
     });
     let args = ["config", "get", setting, "--json"].map(ToString::to_string);
-    let output = driver
-        .output_overriding(root, &args, &overrides)
-        .await
-        .ok()?;
+    // The registry Yarn prints can carry a password, so the trace keeps only a digest of it.
+    let mut command = driver.command(root, &args, &overrides);
+    let output = cooldown_adapter_util::confidential_output(&mut command, driver.program(), || {
+        format!("{} {}", driver.program(), args.join(" "))
+    })
+    .await
+    .ok()?;
     output
         .status
         .success()

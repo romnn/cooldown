@@ -336,7 +336,11 @@ impl SharedHttp {
         Ok(response)
     }
 
-    #[tracing::instrument(name = "registry_request", skip_all, fields(url, cache_key))]
+    #[tracing::instrument(
+        name = "registry_request",
+        skip_all,
+        fields(url = %shown_url(url), cache_key = %cache_key.replacen(url, &shown_url(url), 1))
+    )]
     async fn request(
         &self,
         url: &str,
@@ -345,20 +349,25 @@ impl SharedHttp {
         request: RequestKind<'_>,
         defer: bool,
     ) -> Result<(HttpResponse, Option<DeferredBody>), CoreError> {
+        let shown = shown_url(url);
+        let shown_key = cache_key.replacen(url, &shown, 1);
         if let Some(body) = request.body() {
             cooldown_core::trace::artifact(
-                cooldown_core::trace::ArtifactSource::HttpRequest { url },
+                cooldown_core::trace::ArtifactSource::HttpRequest { url: &shown },
                 body.as_bytes(),
             );
         }
-        match self.request_inner(url, cache_key, ttl, request).await {
+        match self
+            .request_inner(url, &shown, cache_key, ttl, request)
+            .await
+        {
             Ok(Delivered {
                 response,
                 network_status,
             }) => {
                 if defer {
                     let body = DeferredBody {
-                        key: cache_key.to_string(),
+                        key: shown_key,
                         status: response.status,
                         from_cache: response.from_cache,
                         stale: response.stale,
@@ -369,7 +378,7 @@ impl SharedHttp {
                 }
                 cooldown_core::trace::artifact(
                     cooldown_core::trace::ArtifactSource::Http {
-                        key: cache_key,
+                        key: &shown_key,
                         status: response.status,
                         from_cache: response.from_cache,
                         stale: response.stale,
@@ -389,6 +398,7 @@ impl SharedHttp {
     async fn request_inner(
         &self,
         url: &str,
+        shown: &str,
         cache_key: &str,
         ttl: Duration,
         request: RequestKind<'_>,
@@ -406,7 +416,7 @@ impl SharedHttp {
                     let stale = !cache_is_fresh(&entry, ttl);
                     Ok(Delivered::from_cache(entry, stale))
                 }
-                _ => Err(CoreError::OfflineMiss(url.to_string())),
+                _ => Err(CoreError::OfflineMiss(shown.to_owned())),
             };
         }
 
@@ -416,7 +426,6 @@ impl SharedHttp {
             && cache_is_fresh(entry, ttl)
         {
             tracing::trace!(
-                url,
                 method = request.method(),
                 status = entry.status,
                 "cache hit"
@@ -445,15 +454,9 @@ impl SharedHttp {
         let mut attempt = 0;
         loop {
             attempt += 1;
-            tracing::debug!(
-                url,
-                host,
-                method = request.method(),
-                attempt,
-                "http request"
-            );
+            tracing::debug!(host, method = request.method(), attempt, "http request");
             match self
-                .fetch_once(url, cache_key, cached.as_ref(), request)
+                .fetch_once(url, shown, cache_key, cached.as_ref(), request)
                 .await
             {
                 Ok(Fetched {
@@ -461,7 +464,6 @@ impl SharedHttp {
                     network_status,
                 }) => {
                     tracing::trace!(
-                        url,
                         status = network_status,
                         from_cache = response.from_cache,
                         "http response"
@@ -477,7 +479,7 @@ impl SharedHttp {
                 // Both registry GETs and advisory query POSTs are safe to retry because the latter
                 // is a read-only query despite its transport verb.
                 Err(FetchError::Transient(error)) if attempt == 1 => {
-                    tracing::debug!(url, host, error = %error, "transient transport failure; retrying once");
+                    tracing::debug!(host, error = %error, "transient transport failure; retrying once");
                     tokio::time::sleep(Duration::from_millis(500)).await;
                 }
                 Err(FetchError::Transient(error)) => {
@@ -506,6 +508,7 @@ impl SharedHttp {
     async fn fetch_once(
         &self,
         url: &str,
+        shown: &str,
         cache_key: &str,
         cached: Option<&CacheEntry>,
         request: RequestKind<'_>,
@@ -527,7 +530,7 @@ impl SharedHttp {
         let response = outgoing
             .send()
             .await
-            .map_err(|error| FetchError::Transient(error.to_string()))?;
+            .map_err(|error| FetchError::Transient(format!("{shown}: {}", error.without_url())))?;
         let status = response.status().as_u16();
 
         if request.uses_etag()
@@ -562,10 +565,10 @@ impl SharedHttp {
         } else {
             None
         };
-        let body = read_limited_body(response, url).await?;
+        let body = read_limited_body(response, shown).await?;
         if request.requires_body() && (200..300).contains(&status) && body.trim().is_empty() {
             return Err(FetchError::Transient(format!(
-                "{url}: HTTP {status} with an empty body"
+                "{shown}: HTTP {status} with an empty body"
             )));
         }
         if (200..300).contains(&status) {
@@ -710,16 +713,35 @@ fn retry_after_delay(value: Option<&str>) -> Duration {
         .map_or(DEFAULT_RETRY_DELAY, |delay| delay.min(MAX_RETRY_AFTER))
 }
 
-async fn read_limited_body(mut resp: reqwest::Response, url: &str) -> Result<String, FetchError> {
+/// `url` as traces and diagnostics show it: without its user information, which can hold a
+/// credential the configuration put there, such as the token of a `GOPROXY` of
+/// `https://user:token@proxy.corp/`.
+///
+/// It is parsed as the client parses it to send it, and a URL the client cannot parse, which is
+/// never sent, keeps none of what could be user information.
+fn shown_url(url: &str) -> String {
+    let Ok(mut parsed) = reqwest::Url::parse(url) else {
+        return cooldown_core::redact::url_secrets(url);
+    };
+    if parsed.username().is_empty() && parsed.password().is_none() {
+        return url.to_owned();
+    }
+    // Only a URL without a host has no user information to remove, and this one has some.
+    parsed.set_password(None).ok();
+    parsed.set_username("").ok();
+    parsed.into()
+}
+
+async fn read_limited_body(mut resp: reqwest::Response, shown: &str) -> Result<String, FetchError> {
     let mut body = Vec::new();
     while let Some(chunk) = resp
         .chunk()
         .await
-        .map_err(|e| FetchError::Transient(e.to_string()))?
+        .map_err(|error| FetchError::Transient(format!("{shown}: {}", error.without_url())))?
     {
         if body.len().saturating_add(chunk.len()) > MAX_RESPONSE_BYTES {
             return Err(FetchError::Fatal(CoreError::Parse(format!(
-                "response body for {url} exceeds {} MiB",
+                "response body for {shown} exceeds {} MiB",
                 MAX_RESPONSE_BYTES / 1024 / 1024
             ))));
         }
@@ -727,7 +749,7 @@ async fn read_limited_body(mut resp: reqwest::Response, url: &str) -> Result<Str
     }
     String::from_utf8(body).map_err(|error| {
         FetchError::Fatal(CoreError::Parse(format!(
-            "response body for {url} is not valid UTF-8: {error}"
+            "response body for {shown} is not valid UTF-8: {error}"
         )))
     })
 }
@@ -746,6 +768,30 @@ fn cache_is_fresh(entry: &CacheEntry, ttl: Duration) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A recorded URL keeps everything but its user information, and one the client could not
+    /// parse keeps none of what could be.
+    #[test]
+    fn shown_urls_keep_no_user_information() {
+        for (url, shown) in [
+            (
+                "https://user:token@proxy.corp/mod/@v/list",
+                "https://proxy.corp/mod/@v/list",
+            ),
+            (
+                "https://user:to ken\"x@proxy.corp/mod/@v/list",
+                "https://proxy.corp/mod/@v/list",
+            ),
+            ("https://token@[::1]:8080/x?q=a", "https://[::1]:8080/x?q=a"),
+            (
+                "https://search.maven.org/solrsearch/select?q=g:x&rows=200",
+                "https://search.maven.org/solrsearch/select?q=g:x&rows=200",
+            ),
+        ] {
+            assert_eq!(super::shown_url(url), shown, "{url}");
+        }
+        assert!(!super::shown_url("https://user:token@[bad/x").contains("token"));
+    }
 
     fn cache_entry(url: &str) -> CacheEntry {
         CacheEntry {

@@ -2,9 +2,10 @@
 
 ## Unreleased
 
-- **Traces no longer record credentials from URLs or `COOLDOWN_*` variables.** The user
-  information of every recorded URL, such as a `GOPROXY` token, is written as `***`, and every
-  `COOLDOWN_*` variable is recorded by length and digest only.
+- **Traces no longer record credentials from registry URLs, Yarn's registry setting or
+  `COOLDOWN_*` variables.** Registry requests are recorded without the URL's user information,
+  such as a `GOPROXY` token, and Yarn's configuration queries and every `COOLDOWN_*` variable by
+  length and digest only.
 - **`check` can now pass for Hex projects.** It proves `mix.lock` current with Mix's own
   `deps.get --check-locked`, fetched in scratch directories so `deps/` and `_build/` stay as they
   were, and reports a lock the `mix.exs` outgrew as `stale_lock`, which `--allow-stale-lock`

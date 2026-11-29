@@ -45,9 +45,10 @@ URLs, environment settings, local paths, and command output can contain credenti
 An evidence snapshot lists the environment variables an adapter reads as native configuration,
 such as `UV_INDEX_URL` or any `YARN_*` variable, by name and a `summary` of the value's length and
 SHA-256 (`null` when unset), never by value, since a value can hold a registry token or a password.
-The `invocation` event records every `COOLDOWN_*` variable the same way, as `settings`, and no
-record keeps the user information of a URL: `https://user:token@proxy.corp/` is written as
-`https://***@proxy.corp/` wherever it appears, in a request, a cache key or a tool's output.
+The `invocation` event records every `COOLDOWN_*` variable the same way, as `settings`. A
+registry request records its URL and cache key without user information, so a `GOPROXY` of
+`https://user:token@proxy.corp/` is recorded as `https://proxy.corp/`, and the output of Yarn's
+configuration queries, which print the registry URL, is recorded by length and digest.
 
 ## Reading a trace
 
