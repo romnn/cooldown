@@ -250,11 +250,6 @@ impl ToolRead for SwiftTool {
                 &env,
             )
             .await?;
-        if std::fs::read(&lock_path).ok().as_ref() != Some(&lock) {
-            return Ok(unknown(
-                "Package.resolved changed while Swift checked it".to_owned(),
-            ));
-        }
         if output.status.success() {
             // The forced resolve accepts a pin the manifest no longer reaches, which cooldown
             // would still evaluate, so the pins must be exactly what Swift resolved.
@@ -266,6 +261,13 @@ impl ToolRead for SwiftTool {
             ]);
             if let Some(reason) = unreached_pin(&self.swift, &root, &show, &env, &lock).await? {
                 return Ok(unknown(reason));
+            }
+            // cooldown evaluates the pin file it reads after this, which must be the one Swift
+            // judged.
+            if std::fs::read(&lock_path).ok().as_ref() != Some(&lock) {
+                return Ok(unknown(
+                    "Package.resolved changed while Swift checked it".to_owned(),
+                ));
             }
             return Ok(LockVerifyReport {
                 status: LockStatus::Current,
@@ -322,20 +324,30 @@ fn unjudgeable(root: &Utf8Path, lock: &[u8]) -> Result<Option<String>> {
         )));
     }
     // Swift moves a legacy `.swiftpm/config` into `.swiftpm/configuration` as it starts, and
-    // creates its user configuration where `XDG_CONFIG_HOME` points.
+    // creates its shared configuration directories.
     if root.join(".swiftpm").join("config").exists() {
         return Ok(Some(
             "the package keeps a legacy .swiftpm/config, which Swift would migrate in place"
                 .to_owned(),
         ));
     }
-    if let Some(config) = std::env::var_os("XDG_CONFIG_HOME")
-        .and_then(|dir| Utf8PathBuf::from_path_buf(dir.into()).ok())
-        && outside_project(root, &config).is_none()
-    {
-        return Ok(Some(format!(
-            "XDG_CONFIG_HOME {config} leads into the package, where Swift would write"
-        )));
+    let home = std::env::var_os("HOME").map(std::path::PathBuf::from);
+    let config = std::env::var_os("XDG_CONFIG_HOME")
+        .map(std::path::PathBuf::from)
+        .or_else(|| home.as_ref().map(|home| home.join(".config")));
+    let shared = [
+        config.map(|config| config.join("swiftpm")),
+        home.map(|home| home.join(".swiftpm")),
+    ];
+    for dir in shared.into_iter().flatten() {
+        let Ok(dir) = Utf8PathBuf::from_path_buf(dir) else {
+            continue;
+        };
+        if outside_project(root, &dir).is_none() {
+            return Ok(Some(format!(
+                "Swift keeps its shared configuration in {dir}, which leads into the package"
+            )));
+        }
     }
     Ok(None)
 }
