@@ -3770,9 +3770,8 @@ impl<L: NodeLock> NpmTool<L> {
     /// refusal of young versions, or `None` when it accepts the lock.
     ///
     /// A non-empty `excludes` replaces pnpm's effective `minimumReleaseAgeExclude` for the run.
-    /// The run may write the lock and nothing else, and `expected` takes what it wrote there only
-    /// when pnpm passes the lock or refuses it as too young ([`pnpm_wrote_lock`]): a stale lock
-    /// and every other failure establish no write ([`ProjectMutationState::run_native`]).
+    /// The run may write the lock and nothing else, and `expected` takes whatever the run leaves
+    /// there, whatever it returned ([`pnpm_wrote_lock`], [`ProjectMutationState::run_native`]).
     ///
     /// # Errors
     ///
@@ -4948,21 +4947,19 @@ fn minimum_age_lock_rejected(error: &CoreError) -> bool {
     )
 }
 
-/// Whether a pnpm run in the project counts as having written the lock: when it succeeds, or when
-/// pnpm's release-age verification of the lock it started from refused it.
+/// Whether a pnpm run in the project counts as having written the lock: always, whatever it
+/// returned, as before cooldown tracked which command wrote what (#248).
 ///
-/// pnpm verifies that lock while it installs and reports the refusal once both settle, so a
-/// refused run may have written the lock first, as a frozen run writes it back in pnpm's own
-/// serialization and an update writes what it resolved, or may have stopped before writing.
-/// Nothing in the result tells the two apart, so the refusal counts as pnpm's write, which keeps
-/// the lock a refused run left cooldown's to restore.
+/// pnpm verifies the lock it started from while it installs and reports a refusal or a fetch
+/// error once both settle, so a failed run may have written the lock first, as a frozen run writes
+/// it back in pnpm's own serialization and an update writes what it resolved, or may have stopped
+/// before writing.
+/// Nothing in the result tells the two apart, so whatever the lock holds after the run is pnpm's,
+/// which keeps it cooldown's to restore.
 /// The cost is that an edit someone else makes to the lock during such a run is taken for pnpm's
 /// as well, and a later rollback can overwrite it.
-fn pnpm_wrote_lock(result: &Result<()>) -> bool {
-    match result {
-        Ok(()) => true,
-        Err(error) => minimum_age_lock_rejected(error),
-    }
+fn pnpm_wrote_lock(_result: &Result<()>) -> bool {
+    true
 }
 
 /// Keeps a failed repair out of resilient apply's candidate-conflict isolation.
@@ -13692,20 +13689,17 @@ mod whole_graph_tests {
         Ok(())
     }
 
-    /// pnpm's frozen verification may rewrite the lock before its verdict, which is cooldown's own
-    /// when pnpm passes the lock or refuses it as too young ([`pnpm_wrote_lock`]): cooldown expects
-    /// those bytes, so a rollback takes them back.
-    /// Any other failure that rewrote the lock is a conflict that leaves the lock as pnpm left it
-    /// and refuses the rollback.
+    /// pnpm's frozen verification may rewrite the lock before it passes, refuses, or fails, and the
+    /// rewrite is cooldown's own in each case ([`pnpm_wrote_lock`]): cooldown expects those bytes,
+    /// so a rollback takes them back.
     #[tokio::test]
-    async fn a_verification_owns_the_lock_it_rewrites_when_it_reaches_a_verdict() -> eyre::Result<()>
-    {
+    async fn a_verification_owns_the_lock_it_rewrites_whatever_it_returns() -> eyre::Result<()> {
         let refusal = format!("printf '%s' '{}' >&2; exit 1", age_refusal("pkg", 0..1, 1));
         let failure = "echo '[ERR_PNPM_META_FETCH_FAIL] registry unreachable' >&2; exit 1";
-        for (verdict, owned) in [
-            (RECORDS_AND_PASSES, true),
-            (refusal.as_str(), true),
-            (failure, false),
+        for (verdict, fails) in [
+            (RECORDS_AND_PASSES, false),
+            (refusal.as_str(), false),
+            (failure, true),
         ] {
             let (_dir, root) = tempdir_root()?;
             single_direct_dependency(&root)?;
@@ -13738,19 +13732,15 @@ mod whole_graph_tests {
                 .await;
 
             let rewritten = format!("{original}# verified\n");
-            assert_eq!(read_lock::<Pnpm>(&project)?, rewritten, "owned {owned}");
-            if owned {
-                verdict?;
-                journal.restore_if_unchanged(&expected)?;
-                assert_eq!(read_lock::<Pnpm>(&project)?, original);
+            assert_eq!(read_lock::<Pnpm>(&project)?, rewritten, "fails {fails}");
+            // A fetch failure is pnpm's own error, never a lock conflict.
+            if fails {
+                std::assert_matches!(verdict, Err(CoreError::Tool { .. }));
             } else {
-                std::assert_matches!(verdict, Err(CoreError::LockConflict(_)));
-                std::assert_matches!(
-                    journal.restore_if_unchanged(&expected),
-                    Err(CoreError::LockConflict(_))
-                );
-                assert_eq!(read_lock::<Pnpm>(&project)?, rewritten);
+                verdict?;
             }
+            journal.restore_if_unchanged(&expected)?;
+            assert_eq!(read_lock::<Pnpm>(&project)?, original);
         }
         Ok(())
     }
