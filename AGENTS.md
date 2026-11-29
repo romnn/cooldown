@@ -204,3 +204,17 @@ breaking change) adds one bullet under `## Unreleased` in `CHANGELOG.md`: a bold
 statement of what users notice, optionally followed by one short sentence naming the config key,
 command or flag. Lead a breaking change with `**Breaking:**`. CI, tooling, tests, refactors and
 dependency bumps get no entry.
+
+## Releases
+
+cooldown stays at `0.x`, so a release is a minor one exactly when it breaks a user-facing surface,
+which is when `## Unreleased` holds a `**Breaking:**` entry, and a patch otherwise. A patch keeps
+these surfaces stable:
+
+- the CLI: its commands, their flags, and the exit codes;
+- `cooldown.toml`: its keys and what each one means;
+- the `--json` output of every command; the report envelopes carry a `schemaVersion`.
+
+Traces are diagnostic records, not such a surface: their `schemaVersion` lets a reader notice a
+change, but a patch may change them. The library crates are internal layers of the binary and make
+no compatibility promise of their own.
