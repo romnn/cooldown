@@ -337,8 +337,8 @@ impl SharedHttp {
         Ok(response)
     }
 
-    /// Requests `url`, which only the client ever sees: everything else, the trace, errors and
-    /// the cache included, names the URL without its user information.
+    /// Requests `url`, which only the client and the cache, whose entries must not cross
+    /// credentials, ever see: the trace and errors name the URL without its user information.
     async fn request(
         &self,
         url: &str,
@@ -348,64 +348,54 @@ impl SharedHttp {
         defer: bool,
     ) -> Result<(HttpResponse, Option<DeferredBody>), CoreError> {
         let shown = shown_url(url)?;
-        let cache_key = cache_key.replacen(url, &shown, 1);
-        let span = tracing::info_span!("registry_request", url = %shown, cache_key = %cache_key);
-        self.shown_request(url, &shown, &cache_key, ttl, request, defer)
-            .instrument(span)
-            .await
-    }
-
-    async fn shown_request(
-        &self,
-        url: &str,
-        shown: &str,
-        cache_key: &str,
-        ttl: Duration,
-        request: RequestKind<'_>,
-        defer: bool,
-    ) -> Result<(HttpResponse, Option<DeferredBody>), CoreError> {
-        if let Some(body) = request.body() {
-            cooldown_core::trace::artifact(
-                cooldown_core::trace::ArtifactSource::HttpRequest { url: shown },
-                body.as_bytes(),
-            );
-        }
-        match self
-            .request_inner(url, shown, cache_key, ttl, request)
-            .await
-        {
-            Ok(Delivered {
-                response,
-                network_status,
-            }) => {
-                if defer {
-                    let body = DeferredBody {
-                        key: cache_key.to_owned(),
-                        status: response.status,
-                        from_cache: response.from_cache,
-                        stale: response.stale,
-                        network_status,
-                        span: tracing::Span::current(),
-                    };
-                    return Ok((response, Some(body)));
-                }
+        let shown_key = cache_key.replacen(url, &shown, 1);
+        let span = tracing::info_span!("registry_request", url = %shown, cache_key = %shown_key);
+        async {
+            if let Some(body) = request.body() {
                 cooldown_core::trace::artifact(
-                    cooldown_core::trace::ArtifactSource::Http {
-                        key: cache_key,
-                        status: response.status,
-                        from_cache: response.from_cache,
-                        stale: response.stale,
-                        network_status,
-                    },
-                    response.body.as_bytes(),
+                    cooldown_core::trace::ArtifactSource::HttpRequest { url: &shown },
+                    body.as_bytes(),
                 );
-                Ok((response, None))
             }
-            Err(err) => {
-                tracing::debug!(error = %err, "registry request failed");
-                Err(err)
+            match self
+                .request_inner(url, &shown, cache_key, ttl, request)
+                .await
+            {
+                Ok(Delivered {
+                    response,
+                    network_status,
+                }) => {
+                    if defer {
+                        let body = DeferredBody {
+                            key: shown_key.clone(),
+                            status: response.status,
+                            from_cache: response.from_cache,
+                            stale: response.stale,
+                            network_status,
+                            span: tracing::Span::current(),
+                        };
+                        return Ok((response, Some(body)));
+                    }
+                    cooldown_core::trace::artifact(
+                        cooldown_core::trace::ArtifactSource::Http {
+                            key: &shown_key,
+                            status: response.status,
+                            from_cache: response.from_cache,
+                            stale: response.stale,
+                            network_status,
+                        },
+                        response.body.as_bytes(),
+                    );
+                    Ok((response, None))
+                }
+                Err(err) => {
+                    tracing::debug!(error = %err, "registry request failed");
+                    Err(err)
+                }
             }
         }
+        .instrument(span)
+        .await
     }
 
     async fn request_inner(

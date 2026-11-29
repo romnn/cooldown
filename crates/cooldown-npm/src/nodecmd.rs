@@ -130,7 +130,7 @@ impl NodeCmd {
     /// # Errors
     ///
     /// Returns [`CoreError::ToolSpawn`] if the binary cannot be spawned, or [`CoreError::Tool`] if
-    /// it exits non-zero.
+    /// it exits non-zero, naming nothing it printed.
     pub(crate) async fn confidential_stdout(
         &self,
         dir: &Utf8Path,
@@ -148,7 +148,7 @@ impl NodeCmd {
             Err(CoreError::Tool {
                 tool: self.bin.clone(),
                 termination: ToolTermination::from_exit_status(output.status),
-                stderr: failure_detail(&output),
+                stderr: "its output is withheld, since it can hold a credential".to_owned(),
             })
         }
     }
