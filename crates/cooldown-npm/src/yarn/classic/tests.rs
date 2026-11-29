@@ -705,7 +705,7 @@ fn an_rc_file_may_redirect_by_any_spelling_of_yarn_path() {
     for rc in [
         &b"yarn-path \"./launcher.js\"\n"[..],
         b"yarnPath: ./launcher.js\n",
-        b"# Caf\xe9\nyarn-path \"./launcher.js\"\n",
+        b"# \xff\nyarn-path \"./launcher.js\"\n",
         b"\"yarn\\u002dpath\" \"./launcher.js\"\n",
     ] {
         assert!(may_redirect(rc), "{}", String::from_utf8_lossy(rc));
