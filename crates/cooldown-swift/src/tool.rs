@@ -1,23 +1,23 @@
 //! The Swift Package Manager [`Tool`](cooldown_core::Tool):
 //! detection by `Package.resolved`, the resolved graph from
 //! that pin file, and GitHub Releases publish times.
-//! The core owns the verdict; `swift` is driven only to apply.
+//! The core owns the verdict; `swift` is driven to apply and to prove the pins current.
 
 use crate::lock;
 use crate::registry::{GITHUB, GitHubReleases};
 use crate::version;
 use async_trait::async_trait;
-use camino::Utf8Path;
+use camino::{Utf8Path, Utf8PathBuf};
 use cooldown_adapter_util::{
-    Driver, RegistryVersionClassifier, build_registry_releases, skipped_on_apply_error,
-    verify_current_unknown,
+    Driver, RegistryVersionClassifier, build_registry_releases, canonical_path, outside_project,
+    skipped_on_apply_error,
 };
 use cooldown_core::{
-    ApplyReport, CandidateScope, Capabilities, DepScope, Dependency, FetchContext,
-    LockVerifyReport, NativePolicyLayer, PackageId, PackageRegistry, Plan, PreparedMutation,
-    Project, ProjectMarker, ProjectMutationJournal, RawRelease, Release, ReleaseFetcher,
-    ReleaseOrder, ReleaseQuality, ResolveInputs, Result, ToolId, ToolRead, ToolWrite, UpdateKind,
-    VerifyReport, Version,
+    ApplyReport, CandidateScope, Capabilities, CoreError, DepScope, Dependency, FetchContext,
+    LockStatus, LockVerifyReport, NativePolicyLayer, PackageId, PackageRegistry, Plan,
+    PreparedMutation, Project, ProjectMarker, ProjectMutationJournal, RawRelease, Release,
+    ReleaseFetcher, ReleaseOrder, ReleaseQuality, ResolveInputs, Result, ToolId, ToolRead,
+    ToolWrite, UpdateKind, VerifyReport, Version, failure_detail,
 };
 use cooldown_registry::SharedHttp;
 
@@ -178,8 +178,85 @@ impl ToolRead for SwiftTool {
         Ok(None)
     }
 
-    async fn verify_lock_current(&self, _project: &Project) -> Result<LockVerifyReport> {
-        Ok(verify_current_unknown("Package.resolved"))
+    /// The Swift package manager proves its pins with `resolve --force-resolved-versions`, which
+    /// fails rather than update a `Package.resolved` the manifest outgrew, run on the project in
+    /// place with its checkouts, caches, fingerprints and temporary files in a scratch directory,
+    /// so the project is never written.
+    async fn verify_lock_current(&self, project: &Project) -> Result<LockVerifyReport> {
+        let unknown = |reason: String| LockVerifyReport {
+            status: LockStatus::Unknown,
+            detail: format!("Package.resolved currency cannot be verified: {reason}"),
+        };
+        let root = canonical_path(&project.root)?;
+        let lock_path = root.join("Package.resolved");
+        let lock = std::fs::read(&lock_path)
+            .map_err(|err| CoreError::LockUnreadable(format!("{lock_path}: {err}")))?;
+        // The check fetches every pinned repository into a cache of its own, which starts empty.
+        if self.registry.offline() {
+            return Ok(unknown(
+                "Swift checks the pins against their repositories, which `--offline` rules out"
+                    .to_owned(),
+            ));
+        }
+        let temp = Utf8PathBuf::from_path_buf(std::env::temp_dir()).map_err(|path| {
+            CoreError::PathEncoding(format!("{} is not valid UTF-8", path.display()))
+        })?;
+        let Some(temp) = outside_project(&root, &temp) else {
+            return Ok(unknown(format!(
+                "the temporary directory {temp} leads into the project"
+            )));
+        };
+        let scratch = tempfile::tempdir_in(&temp)?;
+        let scratch_path =
+            Utf8PathBuf::from_path_buf(scratch.path().to_path_buf()).map_err(|path| {
+                CoreError::PathEncoding(format!("{} is not valid UTF-8", path.display()))
+            })?;
+        let args: Vec<String> = [
+            "package",
+            "--scratch-path",
+            scratch_path.join("build").as_str(),
+            "--cache-path",
+            scratch_path.join("cache").as_str(),
+            "--security-path",
+            scratch_path.join("security").as_str(),
+            "resolve",
+            "--force-resolved-versions",
+        ]
+        .map(String::from)
+        .to_vec();
+        let env = [
+            ("TMPDIR", scratch_path.as_str()),
+            ("TMP", scratch_path.as_str()),
+            ("TEMP", scratch_path.as_str()),
+        ];
+        let output = self.swift.output_with_env(&root, &args, &env).await?;
+        if std::fs::read(&lock_path).ok().as_ref() != Some(&lock) {
+            return Ok(unknown(
+                "Package.resolved changed while Swift checked it".to_owned(),
+            ));
+        }
+        if output.status.success() {
+            return Ok(LockVerifyReport {
+                status: LockStatus::Current,
+                detail: "Package.resolved is current".to_owned(),
+            });
+        }
+        let stale = format!("error: an out-of-date resolved file was detected at {lock_path},");
+        if output.status.code() == Some(1)
+            && String::from_utf8_lossy(&output.stderr)
+                .lines()
+                .any(|line| line.starts_with(&stale))
+        {
+            return Ok(LockVerifyReport {
+                status: LockStatus::Stale,
+                detail: format!(
+                    "Package.resolved is stale in {}: Swift refuses it as out of date",
+                    project.root
+                ),
+            });
+        }
+        // Any other end, such as a repository out of reach, leaves the pins unjudged.
+        Ok(unknown(failure_detail(&output)))
     }
 }
 

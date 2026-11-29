@@ -323,6 +323,12 @@ closed until cooldown can prove a trusted external recovery namespace on that pl
 
 Publish times come from each registry's own metadata — GOPROXY `@v/<ver>.info` for Go, crates.io for Rust, PyPI / anaconda.org for Python, the npm registry and JSR for JavaScript, and GitHub Releases for SwiftPM. Adapters that mix registries (Deno's `npm:` + `jsr:`, conda + PyPI, pixi + PyPI) resolve each dependency against its own source.
 
+Swift's `check` proves `Package.resolved` current with `swift package resolve
+--force-resolved-versions`, run in place with its checkouts, caches, fingerprints and temporary
+files in a scratch directory, so `.build/` and the package stay as they were. It fetches every
+pinned repository, so under `--offline` the lock is `lock_unknown`. A pin file Swift refuses as out
+of date is stale, which `--allow-stale-lock` waives; any other failure leaves it `lock_unknown`.
+
 ### Which binary runs
 
 cooldown runs each package manager as the program its name finds on `PATH`.

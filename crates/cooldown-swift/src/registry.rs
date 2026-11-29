@@ -40,6 +40,11 @@ struct GhRelease {
 }
 
 impl GitHubReleases {
+    /// Whether the run is `--offline`, which the Swift package manager must honor too.
+    pub(crate) fn offline(&self) -> bool {
+        self.http.options().offline
+    }
+
     /// Creates a client against the public GitHub API (`https://api.github.com`).
     #[must_use]
     pub fn new(http: SharedHttp) -> Self {
