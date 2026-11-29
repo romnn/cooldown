@@ -10,7 +10,7 @@
 
 mod support;
 
-use indoc::formatdoc;
+use indoc::{formatdoc, indoc};
 use support::{Fixture, project_files};
 
 /// The cutoff the tests evaluate under.
@@ -66,6 +66,7 @@ fn check_proves_package_resolved_current_without_writing_the_project() {
         !kinds.contains("lock_unknown") && !kinds.contains("stale_lock"),
         "{check:#?}"
     );
+    assert_eq!(check.summary_checked(), 1, "{check:#?}");
     assert_eq!(project_files(fixture.root()), before);
 }
 
@@ -86,4 +87,25 @@ fn check_reports_pins_the_manifest_outgrew_as_stale() {
     assert!(waived.warning_kinds().contains("stale_lock"), "{waived:#?}");
     assert!(!waived.error_kinds().contains("stale_lock"), "{waived:#?}");
     assert_eq!(project_files(fixture.root()), before);
+}
+
+/// A pin the manifest no longer reaches, which Swift's forced resolve leaves in place and cooldown
+/// would still evaluate, leaves the pins unjudged: `lock_unknown`, which `--allow-stale-lock` does
+/// not waive.
+#[test]
+fn check_leaves_a_pin_the_package_no_longer_reaches_unknown() {
+    skip_if_missing!("swift");
+    let fixture = fixture();
+    fixture.write(
+        "Package.swift",
+        indoc! {r#"
+            // swift-tools-version:5.9
+            import PackageDescription
+            let package = Package(name: "Demo", targets: [.target(name: "Demo")])
+        "#},
+    );
+
+    let check = fixture.cooldown_json(&["check", "--freeze", FREEZE, "--allow-stale-lock"]);
+
+    assert!(check.error_kinds().contains("lock_unknown"), "{check:#?}");
 }

@@ -327,7 +327,10 @@ Swift's `check` proves `Package.resolved` current with `swift package resolve
 --force-resolved-versions`, run in place with its checkouts, caches, fingerprints and temporary
 files in a scratch directory, so `.build/` and the package stay as they were. It fetches every
 pinned repository, so under `--offline` the lock is `lock_unknown`. A pin file Swift refuses as out
-of date is stale, which `--allow-stale-lock` waives; any other failure leaves it `lock_unknown`.
+of date is stale, which `--allow-stale-lock` waives. The lock is `lock_unknown` when no
+`Package.swift` sits beside it, the package has a version-specific manifest or a legacy
+`.swiftpm/config`, a pin is not a versioned GitHub release, a pin is one the package no longer
+reaches, or Swift fails any other way.
 
 ### Which binary runs
 
