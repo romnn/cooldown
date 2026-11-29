@@ -1,0 +1,52 @@
+# 3. Integration tests drive the real package managers against live registries
+
+**Status:** accepted · **Date:** 2026-11-29
+
+## Context
+
+cooldown's correctness rests on what each package manager actually does: how it resolves a range,
+what it writes into its lock, which verdict its own currency check gives, and whether it accepts a
+lock cooldown changed. The network-free conformance tests check cooldown's own logic against
+captured or hand-written inputs, so they cannot notice when cooldown's reading of a tool drifts
+from the tool. A tool's next release can change any of these behaviors.
+
+## Decision
+
+**The integration suite runs the real tools.** Every `convergence_*` test binary generates its
+fixtures on the fly and drives the real package manager (`cargo`, `go`, `uv`, `pip`, Poetry, npm,
+pnpm, Yarn, Bun, Deno, Bundler, Mix, Maven, Gradle, SwiftPM, pixi) against the live public
+registries, then holds cooldown to what the tool itself reports and accepts.
+
+**The tools are pinned in `mise.toml`.** Each version is exact, and the integration CI job
+installs exactly those, so a run is reproducible across machines and over time. A tool that cannot
+be provisioned there, such as conda, stays covered by the conformance tests alone, and `mise.toml`
+says why.
+
+**The suite is split from the unit tests by nextest, not by `#[ignore]`.** The default profile in
+`.config/nextest.toml` excludes every `convergence_*`, `e2e*`, and `integration_test(s)` binary and
+`integration_test(s)::` module, so `cargo t` and `task test` stay offline and fast. The
+`integration` profile runs exactly those, and `ci` runs everything. A test skips with
+`skip_if_missing!` when its tool is absent locally, and fails instead in CI, which must provision
+every tool.
+
+## Consequences
+
+- A change to a tool's behavior shows up as a failing convergence test as soon as the pin moves,
+  rather than in a user's project.
+- The suite depends on the network and the registries' availability. A registry's rate limit or
+  outage fails a run without any change in cooldown, so a red integration job is checked against
+  the same job on `main` before it is blamed on a change. Test groups in `.config/nextest.toml`
+  cap the concurrency per registry family to stay below rate limits.
+- Bumping a pinned tool is a change of its own, tested like any other.
+
+## Alternatives rejected
+
+- **Mocked registries and recorded tool output.** Hermetic and fast, but they freeze the behavior
+  cooldown must keep up with, so they cannot catch the drift this suite exists for.
+- **Tools from the developer's or runner's environment.** No two runs would test the same tools.
+
+## References
+
+- `mise.toml` (header) and `mise.lock`.
+- `.config/nextest.toml`.
+- The `integration` job in `.github/workflows/test.yaml`.
