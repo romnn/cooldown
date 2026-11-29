@@ -268,25 +268,45 @@ fn assert_mix_accepts_the_lock(fixture: &Fixture) {
     assert_fetched_deps_match_the_lock(fixture);
 }
 
-/// `check` cannot evaluate a Hex project yet: the adapter has no lock-currency probe (#211), so it
-/// fails closed with `lock_unknown` alone, checks nothing, and leaves every file as it was.
-///
-/// This pins today's behavior; it flips once Mix's own verdict backs `check`.
+/// `check` proves a lock Mix wrote current with Mix's own `deps.get --check-locked`, fetched in
+/// scratch directories, and evaluates it, leaving every project file and the checkout as they
+/// were.
 #[test]
-fn check_fails_closed_on_an_unverifiable_mix_lock() {
+fn check_proves_a_mix_lock_current_without_writing_the_project() {
     skip_if_missing!("mix");
     let fixture = fixture(SEED_OLD);
     let before = project_files(fixture.root());
 
     let check = fixture.cooldown_json(&["check", "--freeze", FREEZE]);
 
+    assert!(check.ok(), "{check:#?}");
+    assert!(check.summary_checked() > 0, "{check:#?}");
+    assert_eq!(project_files(fixture.root()), before);
+}
+
+/// A requirement the lock no longer satisfies is Mix's own stale verdict, which
+/// `--allow-stale-lock` waives, and the check still writes nothing.
+#[test]
+fn check_reports_a_lock_the_manifest_outgrew_as_stale() {
+    skip_if_missing!("mix");
+    let fixture = fixture(SEED_OLD);
+    fixture.write(
+        "mix.exs",
+        &mix_exs(&[r#"{:makeup, "== 1.1.2"}"#.to_owned()]),
+    );
+    let before = project_files(fixture.root());
+
+    let check = fixture.cooldown_json(&["check", "--freeze", FREEZE]);
+    let waived = fixture.cooldown_json(&["check", "--freeze", FREEZE, "--allow-stale-lock"]);
+
     assert!(!check.ok(), "{check:#?}");
     assert_eq!(
         check.error_kinds(),
-        BTreeSet::from(["lock_unknown".to_owned()]),
+        BTreeSet::from(["stale_lock".to_owned()]),
         "{check:#?}"
     );
-    assert_eq!(check.summary_checked(), 0, "{check:#?}");
+    assert!(waived.ok(), "{waived:#?}");
+    assert!(waived.warning_kinds().contains("stale_lock"), "{waived:#?}");
     assert_eq!(project_files(fixture.root()), before);
 }
 
@@ -355,11 +375,7 @@ fn upgrade_lands_each_planned_change_on_its_target_and_converges() {
     let upgrade = fixture.cooldown_json(&["upgrade", "--freeze", FREEZE]);
 
     assert!(upgrade.ok(), "{upgrade:#?}");
-    assert_eq!(
-        upgrade.lock_status(),
-        Some("unknown"),
-        "Mix re-locks, but cooldown cannot prove mix.lock currency yet (#211)"
-    );
+    assert_eq!(upgrade.lock_status(), Some("current"), "{upgrade:#?}");
     assert!(
         upgrade.held_conflict_names().is_empty(),
         "nothing in this graph caps a package, so nothing may be held\n{upgrade:#?}"

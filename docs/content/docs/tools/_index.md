@@ -364,6 +364,12 @@ In an umbrella, a dependency any app under `apps/` declares from Hex is direct; 
 from a path, Git or sibling app makes no Hex entry direct. Rows name no app, since an app's sibling
 and path dependencies are in no lock entry, and pins, bounds and overrides are read from the root
 `mix.exs` alone.
+`check` proves `mix.lock` current with Mix's own `mix deps.get --check-locked`, which fetches and
+builds every dependency in scratch directories, so `deps/` and `_build/` stay as they were; it
+needs Elixir `>= 1.15`, and hex.pm or a warm Hex cache. A lock Mix refuses as out of date is stale,
+which `--allow-stale-lock` waives. The lock is `lock_unknown` when the project names another lock,
+a path dependency's source is missing, or Mix would fetch or build a dependency outside the scratch
+directories.
 It reads each dependency's requirement where the root `mix.exs`'s `deps` list spells it as a
 string literal: one exact version, `== 1.2.3` or a bare `"1.2.3"`, holds the dependency as
 `pinned`, and any other requirement keeps its target inside it, `~> 1.1.0` within 1.1. The relock

@@ -9,11 +9,11 @@ use crate::version;
 use async_trait::async_trait;
 use camino::{Utf8Path, Utf8PathBuf};
 use cooldown_adapter_util::{
-    Driver, RegistryVersionClassifier, build_registry_releases, verify_current_unknown,
+    Driver, RegistryVersionClassifier, build_registry_releases, canonical_path, outside_project,
 };
 use cooldown_core::{
     ApplyAttempt, ApplyObserver, ApplyReport, CandidateScope, Capabilities, Change, CoreError,
-    DepScope, Dependency, FetchContext, GraphHoldEdge, GraphHoldKind, LockVerifyReport,
+    DepScope, Dependency, FetchContext, GraphHoldEdge, GraphHoldKind, LockStatus, LockVerifyReport,
     NativePolicyLayer, PackageId, PackageRegistry, Plan, PreparedMutation, Project, ProjectMarker,
     ProjectMutationFile, ProjectMutationJournal, ProjectMutationState, RawRelease, Release,
     ReleaseFetcher, ReleaseOrder, ReleaseQuality, ResolveInputs, Result, ToolId, ToolRead,
@@ -287,8 +287,125 @@ const FETCH_LOCKED: &str = indoc! {r#"
     end)
 "#};
 
-/// The status [`EXACT_LOCK`] exits with when it cannot vouch for the lock it would write.
+/// The status [`EXACT_LOCK`] exits with when it cannot vouch for the lock it would write, and
+/// [`CHECK_LOCK`] when it cannot judge the lock.
 const REFUSED: i32 = 3;
+
+/// The Elixir program `check` asks Mix with whether `mix.lock` is current for the project.
+///
+/// It runs Mix's own `deps.get --check-locked`, which fails rather than rewrite a lock the
+/// project's requirements no longer accept, with every dependency fetched and built in scratch
+/// directories, which the environment names and the program checks dependency by dependency, and
+/// any tool installed into a Mix home of its own, so the project is never written.
+/// No Mix command judges the lock without fetching, since Mix decides only once each dependency's
+/// checkout has had its say.
+/// Its arguments are the project root and the scratch directory holding the `entries` file naming
+/// every app cooldown read from `mix.lock`.
+/// It prints [`CHECK_CURRENT`] once Mix accepts the lock, and [`CHECK_STALE`] and exits with
+/// [`CHECK_STALE_STATUS`] on the lock writer's refusal of a lock that would change; it exits with
+/// [`REFUSED`] when it cannot judge: an Elixir too old for `--check-locked`, a project that names
+/// another lock, a lock Mix reads other entries from than cooldown did, a missing path
+/// dependency, or a dependency Mix would fetch or build outside the scratch directory.
+const CHECK_LOCK: &str = indoc! {r#"
+    # Asks Mix whether mix.lock is current, as `mix deps.get --check-locked` decides.
+    [root, scratch] = System.argv()
+    scratch = Path.expand(scratch)
+
+    unknown = fn message ->
+      IO.puts(:stderr, message)
+      System.halt(3)
+    end
+
+    # An older Mix ignores `--check-locked`.
+    unless Version.match?(System.version(), ">= 1.15.0") do
+      unknown.("cooldown needs Elixir >= 1.15.0 to check mix.lock, " <>
+                 "but runs Elixir #{System.version()}")
+    end
+
+    # Mix installs tools such as Rebar into its home, so the check gets a home of its own.
+    System.put_env("MIX_HOME", Path.join(scratch, "mix"))
+    System.put_env("MIX_ARCHIVES", Path.join([scratch, "mix", "archives"]))
+
+    in_scratch = fn path ->
+      prefix = Path.split(scratch)
+      Enum.take(Path.split(Path.expand(path)), length(prefix)) == prefix
+    end
+
+    # A path dependency is read where it is, so it has to be there, or Mix judges a smaller graph.
+    check_dependencies = fn deps ->
+      for %Mix.Dep{app: app, scm: scm, opts: opts} <- deps do
+        cond do
+          scm == Mix.SCM.Path and not File.dir?(opts[:dest]) ->
+            unknown.("cooldown needs the source of the path dependency #{app}, which is missing")
+
+          (scm != Mix.SCM.Path and not in_scratch.(opts[:dest])) or
+              not in_scratch.(opts[:build]) ->
+            unknown.("cooldown checks in a scratch directory, " <>
+                       "but Mix would fetch or build #{app} outside it")
+
+          true ->
+            :ok
+        end
+      end
+    end
+
+    # No alias stands in for a task.
+    Mix.Project.in_project(:cooldown_project, root, [aliases: []], fn _ ->
+      lockfile = Path.expand(Mix.Project.config()[:lockfile])
+      # Elixir before 1.19 hands `MIX_BUILD_PATH` back as spelled, so every path is expanded first.
+      owned = [
+        {lockfile, Path.expand("mix.lock")},
+        {Path.expand(Mix.Project.deps_path()), Path.join(scratch, "deps")},
+        {Path.expand(Mix.Project.build_path()), Path.join(scratch, "_build")}
+      ]
+
+      unless Enum.all?(owned, fn {effective, expected} -> effective == expected end) do
+        unknown.("cooldown checks only mix.lock, in a scratch directory, " <>
+                   "but Mix would read another lock or write outside it")
+      end
+
+      # Mix reads a lock it cannot parse, such as one cut off before its closing brace, as empty.
+      entries = File.read!(Path.join(scratch, "entries")) |> String.split("
+", trim: true)
+      read = Enum.map(Map.keys(Mix.Dep.Lock.read()), &Atom.to_string/1)
+
+      unless Enum.sort(entries) == Enum.sort(read) do
+        unknown.("cooldown reads other entries from mix.lock than Mix does")
+      end
+
+      # Path dependencies are loaded before anything is fetched, and a Git dependency's children
+      # only once it is, so the second pass catches those.
+      check_dependencies.(Mix.Dep.Converger.converge([]))
+      out_of_date = "Your #{Mix.Project.config()[:lockfile]} is out of date and must be updated " <>
+                      "without the --check-locked flag"
+
+      try do
+        Mix.Task.run("deps.get", ["--check-locked"])
+      rescue
+        error in Mix.Error ->
+          if error.message == out_of_date do
+            IO.puts(:stderr, error.message)
+            IO.write("\ncooldown-check: stale\n")
+            System.halt(4)
+          else
+            reraise error, __STACKTRACE__
+          end
+      end
+
+      check_dependencies.(Mix.Dep.Converger.converge([]))
+    end)
+
+    IO.write("\ncooldown-check: current\n")
+"#};
+
+/// The line [`CHECK_LOCK`] prints once Mix accepts the lock.
+const CHECK_CURRENT: &str = "cooldown-check: current";
+
+/// The line [`CHECK_LOCK`] prints once Mix refuses the lock as out of date.
+const CHECK_STALE: &str = "cooldown-check: stale";
+
+/// The status [`CHECK_LOCK`] exits with on Mix's refusal of the lock.
+const CHECK_STALE_STATUS: i32 = 4;
 
 /// The Elixir/Hex implementation of the [`Tool`](cooldown_core::Tool) port.
 pub struct HexTool {
@@ -734,8 +851,77 @@ impl ToolRead for HexTool {
         Ok(None)
     }
 
-    async fn verify_lock_current(&self, _project: &Project) -> Result<LockVerifyReport> {
-        Ok(verify_current_unknown("mix.lock"))
+    /// Mix proves its lock with its own `deps.get --check-locked`, fetched and built in scratch
+    /// directories so the project is never written.
+    async fn verify_lock_current(&self, project: &Project) -> Result<LockVerifyReport> {
+        let unknown = |reason: String| LockVerifyReport {
+            status: LockStatus::Unknown,
+            detail: format!("mix.lock currency cannot be verified: {reason}"),
+        };
+        let root = canonical_path(&project.root)?;
+        let lock_path = root.join("mix.lock");
+        let lock = std::fs::read_to_string(&lock_path)
+            .map_err(|err| CoreError::LockUnreadable(format!("{lock_path}: {err}")))?;
+        let temp = Utf8PathBuf::from_path_buf(std::env::temp_dir()).map_err(|path| {
+            CoreError::PathEncoding(format!("{} is not valid UTF-8", path.display()))
+        })?;
+        let Some(temp) = outside_project(&root, &temp) else {
+            return Ok(unknown(format!(
+                "the temporary directory {temp} leads into the project"
+            )));
+        };
+        let scratch = tempfile::tempdir_in(&temp)?;
+        let scratch_path =
+            Utf8PathBuf::from_path_buf(scratch.path().to_path_buf()).map_err(|path| {
+                CoreError::PathEncoding(format!("{} is not valid UTF-8", path.display()))
+            })?;
+        let helper = scratch_path.join("check_lock.exs");
+        std::fs::write(&helper, CHECK_LOCK)?;
+        let entries: Vec<String> = lock::parse(&lock).into_keys().collect();
+        std::fs::write(scratch_path.join("entries"), entries.join("\n"))?;
+        let args = [
+            "run".to_string(),
+            "--no-mix-exs".to_string(),
+            helper.to_string(),
+            root.to_string(),
+            scratch_path.to_string(),
+        ];
+        // As in the relock, the Mix command line loads no project of its own, and Hex's own
+        // cooldown and policy, which judge releases rather than the lock, stay out of the verdict.
+        let absent_project = scratch_path.join("mix.exs");
+        let deps = scratch_path.join("deps");
+        let build = scratch_path.join("_build");
+        let mut env = vec![
+            ("MIX_EXS", absent_project.as_str()),
+            ("MIX_DEPS_PATH", deps.as_str()),
+            ("MIX_BUILD_PATH", build.as_str()),
+            ("HEX_COOLDOWN", "0d"),
+            ("HEX_POLICY", ""),
+        ];
+        if self.registry.offline() {
+            env.push(("HEX_OFFLINE", "1"));
+        }
+        let output = self.mix.output_with_env(&root, &args, &env).await?;
+        let printed = |line: &str| {
+            String::from_utf8_lossy(&output.stdout)
+                .lines()
+                .any(|printed| printed == line)
+        };
+        match output.status.code() {
+            Some(0) if printed(CHECK_CURRENT) => Ok(LockVerifyReport {
+                status: LockStatus::Current,
+                detail: "mix.lock is current".to_owned(),
+            }),
+            Some(CHECK_STALE_STATUS) if printed(CHECK_STALE) => Ok(LockVerifyReport {
+                status: LockStatus::Stale,
+                detail: format!(
+                    "mix.lock is stale in {}: Mix's `deps.get --check-locked` refuses it",
+                    project.root
+                ),
+            }),
+            Some(REFUSED) => Ok(unknown(failure_detail(&output))),
+            _ => Err(self.mix.failure(&output)),
+        }
     }
 }
 

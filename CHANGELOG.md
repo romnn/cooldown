@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- **`check` can now pass for Hex projects.** It proves `mix.lock` current with Mix's own
+  `deps.get --check-locked`, fetched in scratch directories so `deps/` and `_build/` stay as they
+  were, and reports a lock the `mix.exs` outgrew as `stale_lock`, which `--allow-stale-lock`
+  waives, instead of `lock_unknown`.
 - **Hex umbrella apps' own dependencies are direct.** A dependency only an app under `apps/`
   declares is no longer reported as transitive, so `--transitive hide` keeps it.
 - **`check` can now pass for Bundler projects.** It proves `Gemfile.lock` current with the
