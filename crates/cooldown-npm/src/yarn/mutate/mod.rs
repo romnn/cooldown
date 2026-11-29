@@ -134,10 +134,14 @@ impl Settings {
             ))
         };
         let args = ["config", "--json"].map(ToString::to_string);
-        let stdout = driver.stdout(root, &args).await.map_err(|err| match err {
-            CoreError::Tool { stderr, .. } => refused(&stderr),
-            other => other,
-        })?;
+        let stdout =
+            driver
+                .confidential_stdout(root, &args, &[])
+                .await
+                .map_err(|err| match err {
+                    CoreError::Tool { stderr, .. } => refused(&stderr),
+                    other => other,
+                })?;
         let reported: BTreeMap<String, Reported> = stdout
             .lines()
             .filter_map(|line| serde_json::from_str::<Reported>(line).ok())
@@ -174,10 +178,13 @@ impl Settings {
                 BTreeMap::new()
             } else {
                 let args = ["config", "get", "npmScopes", "--json"].map(ToString::to_string);
-                let stdout = driver.stdout(root, &args).await.map_err(|err| match err {
-                    CoreError::Tool { stderr, .. } => refused(&stderr),
-                    other => other,
-                })?;
+                let stdout = driver
+                    .confidential_stdout(root, &args, &[])
+                    .await
+                    .map_err(|err| match err {
+                        CoreError::Tool { stderr, .. } => refused(&stderr),
+                        other => other,
+                    })?;
                 scope_gates(stdout.trim())
                     .ok_or_else(|| refused("a scope's npmMinimalAgeGate is no number of minutes"))?
             };

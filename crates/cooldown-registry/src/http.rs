@@ -16,6 +16,7 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::sync::Semaphore;
+use tracing::Instrument as _;
 
 const DEFAULT_RETRY_DELAY: Duration = Duration::from_millis(750);
 const MAX_RETRY_AFTER: Duration = Duration::from_mins(1);
@@ -336,11 +337,8 @@ impl SharedHttp {
         Ok(response)
     }
 
-    #[tracing::instrument(
-        name = "registry_request",
-        skip_all,
-        fields(url = %shown_url(url), cache_key = %cache_key.replacen(url, &shown_url(url), 1))
-    )]
+    /// Requests `url`, which only the client ever sees: everything else, the trace, errors and
+    /// the cache included, names the URL without its user information.
     async fn request(
         &self,
         url: &str,
@@ -349,16 +347,31 @@ impl SharedHttp {
         request: RequestKind<'_>,
         defer: bool,
     ) -> Result<(HttpResponse, Option<DeferredBody>), CoreError> {
-        let shown = shown_url(url);
-        let shown_key = cache_key.replacen(url, &shown, 1);
+        let shown = shown_url(url)?;
+        let cache_key = cache_key.replacen(url, &shown, 1);
+        let span = tracing::info_span!("registry_request", url = %shown, cache_key = %cache_key);
+        self.shown_request(url, &shown, &cache_key, ttl, request, defer)
+            .instrument(span)
+            .await
+    }
+
+    async fn shown_request(
+        &self,
+        url: &str,
+        shown: &str,
+        cache_key: &str,
+        ttl: Duration,
+        request: RequestKind<'_>,
+        defer: bool,
+    ) -> Result<(HttpResponse, Option<DeferredBody>), CoreError> {
         if let Some(body) = request.body() {
             cooldown_core::trace::artifact(
-                cooldown_core::trace::ArtifactSource::HttpRequest { url: &shown },
+                cooldown_core::trace::ArtifactSource::HttpRequest { url: shown },
                 body.as_bytes(),
             );
         }
         match self
-            .request_inner(url, &shown, cache_key, ttl, request)
+            .request_inner(url, shown, cache_key, ttl, request)
             .await
         {
             Ok(Delivered {
@@ -367,7 +380,7 @@ impl SharedHttp {
             }) => {
                 if defer {
                     let body = DeferredBody {
-                        key: shown_key,
+                        key: cache_key.to_owned(),
                         status: response.status,
                         from_cache: response.from_cache,
                         stale: response.stale,
@@ -378,7 +391,7 @@ impl SharedHttp {
                 }
                 cooldown_core::trace::artifact(
                     cooldown_core::trace::ArtifactSource::Http {
-                        key: &shown_key,
+                        key: cache_key,
                         status: response.status,
                         from_cache: response.from_cache,
                         stale: response.stale,
@@ -713,23 +726,26 @@ fn retry_after_delay(value: Option<&str>) -> Duration {
         .map_or(DEFAULT_RETRY_DELAY, |delay| delay.min(MAX_RETRY_AFTER))
 }
 
-/// `url` as traces and diagnostics show it: without its user information, which can hold a
-/// credential the configuration put there, such as the token of a `GOPROXY` of
+/// `url` as traces, diagnostics and the cache name it: without its user information, which can
+/// hold a credential the configuration put there, such as the token of a `GOPROXY` of
 /// `https://user:token@proxy.corp/`.
 ///
-/// It is parsed as the client parses it to send it, and a URL the client cannot parse, which is
-/// never sent, keeps none of what could be user information.
-fn shown_url(url: &str) -> String {
-    let Ok(mut parsed) = reqwest::Url::parse(url) else {
-        return cooldown_core::redact::url_secrets(url);
-    };
+/// It is parsed as the client parses it to send it.
+///
+/// # Errors
+///
+/// Returns [`CoreError::Config`] for a URL the client cannot parse, which names none of it, since
+/// any part could be user information.
+pub fn shown_url(url: &str) -> Result<String, CoreError> {
+    let mut parsed = reqwest::Url::parse(url)
+        .map_err(|error| CoreError::Config(format!("a registry URL is not valid: {error}")))?;
     if parsed.username().is_empty() && parsed.password().is_none() {
-        return url.to_owned();
+        return Ok(url.to_owned());
     }
     // Only a URL without a host has no user information to remove, and this one has some.
     parsed.set_password(None).ok();
     parsed.set_username("").ok();
-    parsed.into()
+    Ok(parsed.into())
 }
 
 async fn read_limited_body(mut resp: reqwest::Response, shown: &str) -> Result<String, FetchError> {
@@ -788,9 +804,10 @@ mod tests {
                 "https://search.maven.org/solrsearch/select?q=g:x&rows=200",
             ),
         ] {
-            assert_eq!(super::shown_url(url), shown, "{url}");
+            assert_eq!(super::shown_url(url).ok().as_deref(), Some(shown), "{url}");
         }
-        assert!(!super::shown_url("https://user:token@[bad/x").contains("token"));
+        let refused = super::shown_url("https://user:pa'ss@proxy.example:wrong/");
+        assert!(refused.is_err_and(|error| !error.to_string().contains("pa'ss")));
     }
 
     fn cache_entry(url: &str) -> CacheEntry {
