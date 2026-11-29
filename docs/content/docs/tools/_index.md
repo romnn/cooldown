@@ -360,8 +360,10 @@ change while cooldown relocks without cooldown noticing.
 cooldown plans only packages Hex fetches from hex.pm itself, so none from a private organization or
 repository, Git or path source, and reads an aliased dependency, such as
 `{:parsec, "~> 1.2", hex: :nimble_parsec}`, under its Hex package.
-It reads each dependency's requirement where the root `mix.exs`'s `deps` list spells it as a
-string literal: one exact version, `== 1.2.3` or a bare `"1.2.3"`, holds the dependency as
+In an umbrella, each app under `apps/` declares its own direct dependencies, and a row names the
+apps that declare it.
+It reads each dependency's requirement where a `mix.exs`'s `deps` list spells it as a string
+literal: one exact version, `== 1.2.3` or a bare `"1.2.3"`, holds the dependency as
 `pinned`, and any other requirement keeps its target inside it, `~> 1.1.0` within 1.1. The relock
 never edits `mix.exs`, so `--rewrite` does not lift such a requirement; loosen it yourself.
 A transitive another package pins exactly is held by that package, and moves when the same batch

@@ -13,7 +13,7 @@ use cooldown_adapter_util::{
 };
 use cooldown_core::{
     ApplyAttempt, ApplyObserver, ApplyReport, CandidateScope, Capabilities, Change, CoreError,
-    DepScope, Dependency, FetchContext, GraphHoldEdge, GraphHoldKind, LockVerifyReport,
+    DepScope, Dependency, FetchContext, GraphHoldEdge, GraphHoldKind, LockVerifyReport, MemberRef,
     NativePolicyLayer, PackageId, PackageRegistry, Plan, PreparedMutation, Project, ProjectMarker,
     ProjectMutationFile, ProjectMutationJournal, ProjectMutationState, RawRelease, Release,
     ReleaseFetcher, ReleaseOrder, ReleaseQuality, ResolveInputs, Result, ToolId, ToolRead,
@@ -661,8 +661,18 @@ impl ToolRead for HexTool {
 
     async fn dependencies(&self, project: &Project, scope: DepScope) -> Result<Vec<Dependency>> {
         let content = std::fs::read_to_string(project.root.join("mix.lock"))?;
-        let manifest = std::fs::read_to_string(&project.manifest).unwrap_or_default();
-        let requirements = lock::direct_requirements(&manifest);
+        let declarers = declarers(project)?;
+        // Each app with every member that declares it, and what each declaration says.
+        let mut requirements: BTreeMap<String, Vec<(&MemberRef, lock::Declared)>> = BTreeMap::new();
+        for (member, manifest) in &declarers {
+            for (app, declared) in lock::direct_requirements(manifest) {
+                requirements
+                    .entry(app)
+                    .or_default()
+                    .push((member, declared));
+            }
+        }
+        let umbrella = declarers.len() > 1;
         let edges = lock::lock_edges(&content);
 
         let mut deps = Vec::new();
@@ -674,16 +684,18 @@ impl ToolRead for HexTool {
             let Some(pin) = entry.filter(HexPin::is_hexpm) else {
                 continue;
             };
-            let declaration = requirements.get(&app);
-            let is_direct = declaration.is_some();
+            let declarations = requirements.get(&app).map_or(&[][..], Vec::as_slice);
+            let is_direct = !declarations.is_empty();
             if scope == DepScope::Direct && !is_direct {
                 continue;
             }
-            let declared = DeclaredConstraint::of(
-                declaration.and_then(|declared| declared.requirement.clone()),
+            let declared = DeclaredConstraint::of_all(
+                declarations
+                    .iter()
+                    .map(|(_, declared)| declared.requirement.clone()),
                 &pin.version,
             );
-            let overridden = declaration.is_some_and(|declared| declared.overrides);
+            let overridden = declarations.iter().any(|(_, declared)| declared.overrides);
             // A requirer that pins this dep exactly at its locked version caps it there, even an
             // entry nothing requires any more, which Mix keeps until `mix deps.unlock --unused`:
             // the lock cannot tell it apart from one a path dependency or an umbrella member
@@ -720,7 +732,15 @@ impl ToolRead for HexTool {
                 graph_floor: None,
                 graph_ceiling: (!hold_edges.is_empty()).then(|| Version::new(pin.version.clone())),
                 declared_bound: declared.bound,
-                members: Vec::new(),
+                // A plain project is its own one member, which reports leave unnamed.
+                members: if umbrella {
+                    declarations
+                        .iter()
+                        .map(|(member, _)| (*member).clone())
+                        .collect()
+                } else {
+                    Vec::new()
+                },
                 pinned: declared.pinned,
                 hold_edges,
             });
@@ -737,6 +757,53 @@ impl ToolRead for HexTool {
     }
 }
 
+/// Every member of `project` that declares dependencies, with its `mix.exs`: the root, and for
+/// an umbrella each app under `apps/`, named by the app it defines, or else by its directory.
+fn declarers(project: &Project) -> Result<Vec<(MemberRef, String)>> {
+    let read = |path: &Utf8Path| std::fs::read_to_string(path).unwrap_or_default();
+    let root_name = project.root.file_name().unwrap_or(".").to_owned();
+    let root_manifest = read(&project.manifest);
+    let mut declarers = vec![(
+        MemberRef {
+            name: app_name(&root_manifest).unwrap_or(root_name),
+            path: ".".to_owned(),
+        },
+        root_manifest,
+    )];
+    let apps = project.root.join("apps");
+    if apps.is_dir() {
+        let mut members = Vec::new();
+        for entry in apps.read_dir_utf8()? {
+            let dir = entry?.file_name().to_owned();
+            let manifest = apps.join(&dir).join("mix.exs");
+            if manifest.is_file() {
+                let manifest = read(&manifest);
+                let name = app_name(&manifest).unwrap_or_else(|| dir.clone());
+                members.push((
+                    MemberRef {
+                        name,
+                        path: format!("apps/{dir}"),
+                    },
+                    manifest,
+                ));
+            }
+        }
+        members.sort_by(|(a, _), (b, _)| a.path.cmp(&b.path));
+        declarers.extend(members);
+    }
+    Ok(declarers)
+}
+
+/// The app a `mix.exs` defines, from its `app: :name` entry.
+fn app_name(manifest: &str) -> Option<String> {
+    let (_, rest) = manifest.split_once("app: :")?;
+    let name: String = rest
+        .chars()
+        .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
+        .collect();
+    (!name.is_empty()).then_some(name)
+}
+
 /// What a dependency's `mix.exs` requirement says to planning.
 struct DeclaredConstraint {
     /// The requirement is exactly the locked version.
@@ -746,6 +813,25 @@ struct DeclaredConstraint {
 }
 
 impl DeclaredConstraint {
+    /// The constraint the `requirements` of every declaration of one dependency put on it: a pin
+    /// when any declaration pins `locked`, since Mix needs them all to agree, and else a bound
+    /// only when every declaration states the same one.
+    fn of_all(requirements: impl Iterator<Item = Option<String>>, locked: &str) -> Self {
+        let constraints: Vec<DeclaredConstraint> = requirements
+            .map(|requirement| DeclaredConstraint::of(requirement, locked))
+            .collect();
+        let pinned = constraints.iter().any(|constraint| constraint.pinned);
+        let bound = match constraints.split_first() {
+            Some((first, rest))
+                if !pinned && rest.iter().all(|other| other.bound == first.bound) =>
+            {
+                first.bound.clone()
+            }
+            _ => None,
+        };
+        DeclaredConstraint { pinned, bound }
+    }
+
     /// The constraint `requirement` puts on a dependency locked at `locked`: none when it is
     /// absent or unreadable, a pin when it names exactly `locked`, and otherwise a bound on every
     /// target, so planning stays inside it in either direction.
@@ -986,6 +1072,91 @@ mod tests {
         let names: Vec<&str> = direct.iter().map(|dep| dep.package.name.as_str()).collect();
         assert_eq!(names, ["jason"]);
         assert_eq!(graph.len(), 2);
+        Ok(())
+    }
+
+    /// In an umbrella, a dependency only a member app declares is direct and attributed to that
+    /// member, and the members' requirements combine: a pin in any holds, and a bound applies only
+    /// when every declaration states it.
+    #[tokio::test]
+    async fn an_umbrella_member_declares_its_own_direct_dependencies() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let root = Utf8PathBuf::from_path_buf(dir.path().to_path_buf())
+            .map_err(|path| CoreError::PathEncoding(path.display().to_string()))?;
+        std::fs::write(
+            root.join("mix.lock"),
+            mix_lock(&[
+                entry("jason", "jason", "1.4.0", "hexpm"),
+                entry("plug", "plug", "1.14.0", "hexpm"),
+                entry("mime", "mime", "2.0.0", "hexpm"),
+                entry("telemetry", "telemetry", "1.2.0", "hexpm"),
+            ]),
+        )?;
+        std::fs::write(
+            root.join("mix.exs"),
+            indoc! {r#"
+                defmodule Umbrella.MixProject do
+                  use Mix.Project
+                  def project do
+                    [apps_path: "apps", deps: deps()]
+                  end
+                  defp deps do
+                    []
+                  end
+                end
+            "#},
+        )?;
+        let member = |dir: &str, app: &str, deps: &str| -> Result<()> {
+            std::fs::create_dir_all(root.join("apps").join(dir))?;
+            std::fs::write(
+                root.join("apps").join(dir).join("mix.exs"),
+                formatdoc! {"
+                    defmodule M.MixProject do
+                      use Mix.Project
+                      def project do
+                        [app: :{app}, deps: deps()]
+                      end
+                      defp deps do
+                        [{deps}]
+                      end
+                    end
+                "},
+            )?;
+            Ok(())
+        };
+        member(
+            "web",
+            "web_app",
+            r#"{:jason, "~> 1.4"}, {:plug, "~> 1.14.0"}, {:telemetry, "~> 1.0"}"#,
+        )?;
+        member(
+            "core",
+            "core",
+            r#"{:plug, "1.14.0"}, {:telemetry, "~> 1.2"}"#,
+        )?;
+        let (_cache, tool) = tool()?;
+
+        let direct = tool.dependencies(&project(&root), DepScope::Direct).await?;
+
+        let dep = |name: &str| direct.iter().find(|dep| dep.package.name == name);
+        let names: Vec<&str> = direct.iter().map(|dep| dep.package.name.as_str()).collect();
+        assert_eq!(names, ["jason", "plug", "telemetry"]);
+        let jason = dep("jason").expect("jason");
+        assert_eq!(
+            jason.members,
+            [MemberRef {
+                name: "web_app".to_owned(),
+                path: "apps/web".to_owned(),
+            }]
+        );
+        assert_eq!(jason.declared_bound.as_deref(), Some("~> 1.4"));
+        let plug = dep("plug").expect("plug");
+        assert!(plug.pinned);
+        assert_eq!(plug.members.len(), 2);
+        assert_eq!(
+            dep("telemetry").and_then(|dep| dep.declared_bound.clone()),
+            None
+        );
         Ok(())
     }
 
