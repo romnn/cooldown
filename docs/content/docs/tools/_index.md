@@ -332,6 +332,13 @@ of date is stale, which `--allow-stale-lock` waives. The lock is `lock_unknown` 
 `.swiftpm/config`, a pin is not a versioned GitHub release, a pin is one the package no longer
 reaches, or Swift fails any other way.
 
+Deno's `check` proves `deno.lock` current with `deno install --lockfile-only --frozen`, run in
+place with its cache and temporary files in a scratch directory, so the project stays as it was.
+It resolves against npm and JSR, so under `--offline` the lock is `lock_unknown`, as it is for a
+project that vendors its dependencies, which Deno would write into `vendor/`. A lock Deno refuses
+as out of date is stale, which `--allow-stale-lock` waives; any other failure leaves it
+`lock_unknown`.
+
 ### Which binary runs
 
 cooldown runs each package manager as the program its name finds on `PATH`.

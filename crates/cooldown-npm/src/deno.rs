@@ -8,19 +8,19 @@
 
 use crate::jsr::{JSR, JsrRegistry};
 use crate::lock::{NameVersion, split_name_version};
-use crate::nodecmd::NodeCmd;
+use crate::nodecmd::{EnvOverride, NodeCmd};
 use crate::registry::{NPM, NpmRegistry};
 use crate::tool::{build_releases, classify_quality};
 use crate::version;
 use async_trait::async_trait;
 use camino::{Utf8Path, Utf8PathBuf};
-use cooldown_adapter_util::verify_current_unknown;
+use cooldown_adapter_util::{canonical_path, outside_project};
 use cooldown_core::{
-    ApplyReport, CandidateScope, Capabilities, Change, DepScope, Dependency, FetchContext,
-    LockVerifyReport, NativePolicyLayer, PackageId, PackageRegistry, Plan, PreparedMutation,
-    Project, ProjectMarker, ProjectMutationFile, ProjectMutationJournal, Release, ReleaseFetcher,
-    ReleaseOrder, Result, SkipReason, Skipped, ToolId, ToolRead, ToolWrite, UpdateKind,
-    VerifyReport, Version,
+    ApplyReport, CandidateScope, Capabilities, Change, CoreError, DepScope, Dependency,
+    FetchContext, LockStatus, LockVerifyReport, NativePolicyLayer, PackageId, PackageRegistry,
+    Plan, PreparedMutation, Project, ProjectMarker, ProjectMutationFile, ProjectMutationJournal,
+    Release, ReleaseFetcher, ReleaseOrder, Result, SkipReason, Skipped, ToolId, ToolRead,
+    ToolWrite, UpdateKind, VerifyReport, Version, failure_detail,
 };
 use cooldown_registry::SharedHttp;
 use std::collections::hash_map::Entry;
@@ -311,6 +311,20 @@ fn pin_import(root: &Utf8Path, scheme: &str, name: &str, target: &str) -> Result
     Ok(())
 }
 
+/// Whether the root configuration at `root` turns vendoring on, or might: a `deno.jsonc` with
+/// comments that names `vendor` counts as vendoring, since cooldown cannot read its value.
+fn vendors(root: &Utf8Path) -> bool {
+    ["deno.json", "deno.jsonc"].iter().any(|manifest| {
+        let Ok(content) = std::fs::read_to_string(root.join(manifest)) else {
+            return false;
+        };
+        match serde_json::from_str::<serde_json::Value>(&content) {
+            Ok(config) => config.get("vendor").and_then(serde_json::Value::as_bool) == Some(true),
+            Err(_) => content.contains("\"vendor\""),
+        }
+    })
+}
+
 /// Every `deno.json`/`deno.jsonc` manifest path (relative to the project root) that could declare an
 /// import: the root's, plus each workspace member's. deno lists member directories in the root
 /// manifest's `workspace` array, and a member declares its own imports in its own manifest — so a
@@ -488,8 +502,80 @@ impl ToolRead for DenoTool {
         Ok(None)
     }
 
-    async fn verify_lock_current(&self, _project: &Project) -> Result<LockVerifyReport> {
-        Ok(verify_current_unknown("deno.lock"))
+    /// Deno proves its lock with `install --lockfile-only --frozen`, which fails rather than
+    /// rewrite a `deno.lock` the configuration outgrew, run on the project in place with its cache
+    /// and temporary files in a scratch directory, so the project is never written.
+    async fn verify_lock_current(&self, project: &Project) -> Result<LockVerifyReport> {
+        let unknown = |reason: String| LockVerifyReport {
+            status: LockStatus::Unknown,
+            detail: format!("deno.lock currency cannot be verified: {reason}"),
+        };
+        let root = canonical_path(&project.root)?;
+        let lock_path = root.join("deno.lock");
+        let lock = std::fs::read(&lock_path)
+            .map_err(|err| CoreError::LockUnreadable(format!("{lock_path}: {err}")))?;
+        // The check resolves into a cache of its own, which starts empty.
+        if self.npm.offline() {
+            return Ok(unknown(
+                "Deno checks the lock against its registries, which `--offline` rules out"
+                    .to_owned(),
+            ));
+        }
+        // Deno writes the remote modules of a vendoring project into its `vendor/` directory.
+        if vendors(&root) {
+            return Ok(unknown(
+                "the project vendors its dependencies, which Deno would write into it".to_owned(),
+            ));
+        }
+        let temp = Utf8PathBuf::from_path_buf(std::env::temp_dir()).map_err(|path| {
+            CoreError::PathEncoding(format!("{} is not valid UTF-8", path.display()))
+        })?;
+        let Some(temp) = outside_project(&root, &temp) else {
+            return Ok(unknown(format!(
+                "the temporary directory {temp} leads into the project"
+            )));
+        };
+        let scratch = tempfile::tempdir_in(&temp)?;
+        let scratch_path = scratch.path();
+        let overrides = [
+            ("DENO_DIR", scratch_path.join("deno").into_os_string()),
+            ("TMPDIR", scratch_path.into()),
+            ("TMP", scratch_path.into()),
+            ("TEMP", scratch_path.into()),
+            ("NO_COLOR", "1".into()),
+        ]
+        .map(|(name, value)| EnvOverride { name, value });
+        let args = ["install", "--lockfile-only", "--frozen"].map(String::from);
+        let output = self.cmd.output_overriding(&root, &args, &overrides).await?;
+        // cooldown evaluates, or waives, the lock it reads after this, which must be the one Deno
+        // judged.
+        let judged = |report: LockVerifyReport| {
+            if std::fs::read(&lock_path).ok().as_ref() == Some(&lock) {
+                report
+            } else {
+                unknown("deno.lock changed while Deno checked it".to_owned())
+            }
+        };
+        if output.status.success() {
+            return Ok(judged(LockVerifyReport {
+                status: LockStatus::Current,
+                detail: "deno.lock is current".to_owned(),
+            }));
+        }
+        let stale = String::from_utf8_lossy(&output.stderr)
+            .lines()
+            .any(|line| line.starts_with("error: The lockfile is out of date."));
+        if output.status.code() == Some(1) && stale {
+            return Ok(judged(LockVerifyReport {
+                status: LockStatus::Stale,
+                detail: format!(
+                    "deno.lock is stale in {}: Deno refuses it as out of date",
+                    project.root
+                ),
+            }));
+        }
+        // Any other end, such as a registry out of reach, leaves the lock unjudged.
+        Ok(unknown(failure_detail(&output)))
     }
 }
 
