@@ -1,4 +1,4 @@
-# 5. One adapter crate per ecosystem, with typed errors in every library crate
+# 5. Adapter crates per ecosystem, with a typed error contract
 
 **Status:** accepted · **Date:** 2026-11-29
 
@@ -11,16 +11,20 @@ each lead to a different outcome.
 
 ## Decision
 
-**Each ecosystem has its own adapter crate** (`cooldown-cargo`, `cooldown-go`, `cooldown-uv`,
-`cooldown-pip`, `cooldown-npm`, `cooldown-rubygems`, `cooldown-hex`, `cooldown-maven`,
-`cooldown-swift`, `cooldown-conda`). One crate holds the tools that share an ecosystem's registry
-and version model: npm, pnpm, Yarn, Bun, and Deno live in `cooldown-npm`, and pip and Poetry in
-`cooldown-pip`. Each adapter implements the ports `cooldown-core` defines, and the evaluator never
-depends on an adapter.
+**Adapters live in crates that group related tools** (`cooldown-cargo`, `cooldown-go`,
+`cooldown-uv`, `cooldown-pip`, `cooldown-npm`, `cooldown-rubygems`, `cooldown-hex`,
+`cooldown-maven`, `cooldown-swift`, `cooldown-conda`). npm, pnpm, Yarn, Bun, and Deno live in
+`cooldown-npm`; Maven and Gradle in `cooldown-maven`; conda and pixi in `cooldown-conda`. uv has a
+crate of its own, and pip and Poetry share `cooldown-pip`, reusing uv's PyPI client and version
+model. Each adapter implements the ports `cooldown-core` defines, and the evaluator never depends
+on an adapter.
 
-**Every library crate returns the `thiserror`-derived `CoreError`.** Its variants are the cases
-callers act on. `color-eyre` formats errors for the person at the terminal in the `cooldown`
-binary alone, and no crate uses `anyhow`. Non-test code does not `unwrap`, `expect`, or `panic!`.
+**The ports and the shared application error contract use the `thiserror`-derived `CoreError`.**
+Its variants are the cases callers act on. A library function outside that contract may return a
+more specific error, such as a JSON or durable-write error, and `CoreError::Transient` may carry an
+opaque cause. `color-eyre` reports errors to the person at the terminal in the `cooldown` binary
+alone; library crates use it only in tests. No crate uses `anyhow`, and non-test code does not
+`unwrap`, `expect`, or `panic!`.
 
 ## Consequences
 
@@ -32,9 +36,9 @@ binary alone, and no crate uses `anyhow`. Non-test code does not `unwrap`, `expe
 
 ## Alternatives rejected
 
-- **`anyhow` in the library crates.** Convenient, but callers could no longer tell a stale lock
-  from a network failure without parsing messages.
-- **One crate for every adapter.** It would couple ecosystems that share nothing, and make every
+- **`anyhow` in the library crates.** Convenient, but it removes the error type from every
+  signature, so a caller would have to know which concrete errors to downcast to.
+- **Put all adapters in a single crate.** It would couple ecosystems that share nothing, and make every
   build and test of one adapter compile all of them.
 
 ## References

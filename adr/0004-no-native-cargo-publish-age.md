@@ -17,21 +17,29 @@ a later step, so a correct stepwise plan can become unresolvable halfway.
 ## Decision
 
 **cooldown imports Cargo's crates.io publish age as a native policy layer** and evaluates it in its
-own evaluator with every other policy, so the project's setting is honored.
+own evaluator with every other policy. It is the lowest-priority window: cooldown metadata in
+`Cargo.toml`, `cooldown.toml`, and the command line override it. A project that sets
+`resolver.incompatible-publish-age = "allow"` turns Cargo's enforcement off, and cooldown then
+imports no age.
 
-**cooldown keeps that age out of the Cargo commands it runs itself.** They run without the native
-cutoff, so the executor can move versions in and out of the lock while it lands a plan. Only the crates.io age is lifted, since
-cooldown classifies crates.io releases alone; the global age keeps guarding every other registry
-untouched.
+**cooldown keeps that age out of the Cargo commands it runs itself.** When Cargo would enforce a
+positive crates.io age, cooldown runs its Cargo commands with
+`--config 'registries.crates-io.min-publish-age="0"'`, so the executor can move versions in and
+out of the lock while it lands a plan. `COOLDOWN_CARGO_MIN_PUBLISH_AGE` sets the age those
+commands pass to Cargo instead, outside cooldown's policy evaluation. Only the crates.io age is
+lifted, since cooldown classifies crates.io releases alone; every other registry keeps its Cargo
+settings.
 
 ## Consequences
 
-- A project's Cargo publish age constrains what cooldown adopts, the same as a `cooldown.toml`
-  window, without breaking the executor.
-- A `cargo` command the user runs keeps enforcing the age natively. cooldown's results respect it
-  too, because the evaluator applied it.
-- An age set in a config file that a Cargo config `include` pulls in is missed. Staging refuses an
-  `include` before any mutation, so the only effect is a policy import that misses that age.
+- A project's Cargo publish age constrains what cooldown adopts, as a window a `cooldown.toml` can
+  override, without breaking the executor. cooldown can therefore land a release a bare `cargo`
+  refuses, when a higher-priority window admits it.
+- A `cargo` command the user runs keeps enforcing the age natively, and Cargo exempts the versions
+  already in the lock.
+- The policy reader does not follow a Cargo config `include`, so it misses an age set in an
+  included file. Dependency enumeration, lock verification, and staging refuse a config with an
+  `include`, so such a project fails those operations rather than run with a missed age.
 
 ## Alternatives rejected
 
