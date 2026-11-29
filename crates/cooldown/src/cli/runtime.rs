@@ -134,23 +134,28 @@ fn record_invocation(command: &Command, paths: InvocationPaths<'_>) {
         let arguments: Vec<String> = std::env::args_os()
             .map(|argument| argument.to_string_lossy().into_owned())
             .collect();
+        let settings: Vec<_> = std::env::vars_os()
+            .filter(|(name, _)| name.to_string_lossy().starts_with("COOLDOWN_"))
+            .map(|(name, value)| {
+                cooldown_core::trace::AmbientVariable::new(name.to_string_lossy(), Some(&value))
+            })
+            .collect();
         let environment: Vec<_> = std::env::vars_os()
             .filter_map(|(name, value)| {
                 let name = name.to_string_lossy();
-                (name.starts_with("COOLDOWN_")
-                    || matches!(
-                        name.as_ref(),
-                        "PATH"
-                            | "HOME"
-                            | "USERPROFILE"
-                            | "TMPDIR"
-                            | "TEMP"
-                            | "TMP"
-                            | "XDG_CONFIG_HOME"
-                            | "XDG_CACHE_HOME"
-                            | "APPDATA"
-                            | "LOCALAPPDATA"
-                    ))
+                (matches!(
+                    name.as_ref(),
+                    "PATH"
+                        | "HOME"
+                        | "USERPROFILE"
+                        | "TMPDIR"
+                        | "TEMP"
+                        | "TMP"
+                        | "XDG_CONFIG_HOME"
+                        | "XDG_CACHE_HOME"
+                        | "APPDATA"
+                        | "LOCALAPPDATA"
+                ))
                 .then(|| cooldown_core::trace::EnvironmentOverride {
                     name: name.into_owned(),
                     value: Some(value.to_string_lossy().into_owned()),
@@ -160,6 +165,7 @@ fn record_invocation(command: &Command, paths: InvocationPaths<'_>) {
         cooldown_core::trace::Event::Invocation {
             arguments: &arguments,
             environment: &environment,
+            settings: &settings,
             selected_directory: &paths.selected.to_string_lossy(),
         }
         .emit();

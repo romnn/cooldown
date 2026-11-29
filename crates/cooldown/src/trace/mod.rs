@@ -27,7 +27,7 @@ use std::time::Instant;
 /// Version 6 records an input that may hold credentials, of the `credentials` role, as an
 /// `artifact_summary`.
 /// Version 7 records an evidence snapshot's ambient variables by length and digest alone.
-const SCHEMA_VERSION: u32 = 7;
+const SCHEMA_VERSION: u32 = 8;
 /// The oldest schema whose files this producer still recognizes as its own, so pruning keeps
 /// removing traces written before the current version.
 const OLDEST_OWNED_SCHEMA_VERSION: u32 = 1;
@@ -221,6 +221,7 @@ impl Recorder {
             spans,
         };
         let written = serde_json::to_vec(&record)
+            .map(|line| without_userinfo(&line))
             .map_err(|err| err.to_string())
             .and_then(|mut line| {
                 line.push(b'\n');
@@ -315,10 +316,52 @@ fn has_trace_extension(path: &Path) -> bool {
         })
 }
 
+/// `line` with the user information of every URL in it, such as the `user:token` of
+/// `https://user:token@proxy.corp/`, replaced by `***`.
+///
+/// A recorded URL, a cache key built from one, or a tool's output can carry a credential its
+/// configuration put there, so no record keeps one.
+fn without_userinfo(line: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(line.len());
+    let mut rest = line;
+    while let Some(at) = rest.windows(3).position(|window| window == b"://") {
+        let (head, tail) = rest.split_at(at + 3);
+        out.extend_from_slice(head);
+        // The authority ends at the first `/`, `?` or `#`, and a JSON string at its quote.
+        let authority = tail
+            .iter()
+            .position(|byte| b"/?#\"\\ \t\r\n".contains(byte))
+            .unwrap_or(tail.len());
+        let (host, after) = tail.split_at(authority);
+        match host.iter().rposition(|byte| *byte == b'@') {
+            Some(userinfo) if userinfo > 0 => {
+                out.extend_from_slice(b"***");
+                out.extend_from_slice(host.split_at(userinfo).1);
+                rest = after;
+            }
+            _ => rest = tail,
+        }
+    }
+    out.extend_from_slice(rest);
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use color_eyre::eyre;
+
+    /// The user information of every URL in a record is replaced, wherever the URL sits, and
+    /// a URL without any, or an `@` past the authority, is kept.
+    #[test]
+    fn recorded_urls_keep_no_user_information() {
+        let line = br#"{"url":"https://user:token@proxy.corp/mod/@v/list","key":"https://tok@registry.example/pkg","note":"see https://example.com/a@b and git@github.com:x/y"}"#;
+        let expected = br#"{"url":"https://***@proxy.corp/mod/@v/list","key":"https://***@registry.example/pkg","note":"see https://example.com/a@b and git@github.com:x/y"}"#;
+        assert_eq!(
+            String::from_utf8_lossy(&super::without_userinfo(line)),
+            String::from_utf8_lossy(expected)
+        );
+    }
 
     /// Every record of a trace that ended cleanly.
     fn read(path: &Path) -> eyre::Result<Vec<Value>> {
