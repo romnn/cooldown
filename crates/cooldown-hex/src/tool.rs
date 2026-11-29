@@ -1100,14 +1100,20 @@ mod tests {
         assert!(!direct[1].pinned);
         assert_eq!(direct[1].declared_bound.as_deref(), Some("~> 1.14"));
 
-        // A computed list still tells a sibling app from a Hex declaration.
+        // A computed list still tells a sibling app from a Hex declaration, and one Hex declaration
+        // among local ones keeps its app direct.
         std::fs::write(
             root.join("apps/core/mix.exs"),
-            "defp deps do\n  [{:shared, in_umbrella: true}] ++ test_deps()\nend\n",
+            indoc! {r#"
+                defp deps do
+                  [{:shared, in_umbrella: true}] ++
+                    if hex?(), do: [{:other, "~> 0.1"}], else: [{:other, path: "../other"}]
+                end
+            "#},
         )?;
         let direct = tool.dependencies(&project(&root), DepScope::Direct).await?;
         let names: Vec<&str> = direct.iter().map(|dep| dep.package.name.as_str()).collect();
-        assert_eq!(names, ["jason", "plug"]);
+        assert_eq!(names, ["jason", "other", "plug"]);
         Ok(())
     }
 

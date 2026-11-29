@@ -219,7 +219,14 @@ pub(crate) fn direct_requirements(manifest: &str) -> HashMap<String, Declared> {
     // The function's body follows its `deps do` line.
     let body = code.split_once('\n').map_or("", |(_, body)| body).trim();
     let Some(list) = whole_list(body) else {
-        return names.into_iter().collect();
+        let mut out: HashMap<String, Declared> = HashMap::new();
+        for (name, declared) in names {
+            // An app is local only when no declaration of it names Hex.
+            out.entry(name)
+                .and_modify(|seen| seen.local &= declared.local)
+                .or_insert(declared);
+        }
+        return out;
     };
     let mut out: HashMap<String, Declared> = HashMap::new();
     for declaration in list {
@@ -240,7 +247,10 @@ pub(crate) fn direct_requirements(manifest: &str) -> HashMap<String, Declared> {
             local: is_local(&parts),
         };
         out.entry(app.to_owned())
-            .and_modify(|seen| seen.requirement = None)
+            .and_modify(|seen| {
+                seen.requirement = None;
+                seen.local &= declared.local;
+            })
             .or_insert(declared);
     }
     for (name, declared) in names {
