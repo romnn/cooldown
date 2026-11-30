@@ -198,7 +198,7 @@ impl WidenFixture {
         rejections: &mut PinRejections,
         stats: &mut WholeGraphStats,
     ) -> Result<Option<WidenEvidence>> {
-        let expected = ExpectedState::prepared(&self.project, journal)?;
+        let mut owned = journal.state_for(journal)?;
         let candidates: Vec<_> = self.changes.iter().collect();
         self.tool
             .joint_widen_probe(
@@ -210,12 +210,12 @@ impl WidenFixture {
                     protected: &[],
                     followers: &[],
                     journal,
-                    expected: &expected,
                     observer: None,
                 },
                 culprit_drop,
                 rejections,
                 stats,
+                &mut owned,
             )
             .await
     }
@@ -757,7 +757,7 @@ async fn protected_member_reach_cannot_be_replaced_by_a_disconnected_target_copy
     let original_manifest = std::fs::read(&fixture.project.manifest)?;
     let original_lock = std::fs::read(fixture.project.root.join("Cargo.lock"))?;
     let journal = fixture.journal().await?;
-    let expected = ExpectedState::prepared(&fixture.project, &journal)?;
+    let mut owned = journal.state_for(&journal)?;
     let candidates = [fixture.changes.last().expect("candidate change")];
     let protected = [&protected];
     let mut stats = WholeGraphStats::default();
@@ -773,12 +773,12 @@ async fn protected_member_reach_cannot_be_replaced_by_a_disconnected_target_copy
                     protected: &protected,
                     followers: &[],
                     journal: &journal,
-                    expected: &expected,
                     observer: None
                 },
                 CulpritDrop::First,
                 &mut PinRejections::new(),
-                &mut stats
+                &mut stats,
+                &mut owned
             )
             .await?
             .is_none()
@@ -885,7 +885,7 @@ async fn rejected_metadata_restores_removed_and_renamed_follower_entries_and_loc
         path: "hack".to_owned(),
     }];
     let journal = fixture.checkpoint(&followers)?;
-    let expected = ExpectedState::prepared(&fixture.project, &journal)?;
+    let mut owned = journal.state_for(&journal)?;
     let mut stats = WholeGraphStats::default();
     assert!(
         fixture
@@ -899,12 +899,12 @@ async fn rejected_metadata_restores_removed_and_renamed_follower_entries_and_loc
                     protected: &[],
                     followers: &followers,
                     journal: &journal,
-                    expected: &expected,
                     observer: None
                 },
                 CulpritDrop::First,
                 &mut PinRejections::new(),
-                &mut stats
+                &mut stats,
+                &mut owned
             )
             .await?
             .is_none()
@@ -1150,52 +1150,45 @@ async fn a_manifest_created_while_cargo_runs_stops_the_probe_and_is_kept() -> ey
     Ok(())
 }
 
+/// A manifest write that fails midway through an apply's widen leaves the apply's state
+/// expecting exactly the writes that landed, so the rollback against the state the apply hands
+/// back restores the widen that did land.
 #[tokio::test]
-async fn checked_write_failure_after_an_author_edit_is_restored_by_the_outer_journal()
+async fn a_write_failure_midway_through_an_apply_is_rolled_back_with_the_state_it_returns()
 -> eyre::Result<()> {
-    let fixture = WidenFixture::new(1, "cp landed.lock Cargo.lock")?;
-    std::fs::create_dir(fixture.project.root.join("hack"))?;
-    let follower_path = fixture.project.root.join("hack/Cargo.toml");
-    let follower_original = indoc! {r#"
-        [package]
-        name = "hack"
-        [dependencies]
-        pkg000 = "=1.0.0"
-    "#};
-    std::fs::write(&follower_path, follower_original)?;
-    let original_manifest = std::fs::read(&fixture.project.manifest)?;
-    let journal = fixture.journal().await?;
-    let followers = [MemberRef {
-        name: "hack".to_owned(),
-        path: "hack".to_owned(),
-    }];
-    let checks = std::cell::Cell::new(0);
-    let mut write = manifest::write_to(&fixture.project.root);
-    let err = widen_and_follow(
-        &fixture.project.root,
-        fixture.changes.first().expect("candidate"),
-        &followers,
-        RewriteMode::Auto,
-        |path, text| {
-            checks.set(checks.get() + 1);
-            if checks.get() == 2 {
-                Err(CoreError::from(std::io::Error::other(
-                    "injected filesystem failure",
-                )))
-            } else {
-                write(path, text)
-            }
-        },
-    )
-    .err()
-    .ok_or_else(|| eyre::eyre!("second checked write must fail"))?;
-    assert!(matches!(err, CoreError::Filesystem(_)), "{err:?}");
-    assert_eq!(checks.get(), 2);
-    assert_ne!(std::fs::read(&fixture.project.manifest)?, original_manifest);
-    assert_eq!(std::fs::read_to_string(&follower_path)?, follower_original);
+    let mut fixture = WidenFixture::new(2, "cp landed.lock Cargo.lock")?;
+    fixture.add_held_members(0)?;
+    let first = fixture.project.root.join("pkg000/Cargo.toml");
+    let second = fixture.project.root.join("pkg001");
+    let first_original = std::fs::read(&first)?;
+    let second_original = std::fs::read(second.join("Cargo.toml"))?;
+    // Every requirement is widened before any pin, so the first member's widen lands and the
+    // second's directory cannot take the replacement of its manifest.
+    let plan = Plan {
+        changes: fixture.changes.clone(),
+        rewrite: RewriteMode::Always,
+        ..Plan::default()
+    };
+    std::fs::set_permissions(&second, std::fs::Permissions::from_mode(0o555))?;
+    let applied = apply_attempt(&fixture.tool, &fixture.project, &plan, &Unobserved).await;
+    std::fs::set_permissions(&second, std::fs::Permissions::from_mode(0o755))?;
+    let applied = applied?;
+
+    // The failure ends the apply before Cargo runs, with the first widen on disk.
+    assert!(
+        matches!(applied.report, Err(CoreError::Filesystem(_))),
+        "{:?}",
+        applied.report
+    );
+    assert_ne!(std::fs::read(&first)?, first_original);
     assert_eq!(fixture.invocations()?, [] as [String; 0]);
-    journal.restore()?;
-    assert_eq!(std::fs::read(&fixture.project.manifest)?, original_manifest);
+    // The state handed back expects that widen, so the rollback restores it.
+    applied
+        .mutation
+        .journal()
+        .restore_if_unchanged(&applied.postimage)?;
+    assert_eq!(std::fs::read(&first)?, first_original);
+    assert_eq!(std::fs::read(second.join("Cargo.toml"))?, second_original);
     Ok(())
 }
 
@@ -1470,7 +1463,7 @@ async fn rejected_singleton_restores_bytes_permissions_and_absent_member_manifes
     let original_manifest = std::fs::read(&fixture.project.manifest)?;
     let original_lock = std::fs::read(&lock)?;
     let journal = fixture.journal().await?;
-    let expected = ExpectedState::prepared(&fixture.project, &journal)?;
+    let mut owned = journal.state_for(&journal)?;
     let planned = fixture
         .changes
         .first()
@@ -1486,12 +1479,12 @@ async fn rejected_singleton_restores_bytes_permissions_and_absent_member_manifes
                 protected: &[],
                 followers: &[],
                 journal: &journal,
-                expected: &expected,
                 observer: None,
             },
             planned,
             &mut PinRejections::new(),
             &mut MemoStats::default(),
+            &mut owned,
         )
         .await?;
     assert!(matches!(result, TentativeWiden::Rejected));
@@ -1564,7 +1557,7 @@ async fn protected_displacement_does_not_memoize_a_candidate_only_widen_rejectio
     let original_manifest = std::fs::read_to_string(&fixture.project.manifest)?;
     let original_lock = std::fs::read_to_string(fixture.project.root.join("Cargo.lock"))?;
     let journal = fixture.journal().await?;
-    let expected = ExpectedState::prepared(&fixture.project, &journal)?;
+    let mut owned = journal.state_for(&journal)?;
     let protected = fixture
         .changes
         .first()
@@ -1586,12 +1579,12 @@ async fn protected_displacement_does_not_memoize_a_candidate_only_widen_rejectio
                 protected: &[protected],
                 followers: &[],
                 journal: &journal,
-                expected: &expected,
                 observer: None,
             },
             candidate,
             &mut rejections,
             &mut stats,
+            &mut owned,
         )
         .await?;
     assert!(matches!(first, TentativeWiden::Rejected));
@@ -1618,12 +1611,12 @@ async fn protected_displacement_does_not_memoize_a_candidate_only_widen_rejectio
                 protected: &[],
                 followers: &[],
                 journal: &journal,
-                expected: &expected,
                 observer: None,
             },
             candidate,
             &mut rejections,
             &mut stats,
+            &mut owned,
         )
         .await?;
     match second {
@@ -1663,7 +1656,7 @@ async fn transitive_widen_memo_does_not_skip_a_later_member_metadata_mode() -> e
         lock_with_selected_targets(&fixture.changes, &["pkg000"]),
     )?;
     let journal = fixture.journal().await?;
-    let expected = ExpectedState::prepared(&fixture.project, &journal)?;
+    let mut owned = journal.state_for(&journal)?;
     let original_manifest = std::fs::read(&fixture.project.manifest)?;
     let original_lock = std::fs::read(fixture.project.root.join("Cargo.lock"))?;
     let candidate = fixture
@@ -1695,12 +1688,12 @@ async fn transitive_widen_memo_does_not_skip_a_later_member_metadata_mode() -> e
                     protected,
                     followers: &[],
                     journal: &journal,
-                    expected: &expected,
                     observer: None,
                 },
                 candidate,
                 &mut PinRejections::new(),
                 &mut stats,
+                &mut owned,
             )
             .await?;
         assert!(matches!(result, TentativeWiden::Rejected));
@@ -1773,7 +1766,7 @@ async fn composite_widen_transport_failures_disqualify_the_outer_rejection() -> 
             path: ".".to_owned(),
         }];
         let journal = fixture.journal().await?;
-        let expected = ExpectedState::prepared(&fixture.project, &journal)?;
+        let mut owned = journal.state_for(&journal)?;
         let candidate = fixture
             .changes
             .first()
@@ -1793,12 +1786,12 @@ async fn composite_widen_transport_failures_disqualify_the_outer_rejection() -> 
                         protected: &[],
                         followers: &[],
                         journal: &journal,
-                        expected: &expected,
                         observer: None,
                     },
                     candidate,
                     &mut PinRejections::new(),
                     &mut stats,
+                    &mut owned,
                 )
                 .await?;
             assert!(matches!(result, TentativeWiden::Rejected));
@@ -2043,7 +2036,7 @@ async fn widen_alone(
     rejections: &mut PinRejections,
     stats: &mut MemoStats,
 ) -> eyre::Result<TentativeWiden> {
-    let expected = ExpectedState::prepared(&fixture.project, journal)?;
+    let mut owned = journal.state_for(journal)?;
     let candidate = &fixture.changes[0];
     Ok(fixture
         .tool
@@ -2056,12 +2049,12 @@ async fn widen_alone(
                 protected: &[],
                 followers: &[],
                 journal,
-                expected: &expected,
                 observer: None,
             },
             candidate,
             rejections,
             stats,
+            &mut owned,
         )
         .await?)
 }

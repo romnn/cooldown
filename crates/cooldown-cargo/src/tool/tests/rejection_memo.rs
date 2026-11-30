@@ -122,7 +122,7 @@ impl MemoFixture {
         journal: &ProjectMutationJournal,
         stats: &mut PinBatchStats,
     ) -> Result<()> {
-        let expected = ExpectedState::prepared(&self.project, journal)?;
+        let mut owned = journal.state_for(journal)?;
         match operation {
             MemoOperation::Precise => {
                 self.precise(journal, stats).await?;
@@ -145,7 +145,7 @@ impl MemoFixture {
                                 release_lockstep: operation == MemoOperation::FamilySeed,
                             },
                             journal,
-                            &expected,
+                            &mut owned,
                             None,
                             stats,
                         )
@@ -167,12 +167,12 @@ impl MemoFixture {
                             protected: &[],
                             followers: &[],
                             journal,
-                            expected: &expected,
                             observer: None,
                         },
                         &self.change,
                         &mut PinRejections::new(),
                         &mut memo_stats,
+                        &mut owned,
                     )
                     .await;
                 stats.memo.include(&memo_stats);
@@ -192,7 +192,7 @@ impl MemoFixture {
         journal: &ProjectMutationJournal,
         stats: &mut PinBatchStats,
     ) -> Result<PinRejections> {
-        let expected = ExpectedState::prepared(&self.project, journal)?;
+        let mut owned = journal.state_for(journal)?;
         let mut rejections = PinRejections::new();
         self.tool
             .pin_individually(
@@ -201,7 +201,6 @@ impl MemoFixture {
                         project: &self.project,
                         plan: std::slice::from_ref(&self.change),
                         journal,
-                        expected: &expected,
                         observer: None,
                     },
                     batch: &[&self.change],
@@ -209,6 +208,7 @@ impl MemoFixture {
                 &[&self.change],
                 &mut rejections,
                 stats,
+                &mut owned,
             )
             .await?;
         Ok(rejections)
@@ -290,7 +290,7 @@ async fn failed_seed_repeats_without_cargo_or_per_member_diagnostics() -> eyre::
     }];
     let changes = [&fixture.change];
     let mut stats = PinBatchStats::default();
-    let expected = ExpectedState::prepared(&fixture.project, &journal)?;
+    let mut owned = journal.state_for(&journal)?;
     for _ in 0..2 {
         assert!(
             fixture
@@ -304,7 +304,7 @@ async fn failed_seed_repeats_without_cargo_or_per_member_diagnostics() -> eyre::
                         release_lockstep: false,
                     },
                     &journal,
-                    &expected,
+                    &mut owned,
                     None,
                     &mut stats
                 )
@@ -332,7 +332,7 @@ async fn failed_seed_repeats_without_cargo_or_per_member_diagnostics() -> eyre::
 async fn tentative_widen_hit_preserves_files_and_the_rejection_detail() -> eyre::Result<()> {
     let fixture = MemoFixture::new()?;
     let journal = fixture.journal().await?;
-    let expected = ExpectedState::prepared(&fixture.project, &journal)?;
+    let mut owned = journal.state_for(&journal)?;
     let mut stats = MemoStats::default();
     let mut rejections = PinRejections::new();
     let mut first_rejections = PinRejections::new();
@@ -360,12 +360,12 @@ async fn tentative_widen_hit_preserves_files_and_the_rejection_detail() -> eyre:
                     protected: &[],
                     followers: &[],
                     journal: &journal,
-                    expected: &expected,
                     observer: None,
                 },
                 &fixture.change,
                 &mut rejections,
                 &mut stats,
+                &mut owned,
             )
             .await?;
         assert!(matches!(result, TentativeWiden::Rejected));
@@ -629,7 +629,7 @@ async fn disabled_memo_repeats_every_native_attempt_and_preserves_details() -> e
         let mut fixture = MemoFixture::new()?;
         fixture.tool = fixture.tool.with_rejection_memo(false);
         let journal = fixture.journal().await?;
-        let expected = ExpectedState::prepared(&fixture.project, &journal)?;
+        let mut owned = journal.state_for(&journal)?;
         let mut stats = PinBatchStats::default();
         let mut first = PinRejections::new();
         for attempt in 0..2 {
@@ -655,12 +655,12 @@ async fn disabled_memo_repeats_every_native_attempt_and_preserves_details() -> e
                                 protected: &[],
                                 followers: &[],
                                 journal: &journal,
-                                expected: &expected,
                                 observer: None,
                             },
                             &fixture.change,
                             &mut rejections,
                             &mut memo_stats,
+                            &mut owned,
                         )
                         .await?;
                     assert!(matches!(result, TentativeWiden::Rejected));

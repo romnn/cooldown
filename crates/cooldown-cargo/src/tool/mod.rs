@@ -54,10 +54,10 @@ use cooldown_core::{
     Dependency, Diagnostic, DiagnosticKind, EdgeNormalizationReport, EdgePolicy, EdgeRebind,
     FetchContext, GeneratedMembers, LockMoves, LockStatus, LockVerifyReport, MemberRef,
     MutationExecution, NativePolicyLayer, PackageId, PackageRegistry, Plan, PreparedMutation,
-    Project, ProjectMutationFile, ProjectMutationJournal, Release, ReleaseFetcher, ReleaseOrder,
-    ReleaseQuality, ResolveInputs, ResolvedPolicy, Result, RewriteMode, SkipReason, Skipped,
-    SyncReport, SyncScope, TargetFallback, ToolId, ToolRead, ToolWrite, UpdateKind, VerifyReport,
-    Version, fs::RecoveryAuthority,
+    Project, ProjectMutationFile, ProjectMutationJournal, ProjectMutationState, Release,
+    ReleaseFetcher, ReleaseOrder, ReleaseQuality, ResolveInputs, ResolvedPolicy, Result,
+    RewriteMode, SkipReason, Skipped, SyncReport, SyncScope, TargetFallback, ToolId, ToolRead,
+    ToolWrite, UpdateKind, VerifyReport, Version, fs::RecoveryAuthority,
 };
 use cooldown_registry::SharedHttp;
 use sha2::{Digest as _, Sha256};
@@ -66,12 +66,12 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 mod acceptance;
-mod expected;
 mod landing;
+mod owned;
 
 use crate::lockstep::{LockstepEdges, Released, Role};
 use acceptance::{ResolveBaseline, Violation};
-use expected::ExpectedState;
+use owned::{checkpoint, owned_writer, restore_checkpoint, run_cargo};
 
 /// The line cargo-hakari writes above the dependency tables it generates. Read for one purpose
 /// only: to hint that an *undeclared* member looks like a workspace-hack. It never decides
@@ -173,21 +173,19 @@ impl CargoTool {
         }
     }
 
-    /// Resolves `project`'s whole graph, writing the lock it settles on as a step of the apply
-    /// `expected` carries the state of.
+    /// Resolves `project`'s whole graph, writing the lock it settles on as a Cargo command of the
+    /// apply that carries `owned`.
     async fn metadata_with_observer(
         &self,
         project: &Project,
         observer: Option<&dyn ApplyObserver>,
         journal: &ProjectMutationJournal,
-        expected: &ExpectedState<'_>,
+        owned: &mut ProjectMutationState,
     ) -> Result<Result<ResolvedGraph>> {
         if let Some(observer) = observer {
             observer.resolver_started(None);
         }
-        expected
-            .run_cargo(self.commands(journal).metadata(project))
-            .await
+        run_cargo(owned, self.commands(journal).metadata(project)).await
     }
 
     /// Creates an tool from an existing crates.io [`CratesIoIndex`] client.
@@ -983,6 +981,18 @@ struct SeedGroup<'a> {
     release_lockstep: bool,
 }
 
+impl SeedGroup<'_> {
+    /// The operation a refusal of this seed is remembered under, which tells a family seed from a
+    /// plain one because only the former releases the lockstep family.
+    fn memo_operation(&self) -> MemoOperation {
+        if self.release_lockstep {
+            MemoOperation::FamilySeed
+        } else {
+            MemoOperation::Seed
+        }
+    }
+}
+
 struct MemoAttempt<'a> {
     project: &'a Project,
     /// Every change of the plan, which decides whether a refusal guarded by a split still stands
@@ -1186,7 +1196,6 @@ struct WidenProbe<'a> {
     protected: &'a [&'a Change],
     followers: &'a [MemberRef],
     journal: &'a ProjectMutationJournal,
-    expected: &'a ExpectedState<'a>,
     observer: Option<&'a dyn ApplyObserver>,
 }
 
@@ -1196,7 +1205,6 @@ impl<'a> WidenProbe<'a> {
             project: self.project,
             plan: self.plan,
             journal: self.journal,
-            expected: self.expected,
             observer: self.observer,
         }
     }
@@ -1500,7 +1508,7 @@ impl<'a> WidenRound<'a> {
 
 /// The files the tentative widens of `candidates` may touch — their members' manifests, the
 /// workspace root's (the inherited-requirement fallback), the generated `followers`' and the lock —
-/// with the contents `expected` holds for them, so a widen whose pin cannot land is restored
+/// with the contents `owned` expects there, so a widen whose pin cannot land is restored
 /// byte-identically instead of leaving a requirement the lock does not honor.
 ///
 /// The lock belongs in this checkpoint because the rollback runs *after* the unlocked
@@ -1509,11 +1517,12 @@ impl<'a> WidenRound<'a> {
 /// leave that poisoned lock for `resolver_lock` and the preserve preflight to observe until a
 /// later unlocked resolve incidentally healed it.
 fn widen_checkpoint(
-    expected: &ExpectedState<'_>,
+    project: &Project,
+    owned: &ProjectMutationState,
     candidates: &[&Change],
     followers: &[MemberRef],
 ) -> Result<ProjectMutationJournal> {
-    expected.checkpoint(widen_paths(candidates, followers))
+    checkpoint(project, owned, widen_paths(candidates, followers))
 }
 
 /// The files of a [`widen_checkpoint`] of `candidates` and `followers`.
@@ -1563,7 +1572,6 @@ struct PinScope<'a> {
     /// [acceptance rule](acceptance) is judged against.
     plan: &'a [Change],
     journal: &'a ProjectMutationJournal,
-    expected: &'a ExpectedState<'a>,
     observer: Option<&'a dyn ApplyObserver>,
 }
 
@@ -2191,10 +2199,11 @@ fn pin_blockers(
 /// follow a pin.
 fn write_seed(
     project: &Project,
+    journal: &ProjectMutationJournal,
+    owned: &mut ProjectMutationState,
     moves: &[PlannedNodeMove],
     followers: &[MemberRef],
     seeded: &str,
-    expected: &ExpectedState<'_>,
 ) -> Result<()> {
     for planned in moves {
         manifest::follow_constraint_checked(
@@ -2203,10 +2212,11 @@ fn write_seed(
             &planned.name,
             &planned.from,
             &planned.to,
-            expected.writer(),
+            owned_writer(project, journal, owned),
         )?;
     }
-    expected.write(Utf8Path::new("Cargo.lock"), seeded.as_bytes())
+    journal.validate_project(&project.root)?;
+    owned.write_owned(Utf8Path::new("Cargo.lock"), seeded.as_bytes())
 }
 
 /// The [`Role`] each lockstep family member plays in an attempt on `subjects`.
@@ -2354,8 +2364,8 @@ impl CargoTool {
         observer: Option<&dyn ApplyObserver>,
     ) -> Result<PinRejections> {
         // Like an apply, the resolve starts from the prepared state.
-        let expected = ExpectedState::prepared(project, journal)?;
-        self.resolve_whole_graph(project, plan, journal, &expected, observer)
+        let mut owned = journal.state_for(journal)?;
+        self.resolve_whole_graph(project, plan, journal, &mut owned, observer)
             .await
             .map(|resolved| resolved.rejections)
     }
@@ -2366,7 +2376,7 @@ impl CargoTool {
         project: &Project,
         plan: &Plan,
         journal: &ProjectMutationJournal,
-        expected: &ExpectedState<'_>,
+        owned: &mut ProjectMutationState,
         observer: Option<&dyn ApplyObserver>,
     ) -> Result<WholeGraphResolve> {
         let counter = ResolveCounter {
@@ -2375,7 +2385,7 @@ impl CargoTool {
         };
         let mut stats = WholeGraphStats::default();
         let result = self
-            .whole_graph_resolve_inner(project, plan, journal, expected, Some(&counter), &mut stats)
+            .whole_graph_resolve_inner(project, plan, journal, owned, Some(&counter), &mut stats)
             .await;
         tracing::debug!(
             rounds = stats.rounds,
@@ -2399,7 +2409,7 @@ impl CargoTool {
         project: &Project,
         plan: &Plan,
         journal: &ProjectMutationJournal,
-        expected: &ExpectedState<'_>,
+        owned: &mut ProjectMutationState,
         observer: Option<&dyn ApplyObserver>,
         stats: &mut WholeGraphStats,
     ) -> Result<WholeGraphResolve> {
@@ -2407,33 +2417,38 @@ impl CargoTool {
         self.forget_resolve_state(&project.root);
         let start = self.landing_start(project, journal, &followers)?;
         let warm = match &start {
-            Some(start) => self.warm_start(project, plan, journal, expected, start)?,
+            Some(start) => self.warm_start(project, plan, journal, owned, start)?,
             None => None,
         };
         // Widen the owning manifest constraints for all candidates up front under `Always`; under
         // `Auto`, widen only those whose own declared requirement would otherwise cap them below the
         // target (a cross-major bump). The pin itself follows.
         if matches!(plan.rewrite, RewriteMode::Always) {
-            widen_all_up_front(project, plan, expected, &followers)?;
+            widen_all_up_front(project, journal, owned, plan, &followers)?;
         }
         let mut rejections = BTreeMap::new();
         let scope = PinScope {
             project,
             plan: &plan.changes,
             journal,
-            expected,
             observer,
         };
-        self.pin_batch_with_memo_stats(scope, &plan.changes, &mut rejections, &mut stats.memo)
-            .await?;
+        self.pin_batch_with_memo_stats(
+            scope,
+            &plan.changes,
+            &mut rejections,
+            &mut stats.memo,
+            owned,
+        )
+        .await?;
 
         if matches!(plan.rewrite, RewriteMode::Auto) {
-            self.widen_in_rounds(scope, plan, &mut rejections, stats)
+            self.widen_in_rounds(scope, plan, &mut rejections, stats, owned)
                 .await?;
         }
-        self.land_rejected_group_atomically(scope, plan, &mut rejections, &mut stats.memo)
+        self.land_rejected_group_atomically(scope, plan, &mut rejections, &mut stats.memo, owned)
             .await?;
-        self.reconcile_projections(scope).await?;
+        self.reconcile_projections(scope, owned).await?;
         let mut unmoved = None;
         if let Some(start) = start {
             let files = self.remember_landing(project, plan, &start)?;
@@ -2496,7 +2511,7 @@ impl CargoTool {
         project: &Project,
         plan: &Plan,
         journal: &ProjectMutationJournal,
-        expected: &ExpectedState<'_>,
+        owned: &mut ProjectMutationState,
         start: &LandingStart,
     ) -> Result<Option<Vec<(Utf8PathBuf, String)>>> {
         let Some(warm) = self.landings.recall(
@@ -2509,9 +2524,12 @@ impl CargoTool {
         ) else {
             return Ok(None);
         };
-        for (path, contents) in &warm.files {
-            expected.write(path, contents.as_bytes())?;
-        }
+        journal.validate_project(&project.root)?;
+        owned.write_owned_all(
+            warm.files
+                .iter()
+                .map(|(path, contents)| (path.as_path(), contents.as_bytes())),
+        )?;
         tracing::debug!(
             touched = warm.touched,
             files = warm.files.len(),
@@ -2562,6 +2580,7 @@ impl CargoTool {
         plan: &Plan,
         rejections: &mut PinRejections,
         stats: &mut WholeGraphStats,
+        owned: &mut ProjectMutationState,
     ) -> Result<()> {
         // Widen only the candidates the pin batch could not place at their target because their
         // own declared requirement caps them, then re-pin. Each widen is *tentative*: a widened
@@ -2581,7 +2600,7 @@ impl CargoTool {
         // When a member graph is needed, fail closed: a lock-slot fallback is a false positive.
         let followers = self.pin_followers(context.project).await?;
         let needs_graph = plan.changes.iter().any(needs_member_graph);
-        let graph = self.widen_round_graph(context, needs_graph).await?;
+        let graph = self.widen_round_graph(context, needs_graph, owned).await?;
         let scope = WidenProbe {
             project: context.project,
             plan: &plan.changes,
@@ -2590,7 +2609,6 @@ impl CargoTool {
             protected: &[],
             followers: &followers,
             journal: context.journal,
-            expected: context.expected,
             observer: context.observer,
         };
         let culprit_drop = CulpritDrop::of(plan);
@@ -2618,6 +2636,7 @@ impl CargoTool {
                     culprit_drop,
                     rejections,
                     stats,
+                    owned,
                 )
                 .await?
             } else {
@@ -2643,6 +2662,7 @@ impl CargoTool {
                         change,
                         rejections,
                         &mut stats.memo,
+                        owned,
                     )
                     .await?;
                 match attempt {
@@ -2667,6 +2687,7 @@ impl CargoTool {
                         &unwidened_short,
                         rejections,
                         &mut stats.memo,
+                        owned,
                     )
                     .await?
             {
@@ -2683,6 +2704,7 @@ impl CargoTool {
         &self,
         scope: PinScope<'_>,
         needed: bool,
+        owned: &mut ProjectMutationState,
     ) -> Result<Option<ResolvedGraph>> {
         if !needed {
             return Ok(None);
@@ -2690,13 +2712,12 @@ impl CargoTool {
         let PinScope {
             project,
             journal,
-            expected,
             observer,
             ..
         } = scope;
         journal.validate_project(&project.root)?;
         let resolved = self
-            .metadata_with_observer(project, observer, journal, expected)
+            .metadata_with_observer(project, observer, journal, owned)
             .await?;
         journal.validate_project(&project.root)?;
         resolved.map(Some)
@@ -2711,6 +2732,7 @@ impl CargoTool {
         culprit_drop: CulpritDrop,
         rejections: &mut PinRejections,
         stats: &mut WholeGraphStats,
+        owned: &mut ProjectMutationState,
     ) -> Result<Option<WidenEvidence>> {
         if probe.candidates.is_empty() {
             return Ok(None);
@@ -2719,7 +2741,7 @@ impl CargoTool {
         candidates.sort_by_key(|change| rejection_key(change));
         probe.journal.validate_project(&probe.project.root)?;
         let owners: Vec<_> = candidates.iter().chain(probe.protected).copied().collect();
-        let checkpoint = widen_checkpoint(probe.expected, &owners, probe.followers)?;
+        let checkpoint = widen_checkpoint(probe.project, owned, &owners, probe.followers)?;
         stats.joint_probes += 1;
         // One candidate Cargo cannot select (a target that dropped a feature a member enables)
         // refuses the whole group, so retry without the candidates the refusal names before
@@ -2736,14 +2758,14 @@ impl CargoTool {
         let mut released = Released::default();
         let resolved = loop {
             let outcome = match self
-                .resolve_widened_group(&probe, &candidates, released.nodes(), culprit_drop)
+                .resolve_widened_group(&probe, &candidates, released.nodes(), culprit_drop, owned)
                 .await?
             {
                 GroupResolve::Resolved(evidence) => break Some(*evidence),
                 GroupResolve::Discarded => break None,
                 outcome @ (GroupResolve::Refused { .. } | GroupResolve::Violated { .. }) => outcome,
             };
-            probe.expected.restore(&checkpoint)?;
+            restore_checkpoint(probe.project, probe.journal, owned, &checkpoint)?;
             if let GroupResolve::Refused { parties, .. } = &outcome
                 && released.grow(self.group_lockstep_releases(&probe, &candidates, parties)?)
             {
@@ -2796,7 +2818,7 @@ impl CargoTool {
             stats.joint_full_successes += 1;
             return Ok(Some(resolved));
         }
-        probe.expected.restore(&checkpoint)?;
+        restore_checkpoint(probe.project, probe.journal, owned, &checkpoint)?;
         if reached.is_empty() || reached.len() == candidates.len() {
             return Ok(None);
         }
@@ -2810,11 +2832,12 @@ impl CargoTool {
                 &released,
                 culprit_drop,
                 rejections,
+                owned,
             )
             .await?
         else {
             stats.partial_replays_discarded += 1;
-            probe.expected.restore(&checkpoint)?;
+            restore_checkpoint(probe.project, probe.journal, owned, &checkpoint)?;
             return Ok(None);
         };
         stats.partial_replays_kept += 1;
@@ -2828,6 +2851,11 @@ impl CargoTool {
     /// changes.
     /// A candidate the replay leaves short of its target because Cargo refused its pin back keeps
     /// that refusal in `rejections`.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "the copyable read-only scope travels beside the mutation state it advances, \
+                  which is a separate `&mut` so the scope stays `Copy`"
+    )]
     async fn replay_reached(
         &self,
         probe: &WidenProbe<'_>,
@@ -2836,6 +2864,7 @@ impl CargoTool {
         released: &Released,
         culprit_drop: CulpritDrop,
         rejections: &mut PinRejections,
+        owned: &mut ProjectMutationState,
     ) -> Result<Option<WidenEvidence>> {
         let lock = read_lock(probe.project)?;
         let baseline = ResolveBaseline::capture(&lock, &probe.project.generated_members);
@@ -2852,7 +2881,7 @@ impl CargoTool {
             .cloned()
             .collect();
         let outcome = self
-            .resolve_widened_group(probe, reached, &replay_released, culprit_drop)
+            .resolve_widened_group(probe, reached, &replay_released, culprit_drop, owned)
             .await?;
         if let Some(short) = outcome.short() {
             short.record(rejections);
@@ -2900,6 +2929,7 @@ impl CargoTool {
         candidates: &[&Change],
         released: &[PackageKey],
         culprit_drop: CulpritDrop,
+        owned: &mut ProjectMutationState,
     ) -> Result<GroupResolve> {
         let baseline =
             ResolveBaseline::capture(&read_lock(probe.project)?, &probe.project.generated_members);
@@ -2910,7 +2940,7 @@ impl CargoTool {
                 change,
                 probe.followers,
                 probe.rewrite,
-                probe.expected.writer(),
+                owned_writer(probe.project, probe.journal, owned),
             )?;
             edited += usize::from(!rewrite.modified.is_empty());
         }
@@ -2941,9 +2971,8 @@ impl CargoTool {
             let Some(seeded) = rewrite_planned_nodes(&lock_text, &moves) else {
                 return Ok(GroupResolve::Discarded);
             };
-            probe
-                .expected
-                .write(Utf8Path::new("Cargo.lock"), seeded.as_bytes())?;
+            probe.journal.validate_project(&probe.project.root)?;
+            owned.write_owned(Utf8Path::new("Cargo.lock"), seeded.as_bytes())?;
         }
         probe.journal.validate_project(&probe.project.root)?;
         if let Some(observer) = probe.observer {
@@ -2952,13 +2981,12 @@ impl CargoTool {
         // A metadata resolve keeps every locked version its requirements admit, so a blocker the
         // candidates conflict with is released by name first.
         if !released.is_empty() {
-            let unlocked = probe
-                .expected
-                .run_cargo(
-                    self.commands(probe.journal)
-                        .update_unlocking(probe.project, released),
-                )
-                .await?;
+            let unlocked = run_cargo(
+                owned,
+                self.commands(probe.journal)
+                    .update_unlocking(probe.project, released),
+            )
+            .await?;
             probe.journal.validate_project(&probe.project.root)?;
             match unlocked {
                 Ok(()) => {}
@@ -2968,10 +2996,8 @@ impl CargoTool {
                 Err(err) => return Err(err),
             }
         }
-        let resolved = probe
-            .expected
-            .run_cargo(self.commands(probe.journal).metadata(probe.project))
-            .await?;
+        let resolved =
+            run_cargo(owned, self.commands(probe.journal).metadata(probe.project)).await?;
         // Topology failure forbids any rejected-path restoration through another writer's files.
         probe.journal.validate_project(&probe.project.root)?;
         let graph = match resolved {
@@ -2982,7 +3008,7 @@ impl CargoTool {
             Err(err) => return Err(err),
         };
         let pinned = self
-            .pin_overshoots_back(probe.scope(), &baseline, candidates, graph)
+            .pin_overshoots_back(probe.scope(), &baseline, candidates, graph, owned)
             .await?;
         // The first candidate still short drops alone, while the rest resolve again without it.
         if let Some((change, error)) = pinned.refused.first() {
@@ -3018,6 +3044,7 @@ impl CargoTool {
         change: &Change,
         heal: SplitHeal,
         released: &[PackageKey],
+        owned: &mut ProjectMutationState,
     ) -> Result<SplitCompletion> {
         let start = journaled_state(probe.project, probe.journal)?;
         let completion_key = |coalition: &[&Change]| CompletionKey {
@@ -3054,9 +3081,9 @@ impl CargoTool {
             }
             tried.push(key);
             let owners: Vec<&Change> = coalition.iter().chain(probe.protected).copied().collect();
-            let checkpoint = widen_checkpoint(probe.expected, &owners, probe.followers)?;
+            let checkpoint = widen_checkpoint(probe.project, owned, &owners, probe.followers)?;
             let outcome = self
-                .resolve_widened_group(probe, &coalition, released, CulpritDrop::First)
+                .resolve_widened_group(probe, &coalition, released, CulpritDrop::First, owned)
                 .await?;
             tracing::debug!(
                 change = ?rejection_key(change),
@@ -3074,7 +3101,7 @@ impl CargoTool {
                     return Ok(SplitCompletion::Landed(evidence));
                 }
                 GroupResolve::Violated { violation, .. } => {
-                    probe.expected.restore(&checkpoint)?;
+                    restore_checkpoint(probe.project, probe.journal, owned, &checkpoint)?;
                     let Some(next) = violation.heal() else {
                         break;
                     };
@@ -3086,13 +3113,13 @@ impl CargoTool {
                 GroupResolve::Refused {
                     short: Some(short), ..
                 } => {
-                    probe.expected.restore(&checkpoint)?;
+                    restore_checkpoint(probe.project, probe.journal, owned, &checkpoint)?;
                     return Ok(SplitCompletion::Refused(Some(short)));
                 }
                 GroupResolve::Resolved(_)
                 | GroupResolve::Refused { .. }
                 | GroupResolve::Discarded => {
-                    probe.expected.restore(&checkpoint)?;
+                    restore_checkpoint(probe.project, probe.journal, owned, &checkpoint)?;
                     break;
                 }
             }
@@ -3122,6 +3149,7 @@ impl CargoTool {
         change: &Change,
         rejections: &mut PinRejections,
         memo_stats: &mut MemoStats,
+        owned: &mut ProjectMutationState,
     ) -> Result<TentativeWiden> {
         let changes = [change];
         let memo_attempt = MemoAttempt {
@@ -3144,10 +3172,10 @@ impl CargoTool {
             let owners: Vec<_> = std::iter::once(change)
                 .chain(probe.protected.iter().copied())
                 .collect();
-            let checkpoint = widen_checkpoint(probe.expected, &owners, probe.followers)?;
+            let checkpoint = widen_checkpoint(probe.project, owned, &owners, probe.followers)?;
             let mut pins = PinBatchStats::default();
             let result = self
-                .tentative_widen(probe, change, &checkpoint, rejections, &mut pins)
+                .tentative_widen(probe, change, &checkpoint, rejections, &mut pins, owned)
                 .await;
             memo_stats.include(&pins.memo);
             if matches!(&result, Ok(TentativeWiden::Rejected)) && pins.memoizable_rejection() {
@@ -3182,6 +3210,11 @@ impl CargoTool {
 
     /// Refuses `change`'s widen, whose step broke the [acceptance rule](acceptance) with
     /// `violation`, unless the step lands together with the planned moves that heal its split.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "the copyable read-only scope travels beside the mutation state it advances, \
+                  which is a separate `&mut` so the scope stays `Copy`"
+    )]
     async fn settle_widen_violation(
         &self,
         probe: &WidenProbe<'_>,
@@ -3190,6 +3223,7 @@ impl CargoTool {
         checkpoint: &ProjectMutationJournal,
         rejections: &mut PinRejections,
         stats: &mut PinBatchStats,
+        owned: &mut ProjectMutationState,
     ) -> Result<TentativeWiden> {
         tracing::debug!(
             change = ?rejection_key(change),
@@ -3217,10 +3251,10 @@ impl CargoTool {
         }
         .apply(rejections);
         stats.rejection_effects.push(effect);
-        probe.expected.restore(checkpoint)?;
+        restore_checkpoint(probe.project, probe.journal, owned, checkpoint)?;
         let heal = violation.heal();
         let completion = match heal.clone() {
-            Some(heal) => self.complete_split(probe, change, heal, &[]).await?,
+            Some(heal) => self.complete_split(probe, change, heal, &[], owned).await?,
             None => SplitCompletion::Refused(None),
         };
         // A refused coalition member keeps Cargo's refusal, below this change's own split.
@@ -3252,6 +3286,7 @@ impl CargoTool {
         checkpoint: &ProjectMutationJournal,
         rejections: &mut PinRejections,
         stats: &mut PinBatchStats,
+        owned: &mut ProjectMutationState,
     ) -> Result<TentativeWiden> {
         probe.journal.validate_project(&probe.project.root)?;
         let baseline =
@@ -3261,7 +3296,7 @@ impl CargoTool {
             change,
             probe.followers,
             probe.rewrite,
-            probe.expected.writer(),
+            owned_writer(probe.project, probe.journal, owned),
         )?
         .modified
         .is_empty()
@@ -3273,6 +3308,7 @@ impl CargoTool {
             std::slice::from_ref(change),
             rejections,
             stats,
+            owned,
         )
         .await?;
         // Metadata may land a fork that a precise pin could not express.
@@ -3280,12 +3316,7 @@ impl CargoTool {
         let landed_graph = if probe.metadata_mode() == MemoMetadataMode::Resolve {
             probe.journal.validate_project(&probe.project.root)?;
             let resolved = self
-                .metadata_with_observer(
-                    probe.project,
-                    probe.observer,
-                    probe.journal,
-                    probe.expected,
-                )
+                .metadata_with_observer(probe.project, probe.observer, probe.journal, owned)
                 .await?;
             probe.journal.validate_project(&probe.project.root)?;
             match resolved {
@@ -3293,14 +3324,14 @@ impl CargoTool {
                 // it started from.
                 Ok(graph) => {
                     let pinned = self
-                        .pin_overshoots_back(probe.scope(), &baseline, &[change], graph)
+                        .pin_overshoots_back(probe.scope(), &baseline, &[change], graph, owned)
                         .await?;
                     // A pin back can move another declaration that only this plan authorizes, so
                     // a repaired step's verdict depends on the plan, which the memo key omits.
                     stats.memo_disqualified |= pinned.ran;
                     if let Some((_, error)) = pinned.refused.first() {
                         stats.record_refusal(change, error, rejections);
-                        probe.expected.restore(checkpoint)?;
+                        restore_checkpoint(probe.project, probe.journal, owned, checkpoint)?;
                         return Ok(TentativeWiden::Rejected);
                     }
                     Some(pinned.graph)
@@ -3311,7 +3342,7 @@ impl CargoTool {
                 }
                 Err(err) => {
                     stats.record_refusal(change, &err, rejections);
-                    probe.expected.restore(checkpoint)?;
+                    restore_checkpoint(probe.project, probe.journal, owned, checkpoint)?;
                     return Ok(TentativeWiden::Rejected);
                 }
             }
@@ -3321,7 +3352,9 @@ impl CargoTool {
         let lock = read_lock(probe.project)?;
         if let Some(violation) = probe.violation(&baseline, &lock) {
             return self
-                .settle_widen_violation(&probe, change, &violation, checkpoint, rejections, stats)
+                .settle_widen_violation(
+                    &probe, change, &violation, checkpoint, rejections, stats, owned,
+                )
                 .await;
         }
         let evidence = WidenEvidence {
@@ -3339,7 +3372,7 @@ impl CargoTool {
         if evidence.reached(change) && protected_reached {
             Ok(TentativeWiden::Landed(Box::new(evidence)))
         } else {
-            probe.expected.restore(checkpoint)?;
+            restore_checkpoint(probe.project, probe.journal, owned, checkpoint)?;
             Ok(TentativeWiden::Rejected)
         }
     }
@@ -3350,25 +3383,29 @@ impl CargoTool {
         changes: &[Change],
         rejections: &mut PinRejections,
         memo_stats: &mut MemoStats,
+        owned: &mut ProjectMutationState,
     ) -> Result<Option<WidenEvidence>> {
         probe.journal.validate_project(&probe.project.root)?;
         let owners: Vec<_> = changes
             .iter()
             .chain(probe.protected.iter().copied())
             .collect();
-        let checkpoint = widen_checkpoint(probe.expected, &owners, probe.followers)?;
+        let checkpoint = widen_checkpoint(probe.project, owned, &owners, probe.followers)?;
         let baseline =
             ResolveBaseline::capture(&read_lock(probe.project)?, &probe.project.generated_members);
-        self.pin_batch_with_memo_stats(probe.scope(), changes, rejections, memo_stats)
+        self.pin_batch_with_memo_stats(probe.scope(), changes, rejections, memo_stats, owned)
             .await?;
         let needs_graph = owners
             .iter()
             .chain(probe.candidates)
             .any(|change| needs_member_graph(change));
-        let graph = match self.widen_round_graph(probe.scope(), needs_graph).await {
+        let graph = match self
+            .widen_round_graph(probe.scope(), needs_graph, owned)
+            .await
+        {
             Ok(graph) => graph,
             Err(err) if seed_resolver_rejection(&err) => {
-                probe.expected.restore(&checkpoint)?;
+                restore_checkpoint(probe.project, probe.journal, owned, &checkpoint)?;
                 return Ok(None);
             }
             Err(err) => return Err(err),
@@ -3387,7 +3424,7 @@ impl CargoTool {
         {
             Ok(Some(evidence))
         } else {
-            probe.expected.restore(&checkpoint)?;
+            restore_checkpoint(probe.project, probe.journal, owned, &checkpoint)?;
             Ok(None)
         }
     }
@@ -3409,12 +3446,15 @@ impl CargoTool {
     /// because a followed companion can have companions of its own; a pass that follows nothing
     /// ends it, and so does a re-resolve that breaks the [acceptance rule](acceptance), whose
     /// follows and lock are restored.
-    async fn reconcile_projections(&self, scope: PinScope<'_>) -> Result<()> {
+    async fn reconcile_projections(
+        &self,
+        scope: PinScope<'_>,
+        owned: &mut ProjectMutationState,
+    ) -> Result<()> {
         let PinScope {
             project,
             plan,
             journal,
-            expected,
             observer,
         } = scope;
         let facts = self.generated_facts(project, observer).await?;
@@ -3428,7 +3468,7 @@ impl CargoTool {
         for _ in 0..4 {
             let lock = read_lock(project)?;
             let baseline = ResolveBaseline::capture(&lock, &project.generated_members);
-            let snapshot = widen_checkpoint(expected, &[], &facts.members)?;
+            let snapshot = widen_checkpoint(project, owned, &[], &facts.members)?;
             let authored = lock.authored_crates_io_versions(authored_ids, generated_ids);
             let mut followed = false;
             for (name, retained) in lock.reached_only_via(authored_ids, generated_ids) {
@@ -3448,7 +3488,7 @@ impl CargoTool {
                     &name,
                     &retained,
                     target,
-                    expected.writer(),
+                    owned_writer(project, journal, owned),
                 )?
                 .modified
                 .is_empty();
@@ -3461,9 +3501,7 @@ impl CargoTool {
             if let Some(observer) = observer {
                 observer.resolver_started(None);
             }
-            expected
-                .run_cargo(self.commands(journal).resolve(project))
-                .await??;
+            run_cargo(owned, self.commands(journal).resolve(project)).await??;
             journal.validate_project(&project.root)?;
             let after = read_lock(project)?;
             if let Some(violation) = baseline.violation(&after, &project.generated_members, plan) {
@@ -3471,7 +3509,7 @@ impl CargoTool {
                     %violation,
                     "restoring a projection follow that broke the acceptance rule"
                 );
-                expected.restore(&snapshot)?;
+                restore_checkpoint(project, journal, owned, &snapshot)?;
                 return Ok(());
             }
         }
@@ -3502,6 +3540,7 @@ impl CargoTool {
         plan: &Plan,
         rejections: &mut PinRejections,
         memo_stats: &mut MemoStats,
+        owned: &mut ProjectMutationState,
     ) -> Result<()> {
         if rejections.is_empty() {
             return Ok(());
@@ -3509,7 +3548,6 @@ impl CargoTool {
         let PinScope {
             project,
             journal,
-            expected,
             observer,
             ..
         } = context;
@@ -3557,7 +3595,7 @@ impl CargoTool {
                     release_lockstep: true,
                 },
                 journal,
-                expected,
+                owned,
                 observer.zip(
                     plan.changes
                         .iter()
@@ -3587,7 +3625,7 @@ impl CargoTool {
                 rejections.remove(key);
             }
         } else {
-            expected.restore(&seeded.snapshot)?;
+            restore_checkpoint(project, journal, owned, &seeded.snapshot)?;
         }
         Ok(())
     }
@@ -3599,7 +3637,7 @@ impl CargoTool {
         project: &Project,
         group: SeedGroup<'_>,
         journal: &ProjectMutationJournal,
-        expected: &ExpectedState<'_>,
+        owned: &mut ProjectMutationState,
         notification: Option<(&dyn ApplyObserver, &Change)>,
         stats: &mut PinBatchStats,
     ) -> Result<SeedOutcome> {
@@ -3618,11 +3656,7 @@ impl CargoTool {
         let memo_attempt = MemoAttempt {
             project,
             plan: group.plan,
-            operation: if group.release_lockstep {
-                MemoOperation::FamilySeed
-            } else {
-                MemoOperation::Seed
-            },
+            operation: group.memo_operation(),
             metadata_mode: MemoMetadataMode::Resolve,
             changes: group.changes,
             followers: &followers,
@@ -3636,18 +3670,18 @@ impl CargoTool {
             stats.resolver_rejected = true;
             return Ok(SeedOutcome::Refused);
         }
-        let snapshot = widen_checkpoint(expected, &[], &followers)?;
+        let snapshot = widen_checkpoint(project, owned, &[], &followers)?;
         let role = attempt_roles(&baseline, group.plan, group.changes, &[]);
         let mut released = Released::default();
         let resolved = loop {
-            write_seed(project, moves, &followers, &seeded, expected)?;
+            write_seed(project, journal, owned, moves, &followers, &seeded)?;
             stats.seeded += moves.len();
             stats.resolves += 1;
             if let Some((observer, change)) = notification {
                 observer.resolver_started(Some(change));
             }
             let resolved = self
-                .resolve_releasing(project, &released, journal, expected)
+                .resolve_releasing(project, &released, journal, owned)
                 .await?;
             let Err(err) = resolved else {
                 break Ok(());
@@ -3670,7 +3704,7 @@ impl CargoTool {
                 released = ?released.nodes(),
                 "retrying a cargo seed with its lockstep family released"
             );
-            expected.restore(&snapshot)?;
+            restore_checkpoint(project, journal, owned, &snapshot)?;
         };
         match resolved {
             Ok(()) => {
@@ -3685,10 +3719,12 @@ impl CargoTool {
                     );
                     // The verdict depends on the plan, which the memo key omits.
                     stats.memo_disqualified = true;
-                    expected.restore(&snapshot)?;
+                    restore_checkpoint(project, journal, owned, &snapshot)?;
                     return Ok(SeedOutcome::Violated(violation));
                 }
-                replay_seeded_follows(project, expected, &snapshot, &followers, moves, &after)?;
+                replay_seeded_follows(
+                    project, journal, owned, &snapshot, &followers, moves, &after,
+                )?;
                 Ok(SeedOutcome::Landed(SeededResolve {
                     before,
                     after,
@@ -3697,7 +3733,7 @@ impl CargoTool {
             }
             Err(err) => {
                 stats.record_rejection(memoizable_resolver_rejection(&err));
-                expected.restore(&snapshot)?;
+                restore_checkpoint(project, journal, owned, &snapshot)?;
                 if seed_resolver_rejection(&err) {
                     if stats.memoizable_rejection() {
                         self.remember_rejection(&memo_attempt, key, MemoRejection::default())?;
@@ -3729,16 +3765,21 @@ impl CargoTool {
         rejections: &mut PinRejections,
     ) -> Result<()> {
         // Like an apply, the batch starts from the prepared state.
-        let expected = ExpectedState::prepared(project, journal)?;
+        let mut owned = journal.state_for(journal)?;
         let scope = PinScope {
             project,
             plan: changes,
             journal,
-            expected: &expected,
             observer,
         };
-        self.pin_batch_recorded(scope, changes, rejections, &mut PinBatchStats::default())
-            .await
+        self.pin_batch_recorded(
+            scope,
+            changes,
+            rejections,
+            &mut PinBatchStats::default(),
+            &mut owned,
+        )
+        .await
     }
 
     async fn pin_batch_recorded(
@@ -3747,6 +3788,7 @@ impl CargoTool {
         changes: &[Change],
         rejections: &mut PinRejections,
         stats: &mut PinBatchStats,
+        owned: &mut ProjectMutationState,
     ) -> Result<()> {
         // Direct workspace members can emit sibling changes sharing `(package, from, to)`;
         // those are one lock move and one resolver operation.
@@ -3778,7 +3820,7 @@ impl CargoTool {
         }
         let worklist: Vec<_> = obligations.iter().collect();
         let result = self
-            .pin_fixed_point(scope, &worklist, rejections, stats)
+            .pin_fixed_point(scope, &worklist, rejections, stats, owned)
             .await;
         tracing::debug!(
             resolves = stats.resolves,
@@ -3799,10 +3841,11 @@ impl CargoTool {
         changes: &[Change],
         rejections: &mut PinRejections,
         memo_stats: &mut MemoStats,
+        owned: &mut ProjectMutationState,
     ) -> Result<()> {
         let mut stats = PinBatchStats::default();
         let result = self
-            .pin_batch_recorded(scope, changes, rejections, &mut stats)
+            .pin_batch_recorded(scope, changes, rejections, &mut stats, owned)
             .await;
         memo_stats.include(&stats.memo);
         result
@@ -3814,6 +3857,7 @@ impl CargoTool {
         worklist: &[&Change],
         rejections: &mut PinRejections,
         stats: &mut PinBatchStats,
+        owned: &mut ProjectMutationState,
     ) -> Result<()> {
         // A target the first pass left unlanded can land once a later pin moved what held it.
         // Revisit only targets still needing a pin, retaining the original cycle and pass bounds.
@@ -3823,7 +3867,7 @@ impl CargoTool {
             if !seen.insert(before.clone()) {
                 break;
             }
-            self.pin_seeded_worklist(scope, worklist, rejections, stats)
+            self.pin_seeded_worklist(scope, worklist, rejections, stats, owned)
                 .await?;
             if read_lock(scope.project)?.locked_slots() == before {
                 break;
@@ -3838,12 +3882,12 @@ impl CargoTool {
         worklist: &[&Change],
         rejections: &mut PinRejections,
         stats: &mut PinBatchStats,
+        owned: &mut ProjectMutationState,
     ) -> Result<()> {
         let PinScope {
             project,
             plan,
             journal,
-            expected,
             observer,
         } = scope;
         let pass = PinPass {
@@ -3859,7 +3903,7 @@ impl CargoTool {
                 .filter(|change| current_selector(&lock, change).is_some())
                 .partition(|change| self.was_refused_alone(change));
             if !refused.is_empty() {
-                self.pin_individually(pass, &refused, rejections, stats)
+                self.pin_individually(pass, &refused, rejections, stats, owned)
                     .await?;
             }
             if unlanded.is_empty() {
@@ -3872,11 +3916,11 @@ impl CargoTool {
             // A lone change gains nothing from a seed either: the precise pin is one resolve too,
             // and only it records cargo's explanation when the change is refused.
             if let [lone] = unlanded.as_slice() {
-                self.pin_alone(pass, lone, rejections, stats).await?;
+                self.pin_alone(pass, lone, rejections, stats, owned).await?;
                 continue;
             }
             if moves.is_empty() {
-                self.pin_individually(pass, &unlanded, rejections, stats)
+                self.pin_individually(pass, &unlanded, rejections, stats, owned)
                     .await?;
                 continue;
             }
@@ -3891,7 +3935,7 @@ impl CargoTool {
                         release_lockstep: false,
                     },
                     journal,
-                    expected,
+                    owned,
                     notification,
                     stats,
                 )
@@ -3915,7 +3959,7 @@ impl CargoTool {
             if let Some(seeded) = seeded {
                 if seed_has_drive_by(&seeded.before, &seeded.after, &moves) {
                     tracing::debug!(group = moves.len(), "restoring cargo seed after a drive-by");
-                    expected.restore(&seeded.snapshot)?;
+                    restore_checkpoint(project, journal, owned, &seeded.snapshot)?;
                 } else {
                     let leftovers: Vec<&Change> = unlanded
                         .iter()
@@ -3923,13 +3967,13 @@ impl CargoTool {
                         .filter(|change| current_selector(&seeded.after, change).is_some())
                         .collect();
                     stats.landed += unlanded.len() - leftovers.len();
-                    self.pin_individually(pass, &leftovers, rejections, stats)
+                    self.pin_individually(pass, &leftovers, rejections, stats, owned)
                         .await?;
                     continue;
                 }
             }
             if let [lone] = unlanded.as_slice() {
-                self.pin_alone(pass, lone, rejections, stats).await?;
+                self.pin_alone(pass, lone, rejections, stats, owned).await?;
             } else {
                 stats.bisected += 1;
                 let right = unlanded.split_off(unlanded.len() / 2);
@@ -3948,8 +3992,9 @@ impl CargoTool {
         change: &Change,
         rejections: &mut PinRejections,
         stats: &mut PinBatchStats,
+        owned: &mut ProjectMutationState,
     ) -> Result<()> {
-        self.pin_individually(pass, &[change], rejections, stats)
+        self.pin_individually(pass, &[change], rejections, stats, owned)
             .await?;
         if current_selector(&read_lock(pass.scope.project)?, change).is_some() {
             self.refused_alone
@@ -3979,6 +4024,7 @@ impl CargoTool {
         worklist: &[&Change],
         rejections: &mut PinRejections,
         stats: &mut PinBatchStats,
+        owned: &mut ProjectMutationState,
     ) -> Result<()> {
         let PinScope {
             project,
@@ -4026,7 +4072,9 @@ impl CargoTool {
                 }
                 stats.resolves += 1;
                 stats.per_crate += 1;
-                let updated = self.update_precise(pass.scope, change, &current).await;
+                let updated = self
+                    .update_precise(pass.scope, change, &current, owned)
+                    .await;
                 let validated = journal.validate_project(&project.root);
                 stats.memo_disqualified |= updated.is_err() || validated.is_err();
                 let outcome = match (&validated, &updated) {
@@ -4052,8 +4100,16 @@ impl CargoTool {
                         parties,
                         split,
                     };
-                    self.settle_refused_pin(pass, refused, &memo_attempt, key, rejections, stats)
-                        .await?;
+                    self.settle_refused_pin(
+                        pass,
+                        refused,
+                        &memo_attempt,
+                        key,
+                        rejections,
+                        stats,
+                        owned,
+                    )
+                    .await?;
                 }
             }
             let after = read_lock(project)?.locked_slots();
@@ -4066,6 +4122,11 @@ impl CargoTool {
 
     /// Lands a refused pin by releasing its blockers, or records Cargo's refusal for the candidate's
     /// held row and, where the outcome is reusable, in the rejection memo.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "the copyable read-only scope travels beside the mutation state it advances, \
+                  which is a separate `&mut` so the scope stays `Copy`"
+    )]
     async fn settle_refused_pin(
         &self,
         pass: PinPass<'_>,
@@ -4074,8 +4135,11 @@ impl CargoTool {
         key: Option<MemoKey>,
         rejections: &mut PinRejections,
         stats: &mut PinBatchStats,
+        owned: &mut ProjectMutationState,
     ) -> Result<()> {
-        let unlocking = self.pin_unlocking_blockers(pass, &refused, stats).await?;
+        let unlocking = self
+            .pin_unlocking_blockers(pass, &refused, stats, owned)
+            .await?;
         let (split, violation) = match unlocking {
             Unlocking::Landed => return Ok(()),
             Unlocking::Refused {
@@ -4094,7 +4158,6 @@ impl CargoTool {
                 project,
                 plan,
                 journal,
-                expected,
                 observer,
             } = pass.scope;
             let followers = self.pin_followers(project).await?;
@@ -4108,11 +4171,10 @@ impl CargoTool {
                 protected: &[],
                 followers: &followers,
                 journal,
-                expected,
                 observer,
             };
             match self
-                .complete_split(&probe, refused.change, heal.clone(), &released)
+                .complete_split(&probe, refused.change, heal.clone(), &released, owned)
                 .await?
             {
                 SplitCompletion::Landed(_) => return Ok(()),
@@ -4170,25 +4232,22 @@ impl CargoTool {
     ///
     /// Returns the journal's refusal when the project changed under the commands: a coordination
     /// failure that forbids restoring files which may now belong to another writer.
-    /// Returns `expected`'s refusal when a command ran over a change someone else made, or one
+    /// Returns `owned`'s refusal when a command ran over a change someone else made, or one
     /// changed a file it does not write.
     async fn resolve_releasing(
         &self,
         project: &Project,
         released: &Released,
         journal: &ProjectMutationJournal,
-        expected: &ExpectedState<'_>,
+        owned: &mut ProjectMutationState,
     ) -> Result<Result<()>> {
         let commands = self.commands(journal);
         let released = released.nodes();
         let resolved = if released.is_empty() {
-            expected.run_cargo(commands.resolve(project)).await?
+            run_cargo(owned, commands.resolve(project)).await?
         } else {
-            match expected
-                .run_cargo(commands.update_unlocking(project, released))
-                .await?
-            {
-                Ok(()) => expected.run_cargo(commands.resolve(project)).await?,
+            match run_cargo(owned, commands.update_unlocking(project, released)).await? {
+                Ok(()) => run_cargo(owned, commands.resolve(project)).await?,
                 Err(err) => Err(err),
             }
         };
@@ -4255,13 +4314,13 @@ impl CargoTool {
         pass: PinPass<'_>,
         refused: &RefusedPin<'_>,
         stats: &mut PinBatchStats,
+        owned: &mut ProjectMutationState,
     ) -> Result<Unlocking> {
         let PinPass { scope, batch } = pass;
         let PinScope {
             project,
             plan,
             journal,
-            expected,
             observer,
         } = scope;
         let RefusedPin {
@@ -4317,15 +4376,17 @@ impl CargoTool {
             }
             stats.resolves += 1;
             stats.per_crate += 1;
-            let updated = expected
-                .run_cargo(self.commands(journal).update_precise_crates_io_unlocking(
+            let updated = run_cargo(
+                owned,
+                self.commands(journal).update_precise_crates_io_unlocking(
                     project,
                     &change.package.name,
                     current,
                     change.to.as_str(),
                     &released,
-                ))
-                .await?;
+                ),
+            )
+            .await?;
             journal.validate_project(&project.root)?;
             match updated {
                 Ok(()) => {
@@ -4335,7 +4396,7 @@ impl CargoTool {
                         before_text: &before_text,
                         released: &released,
                     };
-                    return self.judge_unlocked_pin(scope, &unlocked);
+                    return self.judge_unlocked_pin(scope, &unlocked, owned);
                 }
                 Err(err) if err.is_local_environment_failure() => return Err(err),
                 Err(err) => {
@@ -4368,11 +4429,12 @@ impl CargoTool {
         &self,
         scope: PinScope<'_>,
         unlocked: &UnlockedPin<'_>,
+        owned: &mut ProjectMutationState,
     ) -> Result<Unlocking> {
         let PinScope {
             project,
             plan,
-            expected,
+            journal,
             ..
         } = scope;
         let UnlockedPin {
@@ -4402,7 +4464,8 @@ impl CargoTool {
                 .and_then(|violation| violation.planned_constraint(change))
                 .map(str::to_owned),
         );
-        expected.write(Utf8Path::new("Cargo.lock"), before_text.as_bytes())?;
+        journal.validate_project(&project.root)?;
+        owned.write_owned(Utf8Path::new("Cargo.lock"), before_text.as_bytes())?;
         Ok(Unlocking::Refused {
             split: violation
                 .as_ref()
@@ -4435,31 +4498,36 @@ impl CargoTool {
         scope: PinScope<'_>,
         change: &Change,
         current: &str,
+        owned: &mut ProjectMutationState,
     ) -> Result<PrecisePinOutcome> {
         let PinScope {
             project,
             plan,
             journal,
-            expected,
             ..
         } = scope;
         let lock_path = project.root.join("Cargo.lock");
         let before_text = std::fs::read_to_string(&lock_path)?;
         let generated = &project.generated_members;
         let baseline = ResolveBaseline::capture(&CargoLock::parse(&before_text)?, generated);
-        let pinned = match expected
-            .run_cargo(self.commands(journal).update_precise_crates_io(
+        let pinned = match run_cargo(
+            owned,
+            self.commands(journal).update_precise_crates_io(
                 project,
                 &change.package.name,
                 current,
                 change.to.as_str(),
-            ))
-            .await?
+            ),
+        )
+        .await?
         {
-            Ok(()) => self.repin_overshoot(scope, change).await,
+            Ok(()) => self.repin_overshoot(scope, change, owned).await,
             Err(err) => Err(err),
         };
-        let restore = || expected.write(Utf8Path::new("Cargo.lock"), before_text.as_bytes());
+        let mut restore = || -> Result<()> {
+            journal.validate_project(&project.root)?;
+            owned.write_owned(Utf8Path::new("Cargo.lock"), before_text.as_bytes())
+        };
         match pinned {
             Ok(()) => {
                 journal.validate_project(&project.root)?;
@@ -4506,7 +4574,12 @@ impl CargoTool {
 
     /// Re-pins `change` to its target when the pin just run left it on another version of its
     /// lines, so the step lands exactly or not at all.
-    async fn repin_overshoot(&self, scope: PinScope<'_>, change: &Change) -> Result<()> {
+    async fn repin_overshoot(
+        &self,
+        scope: PinScope<'_>,
+        change: &Change,
+        owned: &mut ProjectMutationState,
+    ) -> Result<()> {
         let PinScope {
             project, journal, ..
         } = scope;
@@ -4518,7 +4591,7 @@ impl CargoTool {
         };
         // A refused pin back is this step's refusal, while a conflict over the project state is
         // a local environment failure its caller propagates.
-        self.pin_back(scope, change, &overshoot).await?
+        self.pin_back(scope, change, &overshoot, owned).await?
     }
 
     /// Pins every one of `changes` whose own declaration a resolve bound past its target, on the
@@ -4549,6 +4622,7 @@ impl CargoTool {
         baseline: &ResolveBaseline,
         changes: &[&'c Change],
         graph: ResolvedGraph,
+        owned: &mut ProjectMutationState,
     ) -> Result<PinnedBack<'c>> {
         let PinScope {
             project,
@@ -4582,7 +4656,7 @@ impl CargoTool {
                     continue;
                 };
                 ran = true;
-                let pinned = self.pin_back(scope, change, &overshoot).await?;
+                let pinned = self.pin_back(scope, change, &overshoot, owned).await?;
                 journal.validate_project(&project.root)?;
                 match pinned {
                     Ok(()) => {
@@ -4625,13 +4699,14 @@ impl CargoTool {
     ///
     /// # Errors
     ///
-    /// Returns the scope's refusal when the pin ran over a change someone else made, and Cargo's
+    /// Returns `owned`'s refusal when the pin ran over a change someone else made, and Cargo's
     /// own refusal of the pin inside.
     async fn pin_back(
         &self,
         scope: PinScope<'_>,
         change: &Change,
         overshoot: &str,
+        owned: &mut ProjectMutationState,
     ) -> Result<Result<()>> {
         tracing::debug!(
             change = ?rejection_key(change),
@@ -4641,25 +4716,26 @@ impl CargoTool {
         if let Some(observer) = scope.observer {
             observer.resolver_started(Some(change));
         }
-        scope
-            .expected
-            .run_cargo(self.commands(scope.journal).update_precise_crates_io(
+        run_cargo(
+            owned,
+            self.commands(scope.journal).update_precise_crates_io(
                 scope.project,
                 &change.package.name,
                 overshoot,
                 change.to.as_str(),
-            ))
-            .await
+            ),
+        )
+        .await
     }
 
-    /// Applies `plan` to `project`, advancing `expected` through every write, restore and Cargo
+    /// Applies `plan` to `project`, advancing `owned` through every write, restore and Cargo
     /// command the apply makes.
     async fn apply_plan(
         &self,
         project: &Project,
         plan: &Plan,
         journal: &ProjectMutationJournal,
-        expected: &ExpectedState<'_>,
+        owned: &mut ProjectMutationState,
         observer: Option<&dyn ApplyObserver>,
     ) -> Result<ApplyReport> {
         journal.validate_project(&project.root)?;
@@ -4685,7 +4761,7 @@ impl CargoTool {
             rejections: pin_rejections,
             unmoved,
         } = match self
-            .resolve_whole_graph(project, plan, journal, expected, observer)
+            .resolve_whole_graph(project, plan, journal, owned, observer)
             .await
         {
             Ok(resolved) => resolved,
@@ -4727,10 +4803,9 @@ impl CargoTool {
                 project,
                 plan: &plan.changes,
                 journal,
-                expected,
                 observer,
             };
-            Some(self.judged_graph(scope, &resolver_lock).await?)
+            Some(self.judged_graph(scope, &resolver_lock, owned).await?)
         } else {
             None
         };
@@ -4739,19 +4814,17 @@ impl CargoTool {
         // can pair across stable dependent identities and coexisting endpoints.
         journal.validate_project(&project.root)?;
         let edge_phase = std::time::Instant::now();
-        // Edge enforcement writes only the lock, through corrections Cargo's locked reads verify,
-        // and puts its starting lock back when it fails.
-        let enforced = expected
-            .run_lock_correction(edges::enforce::enforce(
-                self.locked_reader(),
-                project,
-                plan.edge_policy,
-                before_lock.as_ref(),
-                graph,
-                &self.generated_facts(project, observer).await?.identities,
-                observer,
-            ))
-            .await??;
+        let enforced = edges::enforce::enforce(
+            self.locked_reader(),
+            project,
+            owned,
+            plan.edge_policy,
+            before_lock.as_ref(),
+            graph,
+            &self.generated_facts(project, observer).await?.identities,
+            observer,
+        )
+        .await?;
         tracing::debug!(
             elapsed_ms = edge_phase.elapsed().as_millis(),
             "cargo edge phase finished"
@@ -4873,17 +4946,17 @@ impl CargoTool {
         &self,
         scope: PinScope<'_>,
         resolver_lock: &CargoLock,
+        owned: &mut ProjectMutationState,
     ) -> Result<ResolvedGraph> {
         let PinScope {
             project,
             plan,
             journal,
-            expected,
             observer,
         } = scope;
         journal.validate_project(&project.root)?;
         let graph = self
-            .metadata_with_observer(project, observer, journal, expected)
+            .metadata_with_observer(project, observer, journal, owned)
             .await??;
         journal.validate_project(&project.root)?;
         let generated = &project.generated_members;
@@ -4940,7 +5013,8 @@ impl CargoTool {
 /// Replaying only exact landings preserves removed or renamed projection entries.
 fn replay_seeded_follows(
     project: &Project,
-    expected: &ExpectedState<'_>,
+    journal: &ProjectMutationJournal,
+    owned: &mut ProjectMutationState,
     snapshot: &ProjectMutationJournal,
     followers: &[MemberRef],
     moves: &[PlannedNodeMove],
@@ -4950,7 +5024,8 @@ fn replay_seeded_follows(
         if file.path() != Utf8Path::new("Cargo.lock")
             && let Some(contents) = file.contents()
         {
-            expected.write(file.path(), contents)?;
+            journal.validate_project(&project.root)?;
+            owned.write_owned(file.path(), contents)?;
         }
     }
     for planned in moves {
@@ -4963,7 +5038,7 @@ fn replay_seeded_follows(
                 &planned.name,
                 &planned.from,
                 &planned.to,
-                expected.writer(),
+                owned_writer(project, journal, owned),
             )?;
         }
     }
@@ -5036,8 +5111,9 @@ fn journal_preimage_lock(journal: &ProjectMutationJournal) -> Result<Option<Carg
 /// projections of them, before any pin runs.
 fn widen_all_up_front(
     project: &Project,
+    journal: &ProjectMutationJournal,
+    owned: &mut ProjectMutationState,
     plan: &Plan,
-    expected: &ExpectedState<'_>,
     followers: &[MemberRef],
 ) -> Result<()> {
     for change in &plan.changes {
@@ -5046,7 +5122,7 @@ fn widen_all_up_front(
             change,
             followers,
             plan.rewrite,
-            expected.writer(),
+            owned_writer(project, journal, owned),
         )?;
     }
     Ok(())
@@ -5615,8 +5691,8 @@ impl ToolWrite for CargoTool {
 
     async fn apply(&self, mutation: &PreparedMutation) -> Result<ApplyReport> {
         let (project, plan, journal) = self.mutation_parts(mutation)?;
-        let expected = ExpectedState::prepared(project, journal)?;
-        self.apply_plan(project, plan, journal, &expected, None)
+        let mut owned = journal.state_for(journal)?;
+        self.apply_plan(project, plan, journal, &mut owned, None)
             .await
     }
 
@@ -5633,9 +5709,9 @@ impl ToolWrite for CargoTool {
         // cooldown's own, and a rollback refuses to overwrite it.
         // An edit to the lock made while a Cargo command runs cannot be told apart from Cargo's
         // write.
-        let expected = ExpectedState::prepared(project, journal)?;
+        let mut owned = journal.state_for(journal)?;
         let report = self
-            .apply_plan(project, plan, journal, &expected, Some(observer))
+            .apply_plan(project, plan, journal, &mut owned, Some(observer))
             .await;
         let report = match report {
             Err(CoreError::PendingRecovery(detail)) => {
@@ -5643,7 +5719,7 @@ impl ToolWrite for CargoTool {
             }
             report => report,
         };
-        mutation.finished_attempt(report, &expected.into_inner()?)
+        mutation.finished_attempt(report, &owned)
     }
 
     async fn build(&self, project: &Project) -> Result<VerifyReport> {
@@ -5772,6 +5848,8 @@ impl ToolWrite for CargoTool {
         committed: &[EdgeRebind],
     ) -> Result<EdgeNormalizationReport> {
         let (project, _, journal) = self.mutation_parts(mutation)?;
+        // The pass checks every lock it writes against the state prepared for it, as an apply does.
+        let mut owned = journal.state_for(journal)?;
         let before_lock = before
             .map(|contents| {
                 std::str::from_utf8(contents)
@@ -5792,19 +5870,25 @@ impl ToolWrite for CargoTool {
                     )
                 });
                 if needs_graph {
-                    Some(self.commands(journal).fresh_metadata(project).await?)
+                    Some(
+                        run_cargo(&mut owned, self.commands(journal).fresh_metadata(project))
+                            .await??,
+                    )
                 } else {
                     None
                 }
             }
             // A metadata failure must remain a project error; otherwise requested canonical
             // healing would degrade to a successful no-op.
-            EdgePolicy::Canonicalize => Some(self.commands(journal).fresh_metadata(project).await?),
+            EdgePolicy::Canonicalize => {
+                Some(run_cargo(&mut owned, self.commands(journal).fresh_metadata(project)).await??)
+            }
         };
         let generated = self.generated_facts(project, None).await?;
         let mut result = edges::enforce::enforce(
             self.locked_reader(),
             project,
+            &mut owned,
             policy,
             before_lock.as_ref(),
             graph,
@@ -6500,9 +6584,9 @@ mod tests {
             ..Default::default()
         };
         let journal = tool.mutation_journal(&project, &plan).await?;
-        let expected = ExpectedState::prepared(&project, &journal)?;
+        let mut owned = journal.state_for(&journal)?;
         let error = tool
-            .apply_plan(&project, &plan, &journal, &expected, None)
+            .apply_plan(&project, &plan, &journal, &mut owned, None)
             .await
             .expect_err("settled authored sibling split must trigger candidate isolation");
         assert!(matches!(error, CoreError::UnacceptableResolve(detail)
@@ -6848,14 +6932,13 @@ mod tests {
             root,
             [Utf8Path::new("Cargo.toml"), Utf8Path::new("Cargo.lock")],
         )?;
-        let expected = ExpectedState::prepared(&project, &journal)?;
-        let checkpoint = widen_checkpoint(&expected, &[], &[])?;
-        expected.write(Utf8Path::new("Cargo.toml"), WIDENED.as_bytes())?;
+        let mut owned = journal.state_for(&journal)?;
+        let checkpoint = widen_checkpoint(&project, &owned, &[], &[])?;
+        owned.write_owned(Utf8Path::new("Cargo.toml"), WIDENED.as_bytes())?;
 
         // Someone edits the lock after the widen: the restore refuses before writing anything.
         std::fs::write(root.join("Cargo.lock"), "# edited\n")?;
-        let error = expected
-            .restore(&checkpoint)
+        let error = restore_checkpoint(&project, &journal, &mut owned, &checkpoint)
             .err()
             .ok_or_else(|| eyre::eyre!("a drifted checkpoint file must refuse the restore"))?;
         assert!(matches!(error, CoreError::LockConflict(_)), "{error:?}");
@@ -6867,9 +6950,80 @@ mod tests {
 
         // With the expected lock back, the same checkpoint restores the widened manifest.
         std::fs::write(root.join("Cargo.lock"), LOCK)?;
-        expected.restore(&checkpoint)?;
+        restore_checkpoint(&project, &journal, &mut owned, &checkpoint)?;
         assert_eq!(std::fs::read_to_string(root.join("Cargo.toml"))?, MANIFEST);
         Ok(())
+    }
+
+    /// The project of an isolated mutation that never publishes, so a test can run an apply
+    /// through [`ToolWrite::apply_with_observer`], which takes only isolated mutations on Unix.
+    #[cfg(unix)]
+    struct UnpublishedStage(Project);
+
+    #[cfg(unix)]
+    #[async_trait]
+    impl cooldown_core::IsolatedMutation for UnpublishedStage {
+        fn project(&self) -> &Project {
+            &self.0
+        }
+
+        fn accepted_state(&self) -> Result<cooldown_core::AcceptedProjectState> {
+            Err(CoreError::System(
+                "the test stage never publishes".to_string(),
+            ))
+        }
+
+        async fn publish(
+            &self,
+            _accepted: &cooldown_core::AcceptedProjectState,
+        ) -> Result<cooldown_core::AcceptedPublication> {
+            Err(CoreError::System(
+                "the test stage never publishes".to_string(),
+            ))
+        }
+    }
+
+    /// An observer of an apply that reports nothing.
+    #[cfg(unix)]
+    struct Unobserved;
+
+    #[cfg(unix)]
+    impl ApplyObserver for Unobserved {}
+
+    /// A finished apply attempt with the mutation it was prepared as.
+    #[cfg(unix)]
+    struct FinishedApply {
+        mutation: PreparedMutation,
+        report: Result<ApplyReport>,
+        /// The state the apply handed back, which a rollback is judged against.
+        postimage: ProjectMutationState,
+    }
+
+    /// Applies `plan` to `project` as a run does, through [`ToolWrite::apply_with_observer`].
+    #[cfg(unix)]
+    async fn apply_attempt(
+        tool: &CargoTool,
+        project: &Project,
+        plan: &Plan,
+        observer: &dyn ApplyObserver,
+    ) -> eyre::Result<FinishedApply> {
+        let stage: Box<dyn cooldown_core::IsolatedMutation> =
+            Box::new(UnpublishedStage(project.clone()));
+        let mutation =
+            PreparedMutation::prepare_isolated(tool, &stage.mutation_project(), plan).await?;
+        let attempt = tool.apply_with_observer(&mutation, observer).await?;
+        match attempt.into_outcome_for(&mutation)? {
+            cooldown_core::ApplyAttemptOutcome::Finished { report, postimage } => {
+                Ok(FinishedApply {
+                    mutation,
+                    report,
+                    postimage,
+                })
+            }
+            cooldown_core::ApplyAttemptOutcome::PendingRecovery { detail } => {
+                Err(eyre::eyre!("the apply kept recovery evidence: {detail}"))
+            }
+        }
     }
 
     /// A same-family writer that prepares mutations in place, standing in for a rogue adapter.
@@ -8341,7 +8495,7 @@ mod tests {
     }
 
     /// A tracked file someone edits while a Cargo command runs is never taken for Cargo's: the
-    /// resolve stops with a conflict and keeps the edit, and the state it carries owns only the
+    /// apply stops with a conflict and keeps the edit, and the state it hands back owns only the
     /// lock Cargo wrote, so the rollback refuses to write over the edit.
     #[cfg(unix)]
     #[tokio::test]
@@ -8358,33 +8512,32 @@ mod tests {
                 exit 0
             "},
         )?;
-        let plan = atomic_plan();
-        let journal = tool.mutation_journal(&project, &plan).await?;
-        let expected = ExpectedState::prepared(&project, &journal)?;
 
-        let error = tool
-            .resolve_whole_graph(&project, &plan, &journal, &expected, None)
-            .await
-            .err()
-            .ok_or_else(|| eyre::eyre!("an edit during the command must stop the resolve"))?;
+        let applied = apply_attempt(&tool, &project, &atomic_plan(), &Unobserved).await?;
 
-        // The edit stops the resolve and stays as it was made.
+        // The edit stops the apply and stays as it was made.
         assert!(
-            matches!(&error, CoreError::LockConflict(detail) if detail.contains("Cargo.toml")),
-            "{error:?}"
+            matches!(&applied.report, Err(CoreError::LockConflict(detail))
+                if detail.contains("Cargo.toml")),
+            "{:?}",
+            applied.report
         );
         let edited = format!("{ATOMIC_MANIFEST}# edited\n");
         assert_eq!(std::fs::read_to_string(root.join("Cargo.toml"))?, edited);
-        // The carried state owns Cargo's lock but not the edit, so a rollback leaves both alone.
-        let state = expected.into_inner()?;
+        // The state handed back owns Cargo's lock but not the edit, so the rollback against it
+        // leaves both alone.
         assert_eq!(
-            state
+            applied
+                .postimage
                 .file(Utf8Path::new("Cargo.lock"))
                 .and_then(ProjectMutationFile::contents),
             Some(ATOMIC_LOCK_RECONCILED.as_bytes())
         );
         assert!(matches!(
-            journal.restore_if_unchanged(&state),
+            applied
+                .mutation
+                .journal()
+                .restore_if_unchanged(&applied.postimage),
             Err(CoreError::LockConflict(_))
         ));
         assert_eq!(std::fs::read_to_string(root.join("Cargo.toml"))?, edited);
@@ -8395,8 +8548,29 @@ mod tests {
         Ok(())
     }
 
-    /// The lock a Cargo command wrote is the apply's own, and an edit made to it afterwards is
-    /// not: the rollback refuses to write over that edit.
+    /// Edits the lock the first time a resolver starts after Cargo wrote `written` there, as an
+    /// editor saving the file while the apply still runs would.
+    #[cfg(unix)]
+    struct EditAfterCargoWrote {
+        lock: Utf8PathBuf,
+        written: &'static str,
+        edited: std::sync::atomic::AtomicBool,
+    }
+
+    #[cfg(unix)]
+    impl ApplyObserver for EditAfterCargoWrote {
+        fn resolver_started(&self, _change: Option<&Change>) {
+            let written =
+                std::fs::read_to_string(&self.lock).expect("read the lock") == self.written;
+            if written && !self.edited.swap(true, std::sync::atomic::Ordering::Relaxed) {
+                std::fs::write(&self.lock, "# edited\n").expect("edit the lock");
+            }
+        }
+    }
+
+    /// The lock a Cargo command wrote is the apply's own, and an edit made to it afterwards, while
+    /// the apply still runs, is not: the apply stops before its next command, and the rollback
+    /// against the state it hands back keeps the edit.
     #[cfg(unix)]
     #[tokio::test]
     async fn an_edit_to_the_lock_after_cargo_wrote_it_is_kept_by_the_rollback() -> eyre::Result<()>
@@ -8411,31 +8585,48 @@ mod tests {
                 exit 0
             "},
         )?;
-        let plan = atomic_plan();
-        let journal = tool.mutation_journal(&project, &plan).await?;
-        let expected = ExpectedState::prepared(&project, &journal)?;
+        // Canonical edges read the resolved graph again once the pins landed, so a resolver
+        // starts after the reconcile wrote its lock.
+        let plan = Plan {
+            edge_policy: EdgePolicy::Canonicalize,
+            ..atomic_plan()
+        };
+        let observer = EditAfterCargoWrote {
+            lock: root.join("Cargo.lock"),
+            written: ATOMIC_LOCK_RECONCILED,
+            edited: std::sync::atomic::AtomicBool::new(false),
+        };
 
-        tool.resolve_whole_graph(&project, &plan, &journal, &expected, None)
-            .await?;
+        let applied = apply_attempt(&tool, &project, &plan, &observer).await?;
 
-        // The state owns the reconciled lock Cargo wrote and the manifest it left alone.
-        let state = expected.into_inner()?;
+        // The edit stops the apply, and the state handed back owns the reconciled lock Cargo
+        // wrote and the manifest it left alone.
+        assert!(
+            matches!(&applied.report, Err(CoreError::LockConflict(detail))
+                if detail.contains("Cargo.lock")),
+            "{:?}",
+            applied.report
+        );
         assert_eq!(
-            state
+            applied
+                .postimage
                 .file(Utf8Path::new("Cargo.lock"))
                 .and_then(ProjectMutationFile::contents),
             Some(ATOMIC_LOCK_RECONCILED.as_bytes())
         );
         assert_eq!(
-            state
+            applied
+                .postimage
                 .file(Utf8Path::new("Cargo.toml"))
                 .and_then(ProjectMutationFile::contents),
             Some(ATOMIC_MANIFEST.as_bytes())
         );
-        // Someone edits the lock once the resolve is done; the rollback keeps the edit.
-        std::fs::write(root.join("Cargo.lock"), "# edited\n")?;
+        // The rollback refuses to write over the edit.
         assert!(matches!(
-            journal.restore_if_unchanged(&state),
+            applied
+                .mutation
+                .journal()
+                .restore_if_unchanged(&applied.postimage),
             Err(CoreError::LockConflict(_))
         ));
         assert_eq!(
@@ -8514,18 +8705,18 @@ mod tests {
                 )
             })
             .collect();
-        let expected = ExpectedState::prepared(&project, &journal)?;
+        let mut owned = journal.state_for(&journal)?;
         tool.land_rejected_group_atomically(
             PinScope {
                 project: &project,
                 plan: &plan.changes,
                 journal: &journal,
-                expected: &expected,
                 observer: None,
             },
             &plan,
             &mut rejections,
             &mut MemoStats::default(),
+            &mut owned,
         )
         .await?;
 
@@ -8563,18 +8754,18 @@ mod tests {
             rejection_key(&plan.changes[0]),
             RejectionDetail::resolver("the precise pin was rejected".to_string(), Vec::new()),
         )]);
-        let expected = ExpectedState::prepared(&project, &journal)?;
+        let mut owned = journal.state_for(&journal)?;
         tool.land_rejected_group_atomically(
             PinScope {
                 project: &project,
                 plan: &plan.changes,
                 journal: &journal,
-                expected: &expected,
                 observer: None,
             },
             &plan,
             &mut rejections,
             &mut MemoStats::default(),
+            &mut owned,
         )
         .await?;
 
@@ -8721,7 +8912,7 @@ mod tests {
             ..Plan::default()
         };
         let journal = tool.mutation_journal(&project, &plan).await?;
-        let expected = ExpectedState::prepared(&project, &journal)?;
+        let mut owned = journal.state_for(&journal)?;
         let candidates = [&planned];
         let probe = WidenProbe {
             project: &project,
@@ -8731,7 +8922,6 @@ mod tests {
             protected: &[],
             followers: &[],
             journal: &journal,
-            expected: &expected,
             observer: None,
         };
 
@@ -8739,7 +8929,7 @@ mod tests {
         let mut cold = PinRejections::new();
         let mut cold_memo = MemoStats::default();
         assert!(matches!(
-            tool.tentative_widen_logged(probe, &planned, &mut cold, &mut cold_memo)
+            tool.tentative_widen_logged(probe, &planned, &mut cold, &mut cold_memo, &mut owned)
                 .await?,
             TentativeWiden::Rejected
         ));
@@ -8760,8 +8950,14 @@ mod tests {
         let mut replayed = PinRejections::new();
         let mut replay_memo = MemoStats::default();
         assert!(matches!(
-            tool.tentative_widen_logged(probe, &planned, &mut replayed, &mut replay_memo)
-                .await?,
+            tool.tentative_widen_logged(
+                probe,
+                &planned,
+                &mut replayed,
+                &mut replay_memo,
+                &mut owned
+            )
+            .await?,
             TentativeWiden::Rejected
         ));
         assert_eq!(replay_memo.hits, 1);

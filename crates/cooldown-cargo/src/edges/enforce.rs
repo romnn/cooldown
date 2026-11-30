@@ -10,7 +10,8 @@ use crate::index::CRATES_IO;
 use crate::locked_reads::LockedReader;
 use crate::lockfile::CargoLock;
 use cooldown_core::{
-    ApplyObserver, EdgeBindingAction, EdgePolicy, EdgeRebind, PackageId, Project, Result, Version,
+    ApplyObserver, EdgeBindingAction, EdgePolicy, EdgeRebind, PackageId, Project,
+    ProjectMutationState, Result, Version,
 };
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -46,9 +47,18 @@ enum BindingOutcome {
 }
 
 /// Enforces `policy` over the resolver-produced lock and reports every committed or limited move.
+///
+/// Every lock the correction installs or puts back is a checked write through `owned`, while
+/// Cargo verifies each candidate with locked reads that write nothing.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the correction's read-only inputs come from two callers with different contexts, \
+              beside the mutation state its writes are checked against"
+)]
 pub(crate) async fn enforce(
     reader: LockedReader<'_>,
     project: &Project,
+    owned: &mut ProjectMutationState,
     policy: EdgePolicy,
     before: Option<&CargoLock>,
     graph: Option<ResolvedGraph>,
@@ -82,6 +92,7 @@ pub(crate) async fn enforce(
     let application = apply_rewrites(
         reader,
         project,
+        owned,
         &lock_path,
         &resolver_text,
         &mut guarded,

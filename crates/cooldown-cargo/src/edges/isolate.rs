@@ -10,7 +10,7 @@ use crate::cargocmd::ResolvedGraph;
 use crate::locked_reads::LockedReader;
 use crate::lockfile::CargoLock;
 use camino::Utf8Path;
-use cooldown_core::{ApplyObserver, Project, Result};
+use cooldown_core::{ApplyObserver, Project, ProjectMutationState, Result};
 use std::collections::{BTreeSet, VecDeque};
 
 /// Bounds every Cargo validation spawned after the initial all-rewrites candidate fails.
@@ -40,6 +40,7 @@ enum CandidateFailure {
 pub(super) async fn apply_rewrites(
     reader: LockedReader<'_>,
     project: &Project,
+    owned: &mut ProjectMutationState,
     lock_path: &Utf8Path,
     resolver_text: &str,
     guarded: &mut GuardedRewrites,
@@ -59,7 +60,8 @@ pub(super) async fn apply_rewrites(
             committed: CommittedRewrites::Unchanged,
         });
     };
-    let mut transaction = SpeculativeLockTransaction::begin(lock_path, resolver_text, &rewritten)?;
+    let mut transaction =
+        SpeculativeLockTransaction::begin(owned, lock_path, resolver_text, &rewritten)?;
     let result = apply_transaction(
         reader,
         project,
@@ -82,7 +84,7 @@ async fn apply_transaction(
     resolver_text: &str,
     guarded: &mut GuardedRewrites,
     rewritten: String,
-    transaction: &mut SpeculativeLockTransaction,
+    transaction: &mut SpeculativeLockTransaction<'_>,
     observer: Option<&dyn ApplyObserver>,
 ) -> Result<RewriteApplication> {
     if let Some(observer) = observer {
@@ -121,7 +123,7 @@ async fn apply_transaction(
 }
 
 fn rollback_after_error<T>(
-    transaction: &mut SpeculativeLockTransaction,
+    transaction: &mut SpeculativeLockTransaction<'_>,
     error: cooldown_core::CoreError,
 ) -> Result<T> {
     match transaction.rollback() {
@@ -148,7 +150,7 @@ async fn isolate_rewrites(
     project: &Project,
     resolver_text: &str,
     guarded: &mut GuardedRewrites,
-    transaction: &mut SpeculativeLockTransaction,
+    transaction: &mut SpeculativeLockTransaction<'_>,
     observer: Option<&dyn ApplyObserver>,
 ) -> Result<CommittedRewrites> {
     let mut corrected = Vec::new();
@@ -259,7 +261,7 @@ enum IsolationCandidate {
 async fn verified_subset(
     reader: LockedReader<'_>,
     project: &Project,
-    transaction: &mut SpeculativeLockTransaction,
+    transaction: &mut SpeculativeLockTransaction<'_>,
     current_text: &str,
     component: &[EdgeRewrite],
     probes_remaining: &mut usize,
@@ -368,7 +370,7 @@ fn partition_subsets(size: usize) -> Vec<Vec<usize>> {
 async fn try_isolation_candidate(
     reader: LockedReader<'_>,
     project: &Project,
-    transaction: &mut SpeculativeLockTransaction,
+    transaction: &mut SpeculativeLockTransaction<'_>,
     current_text: &str,
     rewrites: &[EdgeRewrite],
     probes_remaining: &mut usize,
@@ -398,7 +400,7 @@ async fn try_isolation_candidate(
 async fn try_candidate(
     reader: LockedReader<'_>,
     project: &Project,
-    transaction: &mut SpeculativeLockTransaction,
+    transaction: &mut SpeculativeLockTransaction<'_>,
     current_text: &str,
     rewrites: &[EdgeRewrite],
     observer: Option<&dyn ApplyObserver>,
@@ -469,7 +471,7 @@ mod tests {
         tempfile::TempDir,
         Project,
         Utf8PathBuf,
-        SpeculativeLockTransaction,
+        ProjectMutationState,
     )> {
         let directory = tempfile::tempdir()?;
         let root = Utf8PathBuf::from_path_buf(directory.path().to_path_buf())
@@ -484,13 +486,19 @@ mod tests {
             exclude_newer_package: std::collections::BTreeMap::new(),
             generated_members: cooldown_core::GeneratedMembers::undeclared(),
         };
-        let transaction = SpeculativeLockTransaction::begin(&lock_path, "resolver", "candidate")?;
-        Ok((directory, project, lock_path, transaction))
+        let journal = cooldown_core::ProjectMutationJournal::capture(
+            &root,
+            [camino::Utf8Path::new("Cargo.lock")],
+        )?;
+        let owned = journal.state_for(&journal)?;
+        Ok((directory, project, lock_path, owned))
     }
 
     #[test]
     fn inner_failure_rolls_back_before_releasing_ownership() -> eyre::Result<()> {
-        let (_directory, project, lock_path, mut transaction) = transaction_fixture()?;
+        let (_directory, project, lock_path, mut owned) = transaction_fixture()?;
+        let mut transaction =
+            SpeculativeLockTransaction::begin(&mut owned, &lock_path, "resolver", "candidate")?;
 
         let result: cooldown_core::Result<()> = rollback_after_error(
             &mut transaction,
@@ -513,7 +521,9 @@ mod tests {
 
     #[test]
     fn failed_inner_rollback_discards_the_disposable_trial() -> eyre::Result<()> {
-        let (_directory, project, lock_path, mut transaction) = transaction_fixture()?;
+        let (_directory, project, lock_path, mut owned) = transaction_fixture()?;
+        let mut transaction =
+            SpeculativeLockTransaction::begin(&mut owned, &lock_path, "resolver", "candidate")?;
         std::fs::write(&lock_path, b"external")?;
 
         let result: cooldown_core::Result<()> = rollback_after_error(

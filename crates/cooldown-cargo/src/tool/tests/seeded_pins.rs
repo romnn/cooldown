@@ -255,7 +255,7 @@ impl SeedFixture {
 async fn two_hundred_independent_targets_use_at_most_three_resolves() -> eyre::Result<()> {
     let fixture = SeedFixture::new(200)?;
     let journal = fixture.journal().await?;
-    let expected = ExpectedState::prepared(&fixture.project, &journal)?;
+    let mut owned = journal.state_for(&journal)?;
     let mut rejections = PinRejections::new();
     fixture
         .tool
@@ -292,7 +292,6 @@ async fn two_hundred_independent_targets_use_at_most_three_resolves() -> eyre::R
                     project: &fixture.project,
                     plan: &fixture.changes,
                     journal: &journal,
-                    expected: &expected,
                     observer: None,
                 },
                 batch: &worklist,
@@ -300,6 +299,7 @@ async fn two_hundred_independent_targets_use_at_most_three_resolves() -> eyre::R
             &worklist,
             &mut rejections,
             &mut stats,
+            &mut owned,
         )
         .await?;
     let precise_report = fixture.report(&rejections)?;
@@ -1058,14 +1058,14 @@ async fn full_apply_counts_unattributed_resolves_without_naming_landed_targets()
     };
     let journal = fixture.journal().await?;
     let observer = CallbackRecorder::default();
-    let expected = ExpectedState::prepared(&fixture.project, &journal)?;
+    let mut owned = journal.state_for(&journal)?;
     fixture
         .tool
         .apply_plan(
             &fixture.project,
             &plan,
             &journal,
-            &expected,
+            &mut owned,
             Some(&observer),
         )
         .await?;
@@ -1317,10 +1317,10 @@ async fn an_unmoved_fallback_apply_attests_its_independent_holds() -> eyre::Resu
         changes: fixture.changes.clone(),
         ..Plan::default()
     };
-    let expected = ExpectedState::prepared(&fixture.project, &journal)?;
+    let mut owned = journal.state_for(&journal)?;
     let cold = fixture
         .tool
-        .apply_plan(&fixture.project, &plan, &journal, &expected, None)
+        .apply_plan(&fixture.project, &plan, &journal, &mut owned, None)
         .await?;
     // A cold apply's refusals were met in states a narrower plan does not start from.
     assert_eq!(cold.independent_holds, []);
@@ -1336,10 +1336,10 @@ async fn an_unmoved_fallback_apply_attests_its_independent_holds() -> eyre::Resu
         .changes,
         ..Plan::default()
     };
-    let expected = ExpectedState::prepared(&fixture.project, &journal)?;
+    let mut owned = journal.state_for(&journal)?;
     let warm = fixture
         .tool
-        .apply_plan(&fixture.project, &fallback, &journal, &expected, None)
+        .apply_plan(&fixture.project, &fallback, &journal, &mut owned, None)
         .await?;
     let attested: Vec<_> = warm
         .independent_holds
@@ -1360,10 +1360,10 @@ async fn an_unmoved_fallback_apply_attests_its_independent_holds() -> eyre::Resu
             .collect(),
         ..Plan::default()
     };
-    let expected = ExpectedState::prepared(&fixture.project, &journal)?;
+    let mut owned = journal.state_for(&journal)?;
     let alone = fixture
         .tool
-        .apply_plan(&fixture.project, &narrowed, &journal, &expected, None)
+        .apply_plan(&fixture.project, &narrowed, &journal, &mut owned, None)
         .await?;
     assert!(
         alone
