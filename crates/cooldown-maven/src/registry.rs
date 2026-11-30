@@ -138,13 +138,19 @@ impl MavenCentral {
     /// The releases of `coord` the repository metadata lists, plus `pin` when it is missing, each
     /// dated by its own POM.
     ///
-    /// A POM that cannot be read leaves only its own version undated, so one failed request
-    /// never hides the rest of the listing.
+    /// A POM that gives no usable date, such as a missing or relocated one, leaves only its own
+    /// version undated.
+    /// A POM that cannot be read fails the whole listing instead: an undated version is never
+    /// mature, so leaving it undated would quietly pick an older target or none, as if the
+    /// release did not exist.
+    /// The first such failure stops the requests still waiting for a turn.
+    /// An offline run that never cached a POM leaves its version undated, the unknown age
+    /// `--offline` promises for a cache miss.
     ///
     /// # Errors
     ///
-    /// Returns [`CoreError::NotFound`] when Central has no metadata for `coord`, and the errors of
-    /// reading the metadata.
+    /// Returns [`CoreError::NotFound`] when Central has no metadata for `coord`, the errors of
+    /// reading the metadata, and those of reading any version's POM.
     async fn listing(&self, coord: &str, pin: Option<&str>) -> Result<Vec<RawRelease>, CoreError> {
         let coordinate = coordinate(coord)?;
         let Some(mut versions) = self.listed_versions(coordinate).await? else {
@@ -156,22 +162,23 @@ impl MavenCentral {
         {
             versions.push(pin.to_string());
         }
-        let releases = versions.into_iter().map(|version| async move {
-            let published_at = self
-                .pom_published_at(coordinate, &version)
-                .await
-                .unwrap_or_else(|err| {
-                    tracing::debug!(%err, coord, version, "POM unreadable");
-                    None
-                });
-            RawRelease {
+        let dates = versions.iter().map(|version| async move {
+            match self.pom_published_at(coordinate, version).await {
+                Err(CoreError::OfflineMiss(_)) => Ok(None),
+                read => read,
+            }
+        });
+        let dates = futures::future::try_join_all(dates).await?;
+        Ok(versions
+            .into_iter()
+            .zip(dates)
+            .map(|(version, published_at)| RawRelease {
                 published_at: self.guard(coord, &version, published_at),
                 version: Version::new(version),
                 yanked: false,
                 artifacts: Vec::new(),
-            }
-        });
-        Ok(futures::future::join_all(releases).await)
+            })
+            .collect())
     }
 
     /// Every release version `coordinate`'s `maven-metadata.xml` lists, or `None` when Central
@@ -304,8 +311,8 @@ impl PackageRegistry for MavenCentral {
     /// Dates `version` as [`releases`](PackageRegistry::releases) does, by its own POM, and a
     /// snapshot not at all, whether or not the metadata lists the version.
     ///
-    /// A POM that cannot be read is an error here, unlike in a listing, so `check` reports the
-    /// pin as failed rather than of unknown age.
+    /// A POM that cannot be read is an error here, as in a listing, so `check` reports the pin as
+    /// failed rather than of unknown age.
     async fn published_at(
         &self,
         pkg: &PackageId,
@@ -742,10 +749,10 @@ mod tests {
         assert_eq!(central.files(), Vec::<String>::new());
     }
 
-    /// A POM the repository refuses fails the lookup of a pin, which `check` then reports, while
-    /// in a listing it leaves only its own version undated.
+    /// A POM the repository refuses fails the lookup of a pin, which `check` then reports, and
+    /// the listing it belongs to, rather than passing its version off as one of unknown age.
     #[tokio::test]
-    async fn a_refused_pom_fails_the_pin_and_only_its_version_in_a_listing() {
+    async fn a_refused_pom_fails_the_pin_and_the_listing() {
         let central = serve(|path| match path {
             "software/amazon/awssdk/s3/2.59.11/s3-2.59.11.pom" => {
                 "HTTP/1.1 403 Forbidden\r\ncontent-length: 0\r\nconnection: close\r\n\r\n"
@@ -757,20 +764,97 @@ mod tests {
         let cache = tempfile::tempdir().expect("cache");
         let registry = client(&central, &cache);
 
-        let error = registry
+        let pin = registry
             .published_at(&package(), &Version::new("2.59.11"), &[])
             .await
             .expect_err("a refused POM");
-        let releases = registry.releases(&package()).await.expect("releases");
+        let listing = registry
+            .releases(&package())
+            .await
+            .expect_err("a listing with a refused POM");
 
+        assert!(matches!(pin, CoreError::Transient(_)), "{pin}");
+        assert!(matches!(listing, CoreError::Transient(_)), "{listing}");
+        assert!(listing.to_string().contains("HTTP 403"), "{listing}");
+    }
+
+    /// A POM that Central keeps throttling, or keeps failing, past the retry budget fails the
+    /// listing with the cause, instead of returning the releases as if that version had no date.
+    #[tokio::test]
+    async fn a_pom_throttled_past_the_retry_budget_fails_the_listing() {
+        for status in ["429 Too Many Requests", "503 Service Unavailable"] {
+            // `Retry-After: 0` spends the retry budget without waiting.
+            let central = serve(move |path| match path {
+                "software/amazon/awssdk/s3/2.59.11/s3-2.59.11.pom" => format!(
+                    "HTTP/1.1 {status}\r\nretry-after: 0\r\ncontent-length: 0\r\nconnection: close\r\n\r\n"
+                ),
+                other => repository(other),
+            })
+            .await;
+            let cache = tempfile::tempdir().expect("cache");
+            let options = HttpOptions {
+                max_retries: 2,
+                ..Default::default()
+            };
+
+            let error = client_with(&central, &cache, options)
+                .releases(&package())
+                .await
+                .expect_err("a throttled POM");
+
+            // The run reports the throttling as a transient error, after asking for the POM once
+            // and then once per retry.
+            assert!(
+                matches!(error, CoreError::Transient(_)),
+                "{status}: {error}"
+            );
+            assert!(
+                error.to_string().contains("after 2 retries"),
+                "{status}: {error}"
+            );
+            let throttled = central
+                .files()
+                .iter()
+                .filter(|path| path.ends_with("s3-2.59.11.pom"))
+                .count();
+            assert_eq!(throttled, 3, "{status}");
+        }
+    }
+
+    /// Once one POM fails, the listing sends none of the POM requests still waiting for a turn,
+    /// so a throttled run stops adding to the load that throttled it.
+    #[tokio::test]
+    async fn a_failed_pom_stops_the_requests_still_waiting() {
+        let central = serve(|path| match path {
+            "software/amazon/awssdk/s3/2.46.6/s3-2.46.6.pom" => {
+                "HTTP/1.1 429 Too Many Requests\r\nretry-after: 0\r\ncontent-length: 0\r\nconnection: close\r\n\r\n"
+                    .to_string()
+            }
+            other => repository(other),
+        })
+        .await;
+        let cache = tempfile::tempdir().expect("cache");
+        // One request at a time, so the POMs go out in listing order and the throttled first one
+        // spends its retries before any other gets a turn.
+        let options = HttpOptions {
+            per_host_concurrency: 1,
+            max_retries: 1,
+            ..Default::default()
+        };
+
+        let error = client_with(&central, &cache, options)
+            .releases(&package())
+            .await
+            .expect_err("a throttled POM");
+
+        // Only the metadata and the throttled POM, asked twice, ever reached Central.
         assert!(matches!(error, CoreError::Transient(_)), "{error}");
         assert_eq!(
-            dated(&releases),
+            central.files(),
             [
-                ("2.46.6", Some(at("2026-06-01T00:00:00Z"))),
-                ("2.46.7", Some(at("2026-06-02T00:00:00Z"))),
-                ("2.59.11", None),
-                ("2.59.12", None),
+                "software/amazon/awssdk/s3/maven-metadata.xml",
+                "software/amazon/awssdk/s3/2.46.6/s3-2.46.6.pom",
+                "software/amazon/awssdk/s3/2.46.6/s3-2.46.6.pom",
             ]
         );
     }
