@@ -2,11 +2,13 @@
 
 ## Unreleased
 
-- **An npm, pnpm, Yarn, Deno, Go, uv, Poetry, pip, SwiftPM or conda project file edited while
-  `upgrade` or `fix` runs is no longer taken for cooldown's own and overwritten by a later
-  rollback.** A package-manager command's write counts as cooldown's only for the files that
-  command may write, and only when it succeeds; any other change stops the run with a lock
-  conflict and stays as it is. pnpm's lock verification and joint
+- **A project file edited while `upgrade` or `fix` runs is no longer taken for cooldown's own and
+  overwritten by a later rollback, in npm, pnpm, Yarn, Deno, Go, uv, Poetry, pip, SwiftPM and
+  conda projects.** A package-manager command's change counts as cooldown's only in the files that
+  command may write, and only when it succeeds; a change to any other file, or one a failed
+  command leaves, stops the run with a lock conflict and stays as it is. An edit to a file a
+  command writes, made while that command runs, still cannot be told apart from the command's
+  own write. pnpm's lock verification and joint
   update still count every lock change as pnpm's, as before. npm's lock-only relock no longer runs the project's lifecycle
   scripts (`--ignore-scripts`).
 - **`upgrade` reports a lock another project staled from the versions it held.** A package that

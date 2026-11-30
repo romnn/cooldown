@@ -470,8 +470,11 @@ impl<L: PyLayout> ToolWrite for PyTool<L> {
         let (project, plan, journal) = mutation.parts_for(self)?;
         // The apply starts from the prepared state and hands back that state, advanced only by its
         // own requirement rewrites and what `poetry add` wrote to the manifest and the lock, never
-        // a capture of the disk, so a file someone else changed after preparing is neither written
-        // over nor taken for cooldown's own, and a rollback refuses to overwrite it.
+        // a capture of the disk.
+        // A change someone else makes to any other file, or one a failed command leaves, is
+        // never taken for cooldown's own, and a rollback refuses to overwrite it.
+        // An edit to a file a command writes, made while that command runs, cannot be told apart
+        // from the command's write.
         let mut state = journal.state_for(journal)?;
         let report = self.apply_from(project, plan, &mut state).await;
         mutation.finished_attempt(report, &state)
@@ -496,7 +499,7 @@ impl<L: PyLayout> PyTool<L> {
         let mut report = ApplyReport::default();
         if L::ID == Pip::ID {
             for change in &plan.changes {
-                if rewrite_pip_requirement(state, change)? {
+                if rewrite_pip_requirement(project, state, change)? {
                     report.applied.push(change.clone());
                 } else {
                     report.skipped.push(not_eligible(change));
@@ -538,14 +541,25 @@ impl<L: PyLayout> PyTool<L> {
     }
 }
 
-/// Rewrites `change`'s pin in `requirements.txt` through `state`, as cooldown's own checked write
-/// over the bytes `state` expects there, and returns whether the file held a pin to rewrite.
-fn rewrite_pip_requirement(state: &mut ProjectMutationState, change: &Change) -> Result<bool> {
+/// Rewrites `change`'s pin in `project`'s `requirements.txt` through `state`, as cooldown's own
+/// checked write over the bytes `state` expects there, and returns whether the file held a pin to
+/// rewrite.
+///
+/// # Errors
+///
+/// Returns [`CoreError::Filesystem`] when the file was missing when the apply was prepared.
+fn rewrite_pip_requirement(
+    project: &Project,
+    state: &mut ProjectMutationState,
+    change: &Change,
+) -> Result<bool> {
     let path = Utf8Path::new(Pip::LOCKFILE);
-    let content = state
-        .file(path)
-        .and_then(ProjectMutationFile::contents)
-        .unwrap_or_default();
+    let Some(content) = state.file(path).and_then(ProjectMutationFile::contents) else {
+        return Err(CoreError::Filesystem(format!(
+            "{} does not exist",
+            project.root.join(path)
+        )));
+    };
     let content =
         std::str::from_utf8(content).map_err(|err| CoreError::Parse(format!("{path}: {err}")))?;
     let Some(rewritten) =
@@ -655,6 +669,24 @@ mod tests {
             std::fs::read_to_string(root.join("requirements.txt"))?,
             "httpx==0.27.0\n"
         );
+        Ok(())
+    }
+
+    /// A `requirements.txt` already gone when the apply was prepared is an error, not a pin the
+    /// apply skips as ineligible.
+    #[tokio::test]
+    async fn a_missing_requirements_file_is_an_error() -> eyre::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let root = Utf8Path::from_path(dir.path()).ok_or_else(|| eyre::eyre!("non-UTF-8 path"))?;
+        let cache = tempfile::tempdir()?;
+        let tool = PyTool::<Pip>::from_http(SharedHttp::new(
+            cache.path(),
+            cooldown_registry::HttpOptions::default(),
+        )?);
+
+        let Finished { report, .. } = apply_httpx(&tool, root, || Ok(())).await?;
+
+        std::assert_matches!(report, Err(CoreError::Filesystem(_)));
         Ok(())
     }
 
@@ -775,7 +807,11 @@ mod tests {
             postimage,
         } = apply_httpx(&tool, root, || Ok(())).await?;
 
-        std::assert_matches!(report, Err(CoreError::LockConflict(_)));
+        // The conflict keeps Poetry's own failure.
+        std::assert_matches!(
+            report,
+            Err(CoreError::LockConflict(detail)) if detail.contains("the package manager failed")
+        );
         assert_eq!(
             expected(&postimage, "pyproject.toml"),
             Some(POETRY_MANIFEST.as_bytes().to_vec())

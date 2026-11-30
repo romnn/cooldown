@@ -878,9 +878,11 @@ impl ToolWrite for DenoTool {
     ) -> Result<ApplyAttempt> {
         let (project, plan, journal) = mutation.parts_for(self)?;
         // The apply starts from the prepared state and hands back that state, advanced only by its
-        // own manifest pins and the lock `deno install` wrote, never a capture of the disk, so a
-        // file someone else changed after preparing is neither written over nor taken for
-        // cooldown's own, and a rollback refuses to overwrite it.
+        // own manifest pins and the lock `deno install` wrote, never a capture of the disk.
+        // A change someone else makes to any other file, or one a failed command leaves, is
+        // never taken for cooldown's own, and a rollback refuses to overwrite it.
+        // An edit to a file a command writes, made while that command runs, cannot be told apart
+        // from the command's write.
         let mut state = journal.state_for(journal)?;
         let report = self.apply_from(project, plan, journal, &mut state).await;
         mutation.finished_attempt(report, &state)

@@ -16,6 +16,12 @@ pub struct ProjectMutationJournal {
     shared: Vec<SharedMutationFile>,
 }
 
+/// The write-set entry of the shared file at the canonical `path`: relative when it lies inside
+/// the canonical project `root`, else `path` itself.
+fn shared_entry<'a>(root: &Utf8Path, path: &'a Utf8Path) -> &'a Utf8Path {
+    path.strip_prefix(root).unwrap_or(path)
+}
+
 /// A file outside the project's ownership that a mutation may rewrite, such as a Go workspace's
 /// `go.work`, bound to the directory it was resolved in.
 #[derive(Debug, Clone)]
@@ -138,6 +144,7 @@ impl ProjectMutationState {
     /// Even then, an output changed by a step whose result `wrote` accepts is expected as the step
     /// left it, while the other file keeps its expectation, so a restore still refuses to write
     /// over it.
+    /// The conflict of a step that failed carries the step's own error too.
     /// Returns a filesystem error when a file cannot be read safely.
     /// Otherwise returns the step's own result.
     pub async fn run_native<T>(
@@ -192,9 +199,12 @@ impl ProjectMutationState {
                 });
             }
         }
-        match unexplained {
-            Some(detail) => Err(CoreError::LockConflict(detail)),
-            None => Ok(result),
+        match (unexplained, &result) {
+            (Some(detail), Err(err)) => Err(CoreError::LockConflict(format!(
+                "{detail}; the package manager failed: {err}"
+            ))),
+            (Some(detail), Ok(_)) => Err(CoreError::LockConflict(detail)),
+            (None, _) => Ok(result),
         }
     }
 
@@ -311,9 +321,32 @@ impl ProjectMutationState {
     /// The expectation follows the disk: it is advanced whenever the replacement landed, including
     /// when only the durability of its directory entry is uncertain.
     pub fn write_owned(&mut self, path: &Utf8Path, contents: &[u8]) -> Result<()> {
+        self.write_owned_all([(path, contents)])
+    }
+
+    /// Writes each of `writes`, a write-set path with its new contents, as
+    /// [`Self::write_owned`] does, but compares every file of this state with the disk once,
+    /// before the first write, rather than before each.
+    ///
+    /// Each written file is still compared with the disk again just before its own replacement,
+    /// so a batch of many files costs one pass over the state, not one per file.
+    /// The writes land in order and stop at the first failure, which leaves every earlier write
+    /// expected.
+    ///
+    /// # Errors
+    ///
+    /// Returns what [`Self::write_owned`] returns, for the first write that fails.
+    pub fn write_owned_all<'a>(
+        &mut self,
+        writes: impl IntoIterator<Item = (&'a Utf8Path, &'a [u8])>,
+    ) -> Result<()> {
+        let writes: Vec<(&Utf8Path, &[u8])> = writes.into_iter().collect();
+        let Some(&(first, _)) = writes.first() else {
+            return Ok(());
+        };
         self.project.validate_live()?;
         let root = self.project.path().to_owned();
-        let drift = |changed: &Utf8Path| {
+        let drift = |changed: &Utf8Path, path: &Utf8Path| {
             CoreError::LockConflict(format!(
                 "{} changed independently while cooldown was mutating the project; left {} \
                  untouched",
@@ -323,49 +356,52 @@ impl ProjectMutationState {
         };
         for expected in &self.files {
             if !ProjectMutationFile::capture(&root, &expected.path)?.matches(expected) {
-                return Err(drift(&expected.path));
+                return Err(drift(&expected.path, first));
             }
         }
-        let Some(entry) = self.files.iter_mut().find(|file| file.path == path) else {
-            return Err(CoreError::LockConflict(format!(
-                "{} is not in the mutation write set; left it untouched",
-                root.join(path)
-            )));
-        };
-        validate_mutation_ancestors(&root, path)?;
-        let live = ProjectMutationFile::capture(&root, path)?;
-        if !live.matches(entry) {
-            return Err(drift(path));
-        }
-        if live.contents.as_deref() == Some(contents) {
-            return Ok(());
-        }
-        let target = root.join(path);
-        if let Some(parent) = target.parent() {
-            std::fs::create_dir_all(parent)?;
-        }
-        let written = crate::fs::atomic_write_durable_with_permissions_checked(
-            target.as_std_path(),
-            contents,
-            live.permissions.as_ref(),
-            || {
-                let current = ProjectMutationFile::capture(&root, path)?;
-                if current.matches(&live) {
-                    Ok(())
-                } else {
-                    Err(drift(path))
-                }
-            },
-        );
-        if !matches!(written, Err(crate::fs::DurableWriteError::NotCommitted(_))) {
-            let permissions = match live.permissions {
-                Some(permissions) => permissions,
-                None => std::fs::metadata(&target)?.permissions(),
+        for (path, contents) in writes {
+            let Some(entry) = self.files.iter_mut().find(|file| file.path == path) else {
+                return Err(CoreError::LockConflict(format!(
+                    "{} is not in the mutation write set; left it untouched",
+                    root.join(path)
+                )));
             };
-            entry.contents = Some(contents.to_vec());
-            entry.permissions = Some(permissions);
+            validate_mutation_ancestors(&root, path)?;
+            let live = ProjectMutationFile::capture(&root, path)?;
+            if !live.matches(entry) {
+                return Err(drift(path, path));
+            }
+            if live.contents.as_deref() == Some(contents) {
+                continue;
+            }
+            let target = root.join(path);
+            if let Some(parent) = target.parent() {
+                std::fs::create_dir_all(parent)?;
+            }
+            let written = crate::fs::atomic_write_durable_with_permissions_checked(
+                target.as_std_path(),
+                contents,
+                live.permissions.as_ref(),
+                || {
+                    let current = ProjectMutationFile::capture(&root, path)?;
+                    if current.matches(&live) {
+                        Ok(())
+                    } else {
+                        Err(drift(path, path))
+                    }
+                },
+            );
+            if !matches!(written, Err(crate::fs::DurableWriteError::NotCommitted(_))) {
+                let permissions = match live.permissions {
+                    Some(permissions) => permissions,
+                    None => std::fs::metadata(&target)?.permissions(),
+                };
+                entry.contents = Some(contents.to_vec());
+                entry.permissions = Some(permissions);
+            }
+            written.map_err(|error| error.into_core_error(target.as_std_path()))?;
         }
-        written.map_err(|error| error.into_core_error(target.as_std_path()))
+        Ok(())
     }
 
     /// Projects this observed state onto a journal's ordered write set.
@@ -895,10 +931,7 @@ impl ProjectMutationJournal {
         let mut shared: Vec<SharedMutationFile> = Vec::new();
         for path in external {
             let file = SharedMutationFile::capture(path.as_ref())?;
-            let entry = match file.path.strip_prefix(project.path()) {
-                Ok(relative) => relative.to_owned(),
-                Err(_) => file.path.clone(),
-            };
+            let entry = shared_entry(project.path(), &file.path).to_owned();
             if files.iter().all(|existing| existing.path != entry) {
                 files.push(ProjectMutationFile::capture(project.path(), &entry)?);
             }
@@ -976,6 +1009,17 @@ impl ProjectMutationJournal {
     /// directory.
     pub fn shared_files_as_named(&self) -> impl Iterator<Item = &Utf8Path> {
         self.shared.iter().map(|shared| shared.named.as_path())
+    }
+
+    /// The write-set entries of the shared files, in the order of [`Self::shared_files`]: one
+    /// inside the project root under its relative path, any other under its canonical path.
+    ///
+    /// These are the paths [`Self::files`] and every [`ProjectMutationState`] carry the shared
+    /// files under, such as the outputs a native step that writes one declares.
+    pub fn shared_entries(&self) -> impl Iterator<Item = &Utf8Path> {
+        self.shared
+            .iter()
+            .map(|shared| shared_entry(self.project.path(), &shared.path))
     }
 
     /// Checks that every shared file's parent directory is still the one captured.
@@ -1909,6 +1953,41 @@ mod mutation_journal_tests {
         Ok(())
     }
 
+    /// A batch of owned writes lands every file and expects each, and a file that drifted since
+    /// stops a later batch before it writes, leaving the earlier writes expected.
+    #[test]
+    fn a_batch_of_owned_writes_lands_and_refuses_drift() -> eyre::Result<()> {
+        let directory = tempfile::tempdir()?;
+        let root = root(&directory)?;
+        let [first, second] = [Utf8Path::new("a.go"), Utf8Path::new("b.go")];
+        std::fs::write(root.join(first), "a\n")?;
+        std::fs::write(root.join(second), "b\n")?;
+        let journal = ProjectMutationJournal::capture(&root, [first, second])?;
+        let mut expected = journal.state_for(&journal)?;
+
+        // Both writes land and are expected, so a rollback takes them back as cooldown's own.
+        expected.write_owned_all([(first, b"a2\n".as_slice()), (second, b"b2\n".as_slice())])?;
+        assert_eq!(std::fs::read_to_string(root.join(second))?, "b2\n");
+        journal.restore_if_unchanged(&expected)?;
+        assert_eq!(std::fs::read_to_string(root.join(first))?, "a\n");
+
+        // A file that drifted after an earlier write stops the next batch, and the earlier write
+        // stays expected.
+        let mut expected = journal.state_for(&journal)?;
+        expected.write_owned_all([(first, b"a3\n".as_slice())])?;
+        std::fs::write(root.join(second), "external\n")?;
+        std::assert_matches!(
+            expected.write_owned_all([(second, b"b3\n".as_slice())]),
+            Err(CoreError::LockConflict(_))
+        );
+        assert_eq!(std::fs::read_to_string(root.join(second))?, "external\n");
+        assert_eq!(
+            expected.file(first).and_then(ProjectMutationFile::contents),
+            Some(b"a3\n".as_slice())
+        );
+        Ok(())
+    }
+
     /// A later journal continues a state only while its preimage of every shared path matches
     /// the state's expectation in contents, absence, and permissions; a path only the journal
     /// carries is not compared.
@@ -2117,9 +2196,11 @@ mod mutation_journal_tests {
                 Result::is_ok,
             )
             .await;
+        // The conflict keeps the package manager's own error.
         std::assert_matches!(
             partial,
-            Err(CoreError::LockConflict(detail)) if detail.contains("failed")
+            Err(CoreError::LockConflict(detail))
+                if detail.contains("failed") && detail.contains("the package manager refused")
         );
         assert_eq!(read(&root, LOCK)?, "partial\n");
         std::assert_matches!(
@@ -2785,6 +2866,9 @@ mod mutation_journal_tests {
         assert_eq!(entries, ["go.mod", "go.work"]);
         let shared: Vec<&Utf8Path> = journal.shared_files().collect();
         assert_eq!(shared, [work.as_path()]);
+        // The shared file's write-set entry is its relative path.
+        let shared_entries: Vec<&str> = journal.shared_entries().map(Utf8Path::as_str).collect();
+        assert_eq!(shared_entries, ["go.work"]);
         Ok(())
     }
 

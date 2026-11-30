@@ -1095,9 +1095,11 @@ impl ToolWrite for UvTool {
     ) -> Result<ApplyAttempt> {
         let (project, plan, journal) = mutation.parts_for(self)?;
         // The apply starts from the prepared state and hands back that state, advanced only by its
-        // own manifest writes and the lock `uv lock` wrote, never a capture of the disk, so a file
-        // someone else changed after preparing is neither written over nor taken for cooldown's
-        // own, and a rollback refuses to overwrite it.
+        // own manifest writes and the lock `uv lock` wrote, never a capture of the disk.
+        // A change someone else makes to any other file, or one a failed command leaves, is
+        // never taken for cooldown's own, and a rollback refuses to overwrite it.
+        // An edit to a file a command writes, made while that command runs, cannot be told apart
+        // from the command's write.
         let mut state = journal.state_for(journal)?;
         let report = self.apply_from(project, plan, journal, &mut state).await;
         mutation.finished_attempt(report, &state)
@@ -1358,6 +1360,8 @@ mod tests {
     /// A uv project whose `uv` is a script that writes `uv.lock` from `locked.toml` and then runs
     /// `meddle.sh` when the test wrote one, standing for someone else editing the project while
     /// uv runs.
+    /// The n-th `uv lock`, counting from 1, fails without writing anything when the test wrote a
+    /// `lock.<n>.fails`.
     #[cfg(unix)]
     struct ScriptedUv {
         #[expect(dead_code, reason = "dropping the guard deletes the project directory")]
@@ -1404,6 +1408,9 @@ mod tests {
             indoc! {r#"
                 #!/bin/sh
                 [ "$1" = lock ] || exit 1
+                run=$(( $(cat locks.count 2>/dev/null || echo 0) + 1 ))
+                echo "$run" > locks.count
+                [ ! -f "lock.$run.fails" ] || exit 1
                 cp locked.toml uv.lock
                 [ ! -f meddle.sh ] || . ./meddle.sh
             "#},
@@ -1487,6 +1494,48 @@ mod tests {
             expected("uv.lock"),
             Some(STARTING_LOCK.replace("0.27.0", "0.28.1").into_bytes())
         );
+        mutation.journal().restore_if_unchanged(&postimage)?;
+        assert_eq!(
+            std::fs::read_to_string(root.join("pyproject.toml"))?,
+            MANIFEST
+        );
+        assert_eq!(
+            std::fs::read_to_string(root.join("uv.lock"))?,
+            STARTING_LOCK
+        );
+        Ok(())
+    }
+
+    /// A relock that fails cleanly after an accepted first lock leaves the state holding that
+    /// lock and the widen between them, so a rollback takes both back as cooldown's own.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_clean_relock_failure_keeps_the_first_lock_owned() -> eyre::Result<()> {
+        let scripted = scripted_uv()?;
+        let root = &scripted.project.root;
+        // The first lock stays under the declared cap, so the apply widens and relocks, and
+        // the relock fails.
+        let capped = STARTING_LOCK.replace("0.27.0", "0.27.2");
+        std::fs::write(root.join("locked.toml"), &capped)?;
+        std::fs::write(root.join("lock.2.fails"), "")?;
+
+        let Finished {
+            mutation,
+            report,
+            postimage,
+        } = apply_httpx(&scripted, RewriteMode::Auto).await?;
+
+        std::assert_matches!(report, Err(CoreError::Tool { .. }));
+        assert_eq!(std::fs::read_to_string(root.join("locks.count"))?, "2\n");
+        let expected = |path: &str| {
+            postimage
+                .file(Utf8Path::new(path))
+                .and_then(ProjectMutationFile::contents)
+                .map(<[u8]>::to_vec)
+        };
+        assert_eq!(expected("uv.lock"), Some(capped.into_bytes()));
+        let widened = MANIFEST.replace("httpx>=0.27,<0.28", "httpx>=0.28.1");
+        assert_eq!(expected("pyproject.toml"), Some(widened.into_bytes()));
         mutation.journal().restore_if_unchanged(&postimage)?;
         assert_eq!(
             std::fs::read_to_string(root.join("pyproject.toml"))?,

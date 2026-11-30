@@ -16,8 +16,10 @@ use super::conflicts::{self, Conflict};
 /// what the apply wrote on every exit.
 ///
 /// `go get` and `go mod tidy` run through [`ProjectMutationState::run_native`] with the files each
-/// may write, and the import rewrite lands through [`ProjectMutationState::write_owned`], so a
-/// file someone else changed meanwhile is never taken for the apply's own.
+/// may write, and the import rewrite lands through [`ProjectMutationState::write_owned_all`].
+/// A change someone else makes to any other file, or one a failed command leaves, is therefore
+/// never taken for the apply's own, while an edit to a file a command writes, made while it runs,
+/// cannot be told apart from the command's write.
 pub(super) async fn apply(
     go: &Go,
     project: &Project,
@@ -55,10 +57,15 @@ pub(super) async fn apply(
     // A conflict `go` names is settled here and the resolve retried (see `Isolation`); any other
     // failure propagates, so the caller's `apply_resilient` can isolate the offending candidates and
     // apply the rest instead of holding every candidate. The caller restores the journal, so no
-    // partial `go.mod`/`go.sum` is kept, and a failed `go get` writes neither file.
+    // partial `go.mod`/`go.sum` is kept.
+    // A failed `go get` that changed a file it may write, as one that wrote `go.mod` before it
+    // failed on `go.sum` does, is a conflict carrying its error instead, since its failure cannot
+    // show who made the change.
     let get_outputs = mutation::get_outputs(journal);
     let mut isolation = Isolation::new(plan);
-    loop {
+    // Settling can hold every candidate, and a `go get` with no target runs nothing, so it
+    // proves no write.
+    while !isolation.active.is_empty() {
         let targets: Vec<(String, String)> = isolation
             .active
             .iter()
@@ -92,7 +99,7 @@ pub(super) async fn apply(
         if let Some(old_path) = mutation::old_import_path(change)
             && old_path != *target_path
         {
-            mutation::rewrite_imports(&old_path, target_path, state)?;
+            mutation::rewrite_imports(&old_path, target_path, journal, state)?;
         }
     }
 
@@ -1386,6 +1393,73 @@ mod tests {
                 "example.com/m v0.21.0 -> v1.47.0"
             ]
         );
+        Ok(())
+    }
+
+    /// Holding the only candidate leaves nothing for `go get` to resolve, so the apply resolves no
+    /// more: a retry with no target would run no command, yet still count a change to the files
+    /// `go get` may write as Go's own.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn holding_every_candidate_ends_the_resolve() -> color_eyre::eyre::Result<()> {
+        let before = go_mod_json(&[direct("example.com/c", "v0.29.2")], &[]);
+        let foreign = indoc::indoc! {"
+            go: example.com/c@v0.32.0 requires example.com/c@v0.32.0: parsing go.mod:
+            \tmodule declares its path as: example.dev/c
+            \t        but was required as: example.com/c
+        "};
+        let scripted = scripted_gets(&before, &before, &[foreign])?;
+        let plan = plan_of(vec![forward("example.com/c", "v0.29.2", "v0.32.0", true)]);
+        let journal = mutation::mutation_journal(&scripted.project.root, &plan, None)?;
+        let mut state = journal.state_for(&journal)?;
+
+        let report = apply(&scripted.go, &scripted.project, &plan, &journal, &mut state).await?;
+
+        // The one `go get` failed and nothing was retried, so the state still expects the
+        // prepared `go.mod`.
+        assert_eq!(get_runs(&scripted)?, ["example.com/c@v0.32.0"]);
+        assert!(report.applied.is_empty(), "{:?}", report.applied);
+        assert_eq!(report.skipped.len(), 1, "{:?}", report.skipped);
+        assert_eq!(
+            state
+                .file(Utf8Path::new("go.mod"))
+                .and_then(cooldown_core::ProjectMutationFile::contents),
+            Some(b"module example.com/demo\n".as_slice())
+        );
+        Ok(())
+    }
+
+    /// The leased workspace file is one of `go get`'s outputs whatever its name, even one with
+    /// a `.go` basename like the sources only cooldown rewrites.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_workspace_file_named_like_a_source_is_go_get_s_output()
+    -> color_eyre::eyre::Result<()> {
+        let scripted = scripted_project(&tidied_go_mod(PINNED, "v1.0.0", "v0.21.2"))?;
+        let root = &scripted.project.root;
+        let directory = tempfile::tempdir()?;
+        let base = camino::Utf8PathBuf::from_path_buf(std::fs::canonicalize(directory.path())?)
+            .map_err(|path| color_eyre::eyre::eyre!("non-UTF-8 path {}", path.display()))?;
+        let work = base.join("workspace.go");
+        std::fs::write(&work, "go 1.24.0\n")?;
+        std::fs::write(
+            root.join("get.sh"),
+            format!("printf 'go 1.26.0\\n' > '{work}'\n"),
+        )?;
+        let plan = plan_moving("example.com/upgraded");
+        let journal = mutation::mutation_journal(root, &plan, Some(&work))?;
+        let mut state = journal.state_for(&journal)?;
+
+        apply(&scripted.go, &scripted.project, &plan, &journal, &mut state).await?;
+
+        assert_eq!(
+            state
+                .file(&work)
+                .and_then(cooldown_core::ProjectMutationFile::contents),
+            Some(b"go 1.26.0\n".as_slice())
+        );
+        journal.restore_if_unchanged(&state)?;
+        assert_eq!(std::fs::read_to_string(&work)?, "go 1.24.0\n");
         Ok(())
     }
 
