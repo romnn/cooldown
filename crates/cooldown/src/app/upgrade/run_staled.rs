@@ -42,10 +42,10 @@ use crate::app::{
 };
 use camino::Utf8PathBuf;
 use cooldown_core::{
-    BaselineViolation, Change, CoreError, DepScope, Diagnostic, DiagnosticKind, LockStatus,
-    LockVerifyReport, ProjectInputSnapshot, ToolId, ToolWrite, UpdateKind, exceeds_max_major,
+    BaselineViolation, Change, CoreError, DepScope, Diagnostic, DiagnosticKind, LockMoves,
+    LockStatus, LockVerifyReport, PackageId, ProjectInputSnapshot, ToolId, ToolWrite, UpdateKind,
+    Version, exceeds_max_major,
 };
-use futures::future::BoxFuture;
 use std::collections::{HashMap, HashSet};
 
 /// A project's identity across the run: one tool never detects two projects at one root.
@@ -239,13 +239,24 @@ pub(super) fn refresh_gate(mode: PlanMode) -> Option<PlanMode> {
 /// leaves no row, and two copies that converge on one version share one.
 /// A net move keeps the attribution of the latest pass row that lands its package on the same
 /// version, such as its members and security provenance, and is otherwise a collateral row.
+///
+/// A pass row no net move lands stays when the lock before the refresh held its `from` and the
+/// final lock holds its `to`: the pairing sees no move when a declaration moves onto a version the
+/// lock already held for another dependent, such as a direct `syn` 1 moving to the `syn` 2 a
+/// transitive already locked.
+/// Every other pass row names a version one of the two locks never held, and is dropped.
 fn net_move_rows(
     project: &str,
-    tool: &str,
+    tool: ToolId,
     classify_update_kind: impl Fn(&str, &str) -> Option<UpdateKind>,
-    moves: Vec<Change>,
+    moves: LockMoves,
     rows: Vec<UpgradeItem>,
 ) -> Vec<UpgradeItem> {
+    let LockMoves {
+        moved,
+        before,
+        after,
+    } = moves;
     let (pass_moves, mut others): (Vec<UpgradeItem>, Vec<UpgradeItem>) =
         rows.into_iter().partition(|item| {
             item.edge.is_none()
@@ -253,19 +264,33 @@ fn net_move_rows(
                 && item.skipped.is_none()
                 && item.error.is_none()
                 && item.project == project
-                && item.tool == tool
+                && item.tool == tool.as_str()
         });
-    let mut net: Vec<UpgradeItem> = moves
+    let lands = |row: &UpgradeItem, change: &Change| {
+        row.name == change.package.name
+            && row.registry == change.package.registry
+            && row.to == change.to.as_str()
+    };
+    let pin = |row: &UpgradeItem, version: &str| {
+        let package = PackageId::new(tool, row.name.clone(), row.registry.clone());
+        (package, Version::new(version))
+    };
+    let kept: Vec<UpgradeItem> = pass_moves
+        .iter()
+        .filter(|row| {
+            !moved.iter().any(|change| lands(row, change))
+                && before.contains(&pin(row, &row.from))
+                && after.contains(&pin(row, &row.to))
+        })
+        .cloned()
+        .collect();
+    let mut net: Vec<UpgradeItem> = moved
         .into_iter()
         .map(|change| {
-            let landing = pass_moves.iter().rev().find(|row| {
-                row.name == change.package.name
-                    && row.registry == change.package.registry
-                    && row.to == change.to.as_str()
-            });
+            let landing = pass_moves.iter().rev().find(|row| lands(row, &change));
             let mut row = match landing {
                 Some(row) => row.clone(),
-                None => plan_item(&change, project, tool, true, None),
+                None => plan_item(&change, project, tool.as_str(), true, None),
             };
             row.from = change.from.to_string();
             row.to = change.to.to_string();
@@ -274,6 +299,7 @@ fn net_move_rows(
             row
         })
         .collect();
+    net.extend(kept);
     net.append(&mut others);
     net
 }
@@ -283,36 +309,32 @@ impl Workspace {
     /// `snapshot` with the net moves since, read under a shared lease (see [`net_move_rows`]).
     ///
     /// A lock the moves cannot be read from keeps the rows as the passes reported them.
-    /// The future is boxed here, where it is built, so the project's future that awaits it
-    /// still fits a small thread stack.
-    pub(super) fn report_moves_since_refresh<'a>(
-        &'a self,
-        pctx: &'a ProjectCtx,
-        writer: &'a dyn ToolWrite,
-        snapshot: &'a [u8],
-        acc: &'a mut UpgradeAccum,
-    ) -> BoxFuture<'a, ()> {
-        Box::pin(async move {
-            let moves = match self.project_read_guard(pctx).await {
-                Ok(_guard) => writer.moves_since(&pctx.project, snapshot).await,
-                Err(err) => Err(err),
-            };
-            let moves = match moves {
-                Ok(Some(moves)) => moves,
-                Ok(None) => return,
-                Err(err) => {
-                    tracing::debug!(%err, project = %pctx.rel_path, "moves since refresh not read");
-                    return;
-                }
-            };
-            let project = pctx.rel_path.to_string();
-            let classify = |from: &str, to: &str| {
-                self.adapter(pctx.tool)
-                    .and_then(|reader| reader.classify_update_kind(from, to))
-            };
-            let rows = std::mem::take(&mut acc.items);
-            acc.items = net_move_rows(&project, pctx.tool.as_str(), classify, moves, rows);
-        })
+    pub(super) async fn report_moves_since_refresh(
+        &self,
+        pctx: &ProjectCtx,
+        writer: &dyn ToolWrite,
+        snapshot: &[u8],
+        acc: &mut UpgradeAccum,
+    ) {
+        let moves = match self.project_read_guard(pctx).await {
+            Ok(_guard) => writer.moves_since(&pctx.project, snapshot).await,
+            Err(err) => Err(err),
+        };
+        let moves = match moves {
+            Ok(Some(moves)) => moves,
+            Ok(None) => return,
+            Err(err) => {
+                tracing::debug!(%err, project = %pctx.rel_path, "moves since refresh not read");
+                return;
+            }
+        };
+        let project = pctx.rel_path.to_string();
+        let classify = |from: &str, to: &str| {
+            self.adapter(pctx.tool)
+                .and_then(|reader| reader.classify_update_kind(from, to))
+        };
+        let rows = std::mem::take(&mut acc.items);
+        acc.items = net_move_rows(&project, pctx.tool, classify, moves, rows);
     }
 
     /// The in-scope projects whose lock is current before the run mutates anything.
@@ -717,8 +739,8 @@ mod tests {
     use crate::app::{TransitiveGate, UpgradeItem};
     use camino::Utf8PathBuf;
     use cooldown_core::{
-        BaselineViolation, Change, Diagnostic, DiagnosticKind, MemberRef, PackageId, ToolId,
-        UpdateKind, Version,
+        BaselineViolation, Change, Diagnostic, DiagnosticKind, LockMoves, MemberRef, PackageId,
+        ToolId, UpdateKind, Version,
     };
     use std::collections::{HashMap, HashSet};
 
@@ -889,13 +911,16 @@ mod tests {
             pass_row("foo", "1.3.0", "1.2.0", true),
             pass_row("held", "3.0.0", "3.1.0", false),
         ];
-        let moves = vec![
-            net_move("baz", "2.0.0", "2.1.0"),
-            net_move("foo", "1.0.0", "1.2.0"),
-            net_move("foo", "1.1.0", "1.2.0"),
-        ];
+        let moves = LockMoves {
+            moved: vec![
+                net_move("baz", "2.0.0", "2.1.0"),
+                net_move("foo", "1.0.0", "1.2.0"),
+                net_move("foo", "1.1.0", "1.2.0"),
+            ],
+            ..LockMoves::default()
+        };
 
-        let net = net_move_rows("fuzz", "cargo", |_, _| Some(UpdateKind::Minor), moves, rows);
+        let net = net_move_rows("fuzz", CARGO, |_, _| Some(UpdateKind::Minor), moves, rows);
 
         let shown: Vec<String> = net
             .iter()
@@ -931,5 +956,40 @@ mod tests {
                 .filter(|item| item.applied)
                 .all(|item| item.kind == UpdateKind::Minor)
         );
+    }
+
+    fn pins(versions: &[(&str, &str)]) -> HashSet<(PackageId, Version)> {
+        versions
+            .iter()
+            .map(|&(name, version)| {
+                let package = PackageId::new(CARGO, name, Some("crates.io".to_owned()));
+                (package, Version::new(version))
+            })
+            .collect()
+    }
+
+    /// A pass row the pairing sees no move for stays when both locks prove its ends: the direct
+    /// `syn` 1 moved onto the `syn` 2 a transitive already locked, which the pairing reads as a
+    /// removal of 1.x.
+    /// A row from a version the user's lock never held still drops.
+    #[test]
+    fn a_verified_move_onto_an_already_locked_version_keeps_its_row() {
+        let rows = vec![
+            pass_row("syn", "1.0.109", "2.0.100", true),
+            pass_row("added", "2.1.0", "2.0.0", true),
+        ];
+        let moves = LockMoves {
+            moved: Vec::new(),
+            before: pins(&[("syn", "1.0.109"), ("syn", "2.0.100")]),
+            after: pins(&[("syn", "2.0.100"), ("added", "2.0.0")]),
+        };
+
+        let net = net_move_rows("fuzz", CARGO, |_, _| None, moves, rows);
+
+        let shown: Vec<String> = net
+            .iter()
+            .map(|item| format!("{} {} → {}", item.name, item.from, item.to))
+            .collect();
+        assert_eq!(shown, ["syn 1.0.109 → 2.0.100"]);
     }
 }

@@ -11,7 +11,7 @@ use color_eyre::eyre;
 use cooldown::app::{AdapterSet, Baseline, Exit, ProjectCtx, RunOpts, Workspace};
 use cooldown_core::config::builtin_default_layer;
 use cooldown_core::{
-    Capabilities, Change, CoreError, DepScope, Dependency, Diagnostic, LockStatus,
+    Capabilities, Change, CoreError, DepScope, Dependency, Diagnostic, LockMoves, LockStatus,
     LockVerifyReport, MajorKey, NativePolicyLayer, PackageId, PolicyStack, Project, ProjectMarker,
     Release, ReleaseOrder, ReleaseQuality, ToolId, ToolRead, ToolWrite, UpdateKind, Version,
 };
@@ -418,27 +418,35 @@ impl ToolWrite for StalingFake {
         &self,
         project: &Project,
         snapshot: &[u8],
-    ) -> cooldown_core::Result<Option<Vec<Change>>> {
+    ) -> cooldown_core::Result<Option<LockMoves>> {
         let before: BTreeMap<String, String> =
             serde_json::from_slice(snapshot).map_err(|err| CoreError::System(err.to_string()))?;
         let after = self.lock_of(&project.root)?;
-        Ok(Some(
-            before
-                .iter()
-                .filter_map(|(name, from)| {
-                    let to = after.get(name).filter(|to| *to != from)?;
-                    Some(Change {
-                        package: package(name),
-                        from: Version::new(from),
-                        to: Version::new(to),
-                        kind: UpdateKind::Minor,
-                        downgrade: to < from,
-                        direct: true,
-                        members: Vec::new(),
-                    })
+        let pins = |lock: &BTreeMap<String, String>| {
+            lock.iter()
+                .map(|(name, version)| (package(name), Version::new(version)))
+                .collect()
+        };
+        let moved = before
+            .iter()
+            .filter_map(|(name, from)| {
+                let to = after.get(name).filter(|to| *to != from)?;
+                Some(Change {
+                    package: package(name),
+                    from: Version::new(from),
+                    to: Version::new(to),
+                    kind: UpdateKind::Minor,
+                    downgrade: to < from,
+                    direct: true,
+                    members: Vec::new(),
                 })
-                .collect(),
-        ))
+            })
+            .collect();
+        Ok(Some(LockMoves {
+            moved,
+            before: pins(&before),
+            after: pins(&after),
+        }))
     }
 
     async fn refresh_conflicted_lock(

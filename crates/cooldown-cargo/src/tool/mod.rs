@@ -52,9 +52,9 @@ use cooldown_adapter_util::{RegistryVersionClassifier, build_registry_releases};
 use cooldown_core::{
     ApplyAttempt, ApplyObserver, ApplyReport, Capabilities, Change, CoreError, DepScope,
     Dependency, Diagnostic, DiagnosticKind, EdgeNormalizationReport, EdgePolicy, EdgeRebind,
-    FetchContext, GeneratedMembers, LockStatus, LockVerifyReport, MemberRef, MutationExecution,
-    NativePolicyLayer, PackageId, PackageRegistry, Plan, PreparedMutation, Project,
-    ProjectMutationFile, ProjectMutationJournal, Release, ReleaseFetcher, ReleaseOrder,
+    FetchContext, GeneratedMembers, LockMoves, LockStatus, LockVerifyReport, MemberRef,
+    MutationExecution, NativePolicyLayer, PackageId, PackageRegistry, Plan, PreparedMutation,
+    Project, ProjectMutationFile, ProjectMutationJournal, Release, ReleaseFetcher, ReleaseOrder,
     ReleaseQuality, ResolveInputs, ResolvedPolicy, Result, RewriteMode, SkipReason, Skipped,
     SyncReport, SyncScope, TargetFallback, ToolId, ToolRead, ToolWrite, UpdateKind, VerifyReport,
     Version, fs::RecoveryAuthority,
@@ -4983,6 +4983,20 @@ fn add_collateral_changes(
     report.applied.extend(collateral);
 }
 
+/// Every registry version `lock` holds, labeled with the registry its source resolves to, as the
+/// collateral rows label it.
+fn registry_pins(lock: &CargoLock) -> HashSet<(PackageId, Version)> {
+    lock.package
+        .iter()
+        .filter(|package| package.is_registry())
+        .filter_map(|package| {
+            let registry = cooldown_core::redact::source_label(package.source.as_deref()?);
+            let id = PackageId::new(CARGO_ID, package.name.clone(), Some(registry));
+            Some((id, Version::new(package.version.clone()?)))
+        })
+        .collect()
+}
+
 fn read_lock(project: &Project) -> Result<CargoLock> {
     let content = std::fs::read_to_string(project.root.join("Cargo.lock"))?;
     CargoLock::parse(&content)
@@ -5635,19 +5649,24 @@ impl ToolWrite for CargoTool {
         Ok(Some(std::fs::read(project.root.join("Cargo.lock"))?))
     }
 
-    async fn moves_since(&self, project: &Project, snapshot: &[u8]) -> Result<Option<Vec<Change>>> {
+    async fn moves_since(&self, project: &Project, snapshot: &[u8]) -> Result<Option<LockMoves>> {
         let text = std::str::from_utf8(snapshot).map_err(|err| {
             CoreError::LockUnreadable(format!("Cargo.lock before refresh: {err}"))
         })?;
         let before = CargoLock::parse(text)?;
         let after = read_lock(project)?;
         let declared = DeclaredSides::of(Some(&before), &after, &project.generated_members);
-        Ok(Some(collateral_changes(
+        let moved = collateral_changes(
             &before.locked_versions_by_source(),
             &after.locked_versions_by_source(),
             &[],
             &declared,
-        )))
+        );
+        Ok(Some(LockMoves {
+            moved,
+            before: registry_pins(&before),
+            after: registry_pins(&after),
+        }))
     }
 
     /// Releases the locked nodes Cargo's version-selection conflict names, round by round, until
@@ -7798,6 +7817,7 @@ mod tests {
 
         // Only the moved registry crate has a move, named as a crates.io row names it.
         let shown: Vec<String> = moves
+            .moved
             .iter()
             .map(|change| {
                 let registry = change.package.registry.as_deref().unwrap_or_default();
@@ -7806,6 +7826,18 @@ mod tests {
             })
             .collect();
         assert_eq!(shown, ["crates.io/itoa 0.4.8 → 1.0.15"]);
+        // Each lock's registry versions, named the same way; the git and path packages are none.
+        let pins = |versions: &[(&str, &str)]| -> HashSet<(PackageId, Version)> {
+            versions
+                .iter()
+                .map(|&(name, version)| {
+                    let package = PackageId::new(CARGO_ID, name, Some(CRATES_IO.to_string()));
+                    (package, Version::new(version))
+                })
+                .collect()
+        };
+        assert_eq!(moves.before, pins(&[("foo", "1.0.0"), ("itoa", "0.4.8")]));
+        assert_eq!(moves.after, pins(&[("itoa", "1.0.15"), ("ryu", "1.0.20")]));
         Ok(())
     }
 
