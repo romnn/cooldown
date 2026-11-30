@@ -5,11 +5,11 @@
 //! `upgrade` or `fix` lands every planned change exactly on cooldown's target, moves nothing it
 //! did not report, converges, and its `--dry-run` reports the same rows without touching a file.
 //! Gradle's own resolution of every locked classpath is the check that Gradle accepts the lock
-//! cooldown wrote, run through an init script in the fixture's Gradle home (see
+//! cooldown wrote, run through an init script in the fixture's Gradle scratch dir (see
 //! [`gradle_resolved`]).
-//! Every fixture gives Gradle a private user home with the daemon off (see the harness's
-//! `tool_env`), so the caches Gradle fills and any init script or `gradle.properties` it reads are
-//! never the user's, and no daemon outlives a test.
+//! Every fixture runs Gradle with the daemon off in a user home the harness owns and every fixture
+//! shares (see the harness's `tool_env`), so the caches Gradle fills and any init script or
+//! `gradle.properties` it reads are never the user's, and no daemon outlives a test.
 //!
 //! # Determinism
 //!
@@ -124,23 +124,37 @@ fn build_gradle(seed: Seed) -> String {
     ", declared = declared.join("\n    ")}
 }
 
-/// Runs `gradle` with `args` at the fixture root and expects it to succeed.
+/// Runs `gradle` with `args` at the fixture root and expects it to succeed and to resolve every
+/// dependency it reports on.
 ///
-/// Gradle keeps its project cache in the private Gradle home instead of a `.gradle/` beside the
-/// build, so the fixture's own Gradle runs leave the project tree alone, and every file a test
-/// finds there is one cooldown wrote.
+/// Gradle keeps its project cache in the fixture's Gradle scratch dir instead of a `.gradle/`
+/// beside the build, so the fixture's own Gradle runs leave the project tree alone, and every
+/// file a test finds there is one cooldown wrote.
 ///
 /// The cache is spelled by its long, canonical path: Windows hands out the temp dir by its short
 /// `RUNNER~1` spelling, under which Gradle cannot delete the lock it has just taken.
+///
+/// The `dependencies` report marks a module it cannot resolve, such as one Maven Central
+/// throttles, `FAILED` and still succeeds, and `--write-locks` then leaves the module out of the
+/// lock, so such a report fails here rather than seed a lock that locks nothing.
 fn gradle(fixture: &Fixture, args: &[&str]) -> CapturedOutput {
-    let cache = fixture.gradle_user_home().join("project-cache");
+    let cache = fixture.gradle_scratch().join("project-cache");
     std::fs::create_dir_all(&cache).expect("create the project cache");
     let cache = std::fs::canonicalize(&cache).expect("canonicalize the project cache");
     let cache = cache.to_str().expect("a UTF-8 temp dir");
     let cache = cache.strip_prefix(r"\\?\").unwrap_or(cache);
     let mut full = vec!["-q", "--project-cache-dir", cache];
     full.extend_from_slice(args);
-    fixture.run_tool("gradle", &full, &[]).expect_success()
+    let output = fixture.run_tool("gradle", &full, &[]).expect_success();
+    let stdout = output.stdout_str();
+    assert!(
+        !stdout
+            .lines()
+            .any(|line| line.trim_end().ends_with(" FAILED")),
+        "gradle {} could not resolve every dependency:\n{stdout}",
+        args.join(" ")
+    );
+    output
 }
 
 /// A single-project build declaring `seed`, whose `gradle.lockfile` Gradle itself wrote.
@@ -187,9 +201,9 @@ fn gradle_lock_pins(lock: &[u8]) -> BTreeMap<String, BTreeMap<String, String>> {
 /// The `dependencies` report cannot serve as this check, since it marks such a failure `FAILED`
 /// and still succeeds.
 fn gradle_resolved(fixture: &Fixture) -> BTreeMap<String, BTreeMap<String, String>> {
-    let home = fixture.gradle_user_home();
-    std::fs::create_dir_all(&home).expect("create the Gradle home");
-    let script = home.join("resolve-locked.gradle");
+    let scratch = fixture.gradle_scratch();
+    std::fs::create_dir_all(&scratch).expect("create the Gradle scratch dir");
+    let script = scratch.join("resolve-locked.gradle");
     std::fs::write(&script, RESOLVE_LOCKED).expect("write the init script");
     let script = script.to_str().expect("a UTF-8 temp dir");
     let listed = gradle(fixture, &["--init-script", script, "resolveLocked"]);

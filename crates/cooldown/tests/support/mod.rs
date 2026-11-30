@@ -114,10 +114,10 @@ enum Horizon {
 /// and anything Bundler installs or checks out never land in the user's home or the Ruby's own gem
 /// dir, and a private Mix home, Mix archive dir and Hex home, so the Hex archive and the registry
 /// and package caches Hex keeps never land in the user's home or the Elixir install.
-/// It also owns a private Maven user home, so the local repository Maven downloads plugins and
-/// dependencies into, and any `settings.xml` it reads, are never the user's, and a private Gradle
-/// user home, so the caches Gradle resolves into, and any `gradle.properties` or init script it
-/// reads, are never the user's either.
+/// It also owns a private Maven user home, so any `settings.xml` Maven reads is never the user's.
+/// Maven downloads plugins and dependencies into a local repository every fixture shares (see
+/// [`Fixture::maven_repository`]), and Gradle resolves through a user home every fixture shares
+/// (see [`Fixture::gradle_user_home`]); neither is ever the user's.
 /// It also owns a private pixi home and cache, so the repodata, packages and PyPI metadata pixi
 /// caches and any global environment or config it keeps never land in the user's home.
 /// It also owns a cache home, which a Yarn Classic suite hands Yarn Classic and cooldown (see
@@ -127,8 +127,9 @@ enum Horizon {
 pub struct Fixture {
     dir: tempfile::TempDir,
     /// The fixture's private pnpm cache and store, its private Poetry cache, its private Bundler
-    /// home and gem install path, its private Mix and Hex homes, its private Maven and Gradle user
-    /// homes, its private pixi home and cache, and the cache home of a Yarn Classic suite.
+    /// home and gem install path, its private Mix and Hex homes, its private Maven user home and
+    /// Gradle project state, its private pixi home and cache, and the cache home of a Yarn Classic
+    /// suite.
     ///
     /// It is a sibling of the project tree rather than inside it, so cooldown's project discovery
     /// never walks into the cache or the store.
@@ -245,20 +246,47 @@ impl Fixture {
 
     /// The Maven user home every process of this fixture uses, which holds its `.m2` directory.
     ///
-    /// A Maven suite asks for it as it builds each fixture, so that it refuses a temp dir path with
-    /// whitespace, which `mvn` would split in `MAVEN_OPTS`, while other suites run on such a host.
+    /// A Maven suite asks for it as it builds each fixture, so that it refuses a temp dir path or
+    /// [shared repository](Self::maven_repository) path with whitespace, which `mvn` would split in
+    /// `MAVEN_OPTS`, while other suites run on such a host.
     pub fn maven_user_home(&self) -> PathBuf {
         let home = self.tool_home.path().join("maven");
-        assert!(
-            !home.to_string_lossy().contains(char::is_whitespace),
-            "mvn would split the Maven user home {} in MAVEN_OPTS",
-            home.display()
-        );
+        for path in [&home, &Self::maven_repository()] {
+            assert!(
+                !path.to_string_lossy().contains(char::is_whitespace),
+                "mvn would split {} in MAVEN_OPTS",
+                path.display()
+            );
+        }
         home
     }
 
-    /// The Gradle user home (`GRADLE_USER_HOME`) every process of this fixture uses.
-    pub fn gradle_user_home(&self) -> PathBuf {
+    /// The local repository every Maven process of every fixture downloads into and resolves
+    /// from.
+    ///
+    /// Maven's plugins and their dependencies run to hundreds of files, which a private
+    /// repository per fixture fetched from Maven Central again for every test, enough for Central
+    /// to throttle a run; a shared one lets each test reuse what earlier tests downloaded.
+    /// It lives in Cargo's scratch dir for integration tests, so it outlives a run without
+    /// filling the system temp dir.
+    pub fn maven_repository() -> PathBuf {
+        Path::new(env!("CARGO_TARGET_TMPDIR")).join("cooldown-it-maven-repository")
+    }
+
+    /// The Gradle user home (`GRADLE_USER_HOME`) every Gradle process of every fixture uses.
+    ///
+    /// Gradle keeps its dependency cache there, so each test reuses the modules earlier tests
+    /// downloaded, as with the [shared Maven repository](Self::maven_repository), and Gradle locks
+    /// the cache for the concurrent builds of parallel tests itself.
+    /// State that belongs to one build, such as its project cache, goes in the fixture's own
+    /// [`gradle_scratch`](Self::gradle_scratch) instead.
+    pub fn gradle_user_home() -> PathBuf {
+        Path::new(env!("CARGO_TARGET_TMPDIR")).join("cooldown-it-gradle-home")
+    }
+
+    /// A directory of this fixture's own for the Gradle state of its builds, such as a project
+    /// cache or an init script, which no other fixture sees.
+    pub fn gradle_scratch(&self) -> PathBuf {
         self.tool_home.path().join("gradle")
     }
 
@@ -294,18 +322,25 @@ impl Fixture {
     /// (otherwise `~/.hex`).
     /// Maven reads `settings.xml` from, and downloads into, `.m2` under the JVM's `user.home`,
     /// which `mvn` takes from `MAVEN_OPTS`.
-    /// Moving `user.home` moves both, where `maven.repo.local` would move only the repository,
-    /// and Maven 4's `maven.user.home` defaults to the same place.
+    /// Moving `user.home` moves both, and Maven 4's `maven.user.home` defaults to the same place,
+    /// while `maven.repo.local` then moves the repository alone to the
+    /// [shared one](Self::maven_repository).
+    /// The `aether.syncContext` properties make the Maven processes of parallel tests lock the
+    /// shared repository's files against each other, which Maven 3 only does within one process
+    /// by default.
+    /// Resolver deletes a lock file when it opens it by default, so a second process could lock a
+    /// new file of the same name rather than the one the first holds, and on Windows give up on a
+    /// file still being deleted; `deleteLockFiles=false` keeps every lock file in place.
     /// `mvn` splits `MAVEN_OPTS` on whitespace, which [`maven_user_home`](Self::maven_user_home)
     /// refuses for a Maven suite.
     /// `mvn` also puts `MAVEN_ARGS` on every command line, where an inherited value could name
     /// another settings file or local repository, so it is emptied, and `MAVEN_SKIP_RC` keeps it
     /// from sourcing a `~/.mavenrc` that could set either.
     /// Gradle keeps its caches, and reads `gradle.properties` and init scripts, under
-    /// `GRADLE_USER_HOME` (otherwise `~/.gradle`).
-    /// Gradle leaves a daemon running for hours after each build, one per user home, so every
-    /// fixture would leave one behind; `GRADLE_OPTS` turns the daemon off, and replacing an
-    /// inherited value also drops any `-Dgradle.user.home` that would move the home elsewhere.
+    /// `GRADLE_USER_HOME` (otherwise `~/.gradle`), here the [shared one](Self::gradle_user_home).
+    /// Gradle leaves a daemon running for hours after each build, so every test would leave one
+    /// behind; `GRADLE_OPTS` turns the daemon off, and replacing an inherited value also drops any
+    /// `-Dgradle.user.home` that would move the home elsewhere.
     /// pixi keeps its global environments and config under `PIXI_HOME` (otherwise `~/.pixi`), and
     /// its repodata, package and uv caches under `PIXI_CACHE_DIR` (otherwise `~/.cache/rattler`),
     /// which it requires to be absolute.
@@ -316,6 +351,13 @@ impl Fixture {
         let home = self.tool_home.path();
         let mut maven_opts = OsString::from("-Duser.home=");
         maven_opts.push(home.join("maven"));
+        maven_opts.push(" -Dmaven.repo.local=");
+        maven_opts.push(Self::maven_repository());
+        maven_opts.push(
+            " -Daether.syncContext.named.factory=file-lock \
+             -Daether.syncContext.named.nameMapper=file-gav \
+             -Daether.named.file-lock.deleteLockFiles=false",
+        );
         [
             ("pnpm_config_cache_dir", self.pnpm_cache_dir().into()),
             ("pnpm_config_store_dir", self.pnpm_store_dir().into()),
@@ -328,7 +370,7 @@ impl Fixture {
             ("MAVEN_OPTS", maven_opts),
             ("MAVEN_ARGS", OsString::new()),
             ("MAVEN_SKIP_RC", "1".into()),
-            ("GRADLE_USER_HOME", self.gradle_user_home().into()),
+            ("GRADLE_USER_HOME", Self::gradle_user_home().into()),
             ("GRADLE_OPTS", "-Dorg.gradle.daemon=false".into()),
             ("PIXI_HOME", home.join("pixi").into()),
             ("PIXI_CACHE_DIR", home.join("pixi-cache").into()),

@@ -263,8 +263,8 @@ impl SharedHttp {
     /// # Errors
     ///
     /// Returns [`CoreError::OfflineMiss`] for an offline cache miss; [`CoreError::Transient`] if a
-    /// network failure has no stale cache to fall back on, or if the host keeps rate-limiting past
-    /// the retry budget.
+    /// network failure has no stale cache to fall back on, or if the host keeps answering 429 or a
+    /// 5xx past the retry budget, naming the URL and the last status.
     pub async fn get(&self, url: &str, ttl: Duration) -> Result<HttpResponse, CoreError> {
         let get = RequestKind::Get {
             require_body: false,
@@ -349,8 +349,8 @@ impl SharedHttp {
     /// # Errors
     ///
     /// Returns [`CoreError::OfflineMiss`] for an offline cache miss; [`CoreError::Transient`]
-    /// if a network failure has no cached copy to fall back on, or if the host keeps
-    /// rate-limiting past the retry budget.
+    /// if a network failure has no cached copy to fall back on, or if the host keeps answering
+    /// 429 or a 5xx past the retry budget, naming the URL and the last status.
     pub async fn post_json(
         &self,
         url: &str,
@@ -508,7 +508,9 @@ impl SharedHttp {
                         network_status: Some(network_status),
                     });
                 }
-                Err(FetchError::Backoff(delay)) if attempt <= self.inner.opts.max_retries => {
+                Err(FetchError::Backoff { delay, .. })
+                    if attempt <= self.inner.opts.max_retries =>
+                {
                     tokio::time::sleep(delay).await;
                 }
                 // Both registry GETs and advisory query POSTs are safe to retry because the latter
@@ -527,14 +529,11 @@ impl SharedHttp {
                     return Err(CoreError::transient(error));
                 }
                 Err(FetchError::Fatal(error)) => return Err(error),
-                Err(FetchError::Backoff(_)) => {
-                    return Err(CoreError::Transient(
-                        format!(
-                            "rate-limited by {host} after {} retries",
-                            self.inner.opts.max_retries
-                        )
-                        .into(),
-                    ));
+                Err(FetchError::Backoff { status, .. }) => {
+                    return Err(CoreError::transient(format!(
+                        "{shown}: HTTP {status} after {} retries",
+                        self.inner.opts.max_retries
+                    )));
                 }
             }
         }
@@ -594,7 +593,7 @@ impl SharedHttp {
                     .get(reqwest::header::RETRY_AFTER)
                     .and_then(|header| header.to_str().ok()),
             );
-            return Err(FetchError::Backoff(delay));
+            return Err(FetchError::Backoff { delay, status });
         }
 
         let etag = if request.uses_etag() {
@@ -760,7 +759,11 @@ fn cached_response(entry: CacheEntry, stale: bool) -> HttpResponse {
 
 enum FetchError {
     Transient(String),
-    Backoff(Duration),
+    /// A 429 or 5xx `status`, to be retried after `delay`.
+    Backoff {
+        delay: Duration,
+        status: u16,
+    },
     Fatal(CoreError),
 }
 
