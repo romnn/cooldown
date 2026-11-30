@@ -1553,7 +1553,7 @@ mod tests {
     /// over the edit.
     #[cfg(unix)]
     #[tokio::test]
-    async fn a_manifest_edit_during_uv_lock_is_never_taken_for_the_applys() -> eyre::Result<()> {
+    async fn a_manifest_edit_during_uv_lock_is_never_adopted_by_the_apply() -> eyre::Result<()> {
         let scripted = scripted_uv()?;
         let root = &scripted.project.root;
         std::fs::write(

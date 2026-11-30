@@ -331,7 +331,7 @@ mod tests {
     /// hands back keeps the edit.
     #[cfg(unix)]
     #[tokio::test]
-    async fn a_lock_edit_during_conda_install_is_never_taken_for_the_applys() -> Result<()> {
+    async fn a_lock_edit_during_conda_install_is_never_adopted_by_the_apply() -> Result<()> {
         use cooldown_core::CoreError;
         use std::os::unix::fs::PermissionsExt as _;
 

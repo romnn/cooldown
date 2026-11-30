@@ -898,7 +898,7 @@ mod tests {
     /// it hands back refuses to write over the edit.
     #[cfg(unix)]
     #[tokio::test]
-    async fn a_workspace_edit_during_tidy_is_never_taken_for_the_applys()
+    async fn a_workspace_edit_during_tidy_is_never_adopted_by_the_apply()
     -> color_eyre::eyre::Result<()> {
         let scripted = scripted_project(&tidied_go_mod(PINNED, "v1.0.0", "v0.21.2"))?;
         let root = &scripted.project.root;
@@ -1572,7 +1572,7 @@ mod tests {
     /// state the apply hands back puts the old import back.
     #[cfg(unix)]
     #[tokio::test]
-    async fn a_cross_major_import_rewrite_is_the_applys_own() -> color_eyre::eyre::Result<()> {
+    async fn a_cross_major_import_rewrite_is_owned_by_the_apply() -> color_eyre::eyre::Result<()> {
         const MAIN: &str = indoc::indoc! {r#"
             package main
 

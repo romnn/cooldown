@@ -643,7 +643,7 @@ mod tests {
     /// pip's pin rewrite is cooldown's own write, so a rollback against the state the apply hands
     /// back puts the old pin back.
     #[tokio::test]
-    async fn a_pip_pin_rewrite_is_the_applys_own() -> eyre::Result<()> {
+    async fn a_pip_pin_rewrite_is_owned_by_the_apply() -> eyre::Result<()> {
         let dir = tempfile::tempdir()?;
         let root = Utf8Path::from_path(dir.path()).ok_or_else(|| eyre::eyre!("non-UTF-8 path"))?;
         std::fs::write(root.join("requirements.txt"), "httpx==0.27.0\n")?;
@@ -763,7 +763,7 @@ mod tests {
     /// rollback against the state the apply hands back puts the preimage back.
     #[cfg(unix)]
     #[tokio::test]
-    async fn what_poetry_add_wrote_is_the_applys_own() -> eyre::Result<()> {
+    async fn what_poetry_add_wrote_is_owned_by_the_apply() -> eyre::Result<()> {
         let dir = tempfile::tempdir()?;
         let root = Utf8Path::from_path(dir.path()).ok_or_else(|| eyre::eyre!("non-UTF-8 path"))?;
         let tool = scripted_poetry(root)?;
@@ -795,7 +795,7 @@ mod tests {
     /// leaves is a conflict rather than the apply's own, and a rollback keeps it.
     #[cfg(unix)]
     #[tokio::test]
-    async fn a_change_a_failed_poetry_add_leaves_is_never_the_applys() -> eyre::Result<()> {
+    async fn a_change_a_failed_poetry_add_leaves_is_never_adopted() -> eyre::Result<()> {
         let dir = tempfile::tempdir()?;
         let root = Utf8Path::from_path(dir.path()).ok_or_else(|| eyre::eyre!("non-UTF-8 path"))?;
         let tool = scripted_poetry(root)?;

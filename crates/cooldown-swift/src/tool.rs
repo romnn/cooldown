@@ -618,7 +618,7 @@ mod tests {
     /// so a rollback against the state the apply hands back puts the old pins back.
     #[cfg(unix)]
     #[tokio::test]
-    async fn what_swift_package_update_wrote_is_the_applys_own() -> Result<()> {
+    async fn what_swift_package_update_wrote_is_owned_by_the_apply() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let root = Utf8Path::from_path(dir.path())
             .ok_or_else(|| CoreError::PathEncoding("non-UTF-8 temporary directory".into()))?;
@@ -648,7 +648,7 @@ mod tests {
     /// a change it leaves is a conflict rather than the apply's own, and a rollback keeps it.
     #[cfg(unix)]
     #[tokio::test]
-    async fn a_change_a_failed_swift_package_update_leaves_is_never_the_applys() -> Result<()> {
+    async fn a_change_a_failed_swift_package_update_leaves_is_never_adopted() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let root = Utf8Path::from_path(dir.path())
             .ok_or_else(|| CoreError::PathEncoding("non-UTF-8 temporary directory".into()))?;

@@ -1028,7 +1028,7 @@ mod tests {
     /// back refuses to write over the edit.
     #[cfg(unix)]
     #[tokio::test]
-    async fn a_manifest_edit_during_deno_install_is_never_taken_for_the_applys()
+    async fn a_manifest_edit_during_deno_install_is_never_adopted_by_the_apply()
     -> color_eyre::eyre::Result<()> {
         let dir = tempfile::tempdir()?;
         let root = Utf8Path::from_path(dir.path())
