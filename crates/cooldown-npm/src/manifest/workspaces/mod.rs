@@ -876,16 +876,28 @@ fn holds_manifest(root: &Utf8Path, directory: &Utf8Path) -> Result<bool, String>
 /// to a file is one workspace discovery does not follow.
 fn refuse_yarn_json_member(root: &Utf8Path, directory: &Utf8Path) -> Result<(), String> {
     const NAME: &str = "yarn.json";
-    let Some((_, kind)) = children(root, directory)?
-        .into_iter()
-        .find(|(name, _)| name == NAME)
-    else {
-        return Ok(());
+    // Names are compared as the OS spells them, so another entry, one not UTF-8 included, is
+    // never read.
+    let entries = match std::fs::read_dir(root.join(directory)) {
+        Ok(entries) => entries,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(err) => return Err(format!("{}: {err}", display_rel(directory))),
     };
+    let mut found = false;
+    for entry in entries {
+        let entry = entry.map_err(|err| format!("{}: {err}", display_rel(directory)))?;
+        if entry.file_name() == NAME {
+            found = true;
+            break;
+        }
+    }
+    if !found {
+        return Ok(());
+    }
     let rel = directory.join(NAME);
     let shown = display_rel(&rel);
     let refused = |why: &str| Err(format!("{shown} {why}"));
-    match kind {
+    match entry_kind(root, &rel)? {
         EntryKind::Missing => Ok(()),
         // Yarn's existence check follows the link, and any failure reads as absent.
         EntryKind::Link if std::fs::metadata(root.join(&rel)).is_err() => Ok(()),

@@ -303,6 +303,31 @@ fn a_yarn_json_that_supplies_no_member_is_skipped() -> eyre::Result<()> {
     Ok(())
 }
 
+/// Looking for a `yarn.json` reads no other entry, so a file whose name is not UTF-8 beside it
+/// neither refuses discovery nor hides a `yarn.json` member.
+/// Linux is the Unix whose file systems take such a name; macOS rejects it.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_name_that_is_not_utf8_never_decides_a_yarn_json_member() -> eyre::Result<()> {
+    use std::os::unix::ffi::OsStrExt as _;
+    let not_utf8 = std::ffi::OsStr::from_bytes(b"notes-\xff.txt");
+    let TempRoot { _guard, root } = project(&[
+        ("package.json", &root_with(r#"["packages/*"]"#)),
+        ("packages/a/package.json", &member("pkg-a")),
+        ("packages/k/readme.md", "no manifest"),
+    ])?;
+    std::fs::write(root.join("packages/k").as_std_path().join(not_utf8), "")?;
+    assert_eq!(
+        discovered(&root),
+        Ok(vec![".".to_string(), "packages/a".to_string()])
+    );
+
+    std::fs::write(root.join("packages/k/yarn.json"), member("pkg-k"))?;
+    let reason = discovered(&root).err().unwrap_or_default();
+    assert!(reason.contains("packages/k/yarn.json"), "{reason:?}");
+    Ok(())
+}
+
 /// Yarn's existence check follows a linked `yarn.json`: one that reaches nothing is skipped, while
 /// one that reaches a manifest refuses discovery, as a linked `package.json` does.
 #[cfg(unix)]

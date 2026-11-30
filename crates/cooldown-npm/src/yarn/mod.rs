@@ -477,7 +477,7 @@ enum Admitted {
 #[async_trait]
 impl ToolRead for YarnTool {
     fn evidence(&self, project: &Project) -> Result<cooldown_core::trace::Evidence> {
-        let mut evidence = self.backend_for(project)?.evidence(project)?;
+        let mut evidence = self.classic.evidence(project)?;
         match verify::evidence_inputs(project, &self.verify_context()) {
             Ok(inputs) => evidence.inputs.extend(inputs),
             Err(err) => evidence.limitations.push(err.to_string()),
