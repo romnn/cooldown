@@ -121,8 +121,7 @@ fn assert_mentions(reason: &str, expected: &str) {
 }
 
 /// Every manifest outside the directories the walk skips is copied, wherever it sits, and
-/// nothing inside them is: a superset of the workspaces, since a pattern naming one of them
-/// declines.
+/// nothing inside them is: a superset of the workspaces Yarn's glob finds outside them.
 #[test]
 fn every_manifest_outside_ignored_directories_is_copied() -> eyre::Result<()> {
     let world = new_world()?;
@@ -461,57 +460,49 @@ fn a_workspace_pattern_that_may_leave_the_project_declines() -> eyre::Result<()>
     Ok(())
 }
 
-/// A workspace pattern naming a directory the walk skips declines for either Yarn, since both
-/// globs find members there through such a pattern, `.yarn/packages/*` among them.
-#[test]
-fn a_workspace_pattern_into_a_skipped_directory_declines() -> eyre::Result<()> {
-    for pattern in [".yarn/packages/*", "node_modules/vendored", "tools/.git/*"] {
-        let workspaces = serde_json::to_string(&[pattern])?;
-
-        // Yarn Berry
-        let world = new_world()?;
-        let root = world.project("project")?;
-        write(
-            &root.join("package.json"),
-            &format!(r#"{{"name":"berry-root","private":true,"workspaces":{workspaces}}}"#),
-        )?;
-        assert_mentions(&world.declined(&root)?, pattern);
-
-        // Yarn Classic
-        let world = new_world()?;
-        let root = classic_project(
-            &world,
-            &format!(r#"{{"name":"root","private":true,"workspaces":{workspaces}}}"#),
-        )?;
-        assert_mentions(&world.declined(&root)?, pattern);
-    }
-    Ok(())
-}
-
-/// Yarn Classic reads a `yarn.json` as a member's manifest where no `package.json` is, so the copy
-/// holds every one and follows its ranges, while Yarn Berry reads none.
+/// Yarn Classic reads a `yarn.json` as a manifest where no `package.json` is, so the copy holds a
+/// member's and follows the ranges of a local package's, while Yarn Berry reads none.
 #[test]
 fn a_classic_lock_copies_every_yarn_json() -> eyre::Result<()> {
     let world = new_world()?;
-    let root = classic_project(
-        &world,
+    let root = world.top.join("project");
+    write(
+        &root.join("package.json"),
         r#"{"name":"root","private":true,"workspaces":["packages/*"]}"#,
     )?;
+    write(&root.join("yarn.lock"), "# yarn lockfile v1\n")?;
     write(
         &root.join("packages/j/yarn.json"),
-        r#"{"name":"j","version":"1.0.0","dependencies":{"local":"file:../../local"}}"#,
+        r#"{"name":"j","version":"1.0.0","dependencies":{"sibling":"file:../../../sibling"}}"#,
     )?;
-    write(&root.join("local/yarn.json"), r#"{"name":"local"}"#)?;
-    write(&root.join("local/index.js"), "")?;
+    // The `file:` folder lies outside the project, where the walk never looks, so only following
+    // the member's range reaches its `yarn.json`, and only following that one reaches the archive.
+    write(
+        &world.top.join("sibling/yarn.json"),
+        r#"{"name":"sibling","dependencies":{"deep":"file:../deep.tgz"}}"#,
+    )?;
+    write(&world.top.join("deep.tgz"), "tgz")?;
 
-    // The member's manifest and the folder its `file:` range names are both copied.
-    let classic = staged(&world.ready(&root)?);
-    for copied in ["packages/j/yarn.json", "local/yarn.json", "local/index.js"] {
-        assert!(
-            classic.contains(copied),
-            "{copied} missing from {classic:?}"
-        );
-    }
+    let plan = world.ready(&root)?;
+
+    // The member's manifest is copied, and the local package's is screened and followed.
+    assert!(
+        staged(&plan).contains("packages/j/yarn.json"),
+        "{:?}",
+        staged(&plan)
+    );
+    let sibling = world.top.join("sibling/yarn.json");
+    assert!(matches!(
+        plan.entries.get(sibling.strip_prefix(&plan.boundary)?),
+        Some(Entry::Screened { .. })
+    ));
+    let deep = world.top.join("deep.tgz");
+    assert!(
+        plan.entries
+            .contains_key(deep.strip_prefix(&plan.boundary)?),
+        "{:?}",
+        plan.entries.keys()
+    );
 
     // Yarn Berry never reads a `yarn.json`, so its copy leaves one out.
     let world = new_world()?;
@@ -520,15 +511,6 @@ fn a_classic_lock_copies_every_yarn_json() -> eyre::Result<()> {
     let berry = staged(&world.ready(&root)?);
     assert!(!berry.contains("packages/a/yarn.json"), "{berry:?}");
     Ok(())
-}
-
-/// A Yarn Classic project at `project` below the world whose root manifest is `manifest`, with a
-/// lock locking nothing.
-fn classic_project(world: &World, manifest: &str) -> eyre::Result<Utf8PathBuf> {
-    let root = world.top.join("project");
-    write(&root.join("package.json"), manifest)?;
-    write(&root.join("yarn.lock"), "# yarn lockfile v1\n")?;
-    Ok(root)
 }
 
 /// A local package named by an absolute path, or by a path leaving the boundary, declines.

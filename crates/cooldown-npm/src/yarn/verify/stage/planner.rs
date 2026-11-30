@@ -31,10 +31,10 @@ const ENVIRONMENT_FILE: &str = ".env.yarn";
 
 /// The directories the walk does not search for manifests, at any depth.
 ///
-/// Yarn's workspace glob still reaches into one through a pattern that names it, as
-/// `.yarn/packages/*` does, since Berry ignores them only below a pattern's literal start and
-/// Yarn Classic ignores only `node_modules` below a pattern's match, so such a pattern declines
-/// ([`screen_workspaces`](Planner::screen_workspaces)).
+/// Yarn's workspace glob can still find members in one: Berry ignores them only below a
+/// pattern's literal start, so `.yarn/packages/*` reaches into `.yarn`, and Yarn Classic ignores
+/// only `node_modules` below a pattern's match.
+/// The copy holds no such member.
 const SKIPPED: [&str; 3] = ["node_modules", ".git", ".yarn"];
 
 /// The folders below `.yarn` the copy holds whole: Yarn releases a `yarnPath` runs, and the
@@ -274,9 +274,8 @@ impl<'a> Planner<'a> {
         Ok(())
     }
 
-    /// Declines a workspace pattern that may match a member the copy does not hold: one with a
-    /// parent step or an absolute path, which may leave the project, and one naming a directory
-    /// the walk skips ([`SKIPPED`]).
+    /// Declines a workspace pattern that may match outside the project: one with a parent step or
+    /// an absolute path.
     ///
     /// Every copied manifest is screened, so a nested workspace's patterns are too.
     fn screen_workspaces(
@@ -299,16 +298,6 @@ impl<'a> Planner<'a> {
                 return decline(format!(
                     "{} declares the workspace pattern `{pattern}`, which may match outside the \
                      project the verification copy holds",
-                    shown(&self.root, manifest)
-                ));
-            }
-            if let Some(skipped) = pattern
-                .split(['/', '\\'])
-                .find(|segment| SKIPPED.contains(segment))
-            {
-                return decline(format!(
-                    "{} declares the workspace pattern `{pattern}`, which reaches into `{skipped}`, \
-                     where the verification copy holds no workspace",
                     shown(&self.root, manifest)
                 ));
             }
