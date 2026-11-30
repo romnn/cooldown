@@ -24,7 +24,6 @@ tracing.workspace = true
 async-trait.workspace = true
 camino.workspace = true
 roxmltree.workspace = true
-url.workspace = true
 tempfile.workspace = true
 indoc.workspace = true
 

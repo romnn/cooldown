@@ -2,11 +2,11 @@
 
 ## Unreleased
 
-- **Maven and Gradle see the releases Central's lagging search index lacks, and date them.**
-  Versions come from Central's `maven-metadata.xml`, and each is dated by the later of the index's
-  time and its POM's `Last-Modified`, so `check` no longer reports a release the index lacks
-  `unknown_age`; a relocated version stays undated. An offline `check` needs an earlier online
-  `check` of the same pins, and fails a pin whose POM Central does not have.
+- **Maven and Gradle see every release on Central, including those its lagging search index
+  lacks.** Versions now come from Central's `maven-metadata.xml` and each version's publish time
+  from its own POM's `Last-Modified`, without the search index; a version with no usable POM date,
+  such as a relocation, is `unknown_age`. `--offline` needs the metadata and each version's POM
+  cached by an earlier online run.
 - **A project file edited while `upgrade` or `fix` runs is no longer taken for cooldown's own and
   overwritten by a later rollback, unless it is a file a package-manager command may write and
   the edit lands while that command runs, in npm, pnpm, Yarn, Deno, Go, uv, Poetry, pip, SwiftPM
@@ -48,10 +48,6 @@
   `~> 1.1.0` dependency moves to the newest matured 1.1.x instead of being planned past its range
   and held, an exact `"1.2.3"` reads as `pinned`, and a transitive its parent pins exactly moves
   together with that parent in one `fix` instead of reading as permanently held.
-- **Maven and Gradle read every version of an artifact from Central's search, not only the newest
-  200, and retry an empty search reply instead of failing the run.** A version's own publish time
-  is looked up on its own. These lookups use new URLs, so run once online before relying on
-  `--offline`.
 - **Bundler `outdated`, `upgrade` and `fix` honour the `Gemfile`'s exact pins and upper bounds.**
   A gem pinned `= 1.2.3` is reported `pin_held`, and one bounded `~> 1.8.0` moves to its newest
   matured 1.8.x instead of being held for a newer release outside the bound. Closes #207.
