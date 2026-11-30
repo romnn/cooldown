@@ -1,19 +1,31 @@
 //! Owns reversible edge-correction probes inside a disposable Cargo project.
 
 use camino::Utf8Path;
-use cooldown_core::{CoreError, Result};
+use cooldown_core::{CoreError, ProjectMutationFile, ProjectMutationState, Result};
 
 /// A reversible lock correction whose entire lifetime stays inside a disposable project copy.
-pub(super) struct SpeculativeLockTransaction {
+///
+/// Every lock it installs or puts back goes through the carried mutation state, so the state
+/// follows each correction exactly and a lock someone else changed is never written over.
+/// A candidate is installed with a checked write of the whole write set, while putting back an
+/// earlier lock checks the lock alone: a manifest someone saved while Cargo verified the
+/// candidate stays theirs, and the candidate, still cooldown's own, is still taken back.
+pub(super) struct SpeculativeLockTransaction<'s> {
+    owned: &'s mut ProjectMutationState,
     lock_path: camino::Utf8PathBuf,
     original_lock: String,
     current_lock: String,
     staged_lock: Option<String>,
+    /// The state's entry for the lock the transaction started from, which a rollback restores.
+    original_entry: ProjectMutationFile,
+    /// The state's entry for the last accepted lock, which a rejection restores.
+    current_entry: ProjectMutationFile,
 }
 
-impl SpeculativeLockTransaction {
+impl<'s> SpeculativeLockTransaction<'s> {
     /// Starts with `candidate_lock` installed as the pending decision.
     pub(super) fn begin(
+        owned: &'s mut ProjectMutationState,
         lock_path: &Utf8Path,
         original_lock: &str,
         candidate_lock: &str,
@@ -23,17 +35,21 @@ impl SpeculativeLockTransaction {
             original_lock,
             "starting an edge-correction probe",
         )?;
-        cooldown_core::fs::atomic_write(lock_path.as_std_path(), candidate_lock.as_bytes())?;
+        let original_entry = lock_entry(owned)?;
+        write_lock(owned, candidate_lock)?;
         ensure_lock_equals(
             lock_path,
             candidate_lock,
             "staging an edge-correction probe",
         )?;
         Ok(SpeculativeLockTransaction {
+            owned,
             lock_path: lock_path.to_owned(),
             original_lock: original_lock.to_string(),
             current_lock: original_lock.to_string(),
             staged_lock: Some(candidate_lock.to_string()),
+            current_entry: original_entry.clone(),
+            original_entry,
         })
     }
 
@@ -50,7 +66,7 @@ impl SpeculativeLockTransaction {
             &self.current_lock,
             "preparing an edge-correction probe",
         )?;
-        cooldown_core::fs::atomic_write(self.lock_path.as_std_path(), candidate_lock.as_bytes())?;
+        write_lock(self.owned, candidate_lock)?;
         ensure_lock_equals(
             &self.lock_path,
             candidate_lock,
@@ -71,6 +87,7 @@ impl SpeculativeLockTransaction {
             "accepting the verified edge correction",
         )?;
         self.current_lock.clone_from(candidate);
+        self.current_entry = lock_entry(self.owned)?;
         self.staged_lock = None;
         Ok(())
     }
@@ -85,10 +102,7 @@ impl SpeculativeLockTransaction {
             candidate,
             "rejecting an unverified edge correction",
         )?;
-        cooldown_core::fs::atomic_write(
-            self.lock_path.as_std_path(),
-            self.current_lock.as_bytes(),
-        )?;
+        self.owned.restore_file(&self.current_entry)?;
         ensure_lock_equals(
             &self.lock_path,
             &self.current_lock,
@@ -125,10 +139,7 @@ impl SpeculativeLockTransaction {
             "rolling back the edge-correction probe",
         )?;
         if expected != self.original_lock {
-            cooldown_core::fs::atomic_write(
-                self.lock_path.as_std_path(),
-                self.original_lock.as_bytes(),
-            )?;
+            self.owned.restore_file(&self.original_entry)?;
         }
         ensure_lock_equals(
             &self.lock_path,
@@ -136,9 +147,27 @@ impl SpeculativeLockTransaction {
             "finishing edge-correction rollback",
         )?;
         self.current_lock.clone_from(&self.original_lock);
+        self.current_entry = self.original_entry.clone();
         self.staged_lock = None;
         Ok(())
     }
+}
+
+fn write_lock(owned: &mut ProjectMutationState, lock: &str) -> Result<()> {
+    owned.write_owned(Utf8Path::new("Cargo.lock"), lock.as_bytes())
+}
+
+/// What `owned` expects the lock to hold.
+fn lock_entry(owned: &ProjectMutationState) -> Result<ProjectMutationFile> {
+    owned
+        .file(Utf8Path::new("Cargo.lock"))
+        .cloned()
+        .ok_or_else(|| {
+            CoreError::LockConflict(
+                "Cargo.lock is not in the mutation write set; corrected none of its edges"
+                    .to_string(),
+            )
+        })
 }
 
 fn ensure_lock_equals(lock_path: &Utf8Path, expected: &str, transition: &str) -> Result<()> {

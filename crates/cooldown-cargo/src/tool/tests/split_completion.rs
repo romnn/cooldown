@@ -574,6 +574,7 @@ async fn a_refused_split_completion_hands_the_refusal_to_its_partner() -> eyre::
         .tool
         .mutation_journal(&fixture.project, &plan)
         .await?;
+    let mut owned = journal.state_for(&journal)?;
     let probe = WidenProbe {
         project: &fixture.project,
         plan: &plan.changes,
@@ -602,7 +603,7 @@ async fn a_refused_split_completion_hands_the_refusal_to_its_partner() -> eyre::
     for _ in 0..2 {
         let completion = fixture
             .tool
-            .complete_split(&probe, &holder_move(), heal.clone(), &[])
+            .complete_split(&probe, &holder_move(), heal.clone(), &[], &mut owned)
             .await?;
         let SplitCompletion::Refused(Some(short)) = completion else {
             eyre::bail!("the completion is refused for its second partner's pin back");
@@ -1096,6 +1097,7 @@ async fn a_completion_releasing_a_blocker_is_not_skipped_as_failed() -> eyre::Re
         .tool
         .mutation_journal(&fixture.project, &plan)
         .await?;
+    let mut owned = journal.state_for(&journal)?;
     let probe = WidenProbe {
         project: &fixture.project,
         plan: &plan.changes,
@@ -1118,7 +1120,7 @@ async fn a_completion_releasing_a_blocker_is_not_skipped_as_failed() -> eyre::Re
     // Without `glue` released, `holder` 1.1.0 cannot resolve beside `pal`.
     let kept = fixture
         .tool
-        .complete_split(&probe, &holder, heal.clone(), &[])
+        .complete_split(&probe, &holder, heal.clone(), &[], &mut owned)
         .await?;
     assert!(matches!(kept, SplitCompletion::Refused(_)));
     assert_eq!(
@@ -1133,7 +1135,7 @@ async fn a_completion_releasing_a_blocker_is_not_skipped_as_failed() -> eyre::Re
     }];
     let landed = fixture
         .tool
-        .complete_split(&probe, &holder, heal, &released)
+        .complete_split(&probe, &holder, heal, &released, &mut owned)
         .await?;
     assert!(matches!(landed, SplitCompletion::Landed(_)));
     assert_eq!(

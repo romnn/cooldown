@@ -255,6 +255,7 @@ impl SeedFixture {
 async fn two_hundred_independent_targets_use_at_most_three_resolves() -> eyre::Result<()> {
     let fixture = SeedFixture::new(200)?;
     let journal = fixture.journal().await?;
+    let mut owned = journal.state_for(&journal)?;
     let mut rejections = PinRejections::new();
     fixture
         .tool
@@ -298,6 +299,7 @@ async fn two_hundred_independent_targets_use_at_most_three_resolves() -> eyre::R
             &worklist,
             &mut rejections,
             &mut stats,
+            &mut owned,
         )
         .await?;
     let precise_report = fixture.report(&rejections)?;
@@ -631,7 +633,11 @@ async fn a_rejected_seed_with_changed_topology_never_restores_through_a_symlink(
         )
         .await
         .expect_err("coordination failure must propagate");
-    assert!(matches!(error, CoreError::LockConflict(_)));
+    // The read of Cargo's output refuses a lock that is no longer a regular file.
+    assert!(
+        matches!(&error, CoreError::Filesystem(detail) if detail.contains("non-regular")),
+        "{error:?}"
+    );
     assert_eq!(fixture.invocations()?.len(), 1);
     let foreign = CargoLock::parse(&std::fs::read_to_string(
         fixture.project.root.join("foreign.lock"),
@@ -1052,9 +1058,16 @@ async fn full_apply_counts_unattributed_resolves_without_naming_landed_targets()
     };
     let journal = fixture.journal().await?;
     let observer = CallbackRecorder::default();
+    let mut owned = journal.state_for(&journal)?;
     fixture
         .tool
-        .apply_plan(&fixture.project, &plan, &journal, Some(&observer))
+        .apply_plan(
+            &fixture.project,
+            &plan,
+            &journal,
+            &mut owned,
+            Some(&observer),
+        )
         .await?;
     assert_eq!(
         observer
@@ -1304,9 +1317,10 @@ async fn an_unmoved_fallback_apply_attests_its_independent_holds() -> eyre::Resu
         changes: fixture.changes.clone(),
         ..Plan::default()
     };
+    let mut owned = journal.state_for(&journal)?;
     let cold = fixture
         .tool
-        .apply_plan(&fixture.project, &plan, &journal, None)
+        .apply_plan(&fixture.project, &plan, &journal, &mut owned, None)
         .await?;
     // A cold apply's refusals were met in states a narrower plan does not start from.
     assert_eq!(cold.independent_holds, []);
@@ -1322,9 +1336,10 @@ async fn an_unmoved_fallback_apply_attests_its_independent_holds() -> eyre::Resu
         .changes,
         ..Plan::default()
     };
+    let mut owned = journal.state_for(&journal)?;
     let warm = fixture
         .tool
-        .apply_plan(&fixture.project, &fallback, &journal, None)
+        .apply_plan(&fixture.project, &fallback, &journal, &mut owned, None)
         .await?;
     let attested: Vec<_> = warm
         .independent_holds
@@ -1345,9 +1360,10 @@ async fn an_unmoved_fallback_apply_attests_its_independent_holds() -> eyre::Resu
             .collect(),
         ..Plan::default()
     };
+    let mut owned = journal.state_for(&journal)?;
     let alone = fixture
         .tool
-        .apply_plan(&fixture.project, &narrowed, &journal, None)
+        .apply_plan(&fixture.project, &narrowed, &journal, &mut owned, None)
         .await?;
     assert!(
         alone

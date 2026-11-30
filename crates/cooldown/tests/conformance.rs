@@ -915,6 +915,14 @@ impl ToolWrite for UnknownLockFake {
         self.0.apply(mutation).await
     }
 
+    async fn apply_with_observer(
+        &self,
+        mutation: &PreparedMutation,
+        observer: &dyn ApplyObserver,
+    ) -> Result<ApplyAttempt> {
+        self.0.apply_with_observer(mutation, observer).await
+    }
+
     async fn build(&self, p: &Project) -> Result<VerifyReport> {
         self.0.build(p).await
     }
@@ -6053,6 +6061,16 @@ impl ToolWrite for RepoScopedFake {
         mutation.parts_for(self)?;
         Ok(ApplyReport::default())
     }
+    async fn apply_with_observer(
+        &self,
+        mutation: &PreparedMutation,
+        _observer: &dyn ApplyObserver,
+    ) -> Result<ApplyAttempt> {
+        // The write set is empty, so the prepared state is the whole state the apply leaves.
+        let journal = mutation.journal();
+        let prepared = journal.state_for(journal)?;
+        mutation.finished_attempt(self.apply(mutation).await, &prepared)
+    }
     async fn build(&self, _p: &Project) -> Result<VerifyReport> {
         Ok(VerifyReport {
             ok: true,
@@ -6303,6 +6321,16 @@ impl ToolWrite for ProjectScopedFake {
         mutation.parts_for(self)?;
         Ok(ApplyReport::default())
     }
+    async fn apply_with_observer(
+        &self,
+        mutation: &PreparedMutation,
+        _observer: &dyn ApplyObserver,
+    ) -> Result<ApplyAttempt> {
+        // The write set is empty, so the prepared state is the whole state the apply leaves.
+        let journal = mutation.journal();
+        let prepared = journal.state_for(journal)?;
+        mutation.finished_attempt(self.apply(mutation).await, &prepared)
+    }
     async fn build(&self, _p: &Project) -> Result<VerifyReport> {
         Ok(VerifyReport {
             ok: true,
@@ -6518,6 +6546,16 @@ impl ToolWrite for HeldConflictFake {
             }
         }
         Ok(report)
+    }
+    async fn apply_with_observer(
+        &self,
+        mutation: &PreparedMutation,
+        _observer: &dyn ApplyObserver,
+    ) -> Result<ApplyAttempt> {
+        // The write set is empty, so the prepared state is the whole state the apply leaves.
+        let journal = mutation.journal();
+        let prepared = journal.state_for(journal)?;
+        mutation.finished_attempt(self.apply(mutation).await, &prepared)
     }
     async fn build(&self, _p: &Project) -> Result<VerifyReport> {
         Ok(VerifyReport {

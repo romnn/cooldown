@@ -1150,28 +1150,30 @@ pub trait ToolWrite: Send + Sync {
     /// re-locking fails.
     async fn apply(&self, mutation: &PreparedMutation) -> Result<ApplyReport>;
 
-    /// Applies a prepared operation while reporting sequential native candidate work through
-    /// `observer`.
+    /// Applies a prepared operation like [`apply`](ToolWrite::apply), reporting sequential native
+    /// candidate work through `observer`, and hands back the state the apply left in its write set.
     ///
-    /// The default delegates to [`apply`](ToolWrite::apply), which is correct for adapters that run
-    /// one native command for the whole plan. An adapter that internally invokes its resolver once
-    /// per candidate should override this method, notify the observer before each invocation, and
-    /// capture the returned postimage immediately after its final owned write.
+    /// The apply starts from the prepared state, [`ProjectMutationJournal::state_for`] of the
+    /// prepared journal, and advances it only through its own steps: a checked write
+    /// ([`ProjectMutationState::write_owned`]), a checked restore
+    /// ([`ProjectMutationState::restore_journal`]), or what a native command wrote to the files it
+    /// may write ([`ProjectMutationState::run_native`]).
+    /// It never takes a capture of the disk for that state, which would claim a change someone
+    /// else made while the apply ran as cooldown's own and let a later rollback overwrite it.
+    /// The method has no default, so no adapter inherits such a capture.
+    /// An adapter that invokes its resolver once per candidate notifies the observer before each
+    /// invocation.
     ///
     /// # Errors
     ///
-    /// Returns a [`CoreError`] if the journal postimage cannot be captured.
+    /// Returns a [`CoreError`] if the carried state cannot be bound to the operation.
     /// The adapter's own apply error remains inside [`ApplyAttemptOutcome::Finished`] so the caller
-    /// receives the postimage even after a failed resolver mutates files.
+    /// receives the carried state even after a failed resolver mutates files.
     async fn apply_with_observer(
         &self,
         mutation: &PreparedMutation,
-        _observer: &dyn ApplyObserver,
-    ) -> Result<ApplyAttempt> {
-        let report = self.apply(mutation).await;
-        let postimage = mutation.journal().capture_state()?;
-        mutation.finished_attempt(report, &postimage)
-    }
+        observer: &dyn ApplyObserver,
+    ) -> Result<ApplyAttempt>;
 
     /// Opt-in compile/sync after re-locking (the `--build` step).
     ///

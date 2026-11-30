@@ -122,6 +122,7 @@ impl MemoFixture {
         journal: &ProjectMutationJournal,
         stats: &mut PinBatchStats,
     ) -> Result<()> {
+        let mut owned = journal.state_for(journal)?;
         match operation {
             MemoOperation::Precise => {
                 self.precise(journal, stats).await?;
@@ -144,6 +145,7 @@ impl MemoFixture {
                                 release_lockstep: operation == MemoOperation::FamilySeed,
                             },
                             journal,
+                            &mut owned,
                             None,
                             stats,
                         )
@@ -170,6 +172,7 @@ impl MemoFixture {
                         &self.change,
                         &mut PinRejections::new(),
                         &mut memo_stats,
+                        &mut owned,
                     )
                     .await;
                 stats.memo.include(&memo_stats);
@@ -189,6 +192,7 @@ impl MemoFixture {
         journal: &ProjectMutationJournal,
         stats: &mut PinBatchStats,
     ) -> Result<PinRejections> {
+        let mut owned = journal.state_for(journal)?;
         let mut rejections = PinRejections::new();
         self.tool
             .pin_individually(
@@ -204,6 +208,7 @@ impl MemoFixture {
                 &[&self.change],
                 &mut rejections,
                 stats,
+                &mut owned,
             )
             .await?;
         Ok(rejections)
@@ -285,6 +290,7 @@ async fn failed_seed_repeats_without_cargo_or_per_member_diagnostics() -> eyre::
     }];
     let changes = [&fixture.change];
     let mut stats = PinBatchStats::default();
+    let mut owned = journal.state_for(&journal)?;
     for _ in 0..2 {
         assert!(
             fixture
@@ -298,6 +304,7 @@ async fn failed_seed_repeats_without_cargo_or_per_member_diagnostics() -> eyre::
                         release_lockstep: false,
                     },
                     &journal,
+                    &mut owned,
                     None,
                     &mut stats
                 )
@@ -325,6 +332,7 @@ async fn failed_seed_repeats_without_cargo_or_per_member_diagnostics() -> eyre::
 async fn tentative_widen_hit_preserves_files_and_the_rejection_detail() -> eyre::Result<()> {
     let fixture = MemoFixture::new()?;
     let journal = fixture.journal().await?;
+    let mut owned = journal.state_for(&journal)?;
     let mut stats = MemoStats::default();
     let mut rejections = PinRejections::new();
     let mut first_rejections = PinRejections::new();
@@ -357,6 +365,7 @@ async fn tentative_widen_hit_preserves_files_and_the_rejection_detail() -> eyre:
                 &fixture.change,
                 &mut rejections,
                 &mut stats,
+                &mut owned,
             )
             .await?;
         assert!(matches!(result, TentativeWiden::Rejected));
@@ -441,6 +450,8 @@ async fn every_native_input_change_forces_a_precise_retry() -> eyre::Result<()> 
         let mut changed = std::fs::read(&path)?;
         changed.push(b'\n');
         std::fs::write(&path, changed)?;
+        // The changed input belongs to a later mutation, which prepares from it.
+        let journal = fixture.journal().await?;
         fixture.precise(&journal, &mut stats).await?;
         assert_eq!(fixture.calls()?, 2, "{relative}");
         assert_eq!(stats.memo.hits, 1, "{relative}");
@@ -618,6 +629,7 @@ async fn disabled_memo_repeats_every_native_attempt_and_preserves_details() -> e
         let mut fixture = MemoFixture::new()?;
         fixture.tool = fixture.tool.with_rejection_memo(false);
         let journal = fixture.journal().await?;
+        let mut owned = journal.state_for(&journal)?;
         let mut stats = PinBatchStats::default();
         let mut first = PinRejections::new();
         for attempt in 0..2 {
@@ -648,6 +660,7 @@ async fn disabled_memo_repeats_every_native_attempt_and_preserves_details() -> e
                             &fixture.change,
                             &mut rejections,
                             &mut memo_stats,
+                            &mut owned,
                         )
                         .await?;
                     assert!(matches!(result, TentativeWiden::Rejected));

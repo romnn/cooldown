@@ -235,6 +235,7 @@ async fn a_joint_widen_that_moves_a_declared_crate_restores_its_manifest_edit() 
         .tool
         .mutation_journal(&fixture.project, &plan)
         .await?;
+    let mut owned = journal.state_for(&journal)?;
     let mut stats = WholeGraphStats::default();
 
     let retained = fixture
@@ -253,6 +254,7 @@ async fn a_joint_widen_that_moves_a_declared_crate_restores_its_manifest_edit() 
             CulpritDrop::First,
             &mut PinRejections::new(),
             &mut stats,
+            &mut owned,
         )
         .await?;
 
@@ -277,6 +279,7 @@ async fn a_joint_widen_that_keeps_declared_crates_is_retained() -> eyre::Result<
         .tool
         .mutation_journal(&fixture.project, &plan)
         .await?;
+    let mut owned = journal.state_for(&journal)?;
     let mut stats = WholeGraphStats::default();
 
     let retained = fixture
@@ -295,6 +298,7 @@ async fn a_joint_widen_that_keeps_declared_crates_is_retained() -> eyre::Result<
             CulpritDrop::First,
             &mut PinRejections::new(),
             &mut stats,
+            &mut owned,
         )
         .await?
         .ok_or_else(|| eyre::eyre!("the admissible widen must be kept"))?;
@@ -344,6 +348,7 @@ impl DeclaredFixture {
             .tool
             .mutation_journal(&self.project, &DeclaredFixture::plan(planned))
             .await?;
+        let mut owned = journal.state_for(&journal)?;
         let mut rejections = PinRejections::new();
         self.tool
             .pin_individually(
@@ -359,6 +364,7 @@ impl DeclaredFixture {
                 &[planned],
                 &mut rejections,
                 &mut PinBatchStats::default(),
+                &mut owned,
             )
             .await?;
         Ok(rejections)
@@ -585,17 +591,22 @@ async fn a_replayed_pin_is_judged_against_the_plan_of_its_step() -> eyre::Result
         .tool
         .mutation_journal(&fixture.project, &DeclaredFixture::plan(&planned))
         .await?;
-    let pin = |plan| {
-        fixture.tool.update_precise(
-            PinScope {
-                project: &fixture.project,
-                plan,
-                journal: &journal,
-                observer: None,
-            },
-            &planned,
-            "1.0.0",
-        )
+    let mut owned = journal.state_for(&journal)?;
+    let mut pin = async |plan: &[Change]| {
+        fixture
+            .tool
+            .update_precise(
+                PinScope {
+                    project: &fixture.project,
+                    plan,
+                    journal: &journal,
+                    observer: None,
+                },
+                &planned,
+                "1.0.0",
+                &mut owned,
+            )
+            .await
     };
 
     // The plan of the pin alone refuses the move of `declared` and restores the lock.
