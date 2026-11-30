@@ -9,6 +9,8 @@
 //! manifest's `workspaces` field, read as [Yarn 1.22.22's `resolveWorkspaces`][resolve] reads it.
 //! Each pattern is globbed for `<pattern>/package.json`, and a match counts only when its manifest
 //! carries a `name` and a `version`.
+//! Yarn also globs for a `yarn.json`, which it reads where a directory has no `package.json`;
+//! cooldown reads no such manifest, so a match holding only one leaves the snapshot unavailable.
 //! A workspace with patterns needs a private root, and two members may not share a name.
 //!
 //! Discovery never reports a partial member set as complete.
@@ -742,6 +744,7 @@ fn parse_pattern(pattern: &str) -> Result<Vec<Segment>, String> {
 /// Adds to `out` every directory below `directory` (project-relative under `root`) that the
 /// remaining `segments` match and that holds a `package.json`.
 ///
+/// A matched directory holding only a `yarn.json` refuses the walk ([`holds_manifest`]).
 /// A wildcard never matches a name with a leading `.`, as Yarn's glob runs without `dot`.
 /// `**` skips `node_modules` when it ends the pattern, where Yarn's ignore list drops every match
 /// below one, and refuses to cross one otherwise, where that list no longer covers the matches.
@@ -842,11 +845,25 @@ fn entry_kind(root: &Utf8Path, rel: &Utf8Path) -> Result<EntryKind, String> {
 }
 
 /// Whether the project-relative `directory` holds a `package.json` file.
+///
+/// Yarn Classic also reads a `yarn.json` where a matched directory has no `package.json`, but
+/// cooldown reads and rewrites a member only through its `package.json`.
+/// Such a directory refuses the walk, so the member is never left out of a complete set.
 fn holds_manifest(root: &Utf8Path, directory: &Utf8Path) -> Result<bool, String> {
     let manifest = directory.join("package.json");
     match entry_kind(root, &manifest)? {
         EntryKind::File => Ok(true),
-        EntryKind::Missing => Ok(false),
+        EntryKind::Missing => {
+            let fallback = directory.join("yarn.json");
+            match entry_kind(root, &fallback)? {
+                EntryKind::Missing => Ok(false),
+                EntryKind::Directory | EntryKind::File | EntryKind::Link => Err(format!(
+                    "{} is a workspace manifest Yarn Classic reads in place of a package.json, \
+                     which cooldown does not read",
+                    display_rel(&fallback)
+                )),
+            }
+        }
         EntryKind::Directory => Err(format!("{} is a directory", display_rel(&manifest))),
         EntryKind::Link => Err(format!(
             "{} is a symbolic link, which workspace discovery does not follow",

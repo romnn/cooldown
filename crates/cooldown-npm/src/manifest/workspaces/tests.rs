@@ -254,6 +254,34 @@ fn unsupported_or_refused_workspaces_are_unavailable() -> eyre::Result<()> {
     Ok(())
 }
 
+/// Yarn Classic reads a matched directory's `yarn.json` where it has no `package.json`, and
+/// cooldown cannot read that member, so discovery is unavailable rather than complete without it.
+/// A `yarn.json` beside a `package.json` is never read, by Yarn or by discovery.
+#[test]
+fn a_member_whose_only_manifest_is_yarn_json_is_unavailable() -> eyre::Result<()> {
+    let TempRoot { _guard, root } = project(&[
+        ("package.json", &root_with(r#"["packages/*"]"#)),
+        ("packages/a/package.json", &member("pkg-a")),
+        ("packages/j/yarn.json", &member("pkg-j")),
+    ])?;
+    let reason = discovered(&root).err().unwrap_or_default();
+    assert!(reason.contains("packages/j/yarn.json"), "{reason:?}");
+    // The baseline records the same refusal, so no trial rebuilds a member set without `j`.
+    let baseline = captured_baseline(&root, &["package.json", "packages/a/package.json"])?;
+    assert!(!WorkspaceManifests::from_baseline(&baseline, WorkspaceDialect::Classic).is_complete());
+
+    let TempRoot { _guard, root } = project(&[
+        ("package.json", &root_with(r#"["packages/*"]"#)),
+        ("packages/a/package.json", &member("pkg-a")),
+        ("packages/a/yarn.json", &member("ignored")),
+    ])?;
+    assert_eq!(
+        discovered(&root),
+        Ok(vec![".".to_string(), "packages/a".to_string()])
+    );
+    Ok(())
+}
+
 /// A `**` followed by more pattern would have to search `node_modules` the way Yarn's glob does,
 /// so it refuses instead, while a trailing `**` skips it as Yarn's ignore list does.
 #[test]

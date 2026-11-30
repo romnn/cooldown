@@ -468,6 +468,39 @@ fn berry_landing_is_verified_at_each_members_binding() -> eyre::Result<()> {
     Ok(())
 }
 
+/// Yarn Berry reads no `yarn.json`, so one beside a member's `package.json` or alone in a directory
+/// its patterns match changes neither the members nor their declarations.
+#[test]
+fn berry_members_ignore_every_yarn_json() -> eyre::Result<()> {
+    let members = |extra: &[(&str, &str)]| -> eyre::Result<Vec<String>> {
+        let TempProject { _guard, project } = berry_project(&MEMBERS, extra)?;
+        let workspace = WorkspaceManifests::read_in(
+            &project.root,
+            WorkspaceDialect::Berry,
+            &YarnEnvironment::isolated(&project.root),
+        );
+        eyre::ensure!(
+            workspace.is_complete(),
+            "{:?}",
+            workspace.unavailable_reason()
+        );
+        Ok(workspace
+            .members()
+            .map(|(path, manifest)| format!("{path} {:?}", manifest.declarations.keys()))
+            .collect())
+    };
+    let stray =
+        r#"{ "name": "stray", "version": "1.0.0", "dependencies": { "left-pad": "1.0.0" } }"#;
+    assert_eq!(
+        members(&[
+            ("packages/a/yarn.json", stray),
+            ("packages/stray/yarn.json", stray)
+        ])?,
+        members(&[])?
+    );
+    Ok(())
+}
+
 /// A candidate of a name declared through an unproven binding is held before any landing is
 /// planned, while a proven one is judged as usual.
 #[test]
