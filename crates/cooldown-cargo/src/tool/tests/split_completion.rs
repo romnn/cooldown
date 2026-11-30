@@ -574,6 +574,7 @@ async fn a_refused_split_completion_hands_the_refusal_to_its_partner() -> eyre::
         .tool
         .mutation_journal(&fixture.project, &plan)
         .await?;
+    let expected = ExpectedState::prepared(&fixture.project, &journal)?;
     let probe = WidenProbe {
         project: &fixture.project,
         plan: &plan.changes,
@@ -582,6 +583,7 @@ async fn a_refused_split_completion_hands_the_refusal_to_its_partner() -> eyre::
         protected: &[],
         followers: &[],
         journal: &journal,
+        expected: &expected,
         observer: None,
     };
     let heal = SplitHeal {
@@ -1096,6 +1098,7 @@ async fn a_completion_releasing_a_blocker_is_not_skipped_as_failed() -> eyre::Re
         .tool
         .mutation_journal(&fixture.project, &plan)
         .await?;
+    let expected = ExpectedState::prepared(&fixture.project, &journal)?;
     let probe = WidenProbe {
         project: &fixture.project,
         plan: &plan.changes,
@@ -1104,6 +1107,7 @@ async fn a_completion_releasing_a_blocker_is_not_skipped_as_failed() -> eyre::Re
         protected: &[],
         followers: &[],
         journal: &journal,
+        expected: &expected,
         observer: None,
     };
     let holder = holder_move();

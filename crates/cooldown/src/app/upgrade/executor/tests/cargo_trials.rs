@@ -780,6 +780,26 @@ impl ToolWrite for FakeCargo {
         })
     }
 
+    async fn apply_with_observer(
+        &self,
+        mutation: &PreparedMutation,
+        _observer: &dyn cooldown_core::ApplyObserver,
+    ) -> cooldown_core::Result<cooldown_core::ApplyAttempt> {
+        let journal = mutation.journal();
+        let mut state = journal.state_for(journal)?;
+        // The fake resolves like one native Cargo command, which writes only the lock, and only
+        // once it succeeds.
+        let report = state
+            .run_native(
+                &[Utf8Path::new("Cargo.lock")],
+                self.apply(mutation),
+                Result::is_ok,
+            )
+            .await
+            .flatten();
+        mutation.finished_attempt(report, &state)
+    }
+
     async fn build(&self, _project: &Project) -> cooldown_core::Result<VerifyReport> {
         Ok(VerifyReport {
             ok: true,

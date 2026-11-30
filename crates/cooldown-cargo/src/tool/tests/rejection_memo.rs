@@ -122,6 +122,7 @@ impl MemoFixture {
         journal: &ProjectMutationJournal,
         stats: &mut PinBatchStats,
     ) -> Result<()> {
+        let expected = ExpectedState::prepared(&self.project, journal)?;
         match operation {
             MemoOperation::Precise => {
                 self.precise(journal, stats).await?;
@@ -144,6 +145,7 @@ impl MemoFixture {
                                 release_lockstep: operation == MemoOperation::FamilySeed,
                             },
                             journal,
+                            &expected,
                             None,
                             stats,
                         )
@@ -165,6 +167,7 @@ impl MemoFixture {
                             protected: &[],
                             followers: &[],
                             journal,
+                            expected: &expected,
                             observer: None,
                         },
                         &self.change,
@@ -189,6 +192,7 @@ impl MemoFixture {
         journal: &ProjectMutationJournal,
         stats: &mut PinBatchStats,
     ) -> Result<PinRejections> {
+        let expected = ExpectedState::prepared(&self.project, journal)?;
         let mut rejections = PinRejections::new();
         self.tool
             .pin_individually(
@@ -197,6 +201,7 @@ impl MemoFixture {
                         project: &self.project,
                         plan: std::slice::from_ref(&self.change),
                         journal,
+                        expected: &expected,
                         observer: None,
                     },
                     batch: &[&self.change],
@@ -285,6 +290,7 @@ async fn failed_seed_repeats_without_cargo_or_per_member_diagnostics() -> eyre::
     }];
     let changes = [&fixture.change];
     let mut stats = PinBatchStats::default();
+    let expected = ExpectedState::prepared(&fixture.project, &journal)?;
     for _ in 0..2 {
         assert!(
             fixture
@@ -298,6 +304,7 @@ async fn failed_seed_repeats_without_cargo_or_per_member_diagnostics() -> eyre::
                         release_lockstep: false,
                     },
                     &journal,
+                    &expected,
                     None,
                     &mut stats
                 )
@@ -325,6 +332,7 @@ async fn failed_seed_repeats_without_cargo_or_per_member_diagnostics() -> eyre::
 async fn tentative_widen_hit_preserves_files_and_the_rejection_detail() -> eyre::Result<()> {
     let fixture = MemoFixture::new()?;
     let journal = fixture.journal().await?;
+    let expected = ExpectedState::prepared(&fixture.project, &journal)?;
     let mut stats = MemoStats::default();
     let mut rejections = PinRejections::new();
     let mut first_rejections = PinRejections::new();
@@ -352,6 +360,7 @@ async fn tentative_widen_hit_preserves_files_and_the_rejection_detail() -> eyre:
                     protected: &[],
                     followers: &[],
                     journal: &journal,
+                    expected: &expected,
                     observer: None,
                 },
                 &fixture.change,
@@ -441,6 +450,8 @@ async fn every_native_input_change_forces_a_precise_retry() -> eyre::Result<()> 
         let mut changed = std::fs::read(&path)?;
         changed.push(b'\n');
         std::fs::write(&path, changed)?;
+        // The changed input belongs to a later mutation, which prepares from it.
+        let journal = fixture.journal().await?;
         fixture.precise(&journal, &mut stats).await?;
         assert_eq!(fixture.calls()?, 2, "{relative}");
         assert_eq!(stats.memo.hits, 1, "{relative}");
@@ -618,6 +629,7 @@ async fn disabled_memo_repeats_every_native_attempt_and_preserves_details() -> e
         let mut fixture = MemoFixture::new()?;
         fixture.tool = fixture.tool.with_rejection_memo(false);
         let journal = fixture.journal().await?;
+        let expected = ExpectedState::prepared(&fixture.project, &journal)?;
         let mut stats = PinBatchStats::default();
         let mut first = PinRejections::new();
         for attempt in 0..2 {
@@ -643,6 +655,7 @@ async fn disabled_memo_repeats_every_native_attempt_and_preserves_details() -> e
                                 protected: &[],
                                 followers: &[],
                                 journal: &journal,
+                                expected: &expected,
                                 observer: None,
                             },
                             &fixture.change,

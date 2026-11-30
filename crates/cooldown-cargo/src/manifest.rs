@@ -14,7 +14,7 @@
 use crate::version;
 use camino::{Utf8Path, Utf8PathBuf};
 use cooldown_core::{CoreError, MemberRef, RewriteMode};
-use cooldown_toml_util::{parse_document, replace_value, write_document};
+use cooldown_toml_util::{parse_document, replace_value};
 use std::collections::BTreeSet;
 use toml_edit::{DocumentMut, Item, TableLike};
 
@@ -51,16 +51,18 @@ pub fn widen_constraint(
     target: &str,
     mode: RewriteMode,
 ) -> Result<ManifestRewrite, CoreError> {
-    widen_constraint_checked(root, members, crate_name, target, mode, || Ok(()))
+    widen_constraint_checked(root, members, crate_name, target, mode, write_to(root))
 }
 
+/// [`widen_constraint`], handing each rewritten manifest to `write` as its project-relative path
+/// and new text instead of writing it.
 pub(crate) fn widen_constraint_checked(
     root: &Utf8Path,
     members: &[MemberRef],
     crate_name: &str,
     target: &str,
     mode: RewriteMode,
-    mut validate: impl FnMut() -> Result<(), CoreError>,
+    mut write: impl FnMut(&Utf8Path, &str) -> Result<(), CoreError>,
 ) -> Result<ManifestRewrite, CoreError> {
     let mut rewrite = ManifestRewrite::default();
     let mut needs_workspace = false;
@@ -78,8 +80,7 @@ pub(crate) fn widen_constraint_checked(
         };
         let edits = rewrite_member(&mut doc, crate_name, target, mode);
         if edits.edited {
-            validate()?;
-            write_document(&abs, &doc)?;
+            write(&rel, &doc.to_string())?;
             rewrite.modified.push(rel);
         }
         matched_member |= edits.matched;
@@ -107,8 +108,7 @@ pub(crate) fn widen_constraint_checked(
                 }
             };
             if changed && !rewrite.modified.iter().any(|path| path == &rel) {
-                validate()?;
-                write_document(&abs, &doc)?;
+                write(&rel, &doc.to_string())?;
                 rewrite.modified.push(rel);
             }
         }
@@ -151,6 +151,7 @@ pub(crate) fn widen_constraint_checked(
 /// # Errors
 ///
 /// Returns a [`CoreError`] if a manifest exists but cannot be read, parsed, or written back.
+#[cfg(test)]
 pub fn follow_constraint(
     root: &Utf8Path,
     generated: &[MemberRef],
@@ -158,16 +159,18 @@ pub fn follow_constraint(
     from: &str,
     target: &str,
 ) -> Result<ManifestRewrite, CoreError> {
-    follow_constraint_checked(root, generated, crate_name, from, target, || Ok(()))
+    follow_constraint_checked(root, generated, crate_name, from, target, write_to(root))
 }
 
+/// [`follow_constraint`], handing each rewritten manifest to `write` as its project-relative path
+/// and new text instead of writing it.
 pub(crate) fn follow_constraint_checked(
     root: &Utf8Path,
     generated: &[MemberRef],
     crate_name: &str,
     from: &str,
     target: &str,
-    mut validate: impl FnMut() -> Result<(), CoreError>,
+    mut write: impl FnMut(&Utf8Path, &str) -> Result<(), CoreError>,
 ) -> Result<ManifestRewrite, CoreError> {
     let mut rewrite = ManifestRewrite::default();
     let mut seen: BTreeSet<Utf8PathBuf> = BTreeSet::new();
@@ -181,12 +184,20 @@ pub(crate) fn follow_constraint_checked(
             continue;
         };
         if follow_document(&mut doc, crate_name, from, target) {
-            validate()?;
-            write_document(&abs, &doc)?;
+            write(&rel, &doc.to_string())?;
             rewrite.modified.push(rel);
         }
     }
     Ok(rewrite)
+}
+
+/// A writer for the `*_checked` rewrites that writes each manifest under `root` as it is.
+#[cfg(test)]
+pub(crate) fn write_to(root: &Utf8Path) -> impl FnMut(&Utf8Path, &str) -> Result<(), CoreError> {
+    move |rel, text| {
+        let path = root.join(rel);
+        std::fs::write(&path, text).map_err(|err| CoreError::Filesystem(format!("{path}: {err}")))
+    }
 }
 
 /// One crates.io dependency entry of a manifest declaring the followed crate: where it sits and

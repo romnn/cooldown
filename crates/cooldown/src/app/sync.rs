@@ -900,6 +900,17 @@ mod tests {
             Ok(cooldown_core::ApplyReport::default())
         }
 
+        async fn apply_with_observer(
+            &self,
+            mutation: &cooldown_core::PreparedMutation,
+            _observer: &dyn cooldown_core::ApplyObserver,
+        ) -> cooldown_core::Result<cooldown_core::ApplyAttempt> {
+            // The write set is empty, so the prepared state is the whole state the apply leaves.
+            let journal = mutation.journal();
+            let prepared = journal.state_for(journal)?;
+            mutation.finished_attempt(self.apply(mutation).await, &prepared)
+        }
+
         async fn build(
             &self,
             _project: &cooldown_core::Project,

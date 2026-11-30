@@ -930,6 +930,27 @@ impl ToolWrite for FakeNode {
         Ok(report)
     }
 
+    async fn apply_with_observer(
+        &self,
+        mutation: &PreparedMutation,
+        _observer: &dyn cooldown_core::ApplyObserver,
+    ) -> cooldown_core::Result<cooldown_core::ApplyAttempt> {
+        let journal = mutation.journal();
+        let mut state = journal.state_for(journal)?;
+        // The fake resolves like one native command that may write the lock and the shared
+        // file.
+        // It may write the shared file before it fails, so a failed apply's writes are its own
+        // too, as a native command's are when its result cannot show whether it wrote.
+        let outputs: Vec<&Utf8Path> = std::iter::once(Utf8Path::new(LOCKFILE))
+            .chain(journal.shared_entries())
+            .collect();
+        let report = state
+            .run_native(&outputs, self.apply(mutation), |_| true)
+            .await
+            .flatten();
+        mutation.finished_attempt(report, &state)
+    }
+
     async fn build(&self, _project: &Project) -> cooldown_core::Result<VerifyReport> {
         Ok(VerifyReport {
             ok: true,
