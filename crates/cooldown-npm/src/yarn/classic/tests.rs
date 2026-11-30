@@ -620,6 +620,30 @@ fn a_selector_that_admits_no_target_cannot_be_seeded() -> eyre::Result<()> {
     Ok(())
 }
 
+/// A member whose only manifest is a `yarn.json` leaves the members unknown, so no landing seeds a
+/// selector while that member's own request for the name goes unread.
+#[test]
+fn a_member_cooldown_cannot_read_holds_every_selector() -> eyre::Result<()> {
+    let directory = tempfile::tempdir()?;
+    let root = Utf8PathBuf::from_path_buf(directory.path().to_path_buf())
+        .map_err(|path| eyre::eyre!("temporary path is not UTF-8: {}", path.display()))?;
+    write(
+        &root.join("package.json"),
+        r#"{ "private": true, "workspaces": ["packages/*"], "dependencies": { "chalk": "^4.0.0" } }"#,
+    )?;
+    write(
+        &root.join("packages/j/yarn.json"),
+        r#"{ "name": "j", "version": "1.0.0", "dependencies": { "chalk": "4.0.0" } }"#,
+    )?;
+    let workspace = WorkspaceManifests::read(&root, WorkspaceDialect::Classic);
+
+    let refused = selectors(&workspace, &chalk_change("4.0.0", &["."]));
+
+    let reason = refused.err().unwrap_or_default();
+    assert!(reason.contains("packages/j/yarn.json"), "{reason:?}");
+    Ok(())
+}
+
 /// Yarn's default cache folder is granted only where it resolves outside the project: one inside
 /// the project, one reached through a link into it, and one that holds it are not, and none is
 /// created there.

@@ -9,6 +9,9 @@
 //! manifest's `workspaces` field, read as [Yarn 1.22.22's `resolveWorkspaces`][resolve] reads it.
 //! Each pattern is globbed for `<pattern>/package.json`, and a match counts only when its manifest
 //! carries a `name` and a `version`.
+//! Yarn also globs for a `yarn.json`, which it reads where a directory has no `package.json`;
+//! cooldown reads no such manifest, so a member whose manifest it is leaves the snapshot
+//! unavailable.
 //! A workspace with patterns needs a private root, and two members may not share a name.
 //!
 //! Discovery never reports a partial member set as complete.
@@ -742,6 +745,7 @@ fn parse_pattern(pattern: &str) -> Result<Vec<Segment>, String> {
 /// Adds to `out` every directory below `directory` (project-relative under `root`) that the
 /// remaining `segments` match and that holds a `package.json`.
 ///
+/// A matched directory whose manifest is a `yarn.json` refuses the walk ([`holds_manifest`]).
 /// A wildcard never matches a name with a leading `.`, as Yarn's glob runs without `dot`.
 /// `**` skips `node_modules` when it ends the pattern, where Yarn's ignore list drops every match
 /// below one, and refuses to cross one otherwise, where that list no longer covers the matches.
@@ -842,16 +846,85 @@ fn entry_kind(root: &Utf8Path, rel: &Utf8Path) -> Result<EntryKind, String> {
 }
 
 /// Whether the project-relative `directory` holds a `package.json` file.
+///
+/// A directory without one may still be a member through its `yarn.json`, which refuses the walk
+/// ([`refuse_yarn_json_member`]).
 fn holds_manifest(root: &Utf8Path, directory: &Utf8Path) -> Result<bool, String> {
     let manifest = directory.join("package.json");
     match entry_kind(root, &manifest)? {
         EntryKind::File => Ok(true),
-        EntryKind::Missing => Ok(false),
+        EntryKind::Missing => {
+            refuse_yarn_json_member(root, directory)?;
+            Ok(false)
+        }
         EntryKind::Directory => Err(format!("{} is a directory", display_rel(&manifest))),
         EntryKind::Link => Err(format!(
             "{} is a symbolic link, which workspace discovery does not follow",
             display_rel(&manifest)
         )),
+    }
+}
+
+/// Refuses the `yarn.json` of the project-relative `directory`, which has no `package.json`, when
+/// it may make the directory a Yarn Classic member.
+///
+/// Yarn Classic reads such a `yarn.json` as the member's manifest, but cooldown reads and
+/// rewrites a member only through its `package.json`, so it cannot account for that member.
+/// Yarn's glob matches the name case-sensitively, and Yarn skips a link that reaches nothing and a
+/// manifest without a `name` or a `version`, so none of those refuses.
+/// Any other `yarn.json` refuses: Yarn fails on an unreadable or malformed one, and a symbolic link
+/// to a file is one workspace discovery does not follow.
+fn refuse_yarn_json_member(root: &Utf8Path, directory: &Utf8Path) -> Result<(), String> {
+    const NAME: &str = "yarn.json";
+    // Names are compared as the OS spells them, so another entry, one not UTF-8 included, is
+    // never read.
+    let entries = match std::fs::read_dir(root.join(directory)) {
+        Ok(entries) => entries,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(err) => return Err(format!("{}: {err}", display_rel(directory))),
+    };
+    let mut found = false;
+    for entry in entries {
+        let entry = entry.map_err(|err| format!("{}: {err}", display_rel(directory)))?;
+        if entry.file_name() == NAME {
+            found = true;
+            break;
+        }
+    }
+    if !found {
+        return Ok(());
+    }
+    let rel = directory.join(NAME);
+    let shown = display_rel(&rel);
+    let refused = |why: &str| Err(format!("{shown} {why}"));
+    match entry_kind(root, &rel)? {
+        EntryKind::Missing => Ok(()),
+        // Yarn's existence check follows the link, and any failure reads as absent.
+        EntryKind::Link if std::fs::metadata(root.join(&rel)).is_err() => Ok(()),
+        EntryKind::Link => refused("is a symbolic link, which workspace discovery does not follow"),
+        EntryKind::Directory => refused("is a directory"),
+        EntryKind::File => {
+            let Some(content) = read_text(root, &rel)? else {
+                return Ok(());
+            };
+            let document: Value =
+                serde_json::from_str(&content).map_err(|err| format!("{shown}: {err}"))?;
+            if !document.is_object() {
+                return refused("is not a JSON object");
+            }
+            let field = |field| {
+                truthy_string(&document, field).map_err(|reason| format!("{shown}: {reason}"))
+            };
+            let (name, version) = (field("name")?, field("version")?);
+            if name.is_some() && version.is_some() {
+                refused(
+                    "is a workspace member's manifest Yarn Classic reads in place of a \
+                     package.json, which cooldown does not read",
+                )
+            } else {
+                Ok(())
+            }
+        }
     }
 }
 
