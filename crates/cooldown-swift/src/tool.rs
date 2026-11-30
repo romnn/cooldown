@@ -13,11 +13,12 @@ use cooldown_adapter_util::{
     skipped_on_apply_error,
 };
 use cooldown_core::{
-    ApplyReport, CandidateScope, Capabilities, CoreError, DepScope, Dependency, FetchContext,
-    LockStatus, LockVerifyReport, NativePolicyLayer, PackageId, PackageRegistry, Plan,
-    PreparedMutation, Project, ProjectMarker, ProjectMutationJournal, RawRelease, Release,
-    ReleaseFetcher, ReleaseOrder, ReleaseQuality, ResolveInputs, Result, ToolId, ToolRead,
-    ToolWrite, UpdateKind, VerifyReport, Version, failure_detail,
+    ApplyAttempt, ApplyObserver, ApplyReport, CandidateScope, Capabilities, CoreError, DepScope,
+    Dependency, FetchContext, LockStatus, LockVerifyReport, NativePolicyLayer, PackageId,
+    PackageRegistry, Plan, PreparedMutation, Project, ProjectMarker, ProjectMutationJournal,
+    ProjectMutationState, RawRelease, Release, ReleaseFetcher, ReleaseOrder, ReleaseQuality,
+    ResolveInputs, Result, ToolId, ToolRead, ToolWrite, UpdateKind, VerifyReport, Version,
+    failure_detail,
 };
 use cooldown_registry::SharedHttp;
 
@@ -473,7 +474,45 @@ impl ToolWrite for SwiftTool {
     }
 
     async fn apply(&self, mutation: &PreparedMutation) -> Result<ApplyReport> {
-        let (project, plan, _) = mutation.parts_for(self)?;
+        let (project, plan, journal) = mutation.parts_for(self)?;
+        self.apply_from(project, plan, &mut journal.state_for(journal)?)
+            .await
+    }
+
+    async fn apply_with_observer(
+        &self,
+        mutation: &PreparedMutation,
+        _observer: &dyn ApplyObserver,
+    ) -> Result<ApplyAttempt> {
+        let (project, plan, journal) = mutation.parts_for(self)?;
+        // The apply starts from the prepared state and hands back that state, advanced only by
+        // what each `swift package update` wrote to `Package.resolved`, never a capture of the
+        // disk.
+        // A change someone else makes to any other file, or one a failed command leaves, is
+        // never taken for cooldown's own, and a rollback refuses to overwrite it.
+        // An edit to a file a command writes, made while that command runs, cannot be told apart
+        // from the command's write.
+        let mut state = journal.state_for(journal)?;
+        let report = self.apply_from(project, plan, &mut state).await;
+        mutation.finished_attempt(report, &state)
+    }
+
+    async fn build(&self, project: &Project) -> Result<VerifyReport> {
+        self.swift
+            .verify(&project.root, &["build".into()], "swift build succeeded")
+            .await
+    }
+}
+
+impl SwiftTool {
+    /// Lands `plan` in `project` from `state`, the prepared journal's state, which it leaves
+    /// holding what each `swift package update` wrote to `Package.resolved` on every exit.
+    async fn apply_from(
+        &self,
+        project: &Project,
+        plan: &Plan,
+        state: &mut ProjectMutationState,
+    ) -> Result<ApplyReport> {
         let mut report = ApplyReport::default();
         for change in &plan.changes {
             // `swift package update <identity>` re-resolves one dependency within Package.swift's
@@ -485,18 +524,19 @@ impl ToolWrite for SwiftTool {
                 .next()
                 .unwrap_or(&change.package.name);
             let args = vec!["package".into(), "update".into(), identity.to_string()];
-            match self.swift.run(&project.root, &args).await {
+            let updated = state
+                .run_native(
+                    &[Utf8Path::new("Package.resolved")],
+                    self.swift.run(&project.root, &args),
+                    Result::is_ok,
+                )
+                .await?;
+            match updated {
                 Ok(()) => report.applied.push(change.clone()),
                 Err(e) => report.skipped.push(skipped_on_apply_error(change, e)?),
             }
         }
         Ok(report)
-    }
-
-    async fn build(&self, project: &Project) -> Result<VerifyReport> {
-        self.swift
-            .verify(&project.root, &["build".into()], "swift build succeeded")
-            .await
     }
 }
 
@@ -504,6 +544,132 @@ impl ToolWrite for SwiftTool {
 mod tests {
     use super::*;
     use camino::Utf8PathBuf;
+
+    /// A finished apply with the mutation it applied.
+    #[cfg(unix)]
+    struct Finished {
+        mutation: PreparedMutation,
+        report: Result<ApplyReport>,
+        postimage: ProjectMutationState,
+    }
+
+    #[cfg(unix)]
+    const STARTING: &str = "swift-log 1.4.0\n";
+    #[cfg(unix)]
+    const UPDATED: &str = "swift-log 1.5.0\n";
+
+    /// The finished attempt of moving `apple/swift-log` to 1.5.0 in a package at `root` whose
+    /// `swift` is a script that writes the updated `Package.resolved` and then exits with `status`.
+    #[cfg(unix)]
+    async fn update_swift_log(root: &Utf8Path, status: u8) -> Result<Finished> {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        /// An observer that ignores every notification.
+        struct Silent;
+        impl cooldown_core::ApplyObserver for Silent {}
+
+        std::fs::write(root.join("Package.resolved"), STARTING)?;
+        std::fs::write(root.join("updated.resolved"), UPDATED)?;
+        let script = root.join("swift-fake");
+        std::fs::write(
+            &script,
+            indoc::formatdoc! {r#"
+                #!/bin/sh
+                [ "$1 $2" = "package update" ] || exit 1
+                cp updated.resolved Package.resolved
+                exit {status}
+            "#},
+        )?;
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755))?;
+        let cache = tempfile::tempdir()?;
+        let http = SharedHttp::new(cache.path(), cooldown_registry::HttpOptions::default())?;
+        let tool = SwiftTool {
+            swift: Driver::from_program(script.as_str()),
+            ..SwiftTool::from_http(http)
+        };
+        let project = Project::detected(root.to_owned(), SWIFT_ID, root.join("Package.swift"));
+        let plan = Plan {
+            changes: vec![cooldown_core::Change {
+                package: PackageId::new(SWIFT_ID, "apple/swift-log", Some(GITHUB.to_string())),
+                from: Version::new("1.4.0"),
+                to: Version::new("1.5.0"),
+                kind: UpdateKind::Minor,
+                downgrade: false,
+                direct: true,
+                members: Vec::new(),
+            }],
+            ..Plan::default()
+        };
+        let mutation = PreparedMutation::prepare(&tool, &project, &plan).await?;
+        let attempt = tool.apply_with_observer(&mutation, &Silent).await?;
+        let cooldown_core::ApplyAttemptOutcome::Finished { report, postimage } =
+            attempt.into_outcome_for(&mutation)?
+        else {
+            return Err(CoreError::System("expected a finished attempt".into()));
+        };
+        Ok(Finished {
+            mutation,
+            report,
+            postimage,
+        })
+    }
+
+    /// What a successful `swift package update` wrote to `Package.resolved` is the apply's own,
+    /// so a rollback against the state the apply hands back puts the old pins back.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn what_swift_package_update_wrote_is_owned_by_the_apply() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let root = Utf8Path::from_path(dir.path())
+            .ok_or_else(|| CoreError::PathEncoding("non-UTF-8 temporary directory".into()))?;
+
+        let Finished {
+            mutation,
+            report,
+            postimage,
+        } = update_swift_log(root, 0).await?;
+
+        assert_eq!(report?.applied.len(), 1);
+        assert_eq!(
+            postimage
+                .file(Utf8Path::new("Package.resolved"))
+                .and_then(cooldown_core::ProjectMutationFile::contents),
+            Some(UPDATED.as_bytes())
+        );
+        mutation.journal().restore_if_unchanged(&postimage)?;
+        assert_eq!(
+            std::fs::read_to_string(root.join("Package.resolved"))?,
+            STARTING
+        );
+        Ok(())
+    }
+
+    /// A failed `swift package update` cannot show who changed `Package.resolved` while it ran, so
+    /// a change it leaves is a conflict rather than the apply's own, and a rollback keeps it.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_change_a_failed_swift_package_update_leaves_is_never_adopted() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let root = Utf8Path::from_path(dir.path())
+            .ok_or_else(|| CoreError::PathEncoding("non-UTF-8 temporary directory".into()))?;
+
+        let Finished {
+            mutation,
+            report,
+            postimage,
+        } = update_swift_log(root, 1).await?;
+
+        std::assert_matches!(report, Err(CoreError::LockConflict(_)));
+        std::assert_matches!(
+            mutation.journal().restore_if_unchanged(&postimage),
+            Err(CoreError::LockConflict(_))
+        );
+        assert_eq!(
+            std::fs::read_to_string(root.join("Package.resolved"))?,
+            UPDATED
+        );
+        Ok(())
+    }
 
     #[test]
     fn advisory_ecosystem_matches_osv() {

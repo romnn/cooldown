@@ -14,10 +14,10 @@ use crate::proxy::GoProxy;
 use async_trait::async_trait;
 use camino::Utf8PathBuf;
 use cooldown_core::{
-    ApplyReport, CandidateScope, Capabilities, DepScope, Dependency, FetchContext,
-    LockVerifyReport, NativePolicyLayer, Plan, PreparedMutation, Project, ProjectMarker,
-    ProjectMutationJournal, Release, ReleaseFetcher, ResolveInputs, Result, ToolId, ToolRead,
-    ToolWrite, UpdateKind, VerifyReport,
+    ApplyAttempt, ApplyObserver, ApplyReport, CandidateScope, Capabilities, DepScope, Dependency,
+    FetchContext, LockVerifyReport, NativePolicyLayer, Plan, PreparedMutation, Project,
+    ProjectMarker, ProjectMutationJournal, Release, ReleaseFetcher, ResolveInputs, Result, ToolId,
+    ToolRead, ToolWrite, UpdateKind, VerifyReport,
 };
 use cooldown_registry::SharedHttp;
 use std::collections::HashMap;
@@ -242,7 +242,26 @@ impl ToolWrite for GoTool {
 
     async fn apply(&self, mutation: &PreparedMutation) -> Result<ApplyReport> {
         let (project, plan, journal) = mutation.parts_for(self)?;
-        apply::apply(&self.go, project, plan, journal).await
+        let mut state = journal.state_for(journal)?;
+        apply::apply(&self.go, project, plan, journal, &mut state).await
+    }
+
+    async fn apply_with_observer(
+        &self,
+        mutation: &PreparedMutation,
+        _observer: &dyn ApplyObserver,
+    ) -> Result<ApplyAttempt> {
+        let (project, plan, journal) = mutation.parts_for(self)?;
+        // The apply starts from the prepared state and hands back that state, advanced only by its
+        // own writes and what `go` wrote to the files each command may write, never a capture of
+        // the disk.
+        // A change someone else makes to any other file, or one a failed command leaves, is
+        // never taken for cooldown's own, and a rollback refuses to overwrite it.
+        // An edit to a file a command writes, made while that command runs, cannot be told apart
+        // from the command's write.
+        let mut state = journal.state_for(journal)?;
+        let report = apply::apply(&self.go, project, plan, journal, &mut state).await;
+        mutation.finished_attempt(report, &state)
     }
 
     async fn build(&self, project: &Project) -> Result<VerifyReport> {

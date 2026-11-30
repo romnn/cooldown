@@ -16,11 +16,12 @@ use async_trait::async_trait;
 use camino::{Utf8Path, Utf8PathBuf};
 use cooldown_adapter_util::{canonical_path, outside_project, supervised_output};
 use cooldown_core::{
-    ApplyReport, CandidateScope, Capabilities, Change, CoreError, DepScope, Dependency,
-    FetchContext, LockStatus, LockVerifyReport, NativePolicyLayer, PackageId, PackageRegistry,
-    Plan, PreparedMutation, Project, ProjectMarker, ProjectMutationFile, ProjectMutationJournal,
-    Release, ReleaseFetcher, ReleaseOrder, Result, SkipReason, Skipped, ToolId, ToolRead,
-    ToolWrite, UpdateKind, VerifyReport, Version, failure_detail,
+    ApplyAttempt, ApplyObserver, ApplyReport, CandidateScope, Capabilities, Change, CoreError,
+    DepScope, Dependency, FetchContext, LockStatus, LockVerifyReport, NativePolicyLayer, PackageId,
+    PackageRegistry, Plan, PreparedMutation, Project, ProjectMarker, ProjectMutationFile,
+    ProjectMutationJournal, ProjectMutationState, Release, ReleaseFetcher, ReleaseOrder, Result,
+    SkipReason, Skipped, ToolId, ToolRead, ToolWrite, UpdateKind, VerifyReport, Version,
+    failure_detail,
 };
 use cooldown_registry::SharedHttp;
 use std::collections::hash_map::Entry;
@@ -271,13 +272,32 @@ fn deno_cutoff_arg(cutoff: Option<&str>) -> Option<String> {
 /// transitives. A candidate not declared in the manifest (a transitive) has no import to pin and is
 /// left to the cutoff. The edit rewrites only this import's value, leaving the rest of the file
 /// byte-identical so a converged graph re-applies stably.
-fn pin_import(root: &Utf8Path, scheme: &str, name: &str, target: &str) -> Result<()> {
-    for rel in workspace_manifest_rels(root) {
-        let path = root.join(&rel);
-        let Ok(content) = std::fs::read_to_string(&path) else {
+///
+/// The manifests are the ones `state` carries, read as `state` expects them, and the edit lands
+/// through [`ProjectMutationState::write_owned`], so it is cooldown's own write and never one over a
+/// change someone else made.
+fn pin_import(
+    state: &mut ProjectMutationState,
+    scheme: &str,
+    name: &str,
+    target: &str,
+) -> Result<()> {
+    let manifests: Vec<Utf8PathBuf> = state
+        .files()
+        .iter()
+        .map(ProjectMutationFile::path)
+        .filter(|path| *path != Utf8Path::new("deno.lock"))
+        .map(Utf8Path::to_owned)
+        .collect();
+    for rel in manifests {
+        let Some(content) = state
+            .file(&rel)
+            .and_then(ProjectMutationFile::contents)
+            .and_then(|bytes| std::str::from_utf8(bytes).ok())
+        else {
             continue;
         };
-        let Ok(doc) = serde_json::from_str::<serde_json::Value>(&content) else {
+        let Ok(doc) = serde_json::from_str::<serde_json::Value>(content) else {
             continue; // a deno.jsonc with comments is not plain JSON; leave it to the cutoff
         };
         let Some(imports) = doc.get("imports").and_then(|v| v.as_object()) else {
@@ -302,9 +322,9 @@ fn pin_import(root: &Utf8Path, scheme: &str, name: &str, target: &str) -> Result
         // Reuse the package.json range editor: a byte-targeted rewrite of the `imports` → `alias`
         // value that leaves the rest of the file untouched.
         if let Some(updated) = crate::manifest::replace_declared_range(
-            &content, "imports", &alias, &old_spec, &new_spec,
+            content, "imports", &alias, &old_spec, &new_spec,
         ) {
-            std::fs::write(&path, updated)?;
+            state.write_owned(&rel, updated.as_bytes())?;
         }
         return Ok(());
     }
@@ -487,6 +507,105 @@ fn workspace_direct_specifiers(lock: &serde_json::Value) -> HashSet<(&'static st
 }
 
 impl DenoTool {
+    /// Re-resolve the **whole** dependency graph once under cooldown's window, pinning every planned
+    /// candidate to its EXACT per-package target, then report the full before/after `deno.lock` diff
+    /// — the cargo/pnpm whole-graph pattern, with deno's native publish-date cutoff doing the
+    /// windowing (the uv model) instead of out-of-band transitive pins.
+    ///
+    /// Each planned candidate's declared `deno.json` specifier is narrowed to its exact `change.to`
+    /// (the version cooldown-core computed under that package's own window), then a single
+    /// `deno install --lockfile-only --minimum-dependency-age <cutoff>` settles the entire graph —
+    /// direct *and* transitive — in one pass. The cutoff is handed to deno verbatim as its native
+    /// floor, so a fresh transitive the pins drag in is capped to the project-default window, exactly
+    /// as pnpm's `minimumReleaseAge`; transitives floated past it are reconciled down by the caller's
+    /// transitive-cooldown gate. The report is the diff of the journal's pre-apply lock against the
+    /// result, so every planned candidate is reported reached or held and every collateral move of an
+    /// unplanned package surfaces as its own row — no version change is ever silent. A resolver
+    /// failure marks all candidates held and lets the caller restore the journal.
+    ///
+    /// The apply runs from `state`, the prepared `journal`'s state, which it leaves holding what
+    /// the apply wrote on every exit.
+    async fn apply_from(
+        &self,
+        project: &Project,
+        plan: &Plan,
+        journal: &ProjectMutationJournal,
+        state: &mut ProjectMutationState,
+    ) -> Result<ApplyReport> {
+        let mut report = ApplyReport::default();
+        if plan.changes.is_empty() {
+            return Ok(report);
+        }
+
+        let before = journal
+            .files()
+            .iter()
+            .find(|file| file.path() == Utf8Path::new("deno.lock"))
+            .and_then(ProjectMutationFile::contents)
+            .and_then(|bytes| std::str::from_utf8(bytes).ok())
+            .map(locked_versions)
+            .unwrap_or_default();
+
+        // Pin each planned candidate to its exact per-package target in the manifest so the
+        // conservative resolve lands that target, not the range/window-newest. A transitive (no import
+        // to pin) is windowed by the cutoff alone.
+        for change in &plan.changes {
+            let scheme = change.package.registry.as_deref().unwrap_or(NPM);
+            pin_import(state, scheme, &change.package.name, change.to.as_str())?;
+        }
+
+        let mut args = vec!["install".to_string(), "--lockfile-only".to_string()];
+        if let Some(cutoff) = deno_cutoff_arg(project.exclude_newer.as_deref()) {
+            args.push("--minimum-dependency-age".to_string());
+            args.push(cutoff);
+        }
+        // `deno install --lockfile-only` writes `deno.lock` alone.
+        let resolved = state
+            .run_native(
+                &[Utf8Path::new("deno.lock")],
+                self.cmd.run(&project.root, &args),
+                Result::is_ok,
+            )
+            .await?;
+        match resolved {
+            Ok(()) => {}
+            Err(err) if err.is_tool_spawn_failure() => return Err(err),
+            // The joint resolve is unsatisfiable as a whole.
+            // Let `apply_resilient` isolate the offending candidate instead of holding the
+            // complete batch; its preserving transaction restores partial work.
+            Err(err) => return Err(err),
+        }
+
+        let after = locked_versions(&std::fs::read_to_string(project.root.join("deno.lock"))?);
+
+        for change in &plan.changes {
+            let name = change.package.name.as_str();
+            // Whether the lock's version for this name actually moved. Reporting only genuine moves
+            // keeps the report set equal to the lock-diff set, so a converged re-run reports zero
+            // applied (no oscillation).
+            let moved = match (before.get(name), after.get(name)) {
+                (Some((_, from)), Some((_, to))) => version::compare(from, to).is_ne(),
+                (None, Some(_)) | (Some(_), None) => true,
+                (None, None) => false,
+            };
+            if reached(&after, change) {
+                if moved {
+                    report.applied.push(change.clone());
+                }
+            } else {
+                report.skipped.push(unreached_hold(change, &after));
+            }
+        }
+
+        // The hard requirement: no net version change to *any* package may be omitted. Every moved
+        // package the applied rows above do not already report is surfaced as its own collateral
+        // applied row — including a *held* candidate the resolve still floated off its baseline
+        // (whose skip row alone would hide that real move).
+        let collateral = collateral_changes(&before, &after, &report.applied);
+        report.applied.extend(collateral);
+        Ok(report)
+    }
+
     fn read_deps(project: &Project, scope: DepScope) -> Result<Vec<Dependency>> {
         let content = std::fs::read_to_string(project.root.join("deno.lock"))?;
         let lock: serde_json::Value = serde_json::from_str(&content)
@@ -746,92 +865,27 @@ impl ToolWrite for DenoTool {
         ProjectMutationJournal::capture(&project.root, paths)
     }
 
-    /// Re-resolve the **whole** dependency graph once under cooldown's window, pinning every planned
-    /// candidate to its EXACT per-package target, then report the full before/after `deno.lock` diff
-    /// — the cargo/pnpm whole-graph pattern, with deno's native publish-date cutoff doing the
-    /// windowing (the uv model) instead of out-of-band transitive pins.
-    ///
-    /// Each planned candidate's declared `deno.json` specifier is narrowed to its exact `change.to`
-    /// (the version cooldown-core computed under that package's own window), then a single
-    /// `deno install --lockfile-only --minimum-dependency-age <cutoff>` settles the entire graph —
-    /// direct *and* transitive — in one pass. The cutoff is handed to deno verbatim as its native
-    /// floor, so a fresh transitive the pins drag in is capped to the project-default window, exactly
-    /// as pnpm's `minimumReleaseAge`; transitives floated past it are reconciled down by the caller's
-    /// transitive-cooldown gate. The report is the diff of the journal's pre-apply lock against the
-    /// result, so every planned candidate is reported reached or held and every collateral move of an
-    /// unplanned package surfaces as its own row — no version change is ever silent. A resolver
-    /// failure marks all candidates held and lets the caller restore the journal.
     async fn apply(&self, mutation: &PreparedMutation) -> Result<ApplyReport> {
         let (project, plan, journal) = mutation.parts_for(self)?;
-        let mut report = ApplyReport::default();
-        if plan.changes.is_empty() {
-            return Ok(report);
-        }
+        self.apply_from(project, plan, journal, &mut journal.state_for(journal)?)
+            .await
+    }
 
-        let before = journal
-            .files()
-            .iter()
-            .find(|file| file.path() == Utf8Path::new("deno.lock"))
-            .and_then(ProjectMutationFile::contents)
-            .and_then(|bytes| std::str::from_utf8(bytes).ok())
-            .map(locked_versions)
-            .unwrap_or_default();
-
-        // Pin each planned candidate to its exact per-package target in the manifest so the
-        // conservative resolve lands that target, not the range/window-newest. A transitive (no import
-        // to pin) is windowed by the cutoff alone.
-        for change in &plan.changes {
-            let scheme = change.package.registry.as_deref().unwrap_or(NPM);
-            pin_import(
-                &project.root,
-                scheme,
-                &change.package.name,
-                change.to.as_str(),
-            )?;
-        }
-
-        let mut args = vec!["install".to_string(), "--lockfile-only".to_string()];
-        if let Some(cutoff) = deno_cutoff_arg(project.exclude_newer.as_deref()) {
-            args.push("--minimum-dependency-age".to_string());
-            args.push(cutoff);
-        }
-        match self.cmd.run(&project.root, &args).await {
-            Ok(()) => {}
-            Err(err) if err.is_tool_spawn_failure() => return Err(err),
-            // The joint resolve is unsatisfiable as a whole.
-            // Let `apply_resilient` isolate the offending candidate instead of holding the
-            // complete batch; its preserving transaction restores partial work.
-            Err(err) => return Err(err),
-        }
-
-        let after = locked_versions(&std::fs::read_to_string(project.root.join("deno.lock"))?);
-
-        for change in &plan.changes {
-            let name = change.package.name.as_str();
-            // Whether the lock's version for this name actually moved. Reporting only genuine moves
-            // keeps the report set equal to the lock-diff set, so a converged re-run reports zero
-            // applied (no oscillation).
-            let moved = match (before.get(name), after.get(name)) {
-                (Some((_, from)), Some((_, to))) => version::compare(from, to).is_ne(),
-                (None, Some(_)) | (Some(_), None) => true,
-                (None, None) => false,
-            };
-            if reached(&after, change) {
-                if moved {
-                    report.applied.push(change.clone());
-                }
-            } else {
-                report.skipped.push(unreached_hold(change, &after));
-            }
-        }
-
-        // The hard requirement: no net version change to *any* package may be omitted. Every moved
-        // package the applied rows above do not already report is surfaced as its own collateral
-        // applied row — including a *held* candidate the resolve still floated off its baseline
-        // (whose skip row alone would hide that real move).
-        let collateral = collateral_changes(&before, &after, &report.applied);
-        report.applied.extend(collateral);
-        Ok(report)
+    async fn apply_with_observer(
+        &self,
+        mutation: &PreparedMutation,
+        _observer: &dyn ApplyObserver,
+    ) -> Result<ApplyAttempt> {
+        let (project, plan, journal) = mutation.parts_for(self)?;
+        // The apply starts from the prepared state and hands back that state, advanced only by its
+        // own manifest pins and the lock `deno install` wrote, never a capture of the disk.
+        // A change someone else makes to any other file, or one a failed command leaves, is
+        // never taken for cooldown's own, and a rollback refuses to overwrite it.
+        // An edit to a file a command writes, made while that command runs, cannot be told apart
+        // from the command's write.
+        let mut state = journal.state_for(journal)?;
+        let report = self.apply_from(project, plan, journal, &mut state).await;
+        mutation.finished_attempt(report, &state)
     }
 
     async fn build(&self, project: &Project) -> Result<VerifyReport> {
@@ -845,6 +899,156 @@ impl ToolWrite for DenoTool {
 mod tests {
     use super::*;
     use indoc::indoc;
+
+    #[cfg(unix)]
+    const MANIFEST: &str = indoc! {r#"
+        {
+          "imports": {
+            "debug": "npm:debug@^4.0.0"
+          }
+        }
+    "#};
+
+    /// A `deno.lock` that locks `debug` at `version`.
+    #[cfg(unix)]
+    fn lock_at(version: &str) -> String {
+        indoc::formatdoc! {r#"
+            {{
+              "version": "5",
+              "specifiers": {{ "npm:debug@^4.0.0": "{version}" }},
+              "npm": {{ "debug@{version}": {{ "integrity": "x" }} }},
+              "workspace": {{ "dependencies": ["npm:debug@^4.0.0"] }}
+            }}
+        "#}
+    }
+
+    /// A finished apply with the mutation it applied.
+    #[cfg(unix)]
+    struct Finished {
+        mutation: PreparedMutation,
+        report: Result<ApplyReport>,
+        postimage: ProjectMutationState,
+    }
+
+    /// The finished attempt of moving `debug` from 4.3.5 to 4.3.6 in a Deno project whose `deno`
+    /// writes the 4.3.6 lock and then runs `meddle`, a shell snippet standing for someone else
+    /// editing the project while Deno runs.
+    #[cfg(unix)]
+    async fn apply_debug(root: &Utf8Path, meddle: &str) -> color_eyre::eyre::Result<Finished> {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        /// An observer that ignores every notification.
+        struct Silent;
+        impl cooldown_core::ApplyObserver for Silent {}
+
+        std::fs::write(root.join("deno.json"), MANIFEST)?;
+        std::fs::write(root.join("deno.lock"), lock_at("4.3.5"))?;
+        std::fs::write(root.join("locked.json"), lock_at("4.3.6"))?;
+        std::fs::write(root.join("meddle.sh"), meddle)?;
+        let script = root.join("deno");
+        std::fs::write(
+            &script,
+            indoc! {r#"
+                #!/bin/sh
+                [ "$1" = install ] || exit 1
+                cp locked.json deno.lock
+                . ./meddle.sh
+            "#},
+        )?;
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755))?;
+        let cache = tempfile::tempdir()?;
+        let http = SharedHttp::new(cache.path(), cooldown_registry::HttpOptions::default())?;
+        let tool = DenoTool {
+            cmd: NodeCmd::with_bin(script.as_str()),
+            ..DenoTool::from_http(http)
+        };
+        let project = Project::detected(root.to_owned(), DENO_ID, root.join("deno.json"));
+        let plan = Plan {
+            changes: vec![Change {
+                package: PackageId::new(DENO_ID, "debug", Some(NPM.to_string())),
+                from: Version::new("4.3.5"),
+                to: Version::new("4.3.6"),
+                kind: UpdateKind::Patch,
+                downgrade: false,
+                direct: true,
+                members: Vec::new(),
+            }],
+            ..Plan::default()
+        };
+        let mutation = PreparedMutation::prepare(&tool, &project, &plan).await?;
+        let attempt = tool.apply_with_observer(&mutation, &Silent).await?;
+        let cooldown_core::ApplyAttemptOutcome::Finished { report, postimage } =
+            attempt.into_outcome_for(&mutation)?
+        else {
+            color_eyre::eyre::bail!("expected a finished attempt");
+        };
+        Ok(Finished {
+            mutation,
+            report,
+            postimage,
+        })
+    }
+
+    /// The pinned import and the lock `deno install` wrote are the apply's own: the state it hands
+    /// back expects both, so a rollback against it puts the preimage back.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn the_apply_owns_its_pin_and_the_lock_deno_wrote() -> color_eyre::eyre::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let root = Utf8Path::from_path(dir.path())
+            .ok_or_else(|| color_eyre::eyre::eyre!("non-UTF-8 temporary directory"))?;
+
+        let Finished {
+            mutation,
+            report,
+            postimage,
+        } = apply_debug(root, "").await?;
+
+        report?;
+        let expected = |path: &str| {
+            postimage
+                .file(Utf8Path::new(path))
+                .and_then(ProjectMutationFile::contents)
+                .map(<[u8]>::to_vec)
+        };
+        let pinned = MANIFEST.replace("npm:debug@^4.0.0", "npm:debug@4.3.6");
+        assert_eq!(expected("deno.json"), Some(pinned.into_bytes()));
+        assert_eq!(expected("deno.lock"), Some(lock_at("4.3.6").into_bytes()));
+        mutation.journal().restore_if_unchanged(&postimage)?;
+        assert_eq!(std::fs::read_to_string(root.join("deno.json"))?, MANIFEST);
+        assert_eq!(
+            std::fs::read_to_string(root.join("deno.lock"))?,
+            lock_at("4.3.5")
+        );
+        Ok(())
+    }
+
+    /// `deno install --lockfile-only` writes `deno.lock` alone, so a `deno.json` someone edits
+    /// while it runs stops the apply with a conflict, and a rollback against the state it hands
+    /// back refuses to write over the edit.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_manifest_edit_during_deno_install_is_never_adopted_by_the_apply()
+    -> color_eyre::eyre::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let root = Utf8Path::from_path(dir.path())
+            .ok_or_else(|| color_eyre::eyre::eyre!("non-UTF-8 temporary directory"))?;
+
+        let Finished {
+            mutation,
+            report,
+            postimage,
+        } = apply_debug(root, "printf ' ' >> deno.json\n").await?;
+
+        std::assert_matches!(report, Err(CoreError::LockConflict(_)));
+        std::assert_matches!(
+            mutation.journal().restore_if_unchanged(&postimage),
+            Err(CoreError::LockConflict(_))
+        );
+        let edited = MANIFEST.replace("npm:debug@^4.0.0", "npm:debug@4.3.6") + " ";
+        assert_eq!(std::fs::read_to_string(root.join("deno.json"))?, edited);
+        Ok(())
+    }
 
     #[test]
     fn mixed_registry_graph_has_no_single_osv_ecosystem() {
@@ -1038,9 +1242,13 @@ mod tests {
         assert_eq!(deno_cutoff_arg(None), None);
     }
 
+    /// `json` as `deno.json` once [`pin_import`] pinned `(scheme, name)` to `target` in it.
     fn pin(root: &camino::Utf8Path, json: &str, scheme: &str, name: &str, target: &str) -> String {
         std::fs::write(root.join("deno.json"), json).expect("write");
-        pin_import(root, scheme, name, target).expect("pin");
+        let journal =
+            ProjectMutationJournal::capture(root, [Utf8Path::new("deno.json")]).expect("journal");
+        let mut state = journal.state_for(&journal).expect("state");
+        pin_import(&mut state, scheme, name, target).expect("pin");
         std::fs::read_to_string(root.join("deno.json")).expect("read")
     }
 
@@ -1062,11 +1270,7 @@ mod tests {
         assert!(after.contains(r#""path": "jsr:@std/path@^1.0.0""#));
 
         // A package not declared in any import is a no-op (a transitive left to the cutoff).
-        pin_import(&root, NPM, "leftpad", "1.0.0").expect("noop");
-        assert_eq!(
-            std::fs::read_to_string(root.join("deno.json")).expect("read"),
-            after
-        );
+        assert_eq!(pin(&root, &after, NPM, "leftpad", "1.0.0"), after);
     }
 
     #[test]

@@ -1,6 +1,8 @@
 use crate::semver;
 use camino::{Utf8Path, Utf8PathBuf};
-use cooldown_core::{Change, CoreError, Plan, ProjectMutationJournal, Result};
+use cooldown_core::{
+    Change, CoreError, Plan, ProjectMutationJournal, ProjectMutationState, Result,
+};
 use std::collections::HashSet;
 
 /// Captures every file a Go apply of `plan` may write: `go.mod`, `go.sum`, the source files an
@@ -38,26 +40,57 @@ pub(crate) fn mutation_journal(
     ProjectMutationJournal::capture_with_external(root, paths, workspace)
 }
 
+/// The journaled files `go get` may write: `go.mod`, `go.sum` and the leased workspace file,
+/// whatever its name.
+pub(crate) fn get_outputs(journal: &ProjectMutationJournal) -> Vec<&Utf8Path> {
+    [Utf8Path::new("go.mod"), Utf8Path::new("go.sum")]
+        .into_iter()
+        .chain(journal.shared_entries())
+        .collect()
+}
+
+/// Rewrites the `old` import paths of the Go sources `journal` captured onto `new`.
+///
+/// Each rewrite starts from the bytes `state` expects in the source, and they all land through
+/// [`ProjectMutationState::write_owned_all`], so they are cooldown's own writes and never ones
+/// over a change someone else made.
 pub(crate) fn rewrite_imports(
-    root: &Utf8Path,
     old: &str,
     new: &str,
     journal: &ProjectMutationJournal,
-) -> Result<usize> {
-    let mut count = 0;
-    for file in journal.files() {
-        if file.path().extension() != Some("go") {
+    state: &mut ProjectMutationState,
+) -> Result<()> {
+    let shared: Vec<&Utf8Path> = journal.shared_entries().collect();
+    let mut rewrites = Vec::new();
+    for file in state.files() {
+        let path = file.path();
+        if path.extension() != Some("go") || shared.contains(&path) {
             continue;
         }
-        let path = root.join(file.path());
-        let src = std::fs::read_to_string(&path)?;
-        let replaced = rewrite_import_path(&src, old, new);
-        if replaced != src {
-            std::fs::write(&path, replaced)?;
-            count += 1;
+        let Some(contents) = file.contents() else {
+            continue;
+        };
+        let source = std::str::from_utf8(contents)
+            .map_err(|err| CoreError::Parse(format!("{path}: {err}")))?;
+        let replaced = rewrite_import_path(source, old, new);
+        if replaced != source {
+            rewrites.push(SourceRewrite {
+                path: path.to_owned(),
+                contents: replaced,
+            });
         }
     }
-    Ok(count)
+    state.write_owned_all(
+        rewrites
+            .iter()
+            .map(|rewrite| (rewrite.path.as_path(), rewrite.contents.as_bytes())),
+    )
+}
+
+/// A Go source's new contents.
+struct SourceRewrite {
+    path: Utf8PathBuf,
+    contents: String,
 }
 
 pub(crate) fn old_import_path(change: &Change) -> Option<String> {
