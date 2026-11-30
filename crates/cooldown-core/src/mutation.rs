@@ -360,6 +360,9 @@ impl ProjectMutationState {
             }
         }
         for (path, contents) in writes {
+            // The checkout can be replaced between two writes, which per-file byte checks cannot
+            // tell from the prepared one.
+            self.project.validate_live()?;
             let Some(entry) = self.files.iter_mut().find(|file| file.path == path) else {
                 return Err(CoreError::LockConflict(format!(
                     "{} is not in the mutation write set; left it untouched",
