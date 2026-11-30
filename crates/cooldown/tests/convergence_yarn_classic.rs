@@ -572,6 +572,104 @@ fn check_leaves_a_lock_a_yarn_path_redirects_unknown() -> eyre::Result<()> {
     Ok(())
 }
 
+/// A private workspace root whose members `pattern` matches.
+fn workspace_root(pattern: &str) -> String {
+    formatdoc! {r#"
+        {{
+          "name": "classic",
+          "version": "1.0.0",
+          "private": true,
+          "packageManager": "yarn@{YARN}",
+          "workspaces": ["{pattern}"]
+        }}
+    "#}
+}
+
+/// A workspace member named `member` that declares `chalk@^4.0.0`.
+fn chalk_member(member: &str) -> String {
+    formatdoc! {r#"
+        {{
+          "name": "{member}",
+          "version": "1.0.0",
+          "dependencies": {{ "chalk": "^4.0.0" }}
+        }}
+    "#}
+}
+
+/// Yarn Classic reads a member's `yarn.json` where it has no `package.json`, so the copy `check`
+/// resolves in holds it, and the lock Yarn wrote with that member's `chalk` is current.
+#[test]
+fn check_proves_a_lock_with_a_yarn_json_member_current() -> eyre::Result<()> {
+    skip_if_missing!(YARN_CLASSIC, Ok(()));
+    let fixture = locked(&[
+        ("package.json", &workspace_root("packages/*")),
+        ("packages/member/yarn.json", &chalk_member("member")),
+    ])?;
+    // Yarn locked the member's declaration, so a copy without the member would read it stale.
+    assert!(
+        lock_entries(&fixture.read_bytes("yarn.lock")).contains_key("chalk@^4.0.0"),
+        "{}",
+        String::from_utf8_lossy(&fixture.read_bytes("yarn.lock"))
+    );
+
+    let check = cooldown(&fixture, &["check", "--freeze", FREEZE])?;
+
+    if unknown_off_linux(&check) {
+        return Ok(());
+    }
+    assert_eq!(check.error_kinds(), BTreeSet::new(), "{check:#?}");
+    Ok(())
+}
+
+/// Yarn Classic finds a member below `.yarn` through a pattern naming it, where the copy holds no
+/// workspace, so the copy declines: the lock is `lock_unknown`, and an `upgrade` lands nothing
+/// and leaves the lock.
+#[test]
+fn a_member_below_dot_yarn_leaves_the_lock_unknown_and_holds_landings() -> eyre::Result<()> {
+    skip_if_missing!(YARN_CLASSIC, Ok(()));
+    let fixture = locked_behind(
+        &[
+            ("package.json", &workspace_root(".yarn/packages/*")),
+            (
+                ".yarn/packages/member/package.json",
+                &chalk_member("member").replace("^4.0.0", "4.0.0"),
+            ),
+        ],
+        &[
+            ("package.json", &workspace_root(".yarn/packages/*")),
+            (
+                ".yarn/packages/member/package.json",
+                &chalk_member("member"),
+            ),
+        ],
+    )?;
+    let lock_before = fixture.read_bytes("yarn.lock");
+
+    let check = cooldown(&fixture, &["check", "--freeze", FREEZE])?;
+    let upgrade = cooldown(&fixture, &["upgrade", "--freeze", FREEZE])?;
+
+    assert_eq!(
+        check.error_kinds(),
+        BTreeSet::from(["lock_unknown".to_owned()]),
+        "{check:#?}"
+    );
+    // The planned `chalk` move is not landed, and the lock stays as Yarn wrote it.
+    assert_eq!(upgrade.summary_applied(), 0, "{upgrade:#?}");
+    assert_eq!(fixture.read_bytes("yarn.lock"), lock_before);
+    if declined_off_linux(&fixture, &upgrade, &lock_before) {
+        return Ok(());
+    }
+    // On Linux the landing fails its row with the copy's reason, before Yarn runs.
+    assert!(
+        upgrade.items().iter().any(|item| item
+            .pointer("/error/message")
+            .and_then(Value::as_str)
+            .is_some_and(|message| message.contains(".yarn/packages/*"))),
+        "{upgrade:#?}"
+    );
+    Ok(())
+}
+
 /// `outdated` reads exactly the releases Yarn's own `yarn list` reads from the lock, `chalk` as
 /// the dependency the manifest declares and every package it locks as a transitive one.
 /// It agrees with `upgrade` on the plan: nothing caps `chalk` in this graph, so it is adoptable at

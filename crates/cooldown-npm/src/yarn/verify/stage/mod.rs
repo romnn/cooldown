@@ -26,8 +26,9 @@
 //!
 //! - `yarn.lock`, and for a Berry lock `.env.yarn` and the `.yarn/releases` and `.yarn/patches`
 //!   folders;
-//! - every `package.json` below the project outside `node_modules`, `.git`, and `.yarn`, a superset
-//!   of the manifests Yarn's workspace glob reads, and the symbolic links that glob follows;
+//! - every `package.json` below the project outside `node_modules`, `.git`, and `.yarn`, and for a
+//!   Yarn Classic lock every `yarn.json` too, a superset of the manifests Yarn's workspace glob
+//!   reads, and the symbolic links that glob follows;
 //! - each `file:` folder whole, since Yarn archives it and hashes the archive into the lock, and
 //!   each `file:` archive;
 //! - the manifest of each `portal:` and `link:` target;
@@ -42,9 +43,10 @@
 //! # Declines
 //!
 //! An input the copy cannot reproduce faithfully declines rather than risk a false verdict: an
-//! `exec:` range anywhere a resolver reads one, a workspace pattern that may leave the project, a
-//! local reference by an absolute path or through a symbolic link, a relative path that climbs
-//! above the boundary at any step (even one that comes back down, which the copy would resolve
+//! `exec:` range anywhere a resolver reads one, a workspace pattern that may leave the project or
+//! that names `node_modules`, `.git`, or `.yarn` (where Yarn's glob then finds members the walk
+//! skips), a local reference by an absolute path or through a symbolic link, a relative path that
+//! climbs above the boundary at any step (even one that comes back down, which the copy would resolve
 //! outside its tree), a symbolic link whose copy would resolve outside the copy or elsewhere than
 //! the source's, and the settings [`settings`](super::settings) screens.
 //!

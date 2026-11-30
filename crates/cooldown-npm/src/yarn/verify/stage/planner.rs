@@ -12,8 +12,13 @@ use cooldown_core::CoreError;
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
 
-/// The manifest Yarn reads in each workspace and local package.
-const MANIFEST: &str = "package.json";
+/// The manifest Yarn Berry reads in each workspace and local package.
+const BERRY_MANIFESTS: [&str; 1] = ["package.json"];
+
+/// The manifests Yarn Classic reads in each workspace and local package: its `findManifest`
+/// falls back to `yarn.json` in a directory without a `package.json`, and its workspace glob
+/// matches either name.
+const CLASSIC_MANIFESTS: [&str; 2] = ["package.json", "yarn.json"];
 
 const LOCKFILE: &str = "yarn.lock";
 
@@ -24,8 +29,13 @@ const CLASSIC_RC_FILES: [&str; 3] = [".yarnrc", ".yarnrc.yml", ".npmrc"];
 /// The environment file Yarn 4 injects by default.
 const ENVIRONMENT_FILE: &str = ".env.yarn";
 
-/// The directories Yarn's workspace glob ignores at any depth.
-const IGNORED: [&str; 3] = ["node_modules", ".git", ".yarn"];
+/// The directories the walk does not search for manifests, at any depth.
+///
+/// Yarn's workspace glob still reaches into one through a pattern that names it, as
+/// `.yarn/packages/*` does, since Berry ignores them only below a pattern's literal start and
+/// Yarn Classic ignores only `node_modules` below a pattern's match, so such a pattern declines
+/// ([`screen_workspaces`](Planner::screen_workspaces)).
+const SKIPPED: [&str; 3] = ["node_modules", ".git", ".yarn"];
 
 /// The folders below `.yarn` the copy holds whole: Yarn releases a `yarnPath` runs, and the
 /// patches `yarn patch-commit` writes.
@@ -160,22 +170,30 @@ impl<'a> Planner<'a> {
         self.walk(&root)
     }
 
-    /// Stages every manifest below `directory` outside the directories Yarn's glob ignores, and
-    /// every symbolic link that glob would follow.
+    /// Stages every manifest below `directory` outside the directories the walk skips, and
+    /// every symbolic link Yarn's glob would follow.
     fn walk(&mut self, directory: &Utf8Path) -> std::result::Result<(), Refusal> {
         for Child { name, file_type } in children(&self.root, directory)? {
             let path = directory.join(&name);
             if file_type.is_dir() {
-                if !IGNORED.contains(&name.as_str()) {
+                if !SKIPPED.contains(&name.as_str()) {
                     self.walk(&path)?;
                 }
             } else if file_type.is_symlink() {
                 self.walk_link(&path, &name)?;
-            } else if file_type.is_file() && name == MANIFEST {
+            } else if file_type.is_file() && self.manifests().contains(&name.as_str()) {
                 self.pending.push(path);
             }
         }
         Ok(())
+    }
+
+    /// The manifest names Yarn reads for the lock's format.
+    fn manifests(&self) -> &'static [&'static str] {
+        match self.format {
+            LockFormat::Classic => &CLASSIC_MANIFESTS,
+            LockFormat::Berry => &BERRY_MANIFESTS,
+        }
     }
 
     /// Stages a symbolic link the walk meets.
@@ -195,7 +213,7 @@ impl<'a> Planner<'a> {
         };
         let metadata = std::fs::metadata(path).map_err(|err| filesystem(path, &err))?;
         if metadata.is_file() {
-            if name == MANIFEST {
+            if self.manifests().contains(&name) {
                 self.pending.push(path.to_owned());
             }
             return Ok(());
@@ -230,7 +248,7 @@ impl<'a> Planner<'a> {
         path.strip_prefix(&self.root).is_ok_and(|relative| {
             relative
                 .components()
-                .all(|component| !IGNORED.contains(&component.as_str()))
+                .all(|component| !SKIPPED.contains(&component.as_str()))
         })
     }
 
@@ -256,8 +274,9 @@ impl<'a> Planner<'a> {
         Ok(())
     }
 
-    /// Declines a workspace pattern that may match outside the project: one with a parent step or
-    /// an absolute path.
+    /// Declines a workspace pattern that may match a member the copy does not hold: one with a
+    /// parent step or an absolute path, which may leave the project, and one naming a directory
+    /// the walk skips ([`SKIPPED`]).
     ///
     /// Every copied manifest is screened, so a nested workspace's patterns are too.
     fn screen_workspaces(
@@ -280,6 +299,16 @@ impl<'a> Planner<'a> {
                 return decline(format!(
                     "{} declares the workspace pattern `{pattern}`, which may match outside the \
                      project the verification copy holds",
+                    shown(&self.root, manifest)
+                ));
+            }
+            if let Some(skipped) = pattern
+                .split(['/', '\\'])
+                .find(|segment| SKIPPED.contains(segment))
+            {
+                return decline(format!(
+                    "{} declares the workspace pattern `{pattern}`, which reaches into `{skipped}`, \
+                     where the verification copy holds no workspace",
                     shown(&self.root, manifest)
                 ));
             }
@@ -362,12 +391,7 @@ impl<'a> Planner<'a> {
                 self.queue_manifest(&lexical)?;
             }
             Local::File => self.stage_file(&lexical)?,
-            Local::Target if directory_target => {
-                let target = lexical.join(MANIFEST);
-                if is_file(&target)? {
-                    self.pending.push(target);
-                }
-            }
+            Local::Target if directory_target => self.queue_manifest(&lexical)?,
             Local::Target => {}
         }
         Ok(())
@@ -419,9 +443,11 @@ impl<'a> Planner<'a> {
     }
 
     fn queue_manifest(&mut self, directory: &Utf8Path) -> std::result::Result<(), Refusal> {
-        let manifest = directory.join(MANIFEST);
-        if is_file(&manifest)? {
-            self.pending.push(manifest);
+        for name in self.manifests() {
+            let manifest = directory.join(name);
+            if is_file(&manifest)? {
+                self.pending.push(manifest);
+            }
         }
         Ok(())
     }
