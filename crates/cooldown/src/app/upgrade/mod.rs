@@ -27,6 +27,7 @@ use cooldown_core::{
     AcceptedPublication, BaselineViolation, Diagnostic, DiagnosticKind, EdgeBindingAction,
     IsolatedMutation, IsolatedMutationStrategy, LockStatus, MutationExecution, ToolRead, ToolWrite,
 };
+use futures::future::LocalBoxFuture;
 use std::collections::HashSet;
 
 /// The result of `upgrade`: the plan that was applied (or, with `--dry-run`, the plan that would
@@ -255,8 +256,7 @@ impl Workspace {
 
     /// Plans and applies one project's changes, reporting into its own accumulator.
     ///
-    /// A project in `current_at_start` whose lock the run has staled since is refreshed first,
-    /// and a `fix` pass gates what the refresh resolved before the requested `mode` runs.
+    /// A project in `current_at_start` runs through [`Self::run_tracked_project`].
     #[tracing::instrument(name = "project", skip_all, fields(project = %pctx.rel_path, tool = %pctx.tool))]
     async fn run_plan_project(
         &self,
@@ -270,46 +270,85 @@ impl Workspace {
         if self.adapter(pctx.tool).is_none() {
             return acc;
         }
-        let Some(writer) = self.mutator(pctx.tool) else {
+        if self.mutator(pctx.tool).is_none() {
             acc.errors.push(read_only_mutator_diag(pctx));
             return acc;
-        };
+        }
         if current_at_start.contains(pctx) {
-            match self
-                .refresh_run_staled_lock(pctx, opts, writer, &progress, current_at_start, &mut acc)
+            self.run_tracked_project(pctx, opts, mode, &progress, current_at_start, &mut acc)
+                .await;
+        } else {
+            self.run_plan_pass(pctx, opts, mode, &progress, &mut acc)
+                .await;
+        }
+        acc
+    }
+
+    /// Runs a project whose lock was current when the run began.
+    ///
+    /// A lock the run has staled since is refreshed first, and a `fix` pass gates what the
+    /// refresh resolved before the requested `mode` runs.
+    /// The project's report then states the moves since the lock before the refresh.
+    ///
+    /// The future is boxed here, where it is built, so the project's future that awaits it still
+    /// fits a small thread stack.
+    fn run_tracked_project<'a>(
+        &'a self,
+        pctx: &'a super::ProjectCtx,
+        opts: &'a RunOpts,
+        mode: PlanMode,
+        progress: &'a ProjectProgress,
+        current_at_start: &'a CurrentAtStart,
+        acc: &'a mut UpgradeAccum,
+    ) -> LocalBoxFuture<'a, ()> {
+        Box::pin(async move {
+            let Some(writer) = self.mutator(pctx.tool) else {
+                return;
+            };
+            // `Some` for a lock the turn refreshed, holding the lock before the refresh when it
+            // could be read.
+            let refreshed = match self
+                .refresh_run_staled_lock(pctx, opts, writer, progress, current_at_start, acc)
                 .await
             {
-                TurnLock::Unchanged => {}
-                TurnLock::Refreshed => {
+                TurnLock::Unchanged => None,
+                TurnLock::Refreshed { snapshot } => {
                     if !self
-                        .refresh_kept_ceilings(pctx, opts, current_at_start, &mut acc)
+                        .refresh_kept_ceilings(pctx, opts, current_at_start, acc)
                         .await
                     {
-                        return acc;
+                        return;
                     }
-                    if let Some(gate) = refresh_gate(mode) {
-                        // Only the requested pass builds, so the project is built once, from the
-                        // state the run leaves it in.
-                        let gate_opts = RunOpts {
-                            build: false,
-                            ..opts.clone()
-                        };
-                        let errors = acc.errors.len();
-                        self.run_plan_pass(pctx, &gate_opts, gate, &progress, &mut acc)
-                            .await;
-                        // A project the gate pass could not settle is reported already, and the
-                        // requested pass would start from a state the gate never accepted.
-                        if acc.errors.len() > errors {
-                            return acc;
-                        }
+                    Some(snapshot)
+                }
+                TurnLock::Failed => return,
+            };
+            'passes: {
+                if refreshed.is_some()
+                    && let Some(gate) = refresh_gate(mode)
+                {
+                    // Only the requested pass builds, so the project is built once, from the
+                    // state the run leaves it in.
+                    let gate_opts = RunOpts {
+                        build: false,
+                        ..opts.clone()
+                    };
+                    let errors = acc.errors.len();
+                    self.run_plan_pass(pctx, &gate_opts, gate, progress, acc)
+                        .await;
+                    // A project the gate pass could not settle is reported already, and the
+                    // requested pass would start from a state the gate never accepted.
+                    if acc.errors.len() > errors {
+                        break 'passes;
                     }
                 }
-                TurnLock::Failed => return acc,
+                self.run_plan_pass(pctx, opts, mode, progress, acc).await;
             }
-        }
-        self.run_plan_pass(pctx, opts, mode, &progress, &mut acc)
-            .await;
-        acc
+            if let Some(Some(snapshot)) = &refreshed {
+                self.report_moves_since_refresh(pctx, writer, snapshot, acc)
+                    .await;
+            }
+        })
     }
 
     /// Runs one `mode` pass over a project, through its adapter's mutation execution, into `acc`.

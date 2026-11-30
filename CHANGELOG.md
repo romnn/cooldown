@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- **`upgrade` reports a lock another project staled from the versions it held.** A package that
+  refreshing the lock added no longer reads as downgraded and gets no row, and one the refresh
+  moved gets one row from its old version.
 - **An npm, pnpm or Yarn project file edited while `upgrade` or `fix` runs is no longer taken for
   cooldown's own and overwritten by a later rollback.** A package-manager command's write counts
   as cooldown's only for the files that command may write, and only when it succeeds; any other

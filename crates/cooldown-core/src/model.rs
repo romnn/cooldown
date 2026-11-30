@@ -1480,6 +1480,19 @@ pub struct LockVerifyReport {
     pub detail: String,
 }
 
+/// The net moves from one lock to another, and the versions each lock held, as
+/// [`ToolWrite::moves_since`](crate::ToolWrite::moves_since) reads them.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct LockMoves {
+    /// The moves of package lines both locks hold, as collateral [`ApplyReport::applied`] rows;
+    /// a package that joined or left the lock has none.
+    pub moved: Vec<Change>,
+    /// Every version the earlier lock held, spelled as a report row names a package and version.
+    pub before: std::collections::HashSet<(PackageId, Version)>,
+    /// Every version the later lock holds, spelled the same way.
+    pub after: std::collections::HashSet<(PackageId, Version)>,
+}
+
 /// The result of an opt-in `build`/`sync` verification step.
 #[derive(Debug, Clone)]
 pub struct VerifyReport {

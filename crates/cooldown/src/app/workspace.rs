@@ -72,6 +72,13 @@ pub(crate) enum LockRefreshKind {
     Conflicted,
 }
 
+/// A project's exclusive lease for refreshing its lock (see [`Workspace::refresh_lease`]).
+pub(crate) struct RefreshLease {
+    pub(crate) guard: ProjectAccessWriteGuard,
+    /// The notes recovering an interrupted mutation left, which the caller surfaces as warnings.
+    pub(crate) warnings: Vec<Diagnostic>,
+}
+
 pub(crate) struct LockRefresh {
     pub(crate) report: cooldown_core::Result<Option<LockVerifyReport>>,
     /// What the caller should surface as warnings: recovery notes, and the note that the tool
@@ -1088,24 +1095,27 @@ impl Workspace {
                 guard: None,
             });
         }
-        self.refresh_lock_under_lease(pctx, writer, progress, LockRefreshKind::Stale)
-            .await
+        let RefreshLease { guard, warnings } = self.refresh_lease(pctx, writer, progress).await?;
+        Ok(LockRefresh {
+            report: writer.refresh_lock(&pctx.project).await,
+            warnings,
+            guard: Some(guard),
+        })
     }
 
-    /// Refreshes one project's lock with `writer` under a newly acquired exclusive project lease,
+    /// Takes a newly acquired exclusive project lease for refreshing `pctx`'s lock with `writer`,
     /// settling any interrupted mutation first.
     ///
     /// Unlike [`Self::refresh_project_lock`], this is not gated on `--lock`: a mutating run also
     /// refreshes a lock its own earlier projects staled.
     /// The caller must not already hold the project's lease, since a same-process conflict on it
     /// fails at once; the returned guard keeps the lease until the caller drops it.
-    pub(crate) async fn refresh_lock_under_lease(
+    pub(crate) async fn refresh_lease(
         &self,
         pctx: &ProjectCtx,
         writer: &dyn ToolWrite,
         progress: &ProjectProgress,
-        kind: LockRefreshKind,
-    ) -> cooldown_core::Result<LockRefresh> {
+    ) -> cooldown_core::Result<RefreshLease> {
         progress.phase("refreshing lock state");
         let mut guard = ProjectAccessWriteGuard::acquire_async(
             self.repo_root(),
@@ -1119,7 +1129,7 @@ impl Workspace {
         let recovery = writer
             .recover_pending_mutation(&pctx.project, guard.coordination())
             .await?;
-        let recovery = recovery_diagnostics(recovery, pctx.tool, pctx.rel_path.as_str());
+        let warnings = recovery_diagnostics(recovery, pctx.tool, pctx.rel_path.as_str());
         if let Some(reader) = self.adapter(pctx.tool) {
             guard.observe(
                 reader,
@@ -1127,15 +1137,7 @@ impl Workspace {
                 cooldown_core::trace::SnapshotPhase::BeforeMutation,
             );
         }
-        let report = match kind {
-            LockRefreshKind::Stale => writer.refresh_lock(&pctx.project).await,
-            LockRefreshKind::Conflicted => writer.refresh_conflicted_lock(&pctx.project).await,
-        };
-        Ok(LockRefresh {
-            report,
-            warnings: recovery,
-            guard: Some(guard),
-        })
+        Ok(RefreshLease { guard, warnings })
     }
 
     /// Starts a read session and checks adapter-owned pending state without mutating it.

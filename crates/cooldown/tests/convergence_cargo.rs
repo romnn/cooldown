@@ -2188,8 +2188,12 @@ fn run_staled_fixture(workspace: &str, standalone: &str, member_from_standalone:
 
 /// Runs `upgrade --major` over a [`run_staled_fixture`] and asserts the run absorbed the
 /// staleness it caused in the standalone project's lock: the run succeeds, the lock is current and
-/// on the workspace's matured `itoa`, the refresh is reported, and the result passes the gate.
+/// on the workspace's matured `itoa`, the refresh is reported, the standalone project's row moves
+/// `itoa` from the version its lock held, and the result passes the gate.
 fn assert_run_absorbs_the_lock_it_staled(fixture: &Fixture, workspace: &str, standalone: &str) {
+    let seeded_itoa = toml_lock_pins(&fixture.read_bytes(&under(standalone, "Cargo.lock")))
+        .get("itoa")
+        .cloned();
     let upgraded = fixture.cooldown_json(&["upgrade", "--major", "--freeze", FREEZE]);
 
     // The staleness is the run's own doing, so it neither fails the run nor goes unreported.
@@ -2246,6 +2250,28 @@ fn assert_run_absorbs_the_lock_it_staled(fixture: &Fixture, workspace: &str, sta
         "the workspace must adopt the matured 1.x line, got {workspace_itoa:?}"
     );
     assert_eq!(standalone_itoa, workspace_itoa);
+
+    // The refresh's move to the too-fresh release and the gate's rollback read as one row from
+    // the version the standalone lock held, which also proves the refresh names its pins as the
+    // graph read does.
+    let field = |item: &serde_json::Value, key: &str| {
+        item.get(key)
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or_default()
+            .to_owned()
+    };
+    let standalone_rows: Vec<String> = upgraded
+        .items()
+        .iter()
+        .filter(|item| field(item, "project") == standalone && field(item, "name") == "itoa")
+        .map(|item| format!("{} → {}", field(item, "from"), field(item, "to")))
+        .collect();
+    let expected = format!(
+        "{} → {}",
+        seeded_itoa.unwrap_or_default(),
+        standalone_itoa.unwrap_or_default()
+    );
+    assert_eq!(standalone_rows, [expected], "{:?}", upgraded.items());
     let checked = fixture.cooldown_json(&["check", "--freeze", FREEZE]);
     assert!(
         checked.ok(),

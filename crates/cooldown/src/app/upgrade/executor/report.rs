@@ -220,7 +220,7 @@ pub(super) fn conflict_skip_message(
     }
 }
 
-pub(super) fn plan_item(
+pub(in crate::app::upgrade) fn plan_item(
     change: &Change,
     project: &str,
     tool: &str,

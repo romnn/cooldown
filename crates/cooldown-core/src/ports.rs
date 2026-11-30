@@ -10,7 +10,7 @@
 use crate::error::{CoreError, Result};
 use crate::fs::ManifestFamily;
 use crate::model::{
-    ApplyReport, ArtifactId, CandidateScope, Change, DepScope, Dependency, FetchContext,
+    ApplyReport, ArtifactId, CandidateScope, Change, DepScope, Dependency, FetchContext, LockMoves,
     LockVerifyReport, NestedOwnership, Plan, Project, ProjectMarker, Release, ToolId, UpdateKind,
     VerifyReport, Version,
 };
@@ -1220,6 +1220,39 @@ pub trait ToolWrite: Send + Sync {
         &self,
         _project: &Project,
     ) -> Result<Option<LockVerifyReport>> {
+        Ok(None)
+    }
+
+    /// Reads the lock a refresh of `project` starts from, for
+    /// [`moves_since`](ToolWrite::moves_since) to measure the run's moves from.
+    ///
+    /// A mutating run reads it under the refresh's lease, just before it refreshes a lock it
+    /// staled itself, so the lock may be stale and is read from the lock file alone.
+    /// Returns `None` when the adapter cannot report moves from a snapshot; the run then reports
+    /// the refreshed project's rows as its passes found them.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`CoreError`] if the lock cannot be read.
+    async fn refresh_snapshot(&self, _project: &Project) -> Result<Option<Vec<u8>>> {
+        Ok(None)
+    }
+
+    /// The net moves from the lock `snapshot` holds, as
+    /// [`refresh_snapshot`](ToolWrite::refresh_snapshot) read it, to `project`'s lock now, with
+    /// the versions each lock holds.
+    ///
+    /// The moves pair the two locks the way an [`apply`](ToolWrite::apply) report pairs its
+    /// collateral rows, so a package that joined or left the lock has none, and a refreshed
+    /// project's report states what changed since the lock the user had.
+    /// The versions let it keep a verified move the pairing cannot see, such as a declaration
+    /// moving onto a version the lock already held for another dependent.
+    /// An adapter that returns a snapshot implements this too.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`CoreError`] if either lock cannot be read or parsed.
+    async fn moves_since(&self, _project: &Project, _snapshot: &[u8]) -> Result<Option<LockMoves>> {
         Ok(None)
     }
 

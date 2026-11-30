@@ -40,13 +40,13 @@ use cooldown_adapter_util::{
 };
 use cooldown_core::{
     ApplyAttempt, ApplyObserver, ApplyReport, CandidateScope, Capabilities, Change, CoreError,
-    Declaration, DepScope, Dependency, Diagnostic, DiagnosticKind, FetchContext, LockStatus,
-    LockVerifyReport, MemberRef, MutationBaseline, NativeAdmissionQuery, NativeAssessment,
-    NativeGateQuery, NativeGateRefusal, NativePolicyLayer, PackageId, Plan, PreparedMutation,
-    Project, ProjectMarker, ProjectMutationJournal, ProjectMutationState, RawRelease, Release,
-    ReleaseFetcher, ReleaseOrder, ReleaseQuality, ResolvedPolicy, Result, RewriteMode,
-    SingleCopyPolicy, SkipReason, Skipped, SyncReport, SyncScope, TargetFallback, ToolId, ToolRead,
-    ToolWrite, UpdateKind, VerifyReport, Version, redact,
+    Declaration, DepScope, Dependency, Diagnostic, DiagnosticKind, FetchContext, LockMoves,
+    LockStatus, LockVerifyReport, MemberRef, MutationBaseline, NativeAdmissionQuery,
+    NativeAssessment, NativeGateQuery, NativeGateRefusal, NativePolicyLayer, PackageId, Plan,
+    PreparedMutation, Project, ProjectMarker, ProjectMutationJournal, ProjectMutationState,
+    RawRelease, Release, ReleaseFetcher, ReleaseOrder, ReleaseQuality, ResolvedPolicy, Result,
+    RewriteMode, SingleCopyPolicy, SkipReason, Skipped, SyncReport, SyncScope, TargetFallback,
+    ToolId, ToolRead, ToolWrite, UpdateKind, VerifyReport, Version, redact,
 };
 use cooldown_registry::SharedHttp;
 use serde::de::DeserializeOwned;
@@ -106,6 +106,17 @@ fn landing_versions<L: NodeLock>(content: &str) -> Result<HashMap<String, String
     Ok(newest_versions(L::parse(content)?.into_iter().filter(
         |NameVersion { name, version, .. }| !alias_only_versions.contains(name, version),
     )))
+}
+
+/// Every version `content` locks, spelled as the graph read spells a package and version.
+fn lock_pins<L: NodeLock>(content: &str) -> Result<HashSet<(PackageId, Version)>> {
+    Ok(L::parse(content)?
+        .into_iter()
+        .map(|NameVersion { name, version, .. }| {
+            let package = PackageId::new(L::ID, name, Some(NPM.to_string()));
+            (package, Version::new(version))
+        })
+        .collect())
 }
 
 /// The newest version of each name among `entries`.
@@ -5369,6 +5380,32 @@ impl<L: NodeLock> ToolWrite for NpmTool<L> {
         L::supports_lock_refresh()
     }
 
+    async fn refresh_snapshot(&self, project: &Project) -> Result<Option<Vec<u8>>> {
+        if !L::supports_lock_refresh() {
+            return Ok(None);
+        }
+        Ok(Some(read_lock::<L>(project)?.into_bytes()))
+    }
+
+    async fn moves_since(&self, project: &Project, snapshot: &[u8]) -> Result<Option<LockMoves>> {
+        let before = std::str::from_utf8(snapshot).map_err(|err| {
+            CoreError::LockUnreadable(format!("{} before refresh: {err}", L::LOCKFILE))
+        })?;
+        let after = read_lock::<L>(project)?;
+        let ledger = CopyLedger::read::<L>(Some(before), &after)?;
+        let moved = copy_collateral::<L>(
+            &ledger,
+            &locked_versions::<L>(before)?,
+            &locked_versions::<L>(&after)?,
+            &[],
+        );
+        Ok(Some(LockMoves {
+            moved,
+            before: lock_pins::<L>(before)?,
+            after: lock_pins::<L>(&after)?,
+        }))
+    }
+
     fn successful_apply_proves_lock_current(&self) -> bool {
         true
     }
@@ -9392,6 +9429,158 @@ packages:
             SharedHttp::new(cache_dir.path(), cooldown_registry::HttpOptions::default())
                 .expect("http"),
         )
+    }
+
+    /// A lock whose `ms` has two bindings, which [`PNPM_BINDINGS_AFTER`] converges.
+    const PNPM_BINDINGS_BEFORE: &str = indoc! {"
+        lockfileVersion: '9.0'
+
+        importers:
+
+          .:
+            dependencies:
+              a:
+                specifier: ^1.0.0
+                version: 1.0.0
+              b:
+                specifier: ^1.0.0
+                version: 1.0.0
+
+        packages:
+
+          a@1.0.0:
+            resolution: {integrity: sha512-a}
+
+          b@1.0.0:
+            resolution: {integrity: sha512-b}
+
+          ms@2.1.2:
+            resolution: {integrity: sha512-m}
+
+          ms@2.1.3:
+            resolution: {integrity: sha512-n}
+
+        snapshots:
+
+          a@1.0.0:
+            dependencies:
+              ms: 2.1.2
+
+          b@1.0.0:
+            dependencies:
+              ms: 2.1.3
+
+          ms@2.1.2: {}
+
+          ms@2.1.3: {}
+"};
+
+    /// [`PNPM_BINDINGS_BEFORE`] with `a` moved, both `ms` bindings on 2.1.4, and `debug` added.
+    const PNPM_BINDINGS_AFTER: &str = indoc! {"
+        lockfileVersion: '9.0'
+
+        importers:
+
+          .:
+            dependencies:
+              a:
+                specifier: ^1.0.0
+                version: 1.1.0
+              b:
+                specifier: ^1.0.0
+                version: 1.0.0
+
+        packages:
+
+          a@1.1.0:
+            resolution: {integrity: sha512-c}
+
+          b@1.0.0:
+            resolution: {integrity: sha512-b}
+
+          debug@4.0.0:
+            resolution: {integrity: sha512-d}
+
+          ms@2.1.4:
+            resolution: {integrity: sha512-o}
+
+        snapshots:
+
+          a@1.1.0:
+            dependencies:
+              debug: 4.0.0
+              ms: 2.1.4
+
+          b@1.0.0:
+            dependencies:
+              ms: 2.1.4
+
+          debug@4.0.0: {}
+
+          ms@2.1.4: {}
+"};
+
+    /// The moves since a refresh's snapshot pair each moved copy with its successor, one move per
+    /// binding even where two converge on one version, and give a package that joined the lock
+    /// no move.
+    #[tokio::test]
+    async fn pnpm_moves_since_a_snapshot_pair_each_binding() -> color_eyre::eyre::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let root = Utf8PathBuf::from_path_buf(dir.path().to_path_buf())
+            .map_err(|path| color_eyre::eyre::eyre!("non-UTF-8 path {}", path.display()))?;
+        std::fs::write(
+            root.join("package.json"),
+            r#"{ "dependencies": { "a": "^1.0.0", "b": "^1.0.0" } }"#,
+        )?;
+        std::fs::write(root.join("pnpm-lock.yaml"), PNPM_BINDINGS_BEFORE)?;
+        let project = Project {
+            root: root.clone(),
+            kind: crate::lock::Pnpm::ID,
+            manifest: root.join("package.json"),
+            exclude_newer: None,
+            exclude_newer_package: std::collections::BTreeMap::new(),
+            generated_members: cooldown_core::GeneratedMembers::undeclared(),
+        };
+        let tool = pnpm_tool();
+        let graph_pins = || async {
+            Ok::<_, CoreError>(
+                tool.dependencies(&project, DepScope::Graph)
+                    .await?
+                    .into_iter()
+                    .map(|dep| (dep.package, dep.current))
+                    .collect::<HashSet<_>>(),
+            )
+        };
+        let before_pins = graph_pins().await?;
+        let snapshot = tool
+            .refresh_snapshot(&project)
+            .await?
+            .ok_or_else(|| color_eyre::eyre::eyre!("pnpm reads the lock before a refresh"))?;
+
+        // The run rewrites the lock in place.
+        std::fs::write(root.join("pnpm-lock.yaml"), PNPM_BINDINGS_AFTER)?;
+        let after_pins = graph_pins().await?;
+        let moves = tool
+            .moves_since(&project, &snapshot)
+            .await?
+            .ok_or_else(|| color_eyre::eyre::eyre!("pnpm reports the moves since a snapshot"))?;
+
+        // `a` moved, and both `ms` bindings converged on 2.1.4, each with its own move; `debug`
+        // joined the lock and is no move of anything.
+        let shown: Vec<String> = moves
+            .moved
+            .iter()
+            .map(|change| format!("{} {} → {}", change.package.name, change.from, change.to))
+            .collect();
+        assert_eq!(
+            shown,
+            ["a 1.0.0 → 1.1.0", "ms 2.1.2 → 2.1.4", "ms 2.1.3 → 2.1.4"]
+        );
+        // Both locks' versions are spelled as the graph read spells them, so a row's endpoints
+        // find them.
+        assert_eq!(moves.before, before_pins);
+        assert_eq!(moves.after, after_pins);
+        Ok(())
     }
 
     #[tokio::test]
