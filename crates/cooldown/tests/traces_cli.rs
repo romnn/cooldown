@@ -231,8 +231,8 @@ fn rc_file_credentials_never_reach_the_trace() -> eyre::Result<()> {
     )?;
     cooldown_registry::cache::write_entry(
         &root.path().join("cache").join("cooldown"),
+        "https://registry.npmjs.org/dep",
         &cooldown_registry::cache::CacheEntry {
-            url: "https://registry.npmjs.org/dep".into(),
             fetched_at: jiff::Timestamp::now().to_string(),
             etag: None,
             status: 200,
@@ -288,6 +288,195 @@ fn rc_file_credentials_never_reach_the_trace() -> eyre::Result<()> {
     Ok(())
 }
 
+/// A registry token in the effective configuration npm and pnpm list for the advisory
+/// confirmation never reaches the trace: the trace records the listing by its length and digest
+/// alone.
+#[cfg(unix)]
+#[test]
+fn config_listing_credentials_never_reach_the_trace() -> eyre::Result<()> {
+    const TOKEN: &str = "cooldown-listing-secret";
+    let listing = format!(
+        r#"{{"registry":"https://registry.npmjs.org/","//registry.npmjs.org/:_authToken":"{TOKEN}"}}"#
+    );
+    let printed = format!("{listing}\n");
+    let npm_lock = serde_json::json!({
+        "name": "sample", "lockfileVersion": 3,
+        "packages": {
+            "": {"name": "sample", "dependencies": {"dep": "^1.0.0"}},
+            "node_modules/dep": {"version": "1.0.0", "resolved": "https://registry.npmjs.org/dep/-/dep-1.0.0.tgz"},
+        },
+    })
+    .to_string();
+    let pnpm_lock = indoc! {"
+        lockfileVersion: '9.0'
+        importers:
+          .:
+            dependencies:
+              dep:
+                specifier: ^1.0.0
+                version: 1.0.0
+        packages:
+          dep@1.0.0:
+            resolution: {integrity: sha512-AAAA}
+        snapshots:
+          dep@1.0.0: {}
+    "};
+    for manager in [
+        ListingManager {
+            name: "NPM",
+            lockfile: "package-lock.json",
+            lock: &npm_lock,
+            version: "10.9.0",
+        },
+        ListingManager {
+            name: "PNPM",
+            lockfile: "pnpm-lock.yaml",
+            lock: pnpm_lock,
+            version: "10.14.0",
+        },
+    ] {
+        let name = manager.name;
+        let events = listing_trace(&manager, &listing)?;
+        for record in &events {
+            assert!(!record.to_string().contains(TOKEN), "{name}: {record}");
+        }
+        // The listing ran and succeeded, and the trace holds the digest of exactly what it printed.
+        let started = events
+            .iter()
+            .find(|record| {
+                record["event"]["kind"] == "command_started"
+                    && record["event"]["arguments"]
+                        .as_array()
+                        .is_some_and(|arguments| {
+                            arguments
+                                .iter()
+                                .take(2)
+                                .eq([&Value::from("config"), &Value::from("list")])
+                        })
+            })
+            .ok_or_else(|| eyre::eyre!("{name}: no configuration listing"))?;
+        let operation = &started["event"]["operation"];
+        let finished = events
+            .iter()
+            .find(|record| {
+                record["event"]["kind"] == "command_finished"
+                    && &record["event"]["operation"] == operation
+            })
+            .ok_or_else(|| eyre::eyre!("{name}: the listing never finished"))?;
+        assert_eq!(finished["event"]["exitCode"], 0, "{name}: {finished}");
+        let summary = events
+            .iter()
+            .find(|record| {
+                record["event"]["kind"] == "artifact_summary"
+                    && record["event"]["source"]["kind"] == "stdout"
+                    && &record["event"]["source"]["operation"] == operation
+            })
+            .ok_or_else(|| eyre::eyre!("{name}: the listing's output is not summarized"))?;
+        assert_eq!(
+            summary["event"]["sha256"],
+            cooldown_core::fs::hex_sha256(printed.as_bytes()),
+            "{name}: {summary}"
+        );
+        assert_eq!(
+            summary["event"]["bytes"],
+            printed.len(),
+            "{name}: {summary}"
+        );
+    }
+    Ok(())
+}
+
+/// A Node package manager a configuration listing test fakes, with the project it locks.
+#[cfg(unix)]
+struct ListingManager<'a> {
+    /// The manager's name in its `COOLDOWN_<NAME>` override.
+    name: &'a str,
+    lockfile: &'a str,
+    lock: &'a str,
+    version: &'a str,
+}
+
+/// The trace records of an offline `outdated` run with advisories of one dependency locked by
+/// `manager`, a fake that prints `listing` as its effective configuration.
+#[cfg(unix)]
+fn listing_trace(manager: &ListingManager<'_>, listing: &str) -> eyre::Result<Vec<Value>> {
+    use std::os::unix::fs::PermissionsExt as _;
+    let root = tempfile::tempdir()?;
+    std::fs::create_dir(root.path().join(".git"))?;
+    std::fs::write(
+        root.path().join("package.json"),
+        r#"{"name":"sample","dependencies":{"dep":"^1.0.0"}}"#,
+    )?;
+    std::fs::write(root.path().join(manager.lockfile), manager.lock)?;
+    cooldown_registry::cache::write_entry(
+        &root.path().join("cache").join("cooldown"),
+        "https://registry.npmjs.org/dep",
+        &cooldown_registry::cache::CacheEntry {
+            fetched_at: jiff::Timestamp::now().to_string(),
+            etag: None,
+            status: 200,
+            body: dep_document(),
+            request_body: None,
+            last_modified: None,
+        },
+    )?;
+    let fake = root.path().join("manager");
+    let version = manager.version;
+    std::fs::write(
+        &fake,
+        indoc::formatdoc! {r#"
+            #!/bin/sh
+            case "$*" in
+              "config list --json"*)
+                printf '%s\n' '{listing}' ;;
+              --version)
+                echo {version} ;;
+              *)
+                exit 1 ;;
+            esac
+        "#},
+    )?;
+    std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755))?;
+    let config = root.path().join("config");
+    let home = root.path().join("home");
+    std::fs::create_dir(&home)?;
+
+    let mut command = Command::new(env!("CARGO_BIN_EXE_cooldown"));
+    // The host's npm configuration must not reroute the dependency, which would leave it no
+    // advisory identity for the listing to confirm.
+    for (variable, _) in std::env::vars_os() {
+        if variable
+            .to_string_lossy()
+            .to_ascii_lowercase()
+            .starts_with("npm_config_")
+        {
+            command.env_remove(variable);
+        }
+    }
+    let output = command
+        .env("HOME", &home)
+        .current_dir(root.path())
+        .env_remove("COOLDOWN_NO_TRACE")
+        .env_remove("COOLDOWN_TRACE_DIR")
+        .env_remove("COOLDOWN_FULL_TRACE")
+        .env("XDG_CONFIG_HOME", &config)
+        .env("XDG_CACHE_HOME", root.path().join("cache"))
+        .env(format!("COOLDOWN_{}", manager.name), &fake)
+        .args([
+            "outdated",
+            "--offline",
+            "--advisories",
+            "--json",
+            "--no-progress",
+        ])
+        .output()?;
+    let files = traces(&config)?;
+    let file = files
+        .first()
+        .ok_or_else(|| eyre::eyre!("missing trace: {output:?}"))?;
+    records(file)
+}
+
 /// The cached npm package document of the offline evaluation's dependency, with three releases.
 fn dep_document() -> String {
     serde_json::json!({
@@ -329,8 +518,8 @@ fn offline_outdated(document: &str, detail_args: &[&str]) -> eyre::Result<(Outpu
     )?;
     cooldown_registry::cache::write_entry(
         &root.path().join("cache").join("cooldown"),
+        "https://registry.npmjs.org/dep",
         &cooldown_registry::cache::CacheEntry {
-            url: "https://registry.npmjs.org/dep".into(),
             fetched_at: jiff::Timestamp::now().to_string(),
             etag: None,
             status: 200,

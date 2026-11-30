@@ -316,20 +316,19 @@ impl<L: NodeLock> NpmTool<L> {
     /// npm runs with the settings that keep its cache and logs out of the project, as the lock
     /// probe does, so a project `.npmrc` cannot make the query write there.
     /// They leave the registry routing the listing reports alone.
+    ///
+    /// The trace records the listing by its length and digest alone, since pnpm prints a
+    /// registry's `_authToken` in it.
     async fn probe_effective_config(&self, root: &Utf8Path) -> Option<String> {
         let args = ["config", "list", "--json"];
         if L::ID == crate::lock::Npm::ID {
             let scratch = self.verify_scratch("npm-verify").ok()?;
             let npm =
                 crate::npm_ci::Isolated::new(&self.cmd, root, &scratch, self.registry.offline());
-            let out = npm.run(&args).await.ok()?;
-            return out
-                .status
-                .success()
-                .then(|| String::from_utf8_lossy(&out.stdout).into_owned());
+            return npm.confidential_stdout(&args).await.ok();
         }
         let args: Vec<String> = args.iter().map(ToString::to_string).collect();
-        self.cmd.stdout(root, &args).await.ok()
+        self.cmd.confidential_stdout(root, &args, &[]).await.ok()
     }
 
     /// The directory `name` under cooldown's cache that a lock probe keeps the manager's cache,
@@ -14228,8 +14227,8 @@ mod whole_graph_tests {
         let published = now.checked_sub(jiff::SignedDuration::from_hours(48))?;
         cooldown_registry::cache::write_entry(
             cache,
+            "https://registry.npmjs.org/foo",
             &cooldown_registry::CacheEntry {
-                url: "https://registry.npmjs.org/foo".to_string(),
                 fetched_at: now.to_string(),
                 etag: None,
                 status: 200,

@@ -1544,10 +1544,21 @@ where
     )))
 }
 
-/// A deterministic 64-bit FNV-1a hash, used to derive stable file names (cache entries, per-project
-/// lock files) across runs — the std hasher is randomized per process. **Not** cryptographic: never
+/// The lowercase hex SHA-256 of `bytes`.
+#[must_use]
+pub fn hex_sha256(bytes: &[u8]) -> String {
+    use sha2::{Digest as _, Sha256};
+    Sha256::digest(bytes)
+        .iter()
+        .flat_map(|byte| [byte >> 4, byte & 0x0f])
+        .filter_map(|nibble| char::from_digit(u32::from(nibble), 16))
+        .collect()
+}
+
+/// A deterministic 64-bit FNV-1a hash, used to derive stable names (per-project lock files, HTTP
+/// cache keys) across runs — the std hasher is randomized per process. **Not** cryptographic: never
 /// use it where an adversary choosing the input to collide matters without a secondary check (the
-/// HTTP cache re-verifies the stored URL on read for exactly this reason).
+/// HTTP cache re-verifies on read whatever it keys by this hash, for exactly this reason).
 #[must_use]
 pub fn fnv1a_64(s: &str) -> u64 {
     let mut hash: u64 = 0xcbf2_9ce4_8422_2325;

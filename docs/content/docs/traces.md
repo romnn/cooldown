@@ -47,8 +47,9 @@ such as `UV_INDEX_URL` or any `YARN_*` variable, by name and a `summary` of the 
 SHA-256 (`null` when unset), never by value, since a value can hold a registry token or a password.
 The `invocation` event records every `COOLDOWN_*` variable the same way, as `settings`. A
 registry request records its URL and cache key without user information, so a `GOPROXY` of
-`https://user:token@proxy.corp/` is recorded as `https://proxy.corp/`, and the output of Yarn's
-configuration queries, which print the registry URL, is recorded by length and digest.
+`https://user:token@proxy.corp/` is recorded as `https://proxy.corp/`, as is the URL each HTTP
+cache entry records. The output of the configuration queries of Yarn, npm, pnpm and pip, which
+print registry URLs and tokens, is recorded by length and digest.
 
 ## Reading a trace
 

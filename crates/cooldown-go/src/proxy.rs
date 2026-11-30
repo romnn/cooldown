@@ -384,8 +384,8 @@ mod tests {
         let later_url = "https://b.example/example.com/mod/@v/list";
         cooldown_registry::cache::write_entry(
             dir.path(),
+            later_url,
             &cooldown_registry::cache::CacheEntry {
-                url: later_url.into(),
                 fetched_at: "2026-06-18T00:00:00Z".into(),
                 etag: None,
                 status: 200,

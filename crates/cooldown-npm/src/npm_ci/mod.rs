@@ -225,14 +225,29 @@ impl<'a> Isolated<'a> {
     ///
     /// Returns [`CoreError::ToolSpawn`] if npm cannot be spawned.
     pub(crate) async fn run(&self, args: &[&str]) -> Result<Output> {
-        let args: Vec<String> = args
-            .iter()
+        self.cmd
+            .output_overriding(self.root, &self.arguments(args), &self.env)
+            .await
+    }
+
+    /// Runs npm with `args` as [`NodeCmd::confidential_stdout`] does, for a query whose output
+    /// can hold a credential.
+    ///
+    /// # Errors
+    ///
+    /// Returns the same errors as [`NodeCmd::confidential_stdout`].
+    pub(crate) async fn confidential_stdout(&self, args: &[&str]) -> Result<String> {
+        self.cmd
+            .confidential_stdout(self.root, &self.arguments(args), &self.env)
+            .await
+    }
+
+    /// `args` followed by the isolating flags.
+    fn arguments(&self, args: &[&str]) -> Vec<String> {
+        args.iter()
             .map(ToString::to_string)
             .chain(self.flags.iter().cloned())
-            .collect();
-        self.cmd
-            .output_overriding(self.root, &args, &self.env)
-            .await
+            .collect()
     }
 
     fn failure(&self, out: &Output) -> CoreError {

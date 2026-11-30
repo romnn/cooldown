@@ -6,6 +6,7 @@
 //! A subscriber that enables [`TARGET`] at [`tracing::Level::DEBUG`] records a compact trace,
 //! and one that enables it at [`tracing::Level::TRACE`] a full one; see [`Detail`].
 
+use crate::fs::hex_sha256;
 use crate::{Dependency, FixVerdict, PinVerdict, Release, ResolveContext, Verdict};
 use serde::Serialize;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -841,13 +842,4 @@ pub fn captured_artifact(source: ArtifactSource<'_>, bytes: &[u8], outcome: Arti
         outcome,
     }
     .emit();
-}
-
-fn hex_sha256(bytes: &[u8]) -> String {
-    use sha2::{Digest as _, Sha256};
-    Sha256::digest(bytes)
-        .iter()
-        .flat_map(|byte| [byte >> 4, byte & 0x0f])
-        .filter_map(|nibble| char::from_digit(u32::from(nibble), 16))
-        .collect()
 }

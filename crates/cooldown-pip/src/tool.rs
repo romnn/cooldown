@@ -196,7 +196,8 @@ impl<L: PyLayout> PyTool<L> {
             return clean;
         }
         let args = vec!["config".to_string(), "list".to_string()];
-        let clean = match self.driver.stdout(root, &args).await {
+        // pip prints an index URL as configured, with any password in it.
+        let clean = match self.driver.confidential_stdout(root, &args).await {
             Ok(output) => crate::ambient::effective_config_is_clean(&output),
             Err(_) => false,
         };
