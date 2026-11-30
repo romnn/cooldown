@@ -629,7 +629,7 @@ impl ToolRead for YarnTool {
         }
     }
 
-    async fn lock_inputs(&self, project: &Project) -> Result<Vec<Utf8PathBuf>> {
+    async fn lock_inputs(&self, project: &Project) -> Result<cooldown_core::LockInputs> {
         self.backend_for(project)?.lock_inputs(project).await
     }
 }

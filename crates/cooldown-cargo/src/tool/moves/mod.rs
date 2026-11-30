@@ -13,7 +13,7 @@
 mod declared;
 
 use crate::CARGO_ID;
-use crate::edges::{LockEdgeView, has_unforced_change};
+use crate::edges::{LockEdgeView, UnforcedChange, multiset_difference, unforced_changes};
 use crate::lockfile::{CargoLock, EntryIndex, LockPackage, LockPackageId};
 use crate::version;
 use camino::{Utf8Path, Utf8PathBuf};
@@ -48,10 +48,11 @@ enum Requirement {
     },
 }
 
-/// The block one requirement binds in one image, and the authored member whose declaration it
-/// is.
+/// The block one requirement binds in one image, the block holding the requirement, and the
+/// authored member whose declaration it is.
 struct Bound {
     target: LockPackageId,
+    dependent: LockPackageId,
     member: Option<MemberRef>,
 }
 
@@ -109,8 +110,21 @@ pub(crate) fn compare(
             .then_with(|| version::compare(a.from.as_str(), b.from.as_str()))
             .then_with(|| version::compare(a.to.as_str(), b.to.as_str()))
     });
+    // Entries of one dependent that moved in a way the lock alone cannot pair can hide a version
+    // move, unless every block they bind stays in both locks, which moves only bindings the edge
+    // audit reports, or the dependent's declarations account for every entry that moved.
+    let (before_view, after_view) = (
+        LockEdgeView::from_lock(before.lock),
+        LockEdgeView::from_lock(after.lock),
+    );
     LockComparison {
-        unpaired: has_unpaired_change(before.lock, after.lock, &paired),
+        unpaired: has_unpaired_change(before.lock, after.lock, &paired)
+            || unforced_changes(&before_view, &after_view)
+                .iter()
+                .any(|change| {
+                    !change.coexists(&before_view, &after_view)
+                        && !explained(change, &before_bound, &after_bound)
+                }),
         moves,
     }
 }
@@ -180,6 +194,7 @@ fn requirements(
                 };
                 let bound_to = Bound {
                     target: target.clone(),
+                    dependent: dependent.clone(),
                     member: None,
                 };
                 bound.insert(requirement, bound_to);
@@ -199,12 +214,8 @@ fn requirements(
     bound
 }
 
-/// Whether the two locks changed in a way the comparison declines for lack of evidence.
-///
-/// Either a crate in one registry source lost a version and gained another that the paired
-/// moves, whose endpoint blocks `paired` holds, do not account for, or a dependent both locks
-/// hold moved entries of one name in a way no single matching of its entries pairs, which
-/// neither a move nor the edge audit can claim.
+/// Whether a crate in one registry source lost a version and gained another that the paired
+/// moves, whose endpoint blocks `paired` holds, do not account for.
 fn has_unpaired_change(
     before: &CargoLock,
     after: &CargoLock,
@@ -222,19 +233,44 @@ fn has_unpaired_change(
     let arrived: Vec<&LockPackageId> = after_blocks.difference(&before_blocks).collect();
     let same_crate =
         |a: &LockPackageId, b: &LockPackageId| a.name == b.name && a.source() == b.source();
-    let unpaired_version = departed.iter().any(|left| {
+    departed.iter().any(|left| {
         let replacements: Vec<&&LockPackageId> = arrived
             .iter()
             .filter(|came| same_crate(left, came))
             .collect();
         !replacements.is_empty()
             && (!paired.contains(*left) || replacements.iter().any(|came| !paired.contains(**came)))
-    });
-    unpaired_version
-        || has_unforced_change(
-            &LockEdgeView::from_lock(before),
-            &LockEdgeView::from_lock(after),
-        )
+    })
+}
+
+/// Whether the requirements both images identify account for `change`, entries of one dependent
+/// that moved in a way no matching of the entries alone pairs, as a member's declarations can:
+/// the entries no continuing requirement of the dependent binds are the same in both images, so
+/// every entry that moved is a requirement's, and the requirements pair it.
+fn explained(
+    change: &UnforcedChange,
+    before: &BTreeMap<Requirement, Bound>,
+    after: &BTreeMap<Requirement, Bound>,
+) -> bool {
+    let unbound = |entries: &[Option<LockPackageId>],
+                   image: &BTreeMap<Requirement, Bound>,
+                   other: &BTreeMap<Requirement, Bound>| {
+        let bound: Vec<Option<LockPackageId>> = image
+            .iter()
+            .filter(|(requirement, bound)| {
+                other.contains_key(*requirement)
+                    && bound.dependent == change.dependent
+                    && bound.target.name == change.dependency
+            })
+            .map(|(_, bound)| Some(bound.target.clone()))
+            .collect();
+        multiset_difference(entries, &bound)
+    };
+    let (left, right) = (
+        unbound(&change.before, before, after),
+        unbound(&change.after, after, before),
+    );
+    multiset_difference(&left, &right).is_empty() && multiset_difference(&right, &left).is_empty()
 }
 
 /// Whether a lock `source` is a registry, whose blocks carry a version Cargo orders.

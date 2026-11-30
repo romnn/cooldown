@@ -11,8 +11,8 @@ use crate::error::{CoreError, Result};
 use crate::fs::ManifestFamily;
 use crate::model::{
     ApplyReport, ArtifactId, CandidateScope, Change, DepScope, Dependency, FetchContext,
-    FileImages, LockComparison, LockReporting, LockVerifyReport, NestedOwnership, Plan, Project,
-    ProjectMarker, Release, ToolId, UpdateKind, VerifyReport, Version,
+    FileImages, LockComparison, LockInputs, LockReporting, LockVerifyReport, NestedOwnership, Plan,
+    Project, ProjectMarker, Release, ToolId, UpdateKind, VerifyReport, Version,
 };
 use crate::mutation::{
     AcceptedProjectState, MutationBaseline, ProjectMutationJournal, ProjectMutationState,
@@ -333,12 +333,14 @@ pub trait ToolRead: Send + Sync {
     /// [`ToolWrite::refresh_conflicted_lock`]).
     /// Adapters that cannot name them return none, which leaves such a lock to the ordinary
     /// failure.
+    /// The run also reads the project's own member manifests among them when it refreshes the
+    /// lock, as the evidence a member's declarations pair the refreshed lock's moves by.
     ///
     /// # Errors
     ///
     /// Returns a [`CoreError`] when the lock cannot be read.
-    async fn lock_inputs(&self, _project: &Project) -> Result<Vec<Utf8PathBuf>> {
-        Ok(Vec::new())
+    async fn lock_inputs(&self, _project: &Project) -> Result<LockInputs> {
+        Ok(LockInputs::default())
     }
 
     /// Confirms that the inputs the last [`verify_lock_current`](ToolRead::verify_lock_current)

@@ -2,7 +2,8 @@
 
 use super::isolate::{CommittedRewrites, apply_rewrites};
 use super::{
-    BindingChange, EdgeRewrite, LockEdgeView, RequirementIndex, binding_changes, guard_rewrites,
+    BindingChange, EdgeRewrite, LockEdgeView, RequirementIndex, UnforcedChange, binding_changes,
+    guard_rewrites, multiset_difference, unforced_changes,
 };
 use crate::CARGO_ID;
 use crate::cargocmd::{CRATES_IO_SOURCE, ResolvedGraph};
@@ -298,9 +299,16 @@ fn is_correction(action: EdgeBindingAction) -> bool {
     )
 }
 
+/// Whether the final lock still binds `outcome`'s edge to its complete target: a correction always
+/// binds a crates.io block, so a block of the same version from another source is another target.
 fn outcome_matches_final_binding(final_view: &LockEdgeView, outcome: &EdgeRebind) -> bool {
     let (dependent, dependency) = rebind_edge_key(outcome);
-    final_view.binding(&dependent, &dependency) == Some(outcome.to.as_str())
+    let target =
+        super::LockPackageId::new(&dependency, outcome.to.as_str(), Some(CRATES_IO_SOURCE));
+    final_view
+        .binding(&dependent, &dependency)
+        .and_then(|bound| final_view.dependency_target(&dependency, bound))
+        == Some(target)
 }
 
 fn residual_outcomes(
@@ -310,7 +318,7 @@ fn residual_outcomes(
     covered: &BTreeSet<(super::LockPackageId, String)>,
     requirements: Option<&RequirementIndex<'_>>,
 ) -> Vec<BindingOutcome> {
-    binding_changes(before, after)
+    let mut outcomes: Vec<BindingOutcome> = binding_changes(before, after)
         .into_iter()
         .filter_map(|change| {
             let key = (change.dependent.clone(), change.dependency.clone());
@@ -323,7 +331,64 @@ fn residual_outcomes(
                 None => BindingOutcome::ObservedAllowed(change),
             })
         })
-        .collect()
+        .collect();
+    // A corrective policy cannot verify a binding whose entries moved in a way the lock cannot
+    // pair, so it stays incomplete; observation alone claims no rebind for it.
+    if policy != EdgePolicy::None {
+        outcomes.extend(
+            unforced_changes(before, after)
+                .into_iter()
+                .filter(|change| {
+                    !covered.contains(&(change.dependent.clone(), change.dependency.clone()))
+                })
+                .filter_map(|change| unpaired_rebind(change, before, after)),
+        );
+    }
+    outcomes
+}
+
+/// The unaddressable outcome of `change` when it moved bindings only among blocks both locks
+/// hold; otherwise its versions themselves moved, which is no binding change.
+///
+/// The row names the first block an entry left and the first an entry arrived at, and its reason
+/// names every one, since the lock cannot say which entry moved where.
+fn unpaired_rebind(
+    change: UnforcedChange,
+    before: &LockEdgeView,
+    after: &LockEdgeView,
+) -> Option<BindingOutcome> {
+    if !change.coexists(before, after) {
+        return None;
+    }
+    let vacated: Vec<super::LockPackageId> = multiset_difference(&change.before, &change.after)
+        .into_iter()
+        .collect::<Option<_>>()?;
+    let adopted: Vec<super::LockPackageId> = multiset_difference(&change.after, &change.before)
+        .into_iter()
+        .collect::<Option<_>>()?;
+    let versions = |targets: &[super::LockPackageId]| {
+        targets
+            .iter()
+            .map(|target| target.version.as_str())
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+    let reason = format!(
+        "the dependent's {} entries moved from {} to {} in a way the lock cannot pair, so the edge policy cannot address them",
+        change.dependency,
+        versions(&vacated),
+        versions(&adopted)
+    );
+    Some(BindingOutcome::Unaddressable {
+        change: BindingChange {
+            dependent: change.dependent,
+            dependency: change.dependency,
+            before: vacated.into_iter().next()?,
+            after: adopted.into_iter().next()?,
+            detail: None,
+        },
+        reason,
+    })
 }
 
 fn corrective_limitation(
@@ -651,6 +716,67 @@ mod tests {
             && reason.contains("several version-qualified entries"));
     }
 
+    /// Renamed entries `1.0.0`, `2.0.0` becoming `2.0.0`, `3.0.0`, all three blocks coexisting,
+    /// moved in a way the lock cannot pair: a corrective policy cannot verify the binding, so the
+    /// audit reports it unaddressable and `--strict` fails, while observation claims nothing.
+    #[test]
+    fn a_corrective_policy_reports_an_unpairable_entry_move_as_unaddressable() {
+        let lock = |app: &str| {
+            indoc::formatdoc! {r#"
+                version = 4
+
+                [[package]]
+                name = "app"
+                version = "0.1.0"
+                dependencies = [{app}]
+
+                [[package]]
+                name = "holder"
+                version = "1.0.0"
+                source = "registry+https://github.com/rust-lang/crates.io-index"
+                dependencies = [
+                 "dep 1.0.0",
+                 "dep 2.0.0",
+                 "dep 3.0.0",
+                ]
+
+                [[package]]
+                name = "dep"
+                version = "1.0.0"
+                source = "registry+https://github.com/rust-lang/crates.io-index"
+
+                [[package]]
+                name = "dep"
+                version = "2.0.0"
+                source = "registry+https://github.com/rust-lang/crates.io-index"
+
+                [[package]]
+                name = "dep"
+                version = "3.0.0"
+                source = "registry+https://github.com/rust-lang/crates.io-index"
+            "#}
+        };
+        let before = lock(r#""dep 1.0.0", "dep 2.0.0""#);
+        let after = lock(r#""dep 2.0.0", "dep 3.0.0""#);
+        let outcomes = |policy| {
+            residual_outcomes(
+                policy,
+                &view(&before),
+                &view(&after),
+                &BTreeSet::new(),
+                None,
+            )
+        };
+
+        std::assert_matches!(outcomes(EdgePolicy::Preserve).as_slice(),
+            [BindingOutcome::Unaddressable { change, reason }]
+                if change.dependent == path_key("app", "0.1.0")
+                    && change.before.version == "1.0.0"
+                    && change.after.version == "3.0.0"
+                    && reason.contains("moved from 1.0.0 to 3.0.0"));
+        assert!(outcomes(EdgePolicy::None).is_empty());
+    }
+
     #[test]
     fn observation_policy_allows_the_same_ambiguous_churn() {
         let after_text = AMBIGUOUS_LOCK.replace(
@@ -812,6 +938,39 @@ mod tests {
         );
 
         assert_eq!(final_outcomes, vec![held, correction]);
+    }
+
+    /// A correction survives only while the final lock binds its edge to the complete target it
+    /// chose: once the `2.0.0` the edge binds is a git block, the crates.io correction to `2.0.0`
+    /// is gone, though the entry still spells the same version.
+    #[test]
+    fn a_correction_whose_target_changed_source_is_dropped() {
+        let final_text = SIMPLE_LOCK
+            .replace(
+                indoc! {r#"
+                [[package]]
+                name = "dep"
+                version = "2.0.0"
+                source = "registry+https://github.com/rust-lang/crates.io-index"
+            "#},
+                indoc! {r#"
+                [[package]]
+                name = "dep"
+                version = "2.0.0"
+                source = "git+https://example.com/dep#abcdef"
+            "#},
+            )
+            .replace("\"dep 1.0.0\",", "\"dep 2.0.0\",");
+        assert!(final_text.contains("git+https://example.com/dep#abcdef"));
+        let mut final_outcomes = Vec::new();
+
+        reconcile_committed_outcomes(
+            &view(&final_text),
+            &mut final_outcomes,
+            &[rebind(EdgeBindingAction::Canonicalized, "1.0.0", "2.0.0")],
+        );
+
+        assert_eq!(final_outcomes, []);
     }
 
     /// A correction an earlier pass committed says nothing once a later pass removed its

@@ -273,12 +273,19 @@ impl ToolRead for StalingFake {
         })
     }
 
-    async fn lock_inputs(&self, project: &Project) -> cooldown_core::Result<Vec<Utf8PathBuf>> {
-        Ok(match &self.staling {
+    async fn lock_inputs(
+        &self,
+        project: &Project,
+    ) -> cooldown_core::Result<cooldown_core::LockInputs> {
+        let paths = match &self.staling {
             Staling::ConflictOnApply {
                 conflicts, input, ..
             } if *conflicts == project.root => vec![project.manifest.clone(), input.clone()],
             _ => vec![project.manifest.clone()],
+        };
+        Ok(cooldown_core::LockInputs {
+            paths,
+            members: vec![Utf8PathBuf::from("fake.toml")],
         })
     }
 }

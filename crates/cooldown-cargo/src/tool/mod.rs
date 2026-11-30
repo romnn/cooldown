@@ -649,7 +649,7 @@ impl ToolRead for CargoTool {
         }
     }
 
-    async fn lock_inputs(&self, project: &Project) -> Result<Vec<Utf8PathBuf>> {
+    async fn lock_inputs(&self, project: &Project) -> Result<cooldown_core::LockInputs> {
         edges::enforce::ensure_no_pending(project)?;
         crate::staging::lock_input_manifests(&self.cargo, project).await
     }

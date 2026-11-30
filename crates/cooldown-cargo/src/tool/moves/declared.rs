@@ -49,6 +49,9 @@ pub(super) fn declared_bindings(
         let (Some(member), None) = (members.next(), members.next()) else {
             continue;
         };
+        let Some(member_id) = member.id() else {
+            continue;
+        };
         let authored = (!generated.contains(name)).then(|| MemberRef {
             name: name.to_owned(),
             path: path
@@ -86,6 +89,7 @@ pub(super) fn declared_bindings(
                 requirement,
                 Bound {
                     target: target.clone(),
+                    dependent: member_id.clone(),
                     member: authored.clone(),
                 },
             ));

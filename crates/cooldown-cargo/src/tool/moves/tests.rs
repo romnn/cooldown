@@ -260,7 +260,8 @@ fn a_rebind_between_coexisting_copies_is_no_version_move() -> eyre::Result<()> {
     assert!(!swapped.unpaired);
 
     // `app`'s entries `1.0.0`, `2.0.0` becoming `2.0.0`, `3.0.0` moved either `1 → 2` beside
-    // `2 → 3`, or `1 → 3` beside an unmoved `2`.
+    // `2 → 3`, or `1 → 3` beside an unmoved `2`; every block stays, so either way only bindings
+    // moved, which the edge audit reports, and no version.
     let all = [
         dependent("holder", &["foo 1.0.0", "foo 2.0.0", "foo 3.0.0"]),
         leaf("foo", "1.0.0"),
@@ -277,7 +278,7 @@ fn a_rebind_between_coexisting_copies_is_no_version_move() -> eyre::Result<()> {
         &app(&["foo 2.0.0", "foo 3.0.0"]),
     )?;
     assert_eq!(undecided.moves, []);
-    assert!(undecided.unpaired);
+    assert!(!undecided.unpaired);
     Ok(())
 }
 
@@ -389,11 +390,15 @@ fn a_member_with_two_entries_of_one_crate_moves_only_by_its_declarations() -> ey
     let none = BTreeMap::new();
     let undeclared = GeneratedMembers::undeclared();
 
+    // A manifest only one image holds proves nothing, so the moved entries go unpaired.
     let one_sided = compare_with((&before, &manifest), (&after, &none), &undeclared)?;
     assert_eq!(one_sided.moves, []);
+    assert!(one_sided.unpaired);
 
+    // The declarations prove both aliases' fate, so nothing is left unpaired.
     let declared = compare_with((&before, &manifest), (&after, &manifest), &undeclared)?;
     assert_eq!(ends(&declared.moves), [("foo", "1.0.0", "1.1.0")]);
+    assert!(!declared.unpaired);
     let [moved] = declared.moves.as_slice() else {
         eyre::bail!("one move expected: {declared:?}");
     };
@@ -404,6 +409,48 @@ fn a_member_with_two_entries_of_one_crate_moves_only_by_its_declarations() -> ey
             path: ".".to_owned(),
         }]
     );
+    Ok(())
+}
+
+/// `holder` pairs `foo 1.0.0 → 1.1.0`, but `app`'s entries `1.0.0`, `2.0.0` becoming `1.1.0`, `2.0.0`
+/// could also be `2.0.0 → 1.1.0` beside `1.0.0 → 2.0.0`: only a declaration for each entry that
+/// moved pairs them, and one for the entry that stayed does not.
+#[test]
+fn entries_the_lock_cannot_pair_need_a_declaration_for_each() -> eyre::Result<()> {
+    let image = |app: &[&str], foo: &str| {
+        [
+            member("app", app),
+            dependent("holder", &[&format!("foo {foo}")]),
+            leaf("foo", foo),
+            leaf("foo", "2.0.0"),
+        ]
+    };
+    let before = image(&["foo 1.0.0", "foo 2.0.0"], "1.0.0");
+    let after = image(&["foo 1.1.0", "foo 2.0.0"], "1.1.0");
+    let manifest = |dependencies: &str| {
+        root_manifest(&formatdoc! {r#"
+            [package]
+            name = "app"
+            version = "0.1.0"
+
+            [dependencies]
+            {dependencies}
+        "#})
+    };
+    let undeclared = GeneratedMembers::undeclared();
+
+    let raw = compare_locks(&before, &after)?;
+    assert_eq!(ends(&raw.moves), [("foo", "1.0.0", "1.1.0")]);
+    assert!(raw.unpaired);
+
+    let stayed = manifest(r#"foo_new = { package = "foo", version = "2" }"#)?;
+    let partly = compare_with((&before, &stayed), (&after, &stayed), &undeclared)?;
+    assert!(partly.unpaired);
+
+    let moved = manifest(r#"foo_old = { package = "foo", version = "1" }"#)?;
+    let declared = compare_with((&before, &moved), (&after, &moved), &undeclared)?;
+    assert_eq!(ends(&declared.moves), [("foo", "1.0.0", "1.1.0")]);
+    assert!(!declared.unpaired);
     Ok(())
 }
 

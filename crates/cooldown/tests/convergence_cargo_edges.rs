@@ -236,8 +236,7 @@ fn canonicalize_heals_a_seeded_bad_binding_and_converges() {
         edge_rows.iter().any(|row| {
             row.dependency == "uuid"
                 && row.dependent == "diesel"
-                && row.dependent_source.as_deref()
-                    == Some("registry+https://github.com/rust-lang/crates.io-index")
+                && row.dependent_source.as_deref() == Some("crates.io")
                 && row.action == "canonicalized"
                 && row.from == "0.8.2"
                 && row.to == target

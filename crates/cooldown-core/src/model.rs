@@ -1480,6 +1480,18 @@ pub struct LockVerifyReport {
     pub detail: String,
 }
 
+/// The files outside a project's lock that a current lock resolves against (see
+/// [`ToolRead::lock_inputs`](crate::ToolRead::lock_inputs)).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct LockInputs {
+    /// Every such file, as absolute paths: the project's own manifests and those it reads through
+    /// path dependencies.
+    pub paths: Vec<Utf8PathBuf>,
+    /// The manifests among `paths` that the project's own members declare in, relative to the
+    /// project root; a manifest another package's path dependency reaches is not one.
+    pub members: Vec<Utf8PathBuf>,
+}
+
 /// What a writer reports of the lock its runs write, as
 /// [`ToolWrite::lock_reporting`](crate::ToolWrite::lock_reporting) states it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

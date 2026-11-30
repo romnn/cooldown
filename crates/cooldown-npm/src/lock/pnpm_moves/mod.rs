@@ -127,7 +127,7 @@ impl Image {
     ///
     /// Returns the lock parse error, and [`CoreError::LockUnreadable`] for a lock that lists a key
     /// twice in a mapping a requirement is read from, since no single entry then says which
-    /// record it is.
+    /// record it is, or holds an importer or snapshot whose requirements cannot be read.
     fn read(content: &str) -> Result<Self> {
         let document = parse_pnpm_document_strict(content)?;
         let snapshots: PnpmSnapshotsDocument = parse_pnpm_yaml(content)?;
@@ -135,6 +135,12 @@ impl Image {
         if lists_a_key_twice(&document, &snapshots) {
             return Err(CoreError::LockUnreadable(format!(
                 "{}: a mapping lists one key twice",
+                Pnpm::LOCKFILE
+            )));
+        }
+        if hides_a_holder(&document, &snapshots) {
+            return Err(CoreError::LockUnreadable(format!(
+                "{}: an importer or snapshot cannot be read",
                 Pnpm::LOCKFILE
             )));
         }
@@ -225,6 +231,19 @@ fn lists_a_key_twice(document: &PnpmLockDocument, snapshots: &PnpmSnapshotsDocum
             .filter_map(|(_, snapshot)| snapshot.known())
             .flat_map(|snapshot| [&snapshot.dependencies, &snapshot.optional_dependencies])
             .any(|group| repeats(group.keys()))
+}
+
+/// Whether an importer or snapshot does not decode, as one listing a dependency group twice does,
+/// so the requirements it holds would go unread.
+fn hides_a_holder(document: &PnpmLockDocument, snapshots: &PnpmSnapshotsDocument) -> bool {
+    document
+        .importers
+        .entries()
+        .any(|(_, importer)| importer.known().is_none())
+        || snapshots
+            .snapshots
+            .entries()
+            .any(|(_, snapshot)| snapshot.known().is_none())
 }
 
 /// Whether `keys` lists one key twice.

@@ -40,7 +40,7 @@ use crate::app::{
     FetchedRelease, ProjectCtx, ProjectProgress, RunOpts, Workspace, diag_from_error,
     stale_evaluation_skipped,
 };
-use camino::{Utf8Path, Utf8PathBuf};
+use camino::Utf8PathBuf;
 use cooldown_core::{
     BaselineViolation, CoreError, DepScope, Diagnostic, DiagnosticKind, LockReporting, LockStatus,
     LockVerifyReport, ProjectInputSnapshot, ProjectMutationJournal, ProjectMutationState, ToolId,
@@ -86,6 +86,8 @@ enum CeilingEvidence {
 struct TrackedLock {
     /// The inputs the lock resolved against.
     inputs: ProjectInputSnapshot,
+    /// The project's own member manifests among the inputs, relative to the project root.
+    members: Vec<Utf8PathBuf>,
     ceilings: CeilingEvidence,
 }
 
@@ -115,16 +117,13 @@ impl CurrentAtStart {
             })
     }
 
-    /// The inputs `pctx`'s lock resolved against when the run began that lie in its project, as
-    /// project-relative paths: the project's own manifests.
+    /// The manifests of `pctx`'s own members among the inputs its lock resolved against when the
+    /// run began, relative to the project root.
     fn own_inputs(&self, pctx: &ProjectCtx) -> Vec<Utf8PathBuf> {
         self.projects
             .get(&ProjectKey::of(pctx))
-            .into_iter()
-            .flat_map(|tracked| tracked.inputs.paths())
-            .filter_map(|path| path.strip_prefix(&pctx.project.root).ok())
-            .map(Utf8Path::to_owned)
-            .collect()
+            .map(|tracked| tracked.members.clone())
+            .unwrap_or_default()
     }
 
     pub(super) fn len(&self) -> usize {
@@ -274,8 +273,10 @@ impl Workspace {
                 if report.status != LockStatus::Current {
                     return None;
                 }
+                let (inputs, members) = self.lock_input_snapshot(pctx).await;
                 let tracked = TrackedLock {
-                    inputs: self.lock_input_snapshot(pctx).await,
+                    inputs,
+                    members,
                     ceilings: self.ceiling_evidence(pctx, opts).await,
                 };
                 Some((ProjectKey::of(pctx), tracked))
@@ -311,21 +312,30 @@ impl Workspace {
         }
     }
 
-    /// Captures the inputs `pctx`'s current lock resolves against; empty when the adapter cannot
-    /// name or the run cannot read them, which leaves the lock to the stale-lock probe alone.
-    async fn lock_input_snapshot(&self, pctx: &ProjectCtx) -> ProjectInputSnapshot {
+    /// Captures the inputs `pctx`'s current lock resolves against, with its own member manifests
+    /// among them; empty when the adapter cannot name or the run cannot read them, which leaves
+    /// the lock to the stale-lock probe alone.
+    async fn lock_input_snapshot(
+        &self,
+        pctx: &ProjectCtx,
+    ) -> (ProjectInputSnapshot, Vec<Utf8PathBuf>) {
         let Some(reader) = self.adapter(pctx.tool) else {
-            return ProjectInputSnapshot::default();
+            return Default::default();
         };
-        let paths = match self.project_read_guard(pctx).await {
+        let inputs = match self.project_read_guard(pctx).await {
             Ok(_guard) => reader.lock_inputs(&pctx.project).await,
             Err(err) => Err(err),
         };
-        paths
-            .and_then(|paths| ProjectInputSnapshot::capture(&paths))
+        inputs
+            .and_then(|inputs| {
+                Ok((
+                    ProjectInputSnapshot::capture(&inputs.paths)?,
+                    inputs.members,
+                ))
+            })
             .unwrap_or_else(|err| {
                 tracing::debug!(%err, project = %pctx.rel_path, "lock inputs not captured");
-                ProjectInputSnapshot::default()
+                Default::default()
             })
     }
 
@@ -565,27 +575,36 @@ impl Workspace {
                 return;
             }
             let tracked_ref = &tracked;
-            let earlier = &acc.locks;
+            // Each rerun carries its project's whole lock evidence on from where the run left it.
+            let (earlier, others) = std::mem::take(&mut acc.locks)
+                .into_iter()
+                .partition(|lock| staled.iter().any(|project| lock.is_of(project.pctx)));
+            acc.locks = others;
+            let earlier: std::sync::Mutex<Vec<ProjectLock>> = std::sync::Mutex::new(earlier);
+            let earlier = &earlier;
             let passes = self
                 .lanes_over(
                     staled.iter().map(|project| project.pctx),
                     opts,
                     LaneAccess::for_mutation(opts),
                 )
-                .run(|pctx| async move {
-                    let earlier = earlier.iter().find(|lock| lock.is_of(pctx)).cloned();
-                    ProjectPass {
-                        pctx,
-                        acc: self
-                            .run_plan_project(pctx, opts, mode, tracked_ref, earlier)
-                            .await,
+                .run(|pctx| {
+                    let earlier = earlier.lock().ok().and_then(|mut locks| {
+                        let index = locks.iter().position(|lock| lock.is_of(pctx))?;
+                        Some(locks.swap_remove(index))
+                    });
+                    async move {
+                        ProjectPass {
+                            pctx,
+                            acc: self
+                                .run_plan_project(pctx, opts, mode, tracked_ref, earlier)
+                                .await,
+                        }
                     }
                 })
                 .await;
             for ProjectPass { pctx, acc: pass } in passes {
                 tracked.settle(pctx, &pass);
-                // The pass carries the project's whole lock evidence on from where the run left it.
-                acc.locks.retain(|lock| !lock.is_of(pctx));
                 super::merge_upgrade_accum(acc, pass);
             }
         }
@@ -632,7 +651,7 @@ impl Workspace {
 /// refresh succeeds or not; a read-only check or a failed precondition writes nothing it may
 /// claim.
 /// The trail's first image is the refresh's, so it also holds the project's `own_inputs`, its
-/// manifests, read under the same lease, which a member's declarations pair by.
+/// members' manifests, read under the same lease, which a member's declarations pair by.
 async fn refresh_step(
     writer: &dyn ToolWrite,
     pctx: &ProjectCtx,

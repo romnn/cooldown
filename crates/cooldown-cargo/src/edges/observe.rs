@@ -2,11 +2,11 @@
 //! per-block qualified-entry multisets so that moves among entries too ambiguous to *rewrite*
 //! (renamed multi-version deps and source-suffixed entries) are still reported.
 
-use super::{BindingChange, LockEdgeView};
+use super::{BindingChange, LockEdgeView, LockPackageId};
 
-/// The elements of `left` minus `right` as multisets; both slices are version-sorted.
-fn multiset_difference(left: &[String], right: &[String]) -> Vec<String> {
-    let mut remaining: Vec<&String> = right.iter().collect();
+/// The elements of `left` minus `right` as multisets.
+pub(crate) fn multiset_difference<T: PartialEq + Clone>(left: &[T], right: &[T]) -> Vec<T> {
+    let mut remaining: Vec<&T> = right.iter().collect();
     left.iter()
         .filter(
             |version| match remaining.iter().position(|candidate| candidate == version) {
@@ -42,19 +42,69 @@ fn forced_pairing(before: &[String], vacated: &[String], adopted: &[String]) -> 
             .all(|kept| kept == from || kept == to)
 }
 
-/// Whether a dependent both locks hold moved entries of one name in a way no single matching of
+/// A dependent both locks hold whose entries of one name moved in a way no single matching of
 /// its entries pairs ([`forced_pairing`]), so [`binding_changes`] claims no rebind for it.
-pub(crate) fn has_unforced_change(before: &LockEdgeView, after: &LockEdgeView) -> bool {
-    after.qualified.iter().any(|(key, after_entries)| {
-        let Some(before_entries) = before.qualified.get(key) else {
-            return false;
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct UnforcedChange {
+    pub(crate) dependent: LockPackageId,
+    pub(crate) dependency: String,
+    /// The block each of the dependent's entries binds in the earlier lock, `None` where the lock
+    /// names no single block for it.
+    pub(crate) before: Vec<Option<LockPackageId>>,
+    /// The block each of its entries binds in the later lock, likewise.
+    pub(crate) after: Vec<Option<LockPackageId>>,
+}
+
+impl UnforcedChange {
+    /// Whether every block the entries that left bound stays in `after`, and every block the
+    /// entries that arrived bind was already in `before`: then no matching of the entries moves
+    /// a version, only bindings among blocks both locks hold.
+    pub(crate) fn coexists(&self, before: &LockEdgeView, after: &LockEdgeView) -> bool {
+        let stays = |targets: &[Option<LockPackageId>], view: &LockEdgeView| {
+            targets.iter().all(|target| {
+                target
+                    .as_ref()
+                    .is_some_and(|target| view.contains_package(target))
+            })
+        };
+        stays(&multiset_difference(&self.before, &self.after), after)
+            && stays(&multiset_difference(&self.after, &self.before), before)
+    }
+}
+
+/// Every dependent both locks hold whose entries of one name moved in a way no single matching
+/// of its entries pairs.
+pub(crate) fn unforced_changes(before: &LockEdgeView, after: &LockEdgeView) -> Vec<UnforcedChange> {
+    let mut changes = Vec::new();
+    for ((dependent, dependency), after_entries) in &after.qualified {
+        let Some(before_entries) = before
+            .qualified
+            .get(&(dependent.clone(), dependency.clone()))
+        else {
+            continue;
         };
         let vacated = multiset_difference(before_entries, after_entries);
         let adopted = multiset_difference(after_entries, before_entries);
-        !vacated.is_empty()
-            && !adopted.is_empty()
-            && !forced_pairing(before_entries, &vacated, &adopted)
-    })
+        if vacated.is_empty()
+            || adopted.is_empty()
+            || forced_pairing(before_entries, &vacated, &adopted)
+        {
+            continue;
+        }
+        let targets = |view: &LockEdgeView, entries: &[String]| -> Vec<Option<LockPackageId>> {
+            entries
+                .iter()
+                .map(|entry| view.dependency_target(dependency, entry))
+                .collect()
+        };
+        changes.push(UnforcedChange {
+            dependent: dependent.clone(),
+            dependency: dependency.clone(),
+            before: targets(before, before_entries),
+            after: targets(after, after_entries),
+        });
+    }
+    changes
 }
 
 /// Bindings that moved between `before` and `after` for `[[package]]` blocks present in both locks

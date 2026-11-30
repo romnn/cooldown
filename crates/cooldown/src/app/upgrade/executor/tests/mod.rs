@@ -27,6 +27,22 @@ mod node_trials;
 
 /// A residual hold names its offender's age and window in the largest whole unit, so a window
 /// under a day still reads as more than zero.
+/// A batch the run kept only in a trial it then restored verifies nothing about the lock.
+#[test]
+fn a_restored_batch_carries_no_verified_rows() {
+    let mut outcome = super::batch::BatchOutcome::default();
+    outcome.verified = Some(Box::new(crate::app::upgrade::lock_report::VerifiedBatch {
+        from: Some("a".to_owned()),
+        to: Some("b".to_owned()),
+        rows: Vec::new(),
+        floors: Vec::new(),
+    }));
+
+    outcome.mark_restored();
+
+    assert!(outcome.verified.is_none());
+}
+
 #[test]
 fn compact_durations_keep_their_unit_under_a_day() {
     let duration = jiff::SignedDuration::from_secs;

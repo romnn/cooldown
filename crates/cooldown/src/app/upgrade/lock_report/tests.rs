@@ -1,5 +1,6 @@
 use super::{
-    EdgeAudit, LockTrail, MoveRows, ProjectLock, RowEvidence, SecurityFacts, TrailBreak, move_rows,
+    EdgeAudit, LockTrail, MoveRows, ProjectLock, RowEvidence, SecurityFacts, TrailBreak,
+    VerifiedBatch, digest, move_rows, report_unpaired,
 };
 use crate::app::change_key::ChangeKey;
 use crate::app::upgrade::UpgradeAccum;
@@ -180,6 +181,165 @@ fn a_later_step_continues_the_trail_and_its_audit_replaces_the_earlier_one() -> 
         acc.locks.first().and_then(|lock| lock.trail.clone()),
         Some(LockTrail::Broken(TrailBreak::Changed))
     );
+    Ok(())
+}
+
+/// A later pass measures its edges from the run's first lock only when it started from the lock
+/// the earlier steps left: a pass whose first step found a lock the user edited between two
+/// steps, or that the run cannot follow, gets no baseline, so it never restores the pre-run
+/// bindings over the edit.
+#[test]
+fn a_pass_gets_the_edge_baseline_only_where_it_continues_the_earlier_steps() -> eyre::Result<()> {
+    let root = Root::new()?;
+    let pctx = project_ctx(CARGO, ".");
+    let mut earlier = evidence(&root);
+    earlier.trail = LockTrail::start(lock_only("a"), LOCK);
+    if let Some(trail) = &mut earlier.trail {
+        trail.left(Some(b"b"));
+    }
+    let mut acc = UpgradeAccum::default();
+    acc.record_lock(earlier);
+    let baseline = || {
+        acc.edge_baseline(&pctx)
+            .ok_or_else(|| eyre::eyre!("a baseline after the first pass"))
+    };
+    let pass = |found: &str| -> ProjectLock {
+        let mut pass = evidence(&root);
+        pass.trail = LockTrail::start(lock_only(found), LOCK);
+        pass
+    };
+
+    let continued = baseline()?.continued_by(Some(&pass("b")), b"b");
+    assert_eq!(
+        continued.map(|baseline| baseline.before),
+        Some(b"a".to_vec())
+    );
+    // The user edited the lock after the snapshot was read
+    assert!(baseline()?.continued_by(Some(&pass("c")), b"b").is_none());
+    let mut broken = pass("b");
+    broken.break_off(TrailBreak::Changed);
+    assert!(baseline()?.continued_by(Some(&broken), b"b").is_none());
+    // A pass no trail follows, such as an isolated trial's, started from its snapshot
+    let unfollowed = evidence(&root);
+    assert!(baseline()?.continued_by(Some(&unfollowed), b"b").is_some());
+    assert!(baseline()?.continued_by(Some(&unfollowed), b"c").is_none());
+    Ok(())
+}
+
+/// An applied row of `name` for the `cargo` project at `.`.
+fn applied(name: &str) -> UpgradeItem {
+    UpgradeItem {
+        name: name.to_owned(),
+        applied: true,
+        skipped: None,
+        ..held("1.0.0", "1.1.0")
+    }
+}
+
+/// The evidence of batches of a writer that cannot pair its lock, the run having first found the
+/// lock `a`.
+fn unpaired_evidence(root: &Root, batches: &[(&str, &str, &str)]) -> ProjectLock {
+    let mut lock = evidence(root);
+    lock.trail = LockTrail::start(lock_only("a"), LOCK);
+    lock.verified = batches
+        .iter()
+        .map(|(from, to, name)| VerifiedBatch {
+            from: digest(Some(from.as_bytes())),
+            to: digest(Some(to.as_bytes())),
+            rows: vec![applied(name)],
+            floors: Vec::new(),
+        })
+        .collect();
+    lock
+}
+
+/// The applied rows `report_unpaired` keeps of `items` for `lock`.
+fn unpaired_rows(lock: &ProjectLock, items: Vec<UpgradeItem>) -> (Vec<String>, usize) {
+    let mut acc = UpgradeAccum {
+        items,
+        ..UpgradeAccum::default()
+    };
+    let warnings = report_unpaired(&project_ctx(CARGO, "."), LOCK, Some(lock), &mut acc);
+    let names = acc.items.into_iter().map(|item| item.name).collect();
+    (names, warnings.len())
+}
+
+/// For a writer that cannot pair its lock, the one batch that changed the lock keeps exactly its
+/// own planned rows when it spans the run, and a collateral row of another batch is no planned
+/// row of it; once two batches changed the lock, neither keeps its rows, even where a build put
+/// back the lock the first one left.
+#[test]
+fn only_the_runs_one_lock_changing_batch_keeps_its_planned_rows() -> eyre::Result<()> {
+    let root = Root::new()?;
+    root.write(LOCK, "b")?;
+
+    let one = unpaired_evidence(&root, &[("a", "b", "planned")]);
+    assert_eq!(
+        unpaired_rows(&one, vec![applied("planned"), applied("collateral")]),
+        (vec!["planned".to_owned()], 1)
+    );
+
+    let two = unpaired_evidence(&root, &[("a", "b", "first"), ("b", "c", "second")]);
+    assert_eq!(
+        unpaired_rows(&two, vec![applied("first"), applied("second")]),
+        (Vec::new(), 1)
+    );
+    Ok(())
+}
+
+/// A build is the first step that may change a lock no batch touched, so the trail starts at the
+/// lock on disk before it, and the lock the build leaves reads as the run's change.
+#[test]
+fn a_build_that_writes_an_untouched_lock_changes_it() -> eyre::Result<()> {
+    let root = Root::new()?;
+    root.write(LOCK, "a")?;
+    let mut lock = evidence(&root);
+
+    lock.found_on_disk(&root.path);
+    root.write(LOCK, "b")?;
+
+    assert_eq!(
+        lock.trail
+            .clone()
+            .map(|trail| trail.close(&root.path, LOCK)),
+        Some(LockTrail::Broken(TrailBreak::Changed))
+    );
+    assert_eq!(unpaired_rows(&lock, Vec::new()), (Vec::new(), 1));
+    Ok(())
+}
+
+/// A preview of a writer that cannot pair its lock ends at whatever lock its copy holds, as the
+/// source run reads its lock, so a build that put the first lock back changed nothing; a paired
+/// writer's preview still needs the lock the pass left.
+#[test]
+fn a_preview_of_an_unpaired_lock_ends_where_its_copy_does() -> eyre::Result<()> {
+    let root = Root::new()?;
+    root.write(LOCK, "a")?;
+    let preview = || {
+        let mut lock = unpaired_evidence(&root, &[("a", "b", "planned")]);
+        if let Some(trail) = &mut lock.trail {
+            trail.left(Some(b"b"));
+        }
+        lock
+    };
+
+    let mut unpaired = preview();
+    unpaired.end_preview(&root.path, false);
+    assert_eq!(
+        unpaired.trail,
+        Some(LockTrail::Closed {
+            first: lock_only("a"),
+            last: lock_only("a"),
+        })
+    );
+    assert_eq!(
+        unpaired_rows(&unpaired, vec![applied("planned")]),
+        (Vec::new(), 0)
+    );
+
+    let mut paired = preview();
+    paired.end_preview(&root.path, true);
+    assert_eq!(paired.trail, Some(LockTrail::Broken(TrailBreak::Changed)));
     Ok(())
 }
 

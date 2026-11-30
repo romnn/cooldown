@@ -664,6 +664,40 @@ fn a_lock_listing_a_key_twice_is_not_compared() {
     assert!(refused(&lock(&importers, &["leaf@1.0.0"], twice)));
 }
 
+/// An importer listing a dependency group twice does not decode, so its requirements would go
+/// unread: the lock is not compared rather than compared without them.
+#[test]
+fn a_lock_with_an_unreadable_importer_is_not_compared() {
+    let importers = root(&[("leaf", "1.0.0")]);
+    let valid = lock(&importers, &["leaf@1.0.0"], "");
+    let twice = indoc! {"
+        lockfileVersion: '9.0'
+
+        importers:
+
+          .:
+            dependencies:
+              leaf:
+                specifier: '*'
+                version: 1.0.0
+            dependencies:
+              other:
+                specifier: '*'
+                version: 1.0.0
+
+        packages:
+
+          leaf@1.0.0:
+            resolution: {integrity: sha512-x}
+    "};
+
+    std::assert_matches!(
+        compare_lock(twice, &valid, &FileImages::new()),
+        Err(CoreError::LockUnreadable(message))
+            if message == "pnpm-lock.yaml: an importer or snapshot cannot be read"
+    );
+}
+
 /// A resolved package holds the same requirement in both locks only when its `resolution` is
 /// equal in both: `p@1.0.0` served from another tarball host may require anything, so its new
 /// `leaf` proves no move and leaves the comparison unpaired.

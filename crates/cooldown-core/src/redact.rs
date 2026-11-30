@@ -12,6 +12,20 @@ const REDACTED: &str = "REDACTED";
 /// Query values survive only for the Git provenance keys `branch`, `tag`, and `rev`.
 #[must_use]
 pub fn url_secrets(value: &str) -> String {
+    rewrite_urls(value, redact_url)
+}
+
+/// Replaces every URL embedded in `value`, scheme prefix included, with its [`source_label`].
+///
+/// Unlike [`url_secrets`], it drops each URL's path, which a private registry index can use to
+/// carry a credential, so free text naming lock sources is fit to report.
+#[must_use]
+pub fn source_labels(value: &str) -> String {
+    rewrite_urls(value, source_label)
+}
+
+/// `value` with each embedded `scheme://` URL replaced by `rewrite` of it.
+fn rewrite_urls(value: &str, rewrite: impl Fn(&str) -> String) -> String {
     let mut remaining = value;
     let mut redacted = String::with_capacity(value.len());
     while let Some(start) = remaining.find("://") {
@@ -47,7 +61,7 @@ pub fn url_secrets(value: &str) -> String {
             break;
         };
         redacted.push_str(remaining.get(..url_start).unwrap_or_default());
-        redacted.push_str(&redact_url(url));
+        redacted.push_str(&rewrite(url));
         remaining = url_tail.get(url_end..).unwrap_or_default();
     }
     redacted.push_str(remaining);
@@ -310,7 +324,7 @@ fn embedded_scheme_start(url: &str) -> Option<usize> {
 
 #[cfg(test)]
 mod tests {
-    use super::{source_label, url_secrets};
+    use super::{source_label, source_labels, url_secrets};
 
     #[test]
     fn redacts_credentials_queries_and_fragments_without_losing_git_provenance() {
@@ -459,6 +473,17 @@ mod tests {
             "registry:packages.example.com"
         );
         assert_eq!(source_label("proxy.example"), "proxy.example");
+    }
+
+    #[test]
+    fn labels_every_source_embedded_in_text() {
+        assert_eq!(
+            source_labels(concat!(
+                r#"moved "1.0.0 (registry+https://github.com/rust-lang/crates.io-index)" → "#,
+                r#""1.0.0 (sparse+https://packages.example.com/bearer-secret/index/)""#
+            )),
+            r#"moved "1.0.0 (crates.io)" → "1.0.0 (sparse:packages.example.com)""#
+        );
     }
 
     /// An npm-style `@scope` path segment is not a credential separator: the strip stays confined

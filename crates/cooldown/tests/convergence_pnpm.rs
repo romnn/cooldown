@@ -861,6 +861,41 @@ fn pnpm_releases(lock: &[u8]) -> std::collections::BTreeSet<(String, String)> {
     releases
 }
 
+/// The version each requirement of a pnpm lock's `snapshots:` section binds, by holder snapshot
+/// and package name, peer context dropped.
+fn snapshot_requirements(lock: &[u8]) -> std::collections::BTreeMap<(String, String), String> {
+    let text = String::from_utf8_lossy(lock);
+    let mut requirements = std::collections::BTreeMap::new();
+    let (mut in_snapshots, mut holder, mut in_group) = (false, None, false);
+    for line in text.lines() {
+        if !line.starts_with(' ') && !line.is_empty() {
+            in_snapshots = line == "snapshots:";
+            continue;
+        }
+        if !in_snapshots || line.is_empty() {
+            continue;
+        }
+        if let Some(key) = line.strip_prefix("  ").filter(|key| !key.starts_with(' ')) {
+            holder = Some(key.trim_end_matches(':').trim_matches('\'').to_owned());
+            in_group = false;
+        } else if let Some(group) = line
+            .strip_prefix("    ")
+            .filter(|key| !key.starts_with(' '))
+        {
+            in_group = matches!(group, "dependencies:" | "optionalDependencies:");
+        } else if let (Some(holder), true) = (&holder, in_group)
+            && let Some((name, version)) = line.trim().split_once(": ")
+        {
+            let version = version.split('(').next().unwrap_or(version);
+            requirements.insert(
+                (holder.clone(), name.trim_matches('\'').to_owned()),
+                version.to_owned(),
+            );
+        }
+    }
+    requirements
+}
+
 /// Every row of an upgrade is a move between two releases the lock recorded, and every package the
 /// importer declares that moved has exactly its own move's row.
 ///
@@ -891,7 +926,7 @@ fn upgrade_reports_only_moves_the_lock_proves() {
         }
     }
     // The importer's own requirements survive the run, so each that moved has its own move.
-    let mut declared_moves = 0;
+    let mut declared_moves = std::collections::BTreeSet::new();
     // The lock quotes a scoped key, and records each version with its peer context.
     let declared = |lock: &[u8], name: &str, key: &str| {
         importer_version(lock, ".", key)
@@ -910,7 +945,7 @@ fn upgrade_reports_only_moves_the_lock_proves() {
             declared(&lock_after, name, key),
         );
         if from != to {
-            declared_moves += 1;
+            declared_moves.insert(name.to_owned());
             assert_eq!(
                 report.changes_for(name),
                 [ChangeVersions::new(&from, &to)],
@@ -919,9 +954,24 @@ fn upgrade_reports_only_moves_the_lock_proves() {
         }
     }
     assert!(
-        declared_moves > 0,
+        !declared_moves.is_empty(),
         "the upgrade should move a declared package"
     );
+    // No package both locks hold binds another version of a requirement: every transitive the
+    // joint resolve moved went with a holder that changed version too, so no surviving
+    // requirement proves its move, and the declared moves are the only rows. A row of any other
+    // package would be a pair invented between unrelated holders.
+    let (held_before, held_after) = (
+        snapshot_requirements(&lock_before),
+        snapshot_requirements(&lock_after),
+    );
+    let surviving_moves: Vec<_> = held_before
+        .iter()
+        .filter(|(requirement, from)| held_after.get(*requirement).is_some_and(|to| to != *from))
+        .collect();
+    assert!(!held_before.is_empty(), "the lock's snapshots are read");
+    assert_eq!(surviving_moves, []);
+    assert_eq!(report.applied_names(), declared_moves);
     assert_eq!(report.warnings_of_kind("unpaired_move").len(), 1);
 }
 

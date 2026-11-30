@@ -611,6 +611,22 @@ impl ToolWrite for FakeEco {
         GO
     }
 
+    /// A preview copies the fake's lock and the lock a `build-writes-lock` marker holds beside
+    /// every real tool's inputs, so it starts from the lock the source holds.
+    fn resolve_inputs(&self) -> cooldown_core::ResolveInputs {
+        static FILENAMES: std::sync::LazyLock<Vec<&'static str>> = std::sync::LazyLock::new(|| {
+            [
+                cooldown_core::ResolveInputs::FILENAMES,
+                &["fake.lock", "build-writes-lock"],
+            ]
+            .concat()
+        });
+        cooldown_core::ResolveInputs {
+            filenames: std::sync::LazyLock::force(&FILENAMES).as_slice(),
+            ..cooldown_core::ResolveInputs::DEFAULT
+        }
+    }
+
     fn widens_declared_bounds(&self) -> bool {
         self.widens_declared_bounds
     }
@@ -2850,35 +2866,86 @@ async fn an_unpaired_lock_reports_its_collateral_as_unavailable() {
 }
 
 /// A build that puts back the lock the run started from leaves no batch spanning the run, so the
-/// planned move gets no row, and the unchanged lock no warning.
+/// planned move gets no row, and the unchanged lock no warning; a preview, which ends at the lock
+/// its copy holds, reports the same.
 #[tokio::test]
 async fn an_unpaired_lock_a_build_restored_reports_nothing() {
-    let TmpRoot { guard: _g, root } = tmp_root();
-    std::fs::write(root.join("unpaired-lock"), b"").unwrap();
-    let eco = forced_downgrade_fake(root.clone());
-    eco.write_paired_lock(&root, &State::default()).unwrap();
-    std::fs::copy(root.join("fake.lock"), root.join("build-writes-lock")).unwrap();
+    for dry_run in [false, true] {
+        let TmpRoot { guard: _g, root } = tmp_root();
+        std::fs::write(root.join("unpaired-lock"), b"").unwrap();
+        let eco = forced_downgrade_fake(root.clone());
+        eco.write_paired_lock(&root, &State::default()).unwrap();
+        std::fs::copy(root.join("fake.lock"), root.join("build-writes-lock")).unwrap();
 
-    let out = workspace(eco, Baseline::default())
-        .upgrade(&RunOpts {
-            build: true,
-            ..opts()
-        })
-        .await;
+        let out = workspace(eco, Baseline::default())
+            .upgrade(&RunOpts {
+                build: true,
+                dry_run,
+                ..opts()
+            })
+            .await;
 
-    assert!(out.errors.is_empty(), "{:?}", out.errors);
-    assert!(
-        out.items.iter().all(|item| !item.applied),
-        "{:?}",
-        out.items
-    );
-    assert!(
-        out.warnings
+        assert!(out.errors.is_empty(), "dry run {dry_run}: {:?}", out.errors);
+        assert!(
+            out.items.iter().all(|item| !item.applied),
+            "dry run {dry_run}: {:?}",
+            out.items
+        );
+        assert!(
+            out.warnings
+                .iter()
+                .all(|warning| warning.kind != DiagnosticKind::UnpairedMove),
+            "dry run {dry_run}: {:?}",
+            out.warnings
+        );
+        assert!(!out.meta.applied, "dry run {dry_run}");
+    }
+}
+
+/// A build is the only step that changes a lock no batch touched: the run captured the lock
+/// before it, so the changed lock warns once and counts as applied, though no row credits its
+/// moves, whether or not the writer pairs its lock.
+#[tokio::test]
+async fn a_build_that_writes_an_untouched_lock_is_the_runs_change() {
+    for marker in ["unpaired-lock", "paired-lock"] {
+        let TmpRoot { guard: _g, root } = tmp_root();
+        std::fs::write(root.join(marker), b"").unwrap();
+        let mut eco = forced_downgrade_fake(root.clone());
+        // `a` is already at its newest release, so no batch runs.
+        eco.direct = vec![dep("a", "v1.1.0", true)];
+        eco.locked.insert(
+            "a".to_string(),
+            rel(
+                "v1.1.0",
+                1,
+                Some("2026-06-01T00:00:00Z"),
+                Some(UpdateKind::Minor),
+            ),
+        );
+        eco.write_paired_lock(&root, &State::default()).unwrap();
+        std::fs::write(root.join("build-writes-lock"), br#"{"a":"v1.0.0"}"#).unwrap();
+
+        let out = workspace(eco, Baseline::default())
+            .upgrade(&RunOpts {
+                build: true,
+                ..opts()
+            })
+            .await;
+
+        assert!(out.errors.is_empty(), "{marker}: {:?}", out.errors);
+        assert!(
+            out.items.iter().all(|item| !item.applied),
+            "{marker}: {:?}",
+            out.items
+        );
+        let lock_warnings = out
+            .warnings
             .iter()
-            .all(|warning| warning.kind != DiagnosticKind::UnpairedMove),
-        "{:?}",
-        out.warnings
-    );
+            .filter(|warning| warning.path.as_deref() == Some("fake.lock"))
+            .count();
+        assert_eq!(lock_warnings, 1, "{marker}: {:?}", out.warnings);
+        assert!(out.meta.applied, "{marker}");
+    }
 }
 
 fn diesel_rebind(dependent_source: Option<String>, action: EdgeBindingAction) -> EdgeRebind {
@@ -2957,10 +3024,7 @@ fn assert_source_distinct_restorations(items: &[cooldown::app::UpgradeItem]) {
         .collect();
     assert_eq!(
         dependent_sources,
-        std::collections::BTreeSet::from([
-            Some("registry+https://github.com/rust-lang/crates.io-index"),
-            Some("git+https://example.com/diesel#REDACTED"),
-        ])
+        std::collections::BTreeSet::from([Some("crates.io"), Some("git:example.com/diesel"),])
     );
     for restored in restored {
         assert!(
@@ -3070,8 +3134,11 @@ async fn upgrade_surfaces_adapter_edge_rebinds_as_rows_beside_the_version_counts
     assert!(a_position < uuid_position);
 }
 
+/// An edge row spells each source by its label, since a URL's path can carry a private
+/// registry's credential, whether the source names the dependent, the registry, or appears in the
+/// row's detail.
 #[tokio::test]
-async fn edge_report_redacts_source_secrets_at_the_app_boundary() -> eyre::Result<()> {
+async fn edge_report_labels_sources_at_the_app_boundary() -> eyre::Result<()> {
     let TmpRoot { guard: _g, root } = tmp_root();
     let mut rebind = diesel_rebind(
         Some(
@@ -3081,9 +3148,9 @@ async fn edge_report_redacts_source_secrets_at_the_app_boundary() -> eyre::Resul
         EdgeBindingAction::Rebound,
     );
     rebind.dependency.registry =
-        Some("git+https://user:secret@example.com/uuid?signature=signed#abcdef".into());
+        Some("sparse+https://packages.example.com/bearer-secret/index/".into());
     rebind.detail = Some(
-        "the binding moved to git+https://another-secret@example.com/uuid?token=hidden#abcdef"
+        r#"the binding target changed: "v0.8.2 (registry+https://packages.example.com/path-secret/index)" → "v1.24.0 (git+https://another-secret@example.com/uuid?token=hidden#abcdef)""#
             .to_string(),
     );
     let out = workspace(edge_reporting_fake(root, vec![rebind]), Baseline::default())
@@ -3101,16 +3168,25 @@ async fn edge_report_redacts_source_secrets_at_the_app_boundary() -> eyre::Resul
 
     assert_eq!(
         edge.dependent_source.as_deref(),
-        Some("git+https://example.com/diesel?branch=next&access_token=REDACTED#REDACTED")
+        Some("git:example.com/diesel")
     );
-    assert_eq!(
-        row.registry.as_deref(),
-        Some("git+https://example.com/uuid?signature=REDACTED#REDACTED")
-    );
+    assert_eq!(row.registry.as_deref(), Some("sparse:packages.example.com"));
     assert_eq!(
         edge.detail.as_deref(),
-        Some("the binding moved to git+https://example.com/uuid?token=REDACTED#REDACTED")
+        Some(
+            r#"the binding target changed: "v0.8.2 (registry:packages.example.com)" → "v1.24.0 (git:example.com/uuid)""#
+        )
     );
+    let json = serde_json::to_string(row)?;
+    for secret in [
+        "token",
+        "hidden",
+        "bearer-secret",
+        "path-secret",
+        "another-secret",
+    ] {
+        assert!(!json.contains(secret), "{secret} leaked into {json}");
+    }
     Ok(())
 }
 

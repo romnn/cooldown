@@ -1,6 +1,7 @@
 //! Defines native resolver batch outcomes and aborted-trial reduction.
 
 use super::super::UpgradeAccum;
+use super::super::lock_report::VerifiedBatch;
 use crate::app::UpgradeItem;
 use crate::app::change_key::ChangeKey;
 use cooldown_core::{ApplyReport, BaselineViolation, Change, Diagnostic, EdgeRebind, NativeEdit};
@@ -16,6 +17,11 @@ pub(super) struct BatchReport {
     pub(super) errors: Vec<Diagnostic>,
     pub(super) strict_incomplete: bool,
     pub(super) lock_refreshed: bool,
+    /// What a committed batch of a writer that cannot pair its lock verified, kept with the
+    /// outcome until the run accepts the batch.
+    ///
+    /// Boxed for the same reason as `attestation`.
+    pub(super) verified: Option<Box<VerifiedBatch>>,
     /// What the writer's apply attested about its skipped changes, when an apply ran.
     ///
     /// Boxed because most outcomes travel without one through enums sized by their largest
@@ -120,8 +126,11 @@ impl BatchOutcome {
         }
     }
 
+    /// Marks the batch restored, which discards what it verified about the lock it no longer
+    /// changes.
     pub(super) fn mark_restored(&mut self) {
-        let report = self.take_report();
+        let mut report = self.take_report();
+        report.verified = None;
         *self = BatchOutcome::Restored(report);
     }
 

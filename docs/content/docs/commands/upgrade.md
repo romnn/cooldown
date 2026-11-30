@@ -21,7 +21,7 @@ For Cargo and pnpm, the rows of a lock are its moves from the lock before the ru
 
 Two cases are not detected yet. A pnpm package recorded by its integrity alone in both locks is taken to come from the same registry, so a scope routed to another registry between the two locks can still read as a move. On the in-place path Cargo takes on platforms where it cannot stage an isolated trial, cooldown captures a member's manifest only when a plan first touches that member, so a move of a member's declaration the first plan did not touch has nothing to pair by and falls under the `unpaired_move` warning.
 
-The other tools' lock writers cannot prove their lock's moves yet. Their rows are the planned changes of a batch that found the lock as the run first found it and left it as the run leaves it, and one `unpaired_move` warning per lock the run changed says that the lock's collateral changes are unavailable. When two or more batches changed the lock, as a reconcile pass or a second `fix` round does, no batch spans the run, so the lock reports no applied row, only the warning, and the run still counts as having applied changes. A build that puts the lock back leaves neither row nor warning, and a build-backend floor raised in the manifest alone keeps its row.
+The other tools' lock writers cannot prove their lock's moves yet. Their rows are the planned changes of a batch that found the lock as the run first found it and left it as the run leaves it, and one `unpaired_move` warning per lock the run changed says that the lock's collateral changes are unavailable. When two or more batches changed the lock, as a reconcile pass or a second `fix` round does, no batch keeps its rows, whatever the lock the run leaves, so the lock reports no applied row, only the warning, and the run still counts as having applied changes. A build that rewrites the lock is a change too, even on a run no batch changed it in. A build that puts the lock back leaves neither row nor warning, and a build-backend floor raised in the manifest alone keeps its row.
 
 A row that moved for security reasons says so in **Reason** — `⚠ fixes GHSA-… (high); adopted on the security window` — and carries the same `security` object in `--json`, so a fast-tracked adoption is never indistinguishable from a routine bump. A row the security window made eligible but that did not land (a skip, an error) says `eligible on the security window` instead, and a `--dry-run` row that would land says `would adopt on the security window`: the block describes the window, not the outcome.
 On a lock cooldown pairs, the block is a fact about the row's exact versions: the verdict cooldown planned for that same from → to, or else the gate's verdict on the version it lands on. A move through several steps, such as 1.0 → 2.0 → 3.0 with a verdict on each step only, carries none, and neither does a row whose registry label another source shares.
@@ -311,16 +311,22 @@ Every corrected, withheld, unaddressable, or surviving rebind is reported as its
 (`restored`, `canonicalized`, `held`, `unaddressable`, or `rebound`) naming the dependent whose
 edge moved. A `restored` row shows the binding the lock kept in both From and To, and its reason
 names the binding the re-resolve had chosen (`kept 0.11.0 for prost-derive 0.14.6 (crates.io); the
-re-resolve had rebound it to 0.14.0`); in JSON its `from` stays that transient binding. Observation excludes a dependent whose own lock identity changed, an unpaired entry
+re-resolve had rebound it to 0.14.0`); in JSON its `from` stays that transient binding. A row names
+each source by its label, such as `crates.io` or `git:example.com/repo`, never the full URL, whose
+path can carry a private registry's credential. Observation excludes a dependent whose own lock identity changed, an unpaired entry
 that appeared or vanished, renamed entries of one dependent whose moves could pair in more than one
 way, and an endpoint that did not coexist in both snapshots; those are package-set changes rather
-than attributable binding-only moves. The report is audited from the
+than attributable binding-only moves. Under `preserve` or `canonicalize`, renamed entries that moved
+among versions the lock keeps in a way that pairs more than one way are `unaddressable`, since the
+policy cannot verify them. The report is audited from the
 run-start and final locks, so a temporary held attempt
 that a later batch resolves does not fail `--strict`, and a correction later overwritten does not
-remain `applied`. Across passes and reruns, each later pass audits from the lock before the
-run's first write, a refresh of a lock another project staled included, with the earlier audit's
-corrections as evidence, so `preserve` restores a binding to the one you had before the run and a
-rebind a later pass undid is dropped. Only the last audit is reported, and only while it describes
+remain `applied`. Across passes and reruns, each later pass that starts from the lock the
+previous step left audits from the lock before the run's first write, a refresh of a lock another
+project staled included, with the earlier audit's corrections as evidence, so `preserve` restores a
+binding to the one you had before the run and a rebind a later pass undid is dropped. A pass that
+finds the lock changed since, such as by your own edit between two passes, audits from the lock it
+found instead, so `preserve` never writes the earlier binding over that edit. Only the last audit is reported, and only while it describes
 the lock the run leaves: a lock written after it, such as by a build, gets no edge rows and a
 warning, and a corrective policy is then incomplete under `--strict`. Corrections are applied as targeted lock edits and re-verified with
 `cargo metadata --locked`. A concrete correction rejected by the orphan guard or verification is

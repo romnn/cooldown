@@ -1,4 +1,4 @@
-use super::lock_report::{ProjectLock, TrailBreak};
+use super::lock_report::{ProjectLock, TrailBreak, VerifiedBatch};
 use super::{ProjectExecution, UpgradeAccum, UpgradeCtx};
 mod batch;
 mod outcome;
@@ -747,7 +747,7 @@ impl<'a, 'b> ProjectUpgradeExecutor<'a, 'b> {
     ///
     /// The evidence carries the security facts the pass knows about version endpoints: the
     /// planner's verdicts and the gate's facts about locked versions.
-    /// A preview's trail is closed here, while its copy still exists.
+    /// A preview's trail ends here, while its copy still exists.
     fn report_lock(&mut self) {
         let Some(mut lock) = self.lock.take() else {
             return;
@@ -763,9 +763,11 @@ impl<'a, 'b> ProjectUpgradeExecutor<'a, 'b> {
             lock.security.note_pin(package, version, security);
         }
         if matches!(self.ctx.access, ProjectExecution::Copy) {
-            lock.trail = lock
-                .trail
-                .map(|trail| trail.close(&self.ctx.pctx.project.root, lock.lock));
+            let paired = matches!(
+                self.ctx.writer.lock_reporting(),
+                LockReporting::Paired { .. }
+            );
+            lock.end_preview(&self.ctx.pctx.project.root, paired);
         }
         self.acc.record_lock(lock);
     }
@@ -779,6 +781,17 @@ impl<'a, 'b> ProjectUpgradeExecutor<'a, 'b> {
             && !matches!(self.ctx.access, ProjectExecution::Isolated(_))
         {
             lock.found(journal.files());
+        }
+    }
+
+    /// Starts the lock's trail at the lock on disk before a build, which can rewrite it outside
+    /// cooldown's checked writes, when no step of the pass captured it yet, so the build's change
+    /// counts as the run's.
+    fn observe_lock_before_build(&mut self) {
+        if let Some(lock) = &mut self.lock
+            && !matches!(self.ctx.access, ProjectExecution::Isolated(_))
+        {
+            lock.found_on_disk(&self.ctx.pctx.project.root);
         }
     }
 
@@ -876,8 +889,8 @@ impl<'a, 'b> ProjectUpgradeExecutor<'a, 'b> {
         // The final pass reconciles run-level observation with committed correction evidence, so
         // temporary batch limitations and overwritten corrections cannot survive in the report.
         // A writer without an edge snapshot has no edge bindings to audit.
-        if let Some(before) = self.initial_edge_snapshot.clone()
-            && self.normalize_edges(before).await.is_break()
+        if let Some(snapshot) = self.initial_edge_snapshot.take()
+            && self.normalize_edges(snapshot).await.is_break()
         {
             return ProjectRunStatus::Terminated;
         }
@@ -889,11 +902,8 @@ impl<'a, 'b> ProjectUpgradeExecutor<'a, 'b> {
         }
     }
 
-    /// Reads the writer's edge snapshot, which the duplicate guards share, and settles what the
-    /// final edge normalization measures from.
-    ///
-    /// A project an earlier step of the run already mutated measures its edges from the lock
-    /// before that step, with the earlier audit as committed evidence.
+    /// Reads the writer's edge snapshot, which the duplicate guards share and the final edge
+    /// normalization measures from.
     async fn read_edge_snapshot(&mut self) -> cooldown_core::Result<()> {
         let snapshot = self
             .ctx
@@ -901,24 +911,24 @@ impl<'a, 'b> ProjectUpgradeExecutor<'a, 'b> {
             .lock_edge_snapshot(&self.ctx.pctx.project)
             .await?;
         self.initial_duplicate_snapshot = snapshot.as_deref().map(std::sync::Arc::from);
-        self.initial_edge_snapshot = match (snapshot, self.ctx.edge_baseline.take()) {
-            (Some(_), Some(baseline)) => {
-                self.committed_edge_rebinds = baseline.committed;
-                Some(baseline.before)
-            }
-            (snapshot, _) => snapshot,
-        };
+        self.initial_edge_snapshot = snapshot;
         Ok(())
     }
 
     /// Final edge-binding enforcement and run-level audit for this project, measured from the
-    /// lock `before` the run's first mutation of it.
+    /// lock `snapshot` the pass read when it began.
     ///
+    /// A project an earlier step of the run already mutated measures from the lock before that
+    /// step instead, with the earlier audit as committed evidence, once the pass's own first step
+    /// is known to have found the lock the earlier steps left ([`EdgeBaseline::continued_by`]),
+    /// and before the enforcement writes anything.
     /// The enforcement's writes are checked against a state the pass owns, so it holds whatever
     /// the enforcement wrote whether the enforcement succeeds or fails.
     /// The audit is recorded with the lock it measured from and the lock it left, so the report
     /// keeps its rows only while those are the lock's first and last images.
-    async fn normalize_edges(&mut self, before: Vec<u8>) -> MutationFlow {
+    ///
+    /// [`EdgeBaseline::continued_by`]: super::lock_report::EdgeBaseline::continued_by
+    async fn normalize_edges(&mut self, snapshot: Vec<u8>) -> MutationFlow {
         let plan = Plan {
             edge_policy: self.ctx.pctx.edge_policy,
             evaluated_at: Some(self.ws.now()),
@@ -936,6 +946,16 @@ impl<'a, 'b> ProjectUpgradeExecutor<'a, 'b> {
             }
         };
         self.observe_lock(mutation.journal());
+        let (before, mut committed) = match self
+            .ctx
+            .edge_baseline
+            .take()
+            .and_then(|baseline| baseline.continued_by(self.lock.as_ref(), &snapshot))
+        {
+            Some(baseline) => (baseline.before, baseline.committed),
+            None => (snapshot, Vec::new()),
+        };
+        committed.append(&mut self.committed_edge_rebinds);
         let mut owned = match mutation.journal().state_for(mutation.journal()) {
             Ok(owned) => owned,
             Err(error) => {
@@ -951,7 +971,7 @@ impl<'a, 'b> ProjectUpgradeExecutor<'a, 'b> {
                 &mut owned,
                 self.ctx.pctx.edge_policy,
                 Some(&before),
-                &self.committed_edge_rebinds,
+                &committed,
             )
             .await;
         self.retain_lock(&owned);
@@ -2285,9 +2305,15 @@ impl<'a, 'b> ProjectUpgradeExecutor<'a, 'b> {
     /// Fold a batch's report into the run accumulator. Report-only: trial state advances exactly
     /// once, via [`advance_trial_state`](Self::advance_trial_state) right after the batch runs, so
     /// merging (which may happen later, after buffering) can never re-apply or clobber it.
-    fn merge_batch_outcome(&mut self, outcome: BatchOutcome) -> MutationFlow {
+    fn merge_batch_outcome(&mut self, mut outcome: BatchOutcome) -> MutationFlow {
         let restore_conflict = outcome.has_restore_conflict();
         self.lock_refreshed_by_apply |= outcome.lock_refreshed;
+        if let Some(verified) = outcome.verified.take()
+            && outcome.is_committed()
+            && let Some(lock) = &mut self.lock
+        {
+            lock.verified.push(*verified);
+        }
         self.committed_edge_rebinds
             .extend(outcome.edge_rebinds.iter().cloned());
         outcome.merge_into(self.acc);
@@ -3510,7 +3536,9 @@ impl<'a, 'b> ProjectUpgradeExecutor<'a, 'b> {
         self.capture_reintroduction_evidence(&changes, &report)
             .await;
         self.retain_lock(&expected);
-        self.verify_batch(journal, &expected, &changes, &report.applied);
+        outcome.verified = self
+            .verify_batch(journal, &expected, &changes, &report.applied)
+            .map(Box::new);
         self.commit_batch_report(&mut outcome, &changes, report, committed, notes);
         if let Some(rollback) = rollback
             && let Err(error) = rollback.accept(expected)
@@ -3841,35 +3869,39 @@ impl<'a, 'b> ProjectUpgradeExecutor<'a, 'b> {
         }
     }
 
-    /// Records the planned changes a committed batch of a writer that cannot pair its lock
-    /// verified, with the lock the batch found in `journal` and the lock it left, `expected`
-    /// (see [`report_unpaired`](super::lock_report)).
+    /// The rows of the planned changes a batch of a writer that cannot pair its lock verified,
+    /// with the lock the batch found in `journal` and the lock it left, `expected` (see
+    /// [`VerifiedBatch`]).
     ///
-    /// A change raising a manifest-only floor stands on the manifest alone, so it is recorded
+    /// A change raising a manifest-only floor stands on the manifest alone, so its row is kept
     /// apart.
     fn verify_batch(
-        &mut self,
+        &self,
         journal: &ProjectMutationJournal,
         expected: &ProjectMutationState,
         changes: &[Change],
         applied: &HashSet<ChangeKey>,
-    ) {
-        let Some(lock) = self.lock.as_mut().filter(|_| {
-            matches!(
-                self.ctx.writer.lock_reporting(),
-                LockReporting::Unpaired { .. }
-            )
-        }) else {
-            return;
+    ) -> Option<VerifiedBatch> {
+        let LockReporting::Unpaired { lock } = self.ctx.writer.lock_reporting() else {
+            return None;
         };
-        let (floors, keys): (Vec<&Change>, Vec<&Change>) = changes
+        let (floors, rows): (Vec<&Change>, Vec<&Change>) = changes
             .iter()
             .filter(|change| applied.contains(&ChangeKey::of(change)))
             .partition(|change| self.manifest_only.contains(&change.package));
-        lock.manifest_only
-            .extend(floors.into_iter().map(ChangeKey::of));
-        let keys = keys.into_iter().map(ChangeKey::of).collect();
-        lock.verify_batch(journal.files(), expected.files(), keys);
+        let items = |changes: Vec<&Change>| {
+            changes
+                .into_iter()
+                .map(|change| self.change_applied_item(change))
+                .collect()
+        };
+        Some(VerifiedBatch::new(
+            lock,
+            journal.files(),
+            expected.files(),
+            items(rows),
+            items(floors),
+        ))
     }
 
     fn commit_batch_report(
@@ -4443,6 +4475,7 @@ impl<'a, 'b> ProjectUpgradeExecutor<'a, 'b> {
 
         if self.ctx.opts.build && !self.ctx.defer_build {
             self.acc.build_requested = true;
+            self.observe_lock_before_build();
             self.ctx.progress.phase("building updated project");
             match self
                 .ws

@@ -163,6 +163,11 @@ fn upgrade_reports_every_moved_version_no_silent_change() {
         reported.is_subset(&moved_in_mod),
         "every reported module moved\nreported={reported:?}\ngo.mod-diff={moved_in_mod:?}"
     );
+    // The one batch that changed go.mod spans the run, so its verified planned row stands.
+    assert!(
+        reported.contains("k8s.io/api"),
+        "the single batch's planned move is reported: {reported:?}"
+    );
     if reported != moved_in_mod {
         assert_eq!(report.warnings_of_kind("unpaired_move").len(), 1);
     }
