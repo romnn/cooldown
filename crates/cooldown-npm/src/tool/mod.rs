@@ -14239,6 +14239,7 @@ mod whole_graph_tests {
                 })
                 .to_string(),
                 request_body: None,
+                last_modified: None,
             },
         )?;
         let mut tool = NpmTool::<Pnpm>::from_http(cooldown_registry::SharedHttp::new(

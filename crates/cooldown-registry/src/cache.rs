@@ -151,6 +151,9 @@ pub struct CacheEntry {
     /// `None` for `GET` entries.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub request_body: Option<String>,
+    /// The instant the response's `Last-Modified` header names, if it sent a valid one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_modified: Option<Timestamp>,
 }
 
 impl CacheEntry {
@@ -349,6 +352,7 @@ mod tests {
             status: 200,
             body: "package data".into(),
             request_body: None,
+            last_modified: None,
         };
         write_entry(cache, &entry)?;
         let trust = cache.join("publish-times.json");
@@ -412,6 +416,7 @@ mod tests {
             status: 200,
             body: "hello".into(),
             request_body: None,
+            last_modified: None,
         };
         write_entry(dir.path(), &e).unwrap();
         let got = read_entry(dir.path(), "https://example.com/x").unwrap();
@@ -432,6 +437,7 @@ mod tests {
             status: 200,
             body: "poison".into(),
             request_body: None,
+            last_modified: None,
         };
         std::fs::write(&path, serde_json::to_vec(&e).unwrap()).unwrap();
 

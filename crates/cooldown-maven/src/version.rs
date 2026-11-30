@@ -191,6 +191,42 @@ pub fn compare(left: &str, right: &str) -> Ordering {
     Ordering::Equal
 }
 
+/// Returns `true` when `v` names a snapshot, a mutable build, as Maven's `ArtifactUtils.isSnapshot`
+/// judges it.
+///
+/// That is a case-insensitive `SNAPSHOT` suffix, as in `2.0.0-SNAPSHOT`, or the timestamp and build
+/// number a deployed snapshot carries instead, as in `2.0.0-20261127.213913-1`.
+pub(crate) fn is_snapshot(v: &str) -> bool {
+    v.to_ascii_uppercase().ends_with("SNAPSHOT") || is_timestamped_snapshot(v)
+}
+
+/// Whether `v` ends in `-<yyyyMMdd>.<HHmmss>-<build>`, Maven's timestamped snapshot version.
+fn is_timestamped_snapshot(v: &str) -> bool {
+    let digits = |part: &str, len: Option<usize>| {
+        !part.is_empty()
+            && len.is_none_or(|len| part.len() == len)
+            && part.bytes().all(|byte| byte.is_ascii_digit())
+    };
+    let Some((rest, build)) = v.rsplit_once('-') else {
+        return false;
+    };
+    let Some((_, stamp)) = rest.rsplit_once('-') else {
+        return false;
+    };
+    let Some((date, time)) = stamp.split_once('.') else {
+        return false;
+    };
+    digits(build, None) && digits(date, Some(8)) && digits(time, Some(6))
+}
+
+/// Orders two Maven versions as [`compare`] does, breaking its ties by spelling.
+///
+/// [`compare`] holds spellings such as `1.2` and `1.2.0` equal, so without the tie-break the
+/// order of the registry's listing would decide which of them ranks higher.
+fn rank(left: &str, right: &str) -> Ordering {
+    compare(left, right).then_with(|| left.cmp(right))
+}
+
 /// The quality of the release `v`: a prerelease when it carries a prerelease qualifier.
 pub(crate) fn classify_quality(v: &str) -> ReleaseQuality {
     if is_prerelease(v) {
@@ -208,7 +244,7 @@ pub(crate) fn build_releases(current: &str, raw: Vec<RawRelease>) -> Vec<Release
         raw,
         RegistryVersionClassifier {
             is_valid: |value| !value.is_empty(),
-            compare,
+            compare: rank,
             major_key,
             major_number,
             classify_kind,
@@ -232,6 +268,44 @@ mod tests {
         assert_eq!(compare("1.0", "1.0-sp1"), Less); // sp is a post-release patch
         assert!(is_prerelease("2.0.0-SNAPSHOT"));
         assert!(!is_prerelease("2.0.0"));
+    }
+
+    /// Spellings the comparator holds equal rank by spelling, whichever order the registry lists
+    /// them in, so `1.2` and `1.2.0` always get the same relative order.
+    #[test]
+    fn comparator_ties_rank_by_spelling_not_listing_order() {
+        let raw = |versions: [&str; 3]| -> Vec<RawRelease> {
+            versions
+                .into_iter()
+                .map(|version| RawRelease {
+                    version: cooldown_core::Version::new(version),
+                    published_at: None,
+                    yanked: false,
+                    artifacts: Vec::new(),
+                })
+                .collect()
+        };
+        let ranked = |versions| -> Vec<String> {
+            build_releases("1.0", raw(versions))
+                .into_iter()
+                .map(|release| release.version.as_str().to_string())
+                .collect()
+        };
+
+        assert_eq!(ranked(["1.2.0", "1.10", "1.2"]), ["1.2", "1.2.0", "1.10"]);
+        assert_eq!(ranked(["1.2", "1.10", "1.2.0"]), ["1.2", "1.2.0", "1.10"]);
+    }
+
+    #[test]
+    fn snapshots_are_recognized_as_maven_recognizes_them() {
+        assert!(is_snapshot("2.0.0-SNAPSHOT"));
+        assert!(is_snapshot("2.0.0-snapshot"));
+        assert!(is_snapshot("2.0.0-20261127.213913-1"));
+        assert!(!is_snapshot("2.0.0"));
+        assert!(!is_snapshot("SNAP"));
+        // A date-like release qualifier without the build number is no snapshot.
+        assert!(!is_snapshot("2.0.0-20261127.213913"));
+        assert!(!is_snapshot("2.0.0-2026112.213913-1"));
     }
 
     #[test]

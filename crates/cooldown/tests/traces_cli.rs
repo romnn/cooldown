@@ -238,6 +238,7 @@ fn rc_file_credentials_never_reach_the_trace() -> eyre::Result<()> {
             status: 200,
             body: dep_document(),
             request_body: None,
+            last_modified: None,
         },
     )?;
     // A Yarn Classic whose installs fail, so the landing copies the project and lands nothing.
@@ -335,6 +336,7 @@ fn offline_outdated(document: &str, detail_args: &[&str]) -> eyre::Result<(Outpu
             status: 200,
             body: document.to_string(),
             request_body: None,
+            last_modified: None,
         },
     )?;
     let config = root.path().join("config");
