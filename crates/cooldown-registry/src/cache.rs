@@ -94,11 +94,12 @@ pub fn prune(
             continue;
         };
         // The name's format decides the proof: a SHA-256 name is owned when the entry records it
-        // as its fingerprint, and an earlier version's 64-bit name when the URL hashes to it.
+        // as its fingerprint, and an earlier version's 64-bit name when the entry records no
+        // fingerprint and its URL hashes to that name.
         let owned = if name.len() == 64 {
             stored.key_sha256.as_deref() == Some(name)
         } else {
-            legacy_entry_path(cache_dir, &stored.url) == path
+            stored.key_sha256.is_none() && legacy_entry_path(cache_dir, &stored.url) == path
         };
         if !owned {
             continue;
@@ -178,6 +179,8 @@ impl CacheEntry {
 /// names the file, and as a URL without user information that serves only to show a reader.
 /// An entry an earlier version wrote has no fingerprint: it is named for a 64-bit hash of its key
 /// and records the key itself as its URL, user information included.
+/// Such an entry is never read, since its URL cannot prove which credential it was fetched with,
+/// and only [`prune`] removes it.
 #[derive(serde::Deserialize)]
 struct StoredEntry {
     url: String,
@@ -204,39 +207,24 @@ fn entry_path(cache_dir: &Path, fingerprint: &str) -> PathBuf {
     cache_dir.join("http").join(format!("{fingerprint}.json"))
 }
 
+/// The path an earlier version stored the entry for `key` at.
 fn legacy_entry_path(cache_dir: &Path, key: &str) -> PathBuf {
     cache_dir
         .join("http")
         .join(format!("{:016x}.json", fnv1a_64(key)))
 }
 
-fn read_stored(path: &Path) -> Option<StoredEntry> {
-    let bytes = std::fs::read(path).ok()?;
-    serde_json::from_slice(&bytes).ok()
-}
-
 /// Reads the cached [`CacheEntry`] for `key` under `cache_dir`, if present and parseable.
-///
-/// An entry an earlier version wrote for `key` is read too, until it is pruned.
 ///
 /// Returns `None` on a cache miss or any read/parse failure — a missing or corrupt cache file is
 /// not an error, it simply means "not cached".
 #[must_use]
 pub fn read_entry(cache_dir: &Path, key: &str) -> Option<CacheEntry> {
     let fingerprint = hex_sha256(key.as_bytes());
-    let current = entry_path(cache_dir, &fingerprint);
-    // The file's name decides the proof: a file named for the key's SHA-256 must record it, and
-    // only an earlier version's file, named for a 64-bit hash, is proven by the URL it records.
-    let (path, stored, owned) = if let Some(stored) = read_stored(&current) {
-        let owned = stored.key_sha256.as_deref() == Some(fingerprint.as_str());
-        (current, stored, owned)
-    } else {
-        let legacy = legacy_entry_path(cache_dir, key);
-        let stored = read_stored(&legacy)?;
-        let owned = stored.url == key;
-        (legacy, stored, owned)
-    };
-    if owned {
+    let path = entry_path(cache_dir, &fingerprint);
+    let bytes = std::fs::read(&path).ok()?;
+    let stored: StoredEntry = serde_json::from_slice(&bytes).ok()?;
+    if stored.key_sha256.as_deref() == Some(fingerprint.as_str()) {
         Some(stored.entry)
     } else {
         // Neither key is named, since either can carry a registry credential.
@@ -475,6 +463,11 @@ mod tests {
         write_raw(&path_for(cache, unproven), unproven, None, &entry)?;
         let short_fingerprint = cache.join("http").join("fedcba9876543210.json");
         write_raw(&short_fingerprint, plain, Some("fedcba9876543210"), &entry)?;
+        // A current credentialed entry copied to the earlier name of the URL it shows.
+        let copied = legacy_entry_path(cache, "https://example.invalid/copied");
+        let copied_key = "https://user:token@example.invalid/copied";
+        write_entry(cache, copied_key, &entry)?;
+        std::fs::rename(path_for(cache, copied_key), &copied)?;
 
         let cutoff = std::time::SystemTime::now() + std::time::Duration::from_secs(60);
         let client = protect_from_prune(cache);
@@ -499,34 +492,36 @@ mod tests {
         assert!(misnamed.exists());
         assert!(path_for(cache, unproven).exists());
         assert!(short_fingerprint.exists());
+        assert!(copied.exists());
         Ok(())
     }
 
-    /// An entry an earlier version wrote, which records its credentialed key verbatim, stays
-    /// readable, and the entry that replaces it records the key without the credential.
+    /// An entry an earlier version wrote is never read, since its URL cannot prove which
+    /// credential it was fetched with: neither a genuine one that records its key, nor a current
+    /// credentialed entry copied to the earlier name of the URL it shows.
     #[test]
-    fn a_legacy_credentialed_entry_stays_readable_until_replaced() -> Result<(), CoreError> {
+    fn a_legacy_entry_is_never_read() -> Result<(), CoreError> {
         let directory = tempfile::tempdir()?;
         let cache = directory.path();
-        let key = "https://user:legacy-secret@proxy.example/mod/@v/list";
+        let shown = "https://proxy.example/mod/@v/list";
         write_raw(
-            &legacy_entry_path(cache, key),
-            key,
+            &legacy_entry_path(cache, shown),
+            shown,
             None,
             &response("legacy"),
         )?;
-        let read = read_entry(cache, key).map(|entry| entry.body);
-        assert_eq!(read.as_deref(), Some("legacy"));
+        assert!(read_entry(cache, shown).is_none());
 
-        write_entry(cache, key, &response("current"))?;
-        let stored = std::fs::read_to_string(path_for(cache, key))?;
-        assert!(!stored.contains("legacy-secret"), "{stored}");
-        assert!(
-            stored.contains("https://proxy.example/mod/@v/list"),
-            "{stored}"
-        );
-        let read = read_entry(cache, key).map(|entry| entry.body);
-        assert_eq!(read.as_deref(), Some("current"));
+        let directory = tempfile::tempdir()?;
+        let cache = directory.path();
+        let credentialed = "https://user:token@proxy.example/mod/@v/list";
+        write_entry(cache, credentialed, &response("private"))?;
+        std::fs::create_dir_all(cache.join("http"))?;
+        std::fs::copy(
+            path_for(cache, credentialed),
+            legacy_entry_path(cache, shown),
+        )?;
+        assert!(read_entry(cache, shown).is_none());
         Ok(())
     }
 
@@ -552,17 +547,6 @@ mod tests {
             &response("first"),
         )?;
         assert!(read_entry(cache, anonymous).is_none());
-
-        // An earlier version's entry is checked against the key it records.
-        let directory = tempfile::tempdir()?;
-        let cache = directory.path();
-        write_raw(
-            &legacy_entry_path(cache, second),
-            first,
-            None,
-            &response("first"),
-        )?;
-        assert!(read_entry(cache, second).is_none());
         Ok(())
     }
 
@@ -625,20 +609,5 @@ mod tests {
         let got = read_entry(dir.path(), "https://example.com/x").unwrap();
         assert_eq!(got.body, "hello");
         assert_eq!(got.etag.as_deref(), Some("\"abc\""));
-    }
-
-    #[test]
-    fn cache_read_rejects_mismatched_url_provenance() {
-        let dir = tempfile::tempdir().unwrap();
-        let requested = "https://example.com/victim";
-        write_raw(
-            &legacy_entry_path(dir.path(), requested),
-            "https://example.com/attacker",
-            None,
-            &response("poison"),
-        )
-        .unwrap();
-
-        assert!(read_entry(dir.path(), requested).is_none());
     }
 }

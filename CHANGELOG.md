@@ -4,8 +4,9 @@
 
 - **Traces no longer record the registry tokens npm, pnpm and pip print in `config list`, and HTTP
   cache entries no longer record a URL's user information, such as a `GOPROXY` token.** That
-  output is recorded by length and digest only, and the cache keeps entries written by earlier
-  versions readable until `cooldown prune` removes them.
+  output is recorded by length and digest only. Cache entries written by earlier versions are no
+  longer read, so each is fetched once more and an `--offline` run needs one online run after
+  upgrading; `cooldown prune` removes them.
 - **Maven and Gradle see every release on Central, including those its lagging search index
   lacks.** Versions now come from Central's `maven-metadata.xml` and each version's publish time
   from its own POM's `Last-Modified`, without the search index; a version with no usable POM date,
