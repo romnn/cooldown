@@ -518,7 +518,8 @@ impl Driver {
             kind,
         )
         .await?;
-        if !out.status.success() {
+        // A confidential command's failure names nothing it printed; its trace records the exit.
+        if !out.status.success() && !matches!(kind, InvocationKind::Confidential) {
             tracing::debug!(
                 tool = %self.bin,
                 status = %out.status,
@@ -577,6 +578,29 @@ impl Driver {
     /// it exits non-zero.
     pub async fn stdout(&self, dir: &Utf8Path, args: &[String]) -> Result<String> {
         self.stdout_kind(dir, args, InvocationKind::Native).await
+    }
+
+    /// [`Self::stdout`] for a query whose output can hold a credential, such as a configuration
+    /// listing that prints an index URL with a password in it: the trace records the output by
+    /// its length and digest alone.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreError::ToolSpawn`] if the binary cannot be spawned, or [`CoreError::Tool`] if
+    /// it exits non-zero, naming nothing it printed.
+    pub async fn confidential_stdout(&self, dir: &Utf8Path, args: &[String]) -> Result<String> {
+        let out = self
+            .output(dir, args, &[], InvocationKind::Confidential)
+            .await?;
+        if out.status.success() {
+            Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+        } else {
+            Err(CoreError::Tool {
+                tool: self.bin.clone(),
+                termination: ToolTermination::from_exit_status(out.status),
+                stderr: "its output is withheld, since it can hold a credential".to_owned(),
+            })
+        }
     }
 
     /// Collects diagnostic version output, protecting Windows descendants when its future is cancelled.

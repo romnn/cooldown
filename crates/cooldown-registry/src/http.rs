@@ -367,8 +367,9 @@ impl SharedHttp {
         Ok(response)
     }
 
-    /// Requests `url`, which only the client and the cache, whose entries must not cross
-    /// credentials, ever see: the trace and errors name the URL without its user information.
+    /// Requests `url`, whose user information only the client sends: the cache names its entry by
+    /// a hash of the whole URL, so entries never cross credentials, while the entry, the trace and
+    /// errors name the URL without its user information.
     async fn request(
         &self,
         url: &str,
@@ -579,7 +580,7 @@ impl SharedHttp {
             let mut refreshed = entry.clone();
             refreshed.fetched_at = Timestamp::now().to_string();
             refreshed.last_modified = last_modified.or(refreshed.last_modified);
-            let _ = write_entry(&self.inner.cache_dir, &refreshed);
+            let _ = write_entry(&self.inner.cache_dir, cache_key, &refreshed);
             return Ok(Fetched {
                 response: cached_response(refreshed, false),
                 network_status: status,
@@ -621,7 +622,7 @@ impl SharedHttp {
                 request_body: request.body().map(str::to_string),
                 last_modified,
             };
-            let _ = write_entry(&self.inner.cache_dir, &entry);
+            let _ = write_entry(&self.inner.cache_dir, cache_key, &entry);
         }
 
         Ok(Fetched {
@@ -881,7 +882,7 @@ mod tests {
     async fn fresh_mode_does_not_fallback_to_stale_cache() {
         let dir = tempfile::tempdir().expect("tempdir");
         let url = "http://127.0.0.1:1/test";
-        write_entry(dir.path(), &cache_entry(url)).expect("cache entry");
+        write_entry(dir.path(), url, &cache_entry(url)).expect("cache entry");
         let http = SharedHttp::new(
             dir.path(),
             HttpOptions {
@@ -900,7 +901,7 @@ mod tests {
     async fn non_fresh_mode_can_fallback_to_stale_cache() {
         let dir = tempfile::tempdir().expect("tempdir");
         let url = "http://127.0.0.1:1/test";
-        write_entry(dir.path(), &cache_entry(url)).expect("cache entry");
+        write_entry(dir.path(), url, &cache_entry(url)).expect("cache entry");
         let http = SharedHttp::new(
             dir.path(),
             HttpOptions {
@@ -983,7 +984,7 @@ mod tests {
         // shape a 64-bit digest collision (or a tampered file) would produce.
         let mut entry = cache_entry(&cache_key);
         entry.request_body = Some("something else".to_string());
-        write_entry(dir.path(), &entry).expect("cache entry");
+        write_entry(dir.path(), &cache_key, &entry).expect("cache entry");
         let offline = HttpOptions {
             offline: true,
             ..Default::default()
@@ -994,7 +995,7 @@ mod tests {
 
         // The genuine entry (matching request body) is served.
         entry.request_body = Some(body.to_string());
-        write_entry(dir.path(), &entry).expect("cache entry");
+        write_entry(dir.path(), &cache_key, &entry).expect("cache entry");
         let http = SharedHttp::new(dir.path(), offline).expect("shared http");
         let hit = http
             .post_json(url, body, Duration::from_hours(1))
@@ -1019,7 +1020,7 @@ mod tests {
         let url = format!("{base}/doc");
         let mut blank = cache_entry(&url);
         blank.body = "  ".to_string();
-        write_entry(dir.path(), &blank).expect("cache entry");
+        write_entry(dir.path(), &url, &blank).expect("cache entry");
         let http = SharedHttp::new(dir.path(), HttpOptions::default()).expect("shared http");
 
         let response = http
@@ -1040,7 +1041,7 @@ mod tests {
         let (base, hits) = serve(Duration::ZERO, |_, _| ok("")).await;
         let dir = tempfile::tempdir().expect("tempdir");
         let url = format!("{base}/doc");
-        write_entry(dir.path(), &cache_entry(&url)).expect("cache entry");
+        write_entry(dir.path(), &url, &cache_entry(&url)).expect("cache entry");
         let http = SharedHttp::new(dir.path(), HttpOptions::default()).expect("shared http");
 
         let response = http
@@ -1222,13 +1223,57 @@ mod tests {
         assert_eq!(cached.last_modified, Some(uploaded));
     }
 
+    /// A response fetched through a URL with user information, such as a `GOPROXY` with a token,
+    /// is cached for that exact URL and served again online and offline, while no cache file holds
+    /// the credential: the entry records the URL without it.
+    #[tokio::test]
+    async fn a_credentialed_url_is_cached_without_its_credential() -> Result<(), CoreError> {
+        let (base, counter) = serve(Duration::ZERO, unchanged_document("doc")).await;
+        let dir = tempfile::tempdir()?;
+        let shown = format!("{base}/doc");
+        let url = shown.replacen("http://", "http://user:cache-secret@", 1);
+        let http = SharedHttp::new(dir.path(), HttpOptions::default())?;
+
+        // The second request is a cache hit that never reaches the server.
+        let first = http.get(&url, Duration::from_hours(1)).await?;
+        let second = http.get(&url, Duration::from_hours(1)).await?;
+        assert!(!first.from_cache && second.from_cache, "{second:?}");
+        assert_eq!(hits(&counter), 1);
+
+        // The entry records the URL without its user information, and no file holds the token.
+        assert_eq!(
+            read_entry(dir.path(), &url).map(|entry| entry.url),
+            Some(shown)
+        );
+        for file in std::fs::read_dir(dir.path().join("http"))? {
+            let text = std::fs::read_to_string(file?.path())?;
+            assert!(!text.contains("cache-secret"), "{text}");
+        }
+
+        // Offline, the entry is found for its own credential and for no other.
+        let offline = SharedHttp::new(
+            dir.path(),
+            HttpOptions {
+                offline: true,
+                ..Default::default()
+            },
+        )?;
+        let cached = offline.get(&url, Duration::from_hours(1)).await?;
+        assert!(cached.from_cache && !cached.stale, "{cached:?}");
+        assert_eq!(cached.body, "doc");
+        let other = url.replacen("cache-secret", "other-secret", 1);
+        let miss = offline.get(&other, Duration::from_hours(1)).await;
+        std::assert_matches!(miss, Err(CoreError::OfflineMiss(_)));
+        Ok(())
+    }
+
     /// Offline mode serves the cache or fails with an offline miss, and never sends a request.
     #[tokio::test]
     async fn offline_mode_never_touches_the_network() {
         let (base, counter) = serve(Duration::ZERO, unchanged_document("doc")).await;
         let dir = tempfile::tempdir().expect("tempdir");
         let cached_url = format!("{base}/cached");
-        write_entry(dir.path(), &cache_entry(&cached_url)).expect("cache entry");
+        write_entry(dir.path(), &cached_url, &cache_entry(&cached_url)).expect("cache entry");
         let http = SharedHttp::new(
             dir.path(),
             HttpOptions {
