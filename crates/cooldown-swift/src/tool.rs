@@ -449,6 +449,12 @@ impl ToolWrite for SwiftTool {
         SWIFT_ID
     }
 
+    fn lock_reporting(&self) -> cooldown_core::LockReporting {
+        cooldown_core::LockReporting::Unpaired {
+            lock: "Package.resolved",
+        }
+    }
+
     // `swift package update` fetches the dependency into `.build/`, which `swift build` writes
     // too.
     fn mutation_installs(&self) -> bool {

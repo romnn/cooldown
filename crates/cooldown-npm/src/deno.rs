@@ -851,6 +851,10 @@ impl ToolWrite for DenoTool {
         DENO_ID
     }
 
+    fn lock_reporting(&self) -> cooldown_core::LockReporting {
+        cooldown_core::LockReporting::Unpaired { lock: "deno.lock" }
+    }
+
     async fn mutation_journal(
         &self,
         project: &Project,

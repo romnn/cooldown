@@ -88,21 +88,11 @@ pub(super) struct UnpairedRequirement {
     pub(super) after: BTreeSet<String>,
 }
 
-/// One net move of a copy's edges: `dependents` bound `name` at `from` and now bind `to`.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(super) struct CopyMove {
-    pub(super) name: String,
-    pub(super) from: String,
-    pub(super) to: String,
-}
-
 /// The edges of a pnpm lock before and after one resolve, paired per incoming edge.
 #[derive(Debug, Default)]
 pub(super) struct CopyLedger {
     fates: Vec<EdgeFate>,
     unpaired: Vec<UnpairedRequirement>,
-    /// Every name an edge binds in either lock.
-    recorded: HashSet<String>,
     /// Every `(name, version)` an edge binds before the resolve.
     bound_before: HashSet<(String, String)>,
     /// The records binding each `(name, version)` after the resolve, as reports name them.
@@ -142,11 +132,6 @@ impl CopyLedger {
         let before: BTreeSet<CopyBinding> = before.into_iter().collect();
         let after: BTreeSet<CopyBinding> = after.into_iter().collect();
         let mut ledger = Self {
-            recorded: before
-                .iter()
-                .chain(&after)
-                .map(|binding| binding.name.clone())
-                .collect(),
             bound_before: before
                 .iter()
                 .map(|binding| (binding.name.clone(), binding.version.clone()))
@@ -272,33 +257,6 @@ impl CopyLedger {
             fate: Fate::Bound(to.clone()),
         }));
         true
-    }
-
-    /// Whether either lock records an edge binding `name`.
-    pub(super) fn records(&self, name: &str) -> bool {
-        self.recorded.contains(name)
-    }
-
-    /// Every distinct net move of an edge, sorted.
-    pub(super) fn moves(&self) -> Vec<CopyMove> {
-        let moves: BTreeSet<(&str, &str, &str)> = self
-            .fates
-            .iter()
-            .filter_map(|edge| match &edge.fate {
-                Fate::Bound(to) if *to != edge.from => {
-                    Some((edge.name.as_str(), edge.from.as_str(), to.as_str()))
-                }
-                Fate::Bound(_) | Fate::Dropped | Fate::Unpaired => None,
-            })
-            .collect();
-        moves
-            .into_iter()
-            .map(|(name, from, to)| CopyMove {
-                name: name.to_string(),
-                from: from.to_string(),
-                to: to.to_string(),
-            })
-            .collect()
     }
 
     /// Every requirement the resolve rewrote beyond a single pairing.
@@ -507,18 +465,6 @@ pub(super) mod tests {
         }
     }
 
-    fn moves(ledger: &CopyLedger) -> Vec<(String, String, String)> {
-        ledger
-            .moves()
-            .into_iter()
-            .map(|CopyMove { name, from, to }| (name, from, to))
-            .collect()
-    }
-
-    fn triple(name: &str, from: &str, to: &str) -> (String, String, String) {
-        (name.to_string(), from.to_string(), to.to_string())
-    }
-
     /// The issue's `seroval` shape: the root importer's 1.7.4 copy moves to 1.7.5, while the 1.6.11
     /// copy `solid-js` and `seroval-plugins` bind moves to 1.6.12, as `solid-js` itself moves to
     /// 1.9.18 and `seroval-plugins` keeps its version under a new peer context.
@@ -636,17 +582,6 @@ pub(super) mod tests {
     fn the_seroval_copies_move_by_their_own_edges() -> eyre::Result<()> {
         let ledger = ledger(SEROVAL_BEFORE, SEROVAL_AFTER)?;
 
-        // Every edge move, the old copy's included; `seroval-plugins` 1.6.12 only changed its peer
-        // context, which is no move.
-        assert_eq!(
-            moves(&ledger),
-            vec![
-                triple("seroval", "1.6.11", "1.6.12"),
-                triple("seroval", "1.7.4", "1.7.5"),
-                triple("seroval-plugins", "1.7.4", "1.7.6"),
-                triple("solid-js", "1.9.17", "1.9.18"),
-            ]
-        );
         assert!(ledger.unpaired().is_empty(), "{:?}", ledger.unpaired());
 
         // The old copy's dependents still resolve 1.6.12, and the 1.7.5 copy they never reached is
@@ -763,9 +698,6 @@ pub(super) mod tests {
         "};
         let ledger = ledger(before, after)?;
 
-        // A new copy moves nothing.
-        assert_eq!(moves(&ledger), Vec::<(String, String, String)>::new());
-
         let planned = transitive("inline-style-parser", "0.2.7", "0.2.9");
         let landing = ledger.landing(&planned);
         assert!(!landing.replaced(), "{landing:?}");
@@ -851,13 +783,6 @@ pub(super) mod tests {
             landing.hold_detail(&planned),
             "the leaf 1.0.0 copy moved to 1.2.0 only for p@1.0.0; q@1.0.0 still resolves leaf 1.0.1"
         );
-        assert_eq!(
-            moves(&partly),
-            vec![
-                triple("leaf", "1.0.0", "1.0.1"),
-                triple("leaf", "1.0.0", "1.2.0")
-            ]
-        );
 
         // Overshoot: the planned target is exact
         let overshot = ledger(
@@ -869,7 +794,8 @@ pub(super) mod tests {
     }
 
     /// Two persisting copies of one dependent that each move their own binding are two moves, not
-    /// one chained across them: the aggregate `{1.0, 1.1} → {1.1, 1.2}` would read as 1.0 → 1.2.
+    /// one chained across them: the aggregate `{1.0, 1.1} → {1.1, 1.2}` would read as 1.0 → 1.2,
+    /// so no copy's planned 1.0 → 1.2 is credited.
     #[test]
     fn persisting_dependent_copies_move_their_own_bindings() -> eyre::Result<()> {
         let lock = |first: &str, second: &str| {
@@ -907,13 +833,6 @@ pub(super) mod tests {
         };
         let ledger = ledger(&lock("1.0.0", "1.1.0"), &lock("1.1.0", "1.2.0"))?;
 
-        assert_eq!(
-            moves(&ledger),
-            vec![
-                triple("leaf", "1.0.0", "1.1.0"),
-                triple("leaf", "1.1.0", "1.2.0")
-            ]
-        );
         assert!(
             !ledger
                 .landing(&transitive("leaf", "1.0.0", "1.2.0"))
@@ -923,7 +842,7 @@ pub(super) mod tests {
     }
 
     /// Two versions of one dependent whose peer contexts were both rewritten pair within each
-    /// version, so the moves stay apart instead of merging into one unpaired requirement.
+    /// version, so their edges do not merge into one unpaired requirement.
     #[test]
     fn rewritten_peer_contexts_pair_within_their_package_version() -> eyre::Result<()> {
         let lock = |old: &str, new: &str| {
@@ -955,13 +874,6 @@ pub(super) mod tests {
         };
         let ledger = ledger(&lock("7.29.7", "8.0.9"), &lock("7.29.8", "8.0.10"))?;
 
-        assert_eq!(
-            moves(&ledger),
-            vec![
-                triple("core", "7.29.7", "7.29.8"),
-                triple("core", "8.0.9", "8.0.10"),
-            ]
-        );
         assert!(ledger.unpaired().is_empty(), "{:?}", ledger.unpaired());
         Ok(())
     }
@@ -978,6 +890,11 @@ pub(super) mod tests {
               a:
                 specifier: ^1.0.0
                 version: 1.0.0
+
+        packages:
+
+          a@1.0.0:
+            resolution: {integrity: sha512-a}
 
         snapshots:
 
@@ -1005,6 +922,11 @@ pub(super) mod tests {
                 specifier: ^1.0.0
                 version: 1.1.0
 
+        packages:
+
+          a@1.1.0:
+            resolution: {integrity: sha512-f}
+
         snapshots:
 
           a@1.1.0: {}
@@ -1025,8 +947,6 @@ pub(super) mod tests {
     fn rewritten_records_with_several_versions_pair_nothing() -> eyre::Result<()> {
         let ledger = ledger(UNPAIRED_BEFORE, UNPAIRED_AFTER)?;
 
-        // Only the importer's own move is one; `a`'s dropped edge and `p`'s unpaired ones are not.
-        assert_eq!(moves(&ledger), vec![triple("a", "1.0.0", "1.1.0")]);
         assert_eq!(
             ledger.unpaired(),
             [UnpairedRequirement {
@@ -1087,7 +1007,6 @@ pub(super) mod tests {
         )?;
 
         assert_eq!(ledger.unpaired(), []);
-        assert_eq!(moves(&ledger), Vec::<(String, String, String)>::new());
         let landing = ledger.landing(&transitive("leaf", "0.3.13", "0.3.14"));
         assert!(!landing.replaced(), "{landing:?}");
         assert!(landing.explains_hold(), "{landing:?}");
@@ -1104,7 +1023,6 @@ pub(super) mod tests {
         )?;
 
         assert_eq!(ledger.unpaired(), []);
-        assert_eq!(moves(&ledger), Vec::<(String, String, String)>::new());
         let landing = ledger.landing(&transitive("leaf", "1.0.0", "2.0.0"));
         assert!(!landing.replaced(), "{landing:?}");
         Ok(())
@@ -1128,7 +1046,6 @@ pub(super) mod tests {
                 after: BTreeSet::from(["1.0.0".to_string(), "3.0.0".to_string()]),
             }]
         );
-        assert_eq!(moves(&ledger), Vec::<(String, String, String)>::new());
         Ok(())
     }
 
@@ -1161,7 +1078,6 @@ pub(super) mod tests {
         };
         let ledger = ledger(&lock("1.0.0"), &lock("1.1.0"))?;
 
-        assert_eq!(moves(&ledger), vec![triple("leaf", "1.0.0", "1.1.0")]);
         assert!(
             ledger
                 .landing(&transitive("leaf", "1.0.0", "1.1.0"))
@@ -1191,8 +1107,6 @@ pub(super) mod tests {
         "};
         let ledger = ledger(lock, lock)?;
 
-        assert!(ledger.records("p"));
-        assert!(!ledger.records("leaf"));
         let landing = ledger.landing(&transitive("leaf", "1.0.0", "1.1.0"));
         assert!(
             !landing.replaced() && !landing.explains_hold(),

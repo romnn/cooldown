@@ -10,9 +10,9 @@
 use crate::error::{CoreError, Result};
 use crate::fs::ManifestFamily;
 use crate::model::{
-    ApplyReport, ArtifactId, CandidateScope, Change, DepScope, Dependency, FetchContext, LockMoves,
-    LockVerifyReport, NestedOwnership, Plan, Project, ProjectMarker, Release, ToolId, UpdateKind,
-    VerifyReport, Version,
+    ApplyReport, ArtifactId, CandidateScope, Change, DepScope, Dependency, FetchContext,
+    FileImages, LockComparison, LockReporting, LockVerifyReport, NestedOwnership, Plan, Project,
+    ProjectMarker, Release, ToolId, UpdateKind, VerifyReport, Version,
 };
 use crate::mutation::{
     AcceptedProjectState, MutationBaseline, ProjectMutationJournal, ProjectMutationState,
@@ -1201,7 +1201,16 @@ pub trait ToolWrite: Send + Sync {
     /// a [`verify_lock_current`](ToolRead::verify_lock_current) probe that cannot run.
     /// A non-current [`LockVerifyReport`] is reserved for a refresh that ran and still left the
     /// lock out of date.
-    async fn refresh_lock(&self, _project: &Project) -> Result<Option<LockVerifyReport>> {
+    ///
+    /// A caller that tracks the lock passes `state`, whose files include it, and the refresh runs
+    /// every command that may write it through
+    /// [`ProjectMutationState::run_native`], so `state` ends holding only the writes the refresh
+    /// made, failed or not.
+    async fn refresh_lock(
+        &self,
+        _project: &Project,
+        _state: Option<&mut ProjectMutationState>,
+    ) -> Result<Option<LockVerifyReport>> {
         Ok(None)
     }
 
@@ -1218,44 +1227,46 @@ pub trait ToolWrite: Send + Sync {
     ///
     /// Returns a [`CoreError`] if the lock still does not resolve, for the same
     /// reason a failed [`refresh_lock`](ToolWrite::refresh_lock) is fatal.
+    /// `state` is tracked as [`refresh_lock`](ToolWrite::refresh_lock) tracks it.
     async fn refresh_conflicted_lock(
         &self,
         _project: &Project,
+        _state: Option<&mut ProjectMutationState>,
     ) -> Result<Option<LockVerifyReport>> {
         Ok(None)
     }
 
-    /// Reads the lock a refresh of `project` starts from, for
-    /// [`moves_since`](ToolWrite::moves_since) to measure the run's moves from.
+    /// What this writer reports of the lock its runs write: no lock, a lock it cannot pair yet,
+    /// or one whose moves [`compare_lock`](ToolWrite::compare_lock) proves.
     ///
-    /// A mutating run reads it under the refresh's lease, just before it refreshes a lock it
-    /// staled itself, so the lock may be stale and is read from the lock file alone.
-    /// Returns `None` when the adapter cannot report moves from a snapshot; the run then reports
-    /// the refreshed project's rows as its passes found them.
-    ///
-    /// # Errors
-    ///
-    /// Returns a [`CoreError`] if the lock cannot be read.
-    async fn refresh_snapshot(&self, _project: &Project) -> Result<Option<Vec<u8>>> {
-        Ok(None)
+    /// The default is [`LockReporting::NoLock`], for a tool that edits manifests or installs
+    /// into an environment.
+    fn lock_reporting(&self) -> LockReporting {
+        LockReporting::NoLock
     }
 
-    /// The net moves from the lock `snapshot` holds, as
-    /// [`refresh_snapshot`](ToolWrite::refresh_snapshot) read it, to `project`'s lock now, with
-    /// the versions each lock holds.
+    /// Compares `before` and `after`, two images of the lock a [`LockReporting::Paired`] writer
+    /// names.
     ///
-    /// The moves pair the two locks the way an [`apply`](ToolWrite::apply) report pairs its
-    /// collateral rows, so a package that joined or left the lock has none, and a refreshed
-    /// project's report states what changed since the lock the user had.
-    /// The versions let it keep a verified move the pairing cannot see, such as a declaration
-    /// moving onto a version the lock already held for another dependent.
-    /// An adapter that returns a snapshot implements this too.
+    /// Each image holds the lock at its path and any manifests captured beside it, which can
+    /// identify a declaration the lock alone cannot; a file a side lacks is evidence for neither.
+    /// A move is claimed only through a requirement both images identify uniquely, so a package
+    /// that joined or left the lock, a requirement whose holder changed, and an ambiguous entry
+    /// move nothing; nor do a change of source and a version the tool cannot order.
+    /// The comparison reads no file: `project` supplies only its configuration, such as its
+    /// generated members.
+    /// The default, for a writer without such a lock, proves no move.
     ///
     /// # Errors
     ///
-    /// Returns a [`CoreError`] if either lock cannot be read or parsed.
-    async fn moves_since(&self, _project: &Project, _snapshot: &[u8]) -> Result<Option<LockMoves>> {
-        Ok(None)
+    /// Returns [`CoreError::LockUnreadable`] when an image cannot be parsed.
+    fn compare_lock(
+        &self,
+        _project: &Project,
+        _before: &FileImages,
+        _after: &FileImages,
+    ) -> Result<LockComparison> {
+        Ok(LockComparison::default())
     }
 
     /// Whether [`refresh_lock`](ToolWrite::refresh_lock) can perform a standalone lock refresh.

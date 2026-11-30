@@ -302,6 +302,10 @@ impl ToolWrite for PixiTool {
         PIXI_ID
     }
 
+    fn lock_reporting(&self) -> cooldown_core::LockReporting {
+        cooldown_core::LockReporting::Unpaired { lock: "pixi.lock" }
+    }
+
     // A preview copies what an apply's scratch copy holds, so pixi locks the same project in
     // both, and fails where the apply would hold the batch for what no copy can reproduce.
     fn external_resolve_roots(&self, project: &Project) -> Result<Vec<Utf8PathBuf>> {

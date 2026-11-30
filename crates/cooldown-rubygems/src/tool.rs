@@ -741,6 +741,12 @@ impl ToolWrite for BundlerTool {
         BUNDLER_ID
     }
 
+    fn lock_reporting(&self) -> cooldown_core::LockReporting {
+        cooldown_core::LockReporting::Unpaired {
+            lock: "Gemfile.lock",
+        }
+    }
+
     fn supports_transitive_advance(&self) -> bool {
         // `EXACT_LOCK` pins any locked gem, declared or not.
         true

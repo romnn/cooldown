@@ -17,10 +17,11 @@
 //! retried with that crate released, so an in-range target lands without a manifest edit.
 //! Every lock-changing step is judged against the lock it started from and rolled back when it
 //! moves a declared crate outside the plan or a planned crate off its course to its target.
-//! Version reporting compares before/after `Cargo.lock` slots, while edge reporting audits moves
-//! paired across stable dependent identities whose endpoints coexist in both snapshots.
-//! The slot comparison reports planned and collateral version changes, while a planned candidate
-//! that does not reach its target receives a held row.
+//! Version reporting pairs the before/after `Cargo.lock` through requirements both locks identify
+//! (see the `moves` module), while edge reporting audits moves paired across stable dependent
+//! identities whose endpoints coexist in both snapshots.
+//! The paired moves report collateral version changes, while a planned candidate that does not
+//! reach its target receives a held row.
 //! Changed dependent identities and unpaired entries remain package-set changes rather than
 //! attributable binding rows.
 //! A converged graph re-applies to a byte-stable fixed point.
@@ -34,10 +35,7 @@ use crate::command_memo::{CommandOutcomes, MemoizedCargo, StagedTrees};
 use crate::edges;
 use crate::index::{CRATES_IO, CratesIoIndex};
 use crate::locked_reads::{LockedReader, LockedReads};
-use crate::lockfile::{
-    CargoLock, DeclaredEndpoints, LockPackageId, PlannedNodeMove, SlotKey, SourcedSlotKey,
-    rewrite_planned_nodes,
-};
+use crate::lockfile::{CargoLock, LockPackageId, PlannedNodeMove, SlotKey, rewrite_planned_nodes};
 use crate::manifest;
 use crate::native::native_policy_layer;
 use crate::publish_age::CargoEnvironment;
@@ -52,12 +50,13 @@ use cooldown_adapter_util::{RegistryVersionClassifier, build_registry_releases};
 use cooldown_core::{
     ApplyAttempt, ApplyObserver, ApplyReport, Capabilities, Change, CoreError, DepScope,
     Dependency, Diagnostic, DiagnosticKind, EdgeNormalizationReport, EdgePolicy, EdgeRebind,
-    FetchContext, GeneratedMembers, LockMoves, LockStatus, LockVerifyReport, MemberRef,
-    MutationExecution, NativePolicyLayer, PackageId, PackageRegistry, Plan, PreparedMutation,
-    Project, ProjectMutationFile, ProjectMutationJournal, ProjectMutationState, Release,
-    ReleaseFetcher, ReleaseOrder, ReleaseQuality, ResolveInputs, ResolvedPolicy, Result,
-    RewriteMode, SkipReason, Skipped, SyncReport, SyncScope, TargetFallback, ToolId, ToolRead,
-    ToolWrite, UpdateKind, VerifyReport, Version, fs::RecoveryAuthority,
+    FetchContext, FileImages, GeneratedMembers, LockComparison, LockMove, LockReporting,
+    LockStatus, LockVerifyReport, MemberRef, MutationExecution, NativePolicyLayer, PackageId,
+    PackageRegistry, Plan, PreparedMutation, Project, ProjectMutationFile, ProjectMutationJournal,
+    ProjectMutationState, Release, ReleaseFetcher, ReleaseOrder, ReleaseQuality, ResolveInputs,
+    ResolvedPolicy, Result, RewriteMode, SkipReason, Skipped, SyncReport, SyncScope,
+    TargetFallback, ToolId, ToolRead, ToolWrite, UpdateKind, VerifyReport, Version,
+    fs::RecoveryAuthority,
 };
 use cooldown_registry::SharedHttp;
 use sha2::{Digest as _, Sha256};
@@ -67,6 +66,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 mod acceptance;
 mod landing;
+mod moves;
 mod owned;
 
 use crate::lockstep::{LockstepEdges, Released, Role};
@@ -747,161 +747,6 @@ fn current_selector(lock: &CargoLock, change: &Change) -> Option<String> {
             .cloned();
     }
     None
-}
-
-/// The paired version-slot changes that `applied` does not already report, as sorted collateral
-/// rows.
-///
-/// Exclusion is by exact registry plus `(name, from, to)` move, not by planned package name: a
-/// planned candidate the resolve *held* can still have been floated off its baseline by a sibling
-/// pin, and that real movement must surface beside its held skip row instead of being silently
-/// dropped. Slots are compared per registry source, so a crates.io crate and an
-/// alternate-registry crate sharing a name and major can neither pair with each other nor borrow
-/// each other's registry label.
-fn collateral_changes(
-    before: &BTreeMap<SourcedSlotKey, String>,
-    after: &BTreeMap<SourcedSlotKey, String>,
-    applied: &[Change],
-    declared: &DeclaredSides,
-) -> Vec<Change> {
-    let reported: BTreeSet<(&str, &str, &str, &str)> = applied
-        .iter()
-        .map(|change| {
-            (
-                change.package.registry.as_deref().unwrap_or(CRATES_IO),
-                change.package.name.as_str(),
-                change.from.as_str(),
-                change.to.as_str(),
-            )
-        })
-        .collect();
-    // Group each side's version lines per source and name. Pairing only within a slot line would
-    // lose every cross-line float — a companion crate dragged to its dependent's next major
-    // (cranelift 0.133 → 0.134 beside wasmtime 46 → 47) is exactly the collateral this report
-    // exists to surface, and 0.x lines make even minor companions cross-line.
-    let mut before_by_name: BTreeMap<(&String, &String), Vec<&String>> = BTreeMap::new();
-    for ((source, name, _), version) in before {
-        before_by_name
-            .entry((source, name))
-            .or_default()
-            .push(version);
-    }
-    let mut after_by_name: BTreeMap<(&String, &String), Vec<&String>> = BTreeMap::new();
-    for ((source, name, _), version) in after {
-        after_by_name
-            .entry((source, name))
-            .or_default()
-            .push(version);
-    }
-    let mut changes: Vec<Change> = Vec::new();
-    for ((source, name), before_versions) in &before_by_name {
-        let empty = Vec::new();
-        let after_versions = after_by_name.get(&(*source, *name)).unwrap_or(&empty);
-        // Identical versions on both sides are unmoved lines; only the residuals moved.
-        let mut from_residual: Vec<&String> = before_versions
-            .iter()
-            .filter(|version| !after_versions.contains(version))
-            .copied()
-            .collect();
-        let mut to_residual: Vec<&String> = after_versions
-            .iter()
-            .filter(|version| !before_versions.contains(version))
-            .copied()
-            .collect();
-        from_residual.sort_by(|a, b| version::compare(a, b));
-        to_residual.sort_by(|a, b| version::compare(a, b));
-        let pairs: Vec<(&String, &String)> = if from_residual.len() == to_residual.len() {
-            // Equal residual counts: each line moved somewhere; rank order pairs each old line
-            // with its successor (coexisting lines keep their relative order across a re-lock).
-            from_residual.into_iter().zip(to_residual).collect()
-        } else {
-            // A line appeared or vanished (a fork or a dropped duplicate): rank pairing would
-            // misattribute, so fall back to same-line pairing and leave the structural change to
-            // the lock diff.
-            from_residual
-                .into_iter()
-                .filter_map(|from| {
-                    let line = version::major_key(from).0;
-                    to_residual
-                        .iter()
-                        .find(|to| version::major_key(to).0 == line)
-                        .map(|to| (from, *to))
-                })
-                .collect()
-        };
-        // The compact label the slot's lock source resolves to (`crates.io` for the default
-        // registry), computed once per group and matched against the applied rows' registry.
-        let registry = cooldown_core::redact::source_label(source);
-        for (from, to) in pairs {
-            if version::compare(from, to).is_ne()
-                && !reported.contains(&(
-                    registry.as_str(),
-                    name.as_str(),
-                    from.as_str(),
-                    to.as_str(),
-                ))
-            {
-                let direct = declared.declares_move(source, name, from, to);
-                changes.push(collateral_change(&registry, name, from, to, direct));
-            }
-        }
-    }
-    changes.sort_by(|a, b| {
-        a.package
-            .name
-            .cmp(&b.package.name)
-            .then_with(|| a.package.registry.cmp(&b.package.registry))
-            .then_with(|| a.from.as_str().cmp(b.from.as_str()))
-    });
-    changes
-}
-
-/// A paired version-slot change that no planned row reports, labeled with the registry its lock
-/// source resolves to.
-///
-/// The whole-graph re-resolve can force collateral movement, such as pushing a transitive backward
-/// for consistency or maturing a crate down during `fix`.
-/// `direct` says whether an authored package declares the node that moved (see [`DeclaredSides`]).
-fn collateral_change(registry: &str, name: &str, from: &str, to: &str, direct: bool) -> Change {
-    let downgrade = version::compare(to, from).is_lt();
-    Change {
-        package: PackageId::new(CARGO_ID, name.to_string(), Some(registry.to_string())),
-        from: Version::new(from.to_string()),
-        to: Version::new(to.to_string()),
-        // A collateral move is consistency churn, not a planned bump; its kind is informational
-        // only and `Minor` is the neutral label the renderer shows.
-        kind: cooldown_core::UpdateKind::Minor,
-        downgrade,
-        direct,
-        members: Vec::new(),
-    }
-}
-
-/// The nodes the authored packages declare before and after an apply, which decide whether a
-/// collateral row is direct.
-#[derive(Default)]
-struct DeclaredSides {
-    before: DeclaredEndpoints,
-    after: DeclaredEndpoints,
-}
-
-impl DeclaredSides {
-    /// The declarations of the lock an apply started from, when it was readable, and of the lock
-    /// it left.
-    fn of(before: Option<&CargoLock>, after: &CargoLock, generated: &GeneratedMembers) -> Self {
-        DeclaredSides {
-            before: before
-                .map(|lock| lock.declared_endpoints(generated))
-                .unwrap_or_default(),
-            after: after.declared_endpoints(generated),
-        }
-    }
-
-    /// Whether the `name` move from `from` to `to` in the lock `source` leaves or reaches a node an
-    /// authored package declares.
-    fn declares_move(&self, source: &str, name: &str, from: &str, to: &str) -> bool {
-        self.before.declares(name, from, source) || self.after.declares(name, to, source)
-    }
 }
 
 #[derive(Default)]
@@ -4842,11 +4687,11 @@ impl CargoTool {
             self.independent_holds(project, plan, journal, unmoved.as_ref(), &report);
 
         add_collateral_changes(
-            before_lock.as_ref(),
-            &after_lock,
+            &file_images(journal.files()),
+            &file_images(owned.files()),
             &project.generated_members,
             &mut report,
-        );
+        )?;
         report.edge_rebinds = edge_rebinds;
         let followers = self.generated_facts(project, observer).await?;
         report.followed_manifests = followed_manifests(project, &followers.members, journal)?;
@@ -5031,44 +4876,128 @@ fn replay_seeded_follows(
     Ok(())
 }
 
-fn add_collateral_changes(
-    before: Option<&CargoLock>,
-    after: &CargoLock,
+/// The comparison of two images of `Cargo.lock` and of the manifests captured beside it (see
+/// [`moves::compare`]); an image without the lock compares to nothing.
+///
+/// A manifest that does not parse identifies no declaration.
+///
+/// # Errors
+///
+/// Returns [`CoreError::LockUnreadable`] when a captured lock does not parse.
+fn compare_images(
+    before: &FileImages,
+    after: &FileImages,
     generated: &GeneratedMembers,
-    report: &mut ApplyReport,
-) {
-    let declared = DeclaredSides::of(before, after, generated);
-    let before = before
-        .map(CargoLock::locked_versions_by_source)
-        .unwrap_or_default();
-    let after = after.locked_versions_by_source();
-    // No paired version-slot change may be omitted.
-    // Every moved slot the applied rows above do not already report is surfaced as a collateral
-    // applied row: a transitive pushed backward for consistency, a crate matured down by `fix`,
-    // or a *held* candidate the resolve still floated off its baseline (whose skip row alone
-    // would hide that real move).
-    let collateral = collateral_changes(&before, &after, &report.applied, &declared);
-    tracing::debug!(
-        before_slots = before.len(),
-        after_slots = after.len(),
-        collateral = collateral.len(),
-        "cargo apply collateral diff"
-    );
-    report.applied.extend(collateral);
+) -> Result<LockComparison> {
+    let parse = |images: &FileImages| {
+        images
+            .get(Utf8Path::new("Cargo.lock"))
+            .and_then(Option::as_deref)
+            .map(|bytes| {
+                std::str::from_utf8(bytes)
+                    .map_err(|err| CoreError::LockUnreadable(format!("Cargo.lock: {err}")))
+                    .and_then(CargoLock::parse)
+            })
+            .transpose()
+    };
+    let (Some(before_lock), Some(after_lock)) = (parse(before)?, parse(after)?) else {
+        return Ok(LockComparison::default());
+    };
+    let manifests = |images: &FileImages| -> BTreeMap<Utf8PathBuf, toml_edit::DocumentMut> {
+        images
+            .iter()
+            .filter(|(path, _)| path.file_name() == Some("Cargo.toml"))
+            .filter_map(|(path, contents)| {
+                let text = std::str::from_utf8(contents.as_deref()?).ok()?;
+                Some((path.clone(), text.parse().ok()?))
+            })
+            .collect()
+    };
+    let (before_manifests, after_manifests) = (manifests(before), manifests(after));
+    Ok(moves::compare(
+        &moves::LockState {
+            lock: &before_lock,
+            manifests: &before_manifests,
+        },
+        &moves::LockState {
+            lock: &after_lock,
+            manifests: &after_manifests,
+        },
+        generated,
+    ))
 }
 
-/// Every registry version `lock` holds, labeled with the registry its source resolves to, as the
-/// collateral rows label it.
-fn registry_pins(lock: &CargoLock) -> HashSet<(PackageId, Version)> {
-    lock.package
+/// The authored members whose declarations `moved` moved, each once.
+fn moved_members(moved: &LockMove) -> Vec<MemberRef> {
+    let mut members: Vec<MemberRef> = Vec::new();
+    for member in moved
+        .bindings
         .iter()
-        .filter(|package| package.is_registry())
-        .filter_map(|package| {
-            let registry = cooldown_core::redact::source_label(package.source.as_deref()?);
-            let id = PackageId::new(CARGO_ID, package.name.clone(), Some(registry));
-            Some((id, Version::new(package.version.clone()?)))
-        })
+        .filter_map(|binding| binding.member.as_ref())
+    {
+        if !members.contains(member) {
+            members.push(member.clone());
+        }
+    }
+    members
+}
+
+/// The images of `files`, by project-relative path.
+fn file_images(files: &[ProjectMutationFile]) -> FileImages {
+    files
+        .iter()
+        .map(|file| (file.path().to_owned(), file.contents().map(<[u8]>::to_vec)))
         .collect()
+}
+
+/// Adds every whole move the apply proved, from the files `before` it to the files `after` it,
+/// that the applied rows do not already state, as collateral applied rows.
+///
+/// Each move is proven by requirements both images identify ([`moves::compare`]), a member's
+/// declarations read from the manifests both captured.
+/// Only a move that took every requirement of its source version with it is added: a partial
+/// move would read as a candidate's whole landing.
+/// A planned candidate the resolve held still has the real move of its copy added beside its
+/// held row.
+///
+/// # Errors
+///
+/// Returns [`CoreError::LockUnreadable`] when either image of the lock does not parse.
+fn add_collateral_changes(
+    before: &FileImages,
+    after: &FileImages,
+    generated: &GeneratedMembers,
+    report: &mut ApplyReport,
+) -> Result<()> {
+    let comparison = compare_images(before, after, generated)?;
+    // A planned change may name crates.io by no registry at all.
+    let registry =
+        |package: &PackageId| package.registry.as_deref().unwrap_or(CRATES_IO).to_owned();
+    let stated = |package: &PackageId, from: &Version, to: &Version| {
+        report.applied.iter().any(|change| {
+            change.package.name == package.name
+                && registry(&change.package) == registry(package)
+                && change.from == *from
+                && change.to == *to
+        })
+    };
+    let collateral: Vec<Change> = comparison
+        .moves
+        .into_iter()
+        .filter(|moved| moved.whole && !stated(&moved.package, &moved.from, &moved.to))
+        .map(|moved| Change {
+            direct: moved.direct(),
+            members: moved_members(&moved),
+            package: moved.package,
+            from: moved.from,
+            to: moved.to,
+            kind: moved.kind,
+            downgrade: moved.downgrade,
+        })
+        .collect();
+    tracing::debug!(collateral = collateral.len(), "cargo apply collateral diff");
+    report.applied.extend(collateral);
+    Ok(())
 }
 
 fn read_lock(project: &Project) -> Result<CargoLock> {
@@ -5712,49 +5641,47 @@ impl ToolWrite for CargoTool {
         self.cargo.build(&project.root).await
     }
 
-    async fn refresh_lock(&self, project: &Project) -> Result<Option<LockVerifyReport>> {
+    async fn refresh_lock(
+        &self,
+        project: &Project,
+        state: Option<&mut ProjectMutationState>,
+    ) -> Result<Option<LockVerifyReport>> {
         // The same preconditions as every other read of the lock: a custom lockfile name is not
         // ours to rewrite, and pending edge-normalization state must be settled first.
         crate::staging::reject_custom_lockfile(&project.root)?;
         edges::enforce::ensure_no_pending(project)?;
-        self.cargo.refresh_lock(&project.root).await.map(Some)
+        let refresh = self.cargo.refresh_lock(&project.root);
+        ProjectMutationState::run_tracked(state, &[Utf8Path::new("Cargo.lock")], refresh)
+            .await
+            .map(Some)
     }
 
     fn supports_lock_refresh(&self) -> bool {
         true
     }
 
-    async fn refresh_snapshot(&self, project: &Project) -> Result<Option<Vec<u8>>> {
-        crate::staging::reject_custom_lockfile(&project.root)?;
-        edges::enforce::ensure_no_pending(project)?;
-        Ok(Some(std::fs::read(project.root.join("Cargo.lock"))?))
+    fn lock_reporting(&self) -> LockReporting {
+        LockReporting::Paired { lock: "Cargo.lock" }
     }
 
-    async fn moves_since(&self, project: &Project, snapshot: &[u8]) -> Result<Option<LockMoves>> {
-        let text = std::str::from_utf8(snapshot).map_err(|err| {
-            CoreError::LockUnreadable(format!("Cargo.lock before refresh: {err}"))
-        })?;
-        let before = CargoLock::parse(text)?;
-        let after = read_lock(project)?;
-        let declared = DeclaredSides::of(Some(&before), &after, &project.generated_members);
-        let moved = collateral_changes(
-            &before.locked_versions_by_source(),
-            &after.locked_versions_by_source(),
-            &[],
-            &declared,
-        );
-        Ok(Some(LockMoves {
-            moved,
-            before: registry_pins(&before),
-            after: registry_pins(&after),
-        }))
+    fn compare_lock(
+        &self,
+        project: &Project,
+        before: &FileImages,
+        after: &FileImages,
+    ) -> Result<LockComparison> {
+        compare_images(before, after, &project.generated_members)
     }
 
     /// Releases the locked nodes Cargo's version-selection conflict names, round by round, until
     /// the lock resolves: `cargo update --workspace` keeps every node the manifests still admit
     /// on its own, so a raised floor that a locked dependent's requirement also binds (handlebars
     /// holding pest 2.9.2 against a path crate's new `pest = "2.9.3"`) never resolves through it.
-    async fn refresh_conflicted_lock(&self, project: &Project) -> Result<Option<LockVerifyReport>> {
+    async fn refresh_conflicted_lock(
+        &self,
+        project: &Project,
+        mut state: Option<&mut ProjectMutationState>,
+    ) -> Result<Option<LockVerifyReport>> {
         crate::staging::reject_custom_lockfile(&project.root)?;
         edges::enforce::ensure_no_pending(project)?;
         let Err(mut error) = self
@@ -5772,7 +5699,14 @@ impl ToolWrite for CargoTool {
                 break;
             }
             released.append(&mut blockers);
-            match self.cargo.update_unlocking(&project.root, &released).await {
+            let update = self.cargo.update_unlocking(&project.root, &released);
+            let updated = ProjectMutationState::run_tracked(
+                state.as_deref_mut(),
+                &[Utf8Path::new("Cargo.lock")],
+                update,
+            )
+            .await;
+            match updated {
                 Ok(()) => {
                     let nodes: Vec<String> = released
                         .iter()
@@ -5887,6 +5821,7 @@ impl ToolWrite for CargoTool {
         Ok(EdgeNormalizationReport {
             rebinds: result.rebinds,
             warnings: Vec::new(),
+            retained: Some(owned),
         })
     }
 }
@@ -7103,56 +7038,6 @@ mod tests {
     }
 
     #[test]
-    fn locked_versions_by_source_skips_non_registry_and_keys_per_major() {
-        let lock = CargoLock::parse(indoc! {r#"
-            version = 4
-
-            [[package]]
-            name = "demo"
-            version = "0.1.0"
-
-            [[package]]
-            name = "serde"
-            version = "1.0.197"
-            source = "registry+https://github.com/rust-lang/crates.io-index"
-
-            [[package]]
-            name = "serde"
-            version = "1.0.99"
-            source = "registry+https://github.com/rust-lang/crates.io-index"
-
-            [[package]]
-            name = "serde"
-            version = "0.9.15"
-            source = "registry+https://github.com/rust-lang/crates.io-index"
-
-            [[package]]
-            name = "local-git"
-            version = "2.0.0"
-            source = "git+https://example.com/x#abc"
-        "#})
-        .expect("lock parses");
-        let slots = lock.locked_versions_by_source();
-        // The path/workspace member `demo` and the git source are excluded; the two serde majors are
-        // distinct slots, and semantic ordering chooses 1.0.197 over lexically-greater 1.0.99.
-        let crates_io = "registry+https://github.com/rust-lang/crates.io-index";
-        assert_eq!(
-            slots
-                .get(&(crates_io.into(), "serde".into(), "1".into()))
-                .map(String::as_str),
-            Some("1.0.197")
-        );
-        assert_eq!(
-            slots
-                .get(&(crates_io.into(), "serde".into(), "0.9".into()))
-                .map(String::as_str),
-            Some("0.9.15")
-        );
-        assert!(!slots.keys().any(|(_, name, _)| name == "demo"));
-        assert!(!slots.keys().any(|(_, name, _)| name == "local-git"));
-    }
-
-    #[test]
     fn reached_requires_the_exact_target_in_its_major_slot() {
         let after =
             lock_with(&[("serde", "1.0.200"), ("syn", "2.0.50")]).crates_io_locked_versions();
@@ -7388,184 +7273,6 @@ mod tests {
 
         assert!(!reached_after(&after, Some(&stale), &change));
         assert!(reached_after(&after, Some(&verified), &change));
-    }
-
-    #[test]
-    fn collateral_change_surfaces_a_forced_non_candidate_downgrade() {
-        // Raising `a` forces the shared transitive `shared` from 1.1.0 down to 1.0.0 as a consistency
-        // move. No applied row reports `shared`, so the diff must surface it as its own collateral
-        // row — the silent drift the earlier per-precise-pin design allowed.
-        let before = lock_with(&[("a", "1.0.0"), ("shared", "1.1.0")]).locked_versions_by_source();
-        let after = lock_with(&[("a", "2.0.0"), ("shared", "1.0.0")]).locked_versions_by_source();
-        let applied = [change("a", "1.0.0", "2.0.0", false)];
-        let collateral = collateral_changes(&before, &after, &applied, &DeclaredSides::default());
-        assert_eq!(collateral.len(), 1);
-        let shared = &collateral[0];
-        assert_eq!(shared.package.name, "shared");
-        assert_eq!(shared.from.as_str(), "1.1.0");
-        assert_eq!(shared.to.as_str(), "1.0.0");
-        assert!(
-            shared.downgrade,
-            "a forced regression is reported as a downgrade"
-        );
-    }
-
-    #[test]
-    fn collateral_change_pairs_a_cross_line_companion_float() {
-        // The luup5 cranelift case: pinning wasmtime 46 → 47 drags its unplanned cranelift
-        // companion from the 0.133 line onto 0.134. Same-line pairing can never see this move —
-        // 0.x minors are distinct lines — so it was silently absent from the report, and the later
-        // reconcile leg (0.134.3 → 0.134.2) had no first leg to collapse against.
-        let before = lock_with(&[("wasmtime", "46.0.1"), ("cranelift-codegen", "0.133.1")])
-            .locked_versions_by_source();
-        let after = lock_with(&[("wasmtime", "47.0.2"), ("cranelift-codegen", "0.134.3")])
-            .locked_versions_by_source();
-        let applied = [change("wasmtime", "46.0.1", "47.0.2", false)];
-        let collateral = collateral_changes(&before, &after, &applied, &DeclaredSides::default());
-        assert_eq!(collateral.len(), 1);
-        assert_eq!(collateral[0].package.name, "cranelift-codegen");
-        assert_eq!(collateral[0].from.as_str(), "0.133.1");
-        assert_eq!(collateral[0].to.as_str(), "0.134.3");
-        assert!(!collateral[0].downgrade);
-    }
-
-    #[test]
-    fn collateral_change_zips_coexisting_lines_by_rank() {
-        // Two coexisting wasmparser lines each advance one step in the same re-lock; rank order
-        // pairs each old line with its successor instead of cross-wiring them.
-        let before = lock_with(&[("wasmparser", "0.251.0"), ("wasmparser", "0.253.0")])
-            .locked_versions_by_source();
-        let after = lock_with(&[("wasmparser", "0.252.0"), ("wasmparser", "0.254.0")])
-            .locked_versions_by_source();
-        let collateral = collateral_changes(&before, &after, &[], &DeclaredSides::default());
-        let moves: Vec<(&str, &str)> = collateral
-            .iter()
-            .map(|change| (change.from.as_str(), change.to.as_str()))
-            .collect();
-        assert_eq!(moves, [("0.251.0", "0.252.0"), ("0.253.0", "0.254.0")]);
-    }
-
-    #[test]
-    fn collateral_change_falls_back_to_same_line_pairing_when_a_line_appears() {
-        // `dep` forks a new major (2.0.0 appears) while its 1.x line also patches: unequal residual
-        // counts make rank pairing ambiguous, so only the same-line 1.x move is reported.
-        let before = lock_with(&[("dep", "1.0.0")]).locked_versions_by_source();
-        let after = lock_with(&[("dep", "1.0.1"), ("dep", "2.0.0")]).locked_versions_by_source();
-        let collateral = collateral_changes(&before, &after, &[], &DeclaredSides::default());
-        let moves: Vec<(&str, &str)> = collateral
-            .iter()
-            .map(|change| (change.from.as_str(), change.to.as_str()))
-            .collect();
-        assert_eq!(moves, [("1.0.0", "1.0.1")]);
-    }
-
-    #[test]
-    fn collateral_change_excludes_applied_and_unchanged_packages() {
-        // `a`'s move is already told by its applied row (no duplicate), `b` is unchanged (no row),
-        // `c` is an unplanned forward move (a real collateral change). Only `c` is surfaced.
-        let before = lock_with(&[("a", "2.0.0"), ("b", "2.0.0"), ("c", "1.0.0")])
-            .locked_versions_by_source();
-        let after = lock_with(&[("a", "1.0.0"), ("b", "2.0.0"), ("c", "1.5.0")])
-            .locked_versions_by_source();
-        let applied = [change("a", "2.0.0", "1.0.0", true)];
-        let collateral = collateral_changes(&before, &after, &applied, &DeclaredSides::default());
-        assert_eq!(collateral.len(), 1);
-        assert_eq!(collateral[0].package.name, "c");
-        assert!(!collateral[0].downgrade);
-    }
-
-    #[test]
-    fn collateral_change_keeps_registries_apart() {
-        // A crates.io crate and an alternate-registry crate share a name and major line. Slots are
-        // compared per source, so the alternate registry's move neither pairs against the
-        // crates.io baseline (which would fabricate endpoints) nor gets labeled crates.io.
-        let crates_io = "registry+https://github.com/rust-lang/crates.io-index";
-        let alt = "registry+sparse+https://registry.example.com/index/";
-        let before = lock_with_sources(&[("dep", "1.0.0", crates_io), ("dep", "1.2.0", alt)])
-            .locked_versions_by_source();
-        let after = lock_with_sources(&[("dep", "1.0.0", crates_io), ("dep", "1.3.0", alt)])
-            .locked_versions_by_source();
-        let collateral = collateral_changes(&before, &after, &[], &DeclaredSides::default());
-        assert_eq!(collateral.len(), 1);
-        assert_eq!(collateral[0].from.as_str(), "1.2.0");
-        assert_eq!(collateral[0].to.as_str(), "1.3.0");
-        assert_eq!(
-            collateral[0].package.registry.as_deref(),
-            Some("registry:registry.example.com"),
-            "the row names its own registry, not crates.io"
-        );
-    }
-
-    /// A collateral row is direct exactly when an authored package declares the node it leaves or
-    /// reaches, matched by exact identity rather than by name.
-    #[test]
-    fn collateral_change_is_direct_for_a_declared_node() -> eyre::Result<()> {
-        let lock = |declared: &str, syn_one: &str, syn_two: &str| {
-            CargoLock::parse(&formatdoc! {r#"
-                version = 4
-
-                [[package]]
-                name = "app"
-                version = "0.1.0"
-                dependencies = ["syn {declared}"]
-
-                [[package]]
-                name = "syn"
-                version = "{syn_one}"
-                source = "registry+https://github.com/rust-lang/crates.io-index"
-
-                [[package]]
-                name = "syn"
-                version = "{syn_two}"
-                source = "registry+https://github.com/rust-lang/crates.io-index"
-            "#})
-        };
-        let before = lock("1.0.100", "1.0.100", "2.0.50")?;
-        let after = lock("1.0.109", "1.0.109", "2.0.60")?;
-        let generated = cooldown_core::GeneratedMembers::undeclared();
-        let declared = DeclaredSides {
-            before: before.declared_endpoints(&generated),
-            after: after.declared_endpoints(&generated),
-        };
-
-        let collateral = collateral_changes(
-            &before.locked_versions_by_source(),
-            &after.locked_versions_by_source(),
-            &[],
-            &declared,
-        );
-
-        assert_eq!(
-            collateral,
-            [
-                collateral_change(CRATES_IO, "syn", "1.0.100", "1.0.109", true),
-                collateral_change(CRATES_IO, "syn", "2.0.50", "2.0.60", false),
-            ]
-        );
-        Ok(())
-    }
-
-    #[test]
-    fn collateral_changes_surface_a_held_candidates_real_movement() {
-        // A held planned candidate has no applied row, yet a sibling pin still floated it off its
-        // baseline. That net move must surface as a collateral row beside the held skip instead of
-        // being silently dropped behind the planned name.
-        let before = lock_with(&[("referencing", "0.46.5")]).locked_versions_by_source();
-        let after = lock_with(&[("referencing", "0.46.10")]).locked_versions_by_source();
-        let collateral = collateral_changes(&before, &after, &[], &DeclaredSides::default());
-        assert_eq!(collateral.len(), 1);
-        assert_eq!(collateral[0].package.name, "referencing");
-        assert_eq!(collateral[0].from.as_str(), "0.46.5");
-        assert_eq!(collateral[0].to.as_str(), "0.46.10");
-
-        // Once the candidate reaches its target, its applied row already tells the move: no
-        // duplicate collateral row.
-        let landed = lock_with(&[("referencing", "0.46.10")]).locked_versions_by_source();
-        let applied = [change("referencing", "0.46.5", "0.46.10", false)];
-        assert_eq!(
-            collateral_changes(&before, &landed, &applied, &DeclaredSides::default()),
-            []
-        );
     }
 
     /// The `cargo metadata` of a workspace whose member `app` declares `gpui-pre` (renamed `gpui`)
@@ -7958,37 +7665,37 @@ mod tests {
         Ok(())
     }
 
-    /// The moves since a refresh's snapshot read the stale lock it started from, pair a crate's
-    /// move across a major, and give a crate that joined or left the lock no move.
-    #[tokio::test]
-    async fn moves_since_a_snapshot_pair_a_moved_crate_and_skip_added_and_dropped_ones()
-    -> eyre::Result<()> {
+    /// Two images of a lock with the root manifest beside each pair a declaration's move across
+    /// a major and name the moved crate as a crates.io row names it; a crate that joined or left
+    /// the lock moves nothing, and neither does an absent lock.
+    #[test]
+    fn compare_lock_pairs_a_declared_crate_and_skips_added_and_dropped_ones() -> eyre::Result<()> {
         let cache = tempfile::tempdir()?;
         let tool = CargoTool::from_http(SharedHttp::new(
             cache.path(),
             cooldown_registry::HttpOptions::default(),
         )?);
-        let dir = tempfile::tempdir()?;
-        let root = Utf8PathBuf::from_path_buf(dir.path().to_owned())
-            .map_err(|path| eyre::eyre!("temporary path is not UTF-8: {}", path.display()))?;
-        std::fs::write(root.join("Cargo.toml"), "[workspace]\n")?;
-        let lock = |packages: &str| {
+        let project = Project {
+            manifest: Utf8PathBuf::from("/workspace/Cargo.toml"),
+            root: Utf8PathBuf::from("/workspace"),
+            kind: CARGO_ID,
+            exclude_newer: None,
+            exclude_newer_package: std::collections::BTreeMap::new(),
+            generated_members: cooldown_core::GeneratedMembers::undeclared(),
+        };
+        let lock = |member: &str, packages: &str| {
             formatdoc! {r#"
                 version = 4
 
                 [[package]]
                 name = "member"
                 version = "0.1.0"
-
-                [[package]]
-                name = "forked"
-                version = "0.2.0"
-                source = "git+https://example.com/forked#0123456789abcdef"
+                dependencies = [{member}]
                 {packages}"#}
         };
-        std::fs::write(
-            root.join("Cargo.lock"),
-            lock(indoc::indoc! {r#"
+        let before = lock(
+            r#""foo", "itoa""#,
+            indoc::indoc! {r#"
 
                 [[package]]
                 name = "foo"
@@ -7999,25 +7706,12 @@ mod tests {
                 name = "itoa"
                 version = "0.4.8"
                 source = "registry+https://github.com/rust-lang/crates.io-index"
-            "#}),
-        )?;
-        let project = Project {
-            manifest: root.join("Cargo.toml"),
-            root: root.clone(),
-            kind: CARGO_ID,
-            exclude_newer: None,
-            exclude_newer_package: std::collections::BTreeMap::new(),
-            generated_members: cooldown_core::GeneratedMembers::undeclared(),
-        };
-        let snapshot = tool
-            .refresh_snapshot(&project)
-            .await?
-            .ok_or_else(|| eyre::eyre!("cargo reads the lock before a refresh"))?;
-
+            "#},
+        );
         // The run moves `itoa` onto its next major, drops `foo` and adds `ryu`.
-        std::fs::write(
-            root.join("Cargo.lock"),
-            lock(indoc::indoc! {r#"
+        let after = lock(
+            r#""itoa", "ryu""#,
+            indoc::indoc! {r#"
 
                 [[package]]
                 name = "itoa"
@@ -8028,36 +7722,58 @@ mod tests {
                 name = "ryu"
                 version = "1.0.20"
                 source = "registry+https://github.com/rust-lang/crates.io-index"
-            "#}),
-        )?;
-        let moves = tool
-            .moves_since(&project, &snapshot)
-            .await?
-            .ok_or_else(|| eyre::eyre!("cargo reports the moves since a snapshot"))?;
+            "#},
+        );
+        let manifest = |itoa: &str, other: &str| {
+            formatdoc! {r#"
+                [package]
+                name = "member"
+                version = "0.1.0"
 
-        // Only the moved registry crate has a move, named as a crates.io row names it.
-        let shown: Vec<String> = moves
-            .moved
-            .iter()
-            .map(|change| {
-                let registry = change.package.registry.as_deref().unwrap_or_default();
-                let name = &change.package.name;
-                format!("{registry}/{name} {} → {}", change.from, change.to)
-            })
-            .collect();
-        assert_eq!(shown, ["crates.io/itoa 0.4.8 → 1.0.15"]);
-        // Each lock's registry versions, named the same way; the git and path packages are none.
-        let pins = |versions: &[(&str, &str)]| -> HashSet<(PackageId, Version)> {
-            versions
-                .iter()
-                .map(|&(name, version)| {
-                    let package = PackageId::new(CARGO_ID, name, Some(CRATES_IO.to_string()));
-                    (package, Version::new(version))
-                })
-                .collect()
+                [dependencies]
+                itoa = "{itoa}"
+                {other}
+            "#}
         };
-        assert_eq!(moves.before, pins(&[("foo", "1.0.0"), ("itoa", "0.4.8")]));
-        assert_eq!(moves.after, pins(&[("itoa", "1.0.15"), ("ryu", "1.0.20")]));
+        let image = |lock: &str, manifest: &str| {
+            FileImages::from([
+                (
+                    Utf8PathBuf::from("Cargo.lock"),
+                    Some(lock.as_bytes().to_vec()),
+                ),
+                (
+                    Utf8PathBuf::from("Cargo.toml"),
+                    Some(manifest.as_bytes().to_vec()),
+                ),
+            ])
+        };
+        let before = image(&before, &manifest("0.4", r#"foo = "1""#));
+        let after = image(&after, &manifest("1", r#"ryu = "1""#));
+        let absent = FileImages::from([(Utf8PathBuf::from("Cargo.lock"), None)]);
+
+        let compared = tool.compare_lock(&project, &before, &after)?;
+
+        let [moved] = compared.moves.as_slice() else {
+            eyre::bail!("one move expected: {compared:?}");
+        };
+        assert_eq!(moved.package.name, "itoa");
+        assert_eq!(moved.package.registry.as_deref(), Some("crates.io"));
+        assert_eq!(
+            (moved.from.as_str(), moved.to.as_str()),
+            ("0.4.8", "1.0.15")
+        );
+        assert_eq!(moved.kind, UpdateKind::Major);
+        assert!(moved.direct() && !moved.downgrade && moved.whole);
+        assert!(!compared.unpaired);
+        // A lock that was absent at either end has no requirement to continue.
+        assert_eq!(
+            tool.compare_lock(&project, &absent, &after)?,
+            LockComparison::default()
+        );
+        assert_eq!(
+            tool.compare_lock(&project, &before, &absent)?,
+            LockComparison::default()
+        );
         Ok(())
     }
 

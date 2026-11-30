@@ -4,21 +4,28 @@
 //! root's `[workspace.dependencies]` stales a cargo-fuzz crate that path-depends on a member.
 //!
 //! The refresh-reporting scenarios give the locks more packages through a [`LockScript`].
+//! Each project's lock is a JSON map from package name to version in its `lock` file, which the
+//! fake writes through the run's checked state and pairs by name, as a writer that pairs its lock
+//! does.
 
 use async_trait::async_trait;
-use camino::Utf8PathBuf;
+use camino::{Utf8Path, Utf8PathBuf};
 use color_eyre::eyre;
 use cooldown::app::{AdapterSet, Baseline, Exit, ProjectCtx, RunOpts, Workspace};
 use cooldown_core::config::builtin_default_layer;
 use cooldown_core::{
-    Capabilities, Change, CoreError, DepScope, Dependency, Diagnostic, LockMoves, LockStatus,
-    LockVerifyReport, MajorKey, NativePolicyLayer, PackageId, PolicyStack, Project, ProjectMarker,
-    Release, ReleaseOrder, ReleaseQuality, ToolId, ToolRead, ToolWrite, UpdateKind, Version,
+    Capabilities, CoreError, DepScope, Dependency, Diagnostic, LockBinding, LockComparison,
+    LockMove, LockReporting, LockStatus, LockVerifyReport, MajorKey, MemberRef, NativePolicyLayer,
+    PackageId, PolicyStack, Project, ProjectMarker, ProjectMutationState, Release, ReleaseOrder,
+    ReleaseQuality, RequirementId, ToolId, ToolRead, ToolWrite, UpdateKind, Version,
 };
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::sync::{Arc, Mutex};
 
 const FAKE: ToolId = ToolId("fake");
+
+/// Each project's lock file, relative to its root.
+const LOCK: &str = "lock";
 
 /// How one project's work stales another project's lock.
 enum Staling {
@@ -74,8 +81,8 @@ struct Removal {
 struct StalingFake {
     staling: Staling,
     script: LockScript,
-    /// Each project's locked versions by package name, keyed by project root.
-    locks: Mutex<HashMap<Utf8PathBuf, BTreeMap<String, String>>>,
+    /// Every project's root.
+    roots: Vec<Utf8PathBuf>,
     /// The roots whose lock is stale.
     stale: Mutex<HashSet<Utf8PathBuf>>,
     /// The roots whose lock was refreshed, in order.
@@ -88,30 +95,87 @@ struct StalingFake {
 
 impl StalingFake {
     fn stale_all_but(&self, root: &Utf8PathBuf) -> eyre::Result<()> {
-        let locks = self.locks.lock().map_err(|_| eyre::eyre!("poisoned"))?;
         let mut stale = self.stale.lock().map_err(|_| eyre::eyre!("poisoned"))?;
-        stale.extend(locks.keys().filter(|other| *other != root).cloned());
+        stale.extend(self.roots.iter().filter(|other| *other != root).cloned());
         Ok(())
     }
 
-    fn lock_of(&self, root: &Utf8PathBuf) -> cooldown_core::Result<BTreeMap<String, String>> {
-        Ok(self
-            .locks
-            .lock()
-            .map_err(|_| poisoned())?
-            .get(root)
-            .cloned()
-            .unwrap_or_default())
-    }
-
-    fn write_pins(&self, root: &Utf8PathBuf, pins: &[Pin]) -> cooldown_core::Result<()> {
-        let mut locks = self.locks.lock().map_err(|_| poisoned())?;
-        let lock = locks.entry(root.clone()).or_default();
-        for Pin { name, version } in pins {
-            lock.insert((*name).to_owned(), (*version).to_owned());
+    /// Applies `mutation`'s plan to its project's lock through `state`'s checked write, and
+    /// stales or breaks another project's lock as the staling says.
+    fn apply_to(
+        &self,
+        mutation: &cooldown_core::PreparedMutation,
+        state: &mut ProjectMutationState,
+    ) -> cooldown_core::Result<cooldown_core::ApplyReport> {
+        let (project, plan, _) = mutation.parts_for(self)?;
+        let mut lock = lock_of(&project.root)?;
+        let mut report = cooldown_core::ApplyReport::default();
+        for change in &plan.changes {
+            lock.insert(change.package.name.clone(), change.to.as_str().to_owned());
+            report.applied.push(change.clone());
+            for Removal { landing, dropped } in self.script.removals {
+                if change.package.name == landing.name && change.to.as_str() == landing.version {
+                    lock.remove(*dropped);
+                }
+            }
         }
-        Ok(())
+        state.write_owned(Utf8Path::new(LOCK), &lock_bytes(&lock)?)?;
+        if let Staling::OnApply { applied_in, stales } = &self.staling
+            && *applied_in == project.root
+            && !plan.changes.is_empty()
+        {
+            self.stale
+                .lock()
+                .map_err(|_| poisoned())?
+                .insert(stales.clone());
+            write_pins(stales, self.script.staling_apply)?;
+        }
+        if let Staling::ConflictOnApply {
+            applied_in,
+            conflicts,
+            input,
+            writes_input,
+        } = &self.staling
+            && *applied_in == project.root
+            && !plan.changes.is_empty()
+        {
+            if *writes_input {
+                std::fs::write(input, "dep = \"1.1.0\"\n")?;
+            }
+            self.conflicted
+                .lock()
+                .map_err(|_| poisoned())?
+                .insert(conflicts.clone());
+        }
+        Ok(report)
     }
+}
+
+/// The versions `root`'s lock holds by package name; none where it has no lock file.
+fn lock_of(root: &Utf8Path) -> cooldown_core::Result<BTreeMap<String, String>> {
+    match std::fs::read(root.join(LOCK)) {
+        Ok(bytes) => parse_lock(&bytes),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(BTreeMap::new()),
+        Err(err) => Err(err.into()),
+    }
+}
+
+/// Writes `pins` into `root`'s lock as a native command would, outside any checked state.
+fn write_pins(root: &Utf8Path, pins: &[Pin]) -> cooldown_core::Result<()> {
+    let mut lock = lock_of(root)?;
+    for Pin { name, version } in pins {
+        lock.insert((*name).to_owned(), (*version).to_owned());
+    }
+    std::fs::write(root.join(LOCK), lock_bytes(&lock)?)?;
+    Ok(())
+}
+
+fn parse_lock(bytes: &[u8]) -> cooldown_core::Result<BTreeMap<String, String>> {
+    serde_json::from_slice(bytes).map_err(|err| CoreError::LockUnreadable(err.to_string()))
+}
+
+fn lock_bytes(lock: &BTreeMap<String, String>) -> cooldown_core::Result<Vec<u8>> {
+    serde_json::to_vec(lock).map_err(|err| CoreError::System(err.to_string()))
 }
 
 fn package(name: &str) -> PackageId {
@@ -149,8 +213,7 @@ impl ToolRead for StalingFake {
         if matches!(self.staling, Staling::EveryRead) {
             self.stale_all_but(&project.root).map_err(|_| poisoned())?;
         }
-        Ok(self
-            .lock_of(&project.root)?
+        Ok(lock_of(&project.root)?
             .into_iter()
             .map(|(name, current)| Dependency {
                 package: package(&name),
@@ -314,65 +377,16 @@ impl ToolWrite for StalingFake {
         project: &Project,
         _plan: &cooldown_core::Plan,
     ) -> cooldown_core::Result<cooldown_core::ProjectMutationJournal> {
-        cooldown_core::ProjectMutationJournal::capture(
-            &project.root,
-            std::iter::empty::<&camino::Utf8Path>(),
-        )
+        cooldown_core::ProjectMutationJournal::capture(&project.root, [Utf8Path::new(LOCK)])
     }
 
     async fn apply(
         &self,
         mutation: &cooldown_core::PreparedMutation,
     ) -> cooldown_core::Result<cooldown_core::ApplyReport> {
-        let (project, plan, _) = mutation.parts_for(self)?;
-        let mut report = cooldown_core::ApplyReport::default();
-        for change in &plan.changes {
-            self.locks
-                .lock()
-                .map_err(|_| poisoned())?
-                .entry(project.root.clone())
-                .or_default()
-                .insert(change.package.name.clone(), change.to.as_str().to_owned());
-            report.applied.push(change.clone());
-            for Removal { landing, dropped } in self.script.removals {
-                if change.package.name == landing.name && change.to.as_str() == landing.version {
-                    self.locks
-                        .lock()
-                        .map_err(|_| poisoned())?
-                        .entry(project.root.clone())
-                        .or_default()
-                        .remove(*dropped);
-                }
-            }
-        }
-        if let Staling::OnApply { applied_in, stales } = &self.staling
-            && *applied_in == project.root
-            && !plan.changes.is_empty()
-        {
-            self.stale
-                .lock()
-                .map_err(|_| poisoned())?
-                .insert(stales.clone());
-            self.write_pins(stales, self.script.staling_apply)?;
-        }
-        if let Staling::ConflictOnApply {
-            applied_in,
-            conflicts,
-            input,
-            writes_input,
-        } = &self.staling
-            && *applied_in == project.root
-            && !plan.changes.is_empty()
-        {
-            if *writes_input {
-                std::fs::write(input, "dep = \"1.1.0\"\n")?;
-            }
-            self.conflicted
-                .lock()
-                .map_err(|_| poisoned())?
-                .insert(conflicts.clone());
-        }
-        Ok(report)
+        let journal = mutation.journal();
+        let mut state = journal.state_for(journal)?;
+        self.apply_to(mutation, &mut state)
     }
 
     async fn apply_with_observer(
@@ -380,16 +394,24 @@ impl ToolWrite for StalingFake {
         mutation: &cooldown_core::PreparedMutation,
         _observer: &dyn cooldown_core::ApplyObserver,
     ) -> cooldown_core::Result<cooldown_core::ApplyAttempt> {
-        // The write set is empty, so the prepared state is the whole state the apply leaves.
         let journal = mutation.journal();
-        let prepared = journal.state_for(journal)?;
-        mutation.finished_attempt(self.apply(mutation).await, &prepared)
+        let mut state = journal.state_for(journal)?;
+        let report = self.apply_to(mutation, &mut state);
+        mutation.finished_attempt(report, &state)
     }
 
-    async fn build(
-        &self,
-        _project: &Project,
-    ) -> cooldown_core::Result<cooldown_core::VerifyReport> {
+    /// A project whose root holds a `build-relocks` marker gets its lock rewritten by the build,
+    /// as a build that re-resolves the project does.
+    async fn build(&self, project: &Project) -> cooldown_core::Result<cooldown_core::VerifyReport> {
+        if project.root.join("build-relocks").exists() {
+            write_pins(
+                &project.root,
+                &[Pin {
+                    name: "built",
+                    version: "1.0.0",
+                }],
+            )?;
+        }
         Ok(cooldown_core::VerifyReport {
             ok: true,
             detail: String::new(),
@@ -399,12 +421,14 @@ impl ToolWrite for StalingFake {
     async fn refresh_lock(
         &self,
         project: &Project,
+        state: Option<&mut ProjectMutationState>,
     ) -> cooldown_core::Result<Option<LockVerifyReport>> {
         self.stale
             .lock()
             .map_err(|_| poisoned())?
             .remove(&project.root);
-        self.write_pins(&project.root, self.script.refresh)?;
+        let refresh = async { write_pins(&project.root, self.script.refresh) };
+        ProjectMutationState::run_tracked(state, &[Utf8Path::new(LOCK)], refresh).await?;
         self.refreshes
             .lock()
             .map_err(|_| poisoned())?
@@ -419,50 +443,58 @@ impl ToolWrite for StalingFake {
         true
     }
 
-    async fn refresh_snapshot(&self, project: &Project) -> cooldown_core::Result<Option<Vec<u8>>> {
-        serde_json::to_vec(&self.lock_of(&project.root)?)
-            .map(Some)
-            .map_err(|err| CoreError::System(err.to_string()))
+    fn lock_reporting(&self) -> LockReporting {
+        LockReporting::Paired { lock: LOCK }
     }
 
-    async fn moves_since(
+    fn compare_lock(
         &self,
-        project: &Project,
-        snapshot: &[u8],
-    ) -> cooldown_core::Result<Option<LockMoves>> {
-        let before: BTreeMap<String, String> =
-            serde_json::from_slice(snapshot).map_err(|err| CoreError::System(err.to_string()))?;
-        let after = self.lock_of(&project.root)?;
-        let pins = |lock: &BTreeMap<String, String>| {
-            lock.iter()
-                .map(|(name, version)| (package(name), Version::new(version)))
-                .collect()
+        _project: &Project,
+        before: &cooldown_core::FileImages,
+        after: &cooldown_core::FileImages,
+    ) -> cooldown_core::Result<LockComparison> {
+        let read = |images: &cooldown_core::FileImages| {
+            images
+                .get(Utf8Path::new(LOCK))
+                .and_then(Option::as_deref)
+                .map_or_else(|| Ok(BTreeMap::new()), parse_lock)
         };
-        let moved = before
+        let (before, after) = (read(before)?, read(after)?);
+        let moves = before
             .iter()
             .filter_map(|(name, from)| {
                 let to = after.get(name).filter(|to| *to != from)?;
-                Some(Change {
+                Some(LockMove {
                     package: package(name),
                     from: Version::new(from),
                     to: Version::new(to),
                     kind: UpdateKind::Minor,
-                    downgrade: to < from,
-                    direct: true,
-                    members: Vec::new(),
+                    downgrade: false,
+                    whole: true,
+                    label_shared: false,
+                    bindings: vec![LockBinding {
+                        requirement: RequirementId {
+                            holder: "fake".to_owned(),
+                            slot: name.clone(),
+                        },
+                        member: Some(MemberRef {
+                            name: "fake".to_owned(),
+                            path: ".".to_owned(),
+                        }),
+                    }],
                 })
             })
             .collect();
-        Ok(Some(LockMoves {
-            moved,
-            before: pins(&before),
-            after: pins(&after),
-        }))
+        Ok(LockComparison {
+            moves,
+            unpaired: false,
+        })
     }
 
     async fn refresh_conflicted_lock(
         &self,
         project: &Project,
+        _state: Option<&mut ProjectMutationState>,
     ) -> cooldown_core::Result<Option<LockVerifyReport>> {
         self.conflicted
             .lock()
@@ -504,17 +536,17 @@ fn scripted_repo(
     let root = Utf8PathBuf::from_path_buf(dir.path().canonicalize()?)
         .map_err(|path| eyre::eyre!("temporary path is not UTF-8: {}", path.display()))?;
     let mut projects = Vec::new();
-    let mut locks = HashMap::new();
+    let mut project_roots = Vec::new();
     for rel in roots {
         let project_root = root.join(rel);
         std::fs::create_dir_all(&project_root)?;
         std::fs::write(project_root.join("fake.toml"), "")?;
-        std::fs::write(project_root.join("lock"), "")?;
         let mut lock = BTreeMap::from([("dep".to_owned(), "1.0.0".to_owned())]);
         for Pin { name, version } in script.start {
             lock.insert((*name).to_owned(), (*version).to_owned());
         }
-        locks.insert(project_root.clone(), lock);
+        std::fs::write(project_root.join(LOCK), lock_bytes(&lock)?)?;
+        project_roots.push(project_root.clone());
         projects.push(ProjectCtx {
             tool: FAKE,
             project: Project {
@@ -538,7 +570,7 @@ fn scripted_repo(
     let fake = Arc::new(StalingFake {
         staling: staling(&root),
         script,
-        locks: Mutex::new(locks),
+        roots: project_roots,
         stale: Mutex::new(HashSet::new()),
         refreshes: Mutex::new(Vec::new()),
         conflicted: Mutex::new(HashSet::new()),
@@ -646,7 +678,7 @@ async fn a_package_a_refresh_adds_gets_no_row() -> eyre::Result<()> {
     assert!(out.errors.is_empty(), "{:?}", out.errors);
     assert_eq!(refreshes(&repo)?, [repo.root.join("zz-fuzz")]);
     // The gate matured the addition to `2.0.0` and the upgrade moved it on to `2.2.0`.
-    let lock = repo.fake.lock_of(&repo.root.join("zz-fuzz"))?;
+    let lock = lock_of(&repo.root.join("zz-fuzz"))?;
     assert_eq!(lock.get("added").map(String::as_str), Some("2.2.0"));
     assert_eq!(
         rows_of(&out.items, "zz-fuzz"),
@@ -687,7 +719,7 @@ async fn a_package_a_refresh_moves_reports_one_row_from_the_users_version() -> e
     let out = repo.ws.upgrade(&RunOpts::default()).await;
 
     assert!(out.errors.is_empty(), "{:?}", out.errors);
-    let lock = repo.fake.lock_of(&repo.root.join("zz-fuzz"))?;
+    let lock = lock_of(&repo.root.join("zz-fuzz"))?;
     assert_eq!(lock.get("moved").map(String::as_str), Some("3.1.0"));
     assert_eq!(lock.get("climbs").map(String::as_str), Some("4.3.0"));
     assert_eq!(
@@ -740,7 +772,7 @@ async fn a_package_a_pass_drops_after_the_refresh_moved_it_gets_no_row() -> eyre
     let out = repo.ws.upgrade(&RunOpts::default()).await;
 
     assert!(out.errors.is_empty(), "{:?}", out.errors);
-    let lock = repo.fake.lock_of(&repo.root.join("zz-fuzz"))?;
+    let lock = lock_of(&repo.root.join("zz-fuzz"))?;
     assert_eq!(lock.get("foo"), None);
     assert_eq!(
         rows_of(&out.items, "zz-fuzz"),
@@ -779,6 +811,38 @@ async fn a_lock_change_before_the_refresh_is_not_reported_as_its_move() -> eyre:
     Ok(())
 }
 
+/// A lock that changed after cooldown's last write to it, here by the build, cannot be compared
+/// with the one the run started from: the project gets no rows and a warning says why, while the
+/// other project keeps its own.
+#[tokio::test]
+async fn a_lock_rewritten_after_the_last_write_reports_no_moves() -> eyre::Result<()> {
+    let repo = repo(["aa", "bb"], |_| Staling::Never)?;
+    std::fs::write(repo.root.join("bb").join("build-relocks"), "")?;
+
+    let out = repo
+        .ws
+        .upgrade(&RunOpts {
+            build: true,
+            ..RunOpts::default()
+        })
+        .await;
+
+    assert!(out.errors.is_empty(), "{:?}", out.errors);
+    assert_eq!(
+        rows_of(&out.items, "aa"),
+        BTreeSet::from(["dep 1.0.0 → 1.1.0".to_owned()])
+    );
+    assert_eq!(rows_of(&out.items, "bb"), BTreeSet::new());
+    let uncompared: Vec<(Option<&str>, Option<&str>)> = out
+        .warnings
+        .iter()
+        .filter(|warning| warning.message.contains("could not be compared"))
+        .map(|warning| (warning.project.as_deref(), warning.path.as_deref()))
+        .collect();
+    assert_eq!(uncompared, [(Some("bb"), Some(LOCK))]);
+    Ok(())
+}
+
 /// The later project stales the earlier one's lock after its turn: the run probes again once the
 /// lanes finish and runs the staled project again, leaving no lock stale behind it.
 #[tokio::test]
@@ -794,6 +858,45 @@ async fn a_lock_a_later_project_staled_is_refreshed_after_the_lanes() -> eyre::R
     assert_eq!(out.exit, Exit::Ok);
     assert_eq!(stale_lock_projects(&out.warnings), ["aa-fuzz"]);
     assert_eq!(refreshes(&repo)?, [repo.root.join("aa-fuzz")]);
+    Ok(())
+}
+
+/// A project run again after the lanes reports one row per move from the lock it started the run
+/// with, since the rerun continues from the lock the first pass left.
+/// The first pass moves `moved` 3.0.0 → 3.1.0, the rerun's refresh takes it to the too-fresh
+/// 3.2.0 and its gate back to 3.1.0: one row from the user's 3.0.0, beside `dep`'s.
+#[tokio::test]
+async fn a_rerun_continues_the_first_pass_moves() -> eyre::Result<()> {
+    let repo = scripted_repo(
+        ["aa-fuzz", "ws"],
+        |root| Staling::OnApply {
+            applied_in: root.join("ws"),
+            stales: root.join("aa-fuzz"),
+        },
+        LockScript {
+            start: &[Pin {
+                name: "moved",
+                version: "3.0.0",
+            }],
+            refresh: &[Pin {
+                name: "moved",
+                version: "3.2.0",
+            }],
+            ..LockScript::default()
+        },
+    )?;
+
+    let out = repo.ws.upgrade(&RunOpts::default()).await;
+
+    assert!(out.errors.is_empty(), "{:?}", out.errors);
+    assert_eq!(refreshes(&repo)?, [repo.root.join("aa-fuzz")]);
+    assert_eq!(
+        rows_of(&out.items, "aa-fuzz"),
+        BTreeSet::from([
+            "dep 1.0.0 → 1.1.0".to_owned(),
+            "moved 3.0.0 → 3.1.0".to_owned(),
+        ])
+    );
     Ok(())
 }
 

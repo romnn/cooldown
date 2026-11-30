@@ -40,13 +40,14 @@ use cooldown_adapter_util::{
 };
 use cooldown_core::{
     ApplyAttempt, ApplyObserver, ApplyReport, CandidateScope, Capabilities, Change, CoreError,
-    Declaration, DepScope, Dependency, Diagnostic, DiagnosticKind, FetchContext, LockMoves,
-    LockStatus, LockVerifyReport, MemberRef, MutationBaseline, NativeAdmissionQuery,
-    NativeAssessment, NativeGateQuery, NativeGateRefusal, NativePolicyLayer, PackageId, Plan,
-    PreparedMutation, Project, ProjectMarker, ProjectMutationJournal, ProjectMutationState,
-    RawRelease, Release, ReleaseFetcher, ReleaseOrder, ReleaseQuality, ResolvedPolicy, Result,
-    RewriteMode, SingleCopyPolicy, SkipReason, Skipped, SyncReport, SyncScope, TargetFallback,
-    ToolId, ToolRead, ToolWrite, UpdateKind, VerifyReport, Version, redact,
+    Declaration, DepScope, Dependency, Diagnostic, DiagnosticKind, FetchContext, FileImages,
+    LockComparison, LockReporting, LockStatus, LockVerifyReport, MemberRef, MutationBaseline,
+    NativeAdmissionQuery, NativeAssessment, NativeGateQuery, NativeGateRefusal, NativePolicyLayer,
+    PackageId, Plan, PreparedMutation, Project, ProjectMarker, ProjectMutationJournal,
+    ProjectMutationState, RawRelease, Release, ReleaseFetcher, ReleaseOrder, ReleaseQuality,
+    ResolvedPolicy, Result, RewriteMode, SingleCopyPolicy, SkipReason, Skipped, SyncReport,
+    SyncScope, TargetFallback, ToolId, ToolRead, ToolWrite, UpdateKind, VerifyReport, Version,
+    redact,
 };
 use cooldown_registry::SharedHttp;
 use serde::de::DeserializeOwned;
@@ -56,7 +57,7 @@ use std::marker::PhantomData;
 mod copies;
 mod edges;
 
-use copies::{CopyLanding, CopyLedger, CopyMove, UnpairedRequirement};
+use copies::{CopyLanding, CopyLedger, UnpairedRequirement};
 use edges::CopyEdges;
 
 struct WholeGraphInputs {
@@ -106,17 +107,6 @@ fn landing_versions<L: NodeLock>(content: &str) -> Result<HashMap<String, String
     Ok(newest_versions(L::parse(content)?.into_iter().filter(
         |NameVersion { name, version, .. }| !alias_only_versions.contains(name, version),
     )))
-}
-
-/// Every version `content` locks, spelled as the graph read spells a package and version.
-fn lock_pins<L: NodeLock>(content: &str) -> Result<HashSet<(PackageId, Version)>> {
-    Ok(L::parse(content)?
-        .into_iter()
-        .map(|NameVersion { name, version, .. }| {
-            let package = PackageId::new(L::ID, name, Some(NPM.to_string()));
-            (package, Version::new(version))
-        })
-        .collect())
 }
 
 /// The newest version of each name among `entries`.
@@ -2814,12 +2804,6 @@ impl<L: NodeLock> NpmTool<L> {
             return Ok(report);
         }
         let plan = &plan;
-        // An absent pre-apply lock diffs from an empty baseline; a present but unparsable one is
-        // a real error, never an empty graph.
-        let before = before_content
-            .map(locked_versions::<L>)
-            .transpose()?
-            .unwrap_or_default();
         let advance = transitive_advance_verdicts::<L>(plan, before_content, &excluded)?;
 
         // pnpm's `minimumReleaseAge` is a *rolling* age, so the cutoff is realized against the
@@ -2920,7 +2904,13 @@ impl<L: NodeLock> NpmTool<L> {
 
         report.skipped.extend(rejections);
 
-        settle_copies::<L>(&mut report, &ledger, unresolved, &before, &after);
+        settle_copies::<L>(
+            &mut report,
+            &ledger,
+            unresolved,
+            before_content,
+            &after_content,
+        )?;
         Ok(report)
     }
 
@@ -4332,15 +4322,19 @@ fn settled_verdict<L: NodeLock>(
 /// holds, adds the collateral rows and the unpaired-move warnings, and keeps each held or withheld
 /// change's own move from reading as its landing ([`hold_wins`], [`withhold_partial_moves`]).
 ///
-/// `before` and `after` are the locks' newest copies per name ([`locked_versions`]), the evidence
-/// for a name no edge records.
+/// `before` and `after` are the lock texts the resolve started from (`None` without one) and
+/// settled on.
+///
+/// # Errors
+///
+/// Returns the lock parse error of either side.
 fn settle_copies<L: NodeLock>(
     report: &mut ApplyReport,
     ledger: &CopyLedger,
     unresolved: Unresolved<'_>,
-    before: &HashMap<String, String>,
-    after: &HashMap<String, String>,
-) {
+    before: Option<&str>,
+    after: &str,
+) -> Result<()> {
     let Unresolved {
         held: advance_held,
         withheld,
@@ -4357,17 +4351,17 @@ fn settle_copies<L: NodeLock>(
         }
     }
 
-    // The hard requirement is that no net version change to any package may be omitted.
-    // Every edge move the applied rows above do not already state is surfaced as its own
+    // Every whole edge move the applied rows above do not already state is surfaced as its own
     // collateral applied row — including a *held* candidate's copy the resolve still moved (whose
     // skip row alone would hide that real move), and a copy that is not the name's newest.
-    let collateral = copy_collateral::<L>(ledger, before, after, &report.applied);
+    let collateral = copy_collateral::<L>(before, after, &report.applied)?;
     report.applied.extend(collateral);
     report
         .warnings
         .extend(ledger.unpaired().iter().map(unpaired_move_warning));
     withhold_partial_moves(report, ledger, withheld);
     hold_wins(report);
+    Ok(())
 }
 
 /// Keeps a partial move of a withheld change's copy from reading as that change's landing.
@@ -4436,49 +4430,48 @@ fn copy_hold<L: NodeLock>(change: &Change, landing: &CopyLanding) -> Skipped {
     }
 }
 
-/// The net edge moves of a whole-graph resolve that `applied` does not already state, as sorted
-/// collateral rows.
+/// The moves of a whole-graph resolve from the lock `before` (`None` without one) to the lock
+/// `after` that `applied` does not already state, as collateral rows by package name.
 ///
-/// Each row is one edge move of one copy ([`CopyLedger::moves`]), so a copy that is not the name's
-/// newest is reported too, and a copy added for other dependents is no move of an old one.
+/// Each row is one move the two locks prove through requirements both identify
+/// ([`NodeLock::compare_lock`]), so a copy that is not the name's newest is reported too, and a copy
+/// added for other dependents is no move of an old one.
+/// Only a whole move becomes a row: a copy that moved for some of its dependents only would
+/// otherwise read as a candidate's landing while the run settles its copies.
 /// An applied row covers only the exact move it states: a planned candidate the resolve held can
 /// still have had its copy moved, and an applied row claiming a different landing (an overshoot the
 /// executor re-verifies into a skip) leaves the real movement to its own row.
-/// A name no edge of either lock binds has no copy evidence, so it keeps the newest-copy diff
-/// ([`collateral_changes`]) and is never less visible than its name.
+///
+/// # Errors
+///
+/// Returns the lock parse error of either side.
 fn copy_collateral<L: NodeLock>(
-    ledger: &CopyLedger,
-    before: &HashMap<String, String>,
-    after: &HashMap<String, String>,
+    before: Option<&str>,
+    after: &str,
     applied: &[Change],
-) -> Vec<Change> {
-    let stated = |name: &str, from: &str, to: &str| {
+) -> Result<Vec<Change>> {
+    let Some(before) = before else {
+        return Ok(Vec::new());
+    };
+    let stated = |moved: &cooldown_core::LockMove| {
         applied.iter().any(|change| {
-            change.package.name == name
-                && version::compare(change.from.as_str(), from).is_eq()
-                && version::compare(change.to.as_str(), to).is_eq()
+            change.package.name == moved.package.name
+                && version::compare(change.from.as_str(), moved.from.as_str()).is_eq()
+                && version::compare(change.to.as_str(), moved.to.as_str()).is_eq()
         })
     };
-    let mut rows: Vec<Change> = ledger
-        .moves()
+    Ok(L::compare_lock(before, after, &FileImages::new())?
+        .moves
         .into_iter()
-        .filter(|CopyMove { name, from, to }| !stated(name, from, to))
-        .map(|CopyMove { name, from, to }| collateral_change::<L>(&name, &from, &to))
-        .collect();
-    let unrecorded: HashMap<String, String> = before
-        .iter()
-        .filter(|(name, _)| !ledger.records(name))
-        .map(|(name, version)| (name.clone(), version.clone()))
-        .collect();
-    rows.extend(collateral_changes::<L>(&unrecorded, after, applied));
-    rows.sort_by(|a, b| {
-        a.package
-            .name
-            .cmp(&b.package.name)
-            .then_with(|| version::compare(a.from.as_str(), b.from.as_str()))
-            .then_with(|| version::compare(a.to.as_str(), b.to.as_str()))
-    });
-    rows
+        .filter(|moved| moved.whole && !stated(moved))
+        .map(|moved| {
+            collateral_change::<L>(
+                moved.package.name.as_str(),
+                moved.from.as_str(),
+                moved.to.as_str(),
+            )
+        })
+        .collect())
 }
 
 /// The warning for a dependent's requirement the resolve moved across lock records it rewrote,
@@ -5360,7 +5353,11 @@ impl<L: NodeLock> ToolWrite for NpmTool<L> {
             .await
     }
 
-    async fn refresh_lock(&self, project: &Project) -> Result<Option<LockVerifyReport>> {
+    async fn refresh_lock(
+        &self,
+        project: &Project,
+        state: Option<&mut ProjectMutationState>,
+    ) -> Result<Option<LockVerifyReport>> {
         let window_minutes =
             window_minutes_from_cutoff(project.exclude_newer.as_deref(), jiff::Timestamp::now());
         let Some(args) = L::refresh_lock_args(window_minutes) else {
@@ -5368,7 +5365,8 @@ impl<L: NodeLock> ToolWrite for NpmTool<L> {
         };
         // A refresh the package manager rejects is a tool failure, not a stale lock: it proves
         // nothing about the lock, so it must not be waved through with `--allow-stale-lock`.
-        self.cmd.run(&project.root, &args).await?;
+        let refresh = self.cmd.run(&project.root, &args);
+        ProjectMutationState::run_tracked(state, &[Utf8Path::new(L::LOCKFILE)], refresh).await?;
         Ok(Some(LockVerifyReport {
             status: LockStatus::Current,
             detail: format!("{} refreshed", L::LOCKFILE),
@@ -5379,30 +5377,31 @@ impl<L: NodeLock> ToolWrite for NpmTool<L> {
         L::supports_lock_refresh()
     }
 
-    async fn refresh_snapshot(&self, project: &Project) -> Result<Option<Vec<u8>>> {
-        if !L::supports_lock_refresh() {
-            return Ok(None);
+    fn lock_reporting(&self) -> LockReporting {
+        if L::PAIRS_LOCK_MOVES {
+            LockReporting::Paired { lock: L::LOCKFILE }
+        } else {
+            LockReporting::Unpaired { lock: L::LOCKFILE }
         }
-        Ok(Some(read_lock::<L>(project)?.into_bytes()))
     }
 
-    async fn moves_since(&self, project: &Project, snapshot: &[u8]) -> Result<Option<LockMoves>> {
-        let before = std::str::from_utf8(snapshot).map_err(|err| {
-            CoreError::LockUnreadable(format!("{} before refresh: {err}", L::LOCKFILE))
-        })?;
-        let after = read_lock::<L>(project)?;
-        let ledger = CopyLedger::read::<L>(Some(before), &after)?;
-        let moved = copy_collateral::<L>(
-            &ledger,
-            &locked_versions::<L>(before)?,
-            &locked_versions::<L>(&after)?,
-            &[],
-        );
-        Ok(Some(LockMoves {
-            moved,
-            before: lock_pins::<L>(before)?,
-            after: lock_pins::<L>(&after)?,
-        }))
+    fn compare_lock(
+        &self,
+        _project: &Project,
+        before: &FileImages,
+        after: &FileImages,
+    ) -> Result<LockComparison> {
+        let lock = Utf8Path::new(L::LOCKFILE);
+        let before_lock = before.get(lock).and_then(Option::as_deref);
+        let after_lock = after.get(lock).and_then(Option::as_deref);
+        let (Some(before_lock), Some(after_lock)) = (before_lock, after_lock) else {
+            return Ok(LockComparison::default());
+        };
+        let text = |bytes| {
+            std::str::from_utf8(bytes)
+                .map_err(|err| CoreError::LockUnreadable(format!("{}: {err}", L::LOCKFILE)))
+        };
+        L::compare_lock(text(before_lock)?, text(after_lock)?, after)
     }
 
     fn successful_apply_proves_lock_current(&self) -> bool {
@@ -9519,66 +9518,90 @@ packages:
           ms@2.1.4: {}
 "};
 
-    /// The moves since a refresh's snapshot pair each moved copy with its successor, one move per
-    /// binding even where two converge on one version, and give a package that joined the lock
-    /// no move.
-    #[tokio::test]
-    async fn pnpm_moves_since_a_snapshot_pair_each_binding() -> color_eyre::eyre::Result<()> {
-        let dir = tempfile::tempdir()?;
-        let root = Utf8PathBuf::from_path_buf(dir.path().to_path_buf())
-            .map_err(|path| color_eyre::eyre::eyre!("non-UTF-8 path {}", path.display()))?;
-        std::fs::write(
-            root.join("package.json"),
-            r#"{ "dependencies": { "a": "^1.0.0", "b": "^1.0.0" } }"#,
-        )?;
-        std::fs::write(root.join("pnpm-lock.yaml"), PNPM_BINDINGS_BEFORE)?;
+    /// The comparison of two images of a pnpm lock pairs each requirement both images hold: the
+    /// importer's `a` and the surviving `b@1.0.0`'s `ms` move, while the `ms` binding of `a@1.0.0`
+    /// has no continuation, since its holder became `a@1.1.0`, and `debug` joined the lock and is
+    /// no move of anything.
+    #[test]
+    fn pnpm_compare_lock_pairs_each_continuing_requirement() -> color_eyre::eyre::Result<()> {
         let project = Project {
-            root: root.clone(),
+            root: Utf8PathBuf::from("/workspace"),
             kind: crate::lock::Pnpm::ID,
-            manifest: root.join("package.json"),
+            manifest: Utf8PathBuf::from("/workspace/package.json"),
             exclude_newer: None,
             exclude_newer_package: std::collections::BTreeMap::new(),
             generated_members: cooldown_core::GeneratedMembers::undeclared(),
         };
-        let tool = pnpm_tool();
-        let graph_pins = || async {
-            Ok::<_, CoreError>(
-                tool.dependencies(&project, DepScope::Graph)
-                    .await?
-                    .into_iter()
-                    .map(|dep| (dep.package, dep.current))
-                    .collect::<HashSet<_>>(),
-            )
+        let image = |lock: &str, manifest: Option<&str>| {
+            FileImages::from([
+                (
+                    Utf8PathBuf::from("pnpm-lock.yaml"),
+                    Some(lock.as_bytes().to_vec()),
+                ),
+                (
+                    Utf8PathBuf::from("package.json"),
+                    manifest.map(|manifest| manifest.as_bytes().to_vec()),
+                ),
+            ])
         };
-        let before_pins = graph_pins().await?;
-        let snapshot = tool
-            .refresh_snapshot(&project)
-            .await?
-            .ok_or_else(|| color_eyre::eyre::eyre!("pnpm reads the lock before a refresh"))?;
+        let requirement = |holder: &str, slot: &str| cooldown_core::RequirementId {
+            holder: holder.to_owned(),
+            slot: slot.to_owned(),
+        };
+        let npm = |name: &str| PackageId::new(crate::lock::Pnpm::ID, name, Some(NPM.to_string()));
 
-        // The run rewrites the lock in place.
-        std::fs::write(root.join("pnpm-lock.yaml"), PNPM_BINDINGS_AFTER)?;
-        let after_pins = graph_pins().await?;
-        let moves = tool
-            .moves_since(&project, &snapshot)
-            .await?
-            .ok_or_else(|| color_eyre::eyre::eyre!("pnpm reports the moves since a snapshot"))?;
+        let comparison = pnpm_tool().compare_lock(
+            &project,
+            &image(PNPM_BINDINGS_BEFORE, None),
+            &image(PNPM_BINDINGS_AFTER, Some(r#"{ "name": "root" }"#)),
+        )?;
 
-        // `a` moved, and both `ms` bindings converged on 2.1.4, each with its own move; `debug`
-        // joined the lock and is no move of anything.
-        let shown: Vec<String> = moves
-            .moved
-            .iter()
-            .map(|change| format!("{} {} → {}", change.package.name, change.from, change.to))
-            .collect();
+        // The importer's move names its member from the later image's root manifest, and
+        // `ms@2.1.2`, which left with its holder, leaves the comparison unpaired.
         assert_eq!(
-            shown,
-            ["a 1.0.0 → 1.1.0", "ms 2.1.2 → 2.1.4", "ms 2.1.3 → 2.1.4"]
+            comparison,
+            LockComparison {
+                moves: vec![
+                    cooldown_core::LockMove {
+                        package: npm("a"),
+                        from: Version::new("1.0.0"),
+                        to: Version::new("1.1.0"),
+                        kind: UpdateKind::Minor,
+                        downgrade: false,
+                        whole: true,
+                        label_shared: false,
+                        bindings: vec![cooldown_core::LockBinding {
+                            requirement: requirement("importer .", "dependencies a"),
+                            member: Some(MemberRef {
+                                name: "root".to_owned(),
+                                path: ".".to_owned(),
+                            }),
+                        }],
+                    },
+                    cooldown_core::LockMove {
+                        package: npm("ms"),
+                        from: Version::new("2.1.3"),
+                        to: Version::new("2.1.4"),
+                        kind: UpdateKind::Patch,
+                        downgrade: false,
+                        whole: true,
+                        label_shared: false,
+                        bindings: vec![cooldown_core::LockBinding {
+                            requirement: requirement("snapshot b@1.0.0", "dependencies ms"),
+                            member: None,
+                        }],
+                    },
+                ],
+                unpaired: true,
+            }
         );
-        // Both locks' versions are spelled as the graph read spells them, so a row's endpoints
-        // find them.
-        assert_eq!(moves.before, before_pins);
-        assert_eq!(moves.after, after_pins);
+
+        // A lock absent from either image compares to nothing.
+        let absent = FileImages::from([(Utf8PathBuf::from("pnpm-lock.yaml"), None)]);
+        assert_eq!(
+            pnpm_tool().compare_lock(&project, &absent, &image(PNPM_BINDINGS_AFTER, None))?,
+            LockComparison::default()
+        );
         Ok(())
     }
 
@@ -12652,8 +12675,9 @@ mod whole_graph_tests {
 
     /// The issue's `seroval` run: the root's declared copy moves 1.7.4 → 1.7.5 while the undeclared
     /// 1.6.11 copy `solid-js` binds only moves to 1.6.12.
-    /// The 1.6.11 copy's planned 1.7.5 is never credited, and its real move, which the name's
-    /// newest copy hides, is its own row.
+    /// The 1.6.11 copy's planned 1.7.5 is never credited, and its move to 1.6.12 is no row: both
+    /// of its holders, `solid-js` and the `seroval-plugins` peer context, changed their own lock
+    /// records, so no requirement continues across the two locks to prove it.
     #[tokio::test]
     async fn the_old_copy_move_is_reported_beside_the_declared_upgrade() -> eyre::Result<()> {
         use super::copies::tests::{SEROVAL_AFTER, SEROVAL_BEFORE};
@@ -12680,7 +12704,7 @@ mod whole_graph_tests {
 
         let report = apply(&tool, &project(&root), plan).await?;
 
-        // The declared moves land, and the old copy's move is reported as it happened.
+        // The declared moves land.
         let rows: Vec<(&str, &str, &str, bool)> = report
             .applied
             .iter()
@@ -12699,7 +12723,6 @@ mod whole_graph_tests {
                 ("seroval", "1.7.4", "1.7.5", true),
                 ("seroval-plugins", "1.7.4", "1.7.6", true),
                 ("solid-js", "1.9.17", "1.9.18", true),
-                ("seroval", "1.6.11", "1.6.12", false),
             ],
             "{report:?}"
         );
@@ -12851,10 +12874,9 @@ mod whole_graph_tests {
     }
 
     /// A transitive advance the settlement kept for one dependent and reverted for another is
-    /// held, and its partial move cannot be a row: the executor would count a row with the
-    /// advance's exact source and target as the advance landing, so the move is named in the hold
+    /// held, and neither partial move of its copy is a row: the executor would count a row with
+    /// the advance's exact source and target as the advance landing, so the hold names the moves
     /// instead.
-    /// The other dependent's real move is its own row.
     #[tokio::test]
     async fn a_partly_advanced_copy_is_held_and_names_its_moves() -> eyre::Result<()> {
         use super::copies::tests::shared_copy;
@@ -12876,7 +12898,7 @@ mod whole_graph_tests {
             .iter()
             .map(|row| (row.from.as_str(), row.to.as_str()))
             .collect();
-        assert_eq!(rows, vec![("1.0.0", "1.0.1")], "{report:?}");
+        assert_eq!(rows, vec![], "{report:?}");
         let [hold] = report.skipped.as_slice() else {
             panic!("the advance is held: {report:?}");
         };
@@ -12886,9 +12908,7 @@ mod whole_graph_tests {
             hold.detail.as_deref(),
             Some(
                 "the leaf 1.0.0 copy moved to 1.2.0 only for p@1.0.0; \
-                 q@1.0.0 still resolves leaf 1.0.1; \
-                 the resolve still moved leaf 1.0.0 → 1.2.0 for part of the graph, which is \
-                 reported here rather than as this candidate landing"
+                 q@1.0.0 still resolves leaf 1.0.1"
             )
         );
         Ok(())
@@ -12954,7 +12974,7 @@ mod whole_graph_tests {
 
     /// A change left out of the resolve whose copy the rest of the plan moved for only some of
     /// its dependents gets no row with its exact move, which the caller would credit as the
-    /// change landing; a warning names the move instead.
+    /// change landing.
     #[tokio::test]
     async fn a_withheld_copy_moved_for_some_dependents_is_not_reported_as_its_landing()
     -> eyre::Result<()> {
@@ -12971,16 +12991,6 @@ mod whole_graph_tests {
         assert!(
             report.applied.iter().all(|row| row.package.name != "leaf"),
             "{report:?}"
-        );
-        assert!(
-            report.warnings.iter().any(|warning| {
-                warning.kind == DiagnosticKind::UnpairedMove
-                    && warning
-                        .message
-                        .starts_with("the leaf 1.0.0 copy moved to 1.2.0 only for p@1.0.0")
-            }),
-            "{:?}",
-            report.warnings
         );
         Ok(())
     }

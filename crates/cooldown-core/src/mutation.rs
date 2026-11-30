@@ -115,6 +115,27 @@ impl ProjectMutationState {
         self.files.iter().find(|file| file.path == path)
     }
 
+    /// Runs `command`, a native step that writes `outputs` in place, through `state` when the
+    /// caller tracks one, and as it is otherwise.
+    ///
+    /// The step counts as having written its outputs only when it succeeds (see
+    /// [`run_native`](Self::run_native)).
+    ///
+    /// # Errors
+    ///
+    /// Returns the step's own error, or a [`CoreError::LockConflict`] where `state` cannot
+    /// explain what the step left.
+    pub async fn run_tracked<T>(
+        state: Option<&mut Self>,
+        outputs: &[&Utf8Path],
+        command: impl std::future::Future<Output = Result<T>>,
+    ) -> Result<T> {
+        match state {
+            Some(state) => state.run_native(outputs, command, Result::is_ok).await?,
+            None => command.await,
+        }
+    }
+
     /// Runs `command`, a native step that writes the project in place, and expects what it left
     /// in `outputs`, the only files of this state it may write, once its result shows it wrote
     /// them.

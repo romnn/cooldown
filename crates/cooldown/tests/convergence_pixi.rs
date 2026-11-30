@@ -316,7 +316,7 @@ fn assert_only_the_lock_written(fixture: &Fixture, beside: &BTreeMap<String, Vec
 
 /// Asserts that every applied row of `report` landed in `after` exactly at its target, and that
 /// every package `before` and `after` both hold at different versions moved through an applied
-/// row.
+/// row, unless the report says the lock's collateral changes are unavailable.
 ///
 /// A target may require other packages than the release it replaced, so a package that appears or
 /// vanishes is allowed; [`assert_no_build_younger_than`] judges what such a package is worth.
@@ -344,11 +344,14 @@ fn assert_moved_exactly(report: &Envelope, before: &[Record], after: &[Record]) 
             after.get(package)
         );
     }
+    // A move no row reports is collateral, which the pixi lock cannot pair yet, so the run must
+    // say its collateral changes are unavailable.
+    let unavailable = !report.warnings_of_kind("unpaired_move").is_empty();
     for (package, was) in &before {
         let Some(now) = after.get(package) else {
             continue;
         };
-        if now != was {
+        if now != was && !unavailable {
             assert_eq!(
                 moves.get(package),
                 Some(&ChangeVersions::new(was, now)),

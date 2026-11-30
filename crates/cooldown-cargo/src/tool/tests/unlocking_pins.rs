@@ -159,8 +159,8 @@ impl UnlockFixture {
     }
 }
 
-/// The in-range pin Cargo refuses lands once the locked blocker it names is released, leaves the
-/// requirement as written, and the blocker's move is the collateral row the apply reports.
+/// The in-range pin Cargo refuses lands once the locked blocker it names is released, and leaves
+/// the requirement as written.
 #[tokio::test]
 async fn a_pin_a_locked_crate_blocks_lands_with_that_crate_released() -> eyre::Result<()> {
     let fixture = UnlockFixture::new(SCRIPT)?;
@@ -183,19 +183,7 @@ async fn a_pin_a_locked_crate_blocks_lands_with_that_crate_released() -> eyre::R
         &rejections,
         &mut report,
     );
-    assert_eq!(report.applied, vec![planned.clone()]);
-    let collateral = collateral_changes(
-        &CargoLock::parse(&lock("1.0.0", "1.0.0", "1.0.0"))?.locked_versions_by_source(),
-        &read_lock(&fixture.project)?.locked_versions_by_source(),
-        &report.applied,
-        &DeclaredSides::default(),
-    );
-    assert_eq!(
-        collateral,
-        vec![collateral_change(
-            CRATES_IO, "blocker", "1.0.0", "0.9.0", false
-        )]
-    );
+    assert_eq!(report.applied, vec![planned]);
     Ok(())
 }
 
@@ -376,7 +364,7 @@ async fn a_conflicted_lock_refresh_releases_each_named_blocker_until_it_resolves
 
     let report = fixture
         .tool
-        .refresh_conflicted_lock(&fixture.project)
+        .refresh_conflicted_lock(&fixture.project, None)
         .await?
         .ok_or_else(|| eyre::eyre!("the conflicted lock must be refreshed"))?;
 

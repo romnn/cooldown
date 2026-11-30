@@ -695,8 +695,8 @@ const MOVING_DEPENDENT_FREEZE: &str = "2024-12-01T00:00:00Z";
 
 /// One copy of a duplicated undeclared package advances while the other stays, even when the
 /// copy's own dependent, another duplicated undeclared package, moves in the same run: the
-/// advance follows the dependent to its target, so the run lands both moves and the next one is
-/// a no-op.
+/// advance follows the dependent to its target, so the run lands both moves, reports the one the
+/// lock proves, and the next run is a no-op.
 #[test]
 fn one_copy_advances_beside_another_while_its_dependent_moves() {
     skip_if_missing!("pnpm");
@@ -740,9 +740,12 @@ fn one_copy_advances_beside_another_while_its_dependent_moves() {
         "report: {:?}",
         upgrade.items()
     );
+    // `wrap-ansi` kept its version, so its requirement proves the `strip-ansi` move; the
+    // `ansi-regex` copy's only holder, that `strip-ansi`, moved too, so nothing proves which
+    // version replaced which: no row claims it, and one warning says so.
     assert_eq!(
         applied_moves(&upgrade, "ansi-regex"),
-        ["6.0.1 -> 6.1.0"],
+        Vec::<String>::new(),
         "report: {:?}",
         upgrade.items()
     );
@@ -752,6 +755,7 @@ fn one_copy_advances_beside_another_while_its_dependent_moves() {
         "report: {:?}",
         upgrade.items()
     );
+    assert_eq!(upgrade.warnings_of_kind("unpaired_move").len(), 1);
     assert!(
         upgrade.skipped_reasons_for("ansi-regex").is_empty(),
         "report: {:?}",

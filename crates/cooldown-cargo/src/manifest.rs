@@ -316,6 +316,79 @@ fn projected_entries(doc: &DocumentMut, crate_name: &str) -> Vec<ProjectedEntry>
     entries
 }
 
+/// One dependency a manifest declares from a registry with a version requirement.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct RegistryDeclaration {
+    /// The dotted key path of the dependency table listing it, such as
+    /// `["target", "cfg(windows)", "dev-dependencies"]`.
+    pub(crate) table: Vec<String>,
+    /// Its key in that table, the name the declaring crate uses for it.
+    pub(crate) key: String,
+    /// The package it declares, its `package = "…"` rename target or else its key.
+    pub(crate) package: String,
+    /// Its version requirement.
+    pub(crate) requirement: String,
+    /// Whether it resolves from crates.io rather than an alternative registry.
+    pub(crate) crates_io: bool,
+}
+
+/// Every dependency `doc` declares from a registry with a version requirement.
+///
+/// An inherited entry (`workspace = true`) declares what `workspace`'s
+/// `[workspace.dependencies]` entry of its key does, and nothing without that entry.
+/// A `git` or `path` entry is no registry declaration.
+pub(crate) fn registry_declarations(
+    doc: &DocumentMut,
+    workspace: Option<&DocumentMut>,
+) -> Vec<RegistryDeclaration> {
+    let inherited_table = workspace.and_then(|workspace| {
+        navigate(
+            workspace,
+            &["workspace".to_owned(), "dependencies".to_owned()],
+        )
+    });
+    let mut declarations = Vec::new();
+    for table in dependency_section_paths(doc) {
+        let Some(entries) = navigate(doc, &table) else {
+            continue;
+        };
+        for (key, item) in entries.iter() {
+            let inherits = item
+                .as_table_like()
+                .and_then(|entry| entry.get("workspace"))
+                .and_then(Item::as_bool)
+                == Some(true);
+            let declared = if inherits {
+                match inherited_table.and_then(|inherited| inherited.get(key)) {
+                    Some(inherited) => inherited,
+                    None => continue,
+                }
+            } else {
+                item
+            };
+            let source = |field: &str| {
+                declared
+                    .as_table_like()
+                    .is_some_and(|entry| entry.get(field).is_some())
+            };
+            if source("git") || source("path") {
+                continue;
+            }
+            let Some(requirement) = declared_requirement(declared) else {
+                continue;
+            };
+            declarations.push(RegistryDeclaration {
+                table: table.clone(),
+                key: key.to_owned(),
+                package: declared_package(key, declared).to_owned(),
+                requirement,
+                crates_io: is_crates_io_entry(declared),
+            });
+        }
+    }
+    declarations
+}
+
 /// Whether a dependency entry resolves from crates.io: a bare requirement, or a table naming no
 /// other source.
 fn is_crates_io_entry(item: &Item) -> bool {

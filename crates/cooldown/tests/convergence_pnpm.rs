@@ -46,7 +46,7 @@
 mod support;
 
 use color_eyre::eyre;
-use support::{ChangeVersions, Fixture, changed_packages, pnpm_lock_pins};
+use support::{ChangeVersions, Fixture, pnpm_lock_pins};
 
 /// The absolute resolution cutoff. The npm registry's publish history before this instant is
 /// append-mostly (only an unpublish of a fixture dep could change it), so the matured-version set
@@ -837,8 +837,38 @@ fn upgrade_converges_to_a_fixed_point() {
     );
 }
 
+/// The releases a pnpm lock records in its `packages:` section, as `(name, version)`.
+fn pnpm_releases(lock: &[u8]) -> std::collections::BTreeSet<(String, String)> {
+    let text = String::from_utf8_lossy(lock);
+    let mut in_packages = false;
+    let mut releases = std::collections::BTreeSet::new();
+    for line in text.lines() {
+        if !line.starts_with(' ') && !line.is_empty() {
+            in_packages = line == "packages:";
+            continue;
+        }
+        let Some(key) = line.strip_prefix("  ").filter(|key| !key.starts_with(' ')) else {
+            continue;
+        };
+        if !in_packages {
+            continue;
+        }
+        let key = key.trim_end_matches(':').trim_matches('\'');
+        if let Some((name, version)) = key.rsplit_once('@').filter(|(name, _)| !name.is_empty()) {
+            releases.insert((name.to_owned(), version.to_owned()));
+        }
+    }
+    releases
+}
+
+/// Every row of an upgrade is a move between two releases the lock recorded, and every package the
+/// importer declares that moved has exactly its own move's row.
+///
+/// The joint resolve also moves transitives whose every holder moved with them, such as eslint's
+/// own dependencies: no surviving requirement proves where such a package went, so it has no row,
+/// and one warning says the lock changed versions it could not pair.
 #[test]
-fn upgrade_reports_every_moved_version_no_silent_change() {
+fn upgrade_reports_only_moves_the_lock_proves() {
     skip_if_missing!("pnpm");
     let fixture = conflict_fixture(FREEZE);
 
@@ -847,20 +877,52 @@ fn upgrade_reports_every_moved_version_no_silent_change() {
     assert!(report.ok(), "upgrade should succeed");
     let lock_after = fixture.read_bytes("pnpm-lock.yaml");
 
-    // The set of packages whose pinned version changed in the lock, computed independently of the
-    // report, must equal the report's applied set — including any collateral the joint resolve forced
-    // on a transitive the plan never named, never silent. This is exactly the gap the old per-package
-    // apply left: a transitive `pnpm update` moved (or failed to move) packages with no report row.
-    let moved_in_lock = changed_packages(&lock_before, &lock_after, pnpm_lock_pins);
+    // Each row's ends are releases the two locks record.
+    let (before, after) = (pnpm_releases(&lock_before), pnpm_releases(&lock_after));
+    for name in report.applied_names() {
+        for row in report.changes_for(&name) {
+            assert!(
+                before.contains(&(name.clone(), row.from.clone()))
+                    && after.contains(&(name.clone(), row.to.clone())),
+                "{name} {} → {} names releases the locks record",
+                row.from,
+                row.to
+            );
+        }
+    }
+    // The importer's own requirements survive the run, so each that moved has its own move.
+    let mut declared_moves = 0;
+    // The lock quotes a scoped key, and records each version with its peer context.
+    let declared = |lock: &[u8], name: &str, key: &str| {
+        importer_version(lock, ".", key)
+            .map(|version| version.split('(').next().unwrap_or(&version).to_owned())
+            .unwrap_or_else(|| panic!("the importer declares {name}"))
+    };
+    for (name, key) in [
+        ("eslint", "eslint"),
+        (
+            "@typescript-eslint/eslint-plugin",
+            "'@typescript-eslint/eslint-plugin'",
+        ),
+    ] {
+        let (from, to) = (
+            declared(&lock_before, name, key),
+            declared(&lock_after, name, key),
+        );
+        if from != to {
+            declared_moves += 1;
+            assert_eq!(
+                report.changes_for(name),
+                [ChangeVersions::new(&from, &to)],
+                "{name} has exactly its declaration's move"
+            );
+        }
+    }
     assert!(
-        !moved_in_lock.is_empty(),
-        "the upgrade should have moved at least one package"
+        declared_moves > 0,
+        "the upgrade should move a declared package"
     );
-    let reported = report.applied_names();
-    assert_eq!(
-        reported, moved_in_lock,
-        "report set must equal the lock-diff set (no silent change)\nreported={reported:?}\nlock-diff={moved_in_lock:?}"
-    );
+    assert_eq!(report.warnings_of_kind("unpaired_move").len(), 1);
 }
 
 #[test]

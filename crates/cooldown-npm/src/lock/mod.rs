@@ -16,6 +16,7 @@
 
 mod bindings;
 mod pnpm_frozen;
+mod pnpm_moves;
 mod yaml;
 mod yarn;
 mod yarn_berry;
@@ -75,6 +76,12 @@ pub trait NodeLock: Send + Sync + 'static {
     /// (minutes) into `pnpm-workspace.yaml`. `None` for managers with no native cooldown knob, whose
     /// `sync` is then `unsupported`.
     const NATIVE_MIN_AGE_FILE: Option<&'static str> = None;
+
+    /// Whether [`compare_lock`](NodeLock::compare_lock) pairs two images of this manager's lock.
+    ///
+    /// Default: `false` (only pnpm's lock names each requirement's holder, group and key exactly
+    /// enough to pair).
+    const PAIRS_LOCK_MOVES: bool = false;
 
     /// Whether this manager's apply engine can pin a package no importer declares — pnpm, through
     /// its temporary qualified-override resolve. The per-package landing engines (npm/yarn/bun)
@@ -241,6 +248,24 @@ pub trait NodeLock: Send + Sync + 'static {
     /// Returns a [`CoreError`] when the lock cannot be parsed.
     fn copy_bindings(_content: &str) -> Result<Vec<CopyBinding>> {
         Ok(Vec::new())
+    }
+
+    /// Compares two images of this manager's lock, each move proven by a requirement both
+    /// identify (see [`cooldown_core::ToolWrite::compare_lock`]).
+    ///
+    /// `manifests` holds the later image's captured files, which name the workspace members the
+    /// moves bind.
+    /// Default: no move.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`CoreError`] when either image cannot be parsed.
+    fn compare_lock(
+        _before: &str,
+        _after: &str,
+        _manifests: &cooldown_core::FileImages,
+    ) -> Result<cooldown_core::LockComparison> {
+        Ok(cooldown_core::LockComparison::default())
     }
 
     /// Every workspace member directory the lock records, whatever it declares — pnpm's
@@ -2218,6 +2243,7 @@ impl NodeLock for Pnpm {
     const NATIVE_MIN_AGE_FILE: Option<&'static str> = Some("pnpm-workspace.yaml");
     const SUPPORTS_TRANSITIVE_ADVANCE: bool = true;
     const EFFECTIVE_REGISTRY: EffectiveRegistryQuery = EffectiveRegistryQuery::Proves;
+    const PAIRS_LOCK_MOVES: bool = true;
 
     fn parse(content: &str) -> Result<Vec<NameVersion>> {
         parse_pnpm(content)
@@ -2256,6 +2282,14 @@ impl NodeLock for Pnpm {
 
     fn copy_bindings(content: &str) -> Result<Vec<CopyBinding>> {
         bindings::parse_pnpm_copy_bindings(content)
+    }
+
+    fn compare_lock(
+        before: &str,
+        after: &str,
+        manifests: &cooldown_core::FileImages,
+    ) -> Result<cooldown_core::LockComparison> {
+        pnpm_moves::compare_lock(before, after, manifests)
     }
 
     fn relock_args(_before: Option<&str>) -> Vec<String> {

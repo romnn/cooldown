@@ -222,10 +222,6 @@ impl Hash for LockPackageId {
 /// A `(name, major)` compatibility slot in a Cargo lockfile.
 pub(crate) type SlotKey = (String, String);
 
-/// A `(source, name, major)` compatibility slot: [`SlotKey`] qualified by the registry source, so
-/// same-named packages from different registries never collapse into one slot.
-pub(crate) type SourcedSlotKey = (String, String, String);
-
 /// Every registry version present in each Cargo compatibility slot.
 pub(crate) type LockedSlots = BTreeMap<SlotKey, BTreeSet<String>>;
 
@@ -292,13 +288,13 @@ fn without_precise(source: &str) -> &str {
 /// versions coexist, and `"name x.y.z (source)"` when several sources do — with a git source
 /// spelled *without* the `#commit` the package block carries, so sources are compared with that
 /// fragment stripped.
-struct EntryIndex<'lock> {
+pub(crate) struct EntryIndex<'lock> {
     lock: &'lock CargoLock,
     by_name: HashMap<&'lock str, Vec<usize>>,
 }
 
 impl<'lock> EntryIndex<'lock> {
-    fn new(lock: &'lock CargoLock) -> Self {
+    pub(crate) fn new(lock: &'lock CargoLock) -> Self {
         let mut by_name: HashMap<&str, Vec<usize>> = HashMap::new();
         for (index, package) in lock.package.iter().enumerate() {
             by_name
@@ -309,29 +305,82 @@ impl<'lock> EntryIndex<'lock> {
         EntryIndex { lock, by_name }
     }
 
-    /// The index of the block `entry` binds, or `None` when the entry is ambiguous or dangling.
-    fn resolve(&self, entry: &str) -> Option<usize> {
+    /// The indexes of the blocks `entry` selects.
+    ///
+    /// A bare entry selects the blocks of its name, a versioned entry those of that name and
+    /// version, a source-qualified entry those of that name, version and source.
+    fn selected(&self, entry: &str) -> impl Iterator<Item = usize> {
         let (name, remainder) = entry.split_once(' ').unwrap_or((entry, ""));
-        let candidates = self.by_name.get(name)?;
-        if remainder.is_empty() {
-            return match candidates.as_slice() {
-                [only] => Some(*only),
-                _ => None,
-            };
-        }
-        let version = remainder.split(' ').next().unwrap_or(remainder);
+        let version = remainder
+            .split(' ')
+            .next()
+            .filter(|version| !version.is_empty());
         let source = remainder
             .split_once(" (")
             .and_then(|(_, source)| source.strip_suffix(')'))
             .map(without_precise);
-        candidates.iter().copied().find(|&index| {
-            self.lock.package.get(index).is_some_and(|package| {
-                package.version.as_deref() == Some(version)
-                    && source.is_none_or(|source| {
-                        package.source.as_deref().map(without_precise) == Some(source)
-                    })
+        self.by_name
+            .get(name)
+            .into_iter()
+            .flatten()
+            .copied()
+            .filter(move |&index| {
+                self.lock.package.get(index).is_some_and(|package| {
+                    version.is_none_or(|version| package.version.as_deref() == Some(version))
+                        && source.is_none_or(|source| {
+                            package.source.as_deref().map(without_precise) == Some(source)
+                        })
+                })
             })
-        })
+    }
+
+    /// The index of the one block `entry` selects, or `None` when it selects none or several.
+    fn resolve(&self, entry: &str) -> Option<usize> {
+        let mut selected = self.selected(entry);
+        match (selected.next(), selected.next()) {
+            (Some(only), None) => Some(only),
+            _ => None,
+        }
+    }
+
+    /// Every block `entry` could bind: the one it selects, or each of several when it is
+    /// ambiguous.
+    pub(crate) fn candidates(&self, entry: &str) -> Vec<LockPackageId> {
+        self.selected(entry)
+            .filter_map(|index| self.lock.package.get(index))
+            .filter_map(LockPackage::id)
+            .collect()
+    }
+
+    /// The blocks `dependent`'s dependency entries select, by crate name, for each name whose
+    /// every entry selects exactly one block.
+    ///
+    /// A name with an entry that selects no block or several is left out, so one resolved entry
+    /// beside an ambiguous sibling never reads as the name's only entry.
+    pub(crate) fn entry_targets<'dependent>(
+        &self,
+        dependent: &'dependent LockPackage,
+    ) -> BTreeMap<&'dependent str, Vec<LockPackageId>> {
+        let mut targets: BTreeMap<&str, Option<Vec<LockPackageId>>> = BTreeMap::new();
+        for entry in &dependent.dependencies {
+            let name = entry
+                .split_once(' ')
+                .map_or(entry.as_str(), |(name, _)| name);
+            let target = self
+                .resolve(entry)
+                .and_then(|index| self.lock.package.get(index))
+                .and_then(LockPackage::id);
+            let selected = targets.entry(name).or_insert_with(|| Some(Vec::new()));
+            match (selected.as_mut(), target) {
+                (Some(selected), Some(target)) => selected.push(target),
+                (_, None) => *selected = None,
+                (None, Some(_)) => {}
+            }
+        }
+        targets
+            .into_iter()
+            .filter_map(|(name, targets)| Some((name, targets?)))
+            .collect()
     }
 }
 
@@ -538,34 +587,6 @@ impl CargoLock {
     /// Returns the highest crates.io version in each Cargo compatibility slot.
     pub(crate) fn crates_io_locked_versions(&self) -> BTreeMap<SlotKey, String> {
         highest_versions(self.crates_io_locked_slots())
-    }
-
-    /// Returns the highest registry version in each per-source Cargo compatibility slot.
-    pub(crate) fn locked_versions_by_source(&self) -> BTreeMap<SourcedSlotKey, String> {
-        let mut slots: BTreeMap<SourcedSlotKey, String> = BTreeMap::new();
-        for package in &self.package {
-            let (Some(version), Some(source), true) = (
-                package.version.as_deref(),
-                package.source.as_deref(),
-                package.is_registry(),
-            ) else {
-                continue;
-            };
-            let key = (
-                source.to_string(),
-                package.name.clone(),
-                version::major_key(version).0,
-            );
-            slots
-                .entry(key)
-                .and_modify(|highest| {
-                    if version::compare(version, highest).is_gt() {
-                        *highest = version.to_string();
-                    }
-                })
-                .or_insert_with(|| version.to_string());
-        }
-        slots
     }
 
     /// The `(name, version)` crates.io packages only the `generated` workspace members reach

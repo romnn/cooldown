@@ -10,7 +10,7 @@ use std::collections::HashSet;
 #[derive(Default)]
 pub(super) struct BatchReport {
     pub(super) items: Vec<UpgradeItem>,
-    pub(super) edge_items: Vec<UpgradeItem>,
+    pub(super) edge_items: Vec<super::super::lock_report::EdgeRow>,
     /// Per-batch edge evidence retained only until the final adapter audit.
     pub(super) edge_rebinds: Vec<EdgeRebind>,
     pub(super) warnings: Vec<Diagnostic>,

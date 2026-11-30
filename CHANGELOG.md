@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- **`upgrade` and `fix` report a Cargo or pnpm lock's moves from the version the lock had to the
+  one it is left at, and only where the lock proves them.** Other tools' locks report only the
+  planned changes cooldown verified, and a lock change no row can prove gets an `unpaired_move`
+  warning.
 - **Maven and Gradle report a package whose release POM Central throttles or fails to serve as a
   `transient` error, instead of quietly treating that release as undated and planning an older one
   or nothing.** `outdated`, `upgrade` and `fix` report the error for that package, naming the POM

@@ -489,9 +489,13 @@ diagnostic_kinds! {
     /// planned move of one of those copies is held rather than credited.
     ///
     /// It also reports a move that advanced a copy for only some of its dependents while the
-    /// copy's own planned move was left out of the resolve, such as a candidate recovery or a
-    /// policy replay set aside: a row with the move's exact source and target would read as that
-    /// planned move landing.
+    /// copy's own planned move was left out of the resolve or held, such as a candidate recovery
+    /// or a policy replay set aside: a row with the move's exact source and target would read as
+    /// that planned move landing.
+    ///
+    /// For a lock whose moves the tool cannot pair yet, one such diagnostic per lock the run
+    /// changed says that the lock's collateral moves are unavailable and that only the planned
+    /// changes the run verified are reported.
     UnpairedMove = "unpaired_move",
     /// The advisory feed could not be reached or its response could not be parsed.
     ///

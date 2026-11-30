@@ -674,6 +674,10 @@ impl ToolWrite for YarnTool {
         Yarn::ID
     }
 
+    fn lock_reporting(&self) -> cooldown_core::LockReporting {
+        cooldown_core::LockReporting::Unpaired { lock: "yarn.lock" }
+    }
+
     fn mutation_execution(&self) -> MutationExecution<'_> {
         self.classic.mutation_execution()
     }
@@ -783,13 +787,23 @@ impl ToolWrite for YarnTool {
         }
     }
 
-    async fn refresh_lock(&self, project: &Project) -> Result<Option<LockVerifyReport>> {
-        self.backend_for(project)?.refresh_lock(project).await
+    async fn refresh_lock(
+        &self,
+        project: &Project,
+        state: Option<&mut ProjectMutationState>,
+    ) -> Result<Option<LockVerifyReport>> {
+        self.backend_for(project)?
+            .refresh_lock(project, state)
+            .await
     }
 
-    async fn refresh_conflicted_lock(&self, project: &Project) -> Result<Option<LockVerifyReport>> {
+    async fn refresh_conflicted_lock(
+        &self,
+        project: &Project,
+        state: Option<&mut ProjectMutationState>,
+    ) -> Result<Option<LockVerifyReport>> {
         self.backend_for(project)?
-            .refresh_conflicted_lock(project)
+            .refresh_conflicted_lock(project, state)
             .await
     }
 

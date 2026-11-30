@@ -534,12 +534,20 @@ async fn a_seed_uses_only_the_still_unlanded_source_nodes() -> eyre::Result<()> 
     Ok(())
 }
 
+/// A move of a crate the batch did not plan is kept, and reported as collateral through the
+/// requirement of `holder`, which survives the move.
 #[tokio::test]
 async fn an_unseeded_dependency_move_is_kept_and_reported() -> eyre::Result<()> {
     let fixture = SeedFixture::new(8)?;
     let path = fixture.project.root.join("Cargo.lock");
     let mut original = std::fs::read_to_string(&path)?;
     original.push_str(&formatdoc! {r#"
+        [[package]]
+        name = "holder"
+        version = "1.0.0"
+        source = "registry+https://github.com/rust-lang/crates.io-index"
+        dependencies = ["rogue"]
+
         [[package]]
         name = "rogue"
         version = "1.0.0"
@@ -565,14 +573,15 @@ async fn an_unseeded_dependency_move_is_kept_and_reported() -> eyre::Result<()> 
         )
         .await?;
     assert_eq!(fixture.invocations()?.len(), 1);
-    let after = read_lock(&fixture.project)?;
+    let image = |lock: Vec<u8>| FileImages::from([(Utf8PathBuf::from("Cargo.lock"), Some(lock))]);
+    let after = image(std::fs::read(fixture.project.root.join("Cargo.lock"))?);
     let mut report = fixture.report(&rejections)?;
     add_collateral_changes(
-        Some(&CargoLock::parse(&original)?),
+        &image(original.clone().into_bytes()),
         &after,
         &fixture.project.generated_members,
         &mut report,
-    );
+    )?;
     assert_eq!(report.applied.len(), 9);
     assert!(
         report

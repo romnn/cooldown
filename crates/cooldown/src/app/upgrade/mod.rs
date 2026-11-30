@@ -13,10 +13,12 @@
 //! `fix` is the dual, downgrading too-fresh pins.
 
 mod executor;
+mod lock_report;
 mod run_staled;
 
 pub(super) use self::executor::{CopyOutcome, Judged, PlannedCopy, upgrade_verdict};
 use self::executor::{PlanMode, ProjectRunStatus, ProjectUpgradeExecutor};
+use self::lock_report::{EdgeRow, LockTrail, ProjectLock, read_lock_image};
 use self::run_staled::{CurrentAtStart, ProjectPass, TurnLock, refresh_gate};
 use super::lanes::LaneAccess;
 use super::{
@@ -55,7 +57,7 @@ pub struct UpgradeOutcome {
 pub(super) struct UpgradeAccum {
     pub(super) items: Vec<UpgradeItem>,
     /// Edge relationships remain separate until every version-only reduction is complete.
-    pub(super) edge_items: Vec<UpgradeItem>,
+    pub(super) edge_items: Vec<EdgeRow>,
     pub(super) errors: Vec<Diagnostic>,
     /// Non-fatal advisories — `fix` records a too-fresh pin it left in place, or a violation with no
     /// matured older version to downgrade to.
@@ -73,6 +75,9 @@ pub(super) struct UpgradeAccum {
     /// What the project's pass read and settled, which only `outdated`'s dry run collects (see
     /// [`Workspace::dry_run_upgrade`]).
     pub(super) facts: Option<PlanFacts>,
+    /// What the passes owned of each project's lock, in the order of their steps, from which
+    /// [`Workspace::report_lock_moves`] reports the lock's applied rows once the run is over.
+    locks: Vec<ProjectLock>,
 }
 
 /// What one project's upgrade pass read and settled, which `outdated` reports from.
@@ -251,6 +256,7 @@ impl Workspace {
         }
         self.rerun_staled_projects(opts, mode, current_at_start, &mut acc)
             .await;
+        self.report_lock_moves(opts, &mut acc);
         finalize_outcome(opts, acc)
     }
 
@@ -288,7 +294,6 @@ impl Workspace {
     ///
     /// A lock the run has staled since is refreshed first, and a `fix` pass gates what the
     /// refresh resolved before the requested `mode` runs.
-    /// The project's report then states the moves since the lock before the refresh.
     ///
     /// The future is boxed here, where it is built, so the project's future that awaits it still
     /// fits a small thread stack.
@@ -305,49 +310,39 @@ impl Workspace {
             let Some(writer) = self.mutator(pctx.tool) else {
                 return;
             };
-            // `Some` for a lock the turn refreshed, holding the lock before the refresh when it
-            // could be read.
             let refreshed = match self
                 .refresh_run_staled_lock(pctx, opts, writer, progress, current_at_start, acc)
                 .await
             {
-                TurnLock::Unchanged => None,
-                TurnLock::Refreshed { snapshot } => {
+                TurnLock::Unchanged => false,
+                TurnLock::Refreshed => {
                     if !self
                         .refresh_kept_ceilings(pctx, opts, current_at_start, acc)
                         .await
                     {
                         return;
                     }
-                    Some(snapshot)
+                    true
                 }
                 TurnLock::Failed => return,
             };
-            'passes: {
-                if refreshed.is_some()
-                    && let Some(gate) = refresh_gate(mode)
-                {
-                    // Only the requested pass builds, so the project is built once, from the
-                    // state the run leaves it in.
-                    let gate_opts = RunOpts {
-                        build: false,
-                        ..opts.clone()
-                    };
-                    let errors = acc.errors.len();
-                    self.run_plan_pass(pctx, &gate_opts, gate, progress, acc)
-                        .await;
-                    // A project the gate pass could not settle is reported already, and the
-                    // requested pass would start from a state the gate never accepted.
-                    if acc.errors.len() > errors {
-                        break 'passes;
-                    }
-                }
-                self.run_plan_pass(pctx, opts, mode, progress, acc).await;
-            }
-            if let Some(Some(snapshot)) = &refreshed {
-                self.report_moves_since_refresh(pctx, writer, snapshot, acc)
+            if refreshed && let Some(gate) = refresh_gate(mode) {
+                // Only the requested pass builds, so the project is built once, from the state
+                // the run leaves it in.
+                let gate_opts = RunOpts {
+                    build: false,
+                    ..opts.clone()
+                };
+                let errors = acc.errors.len();
+                self.run_plan_pass(pctx, &gate_opts, gate, progress, acc)
                     .await;
+                // A project the gate pass could not settle is reported already, and the
+                // requested pass would start from a state the gate never accepted.
+                if acc.errors.len() > errors {
+                    return;
+                }
             }
+            self.run_plan_pass(pctx, opts, mode, progress, acc).await;
         })
     }
 
@@ -552,15 +547,35 @@ impl Workspace {
         )
         .run()
         .await;
+        let lock = match writer.lock_reporting() {
+            cooldown_core::LockReporting::Paired { lock } => Some(lock),
+            cooldown_core::LockReporting::Unpaired { .. }
+            | cooldown_core::LockReporting::NoLock => None,
+        };
         // The pass runs over the whole accumulator after the trial's rows and the publication's
         // own diagnostics (a capture failure names the staged lock) have all landed in it.
         if status == ProjectRunStatus::Terminated {
             merge_discarded_trial(acc, project_acc);
-        } else if publish_isolated_trial(trial.as_ref(), pctx, opts, progress, project_acc, acc)
-            .await
+        } else if publish_isolated_trial(
+            trial.as_ref(),
+            pctx,
+            opts,
+            progress,
+            lock,
+            project_acc,
+            acc,
+        )
+        .await
             && opts.build
         {
             build_published_project(self, writer, pctx, progress, acc).await;
+            // A build may relock the project it builds, which no comparison may credit to the
+            // run, so the lock must still be the one published.
+            if let Some(lock) = lock {
+                let live = LockTrail::confirming(read_lock_image(&pctx.project.root, lock));
+                let root = Some(pctx.project.root.as_path());
+                acc.record_lock(ProjectLock::trail(pctx, lock, live, root));
+            }
         }
         relabel_copy_paths(acc, &copied_pctx.project.root, &pctx.project.root);
     }
@@ -635,7 +650,11 @@ fn relabel_copy_paths(acc: &mut UpgradeAccum, copy: &camino::Utf8Path, source: &
             relabel(offending);
         }
     };
-    for item in acc.items.iter_mut().chain(acc.edge_items.iter_mut()) {
+    for item in acc
+        .items
+        .iter_mut()
+        .chain(acc.edge_items.iter_mut().map(|row| &mut row.item))
+    {
         if let Some(skipped) = &mut item.skipped {
             relabel_skip(skipped);
         }
@@ -726,6 +745,9 @@ fn merge_upgrade_accum(target: &mut UpgradeAccum, mut source: UpgradeAccum) {
     target.lock_status = combine_lock_status(target.lock_status, source.lock_status);
     target.allowed_crossings.extend(source.allowed_crossings);
     target.facts = target.facts.take().or(source.facts);
+    for lock in source.locks {
+        target.record_lock(lock);
+    }
 }
 
 /// One failed build fails the run; a build that ran and passed is reported only when none
@@ -758,6 +780,11 @@ fn merge_discarded_trial(target: &mut UpgradeAccum, source: UpgradeAccum) {
 
 /// Publishes the trial's accepted state and folds its rows into `acc`.
 ///
+/// The publication, or a dry run's preview of it, moves the `lock` its writer pairs, if any, from
+/// the source preimage to the accepted candidate.
+/// One that failed may have installed part of the candidate, which is not the run's to credit,
+/// so the source lock must still read as its preimage.
+///
 /// Returns whether the published state stands, so the caller may build it: a dry run publishes
 /// nothing, and a publication that failed or left recovery pending must not be built.
 async fn publish_isolated_trial(
@@ -765,6 +792,7 @@ async fn publish_isolated_trial(
     pctx: &super::ProjectCtx,
     opts: &RunOpts,
     progress: &ProjectProgress,
+    lock: Option<&'static str>,
     mut project_acc: UpgradeAccum,
     acc: &mut UpgradeAccum,
 ) -> bool {
@@ -781,7 +809,34 @@ async fn publish_isolated_trial(
             return false;
         }
     };
+    let installed = lock
+        .filter(|lock| {
+            accepted
+                .files()
+                .any(|(original, _)| original.path() == *lock)
+        })
+        .map(|lock| {
+            let image = |file: &cooldown_core::ProjectMutationFile| {
+                (file.path().to_owned(), file.contents().map(<[u8]>::to_vec))
+            };
+            let trail = LockTrail::Owned {
+                first: accepted
+                    .files()
+                    .map(|(original, _)| image(original))
+                    .collect(),
+                last: accepted
+                    .files()
+                    .map(|(_, candidate)| image(candidate))
+                    .collect(),
+            };
+            // A preview publishes nothing, so nothing of the source needs confirming.
+            let root = (!opts.dry_run).then_some(pctx.project.root.as_path());
+            ProjectLock::trail(pctx, lock, trail, root)
+        });
     if opts.dry_run {
+        if let Some(installed) = installed {
+            project_acc.record_lock(installed);
+        }
         merge_upgrade_accum(acc, project_acc);
         return false;
     }
@@ -790,6 +845,17 @@ async fn publish_isolated_trial(
         Ok(publication) => publication,
         Err(error) => {
             merge_discarded_trial(acc, project_acc);
+            if let Some(ProjectLock {
+                lock,
+                trail: Some(LockTrail::Owned { first, .. }),
+                ..
+            }) = installed
+            {
+                let live = LockTrail::confirming(read_lock_image(&pctx.project.root, lock));
+                let trail = LockTrail::starting(first).then(live, lock);
+                let root = Some(pctx.project.root.as_path());
+                acc.record_lock(ProjectLock::trail(pctx, lock, trail, root));
+            }
             acc.errors.push(diag_from_error(
                 &error,
                 pctx.tool,
@@ -805,6 +871,10 @@ async fn publish_isolated_trial(
             (warnings, Some(error))
         }
     };
+    // The candidate is visible in either case, so the moves to it are the run's.
+    if let Some(installed) = installed {
+        project_acc.record_lock(installed);
+    }
     project_acc
         .warnings
         .extend(warnings.into_iter().map(|warning| {
@@ -938,8 +1008,12 @@ fn record_pre_mutation_failure(
 /// Distills the accumulated per-project state into the final report: dedupes and sorts the rows,
 /// derives the counts, folds edge outcomes into strict/meta, and decides the exit.
 fn finalize_outcome(opts: &RunOpts, mut acc: UpgradeAccum) -> UpgradeOutcome {
-    dedupe_edge_items(&mut acc.edge_items);
-    acc.items.append(&mut acc.edge_items);
+    let mut edge_items: Vec<UpgradeItem> = std::mem::take(&mut acc.edge_items)
+        .into_iter()
+        .map(|row| row.item)
+        .collect();
+    dedupe_edge_items(&mut edge_items);
+    acc.items.append(&mut edge_items);
     // Changes are planned/applied in the (now-sorted) dependency order, but sort the report
     // items explicitly so the output is stable, status-first (errored/skipped lead, applied last).
     // A `--dry-run` runs the same whole-graph resolve against a throwaway copy, so its items carry
@@ -1061,8 +1135,8 @@ fn upgrade_meta(opts: &RunOpts, acc: &UpgradeAccum, mutations: usize) -> Upgrade
 #[cfg(test)]
 mod tests {
     use super::{
-        UpgradeAccum, UpgradeItem, combine_lock_status, dedupe_edge_items, finalize_outcome,
-        merge_upgrade_accum,
+        EdgeRow, UpgradeAccum, UpgradeItem, combine_lock_status, dedupe_edge_items,
+        finalize_outcome, merge_upgrade_accum,
     };
     use crate::app::RunOpts;
     use crate::app::UpgradeEdgeInfo;
@@ -1157,7 +1231,13 @@ mod tests {
     #[test]
     fn committed_rebound_is_counted_and_marks_the_run_applied() {
         let mut acc = UpgradeAccum::default();
-        acc.edge_items.push(edge_item("crates.io"));
+        acc.edge_items.push(EdgeRow {
+            requirement: cooldown_core::RequirementId {
+                holder: "diesel".to_owned(),
+                slot: "uuid".to_owned(),
+            },
+            item: edge_item("crates.io"),
+        });
 
         let outcome = finalize_outcome(&RunOpts::default(), acc);
 
