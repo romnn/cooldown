@@ -4100,16 +4100,12 @@ impl CargoTool {
                         parties,
                         split,
                     };
-                    self.settle_refused_pin(
-                        pass,
-                        refused,
-                        &memo_attempt,
-                        key,
-                        rejections,
-                        stats,
-                        owned,
-                    )
-                    .await?;
+                    if let Some(rejection) = self
+                        .settle_refused_pin(pass, refused, rejections, stats, owned)
+                        .await?
+                    {
+                        self.remember_rejection(&memo_attempt, key, rejection)?;
+                    }
                 }
             }
             let after = read_lock(project)?.locked_slots();
@@ -4121,27 +4117,20 @@ impl CargoTool {
     }
 
     /// Lands a refused pin by releasing its blockers, or records Cargo's refusal for the candidate's
-    /// held row and, where the outcome is reusable, in the rejection memo.
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "the copyable read-only scope travels beside the mutation state it advances, \
-                  which is a separate `&mut` so the scope stays `Copy`"
-    )]
+    /// held row and returns it when the outcome is reusable, for the rejection memo.
     async fn settle_refused_pin(
         &self,
         pass: PinPass<'_>,
         refused: RefusedPin<'_>,
-        memo_attempt: &MemoAttempt<'_>,
-        key: Option<MemoKey>,
         rejections: &mut PinRejections,
         stats: &mut PinBatchStats,
         owned: &mut ProjectMutationState,
-    ) -> Result<()> {
+    ) -> Result<Option<MemoRejection>> {
         let unlocking = self
             .pin_unlocking_blockers(pass, &refused, stats, owned)
             .await?;
         let (split, violation) = match unlocking {
-            Unlocking::Landed => return Ok(()),
+            Unlocking::Landed => return Ok(None),
             Unlocking::Refused {
                 split: Some(split),
                 violation,
@@ -4177,7 +4166,7 @@ impl CargoTool {
                 .complete_split(&probe, refused.change, heal.clone(), &released, owned)
                 .await?
             {
-                SplitCompletion::Landed(_) => return Ok(()),
+                SplitCompletion::Landed(_) => return Ok(None),
                 SplitCompletion::Unhealable if released.is_empty() => unhealable = Some(heal),
                 // A coalition member's refusal depends on the plan, which the memo key omits,
                 // and a replay of this pin would not report it again.
@@ -4218,10 +4207,7 @@ impl CargoTool {
         // unreached candidates).
         stats.record_effects(&rejection, rejections);
         stats.record_rejection(memoizable);
-        if stats.memoizable_rejection() && memoizable {
-            self.remember_rejection(memo_attempt, key, rejection)?;
-        }
-        Ok(())
+        Ok((stats.memoizable_rejection() && memoizable).then_some(rejection))
     }
 
     /// Resolves `project`'s graph, first releasing `released` by name, since a metadata resolve

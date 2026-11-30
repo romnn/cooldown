@@ -1,19 +1,25 @@
 //! Owns reversible edge-correction probes inside a disposable Cargo project.
 
 use camino::Utf8Path;
-use cooldown_core::{CoreError, ProjectMutationState, Result};
+use cooldown_core::{CoreError, ProjectMutationFile, ProjectMutationState, Result};
 
 /// A reversible lock correction whose entire lifetime stays inside a disposable project copy.
 ///
-/// Every lock it installs or puts back is a checked write through the carried mutation state,
-/// so the state follows each correction exactly and a lock someone else changed is never written
-/// over.
+/// Every lock it installs or puts back goes through the carried mutation state, so the state
+/// follows each correction exactly and a lock someone else changed is never written over.
+/// A candidate is installed with a checked write of the whole write set, while putting back an
+/// earlier lock checks the lock alone: a manifest someone saved while Cargo verified the
+/// candidate stays theirs, and the candidate, still cooldown's own, is still taken back.
 pub(super) struct SpeculativeLockTransaction<'s> {
     owned: &'s mut ProjectMutationState,
     lock_path: camino::Utf8PathBuf,
     original_lock: String,
     current_lock: String,
     staged_lock: Option<String>,
+    /// The state's entry for the lock the transaction started from, which a rollback restores.
+    original_entry: ProjectMutationFile,
+    /// The state's entry for the last accepted lock, which a rejection restores.
+    current_entry: ProjectMutationFile,
 }
 
 impl<'s> SpeculativeLockTransaction<'s> {
@@ -29,6 +35,7 @@ impl<'s> SpeculativeLockTransaction<'s> {
             original_lock,
             "starting an edge-correction probe",
         )?;
+        let original_entry = lock_entry(owned)?;
         write_lock(owned, candidate_lock)?;
         ensure_lock_equals(
             lock_path,
@@ -41,6 +48,8 @@ impl<'s> SpeculativeLockTransaction<'s> {
             original_lock: original_lock.to_string(),
             current_lock: original_lock.to_string(),
             staged_lock: Some(candidate_lock.to_string()),
+            current_entry: original_entry.clone(),
+            original_entry,
         })
     }
 
@@ -78,6 +87,7 @@ impl<'s> SpeculativeLockTransaction<'s> {
             "accepting the verified edge correction",
         )?;
         self.current_lock.clone_from(candidate);
+        self.current_entry = lock_entry(self.owned)?;
         self.staged_lock = None;
         Ok(())
     }
@@ -92,7 +102,7 @@ impl<'s> SpeculativeLockTransaction<'s> {
             candidate,
             "rejecting an unverified edge correction",
         )?;
-        write_lock(self.owned, &self.current_lock)?;
+        self.owned.restore_file(&self.current_entry)?;
         ensure_lock_equals(
             &self.lock_path,
             &self.current_lock,
@@ -129,7 +139,7 @@ impl<'s> SpeculativeLockTransaction<'s> {
             "rolling back the edge-correction probe",
         )?;
         if expected != self.original_lock {
-            write_lock(self.owned, &self.original_lock)?;
+            self.owned.restore_file(&self.original_entry)?;
         }
         ensure_lock_equals(
             &self.lock_path,
@@ -137,6 +147,7 @@ impl<'s> SpeculativeLockTransaction<'s> {
             "finishing edge-correction rollback",
         )?;
         self.current_lock.clone_from(&self.original_lock);
+        self.current_entry = self.original_entry.clone();
         self.staged_lock = None;
         Ok(())
     }
@@ -144,6 +155,19 @@ impl<'s> SpeculativeLockTransaction<'s> {
 
 fn write_lock(owned: &mut ProjectMutationState, lock: &str) -> Result<()> {
     owned.write_owned(Utf8Path::new("Cargo.lock"), lock.as_bytes())
+}
+
+/// What `owned` expects the lock to hold.
+fn lock_entry(owned: &ProjectMutationState) -> Result<ProjectMutationFile> {
+    owned
+        .file(Utf8Path::new("Cargo.lock"))
+        .cloned()
+        .ok_or_else(|| {
+            CoreError::LockConflict(
+                "Cargo.lock is not in the mutation write set; corrected none of its edges"
+                    .to_string(),
+            )
+        })
 }
 
 fn ensure_lock_equals(lock_path: &Utf8Path, expected: &str, transition: &str) -> Result<()> {

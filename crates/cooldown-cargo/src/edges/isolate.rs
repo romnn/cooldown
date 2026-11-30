@@ -467,6 +467,9 @@ mod tests {
     use cooldown_core::{CoreError, ToolId};
     use indoc::indoc;
 
+    const MANIFEST: &str = "[package]\nname = \"app\"\n";
+    const EDITED_MANIFEST: &str = "[package]\nname = \"app\"\n# edited\n";
+
     fn transaction_fixture() -> eyre::Result<(
         tempfile::TempDir,
         Project,
@@ -478,6 +481,7 @@ mod tests {
             .map_err(|path| eyre::eyre!("non-UTF-8 temporary path: {path:?}"))?;
         let lock_path = root.join("Cargo.lock");
         std::fs::write(&lock_path, b"resolver")?;
+        std::fs::write(root.join("Cargo.toml"), MANIFEST)?;
         let project = Project {
             root: root.clone(),
             kind: ToolId("cargo"),
@@ -488,10 +492,59 @@ mod tests {
         };
         let journal = cooldown_core::ProjectMutationJournal::capture(
             &root,
-            [camino::Utf8Path::new("Cargo.lock")],
+            [
+                camino::Utf8Path::new("Cargo.lock"),
+                camino::Utf8Path::new("Cargo.toml"),
+            ],
         )?;
         let owned = journal.state_for(&journal)?;
         Ok((directory, project, lock_path, owned))
+    }
+
+    /// A manifest someone saves while Cargo verifies a candidate stays theirs, and the rejected
+    /// candidate, still cooldown's own, is taken back off the lock all the same.
+    #[test]
+    fn a_rejected_candidate_is_taken_back_past_a_manifest_edit() -> eyre::Result<()> {
+        let (_directory, project, lock_path, mut owned) = transaction_fixture()?;
+        let mut transaction =
+            SpeculativeLockTransaction::begin(&mut owned, &lock_path, "resolver", "candidate")?;
+        std::fs::write(project.root.join("Cargo.toml"), EDITED_MANIFEST)?;
+
+        transaction.reject()?;
+        transaction.commit()?;
+
+        // The lock is back at the resolver's, while the manifest keeps the edit, which the state
+        // still does not expect, so a later rollback leaves it alone.
+        assert_eq!(std::fs::read_to_string(&lock_path)?, "resolver");
+        assert_eq!(
+            std::fs::read_to_string(project.root.join("Cargo.toml"))?,
+            EDITED_MANIFEST
+        );
+        assert_eq!(
+            owned
+                .file(camino::Utf8Path::new("Cargo.toml"))
+                .and_then(cooldown_core::ProjectMutationFile::contents),
+            Some(MANIFEST.as_bytes())
+        );
+        Ok(())
+    }
+
+    /// A rollback after a failure takes the candidate back past a manifest edit too.
+    #[test]
+    fn a_rollback_takes_the_candidate_back_past_a_manifest_edit() -> eyre::Result<()> {
+        let (_directory, project, lock_path, mut owned) = transaction_fixture()?;
+        let mut transaction =
+            SpeculativeLockTransaction::begin(&mut owned, &lock_path, "resolver", "candidate")?;
+        std::fs::write(project.root.join("Cargo.toml"), EDITED_MANIFEST)?;
+
+        transaction.rollback()?;
+
+        assert_eq!(std::fs::read_to_string(&lock_path)?, "resolver");
+        assert_eq!(
+            std::fs::read_to_string(project.root.join("Cargo.toml"))?,
+            EDITED_MANIFEST
+        );
+        Ok(())
     }
 
     #[test]
