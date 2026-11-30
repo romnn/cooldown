@@ -42,6 +42,21 @@ fn forced_pairing(before: &[String], vacated: &[String], adopted: &[String]) -> 
             .all(|kept| kept == from || kept == to)
 }
 
+/// Whether a dependent both locks hold moved entries of one name in a way no single matching of
+/// its entries pairs ([`forced_pairing`]), so [`binding_changes`] claims no rebind for it.
+pub(crate) fn has_unforced_change(before: &LockEdgeView, after: &LockEdgeView) -> bool {
+    after.qualified.iter().any(|(key, after_entries)| {
+        let Some(before_entries) = before.qualified.get(key) else {
+            return false;
+        };
+        let vacated = multiset_difference(before_entries, after_entries);
+        let adopted = multiset_difference(after_entries, before_entries);
+        !vacated.is_empty()
+            && !adopted.is_empty()
+            && !forced_pairing(before_entries, &vacated, &adopted)
+    })
+}
+
 /// Bindings that moved between `before` and `after` for `[[package]]` blocks present in both locks
 /// under the same `(name, version, source)` identity.
 ///

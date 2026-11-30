@@ -57,7 +57,7 @@ use std::marker::PhantomData;
 mod copies;
 mod edges;
 
-use copies::{CopyLanding, CopyLedger, UnpairedRequirement};
+use copies::{CopyLanding, CopyLedger};
 use edges::CopyEdges;
 
 struct WholeGraphInputs {
@@ -81,11 +81,11 @@ struct JointUpdate<'a> {
     minimum_age_excludes: &'a [String],
 }
 
-/// The resolved lock's `name -> version` map, the snapshot `apply` diffs before/after the whole-graph
-/// re-resolve so *every* net version change is reported (the planned moves, the collateral churn the
-/// joint resolve forced on other packages, and the candidates left held below their target). A name
-/// that resolves to several versions (a duplicated graph copy) keeps its newest, so a moved direct
-/// declaration is never masked by a stale transitive copy of the same name.
+/// The resolved lock's `name -> version` map: the snapshot the per-package apply diffs before and
+/// after its relocks for collateral rows ([`collateral_changes`]), and the newest copy the
+/// whole-graph apply judges a member's landing by ([`reached`]).
+/// A name that resolves to several versions (a duplicated graph copy) keeps its newest, so a moved
+/// direct declaration is never masked by a stale transitive copy of the same name.
 ///
 /// The strict parse failure propagates instead of defaulting to an empty map: an empty default
 /// would diff a present-but-corrupted lock as "nothing resolved", silently reporting every
@@ -4319,8 +4319,11 @@ fn settled_verdict<L: NodeLock>(
 }
 
 /// Completes a whole-graph report from the resolve's edges ([`CopyLedger`]): settles the advance
-/// holds, adds the collateral rows and the unpaired-move warnings, and keeps each held or withheld
-/// change's own move from reading as its landing ([`hold_wins`], [`withhold_partial_moves`]).
+/// holds, adds the collateral rows, and keeps each withheld change's own move from reading as its
+/// landing ([`withhold_partial_moves`]).
+///
+/// [`NpmTool::apply_with_runner`] does the same for each held change ([`hold_wins`]) once every
+/// hold row is in the report.
 ///
 /// `before` and `after` are the lock texts the resolve started from (`None` without one) and
 /// settled on.
@@ -4351,16 +4354,12 @@ fn settle_copies<L: NodeLock>(
         }
     }
 
-    // Every whole edge move the applied rows above do not already state is surfaced as its own
+    // Every edge move the applied rows above do not already state is surfaced as its own
     // collateral applied row — including a *held* candidate's copy the resolve still moved (whose
     // skip row alone would hide that real move), and a copy that is not the name's newest.
     let collateral = copy_collateral::<L>(before, after, &report.applied)?;
     report.applied.extend(collateral);
-    report
-        .warnings
-        .extend(ledger.unpaired().iter().map(unpaired_move_warning));
     withhold_partial_moves(report, ledger, withheld);
-    hold_wins(report);
     Ok(())
 }
 
@@ -4371,45 +4370,25 @@ fn settle_copies<L: NodeLock>(
 /// landing.
 /// That holds only when every dependent of the copy now binds the target
 /// ([`CopyLanding::replaced`]).
-/// A row for a copy that advanced for only some dependents leaves the applied list, and an
-/// `unpaired_move` warning names the move instead, since the caller reports the change's own
-/// verdict and this report must not add a second one.
+/// A row for a copy that advanced for only some dependents leaves the applied list, since the
+/// caller reports the change's own verdict and this report must not add a second one.
 fn withhold_partial_moves(report: &mut ApplyReport, ledger: &CopyLedger, withheld: &[Change]) {
     for change in withheld.iter().filter(|change| memberless_key(change)) {
-        let landing = ledger.landing(change);
-        if landing.replaced() || !take_own_move(&mut report.applied, change) {
-            continue;
+        if !ledger.landing(change).replaced() {
+            take_own_move(&mut report.applied, change);
         }
-        let Change {
-            package, from, to, ..
-        } = change;
-        report.warnings.push(
-            Diagnostic::new(
-                DiagnosticKind::UnpairedMove,
-                format!(
-                    "{}; no row reports this move, which would read as the {} {from} → {to} \
-                     candidate landing although it was left out of this resolve",
-                    landing.hold_detail(change),
-                    package.name
-                ),
-            )
-            .with_package(package.name.clone()),
-        );
     }
 }
 
 /// Takes every applied row stating `change`'s own move out of `applied`: a row without declaring
-/// members in its executor key ([`memberless_key`]) from `change`'s source to its target, and
-/// returns whether there was one.
-fn take_own_move(applied: &mut Vec<Change>, change: &Change) -> bool {
-    let before = applied.len();
+/// members in its executor key ([`memberless_key`]) from `change`'s source to its target.
+fn take_own_move(applied: &mut Vec<Change>, change: &Change) {
     applied.retain(|row| {
         !(memberless_key(row)
             && row.package == change.package
             && row.from == change.from
             && row.to == change.to)
     });
-    applied.len() != before
 }
 
 /// The hold row of a change without declaring members whose copy the resolve did not replace,
@@ -4436,8 +4415,6 @@ fn copy_hold<L: NodeLock>(change: &Change, landing: &CopyLanding) -> Skipped {
 /// Each row is one move the two locks prove through requirements both identify
 /// ([`NodeLock::compare_lock`]), so a copy that is not the name's newest is reported too, and a copy
 /// added for other dependents is no move of an old one.
-/// Only a whole move becomes a row: a copy that moved for some of its dependents only would
-/// otherwise read as a candidate's landing while the run settles its copies.
 /// An applied row covers only the exact move it states: a planned candidate the resolve held can
 /// still have had its copy moved, and an applied row claiming a different landing (an overshoot the
 /// executor re-verifies into a skip) leaves the real movement to its own row.
@@ -4463,7 +4440,7 @@ fn copy_collateral<L: NodeLock>(
     Ok(L::compare_lock(before, after, &FileImages::new())?
         .moves
         .into_iter()
-        .filter(|moved| moved.whole && !stated(moved))
+        .filter(|moved| !stated(moved))
         .map(|moved| {
             collateral_change::<L>(
                 moved.package.name.as_str(),
@@ -4472,28 +4449,6 @@ fn copy_collateral<L: NodeLock>(
             )
         })
         .collect())
-}
-
-/// The warning for a dependent's requirement the resolve moved across lock records it rewrote,
-/// with no single pairing of old and new versions ([`UnpairedRequirement`]).
-fn unpaired_move_warning(requirement: &UnpairedRequirement) -> Diagnostic {
-    let UnpairedRequirement {
-        dependent,
-        name,
-        before,
-        after,
-    } = requirement;
-    let join =
-        |versions: &BTreeSet<String>| versions.iter().cloned().collect::<Vec<_>>().join(", ");
-    Diagnostic::new(
-        DiagnosticKind::UnpairedMove,
-        format!(
-            "{dependent} moved its {name} requirement from {} to {} in lock records the resolve rewrote, so no edge pairs an old version with a new one and no row reports this move",
-            join(before),
-            join(after)
-        ),
-    )
-    .with_package(name.clone())
 }
 
 /// Whether `change`'s executor key leaves out its members, so it names only the package and target:
@@ -4508,33 +4463,16 @@ fn memberless_key(change: &Change) -> bool {
 /// change that has them in its key ([`memberless_key`]).
 /// A copy the resolve advanced for only some dependents still yields an edge move with a held
 /// change's exact source and target, which the executor would count as the held change landing.
-/// The hold wins: each such row leaves the applied list and its move is named in the hold's
-/// detail instead.
+/// The hold wins: each such row leaves the applied list, and the run's comparison of its first and
+/// last lock reports the move instead.
 /// Another copy's move to the same target starts from another version, so it stays a row of its
 /// own.
 fn hold_wins(report: &mut ApplyReport) {
     let ApplyReport {
         applied, skipped, ..
     } = report;
-    for hold in skipped
-        .iter_mut()
-        .filter(|hold| memberless_key(&hold.change))
-    {
-        if !take_own_move(applied, &hold.change) {
-            continue;
-        }
-        let Change {
-            package, from, to, ..
-        } = &hold.change;
-        let note = format!(
-            "the resolve still moved {} {from} → {to} for part of the graph, which is reported here \
-             rather than as this candidate landing",
-            package.name
-        );
-        hold.detail = Some(match hold.detail.take() {
-            Some(detail) => format!("{detail}; {note}"),
-            None => note,
-        });
+    for hold in skipped.iter().filter(|hold| memberless_key(&hold.change)) {
+        take_own_move(applied, &hold.change);
     }
 }
 
@@ -9544,10 +9482,6 @@ packages:
                 ),
             ])
         };
-        let requirement = |holder: &str, slot: &str| cooldown_core::RequirementId {
-            holder: holder.to_owned(),
-            slot: slot.to_owned(),
-        };
         let npm = |name: &str| PackageId::new(crate::lock::Pnpm::ID, name, Some(NPM.to_string()));
 
         let comparison = pnpm_tool().compare_lock(
@@ -9568,14 +9502,10 @@ packages:
                         to: Version::new("1.1.0"),
                         kind: UpdateKind::Minor,
                         downgrade: false,
-                        whole: true,
                         label_shared: false,
-                        bindings: vec![cooldown_core::LockBinding {
-                            requirement: requirement("importer .", "dependencies a"),
-                            member: Some(MemberRef {
-                                name: "root".to_owned(),
-                                path: ".".to_owned(),
-                            }),
+                        members: vec![MemberRef {
+                            name: "root".to_owned(),
+                            path: ".".to_owned(),
                         }],
                     },
                     cooldown_core::LockMove {
@@ -9584,12 +9514,8 @@ packages:
                         to: Version::new("2.1.4"),
                         kind: UpdateKind::Patch,
                         downgrade: false,
-                        whole: true,
                         label_shared: false,
-                        bindings: vec![cooldown_core::LockBinding {
-                            requirement: requirement("snapshot b@1.0.0", "dependencies ms"),
-                            member: None,
-                        }],
+                        members: vec![],
                     },
                 ],
                 unpaired: true,
@@ -12873,10 +12799,11 @@ mod whole_graph_tests {
         Ok(())
     }
 
-    /// A transitive advance the settlement kept for one dependent and reverted for another is
-    /// held, and neither partial move of its copy is a row: the executor would count a row with
+    /// A transitive advance the settlement kept for one dependent and not for another is held, and
+    /// its move to the target for that one dependent is no row: the executor would count a row with
     /// the advance's exact source and target as the advance landing, so the hold names the moves
     /// instead.
+    /// The other dependent's move to another version is a collateral row of its own.
     #[tokio::test]
     async fn a_partly_advanced_copy_is_held_and_names_its_moves() -> eyre::Result<()> {
         use super::copies::tests::shared_copy;
@@ -12898,7 +12825,7 @@ mod whole_graph_tests {
             .iter()
             .map(|row| (row.from.as_str(), row.to.as_str()))
             .collect();
-        assert_eq!(rows, vec![], "{report:?}");
+        assert_eq!(rows, vec![("1.0.0", "1.0.1")], "{report:?}");
         let [hold] = report.skipped.as_slice() else {
             panic!("the advance is held: {report:?}");
         };
@@ -13010,21 +12937,14 @@ mod whole_graph_tests {
         .await?;
 
         assert!(report.applied.contains(&withheld), "{report:?}");
-        assert!(
-            report
-                .warnings
-                .iter()
-                .all(|warning| warning.kind != DiagnosticKind::UnpairedMove),
-            "{:?}",
-            report.warnings
-        );
         Ok(())
     }
 
     /// A dependent whose rewritten records leave no single pairing of old and new versions credits
-    /// no planned move of its copies and reports none as a row; one warning describes it.
+    /// no planned move of its copies and reports none as a row or a warning: only the run's
+    /// comparison of its first and last lock may warn of it.
     #[tokio::test]
-    async fn an_unpaired_requirement_is_a_warning_not_a_move() -> eyre::Result<()> {
+    async fn an_unpaired_requirement_is_neither_a_move_nor_a_warning() -> eyre::Result<()> {
         use super::copies::tests::{UNPAIRED_AFTER, UNPAIRED_BEFORE};
         let (_directory, root, tool) = settling_project(
             &serde_json::json!({ "a": "^1.0.0" }),
@@ -13050,17 +12970,13 @@ mod whole_graph_tests {
                 .contains("the lock does not pair the leaf 1.0.0 requirement of p@1.0.0")),
             "{hold:?}"
         );
-        let [warning] = report.warnings.as_slice() else {
-            panic!("the unpaired requirement is reported once: {report:?}");
-        };
-        assert_eq!(warning.kind, DiagnosticKind::UnpairedMove);
-        assert_eq!(warning.package.as_deref(), Some("leaf"));
         assert!(
-            warning
-                .message
-                .starts_with("p moved its leaf requirement from 1.0.0, 1.1.0 to 1.0.1, 1.1.1"),
-            "{}",
-            warning.message
+            report
+                .warnings
+                .iter()
+                .all(|warning| warning.kind != DiagnosticKind::UnpairedMove),
+            "{:?}",
+            report.warnings
         );
         Ok(())
     }

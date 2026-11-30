@@ -9,256 +9,355 @@
 //! So every step reports the lock it found and the lock it left, each continuing the one before
 //! ([`LockTrail`]), and once every pass and rerun is over, the writer compares the two ends
 //! ([`ToolWrite::compare_lock`](cooldown_core::ToolWrite::compare_lock)).
-//! Its moves replace the passes' applied rows, each carrying the identity of every requirement
-//! it moved, so who moved and why come from those requirements rather than from a pass row that
-//! happens to name the same versions ([`move_rows`]).
+//!
+//! Every claim the report makes about a lock is one of three kinds:
+//!
+//! - computed by the writer from the trail's two images once the run is over: the moves, their
+//!   members, and whether a change went unpaired;
+//! - a fact that does not depend on the lock's history: the planner's security verdict on a
+//!   move's exact endpoints, or the gate's on the version it lands on ([`SecurityFacts`]), and the
+//!   run's own holds;
+//! - a step's claim stored with the two locks it was made about, kept only when those are the
+//!   lock before the run's first step and the lock the run leaves: the last edge audit
+//!   ([`EdgeAudit`]), and the planned changes a batch of a writer that cannot pair its lock
+//!   verified ([`VerifiedBatch`]).
 //!
 //! Ownership follows the mutation-state model: a write cooldown checked is its own, and so is a
 //! native command's change to its declared outputs, an edit someone makes to them while the
 //! command runs included (see
 //! [`ProjectMutationState::run_native`](cooldown_core::ProjectMutationState::run_native)).
-//! A change between two of cooldown's steps, or after its last one, breaks the chain, and the
+//! A change between two of cooldown's steps, or after its last one, breaks the trail, and the
 //! lock's moves are then reported as uncomparable rather than credited to the run.
-//!
-//! A writer that cannot pair its lock yet keeps only the planned changes it verified, and the run
-//! says once per lock it changed that the lock's collateral moves are unavailable.
 
 use super::UpgradeAccum;
-use crate::app::{ProjectCtx, RunOpts, SecurityInfo, UpgradeItem, Workspace};
+use crate::app::change_key::ChangeKey;
+use crate::app::{ProjectCtx, RunOpts, SecurityInfo, UpgradeEdgeInfo, UpgradeItem, Workspace};
 use camino::{Utf8Path, Utf8PathBuf};
 use cooldown_core::{
-    Diagnostic, DiagnosticKind, EdgeBindingAction, FileImages, LockComparison, LockMove,
-    LockReporting, MemberRef, Project, ProjectMutationFile, RequirementId, ToolId, ToolWrite,
-    Version,
+    Diagnostic, DiagnosticKind, EdgePolicy, EdgeRebind, FileImages, LockComparison, LockReporting,
+    PackageId, ProjectMutationFile, ToolId, ToolRead, ToolWrite, UpdateKind, Version,
 };
-use std::collections::HashMap;
+use std::collections::hash_map::Entry;
+use std::collections::{BTreeSet, HashMap, HashSet};
 
-/// The images of a lock and of the files a step captured beside it, such as the manifests its
-/// declarations are read from.
-pub(super) type LockImage = FileImages;
+/// The contents of a lock, `None` for an absent one.
+type LockBytes = Option<Vec<u8>>;
 
-/// The images of `files`, when they carry the lock at `lock`.
-pub(super) fn lock_image(files: &[ProjectMutationFile], lock: &str) -> Option<LockImage> {
-    files.iter().any(|file| file.path() == lock).then(|| {
-        files
-            .iter()
-            .map(|file| (file.path().to_owned(), file.contents().map(<[u8]>::to_vec)))
-            .collect()
-    })
+/// The lock at `lock` among `files`, or `None` when they did not capture it.
+fn captured_lock<'files>(
+    files: &'files [ProjectMutationFile],
+    lock: &str,
+) -> Option<&'files ProjectMutationFile> {
+    files.iter().find(|file| file.path() == lock)
 }
 
 /// Reads the file at `path` under `root`, an absent file as `None`.
-fn read_image(root: &Utf8Path, path: &Utf8Path) -> cooldown_core::Result<Option<Vec<u8>>> {
+pub(super) fn read_image(root: &Utf8Path, path: &Utf8Path) -> std::io::Result<LockBytes> {
     match std::fs::read(root.join(path)) {
         Ok(contents) => Ok(Some(contents)),
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
-        Err(err) => Err(err.into()),
+        Err(err) => Err(err),
     }
 }
 
-/// Reads the lock at `lock` under `root`, an absent file as `None`.
-///
-/// Only confirms or refutes an expectation: bytes read here are never credited to the run.
-pub(super) fn read_lock_image(root: &Utf8Path, lock: &str) -> cooldown_core::Result<LockImage> {
-    let path = Utf8PathBuf::from(lock);
-    let contents = read_image(root, &path)?;
-    Ok(LockImage::from([(path, contents)]))
+/// Why a trail's two ends cannot be compared.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum TrailBreak {
+    /// A step, or the read that closed the trail, found the lock other than the run left it.
+    Changed,
+    /// A step left the lock in a state the run cannot name, such as a rollback that conflicted.
+    Unnamed,
+    /// The read that would close the trail failed.
+    Unreadable,
+    /// No step captured the lock the run's rows were applied to.
+    Uncaptured,
+    /// No read confirmed the lock the run left.
+    Unconfirmed,
 }
 
-/// What a run owns of one lock.
+impl TrailBreak {
+    /// The warning that the changes to `lock` could not be compared for this reason.
+    ///
+    /// The reason is a fixed phrase: an error's own text can quote the lock, credentials in a
+    /// source included.
+    fn diagnostic(self, lock: &str) -> Diagnostic {
+        let (kind, reason) = match self {
+            TrailBreak::Changed => (
+                DiagnosticKind::LockConflict,
+                "it changed outside cooldown's checked writes",
+            ),
+            TrailBreak::Unnamed => (
+                DiagnosticKind::LockConflict,
+                "a step left it in a state cooldown cannot name",
+            ),
+            TrailBreak::Unreadable => (DiagnosticKind::Filesystem, "it could not be read"),
+            TrailBreak::Uncaptured => (
+                DiagnosticKind::LockConflict,
+                "cooldown captured no state of it",
+            ),
+            TrailBreak::Unconfirmed => (
+                DiagnosticKind::LockConflict,
+                "no read confirmed the state cooldown left it in",
+            ),
+        };
+        uncompared(kind, lock, reason)
+    }
+}
+
+/// The warning that the changes to `lock` could not be compared for `reason`.
+fn uncompared(kind: DiagnosticKind, lock: &str, reason: &str) -> Diagnostic {
+    Diagnostic::new(
+        kind,
+        format!("the changes to {lock} could not be compared ({reason}), so no row reports them"),
+    )
+}
+
+/// What a run owns of one lock: the files the run's first step found, and whether every later
+/// step started from the lock the one before left.
 ///
-/// The lock decides the trail: a step that finds it other than the run left it breaks the trail.
-/// A file captured beside it, such as a manifest, is evidence for reading the lock only while it
-/// holds for the trail's whole interval: one first captured after the lock changed, or found
-/// other than the run left it, is left out of `first`, so only `last` holds it.
+/// Only the lock decides the trail.
+/// A file captured beside it, such as a manifest, is evidence for reading the lock, read twice:
+/// as the first step found it, and as the read that closes the trail finds it.
+/// A file the first step did not capture never enters `first`, so a later image never stands in
+/// for the start.
 #[derive(Debug, Clone, PartialEq)]
 pub(super) enum LockTrail {
-    /// Every step of the run started from the lock the previous one left, from the files before
-    /// the run's first write, `first`, to the files the run last left, `last`.
-    Owned { first: LockImage, last: LockImage },
-    /// A step found the lock other than the run left it, or left it in a state the run cannot
-    /// name, so the run's moves cannot be told apart from someone else's.
-    Broken {
-        kind: DiagnosticKind,
-        detail: String,
+    /// Every step of the run so far started from the lock the previous one left.
+    Owned {
+        /// The files the run's first step found, the lock among them.
+        first: FileImages,
+        /// The lock the run's latest step left.
+        last: LockBytes,
+        /// Every other file a step captured, which the read that closes the trail reads too.
+        seen: BTreeSet<Utf8PathBuf>,
     },
+    /// The trail's end, confirmed by a read: `last` holds the lock and every file a step
+    /// captured beside it, as the read found them.
+    Closed { first: FileImages, last: FileImages },
+    /// The run's moves cannot be told apart from someone else's.
+    Broken(TrailBreak),
 }
 
 impl LockTrail {
-    /// The trail of a run whose first step found `image`.
-    pub(super) fn starting(image: LockImage) -> Self {
-        LockTrail::Owned {
-            first: image.clone(),
-            last: image,
-        }
+    /// The trail of a run whose first step found `first`, or `None` when it did not capture the
+    /// lock at `lock`.
+    pub(super) fn start(first: FileImages, lock: &str) -> Option<Self> {
+        let last = first.get(Utf8Path::new(lock))?.clone();
+        let seen = first
+            .keys()
+            .filter(|path| path.as_path() != lock)
+            .cloned()
+            .collect();
+        Some(LockTrail::Owned { first, last, seen })
     }
 
-    /// The trail of a read that confirms the lock is still `image`, a step that wrote nothing.
-    pub(super) fn confirming(image: cooldown_core::Result<LockImage>) -> Self {
-        match image {
-            Ok(image) => LockTrail::starting(image),
-            Err(error) => LockTrail::Broken {
-                kind: error.diagnostic_kind(),
-                detail: cooldown_core::redact::url_secrets(&error.to_string()),
-            },
-        }
-    }
-
-    /// Whether the trail ends at a lock other than the one it started from, or cannot say.
-    pub(super) fn changed(&self, lock: &str) -> bool {
-        match self {
-            LockTrail::Owned { first, last } => {
-                first.get(Utf8Path::new(lock)) != last.get(Utf8Path::new(lock))
-            }
-            LockTrail::Broken { .. } => true,
-        }
-    }
-
-    /// Continues the trail with a step that found `image`, whose lock at `lock` must be the one
-    /// the run last left.
-    ///
-    /// A file the trail has not met starts at the step's image of it only while the run has not
-    /// changed the lock yet, so a later image never stands in for the start.
-    pub(super) fn continue_from(&mut self, image: &LockImage, lock: &str) {
-        let LockTrail::Owned { first, last } = self else {
+    /// Continues the trail with a step that found `files`, whose lock must be the one the run
+    /// last left.
+    fn found(&mut self, files: &[ProjectMutationFile], lock: &str) {
+        let Some(found) = captured_lock(files, lock) else {
             return;
         };
-        let lock_path = Utf8Path::new(lock);
-        if image.get(lock_path) != last.get(lock_path) {
-            self.break_off(
-                DiagnosticKind::LockConflict,
-                format!("{lock} changed outside cooldown's checked writes"),
-            );
+        let LockTrail::Owned { last, seen, .. } = self else {
+            return;
+        };
+        if found.contents() != last.as_deref() {
+            *self = LockTrail::Broken(TrailBreak::Changed);
             return;
         }
-        let unchanged = first.get(lock_path) == last.get(lock_path);
-        for (path, contents) in image {
-            match last.get(path) {
-                Some(previous) if previous == contents => {}
-                Some(_) => {
-                    first.remove(path);
-                    last.insert(path.clone(), contents.clone());
-                }
-                None => {
-                    if unchanged {
-                        first.insert(path.clone(), contents.clone());
-                    }
-                    last.insert(path.clone(), contents.clone());
-                }
-            }
-        }
+        seen.extend(
+            files
+                .iter()
+                .map(ProjectMutationFile::path)
+                .filter(|path| *path != lock)
+                .map(Utf8Path::to_owned),
+        );
     }
 
-    /// Records that the run's latest step left its files as `image`.
-    pub(super) fn retain(&mut self, image: LockImage) {
+    /// Records that the run's latest step left the lock as `left`, `None` for an absent one.
+    pub(super) fn left(&mut self, left: Option<&[u8]>) {
         if let LockTrail::Owned { last, .. } = self {
-            last.extend(image);
-        }
-    }
-
-    /// Breaks the trail for the reason `kind` and `detail` give; a broken trail stays broken.
-    pub(super) fn break_off(&mut self, kind: DiagnosticKind, detail: String) {
-        if matches!(self, LockTrail::Owned { .. }) {
-            *self = LockTrail::Broken { kind, detail };
+            *last = left.map(<[u8]>::to_vec);
         }
     }
 
     /// The trail of this run's steps followed by `later`'s, which must start from the lock this
     /// one left.
-    ///
-    /// A file `later` does not vouch for from its start, which its `first` lacks, does not keep
-    /// this trail's start either.
-    pub(super) fn then(self, later: LockTrail, lock: &str) -> LockTrail {
+    fn then(self, later: LockTrail, lock: &str) -> LockTrail {
         match (self, later) {
             (
-                LockTrail::Owned { first, last },
+                LockTrail::Owned {
+                    first,
+                    last,
+                    mut seen,
+                },
                 LockTrail::Owned {
                     first: resumed,
-                    last: final_image,
+                    last: final_lock,
+                    seen: later_seen,
                 },
             ) => {
-                let mut trail = LockTrail::Owned { first, last };
-                trail.continue_from(&resumed, lock);
-                if let LockTrail::Owned { first, .. } = &mut trail {
-                    first.retain(|path, _| {
-                        resumed.contains_key(path) || !final_image.contains_key(path)
-                    });
+                if resumed.get(Utf8Path::new(lock)) != Some(&last) {
+                    return LockTrail::Broken(TrailBreak::Changed);
                 }
-                trail.retain(final_image);
-                trail
+                seen.extend(later_seen);
+                LockTrail::Owned {
+                    first,
+                    last: final_lock,
+                    seen,
+                }
             }
-            (broken @ LockTrail::Broken { .. }, _) | (_, broken @ LockTrail::Broken { .. }) => {
-                broken
+            (LockTrail::Broken(reason), _) | (_, LockTrail::Broken(reason)) => {
+                LockTrail::Broken(reason)
+            }
+            (LockTrail::Closed { .. }, _) | (_, LockTrail::Closed { .. }) => {
+                LockTrail::Broken(TrailBreak::Unconfirmed)
             }
         }
     }
 
-    /// The trail once a read under `root` confirms the files the run last left there: the lock,
-    /// which must still be as the run left it, and every file the comparison reads beside it,
-    /// which stops being evidence where it changed.
-    fn confirmed(self, root: &Utf8Path, lock: &str) -> LockTrail {
-        let live = read_lock_image(root, lock);
-        let trail = self.then(LockTrail::confirming(live), lock);
-        let LockTrail::Owned { first, last } = trail else {
-            return trail;
+    /// The trail once a read under `root` confirms that the lock at `lock` is still as the run
+    /// left it, with every file a step captured beside it as the read finds it.
+    pub(super) fn close(self, root: &Utf8Path, lock: &str) -> LockTrail {
+        let LockTrail::Owned { first, last, seen } = self else {
+            return self;
         };
-        let first = first
-            .into_iter()
-            .filter(|(path, _)| {
-                path.as_path() == Utf8Path::new(lock)
-                    || read_image(root, path).is_ok_and(|live| last.get(path) == Some(&live))
-            })
-            .collect();
-        LockTrail::Owned { first, last }
+        let lock = Utf8Path::new(lock);
+        let Ok(live) = read_image(root, lock) else {
+            return LockTrail::Broken(TrailBreak::Unreadable);
+        };
+        if live != last {
+            return LockTrail::Broken(TrailBreak::Changed);
+        }
+        let mut end = FileImages::from([(lock.to_owned(), live)]);
+        // A file that cannot be read is evidence for neither image.
+        for path in seen {
+            if let Ok(contents) = read_image(root, &path) {
+                end.insert(path, contents);
+            }
+        }
+        LockTrail::Closed { first, last: end }
     }
 
-    /// The comparison `writer` makes of the trail's first image of `lock` with its last, or the
-    /// warning that the two cannot be compared.
-    fn compare(
-        self,
-        writer: &dyn ToolWrite,
-        project: &Project,
-        lock: &str,
-    ) -> Result<LockComparison, Box<Diagnostic>> {
-        let (kind, reason) = match self {
-            LockTrail::Owned { first, last }
-                if first.get(Utf8Path::new(lock)) == last.get(Utf8Path::new(lock)) =>
-            {
-                return Ok(LockComparison::default());
-            }
-            LockTrail::Owned { first, last } => match writer.compare_lock(project, &first, &last) {
-                Ok(comparison) => return Ok(comparison),
-                // The parser's own message can quote the lock, credentials in a source included.
-                Err(err) => {
-                    tracing::debug!(
-                        err = %cooldown_core::redact::url_secrets(&err.to_string()),
-                        "the lock images could not be compared"
-                    );
-                    (
-                        err.diagnostic_kind(),
-                        "one of its images did not parse".to_owned(),
-                    )
-                }
-            },
-            LockTrail::Broken { kind, detail } => (kind, detail),
-        };
-        Err(Box::new(Diagnostic::new(
-            kind,
-            format!(
-                "the changes to {lock} could not be compared ({reason}), so no row reports them"
-            ),
-        )))
+    /// The trail's two images, once a read closed it.
+    fn ends(&self) -> Result<(&FileImages, &FileImages), TrailBreak> {
+        match self {
+            LockTrail::Closed { first, last } => Ok((first, last)),
+            LockTrail::Broken(reason) => Err(*reason),
+            LockTrail::Owned { .. } => Err(TrailBreak::Unconfirmed),
+        }
+    }
+
+    /// The lock at `lock` in the trail's two images, once a read closed it.
+    fn lock_ends(&self, lock: &str) -> Option<(Option<&LockBytes>, Option<&LockBytes>)> {
+        let (first, last) = self.ends().ok()?;
+        let lock = Utf8Path::new(lock);
+        Some((first.get(lock), last.get(lock)))
+    }
+
+    /// Whether the trail ends at a lock other than the one it started from, or cannot say.
+    fn changed(&self, lock: &str) -> bool {
+        self.lock_ends(lock)
+            .is_none_or(|(first, last)| first != last)
     }
 }
 
-/// A requirement a committed batch moved through a planned change with security provenance, the
-/// only evidence a final move may take that provenance from.
+/// The last edge audit of a lock: the rebinds an edge normalization reported between the lock
+/// it measured from and the lock it left.
 #[derive(Debug, Clone, PartialEq)]
-pub(super) struct SecuredBinding {
-    pub(super) requirement: RequirementId,
-    pub(super) from: Version,
-    pub(super) to: Version,
-    pub(super) security: SecurityInfo,
+pub(super) struct EdgeAudit {
+    /// The lock the audit measured from.
+    pub(super) from: LockBytes,
+    /// The lock the normalization left.
+    pub(super) to: LockBytes,
+    pub(super) rebinds: Vec<EdgeRebind>,
+}
+
+/// The planned changes one committed batch of a writer that cannot pair its lock verified, with
+/// the lock the batch found and the lock it left.
+#[derive(Debug, Clone, PartialEq)]
+pub(super) struct VerifiedBatch {
+    pub(super) from: LockBytes,
+    pub(super) to: LockBytes,
+    pub(super) keys: Vec<ChangeKey>,
+}
+
+/// One security verdict on a pair of endpoints or a version, or the note that two disagree.
+#[derive(Debug, Clone, PartialEq)]
+enum Verdict {
+    Agreed(SecurityInfo),
+    Disputed,
+}
+
+/// What the run's planner and gate said about the security of version endpoints, each fact
+/// about exactly the endpoints it names, never about which batch or requirement moved.
+///
+/// A security block is about the window, not about any mutation (see [`SecurityInfo`]), so it
+/// holds for a move between the same versions whatever steps produced it.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub(super) struct SecurityFacts {
+    /// The planner's verdicts, by the member-blind key of the change each judged.
+    verdicts: HashMap<ChangeKey, Verdict>,
+    /// The gate's facts about locked versions.
+    pins: HashMap<(PackageId, Version), Verdict>,
+}
+
+impl SecurityFacts {
+    /// Notes the planner's verdict `security` on the change `key`.
+    pub(super) fn note_verdict(&mut self, key: ChangeKey, security: SecurityInfo) {
+        note(&mut self.verdicts, key.member_blind(), security);
+    }
+
+    /// Notes the gate's fact `security` about `package` locked at `version`.
+    pub(super) fn note_pin(
+        &mut self,
+        package: PackageId,
+        version: Version,
+        security: SecurityInfo,
+    ) {
+        note(&mut self.pins, (package, version), security);
+    }
+
+    /// Adds every fact of `later`, a disagreement with a fact already noted disputing both.
+    fn extend(&mut self, later: SecurityFacts) {
+        for (key, verdict) in later.verdicts {
+            merge(&mut self.verdicts, key, verdict);
+        }
+        for (key, verdict) in later.pins {
+            merge(&mut self.pins, key, verdict);
+        }
+    }
+
+    /// The security block of a move `row` reports: the planner's verdict for exactly its
+    /// endpoints, else the gate's fact about the version it lands on, unless two disagree.
+    fn of(&self, row: &UpgradeItem, package: &PackageId, to: &Version) -> Option<SecurityInfo> {
+        let verdict = match self.verdicts.get(&ChangeKey::of_item(row).member_blind()) {
+            Some(verdict) => verdict,
+            None => self.pins.get(&(package.clone(), to.clone()))?,
+        };
+        match verdict {
+            Verdict::Agreed(security) => Some(security.clone()),
+            Verdict::Disputed => None,
+        }
+    }
+}
+
+/// Notes `security` under `key`, disputing a different verdict already there.
+fn note<K: std::hash::Hash + Eq>(facts: &mut HashMap<K, Verdict>, key: K, security: SecurityInfo) {
+    merge(facts, key, Verdict::Agreed(security));
+}
+
+/// Merges `verdict` into `facts` under `key`, disputing a different verdict already there.
+fn merge<K: std::hash::Hash + Eq>(facts: &mut HashMap<K, Verdict>, key: K, verdict: Verdict) {
+    match facts.entry(key) {
+        Entry::Vacant(entry) => {
+            entry.insert(verdict);
+        }
+        Entry::Occupied(mut entry) => {
+            if *entry.get() != verdict {
+                entry.insert(Verdict::Disputed);
+            }
+        }
+    }
 }
 
 /// One project's evidence for its lock, keyed by the project as its rows name it.
@@ -270,30 +369,162 @@ pub(super) struct ProjectLock {
     pub(super) lock: &'static str,
     /// What the run owns of the lock, once a step captured it.
     pub(super) trail: Option<LockTrail>,
-    /// The project root the run's last image of the lock must still describe when the run ends,
-    /// `None` for a preview, whose copy is gone by then.
+    /// The project root whose lock the run's last step left, read when the run ends to close the
+    /// trail; `None` for a preview, whose trail its pass closed while its copy existed, and for an
+    /// isolated trial's pass, whose publication reports the trail.
     pub(super) root: Option<Utf8PathBuf>,
-    /// The requirements committed batches moved with security provenance.
-    pub(super) secured: Vec<SecuredBinding>,
+    /// The last edge audit of the lock, if an edge normalization ran.
+    pub(super) edges: Option<EdgeAudit>,
+    /// The batches of a writer that cannot pair its lock that verified planned changes.
+    pub(super) verified: Vec<VerifiedBatch>,
+    /// The planned changes that raised a manifest-only floor, which no lock image bears on.
+    pub(super) manifest_only: HashSet<ChangeKey>,
+    pub(super) security: SecurityFacts,
 }
 
 impl ProjectLock {
-    /// The `trail` of `pctx`'s `lock`, which `root` confirms at the end of the run, if any.
-    pub(super) fn trail(
+    /// The evidence of `pctx`'s `lock`, which `root` holds when the run ends, before any step.
+    pub(super) fn new(pctx: &ProjectCtx, lock: &'static str, root: Option<&Utf8Path>) -> Self {
+        ProjectLock {
+            tool: pctx.tool,
+            project: pctx.rel_path.to_string(),
+            lock,
+            trail: None,
+            root: root.map(Utf8Path::to_owned),
+            edges: None,
+            verified: Vec::new(),
+            manifest_only: HashSet::new(),
+            security: SecurityFacts::default(),
+        }
+    }
+
+    /// The evidence of a step outside any pass, such as a refresh or a publication, that holds
+    /// only its `trail` of `pctx`'s `lock`.
+    pub(super) fn of_trail(
         pctx: &ProjectCtx,
         lock: &'static str,
         trail: LockTrail,
         root: Option<&Utf8Path>,
     ) -> Self {
         ProjectLock {
-            tool: pctx.tool,
-            project: pctx.rel_path.to_string(),
-            lock,
             trail: Some(trail),
-            root: root.map(Utf8Path::to_owned),
-            secured: Vec::new(),
+            ..ProjectLock::new(pctx, lock, root)
         }
     }
+
+    /// The lock the run's first step found and the lock the run leaves, whoever wrote it between:
+    /// read under `root`, or for a preview as the read that closed its trail found it.
+    fn run_ends(&self) -> Option<(LockBytes, LockBytes)> {
+        let lock = Utf8Path::new(self.lock);
+        match (self.trail.as_ref()?, &self.root) {
+            (LockTrail::Owned { first, .. }, Some(root)) => {
+                Some((first.get(lock)?.clone(), read_image(root, lock).ok()?))
+            }
+            (LockTrail::Closed { first, last }, _) => {
+                Some((first.get(lock)?.clone(), last.get(lock)?.clone()))
+            }
+            _ => None,
+        }
+    }
+
+    /// Whether this is the evidence of `pctx`'s lock.
+    pub(super) fn is_of(&self, pctx: &ProjectCtx) -> bool {
+        self.tool == pctx.tool && self.project == pctx.rel_path.as_str()
+    }
+
+    /// Continues the trail with a step that found `files`, or starts it there.
+    pub(super) fn found(&mut self, files: &[ProjectMutationFile]) {
+        if let Some(trail) = &mut self.trail {
+            trail.found(files, self.lock);
+        } else {
+            let first = files
+                .iter()
+                .map(|file| (file.path().to_owned(), file.contents().map(<[u8]>::to_vec)))
+                .collect();
+            self.trail = LockTrail::start(first, self.lock);
+        }
+    }
+
+    /// Records that the run's latest step left the lock as `files` hold it.
+    pub(super) fn left(&mut self, files: &[ProjectMutationFile]) {
+        if let (Some(trail), Some(left)) = (&mut self.trail, captured_lock(files, self.lock)) {
+            trail.left(left.contents());
+        }
+    }
+
+    /// Breaks the trail for `reason`; a broken trail stays broken.
+    pub(super) fn break_off(&mut self, reason: TrailBreak) {
+        if let Some(trail @ LockTrail::Owned { .. }) = &mut self.trail {
+            *trail = LockTrail::Broken(reason);
+        }
+    }
+
+    /// Records the edge audit `rebinds` of a normalization that measured from the lock `from` and
+    /// left the lock as `left` holds it, replacing any earlier audit.
+    pub(super) fn audit_edges(
+        &mut self,
+        from: LockBytes,
+        left: &[ProjectMutationFile],
+        rebinds: Vec<EdgeRebind>,
+    ) {
+        self.edges = Some(EdgeAudit {
+            from,
+            to: captured_lock(left, self.lock)
+                .and_then(ProjectMutationFile::contents)
+                .map(<[u8]>::to_vec),
+            rebinds,
+        });
+    }
+
+    /// Records the planned changes `keys` a committed batch that found `found` and left `left`
+    /// verified.
+    pub(super) fn verify_batch(
+        &mut self,
+        found: &[ProjectMutationFile],
+        left: &[ProjectMutationFile],
+        keys: Vec<ChangeKey>,
+    ) {
+        let lock = |files| {
+            captured_lock(files, self.lock)
+                .and_then(ProjectMutationFile::contents)
+                .map(<[u8]>::to_vec)
+        };
+        let batch = VerifiedBatch {
+            from: lock(found),
+            to: lock(left),
+            keys,
+        };
+        self.verified.push(batch);
+    }
+
+    /// What a later pass's edge normalization measures from: the lock before the run's first
+    /// step, and the last audit's rebinds as committed evidence.
+    ///
+    /// So `preserve` restores a binding to the one the user had before the run, a refresh of a
+    /// lock the run staled included.
+    pub(super) fn edge_baseline(&self) -> Option<EdgeBaseline> {
+        let (LockTrail::Owned { first, .. } | LockTrail::Closed { first, .. }) =
+            self.trail.as_ref()?
+        else {
+            return None;
+        };
+        let before = first.get(Utf8Path::new(self.lock))?.clone()?;
+        Some(EdgeBaseline {
+            before,
+            committed: self
+                .edges
+                .as_ref()
+                .map(|audit| audit.rebinds.clone())
+                .unwrap_or_default(),
+        })
+    }
+}
+
+/// The lock an edge normalization measures from and the committed edge evidence it reconciles,
+/// carried from a project's earlier steps (see [`ProjectLock::edge_baseline`]).
+pub(super) struct EdgeBaseline {
+    pub(super) before: Vec<u8>,
+    pub(super) committed: Vec<EdgeRebind>,
 }
 
 impl UpgradeAccum {
@@ -313,8 +544,19 @@ impl UpgradeAccum {
             (earlier, later) => later.or(earlier),
         };
         earlier.root = later.root.or(earlier.root);
-        earlier.secured.extend(later.secured);
+        earlier.edges = later.edges.or(earlier.edges);
+        earlier.verified.extend(later.verified);
+        earlier.manifest_only.extend(later.manifest_only);
+        earlier.security.extend(later.security);
         self.locks.push(earlier);
+    }
+
+    /// The edge baseline of `pctx`'s lock from the steps the accumulator holds.
+    pub(super) fn edge_baseline(&self, pctx: &ProjectCtx) -> Option<EdgeBaseline> {
+        self.locks
+            .iter()
+            .find(|lock| lock.is_of(pctx))
+            .and_then(ProjectLock::edge_baseline)
     }
 }
 
@@ -329,209 +571,298 @@ fn of_project(item: &UpgradeItem, tool: ToolId, project: &str) -> bool {
     item.tool == tool.as_str() && item.project == project
 }
 
-/// An edge row, with the requirement whose binding it reports.
-#[derive(Debug, Clone, PartialEq)]
-pub(crate) struct EdgeRow {
-    pub(crate) requirement: RequirementId,
-    pub(crate) item: UpgradeItem,
-}
-
 impl Workspace {
     /// Replaces the passes' applied rows of every lock the run wrote with what the lock evidence
     /// proves, once every pass and rerun is over.
     ///
-    /// The rows of a lock whose writer pairs its moves are the moves from the lock before the
-    /// run's first write to the lock it leaves ([`move_rows`]), or none, with a warning, when the
-    /// two cannot be compared, such as when no step captured the lock its rows were applied to
-    /// or the lock changed after the run's last write.
-    /// Its edge rows keep only what the comparison bears out ([`reconcile_edges`]).
-    /// A lock whose writer cannot pair its moves keeps the rows its passes verified, and gets the
-    /// warning that its collateral moves are unavailable when the run changed it.
+    /// A lock whose writer pairs its moves reports them once a read closed its trail, confirming
+    /// the lock is still as the run's last step left it ([`report_paired`]).
+    /// One whose writer cannot keeps only the planned changes of a batch that spans the run's
+    /// first lock and the lock it leaves ([`report_unpaired`]).
+    /// The run counts as having applied something once a lock it owned changed, whatever rows
+    /// report it.
     pub(super) fn report_lock_moves(&self, opts: &RunOpts, acc: &mut UpgradeAccum) {
         let mut locks = std::mem::take(&mut acc.locks);
-        for ProjectCtx {
-            tool,
-            project: source,
-            rel_path,
-            ..
-        } in self.scoped_projects(opts)
-        {
-            let (tool, project) = (*tool, rel_path.as_str());
-            let Some(writer) = self.mutator(tool) else {
+        for pctx in self.scoped_projects(opts) {
+            let (Some(reader), Some(writer)) = (self.adapter(pctx.tool), self.mutator(pctx.tool))
+            else {
                 continue;
-            };
-            let evidence = locks
-                .iter()
-                .position(|lock| lock.tool == tool && lock.project == project)
-                .map(|index| locks.swap_remove(index));
-            let diagnostic = |diagnostic: Diagnostic, lock: &str| {
-                diagnostic
-                    .with_tool(tool.as_str())
-                    .with_project(project)
-                    .with_path(lock)
             };
             let (lock, paired) = match writer.lock_reporting() {
                 LockReporting::Paired { lock } => (lock, true),
                 LockReporting::Unpaired { lock } => (lock, false),
                 LockReporting::NoLock => continue,
             };
-            let (trail, secured) = match evidence {
-                Some(ProjectLock {
-                    trail: Some(trail),
-                    root,
-                    secured,
-                    ..
-                }) => match root {
-                    Some(root) => (Some(trail.confirmed(&root, lock)), secured),
-                    None => (Some(trail), secured),
-                },
-                Some(ProjectLock { secured, .. }) => (None, secured),
-                None => (None, Vec::new()),
-            };
-            if !paired {
-                if trail.is_some_and(|trail| trail.changed(lock)) {
-                    acc.warnings
-                        .push(diagnostic(unavailable_collateral(lock), lock));
-                }
-                continue;
-            }
-            let (pass_rows, kept): (Vec<UpgradeItem>, Vec<UpgradeItem>) =
-                std::mem::take(&mut acc.items)
-                    .into_iter()
-                    .partition(|item| {
-                        of_project(item, tool, project) && is_applied_version_row(item)
-                    });
-            acc.items = kept;
-            let touched = !pass_rows.is_empty()
-                || acc
-                    .edge_items
-                    .iter()
-                    .any(|row| of_project(&row.item, tool, project));
-            let trail = match trail {
-                Some(trail) => trail,
-                None if touched => missing_trail(lock),
-                None => continue,
-            };
-            let compared = trail.compare(writer, source, lock);
-            reconcile_edges(&mut acc.edge_items, (tool, project), compared.as_ref().ok());
-            match compared {
-                Ok(comparison) => {
-                    let MoveRows { rows, warnings } = move_rows(
-                        &comparison,
-                        &RowEvidence {
-                            tool,
-                            project,
-                            items: &acc.items,
-                            edge_rows: &acc.edge_items,
-                            secured: &secured,
-                        },
-                    );
-                    acc.items.extend(rows);
-                    acc.warnings.extend(
-                        warnings
-                            .into_iter()
-                            .map(|warning| diagnostic(warning, lock)),
-                    );
-                    if comparison.unpaired {
-                        acc.warnings.push(diagnostic(unpaired_changes(lock), lock));
+            let evidence = locks
+                .iter()
+                .position(|evidence| evidence.is_of(pctx))
+                .map(|index| locks.swap_remove(index));
+            let diagnostics = if paired {
+                let evidence = evidence.map(|mut evidence| {
+                    if let Some(root) = &evidence.root {
+                        evidence.trail = evidence.trail.map(|trail| trail.close(root, lock));
                     }
-                }
-                Err(uncompared) => acc.warnings.push(diagnostic(*uncompared, lock)),
-            }
+                    evidence
+                });
+                acc.lock_written |= evidence
+                    .as_ref()
+                    .and_then(|evidence| evidence.trail.as_ref())
+                    .is_some_and(|trail| trail.changed(lock));
+                let report = LockReport {
+                    pctx,
+                    lock,
+                    evidence,
+                };
+                report_paired(&report, writer, reader, acc)
+            } else {
+                report_unpaired(pctx, lock, evidence.as_ref(), acc)
+            };
+            acc.warnings
+                .extend(diagnostics.into_iter().map(|diagnostic| {
+                    diagnostic
+                        .with_tool(pctx.tool.as_str())
+                        .with_project(pctx.rel_path.as_str())
+                        .with_path(lock)
+                }));
         }
     }
 }
 
-/// The trail of a lock no step captured, which a run that reports rows on it cannot compare.
-fn missing_trail(lock: &str) -> LockTrail {
-    LockTrail::Broken {
-        kind: DiagnosticKind::LockConflict,
-        detail: format!("cooldown captured no state of {lock}"),
+/// One project's lock and the run's evidence for it, its trail closed.
+struct LockReport<'a> {
+    pctx: &'a ProjectCtx,
+    lock: &'static str,
+    evidence: Option<ProjectLock>,
+}
+
+impl LockReport<'_> {
+    fn trail(&self) -> Option<&LockTrail> {
+        self.evidence.as_ref()?.trail.as_ref()
     }
 }
 
-/// The warning that a lock the run changed, whose writer cannot pair it, has unavailable
-/// collateral moves.
-fn unavailable_collateral(lock: &str) -> Diagnostic {
-    Diagnostic::new(
-        DiagnosticKind::UnpairedMove,
-        format!(
-            "the collateral changes to {lock} are unavailable, since cooldown cannot pair its entries yet; only the planned changes cooldown verified are reported"
-        ),
-    )
-}
-
-/// The warning that a lock's comparison left changed versions it could not pair.
-fn unpaired_changes(lock: &str) -> Diagnostic {
-    Diagnostic::new(
-        DiagnosticKind::UnpairedMove,
-        format!(
-            "some versions in {lock} changed with no surviving requirement to tell which version replaced which, so no row reports them"
-        ),
-    )
-}
-
-/// Keeps `project`'s edge rows only where `comparison`, the run's comparison of its lock, bears
-/// them out: none of its observations survive a comparison that failed.
+/// Replaces the applied rows of a lock whose writer pairs its moves with the moves from the
+/// trail's first image to its last ([`move_rows`]), and adds its edge rows ([`edge_rows`]),
+/// returning the warnings for what no row may report.
 ///
-/// A `rebound` or `unaddressable` row is an observation, kept only when its requirement moved
-/// between exactly its versions over the whole run, so a rebind a later pass undid leaves
-/// nothing.
-/// A `restored`, `canonicalized` or `held` row is a policy outcome, kept unless its requirement
-/// ended somewhere other than the binding the row says the lock keeps.
-pub(super) fn reconcile_edges(
-    edge_rows: &mut Vec<EdgeRow>,
-    (tool, project): (ToolId, &str),
-    comparison: Option<&LockComparison>,
-) {
-    let mut ends: HashMap<&RequirementId, (&str, &str)> = HashMap::new();
-    for moved in comparison
-        .map(|comparison| comparison.moves.as_slice())
-        .unwrap_or_default()
-    {
-        for binding in &moved.bindings {
-            ends.insert(
-                &binding.requirement,
-                (moved.from.as_str(), moved.to.as_str()),
+/// No rows report the moves of a trail that cannot be compared, such as one no step captured
+/// although the passes reported rows on the lock, or one whose lock changed after the run's last
+/// step.
+fn report_paired(
+    report: &LockReport<'_>,
+    writer: &dyn ToolWrite,
+    reader: &dyn ToolRead,
+    acc: &mut UpgradeAccum,
+) -> Vec<Diagnostic> {
+    let LockReport { pctx, lock, .. } = *report;
+    let (tool, project) = (pctx.tool, pctx.rel_path.as_str());
+    let (pass_rows, kept): (Vec<UpgradeItem>, Vec<UpgradeItem>) = std::mem::take(&mut acc.items)
+        .into_iter()
+        .partition(|item| of_project(item, tool, project) && is_applied_version_row(item));
+    acc.items = kept;
+    let audit = report
+        .evidence
+        .as_ref()
+        .and_then(|evidence| evidence.edges.as_ref());
+    let trail = match report.trail() {
+        Some(trail) => trail,
+        None if !pass_rows.is_empty() || audit.is_some() => {
+            return vec![TrailBreak::Uncaptured.diagnostic(lock)];
+        }
+        None => return Vec::new(),
+    };
+    let mut warnings = Vec::new();
+    let ends = trail.ends();
+    if let Some(audit) = audit {
+        if let Some(rows) = edge_rows(audit, trail, report, reader) {
+            acc.items.extend(rows);
+        } else {
+            acc.strict_incomplete |= matches!(
+                pctx.edge_policy,
+                EdgePolicy::Preserve | EdgePolicy::Canonicalize
             );
+            // A trail that cannot be compared gets its own warning below.
+            if ends.is_ok() {
+                warnings.push(Diagnostic::new(
+                    DiagnosticKind::LockConflict,
+                    format!(
+                        "the edge bindings of {lock} could not be audited, since the lock changed after cooldown last checked them, so no edge row reports them"
+                    ),
+                ));
+            }
         }
     }
-    edge_rows.retain(|row| {
-        let Some(edge) = row
-            .item
-            .edge
-            .as_ref()
-            .filter(|_| of_project(&row.item, tool, project))
-        else {
-            return true;
-        };
-        let end = ends.get(&row.requirement);
-        let kept = |binding: &str| end.is_none_or(|(_, to)| *to == binding);
-        match edge.action {
-            EdgeBindingAction::Rebound | EdgeBindingAction::Unaddressable => {
-                end == Some(&(row.item.from.as_str(), row.item.to.as_str()))
+    let comparison = match ends {
+        Err(reason) => Err(reason.diagnostic(lock)),
+        // Equal images hold equal locks and equal evidence, so they prove no move.
+        Ok((first, last)) if first == last => Ok(LockComparison::default()),
+        Ok((first, last)) => writer
+            .compare_lock(&pctx.project, first, last)
+            .map_err(|err| {
+                uncompared(
+                    err.diagnostic_kind(),
+                    lock,
+                    "one of its images did not parse",
+                )
+            }),
+    };
+    match comparison {
+        Ok(comparison) => {
+            let security = report.evidence.as_ref().map(|evidence| &evidence.security);
+            let MoveRows {
+                rows,
+                warnings: held,
+            } = move_rows(
+                &comparison,
+                &RowEvidence {
+                    tool,
+                    project,
+                    items: &acc.items,
+                    security,
+                },
+            );
+            acc.items.extend(rows);
+            warnings.extend(held);
+            if comparison.unpaired {
+                warnings.push(Diagnostic::new(
+                    DiagnosticKind::UnpairedMove,
+                    format!(
+                        "some versions in {lock} changed with no surviving requirement to tell which version replaced which, so no row reports them"
+                    ),
+                ));
             }
-            EdgeBindingAction::Restored | EdgeBindingAction::Canonicalized => {
-                kept(row.item.to.as_str())
-            }
-            EdgeBindingAction::Held => kept(row.item.from.as_str()),
         }
-    });
+        Err(uncompared) => warnings.push(uncompared),
+    }
+    warnings
 }
 
-/// What a project's rows and steps say beside its lock's moves.
+/// The edge rows of a lock's last edge audit, or `None` when the audit did not measure from the
+/// trail's first lock to its last, so it describes another lock.
+///
+/// The audit is the writer's own reconciliation of every earlier pass's corrections with the lock
+/// it left, so a rebind a later pass undid, or a correction a later pass overrode, is already
+/// gone from it.
+/// A corrective policy whose audit no longer describes the lock is incomplete.
+fn edge_rows(
+    audit: &EdgeAudit,
+    trail: &LockTrail,
+    report: &LockReport<'_>,
+    reader: &dyn ToolRead,
+) -> Option<Vec<UpgradeItem>> {
+    let (first, last) = trail.lock_ends(report.lock)?;
+    (first == Some(&audit.from) && last == Some(&audit.to)).then(|| {
+        audit
+            .rebinds
+            .iter()
+            .map(|rebind| edge_item(rebind, report.pctx, reader))
+            .collect()
+    })
+}
+
+/// The report row for one lock-edge rebind in `pctx`'s project: the package column names the
+/// dependency whose binding moved, From/To carry the binding versions, and the `edge` block names
+/// the dependent and the policy outcome.
+/// Version summary counts exclude edge rows explicitly.
+fn edge_item(rebind: &EdgeRebind, pctx: &ProjectCtx, reader: &dyn ToolRead) -> UpgradeItem {
+    UpgradeItem {
+        name: rebind.dependency.name.clone(),
+        tool: pctx.tool.as_str().to_string(),
+        project: pctx.rel_path.to_string(),
+        direct: false,
+        downgrade: false,
+        members: Vec::new(),
+        registry: rebind
+            .dependency
+            .registry
+            .as_deref()
+            .map(cooldown_core::redact::url_secrets),
+        from: rebind.from.to_string(),
+        to: rebind.to.to_string(),
+        // Informational: the kind of the binding jump, when classifiable.
+        kind: reader
+            .classify_update_kind(rebind.from.as_str(), rebind.to.as_str())
+            .unwrap_or(UpdateKind::Minor),
+        applied: rebind.action.is_applied(),
+        skipped: None,
+        error: None,
+        edge: Some(UpgradeEdgeInfo {
+            dependent: rebind.dependent.clone(),
+            dependent_version: rebind.dependent_version.to_string(),
+            dependent_source: rebind
+                .dependent_source
+                .as_deref()
+                .map(cooldown_core::redact::url_secrets),
+            action: rebind.action,
+            detail: rebind
+                .detail
+                .as_deref()
+                .map(cooldown_core::redact::url_secrets),
+        }),
+        security: None,
+    }
+}
+
+/// Keeps a lock's applied rows, for a writer that cannot pair it, only where a committed batch
+/// found the lock the run's first step found and left the lock the run leaves, and returns the
+/// warning that the lock's collateral moves are unavailable when the run changed it.
+///
+/// Such a batch is the run's only change to the lock, so its planned changes are exactly what the
+/// two images differ by beside the collateral moves no row can name.
+/// Two batches that changed the lock leave none spanning it, so the run reports no applied row
+/// there, only the warning; a build that put the first lock back leaves neither.
+/// Only the two ends decide, so a lock that cannot be read when the run ends keeps no row and
+/// counts as changed.
+/// A row raising a manifest-only floor stands on the manifest alone.
+fn report_unpaired(
+    pctx: &ProjectCtx,
+    lock: &str,
+    evidence: Option<&ProjectLock>,
+    acc: &mut UpgradeAccum,
+) -> Vec<Diagnostic> {
+    let ends = evidence.and_then(ProjectLock::run_ends);
+    let spanning: HashSet<&ChangeKey> = evidence
+        .iter()
+        .flat_map(|evidence| &evidence.verified)
+        .filter(|batch| {
+            ends.as_ref()
+                .is_some_and(|(first, last)| *first == batch.from && *last == batch.to)
+        })
+        .flat_map(|batch| &batch.keys)
+        .collect();
+    let floors = evidence.map(|evidence| &evidence.manifest_only);
+    acc.items.retain(|item| {
+        if !of_project(item, pctx.tool, pctx.rel_path.as_str()) || !is_applied_version_row(item) {
+            return true;
+        }
+        let key = ChangeKey::of_item(item);
+        spanning.contains(&key) || floors.is_some_and(|floors| floors.contains(&key))
+    });
+    let owned = evidence.is_some_and(|evidence| evidence.trail.is_some());
+    let changed = owned && ends.is_none_or(|(first, last)| first != last);
+    acc.lock_written |= changed;
+    if !changed {
+        return Vec::new();
+    }
+    vec![Diagnostic::new(
+        DiagnosticKind::UnpairedMove,
+        format!(
+            "the collateral changes to {lock} are unavailable, since cooldown cannot pair its entries yet; only the planned changes of a batch that spans the whole run are reported"
+        ),
+    )]
+}
+
+/// What a project's rows and passes say beside its lock's moves.
 pub(super) struct RowEvidence<'a> {
     pub(super) tool: ToolId,
     pub(super) project: &'a str,
     /// Every other row of the run, the project's held rows among them.
     pub(super) items: &'a [UpgradeItem],
-    /// The run's edge rows, already reconciled with the comparison.
-    pub(super) edge_rows: &'a [EdgeRow],
-    /// The requirements the project's batches moved with security provenance.
-    pub(super) secured: &'a [SecuredBinding],
+    /// The security facts of the project's passes.
+    pub(super) security: Option<&'a SecurityFacts>,
 }
 
-/// The rows and warnings a lock's moves report.
+/// The rows of a lock's moves, and the warnings for the moves no row may report.
 pub(super) struct MoveRows {
     pub(super) rows: Vec<UpgradeItem>,
     pub(super) warnings: Vec<Diagnostic>,
@@ -540,61 +871,37 @@ pub(super) struct MoveRows {
 /// The applied rows of a lock's moves, one per move, and the warnings for the moves no row may
 /// report.
 ///
-/// A move's direction and kind are the writer's, from its endpoints alone, and its members are
-/// those whose declarations it moved.
-/// It carries a security block only when every batch that moved one of its requirements between
-/// exactly its endpoints through a security-admitted change agrees on one: a step `2 → 3` does
-/// not explain a move `1 → 3`.
-/// A move whose every requirement an edge row reports, between its versions, is those rows
-/// alone.
-/// A move that left some requirement of its source version elsewhere, of a package whose own
-/// move the run held, would read as that held candidate landing, so a warning names it instead.
+/// A move's direction, kind and members are the writer's, from the two images alone.
+/// It carries a security block only from the facts about its exact endpoints
+/// ([`SecurityFacts`]), and none when another source shares its registry label.
+/// A move whose package and versions are those of a change the run held would read as that
+/// candidate landing, so a warning names it instead: a hold already means the change did not
+/// fully land.
 pub(super) fn move_rows(comparison: &LockComparison, evidence: &RowEvidence<'_>) -> MoveRows {
     let RowEvidence {
         tool,
         project,
         items,
-        edge_rows,
-        secured,
+        security,
     } = *evidence;
+    let held: HashSet<ChangeKey> = items
+        .iter()
+        .filter(|item| of_project(item, tool, project) && item.skipped.is_some())
+        .map(|item| ChangeKey::of_item(item).member_blind())
+        .collect();
     let mut rows = Vec::new();
     let mut warnings = Vec::new();
     for moved in &comparison.moves {
-        if edge_reported(edge_rows, (tool, project), moved) {
-            continue;
-        }
-        let LockMove {
-            package, from, to, ..
-        } = moved;
-        let name = &package.name;
-        let held = items.iter().any(|item| {
-            of_project(item, tool, project)
-                && item.skipped.is_some()
-                && item.name == *name
-                && item.registry == package.registry
-                && item.from == from.as_str()
-                && item.to == to.as_str()
-        });
-        if held && !moved.whole {
-            warnings.push(
-                Diagnostic::new(
-                    DiagnosticKind::UnpairedMove,
-                    format!(
-                        "{name} moved from {from} to {to} for only some of its dependents; no row reports this move, which would read as the held {name} {from} → {to} candidate landing"
-                    ),
-                )
-                .with_package(name.clone()),
-            );
-            continue;
-        }
-        rows.push(UpgradeItem {
+        let name = &moved.package.name;
+        let (from, to) = (&moved.from, &moved.to);
+        let mut row = UpgradeItem {
             name: name.clone(),
             tool: tool.as_str().to_string(),
             project: project.to_string(),
-            direct: moved.direct(),
+            direct: !moved.members.is_empty(),
             downgrade: moved.downgrade,
-            members: members(moved),
-            registry: package.registry.clone(),
+            members: moved.members.clone(),
+            registry: moved.package.registry.clone(),
             from: from.to_string(),
             to: to.to_string(),
             kind: moved.kind,
@@ -602,56 +909,26 @@ pub(super) fn move_rows(comparison: &LockComparison, evidence: &RowEvidence<'_>)
             skipped: None,
             error: None,
             edge: None,
-            security: security(moved, secured),
-        });
+            security: None,
+        };
+        if held.contains(&ChangeKey::of_item(&row).member_blind()) {
+            warnings.push(
+                Diagnostic::new(
+                    DiagnosticKind::UnpairedMove,
+                    format!(
+                        "{name} moved from {from} to {to} although cooldown held that change; no row reports this move, which would read as the held {name} {from} → {to} candidate landing"
+                    ),
+                )
+                .with_package(name.clone()),
+            );
+            continue;
+        }
+        if !moved.label_shared {
+            row.security = security.and_then(|facts| facts.of(&row, &moved.package, to));
+        }
+        rows.push(row);
     }
     MoveRows { rows, warnings }
-}
-
-/// The authored members whose declarations `moved` moved, each once.
-fn members(moved: &LockMove) -> Vec<MemberRef> {
-    let mut members: Vec<MemberRef> = Vec::new();
-    for member in moved
-        .bindings
-        .iter()
-        .filter_map(|binding| binding.member.as_ref())
-    {
-        if !members.contains(member) {
-            members.push(member.clone());
-        }
-    }
-    members
-}
-
-/// The security block of `moved`: the one the `secured` requirements it moved between exactly
-/// its endpoints agree on, if any.
-fn security(moved: &LockMove, secured: &[SecuredBinding]) -> Option<SecurityInfo> {
-    let mut blocks = secured.iter().filter(|record| {
-        record.from == moved.from
-            && record.to == moved.to
-            && moved
-                .bindings
-                .iter()
-                .any(|binding| binding.requirement == record.requirement)
-    });
-    let first = blocks.next()?;
-    blocks
-        .all(|other| other.security == first.security)
-        .then(|| first.security.clone())
-}
-
-/// Whether `edge_rows` of `project`'s `tool` report every requirement `moved` moved, each between
-/// exactly its versions, so the move is those rows alone.
-fn edge_reported(edge_rows: &[EdgeRow], (tool, project): (ToolId, &str), moved: &LockMove) -> bool {
-    !moved.bindings.is_empty()
-        && moved.bindings.iter().all(|binding| {
-            edge_rows.iter().any(|row| {
-                of_project(&row.item, tool, project)
-                    && row.requirement == binding.requirement
-                    && row.item.from == moved.from.as_str()
-                    && row.item.to == moved.to.as_str()
-            })
-        })
 }
 
 #[cfg(test)]

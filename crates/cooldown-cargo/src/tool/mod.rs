@@ -4927,21 +4927,6 @@ fn compare_images(
     ))
 }
 
-/// The authored members whose declarations `moved` moved, each once.
-fn moved_members(moved: &LockMove) -> Vec<MemberRef> {
-    let mut members: Vec<MemberRef> = Vec::new();
-    for member in moved
-        .bindings
-        .iter()
-        .filter_map(|binding| binding.member.as_ref())
-    {
-        if !members.contains(member) {
-            members.push(member.clone());
-        }
-    }
-    members
-}
-
 /// The images of `files`, by project-relative path.
 fn file_images(files: &[ProjectMutationFile]) -> FileImages {
     files
@@ -4950,15 +4935,14 @@ fn file_images(files: &[ProjectMutationFile]) -> FileImages {
         .collect()
 }
 
-/// Adds every whole move the apply proved, from the files `before` it to the files `after` it,
-/// that the applied rows do not already state, as collateral applied rows.
+/// Adds every move the apply proved, from the files `before` it to the files `after` it, that
+/// the applied rows do not already state, as collateral applied rows.
 ///
 /// Each move is proven by requirements both images identify ([`moves::compare`]), a member's
 /// declarations read from the manifests both captured.
-/// Only a move that took every requirement of its source version with it is added: a partial
-/// move would read as a candidate's whole landing.
-/// A planned candidate the resolve held still has the real move of its copy added beside its
-/// held row.
+/// A move with the exact package and versions of a planned change the apply held is no row:
+/// the hold wins, so the batch never reads as that candidate landing, and the run-wide
+/// comparison reports what the lock it leaves proves.
 ///
 /// # Errors
 ///
@@ -4973,21 +4957,25 @@ fn add_collateral_changes(
     // A planned change may name crates.io by no registry at all.
     let registry =
         |package: &PackageId| package.registry.as_deref().unwrap_or(CRATES_IO).to_owned();
-    let stated = |package: &PackageId, from: &Version, to: &Version| {
-        report.applied.iter().any(|change| {
-            change.package.name == package.name
-                && registry(&change.package) == registry(package)
-                && change.from == *from
-                && change.to == *to
-        })
+    let same_move = |change: &Change, moved: &LockMove| {
+        change.package.name == moved.package.name
+            && registry(&change.package) == registry(&moved.package)
+            && change.from == moved.from
+            && change.to == moved.to
     };
     let collateral: Vec<Change> = comparison
         .moves
         .into_iter()
-        .filter(|moved| moved.whole && !stated(&moved.package, &moved.from, &moved.to))
+        .filter(|moved| {
+            !report.applied.iter().any(|change| same_move(change, moved))
+                && !report
+                    .skipped
+                    .iter()
+                    .any(|held| same_move(&held.change, moved))
+        })
         .map(|moved| Change {
-            direct: moved.direct(),
-            members: moved_members(&moved),
+            direct: !moved.members.is_empty(),
+            members: moved.members,
             package: moved.package,
             from: moved.from,
             to: moved.to,
@@ -5763,13 +5751,12 @@ impl ToolWrite for CargoTool {
     async fn normalize_lock_edges(
         &self,
         mutation: &PreparedMutation,
+        owned: &mut ProjectMutationState,
         policy: EdgePolicy,
         before: Option<&[u8]>,
         committed: &[EdgeRebind],
     ) -> Result<EdgeNormalizationReport> {
         let (project, _, journal) = self.mutation_parts(mutation)?;
-        // The pass checks every lock it writes against the state prepared for it, as an apply does.
-        let mut owned = journal.state_for(journal)?;
         let before_lock = before
             .map(|contents| {
                 std::str::from_utf8(contents)
@@ -5790,10 +5777,7 @@ impl ToolWrite for CargoTool {
                     )
                 });
                 if needs_graph {
-                    Some(
-                        run_cargo(&mut owned, self.commands(journal).fresh_metadata(project))
-                            .await??,
-                    )
+                    Some(run_cargo(owned, self.commands(journal).fresh_metadata(project)).await??)
                 } else {
                     None
                 }
@@ -5801,14 +5785,14 @@ impl ToolWrite for CargoTool {
             // A metadata failure must remain a project error; otherwise requested canonical
             // healing would degrade to a successful no-op.
             EdgePolicy::Canonicalize => {
-                Some(run_cargo(&mut owned, self.commands(journal).fresh_metadata(project)).await??)
+                Some(run_cargo(owned, self.commands(journal).fresh_metadata(project)).await??)
             }
         };
         let generated = self.generated_facts(project, None).await?;
         let mut result = edges::enforce::enforce(
             self.locked_reader(),
             project,
-            &mut owned,
+            owned,
             policy,
             before_lock.as_ref(),
             graph,
@@ -5821,7 +5805,6 @@ impl ToolWrite for CargoTool {
         Ok(EdgeNormalizationReport {
             rebinds: result.rebinds,
             warnings: Vec::new(),
-            retained: Some(owned),
         })
     }
 }
@@ -7763,7 +7746,7 @@ mod tests {
             ("0.4.8", "1.0.15")
         );
         assert_eq!(moved.kind, UpdateKind::Major);
-        assert!(moved.direct() && !moved.downgrade && moved.whole);
+        assert!(!moved.members.is_empty() && !moved.downgrade);
         assert!(!compared.unpaired);
         // A lock that was absent at either end has no requirement to continue.
         assert_eq!(
@@ -7834,7 +7817,13 @@ mod tests {
                 .await?;
 
         let result = tool
-            .normalize_lock_edges(&mutation, EdgePolicy::None, None, &[])
+            .normalize_lock_edges(
+                &mutation,
+                &mut mutation.journal().capture_state()?,
+                EdgePolicy::None,
+                None,
+                &[],
+            )
             .await;
 
         std::assert_matches!(result, Err(CoreError::LockConflict(_)));

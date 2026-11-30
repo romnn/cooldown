@@ -7,8 +7,8 @@ use super::{
     AttestedHolds, BatchOutcome, CommittedBatch, PlanMode, TrialRollback, admitted_crossings,
     candidate_scope, collateral_rows, combine_lock_status, compact_duration, conflict_skip_message,
     conservative_hold, followed_manifest_warning, indeterminate_trial, insert_graph_violation,
-    is_downgrade, landed_upgrade_changes, newly_introduced_violations, package_label,
-    planned_changes_landed, preserve_rollback_entries, sort_planned_changes,
+    is_downgrade, landed_as_collateral, landed_upgrade_changes, newly_introduced_violations,
+    package_label, planned_changes_landed, preserve_rollback_entries, sort_planned_changes,
     unauthorized_crossings, verify_applied_targets, violation_identity,
 };
 use crate::app::change_key::ChangeKey;
@@ -16,86 +16,14 @@ use crate::app::{TransitiveGate, UpgradeItem};
 use color_eyre::eyre;
 use cooldown_core::{
     ApplyReport, BaselineViolation, Change, DepScope, Dependency, Diagnostic, DiagnosticKind,
-    EdgeBindingAction, GraphHoldEdge, GraphHoldKind, LockStatus, MajorKey, MemberRef, PackageId,
+    GraphHoldEdge, GraphHoldKind, LockStatus, MajorKey, MemberRef, PackageId,
     ProjectMutationJournal, Release, ReleaseOrder, ReleaseQuality, SkipReason, ToolId, UpdateKind,
     Version,
 };
-use std::collections::{BTreeMap, HashSet};
+use std::collections::HashSet;
 
-use super::super::lock_report::EdgeRow;
 mod cargo_trials;
 mod node_trials;
-
-/// The comparison of two images of a test fake's lock, a JSON map from a lock key to its version:
-/// each key both images hold is one requirement, and a key `<name>#<copy>` holds a further copy
-/// of `<name>`, named by `package`.
-///
-/// Versions are dotted numbers; a move between versions that are not is no move.
-fn keyed_comparison(
-    lock: &str,
-    before: &cooldown_core::FileImages,
-    after: &cooldown_core::FileImages,
-    package: impl Fn(&str) -> PackageId,
-) -> cooldown_core::Result<cooldown_core::LockComparison> {
-    let parse =
-        |images: &cooldown_core::FileImages| -> cooldown_core::Result<BTreeMap<String, String>> {
-            let image = images
-                .get(camino::Utf8Path::new(lock))
-                .and_then(Option::as_deref);
-            image.map_or_else(
-                || Ok(BTreeMap::new()),
-                |bytes| {
-                    serde_json::from_slice(bytes)
-                        .map_err(|err| cooldown_core::CoreError::LockUnreadable(err.to_string()))
-                },
-            )
-        };
-    let numbers = |version: &str| -> Option<Vec<u64>> {
-        version.split('.').map(|part| part.parse().ok()).collect()
-    };
-    let name_of = |key: &str| key.split_once('#').map_or(key, |(name, _)| name).to_owned();
-    let (before, after) = (parse(before)?, parse(after)?);
-    let moves = before
-        .iter()
-        .filter_map(|(key, from)| {
-            let to = after.get(key).filter(|to| *to != from)?;
-            let name = name_of(key);
-            let (old, new) = (numbers(from)?, numbers(to)?);
-            let differs = |index: usize| old.get(index) != new.get(index);
-            // Every key of the name that held `from` now holds `to`.
-            let whole = before
-                .iter()
-                .filter(|(other, version)| name_of(other) == name && *version == from)
-                .all(|(other, _)| after.get(other) == Some(to));
-            Some(cooldown_core::LockMove {
-                package: package(&name),
-                from: Version::new(from),
-                to: Version::new(to),
-                kind: if differs(0) {
-                    UpdateKind::Major
-                } else if differs(1) {
-                    UpdateKind::Minor
-                } else {
-                    UpdateKind::Patch
-                },
-                downgrade: new < old,
-                whole,
-                label_shared: false,
-                bindings: vec![cooldown_core::LockBinding {
-                    requirement: cooldown_core::RequirementId {
-                        holder: "fake".to_owned(),
-                        slot: key.clone(),
-                    },
-                    member: None,
-                }],
-            })
-        })
-        .collect();
-    Ok(cooldown_core::LockComparison {
-        moves,
-        unpaired: false,
-    })
-}
 
 /// A residual hold names its offender's age and window in the largest whole unit, so a window
 /// under a day still reads as more than zero.
@@ -1235,18 +1163,6 @@ fn applied_item(name: &str, from: &str, to: &str, downgrade: bool) -> UpgradeIte
     }
 }
 
-fn edge_item(dependent: &str, from: &str, to: &str) -> UpgradeItem {
-    let mut item = applied_item("dep", from, to, false);
-    item.edge = Some(crate::app::UpgradeEdgeInfo {
-        dependent: dependent.to_string(),
-        dependent_version: "1.0.0".to_string(),
-        dependent_source: None,
-        action: EdgeBindingAction::Rebound,
-        detail: None,
-    });
-    item
-}
-
 fn violations(items: &[(&str, &str)]) -> HashSet<BaselineViolation> {
     items
         .iter()
@@ -1270,19 +1186,38 @@ fn violation_for(
     }
 }
 
+/// A rejected candidate no member declares is credited as collateral only once its source
+/// version left the graph: a copy that advanced for some dependents while another still binds
+/// the source keeps its hold.
+#[test]
+fn a_memberless_candidate_lands_as_collateral_only_once_its_source_is_gone() {
+    let mut change = change("leaf", "1.0.0", "1.2.0");
+    change.direct = false;
+    let mut row = applied_item("leaf", "1.0.0", "1.2.0", false);
+    row.registry = None;
+    let mut committed = BatchOutcome::default();
+    committed.items.push(row);
+    committed.mark_committed(CommittedBatch {
+        violations_after: HashSet::new(),
+        crossings_after: HashSet::new(),
+        admitted_crossings: HashSet::new(),
+        reconcile_needed: false,
+        native_edit: None,
+    });
+    let outcomes = [committed];
+    let partial = [dep("leaf", "1.0.0"), dep("leaf", "1.2.0")];
+    let whole = [dep("leaf", "1.2.0")];
+
+    assert!(!landed_as_collateral(&change, &outcomes, &partial));
+    assert!(landed_as_collateral(&change, &outcomes, &whole));
+}
+
 #[test]
 fn restore_conflict_does_not_claim_rows_from_an_earlier_committed_batch() {
     let mut committed = BatchOutcome::default();
     committed
         .items
         .push(applied_item("kept", "1.0.0", "1.1.0", false));
-    committed.edge_items.push(EdgeRow {
-        requirement: cooldown_core::RequirementId {
-            holder: "consumer".to_owned(),
-            slot: "dependency".to_owned(),
-        },
-        item: edge_item("consumer", "1.0.0", "1.1.0"),
-    });
     committed.mark_committed(CommittedBatch {
         violations_after: HashSet::new(),
         crossings_after: HashSet::new(),
@@ -1300,7 +1235,6 @@ fn restore_conflict_does_not_claim_rows_from_an_earlier_committed_batch() {
 
     assert!(conflict.has_restore_conflict());
     assert_eq!(conflict.items, []);
-    assert_eq!(conflict.edge_items, []);
     assert_eq!(conflict.errors.len(), 1);
 }
 

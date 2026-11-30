@@ -14,10 +14,10 @@ use color_eyre::eyre;
 use cooldown::app::{AdapterSet, Baseline, Exit, ProjectCtx, RunOpts, Workspace};
 use cooldown_core::config::builtin_default_layer;
 use cooldown_core::{
-    Capabilities, CoreError, DepScope, Dependency, Diagnostic, LockBinding, LockComparison,
-    LockMove, LockReporting, LockStatus, LockVerifyReport, MajorKey, MemberRef, NativePolicyLayer,
-    PackageId, PolicyStack, Project, ProjectMarker, ProjectMutationState, Release, ReleaseOrder,
-    ReleaseQuality, RequirementId, ToolId, ToolRead, ToolWrite, UpdateKind, Version,
+    Capabilities, CoreError, DepScope, Dependency, Diagnostic, LockComparison, LockMove,
+    LockReporting, LockStatus, LockVerifyReport, MajorKey, MemberRef, NativePolicyLayer, PackageId,
+    PolicyStack, Project, ProjectMarker, ProjectMutationState, Release, ReleaseOrder,
+    ReleaseQuality, ToolId, ToolRead, ToolWrite, UpdateKind, Version,
 };
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::sync::{Arc, Mutex};
@@ -470,17 +470,10 @@ impl ToolWrite for StalingFake {
                     to: Version::new(to),
                     kind: UpdateKind::Minor,
                     downgrade: false,
-                    whole: true,
                     label_shared: false,
-                    bindings: vec![LockBinding {
-                        requirement: RequirementId {
-                            holder: "fake".to_owned(),
-                            slot: name.clone(),
-                        },
-                        member: Some(MemberRef {
-                            name: "fake".to_owned(),
-                            path: ".".to_owned(),
-                        }),
+                    members: vec![MemberRef {
+                        name: "fake".to_owned(),
+                        path: ".".to_owned(),
                     }],
                 })
             })

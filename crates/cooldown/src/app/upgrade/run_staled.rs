@@ -22,9 +22,9 @@
 //! whose probe fails after one of those inputs changed gets the adapter's conflicted refresh,
 //! which releases only the locked packages the conflict names, before the same gate.
 //!
-//! The refresh reads the lock under its own lease just before and just after it runs, so the
-//! run's report measures the project's moves from the lock the user had (see
-//! [`lock_report`](super::lock_report)).
+//! The refresh is a step of the lock's trail: its writing commands run through a state of the
+//! lock captured under the refresh's own lease, so the run's report measures the project's moves
+//! from the lock the user had (see [`lock_report`](super::lock_report)).
 //!
 //! A refresh can also lift a package above its configured `max-major`, which no `fix` pass
 //! reverses.
@@ -33,14 +33,14 @@
 
 use super::UpgradeAccum;
 use super::executor::{PlanMode, unauthorized_crossings, violation_identity};
-use super::lock_report::{LockTrail, ProjectLock, lock_image};
+use super::lock_report::{LockTrail, ProjectLock, TrailBreak, read_image};
 use crate::app::lanes::LaneAccess;
 use crate::app::workspace::LockRefreshKind;
 use crate::app::{
     FetchedRelease, ProjectCtx, ProjectProgress, RunOpts, Workspace, diag_from_error,
     stale_evaluation_skipped,
 };
-use camino::Utf8PathBuf;
+use camino::{Utf8Path, Utf8PathBuf};
 use cooldown_core::{
     BaselineViolation, CoreError, DepScope, Diagnostic, DiagnosticKind, LockReporting, LockStatus,
     LockVerifyReport, ProjectInputSnapshot, ProjectMutationJournal, ProjectMutationState, ToolId,
@@ -113,6 +113,18 @@ impl CurrentAtStart {
                     false
                 }
             })
+    }
+
+    /// The inputs `pctx`'s lock resolved against when the run began that lie in its project, as
+    /// project-relative paths: the project's own manifests.
+    fn own_inputs(&self, pctx: &ProjectCtx) -> Vec<Utf8PathBuf> {
+        self.projects
+            .get(&ProjectKey::of(pctx))
+            .into_iter()
+            .flat_map(|tracked| tracked.inputs.paths())
+            .filter_map(|path| path.strip_prefix(&pctx.project.root).ok())
+            .map(Utf8Path::to_owned)
+            .collect()
     }
 
     pub(super) fn len(&self) -> usize {
@@ -465,41 +477,7 @@ impl Workspace {
                 return TurnLock::Failed;
             }
         };
-        // The refresh runs its writing commands through a state of the lock captured under its
-        // own lease, after recovery, so its step of the lock trail holds exactly the writes those
-        // commands made, whether the refresh succeeds or not; a read-only check or a failed
-        // precondition writes nothing it may claim.
-        let paired = match writer.lock_reporting() {
-            LockReporting::Paired { lock } => Some(lock),
-            LockReporting::Unpaired { .. } | LockReporting::NoLock => None,
-        };
-        let tracked = paired.map(|lock| {
-            ProjectMutationJournal::capture(&pctx.project.root, [lock]).and_then(|journal| {
-                let state = journal.state_for(&journal)?;
-                Ok((journal, state))
-            })
-        });
-        let (report, step) = match tracked {
-            Some(Ok((journal, mut state))) => {
-                let report = refresh(writer, pctx, kind, Some(&mut state)).await;
-                let step = paired.and_then(|lock| {
-                    Some(LockTrail::Owned {
-                        first: lock_image(journal.files(), lock)?,
-                        last: lock_image(state.files(), lock)?,
-                    })
-                });
-                (report, step)
-            }
-            Some(Err(error)) => {
-                let report = refresh(writer, pctx, kind, None).await;
-                (report, Some(LockTrail::confirming(Err(error))))
-            }
-            None => (refresh(writer, pctx, kind, None).await, None),
-        };
-        if let (Some(lock), Some(step)) = (paired, step) {
-            let root = Some(pctx.project.root.as_path());
-            acc.record_lock(ProjectLock::trail(pctx, lock, step, root));
-        }
+        let report = refresh_step(writer, pctx, kind, tracked.own_inputs(pctx), acc).await;
         // The pass that follows takes the lease again, and a same-process conflict on it fails
         // at once, so the refresh gives it up first.
         drop(lease.guard);
@@ -587,6 +565,7 @@ impl Workspace {
                 return;
             }
             let tracked_ref = &tracked;
+            let earlier = &acc.locks;
             let passes = self
                 .lanes_over(
                     staled.iter().map(|project| project.pctx),
@@ -594,14 +573,19 @@ impl Workspace {
                     LaneAccess::for_mutation(opts),
                 )
                 .run(|pctx| async move {
+                    let earlier = earlier.iter().find(|lock| lock.is_of(pctx)).cloned();
                     ProjectPass {
                         pctx,
-                        acc: self.run_plan_project(pctx, opts, mode, tracked_ref).await,
+                        acc: self
+                            .run_plan_project(pctx, opts, mode, tracked_ref, earlier)
+                            .await,
                     }
                 })
                 .await;
             for ProjectPass { pctx, acc: pass } in passes {
                 tracked.settle(pctx, &pass);
+                // The pass carries the project's whole lock evidence on from where the run left it.
+                acc.locks.retain(|lock| !lock.is_of(pctx));
                 super::merge_upgrade_accum(acc, pass);
             }
         }
@@ -637,6 +621,62 @@ impl Workspace {
             })
             .await;
         probed.into_iter().flatten().collect()
+    }
+}
+
+/// Runs the refresh `kind` asks `writer` for on `pctx`'s project as a step of its lock's trail,
+/// recording the step's evidence into `acc` for a lock the writer pairs.
+///
+/// The refresh runs its writing commands through a state of the lock captured under its own
+/// lease, after recovery, so the step holds exactly the writes those commands made, whether the
+/// refresh succeeds or not; a read-only check or a failed precondition writes nothing it may
+/// claim.
+/// The trail's first image is the refresh's, so it also holds the project's `own_inputs`, its
+/// manifests, read under the same lease, which a member's declarations pair by.
+async fn refresh_step(
+    writer: &dyn ToolWrite,
+    pctx: &ProjectCtx,
+    kind: LockRefreshKind,
+    own_inputs: Vec<Utf8PathBuf>,
+    acc: &mut UpgradeAccum,
+) -> cooldown_core::Result<Option<LockVerifyReport>> {
+    let paired = match writer.lock_reporting() {
+        LockReporting::Paired { lock } => Some(lock),
+        LockReporting::Unpaired { .. } | LockReporting::NoLock => None,
+    };
+    let captured = paired.map(|lock| {
+        ProjectMutationJournal::capture(&pctx.project.root, [lock]).and_then(|journal| {
+            let state = journal.state_for(&journal)?;
+            Ok((journal, state))
+        })
+    });
+    let root = Some(pctx.project.root.as_path());
+    match (paired, captured) {
+        (Some(lock), Some(Ok((journal, mut state)))) => {
+            let mut first: cooldown_core::FileImages = journal
+                .files()
+                .iter()
+                .map(|file| (file.path().to_owned(), file.contents().map(<[u8]>::to_vec)))
+                .collect();
+            for path in own_inputs {
+                if let Ok(contents) = read_image(&pctx.project.root, &path) {
+                    first.entry(path).or_insert(contents);
+                }
+            }
+            let report = refresh(writer, pctx, kind, Some(&mut state)).await;
+            if let Some(trail) = LockTrail::start(first, lock) {
+                let mut step = ProjectLock::of_trail(pctx, lock, trail, root);
+                step.left(state.files());
+                acc.record_lock(step);
+            }
+            report
+        }
+        (Some(lock), Some(Err(_))) => {
+            let unread = LockTrail::Broken(TrailBreak::Unreadable);
+            acc.record_lock(ProjectLock::of_trail(pctx, lock, unread, root));
+            refresh(writer, pctx, kind, None).await
+        }
+        _ => refresh(writer, pctx, kind, None).await,
     }
 }
 

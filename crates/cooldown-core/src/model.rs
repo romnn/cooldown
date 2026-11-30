@@ -468,7 +468,7 @@ pub enum GraphHoldKind {
 /// A workspace member that declares a dependency: its package `name` and its `path` relative to the
 /// project/workspace root. Reports show `name` by default and `path` under `--paths`. The root is
 /// recorded as `.` (rendered `./`).
-#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, serde::Serialize)]
 pub struct MemberRef {
     /// The package/crate name (e.g. `@airtype/admin`, `airtype-acl-api`).
     pub name: String,
@@ -918,18 +918,6 @@ pub struct EdgeRebind {
 }
 
 impl EdgeRebind {
-    /// The requirement whose binding the edge reports: the dependent's lock entry for the
-    /// dependency.
-    #[must_use]
-    pub fn requirement(&self) -> RequirementId {
-        RequirementId::lock_entry(
-            &self.dependent,
-            self.dependent_version.as_str(),
-            self.dependent_source.as_deref(),
-            &self.dependency.name,
-        )
-    }
-
     /// Validates the action-specific invariants required by the report contract.
     ///
     /// # Errors
@@ -1339,9 +1327,6 @@ pub struct EdgeNormalizationReport {
     pub rebinds: Vec<EdgeRebind>,
     /// Warnings raised after a verified correction crossed its visible commit point.
     pub warnings: Vec<Diagnostic>,
-    /// The state the normalization left the prepared write set in, as its checked writes expect
-    /// it, or `None` when it wrote nothing.
-    pub retained: Option<crate::ProjectMutationState>,
 }
 
 /// Whether to gate only environment-relevant artifacts or every recorded artifact (`--all-artifacts`).
@@ -1505,8 +1490,9 @@ pub enum LockReporting {
     /// The tool writes the lock at `lock`, relative to the project root, but cannot pair two
     /// images of it yet.
     ///
-    /// A run reports only the planned changes it verified there, and says that the lock's
-    /// collateral moves are unavailable.
+    /// A run reports only the planned changes of a batch that found the lock as the run first
+    /// found it and left it as the run leaves it, and says that the lock's collateral moves are
+    /// unavailable when the run changed it.
     Unpaired {
         /// The lock file, relative to the project root.
         lock: &'static str,
@@ -1528,51 +1514,18 @@ pub enum LockReporting {
 /// [`ToolWrite::compare_lock`](crate::ToolWrite::compare_lock) compares.
 pub type FileImages = std::collections::BTreeMap<Utf8PathBuf, Option<Vec<u8>>>;
 
-/// The identity of one requirement in a lock, as its writer pairs the requirement across two
-/// images of the lock: what holds it, and which of the holder's requirements it is.
-///
-/// A holder is a dependent package by its full native identity, or a workspace member or importer
-/// by its path; the slot is the requirement within it, such as a crate name, or a declaration's
-/// table, key and package.
-/// Only equality means anything: each writer spells its own identities.
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct RequirementId {
-    /// What holds the requirement.
-    pub holder: String,
-    /// Which of the holder's requirements it is.
-    pub slot: String,
-}
-
-impl RequirementId {
-    /// The requirement a dependent package's lock entry for `dependency` records, the dependent
-    /// named by its name, version and full source, as a lock edge names it (see
-    /// [`EdgeRebind::requirement`]).
-    #[must_use]
-    pub fn lock_entry(
-        dependent: &str,
-        dependent_version: &str,
-        dependent_source: Option<&str>,
-        dependency: &str,
-    ) -> Self {
-        RequirementId {
-            holder: format!(
-                "{dependent} {dependent_version} ({})",
-                dependent_source.unwrap_or_default()
-            ),
-            slot: dependency.to_owned(),
-        }
-    }
-}
-
 /// The result of comparing two images of a lock (see
 /// [`ToolWrite::compare_lock`](crate::ToolWrite::compare_lock)).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct LockComparison {
     /// The moves the two images prove, each through requirements both identify.
     pub moves: Vec<LockMove>,
-    /// Whether a package changed versions in a way no proven move accounts for, such as a crate
-    /// whose every requirer changed with it: one version left and another arrived, with nothing
-    /// to say the one replaced the other.
+    /// Whether the comparison declined to pair a change for lack of evidence, such as a crate
+    /// whose every requirer changed with it, so one version left and another arrived with nothing
+    /// to say the one replaced the other, or an entry that could bind more than one version.
+    ///
+    /// A change the comparison positively classifies as no version move, such as a package that
+    /// joined or left the lock or moved to another source, does not count.
     pub unpaired: bool,
 }
 
@@ -1583,7 +1536,9 @@ pub struct LockComparison {
 /// dependent's entry for one crate name, never by pairing versions, counts, or names.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LockMove {
-    /// The moved package, its registry labeled as report rows label it.
+    /// The moved package, spelled exactly as the tool's reader spells
+    /// [`Dependency::package`], so a planned change and a move of the same package compare
+    /// equal.
     pub package: PackageId,
     /// The version the requirements bound in the earlier image.
     pub from: Version,
@@ -1593,32 +1548,12 @@ pub struct LockMove {
     pub kind: UpdateKind,
     /// Whether `to` precedes `from` under the tool's version order.
     pub downgrade: bool,
-    /// Whether every requirement that bound `from` in the earlier image binds `to` in the later
-    /// one, so the move is all of `from`'s fate rather than part of it.
-    pub whole: bool,
     /// Whether another source in either image locks the package under the same registry label,
     /// so a report row that names the package by its label cannot tell the two apart.
     pub label_shared: bool,
-    /// The moved requirements, sorted by identity.
-    pub bindings: Vec<LockBinding>,
-}
-
-impl LockMove {
-    /// Whether an authored workspace member's or importer's own declaration is among the moved
-    /// requirements.
-    #[must_use]
-    pub fn direct(&self) -> bool {
-        self.bindings.iter().any(|binding| binding.member.is_some())
-    }
-}
-
-/// One requirement a [`LockMove`] moved.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct LockBinding {
-    /// The requirement's identity.
-    pub requirement: RequirementId,
-    /// The authored workspace member or importer whose declaration the requirement is, if any.
-    pub member: Option<MemberRef>,
+    /// The authored workspace members or importers whose own declarations moved, each once and
+    /// sorted; empty for a move of transitive requirements only.
+    pub members: Vec<MemberRef>,
 }
 
 /// The result of an opt-in `build`/`sync` verification step.

@@ -343,15 +343,6 @@ impl<'lock> EntryIndex<'lock> {
         }
     }
 
-    /// Every block `entry` could bind: the one it selects, or each of several when it is
-    /// ambiguous.
-    pub(crate) fn candidates(&self, entry: &str) -> Vec<LockPackageId> {
-        self.selected(entry)
-            .filter_map(|index| self.lock.package.get(index))
-            .filter_map(LockPackage::id)
-            .collect()
-    }
-
     /// The blocks `dependent`'s dependency entries select, by crate name, for each name whose
     /// every entry selects exactly one block.
     ///

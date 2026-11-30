@@ -655,6 +655,11 @@ impl ProjectInputSnapshot {
         Ok(ProjectInputSnapshot { files })
     }
 
+    /// The absolute paths of the captured inputs.
+    pub fn paths(&self) -> impl Iterator<Item = &Utf8Path> {
+        self.files.iter().map(|file| file.path.as_path())
+    }
+
     /// Whether any input lost the captured identity, bytes, or permissions since the capture.
     ///
     /// # Errors

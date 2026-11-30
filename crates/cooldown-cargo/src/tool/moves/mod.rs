@@ -5,24 +5,21 @@
 //! The lock records which block each dependent's entry binds, not which block of one lock
 //! continues which block of the other, so a move is claimed only where one requirement binds a
 //! block in the earlier lock and another block in the later one.
-//! A requirement is a dependent's only entry of a crate name
-//! ([`CargoLock::requirement_slots`]), or a workspace member's declaration in a manifest both
-//! images captured ([`declared`]).
+//! A requirement is a sourced dependent's only entry of a crate name, or a workspace member's
+//! declaration in a manifest both images captured ([`declared`]).
 //! Pairing departures with arrivals by version line, rank or count would invent moves between
 //! unrelated blocks, and chaining versions across steps would merge unrelated copies.
 
 mod declared;
 
 use crate::CARGO_ID;
+use crate::edges::{LockEdgeView, has_unforced_change};
 use crate::lockfile::{CargoLock, EntryIndex, LockPackage, LockPackageId};
 use crate::version;
 use camino::{Utf8Path, Utf8PathBuf};
-use cooldown_core::{
-    GeneratedMembers, LockBinding, LockComparison, LockMove, MemberRef, PackageId, RequirementId,
-    Version,
-};
+use cooldown_core::{GeneratedMembers, LockComparison, LockMove, MemberRef, PackageId, Version};
 use std::cmp::Ordering;
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use toml_edit::DocumentMut;
 
 /// One image of a `Cargo.lock` and of the manifests captured beside it, keyed by their
@@ -32,20 +29,30 @@ pub(crate) struct LockState<'image> {
     pub(crate) manifests: &'image BTreeMap<Utf8PathBuf, DocumentMut>,
 }
 
-/// The block one requirement binds in one image, the block holding the requirement, and the
-/// authored member whose declaration it is.
-struct Bound {
-    target: LockPackageId,
-    dependent: LockPackageId,
-    member: Option<MemberRef>,
+/// One requirement as both images identify it: what holds it, and which of the holder's
+/// requirements it is.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+enum Requirement {
+    /// A sourced dependent's only entry of a crate name, the dependent by its full identity.
+    Entry {
+        dependent: LockPackageId,
+        name: String,
+    },
+    /// A workspace member's registry declaration, by its manifest, dependency table and key, and
+    /// the package the key names, so a key renamed onto another package is another requirement.
+    Declared {
+        manifest: Utf8PathBuf,
+        table: Vec<String>,
+        key: String,
+        package: String,
+    },
 }
 
-/// What one image says about its requirements.
-struct Requirements {
-    /// The block each requirement the image identifies binds.
-    bound: BTreeMap<RequirementId, Bound>,
-    /// The blocks whose entries could select each block, identified requirements or not.
-    holders: HashMap<LockPackageId, HashSet<LockPackageId>>,
+/// The block one requirement binds in one image, and the authored member whose declaration it
+/// is.
+struct Bound {
+    target: LockPackageId,
+    member: Option<MemberRef>,
 }
 
 /// The comparison of the lock `before` with the lock `after`, its moves sorted by package,
@@ -55,31 +62,16 @@ struct Requirements {
 /// another of the same crate.
 /// Only a move within one registry source between two versions of different precedence is
 /// representable as a version row; a move to another source or a git revision is left out.
+/// So is a rebind between two blocks both locks hold, which the edge audit reports.
 pub(crate) fn compare(
     before: &LockState<'_>,
     after: &LockState<'_>,
     generated: &GeneratedMembers,
 ) -> LockComparison {
-    let Requirements {
-        bound: before_bound,
-        holders,
-    } = requirements(before, after, generated);
-    let after_bound = requirements(after, before, generated).bound;
-    let mut origins: HashMap<&LockPackageId, Origin<'_>> = HashMap::new();
-    for bound in before_bound.values() {
-        let origin = origins.entry(&bound.target).or_default();
-        origin.requirements += 1;
-        origin.holders.insert(&bound.dependent);
-    }
-    let whole = |from: &LockPackageId, moved: usize| {
-        origins.get(from).is_some_and(|origin| {
-            origin.requirements == moved
-                && holders.get(from).is_none_or(|holders| {
-                    holders.iter().all(|holder| origin.holders.contains(holder))
-                })
-        })
-    };
-    let mut rebound: BTreeMap<(&LockPackageId, &LockPackageId), Vec<LockBinding>> = BTreeMap::new();
+    let before_bound = requirements(before, after, generated);
+    let after_bound = requirements(after, before, generated);
+    let mut rebound: BTreeMap<(&LockPackageId, &LockPackageId), BTreeSet<MemberRef>> =
+        BTreeMap::new();
     for (requirement, from) in &before_bound {
         if let Some(to) = after_bound.get(requirement)
             && from.target != to.target
@@ -87,18 +79,23 @@ pub(crate) fn compare(
             rebound
                 .entry((&from.target, &to.target))
                 .or_default()
-                .push(LockBinding {
-                    requirement: requirement.clone(),
-                    member: to.member.clone(),
-                });
+                .extend(to.member.clone());
         }
     }
+    let blocks = |lock: &CargoLock| -> HashSet<LockPackageId> {
+        lock.package.iter().filter_map(LockPackage::id).collect()
+    };
+    let (before_blocks, after_blocks) = (blocks(before.lock), blocks(after.lock));
     let label_sources = label_sources(before.lock, after.lock);
     let mut paired: HashSet<&LockPackageId> = HashSet::new();
     let mut moves: Vec<LockMove> = Vec::new();
-    for ((from, to), bindings) in rebound {
-        let whole = whole(from, bindings.len());
-        let Some(version_row) = version_move(from, to, bindings, whole, &label_sources) else {
+    for ((from, to), members) in rebound {
+        // A rebind between two blocks both locks hold is the edge audit's, never a version row:
+        // the exact complement of the observation in `edges::binding_changes`.
+        if after_blocks.contains(from) && before_blocks.contains(to) {
+            continue;
+        }
+        let Some(version_row) = version_move(from, to, members, &label_sources) else {
             continue;
         };
         paired.extend([from, to]);
@@ -118,24 +115,12 @@ pub(crate) fn compare(
     }
 }
 
-/// The identified requirements that bound one block in the earlier image.
-#[derive(Default)]
-struct Origin<'image> {
-    requirements: usize,
-    holders: HashSet<&'image LockPackageId>,
-}
-
-/// The version row `bindings` make of moving from the block `from` to the block `to`, or `None`
-/// when the two are not two versions of one crate in one registry source.
-///
-/// The move is `whole` when every requirement that bound `from` moved with it: each block
-/// whose entry selected `from` holds only identified requirements, and all of them are among
-/// `bindings`.
+/// The version row of moving the requirements of `members` from the block `from` to the block
+/// `to`, or `None` when the two are not two versions of one crate in one registry source.
 fn version_move(
     from: &LockPackageId,
     to: &LockPackageId,
-    mut bindings: Vec<LockBinding>,
-    whole: bool,
+    members: BTreeSet<MemberRef>,
     label_sources: &BTreeMap<(&str, String), BTreeSet<&str>>,
 ) -> Option<LockMove> {
     let source = from.source().filter(|source| is_registry_source(source))?;
@@ -151,16 +136,14 @@ fn version_move(
     let label_shared = label_sources
         .get(&(from.name.as_str(), label.clone()))
         .is_some_and(|sources| sources.len() > 1);
-    bindings.sort_by(|a, b| a.requirement.cmp(&b.requirement));
     Some(LockMove {
         package: PackageId::new(CARGO_ID, from.name.clone(), Some(label)),
         from: Version::new(from.version.clone()),
         to: Version::new(to.version.clone()),
         kind,
         downgrade: order == Ordering::Greater,
-        whole,
         label_shared,
-        bindings,
+        members: members.into_iter().collect(),
     })
 }
 
@@ -175,39 +158,28 @@ fn requirements(
     state: &LockState<'_>,
     other: &LockState<'_>,
     generated: &GeneratedMembers,
-) -> Requirements {
+) -> BTreeMap<Requirement, Bound> {
     let index = EntryIndex::new(state.lock);
-    let mut occurrences: HashMap<LockPackageId, usize> = HashMap::new();
+    let mut occurrences: BTreeMap<LockPackageId, usize> = BTreeMap::new();
     for id in state.lock.package.iter().filter_map(LockPackage::id) {
         *occurrences.entry(id).or_default() += 1;
     }
     let mut bound = BTreeMap::new();
-    let mut holders: HashMap<LockPackageId, HashSet<LockPackageId>> = HashMap::new();
     for package in &state.lock.package {
         let Some(dependent) = package.id() else {
             continue;
         };
-        // An ambiguous entry may hold any block it could select.
-        for entry in &package.dependencies {
-            for target in index.candidates(entry) {
-                holders.entry(target).or_default().insert(dependent.clone());
-            }
-        }
-        let targets = index.entry_targets(package);
         if dependent.source().is_none() || occurrences.get(&dependent) != Some(&1) {
             continue;
         }
-        for (name, targets) in targets {
+        for (name, targets) in index.entry_targets(package) {
             if let [target] = targets.as_slice() {
-                let requirement = RequirementId::lock_entry(
-                    &dependent.name,
-                    &dependent.version,
-                    dependent.source(),
-                    name,
-                );
+                let requirement = Requirement::Entry {
+                    dependent: dependent.clone(),
+                    name: name.to_owned(),
+                };
                 let bound_to = Bound {
                     target: target.clone(),
-                    dependent: dependent.clone(),
                     member: None,
                 };
                 bound.insert(requirement, bound_to);
@@ -224,11 +196,15 @@ fn requirements(
     bound.extend(declared::declared_bindings(
         state.lock, &index, &manifests, workspace, generated,
     ));
-    Requirements { bound, holders }
+    bound
 }
 
-/// Whether a crate in one registry source lost a version and gained another that the paired
-/// moves, whose endpoint blocks `paired` holds, do not account for.
+/// Whether the two locks changed in a way the comparison declines for lack of evidence.
+///
+/// Either a crate in one registry source lost a version and gained another that the paired
+/// moves, whose endpoint blocks `paired` holds, do not account for, or a dependent both locks
+/// hold moved entries of one name in a way no single matching of its entries pairs, which
+/// neither a move nor the edge audit can claim.
 fn has_unpaired_change(
     before: &CargoLock,
     after: &CargoLock,
@@ -241,19 +217,24 @@ fn has_unpaired_change(
             .filter_map(LockPackage::id)
             .collect()
     };
-    let (before, after) = (registry_blocks(before), registry_blocks(after));
-    let departed: Vec<&LockPackageId> = before.difference(&after).collect();
-    let arrived: Vec<&LockPackageId> = after.difference(&before).collect();
+    let (before_blocks, after_blocks) = (registry_blocks(before), registry_blocks(after));
+    let departed: Vec<&LockPackageId> = before_blocks.difference(&after_blocks).collect();
+    let arrived: Vec<&LockPackageId> = after_blocks.difference(&before_blocks).collect();
     let same_crate =
         |a: &LockPackageId, b: &LockPackageId| a.name == b.name && a.source() == b.source();
-    departed.iter().any(|left| {
+    let unpaired_version = departed.iter().any(|left| {
         let replacements: Vec<&&LockPackageId> = arrived
             .iter()
             .filter(|came| same_crate(left, came))
             .collect();
         !replacements.is_empty()
             && (!paired.contains(*left) || replacements.iter().any(|came| !paired.contains(**came)))
-    })
+    });
+    unpaired_version
+        || has_unforced_change(
+            &LockEdgeView::from_lock(before),
+            &LockEdgeView::from_lock(after),
+        )
 }
 
 /// Whether a lock `source` is a registry, whose blocks carry a version Cargo orders.

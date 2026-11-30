@@ -1253,6 +1253,8 @@ pub trait ToolWrite: Send + Sync {
     /// A move is claimed only through a requirement both images identify uniquely, so a package
     /// that joined or left the lock, a requirement whose holder changed, and an ambiguous entry
     /// move nothing; nor do a change of source and a version the tool cannot order.
+    /// Whatever the comparison declines for lack of evidence, such as an ambiguous entry, sets
+    /// [`LockComparison::unpaired`], so the run warns of a change no row reports.
     /// The comparison reads no file: `project` supplies only its configuration, such as its
     /// generated members.
     /// The default, for a writer without such a lock, proves no move.
@@ -1334,10 +1336,14 @@ pub trait ToolWrite: Send + Sync {
 
     /// Enforces the final lock **edge-binding** policy and reports its net relationship changes.
     ///
-    /// `before` is the adapter snapshot captured before the run's first mutation.
-    /// `committed` carries per-batch edge evidence whose corrective provenance may not be derivable
-    /// from that snapshot when a target package was introduced during the run.
+    /// `before` is the adapter snapshot of the lock before the run's first mutation of it, a
+    /// refresh of a lock the run staled included.
+    /// `committed` carries per-batch edge evidence, and an earlier pass's audit, whose corrective
+    /// provenance may not be derivable from that snapshot when a target package was introduced
+    /// during the run.
     /// Adapters reconcile both with the final saved lock, discarding superseded attempts.
+    /// Every write the enforcement makes is a checked write through `owned`, the state of the
+    /// mutation's write set, which the caller keeps whether the enforcement succeeds or fails.
     /// A healing policy such as
     /// [`EdgePolicy::Canonicalize`](crate::EdgePolicy) still runs when no version change landed.
     /// Adapters without ambiguous edge bindings keep the default no-op.
@@ -1355,6 +1361,7 @@ pub trait ToolWrite: Send + Sync {
     async fn normalize_lock_edges(
         &self,
         _mutation: &PreparedMutation,
+        _owned: &mut ProjectMutationState,
         _policy: crate::EdgePolicy,
         _before: Option<&[u8]>,
         _committed: &[crate::EdgeRebind],

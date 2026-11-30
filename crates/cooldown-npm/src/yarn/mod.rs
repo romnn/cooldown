@@ -838,12 +838,13 @@ impl ToolWrite for YarnTool {
     async fn normalize_lock_edges(
         &self,
         mutation: &PreparedMutation,
+        owned: &mut ProjectMutationState,
         policy: EdgePolicy,
         before: Option<&[u8]>,
         committed: &[EdgeRebind],
     ) -> Result<EdgeNormalizationReport> {
         self.backend(LockFormat::captured(mutation.journal()))
-            .normalize_lock_edges(mutation, policy, before, committed)
+            .normalize_lock_edges(mutation, owned, policy, before, committed)
             .await
     }
 

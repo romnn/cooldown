@@ -2,9 +2,7 @@ use super::{LockState, compare};
 use crate::lockfile::{CRATES_IO_SOURCE, CargoLock};
 use camino::Utf8PathBuf;
 use color_eyre::eyre;
-use cooldown_core::{
-    GeneratedMembers, LockComparison, LockMove, MemberRef, RequirementId, UpdateKind,
-};
+use cooldown_core::{GeneratedMembers, LockComparison, LockMove, MemberRef, UpdateKind};
 use indoc::{formatdoc, indoc};
 use std::collections::BTreeMap;
 use toml_edit::DocumentMut;
@@ -41,11 +39,6 @@ fn dependent(name: &str, dependencies: &[&str]) -> String {
 /// A workspace member requiring `dependencies`.
 fn member(name: &str, dependencies: &[&str]) -> String {
     block(name, "0.1.0", None, dependencies)
-}
-
-/// The requirement of the crates.io crate `dependent` `1.0.0`'s entry for `dependency`.
-fn entry(dependent: &str, dependency: &str) -> RequirementId {
-    RequirementId::lock_entry(dependent, "1.0.0", Some(CRATES_IO_SOURCE), dependency)
 }
 
 fn lock(blocks: &[String]) -> eyre::Result<CargoLock> {
@@ -106,15 +99,6 @@ fn ends(moves: &[LockMove]) -> Vec<(&str, &str, &str)> {
         .collect()
 }
 
-/// Each move's requirements.
-fn requirements(moved: &LockMove) -> Vec<&RequirementId> {
-    moved
-        .bindings
-        .iter()
-        .map(|binding| &binding.requirement)
-        .collect()
-}
-
 /// `web` moving `1.0.0 → 2.0.0` while `api` moves `2.0.0 → 3.0.0` are two moves, each through
 /// its own requirement, never one chained `1.0.0 → 3.0.0`; a binding that went through `2.0.0`
 /// on its way to `3.0.0` is the one move between its ends.
@@ -139,13 +123,6 @@ fn touching_moves_of_two_dependents_stay_two_moves() -> eyre::Result<()> {
         ends(&touching.moves),
         [("foo", "1.0.0", "2.0.0"), ("foo", "2.0.0", "3.0.0")]
     );
-    let [web, api] = touching.moves.as_slice() else {
-        eyre::bail!("two moves expected: {touching:?}");
-    };
-    assert_eq!(requirements(web), [&entry("web", "foo")]);
-    assert_eq!(requirements(api), [&entry("api", "foo")]);
-    // Each source version's only requirement moved, whoever adopted it afterwards.
-    assert!(web.whole && api.whole);
     assert!(!touching.unpaired);
 
     // One continuing binding
@@ -158,8 +135,7 @@ fn touching_moves_of_two_dependents_stay_two_moves() -> eyre::Result<()> {
 }
 
 /// Two indexes on one host share a registry label, so the same move on each stays two moves,
-/// both named by the same credential-free label and marked as sharing it, each through its own
-/// requirement.
+/// both named by the same credential-free label and marked as sharing it.
 #[test]
 fn moves_on_two_indexes_of_one_host_stay_apart() -> eyre::Result<()> {
     let first = "sparse+https://user:secret@registry.example.com/first/";
@@ -179,11 +155,6 @@ fn moves_on_two_indexes_of_one_host_stay_apart() -> eyre::Result<()> {
         ends(&moved.moves),
         [("foo", "1.0.0", "1.1.0"), ("foo", "1.0.0", "1.1.0")]
     );
-    let mut bound: Vec<&RequirementId> = moved.moves.iter().flat_map(requirements).collect();
-    bound.sort();
-    let mut expected = [entry("api", "foo"), entry("web", "foo")];
-    expected.sort();
-    assert_eq!(bound, expected.iter().collect::<Vec<_>>());
     for each in &moved.moves {
         assert!(each.label_shared, "{each:?}");
         let label = each.package.registry.as_deref().unwrap_or_default();
@@ -268,10 +239,12 @@ fn direction_and_kind_come_from_the_ends() -> eyre::Result<()> {
     Ok(())
 }
 
-/// Two coexisting copies whose dependents swap them are two moves, one per requirement, though
-/// the lock's inventory is unchanged; a registry dependent's requirement is never direct.
+/// A rebind between two blocks both locks hold is no version move, which the edge audit reports
+/// instead: dependents swapping two coexisting copies move nothing here.
+/// A dependent that moved renamed entries in a way no single matching pairs, which neither a
+/// move nor the edge audit can claim, leaves the comparison unpaired.
 #[test]
-fn a_swap_of_coexisting_copies_moves_each_binding() -> eyre::Result<()> {
+fn a_rebind_between_coexisting_copies_is_no_version_move() -> eyre::Result<()> {
     let both = [leaf("foo", "1.0.0"), leaf("foo", "2.0.0")];
     let locks = |x: &str, y: &str| {
         let mut blocks = vec![
@@ -283,62 +256,28 @@ fn a_swap_of_coexisting_copies_moves_each_binding() -> eyre::Result<()> {
     };
 
     let swapped = compare_locks(&locks("1.0.0", "2.0.0"), &locks("2.0.0", "1.0.0"))?;
-
-    assert_eq!(
-        ends(&swapped.moves),
-        [("foo", "1.0.0", "2.0.0"), ("foo", "2.0.0", "1.0.0")]
-    );
-    let [x, y] = swapped.moves.as_slice() else {
-        eyre::bail!("two moves expected: {swapped:?}");
-    };
-    assert_eq!(requirements(x), [&entry("x", "foo")]);
-    assert_eq!(requirements(y), [&entry("y", "foo")]);
-    assert!(swapped.moves.iter().all(|moved| !moved.direct()));
+    assert_eq!(swapped.moves, []);
     assert!(!swapped.unpaired);
-    Ok(())
-}
 
-/// A move is whole only when every requirement of its source version took it: a split onto two
-/// versions, or a requirement left behind, makes it partial, while a new requirement adopting the
-/// source version afterwards changes nothing.
-#[test]
-fn a_move_is_whole_only_when_every_requirement_of_its_source_took_it() -> eyre::Result<()> {
-    let before = [
-        dependent("p", &["foo 1.0.0"]),
-        dependent("q", &["foo 1.0.0"]),
+    // `app`'s entries `1.0.0`, `2.0.0` becoming `2.0.0`, `3.0.0` moved either `1 → 2` beside
+    // `2 → 3`, or `1 → 3` beside an unmoved `2`.
+    let all = [
+        dependent("holder", &["foo 1.0.0", "foo 2.0.0", "foo 3.0.0"]),
         leaf("foo", "1.0.0"),
-    ];
-    let split = [
-        dependent("p", &["foo 2.0.0"]),
-        dependent("q", &["foo 3.0.0"]),
         leaf("foo", "2.0.0"),
         leaf("foo", "3.0.0"),
     ];
-    let partial = [
-        dependent("p", &["foo 2.0.0"]),
-        dependent("q", &["foo 1.0.0"]),
-        leaf("foo", "1.0.0"),
-        leaf("foo", "2.0.0"),
-    ];
-    let adopted = [
-        dependent("p", &["foo 2.0.0"]),
-        dependent("q", &["foo 2.0.0"]),
-        dependent("r", &["foo 1.0.0"]),
-        leaf("foo", "1.0.0"),
-        leaf("foo", "2.0.0"),
-    ];
-
-    let whole = |after: &[String]| -> eyre::Result<Vec<bool>> {
-        Ok(compare_locks(&before, after)?
-            .moves
-            .iter()
-            .map(|moved| moved.whole)
-            .collect())
+    let app = |entries: &[&str]| {
+        let mut blocks = vec![member("app", entries)];
+        blocks.extend(all.iter().cloned());
+        blocks
     };
-
-    assert_eq!(whole(&split)?, [false, false]);
-    assert_eq!(whole(&partial)?, [false]);
-    assert_eq!(whole(&adopted)?, [true]);
+    let undecided = compare_locks(
+        &app(&["foo 1.0.0", "foo 2.0.0"]),
+        &app(&["foo 2.0.0", "foo 3.0.0"]),
+    )?;
+    assert_eq!(undecided.moves, []);
+    assert!(undecided.unpaired);
     Ok(())
 }
 
@@ -396,12 +335,12 @@ fn a_changed_requirer_continues_no_binding_without_a_declaration() -> eyre::Resu
         name: "app".to_owned(),
         path: ".".to_owned(),
     };
-    assert!(compared.moves.iter().all(|moved| {
-        moved
-            .bindings
+    assert!(
+        compared
+            .moves
             .iter()
-            .all(|binding| binding.member.as_ref() == Some(&app))
-    }));
+            .all(|moved| moved.members == [app.clone()])
+    );
     Ok(())
 }
 
@@ -459,13 +398,12 @@ fn a_member_with_two_entries_of_one_crate_moves_only_by_its_declarations() -> ey
         eyre::bail!("one move expected: {declared:?}");
     };
     assert_eq!(
-        requirements(moved),
-        [&RequirementId {
-            holder: "member Cargo.toml".to_owned(),
-            slot: "dependencies foo_old = foo".to_owned(),
+        moved.members,
+        [MemberRef {
+            name: "app".to_owned(),
+            path: ".".to_owned(),
         }]
     );
-    assert!(moved.direct() && moved.whole);
     Ok(())
 }
 
@@ -619,6 +557,6 @@ fn a_generated_members_declaration_is_not_direct() -> eyre::Result<()> {
     )?;
 
     assert_eq!(ends(&compared.moves), [("foo", "1.0.0", "1.1.0")]);
-    assert!(compared.moves.iter().all(|moved| !moved.direct()));
+    assert!(compared.moves.iter().all(|moved| moved.members.is_empty()));
     Ok(())
 }

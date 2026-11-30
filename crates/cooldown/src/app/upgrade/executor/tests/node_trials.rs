@@ -660,19 +660,6 @@ impl ToolWrite for FakeNode {
         self.transitive_advance
     }
 
-    fn lock_reporting(&self) -> cooldown_core::LockReporting {
-        cooldown_core::LockReporting::Paired { lock: LOCKFILE }
-    }
-
-    fn compare_lock(
-        &self,
-        _project: &Project,
-        before: &cooldown_core::FileImages,
-        after: &cooldown_core::FileImages,
-    ) -> cooldown_core::Result<cooldown_core::LockComparison> {
-        super::keyed_comparison(LOCKFILE, before, after, package)
-    }
-
     async fn mutation_journal(
         &self,
         project: &Project,

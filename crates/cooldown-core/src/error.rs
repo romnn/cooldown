@@ -479,23 +479,19 @@ diagnostic_kinds! {
     /// is refused instead.
     /// Nothing was held, so this is not a [`Held`](DiagnosticKind::Held) diagnostic either.
     ExcludedMoved = "excluded_moved",
-    /// A resolve moved a dependent's requirement of a package in lock records it rewrote, such as
-    /// the dependent's own copy or its peer context, and the records leave more than one way to
-    /// pair the old versions with the new ones.
+    /// A change of a lock the run leaves that no applied row reports.
     ///
-    /// Several of the dependent's records bind different versions on either side, so no single
-    /// incoming edge proves which version replaced which.
-    /// The move is committed but reported only by this diagnostic, never as an applied row, and a
-    /// planned move of one of those copies is held rather than credited.
+    /// The lock's two images changed in a way its comparison could not pair for lack of
+    /// evidence, such as a dependent whose every record changed with its requirement, so no
+    /// requirement proves which version replaced which.
     ///
-    /// It also reports a move that advanced a copy for only some of its dependents while the
-    /// copy's own planned move was left out of the resolve or held, such as a candidate recovery
-    /// or a policy replay set aside: a row with the move's exact source and target would read as
-    /// that planned move landing.
+    /// It also reports a move whose exact package and versions are those of a planned change
+    /// the run held, such as a copy that advanced for only some of its dependents: a row with
+    /// that source and target would read as the held change landing.
     ///
-    /// For a lock whose moves the tool cannot pair yet, one such diagnostic per lock the run
-    /// changed says that the lock's collateral moves are unavailable and that only the planned
-    /// changes the run verified are reported.
+    /// For a lock whose moves the tool cannot pair yet, it says that the lock's collateral moves
+    /// are unavailable and that only the planned changes of a batch that spans the whole run are
+    /// reported.
     UnpairedMove = "unpaired_move",
     /// The advisory feed could not be reached or its response could not be parsed.
     ///

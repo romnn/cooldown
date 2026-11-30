@@ -5,12 +5,12 @@
 //! requirements its entries alone cannot tell apart.
 //! Its manifest can: each declaration's registry and requirement select one of those entries.
 
-use super::Bound;
+use super::{Bound, Requirement};
 use crate::lockfile::{CRATES_IO_SOURCE, CargoLock, EntryIndex};
 use crate::manifest;
 use crate::version;
 use camino::Utf8Path;
-use cooldown_core::{GeneratedMembers, MemberRef, RequirementId};
+use cooldown_core::{GeneratedMembers, MemberRef};
 use std::collections::BTreeMap;
 use toml_edit::{DocumentMut, Item};
 
@@ -31,7 +31,7 @@ pub(super) fn declared_bindings(
     manifests: &BTreeMap<&Utf8Path, &DocumentMut>,
     workspace: Option<&DocumentMut>,
     generated: &GeneratedMembers,
-) -> Vec<(RequirementId, Bound)> {
+) -> Vec<(Requirement, Bound)> {
     let mut bindings = Vec::new();
     for (path, doc) in manifests {
         let Some(name) = doc
@@ -47,9 +47,6 @@ pub(super) fn declared_bindings(
             .iter()
             .filter(|package| package.name == name && package.source.is_none());
         let (Some(member), None) = (members.next(), members.next()) else {
-            continue;
-        };
-        let Some(member_id) = member.id() else {
             continue;
         };
         let authored = (!generated.contains(name)).then(|| MemberRef {
@@ -79,20 +76,16 @@ pub(super) fn declared_bindings(
             let (Some(target), None) = (selected.next(), selected.next()) else {
                 continue;
             };
-            let requirement = RequirementId {
-                holder: format!("member {path}"),
-                slot: format!(
-                    "{} {} = {}",
-                    declaration.table.join("."),
-                    declaration.key,
-                    declaration.package
-                ),
+            let requirement = Requirement::Declared {
+                manifest: path.to_path_buf(),
+                table: declaration.table,
+                key: declaration.key,
+                package: declaration.package,
             };
             bindings.push((
                 requirement,
                 Bound {
                     target: target.clone(),
-                    dependent: member_id.clone(),
                     member: authored.clone(),
                 },
             ));

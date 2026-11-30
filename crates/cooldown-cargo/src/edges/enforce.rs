@@ -814,6 +814,34 @@ mod tests {
         assert_eq!(final_outcomes, vec![held, correction]);
     }
 
+    /// A correction an earlier pass committed says nothing once a later pass removed its
+    /// dependent: the final lock holds no such binding, so no row reports it.
+    #[test]
+    fn a_correction_whose_dependent_left_the_lock_is_dropped() {
+        let final_text = SIMPLE_LOCK.replace(
+            indoc! {r#"
+                [[package]]
+                name = "app"
+                version = "0.1.0"
+                dependencies = [
+                 "dep 1.0.0",
+                ]
+
+            "#},
+            "",
+        );
+        assert_ne!(final_text, SIMPLE_LOCK, "the fixture edit must apply");
+        let mut final_outcomes = Vec::new();
+
+        reconcile_committed_outcomes(
+            &view(&final_text),
+            &mut final_outcomes,
+            &[rebind(EdgeBindingAction::Canonicalized, "1.0.0", "2.0.0")],
+        );
+
+        assert_eq!(final_outcomes, []);
+    }
+
     #[test]
     fn a_later_committed_rebound_invalidates_an_earlier_correction() {
         let final_text = SIMPLE_LOCK.replace("\"dep 1.0.0\",", "\"dep 2.0.0\",");

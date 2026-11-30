@@ -1,7 +1,6 @@
-use super::lock_report::EdgeRow;
+use super::lock_report::{ProjectLock, TrailBreak};
 use super::{ProjectExecution, UpgradeAccum, UpgradeCtx};
 mod batch;
-mod lock_watch;
 mod outcome;
 mod planning;
 mod report;
@@ -11,7 +10,6 @@ use self::batch::{
     BatchOutcome, CommittedBatch, HoldAttestation, VerifiedBatchReport, indeterminate_trial,
     trial_errors,
 };
-use self::lock_watch::LockWatch;
 use self::outcome::Provenance;
 pub(crate) use self::outcome::{CopyOutcome, PlannedCopy};
 use self::planning::{
@@ -39,7 +37,7 @@ use crate::app::{
 };
 use cooldown_core::{
     ApplyReport, BaselineViolation, CeilingReason, Change, DepScope, Dependency, Diagnostic,
-    DiagnosticKind, FixVerdict, JudgedPin, LockStatus, LockedVersion, MemberRef,
+    DiagnosticKind, FixVerdict, JudgedPin, LockReporting, LockStatus, LockedVersion, MemberRef,
     NativeAdmissionQuery, NativeAssessment, NativeGateQuery, NativeGateRefusal, PackageId, Plan,
     ProjectMutationJournal, ProjectMutationState, Release, ResolveContext, SkipReason, Skipped,
     Status, TargetFallback, UpdateKind, Version, check_pin_advised, evaluate_advised,
@@ -475,16 +473,6 @@ impl TrialRollback {
     }
 }
 
-/// A planned change a committed batch applied, as a writer that cannot pair its lock keeps its
-/// row (see [`ProjectUpgradeExecutor::retain_verified_planned_rows`]).
-struct PlannedRow {
-    change: Change,
-    /// The package the change moves away from.
-    source: PackageId,
-    /// How often a step had changed the lock once the batch that applied it committed.
-    generation: usize,
-}
-
 /// The cohesive per-project upgrade state machine: dependency discovery, planning, group trials,
 /// rollback, and final verification.
 pub(super) struct ProjectUpgradeExecutor<'a, 'b> {
@@ -494,10 +482,8 @@ pub(super) struct ProjectUpgradeExecutor<'a, 'b> {
     mode: PlanMode,
     acc: &'a mut UpgradeAccum,
     lock_refreshed_by_apply: bool,
-    /// Whether a committed apply already supplied edge rows for an adapter that cannot provide a
-    /// run-level edge snapshot.
-    lock_edges_enforced: bool,
-    /// Adapter-owned edge state captured before this project's first mutation.
+    /// Adapter-owned edge state before the run's first mutation of this project's lock, which
+    /// the final edge normalization measures from.
     initial_edge_snapshot: Option<Vec<u8>>,
     /// Run-level lock baseline shared with duplicate guards.
     initial_duplicate_snapshot: Option<std::sync::Arc<[u8]>>,
@@ -511,17 +497,9 @@ pub(super) struct ProjectUpgradeExecutor<'a, 'b> {
     /// to every batch as [`Plan::excluded_members`] so the adapter neither moves them nor counts
     /// their declarations as workspace evidence.
     excluded_members: Vec<MemberRef>,
-    /// What the pass knows of its writer's lock, if the writer writes one.
-    lock_watch: Option<LockWatch>,
-    /// The planned changes a committed batch applied, by key, whose rows a writer that cannot pair
-    /// its lock may keep.
-    planned_rows: HashMap<ChangeKey, PlannedRow>,
-    /// The package a planned change moves away from, where it is not the package it lands on, as
-    /// a Go module's next major path is not its current one.
-    planned_sources: HashMap<ChangeKey, PackageId>,
-    /// The pins the run's first graph read found, the lock the user had, which a kept row of a
-    /// writer that cannot pair its lock must start from.
-    start_pins: HashSet<(PackageId, Version)>,
+    /// The pass's evidence for its writer's lock, if the writer writes one, handed to the run's
+    /// accumulator when the pass ends.
+    lock: Option<ProjectLock>,
     /// The security provenance of planned changes.
     ///
     /// The report's rows are built from [`Change`]s, which carry no policy provenance, so the
@@ -658,7 +636,16 @@ impl<'a, 'b> ProjectUpgradeExecutor<'a, 'b> {
             tool: ctx.pctx.tool,
             project: ctx.pctx.rel_path.clone(),
         });
-        let lock_watch = LockWatch::new(ctx.writer, &ctx.access);
+        let lock = match ctx.writer.lock_reporting() {
+            LockReporting::Paired { lock } | LockReporting::Unpaired { lock } => {
+                // A source lock is read again once the run ends, while a preview's copy is gone
+                // by then and an isolated trial's publication reports its own trail.
+                let root = matches!(ctx.access, ProjectExecution::Source)
+                    .then_some(ctx.pctx.project.root.as_path());
+                Some(ProjectLock::new(ctx.pctx, lock, root))
+            }
+            LockReporting::NoLock => None,
+        };
         ProjectUpgradeExecutor {
             ws,
             project_label: ctx.pctx.rel_path.to_string(),
@@ -666,16 +653,12 @@ impl<'a, 'b> ProjectUpgradeExecutor<'a, 'b> {
             ctx,
             acc,
             lock_refreshed_by_apply: false,
-            lock_edges_enforced: false,
             initial_edge_snapshot: None,
             initial_duplicate_snapshot: None,
             committed_edge_rebinds: Vec::new(),
             manifest_only: HashSet::new(),
             excluded_members: Vec::new(),
-            lock_watch,
-            planned_rows: HashMap::new(),
-            planned_sources: HashMap::new(),
-            start_pins: HashSet::new(),
+            lock,
             security_by_change: HashMap::new(),
             cutoff_by_change: HashMap::new(),
             pin_policy,
@@ -708,7 +691,7 @@ impl<'a, 'b> ProjectUpgradeExecutor<'a, 'b> {
         Box::pin(async move {
             let status = self.run_inner().await;
             self.settle_copies().await;
-            self.report_lock().await;
+            self.report_lock();
             status
         })
     }
@@ -743,149 +726,66 @@ impl<'a, 'b> ProjectUpgradeExecutor<'a, 'b> {
     /// filters out, such as a Go module's next major path, while each copy's own declaration
     /// still decides whose bindings count.
     async fn final_graph(&mut self) -> Option<Vec<Dependency>> {
-        match self.read_final_graph().await {
-            Ok(deps) => Some(deps),
+        let project = &self.ctx.pctx.project;
+        let mut deps = match self.ctx.reader.dependencies(project, DepScope::Graph).await {
+            Ok(deps) => deps,
             Err(error) => {
                 self.record_project_error(&error, None);
-                None
+                return None;
             }
-        }
-    }
-
-    /// [`final_graph`](Self::final_graph) without recording a failure to read it.
-    async fn read_final_graph(&self) -> cooldown_core::Result<Vec<Dependency>> {
-        let project = &self.ctx.pctx.project;
-        let mut deps = self
-            .ctx
-            .reader
-            .dependencies(project, DepScope::Graph)
-            .await?;
+        };
         // A build backend has no lock entry, so only its manifest shows a raised floor; without
         // it such a move reads as not landed.
         if let Ok(constraints) = self.ctx.reader.manifest_constraints(project).await {
             deps.extend(constraints);
         }
-        Ok(deps)
+        Some(deps)
     }
 
-    /// Settles what the run reports of the project's lock once its steps are over.
+    /// Hands the pass's evidence for the project's lock to the run's accumulator, once its steps
+    /// are over.
     ///
-    /// The pass hands its evidence for the lock on (see [`LockWatch::finish`]), its trail ending
-    /// with a read that confirms the lock is still as the pass left it: a final verification, a
-    /// build, or someone else may have written it since.
-    /// A writer that cannot pair its lock keeps only the rows of planned changes the pass still
-    /// stands behind ([`retain_verified_planned_rows`](Self::retain_verified_planned_rows)).
-    async fn report_lock(&mut self) {
-        let Some(watch) = self.lock_watch.take() else {
+    /// The evidence carries the security facts the pass knows about version endpoints: the
+    /// planner's verdicts and the gate's facts about locked versions.
+    /// A preview's trail is closed here, while its copy still exists.
+    fn report_lock(&mut self) {
+        let Some(mut lock) = self.lock.take() else {
             return;
         };
-        if !watch.paired() {
-            self.retain_verified_planned_rows(watch.generation()).await;
+        for (key, security) in &self.security_by_change {
+            lock.security.note_verdict(key.clone(), security.clone());
         }
-        let pctx = self.ctx.pctx;
-        // A preview's copy is gone by the time the run ends, so only its own read confirms it.
-        let root = matches!(self.ctx.access, ProjectExecution::Source)
-            .then_some(pctx.project.root.as_path());
-        self.acc
-            .record_lock(watch.finish(pctx, &pctx.project.root, root));
+        let tool = self.ctx.pctx.tool;
+        for ((name, version, registry), relevance) in &self.pin_security {
+            let version = Version::new(version.clone());
+            let security = crate::app::workspace::security_info(relevance, &version);
+            let package = PackageId::new(tool, name.clone(), registry.clone());
+            lock.security.note_pin(package, version, security);
+        }
+        if matches!(self.ctx.access, ProjectExecution::Copy) {
+            lock.trail = lock
+                .trail
+                .map(|trail| trail.close(&self.ctx.pctx.project.root, lock.lock));
+        }
+        self.acc.record_lock(lock);
     }
 
-    /// Keeps only the project's applied rows of planned changes that the state the pass leaves
-    /// still supports, for a writer that cannot pair its lock.
+    /// Notes the files a step's journal captured for the project's lock.
     ///
-    /// Such a writer's rows record its steps, and steps cannot be chained into the moves the run
-    /// made, so a row stays only when it starts from a version the user's lock held, unless it
-    /// raises a manifest-only floor, and either no later step changed the lock after the batch
-    /// that verified it, `generation` being how often a step changed the lock, or the graph the
-    /// pass leaves still shows the declarations behind a direct change on its target
-    /// ([`declaration_reached`]).
-    /// A collateral row has no planned change behind it and goes.
-    async fn retain_verified_planned_rows(&mut self, generation: usize) {
-        let tool_name = self.ctx.tool_name();
-        let project = self.project_label.clone();
-        let applied = |item: &UpgradeItem| {
-            item.project == project
-                && item.tool == tool_name
-                && item.edge.is_none()
-                && item.applied
-                && item.skipped.is_none()
-                && item.error.is_none()
-        };
-        if !self.acc.items.iter().any(&applied) {
-            return;
-        }
-        let graph = match self.read_final_graph().await {
-            Ok(graph) => Some(graph),
-            Err(err) => {
-                tracing::debug!(
-                    err = %cooldown_core::redact::url_secrets(&err.to_string()),
-                    "the final graph could not be read"
-                );
-                None
-            }
-        };
-        let (planned, start_pins, manifest_only) =
-            (&self.planned_rows, &self.start_pins, &self.manifest_only);
-        self.acc.items.retain(|item| {
-            if !applied(item) {
-                return true;
-            }
-            let Some(PlannedRow {
-                change,
-                source,
-                generation: verified_at,
-            }) = planned.get(&ChangeKey::of_item(item))
-            else {
-                return false;
-            };
-            let from_user = manifest_only.contains(&change.package)
-                || start_pins.contains(&(source.clone(), change.from.clone()));
-            let still_declared = change.direct
-                && graph.as_deref().is_some_and(|graph| {
-                    declaration_reached(graph, (source, &change.from), change)
-                });
-            from_user && (*verified_at == generation || still_declared)
-        });
-    }
-
-    /// Records the requirements a committed batch, which left the files as `expected` holds them,
-    /// moved with security provenance (see [`LockWatch::secure_batch`]).
-    fn secure_batch(&mut self, changes: &[Change], expected: &ProjectMutationState) {
-        let Some(watch) = &mut self.lock_watch else {
-            return;
-        };
-        let pin_security = &self.pin_security;
-        watch.secure_batch(
-            (self.ctx.writer, &self.ctx.pctx.project),
-            changes,
-            &self.security_by_change,
-            |package, version| {
-                pin_security
-                    .get(&pin_security_key(package, version))
-                    .map(|relevance| crate::app::workspace::security_info(relevance, version))
-            },
-            expected.files(),
-        );
-    }
-
-    /// Notes the files a step's journal captured for the lock the pass watches.
+    /// An isolated trial's publication reports the trail of the source lock itself, so its steps
+    /// in the trial's copy are not followed.
     fn observe_lock(&mut self, journal: &ProjectMutationJournal) {
-        if let Some(watch) = &mut self.lock_watch {
-            watch.observe(journal.files());
+        if let Some(lock) = &mut self.lock
+            && !matches!(self.ctx.access, ProjectExecution::Isolated(_))
+        {
+            lock.found(journal.files());
         }
     }
 
     /// Notes that the pass's latest step left its files as `state` expects them.
     fn retain_lock(&mut self, state: &ProjectMutationState) {
-        if let Some(watch) = &mut self.lock_watch {
-            watch.retain(state.files());
-        }
-    }
-
-    /// Breaks the lock trail: a step left the lock in a state the pass cannot name.
-    fn break_lock(&mut self, detail: String) {
-        if let Some(watch) = &mut self.lock_watch {
-            watch.break_off(detail);
+        if let Some(lock) = &mut self.lock {
+            lock.left(state.files());
         }
     }
 
@@ -950,21 +850,10 @@ impl<'a, 'b> ProjectUpgradeExecutor<'a, 'b> {
             .progress
             .phase(format!("planning {verb} for {} dependencies", deps.len()));
 
-        self.initial_edge_snapshot = match self
-            .ctx
-            .writer
-            .lock_edge_snapshot(&self.ctx.pctx.project)
-            .await
-        {
-            Ok(snapshot) => {
-                self.initial_duplicate_snapshot = snapshot.as_deref().map(std::sync::Arc::from);
-                snapshot
-            }
-            Err(error) => {
-                self.record_project_error(&error, None);
-                return ProjectRunStatus::Terminated;
-            }
-        };
+        if let Err(error) = self.read_edge_snapshot().await {
+            self.record_project_error(&error, None);
+            return ProjectRunStatus::Terminated;
+        }
         let Some(mut state) = self.initial_trial_state().await else {
             return ProjectRunStatus::Terminated;
         };
@@ -986,9 +875,9 @@ impl<'a, 'b> ProjectUpgradeExecutor<'a, 'b> {
 
         // The final pass reconciles run-level observation with committed correction evidence, so
         // temporary batch limitations and overwritten corrections cannot survive in the report.
-        // Adapters without snapshots retain their existing per-batch reporting fallback.
-        if (self.initial_edge_snapshot.is_some() || !self.lock_edges_enforced)
-            && self.normalize_edges().await.is_break()
+        // A writer without an edge snapshot has no edge bindings to audit.
+        if let Some(before) = self.initial_edge_snapshot.clone()
+            && self.normalize_edges(before).await.is_break()
         {
             return ProjectRunStatus::Terminated;
         }
@@ -1000,8 +889,36 @@ impl<'a, 'b> ProjectUpgradeExecutor<'a, 'b> {
         }
     }
 
-    /// Final edge-binding enforcement and run-level audit for this project.
-    async fn normalize_edges(&mut self) -> MutationFlow {
+    /// Reads the writer's edge snapshot, which the duplicate guards share, and settles what the
+    /// final edge normalization measures from.
+    ///
+    /// A project an earlier step of the run already mutated measures its edges from the lock
+    /// before that step, with the earlier audit as committed evidence.
+    async fn read_edge_snapshot(&mut self) -> cooldown_core::Result<()> {
+        let snapshot = self
+            .ctx
+            .writer
+            .lock_edge_snapshot(&self.ctx.pctx.project)
+            .await?;
+        self.initial_duplicate_snapshot = snapshot.as_deref().map(std::sync::Arc::from);
+        self.initial_edge_snapshot = match (snapshot, self.ctx.edge_baseline.take()) {
+            (Some(_), Some(baseline)) => {
+                self.committed_edge_rebinds = baseline.committed;
+                Some(baseline.before)
+            }
+            (snapshot, _) => snapshot,
+        };
+        Ok(())
+    }
+
+    /// Final edge-binding enforcement and run-level audit for this project, measured from the
+    /// lock `before` the run's first mutation of it.
+    ///
+    /// The enforcement's writes are checked against a state the pass owns, so it holds whatever
+    /// the enforcement wrote whether the enforcement succeeds or fails.
+    /// The audit is recorded with the lock it measured from and the lock it left, so the report
+    /// keeps its rows only while those are the lock's first and last images.
+    async fn normalize_edges(&mut self, before: Vec<u8>) -> MutationFlow {
         let plan = Plan {
             edge_policy: self.ctx.pctx.edge_policy,
             evaluated_at: Some(self.ws.now()),
@@ -1019,21 +936,27 @@ impl<'a, 'b> ProjectUpgradeExecutor<'a, 'b> {
             }
         };
         self.observe_lock(mutation.journal());
-        match self
+        let mut owned = match mutation.journal().state_for(mutation.journal()) {
+            Ok(owned) => owned,
+            Err(error) => {
+                self.record_project_error(&error, None);
+                return ControlFlow::Break(MutationTerminated);
+            }
+        };
+        let normalized = self
             .ctx
             .writer
             .normalize_lock_edges(
                 &mutation,
+                &mut owned,
                 self.ctx.pctx.edge_policy,
-                self.initial_edge_snapshot.as_deref(),
+                Some(&before),
                 &self.committed_edge_rebinds,
             )
-            .await
-        {
+            .await;
+        self.retain_lock(&owned);
+        match normalized {
             Ok(report) => {
-                if let Some(retained) = &report.retained {
-                    self.retain_lock(retained);
-                }
                 for warning in report.warnings {
                     self.acc.warnings.push(
                         warning
@@ -1041,22 +964,21 @@ impl<'a, 'b> ProjectUpgradeExecutor<'a, 'b> {
                             .with_project(self.project_label.clone()),
                     );
                 }
-                for rebind in &report.rebinds {
-                    if let Err(error) = rebind.validate() {
-                        self.record_project_error(&error, Some(&rebind.dependency.name));
-                        continue;
+                let mut rebinds = Vec::new();
+                for rebind in report.rebinds {
+                    match rebind.validate() {
+                        Ok(()) => rebinds.push(rebind),
+                        Err(error) => {
+                            self.record_project_error(&error, Some(&rebind.dependency.name));
+                        }
                     }
-                    let row = self.edge_row(rebind);
-                    self.acc.edge_items.push(row);
+                }
+                if let Some(lock) = &mut self.lock {
+                    lock.audit_edges(Some(before), owned.files(), rebinds);
                 }
                 ControlFlow::Continue(())
             }
             Err(error) => {
-                // A failed normalization keeps whatever it wrote only where the lock still reads as
-                // the pass left it before.
-                if let Some(watch) = &mut self.lock_watch {
-                    watch.confirm(&self.ctx.pctx.project.root);
-                }
                 self.record_project_error(&error, None);
                 ControlFlow::Break(MutationTerminated)
             }
@@ -1196,14 +1118,6 @@ impl<'a, 'b> ProjectUpgradeExecutor<'a, 'b> {
                 return None;
             }
         };
-        if let Some(watch) = self.lock_watch.as_mut().filter(|watch| !watch.paired()) {
-            watch.found(&self.ctx.pctx.project.root);
-            self.start_pins = self
-                .last_gate_graph
-                .iter()
-                .map(|dep| (dep.package.clone(), dep.current.clone()))
-                .collect();
-        }
         Some(TrialState {
             baseline_violations: gate.violations.into_keys().collect(),
             allowed_crossings: gate.ceiling_crossings.clone(),
@@ -2374,14 +2288,13 @@ impl<'a, 'b> ProjectUpgradeExecutor<'a, 'b> {
     fn merge_batch_outcome(&mut self, outcome: BatchOutcome) -> MutationFlow {
         let restore_conflict = outcome.has_restore_conflict();
         self.lock_refreshed_by_apply |= outcome.lock_refreshed;
-        // Only kept batches reach the merge as committed, so this records exactly "the current lock
-        // was produced by a committed apply" — which enforced the edge policy on its way out.
-        self.lock_edges_enforced |= outcome.is_committed();
         self.committed_edge_rebinds
             .extend(outcome.edge_rebinds.iter().cloned());
         outcome.merge_into(self.acc);
         if restore_conflict {
-            self.break_lock("a rollback left the lock in a state cooldown cannot name".to_string());
+            if let Some(lock) = &mut self.lock {
+                lock.break_off(TrailBreak::Unnamed);
+            }
             ControlFlow::Break(MutationTerminated)
         } else {
             ControlFlow::Continue(())
@@ -2802,10 +2715,6 @@ impl<'a, 'b> ProjectUpgradeExecutor<'a, 'b> {
                 direct: dep.direct,
                 members: dep.members.clone(),
             };
-            if change.package != dep.package {
-                self.planned_sources
-                    .insert(ChangeKey::of(&change), dep.package.clone());
-            }
             // The advisory evidence lives on the verdict, but the report is built from the
             // `Change` — an apply instruction that deliberately carries no policy provenance —
             // so keep it beside the plan, keyed by the exact (from, target) change it belongs
@@ -3601,7 +3510,7 @@ impl<'a, 'b> ProjectUpgradeExecutor<'a, 'b> {
         self.capture_reintroduction_evidence(&changes, &report)
             .await;
         self.retain_lock(&expected);
-        self.secure_batch(&changes, &expected);
+        self.verify_batch(journal, &expected, &changes, &report.applied);
         self.commit_batch_report(&mut outcome, &changes, report, committed, notes);
         if let Some(rollback) = rollback
             && let Err(error) = rollback.accept(expected)
@@ -3932,6 +3841,37 @@ impl<'a, 'b> ProjectUpgradeExecutor<'a, 'b> {
         }
     }
 
+    /// Records the planned changes a committed batch of a writer that cannot pair its lock
+    /// verified, with the lock the batch found in `journal` and the lock it left, `expected`
+    /// (see [`report_unpaired`](super::lock_report)).
+    ///
+    /// A change raising a manifest-only floor stands on the manifest alone, so it is recorded
+    /// apart.
+    fn verify_batch(
+        &mut self,
+        journal: &ProjectMutationJournal,
+        expected: &ProjectMutationState,
+        changes: &[Change],
+        applied: &HashSet<ChangeKey>,
+    ) {
+        let Some(lock) = self.lock.as_mut().filter(|_| {
+            matches!(
+                self.ctx.writer.lock_reporting(),
+                LockReporting::Unpaired { .. }
+            )
+        }) else {
+            return;
+        };
+        let (floors, keys): (Vec<&Change>, Vec<&Change>) = changes
+            .iter()
+            .filter(|change| applied.contains(&ChangeKey::of(change)))
+            .partition(|change| self.manifest_only.contains(&change.package));
+        lock.manifest_only
+            .extend(floors.into_iter().map(ChangeKey::of));
+        let keys = keys.into_iter().map(ChangeKey::of).collect();
+        lock.verify_batch(journal.files(), expected.files(), keys);
+    }
+
     fn commit_batch_report(
         &mut self,
         outcome: &mut BatchOutcome,
@@ -3978,22 +3918,6 @@ impl<'a, 'b> ProjectUpgradeExecutor<'a, 'b> {
                     outcome.warnings.push(warning);
                 }
                 outcome.items.push(self.change_applied_item(change));
-                if let Some(watch) = self.lock_watch.as_ref().filter(|watch| !watch.paired()) {
-                    let source = self
-                        .planned_sources
-                        .get(&key)
-                        .unwrap_or(&change.package)
-                        .clone();
-                    let generation = watch.generation();
-                    self.planned_rows.insert(
-                        key,
-                        PlannedRow {
-                            change: change.clone(),
-                            source,
-                            generation,
-                        },
-                    );
-                }
             }
         }
         for change in &collateral {
@@ -4018,13 +3942,7 @@ impl<'a, 'b> ProjectUpgradeExecutor<'a, 'b> {
             }
             outcome.items.push(item);
         }
-        if self.initial_edge_snapshot.is_none() {
-            for rebind in &edge_rebinds {
-                outcome.edge_items.push(self.edge_row(rebind));
-            }
-        } else {
-            outcome.edge_rebinds.extend(edge_rebinds);
-        }
+        outcome.edge_rebinds.extend(edge_rebinds);
     }
 
     /// The warning for a committed version change that abandons an advisory's exact fix: the
@@ -4879,59 +4797,6 @@ impl<'a, 'b> ProjectUpgradeExecutor<'a, 'b> {
         self.change_item(change, false, skipped)
     }
 
-    /// The report row for one lock-edge rebind: the package column names the dependency whose
-    /// binding moved, From/To carry the binding versions, and the `edge` block names the dependent
-    /// and the policy outcome.
-    /// Version summary counts exclude edge rows explicitly.
-    fn edge_rebind_item(&self, rebind: &cooldown_core::EdgeRebind) -> UpgradeItem {
-        UpgradeItem {
-            name: rebind.dependency.name.clone(),
-            tool: self.ctx.tool_name().to_string(),
-            project: self.project_label.clone(),
-            direct: false,
-            downgrade: false,
-            members: Vec::new(),
-            registry: rebind
-                .dependency
-                .registry
-                .as_deref()
-                .map(cooldown_core::redact::url_secrets),
-            from: rebind.from.to_string(),
-            to: rebind.to.to_string(),
-            // Informational: the kind of the binding jump, when classifiable.
-            kind: self
-                .ctx
-                .reader
-                .classify_update_kind(rebind.from.as_str(), rebind.to.as_str())
-                .unwrap_or(UpdateKind::Minor),
-            applied: rebind.action.is_applied(),
-            skipped: None,
-            error: None,
-            edge: Some(crate::app::UpgradeEdgeInfo {
-                dependent: rebind.dependent.clone(),
-                dependent_version: rebind.dependent_version.to_string(),
-                dependent_source: rebind
-                    .dependent_source
-                    .as_deref()
-                    .map(cooldown_core::redact::url_secrets),
-                action: rebind.action,
-                detail: rebind
-                    .detail
-                    .as_deref()
-                    .map(cooldown_core::redact::url_secrets),
-            }),
-            security: None,
-        }
-    }
-
-    /// The edge row of `rebind`, with the requirement it reports.
-    fn edge_row(&self, rebind: &cooldown_core::EdgeRebind) -> EdgeRow {
-        EdgeRow {
-            requirement: rebind.requirement(),
-            item: self.edge_rebind_item(rebind),
-        }
-    }
-
     fn record_change_skip(&mut self, change: &Change, skipped: Option<SkippedInfo>) {
         let item = self.change_skip_item(change, skipped);
         self.acc.items.push(item);
@@ -5043,9 +4908,17 @@ fn landed_upgrade_changes(
 /// from the graph), whose key never carries the members a direct change's key does.
 /// The member requirement is proven against the graph instead, so a move that left one declaring
 /// member behind keeps its hold.
+/// A change no member declares has landed only once its source version is gone from the graph,
+/// the rule [`outcome`]'s copy settlement uses, so a copy that advanced for some dependents only
+/// keeps its hold.
 fn landed_as_collateral(change: &Change, outcomes: &[BatchOutcome], graph: &[Dependency]) -> bool {
     let key = ChangeKey::of(change).member_blind();
+    let declared = change.direct && !change.members.is_empty();
     target_reached(graph, change)
+        && (declared
+            || !graph
+                .iter()
+                .any(|node| node.package == change.package && node.current == change.from))
         && outcomes
             .iter()
             .filter(|outcome| outcome.is_committed())
@@ -5153,31 +5026,6 @@ fn target_reached(deps: &[Dependency], change: &Change) -> bool {
         (&change.package, &change.to),
         declared.then_some(change.members.as_slice()),
     )
-}
-
-/// Whether `deps` shows the declarations behind the direct `change` from the `source` line moved
-/// onto its target: in each member declaring it, with the member's source line gone, or, where the
-/// adapter names no member, as the project's own direct dependency, with no direct dependency left
-/// on the source line.
-fn declaration_reached(
-    deps: &[Dependency],
-    source: (&PackageId, &Version),
-    change: &Change,
-) -> bool {
-    if !change.members.is_empty() {
-        return line_reached(
-            deps,
-            source,
-            (&change.package, &change.to),
-            Some(change.members.as_slice()),
-        );
-    }
-    let (package, from) = source;
-    deps.iter()
-        .any(|dep| dep.direct && dep.package == change.package && dep.current == change.to)
-        && !deps
-            .iter()
-            .any(|dep| dep.direct && dep.package == *package && dep.current == *from)
 }
 
 /// Whether `deps` holds the `destination` line of a move from the `source` line: in each of the

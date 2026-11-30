@@ -1300,7 +1300,9 @@ struct PnpmPackage {
 
 /// A package's `resolution:` record: the injected-directory shape (`{directory: …, type:
 /// directory}`) for local-package recovery, and the exact key set for origin evidence.
-#[derive(Default, Deserialize)]
+///
+/// Two locks hold the same artifact under one `packages:` key only when its records are equal.
+#[derive(Clone, Default, PartialEq, Deserialize)]
 #[serde(default)]
 struct PnpmResolution {
     integrity: Option<String>,

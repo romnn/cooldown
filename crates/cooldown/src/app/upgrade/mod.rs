@@ -18,7 +18,7 @@ mod run_staled;
 
 pub(super) use self::executor::{CopyOutcome, Judged, PlannedCopy, upgrade_verdict};
 use self::executor::{PlanMode, ProjectRunStatus, ProjectUpgradeExecutor};
-use self::lock_report::{EdgeRow, LockTrail, ProjectLock, read_lock_image};
+use self::lock_report::{EdgeBaseline, LockTrail, ProjectLock};
 use self::run_staled::{CurrentAtStart, ProjectPass, TurnLock, refresh_gate};
 use super::lanes::LaneAccess;
 use super::{
@@ -27,7 +27,8 @@ use super::{
 };
 use cooldown_core::{
     AcceptedPublication, BaselineViolation, Diagnostic, DiagnosticKind, EdgeBindingAction,
-    IsolatedMutation, IsolatedMutationStrategy, LockStatus, MutationExecution, ToolRead, ToolWrite,
+    FileImages, IsolatedMutation, IsolatedMutationStrategy, LockStatus, MutationExecution,
+    ToolRead, ToolWrite,
 };
 use futures::future::LocalBoxFuture;
 use std::collections::HashSet;
@@ -56,8 +57,6 @@ pub struct UpgradeOutcome {
 #[derive(Default)]
 pub(super) struct UpgradeAccum {
     pub(super) items: Vec<UpgradeItem>,
-    /// Edge relationships remain separate until every version-only reduction is complete.
-    pub(super) edge_items: Vec<EdgeRow>,
     pub(super) errors: Vec<Diagnostic>,
     /// Non-fatal advisories — `fix` records a too-fresh pin it left in place, or a violation with no
     /// matured older version to downgrade to.
@@ -78,6 +77,9 @@ pub(super) struct UpgradeAccum {
     /// What the passes owned of each project's lock, in the order of their steps, from which
     /// [`Workspace::report_lock_moves`] reports the lock's applied rows once the run is over.
     locks: Vec<ProjectLock>,
+    /// Whether a lock the run owned ends other than it started, which counts as an applied
+    /// mutation even where no row may report it.
+    lock_written: bool,
 }
 
 /// What one project's upgrade pass read and settled, which `outdated` reports from.
@@ -102,6 +104,9 @@ pub(super) struct UpgradeCtx<'a> {
     pub(super) source_root: &'a camino::Utf8Path,
     access: ProjectExecution,
     defer_build: bool,
+    /// What the pass's final edge normalization measures from, when an earlier step of the run
+    /// already mutated the project's lock.
+    edge_baseline: Option<EdgeBaseline>,
 }
 
 enum ProjectExecution {
@@ -242,7 +247,7 @@ impl Workspace {
             .run(|pctx| async move {
                 ProjectPass {
                     pctx,
-                    acc: self.run_plan_project(pctx, opts, mode, tracked).await,
+                    acc: self.run_plan_project(pctx, opts, mode, tracked, None).await,
                 }
             })
             .await;
@@ -263,6 +268,8 @@ impl Workspace {
     /// Plans and applies one project's changes, reporting into its own accumulator.
     ///
     /// A project in `current_at_start` runs through [`Self::run_tracked_project`].
+    /// The accumulator starts from the `earlier` evidence the run holds for the project's lock,
+    /// so a rerun continues the lock's trail and measures its edges from the run's start.
     #[tracing::instrument(name = "project", skip_all, fields(project = %pctx.rel_path, tool = %pctx.tool))]
     async fn run_plan_project(
         &self,
@@ -270,8 +277,12 @@ impl Workspace {
         opts: &RunOpts,
         mode: PlanMode,
         current_at_start: &CurrentAtStart,
+        earlier: Option<ProjectLock>,
     ) -> UpgradeAccum {
-        let mut acc = UpgradeAccum::default();
+        let mut acc = UpgradeAccum {
+            locks: earlier.into_iter().collect(),
+            ..UpgradeAccum::default()
+        };
         let progress = opts.progress.project(pctx.tool, pctx.rel_path.as_str());
         if self.adapter(pctx.tool).is_none() {
             return acc;
@@ -417,6 +428,7 @@ impl Workspace {
         } else {
             ProjectExecution::Copy
         };
+        let edge_baseline = acc.edge_baseline(pctx);
         ProjectUpgradeExecutor::new(
             self,
             UpgradeCtx {
@@ -429,6 +441,7 @@ impl Workspace {
                 source_root: &pctx.project.root,
                 access,
                 defer_build: false,
+                edge_baseline,
             },
             mode,
             acc,
@@ -529,6 +542,7 @@ impl Workspace {
             facts: acc.facts.take(),
             ..UpgradeAccum::default()
         };
+        let edge_baseline = acc.edge_baseline(pctx);
         let status = ProjectUpgradeExecutor::new(
             self,
             UpgradeCtx {
@@ -541,6 +555,7 @@ impl Workspace {
                 source_root: &pctx.project.root,
                 access: execution,
                 defer_build: true,
+                edge_baseline,
             },
             mode,
             &mut project_acc,
@@ -548,9 +563,9 @@ impl Workspace {
         .run()
         .await;
         let lock = match writer.lock_reporting() {
-            cooldown_core::LockReporting::Paired { lock } => Some(lock),
-            cooldown_core::LockReporting::Unpaired { .. }
-            | cooldown_core::LockReporting::NoLock => None,
+            cooldown_core::LockReporting::Paired { lock }
+            | cooldown_core::LockReporting::Unpaired { lock } => Some(lock),
+            cooldown_core::LockReporting::NoLock => None,
         };
         // The pass runs over the whole accumulator after the trial's rows and the publication's
         // own diagnostics (a capture failure names the staged lock) have all landed in it.
@@ -569,13 +584,6 @@ impl Workspace {
             && opts.build
         {
             build_published_project(self, writer, pctx, progress, acc).await;
-            // A build may relock the project it builds, which no comparison may credit to the
-            // run, so the lock must still be the one published.
-            if let Some(lock) = lock {
-                let live = LockTrail::confirming(read_lock_image(&pctx.project.root, lock));
-                let root = Some(pctx.project.root.as_path());
-                acc.record_lock(ProjectLock::trail(pctx, lock, live, root));
-            }
         }
         relabel_copy_paths(acc, &copied_pctx.project.root, &pctx.project.root);
     }
@@ -650,11 +658,7 @@ fn relabel_copy_paths(acc: &mut UpgradeAccum, copy: &camino::Utf8Path, source: &
             relabel(offending);
         }
     };
-    for item in acc
-        .items
-        .iter_mut()
-        .chain(acc.edge_items.iter_mut().map(|row| &mut row.item))
-    {
+    for item in &mut acc.items {
         if let Some(skipped) = &mut item.skipped {
             relabel_skip(skipped);
         }
@@ -736,7 +740,6 @@ impl IsolatedAccessGuard {
 /// diagnostics keep the order they are folded in, which is the run's project order.
 fn merge_upgrade_accum(target: &mut UpgradeAccum, mut source: UpgradeAccum) {
     target.items.append(&mut source.items);
-    target.edge_items.append(&mut source.edge_items);
     target.errors.append(&mut source.errors);
     target.warnings.append(&mut source.warnings);
     target.strict_incomplete |= source.strict_incomplete;
@@ -745,6 +748,7 @@ fn merge_upgrade_accum(target: &mut UpgradeAccum, mut source: UpgradeAccum) {
     target.lock_status = combine_lock_status(target.lock_status, source.lock_status);
     target.allowed_crossings.extend(source.allowed_crossings);
     target.facts = target.facts.take().or(source.facts);
+    target.lock_written |= source.lock_written;
     for lock in source.locks {
         target.record_lock(lock);
     }
@@ -780,10 +784,10 @@ fn merge_discarded_trial(target: &mut UpgradeAccum, source: UpgradeAccum) {
 
 /// Publishes the trial's accepted state and folds its rows into `acc`.
 ///
-/// The publication, or a dry run's preview of it, moves the `lock` its writer pairs, if any, from
-/// the source preimage to the accepted candidate.
+/// The publication, or a dry run's preview of it, moves the `lock` its writer writes, if any,
+/// from the source preimage to the accepted candidate.
 /// One that failed may have installed part of the candidate, which is not the run's to credit,
-/// so the source lock must still read as its preimage.
+/// so the source lock must still read as its preimage when the run ends.
 ///
 /// Returns whether the published state stands, so the caller may build it: a dry run publishes
 /// nothing, and a publication that failed or left recovery pending must not be built.
@@ -809,52 +813,32 @@ async fn publish_isolated_trial(
             return false;
         }
     };
-    let installed = lock
-        .filter(|lock| {
-            accepted
-                .files()
-                .any(|(original, _)| original.path() == *lock)
-        })
-        .map(|lock| {
-            let image = |file: &cooldown_core::ProjectMutationFile| {
-                (file.path().to_owned(), file.contents().map(<[u8]>::to_vec))
-            };
-            let trail = LockTrail::Owned {
-                first: accepted
-                    .files()
-                    .map(|(original, _)| image(original))
-                    .collect(),
-                last: accepted
-                    .files()
-                    .map(|(_, candidate)| image(candidate))
-                    .collect(),
-            };
-            // A preview publishes nothing, so nothing of the source needs confirming.
-            let root = (!opts.dry_run).then_some(pctx.project.root.as_path());
-            ProjectLock::trail(pctx, lock, trail, root)
-        });
+    let image = |file: &cooldown_core::ProjectMutationFile| {
+        (file.path().to_owned(), file.contents().map(<[u8]>::to_vec))
+    };
+    let (first, last): (FileImages, FileImages) = accepted
+        .files()
+        .map(|(original, candidate)| (image(original), image(candidate)))
+        .unzip();
+    let lock = lock.filter(|lock| first.contains_key(camino::Utf8Path::new(lock)));
     if opts.dry_run {
-        if let Some(installed) = installed {
-            project_acc.record_lock(installed);
+        // A preview publishes nothing, so its accepted candidate is the trail's end.
+        if let Some(lock) = lock {
+            let preview = LockTrail::Closed { first, last };
+            project_acc.record_lock(ProjectLock::of_trail(pctx, lock, preview, None));
         }
         merge_upgrade_accum(acc, project_acc);
         return false;
     }
+    let root = Some(pctx.project.root.as_path());
+    let preimage = lock.and_then(|lock| Some((lock, LockTrail::start(first, lock)?)));
     progress.phase("publishing accepted project state");
     let publication = match trial.publish(&accepted).await {
         Ok(publication) => publication,
         Err(error) => {
             merge_discarded_trial(acc, project_acc);
-            if let Some(ProjectLock {
-                lock,
-                trail: Some(LockTrail::Owned { first, .. }),
-                ..
-            }) = installed
-            {
-                let live = LockTrail::confirming(read_lock_image(&pctx.project.root, lock));
-                let trail = LockTrail::starting(first).then(live, lock);
-                let root = Some(pctx.project.root.as_path());
-                acc.record_lock(ProjectLock::trail(pctx, lock, trail, root));
+            if let Some((lock, unmoved)) = preimage {
+                acc.record_lock(ProjectLock::of_trail(pctx, lock, unmoved, root));
             }
             acc.errors.push(diag_from_error(
                 &error,
@@ -872,8 +856,11 @@ async fn publish_isolated_trial(
         }
     };
     // The candidate is visible in either case, so the moves to it are the run's.
-    if let Some(installed) = installed {
-        project_acc.record_lock(installed);
+    if let Some((lock, mut installed)) = preimage {
+        if let Some(candidate) = last.get(camino::Utf8Path::new(lock)) {
+            installed.left(candidate.as_deref());
+        }
+        project_acc.record_lock(ProjectLock::of_trail(pctx, lock, installed, root));
     }
     project_acc
         .warnings
@@ -1008,12 +995,6 @@ fn record_pre_mutation_failure(
 /// Distills the accumulated per-project state into the final report: dedupes and sorts the rows,
 /// derives the counts, folds edge outcomes into strict/meta, and decides the exit.
 fn finalize_outcome(opts: &RunOpts, mut acc: UpgradeAccum) -> UpgradeOutcome {
-    let mut edge_items: Vec<UpgradeItem> = std::mem::take(&mut acc.edge_items)
-        .into_iter()
-        .map(|row| row.item)
-        .collect();
-    dedupe_edge_items(&mut edge_items);
-    acc.items.append(&mut edge_items);
     // Changes are planned/applied in the (now-sorted) dependency order, but sort the report
     // items explicitly so the output is stable, status-first (errored/skipped lead, applied last).
     // A `--dry-run` runs the same whole-graph resolve against a throwaway copy, so its items carry
@@ -1095,34 +1076,11 @@ fn count_edge_actions(items: &[UpgradeItem], actions: &[EdgeBindingAction]) -> u
         .count()
 }
 
-/// Drops edge rows that duplicate an earlier one exactly (same project, packages, versions, and
-/// outcome).
-/// Version rows are never touched.
-fn dedupe_edge_items(items: &mut Vec<UpgradeItem>) {
-    let mut seen = HashSet::new();
-    items.retain(|item| {
-        let Some(edge) = &item.edge else {
-            return true;
-        };
-        seen.insert((
-            item.project.clone(),
-            item.name.clone(),
-            item.registry.clone(),
-            item.from.clone(),
-            item.to.clone(),
-            edge.dependent.clone(),
-            edge.dependent_version.clone(),
-            edge.dependent_source.clone(),
-            edge.action.wire_value(),
-            edge.detail.clone(),
-        ))
-    });
-}
-
-/// `mutations` counts every reported change present in the committed result.
+/// `mutations` counts every reported change present in the committed result; a lock the run
+/// changed counts too, whatever rows report it.
 fn upgrade_meta(opts: &RunOpts, acc: &UpgradeAccum, mutations: usize) -> UpgradeMeta {
     UpgradeMeta {
-        applied: mutations > 0,
+        applied: mutations > 0 || acc.lock_written,
         dry_run: opts.dry_run,
         lock_status: if opts.dry_run { None } else { acc.lock_status },
         build: BuildInfo {
@@ -1135,8 +1093,7 @@ fn upgrade_meta(opts: &RunOpts, acc: &UpgradeAccum, mutations: usize) -> Upgrade
 #[cfg(test)]
 mod tests {
     use super::{
-        EdgeRow, UpgradeAccum, UpgradeItem, combine_lock_status, dedupe_edge_items,
-        finalize_outcome, merge_upgrade_accum,
+        UpgradeAccum, UpgradeItem, combine_lock_status, finalize_outcome, merge_upgrade_accum,
     };
     use crate::app::RunOpts;
     use crate::app::UpgradeEdgeInfo;
@@ -1217,27 +1174,9 @@ mod tests {
     }
 
     #[test]
-    fn edge_deduplication_preserves_distinct_target_sources() {
-        let mut items = vec![
-            edge_item("crates.io"),
-            edge_item("git+https://example.com/dep#abcdef"),
-        ];
-
-        dedupe_edge_items(&mut items);
-
-        assert_eq!(items.len(), 2);
-    }
-
-    #[test]
     fn committed_rebound_is_counted_and_marks_the_run_applied() {
         let mut acc = UpgradeAccum::default();
-        acc.edge_items.push(EdgeRow {
-            requirement: cooldown_core::RequirementId {
-                holder: "diesel".to_owned(),
-                slot: "uuid".to_owned(),
-            },
-            item: edge_item("crates.io"),
-        });
+        acc.items.push(edge_item("crates.io"));
 
         let outcome = finalize_outcome(&RunOpts::default(), acc);
 

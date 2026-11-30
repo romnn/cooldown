@@ -655,21 +655,6 @@ impl ToolWrite for FakeCargo {
         TargetFallback::LowerOnSelectedLine
     }
 
-    fn lock_reporting(&self) -> cooldown_core::LockReporting {
-        cooldown_core::LockReporting::Paired { lock: "Cargo.lock" }
-    }
-
-    fn compare_lock(
-        &self,
-        _project: &Project,
-        before: &cooldown_core::FileImages,
-        after: &cooldown_core::FileImages,
-    ) -> cooldown_core::Result<cooldown_core::LockComparison> {
-        super::keyed_comparison("Cargo.lock", before, after, |name| {
-            PackageId::new(CARGO, name, Some("crates.io".to_string()))
-        })
-    }
-
     async fn lock_edge_snapshot(
         &self,
         project: &Project,
@@ -3281,8 +3266,8 @@ async fn outdated_reports_a_followers_refusal() -> eyre::Result<()> {
 }
 
 /// A move the first pass landed is no landing for `outdated` once a follower pass drops the
-/// package from the lock, and `upgrade` reports no row for it either: only the lock the dry run
-/// left proves one (#173).
+/// package from the lock, though `upgrade` still reports the first pass's row: only the lock the
+/// dry run left proves one (#173).
 /// The fake drops the declared sibling to stand in for a transitive the follower's move orphans,
 /// which Cargo's lock diff reports no row for.
 #[tokio::test]
@@ -3318,6 +3303,7 @@ async fn a_landing_a_later_pass_dropped_is_not_adoptable() -> eyre::Result<()> {
         [
             row("child", "1.0.0", "1.1.0", None),
             row("parent", "1.0.0", "2.0.0", None),
+            row("sibling", "1.0.0", "1.1.0", None),
         ]
     );
     assert_eq!(
