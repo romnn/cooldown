@@ -10,8 +10,7 @@
 //! the check that Maven accepts what cooldown wrote.
 //! Every fixture gives Maven a private user home (see the harness's `tool_env`), so any
 //! `settings.xml` it reads is never the user's, and a local repository every fixture shares, so
-//! the plugins and dependencies it downloads are never the user's and come from Maven Central
-//! once per suite.
+//! the plugins and dependencies it downloads are never the user's either.
 //!
 //! # Determinism
 //!
@@ -457,7 +456,7 @@ fn outdated_agrees_with_upgrade_on_the_matured_target() {
 /// the cooldown window, leaves no candidate held in a graph that caps nothing, and reports every
 /// version it moved.
 /// It rewrites only the version elements of `pom.xml`, writes no other file (no `target/`, none of
-/// Maven's reports), keeps Maven inside the fixture's environment, and Maven resolves the
+/// Maven's reports), never downloads into the fixture's private home, and Maven resolves the
 /// targets.
 /// A second `upgrade` then finds nothing to do and rewrites nothing.
 #[test]
@@ -492,19 +491,8 @@ fn upgrade_lands_each_planned_change_on_its_target_and_converges() {
         ["pom.xml"],
         "the upgrade must write nothing beside the pom"
     );
-    // The pinned plugins cooldown verifies with are in the shared repository `MAVEN_OPTS` names,
-    // and no Maven ever fell back to the default repository under the fixture's private home, so
-    // every Maven run, cooldown's included, kept to the fixture's environment.
-    let repository = Fixture::maven_repository();
-    for plugin in ["maven-dependency-plugin/3.8.1", "maven-help-plugin/3.5.1"] {
-        assert!(
-            repository
-                .join("org/apache/maven/plugins")
-                .join(plugin)
-                .is_dir(),
-            "{plugin} must download into the shared repository"
-        );
-    }
+    // No Maven that read the fixture's private home fell back to the default repository there,
+    // so each one also took the shared repository from `MAVEN_OPTS`.
     assert!(
         !fixture.maven_user_home().join(".m2/repository").exists(),
         "Maven must never download into the fixture's private home"

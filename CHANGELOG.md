@@ -4,9 +4,9 @@
 
 - **Maven and Gradle report a package whose release POM Central throttles or fails to serve as a
   `transient` error, instead of quietly treating that release as undated and planning an older
-  one or nothing.** `outdated`, `upgrade` and `fix` report the error for that package and carry on
-  with the others, as `check` already did for a pin. A POM that gives no usable date, such as a
-  missing or relocated one, still leaves only its own release `unknown_age`.
+  one or nothing.** `outdated`, `upgrade` and `fix` report the error, naming the POM and Central's
+  last HTTP status, for that package and carry on with the others. A POM that gives no usable
+  date, such as a missing or relocated one, still leaves only its own release `unknown_age`.
 - **Yarn Classic projects with a workspace member whose only manifest is a `yarn.json` no longer
   read as if that member did not exist.** cooldown reports their members as undiscoverable, as for
   any workspace it cannot read, instead of crediting the member's dependencies to no member and

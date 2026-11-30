@@ -117,8 +117,7 @@ enum Horizon {
 /// It also owns a private Maven user home, so any `settings.xml` Maven reads is never the user's.
 /// Maven downloads plugins and dependencies into a local repository every fixture shares (see
 /// [`Fixture::maven_repository`]), and Gradle resolves through a user home every fixture shares
-/// (see [`Fixture::gradle_user_home`]), so a suite fetches each artifact from Maven Central once,
-/// and neither is ever the user's.
+/// (see [`Fixture::gradle_user_home`]); neither is ever the user's.
 /// It also owns a private pixi home and cache, so the repodata, packages and PyPI metadata pixi
 /// caches and any global environment or config it keeps never land in the user's home.
 /// It also owns a cache home, which a Yarn Classic suite hands Yarn Classic and cooldown (see
@@ -267,7 +266,7 @@ impl Fixture {
     ///
     /// Maven's plugins and their dependencies run to hundreds of files, which a private
     /// repository per fixture fetched from Maven Central again for every test, enough for Central
-    /// to throttle a run.
+    /// to throttle a run; a shared one lets each test reuse what earlier tests downloaded.
     /// It lives in Cargo's scratch dir for integration tests, so it outlives a run without
     /// filling the system temp dir.
     pub fn maven_repository() -> PathBuf {
@@ -276,9 +275,9 @@ impl Fixture {
 
     /// The Gradle user home (`GRADLE_USER_HOME`) every Gradle process of every fixture uses.
     ///
-    /// Gradle keeps its dependency cache there, so a suite fetches each module from Maven Central
-    /// once rather than once per test, and it locks the cache for the concurrent builds of
-    /// parallel tests itself.
+    /// Gradle keeps its dependency cache there, so each test reuses the modules earlier tests
+    /// downloaded, as with the [shared Maven repository](Self::maven_repository), and Gradle locks
+    /// the cache for the concurrent builds of parallel tests itself.
     /// State that belongs to one build, such as its project cache, goes in the fixture's own
     /// [`gradle_scratch`](Self::gradle_scratch) instead.
     pub fn gradle_user_home() -> PathBuf {
@@ -329,6 +328,9 @@ impl Fixture {
     /// The `aether.syncContext` properties make the Maven processes of parallel tests lock the
     /// shared repository's files against each other, which Maven 3 only does within one process
     /// by default.
+    /// Resolver deletes a lock file when it opens it by default, so a second process could lock a
+    /// new file of the same name rather than the one the first holds, and on Windows give up on a
+    /// file still being deleted; `deleteLockFiles=false` keeps every lock file in place.
     /// `mvn` splits `MAVEN_OPTS` on whitespace, which [`maven_user_home`](Self::maven_user_home)
     /// refuses for a Maven suite.
     /// `mvn` also puts `MAVEN_ARGS` on every command line, where an inherited value could name
@@ -353,7 +355,8 @@ impl Fixture {
         maven_opts.push(Self::maven_repository());
         maven_opts.push(
             " -Daether.syncContext.named.factory=file-lock \
-             -Daether.syncContext.named.nameMapper=file-gav",
+             -Daether.syncContext.named.nameMapper=file-gav \
+             -Daether.named.file-lock.deleteLockFiles=false",
         );
         [
             ("pnpm_config_cache_dir", self.pnpm_cache_dir().into()),

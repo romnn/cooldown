@@ -9,8 +9,7 @@
 //! [`gradle_resolved`]).
 //! Every fixture runs Gradle with the daemon off in a user home the harness owns and every fixture
 //! shares (see the harness's `tool_env`), so the caches Gradle fills and any init script or
-//! `gradle.properties` it reads are never the user's, each module comes from Maven Central once
-//! per suite, and no daemon outlives a test.
+//! `gradle.properties` it reads are never the user's, and no daemon outlives a test.
 //!
 //! # Determinism
 //!

@@ -15,6 +15,8 @@ use crate::version::is_snapshot;
 use async_trait::async_trait;
 use cooldown_core::{ArtifactId, CoreError, PackageId, PackageRegistry, RawRelease, Version};
 use cooldown_registry::{SharedHttp, ttl};
+use futures::StreamExt as _;
+use futures::stream::FuturesUnordered;
 use jiff::Timestamp;
 
 /// The registry name used to tag Maven-sourced [`PackageId`]s.
@@ -143,7 +145,8 @@ impl MavenCentral {
     /// A POM that cannot be read fails the whole listing instead: an undated version is never
     /// mature, so leaving it undated would quietly pick an older target or none, as if the
     /// release did not exist.
-    /// The first such failure stops the requests still waiting for a turn.
+    /// The first such failure to arrive, in whatever order the requests finish, ends the listing
+    /// and drops the requests still in flight or waiting for a turn.
     /// An offline run that never cached a POM leaves its version undated, the unknown age
     /// `--offline` promises for a cache miss.
     ///
@@ -162,13 +165,25 @@ impl MavenCentral {
         {
             versions.push(pin.to_string());
         }
-        let dates = versions.iter().map(|version| async move {
-            match self.pom_published_at(coordinate, version).await {
-                Err(CoreError::OfflineMiss(_)) => Ok(None),
-                read => read,
+        let mut pending: FuturesUnordered<_> = versions
+            .iter()
+            .enumerate()
+            .map(|(index, version)| async move {
+                let date = match self.pom_published_at(coordinate, version).await {
+                    Err(CoreError::OfflineMiss(_)) => Ok(None),
+                    read => read,
+                };
+                (index, date)
+            })
+            .collect();
+        let mut dates = vec![None; versions.len()];
+        while let Some((index, date)) = pending.next().await {
+            if let Some(slot) = dates.get_mut(index) {
+                *slot = date?;
             }
-        });
-        let dates = futures::future::try_join_all(dates).await?;
+        }
+        // The finished futures still borrow `versions`.
+        drop(pending);
         Ok(versions
             .into_iter()
             .zip(dates)
@@ -311,8 +326,7 @@ impl PackageRegistry for MavenCentral {
     /// Dates `version` as [`releases`](PackageRegistry::releases) does, by its own POM, and a
     /// snapshot not at all, whether or not the metadata lists the version.
     ///
-    /// A POM that cannot be read is an error here, as in a listing, so `check` reports the pin as
-    /// failed rather than of unknown age.
+    /// A POM that cannot be read is an error here, as in a listing, rather than an unknown age.
     async fn published_at(
         &self,
         pkg: &PackageId,
@@ -359,8 +373,13 @@ mod tests {
         }
     }
 
+    /// The response that leaves a request waiting for an answer that never comes.
+    const STALL: &str = "";
+
     /// Serves Central's repository on a loopback port: `repository` gets a path below `/maven2`
-    /// and returns the whole raw HTTP response.
+    /// and returns the whole raw HTTP response, or [`STALL`].
+    ///
+    /// Each connection is served on its own task, so a stalled request holds up no other.
     async fn serve(repository: impl Fn(&str) -> String + Send + Sync + 'static) -> Central {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
             .await
@@ -371,20 +390,28 @@ mod tests {
         let repository = Arc::new(repository);
         tokio::spawn(async move {
             while let Ok((mut stream, _)) = listener.accept().await {
-                use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
-                let mut head = Vec::new();
-                let mut buf = [0u8; 4096];
-                while !head.windows(4).any(|window| window == b"\r\n\r\n") {
-                    match stream.read(&mut buf).await {
-                        Ok(0) | Err(_) => break,
-                        Ok(read) => head.extend_from_slice(&buf[..read]),
+                let log = log.clone();
+                let repository = Arc::clone(&repository);
+                tokio::spawn(async move {
+                    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+                    let mut head = Vec::new();
+                    let mut buf = [0u8; 4096];
+                    while !head.windows(4).any(|window| window == b"\r\n\r\n") {
+                        match stream.read(&mut buf).await {
+                            Ok(0) | Err(_) => break,
+                            Ok(read) => head.extend_from_slice(&buf[..read]),
+                        }
                     }
-                }
-                let head = String::from_utf8_lossy(&head).into_owned();
-                let target = head.split_whitespace().nth(1).unwrap_or_default();
-                let path = target.strip_prefix("/maven2/").unwrap_or(target);
-                log.lock().expect("log").push(path.to_string());
-                let _ = stream.write_all(repository(path).as_bytes()).await;
+                    let head = String::from_utf8_lossy(&head).into_owned();
+                    let target = head.split_whitespace().nth(1).unwrap_or_default();
+                    let path = target.strip_prefix("/maven2/").unwrap_or(target);
+                    log.lock().expect("log").push(path.to_string());
+                    let response = repository(path);
+                    if response == STALL {
+                        std::future::pending::<()>().await;
+                    }
+                    let _ = stream.write_all(response.as_bytes()).await;
+                });
             }
         });
         Central {
@@ -403,6 +430,14 @@ mod tests {
 
     fn not_found() -> String {
         "HTTP/1.1 404 Not Found\r\ncontent-length: 0\r\nconnection: close\r\n\r\n".to_string()
+    }
+
+    /// An empty response with `status`, such as `429 Too Many Requests`, that a client may retry
+    /// at once.
+    fn retry_now(status: &str) -> String {
+        format!(
+            "HTTP/1.1 {status}\r\nretry-after: 0\r\ncontent-length: 0\r\nconnection: close\r\n\r\n"
+        )
     }
 
     /// The artifact's `maven-metadata.xml` listing `versions`, in that order.
@@ -749,8 +784,8 @@ mod tests {
         assert_eq!(central.files(), Vec::<String>::new());
     }
 
-    /// A POM the repository refuses fails the lookup of a pin, which `check` then reports, and
-    /// the listing it belongs to, rather than passing its version off as one of unknown age.
+    /// A POM the repository refuses fails the lookup of a pin and the listing it belongs to,
+    /// rather than passing its version off as one of unknown age.
     #[tokio::test]
     async fn a_refused_pom_fails_the_pin_and_the_listing() {
         let central = serve(|path| match path {
@@ -782,12 +817,13 @@ mod tests {
     /// listing with the cause, instead of returning the releases as if that version had no date.
     #[tokio::test]
     async fn a_pom_throttled_past_the_retry_budget_fails_the_listing() {
-        for status in ["429 Too Many Requests", "503 Service Unavailable"] {
+        for (code, status) in [
+            ("429", "429 Too Many Requests"),
+            ("503", "503 Service Unavailable"),
+        ] {
             // `Retry-After: 0` spends the retry budget without waiting.
             let central = serve(move |path| match path {
-                "software/amazon/awssdk/s3/2.59.11/s3-2.59.11.pom" => format!(
-                    "HTTP/1.1 {status}\r\nretry-after: 0\r\ncontent-length: 0\r\nconnection: close\r\n\r\n"
-                ),
+                "software/amazon/awssdk/s3/2.59.11/s3-2.59.11.pom" => retry_now(status),
                 other => repository(other),
             })
             .await;
@@ -802,16 +838,17 @@ mod tests {
                 .await
                 .expect_err("a throttled POM");
 
-            // The run reports the throttling as a transient error, after asking for the POM once
-            // and then once per retry.
+            // The run reports a transient error naming the POM and Central's last status, after
+            // asking for the POM once and then once per retry.
             assert!(
                 matches!(error, CoreError::Transient(_)),
                 "{status}: {error}"
             );
-            assert!(
-                error.to_string().contains("after 2 retries"),
-                "{status}: {error}"
+            let cause = format!(
+                "{}/software/amazon/awssdk/s3/2.59.11/s3-2.59.11.pom: HTTP {code} after 2 retries",
+                central.repository
             );
+            assert!(error.to_string().contains(&cause), "{status}: {error}");
             let throttled = central
                 .files()
                 .iter()
@@ -826,10 +863,7 @@ mod tests {
     #[tokio::test]
     async fn a_failed_pom_stops_the_requests_still_waiting() {
         let central = serve(|path| match path {
-            "software/amazon/awssdk/s3/2.46.6/s3-2.46.6.pom" => {
-                "HTTP/1.1 429 Too Many Requests\r\nretry-after: 0\r\ncontent-length: 0\r\nconnection: close\r\n\r\n"
-                    .to_string()
-            }
+            "software/amazon/awssdk/s3/2.46.6/s3-2.46.6.pom" => retry_now("429 Too Many Requests"),
             other => repository(other),
         })
         .await;
@@ -856,6 +890,58 @@ mod tests {
                 "software/amazon/awssdk/s3/2.46.6/s3-2.46.6.pom",
                 "software/amazon/awssdk/s3/2.46.6/s3-2.46.6.pom",
             ]
+        );
+    }
+
+    /// A POM that fails ends a long listing at once, while an earlier POM still waits for its
+    /// answer, and no POM after it is requested.
+    #[tokio::test]
+    async fn a_failed_pom_ends_a_long_listing_while_an_earlier_one_is_pending() {
+        // More versions than `try_join_all` joins one by one, which reports them in listing
+        // order.
+        let versions: Vec<String> = (0..40).map(|patch| format!("2.0.{patch}")).collect();
+        let listed: Vec<&str> = versions.iter().map(String::as_str).collect();
+        let metadata = metadata(&listed);
+        let central = serve(move |path| match path {
+            "software/amazon/awssdk/s3/maven-metadata.xml" => metadata.clone(),
+            "software/amazon/awssdk/s3/2.0.0/s3-2.0.0.pom" => STALL.to_string(),
+            "software/amazon/awssdk/s3/2.0.1/s3-2.0.1.pom" => retry_now("429 Too Many Requests"),
+            _ => not_found(),
+        })
+        .await;
+        let cache = tempfile::tempdir().expect("cache");
+        // Two requests at a time: the stalled first POM holds one, the throttled second the
+        // other, and the client's own 30 s request timeout outlasts the test's wait.
+        let options = HttpOptions {
+            per_host_concurrency: 2,
+            max_retries: 0,
+            ..Default::default()
+        };
+
+        let registry = client_with(&central, &cache, options);
+        let package = package();
+        let listing = registry.releases(&package);
+        let error = tokio::time::timeout(std::time::Duration::from_secs(10), listing)
+            .await
+            .expect("the listing ends without waiting for the stalled POM")
+            .expect_err("a throttled POM");
+
+        // The throttled POM's error comes back, and no POM beyond the two holding a turn was
+        // ever requested.
+        assert!(matches!(error, CoreError::Transient(_)), "{error}");
+        let requested = central.files();
+        assert!(
+            requested.contains(&"software/amazon/awssdk/s3/2.0.1/s3-2.0.1.pom".to_string()),
+            "{requested:?}"
+        );
+        assert!(
+            requested.iter().all(|path| [
+                "software/amazon/awssdk/s3/maven-metadata.xml",
+                "software/amazon/awssdk/s3/2.0.0/s3-2.0.0.pom",
+                "software/amazon/awssdk/s3/2.0.1/s3-2.0.1.pom",
+            ]
+            .contains(&path.as_str())),
+            "{requested:?}"
         );
     }
 
