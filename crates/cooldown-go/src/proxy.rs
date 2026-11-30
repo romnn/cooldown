@@ -391,6 +391,7 @@ mod tests {
                 status: 200,
                 body: "v1.0.0\n".into(),
                 request_body: None,
+                last_modified: None,
             },
         )
         .expect("cache entry");

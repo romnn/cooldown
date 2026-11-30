@@ -385,7 +385,10 @@ impl ReleaseFetcher for MavenTool {
         _fetch: &FetchContext<'_>,
         _candidates: CandidateScope,
     ) -> Result<Vec<Release>> {
-        let raw = self.registry.releases(&dep.package).await?;
+        let raw = self
+            .registry
+            .releases_with_pin(&dep.package, &dep.current)
+            .await?;
         Ok(version::build_releases(dep.current.as_str(), raw))
     }
 

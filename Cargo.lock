@@ -580,6 +580,7 @@ dependencies = [
  "cooldown-adapter-util",
  "cooldown-core",
  "cooldown-registry",
+ "futures",
  "indoc",
  "jiff",
  "roxmltree",
@@ -587,6 +588,7 @@ dependencies = [
  "serde_json",
  "tempfile",
  "tokio",
+ "tracing",
  "url",
 ]
 

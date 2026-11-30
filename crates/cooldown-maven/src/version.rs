@@ -191,6 +191,20 @@ pub fn compare(left: &str, right: &str) -> Ordering {
     Ordering::Equal
 }
 
+/// Returns `true` when `v` names a snapshot, a mutable build such as `2.0.0-SNAPSHOT`, as Maven's
+/// `ArtifactUtils.isSnapshot` judges a base version: by a case-insensitive `SNAPSHOT` suffix.
+pub(crate) fn is_snapshot(v: &str) -> bool {
+    v.to_ascii_uppercase().ends_with("SNAPSHOT")
+}
+
+/// Orders two Maven versions as [`compare`] does, breaking its ties by spelling.
+///
+/// [`compare`] holds spellings such as `1.2` and `1.2.0` equal, so without the tie-break the
+/// order of the registry's listing would decide which of them ranks higher.
+fn rank(left: &str, right: &str) -> Ordering {
+    compare(left, right).then_with(|| left.cmp(right))
+}
+
 /// The quality of the release `v`: a prerelease when it carries a prerelease qualifier.
 pub(crate) fn classify_quality(v: &str) -> ReleaseQuality {
     if is_prerelease(v) {
@@ -208,7 +222,7 @@ pub(crate) fn build_releases(current: &str, raw: Vec<RawRelease>) -> Vec<Release
         raw,
         RegistryVersionClassifier {
             is_valid: |value| !value.is_empty(),
-            compare,
+            compare: rank,
             major_key,
             major_number,
             classify_kind,
@@ -232,6 +246,40 @@ mod tests {
         assert_eq!(compare("1.0", "1.0-sp1"), Less); // sp is a post-release patch
         assert!(is_prerelease("2.0.0-SNAPSHOT"));
         assert!(!is_prerelease("2.0.0"));
+    }
+
+    /// Spellings the comparator holds equal rank by spelling, whichever order the registry lists
+    /// them in, so `1.2` and `1.2.0` always get the same relative order.
+    #[test]
+    fn comparator_ties_rank_by_spelling_not_listing_order() {
+        let raw = |versions: [&str; 3]| -> Vec<RawRelease> {
+            versions
+                .into_iter()
+                .map(|version| RawRelease {
+                    version: cooldown_core::Version::new(version),
+                    published_at: None,
+                    yanked: false,
+                    artifacts: Vec::new(),
+                })
+                .collect()
+        };
+        let ranked = |versions| -> Vec<String> {
+            build_releases("1.0", raw(versions))
+                .into_iter()
+                .map(|release| release.version.as_str().to_string())
+                .collect()
+        };
+
+        assert_eq!(ranked(["1.2.0", "1.10", "1.2"]), ["1.2", "1.2.0", "1.10"]);
+        assert_eq!(ranked(["1.2", "1.10", "1.2.0"]), ["1.2", "1.2.0", "1.10"]);
+    }
+
+    #[test]
+    fn snapshots_are_recognized_by_their_suffix() {
+        assert!(is_snapshot("2.0.0-SNAPSHOT"));
+        assert!(is_snapshot("2.0.0-snapshot"));
+        assert!(!is_snapshot("2.0.0"));
+        assert!(!is_snapshot("SNAP"));
     }
 
     #[test]

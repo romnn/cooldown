@@ -88,6 +88,12 @@ pub struct HttpResponse {
     /// off this; registry consumers can ignore it (their hardening is the monotonic
     /// publish-time floor instead).
     pub stale: bool,
+    /// The response's `Last-Modified` header as the server spelled it, or `None` when it sent
+    /// none.
+    ///
+    /// A cached copy carries the header of the response it was stored from, and a `304`
+    /// revalidation updates it when the server sends one.
+    pub last_modified: Option<String>,
 }
 
 impl HttpResponse {
@@ -536,12 +542,18 @@ impl SharedHttp {
             .map_err(|error| FetchError::Transient(format!("{shown}: {}", error.without_url())))?;
         let status = response.status().as_u16();
 
+        let last_modified = response
+            .headers()
+            .get(reqwest::header::LAST_MODIFIED)
+            .and_then(|header| header.to_str().ok())
+            .map(str::to_string);
         if request.uses_etag()
             && status == 304
             && let Some(entry) = cached
         {
             let mut refreshed = entry.clone();
             refreshed.fetched_at = Timestamp::now().to_string();
+            refreshed.last_modified = last_modified.or(refreshed.last_modified);
             let _ = write_entry(&self.inner.cache_dir, &refreshed);
             return Ok(Fetched {
                 response: cached_response(refreshed, false),
@@ -582,6 +594,7 @@ impl SharedHttp {
                 status,
                 body: body.clone(),
                 request_body: request.body().map(str::to_string),
+                last_modified: last_modified.clone(),
             };
             let _ = write_entry(&self.inner.cache_dir, &entry);
         }
@@ -592,6 +605,7 @@ impl SharedHttp {
                 body,
                 from_cache: false,
                 stale: false,
+                last_modified,
             },
             network_status: status,
         })
@@ -697,6 +711,7 @@ fn cached_response(entry: CacheEntry, stale: bool) -> HttpResponse {
         body: entry.body,
         from_cache: true,
         stale,
+        last_modified: entry.last_modified,
     }
 }
 
@@ -808,6 +823,7 @@ mod tests {
             status: 200,
             body: "cached".into(),
             request_body: None,
+            last_modified: None,
         }
     }
 
@@ -1069,6 +1085,50 @@ mod tests {
         assert!(!first.from_cache);
         assert!(second.from_cache && !second.stale);
         assert_eq!(second.body, "doc");
+    }
+
+    /// A response's `Last-Modified` header survives the cache: a `304` that omits it and an
+    /// offline read both deliver the header the original download carried.
+    #[tokio::test]
+    async fn last_modified_is_carried_through_the_cache() {
+        const STAMP: &str = "Fri, 27 Nov 2026 21:39:13 GMT";
+        let (base, counter) = serve(Duration::ZERO, |_, head| {
+            if head.contains("if-none-match: \"v1\"") {
+                "HTTP/1.1 304 Not Modified\r\netag: \"v1\"\r\nconnection: close\r\n\r\n".to_string()
+            } else {
+                format!(
+                    "HTTP/1.1 200 OK\r\netag: \"v1\"\r\nlast-modified: {STAMP}\r\n\
+                     content-length: 3\r\nconnection: close\r\n\r\npom"
+                )
+            }
+        })
+        .await;
+        let dir = tempfile::tempdir().expect("tempdir");
+        let url = format!("{base}/a.pom");
+        let http = SharedHttp::new(dir.path(), HttpOptions::default()).expect("shared http");
+
+        let download = http.get(&url, Duration::ZERO).await.expect("download");
+        let revalidated = http.get(&url, Duration::ZERO).await.expect("revalidation");
+        let offline = SharedHttp::new(
+            dir.path(),
+            HttpOptions {
+                offline: true,
+                ..Default::default()
+            },
+        )
+        .expect("shared http");
+        let cached = offline.get(&url, Duration::ZERO).await.expect("cached");
+
+        // Both network reads reached the server; the offline read did not.
+        assert_eq!(hits(&counter), 2);
+        assert!(revalidated.from_cache && cached.from_cache);
+        for response in [download, revalidated, cached] {
+            assert_eq!(
+                response.last_modified.as_deref(),
+                Some(STAMP),
+                "{response:?}"
+            );
+        }
     }
 
     /// Offline mode serves the cache or fails with an offline miss, and never sends a request.
