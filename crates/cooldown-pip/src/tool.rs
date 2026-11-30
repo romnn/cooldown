@@ -12,11 +12,12 @@ use cooldown_adapter_util::{
     verify_current_unknown,
 };
 use cooldown_core::{
-    ApplyReport, CandidateScope, Capabilities, Change, CoreError, DepScope, Dependency,
-    FetchContext, LockVerifyReport, NativePolicyLayer, PackageId, PackageRegistry, Plan,
-    PreparedMutation, Project, ProjectMarker, ProjectMutationJournal, RawRelease, Release,
-    ReleaseFetcher, ReleaseOrder, ReleaseQuality, ResolveInputs, Result, SkipReason, Skipped,
-    ToolId, ToolRead, ToolWrite, UpdateKind, VerifyReport, Version,
+    ApplyAttempt, ApplyObserver, ApplyReport, CandidateScope, Capabilities, Change, CoreError,
+    DepScope, Dependency, FetchContext, LockVerifyReport, NativePolicyLayer, PackageId,
+    PackageRegistry, Plan, PreparedMutation, Project, ProjectMarker, ProjectMutationFile,
+    ProjectMutationJournal, ProjectMutationState, RawRelease, Release, ReleaseFetcher,
+    ReleaseOrder, ReleaseQuality, ResolveInputs, Result, SkipReason, Skipped, ToolId, ToolRead,
+    ToolWrite, UpdateKind, VerifyReport, Version,
 };
 use cooldown_registry::SharedHttp;
 use cooldown_uv::PyPi;
@@ -456,11 +457,46 @@ impl<L: PyLayout> ToolWrite for PyTool<L> {
     }
 
     async fn apply(&self, mutation: &PreparedMutation) -> Result<ApplyReport> {
-        let (project, plan, _) = mutation.parts_for(self)?;
+        let (project, plan, journal) = mutation.parts_for(self)?;
+        self.apply_from(project, plan, &mut journal.state_for(journal)?)
+            .await
+    }
+
+    async fn apply_with_observer(
+        &self,
+        mutation: &PreparedMutation,
+        _observer: &dyn ApplyObserver,
+    ) -> Result<ApplyAttempt> {
+        let (project, plan, journal) = mutation.parts_for(self)?;
+        // The apply starts from the prepared state and hands back that state, advanced only by its
+        // own requirement rewrites and what `poetry add` wrote to the manifest and the lock, never
+        // a capture of the disk, so a file someone else changed after preparing is neither written
+        // over nor taken for cooldown's own, and a rollback refuses to overwrite it.
+        let mut state = journal.state_for(journal)?;
+        let report = self.apply_from(project, plan, &mut state).await;
+        mutation.finished_attempt(report, &state)
+    }
+
+    async fn build(&self, project: &Project) -> Result<VerifyReport> {
+        self.driver
+            .verify(&project.root, &L::build_args(), "install succeeded")
+            .await
+    }
+}
+
+impl<L: PyLayout> PyTool<L> {
+    /// Lands `plan` in `project` from `state`, the prepared journal's state, which it leaves
+    /// holding what the apply wrote on every exit.
+    async fn apply_from(
+        &self,
+        project: &Project,
+        plan: &Plan,
+        state: &mut ProjectMutationState,
+    ) -> Result<ApplyReport> {
         let mut report = ApplyReport::default();
         if L::ID == Pip::ID {
             for change in &plan.changes {
-                if rewrite_pip_requirement(project, change)? {
+                if rewrite_pip_requirement(state, change)? {
                     report.applied.push(change.clone());
                 } else {
                     report.skipped.push(not_eligible(change));
@@ -485,30 +521,39 @@ impl<L: PyLayout> ToolWrite for PyTool<L> {
                 continue;
             }
             let args = L::upgrade_args(&change.package.name, change.to.as_str());
-            match self.driver.run(&project.root, &args).await {
+            // `poetry add` writes the manifest and the lock, and nothing else cooldown tracks.
+            let added = state
+                .run_native(
+                    &[Utf8Path::new(L::LOCKFILE), Utf8Path::new(L::MANIFEST)],
+                    self.driver.run(&project.root, &args),
+                    Result::is_ok,
+                )
+                .await?;
+            match added {
                 Ok(()) => report.applied.push(change.clone()),
                 Err(e) => report.skipped.push(skipped_on_apply_error(change, e)?),
             }
         }
         Ok(report)
     }
-
-    async fn build(&self, project: &Project) -> Result<VerifyReport> {
-        self.driver
-            .verify(&project.root, &L::build_args(), "install succeeded")
-            .await
-    }
 }
 
-fn rewrite_pip_requirement(project: &Project, change: &Change) -> Result<bool> {
-    let path = project.root.join(Pip::LOCKFILE);
-    let content = std::fs::read_to_string(&path)?;
+/// Rewrites `change`'s pin in `requirements.txt` through `state`, as cooldown's own checked write
+/// over the bytes `state` expects there, and returns whether the file held a pin to rewrite.
+fn rewrite_pip_requirement(state: &mut ProjectMutationState, change: &Change) -> Result<bool> {
+    let path = Utf8Path::new(Pip::LOCKFILE);
+    let content = state
+        .file(path)
+        .and_then(ProjectMutationFile::contents)
+        .unwrap_or_default();
+    let content =
+        std::str::from_utf8(content).map_err(|err| CoreError::Parse(format!("{path}: {err}")))?;
     let Some(rewritten) =
-        lock::rewrite_requirement_pin(&content, &change.package.name, change.to.as_str())
+        lock::rewrite_requirement_pin(content, &change.package.name, change.to.as_str())
     else {
         return Ok(false);
     };
-    std::fs::write(path, rewritten)?;
+    state.write_owned(path, rewritten.as_bytes())?;
     Ok(true)
 }
 
@@ -526,6 +571,225 @@ mod tests {
     use super::*;
     use color_eyre::eyre;
     use indoc::indoc;
+
+    /// A finished apply with the mutation it applied.
+    struct Finished {
+        mutation: PreparedMutation,
+        report: Result<ApplyReport>,
+        postimage: ProjectMutationState,
+    }
+
+    /// The finished attempt of moving `httpx` from 0.27.0 to 0.28.1 with `tool` in `root`, after
+    /// `meddle` ran on the prepared project.
+    async fn apply_httpx<L: PyLayout>(
+        tool: &PyTool<L>,
+        root: &Utf8Path,
+        meddle: impl FnOnce() -> std::io::Result<()>,
+    ) -> eyre::Result<Finished> {
+        /// An observer that ignores every notification.
+        struct Silent;
+        impl cooldown_core::ApplyObserver for Silent {}
+
+        let project = Project::detected(root.to_owned(), L::ID, root.join(L::MANIFEST));
+        let plan = Plan {
+            changes: vec![Change {
+                package: PackageId::new(L::ID, "httpx", Some(PYPI.to_string())),
+                from: Version::new("0.27.0"),
+                to: Version::new("0.28.1"),
+                kind: UpdateKind::Minor,
+                downgrade: false,
+                direct: true,
+                members: Vec::new(),
+            }],
+            ..Plan::default()
+        };
+        let mutation = PreparedMutation::prepare(tool, &project, &plan).await?;
+        meddle()?;
+        let attempt = tool.apply_with_observer(&mutation, &Silent).await?;
+        let cooldown_core::ApplyAttemptOutcome::Finished { report, postimage } =
+            attempt.into_outcome_for(&mutation)?
+        else {
+            eyre::bail!("expected a finished attempt");
+        };
+        Ok(Finished {
+            mutation,
+            report,
+            postimage,
+        })
+    }
+
+    /// The bytes `state` expects at `path`.
+    fn expected(state: &ProjectMutationState, path: &str) -> Option<Vec<u8>> {
+        state
+            .file(Utf8Path::new(path))
+            .and_then(ProjectMutationFile::contents)
+            .map(<[u8]>::to_vec)
+    }
+
+    /// pip's pin rewrite is cooldown's own write, so a rollback against the state the apply hands
+    /// back puts the old pin back.
+    #[tokio::test]
+    async fn a_pip_pin_rewrite_is_the_applys_own() -> eyre::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let root = Utf8Path::from_path(dir.path()).ok_or_else(|| eyre::eyre!("non-UTF-8 path"))?;
+        std::fs::write(root.join("requirements.txt"), "httpx==0.27.0\n")?;
+        let cache = tempfile::tempdir()?;
+        let tool = PyTool::<Pip>::from_http(SharedHttp::new(
+            cache.path(),
+            cooldown_registry::HttpOptions::default(),
+        )?);
+
+        let Finished {
+            mutation,
+            report,
+            postimage,
+        } = apply_httpx(&tool, root, || Ok(())).await?;
+
+        assert_eq!(report?.applied.len(), 1);
+        assert_eq!(
+            expected(&postimage, "requirements.txt"),
+            Some(b"httpx==0.28.1\n".to_vec())
+        );
+        mutation.journal().restore_if_unchanged(&postimage)?;
+        assert_eq!(
+            std::fs::read_to_string(root.join("requirements.txt"))?,
+            "httpx==0.27.0\n"
+        );
+        Ok(())
+    }
+
+    /// A `requirements.txt` someone edits after the apply was prepared is never rewritten: the
+    /// apply stops with a conflict, and a rollback against the state it hands back keeps the edit.
+    #[tokio::test]
+    async fn a_pip_pin_rewrite_never_lands_over_an_edit() -> eyre::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let root = Utf8Path::from_path(dir.path()).ok_or_else(|| eyre::eyre!("non-UTF-8 path"))?;
+        let requirements = root.join("requirements.txt");
+        std::fs::write(&requirements, "httpx==0.27.0\n")?;
+        let edited = "httpx==0.27.0\nidna==3.7\n";
+        let cache = tempfile::tempdir()?;
+        let tool = PyTool::<Pip>::from_http(SharedHttp::new(
+            cache.path(),
+            cooldown_registry::HttpOptions::default(),
+        )?);
+
+        let Finished {
+            mutation,
+            report,
+            postimage,
+        } = apply_httpx(&tool, root, || std::fs::write(&requirements, edited)).await?;
+
+        std::assert_matches!(report, Err(CoreError::LockConflict(_)));
+        std::assert_matches!(
+            mutation.journal().restore_if_unchanged(&postimage),
+            Err(CoreError::LockConflict(_))
+        );
+        assert_eq!(std::fs::read_to_string(&requirements)?, edited);
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    const POETRY_MANIFEST: &str = indoc! {r#"
+        [tool.poetry.dependencies]
+        httpx = "^0.27"
+    "#};
+
+    /// A Poetry tool whose `poetry` is a script that copies `added.toml` and `added.lock` over the
+    /// manifest and the lock, then exits with the status `status` names, 0 when absent.
+    #[cfg(unix)]
+    fn scripted_poetry(root: &Utf8Path) -> eyre::Result<PyTool<Poetry>> {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        std::fs::write(root.join("pyproject.toml"), POETRY_MANIFEST)?;
+        std::fs::write(root.join("poetry.lock"), "httpx 0.27.0\n")?;
+        std::fs::write(
+            root.join("added.toml"),
+            POETRY_MANIFEST.replace("^0.27", "0.28.1"),
+        )?;
+        std::fs::write(root.join("added.lock"), "httpx 0.28.1\n")?;
+        let script = root.join("poetry-fake");
+        std::fs::write(
+            &script,
+            indoc! {r#"
+                #!/bin/sh
+                [ "$1" = add ] || exit 1
+                cp added.toml pyproject.toml
+                cp added.lock poetry.lock
+                exit "$(cat status 2>/dev/null || echo 0)"
+            "#},
+        )?;
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755))?;
+        let cache = tempfile::tempdir()?;
+        let http = SharedHttp::new(cache.path(), cooldown_registry::HttpOptions::default())?;
+        Ok(PyTool {
+            driver: Driver::from_program(script.as_str()),
+            ..PyTool::from_http(http)
+        })
+    }
+
+    /// What a successful `poetry add` wrote to the manifest and the lock is the apply's own, so a
+    /// rollback against the state the apply hands back puts the preimage back.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn what_poetry_add_wrote_is_the_applys_own() -> eyre::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let root = Utf8Path::from_path(dir.path()).ok_or_else(|| eyre::eyre!("non-UTF-8 path"))?;
+        let tool = scripted_poetry(root)?;
+
+        let Finished {
+            mutation,
+            report,
+            postimage,
+        } = apply_httpx(&tool, root, || Ok(())).await?;
+
+        assert_eq!(report?.applied.len(), 1);
+        assert_eq!(
+            expected(&postimage, "poetry.lock"),
+            Some(b"httpx 0.28.1\n".to_vec())
+        );
+        mutation.journal().restore_if_unchanged(&postimage)?;
+        assert_eq!(
+            std::fs::read_to_string(root.join("pyproject.toml"))?,
+            POETRY_MANIFEST
+        );
+        assert_eq!(
+            std::fs::read_to_string(root.join("poetry.lock"))?,
+            "httpx 0.27.0\n"
+        );
+        Ok(())
+    }
+
+    /// A failed `poetry add` cannot show who changed the manifest while it ran, so a change it
+    /// leaves is a conflict rather than the apply's own, and a rollback keeps it.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_change_a_failed_poetry_add_leaves_is_never_the_applys() -> eyre::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let root = Utf8Path::from_path(dir.path()).ok_or_else(|| eyre::eyre!("non-UTF-8 path"))?;
+        let tool = scripted_poetry(root)?;
+        std::fs::write(root.join("status"), "1")?;
+
+        let Finished {
+            mutation,
+            report,
+            postimage,
+        } = apply_httpx(&tool, root, || Ok(())).await?;
+
+        std::assert_matches!(report, Err(CoreError::LockConflict(_)));
+        assert_eq!(
+            expected(&postimage, "pyproject.toml"),
+            Some(POETRY_MANIFEST.as_bytes().to_vec())
+        );
+        std::assert_matches!(
+            mutation.journal().restore_if_unchanged(&postimage),
+            Err(CoreError::LockConflict(_))
+        );
+        assert_eq!(
+            std::fs::read_to_string(root.join("pyproject.toml"))?,
+            POETRY_MANIFEST.replace("^0.27", "0.28.1")
+        );
+        Ok(())
+    }
 
     /// Only poetry's apply installs: `poetry add` syncs the virtualenv, while pip's apply
     /// rewrites `requirements.txt` and leaves installing to `--build`.

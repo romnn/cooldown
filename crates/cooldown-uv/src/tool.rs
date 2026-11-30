@@ -18,12 +18,13 @@ use cooldown_adapter_util::{
     RegistryVersionClassifier, build_registry_releases, verify_current_report,
 };
 use cooldown_core::{
-    ApplyReport, ArtifactScope, Capabilities, Change, DepScope, Dependency, Diagnostic,
-    DiagnosticKind, FetchContext, LockVerifyReport, MemberRef, NativePolicyLayer, PackageId,
-    PackageRegistry, Plan, PreparedMutation, Project, ProjectMarker, ProjectMutationJournal,
-    RawRelease, Release, ReleaseFetcher, ReleaseOrder, ReleaseQuality, ResolveInputs,
-    ResolvedPolicy, Result, RewriteMode, SkipReason, Skipped, SyncReport, SyncScope, ToolId,
-    ToolRead, ToolWrite, UpdateKind, VerifyReport, Version,
+    ApplyAttempt, ApplyObserver, ApplyReport, ArtifactScope, Capabilities, Change, CoreError,
+    DepScope, Dependency, Diagnostic, DiagnosticKind, FetchContext, LockVerifyReport, MemberRef,
+    NativePolicyLayer, PackageId, PackageRegistry, Plan, PreparedMutation, Project, ProjectMarker,
+    ProjectMutationFile, ProjectMutationJournal, ProjectMutationState, RawRelease, Release,
+    ReleaseFetcher, ReleaseOrder, ReleaseQuality, ResolveInputs, ResolvedPolicy, Result,
+    RewriteMode, SkipReason, Skipped, SyncReport, SyncScope, ToolId, ToolRead, ToolWrite,
+    UpdateKind, VerifyReport, Version,
 };
 use cooldown_registry::SharedHttp;
 use jiff::Timestamp;
@@ -642,6 +643,7 @@ impl UvTool {
         project: &Project,
         plan: &Plan,
         upgrade: bool,
+        state: &mut ProjectMutationState,
     ) -> Result<()> {
         let local = LocalConstraints::read(&project.manifest)?;
         let widenable = |change: &Change| {
@@ -652,14 +654,16 @@ impl UvTool {
         };
         if matches!(plan.rewrite, RewriteMode::Always) {
             for change in plan.changes.iter().filter(|change| widenable(change)) {
-                manifest::widen_dependency_constraint(
-                    &project.manifest,
-                    &change.package.name,
-                    change.to.as_str(),
-                )?;
+                widen_manifest(project, state, |manifest| {
+                    manifest::widen_dependency_constraint(
+                        manifest,
+                        &change.package.name,
+                        change.to.as_str(),
+                    )
+                })?;
             }
         }
-        self.lock_once(project, upgrade, &[]).await?;
+        self.lock_once(project, upgrade, &[], state).await?;
 
         if upgrade && matches!(plan.rewrite, RewriteMode::Auto) {
             // Widen only the candidates uv could not raise to their target because their own declared
@@ -675,18 +679,20 @@ impl UvTool {
                     if reached {
                         continue;
                     }
-                    if manifest::widen_dependency_constraint(
-                        &project.manifest,
-                        &change.package.name,
-                        change.to.as_str(),
-                    )? {
+                    if widen_manifest(project, state, |manifest| {
+                        manifest::widen_dependency_constraint(
+                            manifest,
+                            &change.package.name,
+                            change.to.as_str(),
+                        )
+                    })? {
                         widened_any = true;
                     }
                 }
                 if !widened_any {
                     break;
                 }
-                self.lock_once(project, upgrade, &[]).await?;
+                self.lock_once(project, upgrade, &[], state).await?;
             }
         }
 
@@ -706,7 +712,7 @@ impl UvTool {
             .map(|change| (change.package.name.clone(), change.to.as_str().to_string()))
             .collect();
         if !ceilings.is_empty() {
-            self.lock_once(project, upgrade, &ceilings).await?;
+            self.lock_once(project, upgrade, &ceilings, state).await?;
         }
         Ok(())
     }
@@ -756,21 +762,193 @@ impl UvTool {
         }
     }
 
+    /// Runs one `uv lock` in the project, which writes `uv.lock` alone, so the lock it leaves is
+    /// the only change `state` takes for the apply's own.
     async fn lock_once(
         &self,
         project: &Project,
         upgrade: bool,
         ceilings: &[(String, String)],
+        state: &mut ProjectMutationState,
     ) -> Result<()> {
-        self.uv
-            .lock_resolve(
-                &project.root,
-                upgrade,
-                ceilings,
-                &Cutoffs::for_project(project),
+        let cutoffs = Cutoffs::for_project(project);
+        state
+            .run_native(
+                &[Utf8Path::new("uv.lock")],
+                self.uv
+                    .lock_resolve(&project.root, upgrade, ceilings, &cutoffs),
+                Result::is_ok,
             )
-            .await
+            .await?
     }
+
+    /// Lands `plan` in `project` from `state`, the prepared `journal`'s state, which it leaves
+    /// holding what the apply wrote on every exit: its own `pyproject.toml` rewrites and the
+    /// `uv.lock` each `uv lock` wrote.
+    async fn apply_from(
+        &self,
+        project: &Project,
+        plan: &Plan,
+        journal: &ProjectMutationJournal,
+        state: &mut ProjectMutationState,
+    ) -> Result<ApplyReport> {
+        let mut report = ApplyReport::default();
+        if plan.changes.is_empty() {
+            return Ok(report);
+        }
+
+        // Partition the plan. A build-backend requirement (`[build-system].requires`) has no `uv.lock`
+        // entry, so it is adopted by raising its requirement floor in `pyproject.toml` directly
+        // (mirroring Dependabot) — never by a lock move. Everything else goes through the whole-graph
+        // lock resolve below. A name that is both a build requirement and a locked package is treated
+        // as the locked dependency (matching `manifest_constraints`, which omits it).
+        let build_names = crate::build_requires::build_require_names(&project.manifest)?;
+        let locked_now: std::collections::HashSet<String> = read_lock(project)?
+            .packages
+            .iter()
+            .map(|pkg| crate::native::normalize_name(&pkg.name))
+            .collect();
+        let is_build_change = |change: &Change| {
+            let name = crate::native::normalize_name(&change.package.name);
+            build_names.contains(&name) && !locked_now.contains(&name)
+        };
+
+        // Adopt each build-backend floor by rewriting its requirement; that rewrite is the whole change
+        // (there is no lock to move). A successful raise is `applied`; a no-op floor (already current,
+        // or carrying no rewritable specifier) is a benign skip rather than a silent drop.
+        for change in plan.changes.iter().filter(|change| is_build_change(change)) {
+            if widen_manifest(project, state, |manifest| {
+                manifest::widen_build_requirement(
+                    manifest,
+                    &change.package.name,
+                    change.to.as_str(),
+                )
+            })? {
+                report.applied.push(change.clone());
+            } else {
+                report.skipped.push(Skipped {
+                    change: change.clone(),
+                    reason: SkipReason::NotEligible,
+                    offending: None,
+                    detail: None,
+                });
+            }
+        }
+
+        let lock_changes: Vec<Change> = plan
+            .changes
+            .iter()
+            .filter(|change| !is_build_change(change))
+            .cloned()
+            .collect();
+        if lock_changes.is_empty() {
+            // Only build-backend floors moved; there is no lock graph to re-resolve.
+            return Ok(report);
+        }
+        let lock_plan = Plan {
+            changes: lock_changes,
+            ..plan.clone()
+        };
+
+        // The pre-apply lock, taken from the journal (`mutation_journal` captured `uv.lock` before the
+        // re-resolve). The whole-graph resolve emits one consistent lock; the report is the diff of this
+        // snapshot against the result, so *every* net version change is surfaced. A missing/unparsable
+        // snapshot leaves `before` empty, so a package that moved is still reported (never silent).
+        let before = journal
+            .files()
+            .iter()
+            .find(|file| file.path() == Utf8Path::new("uv.lock"))
+            .and_then(cooldown_core::ProjectMutationFile::contents)
+            .and_then(|bytes| std::str::from_utf8(bytes).ok())
+            .and_then(|content| UvLock::parse(content).ok())
+            .map(|lock| locked_versions(&lock))
+            .unwrap_or_default();
+
+        // The whole graph is re-resolved in one pass under cooldown's window: `--upgrade` for forward
+        // moves (maximal-within-window), a plain re-lock for an all-downgrade plan (`fix`/reconcile —
+        // mature only the too-fresh pins). uv settles every conflict itself, so the result is the unique
+        // fixed point under the window — no per-package pins for the bulk of the graph, no oscillation,
+        // and no package left to drift unreported because *every* package is re-resolved under the cutoff.
+        let upgrade = !lock_plan.changes.iter().all(|change| change.downgrade);
+        match self
+            .whole_graph_resolve(project, &lock_plan, upgrade, state)
+            .await
+        {
+            Ok(()) => {}
+            Err(err) if err.is_tool_spawn_failure() => return Err(err),
+            // The whole resolve is unsatisfiable (no consistent lock under the window). Propagate so
+            // the caller's `apply_resilient` can isolate the offending candidate(s) and apply the rest,
+            // instead of holding every candidate. The caller restores the journal, so no partial lock
+            // is kept.
+            Err(err) => return Err(err),
+        }
+
+        let after_lock = read_lock(project)?;
+        let after = locked_versions(&after_lock);
+        let local = LocalConstraints::read(&project.manifest)?;
+
+        // Each planned candidate either reached cooldown's target (its newest-within-window) — reported
+        // applied — or fell short because a mutually-exclusive requirement won — reported held, naming
+        // the blocker. "Reached" respects the move's direction: a forward candidate must land at or
+        // above its target, a downgrade at or below it.
+        for change in &lock_plan.changes {
+            let landed = after.get(change.package.name.as_str());
+            let reached = landed.is_some_and(|version| {
+                let ordering = version::compare(version, change.to.as_str());
+                if change.downgrade {
+                    ordering.is_le()
+                } else {
+                    ordering.is_ge()
+                }
+            });
+            if reached {
+                report.applied.push(change.clone());
+            } else {
+                // uv could not place this candidate at its target without breaking the lock:
+                // the project's own constraint or another package's requirement won.
+                // The row names the one that holds it, so it reads "held: pyproject.toml
+                // [tool.uv] constraint-dependencies declares …" or "held: conflicts with <pkg>
+                // <version>, which requires <requirement>"; absent any attribution it names the
+                // candidate itself (the unattributed graph-ceiling message).
+                report
+                    .skipped
+                    .push(self.held_row(&after_lock, project, &local, change).await);
+            }
+        }
+
+        // The hard requirement: no net version change to *any* package may be omitted. Every moved
+        // package the applied rows above do not already report is surfaced as its own collateral
+        // applied row: a transitive forced backward to keep the lock consistent, a transitive
+        // matured down by `fix`, or a *held* candidate the resolve still floated off its baseline
+        // (whose skip row alone would hide that real move).
+        let collateral = collateral_changes(&before, &after, &report.applied);
+        report.applied.extend(collateral);
+        Ok(report)
+    }
+}
+
+/// Rewrites `project`'s `pyproject.toml` with `widen` through `state`, as cooldown's own checked
+/// write over the bytes `state` expects there, and returns whether anything changed.
+///
+/// An absent manifest has nothing to widen.
+fn widen_manifest(
+    project: &Project,
+    state: &mut ProjectMutationState,
+    widen: impl FnOnce(&str) -> std::result::Result<Option<String>, toml_edit::TomlError>,
+) -> Result<bool> {
+    let path = Utf8Path::new("pyproject.toml");
+    let Some(contents) = state.file(path).and_then(ProjectMutationFile::contents) else {
+        return Ok(false);
+    };
+    let text = std::str::from_utf8(contents)
+        .map_err(|err| CoreError::Config(format!("{}: {err}", project.manifest)))?;
+    let widened = widen(text)
+        .map_err(|err| CoreError::Config(format!("{}: invalid TOML: {err}", project.manifest)))?;
+    let Some(widened) = widened else {
+        return Ok(false);
+    };
+    state.write_owned(path, widened.as_bytes())?;
+    Ok(true)
 }
 
 /// Directory names the generic preview copy prunes from its selective tree walk.
@@ -906,133 +1084,23 @@ impl ToolWrite for UvTool {
 
     async fn apply(&self, mutation: &PreparedMutation) -> Result<ApplyReport> {
         let (project, plan, journal) = mutation.parts_for(self)?;
-        let mut report = ApplyReport::default();
-        if plan.changes.is_empty() {
-            return Ok(report);
-        }
+        self.apply_from(project, plan, journal, &mut journal.state_for(journal)?)
+            .await
+    }
 
-        // Partition the plan. A build-backend requirement (`[build-system].requires`) has no `uv.lock`
-        // entry, so it is adopted by raising its requirement floor in `pyproject.toml` directly
-        // (mirroring Dependabot) — never by a lock move. Everything else goes through the whole-graph
-        // lock resolve below. A name that is both a build requirement and a locked package is treated
-        // as the locked dependency (matching `manifest_constraints`, which omits it).
-        let build_names = crate::build_requires::build_require_names(&project.manifest)?;
-        let locked_now: std::collections::HashSet<String> = read_lock(project)?
-            .packages
-            .iter()
-            .map(|pkg| crate::native::normalize_name(&pkg.name))
-            .collect();
-        let is_build_change = |change: &Change| {
-            let name = crate::native::normalize_name(&change.package.name);
-            build_names.contains(&name) && !locked_now.contains(&name)
-        };
-
-        // Adopt each build-backend floor by rewriting its requirement; that rewrite is the whole change
-        // (there is no lock to move). A successful raise is `applied`; a no-op floor (already current,
-        // or carrying no rewritable specifier) is a benign skip rather than a silent drop.
-        for change in plan.changes.iter().filter(|change| is_build_change(change)) {
-            if manifest::widen_build_requirement(
-                &project.manifest,
-                &change.package.name,
-                change.to.as_str(),
-            )? {
-                report.applied.push(change.clone());
-            } else {
-                report.skipped.push(Skipped {
-                    change: change.clone(),
-                    reason: SkipReason::NotEligible,
-                    offending: None,
-                    detail: None,
-                });
-            }
-        }
-
-        let lock_changes: Vec<Change> = plan
-            .changes
-            .iter()
-            .filter(|change| !is_build_change(change))
-            .cloned()
-            .collect();
-        if lock_changes.is_empty() {
-            // Only build-backend floors moved; there is no lock graph to re-resolve.
-            return Ok(report);
-        }
-        let lock_plan = Plan {
-            changes: lock_changes,
-            ..plan.clone()
-        };
-
-        // The pre-apply lock, taken from the journal (`mutation_journal` captured `uv.lock` before the
-        // re-resolve). The whole-graph resolve emits one consistent lock; the report is the diff of this
-        // snapshot against the result, so *every* net version change is surfaced. A missing/unparsable
-        // snapshot leaves `before` empty, so a package that moved is still reported (never silent).
-        let before = journal
-            .files()
-            .iter()
-            .find(|file| file.path() == Utf8Path::new("uv.lock"))
-            .and_then(cooldown_core::ProjectMutationFile::contents)
-            .and_then(|bytes| std::str::from_utf8(bytes).ok())
-            .and_then(|content| UvLock::parse(content).ok())
-            .map(|lock| locked_versions(&lock))
-            .unwrap_or_default();
-
-        // The whole graph is re-resolved in one pass under cooldown's window: `--upgrade` for forward
-        // moves (maximal-within-window), a plain re-lock for an all-downgrade plan (`fix`/reconcile —
-        // mature only the too-fresh pins). uv settles every conflict itself, so the result is the unique
-        // fixed point under the window — no per-package pins for the bulk of the graph, no oscillation,
-        // and no package left to drift unreported because *every* package is re-resolved under the cutoff.
-        let upgrade = !lock_plan.changes.iter().all(|change| change.downgrade);
-        match self.whole_graph_resolve(project, &lock_plan, upgrade).await {
-            Ok(()) => {}
-            Err(err) if err.is_tool_spawn_failure() => return Err(err),
-            // The whole resolve is unsatisfiable (no consistent lock under the window). Propagate so
-            // the caller's `apply_resilient` can isolate the offending candidate(s) and apply the rest,
-            // instead of holding every candidate. The caller restores the journal, so no partial lock
-            // is kept.
-            Err(err) => return Err(err),
-        }
-
-        let after_lock = read_lock(project)?;
-        let after = locked_versions(&after_lock);
-        let local = LocalConstraints::read(&project.manifest)?;
-
-        // Each planned candidate either reached cooldown's target (its newest-within-window) — reported
-        // applied — or fell short because a mutually-exclusive requirement won — reported held, naming
-        // the blocker. "Reached" respects the move's direction: a forward candidate must land at or
-        // above its target, a downgrade at or below it.
-        for change in &lock_plan.changes {
-            let landed = after.get(change.package.name.as_str());
-            let reached = landed.is_some_and(|version| {
-                let ordering = version::compare(version, change.to.as_str());
-                if change.downgrade {
-                    ordering.is_le()
-                } else {
-                    ordering.is_ge()
-                }
-            });
-            if reached {
-                report.applied.push(change.clone());
-            } else {
-                // uv could not place this candidate at its target without breaking the lock:
-                // the project's own constraint or another package's requirement won.
-                // The row names the one that holds it, so it reads "held: pyproject.toml
-                // [tool.uv] constraint-dependencies declares …" or "held: conflicts with <pkg>
-                // <version>, which requires <requirement>"; absent any attribution it names the
-                // candidate itself (the unattributed graph-ceiling message).
-                report
-                    .skipped
-                    .push(self.held_row(&after_lock, project, &local, change).await);
-            }
-        }
-
-        // The hard requirement: no net version change to *any* package may be omitted. Every moved
-        // package the applied rows above do not already report is surfaced as its own collateral
-        // applied row: a transitive forced backward to keep the lock consistent, a transitive
-        // matured down by `fix`, or a *held* candidate the resolve still floated off its baseline
-        // (whose skip row alone would hide that real move).
-        let collateral = collateral_changes(&before, &after, &report.applied);
-        report.applied.extend(collateral);
-        Ok(report)
+    async fn apply_with_observer(
+        &self,
+        mutation: &PreparedMutation,
+        _observer: &dyn ApplyObserver,
+    ) -> Result<ApplyAttempt> {
+        let (project, plan, journal) = mutation.parts_for(self)?;
+        // The apply starts from the prepared state and hands back that state, advanced only by its
+        // own manifest writes and the lock `uv lock` wrote, never a capture of the disk, so a file
+        // someone else changed after preparing is neither written over nor taken for cooldown's
+        // own, and a rollback refuses to overwrite it.
+        let mut state = journal.state_for(journal)?;
+        let report = self.apply_from(project, plan, journal, &mut state).await;
+        mutation.finished_attempt(report, &state)
     }
 
     async fn build(&self, project: &Project) -> Result<VerifyReport> {
@@ -1286,6 +1354,181 @@ mod tests {
     use cooldown_core::{ArtifactId, Change, CoreError, FetchContext, RawArtifact, RawRelease};
     use indoc::indoc;
     use jiff::Timestamp;
+
+    /// A uv project whose `uv` is a script that writes `uv.lock` from `locked.toml` and then runs
+    /// `meddle.sh` when the test wrote one, standing for someone else editing the project while
+    /// uv runs.
+    #[cfg(unix)]
+    struct ScriptedUv {
+        #[expect(dead_code, reason = "dropping the guard deletes the project directory")]
+        directory: tempfile::TempDir,
+        project: Project,
+        tool: UvTool,
+    }
+
+    #[cfg(unix)]
+    const STARTING_LOCK: &str = indoc! {r#"
+        version = 1
+        revision = 3
+
+        [[package]]
+        name = "httpx"
+        version = "0.27.0"
+        source = { registry = "https://pypi.org/simple" }
+    "#};
+
+    #[cfg(unix)]
+    const MANIFEST: &str = indoc! {r#"
+        [project]
+        name = "demo"
+        version = "0.1.0"
+        dependencies = ["httpx>=0.27,<0.28"]
+    "#};
+
+    #[cfg(unix)]
+    fn scripted_uv() -> eyre::Result<ScriptedUv> {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let directory = tempfile::tempdir()?;
+        let root = Utf8PathBuf::from_path_buf(directory.path().to_path_buf())
+            .map_err(|path| eyre::eyre!("non-UTF-8 path {}", path.display()))?;
+        std::fs::write(root.join("pyproject.toml"), MANIFEST)?;
+        std::fs::write(root.join("uv.lock"), STARTING_LOCK)?;
+        std::fs::write(
+            root.join("locked.toml"),
+            STARTING_LOCK.replace("0.27.0", "0.28.1"),
+        )?;
+        let script = root.join("uv");
+        std::fs::write(
+            &script,
+            indoc! {r#"
+                #!/bin/sh
+                [ "$1" = lock ] || exit 1
+                cp locked.toml uv.lock
+                [ ! -f meddle.sh ] || . ./meddle.sh
+            "#},
+        )?;
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755))?;
+        let cache = tempfile::tempdir()?;
+        let http = SharedHttp::new(cache.path(), cooldown_registry::HttpOptions::default())?;
+        let tool = UvTool {
+            uv: Uv::with_program(script.as_str()),
+            ..UvTool::from_http(http)
+        };
+        let project = Project::detected(root.clone(), UV_ID, root.join("pyproject.toml"));
+        Ok(ScriptedUv {
+            directory,
+            project,
+            tool,
+        })
+    }
+
+    /// A finished apply with the mutation it applied.
+    #[cfg(unix)]
+    struct Finished {
+        mutation: PreparedMutation,
+        report: Result<ApplyReport>,
+        postimage: ProjectMutationState,
+    }
+
+    /// The finished attempt of applying a move of `httpx` to 0.28.1 under `rewrite`.
+    #[cfg(unix)]
+    async fn apply_httpx(scripted: &ScriptedUv, rewrite: RewriteMode) -> eyre::Result<Finished> {
+        /// An observer that ignores every notification.
+        struct Silent;
+        impl cooldown_core::ApplyObserver for Silent {}
+
+        let plan = Plan {
+            changes: vec![change("httpx", "0.27.0", "0.28.1")],
+            rewrite,
+            ..Plan::default()
+        };
+        let mutation = PreparedMutation::prepare(&scripted.tool, &scripted.project, &plan).await?;
+        let attempt = scripted
+            .tool
+            .apply_with_observer(&mutation, &Silent)
+            .await?;
+        let cooldown_core::ApplyAttemptOutcome::Finished { report, postimage } =
+            attempt.into_outcome_for(&mutation)?
+        else {
+            eyre::bail!("expected a finished attempt");
+        };
+        Ok(Finished {
+            mutation,
+            report,
+            postimage,
+        })
+    }
+
+    /// The widened `pyproject.toml` and the lock `uv lock` wrote are the apply's own: the state it
+    /// hands back expects both, so a rollback against it puts the preimage back.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn the_apply_owns_its_widen_and_the_lock_uv_wrote() -> eyre::Result<()> {
+        let scripted = scripted_uv()?;
+        let root = &scripted.project.root;
+
+        let Finished {
+            mutation,
+            report,
+            postimage,
+        } = apply_httpx(&scripted, RewriteMode::Always).await?;
+
+        report?;
+        let expected = |path: &str| {
+            postimage
+                .file(Utf8Path::new(path))
+                .and_then(ProjectMutationFile::contents)
+                .map(<[u8]>::to_vec)
+        };
+        let widened = MANIFEST.replace("httpx>=0.27,<0.28", "httpx>=0.28.1");
+        assert_eq!(expected("pyproject.toml"), Some(widened.into_bytes()));
+        assert_eq!(
+            expected("uv.lock"),
+            Some(STARTING_LOCK.replace("0.27.0", "0.28.1").into_bytes())
+        );
+        mutation.journal().restore_if_unchanged(&postimage)?;
+        assert_eq!(
+            std::fs::read_to_string(root.join("pyproject.toml"))?,
+            MANIFEST
+        );
+        assert_eq!(
+            std::fs::read_to_string(root.join("uv.lock"))?,
+            STARTING_LOCK
+        );
+        Ok(())
+    }
+
+    /// `uv lock` writes `uv.lock` alone, so a `pyproject.toml` someone edits while it runs stops
+    /// the apply with a conflict, and a rollback against the state it hands back refuses to write
+    /// over the edit.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_manifest_edit_during_uv_lock_is_never_taken_for_the_applys() -> eyre::Result<()> {
+        let scripted = scripted_uv()?;
+        let root = &scripted.project.root;
+        std::fs::write(
+            root.join("meddle.sh"),
+            "printf '# edited elsewhere\\n' >> pyproject.toml\n",
+        )?;
+
+        let Finished {
+            mutation,
+            report,
+            postimage,
+        } = apply_httpx(&scripted, RewriteMode::Auto).await?;
+
+        std::assert_matches!(report, Err(CoreError::LockConflict(_)));
+        std::assert_matches!(
+            mutation.journal().restore_if_unchanged(&postimage),
+            Err(CoreError::LockConflict(_))
+        );
+        assert_eq!(
+            std::fs::read_to_string(root.join("pyproject.toml"))?,
+            format!("{MANIFEST}# edited elsewhere\n")
+        );
+        Ok(())
+    }
 
     #[test]
     fn advisory_ecosystem_matches_osv() {

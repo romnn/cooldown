@@ -1,6 +1,9 @@
 use crate::semver;
 use camino::{Utf8Path, Utf8PathBuf};
-use cooldown_core::{Change, CoreError, Plan, ProjectMutationJournal, Result};
+use cooldown_core::{
+    Change, CoreError, Plan, ProjectMutationFile, ProjectMutationJournal, ProjectMutationState,
+    Result,
+};
 use std::collections::HashSet;
 
 /// Captures every file a Go apply of `plan` may write: `go.mod`, `go.sum`, the source files an
@@ -38,26 +41,46 @@ pub(crate) fn mutation_journal(
     ProjectMutationJournal::capture_with_external(root, paths, workspace)
 }
 
+/// The journaled files `go get` may write: `go.mod`, `go.sum` and the leased workspace's
+/// `go.work`, which is every entry but the Go sources only cooldown's import rewrite writes.
+pub(crate) fn get_outputs(journal: &ProjectMutationJournal) -> Vec<&Utf8Path> {
+    journal
+        .files()
+        .iter()
+        .map(ProjectMutationFile::path)
+        .filter(|path| path.extension() != Some("go"))
+        .collect()
+}
+
+/// Rewrites the `old` import paths of every Go source in `state` onto `new`.
+///
+/// Each rewrite starts from the bytes `state` expects in the source and lands through
+/// [`ProjectMutationState::write_owned`], so it is cooldown's own write and never one over a
+/// change someone else made.
 pub(crate) fn rewrite_imports(
-    root: &Utf8Path,
     old: &str,
     new: &str,
-    journal: &ProjectMutationJournal,
-) -> Result<usize> {
-    let mut count = 0;
-    for file in journal.files() {
-        if file.path().extension() != Some("go") {
+    state: &mut ProjectMutationState,
+) -> Result<()> {
+    let sources: Vec<Utf8PathBuf> = state
+        .files()
+        .iter()
+        .map(ProjectMutationFile::path)
+        .filter(|path| path.extension() == Some("go"))
+        .map(Utf8Path::to_owned)
+        .collect();
+    for path in sources {
+        let Some(contents) = state.file(&path).and_then(ProjectMutationFile::contents) else {
             continue;
-        }
-        let path = root.join(file.path());
-        let src = std::fs::read_to_string(&path)?;
-        let replaced = rewrite_import_path(&src, old, new);
-        if replaced != src {
-            std::fs::write(&path, replaced)?;
-            count += 1;
+        };
+        let source = std::str::from_utf8(contents)
+            .map_err(|err| CoreError::Parse(format!("{path}: {err}")))?;
+        let replaced = rewrite_import_path(source, old, new);
+        if replaced != source {
+            state.write_owned(&path, replaced.as_bytes())?;
         }
     }
-    Ok(count)
+    Ok(())
 }
 
 pub(crate) fn old_import_path(change: &Change) -> Option<String> {

@@ -2,20 +2,28 @@ use crate::gocmd::Go;
 use crate::gomod::{self, GoModFacts, Require};
 use crate::mutation;
 use crate::semver;
+use camino::Utf8Path;
 use cooldown_core::{
-    ApplyReport, Change, CoreError, PackageId, Plan, Project, ProjectMutationJournal, Result,
-    SkipReason, Skipped, UpdateKind, Version,
+    ApplyReport, Change, CoreError, PackageId, Plan, Project, ProjectMutationJournal,
+    ProjectMutationState, Result, SkipReason, Skipped, UpdateKind, Version,
 };
 use std::collections::{HashMap, HashSet};
 
 use super::GO_ID;
 use super::conflicts::{self, Conflict};
 
+/// Lands `plan` in `project` from `state`, the prepared `journal`'s state, which it leaves holding
+/// what the apply wrote on every exit.
+///
+/// `go get` and `go mod tidy` run through [`ProjectMutationState::run_native`] with the files each
+/// may write, and the import rewrite lands through [`ProjectMutationState::write_owned`], so a
+/// file someone else changed meanwhile is never taken for the apply's own.
 pub(super) async fn apply(
     go: &Go,
     project: &Project,
     plan: &Plan,
     journal: &ProjectMutationJournal,
+    state: &mut ProjectMutationState,
 ) -> Result<ApplyReport> {
     // Go's `go.mod` *is* the version source (the MVS minimum), so `go get <path>@<version>` always
     // rewrites it — there is no separate lock to move within an unchanged constraint. The
@@ -48,6 +56,7 @@ pub(super) async fn apply(
     // failure propagates, so the caller's `apply_resilient` can isolate the offending candidates and
     // apply the rest instead of holding every candidate. The caller restores the journal, so no
     // partial `go.mod`/`go.sum` is kept, and a failed `go get` writes neither file.
+    let get_outputs = mutation::get_outputs(journal);
     let mut isolation = Isolation::new(plan);
     loop {
         let targets: Vec<(String, String)> = isolation
@@ -55,7 +64,14 @@ pub(super) async fn apply(
             .iter()
             .map(|change| (change.package.name.clone(), change.to.as_str().to_string()))
             .collect();
-        match go.get_many(&project.root, &targets).await {
+        let resolved = state
+            .run_native(
+                &get_outputs,
+                go.get_many(&project.root, &targets),
+                Result::is_ok,
+            )
+            .await?;
+        match resolved {
             Ok(()) => break,
             // A `go` that was killed or ran in a broken environment may have printed a conflict, but
             // it proves nothing, so that failure propagates as the environment failure it is.
@@ -76,12 +92,19 @@ pub(super) async fn apply(
         if let Some(old_path) = mutation::old_import_path(change)
             && old_path != *target_path
         {
-            mutation::rewrite_imports(&project.root, &old_path, target_path, journal)?;
+            mutation::rewrite_imports(&old_path, target_path, state)?;
         }
     }
 
     // Re-tidy once after the joint resolve: prune/add indirects and sync `go.sum`.
-    go.mod_tidy(&project.root).await?;
+    // Tidy works on the module alone, so a `go.work` it changed is someone else's change.
+    state
+        .run_native(
+            &[Utf8Path::new("go.mod"), Utf8Path::new("go.sum")],
+            go.mod_tidy(&project.root),
+            Result::is_ok,
+        )
+        .await??;
 
     // The resolved `go.mod` requires after the joint resolve + tidy.
     let after = read_go_mod(go, project).await?;
@@ -690,6 +713,8 @@ mod tests {
     /// `example.com/tagged` directly, plus a scripted `go`.
     /// `go mod edit -json` prints the current state, `go get` changes nothing, and `go mod tidy`
     /// switches the state to `tidied`, a `go mod edit -json` document.
+    /// A `get.sh` or `tidy.sh` in the project runs at the end of `go get` or `go mod tidy`, so a
+    /// test can make either write files.
     #[cfg(unix)]
     struct ScriptedProject {
         #[expect(dead_code, reason = "dropping the guard deletes the project directory")]
@@ -718,8 +743,8 @@ mod tests {
                 #!/bin/sh
                 case "$1 $2" in
                   "mod edit") cat go.mod.json ;;
-                  "mod tidy") cp go.mod.tidied.json go.mod.json ;;
-                  get\ *) printf '%s\n' "${GOWORK-unset}" >> gowork.log ;;
+                  "mod tidy") cp go.mod.tidied.json go.mod.json; [ ! -f tidy.sh ] || . ./tidy.sh ;;
+                  get\ *) printf '%s\n' "${GOWORK-unset}" >> gowork.log; [ ! -f get.sh ] || . ./get.sh ;;
                   *) exit 1 ;;
                 esac
             "#},
@@ -762,7 +787,14 @@ mod tests {
         let plan = plan_moving("example.com/upgraded");
         let journal = mutation::mutation_journal(&scripted.project.root, &plan, None)?;
 
-        let result = apply(&scripted.go, &scripted.project, &plan, &journal).await;
+        let result = apply(
+            &scripted.go,
+            &scripted.project,
+            &plan,
+            &journal,
+            &mut journal.state_for(&journal)?,
+        )
+        .await;
 
         // The move refuses the resolve, naming the pin and both commits, so recovery holds the
         // candidate that moved it.
@@ -796,12 +828,103 @@ mod tests {
         let work = base.join("alias/go.work");
 
         let unbound = mutation::mutation_journal(&scripted.project.root, &plan, None)?;
-        apply(&scripted.go, &scripted.project, &plan, &unbound).await?;
+        apply(
+            &scripted.go,
+            &scripted.project,
+            &plan,
+            &unbound,
+            &mut unbound.state_for(&unbound)?,
+        )
+        .await?;
         let bound = mutation::mutation_journal(&scripted.project.root, &plan, Some(&work))?;
-        apply(&scripted.go, &scripted.project, &plan, &bound).await?;
+        apply(
+            &scripted.go,
+            &scripted.project,
+            &plan,
+            &bound,
+            &mut bound.state_for(&bound)?,
+        )
+        .await?;
 
         let log = std::fs::read_to_string(scripted.project.root.join("gowork.log"))?;
         assert_eq!(log.lines().collect::<Vec<_>>(), ["off", work.as_str()]);
+        Ok(())
+    }
+
+    /// What `go get` and `go mod tidy` write to `go.mod` and `go.sum` is the apply's own: the
+    /// state it hands back expects those bytes, so a rollback against it puts the preimage back.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn the_apply_owns_what_go_wrote_and_rolls_it_back() -> color_eyre::eyre::Result<()> {
+        let scripted = scripted_project(&tidied_go_mod(PINNED, "v1.0.0", "v0.21.2"))?;
+        let root = &scripted.project.root;
+        std::fs::write(root.join("get.sh"), "printf 'module got\\n' > go.mod\n")?;
+        std::fs::write(root.join("tidy.sh"), "printf 'tidied\\n' > go.sum\n")?;
+        let plan = plan_moving("example.com/upgraded");
+        let journal = mutation::mutation_journal(root, &plan, None)?;
+        let mut state = journal.state_for(&journal)?;
+
+        apply(&scripted.go, &scripted.project, &plan, &journal, &mut state).await?;
+
+        // The state expects exactly what each command wrote to its own outputs.
+        let expected = |path: &str| {
+            state
+                .file(Utf8Path::new(path))
+                .and_then(cooldown_core::ProjectMutationFile::contents)
+                .map(<[u8]>::to_vec)
+        };
+        assert_eq!(expected("go.mod"), Some(b"module got\n".to_vec()));
+        assert_eq!(expected("go.sum"), Some(b"tidied\n".to_vec()));
+
+        // A rollback takes both writes for cooldown's own and puts the preimage back.
+        journal.restore_if_unchanged(&state)?;
+        assert_eq!(
+            std::fs::read_to_string(root.join("go.mod"))?,
+            "module example.com/demo\n"
+        );
+        assert!(!root.join("go.sum").exists());
+        Ok(())
+    }
+
+    /// `go mod tidy` works on the module alone, so a leased `go.work` that changes while it runs
+    /// is someone else's edit: the apply stops with a conflict, and a rollback against the state
+    /// it hands back refuses to write over the edit.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_workspace_edit_during_tidy_is_never_taken_for_the_applys()
+    -> color_eyre::eyre::Result<()> {
+        let scripted = scripted_project(&tidied_go_mod(PINNED, "v1.0.0", "v0.21.2"))?;
+        let root = &scripted.project.root;
+        let directory = tempfile::tempdir()?;
+        let base = camino::Utf8PathBuf::from_path_buf(std::fs::canonicalize(directory.path())?)
+            .map_err(|path| color_eyre::eyre::eyre!("non-UTF-8 path {}", path.display()))?;
+        let work = base.join("go.work");
+        std::fs::write(&work, "go 1.24.0\n")?;
+        std::fs::write(root.join("get.sh"), "printf 'module got\\n' > go.mod\n")?;
+        std::fs::write(
+            root.join("tidy.sh"),
+            format!("printf '// edited elsewhere\\n' >> '{work}'\n"),
+        )?;
+        let plan = plan_moving("example.com/upgraded");
+        let journal = mutation::mutation_journal(root, &plan, Some(&work))?;
+        let mut state = journal.state_for(&journal)?;
+
+        let result = apply(&scripted.go, &scripted.project, &plan, &journal, &mut state).await;
+
+        std::assert_matches!(result, Err(CoreError::LockConflict(_)));
+        // The rollback refuses the whole write set, so both `go get`'s write and the edit stay.
+        std::assert_matches!(
+            journal.restore_if_unchanged(&state),
+            Err(CoreError::LockConflict(_))
+        );
+        assert_eq!(
+            std::fs::read_to_string(&work)?,
+            "go 1.24.0\n// edited elsewhere\n"
+        );
+        assert_eq!(
+            std::fs::read_to_string(root.join("go.mod"))?,
+            "module got\n"
+        );
         Ok(())
     }
 
@@ -814,7 +937,14 @@ mod tests {
         let plan = plan_moving("example.com/upgraded");
         let journal = mutation::mutation_journal(&scripted.project.root, &plan, None)?;
 
-        let report = apply(&scripted.go, &scripted.project, &plan, &journal).await?;
+        let report = apply(
+            &scripted.go,
+            &scripted.project,
+            &plan,
+            &journal,
+            &mut journal.state_for(&journal)?,
+        )
+        .await?;
 
         let names: Vec<&str> = report
             .applied
@@ -1143,7 +1273,14 @@ mod tests {
         ]);
         let journal = mutation::mutation_journal(&scripted.project.root, &plan, None)?;
 
-        let report = apply(&scripted.go, &scripted.project, &plan, &journal).await?;
+        let report = apply(
+            &scripted.go,
+            &scripted.project,
+            &plan,
+            &journal,
+            &mut journal.state_for(&journal)?,
+        )
+        .await?;
 
         // The retry requests everything but the held requirer.
         assert_eq!(
@@ -1211,7 +1348,14 @@ mod tests {
         ]);
         let journal = mutation::mutation_journal(&scripted.project.root, &plan, None)?;
 
-        let report = apply(&scripted.go, &scripted.project, &plan, &journal).await?;
+        let report = apply(
+            &scripted.go,
+            &scripted.project,
+            &plan,
+            &journal,
+            &mut journal.state_for(&journal)?,
+        )
+        .await?;
 
         assert_eq!(
             get_runs(&scripted)?,
@@ -1275,7 +1419,14 @@ mod tests {
         ]);
         let journal = mutation::mutation_journal(&scripted.project.root, &plan, None)?;
 
-        let report = apply(&scripted.go, &scripted.project, &plan, &journal).await?;
+        let report = apply(
+            &scripted.go,
+            &scripted.project,
+            &plan,
+            &journal,
+            &mut journal.state_for(&journal)?,
+        )
+        .await?;
 
         assert_eq!(
             get_runs(&scripted)?,
@@ -1325,7 +1476,14 @@ mod tests {
             let scripted = scripted_gets(&before, &before, failures)?;
             let journal = mutation::mutation_journal(&scripted.project.root, &plan, None)?;
 
-            let result = apply(&scripted.go, &scripted.project, &plan, &journal).await;
+            let result = apply(
+                &scripted.go,
+                &scripted.project,
+                &plan,
+                &journal,
+                &mut journal.state_for(&journal)?,
+            )
+            .await;
 
             assert!(
                 matches!(result, Err(CoreError::Tool { .. })),
@@ -1333,6 +1491,73 @@ mod tests {
             );
             assert_eq!(get_runs(&scripted)?.len(), runs, "{failures:?}");
         }
+        Ok(())
+    }
+
+    /// A cross-major move's import rewrite is cooldown's own write, so a rollback against the
+    /// state the apply hands back puts the old import back.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_cross_major_import_rewrite_is_the_applys_own() -> color_eyre::eyre::Result<()> {
+        const MAIN: &str = indoc::indoc! {r#"
+            package main
+
+            import _ "example.com/foo"
+        "#};
+        let moved = go_mod_json(&[direct("example.com/foo/v2", "v2.0.0")], &[]);
+        let scripted = scripted_gets(
+            &go_mod_json(&[direct("example.com/foo", "v1.3.0")], &[]),
+            &moved,
+            &[],
+        )?;
+        let root = &scripted.project.root;
+        std::fs::write(root.join("main.go"), MAIN)?;
+        let mut cross_major = forward("example.com/foo/v2", "v1.3.0", "v2.0.0", true);
+        cross_major.kind = UpdateKind::Major;
+        let plan = plan_of(vec![cross_major]);
+        let journal = mutation::mutation_journal(root, &plan, None)?;
+        let mut state = journal.state_for(&journal)?;
+
+        apply(&scripted.go, &scripted.project, &plan, &journal, &mut state).await?;
+
+        let rewritten = MAIN.replace("example.com/foo", "example.com/foo/v2");
+        assert_eq!(std::fs::read_to_string(root.join("main.go"))?, rewritten);
+        journal.restore_if_unchanged(&state)?;
+        assert_eq!(std::fs::read_to_string(root.join("main.go"))?, MAIN);
+        Ok(())
+    }
+
+    /// `go get` never writes Go sources, so a source someone edits while it runs stops the apply
+    /// before cooldown rewrites it, and a rollback refuses to write over the edit.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_source_edit_during_go_get_stops_the_apply() -> color_eyre::eyre::Result<()> {
+        const MAIN: &str = indoc::indoc! {r#"
+            package main
+
+            import _ "example.com/foo"
+        "#};
+        let scripted = scripted_project(&tidied_go_mod(PINNED, "v1.0.0", "v0.21.2"))?;
+        let root = &scripted.project.root;
+        std::fs::write(root.join("main.go"), MAIN)?;
+        std::fs::write(root.join("get.sh"), "printf '// edited\\n' >> main.go\n")?;
+        let mut cross_major = forward("example.com/foo/v2", "v1.3.0", "v2.0.0", true);
+        cross_major.kind = UpdateKind::Major;
+        let plan = plan_of(vec![cross_major]);
+        let journal = mutation::mutation_journal(root, &plan, None)?;
+        let mut state = journal.state_for(&journal)?;
+
+        let result = apply(&scripted.go, &scripted.project, &plan, &journal, &mut state).await;
+
+        std::assert_matches!(result, Err(CoreError::LockConflict(_)));
+        std::assert_matches!(
+            journal.restore_if_unchanged(&state),
+            Err(CoreError::LockConflict(_))
+        );
+        assert_eq!(
+            std::fs::read_to_string(root.join("main.go"))?,
+            format!("{MAIN}// edited\n")
+        );
         Ok(())
     }
 
@@ -1375,7 +1600,14 @@ mod tests {
         ]);
         let journal = mutation::mutation_journal(&scripted.project.root, &plan, None)?;
 
-        let report = apply(&scripted.go, &scripted.project, &plan, &journal).await?;
+        let report = apply(
+            &scripted.go,
+            &scripted.project,
+            &plan,
+            &journal,
+            &mut journal.state_for(&journal)?,
+        )
+        .await?;
 
         assert_eq!(
             std::fs::read_to_string(scripted.project.root.join("main.go"))?,
@@ -1428,7 +1660,14 @@ mod tests {
         ]);
         let journal = mutation::mutation_journal(&scripted.project.root, &plan, None)?;
 
-        let report = apply(&scripted.go, &scripted.project, &plan, &journal).await?;
+        let report = apply(
+            &scripted.go,
+            &scripted.project,
+            &plan,
+            &journal,
+            &mut journal.state_for(&journal)?,
+        )
+        .await?;
 
         assert_eq!(
             get_runs(&scripted)?,
@@ -1480,7 +1719,14 @@ mod tests {
         ]);
         let journal = mutation::mutation_journal(&scripted.project.root, &plan, None)?;
 
-        let result = apply(&scripted.go, &scripted.project, &plan, &journal).await;
+        let result = apply(
+            &scripted.go,
+            &scripted.project,
+            &plan,
+            &journal,
+            &mut journal.state_for(&journal)?,
+        )
+        .await;
 
         assert!(
             result

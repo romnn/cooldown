@@ -37,6 +37,14 @@ impl Uv {
         Self::default()
     }
 
+    /// A handle to exactly `bin`, so a hermetic test can drive a scripted fake without the
+    /// process-global `COOLDOWN_UV` override, which parallel tests cannot share.
+    /// Unix-gated with its only consumers, which need a shell to run the fake.
+    #[cfg(all(test, unix))]
+    pub(crate) fn with_program(bin: impl Into<String>) -> Self {
+        Uv { bin: bin.into() }
+    }
+
     /// Spawns `uv` with `args`, pinning the resolution cutoffs. `cutoffs` is a *required* argument —
     /// not a default — so no uv invocation can be added without consciously deciding its window. The
     /// single chokepoint every uv command flows through, so the type system guarantees cooldown's

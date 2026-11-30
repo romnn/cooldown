@@ -14,11 +14,11 @@ use cooldown_adapter_util::{
     verify_current_unknown,
 };
 use cooldown_core::{
-    ApplyReport, CandidateScope, Capabilities, DepScope, Dependency, FetchContext,
-    LockVerifyReport, NativePolicyLayer, PackageId, PackageRegistry, Plan, PreparedMutation,
-    Project, ProjectMarker, ProjectMutationJournal, RawRelease, Release, ReleaseFetcher,
-    ReleaseOrder, ReleaseQuality, Result, ToolId, ToolRead, ToolWrite, UpdateKind, VerifyReport,
-    Version,
+    ApplyAttempt, ApplyObserver, ApplyReport, CandidateScope, Capabilities, DepScope, Dependency,
+    FetchContext, LockVerifyReport, NativePolicyLayer, PackageId, PackageRegistry, Plan,
+    PreparedMutation, Project, ProjectMarker, ProjectMutationJournal, RawRelease, Release,
+    ReleaseFetcher, ReleaseOrder, ReleaseQuality, Result, ToolId, ToolRead, ToolWrite, UpdateKind,
+    VerifyReport, Version,
 };
 use cooldown_registry::SharedHttp;
 use cooldown_uv::PyPi;
@@ -280,6 +280,32 @@ impl ToolWrite for CondaTool {
 
     async fn apply(&self, mutation: &PreparedMutation) -> Result<ApplyReport> {
         let (project, plan, _) = mutation.parts_for(self)?;
+        self.install(project, plan).await
+    }
+
+    async fn apply_with_observer(
+        &self,
+        mutation: &PreparedMutation,
+        _observer: &dyn ApplyObserver,
+    ) -> Result<ApplyAttempt> {
+        let (project, plan, journal) = mutation.parts_for(self)?;
+        let report = self.install(project, plan).await;
+        // `conda install` writes the active prefix, never the project, so the apply hands back the
+        // prepared state unchanged: a lock someone else changed meanwhile is never taken for
+        // cooldown's own, and a rollback refuses to overwrite it.
+        mutation.finished_attempt(report, &journal.state_for(journal)?)
+    }
+
+    async fn build(&self, project: &Project) -> Result<VerifyReport> {
+        self.driver
+            .verify(&project.root, &["list".to_owned()], "build succeeded")
+            .await
+    }
+}
+
+impl CondaTool {
+    /// Installs each change of `plan` into the active prefix with `conda install`.
+    async fn install(&self, project: &Project, plan: &Plan) -> Result<ApplyReport> {
         let mut report = ApplyReport::default();
         for change in &plan.changes {
             let args = [
@@ -294,17 +320,85 @@ impl ToolWrite for CondaTool {
         }
         Ok(report)
     }
-
-    async fn build(&self, project: &Project) -> Result<VerifyReport> {
-        self.driver
-            .verify(&project.root, &["list".to_owned()], "build succeeded")
-            .await
-    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `conda install` writes the active prefix, never the project, so a lock someone edits while
+    /// it runs is never taken for the apply's own, and a rollback against the state the apply
+    /// hands back keeps the edit.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_lock_edit_during_conda_install_is_never_taken_for_the_applys() -> Result<()> {
+        use cooldown_core::CoreError;
+        use std::os::unix::fs::PermissionsExt as _;
+
+        /// An observer that ignores every notification.
+        struct Silent;
+        impl cooldown_core::ApplyObserver for Silent {}
+
+        let dir = tempfile::tempdir()?;
+        let root = Utf8Path::from_path(dir.path())
+            .ok_or_else(|| CoreError::PathEncoding("non-UTF-8 temporary directory".into()))?;
+        std::fs::write(root.join(LOCKFILE), "starting\n")?;
+        let script = root.join("conda-fake");
+        std::fs::write(
+            &script,
+            indoc::formatdoc! {r#"
+                #!/bin/sh
+                [ "$1" = install ] || exit 1
+                printf 'edited elsewhere\n' > {LOCKFILE}
+            "#},
+        )?;
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755))?;
+        let cache = tempfile::tempdir()?;
+        let http = SharedHttp::new(cache.path(), cooldown_registry::HttpOptions::default())?;
+        let tool = CondaTool {
+            driver: Driver::from_program(script.as_str()),
+            ..CondaTool::from_http(http)
+        };
+        let project = Project::detected(root.to_owned(), CONDA_ID, root.join(LOCKFILE));
+        let plan = Plan {
+            changes: vec![cooldown_core::Change {
+                package: PackageId::new(CONDA_ID, "numpy", Some(CONDA.to_string())),
+                from: Version::new("1.26.0"),
+                to: Version::new("1.26.4"),
+                kind: UpdateKind::Patch,
+                downgrade: false,
+                direct: true,
+                members: Vec::new(),
+            }],
+            ..Plan::default()
+        };
+        let mutation = PreparedMutation::prepare(&tool, &project, &plan).await?;
+
+        let attempt = tool.apply_with_observer(&mutation, &Silent).await?;
+
+        let cooldown_core::ApplyAttemptOutcome::Finished { report, postimage } =
+            attempt.into_outcome_for(&mutation)?
+        else {
+            return Err(CoreError::System("expected a finished attempt".into()));
+        };
+        assert_eq!(report?.applied.len(), 1);
+        // The state still expects the prepared lock, so the rollback refuses the edited one.
+        assert_eq!(
+            postimage
+                .file(Utf8Path::new(LOCKFILE))
+                .and_then(cooldown_core::ProjectMutationFile::contents),
+            Some(&b"starting\n"[..])
+        );
+        std::assert_matches!(
+            mutation.journal().restore_if_unchanged(&postimage),
+            Err(CoreError::LockConflict(_))
+        );
+        assert_eq!(
+            std::fs::read_to_string(root.join(LOCKFILE))?,
+            "edited elsewhere\n"
+        );
+        Ok(())
+    }
 
     /// conda's apply installs into the active prefix, so it takes the environment turn.
     #[test]

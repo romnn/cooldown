@@ -8,10 +8,7 @@
 //! `toml_edit`, preserving its name, extras, environment marker, and the array's own formatting.
 
 use crate::native;
-use camino::Utf8Path;
-use cooldown_core::CoreError;
-use cooldown_toml_util::{parse_document, write_document};
-use toml_edit::{Array, DocumentMut, Formatted, Item, TableLike, Value};
+use toml_edit::{Array, DocumentMut, Formatted, Item, TableLike, TomlError, Value};
 
 /// Widen a PEP 621 *dependency* requirement on `crate_name` so it admits `target`, across every
 /// dependency array (`[project.dependencies]`, `[project.optional-dependencies]`, and PEP 735
@@ -19,18 +16,18 @@ use toml_edit::{Array, DocumentMut, Formatted, Item, TableLike, Value};
 /// backend is an independent surface raised by [`widen_build_requirement`], so a runtime-dependency
 /// upgrade never silently bumps a same-named build-backend floor as a side effect.
 ///
-/// Returns whether the manifest was modified. `false` means the dependency was declared with no
-/// version specifier (a bare name or path/URL source) or is not declared in this manifest — there
-/// was nothing to widen, so a lock-only move is the only available action.
+/// Returns the rewritten `manifest` text, or `None` when nothing changed: the dependency was
+/// declared with no version specifier (a bare name or path/URL source) or is not declared in this
+/// manifest — there was nothing to widen, so a lock-only move is the only available action.
 ///
 /// # Errors
 ///
-/// Returns a [`CoreError`] if the manifest exists but cannot be read, parsed, or written back.
+/// Returns the parse error when `manifest` is not valid TOML.
 pub fn widen_dependency_constraint(
-    manifest: &Utf8Path,
+    manifest: &str,
     crate_name: &str,
     target: &str,
-) -> Result<bool, CoreError> {
+) -> Result<Option<String>, TomlError> {
     widen_in(manifest, crate_name, target, rewrite_dependency_sections)
 }
 
@@ -39,35 +36,31 @@ pub fn widen_dependency_constraint(
 /// floor here is the only way to adopt a newer build backend (mirroring Dependabot). Touches only the
 /// build-system table, never PEP 621 dependency arrays.
 ///
+/// Returns the rewritten `manifest` text, or `None` when the floor already admits `target` or
+/// carries no rewritable specifier.
+///
 /// # Errors
 ///
-/// Returns a [`CoreError`] if the manifest exists but cannot be read, parsed, or written back.
+/// Returns the parse error when `manifest` is not valid TOML.
 pub fn widen_build_requirement(
-    manifest: &Utf8Path,
+    manifest: &str,
     crate_name: &str,
     target: &str,
-) -> Result<bool, CoreError> {
+) -> Result<Option<String>, TomlError> {
     widen_in(manifest, crate_name, target, rewrite_build_requires)
 }
 
-/// Parse the manifest, apply `rewrite` (a section-scoped requirement rewriter), and write it back
-/// only when something changed.
+/// Parse the manifest, apply `rewrite` (a section-scoped requirement rewriter), and return the
+/// rewritten text only when something changed.
 fn widen_in(
-    manifest: &Utf8Path,
+    manifest: &str,
     crate_name: &str,
     target: &str,
     rewrite: impl Fn(&mut DocumentMut, &str, &str) -> bool,
-) -> Result<bool, CoreError> {
-    let Some(mut doc) = parse_document(manifest)? else {
-        return Ok(false);
-    };
+) -> Result<Option<String>, TomlError> {
+    let mut doc = manifest.parse::<DocumentMut>()?;
     let normalized = native::normalize_name(crate_name);
-    if rewrite(&mut doc, &normalized, target) {
-        write_document(manifest, &doc)?;
-        Ok(true)
-    } else {
-        Ok(false)
-    }
+    Ok(rewrite(&mut doc, &normalized, target).then(|| doc.to_string()))
 }
 
 fn rewrite_dependency_sections(doc: &mut DocumentMut, name: &str, target: &str) -> bool {
@@ -201,26 +194,6 @@ fn bump_specifier(specifier: &str, target: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use camino::Utf8PathBuf;
-
-    /// A `pyproject.toml` written into its own temporary directory.
-    struct TempManifest {
-        /// Owns the temporary directory; dropping it deletes the manifest from disk.
-        directory: tempfile::TempDir,
-        /// The path of the `pyproject.toml` inside the temporary directory.
-        manifest: Utf8PathBuf,
-    }
-
-    fn write_manifest(contents: &str) -> TempManifest {
-        let directory = tempfile::tempdir().expect("tempdir");
-        let manifest =
-            Utf8PathBuf::from_path_buf(directory.path().join("pyproject.toml")).expect("utf8 path");
-        std::fs::write(&manifest, contents).expect("write");
-        TempManifest {
-            directory,
-            manifest,
-        }
-    }
 
     #[test]
     fn bump_requirement_preserves_name_extras_and_marker() {
@@ -262,16 +235,11 @@ mod tests {
 
     #[test]
     fn rewrites_across_all_pep621_sections_preserving_layout() {
-        let TempManifest {
-            directory: _directory,
-            manifest,
-        } = write_manifest(
-            "[project]\ndependencies = [\n  # keep me\n  \"httpx>=0.27\",\n  \"protobuf==6.0\",\n]\n\n[project.optional-dependencies]\ngrpc = [\"httpx>=0.27\"]\n\n[dependency-groups]\ndev = [\"ruff>=0.1\", \"httpx>=0.27\"]\n",
-        );
+        let manifest = "[project]\ndependencies = [\n  # keep me\n  \"httpx>=0.27\",\n  \"protobuf==6.0\",\n]\n\n[project.optional-dependencies]\ngrpc = [\"httpx>=0.27\"]\n\n[dependency-groups]\ndev = [\"ruff>=0.1\", \"httpx>=0.27\"]\n";
 
-        let changed = widen_dependency_constraint(&manifest, "httpx", "0.30.0").expect("widen");
-        assert!(changed);
-        let after = std::fs::read_to_string(&manifest).expect("read");
+        let after = widen_dependency_constraint(manifest, "httpx", "0.30.0")
+            .expect("widen")
+            .expect("changed");
         assert_eq!(
             after.matches("httpx>=0.30.0").count(),
             3,
@@ -287,16 +255,11 @@ mod tests {
 
     #[test]
     fn rewrites_build_system_requires_floor() {
-        let TempManifest {
-            directory: _directory,
-            manifest,
-        } = write_manifest(
-            "[project]\ndependencies = [\"httpx>=0.27\"]\n\n[build-system]\nrequires = [\"hatchling>=1.28.0\"]\nbuild-backend = \"hatchling.build\"\n",
-        );
+        let manifest = "[project]\ndependencies = [\"httpx>=0.27\"]\n\n[build-system]\nrequires = [\"hatchling>=1.28.0\"]\nbuild-backend = \"hatchling.build\"\n";
 
-        let changed = widen_build_requirement(&manifest, "hatchling", "1.30.1").expect("widen");
-        assert!(changed);
-        let after = std::fs::read_to_string(&manifest).expect("read");
+        let after = widen_build_requirement(manifest, "hatchling", "1.30.1")
+            .expect("widen")
+            .expect("changed");
         assert!(
             after.contains("hatchling>=1.30.1"),
             "build-backend floor raised: {after}"
@@ -308,7 +271,9 @@ mod tests {
 
         // A second widen to the same target is a no-op: the floor already admits it.
         assert!(
-            !widen_build_requirement(&manifest, "hatchling", "1.30.1").expect("idempotent widen"),
+            widen_build_requirement(&after, "hatchling", "1.30.1")
+                .expect("idempotent widen")
+                .is_none(),
             "an already-current floor reports no change"
         );
     }
@@ -319,12 +284,9 @@ mod tests {
         // floor. Widening one surface must never touch the other — they are independent constraints.
         let manifest_text = "[project]\ndependencies = [\"setuptools>=60\"]\n\n[build-system]\nrequires = [\"setuptools>=70\"]\nbuild-backend = \"setuptools.build_meta\"\n";
 
-        let TempManifest {
-            directory: _directory,
-            manifest,
-        } = write_manifest(manifest_text);
-        widen_dependency_constraint(&manifest, "setuptools", "75.0").expect("widen dep");
-        let after = std::fs::read_to_string(&manifest).expect("read");
+        let after = widen_dependency_constraint(manifest_text, "setuptools", "75.0")
+            .expect("widen dep")
+            .expect("changed");
         assert!(
             after.contains("setuptools>=75.0"),
             "runtime floor raised: {after}"
@@ -334,12 +296,9 @@ mod tests {
             "build-backend floor untouched by a dependency widen: {after}"
         );
 
-        let TempManifest {
-            directory: _directory,
-            manifest,
-        } = write_manifest(manifest_text);
-        widen_build_requirement(&manifest, "setuptools", "75.0").expect("widen build");
-        let after = std::fs::read_to_string(&manifest).expect("read");
+        let after = widen_build_requirement(manifest_text, "setuptools", "75.0")
+            .expect("widen build")
+            .expect("changed");
         assert!(
             after.contains("setuptools>=75.0"),
             "build floor raised: {after}"
@@ -352,13 +311,18 @@ mod tests {
 
     #[test]
     fn unconstrained_or_absent_dependency_reports_no_change() {
-        let TempManifest {
-            directory: _directory,
-            manifest,
-        } = write_manifest("[project]\ndependencies = [\"proto-shared\", \"httpx>=0.27\"]\n");
+        let manifest = "[project]\ndependencies = [\"proto-shared\", \"httpx>=0.27\"]\n";
         // A bare workspace dep has no specifier to widen.
-        assert!(!widen_dependency_constraint(&manifest, "proto-shared", "1.0.0").expect("widen"));
+        assert!(
+            widen_dependency_constraint(manifest, "proto-shared", "1.0.0")
+                .expect("widen")
+                .is_none()
+        );
         // A dependency declared nowhere here.
-        assert!(!widen_dependency_constraint(&manifest, "tokio", "1.0.0").expect("widen"));
+        assert!(
+            widen_dependency_constraint(manifest, "tokio", "1.0.0")
+                .expect("widen")
+                .is_none()
+        );
     }
 }
