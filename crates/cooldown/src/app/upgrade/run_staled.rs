@@ -240,11 +240,12 @@ pub(super) fn refresh_gate(mode: PlanMode) -> Option<PlanMode> {
 /// A net move keeps the attribution of the latest pass row that lands its package on the same
 /// version, such as its members and security provenance, and is otherwise a collateral row.
 ///
-/// A pass row no net move lands stays when the lock before the refresh held its `from` and the
-/// final lock holds its `to`: the pairing sees no move when a declaration moves onto a version the
-/// lock already held for another dependent, such as a direct `syn` 1 moving to the `syn` 2 a
-/// transitive already locked.
-/// Every other pass row names a version one of the two locks never held, and is dropped.
+/// A direct pass row no net move lands stays when the lock before the refresh held its `from` and
+/// the final lock holds its `to`: the pairing sees no move when a declaration moves onto a version
+/// the lock already held for another dependent, such as a direct `syn` 1 moving to the `syn` 2 a
+/// transitive already locked, and no later pass can drop a binding the manifest declares.
+/// A transitive row stays out, since a later pass may have dropped its binding while another
+/// dependent keeps the version; every other pass row is dropped.
 fn net_move_rows(
     project: &str,
     tool: ToolId,
@@ -278,7 +279,8 @@ fn net_move_rows(
     let kept: Vec<UpgradeItem> = pass_moves
         .iter()
         .filter(|row| {
-            !moved.iter().any(|change| lands(row, change))
+            row.direct
+                && !moved.iter().any(|change| lands(row, change))
                 && before.contains(&pin(row, &row.from))
                 && after.contains(&pin(row, &row.to))
         })
@@ -991,5 +993,24 @@ mod tests {
             .map(|item| format!("{} {} → {}", item.name, item.from, item.to))
             .collect();
         assert_eq!(shown, ["syn 1.0.109 → 2.0.100"]);
+    }
+
+    /// A transitive pass row no net move lands is dropped even when both locks hold its versions:
+    /// a later pass may have dropped its binding while another dependent keeps the version.
+    #[test]
+    fn a_transitive_move_whose_binding_a_later_pass_dropped_gets_no_row() {
+        let foo = UpgradeItem {
+            direct: false,
+            ..pass_row("foo", "1.3.0", "1.2.0", true)
+        };
+        let moves = LockMoves {
+            moved: Vec::new(),
+            before: pins(&[("foo", "1.3.0"), ("foo", "1.2.0")]),
+            after: pins(&[("foo", "1.2.0")]),
+        };
+
+        let net = net_move_rows("fuzz", CARGO, |_, _| None, moves, vec![foo]);
+
+        assert!(net.is_empty(), "{net:?}");
     }
 }
