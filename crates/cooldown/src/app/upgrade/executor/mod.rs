@@ -37,11 +37,11 @@ use crate::app::{
 };
 use cooldown_core::{
     ApplyReport, BaselineViolation, CeilingReason, Change, DepScope, Dependency, Diagnostic,
-    DiagnosticKind, FixVerdict, JudgedPin, LockReporting, LockStatus, LockedVersion, MemberRef,
-    NativeAdmissionQuery, NativeAssessment, NativeGateQuery, NativeGateRefusal, PackageId, Plan,
-    ProjectMutationJournal, ProjectMutationState, Release, ResolveContext, SkipReason, Skipped,
-    Status, TargetFallback, UpdateKind, Version, check_pin_advised, evaluate_advised,
-    evaluate_ceiling_hold_advised, evaluate_fix_advised, exceeds_max_major,
+    DiagnosticKind, EdgePolicy, FixVerdict, JudgedPin, LockReporting, LockStatus, LockedVersion,
+    MemberRef, NativeAdmissionQuery, NativeAssessment, NativeGateQuery, NativeGateRefusal,
+    PackageId, Plan, ProjectMutationJournal, ProjectMutationState, Release, ResolveContext,
+    SkipReason, Skipped, Status, TargetFallback, UpdateKind, Version, check_pin_advised,
+    evaluate_advised, evaluate_ceiling_hold_advised, evaluate_fix_advised, exceeds_max_major,
 };
 use std::collections::{HashMap, HashSet};
 use std::ops::ControlFlow;
@@ -920,8 +920,10 @@ impl<'a, 'b> ProjectUpgradeExecutor<'a, 'b> {
     ///
     /// A project an earlier step of the run already mutated measures from the lock before that
     /// step instead, with the earlier audit as committed evidence, once the pass's own first step
-    /// is known to have found the lock the earlier steps left ([`EdgeBaseline::continued_by`]),
-    /// and before the enforcement writes anything.
+    /// is known to have found the lock the earlier steps left ([`EdgeBaseline::continued_by`]).
+    /// A pass that found another lock, such as one the user edited after the pass read its
+    /// snapshot, has nothing that describes the lock it would change, so it writes nothing,
+    /// reports no edge row, and leaves a corrective policy incomplete.
     /// The enforcement's writes are checked against a state the pass owns, so it holds whatever
     /// the enforcement wrote whether the enforcement succeeds or fails.
     /// The audit is recorded with the lock it measured from and the lock it left, so the report
@@ -946,14 +948,26 @@ impl<'a, 'b> ProjectUpgradeExecutor<'a, 'b> {
             }
         };
         self.observe_lock(mutation.journal());
-        let (before, mut committed) = match self
-            .ctx
-            .edge_baseline
-            .take()
-            .and_then(|baseline| baseline.continued_by(self.lock.as_ref(), &snapshot))
-        {
-            Some(baseline) => (baseline.before, baseline.committed),
+        let (before, mut committed) = match self.ctx.edge_baseline.take() {
             None => (snapshot, Vec::new()),
+            Some(baseline) => {
+                let Some(baseline) = baseline.continued_by(self.lock.as_ref(), &snapshot) else {
+                    self.acc.strict_incomplete |= matches!(
+                        self.ctx.pctx.edge_policy,
+                        EdgePolicy::Preserve | EdgePolicy::Canonicalize
+                    );
+                    self.acc.warnings.push(
+                        Diagnostic::new(
+                            DiagnosticKind::LockConflict,
+                            "the edge bindings were left as found, since the lock changed between two of cooldown's steps, so no edge row reports them",
+                        )
+                        .with_tool(self.ctx.tool_name())
+                        .with_project(self.project_label.clone()),
+                    );
+                    return ControlFlow::Continue(());
+                };
+                (baseline.before, baseline.committed)
+            }
         };
         committed.append(&mut self.committed_edge_rebinds);
         let mut owned = match mutation.journal().state_for(mutation.journal()) {
@@ -977,6 +991,7 @@ impl<'a, 'b> ProjectUpgradeExecutor<'a, 'b> {
         self.retain_lock(&owned);
         match normalized {
             Ok(report) => {
+                self.acc.strict_incomplete |= report.incomplete;
                 for warning in report.warnings {
                     self.acc.warnings.push(
                         warning
@@ -2308,8 +2323,8 @@ impl<'a, 'b> ProjectUpgradeExecutor<'a, 'b> {
     fn merge_batch_outcome(&mut self, mut outcome: BatchOutcome) -> MutationFlow {
         let restore_conflict = outcome.has_restore_conflict();
         self.lock_refreshed_by_apply |= outcome.lock_refreshed;
-        if let Some(verified) = outcome.verified.take()
-            && outcome.is_committed()
+        if let BatchOutcome::Committed { state, .. } = &mut outcome
+            && let Some(verified) = state.verified.take()
             && let Some(lock) = &mut self.lock
         {
             lock.verified.push(*verified);
@@ -3511,7 +3526,8 @@ impl<'a, 'b> ProjectUpgradeExecutor<'a, 'b> {
         let verified = self
             .verify_batch_graph(&mut outcome, &changes, &report, state, &expected)
             .await;
-        let Some(committed) = verified.filter(|_| !self.record_interruption(&mut outcome)) else {
+        let Some(mut committed) = verified.filter(|_| !self.record_interruption(&mut outcome))
+        else {
             self.restore_journal_into_outcome(journal, &expected, &mut outcome);
             return outcome;
         };
@@ -3536,7 +3552,7 @@ impl<'a, 'b> ProjectUpgradeExecutor<'a, 'b> {
         self.capture_reintroduction_evidence(&changes, &report)
             .await;
         self.retain_lock(&expected);
-        outcome.verified = self
+        committed.verified = self
             .verify_batch(journal, &expected, &changes, &report.applied)
             .map(Box::new);
         self.commit_batch_report(&mut outcome, &changes, report, committed, notes);
@@ -3865,6 +3881,7 @@ impl<'a, 'b> ProjectUpgradeExecutor<'a, 'b> {
                 admitted_crossings: admitted,
                 reconcile_needed,
                 native_edit,
+                verified: None,
             }),
         }
     }

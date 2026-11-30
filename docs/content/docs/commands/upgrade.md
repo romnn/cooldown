@@ -313,20 +313,23 @@ edge moved. A `restored` row shows the binding the lock kept in both From and To
 names the binding the re-resolve had chosen (`kept 0.11.0 for prost-derive 0.14.6 (crates.io); the
 re-resolve had rebound it to 0.14.0`); in JSON its `from` stays that transient binding. A row names
 each source by its label, such as `crates.io` or `git:example.com/repo`, never the full URL, whose
-path can carry a private registry's credential. Observation excludes a dependent whose own lock identity changed, an unpaired entry
+path can carry a private registry's credential; two sources that share a label, such as two indexes
+on one host, each add a short digest, as in `registry:packages.example.com~1a2b3c4d`. Observation excludes a dependent whose own lock identity changed, an unpaired entry
 that appeared or vanished, renamed entries of one dependent whose moves could pair in more than one
 way, and an endpoint that did not coexist in both snapshots; those are package-set changes rather
 than attributable binding-only moves. Under `preserve` or `canonicalize`, renamed entries that moved
-among versions the lock keeps in a way that pairs more than one way are `unaddressable`, since the
-policy cannot verify them. The report is audited from the
+among versions the lock keeps in a way that pairs more than one way still get no row, since no row
+could say which entry moved where; a warning says the policy cannot verify them, and the run is
+incomplete under `--strict`. The report is audited from the
 run-start and final locks, so a temporary held attempt
 that a later batch resolves does not fail `--strict`, and a correction later overwritten does not
 remain `applied`. Across passes and reruns, each later pass that starts from the lock the
 previous step left audits from the lock before the run's first write, a refresh of a lock another
 project staled included, with the earlier audit's corrections as evidence, so `preserve` restores a
 binding to the one you had before the run and a rebind a later pass undid is dropped. A pass that
-finds the lock changed since, such as by your own edit between two passes, audits from the lock it
-found instead, so `preserve` never writes the earlier binding over that edit. Only the last audit is reported, and only while it describes
+finds the lock changed since, such as by your own edit between two passes, leaves its edge bindings
+as it found them: it writes nothing over that edit and reports no edge row, a warning says why, and
+a corrective policy is incomplete under `--strict`. Only the last audit is reported, and only while it describes
 the lock the run leaves: a lock written after it, such as by a build, gets no edge rows and a
 warning, and a corrective policy is then incomplete under `--strict`. Corrections are applied as targeted lock edits and re-verified with
 `cargo metadata --locked`. A concrete correction rejected by the orphan guard or verification is

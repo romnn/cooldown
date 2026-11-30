@@ -969,7 +969,20 @@ fn upgrade_reports_only_moves_the_lock_proves() {
         .iter()
         .filter(|(requirement, from)| held_after.get(*requirement).is_some_and(|to| to != *from))
         .collect();
-    assert!(!held_before.is_empty(), "the lock's snapshots are read");
+    // The parser reads requirements both locks hold, such as these, before any is found unmoved.
+    for (holder, name, version) in [
+        ("chalk@4.1.2", "ansi-styles", "4.3.0"),
+        ("debug@4.3.6", "ms", "2.1.2"),
+    ] {
+        let requirement = (holder.to_owned(), name.to_owned());
+        for held in [&held_before, &held_after] {
+            assert_eq!(
+                held.get(&requirement).map(String::as_str),
+                Some(version),
+                "{holder} requires {name}"
+            );
+        }
+    }
     assert_eq!(surviving_moves, []);
     assert_eq!(report.applied_names(), declared_moves);
     assert_eq!(report.warnings_of_kind("unpaired_move").len(), 1);

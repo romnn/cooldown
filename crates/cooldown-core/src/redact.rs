@@ -1,5 +1,7 @@
 //! Redaction helpers for user-visible package-manager source identities.
 
+use std::collections::{BTreeMap, BTreeSet};
+
 const REDACTED: &str = "REDACTED";
 
 /// Removes credentials and non-provenance query or fragment values from embedded URLs.
@@ -12,20 +14,6 @@ const REDACTED: &str = "REDACTED";
 /// Query values survive only for the Git provenance keys `branch`, `tag`, and `rev`.
 #[must_use]
 pub fn url_secrets(value: &str) -> String {
-    rewrite_urls(value, redact_url)
-}
-
-/// Replaces every URL embedded in `value`, scheme prefix included, with its [`source_label`].
-///
-/// Unlike [`url_secrets`], it drops each URL's path, which a private registry index can use to
-/// carry a credential, so free text naming lock sources is fit to report.
-#[must_use]
-pub fn source_labels(value: &str) -> String {
-    rewrite_urls(value, source_label)
-}
-
-/// `value` with each embedded `scheme://` URL replaced by `rewrite` of it.
-fn rewrite_urls(value: &str, rewrite: impl Fn(&str) -> String) -> String {
     let mut remaining = value;
     let mut redacted = String::with_capacity(value.len());
     while let Some(start) = remaining.find("://") {
@@ -61,7 +49,7 @@ fn rewrite_urls(value: &str, rewrite: impl Fn(&str) -> String) -> String {
             break;
         };
         redacted.push_str(remaining.get(..url_start).unwrap_or_default());
-        redacted.push_str(&rewrite(url));
+        redacted.push_str(&redact_url(url));
         remaining = url_tail.get(url_end..).unwrap_or_default();
     }
     redacted.push_str(remaining);
@@ -116,6 +104,39 @@ pub fn source_label(source: &str) -> String {
     } else {
         format!("{kind}:{location}")
     }
+}
+
+/// The [`source_label`] of each of `sources`, where two different sources share a label followed
+/// by a short digest of each, so they stay apart in a report without spelling either.
+///
+/// The digest covers the source with its URL secrets removed ([`url_secrets`]), cut to eight hex
+/// digits, too few to recover a path from.
+#[must_use]
+pub fn distinct_source_labels<'a>(
+    sources: impl IntoIterator<Item = &'a str>,
+) -> BTreeMap<&'a str, String> {
+    let labels: BTreeMap<&str, String> = sources
+        .into_iter()
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .map(|source| (source, source_label(source)))
+        .collect();
+    let mut sharing: BTreeMap<&str, usize> = BTreeMap::new();
+    for label in labels.values() {
+        *sharing.entry(label.as_str()).or_default() += 1;
+    }
+    labels
+        .iter()
+        .map(|(source, label)| {
+            let label = if sharing.get(label.as_str()).is_some_and(|count| *count > 1) {
+                let digest = crate::fs::hex_sha256(url_secrets(source).as_bytes());
+                format!("{label}~{}", digest.get(..8).unwrap_or_default())
+            } else {
+                label.clone()
+            };
+            (*source, label)
+        })
+        .collect()
 }
 
 fn redact_url(url: &str) -> String {
@@ -324,7 +345,7 @@ fn embedded_scheme_start(url: &str) -> Option<usize> {
 
 #[cfg(test)]
 mod tests {
-    use super::{source_label, source_labels, url_secrets};
+    use super::{distinct_source_labels, source_label, url_secrets};
 
     #[test]
     fn redacts_credentials_queries_and_fragments_without_losing_git_provenance() {
@@ -475,15 +496,31 @@ mod tests {
         assert_eq!(source_label("proxy.example"), "proxy.example");
     }
 
+    /// Two indexes on one host share a label, so each gets a digest that tells them apart and
+    /// spells neither path; a label no other source shares stays bare.
     #[test]
-    fn labels_every_source_embedded_in_text() {
-        assert_eq!(
-            source_labels(concat!(
-                r#"moved "1.0.0 (registry+https://github.com/rust-lang/crates.io-index)" → "#,
-                r#""1.0.0 (sparse+https://packages.example.com/bearer-secret/index/)""#
-            )),
-            r#"moved "1.0.0 (crates.io)" → "1.0.0 (sparse:packages.example.com)""#
-        );
+    fn labels_two_sources_on_one_host_apart() {
+        let team_a = "registry+https://packages.example.com/team-a/TOKEN/index";
+        let team_b = "registry+https://packages.example.com/team-b/TOKEN/index";
+        let crates_io = "registry+https://github.com/rust-lang/crates.io-index";
+
+        let labels = distinct_source_labels([team_a, team_b, crates_io, team_a]);
+
+        assert_eq!(labels.len(), 3);
+        assert_eq!(labels.get(crates_io).map(String::as_str), Some("crates.io"));
+        let (a, b) = (labels.get(team_a), labels.get(team_b));
+        assert_ne!(a, b);
+        for label in [a, b] {
+            let label = label.map(String::as_str).unwrap_or_default();
+            assert!(
+                label.starts_with("registry:packages.example.com~"),
+                "{label}"
+            );
+            assert!(
+                !label.contains("team") && !label.contains("TOKEN"),
+                "{label}"
+            );
+        }
     }
 
     /// An npm-style `@scope` path segment is not a credential separator: the strip stays confined

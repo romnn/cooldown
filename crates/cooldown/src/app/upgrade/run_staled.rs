@@ -576,12 +576,9 @@ impl Workspace {
             }
             let tracked_ref = &tracked;
             // Each rerun carries its project's whole lock evidence on from where the run left it.
-            let (earlier, others) = std::mem::take(&mut acc.locks)
-                .into_iter()
-                .partition(|lock| staled.iter().any(|project| lock.is_of(project.pctx)));
-            acc.locks = others;
-            let earlier: std::sync::Mutex<Vec<ProjectLock>> = std::sync::Mutex::new(earlier);
-            let earlier = &earlier;
+            // The lanes start on one task, and each takes its evidence before its pass awaits.
+            let locks = std::cell::RefCell::new(&mut acc.locks);
+            let locks = &locks;
             let passes = self
                 .lanes_over(
                     staled.iter().map(|project| project.pctx),
@@ -589,10 +586,11 @@ impl Workspace {
                     LaneAccess::for_mutation(opts),
                 )
                 .run(|pctx| {
-                    let earlier = earlier.lock().ok().and_then(|mut locks| {
-                        let index = locks.iter().position(|lock| lock.is_of(pctx))?;
-                        Some(locks.swap_remove(index))
-                    });
+                    let earlier = {
+                        let mut locks = locks.borrow_mut();
+                        let index = locks.iter().position(|lock| lock.is_of(pctx));
+                        index.map(|index| locks.swap_remove(index))
+                    };
                     async move {
                         ProjectPass {
                             pctx,

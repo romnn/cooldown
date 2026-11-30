@@ -2,8 +2,8 @@
 
 use super::isolate::{CommittedRewrites, apply_rewrites};
 use super::{
-    BindingChange, EdgeRewrite, LockEdgeView, RequirementIndex, UnforcedChange, binding_changes,
-    guard_rewrites, multiset_difference, unforced_changes,
+    BindingChange, EdgeRewrite, LockEdgeView, RequirementIndex, binding_changes, guard_rewrites,
+    unforced_changes,
 };
 use crate::CARGO_ID;
 use crate::cargocmd::{CRATES_IO_SOURCE, ResolvedGraph};
@@ -318,7 +318,7 @@ fn residual_outcomes(
     covered: &BTreeSet<(super::LockPackageId, String)>,
     requirements: Option<&RequirementIndex<'_>>,
 ) -> Vec<BindingOutcome> {
-    let mut outcomes: Vec<BindingOutcome> = binding_changes(before, after)
+    binding_changes(before, after)
         .into_iter()
         .filter_map(|change| {
             let key = (change.dependent.clone(), change.dependency.clone());
@@ -331,64 +331,21 @@ fn residual_outcomes(
                 None => BindingOutcome::ObservedAllowed(change),
             })
         })
-        .collect();
-    // A corrective policy cannot verify a binding whose entries moved in a way the lock cannot
-    // pair, so it stays incomplete; observation alone claims no rebind for it.
-    if policy != EdgePolicy::None {
-        outcomes.extend(
-            unforced_changes(before, after)
-                .into_iter()
-                .filter(|change| {
-                    !covered.contains(&(change.dependent.clone(), change.dependency.clone()))
-                })
-                .filter_map(|change| unpaired_rebind(change, before, after)),
-        );
-    }
-    outcomes
+        .collect()
 }
 
-/// The unaddressable outcome of `change` when it moved bindings only among blocks both locks
-/// hold; otherwise its versions themselves moved, which is no binding change.
-///
-/// The row names the first block an entry left and the first an entry arrived at, and its reason
-/// names every one, since the lock cannot say which entry moved where.
-fn unpaired_rebind(
-    change: UnforcedChange,
+/// Whether a corrective `policy` cannot verify every binding from `before` to `after`: a
+/// dependent's entries of one crate moved among blocks both locks keep in a way the lock cannot
+/// pair, so no row may say which entry moved where.
+pub(crate) fn has_unverifiable_change(
+    policy: EdgePolicy,
     before: &LockEdgeView,
     after: &LockEdgeView,
-) -> Option<BindingOutcome> {
-    if !change.coexists(before, after) {
-        return None;
-    }
-    let vacated: Vec<super::LockPackageId> = multiset_difference(&change.before, &change.after)
-        .into_iter()
-        .collect::<Option<_>>()?;
-    let adopted: Vec<super::LockPackageId> = multiset_difference(&change.after, &change.before)
-        .into_iter()
-        .collect::<Option<_>>()?;
-    let versions = |targets: &[super::LockPackageId]| {
-        targets
+) -> bool {
+    policy != EdgePolicy::None
+        && unforced_changes(before, after)
             .iter()
-            .map(|target| target.version.as_str())
-            .collect::<Vec<_>>()
-            .join(", ")
-    };
-    let reason = format!(
-        "the dependent's {} entries moved from {} to {} in a way the lock cannot pair, so the edge policy cannot address them",
-        change.dependency,
-        versions(&vacated),
-        versions(&adopted)
-    );
-    Some(BindingOutcome::Unaddressable {
-        change: BindingChange {
-            dependent: change.dependent,
-            dependency: change.dependency,
-            before: vacated.into_iter().next()?,
-            after: adopted.into_iter().next()?,
-            detail: None,
-        },
-        reason,
-    })
+            .any(|change| change.coexists(before, after))
 }
 
 fn corrective_limitation(
@@ -717,10 +674,10 @@ mod tests {
     }
 
     /// Renamed entries `1.0.0`, `2.0.0` becoming `2.0.0`, `3.0.0`, all three blocks coexisting,
-    /// moved in a way the lock cannot pair: a corrective policy cannot verify the binding, so the
-    /// audit reports it unaddressable and `--strict` fails, while observation claims nothing.
+    /// moved either `1 → 2` beside `2 → 3` or `1 → 3` beside an unmoved `2`: no row names a pair,
+    /// and a corrective policy cannot verify the binding, while observation claims nothing.
     #[test]
-    fn a_corrective_policy_reports_an_unpairable_entry_move_as_unaddressable() {
+    fn an_unpairable_entry_move_is_no_row_and_unverifiable_under_a_corrective_policy() {
         let lock = |app: &str| {
             indoc::formatdoc! {r#"
                 version = 4
@@ -768,13 +725,18 @@ mod tests {
             )
         };
 
-        std::assert_matches!(outcomes(EdgePolicy::Preserve).as_slice(),
-            [BindingOutcome::Unaddressable { change, reason }]
-                if change.dependent == path_key("app", "0.1.0")
-                    && change.before.version == "1.0.0"
-                    && change.after.version == "3.0.0"
-                    && reason.contains("moved from 1.0.0 to 3.0.0"));
-        assert!(outcomes(EdgePolicy::None).is_empty());
+        let unverifiable = |policy| has_unverifiable_change(policy, &view(&before), &view(&after));
+
+        for policy in [
+            EdgePolicy::Preserve,
+            EdgePolicy::Canonicalize,
+            EdgePolicy::None,
+        ] {
+            assert!(outcomes(policy).is_empty(), "{policy:?}");
+        }
+        assert!(unverifiable(EdgePolicy::Preserve));
+        assert!(unverifiable(EdgePolicy::Canonicalize));
+        assert!(!unverifiable(EdgePolicy::None));
     }
 
     #[test]

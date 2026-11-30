@@ -911,7 +911,8 @@ pub struct EdgeRebind {
     pub to: Version,
     /// What the policy did (or observed) about the rebind.
     pub action: EdgeBindingAction,
-    /// Source-transition or policy-limitation context.
+    /// Source-transition or policy-limitation context, reported as it is, so it names a source
+    /// only by its label ([`redact::source_label`](crate::redact::source_label)).
     /// Required for [`Held`](EdgeBindingAction::Held) and
     /// [`Unaddressable`](EdgeBindingAction::Unaddressable); observed source moves may also carry it.
     pub detail: Option<String>,
@@ -1320,13 +1321,17 @@ pub struct ApplyReport {
     pub independent_holds: Vec<Change>,
 }
 
-/// The authoritative final edge audit plus non-fatal durability warnings.
+/// The authoritative final edge audit plus non-fatal warnings.
 #[derive(Debug, Clone, Default)]
 pub struct EdgeNormalizationReport {
     /// Final lock-edge outcomes after reconciling run-level observation and batch provenance.
     pub rebinds: Vec<EdgeRebind>,
-    /// Warnings raised after a verified correction crossed its visible commit point.
+    /// Warnings about the audit, such as one raised after a verified correction crossed its
+    /// visible commit point, or one saying why the audit is incomplete.
     pub warnings: Vec<Diagnostic>,
+    /// Whether a corrective policy could not verify a binding no row reports, which makes the run
+    /// incomplete under `--strict`.
+    pub incomplete: bool,
 }
 
 /// Whether to gate only environment-relevant artifacts or every recorded artifact (`--all-artifacts`).

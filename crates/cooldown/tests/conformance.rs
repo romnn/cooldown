@@ -985,9 +985,21 @@ impl ToolWrite for FakeEco {
             rebinds.retain(|earlier| !same_edge(earlier, rebind));
             rebinds.push(rebind.clone());
         }
+        // An `unverifiable-edges` marker makes the audit incomplete, as a corrective policy that
+        // cannot verify a binding no row reports does.
+        let incomplete = project.root.join("unverifiable-edges").exists();
         Ok(cooldown_core::EdgeNormalizationReport {
             rebinds,
-            warnings: Vec::new(),
+            warnings: incomplete
+                .then(|| {
+                    Diagnostic::new(
+                        DiagnosticKind::LockConflict,
+                        "the audit could not verify a binding",
+                    )
+                })
+                .into_iter()
+                .collect(),
+            incomplete,
         })
     }
 }
@@ -3135,59 +3147,80 @@ async fn upgrade_surfaces_adapter_edge_rebinds_as_rows_beside_the_version_counts
 }
 
 /// An edge row spells each source by its label, since a URL's path can carry a private
-/// registry's credential, whether the source names the dependent, the registry, or appears in the
-/// row's detail.
+/// registry's credential; two dependents from two indexes on one host share a label, so each
+/// gets its own digest, and their otherwise equal rows stay apart.
 #[tokio::test]
 async fn edge_report_labels_sources_at_the_app_boundary() -> eyre::Result<()> {
     let TmpRoot { guard: _g, root } = tmp_root();
-    let mut rebind = diesel_rebind(
-        Some(
-            "git+https://token@example.com/diesel?branch=next&access_token=hidden#abcdef"
-                .to_string(),
-        ),
-        EdgeBindingAction::Rebound,
-    );
-    rebind.dependency.registry =
-        Some("sparse+https://packages.example.com/bearer-secret/index/".into());
-    rebind.detail = Some(
-        r#"the binding target changed: "v0.8.2 (registry+https://packages.example.com/path-secret/index)" → "v1.24.0 (git+https://another-secret@example.com/uuid?token=hidden#abcdef)""#
-            .to_string(),
-    );
-    let out = workspace(edge_reporting_fake(root, vec![rebind]), Baseline::default())
-        .upgrade(&opts())
-        .await;
-    let row = out
+    let rebind = |team: &str| {
+        let mut rebind = diesel_rebind(
+            Some(format!(
+                "registry+https://packages.example.com/{team}/TOKEN/index"
+            )),
+            EdgeBindingAction::Rebound,
+        );
+        rebind.dependency.registry =
+            Some("sparse+https://packages.example.com/bearer-secret/index/".into());
+        rebind
+    };
+    let fake = edge_reporting_fake(root, vec![rebind("team-a"), rebind("team-b")]);
+
+    let out = workspace(fake, Baseline::default()).upgrade(&opts()).await;
+
+    let rows: Vec<String> = out
         .items
         .iter()
-        .find(|item| item.name == "uuid")
-        .ok_or_else(|| eyre::eyre!("missing edge report row"))?;
-    let edge = row
-        .edge
-        .as_ref()
-        .ok_or_else(|| eyre::eyre!("missing edge report detail"))?;
-
-    assert_eq!(
-        edge.dependent_source.as_deref(),
-        Some("git:example.com/diesel")
-    );
-    assert_eq!(row.registry.as_deref(), Some("sparse:packages.example.com"));
-    assert_eq!(
-        edge.detail.as_deref(),
-        Some(
-            r#"the binding target changed: "v0.8.2 (registry:packages.example.com)" → "v1.24.0 (git:example.com/uuid)""#
-        )
-    );
-    let json = serde_json::to_string(row)?;
-    for secret in [
-        "token",
-        "hidden",
-        "bearer-secret",
-        "path-secret",
-        "another-secret",
-    ] {
-        assert!(!json.contains(secret), "{secret} leaked into {json}");
+        .filter(|item| item.name == "uuid")
+        .map(serde_json::to_string)
+        .collect::<Result<_, _>>()?;
+    let [team_a, team_b] = rows.as_slice() else {
+        eyre::bail!("two edge rows expected: {rows:?}");
+    };
+    assert_ne!(team_a, team_b);
+    for row in [team_a, team_b] {
+        assert!(
+            row.contains(r#""registry":"sparse:packages.example.com""#),
+            "{row}"
+        );
+        assert!(
+            row.contains(r#""dependentSource":"registry:packages.example.com~"#),
+            "{row}"
+        );
+        for secret in ["team-", "TOKEN", "bearer-secret", "/index"] {
+            assert!(!row.contains(secret), "{secret} leaked into {row}");
+        }
     }
     Ok(())
+}
+
+/// An audit whose corrective policy could not verify a binding no row reports leaves the run
+/// incomplete under `--strict`, with the audit's warning and no edge row.
+#[tokio::test]
+async fn an_unverifiable_edge_audit_fails_strict_without_a_row() {
+    let TmpRoot { guard: _g, root } = tmp_root();
+    std::fs::write(root.join("unverifiable-edges"), b"").unwrap();
+    let fake = edge_reporting_fake(root, Vec::new());
+
+    let out = workspace(fake, Baseline::default())
+        .upgrade(&RunOpts {
+            strict: true,
+            ..opts()
+        })
+        .await;
+
+    assert!(
+        out.items.iter().all(|item| item.edge.is_none()),
+        "{:?}",
+        out.items
+    );
+    assert!(
+        out.warnings
+            .iter()
+            .any(|warning| warning.message == "the audit could not verify a binding"),
+        "{:?}",
+        out.warnings
+    );
+    assert_eq!(out.exit, Exit::Policy);
 }
 
 #[tokio::test]

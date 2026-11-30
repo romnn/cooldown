@@ -5802,9 +5802,26 @@ impl ToolWrite for CargoTool {
         .await?;
         let final_view = edges::LockEdgeView::from_lock(&read_lock(project)?);
         edges::enforce::reconcile_committed_outcomes(&final_view, &mut result.rebinds, committed);
+        let incomplete = before_lock.as_ref().is_some_and(|before_lock| {
+            edges::enforce::has_unverifiable_change(
+                policy,
+                &edges::LockEdgeView::from_lock(before_lock),
+                &final_view,
+            )
+        });
+        let warnings = incomplete
+            .then(|| {
+                Diagnostic::new(
+                    DiagnosticKind::LockConflict,
+                    "a dependent's renamed entries of one crate in Cargo.lock moved in a way the lock cannot pair, so the edge policy cannot verify them and no edge row reports them",
+                )
+            })
+            .into_iter()
+            .collect();
         Ok(EdgeNormalizationReport {
             rebinds: result.rebinds,
-            warnings: Vec::new(),
+            warnings,
+            incomplete,
         })
     }
 }

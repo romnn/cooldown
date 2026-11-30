@@ -17,11 +17,6 @@ pub(super) struct BatchReport {
     pub(super) errors: Vec<Diagnostic>,
     pub(super) strict_incomplete: bool,
     pub(super) lock_refreshed: bool,
-    /// What a committed batch of a writer that cannot pair its lock verified, kept with the
-    /// outcome until the run accepts the batch.
-    ///
-    /// Boxed for the same reason as `attestation`.
-    pub(super) verified: Option<Box<VerifiedBatch>>,
     /// What the writer's apply attested about its skipped changes, when an apply ran.
     ///
     /// Boxed because most outcomes travel without one through enums sized by their largest
@@ -87,6 +82,12 @@ pub(super) struct CommittedBatch {
     ///
     /// [`NativeAssessment::edit`]: cooldown_core::NativeAssessment::edit
     pub(super) native_edit: Option<NativeEdit>,
+    /// What the batch verified of a lock its writer cannot pair, which a restored batch drops
+    /// with the rest of this state.
+    ///
+    /// Boxed because a batch holds this state by value across its awaits, and the trial futures
+    /// must fit a small thread stack.
+    pub(super) verified: Option<Box<VerifiedBatch>>,
 }
 
 impl Default for BatchOutcome {
@@ -126,11 +127,8 @@ impl BatchOutcome {
         }
     }
 
-    /// Marks the batch restored, which discards what it verified about the lock it no longer
-    /// changes.
     pub(super) fn mark_restored(&mut self) {
-        let mut report = self.take_report();
-        report.verified = None;
+        let report = self.take_report();
         *self = BatchOutcome::Restored(report);
     }
 

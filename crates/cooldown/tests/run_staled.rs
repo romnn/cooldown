@@ -454,6 +454,44 @@ impl ToolWrite for StalingFake {
         LockReporting::Paired { lock: LOCK }
     }
 
+    /// A project whose root holds an `edges` marker has edge bindings, its lock standing for
+    /// them; an `edit-after-snapshot` marker has the user edit the lock once, right after the
+    /// snapshot is read.
+    async fn lock_edge_snapshot(
+        &self,
+        project: &Project,
+    ) -> cooldown_core::Result<Option<Vec<u8>>> {
+        if !project.root.join("edges").exists() {
+            return Ok(None);
+        }
+        let snapshot = std::fs::read(project.root.join(LOCK))?;
+        if std::fs::remove_file(project.root.join("edit-after-snapshot")).is_ok() {
+            write_pins(
+                &project.root,
+                &[Pin {
+                    name: "foo",
+                    version: "1.2.0",
+                }],
+            )?;
+        }
+        Ok(Some(snapshot))
+    }
+
+    /// Puts back the lock the normalization measures from, as `preserve` restores bindings.
+    async fn normalize_lock_edges(
+        &self,
+        _mutation: &cooldown_core::PreparedMutation,
+        owned: &mut ProjectMutationState,
+        _policy: cooldown_core::EdgePolicy,
+        before: Option<&[u8]>,
+        _committed: &[cooldown_core::EdgeRebind],
+    ) -> cooldown_core::Result<cooldown_core::EdgeNormalizationReport> {
+        if let Some(before) = before {
+            owned.write_owned(Utf8Path::new(LOCK), before)?;
+        }
+        Ok(cooldown_core::EdgeNormalizationReport::default())
+    }
+
     fn compare_lock(
         &self,
         _project: &Project,
@@ -659,6 +697,45 @@ fn refreshed_fuzz_repo(script: LockScript) -> eyre::Result<Repo> {
         },
         script,
     )
+}
+
+/// A user edit to a refreshed lock after its pass read the edge snapshot leaves the pass without a
+/// lock that describes what it would change, so the edge policy writes nothing over the edit,
+/// says so, and leaves `--strict` incomplete.
+#[tokio::test]
+async fn an_edit_after_the_snapshot_survives_the_edge_policy() -> eyre::Result<()> {
+    let repo = refreshed_fuzz_repo(LockScript::default())?;
+    let fuzz = repo.root.join("zz-fuzz");
+    std::fs::write(fuzz.join("edges"), "")?;
+    std::fs::write(fuzz.join("edit-after-snapshot"), "")?;
+
+    let out = repo
+        .ws
+        .upgrade(&RunOpts {
+            strict: true,
+            ..RunOpts::default()
+        })
+        .await;
+
+    assert_eq!(refreshes(&repo)?, std::slice::from_ref(&fuzz));
+    assert!(!fuzz.join("edit-after-snapshot").exists(), "the edit ran");
+    assert_eq!(
+        lock_of(&fuzz)?.get("foo").map(String::as_str),
+        Some("1.2.0")
+    );
+    let skipped: Vec<Option<&str>> = out
+        .warnings
+        .iter()
+        .filter(|warning| {
+            warning
+                .message
+                .starts_with("the edge bindings were left as found")
+        })
+        .map(|warning| warning.project.as_deref())
+        .collect();
+    assert_eq!(skipped, [Some("zz-fuzz")], "{:?}", out.warnings);
+    assert_eq!(out.exit, Exit::Policy);
+    Ok(())
 }
 
 /// A package a refresh adds at a too-fresh version gets no row, neither for the gate maturing it

@@ -38,7 +38,7 @@ use cooldown_core::{
     PackageId, ProjectMutationFile, ToolId, ToolRead, ToolWrite, UpdateKind, Version,
 };
 use std::collections::hash_map::Entry;
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 /// The contents of a lock, `None` for an absent one.
 type LockBytes = Option<Vec<u8>>;
@@ -830,10 +830,17 @@ fn edge_rows(
 ) -> Option<Vec<UpgradeItem>> {
     let (first, last) = trail.lock_ends(report.lock)?;
     (*first == audit.from && *last == audit.to).then(|| {
+        // Each field spells its sources apart from the other's, which may name one registry in
+        // another form, such as `crates.io` beside its index URL.
+        let labels = |field: fn(&EdgeRebind) -> Option<&str>| {
+            cooldown_core::redact::distinct_source_labels(audit.rebinds.iter().filter_map(field))
+        };
+        let registries = labels(|rebind| rebind.dependency.registry.as_deref());
+        let dependents = labels(|rebind| rebind.dependent_source.as_deref());
         audit
             .rebinds
             .iter()
-            .map(|rebind| edge_item(rebind, report.pctx, reader))
+            .map(|rebind| edge_item(rebind, &registries, &dependents, report.pctx, reader))
             .collect()
     })
 }
@@ -842,9 +849,23 @@ fn edge_rows(
 /// dependency whose binding moved, From/To carry the binding versions, and the `edge` block names
 /// the dependent and the policy outcome.
 /// Version summary counts exclude edge rows explicitly.
-/// The row of `rebind`, its sources spelled as labels: a URL's path, which the full identity the
-/// audit keeps carries, can hold a private registry's credential.
-fn edge_item(rebind: &EdgeRebind, pctx: &ProjectCtx, reader: &dyn ToolRead) -> UpgradeItem {
+///
+/// The row spells its registry and its dependent's source by their entries in `registries` and
+/// `dependents`: a URL's path, which the full identity the audit keeps carries, can hold a private
+/// registry's credential.
+fn edge_item(
+    rebind: &EdgeRebind,
+    registries: &BTreeMap<&str, String>,
+    dependents: &BTreeMap<&str, String>,
+    pctx: &ProjectCtx,
+    reader: &dyn ToolRead,
+) -> UpgradeItem {
+    let label = |labels: &BTreeMap<&str, String>, source: &Option<String>| {
+        source
+            .as_deref()
+            .and_then(|source| labels.get(source))
+            .cloned()
+    };
     UpgradeItem {
         name: rebind.dependency.name.clone(),
         tool: pctx.tool.as_str().to_string(),
@@ -852,11 +873,7 @@ fn edge_item(rebind: &EdgeRebind, pctx: &ProjectCtx, reader: &dyn ToolRead) -> U
         direct: false,
         downgrade: false,
         members: Vec::new(),
-        registry: rebind
-            .dependency
-            .registry
-            .as_deref()
-            .map(cooldown_core::redact::source_label),
+        registry: label(registries, &rebind.dependency.registry),
         from: rebind.from.to_string(),
         to: rebind.to.to_string(),
         // Informational: the kind of the binding jump, when classifiable.
@@ -869,15 +886,9 @@ fn edge_item(rebind: &EdgeRebind, pctx: &ProjectCtx, reader: &dyn ToolRead) -> U
         edge: Some(UpgradeEdgeInfo {
             dependent: rebind.dependent.clone(),
             dependent_version: rebind.dependent_version.to_string(),
-            dependent_source: rebind
-                .dependent_source
-                .as_deref()
-                .map(cooldown_core::redact::source_label),
+            dependent_source: label(dependents, &rebind.dependent_source),
             action: rebind.action,
-            detail: rebind
-                .detail
-                .as_deref()
-                .map(cooldown_core::redact::source_labels),
+            detail: rebind.detail.clone(),
         }),
         security: None,
     }
@@ -891,8 +902,7 @@ fn edge_item(rebind: &EdgeRebind, pctx: &ProjectCtx, reader: &dyn ToolRead) -> U
 /// Once two committed batches changed the lock, none keeps its rows, whatever the ends show: the
 /// run reports no applied row there, only the warning.
 /// A build that put the first lock back leaves neither.
-/// Only the two ends decide, so a lock that cannot be read when the run ends keeps no row and
-/// counts as changed.
+/// A lock that cannot be read when the run ends keeps no row and counts as changed.
 /// A row raising a manifest-only floor stands on the manifest alone.
 fn report_unpaired(
     pctx: &ProjectCtx,
@@ -906,11 +916,14 @@ fn report_unpaired(
         .iter()
         .filter(|batch| batch.from != batch.to)
         .count();
+    let run_digests = ends
+        .as_ref()
+        .map(|(first, last)| (digest(first.as_deref()), digest(last.as_deref())));
     let spans = |batch: &VerifiedBatch| {
         lock_batches < 2
-            && ends.as_ref().is_some_and(|(first, last)| {
-                digest(first.as_deref()) == batch.from && digest(last.as_deref()) == batch.to
-            })
+            && run_digests
+                .as_ref()
+                .is_some_and(|(first, last)| *first == batch.from && *last == batch.to)
     };
     acc.items.retain(|item| {
         !of_project(item, pctx.tool, pctx.rel_path.as_str()) || !is_applied_version_row(item)
