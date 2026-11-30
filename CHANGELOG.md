@@ -18,6 +18,10 @@
   as before, and every Cargo command counts its change to `Cargo.lock` as Cargo's even when it
   fails. npm's lock-only relock no longer runs the project's lifecycle scripts
   (`--ignore-scripts`).
+- **Yarn Classic's `check`, `upgrade` and `fix` now see workspace members whose manifest is a
+  `yarn.json`.** Yarn Classic reads one where a member has no `package.json`, and cooldown's copy
+  of the project left it out, so `check` could misjudge the lock and a landing resolved without
+  that member.
 - **`upgrade` reports a lock another project staled from the versions it held.** A package that
   refreshing the lock added no longer reads as downgraded and gets no row, and one the refresh
   moved gets one row from its old version.

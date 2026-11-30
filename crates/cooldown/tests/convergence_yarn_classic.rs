@@ -38,7 +38,7 @@ mod support;
 use std::collections::{BTreeMap, BTreeSet};
 
 use color_eyre::eyre;
-use indoc::formatdoc;
+use indoc::{formatdoc, indoc};
 use serde_json::Value;
 use support::{CapturedOutput, ChangeVersions, Envelope, Fixture, project_files};
 
@@ -569,6 +569,47 @@ fn check_leaves_a_lock_a_yarn_path_redirects_unknown() -> eyre::Result<()> {
         BTreeSet::from(["lock_unknown".to_owned()]),
         "{check:#?}"
     );
+    Ok(())
+}
+
+/// Yarn Classic reads a member's `yarn.json` where it has no `package.json`, so the copy `check`
+/// resolves in holds it, and the lock Yarn wrote with that member's `chalk` is current.
+#[test]
+fn check_proves_a_lock_with_a_yarn_json_member_current() -> eyre::Result<()> {
+    skip_if_missing!(YARN_CLASSIC, Ok(()));
+    let root = formatdoc! {r#"
+        {{
+          "name": "classic",
+          "version": "1.0.0",
+          "private": true,
+          "packageManager": "yarn@{YARN}",
+          "workspaces": ["packages/*"]
+        }}
+    "#};
+    let member = indoc! {r#"
+        {
+          "name": "member",
+          "version": "1.0.0",
+          "dependencies": { "chalk": "^4.0.0" }
+        }
+    "#};
+    let fixture = locked(&[
+        ("package.json", &root),
+        ("packages/member/yarn.json", member),
+    ])?;
+    // Yarn locked the member's declaration, so a copy without the member would read it stale.
+    assert!(
+        lock_entries(&fixture.read_bytes("yarn.lock")).contains_key("chalk@^4.0.0"),
+        "{}",
+        String::from_utf8_lossy(&fixture.read_bytes("yarn.lock"))
+    );
+
+    let check = cooldown(&fixture, &["check", "--freeze", FREEZE])?;
+
+    if unknown_off_linux(&check) {
+        return Ok(());
+    }
+    assert_eq!(check.error_kinds(), BTreeSet::new(), "{check:#?}");
     Ok(())
 }
 

@@ -120,8 +120,8 @@ fn assert_mentions(reason: &str, expected: &str) {
     assert!(reason.contains(expected), "{reason:?} lacks {expected:?}");
 }
 
-/// Every manifest outside the directories Yarn's glob ignores is copied, wherever it sits, and
-/// nothing inside them is: a superset of the workspaces, whatever the patterns say.
+/// Every manifest outside the directories the walk skips is copied, wherever it sits, and
+/// nothing inside them is: a superset of the workspaces Yarn's glob finds outside them.
 #[test]
 fn every_manifest_outside_ignored_directories_is_copied() -> eyre::Result<()> {
     let world = new_world()?;
@@ -457,6 +457,59 @@ fn a_workspace_pattern_that_may_leave_the_project_declines() -> eyre::Result<()>
         write(&root.join(path), manifest)?;
         assert_mentions(&world.declined(&root)?, "declares the workspace pattern");
     }
+    Ok(())
+}
+
+/// Yarn Classic reads a `yarn.json` as a manifest where no `package.json` is, so the copy holds a
+/// member's and follows the ranges of a local package's, while Yarn Berry reads none.
+#[test]
+fn a_classic_lock_copies_every_yarn_json() -> eyre::Result<()> {
+    let world = new_world()?;
+    let root = world.top.join("project");
+    write(
+        &root.join("package.json"),
+        r#"{"name":"root","private":true,"workspaces":["packages/*"]}"#,
+    )?;
+    write(&root.join("yarn.lock"), "# yarn lockfile v1\n")?;
+    write(
+        &root.join("packages/j/yarn.json"),
+        r#"{"name":"j","version":"1.0.0","dependencies":{"sibling":"file:../../../sibling"}}"#,
+    )?;
+    // The `file:` folder lies outside the project, where the walk never looks, so only following
+    // the member's range reaches its `yarn.json`, and only following that one reaches the archive.
+    write(
+        &world.top.join("sibling/yarn.json"),
+        r#"{"name":"sibling","dependencies":{"deep":"file:../deep.tgz"}}"#,
+    )?;
+    write(&world.top.join("deep.tgz"), "tgz")?;
+
+    let plan = world.ready(&root)?;
+
+    // The member's manifest is copied, and the local package's is screened and followed.
+    assert!(
+        staged(&plan).contains("packages/j/yarn.json"),
+        "{:?}",
+        staged(&plan)
+    );
+    let sibling = world.top.join("sibling/yarn.json");
+    assert!(matches!(
+        plan.entries.get(sibling.strip_prefix(&plan.boundary)?),
+        Some(Entry::Screened { .. })
+    ));
+    let deep = world.top.join("deep.tgz");
+    assert!(
+        plan.entries
+            .contains_key(deep.strip_prefix(&plan.boundary)?),
+        "{:?}",
+        plan.entries.keys()
+    );
+
+    // Yarn Berry never reads a `yarn.json`, so its copy leaves one out.
+    let world = new_world()?;
+    let root = world.project("project")?;
+    write(&root.join("packages/a/yarn.json"), r#"{"name":"pkg-a"}"#)?;
+    let berry = staged(&world.ready(&root)?);
+    assert!(!berry.contains("packages/a/yarn.json"), "{berry:?}");
     Ok(())
 }
 
