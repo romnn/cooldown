@@ -93,9 +93,12 @@ pub fn prune(
         let Ok(stored) = serde_json::from_slice::<StoredEntry>(&bytes) else {
             continue;
         };
-        let owned = match &stored.key_sha256 {
-            Some(fingerprint) => fingerprint == name,
-            None => legacy_entry_path(cache_dir, &stored.url) == path,
+        // The name's format decides the proof: a SHA-256 name is owned when the entry records it
+        // as its fingerprint, and an earlier version's 64-bit name when the URL hashes to it.
+        let owned = if name.len() == 64 {
+            stored.key_sha256.as_deref() == Some(name)
+        } else {
+            legacy_entry_path(cache_dir, &stored.url) == path
         };
         if !owned {
             continue;
@@ -184,16 +187,6 @@ struct StoredEntry {
     entry: CacheEntry,
 }
 
-impl StoredEntry {
-    /// Whether this entry was cached for `key`, whose SHA-256 is `fingerprint`.
-    fn is_for(&self, key: &str, fingerprint: &str) -> bool {
-        match &self.key_sha256 {
-            Some(stored) => stored == fingerprint,
-            None => self.url == key,
-        }
-    }
-}
-
 /// One cache file as [`write_entry`] writes it, borrowing the response it stores.
 #[derive(serde::Serialize)]
 struct StoredEntryRef<'a> {
@@ -232,14 +225,18 @@ fn read_stored(path: &Path) -> Option<StoredEntry> {
 pub fn read_entry(cache_dir: &Path, key: &str) -> Option<CacheEntry> {
     let fingerprint = hex_sha256(key.as_bytes());
     let current = entry_path(cache_dir, &fingerprint);
-    let (path, stored) = if let Some(stored) = read_stored(&current) {
-        (current, stored)
+    // The file's name decides the proof: a file named for the key's SHA-256 must record it, and
+    // only an earlier version's file, named for a 64-bit hash, is proven by the URL it records.
+    let (path, stored, owned) = if let Some(stored) = read_stored(&current) {
+        let owned = stored.key_sha256.as_deref() == Some(fingerprint.as_str());
+        (current, stored, owned)
     } else {
         let legacy = legacy_entry_path(cache_dir, key);
         let stored = read_stored(&legacy)?;
-        (legacy, stored)
+        let owned = stored.url == key;
+        (legacy, stored, owned)
     };
-    if stored.is_for(key, &fingerprint) {
+    if owned {
         Some(stored.entry)
     } else {
         // Neither key is named, since either can carry a registry credential.
@@ -428,11 +425,20 @@ mod tests {
         entry_path(cache, &hex_sha256(key.as_bytes()))
     }
 
-    /// Writes `entry` to `path` as an earlier version wrote it, recording `url` and no fingerprint.
-    fn write_legacy(path: &Path, url: &str, entry: &CacheEntry) -> Result<(), CoreError> {
+    /// Writes `entry` to `path` recording `url` and the fingerprint `key_sha256`, which an
+    /// earlier version's entry lacks.
+    fn write_raw(
+        path: &Path,
+        url: &str,
+        key_sha256: Option<&str>,
+        entry: &CacheEntry,
+    ) -> Result<(), CoreError> {
         let mut legacy = serde_json::to_value(entry).map_err(std::io::Error::other)?;
         if let Some(fields) = legacy.as_object_mut() {
             fields.insert("url".into(), url.into());
+            if let Some(key_sha256) = key_sha256 {
+                fields.insert("key_sha256".into(), key_sha256.into());
+            }
         }
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent)?;
@@ -451,7 +457,7 @@ mod tests {
         let credentialed = "https://user:token@example.invalid/package";
         write_entry(cache, credentialed, &entry)?;
         let legacy = legacy_entry_path(cache, plain);
-        write_legacy(&legacy, plain, &entry)?;
+        write_raw(&legacy, plain, None, &entry)?;
         let trust = cache.join("publish-times.json");
         std::fs::write(&trust, "trust evidence")?;
         let unrelated = cache.join("http").join("unknown.json");
@@ -459,9 +465,16 @@ mod tests {
         // Cache-shaped files whose name is not the one their content proves: an earlier entry
         // whose URL hashes to another name, and an entry whose fingerprint is another key's.
         let misnamed_legacy = cache.join("http").join("0123456789abcdef.json");
-        write_legacy(&misnamed_legacy, plain, &entry)?;
+        write_raw(&misnamed_legacy, plain, None, &entry)?;
         let misnamed = path_for(cache, "https://example.invalid/elsewhere");
         std::fs::copy(path_for(cache, plain), &misnamed)?;
+        // Files whose content claims the other naming's proof: an entry with no fingerprint
+        // under its key's SHA-256 name, and one under a 64-bit name that records that name as
+        // its fingerprint.
+        let unproven = "https://example.invalid/unproven";
+        write_raw(&path_for(cache, unproven), unproven, None, &entry)?;
+        let short_fingerprint = cache.join("http").join("fedcba9876543210.json");
+        write_raw(&short_fingerprint, plain, Some("fedcba9876543210"), &entry)?;
 
         let cutoff = std::time::SystemTime::now() + std::time::Duration::from_secs(60);
         let client = protect_from_prune(cache);
@@ -484,6 +497,8 @@ mod tests {
         assert!(unrelated.exists());
         assert!(misnamed_legacy.exists());
         assert!(misnamed.exists());
+        assert!(path_for(cache, unproven).exists());
+        assert!(short_fingerprint.exists());
         Ok(())
     }
 
@@ -494,7 +509,12 @@ mod tests {
         let directory = tempfile::tempdir()?;
         let cache = directory.path();
         let key = "https://user:legacy-secret@proxy.example/mod/@v/list";
-        write_legacy(&legacy_entry_path(cache, key), key, &response("legacy"))?;
+        write_raw(
+            &legacy_entry_path(cache, key),
+            key,
+            None,
+            &response("legacy"),
+        )?;
         let read = read_entry(cache, key).map(|entry| entry.body);
         assert_eq!(read.as_deref(), Some("legacy"));
 
@@ -522,10 +542,26 @@ mod tests {
         std::fs::copy(path_for(cache, first), path_for(cache, second))?;
         assert!(read_entry(cache, second).is_none());
 
+        // A file without a fingerprint under a key's SHA-256 name proves nothing, even when the
+        // URL it records is that key, as a credentialed response restored there would.
+        let anonymous = "https://proxy.example/mod/@v/list";
+        write_raw(
+            &path_for(cache, anonymous),
+            anonymous,
+            None,
+            &response("first"),
+        )?;
+        assert!(read_entry(cache, anonymous).is_none());
+
         // An earlier version's entry is checked against the key it records.
         let directory = tempfile::tempdir()?;
         let cache = directory.path();
-        write_legacy(&legacy_entry_path(cache, second), first, &response("first"))?;
+        write_raw(
+            &legacy_entry_path(cache, second),
+            first,
+            None,
+            &response("first"),
+        )?;
         assert!(read_entry(cache, second).is_none());
         Ok(())
     }
@@ -595,9 +631,10 @@ mod tests {
     fn cache_read_rejects_mismatched_url_provenance() {
         let dir = tempfile::tempdir().unwrap();
         let requested = "https://example.com/victim";
-        write_legacy(
+        write_raw(
             &legacy_entry_path(dir.path(), requested),
             "https://example.com/attacker",
+            None,
             &response("poison"),
         )
         .unwrap();
