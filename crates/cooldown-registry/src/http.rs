@@ -88,12 +88,12 @@ pub struct HttpResponse {
     /// off this; registry consumers can ignore it (their hardening is the monotonic
     /// publish-time floor instead).
     pub stale: bool,
-    /// The response's `Last-Modified` header as the server spelled it, or `None` when it sent
-    /// none.
+    /// The instant the response's `Last-Modified` header names, or `None` when the server sent
+    /// none or one that is not an HTTP date.
     ///
     /// A cached copy carries the header of the response it was stored from, and a `304`
     /// revalidation updates it when the server sends one.
-    pub last_modified: Option<String>,
+    pub last_modified: Option<Timestamp>,
 }
 
 impl HttpResponse {
@@ -268,6 +268,7 @@ impl SharedHttp {
     pub async fn get(&self, url: &str, ttl: Duration) -> Result<HttpResponse, CoreError> {
         let get = RequestKind::Get {
             require_body: false,
+            require_date: false,
         };
         let (response, _) = self.request(url, url, ttl, get, false).await?;
         Ok(response)
@@ -285,7 +286,29 @@ impl SharedHttp {
     /// Returns the errors of [`get`](Self::get), and [`CoreError::Transient`] when the retry
     /// still yields a blank body and no usable cached copy remains.
     pub async fn get_document(&self, url: &str, ttl: Duration) -> Result<HttpResponse, CoreError> {
-        let get = RequestKind::Get { require_body: true };
+        let get = RequestKind::Get {
+            require_body: true,
+            require_date: false,
+        };
+        let (response, _) = self.request(url, url, ttl, get, false).await?;
+        Ok(response)
+    }
+
+    /// Performs a `GET` of `url` as [`get_document`](Self::get_document) does, for a document
+    /// fetched for the instant its [`last_modified`](HttpResponse::last_modified) names.
+    ///
+    /// A successful response without a usable `Last-Modified` is delivered but never cached, and
+    /// a cached copy without one is never served, revalidated or used as a fallback, so one
+    /// undated answer never stands in for a later dated one.
+    ///
+    /// # Errors
+    ///
+    /// Returns the errors of [`get_document`](Self::get_document).
+    pub async fn get_dated(&self, url: &str, ttl: Duration) -> Result<HttpResponse, CoreError> {
+        let get = RequestKind::Get {
+            require_body: true,
+            require_date: true,
+        };
         let (response, _) = self.request(url, url, ttl, get, false).await?;
         Ok(response)
     }
@@ -308,6 +331,7 @@ impl SharedHttp {
             cooldown_core::trace::Detail::current() == Some(cooldown_core::trace::Detail::Compact);
         let get = RequestKind::Get {
             require_body: false,
+            require_date: false,
         };
         self.request(url, url, ttl, get, defer).await
     }
@@ -417,6 +441,7 @@ impl SharedHttp {
                 .body()
                 .is_none_or(|body| entry.request_body.as_deref() == Some(body))
                 && !(request.requires_body() && entry.body.trim().is_empty())
+                && !(request.requires_date() && entry.last_modified.is_none())
         });
 
         if self.inner.opts.offline {
@@ -546,7 +571,7 @@ impl SharedHttp {
             .headers()
             .get(reqwest::header::LAST_MODIFIED)
             .and_then(|header| header.to_str().ok())
-            .map(str::to_string);
+            .and_then(http_date);
         if request.uses_etag()
             && status == 304
             && let Some(entry) = cached
@@ -586,7 +611,7 @@ impl SharedHttp {
                 "{shown}: HTTP {status} with an empty body"
             )));
         }
-        if (200..300).contains(&status) {
+        if (200..300).contains(&status) && !(request.requires_date() && last_modified.is_none()) {
             let entry = CacheEntry {
                 url: cache_key.to_string(),
                 fetched_at: Timestamp::now().to_string(),
@@ -594,7 +619,7 @@ impl SharedHttp {
                 status,
                 body: body.clone(),
                 request_body: request.body().map(str::to_string),
-                last_modified: last_modified.clone(),
+                last_modified,
             };
             let _ = write_entry(&self.inner.cache_dir, &entry);
         }
@@ -615,9 +640,11 @@ impl SharedHttp {
 #[derive(Clone, Copy)]
 enum RequestKind<'a> {
     /// A `GET`; `require_body` marks a document that is never blank (see
-    /// [`SharedHttp::get_document`]).
+    /// [`SharedHttp::get_document`]), and `require_date` one fetched for its `Last-Modified`
+    /// (see [`SharedHttp::get_dated`]).
     Get {
         require_body: bool,
+        require_date: bool,
     },
     PostJson {
         body: &'a str,
@@ -644,7 +671,23 @@ impl<'a> RequestKind<'a> {
     }
 
     const fn requires_body(self) -> bool {
-        matches!(self, Self::Get { require_body: true })
+        matches!(
+            self,
+            Self::Get {
+                require_body: true,
+                ..
+            }
+        )
+    }
+
+    const fn requires_date(self) -> bool {
+        matches!(
+            self,
+            Self::Get {
+                require_date: true,
+                ..
+            }
+        )
     }
 }
 
@@ -719,6 +762,13 @@ enum FetchError {
     Transient(String),
     Backoff(Duration),
     Fatal(CoreError),
+}
+
+/// Parses an HTTP date such as `Fri, 27 Nov 2026 21:39:13 GMT`, or `None` when it is not one.
+fn http_date(value: &str) -> Option<Timestamp> {
+    jiff::fmt::rfc2822::DateTimeParser::new()
+        .parse_timestamp(value)
+        .ok()
 }
 
 fn retry_after_delay(value: Option<&str>) -> Duration {
@@ -1122,13 +1172,54 @@ mod tests {
         // Both network reads reached the server; the offline read did not.
         assert_eq!(hits(&counter), 2);
         assert!(revalidated.from_cache && cached.from_cache);
+        let uploaded: Timestamp = "2026-11-27T21:39:13Z".parse().expect("a timestamp");
         for response in [download, revalidated, cached] {
-            assert_eq!(
-                response.last_modified.as_deref(),
-                Some(STAMP),
-                "{response:?}"
-            );
+            assert_eq!(response.last_modified, Some(uploaded), "{response:?}");
         }
+    }
+
+    /// A dated document whose first answer lacks `Last-Modified` is neither cached nor offered
+    /// for revalidation, so the next request downloads it again and gets the date.
+    #[tokio::test]
+    async fn an_undated_answer_never_stands_in_for_a_dated_document() {
+        const STAMP: &str = "Fri, 27 Nov 2026 21:39:13 GMT";
+        let (base, counter) = serve(Duration::ZERO, |hit, head| {
+            if head.contains("if-none-match") {
+                "HTTP/1.1 304 Not Modified\r\netag: \"v1\"\r\nconnection: close\r\n\r\n".to_string()
+            } else if hit == 0 {
+                ok("pom")
+            } else {
+                format!(
+                    "HTTP/1.1 200 OK\r\netag: \"v1\"\r\nlast-modified: {STAMP}\r\n\
+                     content-length: 3\r\nconnection: close\r\n\r\npom"
+                )
+            }
+        })
+        .await;
+        let dir = tempfile::tempdir().expect("tempdir");
+        let url = format!("{base}/a.pom");
+        let http = SharedHttp::new(dir.path(), HttpOptions::default()).expect("shared http");
+
+        let undated = http
+            .get_dated(&url, Duration::from_hours(1))
+            .await
+            .expect("first answer");
+        // The undated answer left nothing in the cache.
+        assert!(read_entry(dir.path(), &url).is_none());
+        let dated = http
+            .get_dated(&url, Duration::from_hours(1))
+            .await
+            .expect("second answer");
+
+        // Within the TTL the second request still reached the server, without a validator, and
+        // its full answer carries the date and is cached.
+        assert_eq!(undated.last_modified, None);
+        assert_eq!(hits(&counter), 2);
+        assert!(!dated.from_cache, "{dated:?}");
+        let uploaded: Timestamp = "2026-11-27T21:39:13Z".parse().expect("a timestamp");
+        assert_eq!(dated.last_modified, Some(uploaded));
+        let cached = read_entry(dir.path(), &url).expect("cached entry");
+        assert_eq!(cached.last_modified, Some(uploaded));
     }
 
     /// Offline mode serves the cache or fails with an offline miss, and never sends a request.
@@ -1244,6 +1335,13 @@ mod tests {
         assert_eq!(sources[2]["status"], 200);
         assert!(sources[2].get("networkStatus").is_none());
         assert_eq!(sources[2]["fromCache"], true);
+    }
+
+    #[test]
+    fn last_modified_takes_only_http_dates() {
+        let uploaded: Timestamp = "2026-11-27T21:39:13Z".parse().expect("a timestamp");
+        assert_eq!(http_date("Fri, 27 Nov 2026 21:39:13 GMT"), Some(uploaded));
+        assert_eq!(http_date("2026-11-27"), None);
     }
 
     #[test]

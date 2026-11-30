@@ -151,9 +151,9 @@ pub struct CacheEntry {
     /// `None` for `GET` entries.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub request_body: Option<String>,
-    /// The response's `Last-Modified` header as the server spelled it, if it sent one.
+    /// The instant the response's `Last-Modified` header names, if it sent a valid one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub last_modified: Option<String>,
+    pub last_modified: Option<Timestamp>,
 }
 
 impl CacheEntry {

@@ -4,8 +4,10 @@
 //! The metadata is the authority on which versions exist.
 //! The `search.maven.org` index lags Central, by months at times, so a recent release can be
 //! missing from it.
-//! A listed version the index lacks is dated by its POM's `Last-Modified` header on Central,
-//! which matches the index's timestamp where both have the version.
+//! Every listed version is also dated by its POM's `Last-Modified` header on Central, which
+//! matches the index's timestamp where both have the version.
+//! Where both date a version the later one counts, so the answer does not change when the index
+//! catches up with a release, and never in the direction that lets a release through sooner.
 //! Sonatype's fresher index at `central.sonatype.com` throttles even a modest run with `404` and
 //! `Retry-After`, so it is not used.
 //!
@@ -67,6 +69,7 @@ struct SolrDoc {
 }
 
 /// The two halves of a `group:artifact` Maven coordinate, borrowing from it.
+#[derive(Clone, Copy)]
 struct Coordinate<'a> {
     /// The group id (e.g. `org.slf4j`).
     group: &'a str,
@@ -75,14 +78,71 @@ struct Coordinate<'a> {
 }
 
 /// Splits a `group:artifact` coordinate into its parts, or says why `coord` is not one.
+///
+/// Both parts become repository URL path segments, and the group one per `.`-separated part, so
+/// each must be a plain [path segment](is_path_segment).
 fn coordinate(coord: &str) -> Result<Coordinate<'_>, CoreError> {
     match coord.split_once(':') {
-        Some((group, artifact)) if !group.is_empty() && !artifact.is_empty() => {
+        Some((group, artifact))
+            if group.split('.').all(is_path_segment) && is_path_segment(artifact) =>
+        {
             Ok(Coordinate { group, artifact })
         }
         _ => Err(CoreError::Parse(format!(
             "{coord}: expected a `group:artifact` coordinate"
         ))),
+    }
+}
+
+/// Whether `segment` names exactly one path segment of a repository URL: non-empty, not `.` or
+/// `..`, and made only of characters that mean nothing in a URL.
+///
+/// A coordinate or version outside this set, such as one read from a malformed lock, would
+/// otherwise move the request to another resource.
+fn is_path_segment(segment: &str) -> bool {
+    !segment.is_empty()
+        && segment != "."
+        && segment != ".."
+        && segment
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'-' | b'_' | b'+'))
+}
+
+impl Coordinate<'_> {
+    /// The URL of `file` in this artifact's directory of `repository`.
+    fn url(self, repository: &str, file: &str) -> String {
+        format!(
+            "{}/{}/{}/{file}",
+            repository.trim_end_matches('/'),
+            self.group.replace('.', "/"),
+            self.artifact
+        )
+    }
+}
+
+/// What a version's POM on Central says about when the version was published.
+#[derive(Clone, Copy)]
+enum PomEvidence {
+    /// The version's own POM, uploaded at this instant.
+    Uploaded(Timestamp),
+    /// A relocation stub, whose age says nothing about the artifact it points to.
+    Relocation,
+    /// No usable date: the POM is absent, undated, or not this version's POM.
+    Unknown,
+}
+
+/// The publish time of a version the index dates `indexed` and whose POM says `pom`.
+///
+/// Where both date the version the later instant counts, the direction that never lets a release
+/// through sooner, so the answer is the same whether or not the index has caught up with it.
+/// A relocation is left undated whatever the index says.
+fn publish_time(indexed: Option<Timestamp>, pom: PomEvidence) -> Option<Timestamp> {
+    match pom {
+        PomEvidence::Uploaded(uploaded) => {
+            Some(indexed.map_or(uploaded, |indexed| indexed.max(uploaded)))
+        }
+        PomEvidence::Relocation => None,
+        PomEvidence::Unknown => indexed,
     }
 }
 
@@ -139,16 +199,18 @@ impl MavenCentral {
 
     /// The releases of `coord` the repository metadata lists, plus `pin` when it is missing.
     ///
-    /// A version is dated by the index where the index has it, and by its POM otherwise.
-    /// A POM that cannot be read leaves only its own version undated, so one failed request
-    /// never hides the rest of the listing.
+    /// Each version is dated by the later of the index's time and its POM's, as
+    /// [`publish_time`] combines them.
+    /// A POM that cannot be read leaves its version with the index's time alone, so one failed
+    /// request never hides the rest of the listing.
     ///
     /// # Errors
     ///
     /// Returns [`CoreError::NotFound`] when Central has no metadata for `coord`, and the errors of
     /// reading the metadata and the index.
     async fn listing(&self, coord: &str, pin: Option<&str>) -> Result<Vec<RawRelease>, CoreError> {
-        let Some(mut versions) = self.listed_versions(coord).await? else {
+        let coordinate = coordinate(coord)?;
+        let Some(mut versions) = self.listed_versions(coordinate).await? else {
             return Err(CoreError::NotFound(coord.to_string()));
         };
         if let Some(pin) = pin
@@ -165,21 +227,17 @@ impl MavenCentral {
             .filter_map(|doc| Some((doc.v, doc.timestamp?)))
             .collect();
         let releases = versions.into_iter().map(|version| {
-            let indexed = indexed.get(&version).copied();
+            let indexed = epoch_ms(indexed.get(&version).copied());
             async move {
-                let published_at = match epoch_ms(indexed) {
-                    Some(published_at) => Some(published_at),
-                    None => self
-                        .pom_published_at(coord, &version)
-                        .await
-                        .inspect_err(|err| {
-                            tracing::debug!(%err, coord, version, "POM publish time unknown");
-                        })
-                        .ok()
-                        .flatten(),
-                };
+                let pom = self
+                    .pom_evidence(coordinate, &version)
+                    .await
+                    .unwrap_or_else(|err| {
+                        tracing::debug!(%err, coord, version, "POM unreadable");
+                        PomEvidence::Unknown
+                    });
                 RawRelease {
-                    published_at: self.guard(coord, &version, published_at),
+                    published_at: self.guard(coord, &version, publish_time(indexed, pom)),
                     version: Version::new(version),
                     yanked: false,
                     artifacts: Vec::new(),
@@ -189,15 +247,13 @@ impl MavenCentral {
         Ok(futures::future::join_all(releases).await)
     }
 
-    /// Every release version `coord`'s `maven-metadata.xml` lists, or `None` when Central has no
-    /// such artifact.
-    async fn listed_versions(&self, coord: &str) -> Result<Option<Vec<String>>, CoreError> {
-        let Coordinate { group, artifact } = coordinate(coord)?;
-        let url = format!(
-            "{}/{}/{artifact}/maven-metadata.xml",
-            self.repository.trim_end_matches('/'),
-            group.replace('.', "/")
-        );
+    /// Every release version `coordinate`'s `maven-metadata.xml` lists, or `None` when Central
+    /// has no such artifact.
+    async fn listed_versions(
+        &self,
+        coordinate: Coordinate<'_>,
+    ) -> Result<Option<Vec<String>>, CoreError> {
+        let url = coordinate.url(&self.repository, "maven-metadata.xml");
         let resp = self.http.get_document(&url, ttl::LISTING).await?;
         if resp.is_not_found() {
             return Ok(None);
@@ -210,27 +266,45 @@ impl MavenCentral {
             .map_err(|err| CoreError::Parse(format!("{url}: {err}")))
     }
 
-    /// The publish time of `version` of `coord` from its POM's `Last-Modified` header on
-    /// Central, or `None` when the POM is absent or carries no readable header.
+    /// What `version`'s POM on Central says about its publish time.
     ///
-    /// A release on Central is immutable, so the answer is cached as long as any immutable
-    /// document; only a successful response is cached, so an absent POM is asked again.
-    async fn pom_published_at(
+    /// The POM's `Last-Modified` counts only when the body is the POM of exactly this version;
+    /// a version that is not a plain path segment is never requested.
+    /// A release on Central is immutable, so a dated POM is cached as long as any immutable
+    /// document, while an absent or undated one is asked again next time.
+    ///
+    /// # Errors
+    ///
+    /// Returns the request's errors, and [`CoreError::Transient`] for any status other than a
+    /// success, `404` or `410`.
+    async fn pom_evidence(
         &self,
-        coord: &str,
+        coordinate: Coordinate<'_>,
         version: &str,
-    ) -> Result<Option<Timestamp>, CoreError> {
-        let Coordinate { group, artifact } = coordinate(coord)?;
-        let url = format!(
-            "{}/{}/{artifact}/{version}/{artifact}-{version}.pom",
-            self.repository.trim_end_matches('/'),
-            group.replace('.', "/")
-        );
-        let resp = self.http.get(&url, ttl::IMMUTABLE).await?;
-        if !resp.is_success() {
-            return Ok(None);
+    ) -> Result<PomEvidence, CoreError> {
+        if !is_path_segment(version) {
+            return Ok(PomEvidence::Unknown);
         }
-        Ok(resp.last_modified.as_deref().and_then(http_date))
+        let artifact = coordinate.artifact;
+        let url = coordinate.url(
+            &self.repository,
+            &format!("{version}/{artifact}-{version}.pom"),
+        );
+        let resp = self.http.get_dated(&url, ttl::IMMUTABLE).await?;
+        if resp.is_not_found() {
+            return Ok(PomEvidence::Unknown);
+        }
+        if !resp.is_success() {
+            return Err(CoreError::transient(format!("{url}: HTTP {}", resp.status)));
+        }
+        let Some(uploaded) = resp.last_modified else {
+            return Ok(PomEvidence::Unknown);
+        };
+        Ok(match read_pom(&resp.body, coordinate, version) {
+            Some(PomKind::Release) => PomEvidence::Uploaded(uploaded),
+            Some(PomKind::Relocation) => PomEvidence::Relocation,
+            None => PomEvidence::Unknown,
+        })
     }
 
     /// Runs the `gav` search for `query` and returns `rows` results from the `offset`-th on,
@@ -354,11 +428,59 @@ fn metadata_versions(xml: &str) -> Result<Vec<String>, roxmltree::Error> {
         .collect())
 }
 
-/// Parses an HTTP date such as `Fri, 27 Nov 2026 21:39:13 GMT`, or `None` when it is not one.
-fn http_date(value: &str) -> Option<Timestamp> {
-    jiff::fmt::rfc2822::DateTimeParser::new()
-        .parse_timestamp(value)
-        .ok()
+/// The first child element of `node` named `name`, in any namespace.
+fn child<'a, 'input>(
+    node: roxmltree::Node<'a, 'input>,
+    name: &str,
+) -> Option<roxmltree::Node<'a, 'input>> {
+    node.children().find(|child| child.has_tag_name(name))
+}
+
+/// The trimmed text of `node`'s child element `name`.
+fn text<'a>(node: roxmltree::Node<'a, '_>, name: &str) -> Option<&'a str> {
+    child(node, name)
+        .and_then(|field| field.text())
+        .map(str::trim)
+}
+
+/// What a POM is, once it is known to be the POM of the version asked for.
+enum PomKind {
+    /// The version's own model.
+    Release,
+    /// A stub whose `<distributionManagement><relocation>` points to another artifact.
+    Relocation,
+}
+
+/// Reads `xml` as the POM of `coordinate` at `version`, or `None` when it is not that POM.
+///
+/// The group and version may be inherited from the `<parent>`, as Maven inherits them; the
+/// artifact id never is.
+/// A field spelled with a property, such as `${revision}`, does not match, so such a POM counts
+/// as no evidence.
+fn read_pom(xml: &str, coordinate: Coordinate<'_>, version: &str) -> Option<PomKind> {
+    let document = roxmltree::Document::parse(xml).ok()?;
+    let project = document.root_element();
+    if !project.has_tag_name("project") {
+        return None;
+    }
+    let inherited = |name: &str| {
+        text(project, name)
+            .or_else(|| child(project, "parent").and_then(|parent| text(parent, name)))
+    };
+    let same = inherited("groupId") == Some(coordinate.group)
+        && text(project, "artifactId") == Some(coordinate.artifact)
+        && inherited("version") == Some(version);
+    if !same {
+        return None;
+    }
+    let relocated = child(project, "distributionManagement")
+        .and_then(|management| child(management, "relocation"))
+        .is_some();
+    Some(if relocated {
+        PomKind::Relocation
+    } else {
+        PomKind::Release
+    })
 }
 
 #[async_trait]
@@ -367,32 +489,33 @@ impl PackageRegistry for MavenCentral {
         self.listing(&package.name, None).await
     }
 
-    /// Dates `version` as [`releases`](PackageRegistry::releases) does: from the index where it
-    /// has the version, else from the version's POM.
+    /// Dates `version` as [`releases`](PackageRegistry::releases) does: by the later of the
+    /// index's time and its POM's, and a snapshot not at all.
     ///
-    /// A failed POM request is an error here, unlike in a listing, so `check` reports the pin as
-    /// failed rather than of unknown age.
+    /// A POM that cannot be read is an error here, unlike in a listing, so `check` reports the
+    /// pin as failed rather than of unknown age.
     async fn published_at(
         &self,
         pkg: &PackageId,
         version: &Version,
         _artifacts: &[ArtifactId],
     ) -> Result<Option<Timestamp>, CoreError> {
+        if is_snapshot(version.as_str()) {
+            return Ok(None);
+        }
+        let coordinate = coordinate(&pkg.name)?;
         let indexed = epoch_ms(self.get_version(&pkg.name, version.as_str()).await?);
-        let published_at = match indexed {
-            Some(published_at) => Some(published_at),
-            None => self.pom_published_at(&pkg.name, version.as_str()).await?,
-        };
-        Ok(self.guard(&pkg.name, version.as_str(), published_at))
+        let pom = self.pom_evidence(coordinate, version.as_str()).await?;
+        Ok(self.guard(&pkg.name, version.as_str(), publish_time(indexed, pom)))
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{MavenCentral, PAGE_ROWS, http_date};
+    use super::{MavenCentral, PAGE_ROWS};
     use cooldown_core::{CoreError, PackageId, PackageRegistry, RawRelease, ToolId, Version};
     use cooldown_registry::{HttpOptions, SharedHttp};
-    use indoc::formatdoc;
+    use indoc::{formatdoc, indoc};
     use jiff::Timestamp;
     use std::sync::{Arc, Mutex};
 
@@ -511,9 +634,42 @@ mod tests {
         )
     }
 
-    /// A POM whose response says it was last modified at `last_modified`.
-    fn pom(last_modified: &str) -> String {
-        ok(&format!("last-modified: {last_modified}\r\n"), "<project/>")
+    /// The POM of `software.amazon.awssdk:<artifact>:<version>`, with `extra` inside its
+    /// `<project>`, in a response that says it was last modified at `last_modified`.
+    fn pom_of(artifact: &str, version: &str, extra: &str, last_modified: &str) -> String {
+        ok(
+            &format!("last-modified: {last_modified}\r\n"),
+            &formatdoc! {"
+                <project xmlns=\"http://maven.apache.org/POM/4.0.0\">
+                  <modelVersion>4.0.0</modelVersion>
+                  <parent>
+                    <groupId>software.amazon.awssdk</groupId>
+                    <artifactId>services</artifactId>
+                    <version>{version}</version>
+                  </parent>
+                  <artifactId>{artifact}</artifactId>
+                  {extra}
+                </project>
+            "},
+        )
+    }
+
+    /// The POM of `s3` at `version`, inheriting its group and version from its parent as the
+    /// SDK's POMs do, last modified at `last_modified`.
+    fn pom(version: &str, last_modified: &str) -> String {
+        pom_of("s3", version, "", last_modified)
+    }
+
+    /// A repository that serves only the metadata of `count` versions, as [`metadata_of`] lists
+    /// them, and no POM.
+    fn only_metadata(count: usize) -> impl Fn(&str) -> String {
+        move |path| {
+            if path.ends_with("maven-metadata.xml") {
+                metadata_of(count)
+            } else {
+                not_found()
+            }
+        }
     }
 
     /// One search page: `num_found` in total, holding versions `range`.
@@ -605,7 +761,7 @@ mod tests {
                 metadata(&["2.46.6", "2.46.7", "2.59.11", "2.59.12", "2.60.0-SNAPSHOT"])
             }
             "software/amazon/awssdk/s3/2.59.11/s3-2.59.11.pom" => {
-                pom("Fri, 27 Nov 2026 21:39:13 GMT")
+                pom("2.59.11", "Fri, 27 Nov 2026 21:39:13 GMT")
             }
             _ => not_found(),
         }
@@ -635,12 +791,14 @@ mod tests {
                 ("2.59.12", None),
             ]
         );
-        // Only the versions the index lacks cost a POM request.
+        // Every listed version's POM is asked, the index's or not.
         let mut files = central.files();
         files.sort();
         assert_eq!(
             files,
             [
+                "software/amazon/awssdk/s3/2.46.6/s3-2.46.6.pom",
+                "software/amazon/awssdk/s3/2.46.7/s3-2.46.7.pom",
                 "software/amazon/awssdk/s3/2.59.11/s3-2.59.11.pom",
                 "software/amazon/awssdk/s3/2.59.12/s3-2.59.12.pom",
                 "software/amazon/awssdk/s3/maven-metadata.xml",
@@ -723,7 +881,7 @@ mod tests {
                 let first = start(query);
                 page(total, first..total.min(first + PAGE_ROWS))
             },
-            move |_| metadata_of(total),
+            only_metadata(total),
         )
         .await;
         let cache = tempfile::tempdir().expect("cache");
@@ -741,8 +899,8 @@ mod tests {
         );
         let pages: Vec<usize> = central.searches().iter().map(|q| start(q)).collect();
         assert_eq!(pages, [0, PAGE_ROWS, 2 * PAGE_ROWS]);
-        // The index dates every version, so no POM is read.
-        assert_eq!(central.files().len(), 1);
+        // Every version's POM is asked, and with none to be found the index dates them all.
+        assert_eq!(central.files().len(), total + 1);
     }
 
     /// Pages that disagree on the version count describe no single listing: they are read once
@@ -755,7 +913,7 @@ mod tests {
                 0 => page(PAGE_ROWS + 1, 0..PAGE_ROWS),
                 _ => page(PAGE_ROWS + 2, PAGE_ROWS..PAGE_ROWS + 2),
             },
-            |_| metadata_of(PAGE_ROWS + 2),
+            only_metadata(PAGE_ROWS + 2),
         )
         .await;
         let cache = tempfile::tempdir().expect("cache");
@@ -786,7 +944,7 @@ mod tests {
                     _ => page(PAGE_ROWS + 1, PAGE_ROWS..PAGE_ROWS + 1),
                 }
             },
-            |_| metadata_of(PAGE_ROWS + 1),
+            only_metadata(PAGE_ROWS + 1),
         )
         .await;
         let cache = tempfile::tempdir().expect("cache");
@@ -817,7 +975,11 @@ mod tests {
             panic!("one request: {queries:?}");
         };
         assert!(query.contains("v%3A%221.0.7%22"), "{query}");
-        assert_eq!(central.files(), Vec::<String>::new());
+        // The version's POM is asked too, and without one the index's time stands.
+        assert_eq!(
+            central.files(),
+            ["software/amazon/awssdk/s3/1.0.7/s3-1.0.7.pom"]
+        );
     }
 
     /// A pin the index lacks is dated by its POM, as a listed release is, and a pin without a POM
@@ -841,12 +1003,149 @@ mod tests {
         assert_eq!(missing, None);
     }
 
-    #[test]
-    fn http_dates_parse_and_anything_else_is_unknown() {
+    /// A search like [`lagging_index`] that has caught up with `2.59.11`, under an earlier time
+    /// than its POM's.
+    fn caught_up_index(_: &str) -> String {
+        indoc! {r#"
+            {"response":{"numFound":2,"docs":[
+              {"v":"2.46.7","timestamp":1780272000003},
+              {"v":"2.59.11","timestamp":1780272000000}
+            ]}}
+        "#}
+        .to_string()
+    }
+
+    /// A version is dated the same before and after the index catches up with it: where both
+    /// date it, the later of the index's and the POM's time counts, in a listing and for a pin.
+    #[tokio::test]
+    async fn the_later_time_counts_whether_or_not_the_index_has_caught_up() {
+        let mut answers = Vec::new();
+        for index in [lagging_index, caught_up_index] {
+            let central = serve(index, newer_repository).await;
+            let cache = tempfile::tempdir().expect("cache");
+            let registry = client(&central, &cache);
+            let listed = registry.releases(&package()).await.expect("releases");
+            let pinned = registry
+                .published_at(&package(), &Version::new("2.59.11"), &[])
+                .await
+                .expect("lookup");
+            let listed = listed
+                .into_iter()
+                .find(|release| release.version.as_str() == "2.59.11")
+                .and_then(|release| release.published_at);
+            answers.push((listed, pinned));
+        }
+
+        let uploaded = Some(at("2026-11-27T21:39:13Z"));
+        assert_eq!(answers, [(uploaded, uploaded), (uploaded, uploaded)]);
+    }
+
+    /// Only the POM of exactly the version asked for dates it: a relocation stub leaves its
+    /// version undated even where the index dates it, and a POM for another version dates
+    /// nothing.
+    #[tokio::test]
+    async fn only_the_versions_own_pom_dates_it() {
+        let central = serve(lagging_index, |path| match path {
+            "software/amazon/awssdk/s3/maven-metadata.xml" => metadata(&["2.46.7", "2.59.11"]),
+            "software/amazon/awssdk/s3/2.46.7/s3-2.46.7.pom" => pom_of(
+                "s3",
+                "2.46.7",
+                indoc! {"
+                    <distributionManagement>
+                      <relocation><groupId>software.amazon.awssdk.v2</groupId></relocation>
+                    </distributionManagement>
+                "},
+                "Fri, 27 Nov 2026 21:39:13 GMT",
+            ),
+            "software/amazon/awssdk/s3/2.59.11/s3-2.59.11.pom" => {
+                pom("2.59.10", "Fri, 27 Nov 2026 21:39:13 GMT")
+            }
+            _ => not_found(),
+        })
+        .await;
+        let cache = tempfile::tempdir().expect("cache");
+
+        let releases = client(&central, &cache)
+            .releases(&package())
+            .await
+            .expect("releases");
+
+        assert_eq!(dated(&releases), [("2.46.7", None), ("2.59.11", None)]);
+    }
+
+    /// A coordinate or version that is not a plain URL path segment, as a malformed lock could
+    /// spell one, is never turned into a repository request.
+    #[tokio::test]
+    async fn a_coordinate_that_is_no_path_segment_is_never_requested() {
+        let central = serve(|_| page(0, 0..0), newer_repository).await;
+        let cache = tempfile::tempdir().expect("cache");
+        let registry = client(&central, &cache);
+
+        let version = registry
+            .published_at(&package(), &Version::new("../../2.59.11"), &[])
+            .await
+            .expect("lookup");
+        let group = PackageId::new(ToolId("maven"), "software/../amazon:s3", None);
+        let error = registry
+            .releases(&group)
+            .await
+            .expect_err("a coordinate with a path in it");
+
+        // The odd version is undated without a POM request, and the odd group is refused
+        // before any request at all.
+        assert_eq!(version, None);
+        assert!(matches!(error, CoreError::Parse(_)), "{error}");
+        assert_eq!(central.files(), Vec::<String>::new());
+        assert_eq!(central.searches().len(), 1);
+    }
+
+    /// A POM the repository refuses fails the lookup of a pin, which `check` then reports, while
+    /// in a listing it leaves only its own version without the POM's date.
+    #[tokio::test]
+    async fn a_refused_pom_fails_the_pin_and_only_its_version_in_a_listing() {
+        let central = serve(lagging_index, |path| match path {
+            "software/amazon/awssdk/s3/2.59.11/s3-2.59.11.pom" => {
+                "HTTP/1.1 403 Forbidden\r\ncontent-length: 0\r\nconnection: close\r\n\r\n"
+                    .to_string()
+            }
+            other => newer_repository(other),
+        })
+        .await;
+        let cache = tempfile::tempdir().expect("cache");
+        let registry = client(&central, &cache);
+
+        let error = registry
+            .published_at(&package(), &Version::new("2.59.11"), &[])
+            .await
+            .expect_err("a refused POM");
+        let releases = registry.releases(&package()).await.expect("releases");
+
+        assert!(matches!(error, CoreError::Transient(_)), "{error}");
         assert_eq!(
-            http_date("Fri, 27 Nov 2026 21:39:13 GMT"),
-            Some(at("2026-11-27T21:39:13Z"))
+            dated(&releases),
+            [
+                ("2.46.6", Some(at("2026-06-01T00:00:00.002Z"))),
+                ("2.46.7", Some(at("2026-06-01T00:00:00.003Z"))),
+                ("2.59.11", None),
+                ("2.59.12", None),
+            ]
         );
-        assert_eq!(http_date("2026-11-27"), None);
+    }
+
+    /// A snapshot pin, timestamped or not, is never dated and costs no request.
+    #[tokio::test]
+    async fn a_snapshot_pin_is_never_dated() {
+        let central = serve(lagging_index, newer_repository).await;
+        let cache = tempfile::tempdir().expect("cache");
+        let registry = client(&central, &cache);
+
+        for snapshot in ["2.60.0-SNAPSHOT", "2.60.0-20261127.213913-1"] {
+            let published = registry
+                .published_at(&package(), &Version::new(snapshot), &[])
+                .await
+                .expect("lookup");
+            assert_eq!(published, None, "{snapshot}");
+        }
+        assert_eq!(central.files().len() + central.searches().len(), 0);
     }
 }

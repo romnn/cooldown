@@ -191,10 +191,32 @@ pub fn compare(left: &str, right: &str) -> Ordering {
     Ordering::Equal
 }
 
-/// Returns `true` when `v` names a snapshot, a mutable build such as `2.0.0-SNAPSHOT`, as Maven's
-/// `ArtifactUtils.isSnapshot` judges a base version: by a case-insensitive `SNAPSHOT` suffix.
+/// Returns `true` when `v` names a snapshot, a mutable build, as Maven's `ArtifactUtils.isSnapshot`
+/// judges it.
+///
+/// That is a case-insensitive `SNAPSHOT` suffix, as in `2.0.0-SNAPSHOT`, or the timestamp and build
+/// number a deployed snapshot carries instead, as in `2.0.0-20261127.213913-1`.
 pub(crate) fn is_snapshot(v: &str) -> bool {
-    v.to_ascii_uppercase().ends_with("SNAPSHOT")
+    v.to_ascii_uppercase().ends_with("SNAPSHOT") || is_timestamped_snapshot(v)
+}
+
+/// Whether `v` ends in `-<yyyyMMdd>.<HHmmss>-<build>`, Maven's timestamped snapshot version.
+fn is_timestamped_snapshot(v: &str) -> bool {
+    let digits = |part: &str, len: Option<usize>| {
+        !part.is_empty()
+            && len.is_none_or(|len| part.len() == len)
+            && part.bytes().all(|byte| byte.is_ascii_digit())
+    };
+    let Some((rest, build)) = v.rsplit_once('-') else {
+        return false;
+    };
+    let Some((_, stamp)) = rest.rsplit_once('-') else {
+        return false;
+    };
+    let Some((date, time)) = stamp.split_once('.') else {
+        return false;
+    };
+    digits(build, None) && digits(date, Some(8)) && digits(time, Some(6))
 }
 
 /// Orders two Maven versions as [`compare`] does, breaking its ties by spelling.
@@ -275,11 +297,15 @@ mod tests {
     }
 
     #[test]
-    fn snapshots_are_recognized_by_their_suffix() {
+    fn snapshots_are_recognized_as_maven_recognizes_them() {
         assert!(is_snapshot("2.0.0-SNAPSHOT"));
         assert!(is_snapshot("2.0.0-snapshot"));
+        assert!(is_snapshot("2.0.0-20261127.213913-1"));
         assert!(!is_snapshot("2.0.0"));
         assert!(!is_snapshot("SNAP"));
+        // A date-like release qualifier without the build number is no snapshot.
+        assert!(!is_snapshot("2.0.0-20261127.213913"));
+        assert!(!is_snapshot("2.0.0-2026112.213913-1"));
     }
 
     #[test]

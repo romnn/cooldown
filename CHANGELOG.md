@@ -3,9 +3,10 @@
 ## Unreleased
 
 - **Maven and Gradle see the releases Central's lagging search index lacks, and date them.**
-  Versions come from Central's `maven-metadata.xml`, and a release the index lacks is dated by its
-  POM's `Last-Modified`, so `check` no longer reports it `unknown_age`. Run once online before
-  relying on `--offline`.
+  Versions come from Central's `maven-metadata.xml`, and each is dated by the later of the index's
+  time and its POM's `Last-Modified`, so `check` no longer reports a release the index lacks
+  `unknown_age`; a relocated version stays undated. An offline `check` needs an earlier online
+  `check` of the same pins, and fails a pin whose POM Central does not have.
 - **A project file edited while `upgrade` or `fix` runs is no longer taken for cooldown's own and
   overwritten by a later rollback, unless it is a file a package-manager command may write and
   the edit lands while that command runs, in npm, pnpm, Yarn, Deno, Go, uv, Poetry, pip, SwiftPM
