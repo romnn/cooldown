@@ -256,7 +256,7 @@ fn unsupported_or_refused_workspaces_are_unavailable() -> eyre::Result<()> {
 
 /// Yarn Classic reads a matched directory's `yarn.json` where it has no `package.json`, and
 /// cooldown cannot read that member, so discovery is unavailable rather than complete without it.
-/// A `yarn.json` beside a `package.json` is never read, by Yarn or by discovery.
+/// The live read and the baseline give the same reason.
 #[test]
 fn a_member_whose_only_manifest_is_yarn_json_is_unavailable() -> eyre::Result<()> {
     let TempRoot { _guard, root } = project(&[
@@ -268,17 +268,64 @@ fn a_member_whose_only_manifest_is_yarn_json_is_unavailable() -> eyre::Result<()
     assert!(reason.contains("packages/j/yarn.json"), "{reason:?}");
     // The baseline records the same refusal, so no trial rebuilds a member set without `j`.
     let baseline = captured_baseline(&root, &["package.json", "packages/a/package.json"])?;
-    assert!(!WorkspaceManifests::from_baseline(&baseline, WorkspaceDialect::Classic).is_complete());
+    assert_eq!(
+        WorkspaceManifests::from_baseline(&baseline, WorkspaceDialect::Classic)
+            .unavailable_reason(),
+        Some(reason.as_str())
+    );
 
+    // Yarn fails on a malformed `yarn.json`, so cooldown declines too.
     let TempRoot { _guard, root } = project(&[
         ("package.json", &root_with(r#"["packages/*"]"#)),
+        ("packages/j/yarn.json", "{ not json"),
+    ])?;
+    assert!(discovered(&root).is_err());
+    Ok(())
+}
+
+/// A `yarn.json` Yarn Classic never loads as a member leaves discovery complete: one beside a
+/// `package.json`, one without a name or a version, and one whose name differs in case, which
+/// Yarn's glob does not match.
+#[test]
+fn a_yarn_json_that_supplies_no_member_is_skipped() -> eyre::Result<()> {
+    let TempRoot { _guard, root } = project(&[
+        ("package.json", &root_with(r#"["packages/**"]"#)),
         ("packages/a/package.json", &member("pkg-a")),
         ("packages/a/yarn.json", &member("ignored")),
+        ("packages/a/fixtures/yarn.json", "{}"),
+        ("packages/nameless/yarn.json", r#"{ "version": "1.0.0" }"#),
+        ("packages/upper/YARN.JSON", &member("upper")),
     ])?;
     assert_eq!(
         discovered(&root),
         Ok(vec![".".to_string(), "packages/a".to_string()])
     );
+    Ok(())
+}
+
+/// Yarn's existence check follows a linked `yarn.json`: one that reaches nothing is skipped, while
+/// one that reaches a manifest refuses discovery, as a linked `package.json` does.
+#[cfg(unix)]
+#[test]
+fn a_linked_yarn_json_refuses_only_when_it_reaches_a_file() -> eyre::Result<()> {
+    let TempRoot { _guard, root } = project(&[
+        ("package.json", &root_with(r#"["packages/*"]"#)),
+        ("packages/a/package.json", &member("pkg-a")),
+        ("shared/j.json", &member("pkg-j")),
+    ])?;
+    std::fs::create_dir_all(root.join("packages/j"))?;
+    std::os::unix::fs::symlink(root.join("missing.json"), root.join("packages/j/yarn.json"))?;
+    assert_eq!(
+        discovered(&root),
+        Ok(vec![".".to_string(), "packages/a".to_string()])
+    );
+
+    std::fs::remove_file(root.join("packages/j/yarn.json"))?;
+    std::os::unix::fs::symlink(
+        root.join("shared/j.json"),
+        root.join("packages/j/yarn.json"),
+    )?;
+    assert!(discovered(&root).is_err());
     Ok(())
 }
 

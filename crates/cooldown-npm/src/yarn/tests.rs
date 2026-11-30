@@ -4,7 +4,7 @@
 
 use super::YarnTool;
 use crate::lock::yarn_berry_fixtures::{
-    BerryProject, EVERY_SOURCE, ProjectFile, RESOLUTIONS, REWRITES, SCHEMA_FILES, SCHEMAS,
+    BerryProject, EVERY_SOURCE, MEMBERS, ProjectFile, RESOLUTIONS, REWRITES, SCHEMA_FILES, SCHEMAS,
 };
 use crate::lock::yarn_fixtures::{self, YarnWorkspace};
 use crate::lock::{NodeLock, Yarn};
@@ -72,6 +72,29 @@ fn rows(deps: &[Dependency]) -> BTreeSet<String> {
     deps.iter()
         .map(|dep| format!("{}@{}", dep.package.name, dep.current))
         .collect()
+}
+
+/// A Berry project's trace evidence comes from the Berry reader, which reads no `yarn.json`, so
+/// one beside a member's `package.json` or alone in a directory its patterns match changes
+/// nothing the trace records, where Yarn Classic would read the lone one as a member.
+#[test]
+fn berry_evidence_ignores_every_yarn_json() -> eyre::Result<()> {
+    let fixture = berry_project(&MEMBERS)?;
+    let (_cache, tool) = tool()?;
+    let before = serde_json::to_value(ToolRead::evidence(&tool, &fixture.project)?)?;
+
+    let stray = r#"{ "name": "stray", "version": "1.0.0" }"#;
+    for rel in ["packages/a/yarn.json", "packages/stray/yarn.json"] {
+        let path = fixture.project.root.join(rel);
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        std::fs::write(path, stray)?;
+    }
+    let after = serde_json::to_value(ToolRead::evidence(&tool, &fixture.project)?)?;
+
+    assert_eq!(after, before);
+    Ok(())
 }
 
 /// A Berry project reaches the Berry reader: its rows are the lock's npm releases, each credited
