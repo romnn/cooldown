@@ -2,9 +2,10 @@
 
 ## Unreleased
 
-- **Traces no longer record registry tokens from npm's, pnpm's and pip's configuration, and HTTP
-  cache entries no longer record a URL's user information, such as a `GOPROXY` token.** Their
-  `config list` output is recorded by length and digest only.
+- **Traces no longer record the registry tokens npm, pnpm and pip print in `config list`, and HTTP
+  cache entries no longer record a URL's user information, such as a `GOPROXY` token.** That
+  output is recorded by length and digest only, and the cache keeps entries written by earlier
+  versions readable until `cooldown prune` removes them.
 - **Maven and Gradle see every release on Central, including those its lagging search index
   lacks.** Versions now come from Central's `maven-metadata.xml` and each version's publish time
   from its own POM's `Last-Modified`, without the search index; a version with no usable POM date,

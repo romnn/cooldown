@@ -14229,7 +14229,6 @@ mod whole_graph_tests {
             cache,
             "https://registry.npmjs.org/foo",
             &cooldown_registry::CacheEntry {
-                url: "https://registry.npmjs.org/foo".to_string(),
                 fetched_at: now.to_string(),
                 etag: None,
                 status: 200,

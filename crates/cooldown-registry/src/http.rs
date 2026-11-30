@@ -614,7 +614,6 @@ impl SharedHttp {
         }
         if (200..300).contains(&status) && !(request.requires_date() && last_modified.is_none()) {
             let entry = CacheEntry {
-                url: cache_key.to_string(),
                 fetched_at: Timestamp::now().to_string(),
                 etag,
                 status,
@@ -866,9 +865,8 @@ mod tests {
         assert!(refused.is_err_and(|error| !error.to_string().contains("pa'ss")));
     }
 
-    fn cache_entry(url: &str) -> CacheEntry {
+    fn cache_entry() -> CacheEntry {
         CacheEntry {
-            url: url.to_string(),
             fetched_at: "2026-06-18T00:00:00Z".into(),
             etag: None,
             status: 200,
@@ -882,7 +880,7 @@ mod tests {
     async fn fresh_mode_does_not_fallback_to_stale_cache() {
         let dir = tempfile::tempdir().expect("tempdir");
         let url = "http://127.0.0.1:1/test";
-        write_entry(dir.path(), url, &cache_entry(url)).expect("cache entry");
+        write_entry(dir.path(), url, &cache_entry()).expect("cache entry");
         let http = SharedHttp::new(
             dir.path(),
             HttpOptions {
@@ -901,7 +899,7 @@ mod tests {
     async fn non_fresh_mode_can_fallback_to_stale_cache() {
         let dir = tempfile::tempdir().expect("tempdir");
         let url = "http://127.0.0.1:1/test";
-        write_entry(dir.path(), url, &cache_entry(url)).expect("cache entry");
+        write_entry(dir.path(), url, &cache_entry()).expect("cache entry");
         let http = SharedHttp::new(
             dir.path(),
             HttpOptions {
@@ -982,7 +980,7 @@ mod tests {
         );
         // An entry filed under this request's key but recording a different request body — the
         // shape a 64-bit digest collision (or a tampered file) would produce.
-        let mut entry = cache_entry(&cache_key);
+        let mut entry = cache_entry();
         entry.request_body = Some("something else".to_string());
         write_entry(dir.path(), &cache_key, &entry).expect("cache entry");
         let offline = HttpOptions {
@@ -1018,7 +1016,7 @@ mod tests {
         .await;
         let dir = tempfile::tempdir().expect("tempdir");
         let url = format!("{base}/doc");
-        let mut blank = cache_entry(&url);
+        let mut blank = cache_entry();
         blank.body = "  ".to_string();
         write_entry(dir.path(), &url, &blank).expect("cache entry");
         let http = SharedHttp::new(dir.path(), HttpOptions::default()).expect("shared http");
@@ -1041,7 +1039,7 @@ mod tests {
         let (base, hits) = serve(Duration::ZERO, |_, _| ok("")).await;
         let dir = tempfile::tempdir().expect("tempdir");
         let url = format!("{base}/doc");
-        write_entry(dir.path(), &url, &cache_entry(&url)).expect("cache entry");
+        write_entry(dir.path(), &url, &cache_entry()).expect("cache entry");
         let http = SharedHttp::new(dir.path(), HttpOptions::default()).expect("shared http");
 
         let response = http
@@ -1241,13 +1239,10 @@ mod tests {
         assert_eq!(hits(&counter), 1);
 
         // The entry records the URL without its user information, and no file holds the token.
-        assert_eq!(
-            read_entry(dir.path(), &url).map(|entry| entry.url),
-            Some(shown)
-        );
         for file in std::fs::read_dir(dir.path().join("http"))? {
             let text = std::fs::read_to_string(file?.path())?;
             assert!(!text.contains("cache-secret"), "{text}");
+            assert!(text.contains(&shown), "{text}");
         }
 
         // Offline, the entry is found for its own credential and for no other.
@@ -1273,7 +1268,7 @@ mod tests {
         let (base, counter) = serve(Duration::ZERO, unchanged_document("doc")).await;
         let dir = tempfile::tempdir().expect("tempdir");
         let cached_url = format!("{base}/cached");
-        write_entry(dir.path(), &cached_url, &cache_entry(&cached_url)).expect("cache entry");
+        write_entry(dir.path(), &cached_url, &cache_entry()).expect("cache entry");
         let http = SharedHttp::new(
             dir.path(),
             HttpOptions {

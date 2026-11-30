@@ -589,18 +589,8 @@ impl Driver {
     /// Returns [`CoreError::ToolSpawn`] if the binary cannot be spawned, or [`CoreError::Tool`] if
     /// it exits non-zero, naming nothing it printed.
     pub async fn confidential_stdout(&self, dir: &Utf8Path, args: &[String]) -> Result<String> {
-        let out = self
-            .output(dir, args, &[], InvocationKind::Confidential)
-            .await?;
-        if out.status.success() {
-            Ok(String::from_utf8_lossy(&out.stdout).into_owned())
-        } else {
-            Err(CoreError::Tool {
-                tool: self.bin.clone(),
-                termination: ToolTermination::from_exit_status(out.status),
-                stderr: "its output is withheld, since it can hold a credential".to_owned(),
-            })
-        }
+        self.stdout_kind(dir, args, InvocationKind::Confidential)
+            .await
     }
 
     /// Collects diagnostic version output, protecting Windows descendants when its future is cancelled.
@@ -623,9 +613,15 @@ impl Driver {
     ) -> Result<String> {
         let out = self.output(dir, args, &[], kind).await?;
         if out.status.success() {
-            Ok(String::from_utf8_lossy(&out.stdout).into_owned())
-        } else {
-            Err(self.failure(&out))
+            return Ok(String::from_utf8_lossy(&out.stdout).into_owned());
+        }
+        match kind {
+            InvocationKind::Confidential => Err(CoreError::Tool {
+                tool: self.bin.clone(),
+                termination: ToolTermination::from_exit_status(out.status),
+                stderr: "its output is withheld, since it can hold a credential".to_owned(),
+            }),
+            InvocationKind::Native | InvocationKind::VersionQuery => Err(self.failure(&out)),
         }
     }
 
@@ -860,6 +856,49 @@ mod tests {
                     }
                 }
             }
+            Ok(())
+        }
+
+        /// A failing confidential query, such as a `pip config list` that prints an index URL with
+        /// a password on its standard error, leaves the password in neither the full trace nor its
+        /// error.
+        #[cfg(unix)]
+        #[tokio::test]
+        async fn a_failing_confidential_query_names_nothing_it_printed() -> cooldown_core::Result<()>
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let directory = tempfile::tempdir()?;
+            let script = directory.path().join("pip");
+            std::fs::write(
+                &script,
+                indoc::indoc! {"
+                    #!/bin/sh
+                    echo 'global.index-url=https://user:driver-secret@pypi.example/simple' >&2
+                    exit 1
+                "},
+            )?;
+            std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755))?;
+            let root = camino::Utf8Path::from_path(directory.path())
+                .ok_or_else(|| cooldown_core::CoreError::PathEncoding("temp dir".into()))?;
+            let observed = Observed::default();
+            let _subscriber = observed.install(Detail::Full);
+
+            let driver = super::super::Driver::from_program(script.to_string_lossy());
+            let args = ["config".to_string(), "list".to_string()];
+            let result = driver.confidential_stdout(root, &args).await;
+
+            let error = result
+                .err()
+                .map(|error| error.to_string())
+                .unwrap_or_default();
+            assert!(error.contains("withheld"), "{error}");
+            assert!(!error.contains("driver-secret"), "{error}");
+            assert!(
+                !format!("{:?}", observed.events()).contains("driver-secret"),
+                "{:?}",
+                observed.events()
+            );
+            assert!(observed.kinds().contains(&"artifact_summary".to_string()));
             Ok(())
         }
 

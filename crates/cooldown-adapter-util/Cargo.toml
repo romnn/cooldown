@@ -20,10 +20,8 @@ process-wrap.workspace = true
 dunce.workspace = true
 
 [dev-dependencies]
+indoc.workspace = true
 serde_json.workspace = true
 tempfile.workspace = true
 tokio = { workspace = true, features = ["rt", "macros", "io-util"] }
 tracing-subscriber.workspace = true
-
-[target.'cfg(windows)'.dev-dependencies]
-indoc.workspace = true

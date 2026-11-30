@@ -233,7 +233,6 @@ fn rc_file_credentials_never_reach_the_trace() -> eyre::Result<()> {
         &root.path().join("cache").join("cooldown"),
         "https://registry.npmjs.org/dep",
         &cooldown_registry::cache::CacheEntry {
-            url: "https://registry.npmjs.org/dep".into(),
             fetched_at: jiff::Timestamp::now().to_string(),
             etag: None,
             status: 200,
@@ -296,6 +295,10 @@ fn rc_file_credentials_never_reach_the_trace() -> eyre::Result<()> {
 #[test]
 fn config_listing_credentials_never_reach_the_trace() -> eyre::Result<()> {
     const TOKEN: &str = "cooldown-listing-secret";
+    let listing = format!(
+        r#"{{"registry":"https://registry.npmjs.org/","//registry.npmjs.org/:_authToken":"{TOKEN}"}}"#
+    );
+    let printed = format!("{listing}\n");
     let npm_lock = serde_json::json!({
         "name": "sample", "lockfileVersion": 3,
         "packages": {
@@ -333,30 +336,51 @@ fn config_listing_credentials_never_reach_the_trace() -> eyre::Result<()> {
         },
     ] {
         let name = manager.name;
-        let events = listing_trace(&manager, TOKEN)?;
+        let events = listing_trace(&manager, &listing)?;
         for record in &events {
             assert!(!record.to_string().contains(TOKEN), "{name}: {record}");
         }
-        // The listing was asked for, and its output recorded by its digest.
-        let listing = events
+        // The listing ran and succeeded, and the trace holds the digest of exactly what it printed.
+        let started = events
             .iter()
             .find(|record| {
                 record["event"]["kind"] == "command_started"
                     && record["event"]["arguments"]
                         .as_array()
                         .is_some_and(|arguments| {
-                            arguments.iter().any(|argument| argument == "list")
+                            arguments
+                                .iter()
+                                .take(2)
+                                .eq([&Value::from("config"), &Value::from("list")])
                         })
             })
             .ok_or_else(|| eyre::eyre!("{name}: no configuration listing"))?;
-        let operation = &listing["event"]["operation"];
-        assert!(
-            events.iter().any(|record| {
+        let operation = &started["event"]["operation"];
+        let finished = events
+            .iter()
+            .find(|record| {
+                record["event"]["kind"] == "command_finished"
+                    && &record["event"]["operation"] == operation
+            })
+            .ok_or_else(|| eyre::eyre!("{name}: the listing never finished"))?;
+        assert_eq!(finished["event"]["exitCode"], 0, "{name}: {finished}");
+        let summary = events
+            .iter()
+            .find(|record| {
                 record["event"]["kind"] == "artifact_summary"
                     && record["event"]["source"]["kind"] == "stdout"
                     && &record["event"]["source"]["operation"] == operation
-            }),
-            "{name}: the listing is recorded by its digest"
+            })
+            .ok_or_else(|| eyre::eyre!("{name}: the listing's output is not summarized"))?;
+        assert_eq!(
+            summary["event"]["sha256"],
+            cooldown_core::fs::hex_sha256(printed.as_bytes()),
+            "{name}: {summary}"
+        );
+        assert_eq!(
+            summary["event"]["bytes"],
+            printed.len(),
+            "{name}: {summary}"
         );
     }
     Ok(())
@@ -373,9 +397,9 @@ struct ListingManager<'a> {
 }
 
 /// The trace records of an offline `outdated` run with advisories of one dependency locked by
-/// `manager`, a fake whose effective configuration holds the registry token `token`.
+/// `manager`, a fake that prints `listing` as its effective configuration.
 #[cfg(unix)]
-fn listing_trace(manager: &ListingManager<'_>, token: &str) -> eyre::Result<Vec<Value>> {
+fn listing_trace(manager: &ListingManager<'_>, listing: &str) -> eyre::Result<Vec<Value>> {
     use std::os::unix::fs::PermissionsExt as _;
     let root = tempfile::tempdir()?;
     std::fs::create_dir(root.path().join(".git"))?;
@@ -388,7 +412,6 @@ fn listing_trace(manager: &ListingManager<'_>, token: &str) -> eyre::Result<Vec<
         &root.path().join("cache").join("cooldown"),
         "https://registry.npmjs.org/dep",
         &cooldown_registry::cache::CacheEntry {
-            url: "https://registry.npmjs.org/dep".into(),
             fetched_at: jiff::Timestamp::now().to_string(),
             etag: None,
             status: 200,
@@ -397,7 +420,6 @@ fn listing_trace(manager: &ListingManager<'_>, token: &str) -> eyre::Result<Vec<
             last_modified: None,
         },
     )?;
-    // The listing holds the token as pnpm prints it.
     let fake = root.path().join("manager");
     let version = manager.version;
     std::fs::write(
@@ -405,8 +427,8 @@ fn listing_trace(manager: &ListingManager<'_>, token: &str) -> eyre::Result<Vec<
         indoc::formatdoc! {r#"
             #!/bin/sh
             case "$*" in
-              *"config list"*)
-                echo '{{"registry":"https://registry.npmjs.org/","//registry.npmjs.org/:_authToken":"{token}"}}' ;;
+              "config list --json"*)
+                printf '%s\n' '{listing}' ;;
               --version)
                 echo {version} ;;
               *)
@@ -416,8 +438,23 @@ fn listing_trace(manager: &ListingManager<'_>, token: &str) -> eyre::Result<Vec<
     )?;
     std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755))?;
     let config = root.path().join("config");
+    let home = root.path().join("home");
+    std::fs::create_dir(&home)?;
 
-    let output = Command::new(env!("CARGO_BIN_EXE_cooldown"))
+    let mut command = Command::new(env!("CARGO_BIN_EXE_cooldown"));
+    // The host's npm configuration must not reroute the dependency, which would leave it no
+    // advisory identity for the listing to confirm.
+    for (variable, _) in std::env::vars_os() {
+        if variable
+            .to_string_lossy()
+            .to_ascii_lowercase()
+            .starts_with("npm_config_")
+        {
+            command.env_remove(variable);
+        }
+    }
+    let output = command
+        .env("HOME", &home)
         .current_dir(root.path())
         .env_remove("COOLDOWN_NO_TRACE")
         .env_remove("COOLDOWN_TRACE_DIR")
@@ -483,7 +520,6 @@ fn offline_outdated(document: &str, detail_args: &[&str]) -> eyre::Result<(Outpu
         &root.path().join("cache").join("cooldown"),
         "https://registry.npmjs.org/dep",
         &cooldown_registry::cache::CacheEntry {
-            url: "https://registry.npmjs.org/dep".into(),
             fetched_at: jiff::Timestamp::now().to_string(),
             etag: None,
             status: 200,

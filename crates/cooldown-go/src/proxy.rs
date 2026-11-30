@@ -386,7 +386,6 @@ mod tests {
             dir.path(),
             later_url,
             &cooldown_registry::cache::CacheEntry {
-                url: later_url.into(),
                 fetched_at: "2026-06-18T00:00:00Z".into(),
                 etag: None,
                 status: 200,
