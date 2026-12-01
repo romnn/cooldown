@@ -3239,19 +3239,25 @@ async fn edge_rows_name_sources_by_path_free_labels() -> eyre::Result<()> {
                 "itoa",
                 Some("registry:twins.example#1"),
                 Some("crates.io"),
-                None
+                Some(
+                    r#"the binding target changed: "itoa v1.0.0 (registry:twins.example#1)" → "itoa v1.1.0 (registry:twins.example#1)""#
+                ),
             ),
             (
                 "itoa",
                 Some("registry:twins.example#2"),
                 Some("crates.io"),
-                None
+                Some(
+                    r#"the binding target changed: "itoa v1.0.0 (registry:twins.example#2)" → "itoa v1.1.0 (registry:twins.example#2)""#
+                ),
             ),
             (
                 "uuid",
                 Some("sparse:index.example"),
                 Some("git:git.example"),
-                None
+                Some(
+                    r#"the binding target changed: "uuid v1.0.0 (sparse:index.example)" → "uuid v1.1.0 (sparse:index.example)""#
+                ),
             ),
             (
                 "windows-sys",
@@ -3292,6 +3298,50 @@ async fn edge_rows_name_sources_by_path_free_labels() -> eyre::Result<()> {
         assert!(!rendered.contains(secret), "{secret} in {rendered}");
     }
     Ok(())
+}
+
+/// A binding that moves between two versions within one private index still names that index in
+/// the terminal report, by its label: two members rebinding `foo` 1.x → 2.x, each in its own
+/// private index, read as two moves in two indexes, and neither index's token shows.
+#[tokio::test]
+async fn the_terminal_report_names_the_private_index_a_binding_moved_within() {
+    let rebind = |member: &str, index: &str| EdgeRebind {
+        dependent: member.to_string(),
+        dependent_version: Version::new("0.1.0"),
+        dependent_source: None,
+        dependency: PackageId::new(GO, "foo", Some(index.to_string())),
+        from: Version::new("v1.0.0"),
+        from_source: Some(index.to_string()),
+        to: Version::new("v2.0.0"),
+        action: EdgeBindingAction::Rebound,
+        reason: None,
+    };
+    let TmpRoot { guard: _g, root } = tmp_root();
+    let fake = edge_reporting_fake(
+        root,
+        vec![
+            rebind("api", "sparse+https://first.example/FIRST-TOKEN/index/"),
+            rebind("web", "sparse+https://second.example/SECOND-TOKEN/index/"),
+        ],
+    );
+
+    let out = workspace(fake, Baseline::default()).upgrade(&opts()).await;
+    let rendered = cooldown_render::tty::render_upgrade(
+        &out.meta,
+        &out.summary,
+        &out.items,
+        &out.warnings,
+        &out.errors,
+        &cooldown_render::tty::RenderOptions::default(),
+    );
+
+    for moved in [
+        r#""foo v1.0.0 (sparse:first.example)" → "foo v2.0.0 (sparse:first.example)""#,
+        r#""foo v1.0.0 (sparse:second.example)" → "foo v2.0.0 (sparse:second.example)""#,
+    ] {
+        assert!(rendered.contains(moved), "{moved} in {rendered}");
+    }
+    assert!(!rendered.contains("TOKEN"), "{rendered}");
 }
 
 /// The run's last audit, whose corrective policy could not verify a binding no row reports,

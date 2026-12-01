@@ -29,12 +29,6 @@ pub(super) struct RewriteApplication {
     pub(super) committed: CommittedRewrites,
 }
 
-#[derive(Clone, Copy)]
-enum CandidateFailure {
-    TextMismatch,
-    Verification,
-}
-
 pub(super) async fn apply_rewrites(
     reader: LockedReader<'_>,
     project: &Project,
@@ -172,7 +166,7 @@ async fn isolate_rewrites(
                 current_text = candidate_text;
                 verified_graph = Some(graph);
             }
-            IsolationCandidate::Rejected(failure) if component.len() > 1 => {
+            IsolationCandidate::Rejected(reason) if component.len() > 1 => {
                 match verified_subset(
                     reader,
                     project,
@@ -207,14 +201,14 @@ async fn isolate_rewrites(
                     }
                     SubsetSearch::Rejected => {
                         for rewrite in component {
-                            reject(guarded, rewrite, failure_reason(failure));
+                            reject(guarded, rewrite, reason.clone());
                         }
                     }
                 }
             }
-            IsolationCandidate::Rejected(failure) => {
+            IsolationCandidate::Rejected(reason) => {
                 for rewrite in component {
-                    reject(guarded, rewrite, failure_reason(failure));
+                    reject(guarded, rewrite, reason.clone());
                 }
             }
             IsolationCandidate::Exhausted => {
@@ -249,7 +243,7 @@ enum SubsetSearch {
 
 enum IsolationCandidate {
     Verified(String, Box<ResolvedGraph>),
-    Rejected(CandidateFailure),
+    Rejected(EdgeReason),
     Exhausted,
 }
 
@@ -387,7 +381,7 @@ async fn try_isolation_candidate(
         .await?
         {
             Ok((lock_text, graph)) => IsolationCandidate::Verified(lock_text, Box::new(graph)),
-            Err(failure) => IsolationCandidate::Rejected(failure),
+            Err(reason) => IsolationCandidate::Rejected(reason),
         },
     )
 }
@@ -399,9 +393,9 @@ async fn try_candidate(
     current_text: &str,
     rewrites: &[EdgeRewrite],
     observer: Option<&dyn ApplyObserver>,
-) -> Result<Result<(String, ResolvedGraph), CandidateFailure>> {
+) -> Result<Result<(String, ResolvedGraph), EdgeReason>> {
     let Some(candidate_text) = rewrite_lock_text(current_text, rewrites) else {
-        return Ok(Err(CandidateFailure::TextMismatch));
+        return Ok(Err(EdgeReason::TextMismatch));
     };
     transaction.stage(&candidate_text)?;
     if let Some(observer) = observer {
@@ -416,19 +410,12 @@ async fn try_candidate(
         // caller reports as such rather than failing the run.
         Err(cooldown_core::CoreError::StaleLock(_)) => {
             transaction.reject()?;
-            Ok(Err(CandidateFailure::Verification))
+            Ok(Err(EdgeReason::VerificationFailed))
         }
         Err(error) => {
             transaction.reject()?;
             Err(error)
         }
-    }
-}
-
-fn failure_reason(failure: CandidateFailure) -> EdgeReason {
-    match failure {
-        CandidateFailure::TextMismatch => EdgeReason::TextMismatch,
-        CandidateFailure::Verification => EdgeReason::VerificationFailed,
     }
 }
 
