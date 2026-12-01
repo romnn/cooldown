@@ -45,21 +45,34 @@ A second copy a dependent's own requirement pulls into the graph is ordinarily c
 reported as a `duplicate_copy` warning. For a listed name the settlement is refused instead: the
 lock is restored and the candidate whose landing added the copy is held with the copy and its
 requirer named (see [upgrade]({{< ref "../commands/upgrade.md" >}}#whole-workspace-landings-pnpm)).
-The gate judges what a resolve *adds*, counted as distinct resolved versions: a listed name the
-graph held at one copy (or not at all) before the run and at several after it, or one already
-split that gains another — whether the new copy is a dependent's own requirement or an importer's
-own entry. A copy that merely moves to another version leaves the count alone and is not refused.
-A listed name that is *already* at several copies before a run has that standing
-split reported (as a `duplicate_copy` warning) rather than refused — refusing would hold every
-upgrade forever — so converge it for the listing to hold. A `--lock` refresh (`check --lock`,
-`outdated --lock`) is pnpm's own `install --lockfile-only` against the manifests as written and is
-not gated. `--fail-on-new-duplicate` gates every package for one run; on a tool without Cargo or pnpm's
-settlement guard it has no effect and the run says so. The key is pnpm-specific and accepted only
-here (like `edge-policy` under `[tool.cargo]`). It merges across config files the way
-`exclude-folders` does: a plain array adds to the list inherited from a farther file, `[]` clears
-it, and `{ replace = ["…"] }` replaces it — so a nested workspace that lists one runtime of its own
-does not un-gate the root's. Names in `pnpm-workspace.yaml`'s
-`overrides` are *not* gated by default: an override pins a version for every request that matches
+
+The gate judges what a resolve *adds*, counted as distinct resolved versions, whether the new copy
+is a dependent's own requirement or an importer's own entry. It refuses two cases:
+
+- a listed name the graph held at one copy (or not at all) before the run and at several after it
+- a listed name already split that gains another copy
+
+Three cases are not refused:
+
+- **A copy that merely moves to another version:** leaves the count alone.
+- **A listed name that is *already* at several copies before a run:** has that standing split
+  reported (as a `duplicate_copy` warning) rather than refused — refusing would hold every upgrade
+  forever — so converge it for the listing to hold.
+- **A `--lock` refresh** (`check --lock`, `outdated --lock`): is pnpm's own
+  `install --lockfile-only` against the manifests as written and is not gated.
+
+`--fail-on-new-duplicate` gates every package for one run; on a tool without Cargo or pnpm's
+settlement guard it has no effect and the run says so.
+
+The key is pnpm-specific and accepted only here (like `edge-policy` under `[tool.cargo]`). It
+merges across config files the way `exclude-folders` does, so a nested workspace that lists one
+runtime of its own does not un-gate the root's:
+
+- **A plain array:** adds to the list inherited from a farther file.
+- **`[]`:** clears it.
+- **`{ replace = ["…"] }`:** replaces it.
+
+Names in `pnpm-workspace.yaml`'s `overrides` are *not* gated by default: an override pins a version for every request that matches
 its range, which already keeps a copy single where the range is exact, and a ranged override is
 often about forcing a patched transitive rather than about running the package once — list the
 names you mean. Entries are exact package names, not globs: a pattern such as `@scope/*` is a
@@ -79,7 +92,7 @@ generated-members = ["workspace-hack"]
 
 Such a manifest declares a crate because *something else in the graph already depends on it*,
 never because a first-party crate wants it, so its entries can only follow the lock. Without the
-declaration cooldown reads them as ordinary direct dependencies: every hash-aliased
+declaration `cooldown` reads them as ordinary direct dependencies: every hash-aliased
 `hashbrown-3575ec1268b04181 = { package = "hashbrown", version = "0.15" }` line becomes an
 upgradeable row attributed to the hack, every `0.x` line becomes a `--major` candidate, and the
 resolve then reports each one `blocked`, because the version is decided by whichever real crate
@@ -114,7 +127,7 @@ A declared member becomes a **follower, never a driver**:
   contribution, so a followed entry regenerates to the same line).
 
 Detection is **never inferred**. A `### BEGIN HAKARI SECTION` marker, a `package.metadata` table,
-or a `workspace-hack` name changes nothing: marking a member generated narrows what cooldown
+or a `workspace-hack` name changes nothing: marking a member generated narrows what `cooldown`
 proposes and reports, and a supply-chain tool must not narrow its own scope from a heuristic that
 would be invisible in review and could capture a hand-written crate that merely looks similar. The
 marker is used in one direction only, as advice: a project that declares nothing and has a member
@@ -125,7 +138,7 @@ which a regeneration would drop — gets a `stale_lock` warning too.
 
 A move can also drag companions the plan never named — `toml 0.7 → 0.8` takes `toml_edit 0.19 →
 0.22` with it — and the projection's line for the old companion would keep that old copy alive
-alone. After the pin phase cooldown therefore follows every crate the generated members are the
+alone. After the pin phase `cooldown` therefore follows every crate the generated members are the
 only ones still reaching, to the line the authored graph now resolves it to, and re-resolves so
 cargo drops the retained copy. A crate the authored graph no longer resolves at all is left as a
 stale projection line for the regeneration.
@@ -148,7 +161,7 @@ the projection never keeps a row alive that its authors are out of the run for.
 
 ## `[registry."<id>"]` — per registry
 
-Scope policy to one registry, named by cooldown's registry id, not by host:
+Scope policy to one registry, named by `cooldown`'s registry id, not by host:
 
 - `crates.io`
 - `npm`
@@ -223,9 +236,12 @@ min-age = "14d"
 min-age = "30d"
 ```
 
-`@corp/ui` waits 30 days, because a literal beats every glob. `@corp/ui-kit` waits 14 days,
-because `@corp/ui*` has the longer literal prefix (`@corp/ui` against `@corp/`). Every other
-`@corp/` package is exempt. A namespace prefix also beats a suffix pattern: for
+- **`@corp/ui`:** waits 30 days, because a literal beats every glob.
+- **`@corp/ui-kit`:** waits 14 days, because `@corp/ui*` has the longer literal prefix (`@corp/ui`
+  against `@corp/`).
+- **Every other `@corp/` package:** is exempt.
+
+A namespace prefix also beats a suffix pattern: for
 `@corp/ui-plugin`, `@corp/ui*` beats `*-plugin`. Two globs with equally long prefixes fall back to
 their text, the one that sorts first by code point winning. The ranking is per field, and
 `[project."…"]` patterns rank the same way; [Precedence]({{< ref "precedence.md" >}}) has the
@@ -246,17 +262,21 @@ max-major = 24
 Raising or removing the value in `cooldown.toml` is the only way to cross a configured
 `max-major`. There is no CLI or environment override.
 
-The ceiling also covers versions cooldown does not plan. A resolve can lift a package across it
-on its own: Go's minimal version selection raises an indirect module, uv moves a package to follow
-a requirer, or Cargo and npm add a copy on a higher major beside the old one. `upgrade` and `fix`
-roll such a change back and report the candidate that caused it as `max_major_held`, naming the
-capped package. A version already above the ceiling before the run is left alone, and cooldown can
-still move that copy within its own plan. When a project's lock goes stale because another project
+The ceiling also covers versions `cooldown` does not plan. A resolve can lift a package across it
+on its own:
+
+- **Go:** minimal version selection raises an indirect module.
+- **uv:** moves a package to follow a requirer.
+- **Cargo and npm:** add a copy on a higher major beside the old one.
+
+`upgrade` and `fix` roll such a change back and report the candidate that caused it as
+`max_major_held`, naming the capped package. A version already above the ceiling before the run is
+left alone, and `cooldown` can still move that copy within its own plan. When a project's lock goes stale because another project
 in the same run changed a manifest it resolves against, and the refresh would cross the ceiling,
 that project fails with an error.
 
 A package rule that applies to uv also reaches uv's own per-package cutoff: `cooldown sync` writes
-it into `exclude-newer-package`, and cooldown passes it to every uv command it runs (see
+it into `exclude-newer-package`, and `cooldown` passes it to every uv command it runs (see
 [`sync`]({{< ref "../commands/other.md" >}}#uv)).
 
 ## Choosing a level

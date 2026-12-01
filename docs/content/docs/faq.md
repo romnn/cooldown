@@ -12,7 +12,11 @@ weight: 8
 
 ## Does `cooldown` block me from installing packages?
 
-No. It doesn't intercept your package manager or your installs. It reasons about a **lockfile graph**: `check` reports and gates, `outdated` shows what's available, and `upgrade` / `fix` move the lock deliberately. You stay in control of when anything changes.
+No. It doesn't intercept your package manager or your installs. It reasons about a **lockfile graph**, and you stay in control of when anything changes:
+
+- **`check`:** reports and gates.
+- **`outdated`:** shows what's available.
+- **`upgrade` / `fix`:** move the lock deliberately.
 
 ## Is this a malware scanner?
 
@@ -22,7 +26,13 @@ That said, the timing control can consult the [OSV advisory feed]({{< ref "confi
 
 ## Why did `check` fail on a transitive dependency I don't control?
 
-Because the resolved graph — not just what you declared — is the real risk surface, and a re-lock can pull a brand-new transitive in. You have options: [`fix`]({{< ref "commands/fix.md" >}}) rolls it back to a matured version, `check --transitive allow` keeps it visible but non-fatal, and `check --transitive hide` gates direct dependencies only. If the graph pins it and nothing lower satisfies its requirers, `cooldown` names the dependency forcing the fresh pin so you can address the cause.
+Because the resolved graph — not just what you declared — is the real risk surface, and a re-lock can pull a brand-new transitive in. You have options:
+
+- **[`fix`]({{< ref "commands/fix.md" >}}):** rolls it back to a matured version.
+- **`check --transitive allow`:** keeps it visible but non-fatal.
+- **`check --transitive hide`:** gates direct dependencies only.
+
+If the graph pins it and nothing lower satisfies its requirers, `cooldown` names the dependency forcing the fresh pin so you can address the cause.
 
 ## A dependency shows as `unknown-age`. What does that mean?
 
@@ -41,12 +51,16 @@ Yes, to read publish times from each registry — unless you run `--offline` aga
 ## Can I pin an absolute cutoff instead of a rolling window?
 
 Yes — `freeze = "2026-06-01"` (or `--freeze`) evaluates against a fixed instant: nothing published
-after that date is ever adoptable, no matter when the run happens. Note what is frozen: the
-*publication-time* eligibility. The registry's *current* state still applies — an unpublished or
-yanked version disappears, and on the npm family the mutable `latest` dist-tag still caps
-adoption (judged live by version-adopting commands, from a copy at most an hour old by read-only
-ones), so a maintainer retagging can change which frozen-eligible release the tag ceiling admits
-(`--no-respect-dist-tags` makes a frozen run tag-independent).
+after that date is ever adoptable, no matter when the run happens.
+
+What is frozen is the *publication-time* eligibility. The registry's *current* state still
+applies:
+
+- **An unpublished or yanked version** disappears.
+- **The npm family's mutable `latest` dist-tag** still caps adoption (judged live by
+  version-adopting commands, from a copy at most an hour old by read-only ones), so a maintainer
+  retagging can change which frozen-eligible release the tag ceiling admits.
+  `--no-respect-dist-tags` makes a frozen run tag-independent.
 
 ## How do I stay on TypeScript 5.x but keep taking 5.x updates?
 

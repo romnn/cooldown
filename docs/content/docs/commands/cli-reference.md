@@ -6,7 +6,15 @@ weight: 6
 
 # CLI reference
 
-The commands are documented on their own pages ([`outdated`]({{< ref "outdated.md" >}}), [`upgrade`]({{< ref "upgrade.md" >}}), [`fix`]({{< ref "fix.md" >}}), [`check`]({{< ref "check.md" >}}), [others]({{< ref "other.md" >}})). This page lists the **global flags** they share and the **exit-code** contract. `cooldown --help` prints the authoritative, version-specific list.
+The commands are documented on their own pages:
+
+- [`outdated`]({{< ref "outdated.md" >}})
+- [`upgrade`]({{< ref "upgrade.md" >}})
+- [`fix`]({{< ref "fix.md" >}})
+- [`check`]({{< ref "check.md" >}})
+- [the smaller commands]({{< ref "other.md" >}})
+
+This page lists the **global flags** they share and the **exit-code** contract. `cooldown --help` prints the authoritative, version-specific list.
 
 Global flags may appear before or after the subcommand: `cooldown --dry-run upgrade` and `cooldown upgrade --dry-run` are equivalent.
 

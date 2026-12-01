@@ -77,7 +77,10 @@ jobs:
       - run: cooldown outdated --fresh --no-major --exit-code
 ```
 
-`--exit-code` turns the informational [`outdated`]({{< ref "../commands/outdated.md" >}}) into a soft signal, and `--no-major` keeps cross-major bumps from nagging every week.
+Two flags shape the report:
+
+- **`--exit-code`:** turns the informational [`outdated`]({{< ref "../commands/outdated.md" >}}) into a soft signal.
+- **`--no-major`:** keeps cross-major bumps from nagging every week.
 
 ## JSON for other tooling
 

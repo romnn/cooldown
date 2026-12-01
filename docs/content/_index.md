@@ -39,5 +39,8 @@ cooldown upgrade
 cooldown check
 ```
 
-[Getting started]({{< ref "docs/getting-started.md" >}}) goes from installing to a CI gate, and the
-README has [a configuration example](https://github.com/romnn/cooldown#configuration).
+Continue with:
+
+- **[Getting started]({{< ref "docs/getting-started.md" >}}):** from installing to a CI gate.
+- **[The README's configuration](https://github.com/romnn/cooldown#configuration):** a
+  `cooldown.toml` with every common key.

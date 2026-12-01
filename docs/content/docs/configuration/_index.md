@@ -34,4 +34,7 @@ From there you can shape policy along two axes — **which layer** a value comes
 - **[Advisories]({{< ref "advisories.md" >}})** — the OSV feed: flag security fixes, or give them a shorter window.
 
 > [!NOTE]
-> Run [`cooldown config`]({{< ref "../commands/other.md" >}}) to print the fully-resolved policy with the origin of each value, and [`cooldown explain <pkg>`]({{< ref "../commands/other.md" >}}) to see the derivation for one package. When behavior surprises you, those two commands are the answer.
+> When behavior surprises you, two commands are the answer:
+>
+> - **[`cooldown config`]({{< ref "../commands/other.md" >}}):** prints the fully-resolved policy with the origin of each value.
+> - **[`cooldown explain <pkg>`]({{< ref "../commands/other.md" >}}):** shows the derivation for one package.

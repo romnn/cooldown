@@ -89,7 +89,12 @@ security floor.
 
 ## How `allow` interacts with `floor`
 
-An exemption (`allow`) can zero a window, but a `floor` is a hard minimum. The two are reconciled deliberately: an `allow` can bypass a `floor` **only when it is co-declared with it** — that is, the same config that sets the floor also grants the exemption — or through the audited `--allow` flag or `COOLDOWN_ALLOW` variable. `--latest` does not bypass a floor.
+An exemption (`allow`) can zero a window, but a `floor` is a hard minimum. The two are reconciled deliberately, and an `allow` can bypass a `floor` only in two ways:
+
+- **Co-declared with it:** the same config that sets the floor also grants the exemption.
+- **An audited override:** the `--allow` flag or the `COOLDOWN_ALLOW` variable.
+
+`--latest` does not bypass a floor.
 
 The effect: you can't accidentally exempt your way under a floor that a *different, higher* layer set. Bypassing a floor is always a deliberate, co-located, auditable decision. [`explain`]({{< ref "../commands/other.md" >}}) shows the residual floor on an exempted package so the interaction is never hidden:
 

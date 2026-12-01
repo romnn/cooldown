@@ -35,10 +35,12 @@ annotated in [`outdated`]({{< ref "../commands/outdated.md" >}}):
 On the `check` side, a locked version that is itself an advisory's fix version counts toward the
 summary's `security-relevant` tally. Verdicts are unchanged in both places — `flag` only makes the
 security signal visible. In `--json`, annotated rows carry a `security` object (`version`,
-`fixes`, `severity`, `source`, `applied`). `version` names the release the block describes: the
-locked pin on a `check` row, and on an `outdated` row the security-relevant candidate — which is
-not always the candidate whose cooldown the row displays, since a fix that actually earned the
-security window wins over a newer, merely-annotated one.
+`fixes`, `severity`, `source`, `applied`). `version` names the release the block describes:
+
+- **On a `check` row:** the locked pin.
+- **On an `outdated` row:** the security-relevant candidate — which is not always the candidate
+  whose cooldown the row displays, since a fix that actually earned the security window wins over
+  a newer, merely-annotated one.
 
 ## `shorten` — a separate security window
 
@@ -80,9 +82,14 @@ the default rather than claiming the security window never applies.
 against the advisory's normalized rating. An advisory *below* the threshold (or one whose source
 reports no usable rating, normalized to `unknown`) still annotates but never shortens.
 
-Ratings are normalized from the most package-specific source available: an OSV document's
-per-package `severity[]` entry wins over its document-wide one, which wins over the GitHub-style
-qualitative rating. CVSS v3 and v4 vectors are scored to a rating; a CVSS v2-only record has no
+Ratings are normalized from the most package-specific source available, each winning over the
+ones below it:
+
+1. an OSV document's per-package `severity[]` entry
+2. its document-wide one
+3. the GitHub-style qualitative rating
+
+CVSS v3 and v4 vectors are scored to a rating; a CVSS v2-only record has no
 scorer and stays `unknown`.
 
 ## What the feed never does
@@ -187,7 +194,7 @@ tool), never silently skipped:
 | `deno` | — mixed jsr/npm graphs are not mapped to one ecosystem |
 
 `conda-lock.yml` and `pixi.lock` can contain PyPI packages that OSV covers in isolation.
-Cooldown currently queries one advisory ecosystem per tool project, so it does not send those
+`cooldown` currently queries one advisory ecosystem per tool project, so it does not send those
 PyPI entries separately from the conda entries in the same resolved graph; the warning means the
 mixed tool has no safe single mapping, not that every package in its lock is absent from OSV.
 The same limitation applies to Deno's mixed JSR/npm graph.
@@ -205,10 +212,15 @@ registry.npmjs.org — so a package from a private or alternate registry that me
 public package's name is a *different package*: matching it against the public advisory would
 annotate it with someone else's vulnerabilities and, under `shorten`, loosen its window on the
 strength of someone else's fix. A package therefore carries an advisory identity only on
-*positive* origin evidence, in one of three forms: a per-package resolution record naming the
-public registry; a fully enumerable configuration surface shown clean (pip's requirements
-tree, followed through its `-r`/`-c` includes); or the package manager itself confirming its
-effective routing when the feed runs (npm, pnpm, Yarn Berry, pip). Configuration can veto an identity the records grant — a
+*positive* origin evidence, in one of three forms:
+
+- **A resolution record:** a per-package record naming the public registry.
+- **A clean configuration surface:** a fully enumerable one shown clean (pip's requirements tree,
+  followed through its `-r`/`-c` includes).
+- **The package manager's own answer:** the package manager itself confirming its effective
+  routing when the feed runs (npm, pnpm, Yarn Berry, pip).
+
+Configuration can veto an identity the records grant — a
 registry override says future resolves route elsewhere — but its absence never grants one,
 because several resolvers read configuration no file walk can locate. Everything unproven is
 withheld from the feed entirely — never queried (its name is not sent), never matched — and the
@@ -233,7 +245,7 @@ What each tool can prove, from the records and configuration it reads:
 | `go`, `swift` | by construction: the module path / repository URL *is* the package's global identity |
 
 Per-invocation flags (`pip install -i …`, `mvn -s …`) are outside any of this — they are not
-ambient configuration, and cooldown's own operations never pass them. A plain mirror or proxy
+ambient configuration, and `cooldown`'s own operations never pass them. A plain mirror or proxy
 of the public registry is indistinguishable from a shadowing private index, so packages behind
 one are withheld too. Every decline costs only an un-shortened window — a missed loosening,
 never a loosened one.

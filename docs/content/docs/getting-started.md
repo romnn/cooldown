@@ -54,8 +54,11 @@ the registries, so it needs network access unless you run it `--offline` against
 
 `cooldown outdated` detects the ecosystems in the directory, reads each lock, and prints one row
 per direct dependency that has a newer version. Here it runs on the example project in the
-repository's `examples/polyglot/cargo`, on a fixed date. `--tool cargo` limits it to Cargo, and
-`--countdown soonest` counts down to the next version to clear the window:
+repository's `examples/polyglot/cargo`, on a fixed date, with two flags:
+
+- **`--tool cargo`** limits it to Cargo.
+- **`--countdown soonest`** counts down to the next version to clear the window.
+
 
 {{< terminal "outdated" >}}
 

@@ -34,7 +34,7 @@ A row that landed cleanly has an empty **Reason**: the status says it all. The s
 
 With the [advisory feed]({{< ref "../configuration/advisories.md" >}}) enabled, a pin that is itself an advisory's fix version resolves against the shorter security window — so most security bumps never reach `fix` at all. One that is younger than even *that* window still fails `check`, and `fix` still rolls it back to the newest matured version, which the same advisory may mark affected.
 
-The verdict is deliberately unchanged: `fix` exists to make `check` pass, and cooldown is not a vulnerability gate. What the feed adds is that the trade is stated rather than made silently:
+The verdict is deliberately unchanged: `fix` exists to make `check` pass, and `cooldown` is not a vulnerability gate. What the feed adds is that the trade is stated rather than made silently:
 
 ```text
 warning [advisory_rollback] left-pad left-pad@3.1.0 is younger than its cooldown; rolling it back

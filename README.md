@@ -33,9 +33,10 @@ a window, 7 days by default, across every package manager in a repository, from 
 
 - **Good for:** repositories that want one age gate for all their lockfiles, direct and transitive
   dependencies included, in CI and when updating.
-- **Not for:** finding known vulnerabilities, which `cargo audit`, `govulncheck` or
-  [OSV-Scanner](https://github.com/google/osv-scanner) do, or opening update pull requests, which
-  Renovate and Dependabot do. `cooldown` works beside them.
+- **Not for finding known vulnerabilities:** `cargo audit`, `govulncheck` and
+  [OSV-Scanner](https://github.com/google/osv-scanner) do that, and `cooldown` works beside them.
+- **Not for opening update pull requests:** Renovate and Dependabot do that, and `cooldown check`
+  gates what they propose.
 
 ## Install
 
@@ -86,9 +87,13 @@ Run it from the root of a repository; it finds the package managers there.
    cooldown check
    ```
 
-When `check` fails, wait for the version to age, accept it with `cooldown baseline`, or roll it
-back with `cooldown fix`. [Getting started](https://romnn.github.io/cooldown/docs/getting-started/)
-walks through a real run.
+When `check` fails, pick one:
+
+- **Wait** until the version is old enough.
+- **`cooldown baseline`** accepts it, so `check` passes on that version.
+- **`cooldown fix`** rolls it back to the newest version that has cleared its window.
+
+[Getting started](https://romnn.github.io/cooldown/docs/getting-started/) walks through a real run.
 
 ## Commands
 
@@ -107,10 +112,16 @@ walks through a real run.
 | `prune`          | Removes run traces and cache entries older than 30 days (`--older-than`)      |
 | `recover`        | Restores Cargo project files an interrupted run left changed                  |
 
-`check` exits with `0` when clean and `1` on a violation; `2` is a usage or configuration error,
-`3` means no package manager was found, and `4` a stale lock, an unreachable registry or a failed
-tool. The [CLI reference](https://romnn.github.io/cooldown/docs/commands/cli-reference/) lists
-every flag and exit code.
+`check` exits with:
+
+- **`0`:** nothing in the lock is too young.
+- **`1`:** a dependency is younger than its window.
+- **`2`:** a usage or configuration error.
+- **`3`:** no package manager was found.
+- **`4`:** a stale lock, an unreachable registry or a failed package manager.
+
+The [CLI reference](https://romnn.github.io/cooldown/docs/commands/cli-reference/) lists every flag
+and exit code.
 
 ## Configuration
 
@@ -144,9 +155,13 @@ max-major = 5
 min-age = "0d"
 ```
 
-`latest = true` turns the window off, and `freeze = "2026-06-01"` uses a fixed cutoff date instead
-of a rolling window. Command-line flags and `COOLDOWN_*` variables override every file. The
-documentation covers the rest:
+Two more keys replace the rolling window:
+
+- **`latest = true`:** turns the window off.
+- **`freeze = "2026-06-01"`:** refuses anything published after a fixed date.
+
+Command-line flags and `COOLDOWN_*` variables override every file. The documentation covers the
+rest:
 
 - **[Precedence](https://romnn.github.io/cooldown/docs/configuration/precedence/):** how layers and
   selectors decide a value, and how `allow` and `floor` interact.

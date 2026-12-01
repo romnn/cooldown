@@ -6,7 +6,10 @@ weight: 1
 
 # `outdated`
 
-`outdated` reports what could update, split into what is **adoptable now** versus what is **still in cooldown**. It never mutates anything except under two opt-in flags, `--lock` and the global `--sync`, which writes native config before the run — it is the read-only "what's going on" view.
+`outdated` reports what could update, split into what is **adoptable now** versus what is **still in cooldown**. It is the read-only "what's going on" view, and never mutates anything except under two opt-in flags:
+
+- **`--lock`:** refreshes lockfiles before reading them.
+- **The global `--sync`:** writes native config before the run.
 
 ```sh
 cooldown outdated
@@ -26,7 +29,13 @@ cooldown outdated
 | **Cooldown** | `age/window` for the relevant candidate — how old it is versus the window it must clear. A shortened advisory window appends `(security GHSA-…)`; a stricter clamp appends `(≥source)`. |
 | **Status** | `adoptable`, `blocked`, `in cooldown`, `current in cooldown`, `exempt`, `held`, `unknown age`, `error`, or `up-to-date`. A held row shows its reason in place of `held`: `pinned`, `commit pin`, `bound <req>`, `max-major N`, `dist-tag latest X` or `graph ceiling`. A blocked row names its blocker (`blocked by eslint-config-next`) when the resolve named one. Every blocked row carries the full reason the upgrade resolve gave — a partial landing and its remedy, a workspace split and the flag that converges it, a refused duplicate copy — as `blockedReason` in `--json` and, under `--why`, below the table; the sentences are too wide for the column itself. With the [advisory feed]({{< ref "../configuration/advisories.md" >}}) enabled, a candidate that fixes an advisory affecting the current pin is annotated `⚠ fixes GHSA-… (high)`. |
 
-The summary line at the bottom counts the **whole resolved graph** (direct + transitive), even though the table shows only direct dependencies by default. Its `held` figure counts the rows whose status is `held` (exact pins, commit pins, declared bounds, ceilings); the `warning [held]` lines under the table are a different thing — a too-fresh dependency the `upgrade` dry run's reconcile left in place — while a second copy the dry run's resolve added is a `duplicate_copy` warning and an excluded importer's copy that moved is an `excluded_moved` warning, neither of them `held`.
+The summary line at the bottom counts the **whole resolved graph** (direct + transitive), even though the table shows only direct dependencies by default. Its `held` figure counts the rows whose status is `held` (exact pins, commit pins, declared bounds, ceilings).
+
+The warnings under the table are a different thing, and none of them is a `held` row:
+
+- **`warning [held]`:** a too-fresh dependency the `upgrade` dry run's reconcile left in place.
+- **`duplicate_copy`:** a second copy the dry run's resolve added.
+- **`excluded_moved`:** an excluded importer's copy that moved.
 
 ## Agreeing with `upgrade`
 
@@ -35,7 +44,8 @@ Every row says what [`upgrade --dry-run`]({{< ref "upgrade.md" >}}) does with th
 - **`adoptable`** — `upgrade` moves the row's copy itself, and the lock the dry run leaves still holds that move in every member that declares the copy; **Adoptable** shows the version. That can be lower than the newest matured version — an older release on the same line when the newest cannot land, or the newest one on the current major beside a major that stays held.
 - **`blocked`** — the dry run tried to move the row's copy and held it; **Adoptable** shows the version it tried, and the row carries its reason. A matured version `upgrade` never tries on its own is `blocked` too, with the reason `upgrade does not move it on its own: it follows the packages that require it`. That includes a version the copy reaches only as a side effect of another package's move, which `outdated` does not claim: nothing in the dry run proves every binding of the copy moved there.
 - **`error`** — the dry run failed for the row's package, or stopped before it could confirm or decide a move of it; the row carries the failure, even when it was `held`. A failure that left no listed row unsettled, such as one for a package the table does not list, is a warning.
-- **`exempt`** rows stay `exempt` at the version the dry run lands, and read `blocked` like any other row when it holds them. **`held`** rows keep their status unless the dry run moves them anyway, tries them once the requirer holding them moved, or fails for them.
+- **`exempt`** rows stay `exempt` at the version the dry run lands, and read `blocked` like any other row when it holds them.
+- **`held`** rows keep their status unless the dry run moves them anyway, tries them once the requirer holding them moved, or fails for them.
 
 The dry run plans what `upgrade` plans — the whole resolved graph where `upgrade` works it — so `--transitive` only decides which rows the table lists. That makes `outdated` as slow as `upgrade --dry-run` on the same project. The two agree given the same effective flags; mind that `outdated` defaults to `--major` and `upgrade` does not. Under `--offline` there is no dry run, since it needs the registry: the rows are the per-package verdicts, and a warning says how many adoptable rows went unverified.
 
@@ -60,7 +70,7 @@ Two npm-family safeguards refine what counts as adoptable:
   version for context. A project already pinned above the tag is unaffected (a pin beyond the tag
   deactivates the ceiling entirely — a project deliberately riding a `next` line keeps seeing
   newer releases), and `--no-respect-dist-tags` is the deliberate escape hatch. The tag — like
-  every npm listing cooldown reads — comes from the public registry (`registry.npmjs.org`); a
+  every npm listing `cooldown` reads — comes from the public registry (`registry.npmjs.org`); a
   project resolving from a private registry or mirror whose tags diverge should opt out. In
   `cooldown.toml` the same opt-out goes under `[global]` or a command section:
 
@@ -77,18 +87,19 @@ Two npm-family safeguards refine what counts as adoptable:
   relaxed enforcement such as `legacy-peer-deps`. The way forward is to upgrade the
   dependent — or, when the dependent is a *workspace-local* package (a `workspace:*` package,
   symlinked or injected), to edit its own `peerDependencies` range, since a local package never
-  moves in a run. On pnpm both can move in the same run: its whole-graph resolve decides the pair's
-  joint feasibility, and the result is re-checked — a landing that provably breaks a recorded
-  peer contract *between packages your workspace itself declares, in a context that demonstrably
-  binds them* (npm's hoisted tree is judged physically, pnpm importers by their own declarations)
-  is rejected. Contracts involving transitive packages, contexts that never bind the moved copy,
-  or unprovable ranges stay the resolver's call, so still review its peer warnings on a joint
-  move. npm has no joint
-  resolve, so there the target
-  stays blocked while the dependent moves; a dependent move that would itself break the contract
-  is rolled back after the fact (see [`upgrade`]({{< ref "upgrade.md" >}})), and otherwise the
-  next run reads the dependent's new peer range and releases the block if it now admits the
-  target.
+  moves in a run. The two package managers then differ:
+
+  - **pnpm:** both can move in the same run. Its whole-graph resolve decides the pair's joint
+    feasibility, and the result is re-checked — a landing that provably breaks a recorded peer
+    contract *between packages your workspace itself declares, in a context that demonstrably
+    binds them* (npm's hoisted tree is judged physically, pnpm importers by their own
+    declarations) is rejected. Contracts involving transitive packages, contexts that never bind
+    the moved copy, or unprovable ranges stay the resolver's call, so still review its peer
+    warnings on a joint move.
+  - **npm:** there is no joint resolve, so the target stays blocked while the dependent moves. A
+    dependent move that would itself break the contract is rolled back after the fact (see
+    [`upgrade`]({{< ref "upgrade.md" >}})), and otherwise the next run reads the dependent's new
+    peer range and releases the block if it now admits the target.
 
 ## Flags
 
@@ -124,4 +135,8 @@ Pair it with `--no-major` to ignore cross-major bumps that you don't want the jo
 
 ## Presentation
 
-Several [global flags]({{< ref "cli-reference.md" >}}) shape the table without changing the policy: `--list-packages` (one source package per line instead of `first (+N others)`), `--paths` (show **Used by** as workspace paths), and `--show-projects` (attribute each row to its project in a multi-project repo).
+Several [global flags]({{< ref "cli-reference.md" >}}) shape the table without changing the policy:
+
+- **`--list-packages`:** one source package per line instead of `first (+N others)`.
+- **`--paths`:** show **Used by** as workspace paths.
+- **`--show-projects`:** attribute each row to its project in a multi-project repo.

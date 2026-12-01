@@ -6,7 +6,10 @@ weight: 1
 
 # Configuration basics
 
-`cooldown.toml` at the repo root is the policy surface. This page covers the keys you set on it; [Selectors]({{< ref "selectors.md" >}}) covers scoping them per tool, registry, or package, and [Precedence]({{< ref "precedence.md" >}}) covers how they combine.
+`cooldown.toml` at the repo root is the policy surface. This page covers the keys you set on it, and two more pages build on them:
+
+- **[Selectors]({{< ref "selectors.md" >}}):** scoping the keys per tool, registry, or package.
+- **[Precedence]({{< ref "precedence.md" >}}):** how they combine.
 
 ## `min-age`
 
@@ -43,11 +46,14 @@ freeze = "2026-06-01"    # an absolute cutoff instead of a rolling window
 
 `freeze` pins the "as-of" instant: nothing published after that date is adoptable, no matter when
 you run `cooldown` — useful for pinning an audited state, or for a CI job that should evaluate
-against a fixed point in time rather than a moving one. It freezes *publication-time* eligibility;
-the registry's current state still applies (an unpublished or yanked version disappears, and the
-npm family's mutable `latest` dist-tag still caps adoption — judged live by version-adopting
-commands, from a copy at most an hour old by read-only ones (`--fresh` forces live reads). Pass
-`--no-respect-dist-tags` for a tag-independent frozen run).
+against a fixed point in time rather than a moving one.
+
+It freezes *publication-time* eligibility, and the registry's current state still applies:
+
+- **An unpublished or yanked version** disappears.
+- **The npm family's mutable `latest` dist-tag** still caps adoption, judged live by
+  version-adopting commands and from a copy at most an hour old by read-only ones (`--fresh`
+  forces live reads). Pass `--no-respect-dist-tags` for a tag-independent frozen run.
 
 ## `allow`
 
@@ -88,7 +94,10 @@ min-age = "21d"
 
 Top-level keys come before the first `[table]`: TOML puts every key after a table header into that table.
 
-Every value above has an origin and a scope; [`cooldown config`]({{< ref "../commands/other.md" >}}) prints the resolved result, and [Precedence]({{< ref "precedence.md" >}}) explains exactly how `allow` and `floor` interact.
+Every value above has an origin and a scope. Two places show how they resolve:
+
+- **[`cooldown config`]({{< ref "../commands/other.md" >}}):** prints the resolved result.
+- **[Precedence]({{< ref "precedence.md" >}}):** explains exactly how `allow` and `floor` interact.
 
 ## Flag defaults: `[global]` and `[<command>]`
 
