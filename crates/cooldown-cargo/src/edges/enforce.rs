@@ -7,11 +7,10 @@ use super::{
 };
 use crate::CARGO_ID;
 use crate::cargocmd::{CRATES_IO_SOURCE, ResolvedGraph};
-use crate::index::CRATES_IO;
 use crate::locked_reads::LockedReader;
 use crate::lockfile::CargoLock;
 use cooldown_core::{
-    ApplyObserver, EdgeBindingAction, EdgePolicy, EdgeRebind, PackageId, Project,
+    ApplyObserver, EdgeBindingAction, EdgePolicy, EdgeRebind, EdgeSourceMove, PackageId, Project,
     ProjectMutationState, Result, Version,
 };
 use std::collections::{BTreeMap, BTreeSet};
@@ -428,41 +427,41 @@ fn corrective_row(
         dependency: PackageId::new(
             CARGO_ID,
             rewrite.dependency.clone(),
-            Some(CRATES_IO.to_string()),
+            Some(CRATES_IO_SOURCE.to_string()),
         ),
         from: Version::new(rewrite.from.clone()),
         to: Version::new(rewrite.to.clone()),
         action,
         detail,
+        source_move: None,
     }
 }
 
+/// The row of an observed binding change, which names the sources of its two blocks unless both
+/// are crates.io, where the versions alone say what moved.
 fn observed_row(
     change: BindingChange,
     action: EdgeBindingAction,
     limitation: Option<String>,
 ) -> EdgeRebind {
-    let dependent_source = change.dependent.source().map(str::to_string);
-    let after_source = change.after.source().map(str::to_string);
-    let registry = if after_source.as_deref() == Some(CRATES_IO_SOURCE) {
-        Some(CRATES_IO.to_string())
-    } else {
-        after_source
-    };
-    let detail = match (limitation, change.detail) {
-        (Some(reason), Some(observation)) => Some(format!("{reason}; {observation}")),
-        (Some(reason), None) => Some(reason),
-        (None, observation) => observation,
-    };
+    let from_source = change.before.source().map(str::to_string);
+    let to_source = change.after.source().map(str::to_string);
+    let crates_io_move = from_source.as_deref() == Some(CRATES_IO_SOURCE)
+        && to_source.as_deref() == Some(CRATES_IO_SOURCE);
+    let source_move = (!crates_io_move).then(|| EdgeSourceMove {
+        from: from_source,
+        to: to_source.clone(),
+    });
     EdgeRebind {
+        dependent_source: change.dependent.source().map(str::to_string),
         dependent: change.dependent.name,
         dependent_version: Version::new(change.dependent.version),
-        dependent_source,
-        dependency: PackageId::new(CARGO_ID, change.dependency, registry),
+        dependency: PackageId::new(CARGO_ID, change.dependency, to_source),
         from: Version::new(change.before.version),
         to: Version::new(change.after.version),
         action,
-        detail,
+        detail: limitation,
+        source_move,
     }
 }
 
@@ -491,11 +490,7 @@ mod tests {
             dependent: dependent.to_string(),
             dependent_version: Version::new(version),
             dependent_source: source.map(str::to_string),
-            dependency: PackageId::new(
-                crate::CARGO_ID,
-                "nom",
-                Some(crate::index::CRATES_IO.to_string()),
-            ),
+            dependency: PackageId::new(crate::CARGO_ID, "nom", Some(CRATES_IO_SOURCE.to_string())),
             from: Version::new("7.1.3"),
             to: Version::new("8.0.0"),
             action,
@@ -504,6 +499,7 @@ mod tests {
                 EdgeBindingAction::Held | EdgeBindingAction::Unaddressable
             )
             .then(|| "detail".to_string()),
+            source_move: None,
         }
     }
 

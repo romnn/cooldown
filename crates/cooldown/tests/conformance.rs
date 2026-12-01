@@ -2961,6 +2961,7 @@ fn diesel_rebind(dependent_source: Option<String>, action: EdgeBindingAction) ->
         to: Version::new("v1.24.0"),
         action,
         detail: None,
+        source_move: None,
     }
 }
 
@@ -3027,10 +3028,7 @@ fn assert_source_distinct_restorations(items: &[cooldown::app::UpgradeItem]) {
         .collect();
     assert_eq!(
         dependent_sources,
-        std::collections::BTreeSet::from([
-            Some("registry+https://github.com/rust-lang/crates.io-index"),
-            Some("git+https://example.com/diesel#REDACTED"),
-        ])
+        std::collections::BTreeSet::from([Some("crates.io"), Some("git:example.com")])
     );
     for restored in restored {
         assert!(
@@ -3095,6 +3093,7 @@ async fn upgrade_surfaces_adapter_edge_rebinds_as_rows_beside_the_version_counts
                 to: Version::new("v0.52.0"),
                 action: EdgeBindingAction::Rebound,
                 detail: None,
+                source_move: None,
             },
         ],
     );
@@ -3140,47 +3139,160 @@ async fn upgrade_surfaces_adapter_edge_rebinds_as_rows_beside_the_version_counts
     assert!(a_position < uuid_position);
 }
 
-#[tokio::test]
-async fn edge_report_redacts_source_secrets_at_the_app_boundary() -> eyre::Result<()> {
-    let TmpRoot { guard: _g, root } = tmp_root();
-    let mut rebind = diesel_rebind(
-        Some(
-            "git+https://token@example.com/diesel?branch=next&access_token=hidden#abcdef"
+/// Edge rebinds whose sources carry credentials in their user information, path, query and
+/// fragment: a dependent from a Git remote whose edge moved in a sparse index with a token path,
+/// a dependent from an index on an IPv6 host whose edge moved in crates.io, the same edge move in
+/// two indexes on one host, and an edge that moved from one of those indexes to the Git remote.
+fn secret_bearing_rebinds() -> Vec<EdgeRebind> {
+    let crates_io = "registry+https://github.com/rust-lang/crates.io-index";
+    let git = concat!(
+        "git+https://user:USER-SECRET@git.example/GIT-TOKEN/diesel.git",
+        "?branch=main#0123456789abcdef0123456789abcdef01234567"
+    );
+    let first_twin = "registry+https://twins.example/TWIN-A-TOKEN/index";
+    let rebind =
+        |dependent: &str, dependent_source: &str, dependency: &str, registry: &str| EdgeRebind {
+            dependent: dependent.to_string(),
+            dependent_version: Version::new("1.0.0"),
+            dependent_source: Some(dependent_source.to_string()),
+            dependency: PackageId::new(GO, dependency, Some(registry.to_string())),
+            from: Version::new("v1.0.0"),
+            to: Version::new("v1.1.0"),
+            action: EdgeBindingAction::Rebound,
+            detail: None,
+            source_move: None,
+        };
+    let source_move = EdgeRebind {
+        dependent_source: None,
+        from: Version::new("v1.0.0"),
+        to: Version::new("v2.0.0"),
+        action: EdgeBindingAction::Unaddressable,
+        detail: Some(
+            "the edge resolves outside crates.io, which the edge policy does not correct"
                 .to_string(),
         ),
-        EdgeBindingAction::Rebound,
-    );
-    rebind.dependency.registry =
-        Some("git+https://user:secret@example.com/uuid?signature=signed#abcdef".into());
-    rebind.detail = Some(
-        "the binding moved to git+https://another-secret@example.com/uuid?token=hidden#abcdef"
-            .to_string(),
-    );
-    let out = workspace(edge_reporting_fake(root, vec![rebind]), Baseline::default())
-        .upgrade(&opts())
-        .await;
-    let row = out
+        source_move: Some(EdgeSourceMove {
+            from: Some(first_twin.to_string()),
+            to: Some(git.to_string()),
+        }),
+        ..rebind("app", crates_io, "foo", git)
+    };
+    vec![
+        rebind(
+            "diesel",
+            git,
+            "uuid",
+            "sparse+https://index.example/SPARSE-TOKEN/index/",
+        ),
+        rebind(
+            "arboard",
+            "sparse+https://[fd00::1]/IPV6-TOKEN/index/",
+            "windows-sys",
+            crates_io,
+        ),
+        rebind("serde_json", crates_io, "itoa", first_twin),
+        rebind(
+            "serde_json",
+            crates_io,
+            "itoa",
+            "registry+https://twins.example/TWIN-B-TOKEN/index",
+        ),
+        source_move,
+    ]
+}
+
+/// Edge rows name every source by a path-free label, in their JSON and in the rendered reason
+/// alike, so a credential a private index or Git remote carries in its URL path never shows.
+/// Two indexes on one host stay apart by report-local numbers, and crates.io stays `crates.io`.
+#[tokio::test]
+async fn edge_rows_name_sources_by_path_free_labels() -> eyre::Result<()> {
+    let TmpRoot { guard: _g, root } = tmp_root();
+    let fake = edge_reporting_fake(root, secret_bearing_rebinds());
+
+    let out = workspace(fake, Baseline::default()).upgrade(&opts()).await;
+
+    // Each row names the dependency's and the dependent's source by its label.
+    let mut rows: Vec<_> = out
         .items
         .iter()
-        .find(|item| item.name == "uuid")
-        .ok_or_else(|| eyre::eyre!("missing edge report row"))?;
-    let edge = row
-        .edge
-        .as_ref()
-        .ok_or_else(|| eyre::eyre!("missing edge report detail"))?;
+        .filter_map(|item| {
+            let edge = item.edge.as_ref()?;
+            Some((
+                item.name.as_str(),
+                item.registry.as_deref(),
+                edge.dependent_source.as_deref(),
+                edge.detail.as_deref(),
+            ))
+        })
+        .collect();
+    rows.sort_unstable();
+    assert_eq!(
+        rows,
+        [
+            (
+                "foo",
+                Some("git:git.example"),
+                None,
+                Some(
+                    r#"the edge resolves outside crates.io, which the edge policy does not correct; the binding target changed: "foo v1.0.0 (registry:twins.example#1)" → "foo v2.0.0 (git:git.example)""#
+                ),
+            ),
+            (
+                "itoa",
+                Some("registry:twins.example#1"),
+                Some("crates.io"),
+                None
+            ),
+            (
+                "itoa",
+                Some("registry:twins.example#2"),
+                Some("crates.io"),
+                None
+            ),
+            (
+                "uuid",
+                Some("sparse:index.example"),
+                Some("git:git.example"),
+                None
+            ),
+            (
+                "windows-sys",
+                Some("crates.io"),
+                Some("sparse:[fd00::1]"),
+                None
+            ),
+        ]
+    );
 
-    assert_eq!(
-        edge.dependent_source.as_deref(),
-        Some("git+https://example.com/diesel?branch=next&access_token=REDACTED#REDACTED")
+    // Neither the serialized rows nor the rendered report show any part of a source's path,
+    // user information, query or fragment.
+    let json = serde_json::to_string(&out.items)?;
+    let rendered = cooldown_render::tty::render_upgrade(
+        &out.meta,
+        &out.summary,
+        &out.items,
+        &out.warnings,
+        &out.errors,
+        &cooldown_render::tty::RenderOptions::default(),
     );
-    assert_eq!(
-        row.registry.as_deref(),
-        Some("git+https://example.com/uuid?signature=REDACTED#REDACTED")
+    assert!(
+        rendered.contains(
+            r#""foo v1.0.0 (registry:twins.example#1)" → "foo v2.0.0 (git:git.example)""#
+        ),
+        "{rendered}"
     );
-    assert_eq!(
-        edge.detail.as_deref(),
-        Some("the binding moved to git+https://example.com/uuid?token=REDACTED#REDACTED")
-    );
+    for secret in [
+        "TOKEN",
+        "USER-SECRET",
+        "index/",
+        "diesel.git",
+        "branch",
+        "0123456789abcdef",
+        "https://",
+    ] {
+        assert!(!json.contains(secret), "{secret} in {json}");
+        assert!(!rendered.contains(secret), "{secret} in {rendered}");
+    }
     Ok(())
 }
 

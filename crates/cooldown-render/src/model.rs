@@ -507,12 +507,18 @@ pub struct UpgradeEdgeInfo {
     pub dependent: String,
     /// The dependent's resolved version.
     pub dependent_version: String,
-    /// The dependent's package source, absent for path and workspace packages.
+    /// The label of the dependent's package source, absent for path and workspace packages.
+    ///
+    /// The label is the source's kind and host, such as `sparse:index.example.com`, or
+    /// `crates.io`, numbered as `#1`, `#2` where two sources the report names share one
+    /// ([`SourceLabels`](cooldown_core::redact::SourceLabels)).
+    /// The row's `registry` names the dependency's source the same way.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub dependent_source: Option<String>,
     /// What the edge policy did or observed.
     pub action: EdgeBindingAction,
-    /// Source-transition context or the reason a correction was withheld or unaddressable.
+    /// The reason a correction was withheld or unaddressable, and the move between two sources,
+    /// named by their labels.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub detail: Option<String>,
 }

@@ -119,7 +119,7 @@ pub(crate) fn unforced_changes(before: &LockEdgeView, after: &LockEdgeView) -> V
 /// Vacated and adopted entries pair only where every matching of the dependent's entries pairs
 /// them alike ([`forced_pairing`]); otherwise the lock cannot say which entry moved where, and
 /// no rebind is claimed.
-/// A pair whose entries differ only in source is reported with the source move in `detail`.
+/// A pair whose entries differ only in source is a change too, between its two complete targets.
 ///
 /// Changed block identities, unpaired entries, and endpoints absent from either lock are not
 /// rebinds.
@@ -151,19 +151,11 @@ pub(crate) fn binding_changes(before: &LockEdgeView, after: &LockEdgeView) -> Ve
             if !after.contains_package(&from) || !before.contains_package(&to) {
                 continue;
             }
-            let crates_io_move = from.source() == Some(crate::cargocmd::CRATES_IO_SOURCE)
-                && to.source() == Some(crate::cargocmd::CRATES_IO_SOURCE);
-            let detail = (!crates_io_move).then(|| {
-                let from_entry = cooldown_core::redact::url_secrets(&from_entry);
-                let to_entry = cooldown_core::redact::url_secrets(&to_entry);
-                format!("the binding target changed: \"{from_entry}\" → \"{to_entry}\"")
-            });
             changes.push(BindingChange {
                 dependent: block.clone(),
                 dependency: dependency.clone(),
                 before: from,
                 after: to,
-                detail,
             });
         }
     }
@@ -201,7 +193,6 @@ mod tests {
                 dependency: "uuid".to_string(),
                 before: target("0.8.2", crate::cargocmd::CRATES_IO_SOURCE),
                 after: target("1.24.0", crate::cargocmd::CRATES_IO_SOURCE),
-                detail: None,
             }]
         );
 
@@ -235,7 +226,6 @@ mod tests {
                 dependency: "uuid".to_string(),
                 before: target("1.24.0", crate::cargocmd::CRATES_IO_SOURCE),
                 after: target("0.8.2", crate::cargocmd::CRATES_IO_SOURCE),
-                detail: None,
             }],
             "an ambiguous pair's move must still be observed"
         );
@@ -344,7 +334,6 @@ mod tests {
                     dependency: "dep".to_string(),
                     before: dep_target("1.0.0"),
                     after: dep_target("2.0.0"),
-                    detail: None,
                 },
                 BindingChange {
                     dependent: crate::cargocmd::LockPackageId::new(
@@ -355,7 +344,6 @@ mod tests {
                     dependency: "dep".to_string(),
                     before: dep_target("2.0.0"),
                     after: dep_target("1.0.0"),
-                    detail: None,
                 },
             ],
             "each twin block's rebind must be observed independently"
@@ -419,7 +407,7 @@ mod tests {
     }
 
     /// A same-version entry swap between two sources changes the code `rustc` receives even though
-    /// the bound version is identical; the pair is reported with the source move in `detail`.
+    /// the bound version is identical; the pair is a change between its two complete targets.
     #[test]
     fn binding_changes_observe_a_same_version_source_swap() {
         let before_text = indoc::indoc! {r#"
@@ -459,11 +447,6 @@ mod tests {
         assert_eq!(
             changes[0].after.source(),
             Some("git+https://example.com/foo#abcdef")
-        );
-        let detail = changes[0].detail.as_deref().unwrap_or_default();
-        assert!(
-            detail.contains("git+https://example.com/foo"),
-            "the source move must be spelled out: {detail}"
         );
     }
 
@@ -517,7 +500,7 @@ mod tests {
     }
 
     #[test]
-    fn cross_version_non_registry_moves_report_both_target_spellings() {
+    fn cross_version_non_registry_moves_keep_both_complete_targets() {
         let before_text = indoc::indoc! {r#"
             version = 4
 
@@ -546,48 +529,13 @@ mod tests {
         let changes = binding_changes(&view(before_text), &view(&after_text));
 
         assert_eq!(changes.len(), 1);
-        let detail = changes[0].detail.as_deref().unwrap_or_default();
-        assert!(detail.contains("registry+https://github.com/rust-lang/crates.io-index"));
-        assert!(detail.contains("git+https://example.com/foo#REDACTED"));
-    }
-
-    #[test]
-    fn source_move_details_redact_url_secrets() {
-        let before_text = indoc::indoc! {r#"
-            version = 4
-
-            [[package]]
-            name = "app"
-            version = "0.1.0"
-            dependencies = [
-             "foo 1.0.0 (git+https://old-token@example.com/foo#aaaaaa)",
-            ]
-
-            [[package]]
-            name = "foo"
-            version = "1.0.0"
-            source = "git+https://old-token@example.com/foo#aaaaaa"
-
-            [[package]]
-            name = "foo"
-            version = "1.0.0"
-            source = "git+https://user:new-token@example.com/foo#bbbbbb"
-        "#};
-        let after_text = before_text.replace(
-            "\"foo 1.0.0 (git+https://old-token@example.com/foo#aaaaaa)\",",
-            "\"foo 1.0.0 (git+https://user:new-token@example.com/foo#bbbbbb)\",",
+        assert_eq!(
+            changes[0].before.source(),
+            Some(crate::cargocmd::CRATES_IO_SOURCE)
         );
-
-        let changes = binding_changes(&view(before_text), &view(&after_text));
-        let detail = changes
-            .first()
-            .and_then(|change| change.detail.as_deref())
-            .unwrap_or_default();
-
-        assert!(detail.contains("git+https://example.com/foo"));
-        assert!(!detail.contains("old-token"));
-        assert!(!detail.contains("new-token"));
-        assert!(!detail.contains("aaaaaa"));
-        assert!(!detail.contains("bbbbbb"));
+        assert_eq!(
+            changes[0].after.source(),
+            Some("git+https://example.com/foo#abcdef")
+        );
     }
 }

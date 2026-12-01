@@ -893,6 +893,9 @@ edge_binding_actions! {
 /// [`Unaddressable`](EdgeBindingAction::Unaddressable), `from` is the pre-apply binding and `to` the
 /// committed one; for [`Held`](EdgeBindingAction::Held) the committed binding **stays at** `from`
 /// and `to` is the correction that was withheld.
+///
+/// Every source it holds is a complete source identity, which may carry a credential, so a report
+/// names each one by its [`SourceLabels`](crate::redact::SourceLabels) label instead.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EdgeRebind {
     /// The dependent package whose edge moved (e.g. `diesel`).
@@ -901,7 +904,8 @@ pub struct EdgeRebind {
     pub dependent_version: Version,
     /// The dependent's package source, absent for path and workspace packages.
     pub dependent_source: Option<String>,
-    /// The dependency the edge points at (e.g. `uuid`).
+    /// The dependency the edge points at (e.g. `uuid`), its registry the source of the block bound
+    /// at `to`.
     pub dependency: PackageId,
     /// The superseded binding version (or, for [`Held`](EdgeBindingAction::Held), the binding that
     /// remains in place).
@@ -911,13 +915,42 @@ pub struct EdgeRebind {
     pub to: Version,
     /// What the policy did (or observed) about the rebind.
     pub action: EdgeBindingAction,
-    /// Source-transition or policy-limitation context.
+    /// Why the policy withheld or could not make a correction.
     /// Required for [`Held`](EdgeBindingAction::Held) and
-    /// [`Unaddressable`](EdgeBindingAction::Unaddressable); observed source moves may also carry it.
+    /// [`Unaddressable`](EdgeBindingAction::Unaddressable).
+    /// It names no source: [`source_move`](Self::source_move) carries those.
     pub detail: Option<String>,
+    /// The sources of the two blocks the edge moved between, for a move whose versions alone
+    /// understate it, such as one to or from another source.
+    pub source_move: Option<EdgeSourceMove>,
+}
+
+/// The sources of the two blocks a lock edge moved between.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EdgeSourceMove {
+    /// The source of the block bound at [`EdgeRebind::from`], absent for a path package.
+    pub from: Option<String>,
+    /// The source of the block bound at [`EdgeRebind::to`], absent for a path package.
+    pub to: Option<String>,
 }
 
 impl EdgeRebind {
+    /// Every source the rebind names: its dependency's, its dependent's and those of its source
+    /// move.
+    pub fn sources(&self) -> impl Iterator<Item = &str> {
+        let moved = self
+            .source_move
+            .iter()
+            .flat_map(|moved| [moved.from.as_deref(), moved.to.as_deref()]);
+        [
+            self.dependency.registry.as_deref(),
+            self.dependent_source.as_deref(),
+        ]
+        .into_iter()
+        .chain(moved)
+        .flatten()
+    }
+
     /// Validates the action-specific invariants required by the report contract.
     ///
     /// # Errors
@@ -1723,6 +1756,7 @@ mod tests {
             to: Version::new("2.0.0"),
             action: EdgeBindingAction::Held,
             detail: None,
+            source_move: None,
         };
 
         assert!(rebind.validate().is_err());

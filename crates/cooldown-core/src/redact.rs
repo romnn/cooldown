@@ -1,6 +1,11 @@
 //! Redaction helpers for user-visible package-manager source identities.
 
+use std::collections::{BTreeMap, BTreeSet};
+
 const REDACTED: &str = "REDACTED";
+
+/// The crates.io index as a Cargo lock spells its source.
+const CRATES_IO_SOURCE: &str = "registry+https://github.com/rust-lang/crates.io-index";
 
 /// Removes credentials and non-provenance query or fragment values from embedded URLs.
 ///
@@ -59,7 +64,7 @@ pub fn url_secrets(value: &str) -> String {
 pub fn source_label(source: &str) -> String {
     let source = url_secrets(source);
     let source = source.as_str();
-    if source == "registry+https://github.com/rust-lang/crates.io-index" {
+    if source == CRATES_IO_SOURCE {
         return "crates.io".to_string();
     }
     let Some((kind, address)) = source.split_once('+') else {
@@ -101,6 +106,102 @@ pub fn source_label(source: &str) -> String {
         kind.to_string()
     } else {
         format!("{kind}:{location}")
+    }
+}
+
+/// Returns a path-free label for a package-manager source identity.
+///
+/// The label is `crates.io` for the crates.io index, a bare registry name such as
+/// `proxy.golang.org` as it is, and otherwise the source's kind and host, such as
+/// `sparse:index.example.com` or `git:github.com`, or `git:local` for a `file:` URL.
+/// It is read from the parsed URL's host and port alone, so a credential a source carries in
+/// its user information, path, query or fragment never reaches it.
+/// [`source_label`] differs in keeping a Git repository's path.
+/// A source that does not parse is labelled by its kind alone, or as `source`.
+#[must_use]
+pub fn host_label(source: &str) -> String {
+    if source == CRATES_IO_SOURCE {
+        return "crates.io".to_string();
+    }
+    let Some((kind, address)) = source.split_once('+') else {
+        return if is_plain_name(source) {
+            source.to_string()
+        } else {
+            "source".to_string()
+        };
+    };
+    // The kind is whatever precedes the first `+`, which a malformed source could place inside
+    // its URL, so only a plain word is trusted to be one.
+    if !is_plain_name(kind) {
+        return "source".to_string();
+    }
+    let Ok(url) = url::Url::parse(address) else {
+        return kind.to_string();
+    };
+    if url.scheme() == "file" {
+        return format!("{kind}:local");
+    }
+    match (url.host_str(), url.port()) {
+        (Some(host), Some(port)) => format!("{kind}:{host}:{port}"),
+        (Some(host), None) => format!("{kind}:{host}"),
+        (None, _) => kind.to_string(),
+    }
+}
+
+/// Whether `text` is a non-empty run of ASCII letters, digits, `.`, `-` and `_`.
+fn is_plain_name(text: &str) -> bool {
+    !text.is_empty()
+        && text.chars().all(|character| {
+            character.is_ascii_alphanumeric() || matches!(character, '.' | '-' | '_')
+        })
+}
+
+/// The path-free labels of the sources one report names.
+///
+/// Each source is labelled by its [`host_label`].
+/// Distinct sources that share one, such as two indexes on one host, are numbered in the sorted
+/// order of their complete identities, as `sparse:host#1` and `sparse:host#2`.
+/// The number is the only thing a label adds, so nothing of a source's path, where a credential
+/// may sit, can be read from it or tested against a guess.
+#[derive(Debug)]
+pub struct SourceLabels {
+    labels: BTreeMap<String, String>,
+}
+
+impl SourceLabels {
+    /// Labels every source in `sources`, the complete source identities one report names.
+    #[must_use]
+    pub fn new<'a>(sources: impl IntoIterator<Item = &'a str>) -> Self {
+        let mut by_label: BTreeMap<String, BTreeSet<&str>> = BTreeMap::new();
+        for source in sources {
+            by_label
+                .entry(host_label(source))
+                .or_default()
+                .insert(source);
+        }
+        let mut labels = BTreeMap::new();
+        for (label, sources) in by_label {
+            let shared = sources.len() > 1;
+            for (ordinal, source) in (1_usize..).zip(sources) {
+                let label = if shared {
+                    format!("{label}#{ordinal}")
+                } else {
+                    label.clone()
+                };
+                labels.insert(source.to_string(), label);
+            }
+        }
+        SourceLabels { labels }
+    }
+
+    /// The label of `source`, or its unnumbered [`host_label`] for a source the set was not built
+    /// from.
+    #[must_use]
+    pub fn label(&self, source: &str) -> String {
+        self.labels
+            .get(source)
+            .cloned()
+            .unwrap_or_else(|| host_label(source))
     }
 }
 
@@ -310,7 +411,70 @@ fn embedded_scheme_start(url: &str) -> Option<usize> {
 
 #[cfg(test)]
 mod tests {
-    use super::{source_label, url_secrets};
+    use super::{SourceLabels, host_label, source_label, url_secrets};
+
+    /// A host label keeps the kind and host of every source shape a Cargo lock records, and
+    /// nothing a credential could ride in: user information, a path segment, a query or a
+    /// fragment.
+    #[test]
+    fn host_labels_carry_no_path_or_credential() {
+        // crates.io and bare registry names
+        assert_eq!(
+            host_label("registry+https://github.com/rust-lang/crates.io-index"),
+            "crates.io"
+        );
+        assert_eq!(host_label("proxy.example"), "proxy.example");
+
+        // Registries whose path holds a token
+        assert_eq!(
+            host_label("sparse+https://host.example/TOKEN/index/"),
+            "sparse:host.example"
+        );
+        assert_eq!(
+            host_label("registry+https://user:secret@host.example:8443/TOKEN/index"),
+            "registry:host.example:8443"
+        );
+        // A bracketed IPv6 host closes with `]`, which must not end the parse early.
+        assert_eq!(
+            host_label("sparse+https://[fd00::1]/TOKEN/index/"),
+            "sparse:[fd00::1]"
+        );
+
+        // Git remotes, local and remote
+        assert_eq!(
+            host_label("git+https://host.example/TOKEN/repo.git?branch=main#0123abcd"),
+            "git:host.example"
+        );
+        assert_eq!(
+            host_label("git+ssh://git@host.example/org/repo"),
+            "git:host.example"
+        );
+        assert_eq!(host_label("git+file:///home/user/TOKEN/repo"), "git:local");
+
+        // Shapes that do not parse fall back to the kind, or to no name at all.
+        assert_eq!(host_label("sparse+not a url TOKEN"), "sparse");
+        assert_eq!(host_label("https://user:TO+KEN@host.example/"), "source");
+        assert_eq!(host_label("path/TOKEN"), "source");
+    }
+
+    /// Two indexes on one host share a host label, so the report numbers them in the sorted order
+    /// of their complete identities, while a source alone under its label keeps it unnumbered.
+    #[test]
+    fn source_labels_number_sources_that_share_a_label() {
+        let first = "sparse+https://host.example/AAA/index/";
+        let second = "sparse+https://host.example/ZZZ/index/";
+        let crates_io = "registry+https://github.com/rust-lang/crates.io-index";
+        let labels = SourceLabels::new([second, crates_io, first, second]);
+
+        assert_eq!(labels.label(first), "sparse:host.example#1");
+        assert_eq!(labels.label(second), "sparse:host.example#2");
+        assert_eq!(labels.label(crates_io), "crates.io");
+        // A source the set was not built from gets its plain host label.
+        assert_eq!(
+            labels.label("git+https://other.example/TOKEN/repo"),
+            "git:other.example"
+        );
+    }
 
     #[test]
     fn redacts_credentials_queries_and_fragments_without_losing_git_provenance() {

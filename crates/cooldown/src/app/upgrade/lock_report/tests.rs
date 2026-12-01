@@ -376,6 +376,7 @@ fn rebind(action: EdgeBindingAction) -> EdgeRebind {
         to: Version::new("1.24.0"),
         action,
         detail: None,
+        source_move: None,
     }
 }
 

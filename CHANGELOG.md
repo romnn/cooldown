@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- **`upgrade` and `fix` edge rows no longer show a credential carried in a private registry's or
+  Git remote's URL path.** An edge row's `registry`, `dependentSource` and `detail` name each
+  source by its kind and host, such as `sparse:index.example.com`, or `crates.io`, numbered as
+  `#1`, `#2` where two sources in one report share that label.
 - **`upgrade` and `fix` report a Cargo or pnpm lock's moves only where the lock proves them, from
   the version it had before the run to the one it is left at.** Other tools' locks keep only the
   planned changes cooldown verified and warn with `unpaired_move`; the `upgrade` docs describe

@@ -1148,6 +1148,7 @@ async fn a_dry_run_gives_every_batch_the_starting_lock() -> eyre::Result<()> {
         to: Version::new("1.0.0"),
         action: EdgeBindingAction::Restored,
         detail: None,
+        source_move: None,
     };
     let CargoFixture {
         directory: _directory,

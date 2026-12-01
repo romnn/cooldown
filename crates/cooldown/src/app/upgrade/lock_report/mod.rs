@@ -33,6 +33,7 @@ use super::UpgradeAccum;
 use crate::app::change_key::ChangeKey;
 use crate::app::{ProjectCtx, RunOpts, SecurityInfo, UpgradeEdgeInfo, UpgradeItem, Workspace};
 use camino::{Utf8Path, Utf8PathBuf};
+use cooldown_core::redact::SourceLabels;
 use cooldown_core::{
     Diagnostic, DiagnosticKind, EdgePolicy, EdgeRebind, FileImages, LockComparison, LockReporting,
     PackageId, ProjectMutationFile, ToolId, ToolRead, ToolWrite, UpdateKind, Version,
@@ -664,8 +665,11 @@ impl Workspace {
     /// first lock and the lock it leaves ([`report_unpaired`]).
     /// The run counts as having applied something once a lock it owned changed, whatever rows
     /// report it.
+    /// Edge rows name sources by labels drawn over every edge row of the run, so one source keeps
+    /// one label across projects ([`SourceLabels`]).
     pub(super) fn report_lock_moves(&self, opts: &RunOpts, acc: &mut UpgradeAccum) {
         let mut locks = std::mem::take(&mut acc.locks);
+        let mut edges = Vec::new();
         for pctx in self.scoped_projects(opts) {
             let (Some(reader), Some(writer)) = (self.adapter(pctx.tool), self.mutator(pctx.tool))
             else {
@@ -696,7 +700,7 @@ impl Workspace {
                     lock,
                     evidence,
                 };
-                report_paired(&report, writer, reader, acc)
+                report_paired(&report, writer, reader, acc, &mut edges)
             } else {
                 report_unpaired(pctx, lock, evidence.as_ref(), acc)
             };
@@ -708,6 +712,9 @@ impl Workspace {
                         .with_path(lock)
                 }));
         }
+        let labels = SourceLabels::new(edges.iter().flat_map(|edge| edge.rebind.sources()));
+        acc.items
+            .extend(edges.iter().map(|edge| edge_item(edge, &labels)));
     }
 }
 
@@ -725,17 +732,18 @@ impl LockReport<'_> {
 }
 
 /// Replaces the applied rows of a lock whose writer pairs its moves with the moves from the
-/// trail's first image to its last ([`move_rows`]), and adds its edge rows ([`edge_rows`]),
-/// returning the warnings for what no row may report.
+/// trail's first image to its last ([`move_rows`]), and adds its edge rebinds to `edges`
+/// ([`edge_rows`]), returning the warnings for what no row may report.
 ///
 /// No rows report the moves of a trail that cannot be compared, such as one no step captured
 /// although the passes reported rows on the lock, or one whose lock changed after the run's last
 /// step.
-fn report_paired(
-    report: &LockReport<'_>,
+fn report_paired<'a>(
+    report: &LockReport<'a>,
     writer: &dyn ToolWrite,
     reader: &dyn ToolRead,
     acc: &mut UpgradeAccum,
+    edges: &mut Vec<EdgeRow<'a>>,
 ) -> Vec<Diagnostic> {
     let LockReport { pctx, lock, .. } = *report;
     let (tool, project) = (pctx.tool, pctx.rel_path.as_str());
@@ -758,7 +766,7 @@ fn report_paired(
     let ends = trail.ends();
     if let Some(audit) = audit {
         if let Some(rows) = edge_rows(audit, trail, report, reader) {
-            acc.items.extend(rows);
+            edges.extend(rows);
             if audit.incomplete {
                 acc.strict_incomplete = true;
                 warnings.push(Diagnostic::new(
@@ -836,27 +844,46 @@ fn report_paired(
 /// it left, so a rebind a later pass undid, or a correction a later pass overrode, is already
 /// gone from it.
 /// A corrective policy whose audit no longer describes the lock is incomplete.
-fn edge_rows(
+fn edge_rows<'a>(
     audit: &EdgeAudit,
     trail: &LockTrail,
-    report: &LockReport<'_>,
+    report: &LockReport<'a>,
     reader: &dyn ToolRead,
-) -> Option<Vec<UpgradeItem>> {
+) -> Option<Vec<EdgeRow<'a>>> {
     let (first, last) = trail.lock_ends(report.lock)?;
     (*first == audit.from && *last == audit.to).then(|| {
         audit
             .rebinds
             .iter()
-            .map(|rebind| edge_item(rebind, report.pctx, reader))
+            .map(|rebind| EdgeRow {
+                pctx: report.pctx,
+                // Informational: the kind of the binding jump, when classifiable.
+                kind: reader
+                    .classify_update_kind(rebind.from.as_str(), rebind.to.as_str())
+                    .unwrap_or(UpdateKind::Minor),
+                rebind: rebind.clone(),
+            })
             .collect()
     })
 }
 
-/// The report row for one lock-edge rebind in `pctx`'s project: the package column names the
-/// dependency whose binding moved, From/To carry the binding versions, and the `edge` block names
-/// the dependent and the policy outcome.
+/// One lock-edge rebind in `pctx`'s project that the report shows, before its sources are labelled.
+struct EdgeRow<'a> {
+    pctx: &'a ProjectCtx,
+    kind: UpdateKind,
+    rebind: EdgeRebind,
+}
+
+/// The report row for one lock-edge rebind: the package column names the dependency whose binding
+/// moved, From/To carry the binding versions, and the `edge` block names the dependent and the
+/// policy outcome.
 /// Version summary counts exclude edge rows explicitly.
-fn edge_item(rebind: &EdgeRebind, pctx: &ProjectCtx, reader: &dyn ToolRead) -> UpgradeItem {
+///
+/// Every source the row shows is its label in `labels`, never the source itself, which may carry
+/// a credential in its path.
+fn edge_item(row: &EdgeRow<'_>, labels: &SourceLabels) -> UpgradeItem {
+    let EdgeRow { pctx, kind, rebind } = row;
+    let label = |source: Option<&str>| source.map(|source| labels.label(source));
     UpgradeItem {
         name: rebind.dependency.name.clone(),
         tool: pctx.tool.as_str().to_string(),
@@ -864,34 +891,48 @@ fn edge_item(rebind: &EdgeRebind, pctx: &ProjectCtx, reader: &dyn ToolRead) -> U
         direct: false,
         downgrade: false,
         members: Vec::new(),
-        registry: rebind
-            .dependency
-            .registry
-            .as_deref()
-            .map(cooldown_core::redact::url_secrets),
+        registry: label(rebind.dependency.registry.as_deref()),
         from: rebind.from.to_string(),
         to: rebind.to.to_string(),
-        // Informational: the kind of the binding jump, when classifiable.
-        kind: reader
-            .classify_update_kind(rebind.from.as_str(), rebind.to.as_str())
-            .unwrap_or(UpdateKind::Minor),
+        kind: *kind,
         applied: rebind.action.is_applied(),
         skipped: None,
         error: None,
         edge: Some(UpgradeEdgeInfo {
             dependent: rebind.dependent.clone(),
             dependent_version: rebind.dependent_version.to_string(),
-            dependent_source: rebind
-                .dependent_source
-                .as_deref()
-                .map(cooldown_core::redact::url_secrets),
+            dependent_source: label(rebind.dependent_source.as_deref()),
             action: rebind.action,
-            detail: rebind
-                .detail
-                .as_deref()
-                .map(cooldown_core::redact::url_secrets),
+            detail: edge_detail(rebind, labels),
         }),
         security: None,
+    }
+}
+
+/// The detail of an edge row: the policy's reason, then the move between the sources of the two
+/// blocks the edge bound, each block spelled as its lock entry with its source's label.
+fn edge_detail(rebind: &EdgeRebind, labels: &SourceLabels) -> Option<String> {
+    // A reason names no source, but scrubbing it keeps an adapter's slip from showing user
+    // information.
+    let reason = rebind
+        .detail
+        .as_deref()
+        .map(cooldown_core::redact::url_secrets);
+    let moved = rebind.source_move.as_ref().map(|moved| {
+        let name = &rebind.dependency.name;
+        let block = |version: &Version, source: Option<&str>| match source {
+            Some(source) => format!("{name} {version} ({})", labels.label(source)),
+            None => format!("{name} {version}"),
+        };
+        format!(
+            r#"the binding target changed: "{}" → "{}""#,
+            block(&rebind.from, moved.from.as_deref()),
+            block(&rebind.to, moved.to.as_deref())
+        )
+    });
+    match (reason, moved) {
+        (Some(reason), Some(moved)) => Some(format!("{reason}; {moved}")),
+        (reason, moved) => reason.or(moved),
     }
 }
 
