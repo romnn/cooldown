@@ -5,18 +5,18 @@ use super::planning::{
 };
 use super::{
     AttestedHolds, BatchOutcome, CommittedBatch, PlanMode, TrialRollback, admitted_crossings,
-    candidate_scope, collapse_applied_legs, collateral_rows, combine_lock_status, compact_duration,
-    conflict_skip_message, conservative_hold, followed_manifest_warning, indeterminate_trial,
-    insert_graph_violation, is_downgrade, landed_upgrade_changes, newly_introduced_violations,
+    candidate_scope, collateral_rows, combine_lock_status, compact_duration, conflict_skip_message,
+    conservative_hold, followed_manifest_warning, indeterminate_trial, insert_graph_violation,
+    is_downgrade, landed_as_collateral, landed_upgrade_changes, newly_introduced_violations,
     package_label, planned_changes_landed, preserve_rollback_entries, sort_planned_changes,
-    starts_at_introduced_pin, unauthorized_crossings, verify_applied_targets, violation_identity,
+    unauthorized_crossings, verify_applied_targets, violation_identity,
 };
 use crate::app::change_key::ChangeKey;
 use crate::app::{TransitiveGate, UpgradeItem};
 use color_eyre::eyre;
 use cooldown_core::{
     ApplyReport, BaselineViolation, Change, DepScope, Dependency, Diagnostic, DiagnosticKind,
-    EdgeBindingAction, GraphHoldEdge, GraphHoldKind, LockStatus, MajorKey, MemberRef, PackageId,
+    GraphHoldEdge, GraphHoldKind, LockStatus, MajorKey, MemberRef, PackageId,
     ProjectMutationJournal, Release, ReleaseOrder, ReleaseQuality, SkipReason, ToolId, UpdateKind,
     Version,
 };
@@ -1163,22 +1163,6 @@ fn applied_item(name: &str, from: &str, to: &str, downgrade: bool) -> UpgradeIte
     }
 }
 
-fn edge_item(dependent: &str, from: &str, to: &str) -> UpgradeItem {
-    let mut item = applied_item("dep", from, to, false);
-    item.edge = Some(crate::app::UpgradeEdgeInfo {
-        dependent: dependent.to_string(),
-        dependent_version: "1.0.0".to_string(),
-        dependent_source: None,
-        action: EdgeBindingAction::Rebound,
-        detail: None,
-    });
-    item
-}
-
-fn no_prior() -> HashSet<BaselineViolation> {
-    HashSet::new()
-}
-
 fn violations(items: &[(&str, &str)]) -> HashSet<BaselineViolation> {
     items
         .iter()
@@ -1202,101 +1186,31 @@ fn violation_for(
     }
 }
 
-/// One batch per row — the chronological shape (each leg from its own batch merge) the collapse
-/// exists for; tests that need same-batch siblings pass their own ordinals.
-fn per_row_batches(idx: usize) -> usize {
-    idx
-}
-
-fn no_kind(_: &str, _: &str) -> Option<UpdateKind> {
-    None
-}
-
-fn none_introduced(_: &UpgradeItem) -> bool {
-    false
-}
-
-/// #189: a crate an upgrade pulls in arrives at its newest version, and the reconcile matures it.
-/// The only leg the report sees starts at a version the user never had, so it gets no row.
+/// A rejected candidate no member declares is credited as collateral only once its source
+/// version left the graph: a copy that advanced for some dependents while another still binds
+/// the source keeps its hold.
 #[test]
-fn collapse_drops_a_leg_from_a_version_the_pass_introduced() {
-    let mut items = vec![
-        applied_item("regex-automata", "0.4.19", "0.4.14", true),
-        applied_item("regex", "1.7.0", "1.12.4", false),
-    ];
-    let removed = collapse_applied_legs(
-        &mut items,
-        ".",
-        "cargo",
-        &no_prior(),
-        per_row_batches,
-        no_kind,
-        |item| item.name == "regex-automata" && item.from == "0.4.19",
-    );
-    assert_eq!(items.len(), 1, "only the planned move remains: {items:?}");
-    assert_eq!(items[0].name, "regex");
-    assert_eq!(
-        removed,
-        [0],
-        "the caller shifts its batch boundaries by the removed rows"
-    );
-}
+fn a_memberless_candidate_lands_as_collateral_only_once_its_source_is_gone() {
+    let mut change = change("leaf", "1.0.0", "1.2.0");
+    change.direct = false;
+    let mut row = applied_item("leaf", "1.0.0", "1.2.0", false);
+    row.registry = None;
+    let mut committed = BatchOutcome::default();
+    committed.items.push(row);
+    committed.mark_committed(CommittedBatch {
+        violations_after: HashSet::new(),
+        crossings_after: HashSet::new(),
+        admitted_crossings: HashSet::new(),
+        reconcile_needed: false,
+        native_edit: None,
+        verified: None,
+    });
+    let outcomes = [committed];
+    let partial = [dep("leaf", "1.0.0"), dep("leaf", "1.2.0")];
+    let whole = [dep("leaf", "1.2.0")];
 
-/// A build-backend floor raise is a manifest move no graph read sees: a lock copy of the same name
-/// arriving at the old floor's version must not take the floor's row with it, while a move from
-/// that lock copy is still one the user never saw.
-#[test]
-fn a_floor_raise_is_not_mistaken_for_a_lock_copy_the_pass_introduced() {
-    let package = PackageId::new(ToolId("uv"), "hatchling", Some("pypi".to_string()));
-    let introduced = HashSet::from([(package.clone(), Version::new("1.0.0"))]);
-    let floor_moves = HashSet::from([(package, Version::new("1.0.0"), Version::new("1.1.0"))]);
-    let row = |from: &str, to: &str| {
-        let mut item = applied_item("hatchling", from, to, false);
-        item.registry = Some("pypi".to_string());
-        item
-    };
-    assert!(!starts_at_introduced_pin(
-        &row("1.0.0", "1.1.0"),
-        ToolId("uv"),
-        &introduced,
-        &floor_moves
-    ));
-    assert!(starts_at_introduced_pin(
-        &row("1.0.0", "0.9.0"),
-        ToolId("uv"),
-        &introduced,
-        &floor_moves
-    ));
-    assert!(!starts_at_introduced_pin(
-        &row("0.8.0", "0.9.0"),
-        ToolId("uv"),
-        &introduced,
-        &floor_moves
-    ));
-}
-
-/// A version the pass passed through is not the start of a chain that began at a version the
-/// user had: the net row still runs from the user's version.
-#[test]
-fn collapse_keeps_a_chain_through_an_introduced_version() {
-    let mut items = vec![
-        applied_item("quote", "1.0.44", "1.0.46", false),
-        applied_item("quote", "1.0.46", "1.0.45", true),
-    ];
-    collapse_applied_legs(
-        &mut items,
-        ".",
-        "cargo",
-        &no_prior(),
-        per_row_batches,
-        no_kind,
-        |item| item.from == "1.0.46",
-    );
-    assert_eq!(items.len(), 1);
-    assert_eq!(
-        (items[0].from.as_str(), items[0].to.as_str()),
-        ("1.0.44", "1.0.45")
-    );
+    assert!(!landed_as_collateral(&change, &outcomes, &partial));
+    assert!(landed_as_collateral(&change, &outcomes, &whole));
 }
 
 #[test]
@@ -1305,15 +1219,13 @@ fn restore_conflict_does_not_claim_rows_from_an_earlier_committed_batch() {
     committed
         .items
         .push(applied_item("kept", "1.0.0", "1.1.0", false));
-    committed
-        .edge_items
-        .push(edge_item("consumer", "1.0.0", "1.1.0"));
     committed.mark_committed(CommittedBatch {
         violations_after: HashSet::new(),
         crossings_after: HashSet::new(),
         admitted_crossings: HashSet::new(),
         reconcile_needed: false,
         native_edit: None,
+        verified: None,
     });
     let mut failed = BatchOutcome::default();
     failed.errors.push(Diagnostic::new(
@@ -1325,7 +1237,6 @@ fn restore_conflict_does_not_claim_rows_from_an_earlier_committed_batch() {
 
     assert!(conflict.has_restore_conflict());
     assert_eq!(conflict.items, []);
-    assert_eq!(conflict.edge_items, []);
     assert_eq!(conflict.errors.len(), 1);
 }
 
@@ -1544,339 +1455,6 @@ fn package_labels_omit_default_registry_noise() {
     assert_eq!(package_label(&alternate), "package from registry.example");
 }
 
-/// Two coexisting copies moved simultaneously in ONE batch merely happen to touch versions
-/// (`4.17.19 → 4.17.20` beside `4.17.20 → 4.17.21`); chaining them would fabricate a single net
-/// row and hide that a `4.17.20` copy still exists. One report emits one row per copy, so
-/// chronology requires distinct batches.
-#[test]
-fn collapse_keeps_same_batch_sibling_moves_apart() {
-    let mut items = vec![
-        applied_item("lodash", "4.17.19", "4.17.20", false),
-        applied_item("lodash", "4.17.20", "4.17.21", false),
-    ];
-    collapse_applied_legs(
-        &mut items,
-        ".",
-        "cargo",
-        &no_prior(),
-        |_| 0,
-        no_kind,
-        none_introduced,
-    );
-    assert_eq!(items.len(), 2, "sibling copies keep their own rows");
-    assert_eq!(
-        (items[0].from.as_str(), items[0].to.as_str()),
-        ("4.17.19", "4.17.20")
-    );
-    assert_eq!(
-        (items[1].from.as_str(), items[1].to.as_str()),
-        ("4.17.20", "4.17.21")
-    );
-}
-
-#[test]
-fn collapse_merges_float_then_reconcile_into_a_net_forward_row() {
-    // The forward batch floats `quote` up (collateral); the reconcile pass matures it back down.
-    let mut items = vec![
-        applied_item("quote", "1.0.44", "1.0.46", false),
-        applied_item("quote", "1.0.46", "1.0.45", true),
-    ];
-    collapse_applied_legs(
-        &mut items,
-        ".",
-        "cargo",
-        &no_prior(),
-        per_row_batches,
-        no_kind,
-        none_introduced,
-    );
-    assert_eq!(items.len(), 1, "the two legs collapse to one net row");
-    assert_eq!(items[0].from, "1.0.44");
-    assert_eq!(items[0].to, "1.0.45");
-    assert!(
-        !items[0].downgrade,
-        "the net move (1.0.44 → 1.0.45) is forward"
-    );
-}
-
-/// The security block describes the row's *target*, so the collapsed row must carry the final
-/// leg's — the first leg's names a version the row no longer reports.
-#[test]
-fn collapse_carries_the_final_legs_security_block() {
-    let security = |id: &str, version: &str| {
-        Some(crate::app::SecurityInfo {
-            version: version.to_string(),
-            fixes: vec![id.to_string()],
-            severity: cooldown_core::AdvisorySeverity::High,
-            source: cooldown_core::AdvisorySourceId("osv"),
-            applied: true,
-        })
-    };
-    let mut items = vec![
-        applied_item("quote", "1.0.44", "1.0.46", false),
-        applied_item("quote", "1.0.46", "1.0.45", true),
-    ];
-    items[0].security = security("GHSA-first", "1.0.46");
-    items[1].security = security("GHSA-net", "1.0.45");
-    collapse_applied_legs(
-        &mut items,
-        ".",
-        "cargo",
-        &no_prior(),
-        per_row_batches,
-        no_kind,
-        none_introduced,
-    );
-    assert_eq!(items.len(), 1);
-    assert_eq!(items[0].to, "1.0.45");
-    assert_eq!(
-        items[0].security.as_ref().map(|security| &security.version),
-        Some(&"1.0.45".to_string()),
-        "the block must describe the net target"
-    );
-}
-
-#[test]
-fn collapse_reclassifies_kind_against_the_net_target_when_available() {
-    // The first leg is a minor float-up, but the committed net row is only a patch move.
-    // The report kind should describe the collapsed row, not the phantom intermediate.
-    let mut items = vec![
-        applied_item("quote", "1.0.0", "1.1.0", false),
-        applied_item("quote", "1.1.0", "1.0.1", true),
-    ];
-    collapse_applied_legs(
-        &mut items,
-        ".",
-        "cargo",
-        &no_prior(),
-        per_row_batches,
-        |from, to| {
-            if from == "1.0.0" && to == "1.0.1" {
-                Some(UpdateKind::Patch)
-            } else {
-                None
-            }
-        },
-        none_introduced,
-    );
-    assert_eq!(items.len(), 1);
-    assert_eq!(
-        (items[0].from.as_str(), items[0].to.as_str()),
-        ("1.0.0", "1.0.1")
-    );
-    assert_eq!(items[0].kind, UpdateKind::Patch);
-    assert!(!items[0].downgrade);
-}
-
-#[test]
-fn collapse_merges_two_fix_rounds_into_one_net_downgrade_row() {
-    // `fix` can move one package in consecutive rounds: a round-1 collateral leg (1.5 → 1.4)
-    // followed by the round-2 downgrade the re-plan schedules (1.4 → 1.3). The fixpoint exit
-    // collapses those chronological legs into the single net row, exactly as the `upgrade` exit
-    // paths sharing this report vocabulary do.
-    let mut items = vec![
-        applied_item("b", "1.5.0", "1.4.0", true),
-        applied_item("b", "1.4.0", "1.3.0", true),
-    ];
-    collapse_applied_legs(
-        &mut items,
-        ".",
-        "cargo",
-        &no_prior(),
-        per_row_batches,
-        no_kind,
-        none_introduced,
-    );
-    assert_eq!(items.len(), 1, "two fix rounds report one net movement");
-    assert_eq!(
-        (items[0].from.as_str(), items[0].to.as_str()),
-        ("1.5.0", "1.3.0")
-    );
-    assert!(items[0].downgrade, "the net move stays a downgrade");
-}
-
-#[test]
-fn collapse_drops_a_package_that_floats_up_then_fully_back() {
-    let mut items = vec![
-        applied_item("quote", "1.0.44", "1.0.46", false),
-        applied_item("quote", "1.0.46", "1.0.44", true),
-    ];
-    collapse_applied_legs(
-        &mut items,
-        ".",
-        "cargo",
-        &no_prior(),
-        per_row_batches,
-        no_kind,
-        none_introduced,
-    );
-    assert!(
-        items.is_empty(),
-        "no net move: the package is dropped from the report"
-    );
-}
-
-#[test]
-fn collapse_keeps_single_leg_rows_including_a_genuine_downgrade() {
-    // A direct forward bump and a pre-existing too-fresh transitive matured down in one leg each
-    // stay as they are — only multi-leg float-then-reconcile chains merge.
-    let mut a = applied_item("a", "1.0.0", "1.1.0", false);
-    a.direct = true;
-    let mut items = vec![a, applied_item("referencing", "0.46.6", "0.46.5", true)];
-    collapse_applied_legs(
-        &mut items,
-        ".",
-        "cargo",
-        &no_prior(),
-        per_row_batches,
-        no_kind,
-        none_introduced,
-    );
-    assert_eq!(items.len(), 2);
-    let refr = items
-        .iter()
-        .find(|item| item.name == "referencing")
-        .expect("referencing row");
-    assert_eq!((refr.from.as_str(), refr.to.as_str()), ("0.46.6", "0.46.5"));
-    assert!(refr.downgrade, "a single-leg downgrade is preserved");
-}
-
-#[test]
-fn collapse_does_not_merge_across_projects() {
-    let mut first = applied_item("quote", "1.0.44", "1.0.46", false);
-    first.project = "a".to_string();
-    let mut second = applied_item("quote", "1.0.46", "1.0.45", true);
-    second.project = "b".to_string();
-    let mut items = vec![first, second];
-    collapse_applied_legs(
-        &mut items,
-        "a",
-        "cargo",
-        &no_prior(),
-        per_row_batches,
-        no_kind,
-        none_introduced,
-    );
-    // Only project `a` is in scope, and it has a single leg there, so nothing merges.
-    assert_eq!(items.len(), 2);
-}
-
-#[test]
-fn collapse_marks_a_net_downgrade_when_the_start_was_a_prior_violation() {
-    // A pre-existing too-fresh `quote 1.0.5` floats up to 1.0.7, then the reconcile pass matures
-    // its line down past the start to 1.0.4 — a genuine net downgrade, not a forward move.
-    let mut items = vec![
-        applied_item("quote", "1.0.5", "1.0.7", false),
-        applied_item("quote", "1.0.7", "1.0.4", true),
-    ];
-    let prior: HashSet<BaselineViolation> = HashSet::from([BaselineViolation {
-        package: PackageId::new(ToolId("cargo"), "quote", Some("crates.io".to_string())),
-        version: Version::new("1.0.5"),
-    }]);
-    collapse_applied_legs(
-        &mut items,
-        ".",
-        "cargo",
-        &prior,
-        per_row_batches,
-        no_kind,
-        none_introduced,
-    );
-    assert_eq!(items.len(), 1);
-    assert_eq!(
-        (items[0].from.as_str(), items[0].to.as_str()),
-        ("1.0.5", "1.0.4")
-    );
-    assert!(
-        items[0].downgrade,
-        "a net move below a too-fresh start is a downgrade, not an upgrade"
-    );
-}
-
-#[test]
-fn collapse_does_not_merge_two_coexisting_majors_of_one_crate() {
-    // Cargo keeps two majors of `serde` in the lock; both bump in one run.
-    // They share the (name, registry) key but their versions do not chain, so neither row is merged
-    // or dropped.
-    let mut items = vec![
-        applied_item("serde", "0.9.1", "0.9.3", false),
-        applied_item("serde", "1.0.0", "1.0.5", false),
-    ];
-    collapse_applied_legs(
-        &mut items,
-        ".",
-        "cargo",
-        &no_prior(),
-        per_row_batches,
-        no_kind,
-        none_introduced,
-    );
-    assert_eq!(items.len(), 2, "independent version lines stay distinct");
-    let lines: HashSet<(String, String)> = items
-        .iter()
-        .map(|item| (item.from.clone(), item.to.clone()))
-        .collect();
-    assert!(lines.contains(&("0.9.1".to_string(), "0.9.3".to_string())));
-    assert!(lines.contains(&("1.0.0".to_string(), "1.0.5".to_string())));
-}
-
-#[test]
-fn collapse_leaves_reciprocal_edge_rows_independent() {
-    let mut items = vec![
-        edge_item("consumer-a", "1.0.0", "2.0.0"),
-        edge_item("consumer-b", "2.0.0", "1.0.0"),
-    ];
-
-    collapse_applied_legs(
-        &mut items,
-        ".",
-        "cargo",
-        &no_prior(),
-        per_row_batches,
-        no_kind,
-        none_introduced,
-    );
-
-    assert_eq!(items.len(), 2, "edge relationships are not version legs");
-    assert_eq!(
-        items
-            .iter()
-            .filter_map(|item| item.edge.as_ref().map(|edge| edge.dependent.as_str()))
-            .collect::<HashSet<_>>(),
-        HashSet::from(["consumer-a", "consumer-b"])
-    );
-}
-
-#[test]
-fn collapse_does_not_chain_an_edge_row_with_a_version_row() {
-    let mut items = vec![
-        applied_item("dep", "1.0.0", "2.0.0", false),
-        edge_item("consumer", "2.0.0", "3.0.0"),
-    ];
-
-    collapse_applied_legs(
-        &mut items,
-        ".",
-        "cargo",
-        &no_prior(),
-        per_row_batches,
-        no_kind,
-        none_introduced,
-    );
-
-    assert_eq!(items.len(), 2);
-    assert_eq!(
-        (items[0].from.as_str(), items[0].to.as_str()),
-        ("1.0.0", "2.0.0")
-    );
-    let edge = items[1].edge.as_ref().expect("edge row");
-    assert_eq!(edge.dependent, "consumer");
-    assert_eq!(
-        (items[1].from.as_str(), items[1].to.as_str()),
-        ("2.0.0", "3.0.0")
-    );
-}
-
 #[test]
 fn lock_status_aggregation_keeps_unknown_distinct_from_verified_current() {
     let current_then_unknown = combine_lock_status(Some(LockStatus::Current), LockStatus::Unknown);
@@ -1980,6 +1558,7 @@ fn landed_targets_require_committed_evidence_for_each_original_copy() {
         admitted_crossings: HashSet::new(),
         reconcile_needed: false,
         native_edit: None,
+        verified: None,
     });
     let landed = landed_upgrade_changes(&[held, accepted], &[outcome], &graph);
     assert_eq!(landed.len(), 1);
@@ -2005,6 +1584,7 @@ fn restored_applied_rows_are_not_landed_evidence() {
         admitted_crossings: HashSet::new(),
         reconcile_needed: false,
         native_edit: None,
+        verified: None,
     });
     assert_eq!(
         landed_upgrade_changes(

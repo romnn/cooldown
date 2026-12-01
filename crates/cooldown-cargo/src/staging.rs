@@ -6,7 +6,7 @@ use async_trait::async_trait;
 use camino::{Utf8Path, Utf8PathBuf};
 use cooldown_core::{
     AcceptedProjectState, AcceptedPublication, CoreError, IsolatedMutation,
-    IsolatedMutationStrategy, Project, ProjectInputSnapshot, ProjectMutationJournal,
+    IsolatedMutationStrategy, LockInputs, Project, ProjectInputSnapshot, ProjectMutationJournal,
     ProjectMutationState, Result, fs::ProjectCoordination, fs::RecoveryAuthority,
 };
 use std::collections::{BTreeSet, VecDeque};
@@ -33,23 +33,28 @@ struct CargoMutationStage {
 }
 
 /// The manifests a locked resolve of `project` reads: every local package's, and the root of each
-/// foreign workspace such a package inherits from.
+/// foreign workspace such a package inherits from; its members' are the root manifest and each
+/// workspace member's, as Cargo selects them.
 ///
 /// # Errors
 ///
 /// Returns [`CoreError::StaleLock`] when the lock does not resolve as it is, or the error that
 /// keeps Cargo from describing the locked topology.
-pub(crate) async fn lock_input_manifests(
-    cargo: &Cargo,
-    project: &Project,
-) -> Result<Vec<Utf8PathBuf>> {
+pub(crate) async fn lock_input_manifests(cargo: &Cargo, project: &Project) -> Result<LockInputs> {
     reject_custom_lockfile(&project.root)?;
     let layout = StagingLayout::new(project, cargo.staging_metadata(&project.root).await?)?;
-    Ok(layout
-        .package_roots
-        .iter()
-        .map(|root| root.join("Cargo.toml"))
-        .collect())
+    Ok(LockInputs {
+        paths: layout
+            .package_roots
+            .iter()
+            .map(|root| root.join("Cargo.toml"))
+            .collect(),
+        members: layout
+            .output_paths
+            .into_iter()
+            .filter(|path| path.as_str() != "Cargo.lock")
+            .collect(),
+    })
 }
 
 #[derive(Clone)]
@@ -1523,6 +1528,56 @@ mod tests {
         .ok_or_else(|| eyre::eyre!("non-UTF-8 registry environment was accepted"))?;
 
         assert!(error.to_string().contains("not valid UTF-8"));
+        Ok(())
+    }
+
+    /// A package the workspace excludes is read through a member's path dependency, so its
+    /// manifest is a lock input, but only the root's and the members' are the project's own.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn an_excluded_path_package_is_an_input_but_no_member() -> eyre::Result<()> {
+        let directory = tempfile::tempdir()?;
+        let root = canonical_root(&directory)?.join("app");
+        write(
+            &root.join("Cargo.toml"),
+            indoc! {r#"
+            [workspace]
+            members = ["crates/a"]
+            exclude = ["vendor/helper"]
+            resolver = "3"
+        "#},
+        )?;
+        write(
+            &root.join("crates/a/Cargo.toml"),
+            indoc! {r#"
+            [package]
+            name = "a"
+            version = "0.1.0"
+            edition = "2024"
+
+            [dependencies]
+            helper = { path = "../../vendor/helper" }
+        "#},
+        )?;
+        write(&root.join("crates/a/src/lib.rs"), "pub fn a() {}\n")?;
+        package(&root.join("vendor/helper"), "helper")?;
+        generate_lock(&root)?;
+
+        let inputs = lock_input_manifests(&Cargo::new(), &project(&root)).await?;
+
+        assert!(
+            inputs
+                .paths
+                .contains(&root.join("vendor/helper").join("Cargo.toml")),
+            "{inputs:?}"
+        );
+        assert_eq!(
+            inputs.members,
+            [
+                Utf8PathBuf::from("Cargo.toml"),
+                Utf8Path::new("crates").join("a").join("Cargo.toml"),
+            ]
+        );
         Ok(())
     }
 

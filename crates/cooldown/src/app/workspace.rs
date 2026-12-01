@@ -1097,7 +1097,7 @@ impl Workspace {
         }
         let RefreshLease { guard, warnings } = self.refresh_lease(pctx, writer, progress).await?;
         Ok(LockRefresh {
-            report: writer.refresh_lock(&pctx.project).await,
+            report: writer.refresh_lock(&pctx.project, None).await,
             warnings,
             guard: Some(guard),
         })
@@ -1863,6 +1863,7 @@ pub(crate) mod tests {
         async fn refresh_lock(
             &self,
             _project: &Project,
+            _state: Option<&mut cooldown_core::ProjectMutationState>,
         ) -> cooldown_core::Result<Option<LockVerifyReport>> {
             Ok(Some(LockVerifyReport {
                 status: LockStatus::Current,

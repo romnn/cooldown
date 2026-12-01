@@ -205,6 +205,10 @@ impl ToolWrite for GoTool {
         GO_ID
     }
 
+    fn lock_reporting(&self) -> cooldown_core::LockReporting {
+        cooldown_core::LockReporting::Unpaired { lock: "go.mod" }
+    }
+
     fn supports_transitive_advance(&self) -> bool {
         // `go get module@version` raises any module in the graph, adding an `// indirect` require
         // when no package imports it directly.

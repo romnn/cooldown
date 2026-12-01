@@ -332,37 +332,41 @@ fn assert_files_unchanged(fixture: &Fixture, before: &BTreeMap<String, Vec<u8>>)
     );
 }
 
-/// Asserts that a lock moved from `before` to `after` by exactly `rows`, each from the version the
-/// lock held onto its target in every configuration that held it there.
+/// Asserts that every one of `rows` moved the lock from `before` to `after` from the version the
+/// lock held onto its target in every configuration that held it there, and left its package's
+/// other configurations alone.
 ///
-/// Any other difference is a dependency that stayed behind, overshot its target into the cooldown
-/// window, or moved without a row reporting it, in any one configuration.
+/// A row that stayed behind or overshot its target fails; a dependency no row names may have
+/// moved with them, since an unported lock reports no collateral move, only the warning that its
+/// collateral changes are unavailable.
 fn assert_lock_moved_exactly(rows: &BTreeSet<Row>, before: &[u8], after: &[u8]) {
     let held = gradle_lock_pins(before);
-    let mut expected = held.clone();
+    let locked = gradle_lock_pins(after);
     for (name, from, to) in rows {
         // Each row moves what the lock held before, never what another row already moved.
-        let configurations: Vec<&String> = held
-            .get(name)
+        let configurations = held.get(name).cloned().unwrap_or_default();
+        assert!(
+            configurations.values().any(|version| version == from),
+            "the lock held {name} at {from}"
+        );
+        let expected: BTreeMap<String, String> = configurations
             .into_iter()
-            .flatten()
-            .filter(|(_, version)| *version == from)
-            .map(|(configuration, _)| configuration)
+            .map(|(configuration, version)| {
+                let landed = if version == *from {
+                    to.clone()
+                } else {
+                    version
+                };
+                (configuration, landed)
+            })
             .collect();
-        assert!(!configurations.is_empty(), "the lock held {name} at {from}");
-        for configuration in configurations {
-            expected
-                .entry(name.clone())
-                .or_default()
-                .insert(configuration.clone(), to.clone());
-        }
+        assert_eq!(
+            locked.get(name),
+            Some(&expected),
+            "the lock must move {name} exactly onto its row's target\n{}",
+            String::from_utf8_lossy(after)
+        );
     }
-    assert_eq!(
-        gradle_lock_pins(after),
-        expected,
-        "the lock must move exactly the applied rows onto their targets\n{}",
-        String::from_utf8_lossy(after)
-    );
 }
 
 /// Asserts that Gradle, which accepted every lock to produce `resolved`, selects each of `rows` at
@@ -634,7 +638,9 @@ fn fix_matures_a_lock_down_to_a_target_its_declaration_admits() {
 /// as no declared dependency.
 /// Gradle plans declared dependencies only, but the target `upgrade` lands for `commons-text`
 /// requires a newer `commons-lang3` than the lock holds, so whatever the landing does to the
-/// transitive must be reported: the lock moves exactly the applied rows, and Gradle accepts it.
+/// transitive must not be silent: the Gradle lock cannot pair that collateral move yet, so the run
+/// says its collateral changes are unavailable, the applied rows land exactly, and Gradle accepts
+/// the lock.
 #[test]
 fn a_transitive_dependency_never_moves_unreported() {
     skip_if_missing!("gradle");
@@ -660,11 +666,14 @@ fn a_transitive_dependency_never_moves_unreported() {
         names(&landed).contains(&TEXT),
         "commons-text must land\n{upgrade:#?}"
     );
-    assert_lock_moved_exactly(
-        &landed,
-        &lock_before,
-        &fixture.read_bytes("gradle.lockfile"),
+    let lock_after = fixture.read_bytes("gradle.lockfile");
+    assert_lock_moved_exactly(&landed, &lock_before, &lock_after);
+    assert_ne!(
+        gradle_lock_pins(&lock_before).get(LANG),
+        gradle_lock_pins(&lock_after).get(LANG),
+        "the landing moves the transitive"
     );
+    assert_eq!(upgrade.warnings_of_kind("unpaired_move").len(), 1);
     assert_gradle_selects(&gradle_resolved(&fixture), ":", &landed);
 }
 

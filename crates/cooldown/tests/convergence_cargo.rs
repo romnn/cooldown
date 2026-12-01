@@ -542,11 +542,15 @@ fn upgrade_holds_back_a_cargo_floated_transitive_instead_of_skipping() {
         "clap should be applied, got {:?}",
         upgrade.applied_names()
     );
+    // Every crate requiring quote, syn and clap_derive, moved too, so no requirement survives
+    // to prove quote's move: the report claims none, and one warning says the lock changed
+    // versions it could not pair; the lock below shows where quote went.
     assert!(
-        upgrade.applied_names().contains("quote"),
-        "quote's held-back net move should be reported, got {:?}",
+        !upgrade.applied_names().contains("quote"),
+        "no surviving requirement proves quote's move, got {:?}",
         upgrade.applied_names()
     );
+    assert_eq!(upgrade.warnings_of_kind("unpaired_move").len(), 1);
     assert!(
         !upgrade.skipped_reasons().contains("transitive_in_cooldown"),
         "a reducible floated transitive must not skip the batch: {:?}",
@@ -2188,8 +2192,12 @@ fn run_staled_fixture(workspace: &str, standalone: &str, member_from_standalone:
 
 /// Runs `upgrade --major` over a [`run_staled_fixture`] and asserts the run absorbed the
 /// staleness it caused in the standalone project's lock: the run succeeds, the lock is current and
-/// on the workspace's matured `itoa`, the refresh is reported, the standalone project's row moves
-/// `itoa` from the version its lock held, and the result passes the gate.
+/// on the workspace's matured `itoa`, the refresh is reported, and the result passes the gate.
+///
+/// The standalone project binds `itoa` only through the workspace's path member, whose manifest
+/// lies outside the standalone project, so nothing there proves which declaration moved: no row
+/// of the standalone project claims the move, and a warning says its lock changed versions it
+/// could not pair.
 fn assert_run_absorbs_the_lock_it_staled(fixture: &Fixture, workspace: &str, standalone: &str) {
     let seeded_itoa = toml_lock_pins(&fixture.read_bytes(&under(standalone, "Cargo.lock")))
         .get("itoa")
@@ -2251,9 +2259,6 @@ fn assert_run_absorbs_the_lock_it_staled(fixture: &Fixture, workspace: &str, sta
     );
     assert_eq!(standalone_itoa, workspace_itoa);
 
-    // The refresh's move to the too-fresh release and the gate's rollback read as one row from
-    // the version the standalone lock held, which also proves the refresh names its pins as the
-    // graph read does.
     let field = |item: &serde_json::Value, key: &str| {
         item.get(key)
             .and_then(serde_json::Value::as_str)
@@ -2266,12 +2271,20 @@ fn assert_run_absorbs_the_lock_it_staled(fixture: &Fixture, workspace: &str, sta
         .filter(|item| field(item, "project") == standalone && field(item, "name") == "itoa")
         .map(|item| format!("{} → {}", field(item, "from"), field(item, "to")))
         .collect();
-    let expected = format!(
-        "{} → {}",
-        seeded_itoa.unwrap_or_default(),
-        standalone_itoa.unwrap_or_default()
+    assert_ne!(
+        seeded_itoa, standalone_itoa,
+        "the standalone lock's itoa moved"
     );
-    assert_eq!(standalone_rows, [expected], "{:?}", upgraded.items());
+    assert_eq!(
+        standalone_rows,
+        Vec::<String>::new(),
+        "{:?}",
+        upgraded.items()
+    );
+    assert!(
+        !upgraded.warnings_of_kind("unpaired_move").is_empty(),
+        "the standalone lock's unpaired change is not silent"
+    );
     let checked = fixture.cooldown_json(&["check", "--freeze", FREEZE]);
     assert!(
         checked.ok(),

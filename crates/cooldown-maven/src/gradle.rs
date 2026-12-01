@@ -677,6 +677,10 @@ impl ToolWrite for GradleTool {
         GRADLE_ID
     }
 
+    fn lock_reporting(&self) -> cooldown_core::LockReporting {
+        cooldown_core::LockReporting::Unpaired { lock: LOCKFILE }
+    }
+
     // A preview copies what an apply's scratch copy holds, so Gradle reads the same build in
     // both.
     fn external_resolve_roots(&self, project: &Project) -> Result<Vec<Utf8PathBuf>> {

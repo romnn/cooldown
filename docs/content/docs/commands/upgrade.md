@@ -17,7 +17,14 @@ Preview the plan without touching anything with `--dry-run`:
 
 The **From → To** columns show the move from the version your lock had; a row can be a `downgraded` as well as an `upgraded` when your lock already held a too-fresh transitive and the run reconciles it back down (see [Transitive dependencies](#transitive-dependencies)). A package the run adds to the lock, such as a new transitive a newer release requires, gets no row even when the run matures it before writing the lock; the lock diff shows it.
 
+For Cargo and pnpm, the rows of a lock are its moves from the lock before the run's first write to it, a refresh of a lock another project staled included, to the lock the run leaves. Each move is proven by one requirement both locks hold: a pnpm importer's declaration, a Cargo workspace member's declaration in the manifest cooldown captured beside the lock, or the dependency entry of a package whose own version and source did not change. A row's members are the members whose own declarations moved. Steps in between are never chained, so `web` moving a crate 1.0 → 2.0 while `api` moves it 2.0 → 3.0 are two rows, and a move a later step undid is none. A package whose every requirer changed version with it gets no row, since nothing proves it moved rather than left and arrived, and neither does an entry that could bind more than one version; one `unpaired_move` warning per lock says that some changed versions could not be paired. A move to another source or git revision gets no row, and a rebind between two versions the lock keeps is reported only as its edge row (see [Lock edge bindings](#lock-edge-bindings-cargo)). A move with the exact versions of a candidate cooldown held, such as a copy that advanced for only some of its dependents, gets an `unpaired_move` warning instead of a row, so it never reads as that candidate landing. When the two locks cannot be compared, such as when the lock changed between two of cooldown's steps or after its last one, a build that relocks included, the lock gets no rows and a warning says why. An edit to the lock made while a package-manager command cooldown runs is writing it counts as that command's.
+
+Two cases are not detected yet. A pnpm package recorded by its integrity alone in both locks is taken to come from the same registry, so a scope routed to another registry between the two locks can still read as a move. On the in-place path Cargo takes on platforms where it cannot stage an isolated trial, cooldown captures a member's manifest only when a plan first touches that member, so a move of a member's declaration the first plan did not touch has nothing to pair by and falls under the `unpaired_move` warning.
+
+The other tools' lock writers cannot prove their lock's moves yet. Their rows are the planned changes of a batch that found the lock as the run first found it and left it as the run leaves it, and one `unpaired_move` warning per lock the run changed says that the lock's collateral changes are unavailable. When two or more batches changed the lock, as a reconcile pass or a second `fix` round does, no batch keeps its rows, whatever the lock the run leaves, so the lock reports no applied row, only the warning, and the run still counts as having applied changes. A build that rewrites the lock is a change too, even on a run no batch changed it in. A build that puts the lock back leaves neither row nor warning, and a build-backend floor raised in the manifest alone keeps its row.
+
 A row that moved for security reasons says so in **Reason** — `⚠ fixes GHSA-… (high); adopted on the security window` — and carries the same `security` object in `--json`, so a fast-tracked adoption is never indistinguishable from a routine bump. A row the security window made eligible but that did not land (a skip, an error) says `eligible on the security window` instead, and a `--dry-run` row that would land says `would adopt on the security window`: the block describes the window, not the outcome.
+On a lock cooldown pairs, the block is a fact about the row's exact versions: the verdict cooldown planned for that same from → to, or else the gate's verdict on the version it lands on. A move through several steps, such as 1.0 → 2.0 → 3.0 with a verdict on each step only, carries none, and neither does a row whose registry label another source shares.
 
 ## Lock versus manifest
 
@@ -170,8 +177,9 @@ the workspace installs would still hold two copies.
 The report reads each move per copy, from the lock's edges into it. A transitive copy's planned
 move lands only when every dependent that bound the old copy now binds the target. A copy that
 advanced for only some dependents, or whose target copy was added for other dependents, is held,
-and the row names who moved and who stayed. Every copy's own move is a row, even when the copy is
-not the package's newest, such as an old copy a dependent's range kept on a newer patch. When a
+and the row names who moved and who stayed. Every copy's own move the lock proves is a row, even
+when the copy is not the package's newest, such as an old copy a dependent's range kept on a newer
+patch. When a
 dependent's records change so that several versions sit on either side, no edge proves which
 version replaced which: the move is reported as an `unpaired_move` warning rather than a row, and a
 planned move of those copies is held. Two copies planned onto the same version are two moves: one
@@ -183,7 +191,7 @@ and the copy stays held.
 
 By default `upgrade` moves the **whole graph**: it advances each dependency — transitive ones included — to its newest matured version, and reconciles any too-fresh transitive a re-lock drags in back down, so the new lock is **gate-clean by construction** — a subsequent `check` won't reject it. Advancing a transitive requires an engine that can pin a package no manifest declares: cargo, pnpm, go, uv, Bundler, and Hex have one; **every other adapter (npm, yarn, bun, deno, pip, …) plans direct dependencies only** (their per-package apply needs a declared requirement). A transitive whose parents exclude its matured release (an exact-pinning parent) is reported held rather than forced. On pnpm, each copy of a transitive resolved at several versions advances on its own, through overrides that name the dependents binding that copy; a copy no such override reaches alone (one required through an npm alias, say) is reported `multi_version_held`. `--transitive` relaxes the default:
 
-- **`--transitive hide`** — plan direct dependencies only. A re-lock can still move transitives; such moves stay visible as collateral rows.
+- **`--transitive hide`** — plan direct dependencies only. A re-lock can still move transitives; such moves stay visible as rows where the lock proves them, and as the `unpaired_move` warning where it cannot.
 - **`--transitive allow`** — still advance the graph, but leave a floated-up too-fresh transitive in place (reported, not rolled back).
 
 ## Held candidates
@@ -304,11 +312,26 @@ Every corrected, withheld, unaddressable, or surviving rebind is reported as its
 edge moved. A `restored` row shows the binding the lock kept in both From and To, and its reason
 names the binding the re-resolve had chosen (`kept 0.11.0 for prost-derive 0.14.6 (crates.io); the
 re-resolve had rebound it to 0.14.0`); in JSON its `from` stays that transient binding. Observation excludes a dependent whose own lock identity changed, an unpaired entry
-that appeared or vanished, and an endpoint that did not coexist in both snapshots; those are
-package-set changes rather than attributable binding-only moves. The report is audited from the
+that appeared or vanished, renamed entries of one dependent whose moves could pair in more than one
+way, and an endpoint that did not coexist in both snapshots; those are package-set changes rather
+than attributable binding-only moves. Under `preserve` or `canonicalize`, renamed entries that moved
+among versions the lock keeps in a way that pairs more than one way still get no row, since no row
+could say which entry moved where; when the run's last audit finds such entries, a warning says the
+policy cannot verify them, and the run is incomplete under `--strict`. This includes an entry Cargo
+only respelled with its source, as it does once a second source locks the same version: the lock
+alone cannot tell that from a move, so such a run warns and fails `--strict` under these policies
+even though no binding changed. The report is audited from the
 run-start and final locks, so a temporary held attempt
 that a later batch resolves does not fail `--strict`, and a correction later overwritten does not
-remain `applied`. Corrections are applied as targeted lock edits and re-verified with
+remain `applied`. Across passes and reruns, each later pass that starts from the lock the
+previous step left audits from the lock before the run's first write, a refresh of a lock another
+project staled included, with the earlier audit's corrections as evidence, so `preserve` restores a
+binding to the one you had before the run and a rebind a later pass undid is dropped. A pass that
+finds the lock changed since, such as by your own edit between two passes, leaves its edge bindings
+as it found them: it writes nothing over that edit and reports no edge row, a warning says why, and
+a corrective policy is incomplete under `--strict`. Only the last audit is reported, and only while it describes
+the lock the run leaves: a lock written after it, such as by a build, gets no edge rows and a
+warning, and a corrective policy is then incomplete under `--strict`. Corrections are applied as targeted lock edits and re-verified with
 `cargo metadata --locked`. A concrete correction rejected by the orphan guard or verification is
 `held`, with `to` naming the withheld target; when the resolver also moved that edge, a separate
 `rebound` row records the committed move. If a renamed multi-version or source-qualified lock

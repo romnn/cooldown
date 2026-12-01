@@ -1,0 +1,588 @@
+use super::{
+    EdgeAudit, LockTrail, MoveRows, ProjectLock, RowEvidence, SecurityFacts, TrailBreak,
+    VerifiedBatch, digest, move_rows, report_unpaired,
+};
+use crate::app::change_key::ChangeKey;
+use crate::app::upgrade::UpgradeAccum;
+use crate::app::workspace::tests::project_ctx;
+use crate::app::{SecurityInfo, SkippedInfo, UpgradeItem};
+use camino::{Utf8Path, Utf8PathBuf};
+use color_eyre::eyre;
+use cooldown_core::{
+    AdvisorySeverity, AdvisorySourceId, Change, DiagnosticKind, EdgeBindingAction, EdgeRebind,
+    FileImages, LockComparison, LockMove, MemberRef, PackageId, ProjectMutationFile,
+    ProjectMutationJournal, SkipReason, ToolId, UpdateKind, Version,
+};
+
+const CARGO: ToolId = ToolId("cargo");
+const LOCK: &str = "Cargo.lock";
+
+/// A project root on disk whose files a test writes, captures and reads back.
+struct Root {
+    _dir: tempfile::TempDir,
+    path: Utf8PathBuf,
+}
+
+impl Root {
+    fn new() -> eyre::Result<Self> {
+        let dir = tempfile::tempdir()?;
+        let path = Utf8PathBuf::from_path_buf(dir.path().to_path_buf())
+            .map_err(|path| eyre::eyre!("non-UTF-8 path {}", path.display()))?;
+        Ok(Root { _dir: dir, path })
+    }
+
+    fn write(&self, path: &str, contents: &str) -> eyre::Result<()> {
+        std::fs::write(self.path.join(path), contents)?;
+        Ok(())
+    }
+
+    /// The files at `paths` as a step's journal captures them now.
+    fn capture(&self, paths: &[&str]) -> eyre::Result<Vec<ProjectMutationFile>> {
+        let journal = ProjectMutationJournal::capture(&self.path, paths.iter().map(Utf8Path::new))?;
+        Ok(journal.files().to_vec())
+    }
+}
+
+/// The lock `contents` alone, as a step that captured only the lock holds it.
+fn lock_only(contents: &str) -> FileImages {
+    FileImages::from([(Utf8PathBuf::from(LOCK), Some(contents.as_bytes().to_vec()))])
+}
+
+/// The evidence of the `cargo` project at `.` whose trail the run closes under `root`.
+fn evidence(root: &Root) -> ProjectLock {
+    ProjectLock::new(&project_ctx(CARGO, "."), LOCK, Some(&root.path))
+}
+
+/// Steps that each start where the previous one left keep the first step's start and close at
+/// the last step's end; a step that starts elsewhere breaks the trail for good, and so does a
+/// lock changed after the run's last step.
+#[test]
+fn a_trail_keeps_its_ends_only_while_each_step_continues_the_last() -> eyre::Result<()> {
+    let root = Root::new()?;
+    root.write(LOCK, "a")?;
+    let mut lock = evidence(&root);
+    lock.found(&root.capture(&[LOCK])?);
+    root.write(LOCK, "b")?;
+    lock.left(&root.capture(&[LOCK])?);
+    lock.found(&root.capture(&[LOCK])?);
+    root.write(LOCK, "c")?;
+    lock.left(&root.capture(&[LOCK])?);
+    let trail = lock.trail.clone().ok_or_else(|| eyre::eyre!("no trail"))?;
+
+    // Closed by a read that finds what the last step left
+    assert_eq!(
+        trail.clone().close(&root.path, LOCK),
+        LockTrail::Closed {
+            first: lock_only("a"),
+            last: lock_only("c"),
+        }
+    );
+
+    // Someone else's edit after the run's last step
+    root.write(LOCK, "x")?;
+    assert_eq!(
+        trail.close(&root.path, LOCK),
+        LockTrail::Broken(TrailBreak::Changed)
+    );
+
+    // Someone else's edit between two steps, which a later matching step cannot repair
+    lock.found(&root.capture(&[LOCK])?);
+    root.write(LOCK, "c")?;
+    lock.found(&root.capture(&[LOCK])?);
+    assert_eq!(lock.trail, Some(LockTrail::Broken(TrailBreak::Changed)));
+    Ok(())
+}
+
+/// A manifest is evidence for the start only when the run's first step captured it: one first
+/// captured later never enters the first image, even after the lock returned to its start, and
+/// the end holds every captured manifest as the read that closes the trail finds it.
+#[test]
+fn a_file_first_captured_later_never_enters_the_first_image() -> eyre::Result<()> {
+    let root = Root::new()?;
+    root.write(LOCK, "a")?;
+    root.write("Cargo.toml", "m0")?;
+    let mut lock = evidence(&root);
+    lock.found(&root.capture(&[LOCK])?);
+    root.write(LOCK, "b")?;
+    lock.left(&root.capture(&[LOCK])?);
+    lock.found(&root.capture(&[LOCK])?);
+    root.write(LOCK, "a")?;
+    lock.left(&root.capture(&[LOCK])?);
+    lock.found(&root.capture(&[LOCK, "Cargo.toml"])?);
+    root.write("Cargo.toml", "m1")?;
+    let trail = lock.trail.ok_or_else(|| eyre::eyre!("no trail"))?;
+
+    let mut end = lock_only("a");
+    end.insert(Utf8PathBuf::from("Cargo.toml"), Some(b"m1".to_vec()));
+    assert_eq!(
+        trail.close(&root.path, LOCK),
+        LockTrail::Closed {
+            first: lock_only("a"),
+            last: end,
+        }
+    );
+    Ok(())
+}
+
+/// A later step's evidence continues the earlier one's trail and replaces its edge audit, and a
+/// later pass measures its edges from the run's first lock with the last audit as committed
+/// evidence.
+#[test]
+fn a_later_step_continues_the_trail_and_its_audit_replaces_the_earlier_one() -> eyre::Result<()> {
+    let root = Root::new()?;
+    let pctx = project_ctx(CARGO, ".");
+    let step = |first: &str, last: &str, rebinds: Vec<EdgeRebind>| -> eyre::Result<ProjectLock> {
+        let mut trail = LockTrail::start(lock_only(first), LOCK)
+            .ok_or_else(|| eyre::eyre!("the image holds the lock"))?;
+        trail.left(Some(last.as_bytes()));
+        Ok(ProjectLock {
+            edges: Some(EdgeAudit {
+                from: Some(first.as_bytes().to_vec()),
+                to: Some(last.as_bytes().to_vec()),
+                rebinds,
+                incomplete: false,
+            }),
+            ..ProjectLock::of_trail(&pctx, LOCK, trail, Some(&root.path))
+        })
+    };
+    let mut acc = UpgradeAccum::default();
+    acc.record_lock(step("a", "b", vec![rebind(EdgeBindingAction::Rebound)])?);
+
+    let baseline = acc
+        .edge_baseline(&pctx)
+        .ok_or_else(|| eyre::eyre!("a baseline after the first pass"))?;
+    assert_eq!(baseline.before, b"a");
+    assert_eq!(baseline.committed, [rebind(EdgeBindingAction::Rebound)]);
+
+    // A rerun that undid the rebind audits from the run's first lock and reports nothing
+    acc.record_lock(step("b", "a", Vec::new())?);
+    let [lock] = acc.locks.as_slice() else {
+        eyre::bail!("one project's evidence: {:?}", acc.locks);
+    };
+    assert_eq!(
+        lock.edges.as_ref().map(|audit| audit.rebinds.as_slice()),
+        Some([].as_slice())
+    );
+    root.write(LOCK, "a")?;
+    let closed = lock
+        .trail
+        .clone()
+        .map(|trail| trail.close(&root.path, LOCK));
+    assert_eq!(
+        closed,
+        Some(LockTrail::Closed {
+            first: lock_only("a"),
+            last: lock_only("a"),
+        })
+    );
+
+    // A step that starts from another lock breaks the joined trail
+    acc.record_lock(step("x", "y", Vec::new())?);
+    assert_eq!(
+        acc.locks.first().and_then(|lock| lock.trail.clone()),
+        Some(LockTrail::Broken(TrailBreak::Changed))
+    );
+    Ok(())
+}
+
+/// A later pass measures its edges from the run's first lock only when it started from the lock
+/// the earlier steps left: a pass whose first step found a lock the user edited between two
+/// steps, or that the run cannot follow, gets no baseline, so it never restores the pre-run
+/// bindings over the edit.
+#[test]
+fn a_pass_gets_the_edge_baseline_only_where_it_continues_the_earlier_steps() -> eyre::Result<()> {
+    let root = Root::new()?;
+    let pctx = project_ctx(CARGO, ".");
+    let mut earlier = evidence(&root);
+    earlier.trail = LockTrail::start(lock_only("a"), LOCK);
+    if let Some(trail) = &mut earlier.trail {
+        trail.left(Some(b"b"));
+    }
+    let mut acc = UpgradeAccum::default();
+    acc.record_lock(earlier);
+    let baseline = || {
+        acc.edge_baseline(&pctx)
+            .ok_or_else(|| eyre::eyre!("a baseline after the first pass"))
+    };
+    let pass = |found: &str| -> ProjectLock {
+        let mut pass = evidence(&root);
+        pass.trail = LockTrail::start(lock_only(found), LOCK);
+        pass
+    };
+
+    let continued = baseline()?.continued_by(Some(&pass("b")), b"b");
+    assert_eq!(
+        continued.map(|baseline| baseline.before),
+        Some(b"a".to_vec())
+    );
+    // The user edited the lock after the snapshot was read
+    assert!(baseline()?.continued_by(Some(&pass("c")), b"b").is_none());
+    let mut broken = pass("b");
+    broken.break_off(TrailBreak::Changed);
+    assert!(baseline()?.continued_by(Some(&broken), b"b").is_none());
+    // A pass no trail follows, such as an isolated trial's, started from its snapshot
+    let unfollowed = evidence(&root);
+    assert!(baseline()?.continued_by(Some(&unfollowed), b"b").is_some());
+    assert!(baseline()?.continued_by(Some(&unfollowed), b"c").is_none());
+    Ok(())
+}
+
+/// An applied row of `name` for the `cargo` project at `.`.
+fn applied(name: &str) -> UpgradeItem {
+    UpgradeItem {
+        name: name.to_owned(),
+        applied: true,
+        skipped: None,
+        ..held("1.0.0", "1.1.0")
+    }
+}
+
+/// The evidence of batches of a writer that cannot pair its lock, the run having first found the
+/// lock `a`.
+fn unpaired_evidence(root: &Root, batches: &[(&str, &str, &str)]) -> ProjectLock {
+    let mut lock = evidence(root);
+    lock.trail = LockTrail::start(lock_only("a"), LOCK);
+    lock.verified = batches
+        .iter()
+        .map(|(from, to, name)| VerifiedBatch {
+            from: digest(Some(from.as_bytes())),
+            to: digest(Some(to.as_bytes())),
+            rows: vec![applied(name)],
+            floors: Vec::new(),
+        })
+        .collect();
+    lock
+}
+
+/// The applied rows `report_unpaired` keeps of `items` for `lock`.
+fn unpaired_rows(lock: &ProjectLock, items: Vec<UpgradeItem>) -> (Vec<String>, usize) {
+    let mut acc = UpgradeAccum {
+        items,
+        ..UpgradeAccum::default()
+    };
+    let warnings = report_unpaired(&project_ctx(CARGO, "."), LOCK, Some(lock), &mut acc);
+    let names = acc.items.into_iter().map(|item| item.name).collect();
+    (names, warnings.len())
+}
+
+/// For a writer that cannot pair its lock, the one batch that changed the lock keeps exactly its
+/// own planned rows when it spans the run, and a collateral row of another batch is no planned
+/// row of it; once two batches changed the lock, neither keeps its rows, even where a build put
+/// back the lock the first one left.
+#[test]
+fn only_the_runs_one_lock_changing_batch_keeps_its_planned_rows() -> eyre::Result<()> {
+    let root = Root::new()?;
+    root.write(LOCK, "b")?;
+
+    let one = unpaired_evidence(&root, &[("a", "b", "planned")]);
+    assert_eq!(
+        unpaired_rows(&one, vec![applied("planned"), applied("collateral")]),
+        (vec!["planned".to_owned()], 1)
+    );
+
+    let two = unpaired_evidence(&root, &[("a", "b", "first"), ("b", "c", "second")]);
+    assert_eq!(
+        unpaired_rows(&two, vec![applied("first"), applied("second")]),
+        (Vec::new(), 1)
+    );
+    Ok(())
+}
+
+/// A build is the first step that may change a lock no batch touched, so the trail starts at the
+/// lock on disk before it, and the lock the build leaves reads as the run's change.
+#[test]
+fn a_build_that_writes_an_untouched_lock_changes_it() -> eyre::Result<()> {
+    let root = Root::new()?;
+    root.write(LOCK, "a")?;
+    let mut lock = evidence(&root);
+
+    lock.found_on_disk(&root.path);
+    root.write(LOCK, "b")?;
+
+    assert_eq!(
+        lock.trail
+            .clone()
+            .map(|trail| trail.close(&root.path, LOCK)),
+        Some(LockTrail::Broken(TrailBreak::Changed))
+    );
+    assert_eq!(unpaired_rows(&lock, Vec::new()), (Vec::new(), 1));
+    Ok(())
+}
+
+/// A preview of a writer that cannot pair its lock ends at whatever lock its copy holds, as the
+/// source run reads its lock, so a build that put the first lock back changed nothing; a paired
+/// writer's preview still needs the lock the pass left.
+#[test]
+fn a_preview_of_an_unpaired_lock_ends_where_its_copy_does() -> eyre::Result<()> {
+    let root = Root::new()?;
+    root.write(LOCK, "a")?;
+    let preview = || {
+        let mut lock = unpaired_evidence(&root, &[("a", "b", "planned")]);
+        if let Some(trail) = &mut lock.trail {
+            trail.left(Some(b"b"));
+        }
+        lock
+    };
+
+    let mut unpaired = preview();
+    unpaired.end_preview(&root.path, false);
+    assert_eq!(
+        unpaired.trail,
+        Some(LockTrail::Closed {
+            first: lock_only("a"),
+            last: lock_only("a"),
+        })
+    );
+    assert_eq!(
+        unpaired_rows(&unpaired, vec![applied("planned")]),
+        (Vec::new(), 0)
+    );
+
+    let mut paired = preview();
+    paired.end_preview(&root.path, true);
+    assert_eq!(paired.trail, Some(LockTrail::Broken(TrailBreak::Changed)));
+    Ok(())
+}
+
+/// The trail's uncomparable states warn in fixed words, never an error's own text, which can
+/// quote a lock and the credentials in its sources.
+#[test]
+fn an_uncompared_lock_warns_in_fixed_words() {
+    for reason in [
+        TrailBreak::Changed,
+        TrailBreak::Unnamed,
+        TrailBreak::Unreadable,
+        TrailBreak::Uncaptured,
+        TrailBreak::Unconfirmed,
+    ] {
+        let warning = reason.diagnostic(LOCK);
+        assert!(
+            warning
+                .message
+                .starts_with("the changes to Cargo.lock could not be compared ("),
+            "{warning:?}"
+        );
+    }
+}
+
+/// An edge rebind of `uuid` under `diesel` with `action`.
+fn rebind(action: EdgeBindingAction) -> EdgeRebind {
+    EdgeRebind {
+        dependent: "diesel".to_owned(),
+        dependent_version: Version::new("2.3.11"),
+        dependent_source: None,
+        dependency: package("uuid"),
+        from: Version::new("0.8.2"),
+        to: Version::new("1.24.0"),
+        action,
+        detail: None,
+    }
+}
+
+fn member(name: &str) -> MemberRef {
+    MemberRef {
+        name: name.to_owned(),
+        path: name.to_owned(),
+    }
+}
+
+fn package(name: &str) -> PackageId {
+    PackageId::new(CARGO, name, Some("crates.io".to_owned()))
+}
+
+/// A proven move of `foo` from `from` to `to` that moved `members`' declarations.
+fn proven(from: &str, to: &str, members: &[&str]) -> LockMove {
+    LockMove {
+        package: package("foo"),
+        from: Version::new(from),
+        to: Version::new(to),
+        kind: UpdateKind::Major,
+        downgrade: false,
+        label_shared: false,
+        members: members.iter().map(|name| member(name)).collect(),
+    }
+}
+
+fn security(advisory: &str, to: &str) -> SecurityInfo {
+    SecurityInfo {
+        version: to.to_owned(),
+        fixes: vec![advisory.to_owned()],
+        severity: AdvisorySeverity::High,
+        source: AdvisorySourceId("osv"),
+        applied: true,
+    }
+}
+
+/// The planner's change of `foo` from `from` to `to`.
+fn change(from: &str, to: &str) -> Change {
+    Change {
+        package: package("foo"),
+        from: Version::new(from),
+        to: Version::new(to),
+        kind: UpdateKind::Major,
+        direct: false,
+        downgrade: false,
+        members: Vec::new(),
+    }
+}
+
+/// A held pass row of `foo` from `from` to `to`.
+fn held(from: &str, to: &str) -> UpgradeItem {
+    UpgradeItem {
+        name: "foo".to_owned(),
+        tool: CARGO.as_str().to_owned(),
+        project: ".".to_owned(),
+        direct: true,
+        downgrade: false,
+        members: vec![member("web")],
+        registry: Some("crates.io".to_owned()),
+        from: from.to_owned(),
+        to: to.to_owned(),
+        kind: UpdateKind::Patch,
+        applied: false,
+        skipped: Some(SkippedInfo {
+            reason: SkipReason::TransitiveInCooldown,
+            message: "held".to_owned(),
+            offending: None,
+        }),
+        error: None,
+        edge: None,
+        security: None,
+    }
+}
+
+fn rows(moves: Vec<LockMove>, items: &[UpgradeItem], security: &SecurityFacts) -> MoveRows {
+    move_rows(
+        &LockComparison {
+            moves,
+            unpaired: false,
+        },
+        &RowEvidence {
+            tool: CARGO,
+            project: ".",
+            items,
+            security: Some(security),
+        },
+    )
+}
+
+/// `web` moving 1 → 2 beside `api` moving 2 → 3 is two rows, each with its own members, never
+/// one chained move.
+#[test]
+fn each_move_is_one_row_with_its_own_members() {
+    let MoveRows { rows, warnings } = rows(
+        vec![
+            proven("1.0.0", "2.0.0", &["web"]),
+            proven("2.0.0", "3.0.0", &["api"]),
+        ],
+        &[],
+        &SecurityFacts::default(),
+    );
+
+    let shown: Vec<(&str, &str, &[MemberRef], bool)> = rows
+        .iter()
+        .map(|row| {
+            (
+                row.from.as_str(),
+                row.to.as_str(),
+                row.members.as_slice(),
+                row.direct,
+            )
+        })
+        .collect();
+    assert_eq!(
+        shown,
+        [
+            ("1.0.0", "2.0.0", [member("web")].as_slice(), true),
+            ("2.0.0", "3.0.0", [member("api")].as_slice(), true),
+        ]
+    );
+    assert!(warnings.is_empty(), "{warnings:?}");
+}
+
+/// A move carries a security block only from a verdict on exactly its endpoints, or else from the
+/// gate's fact about the version it lands on: verdicts on its steps `1 → 2` and `2 → 3` say
+/// nothing of `1 → 3`, two verdicts that disagree say nothing at all, and a label another source
+/// shares carries none.
+#[test]
+fn a_moves_security_is_a_fact_about_its_exact_endpoints() {
+    let advisory = "GHSA-0000-0000-0000";
+    let mut steps = SecurityFacts::default();
+    steps.note_verdict(
+        ChangeKey::of(&change("1.0.0", "2.0.0")),
+        security(advisory, "2.0.0"),
+    );
+    steps.note_verdict(
+        ChangeKey::of(&change("2.0.0", "3.0.0")),
+        security(advisory, "3.0.0"),
+    );
+    let block = |facts: &SecurityFacts, moved: LockMove| {
+        rows(vec![moved], &[], facts)
+            .rows
+            .first()
+            .and_then(|row| row.security.clone())
+    };
+
+    // Verdicts on the steps only
+    assert_eq!(block(&steps, proven("1.0.0", "3.0.0", &["web"])), None);
+
+    // A verdict on exactly the endpoints
+    let mut exact = steps.clone();
+    exact.note_verdict(
+        ChangeKey::of(&change("1.0.0", "3.0.0")),
+        security(advisory, "3.0.0"),
+    );
+    assert_eq!(
+        block(&exact, proven("1.0.0", "3.0.0", &["web"])),
+        Some(security(advisory, "3.0.0"))
+    );
+    let mut shared = proven("1.0.0", "3.0.0", &["web"]);
+    shared.label_shared = true;
+    assert_eq!(block(&exact, shared), None);
+
+    // Two verdicts that disagree
+    let mut disputed = exact.clone();
+    disputed.note_verdict(
+        ChangeKey::of(&change("1.0.0", "3.0.0")),
+        security("GHSA-1111-1111-1111", "3.0.0"),
+    );
+    assert_eq!(block(&disputed, proven("1.0.0", "3.0.0", &["web"])), None);
+
+    // No verdict, but the gate's fact about the version landed on
+    let mut pinned = SecurityFacts::default();
+    pinned.note_pin(
+        package("foo"),
+        Version::new("3.0.0"),
+        security(advisory, "3.0.0"),
+    );
+    assert_eq!(
+        block(&pinned, proven("1.0.0", "3.0.0", &[])),
+        Some(security(advisory, "3.0.0"))
+    );
+}
+
+/// A move with the exact package and versions of a change the run held would read as that
+/// candidate landing, such as a copy that advanced for only some of its dependents, so it is a
+/// warning instead of a row, whichever members it moved.
+#[test]
+fn a_move_matching_a_held_change_is_a_warning_not_a_row() {
+    let MoveRows { rows, warnings } = rows(
+        vec![
+            proven("1.0.0", "1.2.0", &["api"]),
+            proven("2.0.0", "2.1.0", &[]),
+        ],
+        &[held("1.0.0", "1.2.0")],
+        &SecurityFacts::default(),
+    );
+
+    let shown: Vec<(&str, &str)> = rows
+        .iter()
+        .map(|row| (row.from.as_str(), row.to.as_str()))
+        .collect();
+    assert_eq!(shown, [("2.0.0", "2.1.0")]);
+    let [warning] = warnings.as_slice() else {
+        panic!("one warning: {warnings:?}");
+    };
+    assert_eq!(warning.kind, DiagnosticKind::UnpairedMove);
+    assert_eq!(warning.package.as_deref(), Some("foo"));
+}

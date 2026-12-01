@@ -629,7 +629,7 @@ impl ToolRead for YarnTool {
         }
     }
 
-    async fn lock_inputs(&self, project: &Project) -> Result<Vec<Utf8PathBuf>> {
+    async fn lock_inputs(&self, project: &Project) -> Result<cooldown_core::LockInputs> {
         self.backend_for(project)?.lock_inputs(project).await
     }
 }
@@ -672,6 +672,10 @@ impl ReleaseFetcher for YarnTool {
 impl ToolWrite for YarnTool {
     fn mutation_tool(&self) -> ToolId {
         Yarn::ID
+    }
+
+    fn lock_reporting(&self) -> cooldown_core::LockReporting {
+        cooldown_core::LockReporting::Unpaired { lock: "yarn.lock" }
     }
 
     fn mutation_execution(&self) -> MutationExecution<'_> {
@@ -783,13 +787,23 @@ impl ToolWrite for YarnTool {
         }
     }
 
-    async fn refresh_lock(&self, project: &Project) -> Result<Option<LockVerifyReport>> {
-        self.backend_for(project)?.refresh_lock(project).await
+    async fn refresh_lock(
+        &self,
+        project: &Project,
+        state: Option<&mut ProjectMutationState>,
+    ) -> Result<Option<LockVerifyReport>> {
+        self.backend_for(project)?
+            .refresh_lock(project, state)
+            .await
     }
 
-    async fn refresh_conflicted_lock(&self, project: &Project) -> Result<Option<LockVerifyReport>> {
+    async fn refresh_conflicted_lock(
+        &self,
+        project: &Project,
+        state: Option<&mut ProjectMutationState>,
+    ) -> Result<Option<LockVerifyReport>> {
         self.backend_for(project)?
-            .refresh_conflicted_lock(project)
+            .refresh_conflicted_lock(project, state)
             .await
     }
 
@@ -824,12 +838,13 @@ impl ToolWrite for YarnTool {
     async fn normalize_lock_edges(
         &self,
         mutation: &PreparedMutation,
+        owned: &mut ProjectMutationState,
         policy: EdgePolicy,
         before: Option<&[u8]>,
         committed: &[EdgeRebind],
     ) -> Result<EdgeNormalizationReport> {
         self.backend(LockFormat::captured(mutation.journal()))
-            .normalize_lock_edges(mutation, policy, before, committed)
+            .normalize_lock_edges(mutation, owned, policy, before, committed)
             .await
     }
 

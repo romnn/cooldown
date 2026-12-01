@@ -608,37 +608,43 @@ fn local_path_selector(member: &str, selector: &str) -> Option<String> {
 /// endpoint's `?file=` argument, proves nothing, while Yarn's `#` checksum fragment and a mirror's
 /// `?token=` leave a registry path intact.
 fn is_registry_tarball(name: &str, version: &str, resolved: &str) -> bool {
-    let Some(authority) = resolved
+    tarball_registry(name, version, resolved).is_some()
+}
+
+/// The registry serving `resolved` as the registry tarball of `name` at `version`
+/// ([`is_registry_tarball`]): the URL's origin and the path before the package's own
+/// `<name>/-/<basename>-<version>.tgz`, or `None` for any other URL.
+///
+/// Credentials, query and fragment are left out, so the same registry reads as one however a
+/// request to it authenticates.
+pub(super) fn tarball_registry(name: &str, version: &str, resolved: &str) -> Option<String> {
+    let authority = resolved
         .strip_prefix("https://")
-        .or_else(|| resolved.strip_prefix("http://"))
-    else {
-        return false;
-    };
+        .or_else(|| resolved.strip_prefix("http://"))?;
     // URL parsing skips any further slashes after an `http(s)` scheme and would read the first
     // path segment as the host, so the host must follow the scheme's own `//` directly.
     if authority.starts_with(['/', '\\']) {
-        return false;
+        return None;
     }
-    let Ok(url) = url::Url::parse(resolved) else {
-        return false;
-    };
+    let url = url::Url::parse(resolved).ok()?;
     if url.host_str().is_none_or(str::is_empty) {
-        return false;
+        return None;
     }
     let basename = name.rsplit('/').next().unwrap_or(name);
-    let Some(package) = url
+    let package = url
         .path()
-        .strip_suffix(&format!("/-/{basename}-{version}.tgz"))
-    else {
-        return false;
-    };
-    [
+        .strip_suffix(&format!("/-/{basename}-{version}.tgz"))?;
+    let registry_path = [
         name.to_string(),
         name.replacen('/', "%2f", 1),
         name.replacen('/', "%2F", 1),
     ]
     .iter()
-    .any(|spelled| package.ends_with(&format!("/{spelled}")))
+    .find_map(|spelled| package.strip_suffix(&format!("/{spelled}")))?;
+    Some(format!(
+        "{}{registry_path}",
+        url.origin().ascii_serialization()
+    ))
 }
 
 /// The descriptor keys of a Classic lock and the entry each resolves to.

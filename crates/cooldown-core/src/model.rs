@@ -468,7 +468,7 @@ pub enum GraphHoldKind {
 /// A workspace member that declares a dependency: its package `name` and its `path` relative to the
 /// project/workspace root. Reports show `name` by default and `path` under `--paths`. The root is
 /// recorded as `.` (rendered `./`).
-#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, serde::Serialize)]
 pub struct MemberRef {
     /// The package/crate name (e.g. `@airtype/admin`, `airtype-acl-api`).
     pub name: String,
@@ -1320,13 +1320,16 @@ pub struct ApplyReport {
     pub independent_holds: Vec<Change>,
 }
 
-/// The authoritative final edge audit plus non-fatal durability warnings.
+/// The authoritative final edge audit plus non-fatal warnings.
 #[derive(Debug, Clone, Default)]
 pub struct EdgeNormalizationReport {
     /// Final lock-edge outcomes after reconciling run-level observation and batch provenance.
     pub rebinds: Vec<EdgeRebind>,
     /// Warnings raised after a verified correction crossed its visible commit point.
     pub warnings: Vec<Diagnostic>,
+    /// Whether a corrective policy could not verify a binding change no row reports, which makes
+    /// the run incomplete under `--strict` while this audit is the run's last.
+    pub incomplete: bool,
 }
 
 /// Whether to gate only environment-relevant artifacts or every recorded artifact (`--all-artifacts`).
@@ -1480,17 +1483,92 @@ pub struct LockVerifyReport {
     pub detail: String,
 }
 
-/// The net moves from one lock to another, and the versions each lock held, as
-/// [`ToolWrite::moves_since`](crate::ToolWrite::moves_since) reads them.
+/// The files outside a project's lock that a current lock resolves against (see
+/// [`ToolRead::lock_inputs`](crate::ToolRead::lock_inputs)).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct LockMoves {
-    /// The moves of package lines both locks hold, as collateral [`ApplyReport::applied`] rows;
-    /// a package that joined or left the lock has none.
-    pub moved: Vec<Change>,
-    /// Every version the earlier lock held, spelled as a report row names a package and version.
-    pub before: std::collections::HashSet<(PackageId, Version)>,
-    /// Every version the later lock holds, spelled the same way.
-    pub after: std::collections::HashSet<(PackageId, Version)>,
+pub struct LockInputs {
+    /// Every such file, as absolute paths: the project's own manifests and those it reads through
+    /// path dependencies.
+    pub paths: Vec<Utf8PathBuf>,
+    /// The manifests among `paths` that the project's own members declare in, relative to the
+    /// project root; a manifest another package's path dependency reaches is not one.
+    pub members: Vec<Utf8PathBuf>,
+}
+
+/// What a writer reports of the lock its runs write, as
+/// [`ToolWrite::lock_reporting`](crate::ToolWrite::lock_reporting) states it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LockReporting {
+    /// The tool writes no resolved lock: its runs edit manifests or install into an environment,
+    /// and the changes they plan and verify are the whole report.
+    NoLock,
+    /// The tool writes the lock at `lock`, relative to the project root, but cannot pair two
+    /// images of it yet.
+    ///
+    /// A run reports only the planned changes of a batch that found the lock as the run first
+    /// found it and left it as the run leaves it, and says that the lock's collateral moves are
+    /// unavailable when the run changed it.
+    Unpaired {
+        /// The lock file, relative to the project root.
+        lock: &'static str,
+    },
+    /// The tool writes the lock at `lock`, relative to the project root, and
+    /// [`ToolWrite::compare_lock`](crate::ToolWrite::compare_lock) proves the moves between two
+    /// images of it.
+    ///
+    /// Those moves, from the lock before the run's first write to the lock the run leaves, are
+    /// the only source of the run's applied rows there.
+    Paired {
+        /// The lock file, relative to the project root.
+        lock: &'static str,
+    },
+}
+
+/// Captured project files by project-relative path, each `None` where the file was captured
+/// absent: the images of a lock and of the manifests captured beside it that
+/// [`ToolWrite::compare_lock`](crate::ToolWrite::compare_lock) compares.
+pub type FileImages = std::collections::BTreeMap<Utf8PathBuf, Option<Vec<u8>>>;
+
+/// The result of comparing two images of a lock (see
+/// [`ToolWrite::compare_lock`](crate::ToolWrite::compare_lock)).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct LockComparison {
+    /// The moves the two images prove, each through requirements both identify.
+    pub moves: Vec<LockMove>,
+    /// Whether the comparison declined to pair a change for lack of evidence, such as a crate
+    /// whose every requirer changed with it, so one version left and another arrived with nothing
+    /// to say the one replaced the other, or an entry that could bind more than one version.
+    ///
+    /// A change the comparison positively classifies as no version move, such as a package that
+    /// joined or left the lock or moved to another source, does not count.
+    pub unpaired: bool,
+}
+
+/// One move a writer proves between two images of its lock: requirements that bound `from` in
+/// the earlier image bind `to` in the later one.
+///
+/// A move is claimed only through a requirement both images identify, such as a surviving
+/// dependent's entry for one crate name, never by pairing versions, counts, or names.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LockMove {
+    /// The moved package, spelled exactly as the tool's reader spells
+    /// [`Dependency::package`], so a planned change and a move of the same package compare
+    /// equal.
+    pub package: PackageId,
+    /// The version the requirements bound in the earlier image.
+    pub from: Version,
+    /// The version they bind in the later one.
+    pub to: Version,
+    /// The update kind of the two versions under the tool's own version order.
+    pub kind: UpdateKind,
+    /// Whether `to` precedes `from` under the tool's version order.
+    pub downgrade: bool,
+    /// Whether another source in either image locks the package under the same registry label,
+    /// so a report row that names the package by its label cannot tell the two apart.
+    pub label_shared: bool,
+    /// The authored workspace members or importers whose own declarations moved, each once and
+    /// sorted; empty for a move of transitive requirements only.
+    pub members: Vec<MemberRef>,
 }
 
 /// The result of an opt-in `build`/`sync` verification step.

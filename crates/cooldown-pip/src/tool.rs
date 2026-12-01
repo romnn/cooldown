@@ -431,6 +431,16 @@ impl<L: PyLayout> ToolWrite for PyTool<L> {
         L::ID
     }
 
+    fn lock_reporting(&self) -> cooldown_core::LockReporting {
+        // A requirements file is the manifest itself: its pins are the planned edits, and no
+        // resolved lock carries collateral moves.
+        if L::MANIFEST == L::LOCKFILE {
+            cooldown_core::LockReporting::NoLock
+        } else {
+            cooldown_core::LockReporting::Unpaired { lock: L::LOCKFILE }
+        }
+    }
+
     fn mutation_installs(&self) -> bool {
         L::INSTALLS
     }

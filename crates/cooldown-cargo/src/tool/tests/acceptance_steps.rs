@@ -185,10 +185,12 @@ async fn a_pin_that_moves_a_declared_crate_is_refused_and_held() -> eyre::Result
     Ok(())
 }
 
-/// The same move of a crate the workspace does not declare lands, and the dependency's move is
-/// the transitive collateral row the apply reports.
+/// The same move of a crate the workspace does not declare lands, and the dependency it floats
+/// gets no collateral row: its only requirer, the moved crate, changed version, so no requirement
+/// continues across the two locks to prove the dependency moved rather than left and arrived.
 #[tokio::test]
-async fn the_same_move_of_a_transitive_crate_lands_as_collateral() -> eyre::Result<()> {
+async fn the_same_move_of_a_transitive_crate_lands_without_an_unproven_collateral_row()
+-> eyre::Result<()> {
     let fixture = DeclaredFixture::new(TRANSITIVE, "1.2.0")?;
     let planned = change("pkg", "1.0.0", "1.2.0", false);
     let plan = DeclaredFixture::plan(&planned);
@@ -203,23 +205,20 @@ async fn the_same_move_of_a_transitive_crate_lands_as_collateral() -> eyre::Resu
         .await?;
 
     assert!(rejections.is_empty(), "{rejections:?}");
-    let before = CargoLock::parse(&lock(TRANSITIVE, "1.0.0", "1.0.0"))?;
-    let after = read_lock(&fixture.project)?;
-    let collateral = collateral_changes(
-        &before.locked_versions_by_source(),
-        &after.locked_versions_by_source(),
-        std::slice::from_ref(&planned),
-        &DeclaredSides {
-            before: before.declared_endpoints(&fixture.project.generated_members),
-            after: after.declared_endpoints(&fixture.project.generated_members),
-        },
-    );
-    assert_eq!(
-        collateral,
-        [collateral_change(
-            CRATES_IO, "declared", "1.0.0", "0.9.0", false
-        )]
-    );
+    let image = |lock: Vec<u8>| FileImages::from([(Utf8PathBuf::from("Cargo.lock"), Some(lock))]);
+    let before = image(lock(TRANSITIVE, "1.0.0", "1.0.0").into_bytes());
+    let after = image(std::fs::read(fixture.project.root.join("Cargo.lock"))?);
+    let mut report = ApplyReport {
+        applied: vec![planned.clone()],
+        ..ApplyReport::default()
+    };
+    add_collateral_changes(
+        &before,
+        &after,
+        &fixture.project.generated_members,
+        &mut report,
+    )?;
+    assert_eq!(report.applied, [planned]);
     Ok(())
 }
 

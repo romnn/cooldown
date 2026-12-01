@@ -1,6 +1,7 @@
 //! Defines native resolver batch outcomes and aborted-trial reduction.
 
 use super::super::UpgradeAccum;
+use super::super::lock_report::VerifiedBatch;
 use crate::app::UpgradeItem;
 use crate::app::change_key::ChangeKey;
 use cooldown_core::{ApplyReport, BaselineViolation, Change, Diagnostic, EdgeRebind, NativeEdit};
@@ -10,7 +11,6 @@ use std::collections::HashSet;
 #[derive(Default)]
 pub(super) struct BatchReport {
     pub(super) items: Vec<UpgradeItem>,
-    pub(super) edge_items: Vec<UpgradeItem>,
     /// Per-batch edge evidence retained only until the final adapter audit.
     pub(super) edge_rebinds: Vec<EdgeRebind>,
     pub(super) warnings: Vec<Diagnostic>,
@@ -82,6 +82,12 @@ pub(super) struct CommittedBatch {
     ///
     /// [`NativeAssessment::edit`]: cooldown_core::NativeAssessment::edit
     pub(super) native_edit: Option<NativeEdit>,
+    /// What the batch verified of a lock its writer cannot pair, which a restored batch drops
+    /// with the rest of this state.
+    ///
+    /// Boxed because a batch holds this state by value across its awaits, and the trial futures
+    /// must fit a small thread stack.
+    pub(super) verified: Option<Box<VerifiedBatch>>,
 }
 
 impl Default for BatchOutcome {
@@ -151,7 +157,6 @@ impl BatchOutcome {
     pub(super) fn merge_into(self, acc: &mut UpgradeAccum) {
         let report = self.into_report();
         acc.items.extend(report.items);
-        acc.edge_items.extend(report.edge_items);
         acc.warnings.extend(report.warnings);
         acc.errors.extend(report.errors);
         acc.strict_incomplete |= report.strict_incomplete;

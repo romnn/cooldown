@@ -3,6 +3,7 @@
 use super::isolate::{CommittedRewrites, apply_rewrites};
 use super::{
     BindingChange, EdgeRewrite, LockEdgeView, RequirementIndex, binding_changes, guard_rewrites,
+    unforced_changes,
 };
 use crate::CARGO_ID;
 use crate::cargocmd::{CRATES_IO_SOURCE, ResolvedGraph};
@@ -298,9 +299,16 @@ fn is_correction(action: EdgeBindingAction) -> bool {
     )
 }
 
+/// Whether the final lock still binds `outcome`'s edge to its complete target: a correction always
+/// binds a crates.io block, so a block of the same version from another source is another target.
 fn outcome_matches_final_binding(final_view: &LockEdgeView, outcome: &EdgeRebind) -> bool {
     let (dependent, dependency) = rebind_edge_key(outcome);
-    final_view.binding(&dependent, &dependency) == Some(outcome.to.as_str())
+    let target =
+        super::LockPackageId::new(&dependency, outcome.to.as_str(), Some(CRATES_IO_SOURCE));
+    final_view
+        .binding(&dependent, &dependency)
+        .and_then(|bound| final_view.dependency_target(&dependency, bound))
+        == Some(target)
 }
 
 fn residual_outcomes(
@@ -324,6 +332,15 @@ fn residual_outcomes(
             })
         })
         .collect()
+}
+
+/// Whether a corrective policy cannot verify every binding from `before` to `after`: a
+/// dependent's entries of one crate moved among blocks both locks keep in a way the lock cannot
+/// pair, so no row may say which entry moved where.
+pub(crate) fn has_unverifiable_change(before: &LockEdgeView, after: &LockEdgeView) -> bool {
+    unforced_changes(before, after)
+        .iter()
+        .any(|change| change.coexists(before, after))
 }
 
 fn corrective_limitation(
@@ -651,6 +668,164 @@ mod tests {
             && reason.contains("several version-qualified entries"));
     }
 
+    /// Renamed entries `1.0.0`, `2.0.0` becoming `2.0.0`, `3.0.0`, all three blocks coexisting,
+    /// moved either `1 → 2` beside `2 → 3` or `1 → 3` beside an unmoved `2`: no row names a pair,
+    /// and a corrective policy cannot verify the binding, while observation claims nothing.
+    #[test]
+    fn an_unpairable_entry_move_is_no_row_and_unverifiable_under_a_corrective_policy() {
+        let lock = |app: &str| {
+            indoc::formatdoc! {r#"
+                version = 4
+
+                [[package]]
+                name = "app"
+                version = "0.1.0"
+                dependencies = [{app}]
+
+                [[package]]
+                name = "holder"
+                version = "1.0.0"
+                source = "registry+https://github.com/rust-lang/crates.io-index"
+                dependencies = [
+                 "dep 1.0.0",
+                 "dep 2.0.0",
+                 "dep 3.0.0",
+                ]
+
+                [[package]]
+                name = "dep"
+                version = "1.0.0"
+                source = "registry+https://github.com/rust-lang/crates.io-index"
+
+                [[package]]
+                name = "dep"
+                version = "2.0.0"
+                source = "registry+https://github.com/rust-lang/crates.io-index"
+
+                [[package]]
+                name = "dep"
+                version = "3.0.0"
+                source = "registry+https://github.com/rust-lang/crates.io-index"
+            "#}
+        };
+        let before = lock(r#""dep 1.0.0", "dep 2.0.0""#);
+        let after = lock(r#""dep 2.0.0", "dep 3.0.0""#);
+        let outcomes = |policy| {
+            residual_outcomes(
+                policy,
+                &view(&before),
+                &view(&after),
+                &BTreeSet::new(),
+                None,
+            )
+        };
+
+        for policy in [
+            EdgePolicy::Preserve,
+            EdgePolicy::Canonicalize,
+            EdgePolicy::None,
+        ] {
+            assert!(outcomes(policy).is_empty(), "{policy:?}");
+        }
+        assert!(has_unverifiable_change(&view(&before), &view(&after)));
+    }
+
+    /// `app` binds crates.io `foo 1.0.0` and `foo 2.0.0`; once another package brings an
+    /// alternate-source `foo 1.0.0`, Cargo qualifies `app`'s first entry with its source. Both
+    /// targets stayed, but the lock alone cannot tell this respelling from a move whose entry kept
+    /// its text, so a corrective policy reports it unverifiable rather than verified, the
+    /// documented cost of failing closed.
+    #[test]
+    fn a_source_qualified_respelling_counts_as_unverifiable() {
+        let lock = |entry: &str, other: &str| {
+            indoc::formatdoc! {r#"
+                version = 4
+
+                [[package]]
+                name = "app"
+                version = "0.1.0"
+                dependencies = [
+                 "{entry}",
+                 "foo 2.0.0",
+                ]
+                {other}
+                [[package]]
+                name = "foo"
+                version = "1.0.0"
+                source = "registry+https://github.com/rust-lang/crates.io-index"
+
+                [[package]]
+                name = "foo"
+                version = "2.0.0"
+                source = "registry+https://github.com/rust-lang/crates.io-index"
+            "#}
+        };
+        let other = indoc! {r#"
+            [[package]]
+            name = "other"
+            version = "0.1.0"
+            dependencies = [
+             "foo 1.0.0 (registry+https://alt.example/index)",
+            ]
+
+            [[package]]
+            name = "foo"
+            version = "1.0.0"
+            source = "registry+https://alt.example/index"
+        "#};
+        let before = lock("foo 1.0.0", "");
+        let after = lock(
+            "foo 1.0.0 (registry+https://github.com/rust-lang/crates.io-index)",
+            other,
+        );
+
+        assert!(has_unverifiable_change(&view(&before), &view(&after)));
+    }
+
+    /// `app` binds registry `foo 1.0.0` and a local `foo 1.0.0`, and its local entry moves to a
+    /// local `foo 2.0.0`, while registry and local copies of both versions stay locked. Cargo
+    /// spells a path target without a source, so neither local entry names one block, and the
+    /// move is unverifiable.
+    #[test]
+    fn an_unresolved_entry_move_is_unverifiable() {
+        let lock = |local: &str| {
+            indoc::formatdoc! {r#"
+                version = 4
+
+                [[package]]
+                name = "app"
+                version = "0.1.0"
+                dependencies = [
+                 "foo 1.0.0 (registry+https://github.com/rust-lang/crates.io-index)",
+                 "{local}",
+                ]
+
+                [[package]]
+                name = "foo"
+                version = "1.0.0"
+
+                [[package]]
+                name = "foo"
+                version = "1.0.0"
+                source = "registry+https://github.com/rust-lang/crates.io-index"
+
+                [[package]]
+                name = "foo"
+                version = "2.0.0"
+
+                [[package]]
+                name = "foo"
+                version = "2.0.0"
+                source = "registry+https://github.com/rust-lang/crates.io-index"
+            "#}
+        };
+
+        assert!(has_unverifiable_change(
+            &view(&lock("foo 1.0.0")),
+            &view(&lock("foo 2.0.0"))
+        ));
+    }
+
     #[test]
     fn observation_policy_allows_the_same_ambiguous_churn() {
         let after_text = AMBIGUOUS_LOCK.replace(
@@ -812,6 +987,67 @@ mod tests {
         );
 
         assert_eq!(final_outcomes, vec![held, correction]);
+    }
+
+    /// A correction survives only while the final lock binds its edge to the complete target it
+    /// chose: once the `2.0.0` the edge binds is a git block, the crates.io correction to `2.0.0`
+    /// is gone, though the entry still spells the same version.
+    #[test]
+    fn a_correction_whose_target_changed_source_is_dropped() {
+        let final_text = SIMPLE_LOCK
+            .replace(
+                indoc! {r#"
+                [[package]]
+                name = "dep"
+                version = "2.0.0"
+                source = "registry+https://github.com/rust-lang/crates.io-index"
+            "#},
+                indoc! {r#"
+                [[package]]
+                name = "dep"
+                version = "2.0.0"
+                source = "git+https://example.com/dep#abcdef"
+            "#},
+            )
+            .replace("\"dep 1.0.0\",", "\"dep 2.0.0\",");
+        assert!(final_text.contains("git+https://example.com/dep#abcdef"));
+        let mut final_outcomes = Vec::new();
+
+        reconcile_committed_outcomes(
+            &view(&final_text),
+            &mut final_outcomes,
+            &[rebind(EdgeBindingAction::Canonicalized, "1.0.0", "2.0.0")],
+        );
+
+        assert_eq!(final_outcomes, []);
+    }
+
+    /// A correction an earlier pass committed says nothing once a later pass removed its
+    /// dependent: the final lock holds no such binding, so no row reports it.
+    #[test]
+    fn a_correction_whose_dependent_left_the_lock_is_dropped() {
+        let final_text = SIMPLE_LOCK.replace(
+            indoc! {r#"
+                [[package]]
+                name = "app"
+                version = "0.1.0"
+                dependencies = [
+                 "dep 1.0.0",
+                ]
+
+            "#},
+            "",
+        );
+        assert_ne!(final_text, SIMPLE_LOCK, "the fixture edit must apply");
+        let mut final_outcomes = Vec::new();
+
+        reconcile_committed_outcomes(
+            &view(&final_text),
+            &mut final_outcomes,
+            &[rebind(EdgeBindingAction::Canonicalized, "1.0.0", "2.0.0")],
+        );
+
+        assert_eq!(final_outcomes, []);
     }
 
     #[test]

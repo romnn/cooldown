@@ -95,7 +95,7 @@ pub(super) fn parse_pnpm_copy_bindings(content: &str) -> Result<Vec<CopyBinding>
 /// `@` after a scope's leading one: a git or tarball reference can itself contain an `@`
 /// (`p@git+ssh://git@github.com/acme/p.git#…`), which a split at the last one would fold into the
 /// name.
-fn split_snapshot_key(key: &str) -> Option<(&str, &str)> {
+pub(super) fn split_snapshot_key(key: &str) -> Option<(&str, &str)> {
     let at = key.get(1..)?.find('@')? + 1;
     let (name, reference) = key.split_at_checked(at)?;
     Some((name, reference.strip_prefix('@')?))

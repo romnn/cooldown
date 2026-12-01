@@ -15,7 +15,7 @@
 mod support;
 
 use async_trait::async_trait;
-use camino::Utf8PathBuf;
+use camino::{Utf8Path, Utf8PathBuf};
 use color_eyre::eyre;
 use cooldown::app::{
     AdapterSet, Baseline, CheckStatus, Exit, MemberExcludes, OutdatedStatus, ProjectCtx, RunOpts,
@@ -329,6 +329,47 @@ fn apply_versions(
     deps
 }
 
+impl FakeEco {
+    /// Whether the root holds a `paired-lock` marker: the fake then keeps its resolved graph in
+    /// `fake.lock`, a JSON map from package name to version, and pairs two images of it by name,
+    /// as a writer that proves its lock's moves does.
+    fn pairs_its_lock(&self) -> bool {
+        self.root.join("paired-lock").exists()
+    }
+
+    /// Writes the graph `state` resolves to into `fake.lock`, as the paired and unpaired modes keep
+    /// it.
+    fn write_paired_lock(&self, root: &Utf8Path, state: &State) -> Result<()> {
+        let mut graph = apply_versions(
+            self.direct
+                .iter()
+                .chain(&self.transitive)
+                .cloned()
+                .collect(),
+            &state.applied_versions,
+        );
+        if state.fresh_transitive_present
+            && let Some(fresh) = &self.fresh_transitive
+        {
+            graph.extend(apply_versions(vec![fresh.clone()], &state.applied_versions));
+        }
+        let versions: BTreeMap<&str, &str> = graph
+            .iter()
+            .map(|dep| (dep.package.name.as_str(), dep.current.as_str()))
+            .collect();
+        let bytes =
+            serde_json::to_vec(&versions).map_err(|err| CoreError::System(err.to_string()))?;
+        std::fs::write(root.join("fake.lock"), bytes)?;
+        Ok(())
+    }
+}
+
+/// Puts `eco` in its paired mode, starting from the graph it reads before any apply.
+fn pair_the_lock(eco: &FakeEco) {
+    std::fs::write(eco.root.join("paired-lock"), b"").unwrap();
+    eco.write_paired_lock(&eco.root, &State::default()).unwrap();
+}
+
 #[async_trait]
 impl ToolRead for FakeEco {
     /// One declaration per attributed member, as an adapter reading a lock with per-member records
@@ -570,6 +611,22 @@ impl ToolWrite for FakeEco {
         GO
     }
 
+    /// A preview copies the fake's lock and the lock a `build-writes-lock` marker holds beside
+    /// every real tool's inputs, so it starts from the lock the source holds.
+    fn resolve_inputs(&self) -> cooldown_core::ResolveInputs {
+        static FILENAMES: std::sync::LazyLock<Vec<&'static str>> = std::sync::LazyLock::new(|| {
+            [
+                cooldown_core::ResolveInputs::FILENAMES,
+                &["fake.lock", "build-writes-lock"],
+            ]
+            .concat()
+        });
+        cooldown_core::ResolveInputs {
+            filenames: std::sync::LazyLock::force(&FILENAMES).as_slice(),
+            ..cooldown_core::ResolveInputs::DEFAULT
+        }
+    }
+
     fn widens_declared_bounds(&self) -> bool {
         self.widens_declared_bounds
     }
@@ -622,13 +679,100 @@ impl ToolWrite for FakeEco {
         Ok(MutationRecovery::settled(disposition))
     }
 
+    /// A fake whose root holds an `edge.snapshot` marker has edge bindings, kept in its lock, so
+    /// its snapshot is the lock as it stands.
     async fn lock_edge_snapshot(&self, p: &Project) -> Result<Option<Vec<u8>>> {
-        let path = p.root.join("edge.snapshot");
-        match std::fs::read(path) {
+        if !p.root.join("edge.snapshot").exists() {
+            return Ok(None);
+        }
+        match std::fs::read(p.root.join("fake.lock")) {
             Ok(contents) => Ok(Some(contents)),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(Some(Vec::new())),
             Err(error) => Err(error.into()),
         }
+    }
+
+    /// A fake whose root holds an `unpaired-lock` marker writes a lock it cannot pair, as the
+    /// writers not yet ported to proven moves do, and one in its paired mode proves its lock's
+    /// moves; any other edits only what its plans name.
+    fn lock_reporting(&self) -> cooldown_core::LockReporting {
+        if self.pairs_its_lock() {
+            cooldown_core::LockReporting::Paired { lock: "fake.lock" }
+        } else if self.root.join("unpaired-lock").exists() {
+            cooldown_core::LockReporting::Unpaired { lock: "fake.lock" }
+        } else {
+            cooldown_core::LockReporting::NoLock
+        }
+    }
+
+    fn compare_lock(
+        &self,
+        _project: &Project,
+        before: &cooldown_core::FileImages,
+        after: &cooldown_core::FileImages,
+    ) -> Result<LockComparison> {
+        // A `garbled-lock` marker stands for a lock whose parser quotes a credential-bearing
+        // source in its error, as a TOML parser quoting a malformed `source` line does.
+        if self.root.join("garbled-lock").exists() {
+            return Err(CoreError::LockUnreadable(
+                r#"invalid source "https://packages.example/bearer-secret/index""#.to_owned(),
+            ));
+        }
+        let read = |images: &cooldown_core::FileImages| -> Result<BTreeMap<String, String>> {
+            let image = images
+                .get(Utf8Path::new("fake.lock"))
+                .and_then(Option::as_deref);
+            image.map_or_else(
+                || Ok(BTreeMap::new()),
+                |bytes| {
+                    serde_json::from_slice(bytes)
+                        .map_err(|err| CoreError::LockUnreadable(err.to_string()))
+                },
+            )
+        };
+        let (before, after) = (read(before)?, read(after)?);
+        let moves = before
+            .iter()
+            .filter_map(|(name, from)| {
+                let to = after.get(name).filter(|to| *to != from)?;
+                let dep = self
+                    .direct
+                    .iter()
+                    .chain(&self.transitive)
+                    .chain(&self.fresh_transitive)
+                    .find(|dep| dep.package.name == *name)?;
+                // Direction and kind come from the fake's own release list.
+                let release = |version: &str| {
+                    self.releases
+                        .get(name)
+                        .and_then(|releases| releases.iter().find(|r| r.version.as_str() == version))
+                };
+                let (old, new) = (release(from), release(to));
+                Some(LockMove {
+                    package: dep.package.clone(),
+                    from: Version::new(from),
+                    to: Version::new(to),
+                    kind: new
+                        .and_then(|release| release.kind_from_current)
+                        .unwrap_or(UpdateKind::Minor),
+                    downgrade: matches!((old, new), (Some(old), Some(new)) if new.order < old.order),
+                    label_shared: false,
+                    members: dep
+                        .direct
+                        .then(|| cooldown_core::MemberRef {
+                            name: "fake".to_owned(),
+                            path: ".".to_owned(),
+                        })
+                        .into_iter()
+                        .collect(),
+                })
+            })
+            .collect();
+        // An `unpaired-changes` marker stands for a lock whose comparison left a change unpaired.
+        Ok(LockComparison {
+            moves,
+            unpaired: self.root.join("unpaired-changes").exists(),
+        })
     }
 
     async fn mutation_journal(&self, p: &Project, _plan: &Plan) -> Result<ProjectMutationJournal> {
@@ -651,7 +795,10 @@ impl ToolWrite for FakeEco {
                 ],
             );
         }
-        if self.state.lock().unwrap().write_lock_on_apply {
+        if self.state.lock().unwrap().write_lock_on_apply
+            || self.pairs_its_lock()
+            || self.root.join("unpaired-lock").exists()
+        {
             return ProjectMutationJournal::capture(&p.root, [camino::Utf8Path::new("fake.lock")]);
         }
         ProjectMutationJournal::capture(&p.root, std::iter::empty::<&camino::Utf8Path>())
@@ -733,6 +880,9 @@ impl ToolWrite for FakeEco {
                 applied.push(collateral.clone());
             }
         }
+        if self.pairs_its_lock() || self.root.join("unpaired-lock").exists() {
+            self.write_paired_lock(&p.root, &state)?;
+        }
         Ok(ApplyReport {
             applied,
             skipped,
@@ -772,6 +922,11 @@ impl ToolWrite for FakeEco {
 
     async fn build(&self, p: &Project) -> Result<VerifyReport> {
         std::fs::write(p.root.join("build-invoked"), b"")?;
+        // A `build-writes-lock` marker holds the lock the build leaves, as a build that
+        // re-resolves the project does.
+        if let Ok(lock) = std::fs::read(p.root.join("build-writes-lock")) {
+            std::fs::write(p.root.join("fake.lock"), lock)?;
+        }
         Ok(VerifyReport {
             ok: !(self.build_fails_after_apply && self.state.lock().unwrap().apply_attempted),
             detail: if self.build_fails_after_apply && self.state.lock().unwrap().apply_attempted {
@@ -782,34 +937,60 @@ impl ToolWrite for FakeEco {
         })
     }
 
+    /// The audit reports the latest committed outcome of each edge, as a writer reconciling its
+    /// batches' corrections with the final lock does.
     async fn normalize_lock_edges(
         &self,
         mutation: &PreparedMutation,
+        owned: &mut cooldown_core::ProjectMutationState,
         _policy: EdgePolicy,
         before: Option<&[u8]>,
         committed: &[EdgeRebind],
     ) -> Result<cooldown_core::EdgeNormalizationReport> {
         let (project, _, _) = self.mutation_parts(mutation)?;
+        if before.is_none() {
+            return Ok(cooldown_core::EdgeNormalizationReport::default());
+        }
+        // A `normalization-moves` marker holding `<name> <version>` makes the normalization move
+        // that package in the paired lock, through the checked state the caller owns, before a
+        // `fail-edge-normalization` marker fails it.
+        match std::fs::read_to_string(project.root.join("normalization-moves")) {
+            Ok(marker) => {
+                let (name, version) = marker.trim().split_once(' ').unwrap();
+                let mut lock: BTreeMap<String, String> =
+                    serde_json::from_slice(&std::fs::read(project.root.join("fake.lock"))?)
+                        .unwrap();
+                lock.insert(name.to_owned(), version.to_owned());
+                owned.write_owned(
+                    Utf8Path::new("fake.lock"),
+                    &serde_json::to_vec(&lock).unwrap(),
+                )?;
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error.into()),
+        }
         if project.root.join("fail-edge-normalization").exists() {
             return Err(CoreError::PendingRecovery(
                 "fake edge normalization retained recovery evidence".to_string(),
             ));
         }
-        if before.is_none() {
-            return Ok(cooldown_core::EdgeNormalizationReport::default());
+        let same_edge = |a: &EdgeRebind, b: &EdgeRebind| {
+            a.dependent == b.dependent
+                && a.dependent_version == b.dependent_version
+                && a.dependent_source == b.dependent_source
+                && a.dependency == b.dependency
+        };
+        let mut rebinds: Vec<EdgeRebind> = Vec::new();
+        for rebind in committed {
+            rebinds.retain(|earlier| !same_edge(earlier, rebind));
+            rebinds.push(rebind.clone());
         }
+        // An `unverifiable-edges` marker makes the audit incomplete, as a corrective policy that
+        // cannot verify a binding no row reports does.
         Ok(cooldown_core::EdgeNormalizationReport {
-            rebinds: committed
-                .iter()
-                .filter(|rebind| {
-                    matches!(
-                        rebind.action,
-                        EdgeBindingAction::Restored | EdgeBindingAction::Canonicalized
-                    )
-                })
-                .cloned()
-                .collect(),
+            rebinds,
             warnings: Vec::new(),
+            incomplete: project.root.join("unverifiable-edges").exists(),
         })
     }
 }
@@ -2558,15 +2739,9 @@ async fn a_dry_run_stale_lock_names_the_source_project_not_the_copy() {
     );
 }
 
-#[tokio::test]
-async fn upgrade_surfaces_a_forced_non_candidate_downgrade_never_silent() {
-    // The reviewer fixture in adapter terms: upgrading the planned candidate `a` forces the
-    // whole-graph re-resolve to move `b` — a package the plan never named — backward for consistency
-    // (`b` is not a cooldown candidate; it is dragged along). That collateral move is part of the
-    // committed lock, so it MUST appear in the report. The silent-non-candidate-downgrade bug was
-    // exactly this move being applied to the lock yet omitted from the report, which let it ping-pong
-    // back on the next run. Here the forced `b` downgrade is asserted to surface as its own applied row.
-    let TmpRoot { guard: _g, root } = tmp_root();
+/// A project whose upgrade of the planned candidate `a` makes the whole-graph re-resolve move `b`,
+/// a package the plan never named, backward for consistency.
+fn forced_downgrade_fake(root: Utf8PathBuf) -> FakeEco {
     let mut releases = HashMap::new();
     releases.insert(
         "a".to_string(),
@@ -2606,7 +2781,7 @@ async fn upgrade_surfaces_a_forced_non_candidate_downgrade_never_silent() {
         direct: false,
         members: Vec::new(),
     };
-    let fake = FakeEco {
+    FakeEco {
         // `b` is a transitive in the graph but never planned (its newest is already current, so the
         // upgrade planner does not move it); only the resolve's consistency requirement moves it.
         direct: vec![dep("a", "v1.0.0", true)],
@@ -2627,7 +2802,21 @@ async fn upgrade_surfaces_a_forced_non_candidate_downgrade_never_silent() {
         repins_exact_pins: true,
         state: Mutex::new(State::default()),
         root,
-    };
+    }
+}
+
+#[tokio::test]
+async fn upgrade_surfaces_a_forced_non_candidate_downgrade_never_silent() {
+    // The reviewer fixture in adapter terms: upgrading the planned candidate `a` forces the
+    // whole-graph re-resolve to move `b` — a package the plan never named — backward for consistency
+    // (`b` is not a cooldown candidate; it is dragged along). That collateral move is part of the
+    // committed lock, so it MUST appear in the report. The silent-non-candidate-downgrade bug was
+    // exactly this move being applied to the lock yet omitted from the report, which let it ping-pong
+    // back on the next run. Here the forced `b` downgrade is asserted to surface as its own applied row,
+    // proven by the lock's own requirement of `b`.
+    let TmpRoot { guard: _g, root } = tmp_root();
+    let fake = forced_downgrade_fake(root);
+    pair_the_lock(&fake);
     let ws = workspace(fake, Baseline::default());
     let out = ws.upgrade(&opts()).await;
 
@@ -2651,6 +2840,117 @@ async fn upgrade_surfaces_a_forced_non_candidate_downgrade_never_silent() {
     assert!(b.downgrade);
 }
 
+/// A writer that cannot pair its lock reports no forced collateral move, which it cannot prove,
+/// and says once for its lock that collateral changes are unavailable, so the move is still not
+/// silent; the planned move it verified keeps its row.
+#[tokio::test]
+async fn an_unpaired_lock_reports_its_collateral_as_unavailable() {
+    let TmpRoot { guard: _g, root } = tmp_root();
+    std::fs::write(root.join("unpaired-lock"), b"").unwrap();
+    let ws = workspace(forced_downgrade_fake(root), Baseline::default());
+
+    let out = ws.upgrade(&opts()).await;
+
+    assert_eq!(out.exit, Exit::Ok);
+    let moved: Vec<(&str, &str, &str)> = out
+        .items
+        .iter()
+        .filter(|item| item.applied)
+        .map(|item| (item.name.as_str(), item.from.as_str(), item.to.as_str()))
+        .collect();
+    assert_eq!(moved, [("a", "v1.0.0", "v1.1.0")]);
+    let unavailable: Vec<Option<&str>> = out
+        .warnings
+        .iter()
+        .filter(|warning| warning.kind == DiagnosticKind::UnpairedMove)
+        .map(|warning| warning.path.as_deref())
+        .collect();
+    assert_eq!(unavailable, [Some("fake.lock")]);
+}
+
+/// A build that puts back the lock the run started from leaves no batch spanning the run, so the
+/// planned move gets no row, and the unchanged lock no warning; a preview, which ends at the lock
+/// its copy holds, reports the same.
+#[tokio::test]
+async fn an_unpaired_lock_a_build_restored_reports_nothing() {
+    for dry_run in [false, true] {
+        let TmpRoot { guard: _g, root } = tmp_root();
+        std::fs::write(root.join("unpaired-lock"), b"").unwrap();
+        let eco = forced_downgrade_fake(root.clone());
+        eco.write_paired_lock(&root, &State::default()).unwrap();
+        std::fs::copy(root.join("fake.lock"), root.join("build-writes-lock")).unwrap();
+
+        let out = workspace(eco, Baseline::default())
+            .upgrade(&RunOpts {
+                build: true,
+                dry_run,
+                ..opts()
+            })
+            .await;
+
+        assert!(out.errors.is_empty(), "dry run {dry_run}: {:?}", out.errors);
+        assert!(
+            out.items.iter().all(|item| !item.applied),
+            "dry run {dry_run}: {:?}",
+            out.items
+        );
+        assert!(
+            out.warnings
+                .iter()
+                .all(|warning| warning.kind != DiagnosticKind::UnpairedMove),
+            "dry run {dry_run}: {:?}",
+            out.warnings
+        );
+        assert!(!out.meta.applied, "dry run {dry_run}");
+    }
+}
+
+/// A build is the only step that changes a lock no batch touched: the run captured the lock
+/// before it, so the changed lock warns once and counts as applied, though no row credits its
+/// moves, whether or not the writer pairs its lock.
+#[tokio::test]
+async fn a_build_that_writes_an_untouched_lock_is_the_runs_change() {
+    for marker in ["unpaired-lock", "paired-lock"] {
+        let TmpRoot { guard: _g, root } = tmp_root();
+        std::fs::write(root.join(marker), b"").unwrap();
+        let mut eco = forced_downgrade_fake(root.clone());
+        // `a` is already at its newest release, so no batch runs.
+        eco.direct = vec![dep("a", "v1.1.0", true)];
+        eco.locked.insert(
+            "a".to_string(),
+            rel(
+                "v1.1.0",
+                1,
+                Some("2026-06-01T00:00:00Z"),
+                Some(UpdateKind::Minor),
+            ),
+        );
+        eco.write_paired_lock(&root, &State::default()).unwrap();
+        std::fs::write(root.join("build-writes-lock"), br#"{"a":"v1.0.0"}"#).unwrap();
+
+        let out = workspace(eco, Baseline::default())
+            .upgrade(&RunOpts {
+                build: true,
+                ..opts()
+            })
+            .await;
+
+        assert!(out.errors.is_empty(), "{marker}: {:?}", out.errors);
+        assert!(
+            out.items.iter().all(|item| !item.applied),
+            "{marker}: {:?}",
+            out.items
+        );
+        let lock_warnings = out
+            .warnings
+            .iter()
+            .filter(|warning| warning.path.as_deref() == Some("fake.lock"))
+            .count();
+        assert_eq!(lock_warnings, 1, "{marker}: {:?}", out.warnings);
+        assert!(out.meta.applied, "{marker}");
+    }
+}
+
 fn diesel_rebind(dependent_source: Option<String>, action: EdgeBindingAction) -> EdgeRebind {
     EdgeRebind {
         dependent: "diesel".to_string(),
@@ -2664,7 +2964,10 @@ fn diesel_rebind(dependent_source: Option<String>, action: EdgeBindingAction) ->
     }
 }
 
+/// A fake whose applies report `edge_rebinds_on_apply`, whose edges its lock keeps, and whose
+/// final edge audit reports the latest outcome of each.
 fn edge_reporting_fake(root: Utf8PathBuf, edge_rebinds_on_apply: Vec<EdgeRebind>) -> FakeEco {
+    std::fs::write(root.join("edge.snapshot"), b"").unwrap();
     let mut releases = HashMap::new();
     releases.insert(
         "a".to_string(),
@@ -2683,7 +2986,7 @@ fn edge_reporting_fake(root: Utf8PathBuf, edge_rebinds_on_apply: Vec<EdgeRebind>
         "a".to_string(),
         rel("v1.0.0", 0, Some("2026-01-01T00:00:00Z"), None),
     );
-    FakeEco {
+    let eco = FakeEco {
         direct: vec![dep("a", "v1.0.0", true)],
         transitive: vec![],
         fresh_transitive: None,
@@ -2702,7 +3005,9 @@ fn edge_reporting_fake(root: Utf8PathBuf, edge_rebinds_on_apply: Vec<EdgeRebind>
         repins_exact_pins: true,
         state: Mutex::new(State::default()),
         root,
-    }
+    };
+    pair_the_lock(&eco);
+    eco
 }
 
 fn assert_source_distinct_restorations(items: &[cooldown::app::UpgradeItem]) {
@@ -2879,6 +3184,39 @@ async fn edge_report_redacts_source_secrets_at_the_app_boundary() -> eyre::Resul
     Ok(())
 }
 
+/// The run's last audit, whose corrective policy could not verify a binding no row reports,
+/// leaves the run incomplete under `--strict`, with one warning and no edge row.
+#[tokio::test]
+async fn an_unverifiable_edge_audit_fails_strict_without_a_row() {
+    let TmpRoot { guard: _g, root } = tmp_root();
+    std::fs::write(root.join("unverifiable-edges"), b"").unwrap();
+    let fake = edge_reporting_fake(root, Vec::new());
+
+    let out = workspace(fake, Baseline::default())
+        .upgrade(&RunOpts {
+            strict: true,
+            ..opts()
+        })
+        .await;
+
+    assert!(
+        out.items.iter().all(|item| item.edge.is_none()),
+        "{:?}",
+        out.items
+    );
+    let unverified = out
+        .warnings
+        .iter()
+        .filter(|warning| {
+            warning
+                .message
+                .starts_with("the edge policy could not verify")
+        })
+        .count();
+    assert_eq!(unverified, 1, "{:?}", out.warnings);
+    assert_eq!(out.exit, Exit::Policy);
+}
+
 #[tokio::test]
 async fn upgrade_fails_strict_when_an_edge_policy_is_incomplete() {
     // A withheld target or an unaddressable corrective-policy move makes the mutation incomplete
@@ -2952,6 +3290,77 @@ async fn upgrade_fails_strict_when_an_edge_policy_is_incomplete() {
     );
 }
 
+/// A move only the final edge normalization makes is the run's own, from the lock the run
+/// started with to the one the normalization hands back, though no batch changed anything.
+#[tokio::test]
+async fn a_move_only_the_edge_normalization_made_is_reported() {
+    let TmpRoot { guard: _g, root } = tmp_root();
+    std::fs::write(root.join("edge.snapshot"), b"run start").unwrap();
+    std::fs::write(root.join("normalization-moves"), b"t v1.0.1").unwrap();
+    let current = || rel("v1.0.0", 0, Some("2026-01-01T00:00:00Z"), None);
+    let eco = fake(
+        root,
+        vec![dep("a", "v1.0.0", true)],
+        vec![dep("t", "v1.0.0", false)],
+        HashMap::from([
+            ("a".to_string(), vec![current()]),
+            ("t".to_string(), vec![current()]),
+        ]),
+        HashMap::from([("a".to_string(), current()), ("t".to_string(), current())]),
+    );
+    pair_the_lock(&eco);
+
+    let out = workspace(eco, Baseline::default()).upgrade(&opts()).await;
+
+    assert!(out.errors.is_empty(), "{:?}", out.errors);
+    let moved: Vec<(&str, &str, &str)> = out
+        .items
+        .iter()
+        .filter(|item| item.applied && item.edge.is_none())
+        .map(|item| (item.name.as_str(), item.from.as_str(), item.to.as_str()))
+        .collect();
+    assert_eq!(moved, [("t", "v1.0.0", "v1.0.1")]);
+}
+
+/// A comparison that left a changed version it could not pair warns once for the lock, beside
+/// the rows of the moves it did prove.
+#[tokio::test]
+async fn an_unpaired_change_in_a_paired_lock_warns_once() {
+    let TmpRoot { guard: _g, root } = tmp_root();
+    std::fs::write(root.join("edge.snapshot"), b"run start").unwrap();
+    std::fs::write(root.join("normalization-moves"), b"t v1.0.1").unwrap();
+    std::fs::write(root.join("unpaired-changes"), b"").unwrap();
+    let current = || rel("v1.0.0", 0, Some("2026-01-01T00:00:00Z"), None);
+    let eco = fake(
+        root,
+        vec![dep("a", "v1.0.0", true)],
+        vec![dep("t", "v1.0.0", false)],
+        HashMap::from([
+            ("a".to_string(), vec![current()]),
+            ("t".to_string(), vec![current()]),
+        ]),
+        HashMap::from([("a".to_string(), current()), ("t".to_string(), current())]),
+    );
+    pair_the_lock(&eco);
+
+    let out = workspace(eco, Baseline::default()).upgrade(&opts()).await;
+
+    let moved: Vec<&str> = out
+        .items
+        .iter()
+        .filter(|item| item.applied && item.edge.is_none())
+        .map(|item| item.name.as_str())
+        .collect();
+    assert_eq!(moved, ["t"]);
+    let unpaired: Vec<&Diagnostic> = out
+        .warnings
+        .iter()
+        .filter(|warning| warning.kind == DiagnosticKind::UnpairedMove)
+        .collect();
+    assert_eq!(unpaired.len(), 1, "{unpaired:?}");
+    assert_eq!(unpaired[0].path.as_deref(), Some("fake.lock"));
+}
+
 #[tokio::test]
 async fn final_edge_audit_replaces_superseded_batch_history() {
     let TmpRoot { guard: _g, root } = tmp_root();
@@ -2978,6 +3387,104 @@ async fn final_edge_audit_replaces_superseded_batch_history() {
         .collect();
     std::assert_matches!(edges.as_slice(),
     [edge] if edge.action == EdgeBindingAction::Canonicalized);
+}
+
+/// A lock written after the final edge audit leaves the audit describing another lock: no edge
+/// row reports it, the lock's one warning says its changes could not be compared, and a corrective
+/// policy is incomplete under `--strict`.
+#[tokio::test]
+async fn a_lock_written_after_the_edge_audit_reports_no_edge_row() {
+    let TmpRoot { guard: _g, root } = tmp_root();
+    std::fs::write(root.join("build-writes-lock"), br#"{"a":"v1.0.1"}"#).unwrap();
+    let fake = edge_reporting_fake(root, vec![diesel_rebind(None, EdgeBindingAction::Rebound)]);
+
+    let out = workspace(fake, Baseline::default())
+        .upgrade(&RunOpts {
+            strict: true,
+            build: true,
+            ..opts()
+        })
+        .await;
+
+    assert!(
+        out.items.iter().all(|item| item.edge.is_none()),
+        "{:?}",
+        out.items
+    );
+    assert_eq!(out.summary.edges_rebound, 0);
+    let warnings: Vec<&str> = out
+        .warnings
+        .iter()
+        .filter(|warning| warning.path.as_deref() == Some("fake.lock"))
+        .map(|warning| warning.message.as_str())
+        .collect();
+    assert_eq!(
+        warnings,
+        [
+            "the changes to fake.lock could not be compared (it changed outside cooldown's checked writes), so no row reports them"
+        ]
+    );
+    assert_eq!(out.exit, Exit::Policy);
+}
+
+/// A lock whose images do not parse gets one warning in fixed words: the parser's own message,
+/// which quotes a source and the credential in its path, reaches no warning.
+#[tokio::test]
+async fn an_unparsable_lock_warns_without_quoting_its_parser() {
+    let TmpRoot { guard: _g, root } = tmp_root();
+    std::fs::write(root.join("garbled-lock"), b"").unwrap();
+    let fake = edge_reporting_fake(root, Vec::new());
+
+    let out = workspace(fake, Baseline::default()).upgrade(&opts()).await;
+
+    let warnings: Vec<&str> = out
+        .warnings
+        .iter()
+        .filter(|warning| warning.path.as_deref() == Some("fake.lock"))
+        .map(|warning| warning.message.as_str())
+        .collect();
+    assert_eq!(
+        warnings,
+        [
+            "the changes to fake.lock could not be compared (one of its images did not parse), so no row reports them"
+        ]
+    );
+    assert!(
+        out.warnings
+            .iter()
+            .chain(&out.errors)
+            .all(|diagnostic| !diagnostic.message.contains("bearer-secret")),
+        "{:?}",
+        out.warnings
+    );
+}
+
+/// A failed edge normalization keeps what it wrote through the checked state the run owns, so
+/// the moves the run made before it still have their rows.
+#[tokio::test]
+async fn a_failed_edge_normalization_keeps_the_runs_earlier_rows() {
+    let TmpRoot { guard: _g, root } = tmp_root();
+    std::fs::write(root.join("normalization-moves"), b"t v1.0.1").unwrap();
+    std::fs::write(root.join("fail-edge-normalization"), b"").unwrap();
+    let fake = edge_reporting_fake(root, Vec::new());
+
+    let out = workspace(fake, Baseline::default()).upgrade(&opts()).await;
+
+    assert!(!out.errors.is_empty(), "the failure is reported");
+    let moved: Vec<(&str, &str, &str)> = out
+        .items
+        .iter()
+        .filter(|item| item.applied)
+        .map(|item| (item.name.as_str(), item.from.as_str(), item.to.as_str()))
+        .collect();
+    assert_eq!(moved, [("a", "v1.0.0", "v1.1.0")]);
+    assert!(
+        out.warnings
+            .iter()
+            .all(|warning| !warning.message.contains("could not be compared")),
+        "{:?}",
+        out.warnings
+    );
 }
 
 /// Releases for package "a": the current v1.0.0 plus a long-matured cross-major v2.0.0. `kind =
@@ -4814,14 +5321,9 @@ async fn fix_downgrades_transitive_deps_by_default_with_modes_to_relax() {
     );
 }
 
-#[tokio::test]
-async fn fix_collapses_a_round_one_float_and_its_round_two_downgrade_into_one_net_row() {
-    // Round 1 downgrades the too-fresh direct `a`; the joint re-resolve floats the transitive `t`
-    // up to a fresh v2.0.0 as collateral. Round 2's re-plan then schedules the `t` downgrade to
-    // its newest matured release. The fixpoint exit must collapse `t`'s two chronological legs
-    // (v1.0.0 → v2.0.0, then v2.0.0 → v1.0.5) into the single net row — this drives the real
-    // `fix_to_fixpoint` wiring, not the collapse helper in isolation.
-    let TmpRoot { guard: _g, root } = tmp_root();
+/// A `fix` whose round 1 downgrades the too-fresh direct `a` while the joint re-resolve floats the
+/// transitive `t` up to a fresh v2.0.0 as collateral, which round 2 then matures down to v1.0.5.
+fn float_then_mature_fake(root: &Utf8Path) -> FakeEco {
     // The float happens only on the first re-resolve; the round-2 downgrade must not re-drag it.
     std::fs::write(root.join("collateral-once"), b"").unwrap();
     let mut releases = HashMap::new();
@@ -4858,9 +5360,15 @@ async fn fix_collapses_a_round_one_float_and_its_round_two_downgrade_into_one_ne
     // A graph floor below the floated version proves the violation reducible, so the conservative
     // fix gate lets round 2 mature it down instead of rolling round 1 back.
     floated.graph_floor = Some(Version::new("v1.0.0"));
+    // `a` is the root member's own declaration, which the graph the run leaves can show.
+    let mut declared = dep("a", "v1.0.2", true);
+    declared.members = vec![MemberRef {
+        name: "root".to_owned(),
+        path: ".".to_owned(),
+    }];
     let mut eco = fake(
-        root.clone(),
-        vec![dep("a", "v1.0.2", true)],
+        root.to_owned(),
+        vec![declared],
         vec![floated],
         releases,
         locked,
@@ -4874,6 +5382,17 @@ async fn fix_collapses_a_round_one_float_and_its_round_two_downgrade_into_one_ne
         direct: false,
         members: Vec::new(),
     }];
+    eco
+}
+
+#[tokio::test]
+async fn fix_reports_a_round_one_float_and_its_round_two_downgrade_as_one_net_row() {
+    // The report compares the lock before round 1 with the one round 2 leaves, so `t`'s two
+    // steps (v1.0.0 → v2.0.0, then v2.0.0 → v1.0.5) are the one move between their ends — this
+    // drives the real `fix_to_fixpoint` wiring.
+    let TmpRoot { guard: _g, root } = tmp_root();
+    let eco = float_then_mature_fake(&root);
+    pair_the_lock(&eco);
 
     let out = workspace(eco, Baseline::default()).fix(&opts()).await;
 
@@ -4889,7 +5408,7 @@ async fn fix_collapses_a_round_one_float_and_its_round_two_downgrade_into_one_ne
     assert_eq!(
         t_rows.len(),
         1,
-        "the collateral float and its round-2 downgrade must collapse into one net row, got: {t_rows:?}"
+        "the collateral float and its round-2 downgrade are one net move, got: {t_rows:?}"
     );
     assert_eq!(
         (t_rows[0].from.as_str(), t_rows[0].to.as_str()),
@@ -4899,6 +5418,36 @@ async fn fix_collapses_a_round_one_float_and_its_round_two_downgrade_into_one_ne
         !t_rows[0].downgrade,
         "the net move (v1.0.0 → v1.0.5) is forward"
     );
+}
+
+/// A writer that cannot pair its lock reports no row once two batches changed it, `a`'s
+/// downgrade beside `t`'s float, then `t`'s own downgrade: no batch found the lock the user had
+/// and left the one the run leaves, so the lock's one warning alone says its changes are
+/// unavailable, and the run still counts as having applied something.
+#[tokio::test]
+async fn fix_reports_no_row_of_two_batches_on_an_unpaired_lock() {
+    let TmpRoot { guard: _g, root } = tmp_root();
+    std::fs::write(root.join("unpaired-lock"), b"").unwrap();
+
+    let out = workspace(float_then_mature_fake(&root), Baseline::default())
+        .fix(&opts())
+        .await;
+
+    assert_eq!(out.exit, Exit::Ok);
+    let moved: Vec<(&str, &str, &str)> = out
+        .items
+        .iter()
+        .filter(|item| item.applied)
+        .map(|item| (item.name.as_str(), item.from.as_str(), item.to.as_str()))
+        .collect();
+    assert_eq!(moved, []);
+    let unavailable = out
+        .warnings
+        .iter()
+        .filter(|warning| warning.kind == DiagnosticKind::UnpairedMove)
+        .count();
+    assert_eq!(unavailable, 1);
+    assert!(out.meta.applied);
 }
 
 #[tokio::test]
@@ -5269,6 +5818,8 @@ async fn upgrade_reconciles_a_floated_up_transitive_instead_of_rolling_back() {
         state: Mutex::new(State::default()),
         root,
     };
+    // The fake writes a lock the run pairs, so a package that joined it has no move.
+    pair_the_lock(&fake);
     let out = workspace(fake, Baseline::default()).upgrade(&opts()).await;
 
     // The forward move is kept (not rolled back) and the floated-up transitive is reconciled down to
@@ -5349,6 +5900,8 @@ async fn upgrade_reconcile_discounts_a_hold_from_a_co_violating_requirer() {
         state: Mutex::new(State::default()),
         root,
     };
+    // The fake writes a lock the run pairs, so a package that joined it has no move.
+    pair_the_lock(&fake);
     let out = workspace(fake, Baseline::default()).upgrade(&opts()).await;
 
     assert_eq!(out.exit, Exit::Ok);
@@ -5422,6 +5975,8 @@ async fn upgrade_attempts_reconcile_without_a_known_floor_prediction() {
         state: Mutex::new(State::default()),
         root,
     };
+    // The fake writes a lock the run pairs, so a package that joined it has no move.
+    pair_the_lock(&fake);
     let out = workspace(fake, Baseline::default()).upgrade(&opts()).await;
 
     assert_eq!(out.exit, Exit::Ok);
@@ -7655,6 +8210,7 @@ async fn a_collateral_security_fix_keeps_its_provenance() {
         UpdateKind::Major,
         false,
     )];
+    pair_the_lock(&eco);
     let feed = Arc::new(StaticAdvisories {
         advisories: vec![("t".to_string(), ghsa_fixed_by("GHSA-COLL", "v2.0.0"))],
         stale: false,
@@ -7708,6 +8264,7 @@ async fn a_collateral_rollback_off_a_fix_warns() {
         rel("v1.0.2", 1, Some("2026-01-02T00:00:00Z"), None),
     );
     eco.collateral_on_apply = vec![collateral_move("v1.0.2", "v1.0.1", UpdateKind::Patch, true)];
+    pair_the_lock(&eco);
     let feed = Arc::new(StaticAdvisories {
         advisories: vec![("t".to_string(), ghsa_fixed_by("GHSA-COLL", "v1.0.2"))],
         stale: false,

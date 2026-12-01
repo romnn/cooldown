@@ -641,7 +641,7 @@ fn a_relock_records_the_requirements_and_checksum_of_each_target() {
 
 /// A target that drags another gem into the cooldown window does not leave it there: upgrading
 /// `i18n` alone to 1.14.3 makes Bundler move `racc` to a release still in cooldown, which cooldown
-/// reports and matures back down, so the run leaves nothing for `fix` to do.
+/// matures back down, so the run leaves nothing for `fix` to do.
 #[test]
 fn a_too_fresh_collateral_move_is_reported_and_matured() {
     skip_if_missing!("bundle");
@@ -651,17 +651,24 @@ fn a_too_fresh_collateral_move_is_reported_and_matured() {
     let upgrade = fixture.cooldown_json(&["upgrade", "--freeze", RACC_FREEZE, "--package", "i18n"]);
 
     assert!(upgrade.ok(), "{upgrade:#?}");
-    assert!(
-        upgrade.applied_names().contains("i18n"),
-        "the i18n upgrade must apply\n{upgrade:#?}"
-    );
     let lock_after = fixture.read_bytes("Gemfile.lock");
     assert_rows_landed_on_target(&upgrade, &lock_after);
 
-    // The forced `racc` move is no silent change.
+    // The upgrade and the maturing are two batches that changed the lock, so no batch spans the
+    // run: Bundler's lock cannot pair its moves yet, so the run reports no row for them but says
+    // its collateral changes are unavailable, and still counts as applied.
     let moved = changed_packages(&lock_before, &lock_after, gemfile_lock_pins);
-    assert!(moved.contains("racc"), "{upgrade:#?}");
-    assert_eq!(upgrade.applied_names(), moved, "{upgrade:#?}");
+    assert!(
+        moved.contains("i18n") && moved.contains("racc"),
+        "{upgrade:#?}"
+    );
+    assert!(upgrade.applied_names().is_subset(&moved), "{upgrade:#?}");
+    assert!(upgrade.meta_applied(), "{upgrade:#?}");
+    assert_eq!(
+        upgrade.warnings_of_kind("unpaired_move").len(),
+        1,
+        "{upgrade:#?}"
+    );
 
     // Nothing the run left in the lock is younger than the cutoff.
     let fix = fixture.cooldown_json(&["fix", "--freeze", RACC_FREEZE, "--dry-run"]);
@@ -994,15 +1001,13 @@ fn a_target_supplying_every_locked_platform_lands() {
 
     assert!(fixed.ok(), "{fixed:#?}");
     let applied = fixed.applied_names();
-    assert!(
-        applied.contains("sorbet") && applied.contains("sorbet-static"),
-        "{fixed:#?}"
-    );
+    // `sorbet-static` follows `sorbet` exactly, a collateral move Bundler's lock cannot pair yet.
+    assert!(applied.contains("sorbet"), "{fixed:#?}");
     let lock = fixture.read_bytes("Gemfile.lock");
     assert_rows_landed_on_target(&fixed, &lock);
     let target = fixed
-        .applied_change_for("sorbet-static")
-        .expect("sorbet-static applied")
+        .applied_change_for("sorbet")
+        .expect("sorbet applied")
         .to;
     let text = String::from_utf8_lossy(&lock);
     for platform in ["x86_64-linux", "aarch64-linux"] {
