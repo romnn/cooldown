@@ -7,6 +7,7 @@ use crate::duration::since;
 use crate::error::Diagnostic;
 use crate::policy::ResolvedWindow;
 use camino::Utf8PathBuf;
+use std::collections::{HashMap, HashSet};
 use std::fmt;
 
 /// Canonical display form of a version. The core treats this as opaque; it never parses it.
@@ -1565,6 +1566,11 @@ pub struct LockComparison {
     /// A change the comparison positively classifies as no version move, such as a package that
     /// joined or left the lock or moved to another source, does not count.
     pub unpaired: bool,
+    /// Every version of a registry package the later image locks, by the package spelled as
+    /// [`moves`](Self::moves) spells it.
+    ///
+    /// The run reads it to tell whether a version it moved away from is still locked anywhere.
+    pub locked: HashMap<PackageId, HashSet<Version>>,
 }
 
 /// One move a writer proves between two images of its lock: requirements that bound `from` in

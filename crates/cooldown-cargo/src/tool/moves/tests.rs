@@ -2,9 +2,11 @@ use super::{LockState, compare};
 use crate::lockfile::{CRATES_IO_SOURCE, CargoLock};
 use camino::Utf8PathBuf;
 use color_eyre::eyre;
-use cooldown_core::{GeneratedMembers, LockComparison, LockMove, MemberRef, UpdateKind};
+use cooldown_core::{
+    GeneratedMembers, LockComparison, LockMove, MemberRef, PackageId, UpdateKind, Version,
+};
 use indoc::{formatdoc, indoc};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use toml_edit::DocumentMut;
 
 /// An alternate registry index, for moves that change source.
@@ -131,6 +133,38 @@ fn touching_moves_of_two_dependents_stay_two_moves() -> eyre::Result<()> {
         &[dependent("web", &["foo"]), leaf("foo", "3.0.0")],
     )?;
     assert_eq!(ends(&continuing.moves), [("foo", "1.0.0", "3.0.0")]);
+    Ok(())
+}
+
+/// A requirement moving away from a version another requirement still binds is a move, while
+/// the version stays among those the later lock locks.
+#[test]
+fn a_version_another_requirement_still_binds_stays_locked() -> eyre::Result<()> {
+    let before = [
+        dependent("web", &["foo 1.0.0"]),
+        dependent("api", &["foo 1.0.0"]),
+        leaf("foo", "1.0.0"),
+    ];
+    let after = [
+        dependent("web", &["foo 2.0.0"]),
+        dependent("api", &["foo 1.0.0"]),
+        leaf("foo", "1.0.0"),
+        leaf("foo", "2.0.0"),
+    ];
+
+    let comparison = compare_locks(&before, &after)?;
+
+    assert_eq!(ends(&comparison.moves), [("foo", "1.0.0", "2.0.0")]);
+    // `api` keeps `foo` 1.0.0 locked, and the dependents are locked too.
+    let foo = PackageId::new(crate::CARGO_ID, "foo", Some("crates.io".to_owned()));
+    assert_eq!(
+        comparison.locked.get(&foo),
+        Some(&HashSet::from([
+            Version::new("1.0.0"),
+            Version::new("2.0.0")
+        ]))
+    );
+    assert_eq!(comparison.locked.len(), 3);
     Ok(())
 }
 

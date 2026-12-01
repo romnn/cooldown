@@ -1,6 +1,6 @@
 use super::{
-    EdgeAudit, LockTrail, MoveRows, ProjectLock, RowEvidence, SecurityFacts, TrailBreak,
-    VerifiedBatch, digest, move_rows, report_unpaired,
+    AbandonedFix, EdgeAudit, LockTrail, MoveRows, ProjectLock, RowEvidence, SecurityFacts,
+    TrailBreak, VerifiedBatch, abandoned_fix_warnings, digest, move_rows, report_unpaired,
 };
 use crate::app::change_key::ChangeKey;
 use crate::app::upgrade::UpgradeAccum;
@@ -9,10 +9,11 @@ use crate::app::{SecurityInfo, SkippedInfo, UpgradeItem};
 use camino::{Utf8Path, Utf8PathBuf};
 use color_eyre::eyre;
 use cooldown_core::{
-    AdvisorySeverity, AdvisorySourceId, Change, DiagnosticKind, EdgeBindingAction, EdgeRebind,
-    FileImages, LockComparison, LockMove, MemberRef, PackageId, ProjectMutationFile,
+    AdvisorySeverity, AdvisorySourceId, Change, Diagnostic, DiagnosticKind, EdgeBindingAction,
+    EdgeRebind, FileImages, LockComparison, LockMove, MemberRef, PackageId, ProjectMutationFile,
     ProjectMutationJournal, SkipReason, ToolId, UpdateKind, Version,
 };
+use std::collections::{HashMap, HashSet};
 
 const CARGO: ToolId = ToolId("cargo");
 const LOCK: &str = "Cargo.lock";
@@ -364,6 +365,53 @@ fn an_uncompared_lock_warns_in_fixed_words() {
     }
 }
 
+/// The warning of a fix the run moved away from stands only where the lock the run leaves locks
+/// the fix nowhere, once per fix from the latest move away from it, and wherever no comparison
+/// read that lock.
+#[test]
+fn a_fix_is_warned_of_only_where_the_last_lock_locks_it_nowhere() {
+    let abandoned = |to: &str| AbandonedFix {
+        package: package("t"),
+        fixed: Version::new("1.0.2"),
+        warning: Diagnostic::new(
+            DiagnosticKind::AdvisoryRollback,
+            format!("the resolve rolled t back from 1.0.2 to {to}"),
+        ),
+    };
+    // Two batches moved away from the fix, a rerun having locked it again between them.
+    let fixes = [abandoned("1.0.1"), abandoned("1.0.0")];
+    let warned = |locked: Option<&HashMap<PackageId, HashSet<Version>>>| -> Vec<String> {
+        abandoned_fix_warnings(&fixes, locked)
+            .into_iter()
+            .map(|warning| warning.message)
+            .collect()
+    };
+    let locking = |versions: &[&str]| {
+        HashMap::from([(
+            package("t"),
+            versions.iter().copied().map(Version::new).collect(),
+        )])
+    };
+
+    // Another copy still binds the fix beside the one that moved away
+    assert_eq!(
+        warned(Some(&locking(&["1.0.0", "1.0.2"]))),
+        Vec::<String>::new()
+    );
+
+    // The fix left the lock
+    assert_eq!(
+        warned(Some(&locking(&["1.0.0"]))),
+        ["the resolve rolled t back from 1.0.2 to 1.0.0"]
+    );
+
+    // No comparison read the lock the run leaves
+    assert_eq!(
+        warned(None),
+        ["the resolve rolled t back from 1.0.2 to 1.0.0"]
+    );
+}
+
 /// An edge rebind of `uuid` under `diesel` with `action`.
 fn rebind(action: EdgeBindingAction) -> EdgeRebind {
     EdgeRebind {
@@ -455,7 +503,7 @@ fn rows(moves: Vec<LockMove>, items: &[UpgradeItem], security: &SecurityFacts) -
     move_rows(
         &LockComparison {
             moves,
-            unpaired: false,
+            ..LockComparison::default()
         },
         &RowEvidence {
             tool: CARGO,

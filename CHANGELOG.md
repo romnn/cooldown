@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- **`upgrade` and `fix` warn that an advisory's fix is no longer locked only when the lock the run
+  leaves holds the fixed version nowhere.** For Cargo, pnpm and uv locks, a later step or rerun
+  that locks the fix again, or another copy still binding it, leaves no `advisory_rollback`.
 - **`upgrade` and `fix` report a Cargo edge that a run rebinds onto a Git dependency, which they
   missed when the lock's dependency entry omits the Git commit, as Cargo writes it.**
 - **`upgrade` and `fix` report a uv lock's moves, collateral ones included, where the lock proves

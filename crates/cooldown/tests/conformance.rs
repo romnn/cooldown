@@ -23,7 +23,7 @@ use cooldown::app::{
 };
 use cooldown_core::config::builtin_default_layer;
 use cooldown_core::*;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt::Write as _;
 use std::io::Write as _;
 use std::sync::Arc;
@@ -731,16 +731,18 @@ impl ToolWrite for FakeEco {
             )
         };
         let (before, after) = (read(before)?, read(after)?);
+        let dep_named = |name: &str| {
+            self.direct
+                .iter()
+                .chain(&self.transitive)
+                .chain(&self.fresh_transitive)
+                .find(|dep| dep.package.name == name)
+        };
         let moves = before
             .iter()
             .filter_map(|(name, from)| {
                 let to = after.get(name).filter(|to| *to != from)?;
-                let dep = self
-                    .direct
-                    .iter()
-                    .chain(&self.transitive)
-                    .chain(&self.fresh_transitive)
-                    .find(|dep| dep.package.name == *name)?;
+                let dep = dep_named(name)?;
                 // Direction and kind come from the fake's own release list.
                 let release = |version: &str| {
                     self.releases
@@ -768,10 +770,18 @@ impl ToolWrite for FakeEco {
                 })
             })
             .collect();
+        let locked = after
+            .iter()
+            .filter_map(|(name, version)| {
+                let package = dep_named(name)?.package.clone();
+                Some((package, HashSet::from([Version::new(version)])))
+            })
+            .collect();
         // An `unpaired-changes` marker stands for a lock whose comparison left a change unpaired.
         Ok(LockComparison {
             moves,
             unpaired: self.root.join("unpaired-changes").exists(),
+            locked,
         })
     }
 
@@ -8478,12 +8488,9 @@ async fn a_collateral_security_fix_keeps_its_provenance() {
     assert!(security.applied, "the security window admits the young pin");
 }
 
-/// A collateral downgrade off an advisory's exact fix version must not commit in silence: the
-/// landing version is old and matured, so the residual gate passes it — the promised rollback
-/// warning is the only signal left.
-#[tokio::test]
-async fn a_collateral_rollback_off_a_fix_warns() {
-    let TmpRoot { guard: _g, root } = tmp_root();
+/// A project whose `a` upgrade rolls the collateral `t` back from `v1.0.2`, the exact fix of
+/// `GHSA-COLL`, to the older matured `v1.0.1`, with its lock paired.
+fn collateral_rollback_off_a_fix(root: Utf8PathBuf) -> FakeEco {
     let mut eco = collateral_fixture(
         root,
         vec![
@@ -8499,22 +8506,41 @@ async fn a_collateral_rollback_off_a_fix_warns() {
     );
     eco.collateral_on_apply = vec![collateral_move("v1.0.2", "v1.0.1", UpdateKind::Patch, true)];
     pair_the_lock(&eco);
+    eco
+}
+
+/// The workspace of `eco`, its advisory feed listing `t` `v1.0.2` as the fix of `GHSA-COLL`.
+fn workspace_beside_the_fix(eco: FakeEco) -> Workspace {
     let feed = Arc::new(StaticAdvisories {
         advisories: vec![("t".to_string(), ghsa_fixed_by("GHSA-COLL", "v1.0.2"))],
         stale: false,
         unreachable: false,
     });
-    let out = workspace_with_layers(
+    workspace_with_layers(
         eco,
         Baseline::default(),
         advisory_layers(Some(AdvisoryMode::Shorten)),
     )
     .with_advisory_source(feed)
-    .upgrade(&RunOpts {
+}
+
+/// The options that upgrade `a` alone.
+fn upgrade_only_a() -> RunOpts {
+    RunOpts {
         package: vec![PatternGlob::new("a").expect("glob")],
         ..opts()
-    })
-    .await;
+    }
+}
+
+/// A collateral downgrade off an advisory's exact fix version must not commit in silence: the
+/// landing version is old and matured, so the residual gate passes it — the promised rollback
+/// warning is the only signal left.
+#[tokio::test]
+async fn a_collateral_rollback_off_a_fix_warns() {
+    let TmpRoot { guard: _g, root } = tmp_root();
+    let out = workspace_beside_the_fix(collateral_rollback_off_a_fix(root))
+        .upgrade(&upgrade_only_a())
+        .await;
 
     assert!(out.errors.is_empty(), "errors: {:?}", out.errors);
     let collateral_row = out
@@ -8528,13 +8554,46 @@ async fn a_collateral_rollback_off_a_fix_warns() {
         collateral_row.security.is_none(),
         "the landing version fixes nothing"
     );
+    // The lock the run leaves locks `t` at `v1.0.1` only, so the fix truly left it: one warning.
+    let rollbacks: Vec<&Diagnostic> = out
+        .warnings
+        .iter()
+        .filter(|warning| warning.kind == DiagnosticKind::AdvisoryRollback)
+        .collect();
+    assert_eq!(rollbacks.len(), 1, "{rollbacks:?}");
     assert!(
-        out.warnings.iter().any(|warning| {
-            warning.kind == DiagnosticKind::AdvisoryRollback
-                && warning.message.contains("GHSA-COLL")
-                && warning.message.contains("rolled t back")
-        }),
-        "the rollback off the fix must warn: {:?}",
+        rollbacks[0].message.contains("GHSA-COLL")
+            && rollbacks[0].message.contains("rolled t back"),
+        "the rollback off the fix must warn: {rollbacks:?}"
+    );
+}
+
+/// The rollback warning says the fix is no longer locked, which only the lock the run leaves can
+/// tell: a later step of the run that locks `t` at the fix again, here the final edge
+/// normalization, leaves nothing to warn of.
+#[tokio::test]
+async fn a_rollback_off_a_fix_a_later_step_locks_again_does_not_warn() {
+    let TmpRoot { guard: _g, root } = tmp_root();
+    std::fs::write(root.join("edge.snapshot"), b"run start").unwrap();
+    std::fs::write(root.join("normalization-moves"), b"t v1.0.2").unwrap();
+    let out = workspace_beside_the_fix(collateral_rollback_off_a_fix(root))
+        .upgrade(&upgrade_only_a())
+        .await;
+
+    assert!(out.errors.is_empty(), "errors: {:?}", out.errors);
+    // The batch did roll `t` back, but the run's net change to the lock is `a` alone.
+    let moved: Vec<&str> = out
+        .items
+        .iter()
+        .filter(|item| item.applied && item.edge.is_none())
+        .map(|item| item.name.as_str())
+        .collect();
+    assert_eq!(moved, ["a"]);
+    assert!(
+        !out.warnings
+            .iter()
+            .any(|warning| warning.kind == DiagnosticKind::AdvisoryRollback),
+        "the fix is locked again: {:?}",
         out.warnings
     );
 }

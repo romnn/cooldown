@@ -6,6 +6,7 @@ use cooldown_core::{
     CoreError, FileImages, LockComparison, LockMove, MemberRef, PackageId, UpdateKind, Version,
 };
 use indoc::{formatdoc, indoc};
+use std::collections::HashMap;
 
 /// `text` with each non-empty line indented by `by` spaces, to nest it under a YAML key.
 fn indented(text: &str, by: usize) -> String {
@@ -101,9 +102,13 @@ fn single(version: &str, resolution: &str) -> String {
     "}
 }
 
-/// Compares two locks with no manifest captured.
+/// Compares two locks with no manifest captured, leaving out the versions the later lock
+/// records, which these tests of moves do not check.
 fn compare(before: &str, after: &str) -> eyre::Result<LockComparison> {
-    Ok(compare_lock(before, after, &FileImages::new())?)
+    Ok(LockComparison {
+        locked: HashMap::new(),
+        ..compare_lock(before, after, &FileImages::new())?
+    })
 }
 
 /// The importer at `path`, its member named `name`.
@@ -179,6 +184,7 @@ fn touching_moves_of_two_importers_stay_two_moves() -> eyre::Result<()> {
                 ),
             ],
             unpaired: false,
+            locked: HashMap::new(),
         }
     );
     Ok(())
@@ -214,6 +220,7 @@ fn a_copy_added_for_another_dependent_is_no_move() -> eyre::Result<()> {
         LockComparison {
             moves: vec![],
             unpaired: true,
+            locked: HashMap::new(),
         }
     );
     Ok(())
@@ -248,6 +255,7 @@ fn a_changed_holder_continues_no_requirement() -> eyre::Result<()> {
         LockComparison {
             moves: vec![],
             unpaired: true,
+            locked: HashMap::new(),
         }
     );
 
@@ -274,6 +282,7 @@ fn a_changed_holder_continues_no_requirement() -> eyre::Result<()> {
                 vec![importer(".", ".")],
             )],
             unpaired: true,
+            locked: HashMap::new(),
         }
     );
     Ok(())
@@ -323,6 +332,7 @@ fn each_peer_context_of_a_holder_moves_its_own_requirement() -> eyre::Result<()>
                 moved("leaf", "2.0.0", "2.1.0", UpdateKind::Minor, vec![],),
             ],
             unpaired: false,
+            locked: HashMap::new(),
         }
     );
     Ok(())
@@ -361,6 +371,7 @@ fn peer_variants_of_a_target_are_not_merged() -> eyre::Result<()> {
                 moved("leaf", "1.0.0", "1.1.0", UpdateKind::Minor, vec![],),
             ],
             unpaired: false,
+            locked: HashMap::new(),
         }
     );
     Ok(())
@@ -394,6 +405,7 @@ fn an_alias_moves_by_its_own_key_and_real_package() -> eyre::Result<()> {
         LockComparison {
             moves: vec![moved("leaf", "1.0.0", "1.1.0", UpdateKind::Minor, vec![],)],
             unpaired: false,
+            locked: HashMap::new(),
         }
     );
 
@@ -408,6 +420,7 @@ fn an_alias_moves_by_its_own_key_and_real_package() -> eyre::Result<()> {
         LockComparison {
             moves: vec![],
             unpaired: false,
+            locked: HashMap::new(),
         }
     );
     Ok(())
@@ -444,6 +457,7 @@ fn an_importer_requirement_is_kept_per_group() -> eyre::Result<()> {
                 vec![importer(".", ".")],
             )],
             unpaired: false,
+            locked: HashMap::new(),
         }
     );
     Ok(())
@@ -493,6 +507,7 @@ fn direction_and_kind_follow_semver_precedence() -> eyre::Result<()> {
         LockComparison {
             moves: vec![],
             unpaired: true,
+            locked: HashMap::new(),
         }
     );
 
@@ -552,6 +567,7 @@ fn a_change_of_origin_is_no_version_move() -> eyre::Result<()> {
         LockComparison {
             moves: vec![],
             unpaired: true,
+            locked: HashMap::new(),
         }
     );
     Ok(())
@@ -746,6 +762,7 @@ fn a_holder_whose_resolution_changed_moves_nothing() -> eyre::Result<()> {
         LockComparison {
             moves: vec![moved("leaf", "1.0.0", "2.0.0", UpdateKind::Major, vec![])],
             unpaired: false,
+            locked: HashMap::new(),
         }
     );
 
@@ -755,6 +772,7 @@ fn a_holder_whose_resolution_changed_moves_nothing() -> eyre::Result<()> {
         LockComparison {
             moves: vec![],
             unpaired: true,
+            locked: HashMap::new(),
         }
     );
     Ok(())

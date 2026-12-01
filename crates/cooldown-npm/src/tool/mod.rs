@@ -9519,6 +9519,13 @@ packages:
                     },
                 ],
                 unpaired: true,
+                // Every release the later lock records, each under the label its moves carry
+                locked: HashMap::from([
+                    (npm("a"), HashSet::from([Version::new("1.1.0")])),
+                    (npm("b"), HashSet::from([Version::new("1.0.0")])),
+                    (npm("debug"), HashSet::from([Version::new("4.0.0")])),
+                    (npm("ms"), HashSet::from([Version::new("2.1.4")])),
+                ]),
             }
         );
 

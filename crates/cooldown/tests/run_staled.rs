@@ -531,9 +531,14 @@ impl ToolWrite for StalingFake {
                 })
             })
             .collect();
+        let locked = after
+            .into_iter()
+            .map(|(name, version)| (package(&name), HashSet::from([Version::new(version)])))
+            .collect();
         Ok(LockComparison {
             moves,
             unpaired: false,
+            locked,
         })
     }
 

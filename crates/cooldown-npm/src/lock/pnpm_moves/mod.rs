@@ -26,7 +26,7 @@ use cooldown_core::{
     Version,
 };
 use std::cmp::Ordering;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 /// The record holding one requirement of a pnpm lock.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
@@ -493,7 +493,23 @@ pub(crate) fn compare_lock(
             })
         })
         .collect();
-    Ok(LockComparison { moves, unpaired })
+
+    let mut locked: HashMap<PackageId, HashSet<Version>> = HashMap::new();
+    for Release { source, version } in &after.releases {
+        locked
+            .entry(PackageId::new(
+                Pnpm::ID,
+                source.name.clone(),
+                Some(NPM.to_string()),
+            ))
+            .or_default()
+            .insert(Version::new(version.clone()));
+    }
+    Ok(LockComparison {
+        moves,
+        unpaired,
+        locked,
+    })
 }
 
 #[cfg(test)]

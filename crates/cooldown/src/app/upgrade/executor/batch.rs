@@ -1,7 +1,7 @@
 //! Defines native resolver batch outcomes and aborted-trial reduction.
 
 use super::super::UpgradeAccum;
-use super::super::lock_report::VerifiedBatch;
+use super::super::lock_report::{AbandonedFix, VerifiedBatch};
 use crate::app::UpgradeItem;
 use crate::app::change_key::ChangeKey;
 use cooldown_core::{ApplyReport, BaselineViolation, Change, Diagnostic, EdgeRebind, NativeEdit};
@@ -91,7 +91,7 @@ pub(super) struct CommittedBatch {
 }
 
 /// What a committed batch verified for the report of its project's lock.
-#[derive(Debug)]
+#[derive(Debug, Default)]
 pub(super) struct BatchEvidence {
     /// The batch's planned rows with the locks it found and left, for a writer that cannot pair
     /// its lock.
@@ -99,6 +99,9 @@ pub(super) struct BatchEvidence {
     /// The rows of the manifest-only floors the batch raised while it left the lock as it found
     /// it, which stand on the manifest alone whatever the lock's moves.
     pub(super) floors: Vec<UpgradeItem>,
+    /// The fixes the batch's changes moved away from, whose warnings the lock the run leaves
+    /// decides, or which stand as they are for a writer that writes no lock.
+    pub(super) abandoned_fixes: Vec<AbandonedFix>,
 }
 
 impl Default for BatchOutcome {

@@ -38,7 +38,7 @@ warning [advisory_rollback]  left-pad@3.1.0 is younger than its cooldown; rollin
 3.0.9 re-enters GHSA-wcg3-cvx6-7396 — `baseline` the current pin instead to keep the fix
 ```
 
-The warning describes a rollback that actually happened: it is attached to the batch that landed the downgrade, so a batch the apply rejects or the post-apply gate rolls back takes the warning down with it. Under `--dry-run` it speaks in the conditional instead (`would roll it back to 3.0.9, re-entering …`), like the rest of a dry run's report.
+The warning describes a rollback that actually happened: it is attached to the batch that landed the downgrade, so a batch the apply rejects or the post-apply gate rolls back takes the warning down with it. It also says the fix is no longer locked, so for a Cargo, pnpm or uv lock it is reported only when the lock the run leaves holds the fixed version nowhere: a later step of the run that locks it again, or another copy that still binds it, leaves no warning. Under `--dry-run` it speaks in the conditional instead (`would roll it back to 3.0.9, re-entering …`), like the rest of a dry run's report.
 
 [`baseline`]({{< relref "other.md" >}}) is the way to keep the fix and still pass the gate: it acknowledges the young pin instead of undoing it.
 
