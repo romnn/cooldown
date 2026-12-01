@@ -97,6 +97,14 @@ fn member_paths<'report>(report: &'report Envelope, name: &str) -> Vec<&'report 
         .collect()
 }
 
+/// The `unpaired_move` warnings a run whose every version change is a row gives between the
+/// locks `before` and `after`: one when it added or dropped a package, which uv.lock reports as
+/// no move, and none otherwise.
+fn added_or_dropped_warnings(before: &[u8], after: &[u8]) -> usize {
+    let (before, after) = (toml_lock_pins(before), toml_lock_pins(after));
+    usize::from(before.keys().ne(after.keys()))
+}
+
 fn conflict_fixture(seed_cutoff: &str) -> Fixture {
     let fixture = Fixture::new();
     fixture.write("pyproject.toml", PYPROJECT);
@@ -109,12 +117,13 @@ fn conflict_fixture(seed_cutoff: &str) -> Fixture {
 fn upgrade_converges_to_a_fixed_point() {
     skip_if_missing!("uv");
     let fixture = conflict_fixture(FREEZE);
+    let lock_before = fixture.read_bytes("uv.lock");
 
     // First upgrade: cooldown re-resolves the whole graph under the freeze cutoff.
     // It cannot land both newest-huggingface-hub and newest-typer, so it adopts newest typer and
     // accepts a collateral huggingface-hub downgrade.
-    // The project's own declarations of both continue in uv.lock, so each move is a row and
-    // nothing is left unpaired.
+    // The project's own declarations of both continue in uv.lock, so each move is a row, and only
+    // a package the re-resolve added or dropped warns.
     let first = fixture.cooldown_json(&["upgrade", "--freeze", FREEZE]);
     assert!(first.ok(), "first upgrade should succeed");
     assert_eq!(
@@ -127,8 +136,11 @@ fn upgrade_converges_to_a_fixed_point() {
         "first upgrade should apply the conflict move, got {}",
         first.summary_applied()
     );
-    assert_eq!(first.warnings_of_kind("unpaired_move").len(), 0);
     let lock_after_first = fixture.read_bytes("uv.lock");
+    assert_eq!(
+        first.warnings_of_kind("unpaired_move").len(),
+        added_or_dropped_warnings(&lock_before, &lock_after_first)
+    );
 
     // Second upgrade: already at the fixed point, so nothing moves and the lock is byte-identical.
     let second = fixture.cooldown_json(&["upgrade", "--freeze", FREEZE]);
@@ -155,8 +167,9 @@ fn upgrade_reports_every_moved_version_no_silent_change() {
 
     // Compute the packages whose pinned version changed in the lock, independent of the report:
     // each is exactly one applied row, from its pin before the run to its pin after it, since the
-    // project's own declaration of each continues in uv.lock, and no change is left to the
-    // `unpaired_move` warning.
+    // project's own declaration of each continues in uv.lock.
+    // Only a package the re-resolve added or dropped is left to the `unpaired_move` warning, as
+    // the click the new typer no longer needs is at this freeze.
     let moved_in_lock = changed_packages(&lock_before, &lock_after, toml_lock_pins);
     assert!(
         !moved_in_lock.is_empty(),
@@ -185,8 +198,9 @@ fn upgrade_reports_every_moved_version_no_silent_change() {
         moved_in_lock,
         "no row reports a package the lock did not move"
     );
-    assert!(
-        report.warnings_of_kind("unpaired_move").is_empty(),
+    assert_eq!(
+        report.warnings_of_kind("unpaired_move").len(),
+        added_or_dropped_warnings(&lock_before, &lock_after),
         "{report:?}"
     );
 

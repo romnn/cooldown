@@ -3,7 +3,8 @@
 ## Unreleased
 
 - **`upgrade` and `fix` report a uv lock's moves, collateral ones included, where the lock proves
-  them.** A change it cannot pair warns with `unpaired_move`.
+  them.** Any other change warns with `unpaired_move`, a package the run adds or drops included,
+  until those get rows of their own.
 - **Breaking:** `--json` edge rows of `upgrade` and `fix` carry source labels such as `crates.io`
   and `registry:host#1` in `registry` and `edge.dependentSource` instead of URLs, so they no
   longer show a credential carried in a private registry's or Git remote's URL path. Each source

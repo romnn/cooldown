@@ -1016,7 +1016,7 @@ impl ToolWrite for UvTool {
                 .map_err(|err| CoreError::LockUnreadable(format!("uv.lock: {err}")))
                 .and_then(UvLock::parse)
         };
-        Ok(crate::moves::compare(&parse(before)?, &parse(after)?))
+        crate::moves::compare(&parse(before)?, &parse(after)?)
     }
 
     fn supports_transitive_advance(&self) -> bool {

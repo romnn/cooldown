@@ -272,8 +272,23 @@ struct UvLockToml {
     package: Vec<Package>,
     #[serde(default, rename = "requires-python")]
     requires_python: Option<String>,
+    #[serde(default, rename = "resolution-markers")]
+    resolution_markers: Vec<String>,
+    #[serde(default, rename = "supported-markers")]
+    supported_markers: Vec<String>,
     #[serde(default)]
     manifest: Manifest,
+}
+
+/// The context a lock was resolved for, which uv simplifies every marker it records against.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Resolution {
+    /// `requires-python`: the Python versions the lock covers.
+    pub requires_python: Option<String>,
+    /// `resolution-markers`: the forks the resolution split into.
+    pub forks: Vec<String>,
+    /// `supported-markers`: the environments `tool.uv.environments` limits the resolution to.
+    pub environments: Vec<String>,
 }
 
 /// The lock's `[manifest]` table: the workspace the resolution was made for.
@@ -291,9 +306,8 @@ struct Manifest {
 pub struct UvLock {
     /// Every resolved `[[package]]` entry, including the root project.
     pub packages: Vec<Package>,
-    /// `requires-python`: the Python versions the lock resolves for, against which uv simplifies
-    /// every marker it records.
-    pub requires_python: Option<String>,
+    /// The context the lock was resolved for.
+    pub resolution: Resolution,
     /// The names of the workspace members `[manifest] members` lists; empty for the lock of a
     /// single project, whose root is its only member.
     pub members: Vec<String>,
@@ -311,7 +325,11 @@ impl UvLock {
             .map_err(|e| CoreError::LockUnreadable(format!("uv.lock: {e}")))?;
         Ok(UvLock {
             packages: raw.package,
-            requires_python: raw.requires_python,
+            resolution: Resolution {
+                requires_python: raw.requires_python,
+                forks: raw.resolution_markers,
+                environments: raw.supported_markers,
+            },
             members: raw.manifest.members,
         })
     }
