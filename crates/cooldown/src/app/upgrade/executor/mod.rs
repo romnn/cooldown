@@ -4105,9 +4105,11 @@ impl<'a, 'b> ProjectUpgradeExecutor<'a, 'b> {
         if abandoned.is_empty() {
             return None;
         }
+        let dry_run = self.ctx.opts.dry_run;
         let step = if change.downgrade {
             format!(
-                "the resolve rolled {} back from {} — the fix for {} — to {}",
+                "the resolve {} {} back from {} — the fix for {} — to {}",
+                if dry_run { "would roll" } else { "rolled" },
                 change.package.name,
                 change.from,
                 advisory_id_list(&abandoned),
@@ -4127,7 +4129,8 @@ impl<'a, 'b> ProjectUpgradeExecutor<'a, 'b> {
                 return None; // moving past a fix normally lands on a still-fixed version
             }
             format!(
-                "the resolve moved {} from {} — the fix for {} — to {}, a version listed as affected again",
+                "the resolve {} {} from {} — the fix for {} — to {}, a version listed as affected again",
+                if dry_run { "would move" } else { "moved" },
                 change.package.name,
                 change.from,
                 advisory_id_list(&reentered),

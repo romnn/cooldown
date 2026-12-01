@@ -486,7 +486,7 @@ impl Workspace {
             .await;
         let evidence = acc.locks.iter().find(|lock| lock.is_of(pctx));
         if let (Some(writer), Some(evidence)) = (self.mutator(pctx.tool), evidence) {
-            let warnings = fix_loss_warnings(evidence, writer, opts.dry_run);
+            let warnings = fix_loss_warnings(evidence, evidence.last_lock(), writer, opts.dry_run);
             acc.warnings.extend(warnings);
         }
         acc

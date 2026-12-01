@@ -260,7 +260,14 @@ fn unpaired_rows(lock: &ProjectLock, items: Vec<UpgradeItem>) -> (Vec<String>, u
         items,
         ..UpgradeAccum::default()
     };
-    let warnings = report_unpaired(&project_ctx(CARGO, "."), LOCK, Some(lock), &mut acc);
+    let ends = lock.run_ends();
+    let warnings = report_unpaired(
+        &project_ctx(CARGO, "."),
+        LOCK,
+        Some(lock),
+        ends.as_ref(),
+        &mut acc,
+    );
     let names = acc.items.into_iter().map(|item| item.name).collect();
     (names, warnings.len())
 }
@@ -451,7 +458,7 @@ fn a_fix_is_warned_of_once_per_release_from_the_last_lock() -> eyre::Result<()> 
     let writer = HeldReleases { held: &["t@2.0.0"] };
 
     let messages = |lock: &ProjectLock, dry_run: bool| -> Vec<String> {
-        fix_loss_warnings(lock, &writer, dry_run)
+        fix_loss_warnings(lock, lock.last_lock(), &writer, dry_run)
             .into_iter()
             .map(|warning| warning.message)
             .collect()
@@ -482,6 +489,14 @@ fn a_fix_is_warned_of_once_per_release_from_the_last_lock() -> eyre::Result<()> 
             "the resolve rolled t back from 2.0.0 — the fix for C — to 1.9.0; cooldown could not confirm whether the final lock still holds t 2.0.0"
                 .to_owned(),
         ]
+    );
+    let preview = messages(&lock, true);
+    assert!(
+        preview
+            .iter()
+            .all(|message| message
+                .contains("could not confirm whether the final lock would still hold")),
+        "{preview:?}"
     );
     Ok(())
 }

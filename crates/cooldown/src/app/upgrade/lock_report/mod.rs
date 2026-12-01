@@ -486,6 +486,12 @@ impl ProjectLock {
         }
     }
 
+    /// The lock the read that closed the trail found, which is the lock the run leaves.
+    pub(super) fn last_lock(&self) -> Option<&LockBytes> {
+        let (_, last) = self.trail.as_ref()?.lock_ends(self.lock)?;
+        Some(last)
+    }
+
     /// Whether this is the evidence of `pctx`'s lock.
     pub(super) fn is_of(&self, pctx: &ProjectCtx) -> bool {
         self.tool == pctx.tool && self.project == pctx.rel_path.as_str()
@@ -711,7 +717,7 @@ impl Workspace {
                 .iter()
                 .position(|evidence| evidence.is_of(pctx))
                 .map(|index| locks.swap_remove(index));
-            let (diagnostics, evidence) = if paired {
+            let diagnostics = if paired {
                 let evidence = evidence.map(|mut evidence| {
                     if let Some(root) = &evidence.root {
                         evidence.trail = evidence.trail.map(|trail| trail.close(root, lock));
@@ -728,12 +734,20 @@ impl Workspace {
                     evidence,
                 };
                 let diagnostics = report_paired(&report, writer, reader, acc, &mut edges);
-                (diagnostics, report.evidence)
+                if let Some(evidence) = &report.evidence {
+                    let last = evidence.last_lock();
+                    acc.warnings
+                        .extend(fix_loss_warnings(evidence, last, writer, opts.dry_run));
+                }
+                diagnostics
             } else {
-                (
-                    report_unpaired(pctx, lock, evidence.as_ref(), acc),
-                    evidence,
-                )
+                let ends = evidence.as_ref().and_then(ProjectLock::run_ends);
+                if let Some(evidence) = &evidence {
+                    let last = ends.as_ref().map(|(_, last)| last);
+                    acc.warnings
+                        .extend(fix_loss_warnings(evidence, last, writer, opts.dry_run));
+                }
+                report_unpaired(pctx, lock, evidence.as_ref(), ends.as_ref(), acc)
             };
             acc.warnings
                 .extend(diagnostics.into_iter().map(|diagnostic| {
@@ -742,10 +756,6 @@ impl Workspace {
                         .with_project(pctx.rel_path.as_str())
                         .with_path(lock)
                 }));
-            if let Some(evidence) = &evidence {
-                acc.warnings
-                    .extend(fix_loss_warnings(evidence, writer, opts.dry_run));
-            }
         }
         match edge_items(edges) {
             Some(rows) => acc.items.extend(rows),
@@ -919,23 +929,23 @@ fn edge_rows<'a>(
 /// Once two committed batches changed the lock, none keeps its rows, whatever the ends show: the
 /// run reports no applied row there, only the warning.
 /// A build that put the first lock back leaves neither.
-/// A lock that cannot be read when the run ends keeps no row and counts as changed.
+/// `ends` holds the lock the run's first step found and the lock it leaves
+/// ([`ProjectLock::run_ends`]); a lock that cannot be read when the run ends keeps no row and
+/// counts as changed.
 /// A row raising a manifest-only floor stands on the manifest alone.
 fn report_unpaired(
     pctx: &ProjectCtx,
     lock: &str,
     evidence: Option<&ProjectLock>,
+    ends: Option<&(LockBytes, LockBytes)>,
     acc: &mut UpgradeAccum,
 ) -> Vec<Diagnostic> {
-    let ends = evidence.and_then(ProjectLock::run_ends);
     let verified = evidence.map_or(&[][..], |evidence| evidence.verified.as_slice());
     let lock_batches = verified
         .iter()
         .filter(|batch| batch.from != batch.to)
         .count();
-    let run_digests = ends
-        .as_ref()
-        .map(|(first, last)| (digest(first.as_deref()), digest(last.as_deref())));
+    let run_digests = ends.map(|(first, last)| (digest(first.as_deref()), digest(last.as_deref())));
     let spans = |batch: &VerifiedBatch| {
         lock_batches < 2
             && run_digests

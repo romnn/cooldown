@@ -2303,17 +2303,26 @@ impl NodeLock for Pnpm {
         pnpm_moves::compare_lock(before, after, manifests)
     }
 
-    /// A namesake from another registry, which the lock names by its tarball URL, does not count.
+    /// Only an npmjs tarball proves the release public, and a namesake from a registry the lock
+    /// names counts as absent.
+    /// An integrity-only entry leaves its registry to the configuration, which the lock does not
+    /// record ([`LockOrigin::ConfiguredRegistry`]), so the lock cannot tell.
     fn locks_advisory_release(content: &str, name: &str, version: &str) -> Option<bool> {
         let entries = parse_pnpm(content).ok()?;
-        Some(entries.iter().any(|entry| {
-            let public = match &entry.origin {
-                LockOrigin::ConfiguredRegistry => true,
-                LockOrigin::Url(url) => crate::npmrc::resolved_from_npmjs(url),
-                LockOrigin::Unrecorded => false,
-            };
-            public && entry.name == name && entry.version == version
-        }))
+        let mut unnamed = false;
+        for entry in entries
+            .iter()
+            .filter(|entry| entry.name == name && entry.version == version)
+        {
+            match &entry.origin {
+                LockOrigin::Url(url) if crate::npmrc::resolved_from_npmjs(url) => {
+                    return Some(true);
+                }
+                LockOrigin::ConfiguredRegistry => unnamed = true,
+                LockOrigin::Url(_) | LockOrigin::Unrecorded => {}
+            }
+        }
+        (!unnamed).then_some(false)
     }
 
     fn relock_args(_before: Option<&str>) -> Vec<String> {
@@ -4732,9 +4741,9 @@ mod tests {
         );
     }
 
-    /// A release counts as still locked only from the public registry, which pnpm records as an
-    /// integrity alone or an npmjs tarball, so a private registry's namesake at the same version
-    /// cannot stand in for it.
+    /// A release counts as still locked only from an npmjs tarball, so a private registry's
+    /// namesake at the same version cannot stand in for it, and an integrity-only entry, whose
+    /// registry the configuration picks, proves neither.
     #[test]
     fn a_public_release_is_locked_only_from_the_public_registry() {
         let lock = |resolution: &str| {
@@ -4756,12 +4765,14 @@ mod tests {
 
         // The public release
         assert_eq!(
-            Pnpm::locks_advisory_release(&configured, "leaf", "1.0.0"),
-            Some(true)
-        );
-        assert_eq!(
             Pnpm::locks_advisory_release(&npmjs, "leaf", "1.0.0"),
             Some(true)
+        );
+
+        // A release whose registry the configuration picks
+        assert_eq!(
+            Pnpm::locks_advisory_release(&configured, "leaf", "1.0.0"),
+            None
         );
 
         // A private namesake, or another version

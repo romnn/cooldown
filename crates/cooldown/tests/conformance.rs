@@ -8720,12 +8720,13 @@ async fn an_unpaired_lock_warns_alike_in_runs_and_previews() {
 
         let rollbacks = rollback_warnings(&warnings);
         assert_eq!(rollbacks.len(), 1, "preview {preview}: {rollbacks:?}");
-        assert!(
-            rollbacks[0].message.contains("rolled t back from v1.0.2")
-                && rollbacks[0].message.contains("no longer be locked") == preview
-                && rollbacks[0].message.contains("is no longer locked") != preview,
-            "preview {preview}: {rollbacks:?}"
-        );
+        // A preview speaks in the conditional throughout, a real run in the past and present.
+        let expected = if preview {
+            "the resolve would roll t back from v1.0.2 — the fix for GHSA-COLL — to v1.0.1; the fix would no longer be locked (pin or `baseline` it to keep it)"
+        } else {
+            "the resolve rolled t back from v1.0.2 — the fix for GHSA-COLL — to v1.0.1; the fix is no longer locked (pin or `baseline` it to keep it)"
+        };
+        assert_eq!(rollbacks[0].message, expected, "preview {preview}");
     }
 }
 
@@ -8741,7 +8742,9 @@ async fn outdated_warns_of_a_fix_its_preview_rolls_back() {
     let rollbacks = rollback_warnings(&out.warnings);
     assert_eq!(rollbacks.len(), 1, "{rollbacks:?}");
     assert!(
-        rollbacks[0].message.contains("rolled t back from v1.0.2")
+        rollbacks[0]
+            .message
+            .contains("the resolve would roll t back from v1.0.2")
             && rollbacks[0]
                 .message
                 .contains("the fix would no longer be locked"),
