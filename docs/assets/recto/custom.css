@@ -168,12 +168,3 @@
     mask-image: linear-gradient(to right, #000 85%, transparent);
   }
 }
-
-
-/* The landing page has no table of contents, so on a wide screen it takes that column too, and its
-   100-column run fits without scrolling. */
-@media (min-width: 48.0625rem) {
-  .shell:has(.landing.intro) {
-    grid-template-columns: var(--menu-width) minmax(0, 1fr) 0;
-  }
-}
