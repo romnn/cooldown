@@ -287,3 +287,354 @@ fn a_move_only_a_replaced_holder_binds_is_unpaired() -> eyre::Result<()> {
     assert!(comparison.unpaired);
     Ok(())
 }
+
+/// A lock of `packages` resolved for the Python versions `requires_python` allows.
+fn lock_text(requires_python: &str, packages: &str) -> String {
+    formatdoc! {r#"
+        version = 1
+        revision = 3
+        requires-python = "{requires_python}"
+
+        [manifest]
+        members = ["app", "lib"]
+
+        {packages}
+    "#}
+}
+
+fn compare_texts(before: &str, after: &str) -> eyre::Result<LockComparison> {
+    Ok(compare(&UvLock::parse(before)?, &UvLock::parse(after)?))
+}
+
+/// The project declares `x==1` for Python before 3.11 and `x==2` from 3.11 on.
+/// Each lock's `requires-python` leaves one declaration unconditional, so uv records neither
+/// marker, and the two entries look alike although the declaration that binds them changed: no
+/// row, and the change is unpaired.
+#[test]
+fn a_marker_under_another_requires_python_is_another_requirement() -> eyre::Result<()> {
+    let packages = |x: &str| {
+        formatdoc! {r#"
+            [[package]]
+            name = "app"
+            version = "0.1.0"
+            source = {{ virtual = "." }}
+            dependencies = [{{ name = "x" }}]
+
+            [[package]]
+            name = "x"
+            version = "{x}"
+            source = {{ registry = "https://pypi.org/simple" }}
+        "#}
+    };
+
+    let comparison = compare_texts(
+        &lock_text("==3.10.*", &packages("1.0")),
+        &lock_text(">=3.12", &packages("2.0")),
+    )?;
+
+    assert_eq!(comparison.moves, []);
+    assert!(comparison.unpaired);
+    Ok(())
+}
+
+/// `h`, the only requirer of `x` 1.0, moved to a version that requires the `x` 2.0 another fork
+/// already holds, so `x` gained no release.
+/// Nothing proves `h`'s requirement moved, so `x` has no row, and the comparison is unpaired
+/// although the releases `x` lost and gained alone would show no replacement.
+#[test]
+fn a_replaced_holder_rebinding_onto_another_forks_release_is_unpaired() -> eyre::Result<()> {
+    let before = lock_text(
+        ">=3.10",
+        indoc::indoc! {r#"
+            [[package]]
+            name = "app"
+            version = "0.1.0"
+            source = { virtual = "." }
+            dependencies = [{ name = "g" }, { name = "h" }]
+
+            [[package]]
+            name = "g"
+            version = "1.0"
+            source = { registry = "https://pypi.org/simple" }
+            dependencies = [{ name = "x", version = "2.0", source = { registry = "https://pypi.org/simple" } }]
+
+            [[package]]
+            name = "h"
+            version = "1.0"
+            source = { registry = "https://pypi.org/simple" }
+            dependencies = [{ name = "x", version = "1.0", source = { registry = "https://pypi.org/simple" } }]
+
+            [[package]]
+            name = "x"
+            version = "1.0"
+            source = { registry = "https://pypi.org/simple" }
+            resolution-markers = ["python_full_version < '3.12'"]
+
+            [[package]]
+            name = "x"
+            version = "2.0"
+            source = { registry = "https://pypi.org/simple" }
+            resolution-markers = ["python_full_version >= '3.12'"]
+        "#},
+    );
+    let after = lock_text(
+        ">=3.10",
+        indoc::indoc! {r#"
+            [[package]]
+            name = "app"
+            version = "0.1.0"
+            source = { virtual = "." }
+            dependencies = [{ name = "g" }, { name = "h" }]
+
+            [[package]]
+            name = "g"
+            version = "1.0"
+            source = { registry = "https://pypi.org/simple" }
+            dependencies = [{ name = "x" }]
+
+            [[package]]
+            name = "h"
+            version = "1.1"
+            source = { registry = "https://pypi.org/simple" }
+            dependencies = [{ name = "x" }]
+
+            [[package]]
+            name = "x"
+            version = "2.0"
+            source = { registry = "https://pypi.org/simple" }
+        "#},
+    );
+
+    let comparison = compare_texts(&before, &after)?;
+
+    // `h` itself moved through the root's declaration; `x` did not.
+    let moved: Vec<&str> = comparison
+        .moves
+        .iter()
+        .map(|moved| moved.package.name.as_str())
+        .collect();
+    assert_eq!(moved, ["h"]);
+    assert!(comparison.unpaired);
+    Ok(())
+}
+
+/// `x` lost 1.0 at one index and gained 3.0 at another, while `h`'s replacement rebound onto the
+/// 2.0 the first index already served: the change at each index alone looks like a departure or
+/// an arrival, yet `h`'s requirement may have moved from 1.0 to 2.0, so the comparison is
+/// unpaired.
+#[test]
+fn a_departure_at_one_index_beside_an_arrival_at_another_is_unpaired() -> eyre::Result<()> {
+    let before = lock_text(
+        ">=3.10",
+        indoc::indoc! {r#"
+            [[package]]
+            name = "app"
+            version = "0.1.0"
+            source = { virtual = "." }
+            dependencies = [{ name = "g" }, { name = "h" }]
+
+            [[package]]
+            name = "g"
+            version = "1.0"
+            source = { registry = "https://pypi.org/simple" }
+            dependencies = [{ name = "x", version = "2.0", source = { registry = "https://pypi.org/simple" } }]
+
+            [[package]]
+            name = "h"
+            version = "1.0"
+            source = { registry = "https://pypi.org/simple" }
+            dependencies = [{ name = "x", version = "1.0", source = { registry = "https://pypi.org/simple" } }]
+
+            [[package]]
+            name = "x"
+            version = "1.0"
+            source = { registry = "https://pypi.org/simple" }
+
+            [[package]]
+            name = "x"
+            version = "2.0"
+            source = { registry = "https://pypi.org/simple" }
+        "#},
+    );
+    let after = lock_text(
+        ">=3.10",
+        indoc::indoc! {r#"
+            [[package]]
+            name = "app"
+            version = "0.1.0"
+            source = { virtual = "." }
+            dependencies = [{ name = "g" }, { name = "h" }, { name = "j" }]
+
+            [[package]]
+            name = "g"
+            version = "1.0"
+            source = { registry = "https://pypi.org/simple" }
+            dependencies = [{ name = "x", version = "2.0", source = { registry = "https://pypi.org/simple" } }]
+
+            [[package]]
+            name = "h"
+            version = "1.1"
+            source = { registry = "https://pypi.org/simple" }
+            dependencies = [{ name = "x", version = "2.0", source = { registry = "https://pypi.org/simple" } }]
+
+            [[package]]
+            name = "j"
+            version = "1.0"
+            source = { registry = "https://pypi.org/simple" }
+            dependencies = [{ name = "x", version = "3.0", source = { registry = "https://mirror.example.com/simple" } }]
+
+            [[package]]
+            name = "x"
+            version = "2.0"
+            source = { registry = "https://pypi.org/simple" }
+
+            [[package]]
+            name = "x"
+            version = "3.0"
+            source = { registry = "https://mirror.example.com/simple" }
+        "#},
+    );
+
+    let comparison = compare_texts(&before, &after)?;
+
+    let moved: Vec<&str> = comparison
+        .moves
+        .iter()
+        .map(|moved| moved.package.name.as_str())
+        .collect();
+    assert_eq!(moved, ["h"]);
+    assert!(comparison.unpaired);
+    Ok(())
+}
+
+/// `lib`'s declaration proves `x` 1.0 → 3.0, while `app`'s later entry names a version but no
+/// source although two `x` packages are locked, which uv refuses to read, so it binds nothing.
+/// The proven move covers only `lib`: `app` is no member of it, and since `x` changed, `app`'s
+/// requirement may have moved elsewhere, such as to the 2.0 `g` holds, so the comparison is
+/// unpaired.
+#[test]
+fn a_proven_move_does_not_cover_another_requirement_that_binds_nothing() -> eyre::Result<()> {
+    let before = lock_text(
+        ">=3.10",
+        indoc::indoc! {r#"
+            [[package]]
+            name = "app"
+            version = "0.1.0"
+            source = { virtual = "." }
+            dependencies = [{ name = "x", version = "1.0", source = { registry = "https://pypi.org/simple" } }]
+
+            [[package]]
+            name = "lib"
+            version = "0.1.0"
+            source = { editable = "packages/lib" }
+            dependencies = [
+                { name = "g" },
+                { name = "x", version = "1.0", source = { registry = "https://pypi.org/simple" } },
+            ]
+
+            [[package]]
+            name = "g"
+            version = "1.0"
+            source = { registry = "https://pypi.org/simple" }
+            dependencies = [{ name = "x", version = "2.0", source = { registry = "https://pypi.org/simple" } }]
+
+            [[package]]
+            name = "x"
+            version = "1.0"
+            source = { registry = "https://pypi.org/simple" }
+
+            [[package]]
+            name = "x"
+            version = "2.0"
+            source = { registry = "https://pypi.org/simple" }
+        "#},
+    );
+    let after = lock_text(
+        ">=3.10",
+        indoc::indoc! {r#"
+            [[package]]
+            name = "app"
+            version = "0.1.0"
+            source = { virtual = "." }
+            dependencies = [{ name = "x", version = "3.0" }]
+
+            [[package]]
+            name = "lib"
+            version = "0.1.0"
+            source = { editable = "packages/lib" }
+            dependencies = [
+                { name = "g" },
+                { name = "x", version = "3.0", source = { registry = "https://pypi.org/simple" } },
+            ]
+
+            [[package]]
+            name = "g"
+            version = "1.0"
+            source = { registry = "https://pypi.org/simple" }
+            dependencies = [{ name = "x", version = "2.0", source = { registry = "https://pypi.org/simple" } }]
+
+            [[package]]
+            name = "x"
+            version = "2.0"
+            source = { registry = "https://pypi.org/simple" }
+
+            [[package]]
+            name = "x"
+            version = "3.0"
+            source = { registry = "https://pypi.org/simple" }
+        "#},
+    );
+
+    let comparison = compare_texts(&before, &after)?;
+
+    assert_eq!(
+        comparison.moves,
+        [LockMove {
+            package: package("x"),
+            from: Version::new("1.0"),
+            to: Version::new("3.0"),
+            kind: UpdateKind::Major,
+            downgrade: false,
+            label_shared: false,
+            members: vec![member("lib", "packages/lib")],
+        }]
+    );
+    assert!(comparison.unpaired);
+    Ok(())
+}
+
+/// A local archive rebuilt in place keeps its path and version but records another hash, so it
+/// is another holder: its requirement of `x` proves no move, and the comparison is unpaired.
+#[test]
+fn a_rebuilt_archive_is_another_holder() -> eyre::Result<()> {
+    let packages = |hash: &str, x: &str| {
+        formatdoc! {r#"
+            [[package]]
+            name = "app"
+            version = "0.1.0"
+            source = {{ virtual = "." }}
+            dependencies = [{{ name = "localpkg" }}]
+
+            [[package]]
+            name = "localpkg"
+            version = "1.0.0"
+            source = {{ path = "dist/localpkg-1.0.0.tar.gz" }}
+            dependencies = [{{ name = "x" }}]
+            sdist = {{ hash = "sha256:{hash}" }}
+
+            [[package]]
+            name = "x"
+            version = "{x}"
+            source = {{ registry = "https://pypi.org/simple" }}
+        "#}
+    };
+
+    let comparison = compare_texts(
+        &lock_text(">=3.10", &packages("aaaa", "1.0")),
+        &lock_text(">=3.10", &packages("bbbb", "2.0")),
+    )?;
+
+    assert_eq!(comparison.moves, []);
+    assert!(comparison.unpaired);
+    Ok(())
+}

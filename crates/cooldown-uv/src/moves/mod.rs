@@ -1,16 +1,21 @@
 //! The comparison of two images of a `uv.lock`: the moves each proven by a requirement both images
-//! hold, and whether a release changed in a way no proven move accounts for.
+//! hold, and whether a requirement changed in a way no proven move accounts for.
 //!
 //! A requirement is one dependency entry of a holder: a workspace member, by its
 //! workspace-relative path, or another locked package, by its full identity and the forks it was
 //! locked in.
 //! Within its holder, the entry is identified by the section it is listed under, the dependency's
-//! name, the extras it requests and the marker uv recorded, so the entries of one dependency in two
-//! forks stay two requirements.
-//! A move is claimed only where one requirement binds a registry release in the earlier lock and
-//! another release of the same package from the same index in the later one.
-//! Pairing departing releases with arriving ones by name, version or count would invent moves
-//! between unrelated forks.
+//! name, the extras it requests and the marker uv recorded, which uv simplifies against the lock's
+//! `requires-python`.
+//! A move is claimed only where one requirement both images hold binds a registry release in the
+//! earlier lock and another release of the same package from the same index in the later one.
+//!
+//! Every other change of what a requirement binds is classified by what the two images prove.
+//! A requirement that joined or left, a switch to another source or index, and a rebind between
+//! two releases both images record move nothing; any other change is unexplained and makes the
+//! comparison unpaired.
+//! Only where no requirement says what bound a release does the comparison fall back to the
+//! releases each image records.
 
 use crate::lock::{Dep, Package, Source, UvLock};
 use crate::pypi::PYPI;
@@ -18,22 +23,16 @@ use crate::tool::UV_ID;
 use crate::version;
 use cooldown_core::{LockComparison, LockMove, MemberRef, PackageId, UpdateKind, Version};
 use std::cmp::Ordering;
-use std::collections::btree_map::Entry;
+use std::collections::btree_map::Entry as Slot;
 use std::collections::{BTreeMap, BTreeSet};
 
-/// The record holding one requirement of a uv lock.
+/// What holds a requirement, as both images name it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-enum Holder<'lock> {
+enum Owner<'lock> {
     /// A workspace member, by its workspace-relative path, `.` for the root.
     Member(&'lock str),
-    /// A locked package that is no workspace member, by its full identity and the forks it was
-    /// locked in, so a holder whose version, source or fork changed is another holder.
-    Package {
-        name: &'lock str,
-        version: Option<&'lock str>,
-        source: Option<&'lock Source>,
-        forks: &'lock [String],
-    },
+    /// A locked package that is no workspace member, by its name.
+    Package(&'lock str),
 }
 
 /// The section of its holder a requirement is listed under.
@@ -47,22 +46,97 @@ enum Section<'lock> {
     Group(&'lock str),
 }
 
-/// One requirement of a uv lock.
+/// The requirements one owner lists for one dependency under one section with the same extras.
+///
+/// They differ only in the holder's full identity and the marker, so a fork split, a rewritten
+/// marker or a replaced holder turns requirements of one family into one another.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-struct Requirement<'lock> {
-    holder: Holder<'lock>,
+struct Family<'lock> {
+    owner: Owner<'lock>,
     section: Section<'lock>,
     /// The dependency's name.
     name: &'lock str,
-    /// The extras of the dependency the entry requests.
+    /// The extras of the dependency the entries request.
     extras: &'lock [String],
+}
+
+/// One requirement within its family.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+struct Instance<'lock> {
+    /// The holding package's identity; `None` for a workspace member, which its path names.
+    holder: Option<Identity<'lock>>,
     /// The marker uv recorded for the entry.
     marker: Option<&'lock str>,
 }
 
-/// The package one requirement binds, and the workspace member holding the requirement.
+/// A locked package's identity beyond its name, so a holder whose version, source, fork or
+/// rebuilt archive changed is another holder.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+struct Identity<'lock> {
+    version: Option<&'lock str>,
+    source: Option<&'lock Source>,
+    forks: &'lock [String],
+    /// The content hashes of an archive at a fixed local path or URL, which can be rebuilt under
+    /// the same path and version; empty for other sources, whose version or commit names their
+    /// content.
+    archives: Vec<&'lock str>,
+}
+
+impl<'lock> Identity<'lock> {
+    fn of(package: &'lock Package) -> Self {
+        let source = package.source.as_ref();
+        let archives = if source.is_some_and(|source| source.path.is_some() || source.url.is_some())
+        {
+            package
+                .sdist
+                .iter()
+                .chain(&package.wheels)
+                .filter_map(|file| file.hash.as_deref())
+                .collect()
+        } else {
+            Vec::new()
+        };
+        Identity {
+            version: package.version.as_deref(),
+            source,
+            forks: &package.resolution_markers,
+            archives,
+        }
+    }
+}
+
+/// A locked package as either image names it: its name, version and source.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+struct Locked<'lock> {
+    name: &'lock str,
+    version: Option<&'lock str>,
+    source: Option<&'lock Source>,
+}
+
+impl<'lock> Locked<'lock> {
+    fn of(package: &'lock Package) -> Self {
+        Locked {
+            name: &package.name,
+            version: package.version.as_deref(),
+            source: package.source.as_ref(),
+        }
+    }
+
+    /// The registry release this is, or `None` for a package from another source.
+    fn release(self) -> Option<Release<'lock>> {
+        Some(Release {
+            name: self.name,
+            index: self.source?.registry.as_deref()?,
+            version: self.version?,
+        })
+    }
+}
+
+/// What one requirement binds in one image, and the workspace member holding it.
 struct Bound<'lock> {
-    target: &'lock Package,
+    /// The one package the entry names; `None` when it names none or several, or when its
+    /// holder lists the requirement twice.
+    target: Option<Locked<'lock>>,
     member: Option<MemberRef>,
 }
 
@@ -74,95 +148,88 @@ struct Release<'lock> {
     version: &'lock str,
 }
 
-impl<'lock> Release<'lock> {
-    /// The registry release `package` is, or `None` for a package from another source.
-    fn of(package: &'lock Package) -> Option<Self> {
-        Some(Release {
-            name: &package.name,
-            index: package.source.as_ref()?.registry.as_deref()?,
-            version: package.version.as_deref()?,
-        })
-    }
-}
-
-/// The requirements of one uv lock and the registry releases it records.
+/// The requirements of one uv lock and the packages it records.
 struct Image<'lock> {
-    /// Each requirement that occurs once, of a holder whose identity occurs once, whose entry
-    /// names exactly one locked package.
-    bound: BTreeMap<Requirement<'lock>, Bound<'lock>>,
+    /// Every requirement, unresolved and repeated ones included, by family and instance.
+    requirements: BTreeMap<Family<'lock>, BTreeMap<Instance<'lock>, Bound<'lock>>>,
+    /// The locked packages of each name.
+    by_name: BTreeMap<&'lock str, Vec<&'lock Package>>,
     /// Every registry release the lock records.
     releases: BTreeSet<Release<'lock>>,
+    /// The registry releases some requirement binds.
+    bound: BTreeSet<Release<'lock>>,
 }
 
 impl<'lock> Image<'lock> {
-    /// Reads the requirements of `lock` and the releases it records.
+    /// Reads the requirements of `lock` and the packages it records.
     fn read(lock: &'lock UvLock) -> Self {
         let mut by_name: BTreeMap<&str, Vec<&Package>> = BTreeMap::new();
-        let mut occurrences: BTreeMap<Holder<'_>, usize> = BTreeMap::new();
         for package in &lock.packages {
             by_name
                 .entry(package.name.as_str())
                 .or_default()
                 .push(package);
-            *occurrences.entry(holder(lock, package)).or_default() += 1;
         }
-
-        // The package each requirement binds, `None` for one listed twice or naming no single
-        // package
-        let mut listed: BTreeMap<Requirement<'lock>, Option<Bound<'lock>>> = BTreeMap::new();
+        let mut requirements: BTreeMap<Family<'_>, BTreeMap<Instance<'_>, Bound<'_>>> =
+            BTreeMap::new();
         for package in &lock.packages {
-            let holder = holder(lock, package);
-            // Two packages of one identity hold requirements no image can tell apart.
-            if occurrences.get(&holder) != Some(&1) {
-                continue;
-            }
-            let member = member_path(lock, package).map(|path| MemberRef {
+            let path = member_path(lock, package);
+            let owner = path.map_or(Owner::Package(&package.name), Owner::Member);
+            let holder = path.is_none().then(|| Identity::of(package));
+            let member = path.map(|path| MemberRef {
                 name: package.name.clone(),
                 path: path.to_owned(),
             });
             for (section, dep) in sections(package) {
-                let requirement = Requirement {
-                    holder,
+                let family = Family {
+                    owner,
                     section,
                     name: &dep.name,
                     extras: &dep.extra,
+                };
+                let instance = Instance {
+                    holder: holder.clone(),
                     marker: dep.marker.as_deref(),
                 };
-                let bound = resolve(&by_name, dep).map(|target| Bound {
-                    target,
+                let bound = Bound {
+                    target: resolve(&by_name, dep).map(Locked::of),
                     member: member.clone(),
-                });
-                match listed.entry(requirement) {
-                    Entry::Vacant(entry) => {
-                        entry.insert(bound);
+                };
+                match requirements.entry(family).or_default().entry(instance) {
+                    Slot::Vacant(slot) => {
+                        slot.insert(bound);
                     }
-                    Entry::Occupied(mut entry) => {
-                        entry.insert(None);
-                    }
+                    Slot::Occupied(mut slot) => slot.get_mut().target = None,
                 }
             }
         }
+        let bound = requirements
+            .values()
+            .flat_map(BTreeMap::values)
+            .filter_map(|bound| bound.target?.release())
+            .collect();
         Image {
-            bound: listed
-                .into_iter()
-                .filter_map(|(requirement, bound)| Some((requirement, bound?)))
+            requirements,
+            by_name,
+            releases: lock
+                .packages
+                .iter()
+                .filter_map(|package| Locked::of(package).release())
                 .collect(),
-            releases: lock.packages.iter().filter_map(Release::of).collect(),
+            bound,
         }
     }
-}
 
-/// The holder of the requirements `package` lists in `lock`.
-fn holder<'lock>(lock: &UvLock, package: &'lock Package) -> Holder<'lock> {
-    member_path(lock, package).map_or_else(
-        || Holder::Package {
-            name: &package.name,
-            version: package.version.as_deref(),
-            source: package.source.as_ref(),
-            forks: &package.resolution_markers,
-        },
-        Holder::Member,
-    )
+    /// The packages of `name` the lock records.
+    fn locked(&self, name: &str) -> BTreeSet<Locked<'lock>> {
+        self.by_name
+            .get(name)
+            .into_iter()
+            .flatten()
+            .copied()
+            .map(Locked::of)
+            .collect()
+    }
 }
 
 /// The workspace-relative path of `package` when it is a workspace member of `lock`, `.` for the
@@ -199,38 +266,83 @@ fn sections(package: &Package) -> impl Iterator<Item = (Section<'_>, &Dep)> {
     runtime.chain(extras).chain(groups)
 }
 
-/// The one locked package the entry `dep` names, or `None` when no package or several match it.
+/// The one locked package the entry `dep` names under uv's own rules, or `None` when it names
+/// none or several.
 ///
-/// An entry names its package's version and source only when the name alone is ambiguous, so an
-/// entry naming neither binds the only package of its name.
+/// An entry may leave out its package's source only where the name alone names one package, and
+/// its version only then too, or when its source is a project directory, whose package may have
+/// no version.
 fn resolve<'lock>(
     by_name: &BTreeMap<&str, Vec<&'lock Package>>,
     dep: &Dep,
 ) -> Option<&'lock Package> {
-    let mut matching = by_name
-        .get(dep.name.as_str())?
+    let packages = by_name.get(dep.name.as_str())?;
+    let only = match packages.as_slice() {
+        [only] => Some(*only),
+        _ => None,
+    };
+    let source = match (&dep.source, only) {
+        (Some(source), _) => Some(source),
+        (None, Some(only)) => only.source.as_ref(),
+        (None, None) => return None,
+    };
+    let version = match (&dep.version, only) {
+        (Some(version), _) => Some(version),
+        (None, Some(only)) => only.version.as_ref(),
+        (None, None) if source.is_some_and(is_project_directory) => None,
+        (None, None) => return None,
+    };
+    let mut matching = packages
         .iter()
         .copied()
-        .filter(|package| {
-            dep.version
-                .as_ref()
-                .is_none_or(|version| package.version.as_ref() == Some(version))
-                && dep
-                    .source
-                    .as_ref()
-                    .is_none_or(|source| package.source.as_ref() == Some(source))
-        });
+        .filter(|package| package.source.as_ref() == source && package.version.as_ref() == version);
     let (Some(package), None) = (matching.next(), matching.next()) else {
         return None;
     };
     Some(package)
 }
 
+/// Whether `source` is a directory uv builds the package from: a path, editable or virtual one.
+fn is_project_directory(source: &Source) -> bool {
+    source.directory.is_some() || source.editable.is_some() || source.r#virtual.is_some()
+}
+
 /// The two releases a group of requirements moved between.
-#[derive(PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 struct Endpoints<'lock> {
     from: Release<'lock>,
     to: Release<'lock>,
+}
+
+/// What a requirement that bound `from` and binds `to` did, as the two images show it.
+enum Verdict<'lock> {
+    /// It binds the same release, moved to another source or index, or rebound between two
+    /// releases both images record: no version moved.
+    NoMove,
+    /// It moved between two releases of one package from one index that PEP 440 orders apart.
+    Move(Endpoints<'lock>),
+    /// It moved between two releases of one package from one index that PEP 440 does not order.
+    Unordered,
+}
+
+/// The verdict on a requirement that bound `from` in `earlier` and binds `to` in `later`.
+fn verdict<'lock>(
+    earlier: &Image<'lock>,
+    later: &Image<'lock>,
+    from: Locked<'lock>,
+    to: Locked<'lock>,
+) -> Verdict<'lock> {
+    let (Some(from), Some(to)) = (from.release(), to.release()) else {
+        return Verdict::NoMove;
+    };
+    let coexisting = later.releases.contains(&from) && earlier.releases.contains(&to);
+    if from == to || from.index != to.index || coexisting {
+        return Verdict::NoMove;
+    }
+    if step(from.version, to.version).is_none() {
+        return Verdict::Unordered;
+    }
+    Verdict::Move(Endpoints { from, to })
 }
 
 /// What one pair of endpoints is under PEP 440.
@@ -253,43 +365,143 @@ fn step(from: &str, to: &str) -> Option<Step> {
     }
 }
 
+/// The packages the bindings of `bounds` name, or `None` when one names none.
+fn targets<'lock>(bounds: &[&Bound<'lock>]) -> Option<BTreeSet<Locked<'lock>>> {
+    bounds.iter().map(|bound| bound.target).collect()
+}
+
+/// The only package of `packages`, or `None` when it holds several.
+fn only<'lock>(packages: &BTreeSet<Locked<'lock>>) -> Option<Locked<'lock>> {
+    let mut packages = packages.iter();
+    let (Some(only), None) = (packages.next(), packages.next()) else {
+        return None;
+    };
+    Some(*only)
+}
+
 /// Compares the uv lock `before` with the lock `after`, the moves sorted by package, index and
 /// version text.
 ///
 /// One move gathers every requirement both locks hold that bound one registry release before and
 /// another release of the same package from the same index after, at versions PEP 440 orders
-/// apart.
-/// A move to another index or source is no version move, and neither is a rebind between two
-/// releases both locks record.
-/// A move names the workspace members among its requirements' holders, by their names in the
-/// later lock.
+/// apart; it names the workspace members among their holders, by their names in the later lock.
 ///
-/// The comparison is `unpaired` when, for some package from one index, a release left the lock
-/// and another arrived, and one of them is no endpoint of a move: every holder binding it changed,
-/// a fork split or merged so no requirement continues, or an entry named no single package.
+/// The comparison is unpaired when a requirement changed in a way the images cannot classify:
+///
+/// - one both hold moved between versions PEP 440 does not order, or names no single package in
+///   one image while the packages of its name changed;
+/// - one only the earlier image holds turned into one only the later image holds, as a fork split,
+///   a rewritten marker or a replaced holder turns it, and bound something else, unless a package
+///   holds it, both ends name one package each, and a proven move joins the same two releases;
+/// - a release no requirement binds left or arrived while its package stayed.
 pub(crate) fn compare(before: &UvLock, after: &UvLock) -> LockComparison {
     let earlier = Image::read(before);
     let later = Image::read(after);
+    // uv records every marker simplified against `requires-python`, so under another one no entry
+    // is known to be the requirement it was.
+    let markers_continue = before.requires_python == after.requires_python;
+    // A requirement that names no single package moved nothing only if its package did not.
+    let packages_changed = |name: &str| earlier.locked(name) != later.locked(name);
 
-    // Group the continuing requirements by the releases they moved between
-    let mut grouped: BTreeMap<Endpoints<'_>, BTreeSet<MemberRef>> = BTreeMap::new();
-    for (requirement, was) in &earlier.bound {
-        let Some(now) = later.bound.get(requirement) else {
-            continue;
+    let mut proven: BTreeMap<Endpoints<'_>, BTreeSet<MemberRef>> = BTreeMap::new();
+    let mut replaced: Vec<Endpoints<'_>> = Vec::new();
+    let mut unexplained = false;
+    let none = BTreeMap::new();
+    let families: BTreeSet<&Family<'_>> = earlier
+        .requirements
+        .keys()
+        .chain(later.requirements.keys())
+        .collect();
+    for family in families {
+        let was = earlier.requirements.get(family).unwrap_or(&none);
+        let now = later.requirements.get(family).unwrap_or(&none);
+        let continues = |instance: &Instance<'_>| {
+            markers_continue && was.contains_key(instance) && now.contains_key(instance)
         };
-        let (Some(from), Some(to)) = (Release::of(was.target), Release::of(now.target)) else {
-            continue;
-        };
-        let coexisting = later.releases.contains(&from) && earlier.releases.contains(&to);
-        if from.index != to.index || from == to || coexisting {
+
+        // Requirements both images hold
+        for (instance, before_bound) in was {
+            let Some(after_bound) = now.get(instance).filter(|_| continues(instance)) else {
+                continue;
+            };
+            let (Some(from), Some(to)) = (before_bound.target, after_bound.target) else {
+                unexplained |= packages_changed(family.name);
+                continue;
+            };
+            match verdict(&earlier, &later, from, to) {
+                Verdict::NoMove => {}
+                Verdict::Move(endpoints) => proven
+                    .entry(endpoints)
+                    .or_default()
+                    .extend(after_bound.member.clone()),
+                Verdict::Unordered => unexplained = true,
+            }
+        }
+
+        // Requirements one image holds alone: one that joined or left, or one turned into another
+        let left: Vec<&Bound<'_>> = was
+            .iter()
+            .filter(|(instance, _)| !continues(instance))
+            .map(|(_, bound)| bound)
+            .collect();
+        let joined: Vec<&Bound<'_>> = now
+            .iter()
+            .filter(|(instance, _)| !continues(instance))
+            .map(|(_, bound)| bound)
+            .collect();
+        if left.is_empty() || joined.is_empty() {
             continue;
         }
-        grouped
-            .entry(Endpoints { from, to })
-            .or_default()
-            .extend(now.member.clone());
+        let (Some(was_targets), Some(now_targets)) = (targets(&left), targets(&joined)) else {
+            unexplained |= packages_changed(family.name);
+            continue;
+        };
+        if was_targets == now_targets {
+            continue;
+        }
+        let (Some(from), Some(to)) = (only(&was_targets), only(&now_targets)) else {
+            unexplained = true;
+            continue;
+        };
+        match verdict(&earlier, &later, from, to) {
+            Verdict::NoMove => {}
+            // A package holds no member, so a proven move between the same releases reports all
+            // this move says.
+            Verdict::Move(endpoints) if matches!(family.owner, Owner::Package(_)) => {
+                replaced.push(endpoints);
+            }
+            // A member's declaration that did not continue would be missing from the members of
+            // any move it joined.
+            Verdict::Move(_) | Verdict::Unordered => unexplained = true,
+        }
     }
+    unexplained |= replaced
+        .iter()
+        .any(|endpoints| !proven.contains_key(endpoints));
 
+    // A release no requirement binds, such as one only a workspace root without a project
+    // declares, left or arrived where only the releases each image records say so.
+    let unbound_churn = |image: &Image<'_>, other: &Image<'_>| {
+        image.releases.iter().any(|release| {
+            !image.bound.contains(release)
+                && !other.releases.contains(release)
+                && other.by_name.contains_key(release.name)
+        })
+    };
+    unexplained |= unbound_churn(&earlier, &later) || unbound_churn(&later, &earlier);
+
+    LockComparison {
+        moves: moves(proven, &earlier, &later),
+        unpaired: unexplained,
+    }
+}
+
+/// The rows of the `proven` moves between `earlier` and `later`, each with its members.
+fn moves<'lock>(
+    proven: BTreeMap<Endpoints<'lock>, BTreeSet<MemberRef>>,
+    earlier: &Image<'lock>,
+    later: &Image<'lock>,
+) -> Vec<LockMove> {
     // Report rows label every index `pypi`, so a package two indexes serve shares a label
     let mut indexes: BTreeMap<&str, BTreeSet<&str>> = BTreeMap::new();
     for release in earlier.releases.iter().chain(&later.releases) {
@@ -298,40 +510,23 @@ pub(crate) fn compare(before: &UvLock, after: &UvLock) -> LockComparison {
             .or_default()
             .insert(release.index);
     }
-
-    let mut endpoints: BTreeSet<Release<'_>> = BTreeSet::new();
-    let mut moves = Vec::new();
-    for (Endpoints { from, to }, members) in grouped {
-        let Some(Step { kind, downgrade }) = step(from.version, to.version) else {
-            continue;
-        };
-        endpoints.extend([from, to]);
-        moves.push(LockMove {
-            package: PackageId::new(UV_ID, from.name.to_owned(), Some(PYPI.to_owned())),
-            from: Version::new(from.version.to_owned()),
-            to: Version::new(to.version.to_owned()),
-            kind,
-            downgrade,
-            label_shared: indexes
-                .get(from.name)
-                .is_some_and(|indexes| indexes.len() > 1),
-            members: members.into_iter().collect(),
-        });
-    }
-
-    // Whether any package moved in a way the moves do not account for
-    let departed: Vec<&Release<'_>> = earlier.releases.difference(&later.releases).collect();
-    let arrived: Vec<&Release<'_>> = later.releases.difference(&earlier.releases).collect();
-    let same_package = |a: &Release<'_>, b: &Release<'_>| a.name == b.name && a.index == b.index;
-    let replaced = |release: &Release<'_>| {
-        departed.iter().any(|left| same_package(left, release))
-            && arrived.iter().any(|came| same_package(came, release))
-    };
-    let unpaired = departed
-        .iter()
-        .chain(&arrived)
-        .any(|release| replaced(release) && !endpoints.contains(*release));
-    LockComparison { moves, unpaired }
+    proven
+        .into_iter()
+        .filter_map(|(Endpoints { from, to }, members)| {
+            let Step { kind, downgrade } = step(from.version, to.version)?;
+            Some(LockMove {
+                package: PackageId::new(UV_ID, from.name, Some(PYPI.to_owned())),
+                from: Version::new(from.version),
+                to: Version::new(to.version),
+                kind,
+                downgrade,
+                label_shared: indexes
+                    .get(from.name)
+                    .is_some_and(|indexes| indexes.len() > 1),
+                members: members.into_iter().collect(),
+            })
+        })
+        .collect()
 }
 
 #[cfg(test)]

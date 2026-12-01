@@ -90,6 +90,10 @@ pub struct File {
     /// [`Package::newest_upload_time`].
     #[serde(default, rename = "upload-time")]
     pub upload_time: Option<String>,
+    /// The file's content hash (`sha256:…`), which tells a rebuilt archive at an unchanged path
+    /// or URL from the one it replaced.
+    #[serde(default)]
+    pub hash: Option<String>,
 }
 
 /// A single entry in a package's dependency list: a reference to the locked package it binds, and
@@ -266,6 +270,8 @@ fn parse_time(s: Option<&str>) -> Option<Timestamp> {
 struct UvLockToml {
     #[serde(default)]
     package: Vec<Package>,
+    #[serde(default, rename = "requires-python")]
+    requires_python: Option<String>,
     #[serde(default)]
     manifest: Manifest,
 }
@@ -285,6 +291,9 @@ struct Manifest {
 pub struct UvLock {
     /// Every resolved `[[package]]` entry, including the root project.
     pub packages: Vec<Package>,
+    /// `requires-python`: the Python versions the lock resolves for, against which uv simplifies
+    /// every marker it records.
+    pub requires_python: Option<String>,
     /// The names of the workspace members `[manifest] members` lists; empty for the lock of a
     /// single project, whose root is its only member.
     pub members: Vec<String>,
@@ -302,6 +311,7 @@ impl UvLock {
             .map_err(|e| CoreError::LockUnreadable(format!("uv.lock: {e}")))?;
         Ok(UvLock {
             packages: raw.package,
+            requires_python: raw.requires_python,
             members: raw.manifest.members,
         })
     }

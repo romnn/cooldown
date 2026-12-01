@@ -5999,6 +5999,76 @@ async fn upgrade_reconciles_a_floated_up_transitive_instead_of_rolling_back() {
     );
 }
 
+/// A build backend the manifest alone declares, which a re-lock then drags into the lock too fresh
+/// and the reconcile matures down, gets no floor row for that downgrade: the reconcile moved it
+/// in the lock, and only the lock's own comparison may claim a lock move.
+/// The lock the run started from never held it, so no row reports it at all.
+#[tokio::test]
+async fn a_build_backend_the_lock_drags_in_gets_no_floor_row_for_its_reconcile() {
+    let TmpRoot { guard: _g, root } = tmp_root();
+    let mut releases = HashMap::new();
+    releases.insert(
+        "a".to_string(),
+        vec![
+            rel("v1.0.0", 0, Some("2026-01-01T00:00:00Z"), None),
+            rel(
+                "v1.1.0",
+                1,
+                Some("2026-06-01T00:00:00Z"),
+                Some(UpdateKind::Minor),
+            ),
+        ],
+    );
+    let t_releases = too_fresh_fix_releases(); // v1.0.1 matured, v1.0.2 too fresh
+    releases.insert("t".to_string(), t_releases.clone());
+    let mut locked = HashMap::new();
+    locked.insert(
+        "a".to_string(),
+        rel("v1.0.0", 0, Some("2026-01-01T00:00:00Z"), None),
+    );
+    locked.insert("t".to_string(), release_named(&t_releases, "v1.0.2"));
+    let mut floated = dep("t", "v1.0.2", false);
+    floated.graph_floor = Some(Version::new("v1.0.0"));
+    let fake = FakeEco {
+        direct: vec![dep("a", "v1.0.0", true)],
+        transitive: vec![],
+        fresh_transitive: Some(floated),
+        releases,
+        locked,
+        inject_fresh_on_apply: true, // applying the `a` upgrade drags in `t`
+        collateral_on_apply: Vec::new(),
+        edge_rebinds_on_apply: Vec::new(),
+        stale_lock: false,
+        fail_graph_after_apply: false,
+        fail_locked_release_after_apply_for: None,
+        stale_lock_after_apply: false,
+        build_fails_after_apply: false,
+        confirm_strips: None,
+        widens_declared_bounds: true,
+        repins_exact_pins: true,
+        state: Mutex::new(State {
+            // `t` starts as a build backend whose floor already names its newest matured release,
+            // so the run plans no floor raise for it.
+            manifest_constraints: vec![dep("t", "v1.0.1", true)],
+            ..State::default()
+        }),
+        root,
+    };
+    pair_the_lock(&fake);
+
+    let out = workspace(fake, Baseline::default()).upgrade(&opts()).await;
+
+    // `a` moved; `t`'s reconcile from the floated v1.0.2 is no floor raise, so it has no row.
+    assert_eq!(out.exit, Exit::Ok);
+    let applied: Vec<(&str, &str, &str)> = out
+        .items
+        .iter()
+        .filter(|item| item.applied)
+        .map(|item| (item.name.as_str(), item.from.as_str(), item.to.as_str()))
+        .collect();
+    assert_eq!(applied, [("a", "v1.0.0", "v1.1.0")], "{:?}", out.items);
+}
+
 /// The circular-hold discount through the reconcile entry (`reconcile_to_fixpoint`): the floated
 /// transitive `t` arms the reconcile, whose planning also sees the pre-existing violation `u` —
 /// held at its fresh version only by `t`, itself in the violation set. The discount plans `u`

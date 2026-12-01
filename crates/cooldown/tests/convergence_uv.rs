@@ -77,12 +77,20 @@ fn seed_lock(fixture: &Fixture, cutoff: &str) {
         .expect_success();
 }
 
-/// The member paths every row of `name` in `report` names, in report order.
+/// The applied rows of `report` that name `name`.
+fn applied_rows<'report>(
+    report: &'report Envelope,
+    name: &str,
+) -> impl Iterator<Item = &'report serde_json::Value> {
+    report.items().iter().filter(move |item| {
+        item.get("name").and_then(serde_json::Value::as_str) == Some(name)
+            && item.get("applied").and_then(serde_json::Value::as_bool) == Some(true)
+    })
+}
+
+/// The member paths every applied row of `name` in `report` names, in report order.
 fn member_paths<'report>(report: &'report Envelope, name: &str) -> Vec<&'report str> {
-    report
-        .items()
-        .iter()
-        .filter(|item| item.get("name").and_then(serde_json::Value::as_str) == Some(name))
+    applied_rows(report, name)
         .filter_map(|item| item.get("members").and_then(serde_json::Value::as_array))
         .flatten()
         .filter_map(|member| member.get("path").and_then(serde_json::Value::as_str))
@@ -145,18 +153,37 @@ fn upgrade_reports_every_moved_version_no_silent_change() {
     let report = fixture.cooldown_json(&["upgrade", "--freeze", FREEZE]);
     let lock_after = fixture.read_bytes("uv.lock");
 
-    // Compute the set of packages whose pinned version changed in the lock, independent of the
-    // report: every package that moved is a row, since the project's own declaration of each
-    // continues in uv.lock, and no change is left to the `unpaired_move` warning.
+    // Compute the packages whose pinned version changed in the lock, independent of the report:
+    // each is exactly one applied row, from its pin before the run to its pin after it, since the
+    // project's own declaration of each continues in uv.lock, and no change is left to the
+    // `unpaired_move` warning.
     let moved_in_lock = changed_packages(&lock_before, &lock_after, toml_lock_pins);
     assert!(
         !moved_in_lock.is_empty(),
         "the upgrade should have moved at least one package"
     );
-    let reported = report.applied_names();
+    let (pins_before, pins_after) = (toml_lock_pins(&lock_before), toml_lock_pins(&lock_after));
+    for name in &moved_in_lock {
+        let rows: Vec<ChangeVersions> = applied_rows(&report, name)
+            .filter_map(|item| {
+                Some(ChangeVersions::new(
+                    item.get("from")?.as_str()?,
+                    item.get("to")?.as_str()?,
+                ))
+            })
+            .collect();
+        assert_eq!(
+            rows,
+            [ChangeVersions::new(&pins_before[name], &pins_after[name])],
+            "{name}: {report:?}"
+        );
+        // The root declares every package the conflict moves.
+        assert_eq!(member_paths(&report, name), ["."], "{name}: {report:?}");
+    }
     assert_eq!(
-        reported, moved_in_lock,
-        "every moved package is reported\nreported={reported:?}\nlock-diff={moved_in_lock:?}"
+        report.applied_names(),
+        moved_in_lock,
+        "no row reports a package the lock did not move"
     );
     assert!(
         report.warnings_of_kind("unpaired_move").is_empty(),
@@ -164,14 +191,9 @@ fn upgrade_reports_every_moved_version_no_silent_change() {
     );
 
     // The collateral move specifically: huggingface-hub is downgraded to make room for newest
-    // typer, and the row names the project whose declaration moved.
+    // typer.
     assert!(
         report.downgraded_names().contains("huggingface-hub"),
-        "{report:?}"
-    );
-    assert_eq!(
-        member_paths(&report, "huggingface-hub"),
-        ["."],
         "{report:?}"
     );
 }
