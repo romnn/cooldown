@@ -1,19 +1,20 @@
 ---
 title: upgrade
+description: "Move dependencies to the newest version that has cleared its cooldown, then re-lock."
 weight: 2
 ---
 
 # `upgrade`
 
-`upgrade` moves dependencies **forward** to the newest version that has already matured past its cooldown, then re-locks. It never adopts a too-fresh version — only versions that have cleared the window are proposed. With the [advisory feed]({{< relref "../configuration/advisories.md" >}})'s `shorten` mode enabled, a candidate that fixes a qualifying advisory clears the shorter security window instead, so a security fix is adopted earlier than a routine bump.
+`upgrade` moves dependencies **forward** to the newest version that has already matured past its cooldown, then re-locks. It never adopts a too-fresh version — only versions that have cleared the window are proposed. With the [advisory feed]({{< ref "../configuration/advisories.md" >}})'s `shorten` mode enabled, a candidate that fixes a qualifying advisory clears the shorter security window instead, so a security fix is adopted earlier than a routine bump.
 
-```bash
+```sh
 cooldown upgrade
 ```
 
 Preview the plan without touching anything with `--dry-run`:
 
-{{< terminal name="upgrade" >}}
+{{< terminal "upgrade" >}}
 
 The **From → To** columns show the move from the version your lock had; a row can be a `downgraded` as well as an `upgraded` when your lock already held a too-fresh transitive and the run reconciles it back down (see [Transitive dependencies](#transitive-dependencies)). A package the run adds to the lock, such as a new transitive a newer release requires, gets no row even when the run matures it before writing the lock; the lock diff shows it.
 
@@ -70,7 +71,7 @@ locked copy, and no member's exact pin is protected from another candidate's res
 
 On Yarn Berry (v2+), `upgrade` and `fix` land each target exactly under Yarn 4: every candidate
 resolves in a throwaway copy of the project, and only `yarn.lock` is written back, once Yarn proves
-it current there. See [Yarn Berry]({{< relref "../tools/_index.md" >}}) for the age gate a landing
+it current there. See [Yarn Berry]({{< ref "../tools/_index.md" >}}) for the age gate a landing
 runs under and the declarations it holds. A Classic lock is never handed
 to a Berry Yarn either, since that Yarn's first install would migrate the lock: when the root
 `packageManager` declares Yarn 2 or later, or `yarn --version` in the project reports it, through
@@ -114,6 +115,9 @@ The lock-only default is honored where the tool can pin an exact in-range versio
 | uv | `lock --upgrade-package` | lock-only |
 | pnpm | `update --no-save` | lock-only |
 | yarn (Classic) | selector seeding in a confined copy, Linux only | lock-only |
+| yarn (Berry) | landing in a copy of the project, writing back only `yarn.lock` | lock-only |
+| Bundler | relock with the target as the only candidate | lock-only |
+| Hex | relock with the target as the only candidate | lock-only |
 | npm, bun | *(no such command)* | always rewrites the manifest |
 | Go | `go.mod` *is* the version source | always rewrites the manifest |
 
@@ -166,7 +170,7 @@ A second copy a *dependent's own requirement* pulls in below the importers' view
 resolver's legitimate answer to that range, so it is committed — and reported as a
 `duplicate_copy` warning naming the copy and its requirer (`required at 1.9.15 by
 vite-plugin-solid@2.11.14`). For a package that must never run twice — a reactive runtime, a
-type checker — list it under [`[tool.pnpm] single-copy`]({{< relref
+type checker — list it under [`[tool.pnpm] single-copy`]({{< ref
 "../configuration/selectors.md" >}}#toolpnpm-single-copy) and the warning becomes a refusal: the
 settlement is rejected, the lock restored, and the candidate whose landing added the copy is held
 with the copy and its requirer named, exactly as a partial landing is. `--fail-on-new-duplicate`
@@ -201,19 +205,21 @@ which of two things happened, because the way forward differs:
 
 - `graph_ceiling_held` — the resolve **succeeded** and kept the candidate below its target:
   another package's requirement caps it there, and moving it would regress that package. The row
-  names the capping package with the requirement it declares when cooldown can read it (`held:
-  conflicts with docling-ibm-models 3.14.0, which requires transformers<5.9.0,>=4.42.0 on
-  sys_platform == "darwin"`). uv reads a workspace source's requirement from the lock and a
-  registry package's from the release's PyPI metadata, since a modern `uv.lock` records only the
-  resolved edge for those, so a cap two packages share is still attributed. When one of the
-  capping package's next releases lifts the cap, the row says which and where it stands against
-  the window (`; the cap lifts in docling-ibm-models 4.0.0 (published 2026-09-03, in cooldown
-  until about 2026-09-17)`), so a hold that only waits on another package's cooldown reads as
-  such. A cap the candidate's own target creates — its release requires a sibling under a range
-  the locked sibling violates — names the sibling instead (`held: conflicts with openai 3.1.2:
-  litellm 1.91.5 requires openai>=2.20.0,<3.0.0`). When no requirement can be read, the row
-  names the sole package whose edge reaches the candidate (`held: conflicts with
-  huggingface-hub`), or says `held: another package's requirement caps it below the target`.
+  names the capping package (`held: conflicts with <package>`), or says `held: another package's
+  requirement caps it below the target` when it cannot.
+  On uv the row says more. It names the requirement the capping package declares when cooldown
+  can read it (`held: conflicts with docling-ibm-models 3.14.0, which requires
+  transformers<5.9.0,>=4.42.0 on sys_platform == "darwin"`). uv reads a workspace source's
+  requirement from the lock and a registry package's from the release's PyPI metadata, since a
+  modern `uv.lock` records only the resolved edge for those, so a cap two packages share is still
+  attributed. When one of the capping package's next releases lifts the cap, the row says which
+  and where it stands against the window (`; the cap lifts in docling-ibm-models 4.0.0 (published
+  2026-09-03, in cooldown until about 2026-09-17)`), so a hold that only waits on another
+  package's cooldown reads as such. A cap the candidate's own target creates — its release
+  requires a sibling under a range the locked sibling violates — names the sibling instead
+  (`held: conflicts with openai 3.1.2: litellm 1.91.5 requires openai>=2.20.0,<3.0.0`). When no
+  requirement can be read, the row names the sole package whose edge reaches the candidate
+  (`held: conflicts with huggingface-hub`).
   Wait for the capping package to mature, or move it; the candidate itself is not the thing to
   force.
 - `resolver_conflict` — the resolve **failed** with this candidate in it, and cooldown isolated
@@ -344,7 +350,7 @@ warning, and a corrective policy is then incomplete under `--strict`. Correction
 `rebound` row records the committed move. If a renamed multi-version or source-qualified lock
 entry moves but cannot be mapped safely to one declared requirement, it is `unaddressable` rather
 than being mislabeled as an ordinary rebound. A member declared in
-[`generated-members`]({{< relref "../configuration/selectors.md" >}}#toolcargo-generated-members)
+[`generated-members`]({{< ref "../configuration/selectors.md" >}}#toolcargo-generated-members)
 has its requirements rewritten to follow the run's moves, so its own edges moving is that follow
 rather than a rebind: their `rebound`/`unaddressable` observations are not rows (a correction or a
 held attempt on such an edge still is). The JSON summary counts edge activity apart from
@@ -352,14 +358,15 @@ version changes (`edgesCorrected`, `edgesRebound`, `edgesHeld`, and `edgesUnaddr
 says whether its binding outcome is present in the committed lock, while top-level `applied` says
 whether cooldown wrote a mutation. Either `held` or `unaddressable` fails a `--strict` run because
 the corrective policy is incomplete. The policy is cargo-specific, so its config placement is too:
-set `edge-policy` under `[tool.cargo]` in the nearest applicable `cooldown.toml`; nearer project
-config wins, then an explicit `--config`, and the CLI flag has highest precedence.
+set `edge-policy` under `[tool.cargo]` in the nearest applicable `cooldown.toml`. A nearer project
+config overrides a farther one, an explicit `--config` overrides both, and the CLI flag overrides
+all of them.
 
 ## Major versions
 
 A cross-major bump is usually breaking work you opt into, so `--major` is **off** by default for `upgrade`. With `--major` it applies to every eligible dependency; narrow it to a subset with `--package`:
 
-```bash
+```sh
 cooldown upgrade --major -p 'serde*'
 ```
 
@@ -367,8 +374,9 @@ When `upgrade` holds a cross-major update back, it explains the required action:
 
 - `needs --major` means re-run with `--major`.
 - `declared_bound_held` means pass `--rewrite` to cross and rewrite the manifest's explicit
-  `<`/`<=` bound. Bundler never rewrites the `Gemfile`, so there the row asks you to loosen the
-  requirement yourself, and `--rewrite` leaves the bound in place.
+  `<`/`<=` bound. Bundler and Hex never rewrite the manifest (`Gemfile`, `mix.exs`), so there the
+  row asks you to loosen the requirement yourself, and `--rewrite` leaves the bound in place. Only
+  cargo, uv and the npm family widen a bound.
 - `max_major_held` means raise the package's `max-major` in `cooldown.toml`; no CLI flag overrides
   this ceiling. When the row names another package, adopting the candidate would lift that package
   above its own ceiling.
@@ -442,15 +450,16 @@ because of the run itself, not because it was left stale.
 
 So before anything moves, a run over several projects of one tool records which of their locks are
 current, for the tools that can refresh a lock on their own (cargo and pnpm, the ones
-[`check --lock`]({{< relref "check.md" >}}#flags) refreshes). When a recorded lock is stale by its
+[`check --lock`]({{< ref "check.md" >}}#flags) refreshes). When a recorded lock is stale by its
 project's turn, the run refreshes it with that same command and reports a `stale_lock` warning
 naming the cause. It
 then runs a `fix` pass under the same `--transitive` mode before the upgrade itself, because a
 refresh resolves whatever is newest and the upgrade would otherwise accept that as its starting
 point; the refreshed lock ends gate-clean. A project whose lock goes stale only after its turn,
 because a later project rewrote a manifest it reads, is caught by a second probe once every project
-has run, and runs again the same way. Projects that keep staling each other are re-run at most once
-per recorded project; a lock still stale after that is an error that names the cause.
+has run, and runs again the same way. Projects that keep staling each other are re-run for up to one
+round per recorded project; a lock still stale after that is a `stale_lock` error that names the
+cause, or a warning under `--allow-stale-lock`.
 
 A lock that was already stale when the run began is not the run's doing: it keeps the ordinary
 `stale_lock` error (a warning and a skipped project under `--allow-stale-lock`). A `--dry-run`
@@ -469,7 +478,7 @@ mutates only a throwaway copy, so it never stales, probes, or refreshes a lock.
 | `--strict` | Exit `1` if the mutation cannot complete cleanly. |
 | `--fast` | Trade optimality for speed: Cargo skips the older-version fallback trials and drops every joint-resolve culprit at once. Every landed version still passes the same gates; fewer upgrades may land, and a `config` warning names the candidates that stayed held (see [Fast mode](#fast-mode)). `--no-fast` overrides a config `fast = true`. Config: `[global]`/`[upgrade] fast`. |
 | `--fail-on-new-duplicate` | Cargo and pnpm: refuse a resolve that gives *any* package a second resolved copy — the candidate whose landing added it is held with the copy and its requirer named and the lock restored — instead of committing it with a `duplicate_copy` warning. Config: `[global]`/`[upgrade] fail-on-new-duplicate`; `[tool.pnpm] single-copy` gates named packages on every run. On a tool without Cargo or pnpm's settlement guard the flag has no effect and the run says so. |
-| `--dry-run` | Resolve and print the plan; never mutate. |
+| `-n, --dry-run` | Resolve and print the plan; never mutate (env `COOLDOWN_DRY_RUN`). |
 
 `upgrade` always re-locks. Use `--dry-run` whenever you want to see the plan first; combine it with
 `--json` to feed the plan into other tooling. The JSON envelope sets its top-level `dryRun` field

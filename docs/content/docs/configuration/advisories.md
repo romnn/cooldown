@@ -1,5 +1,6 @@
 ---
 title: Advisories
+description: "The OSV advisory feed: flagging updates that fix a known advisory, and letting them clear a shorter security window."
 weight: 5
 ---
 
@@ -7,7 +8,7 @@ weight: 5
 
 A cooldown knows how *old* a version is and nothing about whether it is *security-relevant*. That
 blind spot cuts both ways: a candidate that fixes a published CVE waits out its window as a silent
-hold, and the pin a security bot's PR just gave you fails the very next [`check`]({{< relref
+hold, and the pin a security bot's PR just gave you fails the very next [`check`]({{< ref
 "../commands/check.md" >}}) for being two days old. The advisory feed supplies the one missing
 input — advisories from [OSV](https://osv.dev), matched against each dependency's own release
 list — so a security fix is at least *visible*, and optionally *fast-tracked*.
@@ -23,7 +24,7 @@ so that is a deliberate choice. With just `enabled = true` you get the safe mode
 ## `flag` — annotate, change nothing
 
 Under `flag` (the default `mode`), a candidate that fixes an advisory affecting the current pin is
-annotated in [`outdated`]({{< relref "../commands/outdated.md" >}}):
+annotated in [`outdated`]({{< ref "../commands/outdated.md" >}}):
 
 ```text
  Package  Current  Adoptable  Latest  Cooldown  Status
@@ -53,7 +54,7 @@ Under `shorten`, a version the feed explicitly lists as a qualifying advisory's 
 against the **security window** (`min-age` above) instead of the ordinary one:
 
 - **Candidate side** — the fix candidate matures after the security window, so [`upgrade`]({{<
-  relref "../commands/upgrade.md" >}}) adopts it earlier and `outdated` shows it adoptable sooner.
+  ref "../commands/upgrade.md" >}}) adopts it earlier and `outdated` shows it adoptable sooner.
   A newer candidate that merely falls outside the affected ranges is *annotated* but not
   fast-tracked: only the exact fix version is evidence the `check` gate can later re-certify from
   the locked release alone, so fast-tracking anything else would adopt a version the gate rolls
@@ -75,7 +76,7 @@ at or above the project *default* window earns a config warning, since it cannot
 default — a package or tool rule with a longer window can still be shortened, so the warning names
 the default rather than claiming the security window never applies.
 
-`severity` is the qualifying threshold — one of `low`, `moderate`, `high`, `critical`, compared
+`severity` is the qualifying threshold — one of `low`, `moderate` (or its alias `medium`), `high`, `critical`, compared
 against the advisory's normalized rating. An advisory *below* the threshold (or one whose source
 reports no usable rating, normalized to `unknown`) still annotates but never shortens.
 
@@ -93,12 +94,12 @@ scorer and stays `unknown`.
   direction, and only for rows that fix an advisory.
 - It never **shortens on stale data** — see the trust rules below.
 - It never **blocks a rollback**. A security bump younger than even the security window still
-  fails `check`, and [`fix`]({{< relref "../commands/fix.md" >}}) still rolls it back to the
+  fails `check`, and [`fix`]({{< ref "../commands/fix.md" >}}) still rolls it back to the
   newest matured version — which the same advisory may mark affected. That is the same
   "not a vulnerability gate" rule as above, so the verdict is unchanged; what the feed adds is
   that the rollback is no longer silent. The run warns, naming the advisory it re-enters
   (`advisory_rollback` in `--json`) and pointing at
-  [`baseline`]({{< relref "../commands/other.md" >}}) as the way to keep the fix and still pass
+  [`baseline`]({{< ref "../commands/other.md" >}}) as the way to keep the fix and still pass
   the gate.
 
 ## Failure and trust rules
@@ -122,7 +123,7 @@ The feed's failure semantics are deliberately the *inverse* of the registry's:
   *floor* because publish times are a tightening input; the advisory feed is a *loosening* input,
   so its trust rule points the other way.
 - **A `floor` still clamps the security window.** By default the worst a poisoned or lying feed
-  can do is drop a window to your [`floor`]({{< relref "precedence.md" >}}). To let the security
+  can do is drop a window to your [`floor`]({{< ref "precedence.md" >}}). To let the security
   window undercut a floor, declare `bypass-floor = true` **in the floor's own layer** — the same
   rule an `allow` exemption follows, so a repo config cannot use a CVE as a lever against an
   org-level floor. Each floor is decided separately: a bypass lifts only the floors its own layer
@@ -141,7 +142,7 @@ The feed's failure semantics are deliberately the *inverse* of the registry's:
 
 ## Precedence
 
-`[advisories]` participates in the normal [layer model]({{< relref "precedence.md" >}}), with
+`[advisories]` participates in the normal [layer model]({{< ref "precedence.md" >}}), with
 per-field combine rules chosen so that layering never loosens by accident:
 
 | Field | Rule |
@@ -263,7 +264,8 @@ CLI and environment equivalents:
 > One OSV round trip is made per project and ecosystem (a batched `querybatch`, then one document
 > fetch per unique advisory), cached for 24 hours alongside the registry cache — enabling the feed
 > does not add a per-dependency network cost. The batch is re-queried only to follow a pagination
-> token (which needs a package with more than 1000 advisories) or, during `upgrade`/`fix`, to
+> token (which needs a package with more than 1000 advisories, or a batch with more than 3000 in
+> total) or, during `upgrade`/`fix`, to
 > cover packages a re-lock newly introduced — never to re-ask about a package already queried, so
 > one run's evidence cannot shift under it mid-flight.
 

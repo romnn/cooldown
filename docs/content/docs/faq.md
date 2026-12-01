@@ -1,13 +1,14 @@
 ---
 title: FAQ
-weight: 9
+description: "Answers to common questions about windows, transitive dependencies, unknown ages, Renovate and Dependabot, and the npm latest tag."
+weight: 8
 ---
 
 # FAQ
 
 ## What is the default cooldown window?
 
-**7 days.** Nothing younger than a week is adoptable until you say otherwise. Raise it repo-wide with one line — `min-age = "14d"` — or opt a package, registry, or ecosystem in or out with a [selector]({{< relref "configuration/selectors.md" >}}).
+**7 days.** Nothing younger than a week is adoptable until you say otherwise. Raise it repo-wide with one line — `min-age = "14d"` — or opt a package, registry, or ecosystem in or out with a [selector]({{< ref "configuration/selectors.md" >}}).
 
 ## Does `cooldown` block me from installing packages?
 
@@ -15,13 +16,13 @@ No. It doesn't intercept your package manager or your installs. It reasons about
 
 ## Is this a malware scanner?
 
-No — it never inspects code. It is a *timing* control: it refuses to be the first to adopt a brand-new release, so the window in which a smash-and-grab attack is live and undetected passes before the code reaches you. Run it alongside `govulncheck`, `cargo audit`, and advisory feeds, which catch a different class of problem. See the [Security model]({{< relref "security.md" >}}).
+No — it never inspects code. It is a *timing* control: it refuses to be the first to adopt a brand-new release, so the window in which a smash-and-grab attack is live and undetected passes before the code reaches you. Run it alongside `govulncheck`, `cargo audit`, and advisory feeds, which catch a different class of problem. See the [Security model]({{< ref "security.md" >}}).
 
-That said, the timing control can consult the [OSV advisory feed]({{< relref "configuration/advisories.md" >}}): a candidate that fixes a published advisory is flagged instead of silently held, and can optionally clear a shorter security window. That makes the hold *visible and steerable* — it still doesn't gate on vulnerabilities.
+That said, the timing control can consult the [OSV advisory feed]({{< ref "configuration/advisories.md" >}}): a candidate that fixes a published advisory is flagged instead of silently held, and can optionally clear a shorter security window. That makes the hold *visible and steerable* — it still doesn't gate on vulnerabilities.
 
 ## Why did `check` fail on a transitive dependency I don't control?
 
-Because the resolved graph — not just what you declared — is the real risk surface, and a re-lock can pull a brand-new transitive in. You have options: [`fix`]({{< relref "commands/fix.md" >}}) rolls it back to a matured version, `check --transitive allow` keeps it visible but non-fatal, and `check --transitive hide` gates direct dependencies only. If the graph pins it and nothing lower satisfies its requirers, `cooldown` names the dependency forcing the fresh pin so you can address the cause.
+Because the resolved graph — not just what you declared — is the real risk surface, and a re-lock can pull a brand-new transitive in. You have options: [`fix`]({{< ref "commands/fix.md" >}}) rolls it back to a matured version, `check --transitive allow` keeps it visible but non-fatal, and `check --transitive hide` gates direct dependencies only. If the graph pins it and nothing lower satisfies its requirers, `cooldown` names the dependency forcing the fresh pin so you can address the cause.
 
 ## A dependency shows as `unknown-age`. What does that mean?
 
@@ -31,7 +32,7 @@ Because the resolved graph — not just what you declared — is the real risk s
 
 Those tools *propose* updates; `cooldown` gates on *age*. They're complementary: let Renovate open the PRs, and let `cooldown check` make sure none of them adopts something too fresh. `cooldown upgrade` also only ever moves to versions that have already matured, so the two compose cleanly.
 
-The one place they used to disagree is a security PR: Dependabot proposes a fix the moment it exists, and a plain age gate holds it like any other fresh version. The [advisory feed]({{< relref "configuration/advisories.md" >}}) resolves that — under its `shorten` mode a security fix clears a shorter window, and the pin a security PR just created stops failing the next `check`.
+The one place they used to disagree is a security PR: Dependabot proposes a fix the moment it exists, and a plain age gate holds it like any other fresh version. The [advisory feed]({{< ref "configuration/advisories.md" >}}) resolves that — under its `shorten` mode a security fix clears a shorter window, and the pin a security PR just created stops failing the next `check`.
 
 ## Does it need network access?
 
@@ -56,7 +57,9 @@ Set a package-specific ceiling:
 max-major = 5
 ```
 
-This permits matured 5.x releases and holds 6.x even under `upgrade --major`. Alternatively, write
+This permits matured 5.x releases and holds 6.x even under `upgrade --major`. The `tool.npm`
+qualifier limits the rule to npm projects; use `[package.typescript]` to cover pnpm, Yarn, Bun and
+Deno as well. Alternatively, write
 an explicit `<6` upper bound in `package.json`; that bound holds by default and can be crossed only
 when you deliberately pass `--rewrite`.
 
@@ -72,8 +75,8 @@ in the table) instead of proposing a version the ecosystem itself would not inst
 
 ## Why did `upgrade` also *downgrade* some packages?
 
-When advancing the graph would pull a too-fresh transitive in, `upgrade` reconciles it back down to a matured version so the resulting lock is gate-clean. A single `upgrade` run can therefore show both `upgraded` and `downgraded` rows — that's the whole-graph guarantee at work, not a mistake. See [`upgrade`]({{< relref "commands/upgrade.md" >}}).
+When advancing the graph would pull a too-fresh transitive in, `upgrade` reconciles it back down to a matured version so the resulting lock is gate-clean. A single `upgrade` run can therefore show both `upgraded` and `downgraded` rows — that's the whole-graph guarantee at work, not a mistake. See [`upgrade`]({{< ref "commands/upgrade.md" >}}).
 
 ## Is the Rust API stable?
 
-No. The CLI (and its `--json` output, whose schema [`cooldown schema`]({{< relref "commands/other.md" >}}) prints) is the supported interface. The crates exist for the project's own binaries and integration tests and carry no stability guarantees.
+No. The CLI (and its `--json` output, whose schema [`cooldown schema`]({{< ref "commands/other.md" >}}) prints) is the supported interface. The crates exist for the project's own binaries and integration tests and carry no stability guarantees.

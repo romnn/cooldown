@@ -1,12 +1,22 @@
 ---
 title: Supported ecosystems
-weight: 6
-bookCollapseSection: false
+description: "Every package manager cooldown supports, what it reads, which program it runs, and how several ecosystems run at once."
+weight: 4
 ---
 
 # Supported ecosystems
 
-`cooldown` auto-detects the package managers in a directory and drives each one with the same commands and config. Every package manager is its own `--tool`; one generic adapter is specialised per lockfile format, and adapters that mix registries route each dependency to its source. Common aliases (`python`, `rust`, `node`) are accepted wherever a `--tool` name is.
+`cooldown` auto-detects the package managers in a directory and drives each one with the same commands and config. Every package manager is its own `--tool`; one generic adapter is specialised per lockfile format, and adapters that mix registries route each dependency to its source. Aliases are accepted wherever a `--tool` name is, and each names exactly one tool:
+
+- `crates`, `rust`: `cargo`
+- `golang`: `go`
+- `pypi`, `python`: `uv`
+- `mamba`, `micromamba`: `conda`
+- `spm`, `swiftpm`: `swift`
+- `node`, `js`, `javascript`, `typescript`: `npm`
+- `bundle`, `ruby`, `gem`, `rubygems`: `bundler`
+- `mix`, `elixir`: `hex`
+- `mvn`: `maven`
 
 | Ecosystem | `--tool` | Registry | Reads |
 |---|---|---|---|
@@ -232,7 +242,7 @@ the other commands still read. A `--dry-run` copy recreates in-tree symbolic lin
 directory permissions, so a project relying on them reports the preview as an error and writes
 nothing, while the real run lands.
 
-For a Berry project run by Yarn 4.10 or later, [`sync`]({{< relref "../commands/other.md" >}}#yarn-berry)
+For a Berry project run by Yarn 4.10 or later, [`sync`]({{< ref "../commands/other.md" >}}#yarn-berry)
 writes the native age gate, `npmMinimalAgeGate` and `npmPreapprovedPackages`, into its
 `.yarnrc.yml`; a Yarn Classic project has no native age gate.
 
@@ -244,7 +254,7 @@ Corepack's auto-pin off (`COREPACK_ENABLE_AUTO_PIN=0`), so the check never write
 `packageManager` field into the root `package.json`.
 
 A cargo-hakari workspace-hack — a member whose `[dependencies]` are generated from the lock —
-should be declared in [`[tool.cargo] generated-members`]({{< relref "../configuration/selectors.md" >}}#toolcargo-generated-members);
+should be declared in [`[tool.cargo] generated-members`]({{< ref "../configuration/selectors.md" >}}#toolcargo-generated-members);
 its entries then follow every upgrade instead of being proposed (and reported `blocked`) as
 upgrades of their own. cooldown hints when an undeclared member carries the hakari marker.
 
@@ -273,7 +283,7 @@ dependency of a reached package the same way, and that one is cooldown's own rul
 cargo's: the edge is not followed whether or not a feature enables it, because which features are
 enabled is known only to the resolve. A crate reached only that way is therefore gated on its own
 lock — it reports a missing one rather than passing silently — or dropped with
-[`exclude-folders`]({{< relref "../configuration/excludes.md" >}}).
+[`exclude-folders`]({{< ref "../configuration/excludes.md" >}}).
 
 A known limit runs the other way: a path dependency reached as a non-member has its own
 `[dev-dependencies]` in nobody's lock either, and cooldown gates the crate through the project that
@@ -300,7 +310,7 @@ prevent. Generate and commit the lock (`cargo generate-lockfile`; `check --lock`
 --lock` do it in place), then run `cooldown fix` to mature the fresh resolve. `--allow-stale-lock`
 downgrades the failure to a warning and skips the project on `check`, `outdated`, `upgrade`, and
 `fix` (`baseline` still fails on it), so a clean summary then covers one project fewer;
-[`exclude-folders`]({{< relref "../configuration/excludes.md" >}}) drops a crate that is never
+[`exclude-folders`]({{< ref "../configuration/excludes.md" >}}) drops a crate that is never
 built.
 
 Cargo projects must currently use the workspace-root `Cargo.lock`.
@@ -327,8 +337,10 @@ Cooldown stores recovery authority beneath Git's common directory and verifies i
 and permissions so ordinary project content cannot claim permission to restore source files.
 The Git metadata directory and common directory must be owned by the current Unix user, so
 repositories exposed through another user's or root-owned bind mount fail closed.
-Read-only commands and isolated previews remain available elsewhere, but a source mutation fails
-closed until cooldown can prove a trusted external recovery namespace on that platform.
+Outside a Git worktree on Unix, read-only commands and isolated previews remain available, but a
+source mutation fails closed. On Windows, where cooldown cannot prove the recovery namespace is
+private to the current user, Cargo mutations run in place with trial and rollback instead and keep
+no recovery record, as the [Security model]({{< ref "../security.md#mutations-honor-the-selected-graph-gate" >}}) describes.
 
 ## How each is driven
 
@@ -361,8 +373,8 @@ reach, so a JSR outage during the check can let a lock that changed only there p
 cooldown runs each package manager as the program its name finds on `PATH`.
 `COOLDOWN_<BIN>` names a different program, with the binary's name in upper case and `-` spelled
 `_`: `COOLDOWN_CARGO`, `COOLDOWN_GO`, `COOLDOWN_UV`, `COOLDOWN_PNPM`.
-Bundler's `upgrade` and `fix` run `ruby` (`COOLDOWN_RUBY`) instead, which loads Bundler to lock
-each gem at exactly its planned version.
+Bundler's `upgrade`, `fix` and `check` run `ruby` (`COOLDOWN_RUBY`) instead, which loads Bundler;
+`upgrade` and `fix` use it to lock each gem at exactly its planned version.
 They need a Bundler `>= 2.7.2, < 5` and refuse while a mirror is configured for rubygems.org.
 cooldown plans only gems Bundler fetches from rubygems.org itself, so none from a private, Git or
 path source.
@@ -374,9 +386,15 @@ pin or bound; loosen the requirement yourself.
 `check` proves `Gemfile.lock` current with the comparison a frozen `bundle install` starts with,
 run in place under the Bundler release the lock's `BUNDLED WITH` names, so it installs and writes
 nothing. A lock that comparison refuses is stale, which `--allow-stale-lock` waives. The lock is
-`lock_unknown` when it has a `GIT`, `PATH` or `PLUGIN SOURCE` section, when that Bundler release is
-not installed or another one is configured, when the `Gemfile` names another lock, or when the lock
-does not fit this host's Ruby or platform.
+`lock_unknown` when:
+
+- it has a `GIT`, `PATH` or `PLUGIN SOURCE` section
+- it has no `BUNDLED WITH` release, or that release is outside `>= 2.4, < 5`
+- that Bundler release is not installed, or another one is configured
+- the `Gemfile` names another lock
+- the lock does not fit this host's Ruby or platform
+- the temporary directory lies inside the project
+
 Hex's `upgrade` and `fix` relock with `mix` in a scratch directory and publish only `mix.lock`,
 so `deps/` and `_build/` stay as they were until the next `mix deps.get`.
 They need Elixir `>= 1.15.6` and Hex `>= 2.5.2`, exercised with Elixir 1.20 and Hex 2.5 to 2.7,
@@ -489,7 +507,7 @@ after printing its output, instead of presenting that output as the cause.
 
 ## Registries and native cooldowns
 
-Some ecosystems already ship a native cooldown — uv's `exclude-newer`, pnpm's `minimumReleaseAge`, yarn's `npmMinimalAgeGate`, Cargo's `min-publish-age`. Where one exists, [`cooldown sync`]({{< relref "../commands/other.md" >}}) (or the global `--sync` flag) writes the resolved policy *down* into that native config, so `cooldown.toml` stays the single source of truth and the native tool sees the same window you set once.
+Some ecosystems already ship a native cooldown — uv's `exclude-newer`, pnpm's `minimumReleaseAge`, yarn's `npmMinimalAgeGate`, Cargo's `min-publish-age`. Where one exists, [`cooldown sync`]({{< ref "../commands/other.md" >}}) (or the global `--sync` flag) writes the resolved policy *down* into that native config, so `cooldown.toml` stays the single source of truth and the native tool sees the same window you set once.
 
 ### Cargo's own publish age
 
@@ -508,7 +526,7 @@ command run in the project:
 A `min-age` under `[package.metadata.cooldown]` or `[workspace.metadata.cooldown]` in `Cargo.toml`
 speaks for cooldown directly and wins over Cargo's age.
 Like every native window, it ranks below `cooldown.toml` and the command line; see
-[`--fail-on-stricter-native`]({{< relref "../commands/check.md" >}}) to fail when a policy overrides
+[`--fail-on-stricter-native`]({{< ref "../commands/check.md" >}}) to fail when a policy overrides
 a stricter one.
 An age set in a file brought in through Cargo's `include` is not seen.
 
@@ -526,7 +544,7 @@ In a polyglot repository every detected ecosystem runs in its own lane, and the 
 
 In a polyglot repository, restrict a run to one or more ecosystems with `--tool` (repeatable or comma-separated):
 
-```bash
+```sh
 cooldown outdated --tool cargo,go
 cooldown check --tool uv
 ```
@@ -534,8 +552,4 @@ cooldown check --tool uv
 `--cargo` is a shorthand for `--tool cargo` — the right default for a Rust workspace living inside a polyglot monorepo, since it skips detecting and enumerating everything else. When no `--tool` is given, every detected ecosystem is included.
 
 > [!NOTE]
-> To act on an ecosystem, its native tool must be installed and on your `PATH`. Ecosystems you don't use need nothing — detection simply skips them. See [Installation]({{< relref "../installation.md" >}}#requirements).
-
-## Adding an ecosystem
-
-Support for a new package manager is one new crate implementing the `Tool` / `PackageRegistry` ports, registered in one line — no change to the core evaluator, the render layer, the config schema, or any other adapter. The architecture is ports-and-adapters (hexagonal): a pure policy core that does no concrete I/O, with dependencies pointing inward.
+> To act on an ecosystem, its native tool must be installed and on your `PATH`. Ecosystems you don't use need nothing — detection simply skips them. See [Getting started]({{< ref "../getting-started.md#1-install-it" >}}).

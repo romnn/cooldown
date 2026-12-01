@@ -1,27 +1,25 @@
 ---
 title: Documentation
-bookToc: false
-bookFlatSection: false
+description: "Every guide to cooldown: getting started, configuration, the commands, the supported ecosystems, CI, run traces and the security model."
+toc: false
 ---
 
 # Documentation
 
-`cooldown` is a language-agnostic CLI that refuses to adopt any dependency version younger than a minimum release age. It auto-detects the package managers in a directory and exposes the same commands, flags, and config for all of them, computing the cooldown verdict in one core evaluator. This documentation takes you from installation to the full policy model.
+The [README](https://github.com/romnn/cooldown#readme) has the install, the main commands and the
+configuration keys. These pages go further:
 
-## Start here
-
-- **[Introduction]({{< relref "introduction.md" >}})** — the threat it addresses and how it thinks about a dependency graph.
-- **[Installation]({{< relref "installation.md" >}})** — install the `cooldown` binary.
-- **[Quick start]({{< relref "quick-start.md" >}})** — your first run and how to read the output.
-
-## Go deeper
-
-- **[Commands]({{< relref "commands/_index.md" >}})** — `outdated`, `upgrade`, `fix`, `check`, the smaller commands, and the CLI reference.
-- **[Configuration]({{< relref "configuration/_index.md" >}})** — the `cooldown.toml` policy surface, its authority-first precedence model, selectors, and exclusions.
-- **[Supported ecosystems]({{< relref "tools/_index.md" >}})** — every package manager and how each is resolved and applied.
-- **[Continuous integration]({{< relref "ci/_index.md" >}})** — wire the gate into GitHub Actions.
-- **[Security model]({{< relref "security.md" >}})** — the threat model, the risk surface, and the cache hardening.
-- **[FAQ]({{< relref "faq.md" >}})** — answers to common questions.
-
-> [!NOTE]
-> The **CLI is the supported interface.** The Rust crates exist for the project's own binaries and integration tests and carry no stability guarantees — do not depend on them.
+- **[Getting started]({{< ref "getting-started.md" >}})** - from installing `cooldown` to a passing
+  CI gate.
+- **[Configuration]({{< ref "configuration/_index.md" >}})** - the keys of `cooldown.toml`, scoping
+  them per ecosystem, registry or package, how layers combine, exclusions and the advisory feed.
+- **[Commands]({{< ref "commands/_index.md" >}})** - `outdated`, `upgrade`, `fix`, `check`, the
+  smaller commands and every global flag.
+- **[Supported ecosystems]({{< ref "tools/_index.md" >}})** - each package manager, what it reads and
+  which program `cooldown` runs for it.
+- **[Continuous integration]({{< ref "ci/_index.md" >}})** - the gate in GitHub Actions.
+- **[Run traces]({{< ref "traces.md" >}})** - the records `upgrade`, `fix` and `outdated` keep, and
+  how to read and prune them.
+- **[Security model]({{< ref "security.md" >}})** - what a cooldown defends against and what it
+  does not.
+- **[FAQ]({{< ref "faq.md" >}})** - short answers to common questions.

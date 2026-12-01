@@ -1,5 +1,6 @@
 ---
 title: Other commands
+description: "The smaller commands: baseline, explain, config, init, schema, sync and recover."
 weight: 5
 ---
 
@@ -11,17 +12,17 @@ Beyond the four workhorses, `cooldown` has a handful of smaller commands for ack
 
 Record currently-young dependencies as **acknowledged**, so `check` adopts them cleanly instead of failing:
 
-```bash
+```sh
 cooldown baseline
 ```
 
 Use it when a young dependency is one you have a reason to trust and you don't want to roll it back. A baseline is an explicit, reviewable record — it says "I have seen this specific version and accept it." Once a baselined version ages past its window (or is no longer present), it is dead weight; `--prune` drops those stale entries:
 
-```bash
+```sh
 cooldown baseline --prune
 ```
 
-`baseline` accepts the risk; [`fix`]({{< relref "fix.md" >}}) removes it. Reach for `fix` when you can roll back, and `baseline` when you can't or won't.
+`baseline` accepts the risk; [`fix`]({{< ref "fix.md" >}}) removes it. Reach for `fix` when you can roll back, and `baseline` when you can't or won't.
 
 ## `explain`
 
@@ -29,13 +30,14 @@ Show **why** a package is where it is: the decision — the same verdict `outdat
 with the reason behind a blocked one — and the window that decision was made under, every layer
 and rule that applied, in precedence order:
 
-```bash
+```sh
 cooldown explain <package>     # alias: cooldown why <package>
 ```
 
-{{< terminal name="explain" >}}
+{{< terminal "explain" >}}
 
-The header leads with the decision. One `verdict:` line per resolved version of the package
+The header names the window and the rule that decided it (`effective window: 0d (decided by …)`),
+then the `project:` and `registry:`, and then the decision. One `verdict:` line per resolved version of the package
 shows what `outdated` shows — the current and adoptable versions, the status (`blocked by …`,
 `held (declared bound <6)`, `in cooldown`), the newest release when it is neither the current
 nor the adoptable version (`latest 5.1.0,`), and the candidate's age against its window — and a
@@ -55,7 +57,7 @@ several fields (a caret in `dependencies` beside an exact pin in `devDependencie
 the tools whose adapter records per-member declarations (the npm family). `--json` carries these
 as `verdicts` (the `outdated` rows) and `declarations`.
 
-Each row of the table below is one layer/selector that was considered; the `Applied` column marks the ones that won, and the `Note` explains why. This is the tool for answering "why is this dependency exempt?" or "which `cooldown.toml` set this window?" — see [Precedence]({{< relref "../configuration/precedence.md" >}}) for the model it renders.
+Each row of the table below is one layer/selector that was considered; the `Applied` column marks the ones that won, and the `Note` explains why. This is the tool for answering "why is this dependency exempt?" or "which `cooldown.toml` set this window?" — see [Precedence]({{< ref "../configuration/precedence.md" >}}) for the model it renders.
 
 When workspace members that declare the package are excluded from the run (`exclude-folders`,
 `exclude-packages`, or a `-C` selection), the header lists them as `excluded members`, and
@@ -67,17 +69,17 @@ importer cannot hold an update in an included one.
 
 Print the **fully-resolved** configuration, with the origin of each value:
 
-```bash
+```sh
 cooldown config
 ```
 
-{{< terminal name="config" >}}
+{{< terminal "config" >}}
 
 Where `explain` answers "why this one package," `config` answers "what is the effective policy here, and which layers produced it." It is the first thing to run when a repo's behavior surprises you.
 
-Each project also reports its resolved [`[advisories]`]({{< relref "../configuration/advisories.md" >}}) policy and the advisory-database ecosystem covering its tool — the place to look when an enabled feed annotates nothing. Mixed-registry tools such as conda, pixi, and Deno currently have no single project-wide ecosystem mapping, even though individual PyPI or npm packages in their locks may be covered by OSV.
+Each project also reports its resolved [`[advisories]`]({{< ref "../configuration/advisories.md" >}}) policy and the advisory-database ecosystem covering its tool — the place to look when an enabled feed annotates nothing. Mixed-registry tools such as conda, pixi, and Deno currently have no single project-wide ecosystem mapping, even though individual PyPI or npm packages in their locks may be covered by OSV.
 
-A cargo project also reports its [`generated-members`]({{< relref "../configuration/selectors.md" >}}#toolcargo-generated-members) declaration — the workspace-hack members whose declarations follow the lock rather than drive candidates — and the config file that declared it (`--json`: `generatedMembers`), or that nothing declares the key, so an audit can see whether the run's scope was narrowed and by which file.
+A cargo project also reports its [`generated-members`]({{< ref "../configuration/selectors.md" >}}#toolcargo-generated-members) declaration — the workspace-hack members whose declarations follow the lock rather than drive candidates — and the config file that declared it (`--json`: `generatedMembers`), or that nothing declares the key, so an audit can see whether the run's scope was narrowed and by which file.
 
 Each layer is named by an origin token: `default`, `global`, `native`, `env`, `cli`, `repo:<path>` for a `cooldown.toml` in the cascade, or `config:<path>` for the `--config` file. The same tokens appear in `explain`'s trace and in every report's window `clampedBy` and `source`; a `source` or `decidedBy` appends `:<selector>` when a rule decided the window, as in `repo:cooldown.toml:package=left-pad`. A file inside the repository is named by its `/`-separated path relative to the repository root, such as `repo:apps/web/cooldown.toml`, so the output reads the same on every machine and platform. A file outside the repository, such as a `--config` file elsewhere, has no such path and keeps its absolute one, which is specific to the machine; the global config is always `global`.
 
@@ -85,7 +87,7 @@ Each layer is named by an origin token: `default`, `global`, `native`, `env`, `c
 
 Scaffold a documented starter `cooldown.toml`:
 
-```bash
+```sh
 cooldown init
 ```
 
@@ -95,7 +97,7 @@ It writes a commented file you can trim to taste, and **refuses to clobber** an 
 
 Print the machine-readable JSON schema for `--json` output:
 
-```bash
+```sh
 cooldown schema
 ```
 
@@ -105,11 +107,11 @@ Use it to validate or generate types for anything that consumes `cooldown --json
 
 Write the resolved policy **down into native configs** — for example uv's `exclude-newer` — so `cooldown.toml` stays the single source of truth and native tooling sees the same window:
 
-```bash
+```sh
 cooldown sync
 ```
 
-The same behavior is available as a global `--sync` flag on any command, which syncs before the command runs (a no-op under `--dry-run`). See [Supported ecosystems]({{< relref "../tools/_index.md" >}}) for which tools have a native cooldown that `sync` can write to.
+The same behavior is available as a global `--sync` flag, which syncs before `outdated`, `upgrade`, `fix` and `check` run (a no-op under `--dry-run`). See [Supported ecosystems]({{< ref "../tools/_index.md" >}}) for which tools have a native cooldown that `sync` can write to.
 
 The default window `sync` writes is the one a package no rule names gets: the bare `min-age`, or a package rule that matches every name, such as `[package."*"]`, when it sets one. When that window is an exemption (`latest`, `min-age = "0d"` or `allow` on such a package rule), `sync` writes the bare `min-age` instead, since the native window still applies to every package whose native exemption is withheld.
 
@@ -300,9 +302,9 @@ cooldown's own commands still pin the policy for such a project on the command l
 
 ### Cargo
 
-For Cargo 1.100 or newer, `sync` writes the default window as crates.io's publish age into the
-repository root's Cargo configuration, so a plain `cargo update` skips releases younger than the
-window too:
+`sync` writes the default window as crates.io's publish age into the repository root's Cargo
+configuration. Cargo reads that key from 1.100 on, so a plain `cargo update` there skips releases
+younger than the window too:
 
 ```toml
 # .cargo/config.toml, as written by `cooldown sync`
@@ -328,7 +330,7 @@ Cargo has one age per registry and nothing more, so `sync` cannot write everythi
 cooldown enforces the window itself and never lets Cargo apply its age inside cooldown's own runs:
 a cutoff Cargo applied mid-upgrade could refuse a version that cooldown still needs on the way to
 its target.
-See [Cargo's own publish age]({{< relref "../tools/_index.md" >}}#cargos-own-publish-age) for how
+See [Cargo's own publish age]({{< ref "../tools/_index.md" >}}#cargos-own-publish-age) for how
 cooldown reads it.
 
 ## `recover`
@@ -336,12 +338,14 @@ cooldown reads it.
 Settle Cargo project state left by an interrupted cooldown mutation, then stop without resolving
 dependencies or applying another change:
 
-```bash
+```sh
 cooldown recover
 ```
 
 Recovery currently supports Cargo only. Selecting another ecosystem with `--tool` is rejected
-instead of reporting an empty successful run.
+instead of reporting an empty successful run. Policy, registry, sync, stale-lock and dry-run
+options are rejected too, with exit code `2`; the [CLI reference]({{< ref "cli-reference.md" >}})
+lists the flags `recover` takes.
 
 Read-only commands fail closed when they find a pending transaction; they never repair it as a
 side effect. Recovery validates every recorded manifest and lock state before changing anything.
@@ -353,7 +357,7 @@ their project-local coordination files, so recoverable Cargo source mutations cu
 Git worktree.
 It discovers Cargo's public marker and orphaned private state/publication artifacts without loading
 policy, manifests, baselines, or registries, so malformed normal-run inputs cannot prevent
-recovery. Setup failures also use the schema-v4 recovery envelope under `--json`.
+recovery. Setup failures also use the recovery envelope under `--json`.
 
 Repository recovery also inspects trusted authority records and their interrupted private
 publication names. This finds transactions that stopped after authority became durable but before
@@ -366,3 +370,16 @@ bulk dependency, build, and cache directories: `.cache`, `.venv`, `node_modules`
 `cooldown recover -C path/to/project --cargo`. An explicit scope scans only that directory's
 subtree and relevant ancestors, so unreadable or malformed repository siblings cannot block the
 selected project.
+
+## `prune`
+
+Remove inactive run traces and disposable HTTP cache entries older than `--older-than` (default
+`30d`):
+
+```sh
+cooldown prune --older-than 7d
+```
+
+Traces of runs still in progress are kept, and so is the store of publication times.
+`--dry-run` lists what would go. See [Pruning]({{< ref "../traces.md#pruning" >}}) for what it
+covers.

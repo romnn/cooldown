@@ -1,7 +1,10 @@
 ---
 title: Run traces
-description: Inspect dependency decisions and resolver timings from their original evidence.
+weight: 6
+description: "Inspect dependency decisions and resolver timings from their original evidence."
 ---
+
+# Run traces
 
 Cooldown records a diagnostic trace for `upgrade`, `fix`, and `outdated` by default. The trace includes the
 invocation, host, evaluation clock, effective policy, native tool versions, input files and native
@@ -38,8 +41,10 @@ Without an override, an absolute `XDG_CONFIG_HOME` takes precedence. Otherwise t
 | macOS | `~/Library/Application Support/cooldown/traces/` |
 | Windows | `%APPDATA%\cooldown\traces\` |
 
-Names contain the actual UTC start time, repository directory name, and an atomically allocated
-random suffix: `upgrade-<time>-<repository>-<suffix>.jsonl.zst` (or `fix-` / `outdated-`). Concurrent commands use separate files.
+Names contain the actual UTC start time, the name of the selected directory (the working directory,
+or the one `-C` names), and an atomically allocated random suffix:
+`upgrade-<time>-<directory>-<suffix>.jsonl.zst` (or `fix-` / `outdated-`). The directory name is
+cut to 64 characters, and every character other than ASCII letters, digits, `-` and `_` becomes `_`. Concurrent commands use separate files.
 Nothing uploads automatically. Inspect a trace before sharing it: native configuration, registry
 URLs, environment settings, local paths, and command output can contain credentials or private data.
 An evidence snapshot lists the environment variables an adapter reads as native configuration,
@@ -57,7 +62,7 @@ A trace is a zstd-compressed stream of JSON Lines. Decompress it with the `zstd`
 which needs no extra options:
 
 ```sh
-zstd -dc upgrade-<time>-<repository>-<suffix>.jsonl.zst | jq -c 'select(.event.kind == "evaluation")'
+zstd -dc upgrade-<time>-<directory>-<suffix>.jsonl.zst | jq -c 'select(.event.kind == "evaluation")'
 ```
 
 Traces written by cooldown versions before compression are plain `.jsonl` files and read as they
@@ -65,7 +70,7 @@ are.
 
 Each line is an independent JSON record with `producer: "cooldown"`, `schemaVersion`, `runId`, `sequence`, actual UTC
 `timestamp`, monotonic `elapsedUs`, `event`, and its enclosing `spans`. The event types are tagged
-by `kind` and defined in `cooldown-core/src/trace.rs`. Diagnostic log fields supplement these
+by `kind` and defined in `crates/cooldown-core/src/trace.rs`. Diagnostic log fields supplement these
 events. Operation records and span references carry stable IDs and parent IDs; command start/end
 pairs also have their own operation ID and duration.
 
@@ -115,13 +120,13 @@ mutation inputs also preserve evidence read while resolving staged projects.
 ## Compact and full traces
 
 A long run judges the same packages many times, so most of a complete record is repetition. By
-default, cooldown records a compact trace (schema version 5) with the same decisions and evidence:
+default, cooldown records a compact trace with the same decisions and evidence:
 
 - Each distinct release list is recorded once as a `release_set` event, with its `sha256` and
   `releases`. An `evaluation` names its list in `releaseSet` instead of carrying `releases`.
 - Each distinct member list is recorded once as a `member_set` event, with its `sha256` and
   `members`. An `evaluation`'s `dependency` names its list in `memberSet` instead of carrying
-  `members`; schema version 4 traces carry `members` inline.
+  `members`; traces before schema version 5 carry `members` inline.
 - An identical `policy_resolved` event, the same query resolved to the same result at the same
   evaluation time, is recorded once, with the timestamp and spans of its first occurrence.
 - Every `evaluation` lists the releases its candidate filters rejected, with the reason, in

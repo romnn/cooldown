@@ -46,15 +46,13 @@ ast-grep = "latest"
 typos = "latest"
 actionlint = "latest"
 "github:romnn/bumpversion" = { version = "latest", matching = "bumpversion", minimum_release_age = "0" }
-"aqua:charmbracelet/freeze" = "latest"
+"github:romnn/ghost-shot" = { version = "latest", minimum_release_age = "0" }
 
-# Documentation site (docs/, Hugo + hugo-book theme). go (above) is shared with the
-# integration tests; the theme is a Hugo module, so `hugo` shells out to `go` at build
-# time. The theme compiles SCSS, which needs the *extended* Hugo build (the default aqua
-# package is non-extended), so pull extended via asdf. terminal-to-html renders the ANSI
-# terminal snippets to HTML (scripts/terminals.sh).
-"asdf:NeoHsu/asdf-hugo" = "extended-0.163.3"
-"github:buildkite/terminal-to-html" = "latest"
+# Documentation site (docs/, Hugo with the recto theme). go (above) is shared with the
+# integration tests; the theme is a Hugo module, so `hugo` shells out to `go` at build time.
+# illumine highlights the built pages' code blocks, and proxies `hugo server` to preview them.
+hugo = "latest"
+"github:romnn/illumine" = { version = "latest", minimum_release_age = "0" }
 
 # Cargo plugins
 "github:rust-cross/cargo-zigbuild" = "latest"

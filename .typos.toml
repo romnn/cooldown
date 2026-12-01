@@ -1,9 +1,9 @@
 [files]
 ignore-files = true
 extend-exclude = [
-  # Generated docs assets: chroma syntax CSS (`hugo gen chromastyles`) and the
-  # terminal snippets rendered from real `cooldown` output (scripts/terminals.sh).
-  "docs/assets/**/*",
+  # The documentation site's terminal captures: real `cooldown` output
+  # (scripts/terminals.sh), not prose.
+  "docs/assets/terminals/",
 ]
 
 [default]

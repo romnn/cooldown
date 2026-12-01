@@ -1,6 +1,7 @@
 ---
 title: Security model
-weight: 8
+description: "What cooldown defends against and what it does not, the resolved graph as the risk surface, cache hardening and audited escape hatches."
+weight: 7
 ---
 
 # Security model
@@ -11,11 +12,11 @@ weight: 8
 
 The target is the **smash-and-grab window**: a malicious version is published to a registry and is detected and yanked within hours to a few days. A cooldown delays *adoption* until that window has passed, so the community's tooling and reports run before the code reaches your builds.
 
-It is **not a malware scanner** — it never inspects code — and it does not replace the tools that do a different job. It pairs with `govulncheck`, `cargo audit`, and advisory feeds, which catch known vulnerabilities and published advisories rather than not-yet-known malicious releases. The optional [advisory feed]({{< relref "configuration/advisories.md" >}}) closes the seam between the two: it flags (or fast-tracks) versions that fix a published advisory, but it never turns `check` into a vulnerability gate — a vulnerable pin is those tools' finding, not a cooldown violation.
+It is **not a malware scanner** — it never inspects code — and it does not replace the tools that do a different job. It pairs with `govulncheck`, `cargo audit`, and advisory feeds, which catch known vulnerabilities and published advisories rather than not-yet-known malicious releases. The optional [advisory feed]({{< ref "configuration/advisories.md" >}}) closes the seam between the two: it flags (or fast-tracks) versions that fix a published advisory, but it never turns `check` into a vulnerability gate — a vulnerable pin is those tools' finding, not a cooldown violation.
 
 ## The risk surface is the resolved graph
 
-What you declare is not what you ship — the resolved lockfile is. A single `^1.4` pulls in transitive dependencies, and a re-lock can silently advance any of them to a brand-new version. So [`check`]({{< relref "commands/check.md" >}}) evaluates **direct and transitive** dependencies by default, and a [`floor`]({{< relref "configuration/precedence.md" >}}) applies to transitives too.
+What you declare is not what you ship — the resolved lockfile is. A single `^1.4` pulls in transitive dependencies, and a re-lock can silently advance any of them to a brand-new version. So [`check`]({{< ref "commands/check.md" >}}) evaluates **direct and transitive** dependencies by default, and a [`floor`]({{< ref "configuration/precedence.md" >}}) applies to transitives too.
 
 For a too-fresh transitive you genuinely can't act on — one the graph pins, or one you'd rather not block CI on — the gate can be relaxed, but only deliberately:
 
@@ -32,11 +33,11 @@ anything becomes visible in the source. The complete accepted manifest-and-lock 
 under one project-visible recovery record whose exact digest is anchored in cooldown's
 owner-private coordination namespace beneath Git's common directory on Unix. Recovery revalidates
 the complete expected project state and the exact marker and authority identities immediately
-before consuming that evidence. A Cargo source mutation that reaches this path without anchored
-authority — outside a Git worktree — fails closed, because untrusted bytes cannot authorize
+before consuming that evidence. On Unix, a Cargo source mutation that reaches this path without
+anchored authority — outside a Git worktree — fails closed, because untrusted bytes cannot authorize
 restoration.
 
-Other ecosystems currently run resolver trials in place under the project lease. Cooldown records the files each trial may change, rolls a rejected trial back only when those files still match the observed resolver output, and stops if independent drift makes restoration unsafe. These ecosystems do not yet use Cargo's persistent whole-project recovery record.
+Yarn (Berry and Classic), Hex, Maven, Gradle and pixi resolve in a scratch copy of the project and write back only the lock, or the POMs for Maven. The other ecosystems currently run resolver trials in place under the project lease. Cooldown records the files each trial may change, rolls a rejected trial back only when those files still match the observed resolver output, and stops if independent drift makes restoration unsafe. These ecosystems do not yet use Cargo's persistent whole-project recovery record.
 
 Cargo selects that same in-place path on platforms where cooldown cannot prove the coordination
 namespace is private to the current user — Unix ownership bits today, so Windows always. Those runs
@@ -60,15 +61,15 @@ This closes the obvious bypass — an attacker backdating a release so it appear
 
 Two flags control how the cache is used at the boundary: `--offline` turns every cache miss into `unknown-age` (never a false "ok"), and `--fresh` ignores the cache entirely and re-fetches — the right choice for a CI gate that must not pass on stale data.
 
-The [advisory feed]({{< relref "configuration/advisories.md" >}}) inverts the rule, because it is a *loosening* input where publish times are a tightening one: stale cached advisory data may still annotate a row, but it never shortens a window — the shorten mode degrades to annotate-only, with a warning. An unreachable feed likewise fails open (the ordinary, stricter window stands) where a registry outage fails closed.
+The [advisory feed]({{< ref "configuration/advisories.md" >}}) inverts the rule, because it is a *loosening* input where publish times are a tightening one: stale cached advisory data may still annotate a row, but it never shortens a window — the shorten mode degrades to annotate-only, with a warning. An unreachable feed likewise fails open (the ordinary, stricter window stands) where a registry outage fails closed.
 
 ## Escape hatches are explicit and audited
 
 Loosening the policy is always deliberate and always visible:
 
-- Exemptions (`--latest`, `--allow`, config `allow`) are audited — every one shows up in [`cooldown explain`]({{< relref "commands/other.md" >}}).
-- A [`floor`]({{< relref "configuration/precedence.md" >}}) bounds config-level loosening: it is max-clamped across layers, so a more specific block can't quietly weaken it, and an `allow` can only bypass it when co-declared with it (or via an audited CLI flag).
-- The [advisory security window]({{< relref "configuration/advisories.md" >}}) is bounded the same way: a `floor` clamps it unless `bypass-floor` is declared in the floor's own layer, so the worst a poisoned feed can do is drop a window to the floor.
+- Exemptions (`--latest`, `--allow`, config `allow`) are audited — every one shows up in [`cooldown explain`]({{< ref "commands/other.md" >}}).
+- A [`floor`]({{< ref "configuration/precedence.md" >}}) bounds config-level loosening: it is max-clamped across layers, so a more specific block can't quietly weaken it, and an `allow` can only bypass it when co-declared with it, or through the audited `--allow` flag or `COOLDOWN_ALLOW` variable. `--latest` does not bypass a floor.
+- The [advisory security window]({{< ref "configuration/advisories.md" >}}) is bounded the same way: a `floor` clamps it unless `bypass-floor` is declared in the floor's own layer, so the worst a poisoned feed can do is drop a window to the floor.
 
 There is no silent path to "adopt anything" — every one leaves a trail.
 

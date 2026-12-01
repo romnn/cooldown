@@ -27,6 +27,10 @@ Everyday loop:
 
 Format before committing; `task check` / `task test` are the tight inner loop.
 
+`task docs` previews the documentation site in `docs/` (Hugo with the recto theme), and
+`task docs:build` builds it as the pages workflow does. `task docs:terminals` recaptures the
+site's terminal sessions after a change to cooldown's output.
+
 ### Feature combinations (`:fc`)
 
 The `:fc` variants rerun the same command across **every valid combination of

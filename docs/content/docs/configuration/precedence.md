@@ -1,11 +1,12 @@
 ---
 title: Precedence
+description: "How cooldown picks a value when several layers and selectors set it, and how to see the derivation."
 weight: 2
 ---
 
 # Precedence
 
-When more than one rule could set a value, `cooldown` resolves it with an **authority-first** model along two orthogonal axes: which *layer* a value comes from, and which *selector* it targets. This is the model [`cooldown explain`]({{< relref "../commands/other.md" >}}) renders, field by field.
+When more than one rule could set a value, `cooldown` resolves it with an **authority-first** model along two orthogonal axes: which *layer* a value comes from, and which *selector* it targets. This is the model [`cooldown explain`]({{< ref "../commands/other.md" >}}) renders, field by field.
 
 ## The two axes
 
@@ -25,7 +26,7 @@ When more than one rule could set a value, `cooldown` resolves it with an **auth
 tool-qualified package  >  package  >  registry  >  project  >  tool  >  default
 ```
 
-So a `[package."serde_*"]` block beats a `[tool.cargo]` block beats the bare top-level default — but only *within the same layer*. Across layers, authority comes first: a `[tool.cargo]` value set by a CLI flag still beats a `[package."…"]` value set in a file, because the flag is a higher layer.
+So a `[package."serde_*"]` block beats a `[tool.cargo]` block beats the bare top-level default — but only *within the same layer*. Across layers, authority comes first: a bare `--min-age` on the command line still beats a `[package."…"]` value set in a file, because the flag is a higher layer.
 
 **Patterns** — most to least narrowly spelled. When two matching rules in one layer have equally specific selectors — two `[package."…"]` rules, or two `[project."…"]` rules — their patterns decide:
 
@@ -51,7 +52,7 @@ min-age = "30d"
 
 `@corp/ui` waits 30 days, and every other `@corp/` package is exempt.
 
-The prefix rule favors a namespace over a suffix: for `@corp/ui-plugin`, `[package."@corp/ui*"]` beats `[package."*-plugin"]`, because its literal prefix is longer. That is a precedence rule, not a claim that one glob contains the other — neither does here. Where two overlapping globs set conflicting values, give the packages in the overlap a literal rule, and use [`explain`]({{< relref "../commands/other.md" >}}) to see which rule wins.
+The prefix rule favors a namespace over a suffix: for `@corp/ui-plugin`, `[package."@corp/ui*"]` beats `[package."*-plugin"]`, because its literal prefix is longer. That is a precedence rule, not a claim that one glob contains the other — neither does here. Where two overlapping globs set conflicting values, give the packages in the overlap a literal rule, and use [`explain`]({{< ref "../commands/other.md" >}}) to see which rule wins.
 
 Project patterns rank the same way: for the project at `apps/web`, `[project."apps/web"]` beats `[project."apps/*"]`, and below it `[project."apps/web/*"]` beats `[project."apps/*"]`.
 
@@ -88,17 +89,17 @@ security floor.
 
 ## How `allow` interacts with `floor`
 
-An exemption (`allow`) can zero a window, but a `floor` is a hard minimum. The two are reconciled deliberately: an `allow` can bypass a `floor` **only when it is co-declared with it** — that is, the same config that sets the floor also grants the exemption — or via an audited `--latest` / `--allow` on the command line.
+An exemption (`allow`) can zero a window, but a `floor` is a hard minimum. The two are reconciled deliberately: an `allow` can bypass a `floor` **only when it is co-declared with it** — that is, the same config that sets the floor also grants the exemption — or through the audited `--allow` flag or `COOLDOWN_ALLOW` variable. `--latest` does not bypass a floor.
 
-The effect: you can't accidentally exempt your way under a floor that a *different, higher* layer set. Bypassing a floor is always a deliberate, co-located, auditable decision. [`explain`]({{< relref "../commands/other.md" >}}) shows the residual floor on an exempted package so the interaction is never hidden:
+The effect: you can't accidentally exempt your way under a floor that a *different, higher* layer set. Bypassing a floor is always a deliberate, co-located, auditable decision. [`explain`]({{< ref "../commands/other.md" >}}) shows the residual floor on an exempted package so the interaction is never hidden:
 
-{{< terminal name="explain" >}}
+{{< terminal "explain" >}}
 
 ## Seeing the derivation
 
 Two commands make the model concrete:
 
-- [`cooldown config`]({{< relref "../commands/other.md" >}}) prints the fully-resolved policy with the origin of each value — the effective window and which layers produced it.
-- [`cooldown explain <pkg>`]({{< relref "../commands/other.md" >}}) prints the layer-by-layer, selector-by-selector derivation for one package, marking which rules were considered and which won.
+- [`cooldown config`]({{< ref "../commands/other.md" >}}) prints the fully-resolved policy with the origin of each value — the effective window and which layers produced it.
+- [`cooldown explain <pkg>`]({{< ref "../commands/other.md" >}}) prints the layer-by-layer, selector-by-selector derivation for one package, marking which rules were considered and which won.
 
 Reach for `explain` whenever you need to answer "why does *this* package have *that* window" — it is the authoritative account, not an approximation.

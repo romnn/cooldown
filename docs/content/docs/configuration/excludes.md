@@ -1,11 +1,12 @@
 ---
 title: Exclusions
+description: "Leaving folders and packages out of a run, scanning dot-directories, and clearing or replacing inherited lists."
 weight: 4
 ---
 
 # Exclusions
 
-Two independent knobs trim what a run looks at: `exclude-folders` (prune directories from detection) and `exclude-packages` (drop packages from reports). A third, [`include-hidden`](#include-hidden), widens detection to named dot-directories, which it otherwise skips. Both live under the flag-default sections — `[global]`, a `[<command>]` override, or `[tool.<name>]` for one ecosystem — and a plain array **adds** to what the other sections and config files contribute (a prune set, so order is irrelevant; see [Clearing or replacing an inherited list](#clearing-or-replacing-an-inherited-list) for the other merge modes). They belong in the repo-root `cooldown.toml`, the global config, or a `--config` file: a nested `cooldown.toml` sets policy only, and an exclude list there is a config error.
+Two independent knobs trim what a run looks at: `exclude-folders` (prune directories from detection) and `exclude-packages` (drop packages from reports). A third, [`include-hidden`](#include-hidden), widens detection to named dot-directories, which it otherwise skips. Both live under the flag-default sections — `[global]`, a `[<command>]` override, or `[tool.<name>]` for one ecosystem — and a plain array **adds** to what the other sections and config files contribute (a prune set, so order is irrelevant; see [Clearing or replacing an inherited list](#clearing-or-replacing-an-inherited-list) for the other merge modes). They belong in the repo-root `cooldown.toml`, the global config, or a `--config` file, and an exclude list in a nested `cooldown.toml` is a config error. A nested file still sets policy and the per-tool keys `[tool.cargo] edge-policy`, `[tool.cargo] generated-members` and `[tool.pnpm] single-copy`, but its `[global]` and `[<command>]` sections are ignored.
 
 Every pattern is compiled when the config is loaded, so a bad glob is a **config error** (exit `2`), not a surprise mid-scan.
 
@@ -50,7 +51,7 @@ It uses the **same `.gitignore` semantics** the scan already honors, so there is
 
 ## `exclude-packages`
 
-Drops a workspace member from reports when its **package name** matches a glob — the same glob flavor as the `[package."…"]` [selector]({{< relref "selectors.md" >}}). `*` is always a wildcard (no registry permits `*` in a package name, so nothing needs escaping) and crosses `/`, so `@scope/*` covers a whole npm scope and `serde_*` a crate family.
+Drops a workspace member from reports when its **package name** matches a glob. It matches member names, not dependency names: a dependency drops out only when every member that declares it is excluded. The globs use the same flavor as the `[package."…"]` [selector]({{< ref "selectors.md" >}}). `*` is always a wildcard (no registry permits `*` in a package name, so nothing needs escaping) and crosses `/`, so `@scope/*` covers a whole npm scope and `serde_*` a crate family.
 
 Because names differ per ecosystem (`my-pkg` vs `@scope/my-pkg`), reach for `[tool.<name>].exclude-packages` when a pattern is ecosystem-specific; a `[global]` entry applies to every tool.
 
@@ -112,7 +113,7 @@ A selection the run cannot honor is a usage error (exit `2`) rather than an empt
 
 All three lists have a CLI form — `--exclude-folders <glob>`, `--exclude-packages <glob>`, and `--include-hidden <glob>` (repeatable) — that **replaces** the `[global]` / `[<command>]` config lists for that run (per-tool `[tool.*]` excludes still apply). CLI globs are validated the same way, so a malformed pattern is a config error, and so is a `--exclude-folders` glob that names the `-C` directory:
 
-```bash
+```sh
 cooldown outdated --exclude-folders 'e2e' --exclude-folders '/vendor'
 cooldown check --include-hidden '.github'
 ```

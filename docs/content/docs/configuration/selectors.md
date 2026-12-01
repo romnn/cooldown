@@ -1,5 +1,6 @@
 ---
 title: Selectors
+description: "Scoping a window to one ecosystem, registry or package, and the per-tool keys such as single-copy and generated-members."
 weight: 3
 ---
 
@@ -12,7 +13,7 @@ to*. From least to most specific:
 default  <  tool  <  project  <  registry  <  package  <  tool-qualified package
 ```
 
-Within a layer, the most specific selector that matches wins. Between two matching rules of the same level, such as two package rules, the more narrowly spelled pattern wins: a literal beats a glob, and a longer literal prefix beats a shorter one — see [Precedence]({{< relref "precedence.md" >}}).
+Within a layer, the most specific selector that matches wins. Between two matching rules of the same level, such as two package rules, the more narrowly spelled pattern wins: a literal beats a glob, and a longer literal prefix beats a shorter one — see [Precedence]({{< ref "precedence.md" >}}).
 
 ## Top level — the default
 
@@ -24,7 +25,7 @@ min-age = "14d"
 
 ## `[tool.<name>]` — per ecosystem
 
-Scope policy to one package manager. Every supported tool is its own name — `cargo`, `go`, `uv`, `pip`, `poetry`, `conda`, `pixi`, `npm`, `pnpm`, `yarn`, `bun`, `deno`, `bundler`, `hex`, `maven`, `gradle`, `swift` — and common aliases (like `python`, `rust`, `node`) are accepted:
+Scope policy to one package manager. Every supported tool is its own name — `cargo`, `go`, `uv`, `pip`, `poetry`, `conda`, `pixi`, `npm`, `pnpm`, `yarn`, `bun`, `deno`, `bundler`, `hex`, `maven`, `gradle`, `swift` — and the [aliases]({{< ref "../tools/_index.md" >}}) are accepted. Each alias names exactly one tool, so `[tool.python]` covers uv only and `[tool.node]` npm only:
 
 ```toml
 [tool.uv]
@@ -43,7 +44,7 @@ single-copy = ["solid-js", "react", "typescript"]
 A second copy a dependent's own requirement pulls into the graph is ordinarily committed and
 reported as a `duplicate_copy` warning. For a listed name the settlement is refused instead: the
 lock is restored and the candidate whose landing added the copy is held with the copy and its
-requirer named (see [upgrade]({{< relref "../commands/upgrade.md" >}}#whole-workspace-landings-pnpm)).
+requirer named (see [upgrade]({{< ref "../commands/upgrade.md" >}}#whole-workspace-landings-pnpm)).
 The gate judges what a resolve *adds*, counted as distinct resolved versions: a listed name the
 graph held at one copy (or not at all) before the run and at several after it, or one already
 split that gains another — whether the new copy is a dependent's own requirement or an importer's
@@ -145,14 +146,38 @@ would still resolve a second copy for the projection's sake. The two compose as 
 do: a crate whose only authored declarers are excluded goes with them, mirrored line included —
 the projection never keeps a row alive that its authors are out of the run for.
 
-## `[registry."<host>"]` — per registry
+## `[registry."<id>"]` — per registry
 
-Scope policy to a registry or index by host. The natural home for "our own registry is trusted":
+Scope policy to one registry, named by cooldown's registry id, not by host:
+
+- `crates.io`
+- `npm`
+- `jsr`
+- `pypi`
+- `rubygems`
+- `hexpm`
+- `maven-central`
+- `conda`
+- `github`
+- for Go, the host of the first `GOPROXY` entry (`proxy.golang.org` by default)
 
 ```toml
-[registry."internal.acme.io"]
-min-age = "0d"
+[registry.pypi]
+min-age = "21d"
 ```
+
+A host such as `internal.acme.io` matches nothing, unless it is Go's first `GOPROXY` entry. To exempt first-party packages, name them with a [package selector](#package-selectors) or `allow`.
+
+## `[project."<glob>"]` — per project
+
+Scope policy to the projects whose path, relative to the scan root, matches the glob:
+
+```toml
+[project."apps/*"]
+min-age = "21d"
+```
+
+A project rule takes `min-age`, `latest`, `freeze` and `floor`. It ranks above a tool rule and below a registry rule; two project rules rank by pattern like package rules (see [Precedence]({{< ref "precedence.md" >}})).
 
 ## Package selectors
 
@@ -166,7 +191,7 @@ min-age = "0d"
 min-age = "14d"
 ```
 
-Package globs use the same flavor as [`allow`]({{< relref "basics.md" >}}) and [`exclude-packages`]({{< relref "excludes.md" >}}): `*` is always a wildcard and crosses `/`, so `@scope/*` covers a whole npm scope and `serde_*` a crate family. No registry permits `*` in a package name, so nothing needs escaping.
+Package globs use the same flavor as [`allow`]({{< ref "basics.md" >}}) and [`exclude-packages`]({{< ref "excludes.md" >}}): `*` is always a wildcard and crosses `/`, so `@scope/*` covers a whole npm scope and `serde_*` a crate family. No registry permits `*` in a package name, so nothing needs escaping.
 
 When the same name exists in several ecosystems, qualify the package rule by its tool:
 
@@ -179,8 +204,9 @@ max-major = 5
 min-age = "14d"
 ```
 
-`[tool.uv.package.glob]` applies only to the PyPI package named `glob`; it cannot accidentally
-change the Cargo crate or npm package with the same name. A tool-qualified package rule is more
+`[tool.uv.package.glob]` applies only to the package named `glob` in uv projects; it cannot
+accidentally change the Cargo crate or npm package with the same name, and it does not reach pip or
+Poetry projects either. A tool-qualified package rule is more
 specific than an unqualified `[package.glob]` rule in the same config layer.
 
 When several package rules of one layer match the same name, the most narrowly spelled pattern
@@ -202,7 +228,7 @@ because `@corp/ui*` has the longer literal prefix (`@corp/ui` against `@corp/`).
 `@corp/` package is exempt. A namespace prefix also beats a suffix pattern: for
 `@corp/ui-plugin`, `@corp/ui*` beats `*-plugin`. Two globs with equally long prefixes fall back to
 their text, the one that sorts first by code point winning. The ranking is per field, and
-`[project."…"]` patterns rank the same way; [Precedence]({{< relref "precedence.md" >}}) has the
+`[project."…"]` patterns rank the same way; [Precedence]({{< ref "precedence.md" >}}) has the
 complete order.
 
 `max-major` is available only on package rules and is an integer. It is an absolute ceiling:
@@ -231,16 +257,17 @@ that project fails with an error.
 
 A package rule that applies to uv also reaches uv's own per-package cutoff: `cooldown sync` writes
 it into `exclude-newer-package`, and cooldown passes it to every uv command it runs (see
-[`sync`]({{< relref "../commands/other.md" >}}#uv)).
+[`sync`]({{< ref "../commands/other.md" >}}#uv)).
 
 ## Choosing a level
 
-- Trust a whole **registry** (an internal index)? Use `[registry."…"]`.
+- Loosen or tighten one **registry**? Use `[registry."…"]`.
+- Set policy for part of a **monorepo**? Use `[project."…"]`.
 - Loosen or tighten one **ecosystem**? Use `[tool.<name>]`.
 - Pin the policy for one **package or family**? Use `[package."…"]`.
 - Target a package name in one **ecosystem only**? Use `[tool.<name>.package."…"]`.
 
-When two rules could both apply, [`explain`]({{< relref "../commands/other.md" >}}) shows which one
+When two rules could both apply, [`explain`]({{< ref "../commands/other.md" >}}) shows which one
 won and why.
 
 ## Migration note

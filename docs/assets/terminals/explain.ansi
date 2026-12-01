@@ -1,0 +1,36 @@
+$ cooldown explain itertools --tool cargo
+effective window: 0d (decided by repo:cooldown.toml:package=itertools)
+project: .
+registry: crates.io
+verdict: 0.10.5 up-to-date (cooldown 1370d/0d)
+
+[38;5;240m──────────────────────────────────────────────────────────────────────────────────[39m
+ Layer           Field           Selector        Window   Applied   Note          
+[38;5;240m══════════════════════════════════════════════════════════════════════════════════[39m
+ default         default                         7d      [38;5;8m         [39m  considered    
+[38;5;240m──────────────────────────────────────────────────────────────────────────────────[39m
+ repo:cooldown   default                         7d      [38;5;10m ✓       [39m  selected      
+ .toml                                                              (highest      
+                                                                    layer, then   
+                                                                    most specific 
+                                                                    selector and  
+                                                                    pattern)      
+[38;5;240m──────────────────────────────────────────────────────────────────────────────────[39m
+ repo:cooldown   allow           package=itert   0d      [38;5;10m ✓       [39m  exemption     
+ .toml                           ools                               zeroes the    
+                                                                    window;       
+                                                                    floors in     
+                                                                    other layers  
+                                                                    still bind    
+                                                                    (residual)    
+                                                                    [layer 1]     
+[38;5;240m──────────────────────────────────────────────────────────────────────────────────[39m
+ repo:cooldown   advisories.en                           [38;5;10m ✓       [39m  enabled =     
+ .toml           abled                                              true          
+[38;5;240m──────────────────────────────────────────────────────────────────────────────────[39m
+ repo:cooldown   advisories.mo                           [38;5;10m ✓       [39m  mode =        
+ .toml           de                                                 shorten       
+[38;5;240m──────────────────────────────────────────────────────────────────────────────────[39m
+ repo:cooldown   advisories.mi                   1d      [38;5;10m ✓       [39m  min-age = 1d  
+ .toml           n-age                                                            
+[38;5;240m──────────────────────────────────────────────────────────────────────────────────[39m

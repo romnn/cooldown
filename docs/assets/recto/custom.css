@@ -1,0 +1,179 @@
+/* cooldown's output draws its table rules in 256-color gray 240; on the site they recede behind the
+   text in both themes. */
+:root {
+  --ansi-240: light-dark(#d0d7de, #484f58);
+}
+
+/* The landing page: the name, what it does and how to install it, then a real run. */
+.intro__header {
+  margin: 2rem 0 2.25rem;
+}
+
+.intro__title {
+  margin: 0 0 0.75rem;
+  font-size: clamp(2.25rem, 6vw, 3.25rem);
+  font-weight: 700;
+  line-height: 1.05;
+  letter-spacing: -0.04em;
+}
+
+.intro__lead {
+  max-width: 38rem;
+  margin: 0 0 1.75rem;
+  color: var(--muted);
+  font-size: 1.15rem;
+  line-height: 1.5;
+}
+
+.intro__lead strong {
+  color: var(--body-color);
+  font-weight: 600;
+}
+
+/* The theme styles inline code only in prose, so the header's gets the same chip. */
+.intro__header code:not(.install__command) {
+  padding: 0.1em 0.3em;
+  border-radius: 0.3rem;
+  background: var(--code-background);
+  font-family: var(--font-mono);
+  font-size: 0.875em;
+}
+
+/* The install commands as plain rows: how each one installs, the command, and a copy button. */
+.intro__install {
+  display: grid;
+  max-width: 36rem;
+  grid-template-columns: max-content minmax(0, 1fr) auto;
+  border-top: 1px solid var(--gray-200);
+}
+
+.install {
+  display: contents;
+}
+
+.install > * {
+  display: flex;
+  align-items: center;
+  min-height: 2.6rem;
+  border-bottom: 1px solid var(--gray-200);
+}
+
+.install__via {
+  padding-right: 1.25rem;
+  color: var(--muted);
+  font-size: 0.875rem;
+}
+
+.install__command {
+  overflow-x: auto;
+  font-family: var(--font-mono);
+  font-size: 0.85rem;
+  white-space: nowrap;
+}
+
+/* The button is a cell of its row, so it keeps the row's straight rule rather than its own
+   rounded corners. */
+.install .icon-button {
+  width: auto;
+  height: auto;
+  padding-left: 0.75rem;
+  border-radius: 0;
+  color: var(--muted);
+}
+
+.install .icon {
+  width: 15px;
+  height: 15px;
+}
+
+.intro__ecosystems {
+  max-width: 38rem;
+  margin: 1rem 0 0;
+  color: var(--muted);
+  font-size: 0.9rem;
+}
+
+/* The run opens the prose as the page's picture, and the sentence after it is its caption. */
+.intro .prose > .code:first-child {
+  margin-top: 0;
+}
+
+.intro .prose > .code:first-child + p {
+  margin-top: 0.75rem;
+  color: var(--muted);
+  font-size: 0.95rem;
+}
+
+/* How it works: the steps hang from one line, the way time runs through a window. */
+.intro .prose ol {
+  padding-left: 0;
+  list-style: none;
+  counter-reset: step;
+}
+
+.intro .prose ol > li {
+  position: relative;
+  padding: 0 0 1rem 2.5rem;
+  counter-increment: step;
+}
+
+.intro .prose ol > li:not(:last-child)::after {
+  content: "";
+  position: absolute;
+  top: 1.9rem;
+  bottom: 0.1rem;
+  left: 0.8rem;
+  border-left: 1px solid var(--gray-200);
+}
+
+.intro .prose ol > li::before {
+  content: counter(step);
+  position: absolute;
+  top: 0.1em;
+  left: 0;
+  display: grid;
+  place-items: center;
+  width: 1.6rem;
+  height: 1.6rem;
+  border: 1px solid var(--gray-200);
+  border-radius: 50%;
+  background: var(--panel);
+  color: var(--accent);
+  font-family: var(--font-mono);
+  font-size: 0.8rem;
+}
+
+@media (max-width: 40rem) {
+  /* A phone puts each label above its command, which then has the row to itself. */
+  .intro__install {
+    grid-template-columns: minmax(0, 1fr) auto;
+  }
+
+  .install__via {
+    grid-column: 1 / -1;
+    min-height: 0 !important;
+    padding-top: 0.6rem;
+    border-bottom: 0 !important;
+    font-size: 0.8rem;
+  }
+
+  /* The command and its button keep the same padding, so the button centers on the command. */
+  .install__command,
+  .install .icon-button {
+    padding-bottom: 0.6rem;
+  }
+
+  /* The run keeps its columns and scrolls sideways; the fading right edge says it goes on. */
+  .intro .prose > .code:first-child .code__view {
+    mask-image: linear-gradient(to right, #000 85%, transparent);
+  }
+}
+
+
+/* The landing page has no table of contents, so on a wide screen it takes that column too, and its
+   100-column run fits without scrolling. */
+@media (min-width: 48.0625rem) {
+  .shell:has(.landing.intro) {
+    grid-template-columns: var(--menu-width) minmax(0, 1fr) 0;
+  }
+}
