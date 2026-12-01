@@ -97,25 +97,15 @@ pub(crate) fn unforced_changes(before: &LockEdgeView, after: &LockEdgeView) -> V
                 .map(|entry| view.dependency_target(dependency, entry))
                 .collect()
         };
-        let change = UnforcedChange {
+        // An entry Cargo only respelled with its source, once another source locks the same
+        // version, counts as a change too: the lock alone cannot tell a respelling from a move
+        // whose entry kept its text, so such a change is never passed off as verified.
+        changes.push(UnforcedChange {
             dependent: dependent.clone(),
             dependency: dependency.clone(),
             before: targets(before, before_entries),
             after: targets(after, after_entries),
-        };
-        // An entry respelled with its source, as Cargo does once another source has the same
-        // version, binds the same block, so only the text changed.
-        // That holds only when every entry that changed resolves: two unresolved entries compare
-        // equal whichever blocks they bind, while an entry that stayed is no evidence either way.
-        let left = targets(before, &vacated);
-        let arrived = targets(after, &adopted);
-        if left.iter().chain(&arrived).all(Option::is_some)
-            && multiset_difference(&left, &arrived).is_empty()
-            && multiset_difference(&arrived, &left).is_empty()
-        {
-            continue;
-        }
-        changes.push(change);
+        });
     }
     changes
 }

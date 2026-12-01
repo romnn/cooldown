@@ -731,10 +731,12 @@ mod tests {
     }
 
     /// `app` binds crates.io `foo 1.0.0` and `foo 2.0.0`; once another package brings an
-    /// alternate-source `foo 1.0.0`, Cargo qualifies `app`'s first entry with its source. The
-    /// entry text changed, but both targets stayed, so nothing moved that the policy must verify.
+    /// alternate-source `foo 1.0.0`, Cargo qualifies `app`'s first entry with its source. Both
+    /// targets stayed, but the lock alone cannot tell this respelling from a move whose entry kept
+    /// its text, so a corrective policy reports it unverifiable rather than verified, the
+    /// documented cost of failing closed.
     #[test]
-    fn a_source_qualified_respelling_is_no_unverifiable_change() {
+    fn a_source_qualified_respelling_counts_as_unverifiable() {
         let lock = |entry: &str, other: &str| {
             indoc::formatdoc! {r#"
                 version = 4
@@ -777,15 +779,15 @@ mod tests {
             other,
         );
 
-        assert!(!has_unverifiable_change(&view(&before), &view(&after)));
+        assert!(has_unverifiable_change(&view(&before), &view(&after)));
     }
 
     /// `app` binds registry `foo 1.0.0` and a local `foo 1.0.0`, and its local entry moves to a
     /// local `foo 2.0.0`, while registry and local copies of both versions stay locked. Cargo
     /// spells a path target without a source, so neither local entry names one block, and the
-    /// equal unresolved targets must not pass for a respelling.
+    /// move is unverifiable.
     #[test]
-    fn an_unresolved_entry_move_is_no_respelling() {
+    fn an_unresolved_entry_move_is_unverifiable() {
         let lock = |local: &str| {
             indoc::formatdoc! {r#"
                 version = 4
@@ -822,61 +824,6 @@ mod tests {
             &view(&lock("foo 1.0.0")),
             &view(&lock("foo 2.0.0"))
         ));
-    }
-
-    /// `app` binds a local `foo 1.0.0`, which never names one block since a registry copy of
-    /// 1.0.0 stays locked, and registry `foo 2.0.0`. Once a second source brings `foo 2.0.0`,
-    /// Cargo qualifies the registry entry with its source. Only that entry changed and it binds
-    /// the same block, so the unchanged local entry must not turn the respelling unverifiable.
-    #[test]
-    fn an_unchanged_unresolved_entry_leaves_a_respelling_verifiable() {
-        let lock = |registry_entry: &str, other: &str| {
-            indoc::formatdoc! {r#"
-                version = 4
-
-                [[package]]
-                name = "app"
-                version = "0.1.0"
-                dependencies = [
-                 "foo 1.0.0",
-                 "{registry_entry}",
-                ]
-                {other}
-                [[package]]
-                name = "foo"
-                version = "1.0.0"
-
-                [[package]]
-                name = "foo"
-                version = "1.0.0"
-                source = "registry+https://github.com/rust-lang/crates.io-index"
-
-                [[package]]
-                name = "foo"
-                version = "2.0.0"
-                source = "registry+https://github.com/rust-lang/crates.io-index"
-            "#}
-        };
-        let other = indoc! {r#"
-            [[package]]
-            name = "other"
-            version = "0.1.0"
-            dependencies = [
-             "foo 2.0.0 (registry+https://alt.example/index)",
-            ]
-
-            [[package]]
-            name = "foo"
-            version = "2.0.0"
-            source = "registry+https://alt.example/index"
-        "#};
-        let before = lock("foo 2.0.0", "");
-        let after = lock(
-            "foo 2.0.0 (registry+https://github.com/rust-lang/crates.io-index)",
-            other,
-        );
-
-        assert!(!has_unverifiable_change(&view(&before), &view(&after)));
     }
 
     #[test]

@@ -317,7 +317,10 @@ way, and an endpoint that did not coexist in both snapshots; those are package-s
 than attributable binding-only moves. Under `preserve` or `canonicalize`, renamed entries that moved
 among versions the lock keeps in a way that pairs more than one way still get no row, since no row
 could say which entry moved where; when the run's last audit finds such entries, a warning says the
-policy cannot verify them, and the run is incomplete under `--strict`. The report is audited from the
+policy cannot verify them, and the run is incomplete under `--strict`. This includes an entry Cargo
+only respelled with its source, as it does once a second source locks the same version: the lock
+alone cannot tell that from a move, so such a run warns and fails `--strict` under these policies
+even though no binding changed. The report is audited from the
 run-start and final locks, so a temporary held attempt
 that a later batch resolves does not fail `--strict`, and a correction later overwritten does not
 remain `applied`. Across passes and reruns, each later pass that starts from the lock the
