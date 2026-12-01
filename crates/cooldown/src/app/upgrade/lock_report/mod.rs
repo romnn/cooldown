@@ -13,7 +13,8 @@
 //! Every claim the report makes about a lock is one of three kinds:
 //!
 //! - computed by the writer from the trail's two images once the run is over: the moves, their
-//!   members, and whether a change went unpaired;
+//!   members, and the releases that left or entered the lock, each a row of its own unless a
+//!   reported move ends at it;
 //! - a fact that does not depend on the lock's history: the planner's security verdict on a
 //!   move's exact endpoints, or the gate's on the version it lands on ([`SecurityFacts`]), and the
 //!   run's own holds;
@@ -38,11 +39,14 @@ mod fix_loss;
 
 use super::UpgradeAccum;
 use crate::app::change_key::ChangeKey;
-use crate::app::{ProjectCtx, RunOpts, SecurityInfo, UpgradeItem, Workspace};
+use crate::app::{
+    LockEntry, ProjectCtx, RunOpts, SecurityInfo, UpgradeItem, UpgradeRow, Workspace,
+};
 use camino::{Utf8Path, Utf8PathBuf};
 use cooldown_core::{
-    Diagnostic, DiagnosticKind, EdgePolicy, EdgeRebind, FileImages, LockComparison, LockReporting,
-    PackageId, ProjectMutationFile, ToolId, ToolRead, ToolWrite, UpdateKind, Version,
+    Diagnostic, DiagnosticKind, EdgeBindingAction, EdgePolicy, EdgeRebind, FileImages,
+    LockComparison, LockRelease, LockReporting, PackageId, ProjectMutationFile, ToolId, ToolRead,
+    ToolWrite, UpdateKind, Version,
 };
 use edge_rows::{EdgeRow, edge_items};
 pub(super) use fix_loss::{AbandonedFix, fix_loss_warning, fix_loss_warnings};
@@ -688,10 +692,12 @@ fn of_project(item: &UpgradeItem, tool: ToolId, project: &str) -> bool {
 
 impl Workspace {
     /// Replaces the passes' applied rows of every lock the run wrote with what the lock evidence
-    /// proves, once every pass and rerun is over.
+    /// proves, once every pass and rerun is over, and returns the rows of the releases those
+    /// locks gained or lost that no move reports.
     ///
-    /// A lock whose writer pairs its moves reports them once a read closed its trail, confirming
-    /// the lock is still as the run's last step left it ([`report_paired`]).
+    /// A lock whose writer pairs its moves reports them, and the releases that left or entered
+    /// it, once a read closed its trail, confirming the lock is still as the run's last step left
+    /// it ([`report_paired`]).
     /// One whose writer cannot keeps only the planned changes of a batch that spans the run's
     /// first lock and the lock it leaves ([`report_unpaired`]).
     /// The run counts as having applied something once a lock it owned changed, whatever rows
@@ -700,9 +706,14 @@ impl Workspace {
     /// one label across projects ([`edge_items`]).
     /// A fix a committed change moved away from is warned of from the trail's last image
     /// ([`fix_loss_warnings`]).
-    pub(super) fn report_lock_moves(&self, opts: &RunOpts, acc: &mut UpgradeAccum) {
+    pub(super) fn report_lock_moves(
+        &self,
+        opts: &RunOpts,
+        acc: &mut UpgradeAccum,
+    ) -> Vec<UpgradeRow> {
         let mut locks = std::mem::take(&mut acc.locks);
         let mut edges = Vec::new();
+        let mut releases = Vec::new();
         for pctx in self.scoped_projects(opts) {
             let (Some(reader), Some(writer)) = (self.adapter(pctx.tool), self.mutator(pctx.tool))
             else {
@@ -733,7 +744,8 @@ impl Workspace {
                     lock,
                     evidence,
                 };
-                let diagnostics = report_paired(&report, writer, reader, acc, &mut edges);
+                let diagnostics =
+                    report_paired(&report, writer, reader, acc, &mut edges, &mut releases);
                 if let Some(evidence) = &report.evidence {
                     let last = evidence.last_lock();
                     acc.warnings
@@ -764,6 +776,7 @@ impl Workspace {
                 "an edge row names a source the report did not label, so no edge row is reported",
             )),
         }
+        releases
     }
 }
 
@@ -780,13 +793,15 @@ impl LockReport<'_> {
     }
 }
 
-/// Replaces the applied rows of a lock whose writer pairs its moves with the moves from the
-/// trail's first image to its last ([`move_rows`]), and adds its edge rebinds to `edges`
-/// ([`edge_rows`]), returning the warnings for what no row may report.
+/// Replaces the applied rows of a lock whose writer pairs its moves with the comparison of the
+/// trail's first image with its last ([`lock_rows`]), adding the rows of the releases it gained or
+/// lost to `releases` and its edge rebinds to `edges` ([`edge_rows`]), and returns the warnings
+/// for what no row may report.
 ///
-/// No rows report the moves of a trail that cannot be compared, such as one no step captured
-/// although the passes reported rows on the lock, or one whose lock changed after the run's last
-/// step.
+/// No rows report a lock whose two images cannot be compared, its edge rows included: a trail no
+/// step captured although the passes reported rows on the lock, one whose lock changed after the
+/// run's last step, or an image the writer cannot read.
+/// Such a lock's edge audit still decides `--strict` as its rows would have.
 /// A row raising a manifest-only floor stands on the manifest alone, so it is kept whatever the
 /// lock's moves.
 fn report_paired<'a>(
@@ -795,6 +810,7 @@ fn report_paired<'a>(
     reader: &dyn ToolRead,
     acc: &mut UpgradeAccum,
     edges: &mut Vec<EdgeRow<'a>>,
+    releases: &mut Vec<UpgradeRow>,
 ) -> Vec<Diagnostic> {
     let LockReport { pctx, lock, .. } = *report;
     let (tool, project) = (pctx.tool, pctx.rel_path.as_str());
@@ -816,11 +832,36 @@ fn report_paired<'a>(
         }
         None => return Vec::new(),
     };
-    let mut warnings = Vec::new();
     let ends = trail.ends();
+    let comparison = match ends {
+        Err(reason) => Err(reason.diagnostic(lock)),
+        // Equal images hold equal locks and equal evidence, so they prove no move.
+        Ok((first, last)) if first == last => Ok(LockComparison::default()),
+        Ok((first, last)) => writer
+            .compare_lock(&pctx.project, first, last)
+            .map_err(|err| {
+                uncompared(
+                    err.diagnostic_kind(),
+                    lock,
+                    "one of its images could not be read",
+                )
+            }),
+    };
+    let mut warnings = Vec::new();
     if let Some(audit) = audit {
-        if let Some(rows) = edge_rows(audit, trail, report, reader) {
-            edges.extend(rows);
+        if let Some(edge_rows) = edge_rows(audit, trail, report, reader) {
+            if comparison.is_ok() {
+                edges.extend(edge_rows);
+            } else {
+                // The rows the lock cannot report would have left a corrective policy
+                // incomplete.
+                acc.strict_incomplete |= edge_rows.iter().any(|row| {
+                    matches!(
+                        row.rebind.action,
+                        EdgeBindingAction::Held | EdgeBindingAction::Unaddressable
+                    )
+                });
+            }
             if audit.incomplete {
                 acc.strict_incomplete = true;
                 warnings.push(Diagnostic::new(
@@ -846,27 +887,13 @@ fn report_paired<'a>(
             }
         }
     }
-    let comparison = match ends {
-        Err(reason) => Err(reason.diagnostic(lock)),
-        // Equal images hold equal locks and equal evidence, so they prove no move.
-        Ok((first, last)) if first == last => Ok(LockComparison::default()),
-        Ok((first, last)) => writer
-            .compare_lock(&pctx.project, first, last)
-            .map_err(|err| {
-                uncompared(
-                    err.diagnostic_kind(),
-                    lock,
-                    "one of its images did not parse",
-                )
-            }),
-    };
     match comparison {
         Ok(comparison) => {
             let security = report.evidence.as_ref().map(|evidence| &evidence.security);
-            let MoveRows {
-                rows,
-                warnings: held,
-            } = move_rows(
+            let LockRows {
+                moves,
+                releases: lock_releases,
+            } = lock_rows(
                 &comparison,
                 &RowEvidence {
                     tool,
@@ -875,16 +902,8 @@ fn report_paired<'a>(
                     security,
                 },
             );
-            acc.items.extend(rows);
-            warnings.extend(held);
-            if comparison.unpaired {
-                warnings.push(Diagnostic::new(
-                    DiagnosticKind::UnpairedMove,
-                    format!(
-                        "some changes to {lock} could not be paired with a move, so no row reports them"
-                    ),
-                ));
-            }
+            acc.items.extend(moves);
+            releases.extend(lock_releases);
         }
         Err(uncompared) => warnings.push(uncompared),
     }
@@ -987,22 +1006,27 @@ pub(super) struct RowEvidence<'a> {
     pub(super) security: Option<&'a SecurityFacts>,
 }
 
-/// The rows of a lock's moves, and the warnings for the moves no row may report.
-pub(super) struct MoveRows {
-    pub(super) rows: Vec<UpgradeItem>,
-    pub(super) warnings: Vec<Diagnostic>,
+/// The applied rows of a lock's comparison.
+pub(super) struct LockRows {
+    /// The version rows of its moves.
+    pub(super) moves: Vec<UpgradeItem>,
+    /// The rows of the releases it gained or lost that no reported move ends at.
+    pub(super) releases: Vec<UpgradeRow>,
 }
 
-/// The applied rows of a lock's moves, one per move, and the warnings for the moves no row may
-/// report.
+/// The applied rows of a lock's comparison: one per move, and one per release that left or
+/// entered the lock and that no reported move ends at.
 ///
 /// A move's direction, kind and members are the writer's, from the two images alone.
 /// It carries a security block only from the facts about its exact endpoints
 /// ([`SecurityFacts`]), and none when another source shares its registry label.
 /// A move whose package and versions are those of a change the run held would read as that
-/// candidate landing, so a warning names it instead: a hold already means the change did not
-/// fully land.
-pub(super) fn move_rows(comparison: &LockComparison, evidence: &RowEvidence<'_>) -> MoveRows {
+/// candidate landing, so it gets no row: the hold already says the change did not fully land, and
+/// the releases it ends at are rows of their own, such as its target arriving beside a source
+/// that stayed.
+/// A release a reported move ends at is no row of its own, so moves the lock proves separately,
+/// such as `1 → 2` beside `2 → 3`, stay two rows and list none of their ends again.
+pub(super) fn lock_rows(comparison: &LockComparison, evidence: &RowEvidence<'_>) -> LockRows {
     let RowEvidence {
         tool,
         project,
@@ -1014,9 +1038,9 @@ pub(super) fn move_rows(comparison: &LockComparison, evidence: &RowEvidence<'_>)
         .filter(|item| of_project(item, tool, project) && item.skipped.is_some())
         .map(|item| ChangeKey::of_item(item).member_blind())
         .collect();
-    let mut rows = Vec::new();
-    let mut warnings = Vec::new();
-    for moved in &comparison.moves {
+    let mut moves = Vec::new();
+    let mut reported = HashSet::new();
+    for (index, moved) in comparison.moves.iter().enumerate() {
         let name = &moved.package.name;
         let (from, to) = (&moved.from, &moved.to);
         let mut row = UpgradeItem {
@@ -1037,23 +1061,37 @@ pub(super) fn move_rows(comparison: &LockComparison, evidence: &RowEvidence<'_>)
             security: None,
         };
         if held.contains(&ChangeKey::of_item(&row).member_blind()) {
-            warnings.push(
-                Diagnostic::new(
-                    DiagnosticKind::UnpairedMove,
-                    format!(
-                        "{name} moved from {from} to {to} although cooldown held that change; no row reports this move, which would read as the held {name} {from} → {to} candidate landing"
-                    ),
-                )
-                .with_package(name.clone()),
-            );
             continue;
         }
         if !moved.label_shared {
             row.security = security.and_then(|facts| facts.of(&row, &moved.package, to));
         }
-        rows.push(row);
+        moves.push(row);
+        reported.insert(index);
     }
-    MoveRows { rows, warnings }
+    let unreported =
+        |release: &&LockRelease| !release.moves.iter().any(|index| reported.contains(index));
+    let entry = |release: &LockRelease| LockEntry {
+        name: release.package.name.clone(),
+        tool: tool.as_str().to_string(),
+        project: project.to_string(),
+        registry: release.package.registry.clone(),
+        version: release.version.to_string(),
+    };
+    let removed = comparison
+        .departed
+        .iter()
+        .filter(unreported)
+        .map(|release| UpgradeRow::Removed(entry(release)));
+    let added = comparison
+        .arrived
+        .iter()
+        .filter(unreported)
+        .map(|release| UpgradeRow::Added(entry(release)));
+    LockRows {
+        moves,
+        releases: removed.chain(added).collect(),
+    }
 }
 
 #[cfg(test)]

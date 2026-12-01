@@ -2,9 +2,9 @@
 //! that), and styled for the terminal otherwise.
 
 use crate::model::{
-    CheckItem, CheckMeta, CheckStatus, CheckSummary, ExplainMeta, ExplainStep, OutdatedItem,
-    OutdatedStatus, OutdatedSummary, SecurityInfo, UpgradeEdgeInfo, UpgradeItem, UpgradeMeta,
-    UpgradeSummary, Window, held_reason_label,
+    CheckItem, CheckMeta, CheckStatus, CheckSummary, ExplainMeta, ExplainStep, LockEntry,
+    OutdatedItem, OutdatedStatus, OutdatedSummary, SecurityInfo, UpgradeEdgeInfo, UpgradeItem,
+    UpgradeMeta, UpgradeRow, UpgradeSummary, Window, held_reason_label,
 };
 use comfy_table::{Cell, Color, ContentArrangement, Table};
 use cooldown_core::{Diagnostic, MemberRef, SkipReason, Status};
@@ -664,7 +664,7 @@ fn stale_project_word(count: usize) -> &'static str {
 pub fn render_upgrade(
     meta: &UpgradeMeta,
     summary: &UpgradeSummary,
-    items: &[UpgradeItem],
+    items: &[UpgradeRow],
     warnings: &[Diagnostic],
     errors: &[Diagnostic],
     opts: &RenderOptions,
@@ -677,7 +677,7 @@ pub fn render_upgrade(
 pub fn render_fix(
     meta: &UpgradeMeta,
     summary: &UpgradeSummary,
-    items: &[UpgradeItem],
+    items: &[UpgradeRow],
     warnings: &[Diagnostic],
     errors: &[Diagnostic],
     opts: &RenderOptions,
@@ -685,10 +685,10 @@ pub fn render_fix(
     render_mutation("fix", meta, summary, items, warnings, errors, *opts)
 }
 
-/// One table row's worth of items: either a lone item or a batch of identical clean edge
+/// One table row's worth of items: either a lone row or a batch of identical clean edge
 /// corrections collapsed into a single row.
 enum EdgeRenderUnit<'a> {
-    Single(&'a UpgradeItem),
+    Single(&'a UpgradeRow),
     Group(Vec<&'a UpgradeItem>),
 }
 
@@ -700,7 +700,7 @@ enum EdgeRenderUnit<'a> {
 /// for a same-named package from another registry) is two facts, and merging them would attribute
 /// one project's edges to the other. Detail-carrying rows (held, unaddressable,
 /// rebound-with-reason) stay individual: their details are per-edge facts.
-fn group_edge_corrections(items: &[UpgradeItem]) -> Vec<EdgeRenderUnit<'_>> {
+fn group_edge_corrections(items: &[UpgradeRow]) -> Vec<EdgeRenderUnit<'_>> {
     type GroupKey<'a> = (
         &'a str,
         &'a str,
@@ -713,16 +713,19 @@ fn group_edge_corrections(items: &[UpgradeItem]) -> Vec<EdgeRenderUnit<'_>> {
     let mut units: Vec<EdgeRenderUnit<'_>> = Vec::new();
     let mut group_index: std::collections::HashMap<GroupKey<'_>, usize> =
         std::collections::HashMap::new();
-    for item in items {
-        let groupable = item.edge.as_ref().filter(|edge| {
-            matches!(
-                edge.action,
-                cooldown_core::EdgeBindingAction::Restored
-                    | cooldown_core::EdgeBindingAction::Canonicalized
-            ) && edge.detail.is_none()
+    for row in items {
+        let groupable = row.change().and_then(|item| {
+            let edge = item.edge.as_ref().filter(|edge| {
+                matches!(
+                    edge.action,
+                    cooldown_core::EdgeBindingAction::Restored
+                        | cooldown_core::EdgeBindingAction::Canonicalized
+                ) && edge.detail.is_none()
+            })?;
+            Some((item, edge))
         });
-        let Some(edge) = groupable else {
-            units.push(EdgeRenderUnit::Single(item));
+        let Some((item, edge)) = groupable else {
+            units.push(EdgeRenderUnit::Single(row));
             continue;
         };
         let key = (
@@ -742,7 +745,7 @@ fn group_edge_corrections(items: &[UpgradeItem]) -> Vec<EdgeRenderUnit<'_>> {
                 // this arm should be unreachable.
                 // Should the invariant ever break, an extra standalone row beats silently dropping
                 // the correction from the mutation report.
-                units.push(EdgeRenderUnit::Single(item));
+                units.push(EdgeRenderUnit::Single(row));
             }
         } else {
             group_index.insert(key, units.len());
@@ -970,6 +973,86 @@ fn plain_status(it: &UpgradeItem) -> MutationStatus {
     }
 }
 
+/// The labels of the public registries the paired lock writers name, which an addition or
+/// removal row leaves for `--json` rather than repeat on every row.
+const PUBLIC_REGISTRIES: [&str; 3] = ["crates.io", "npm", "pypi"];
+
+/// The status cells of an addition or removal row: its word, and the label of a source other than
+/// a public registry, which tells apart two releases of one version from different sources.
+fn membership_status(status: &'static str, entry: &LockEntry) -> MutationStatus {
+    let label = entry
+        .registry
+        .as_deref()
+        .filter(|label| !PUBLIC_REGISTRIES.contains(label));
+    MutationStatus {
+        status,
+        reason: label.unwrap_or_default().to_string(),
+        color: Color::Green,
+    }
+}
+
+/// The text of the end an addition or removal row does not have.
+const MISSING_END: &str = "—";
+
+/// The cells one mutation table row shows, the project column aside.
+struct MutationCells<'a> {
+    name: &'a str,
+    members: &'a [MemberRef],
+    direct: bool,
+    from: &'a str,
+    to: &'a str,
+    status: MutationStatus,
+}
+
+impl<'a> MutationCells<'a> {
+    /// The cells of the version change or edge row `it`, with the status cells `status`.
+    fn of_change(it: &'a UpgradeItem, status: MutationStatus) -> Self {
+        MutationCells {
+            name: &it.name,
+            members: &it.members,
+            direct: it.direct,
+            from: from_cell(it),
+            to: &it.to,
+            status,
+        }
+    }
+
+    /// The cells of `row` shown alone.
+    fn of_row(row: &'a UpgradeRow, committed: bool) -> Self {
+        match row {
+            UpgradeRow::Change(it) => MutationCells::of_change(it, mutation_status(it, committed)),
+            UpgradeRow::Added(entry) => MutationCells {
+                name: &entry.name,
+                members: &[],
+                direct: false,
+                from: MISSING_END,
+                to: &entry.version,
+                status: membership_status("added", entry),
+            },
+            UpgradeRow::Removed(entry) => MutationCells {
+                name: &entry.name,
+                members: &[],
+                direct: false,
+                from: &entry.version,
+                to: MISSING_END,
+                status: membership_status("removed", entry),
+            },
+        }
+    }
+}
+
+/// The summary's counts of the releases the locks gained and lost, each only when nonzero.
+fn membership_summary_note(summary: &UpgradeSummary) -> String {
+    let mut note = String::new();
+    if summary.added > 0 {
+        let _ = write!(note, " · {} added", summary.added);
+    }
+    if summary.removed > 0 {
+        let _ = write!(note, " · {} removed", summary.removed);
+    }
+    note
+}
+
 fn edge_summary_note(summary: &UpgradeSummary) -> String {
     let mut note = String::new();
     if summary.edges_corrected > 0 {
@@ -992,29 +1075,29 @@ fn edge_summary_note(summary: &UpgradeSummary) -> String {
 }
 
 fn mutation_project_column_needed(
-    items: &[UpgradeItem],
+    items: &[UpgradeRow],
     used_by: bool,
     opts: RenderOptions,
     committed: bool,
 ) -> bool {
-    project_column_needed(
-        items,
-        opts.show_projects,
-        |item| item.project.as_str(),
-        |item| {
-            let status = mutation_status(item, committed);
-            (
-                item.name.clone(),
-                used_by.then(|| {
-                    members_cell(&item.members, opts.list_packages, opts.paths, item.direct)
-                }),
-                item.from.clone(),
-                item.to.clone(),
-                status.status,
-                status.reason,
-            )
-        },
-    )
+    project_column_needed(items, opts.show_projects, UpgradeRow::project, |row| {
+        let MutationCells {
+            name,
+            members,
+            direct,
+            from,
+            to,
+            status,
+        } = MutationCells::of_row(row, committed);
+        (
+            name.to_owned(),
+            used_by.then(|| members_cell(members, opts.list_packages, opts.paths, direct)),
+            from.to_owned(),
+            to.to_owned(),
+            status.status,
+            status.reason,
+        )
+    })
 }
 
 /// The report's lock line: what the run did (or deliberately did not do) to the lock.
@@ -1034,19 +1117,93 @@ fn lock_line(meta: &UpgradeMeta) -> &'static str {
     }
 }
 
+/// The table of a mutation report's rows.
+///
+/// `committed` is false for a `--dry-run`, whose rows read as what the real run would do.
+fn mutation_table(items: &[UpgradeRow], committed: bool, opts: RenderOptions) -> String {
+    let RenderOptions {
+        use_color,
+        list_packages,
+        paths,
+        ..
+    } = opts;
+    let used_by = has_attribution(items, |row| {
+        row.change().map_or(&[][..], |it| it.members.as_slice())
+    });
+    let project = mutation_project_column_needed(items, used_by, opts, committed);
+    let mut t = base_table(use_color);
+    let mut header = vec!["Package"];
+    if used_by {
+        header.push("Used by");
+    }
+    if project {
+        header.push("Project");
+    }
+    // No "Kind" column: for a `0.x` dep the semver-field kind (e.g. `minor`) contradicts a
+    // `needs --major` result, and From/To already shows the size of the jump. "Status" is the
+    // colored one-word outcome; "Reason" is the detail — empty for a clean upgrade (both share
+    // the row's color).
+    header.extend(["From", "To", "Status", "Reason"]);
+    t.set_header(header);
+    for unit in group_edge_corrections(items) {
+        let (row_project, cells) = match &unit {
+            EdgeRenderUnit::Single(row) => (row.project(), MutationCells::of_row(row, committed)),
+            EdgeRenderUnit::Group(group) => {
+                let Some(first) = group.first() else { continue };
+                (
+                    first.project.as_str(),
+                    MutationCells::of_change(first, edge_group_status(group)),
+                )
+            }
+        };
+        let MutationCells {
+            name,
+            members,
+            direct,
+            from,
+            to,
+            status:
+                MutationStatus {
+                    status,
+                    reason,
+                    color,
+                },
+        } = cells;
+        let mut row = vec![cell_colored(name, PACKAGE_COLOR, use_color)];
+        if used_by {
+            row.push(Cell::new(members_cell(
+                members,
+                list_packages,
+                paths,
+                direct,
+            )));
+        }
+        if project {
+            row.push(Cell::new(path_label(row_project)));
+        }
+        row.push(Cell::new(from));
+        row.push(Cell::new(to));
+        row.push(cell_colored(status, color, use_color));
+        row.push(cell_colored(reason, color, use_color));
+        t.add_row(row);
+    }
+    dim_borders(&t.to_string(), use_color)
+}
+
 fn render_mutation(
     verb: &str,
     meta: &UpgradeMeta,
     summary: &UpgradeSummary,
-    items: &[UpgradeItem],
+    items: &[UpgradeRow],
     warnings: &[Diagnostic],
     errors: &[Diagnostic],
     opts: RenderOptions,
 ) -> String {
     let RenderOptions {
         use_color,
-        list_packages,
-        paths,
+        // The table reads its column options itself.
+        list_packages: _,
+        paths: _,
         show_projects: _,
         no_suggestions,
         // The `--why` block belongs to the outdated table alone.
@@ -1056,58 +1213,11 @@ fn render_mutation(
     if items.is_empty() {
         let _ = writeln!(out, "Nothing to {verb}.");
     } else {
-        let used_by = has_attribution(items, |it| &it.members);
         // Explicit, not inferred from an absent lock status: a real run can end before the
         // final lock verification with a batch already committed, and its rows must not read
         // as a dry run's.
         let committed = !meta.dry_run;
-        let project = mutation_project_column_needed(items, used_by, opts, committed);
-        let mut t = base_table(use_color);
-        let mut header = vec!["Package"];
-        if used_by {
-            header.push("Used by");
-        }
-        if project {
-            header.push("Project");
-        }
-        // No "Kind" column: for a `0.x` dep the semver-field kind (e.g. `minor`) contradicts a
-        // `needs --major` result, and From/To already shows the size of the jump. "Status" is the
-        // colored one-word outcome; "Reason" is the detail — empty for a clean upgrade (both share
-        // the row's color).
-        header.extend(["From", "To", "Status", "Reason"]);
-        t.set_header(header);
-        for unit in group_edge_corrections(items) {
-            let (it, cells) = match &unit {
-                EdgeRenderUnit::Single(it) => (*it, mutation_status(it, committed)),
-                EdgeRenderUnit::Group(group) => {
-                    let Some(first) = group.first() else { continue };
-                    (*first, edge_group_status(group))
-                }
-            };
-            let MutationStatus {
-                status,
-                reason,
-                color,
-            } = cells;
-            let mut row = vec![cell_colored(it.name.clone(), PACKAGE_COLOR, use_color)];
-            if used_by {
-                row.push(Cell::new(members_cell(
-                    &it.members,
-                    list_packages,
-                    paths,
-                    it.direct,
-                )));
-            }
-            if project {
-                row.push(Cell::new(path_label(&it.project)));
-            }
-            row.push(Cell::new(from_cell(it)));
-            row.push(Cell::new(&it.to));
-            row.push(cell_colored(status, color, use_color));
-            row.push(cell_colored(reason, color, use_color));
-            t.add_row(row);
-        }
-        out.push_str(&dim_borders(&t.to_string(), use_color));
+        out.push_str(&mutation_table(items, committed, opts));
         out.push('\n');
     }
     let lock = lock_line(meta);
@@ -1116,6 +1226,7 @@ fn render_mutation(
     let names = major_held_back(items);
     let needs_major = items
         .iter()
+        .filter_map(UpgradeRow::change)
         .filter(|it| {
             it.skipped
                 .as_ref()
@@ -1127,11 +1238,18 @@ fn render_mutation(
     } else {
         format!(" ({needs_major} need --major)")
     };
+    let membership_note = membership_summary_note(summary);
     let edge_note = edge_summary_note(summary);
     let _ = writeln!(
         out,
-        "\n{} applied · {} skipped{} · {} errors{} · {}",
-        summary.applied, summary.skipped, major_note, summary.errors, edge_note, lock
+        "\n{} applied{} · {} skipped{} · {} errors{} · {}",
+        summary.applied,
+        membership_note,
+        summary.skipped,
+        major_note,
+        summary.errors,
+        edge_note,
+        lock
     );
     if meta.build.requested {
         let _ = writeln!(
@@ -1153,9 +1271,10 @@ fn render_mutation(
 
 /// The distinct package names of the cross-major updates held back as `needs --major` rows (sorted,
 /// deduped across projects) — the count and subjects the suggestion card reports.
-fn major_held_back(items: &[UpgradeItem]) -> Vec<&str> {
+fn major_held_back(items: &[UpgradeRow]) -> Vec<&str> {
     let mut names: Vec<&str> = items
         .iter()
+        .filter_map(UpgradeRow::change)
         .filter(|it| {
             it.skipped
                 .as_ref()
@@ -1405,10 +1524,19 @@ mod tests {
     };
     use crate::{
         BuildInfo, CheckItem, CheckMeta, CheckStatus, CheckSummary, EffectiveInfo,
-        ExplainDeclaration, ExplainMeta, LatestInfo, OutdatedItem, OutdatedStatus, OutdatedSummary,
-        SecurityInfo, SkippedInfo, UpgradeItem, UpgradeMeta, UpgradeSummary, Window,
+        ExplainDeclaration, ExplainMeta, LatestInfo, LockEntry, OutdatedItem, OutdatedStatus,
+        OutdatedSummary, SecurityInfo, SkippedInfo, UpgradeItem, UpgradeMeta, UpgradeRow,
+        UpgradeSummary, Window,
     };
     use cooldown_core::{Diagnostic, DiagnosticKind, MemberRef, SkipReason, UpdateKind};
+
+    /// `items` as the version-change rows of a report.
+    fn changes(items: &[UpgradeItem]) -> Vec<UpgradeRow> {
+        items
+            .iter()
+            .map(|item| UpgradeRow::Change(Box::new(item.clone())))
+            .collect()
+    }
 
     /// The report hands edge rows source labels, which the reason shows as they are.
     #[test]
@@ -1458,6 +1586,7 @@ mod tests {
             restored_edge("rustix"),
             restored_edge("winx"),
         ];
+        let items = changes(&items);
         let units = group_edge_corrections(&items);
         assert_eq!(units.len(), 1, "four identical corrections are one row");
         let EdgeRenderUnit::Group(group) = &units[0] else {
@@ -1483,7 +1612,7 @@ mod tests {
             edge.detail = Some("verification failed".to_string());
         }
         let mixed = vec![restored_edge("fd-lock"), held];
-        assert_eq!(group_edge_corrections(&mixed).len(), 2);
+        assert_eq!(group_edge_corrections(&changes(&mixed)).len(), 2);
         // The same correction observed in a different project (or registry) is a different fact;
         // merging would attribute one project's edges to the other.
         let mut other_project = restored_edge("fs-set-times");
@@ -1497,7 +1626,7 @@ mod tests {
             other_registry,
         ];
         assert_eq!(
-            group_edge_corrections(&cross).len(),
+            group_edge_corrections(&changes(&cross)).len(),
             3,
             "cross-project and cross-registry corrections stay separate"
         );
@@ -2346,6 +2475,8 @@ mod tests {
                 &meta(dry_run),
                 &UpgradeSummary {
                     applied: 1,
+                    added: 0,
+                    removed: 0,
                     skipped: 0,
                     errors: 0,
                     edges_corrected: 0,
@@ -2353,7 +2484,7 @@ mod tests {
                     edges_held: 0,
                     edges_unaddressable: 0,
                 },
-                std::slice::from_ref(&item),
+                &changes(std::slice::from_ref(&item)),
                 &[],
                 &[],
                 &RenderOptions::default(),
@@ -2520,6 +2651,19 @@ mod tests {
     }
 
     fn render_upgrade_of(items: &[UpgradeItem]) -> String {
+        render_rows(&changes(items))
+    }
+
+    /// The `upgrade` report of `rows`, its summary counting their additions and removals.
+    fn render_rows(rows: &[UpgradeRow]) -> String {
+        let added = rows
+            .iter()
+            .filter(|row| matches!(row, UpgradeRow::Added(_)))
+            .count();
+        let removed = rows
+            .iter()
+            .filter(|row| matches!(row, UpgradeRow::Removed(_)))
+            .count();
         render_upgrade(
             &UpgradeMeta {
                 applied: false,
@@ -2532,6 +2676,8 @@ mod tests {
             },
             &UpgradeSummary {
                 applied: 0,
+                added,
+                removed,
                 skipped: 0,
                 errors: 0,
                 edges_corrected: 0,
@@ -2539,7 +2685,7 @@ mod tests {
                 edges_held: 0,
                 edges_unaddressable: 0,
             },
-            items,
+            rows,
             &[],
             &[],
             &RenderOptions::default(),
@@ -2564,6 +2710,67 @@ mod tests {
             edge: None,
             security: None,
         }
+    }
+
+    /// An addition and a removal show `—` for the end they lack and say `added` or `removed`, the
+    /// summary counts them beside the applied version changes, and a source other than a public
+    /// registry shows as its label, which holds no credential or path, so a release that switched
+    /// source at one version reads as two releases.
+    #[test]
+    fn additions_and_removals_show_their_one_end_and_count_in_the_summary() {
+        let entry = |name: &str, version: &str, registry: Option<&str>| LockEntry {
+            name: name.into(),
+            tool: "cargo".into(),
+            project: ".".into(),
+            registry: registry.map(str::to_owned),
+            version: version.into(),
+        };
+        let rows = [
+            UpgradeRow::Change(Box::new(applied_item("clap", "4.1.0", "4.6.1", false))),
+            UpgradeRow::Added(entry("anstream", "0.6.21", Some("crates.io"))),
+            UpgradeRow::Removed(entry("os_str_bytes", "6.6.1", Some("crates.io"))),
+            UpgradeRow::Removed(entry("fork", "1.0.0", Some("git:git.example.com"))),
+            UpgradeRow::Added(entry("fork", "1.0.0", Some("sparse:index.example.com"))),
+            UpgradeRow::Added(entry("vendored", "0.1.0", None)),
+        ];
+
+        let out = render_rows(&rows);
+
+        // Cells: the missing end is an em dash, and only a non-public source shows its label.
+        assert_eq!(
+            row_cells(&out, "anstream"),
+            ["anstream", "—", "0.6.21", "added"]
+        );
+        assert_eq!(
+            row_cells(&out, "os_str_bytes"),
+            ["os_str_bytes", "6.6.1", "—", "removed"]
+        );
+        assert_eq!(
+            row_cells(&out, "vendored"),
+            ["vendored", "—", "0.1.0", "added"]
+        );
+        assert!(
+            out.lines()
+                .any(|line| line.contains("removed") && line.contains("git:git.example.com")),
+            "{out}"
+        );
+        assert!(
+            out.lines()
+                .any(|line| line.contains("added") && line.contains("sparse:index.example.com")),
+            "{out}"
+        );
+
+        // Summary
+        assert!(
+            out.contains("0 applied · 3 added · 2 removed · 0 skipped · 0 errors"),
+            "{out}"
+        );
+        // Without additions or removals the summary names neither.
+        let plain = render_upgrade_of(&[applied_item("clap", "4.1.0", "4.6.1", false)]);
+        assert!(
+            !plain.contains("added") && !plain.contains("removed"),
+            "{plain}"
+        );
     }
 
     #[test]
@@ -2638,6 +2845,8 @@ mod tests {
             },
             &UpgradeSummary {
                 applied: 0,
+                added: 0,
+                removed: 0,
                 skipped: 0,
                 errors: 0,
                 edges_corrected: 0,
@@ -2645,7 +2854,7 @@ mod tests {
                 edges_held: 0,
                 edges_unaddressable: 0,
             },
-            &items,
+            &changes(&items),
             &[],
             &[],
             &RenderOptions {
@@ -2721,6 +2930,8 @@ mod tests {
             },
             &UpgradeSummary {
                 applied: 0,
+                added: 0,
+                removed: 0,
                 skipped: 1,
                 errors: 0,
                 edges_corrected: 0,
@@ -2728,7 +2939,7 @@ mod tests {
                 edges_held: 0,
                 edges_unaddressable: 0,
             },
-            &items,
+            &changes(&items),
             &[],
             &[],
             &RenderOptions {
@@ -2766,6 +2977,8 @@ mod tests {
             },
             &UpgradeSummary {
                 applied: 0,
+                added: 0,
+                removed: 0,
                 skipped: 0,
                 errors: 0,
                 edges_corrected: 0,

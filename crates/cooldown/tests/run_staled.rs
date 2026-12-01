@@ -11,15 +11,15 @@
 use async_trait::async_trait;
 use camino::{Utf8Path, Utf8PathBuf};
 use color_eyre::eyre;
-use cooldown::app::{AdapterSet, Baseline, Exit, ProjectCtx, RunOpts, Workspace};
+use cooldown::app::{AdapterSet, Baseline, Exit, ProjectCtx, RunOpts, UpgradeRow, Workspace};
 use cooldown_core::config::builtin_default_layer;
 use cooldown_core::{
     AdvisoryFetch, AdvisoryMode, AdvisoryPolicy, AdvisorySeverity, AdvisorySource,
     AdvisorySourceId, Capabilities, CoreError, DepScope, Dependency, Diagnostic, DiagnosticKind,
-    LockComparison, LockMove, LockReporting, LockStatus, LockVerifyReport, MajorKey, MemberRef,
-    NativePolicyLayer, Origin, PackageAdvisories, PackageId, PolicyLayer, PolicyStack, Project,
-    ProjectMarker, ProjectMutationState, RawAdvisory, Release, ReleaseOrder, ReleaseQuality,
-    ToolId, ToolRead, ToolWrite, UpdateKind, Version,
+    LockComparison, LockMove, LockRelease, LockReporting, LockStatus, LockVerifyReport, MajorKey,
+    MemberRef, NativePolicyLayer, Origin, PackageAdvisories, PackageId, PolicyLayer, PolicyStack,
+    Project, ProjectMarker, ProjectMutationState, RawAdvisory, Release, ReleaseOrder,
+    ReleaseQuality, ToolId, ToolRead, ToolWrite, UpdateKind, Version,
 };
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::sync::{Arc, Mutex};
@@ -536,10 +536,31 @@ impl ToolWrite for StalingFake {
                     }],
                 })
             })
+            .collect::<Vec<_>>();
+        // Every version that left or arrived is a release, each an end of its name's move.
+        let release = |name: &String, version: &String| LockRelease {
+            package: package(name),
+            version: Version::new(version),
+            moves: moves
+                .iter()
+                .position(|moved| moved.package.name == *name)
+                .into_iter()
+                .collect(),
+        };
+        let departed = before
+            .iter()
+            .filter(|(name, version)| after.get(*name) != Some(*version))
+            .map(|(name, version)| release(name, version))
+            .collect();
+        let arrived = after
+            .iter()
+            .filter(|(name, version)| before.get(*name) != Some(*version))
+            .map(|(name, version)| release(name, version))
             .collect();
         Ok(LockComparison {
             moves,
-            unpaired: false,
+            departed,
+            arrived,
         })
     }
 
@@ -731,9 +752,10 @@ async fn a_lock_an_earlier_project_staled_is_refreshed_at_its_turn() -> eyre::Re
 }
 
 /// `project`'s rows, each as `name from → to`.
-fn rows_of(items: &[cooldown::app::UpgradeItem], project: &str) -> BTreeSet<String> {
+fn rows_of(items: &[UpgradeRow], project: &str) -> BTreeSet<String> {
     items
         .iter()
+        .filter_map(UpgradeRow::change)
         .filter(|item| item.project == project)
         .map(|item| format!("{} {} → {}", item.name, item.from, item.to))
         .collect()

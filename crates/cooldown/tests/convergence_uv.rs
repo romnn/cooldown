@@ -37,6 +37,7 @@
 mod support;
 
 use indoc::indoc;
+use std::collections::BTreeMap;
 use support::{ChangeVersions, Envelope, Fixture, changed_packages, toml_lock_pins};
 
 /// The absolute resolution cutoff. At this instant the huggingface-hub/typer conflict exists in
@@ -97,12 +98,28 @@ fn member_paths<'report>(report: &'report Envelope, name: &str) -> Vec<&'report 
         .collect()
 }
 
-/// The `unpaired_move` warnings a run whose every version change is a row gives between the
-/// locks `before` and `after`: one when it added or dropped a package, which uv.lock reports as
-/// no move, and none otherwise.
-fn added_or_dropped_warnings(before: &[u8], after: &[u8]) -> usize {
+/// The release rows a run whose every version change is a row gives between the locks `before`
+/// and `after`, sorted: one per package it dropped, as `-name version`, and one per package it
+/// added, as `+name version`, which uv.lock reports as no move.
+fn added_or_dropped(before: &[u8], after: &[u8]) -> Vec<String> {
     let (before, after) = (toml_lock_pins(before), toml_lock_pins(after));
-    usize::from(before.keys().ne(after.keys()))
+    let only = |sign: &str, pins: &BTreeMap<String, String>, other: &BTreeMap<String, String>| {
+        pins.iter()
+            .filter(|(name, _)| !other.contains_key(*name))
+            .map(|(name, version)| format!("{sign}{name} {version}"))
+            .collect::<Vec<_>>()
+    };
+    let mut releases = only("-", &before, &after);
+    releases.extend(only("+", &after, &before));
+    releases.sort();
+    releases
+}
+
+/// The release rows of `report`'s root project, sorted.
+fn sorted_releases(report: &Envelope) -> Vec<String> {
+    let mut releases = report.lock_releases(".");
+    releases.sort();
+    releases
 }
 
 fn conflict_fixture(seed_cutoff: &str) -> Fixture {
@@ -123,7 +140,7 @@ fn upgrade_converges_to_a_fixed_point() {
     // It cannot land both newest-huggingface-hub and newest-typer, so it adopts newest typer and
     // accepts a collateral huggingface-hub downgrade.
     // The project's own declarations of both continue in uv.lock, so each move is a row, and only
-    // a package the re-resolve added or dropped warns.
+    // a package the re-resolve added or dropped is a release row of its own.
     let first = fixture.cooldown_json(&["upgrade", "--freeze", FREEZE]);
     assert!(first.ok(), "first upgrade should succeed");
     assert_eq!(
@@ -138,9 +155,10 @@ fn upgrade_converges_to_a_fixed_point() {
     );
     let lock_after_first = fixture.read_bytes("uv.lock");
     assert_eq!(
-        first.warnings_of_kind("unpaired_move").len(),
-        added_or_dropped_warnings(&lock_before, &lock_after_first)
+        sorted_releases(&first),
+        added_or_dropped(&lock_before, &lock_after_first)
     );
+    assert!(first.warnings_of_kind("unpaired_move").is_empty());
 
     // Second upgrade: already at the fixed point, so nothing moves and the lock is byte-identical.
     let second = fixture.cooldown_json(&["upgrade", "--freeze", FREEZE]);
@@ -168,8 +186,8 @@ fn upgrade_reports_every_moved_version_no_silent_change() {
     // Compute the packages whose pinned version changed in the lock, independent of the report:
     // each is exactly one applied row, from its pin before the run to its pin after it, since the
     // project's own declaration of each continues in uv.lock.
-    // Only a package the re-resolve added or dropped is left to the `unpaired_move` warning, as
-    // the click the new typer no longer needs is at this freeze.
+    // Only a package the re-resolve added or dropped is a release row instead, as the click the
+    // new typer no longer needs is at this freeze.
     let moved_in_lock = changed_packages(&lock_before, &lock_after, toml_lock_pins);
     assert!(
         !moved_in_lock.is_empty(),
@@ -199,8 +217,12 @@ fn upgrade_reports_every_moved_version_no_silent_change() {
         "no row reports a package the lock did not move"
     );
     assert_eq!(
-        report.warnings_of_kind("unpaired_move").len(),
-        added_or_dropped_warnings(&lock_before, &lock_after),
+        sorted_releases(&report),
+        added_or_dropped(&lock_before, &lock_after),
+        "{report:?}"
+    );
+    assert!(
+        report.warnings_of_kind("unpaired_move").is_empty(),
         "{report:?}"
     );
 
@@ -604,7 +626,8 @@ fn upgrade_raises_the_build_backend_floor_without_touching_the_lock() {
         upgrade.held_conflict_names().len()
     );
     // The floor row stands on the manifest alone, so it survives the replacement of the lock's
-    // rows by its proven moves, of which an identical lock has none and leaves nothing unpaired.
+    // rows by its proven moves, of which an identical lock has none, nor any release it gained
+    // or lost.
     assert_eq!(
         upgrade.applied_names(),
         ["hatchling".to_owned()].into_iter().collect(),

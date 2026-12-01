@@ -3,7 +3,7 @@
 use crate::app::upgrade::UpgradeOutcome;
 use crate::app::{
     AdapterSet, Baseline, Exit, OutdatedStatus, Progress, ProjectCtx, RunOpts, UpgradeItem,
-    Workspace,
+    UpgradeRow, Workspace,
 };
 use async_trait::async_trait;
 use camino::{Utf8Path, Utf8PathBuf};
@@ -1208,7 +1208,15 @@ async fn coordinated_snapshot_family_advances_only_to_the_matured_release() -> e
     let manifest = std::fs::read(project.manifest.as_std_path())?;
     let outcome = workspace.upgrade(&RunOpts::default()).await;
     assert_eq!(outcome.exit, Exit::Ok, "{:?}", outcome.errors);
-    assert_eq!(outcome.items.iter().filter(|item| item.applied).count(), 3);
+    assert_eq!(
+        outcome
+            .items
+            .iter()
+            .filter_map(UpgradeRow::change)
+            .filter(|item| item.applied)
+            .count(),
+        3
+    );
     assert!(lock(&project)?.values().all(|version| version == "1.1.0"));
     assert_eq!(std::fs::read(project.manifest.as_std_path())?, manifest);
     let trials = std::fs::read_to_string(project.root.join("trials"))?;
@@ -1224,7 +1232,13 @@ async fn coordinated_snapshot_family_advances_only_to_the_matured_release() -> e
     let settled = std::fs::read(project.root.join("Cargo.lock"))?;
     let second = workspace.upgrade(&RunOpts::default()).await;
     assert_eq!(second.exit, Exit::Ok, "{:?}", second.errors);
-    assert!(second.items.iter().all(|item| !item.applied));
+    assert!(
+        second
+            .items
+            .iter()
+            .filter_map(UpgradeRow::change)
+            .all(|item| !item.applied)
+    );
     assert_eq!(std::fs::read(project.root.join("Cargo.lock"))?, settled);
     Ok(())
 }
@@ -1259,7 +1273,15 @@ fn upgrade_trials_fit_a_small_thread_stack() -> eyre::Result<()> {
                 .build()?;
             let outcome = runtime.block_on(workspace.upgrade(&RunOpts::default()));
             assert_eq!(outcome.exit, Exit::Ok, "{:?}", outcome.errors);
-            assert_eq!(outcome.items.iter().filter(|item| item.applied).count(), 3);
+            assert_eq!(
+                outcome
+                    .items
+                    .iter()
+                    .filter_map(UpgradeRow::change)
+                    .filter(|item| item.applied)
+                    .count(),
+                3
+            );
             assert!(lock(&project)?.values().all(|version| version == "1.1.0"));
             Ok(())
         })?
@@ -1319,7 +1341,13 @@ async fn coordinated_snapshot_family_preserves_an_authored_exact_pin() -> eyre::
     let before = std::fs::read(project.root.join("Cargo.lock"))?;
     let outcome = workspace.upgrade(&RunOpts::default()).await;
     assert_eq!(outcome.exit, Exit::Ok, "{:?}", outcome.errors);
-    assert!(outcome.items.iter().all(|item| !item.applied));
+    assert!(
+        outcome
+            .items
+            .iter()
+            .filter_map(UpgradeRow::change)
+            .all(|item| !item.applied)
+    );
     assert_eq!(std::fs::read(project.root.join("Cargo.lock"))?, before);
     Ok(())
 }
@@ -1586,7 +1614,13 @@ async fn newest_parent_remediates_caret_children_before_accepting() -> eyre::Res
             .any(|line| line.contains("child@1.0.0") && line.contains("holder@1.0.0")),
         "{trials}"
     );
-    assert!(outcome.items.iter().all(|item| item.security.is_none()));
+    assert!(
+        outcome
+            .items
+            .iter()
+            .filter_map(UpgradeRow::change)
+            .all(|item| item.security.is_none())
+    );
     assert_clean(&workspace).await;
     Ok(())
 }
@@ -1615,10 +1649,17 @@ async fn next_older_parent_rolls_back_fresh_children_and_keeps_companion_batch()
     let parent = outcome
         .items
         .iter()
+        .filter_map(UpgradeRow::change)
         .find(|item| item.name == "parent" && item.applied)
         .expect("landed parent row");
     assert_eq!(parent.to, "1.3.0");
-    assert!(outcome.items.iter().all(|item| item.security.is_none()));
+    assert!(
+        outcome
+            .items
+            .iter()
+            .filter_map(UpgradeRow::change)
+            .all(|item| item.security.is_none())
+    );
     assert_clean(&workspace).await;
     Ok(())
 }
@@ -1662,6 +1703,7 @@ async fn fallback_tries_only_three_lower_targets_in_the_selected_major() -> eyre
         outcome
             .items
             .iter()
+            .filter_map(UpgradeRow::change)
             .all(|item| !item.applied && item.security.is_none())
     );
     Ok(())
@@ -1692,11 +1734,18 @@ async fn coupled_pair_can_land_both_older_patch_targets() -> eyre::Result<()> {
         let landed = outcome
             .items
             .iter()
+            .filter_map(UpgradeRow::change)
             .find(|item| item.name == name && item.applied)
             .expect("landed pair row");
         assert_eq!(landed.to, "49.0.1");
     }
-    assert!(outcome.items.iter().all(|item| item.security.is_none()));
+    assert!(
+        outcome
+            .items
+            .iter()
+            .filter_map(UpgradeRow::change)
+            .all(|item| item.security.is_none())
+    );
     assert_clean(&workspace).await;
     Ok(())
 }
@@ -1725,7 +1774,13 @@ async fn resolver_refused_lower_target_does_not_prevent_the_next_lower_target() 
     let trials = std::fs::read_to_string(project.root.join("trials"))?;
     assert!(trials.contains("1.0.0:parent@1.3.0"), "{trials}");
     assert!(trials.contains("1.0.0:parent@1.2.0"), "{trials}");
-    assert!(outcome.items.iter().all(|item| item.security.is_none()));
+    assert!(
+        outcome
+            .items
+            .iter()
+            .filter_map(UpgradeRow::change)
+            .all(|item| item.security.is_none())
+    );
     assert_clean(&workspace).await;
     Ok(())
 }
@@ -1765,10 +1820,17 @@ async fn initially_refused_newest_parent_tries_an_older_target() -> eyre::Result
     let landed = outcome
         .items
         .iter()
+        .filter_map(UpgradeRow::change)
         .find(|item| item.name == "parent" && item.applied)
         .expect("landed parent row");
     assert_eq!(landed.to, "1.3.0");
-    assert!(outcome.items.iter().all(|item| item.security.is_none()));
+    assert!(
+        outcome
+            .items
+            .iter()
+            .filter_map(UpgradeRow::change)
+            .all(|item| item.security.is_none())
+    );
     assert_clean(&workspace).await;
     Ok(())
 }
@@ -1791,12 +1853,14 @@ async fn exhausted_parent_fallbacks_replay_the_best_safe_sibling_subset() -> eyr
         outcome
             .items
             .iter()
+            .filter_map(UpgradeRow::change)
             .filter(|item| item.name == "parent")
             .all(|item| !item.applied)
     );
     let landed = outcome
         .items
         .iter()
+        .filter_map(UpgradeRow::change)
         .find(|item| item.name == "sibling" && item.applied)
         .expect("landed sibling row");
     assert_eq!(landed.from, "1.0.0");
@@ -1817,7 +1881,13 @@ async fn exhausted_parent_fallbacks_replay_the_best_safe_sibling_subset() -> eyr
             >= 2,
         "{trials}"
     );
-    assert!(outcome.items.iter().all(|item| item.security.is_none()));
+    assert!(
+        outcome
+            .items
+            .iter()
+            .filter_map(UpgradeRow::change)
+            .all(|item| item.security.is_none())
+    );
     assert_clean(&workspace).await;
     Ok(())
 }
@@ -1847,6 +1917,7 @@ async fn lower_target_preserves_the_entire_settled_subset() -> eyre::Result<()> 
             outcome
                 .items
                 .iter()
+                .filter_map(UpgradeRow::change)
                 .any(|item| item.name == name && item.applied)
         );
     }
@@ -1854,6 +1925,7 @@ async fn lower_target_preserves_the_entire_settled_subset() -> eyre::Result<()> 
         outcome
             .items
             .iter()
+            .filter_map(UpgradeRow::change)
             .filter(|item| item.name == "parent")
             .all(|item| !item.applied)
     );
@@ -2068,6 +2140,7 @@ async fn joint_fallback_keeps_a_companion_without_lower_alternatives() -> eyre::
             outcome
                 .items
                 .iter()
+                .filter_map(UpgradeRow::change)
                 .filter(|item| item.name == name)
                 .all(|item| item.applied),
             "{:?}",
@@ -2105,6 +2178,7 @@ async fn exhausted_fallback_preserves_native_held_detail() -> eyre::Result<()> {
         let parent = outcome
             .items
             .iter()
+            .filter_map(UpgradeRow::change)
             .find(|item| item.name == "parent")
             .ok_or_else(|| eyre::eyre!("missing held parent"))?;
         assert!(!parent.applied);
@@ -2151,6 +2225,7 @@ async fn exhausted_resolver_fallback_is_incomplete_in_strict_mode() -> eyre::Res
     let parent = outcome
         .items
         .iter()
+        .filter_map(UpgradeRow::change)
         .find(|item| item.name == "parent")
         .expect("held parent row");
     assert!(!parent.applied);
@@ -2169,6 +2244,7 @@ fn rows(outcome: &UpgradeOutcome) -> Vec<Row> {
     let mut rows: Vec<Row> = outcome
         .items
         .iter()
+        .filter_map(UpgradeRow::change)
         .map(|item| {
             (
                 item.name.clone(),
@@ -2206,7 +2282,7 @@ const CRASH: &str = "corrupted double-linked list";
 
 /// Asserts that the failure naming `needle` is reported once, as a project error naming no
 /// package, and that no row carries an error.
-fn assert_project_error(errors: &[cooldown_core::Diagnostic], items: &[UpgradeItem], needle: &str) {
+fn assert_project_error(errors: &[cooldown_core::Diagnostic], items: &[UpgradeRow], needle: &str) {
     let reported: Vec<_> = errors
         .iter()
         .filter(|error| error.message.contains(needle))
@@ -2216,7 +2292,13 @@ fn assert_project_error(errors: &[cooldown_core::Diagnostic], items: &[UpgradeIt
         reported.iter().all(|error| error.package.is_none()),
         "{errors:?}"
     );
-    assert!(items.iter().all(|item| item.error.is_none()), "{items:?}");
+    assert!(
+        items
+            .iter()
+            .filter_map(UpgradeRow::change)
+            .all(|item| item.error.is_none()),
+        "{items:?}"
+    );
 }
 
 /// Crashes every trial carrying one of `targets`.
@@ -2490,12 +2572,23 @@ async fn a_failed_fallback_trial_with_a_restore_conflict_stops_without_a_replay(
         let before = lock(&project)?;
         let outcome = workspace.upgrade(&RunOpts::default()).await;
         assert!(
-            !outcome.errors.is_empty() || outcome.items.iter().any(|item| item.error.is_some()),
+            !outcome.errors.is_empty()
+                || outcome
+                    .items
+                    .iter()
+                    .filter_map(UpgradeRow::change)
+                    .any(|item| item.error.is_some()),
             "{:?}",
             outcome.items
         );
         assert_ne!(outcome.exit, Exit::Ok);
-        assert!(outcome.items.iter().all(|item| !item.applied));
+        assert!(
+            outcome
+                .items
+                .iter()
+                .filter_map(UpgradeRow::change)
+                .all(|item| !item.applied)
+        );
         let mut expected = before;
         if matches!(failure, Failure::Drift) {
             expected.insert("drift".to_string(), "1.0.0".to_string());
@@ -2616,6 +2709,7 @@ async fn fast_mode_skips_the_lower_targets_and_names_them() -> eyre::Result<()> 
     let parent = outcome
         .items
         .iter()
+        .filter_map(UpgradeRow::change)
         .find(|item| item.name == "parent")
         .ok_or_else(|| eyre::eyre!("missing held parent"))?;
     assert!(!parent.applied);
@@ -2679,6 +2773,7 @@ async fn fast_mode_lands_less_but_stays_within_policy() -> eyre::Result<()> {
     let parent = outcome
         .items
         .iter()
+        .filter_map(UpgradeRow::change)
         .find(|item| item.name == "parent")
         .ok_or_else(|| eyre::eyre!("missing held parent"))?;
     assert!(!parent.applied);
@@ -2715,6 +2810,7 @@ async fn fast_mode_commits_the_settled_companions() -> eyre::Result<()> {
     let parent = outcome
         .items
         .iter()
+        .filter_map(UpgradeRow::change)
         .find(|item| item.name == "parent")
         .ok_or_else(|| eyre::eyre!("missing held parent"))?;
     assert_eq!(
@@ -2742,7 +2838,15 @@ async fn fast_mode_commits_the_settled_companions() -> eyre::Result<()> {
     )?;
     let outcome = workspace.upgrade(&fast()).await;
     assert_eq!(outcome.exit, Exit::Ok, "{:?}", outcome.errors);
-    assert_eq!(outcome.items.iter().filter(|item| item.applied).count(), 3);
+    assert_eq!(
+        outcome
+            .items
+            .iter()
+            .filter_map(UpgradeRow::change)
+            .filter(|item| item.applied)
+            .count(),
+        3
+    );
     assert_eq!(fast_notices(&outcome.warnings), Vec::<&str>::new());
     Ok(())
 }
@@ -2822,6 +2926,7 @@ fn item<'a>(outcome: &'a UpgradeOutcome, name: &str) -> eyre::Result<&'a Upgrade
     outcome
         .items
         .iter()
+        .filter_map(UpgradeRow::change)
         .find(|item| item.name == name)
         .ok_or_else(|| eyre::eyre!("no row for {name}: {:?}", outcome.items))
 }
@@ -2866,7 +2971,13 @@ async fn a_collateral_major_crossing_holds_its_candidate() -> eyre::Result<()> {
     assert_eq!(skipped.reason, SkipReason::MaxMajorHeld);
     assert_eq!(skipped.offending.as_deref(), Some("child"));
     assert!(skipped.message.contains("child"), "{}", skipped.message);
-    assert!(outcome.items.iter().all(|item| !item.applied));
+    assert!(
+        outcome
+            .items
+            .iter()
+            .filter_map(UpgradeRow::change)
+            .all(|item| !item.applied)
+    );
 
     // Every lower target was tried before the parent was held.
     let trials = std::fs::read_to_string(project.root.join("trials"))?;

@@ -438,7 +438,6 @@ dependencies = [
  "toml",
  "tracing",
  "tracing-subscriber",
- "url",
  "windows-sys 0.61.2",
  "zstd",
 ]
@@ -530,6 +529,7 @@ dependencies = [
  "tokio",
  "toml",
  "tracing",
+ "url",
  "winapi-util",
 ]
 

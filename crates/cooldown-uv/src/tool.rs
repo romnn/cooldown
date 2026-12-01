@@ -1006,15 +1006,15 @@ impl ToolWrite for UvTool {
         // The lock alone records every member, requirement and package each binds, so the
         // manifest captured beside it is evidence for nothing here.
         let lock = Utf8Path::new("uv.lock");
-        let before = before.get(lock).and_then(Option::as_deref);
-        let after = after.get(lock).and_then(Option::as_deref);
-        let (Some(before), Some(after)) = (before, after) else {
+        let (Some(before), Some(after)) = (before.get(lock), after.get(lock)) else {
             return Ok(LockComparison::default());
         };
-        let parse = |bytes| {
-            std::str::from_utf8(bytes)
+        // A lock captured absent records no package.
+        let parse = |bytes: &Option<Vec<u8>>| match bytes {
+            Some(bytes) => std::str::from_utf8(bytes)
                 .map_err(|err| CoreError::LockUnreadable(format!("uv.lock: {err}")))
-                .and_then(UvLock::parse)
+                .and_then(UvLock::parse),
+            None => Ok(UvLock::default()),
         };
         crate::moves::compare(&parse(before)?, &parse(after)?)
     }

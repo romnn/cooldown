@@ -2,7 +2,9 @@ use super::{LockState, compare};
 use crate::lockfile::{CRATES_IO_SOURCE, CargoLock};
 use camino::Utf8PathBuf;
 use color_eyre::eyre;
-use cooldown_core::{GeneratedMembers, LockComparison, LockMove, MemberRef, UpdateKind};
+use cooldown_core::{
+    GeneratedMembers, LockComparison, LockMove, LockRelease, MemberRef, UpdateKind,
+};
 use indoc::{formatdoc, indoc};
 use std::collections::BTreeMap;
 use toml_edit::DocumentMut;
@@ -99,6 +101,28 @@ fn ends(moves: &[LockMove]) -> Vec<(&str, &str, &str)> {
         .collect()
 }
 
+/// Each release one image holds alone, `-` where it departed and `+` where it arrived, then the
+/// index of every move that ends at it.
+fn releases(compared: &LockComparison) -> Vec<String> {
+    let listed = |sign: &'static str, releases: &[LockRelease]| -> Vec<String> {
+        releases
+            .iter()
+            .map(|release| {
+                let moves = release
+                    .moves
+                    .iter()
+                    .map(|index| format!(" by #{index}"))
+                    .collect::<Vec<_>>()
+                    .concat();
+                format!("{sign}{} {}{moves}", release.package.name, release.version)
+            })
+            .collect()
+    };
+    let mut lines = listed("-", &compared.departed);
+    lines.extend(listed("+", &compared.arrived));
+    lines
+}
+
 /// `web` moving `1.0.0 → 2.0.0` while `api` moves `2.0.0 → 3.0.0` are two moves, each through
 /// its own requirement, never one chained `1.0.0 → 3.0.0`; a binding that went through `2.0.0`
 /// on its way to `3.0.0` is the one move between its ends.
@@ -123,7 +147,11 @@ fn touching_moves_of_two_dependents_stay_two_moves() -> eyre::Result<()> {
         ends(&touching.moves),
         [("foo", "1.0.0", "2.0.0"), ("foo", "2.0.0", "3.0.0")]
     );
-    assert!(!touching.unpaired);
+    // The releases that left and arrived are each an end of one of the moves.
+    assert_eq!(
+        releases(&touching),
+        ["-foo 1.0.0 by #0", "+foo 3.0.0 by #1"]
+    );
 
     // One continuing binding
     let continuing = compare_locks(
@@ -168,7 +196,7 @@ fn moves_on_two_indexes_of_one_host_stay_apart() -> eyre::Result<()> {
 
 /// A departure and an arrival of one crate on one compatibility line, through unrelated
 /// dependents, are no move: `a`, which bound `foo 1.0.0`, left the lock, and the new `c` binds
-/// `foo 1.2.0`; the comparison says a change went unpaired.
+/// `foo 1.2.0`; each is a release no move ends at.
 #[test]
 fn unrelated_departures_and_arrivals_pair_nothing() -> eyre::Result<()> {
     let before = [
@@ -187,12 +215,16 @@ fn unrelated_departures_and_arrivals_pair_nothing() -> eyre::Result<()> {
     let compared = compare_locks(&before, &after)?;
 
     assert_eq!(compared.moves, []);
-    assert!(compared.unpaired);
+    assert_eq!(
+        releases(&compared),
+        ["-a 1.0.0", "-foo 1.0.0", "+c 1.0.0", "+foo 1.2.0"]
+    );
     Ok(())
 }
 
 /// An entry that names a version two sources lock selects no block, so it moves nothing even
-/// when the version it names moves on one of them.
+/// when the version it names moves on one of them, and the versions that left and arrived are
+/// releases no move ends at.
 #[test]
 fn an_entry_two_blocks_could_satisfy_moves_nothing() -> eyre::Result<()> {
     let before = [
@@ -209,7 +241,7 @@ fn an_entry_two_blocks_could_satisfy_moves_nothing() -> eyre::Result<()> {
     let compared = compare_locks(&before, &after)?;
 
     assert_eq!(compared.moves, []);
-    assert!(compared.unpaired);
+    assert_eq!(releases(&compared), ["-foo 1.0.0", "+foo 1.1.0"]);
     Ok(())
 }
 
@@ -240,9 +272,8 @@ fn direction_and_kind_come_from_the_ends() -> eyre::Result<()> {
 }
 
 /// A rebind between two blocks both locks hold is no version move, which the edge audit reports
-/// instead: dependents swapping two coexisting copies move nothing here.
-/// A dependent that moved renamed entries in a way no single matching pairs, which neither a
-/// move nor the edge audit can claim, leaves the comparison unpaired.
+/// instead: dependents swapping two coexisting copies move nothing here, and no release left or
+/// arrived.
 #[test]
 fn a_rebind_between_coexisting_copies_is_no_version_move() -> eyre::Result<()> {
     let both = [leaf("foo", "1.0.0"), leaf("foo", "2.0.0")];
@@ -257,7 +288,7 @@ fn a_rebind_between_coexisting_copies_is_no_version_move() -> eyre::Result<()> {
 
     let swapped = compare_locks(&locks("1.0.0", "2.0.0"), &locks("2.0.0", "1.0.0"))?;
     assert_eq!(swapped.moves, []);
-    assert!(!swapped.unpaired);
+    assert_eq!(releases(&swapped), Vec::<String>::new());
 
     // `app`'s entries `1.0.0`, `2.0.0` becoming `2.0.0`, `3.0.0` moved either `1 → 2` beside
     // `2 → 3`, or `1 → 3` beside an unmoved `2`; every block stays, so either way only bindings
@@ -278,13 +309,13 @@ fn a_rebind_between_coexisting_copies_is_no_version_move() -> eyre::Result<()> {
         &app(&["foo 2.0.0", "foo 3.0.0"]),
     )?;
     assert_eq!(undecided.moves, []);
-    assert!(!undecided.unpaired);
+    assert_eq!(releases(&undecided), Vec::<String>::new());
     Ok(())
 }
 
 /// `app` binds git `foo 1.0.0` throughout; once `newcomer` brings crates.io `foo 1.0.0`, Cargo
 /// respells `app`'s entry with its git source, which binds the same block, so nothing moved and
-/// nothing is left unpaired.
+/// only the two crates `newcomer` brought arrived.
 #[test]
 fn a_git_entry_respelled_with_its_source_moves_nothing() -> eyre::Result<()> {
     let git = "git+https://example.com/foo?branch=main#abc123";
@@ -312,13 +343,13 @@ fn a_git_entry_respelled_with_its_source_moves_nothing() -> eyre::Result<()> {
     let compared = compare_locks(&before, &after)?;
 
     assert_eq!(compared.moves, []);
-    assert!(!compared.unpaired);
+    assert_eq!(releases(&compared), ["+newcomer 1.0.0", "+foo 1.0.0"]);
     Ok(())
 }
 
 /// A crate whose every requirer changed version has no requirement continuing across the locks,
 /// so it moves only through a declaration both images captured, such as a member's own; without
-/// one the comparison says a change went unpaired.
+/// one its versions are releases no move ends at.
 #[test]
 fn a_changed_requirer_continues_no_binding_without_a_declaration() -> eyre::Result<()> {
     let locks = |app: &[&str]| {
@@ -352,7 +383,15 @@ fn a_changed_requirer_continues_no_binding_without_a_declaration() -> eyre::Resu
     let only_parent = manifest(r#"parent = "1""#)?;
     let compared = compare_with((&before, &only_parent), (&after, &only_parent), &undeclared)?;
     assert_eq!(ends(&compared.moves), [("parent", "1.0.0", "1.1.0")]);
-    assert!(compared.unpaired);
+    assert_eq!(
+        releases(&compared),
+        [
+            "-parent 1.0.0 by #0",
+            "-foo 1.0.0",
+            "+parent 1.1.0 by #0",
+            "+foo 1.1.0"
+        ]
+    );
 
     // Declared by `app` as well
     let (before, after) = locks(&["foo", "parent"]);
@@ -365,7 +404,15 @@ fn a_changed_requirer_continues_no_binding_without_a_declaration() -> eyre::Resu
         ends(&compared.moves),
         [("foo", "1.0.0", "1.1.0"), ("parent", "1.0.0", "1.1.0")]
     );
-    assert!(!compared.unpaired);
+    assert_eq!(
+        releases(&compared),
+        [
+            "-parent 1.0.0 by #1",
+            "-foo 1.0.0 by #0",
+            "+parent 1.1.0 by #1",
+            "+foo 1.1.0 by #0"
+        ]
+    );
     let app = MemberRef {
         name: "app".to_owned(),
         path: ".".to_owned(),
@@ -380,7 +427,8 @@ fn a_changed_requirer_continues_no_binding_without_a_declaration() -> eyre::Resu
 }
 
 /// A workspace member's entries alone identify none of its requirements: its name and version
-/// do not say which directory it is, so without its manifest in both images nothing of it moves.
+/// do not say which directory it is, so without its manifest in both images nothing of it moves,
+/// and the crate's two versions are releases no move ends at.
 #[test]
 fn a_path_dependent_without_a_captured_manifest_moves_nothing() -> eyre::Result<()> {
     let compared = compare_locks(
@@ -389,7 +437,7 @@ fn a_path_dependent_without_a_captured_manifest_moves_nothing() -> eyre::Result<
     )?;
 
     assert_eq!(compared.moves, []);
-    assert!(compared.unpaired);
+    assert_eq!(releases(&compared), ["-foo 1.0.0", "+foo 1.1.0"]);
     Ok(())
 }
 
@@ -424,15 +472,19 @@ fn a_member_with_two_entries_of_one_crate_moves_only_by_its_declarations() -> ey
     let none = BTreeMap::new();
     let undeclared = GeneratedMembers::undeclared();
 
-    // A manifest only one image holds proves nothing, so the moved entries go unpaired.
+    // A manifest only one image holds proves nothing, so no move ends at the versions that left
+    // and arrived.
     let one_sided = compare_with((&before, &manifest), (&after, &none), &undeclared)?;
     assert_eq!(one_sided.moves, []);
-    assert!(one_sided.unpaired);
+    assert_eq!(releases(&one_sided), ["-foo 1.0.0", "+foo 1.1.0"]);
 
-    // The declarations prove both aliases' fate, so nothing is left unpaired.
+    // The declarations prove both aliases' fate, so the move ends at both.
     let declared = compare_with((&before, &manifest), (&after, &manifest), &undeclared)?;
     assert_eq!(ends(&declared.moves), [("foo", "1.0.0", "1.1.0")]);
-    assert!(!declared.unpaired);
+    assert_eq!(
+        releases(&declared),
+        ["-foo 1.0.0 by #0", "+foo 1.1.0 by #0"]
+    );
     let [moved] = declared.moves.as_slice() else {
         eyre::bail!("one move expected: {declared:?}");
     };
@@ -448,7 +500,8 @@ fn a_member_with_two_entries_of_one_crate_moves_only_by_its_declarations() -> ey
 
 /// `holder` pairs `foo 1.0.0 → 1.1.0`, but `app`'s entries `1.0.0`, `2.0.0` becoming `1.1.0`, `2.0.0`
 /// could also be `2.0.0 → 1.1.0` beside `1.0.0 → 2.0.0`: only a declaration for each entry that
-/// moved pairs them, and one for the entry that stayed does not.
+/// moved names `app` among the move's members, and one for the entry that stayed does not.
+/// Either way, the versions that left and arrived are the move's ends.
 #[test]
 fn entries_the_lock_cannot_pair_need_a_declaration_for_each() -> eyre::Result<()> {
     let image = |app: &[&str], foo: &str| {
@@ -473,18 +526,35 @@ fn entries_the_lock_cannot_pair_need_a_declaration_for_each() -> eyre::Result<()
     };
     let undeclared = GeneratedMembers::undeclared();
 
+    let members = |compared: &LockComparison| -> Vec<Vec<MemberRef>> {
+        compared
+            .moves
+            .iter()
+            .map(|moved| moved.members.clone())
+            .collect()
+    };
+    let app = MemberRef {
+        name: "app".to_owned(),
+        path: ".".to_owned(),
+    };
+
     let raw = compare_locks(&before, &after)?;
     assert_eq!(ends(&raw.moves), [("foo", "1.0.0", "1.1.0")]);
-    assert!(raw.unpaired);
+    assert_eq!(members(&raw), [Vec::new()]);
+    assert_eq!(releases(&raw), ["-foo 1.0.0 by #0", "+foo 1.1.0 by #0"]);
 
     let stayed = manifest(r#"foo_new = { package = "foo", version = "2" }"#)?;
     let partly = compare_with((&before, &stayed), (&after, &stayed), &undeclared)?;
-    assert!(partly.unpaired);
+    assert_eq!(members(&partly), [Vec::new()]);
 
     let moved = manifest(r#"foo_old = { package = "foo", version = "1" }"#)?;
     let declared = compare_with((&before, &moved), (&after, &moved), &undeclared)?;
     assert_eq!(ends(&declared.moves), [("foo", "1.0.0", "1.1.0")]);
-    assert!(!declared.unpaired);
+    assert_eq!(members(&declared), [vec![app]]);
+    assert_eq!(
+        releases(&declared),
+        ["-foo 1.0.0 by #0", "+foo 1.1.0 by #0"]
+    );
     Ok(())
 }
 
@@ -551,7 +621,7 @@ fn two_declarations_converging_on_one_entry_move_the_raised_one() -> eyre::Resul
     )?;
 
     assert_eq!(ends(&compared.moves), [("itoa", "0.4.8", "1.0.11")]);
-    assert!(!compared.unpaired);
+    assert_eq!(releases(&compared), ["-itoa 0.4.8 by #0"]);
     Ok(())
 }
 
@@ -592,6 +662,9 @@ fn a_member_replaced_at_another_path_moves_nothing() -> eyre::Result<()> {
 
 /// A move to another source, or between git revisions, is no version move: the versions belong
 /// to different packages, or carry no order.
+/// Each side is a release of its own, labelled by its source's kind and host alone, never the
+/// credential or path its URL carries, so a revision switch at one version is a removal and an
+/// addition that share their label.
 #[test]
 fn a_source_change_is_no_version_move() -> eyre::Result<()> {
     let registry = compare_locks(
@@ -602,12 +675,21 @@ fn a_source_change_is_no_version_move() -> eyre::Result<()> {
         ],
     )?;
     assert_eq!(registry.moves, []);
+    assert_eq!(
+        labelled(&registry),
+        [
+            "-foo 1.0.0 crates.io",
+            "+foo 1.1.0 registry:registry.example.com"
+        ]
+    );
 
     let git = |revision: &str| {
         block(
             "foo",
             "1.0.0",
-            Some(&format!("git+https://example.com/foo#{revision}")),
+            Some(&format!(
+                "git+https://user:SECRET@example.com/TOKEN/foo?branch=main#{revision}"
+            )),
             &[],
         )
     };
@@ -616,7 +698,28 @@ fn a_source_change_is_no_version_move() -> eyre::Result<()> {
         &[dependent("app", &["foo"]), git("bbbbbb")],
     )?;
     assert_eq!(revision.moves, []);
+    assert_eq!(
+        labelled(&revision),
+        ["-foo 1.0.0 git:example.com", "+foo 1.0.0 git:example.com"]
+    );
     Ok(())
+}
+
+/// Each release one image holds alone, `-` where it departed and `+` where it arrived, with the
+/// registry label a report row names it by.
+fn labelled(compared: &LockComparison) -> Vec<String> {
+    let listed = |sign: &'static str, releases: &[LockRelease]| -> Vec<String> {
+        releases
+            .iter()
+            .map(|release| {
+                let label = release.package.registry.as_deref().unwrap_or("-");
+                format!("{sign}{} {} {label}", release.package.name, release.version)
+            })
+            .collect()
+    };
+    let mut lines = listed("-", &compared.departed);
+    lines.extend(listed("+", &compared.arrived));
+    lines
 }
 
 /// A generated member's declaration names no authored member, so its move is not direct.

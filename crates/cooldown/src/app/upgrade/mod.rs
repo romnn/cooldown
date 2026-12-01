@@ -22,7 +22,7 @@ use self::lock_report::{EdgeBaseline, LockTrail, ProjectLock, fix_loss_warnings}
 use self::run_staled::{CurrentAtStart, ProjectPass, TurnLock, refresh_gate};
 use super::lanes::LaneAccess;
 use super::{
-    BuildInfo, Exit, ProjectProgress, RunOpts, SkippedInfo, UpgradeItem, UpgradeMeta,
+    BuildInfo, Exit, ProjectProgress, RunOpts, SkippedInfo, UpgradeItem, UpgradeMeta, UpgradeRow,
     UpgradeSummary, Workspace, diag_from_error,
 };
 use cooldown_core::{
@@ -41,8 +41,9 @@ pub struct UpgradeOutcome {
     /// Applied / skipped / error counts.
     pub summary: UpgradeSummary,
     /// One entry per planned change a trial decided, marked applied, skipped (with reason), or
-    /// errored; a change whose trial failed before deciding it is covered by [`Self::errors`].
-    pub items: Vec<UpgradeItem>,
+    /// errored, and per release a lock gained or lost that no applied change reports; a change
+    /// whose trial failed before deciding it is covered by [`Self::errors`].
+    pub items: Vec<UpgradeRow>,
     /// Non-fatal diagnostics.
     pub warnings: Vec<Diagnostic>,
     /// Project-level errors (a failed apply, a failed re-lock probe, etc.).
@@ -261,8 +262,8 @@ impl Workspace {
         }
         self.rerun_staled_projects(opts, mode, current_at_start, &mut acc)
             .await;
-        self.report_lock_moves(opts, &mut acc);
-        finalize_outcome(opts, acc)
+        let releases = self.report_lock_moves(opts, &mut acc);
+        finalize_outcome(opts, acc, releases)
     }
 
     /// Plans and applies one project's changes, reporting into its own accumulator.
@@ -1012,14 +1013,46 @@ fn report_order(left: &UpgradeItem, right: &UpgradeItem) -> std::cmp::Ordering {
         .then_with(|| left.from.cmp(&right.from))
 }
 
-/// Distills the accumulated per-project state into the final report: dedupes and sorts the rows,
-/// derives the counts, folds edge outcomes into strict/meta, and decides the exit.
-fn finalize_outcome(opts: &RunOpts, mut acc: UpgradeAccum) -> UpgradeOutcome {
-    // Changes are planned/applied in the (now-sorted) dependency order, but sort the report
-    // items explicitly so the output is stable, status-first (errored/skipped lead, applied last).
-    // A `--dry-run` runs the same whole-graph resolve against a throwaway copy, so its items carry
-    // the real applied/skipped outcome and sort identically to the real run.
-    acc.items.sort_by(report_order);
+/// The order of [`report_order`] over every row: an addition or removal sorts among the applied
+/// rows by its one version as a change does by its from version, after a change of that version,
+/// a removal before an addition, and then by its source label.
+fn row_order(left: &UpgradeRow, right: &UpgradeRow) -> std::cmp::Ordering {
+    fn version(row: &UpgradeRow) -> &str {
+        match row {
+            UpgradeRow::Change(item) => &item.from,
+            UpgradeRow::Added(entry) | UpgradeRow::Removed(entry) => &entry.version,
+        }
+    }
+    fn side(row: &UpgradeRow) -> u8 {
+        match row {
+            UpgradeRow::Change(_) => 0,
+            UpgradeRow::Removed(_) => 1,
+            UpgradeRow::Added(_) => 2,
+        }
+    }
+    fn label(row: &UpgradeRow) -> Option<&str> {
+        match row {
+            UpgradeRow::Change(_) => None,
+            UpgradeRow::Added(entry) | UpgradeRow::Removed(entry) => entry.registry.as_deref(),
+        }
+    }
+    left.project()
+        .cmp(right.project())
+        .then_with(|| left.sort_rank().cmp(&right.sort_rank()))
+        .then_with(|| left.name().cmp(right.name()))
+        .then_with(|| version(left).cmp(version(right)))
+        .then_with(|| side(left).cmp(&side(right)))
+        .then_with(|| label(left).cmp(&label(right)))
+}
+
+/// Distills the accumulated per-project state and the rows of the releases the locks gained or
+/// lost into the final report: sorts the rows, derives the counts, folds edge outcomes into
+/// strict/meta, and decides the exit.
+fn finalize_outcome(
+    opts: &RunOpts,
+    mut acc: UpgradeAccum,
+    releases: Vec<UpgradeRow>,
+) -> UpgradeOutcome {
     let applied = acc
         .items
         .iter()
@@ -1057,10 +1090,27 @@ fn finalize_outcome(opts: &RunOpts, mut acc: UpgradeAccum) -> UpgradeOutcome {
         Exit::Ok
     };
 
-    let committed = acc.items.iter().filter(|item| item.applied).count();
+    let added = releases
+        .iter()
+        .filter(|row| matches!(row, UpgradeRow::Added(_)))
+        .count();
+    let removed = releases.len() - added;
+    // Changes are planned/applied in the (now-sorted) dependency order, but sort the report
+    // rows explicitly so the output is stable, status-first (errored/skipped lead, applied last).
+    // A `--dry-run` runs the same whole-graph resolve against a throwaway copy, so its rows carry
+    // the real applied/skipped outcome and sort identically to the real run.
+    let mut items: Vec<UpgradeRow> = std::mem::take(&mut acc.items)
+        .into_iter()
+        .map(|item| UpgradeRow::Change(Box::new(item)))
+        .chain(releases)
+        .collect();
+    items.sort_by(row_order);
+    let committed = items.iter().filter(|row| row.applied()).count();
     let meta = upgrade_meta(opts, &acc, committed);
     let summary = UpgradeSummary {
         applied,
+        added,
+        removed,
         skipped,
         errors: err_count,
         edges_corrected,
@@ -1071,7 +1121,7 @@ fn finalize_outcome(opts: &RunOpts, mut acc: UpgradeAccum) -> UpgradeOutcome {
     UpgradeOutcome {
         meta,
         summary,
-        items: acc.items,
+        items,
         warnings: acc.warnings,
         errors: acc.errors,
         exit,
@@ -1107,10 +1157,10 @@ fn upgrade_meta(opts: &RunOpts, acc: &UpgradeAccum, mutations: usize) -> Upgrade
 #[cfg(test)]
 mod tests {
     use super::{
-        UpgradeAccum, UpgradeItem, combine_lock_status, finalize_outcome, merge_upgrade_accum,
+        UpgradeAccum, UpgradeItem, UpgradeRow, combine_lock_status, finalize_outcome,
+        merge_upgrade_accum,
     };
-    use crate::app::RunOpts;
-    use crate::app::UpgradeEdgeInfo;
+    use crate::app::{LockEntry, RunOpts, UpgradeEdgeInfo};
     use cooldown_core::{EdgeBindingAction, LockStatus, UpdateKind};
 
     fn edge_item(registry: &str) -> UpgradeItem {
@@ -1192,10 +1242,64 @@ mod tests {
         let mut acc = UpgradeAccum::default();
         acc.items.push(edge_item("crates.io"));
 
-        let outcome = finalize_outcome(&RunOpts::default(), acc);
+        let outcome = finalize_outcome(&RunOpts::default(), acc, Vec::new());
 
         assert_eq!(outcome.summary.applied, 0);
         assert_eq!(outcome.summary.edges_rebound, 1);
+        assert!(outcome.meta.applied);
+    }
+
+    /// Additions and removals sort among the applied rows by package and version, a removal
+    /// before an addition of one version and then by source label, and count apart from the
+    /// applied version changes; a run that only added releases still applied something.
+    #[test]
+    fn releases_sort_among_the_applied_rows_and_count_apart() {
+        let entry = |name: &str, version: &str, registry: Option<&str>| LockEntry {
+            name: name.to_owned(),
+            tool: "cargo".to_owned(),
+            project: ".".to_owned(),
+            registry: registry.map(str::to_owned),
+            version: version.to_owned(),
+        };
+        let mut skipped = edge_item("crates.io");
+        skipped.edge = None;
+        skipped.applied = false;
+        skipped.skipped = Some(crate::app::SkippedInfo {
+            reason: cooldown_core::SkipReason::NeedsMajor,
+            message: "needs --major".to_owned(),
+            offending: None,
+        });
+        let mut acc = UpgradeAccum::default();
+        acc.items.push(skipped.clone());
+        let releases = vec![
+            UpgradeRow::Added(entry("dep", "1.0.0", Some("sparse:b.example"))),
+            UpgradeRow::Added(entry("anstream", "1.0.0", Some("crates.io"))),
+            UpgradeRow::Added(entry("dep", "1.0.0", Some("sparse:a.example"))),
+            UpgradeRow::Removed(entry("dep", "1.0.0", Some("sparse:b.example"))),
+        ];
+
+        let outcome = finalize_outcome(&RunOpts::default(), acc, releases);
+
+        assert_eq!(
+            outcome.items,
+            [
+                UpgradeRow::Change(Box::new(skipped)),
+                UpgradeRow::Added(entry("anstream", "1.0.0", Some("crates.io"))),
+                UpgradeRow::Removed(entry("dep", "1.0.0", Some("sparse:b.example"))),
+                UpgradeRow::Added(entry("dep", "1.0.0", Some("sparse:a.example"))),
+                UpgradeRow::Added(entry("dep", "1.0.0", Some("sparse:b.example"))),
+            ]
+        );
+        let summary = &outcome.summary;
+        assert_eq!(
+            (
+                summary.applied,
+                summary.added,
+                summary.removed,
+                summary.skipped
+            ),
+            (0, 3, 1, 1)
+        );
         assert!(outcome.meta.applied);
     }
 }

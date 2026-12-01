@@ -11,7 +11,7 @@ use cooldown_core::{
 use serde::{Serialize, Serializer};
 
 /// The JSON schema version.
-pub const SCHEMA_VERSION: u32 = 8;
+pub const SCHEMA_VERSION: u32 = 9;
 
 /// The one common envelope, identical in shape across tools and commands.
 ///
@@ -576,6 +576,10 @@ pub struct UpgradeItem {
     pub security: Option<SecurityInfo>,
 }
 
+/// The [`UpgradeRow::sort_rank`] of the applied rows: applied version changes, and the releases
+/// a lock gained or lost.
+const APPLIED_RANK: u8 = 4;
+
 impl UpgradeItem {
     /// Ordering key for the report: errored/skipped changes first, planned rows next, applied
     /// rows after those, and edge-binding rows last (footnotes to the version changes above them).
@@ -598,9 +602,150 @@ impl UpgradeItem {
         } else if self.error.is_some() {
             0
         } else if self.applied {
-            4
+            APPLIED_RANK
         } else {
             3
+        }
+    }
+}
+
+/// One row in an `upgrade` or `fix` report: a version change or edge outcome, or a release a lock
+/// gained or lost that no version change reports.
+///
+/// In JSON, an addition and a removal carry the fields they share with a version change: the end
+/// they lack and their `kind` are `null`, `applied` is always `true`, and `downgrade` always
+/// `false`.
+#[derive(Debug, Clone, PartialEq)]
+pub enum UpgradeRow {
+    /// A package version change and what became of it, or a lock-edge binding outcome.
+    Change(Box<UpgradeItem>),
+    /// A release the run added to a lock: JSON `from` is `null`.
+    Added(LockEntry),
+    /// A release the run removed from a lock: JSON `to` is `null`.
+    Removed(LockEntry),
+}
+
+/// A release an [`UpgradeRow::Added`] or [`UpgradeRow::Removed`] row names.
+///
+/// The lock alone proves no version direction, update kind, declaring member or security verdict
+/// of such a release, so the row carries none.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LockEntry {
+    /// The package name (tool-native identifier).
+    pub name: String,
+    /// The tool whose lock it is, e.g. `"cargo"`, `"pnpm"`, or `"uv"`.
+    pub tool: String,
+    /// The project whose lock it is.
+    pub project: String,
+    /// A label of the release's source that holds no credential, path, commit or hash, omitted for
+    /// a local or source-less release.
+    /// Two releases can share a label, such as two indexes on one host.
+    pub registry: Option<String>,
+    /// The release's version.
+    pub version: String,
+}
+
+impl UpgradeRow {
+    /// The version change or edge outcome the row reports, or `None` for an addition or removal.
+    #[must_use]
+    pub fn change(&self) -> Option<&UpgradeItem> {
+        match self {
+            UpgradeRow::Change(item) => Some(item.as_ref()),
+            UpgradeRow::Added(_) | UpgradeRow::Removed(_) => None,
+        }
+    }
+
+    /// The package the row names.
+    #[must_use]
+    pub fn name(&self) -> &str {
+        match self {
+            UpgradeRow::Change(item) => &item.name,
+            UpgradeRow::Added(entry) | UpgradeRow::Removed(entry) => &entry.name,
+        }
+    }
+
+    /// The project the row belongs to.
+    #[must_use]
+    pub fn project(&self) -> &str {
+        match self {
+            UpgradeRow::Change(item) => &item.project,
+            UpgradeRow::Added(entry) | UpgradeRow::Removed(entry) => &entry.project,
+        }
+    }
+
+    /// Whether the row's change is present in the committed result, or would be after a dry run;
+    /// an addition or removal always is.
+    #[must_use]
+    pub fn applied(&self) -> bool {
+        match self {
+            UpgradeRow::Change(item) => item.applied,
+            UpgradeRow::Added(_) | UpgradeRow::Removed(_) => true,
+        }
+    }
+
+    /// Ordering key for the report ([`UpgradeItem::sort_rank`]), an addition or removal among
+    /// the applied rows.
+    #[must_use]
+    pub fn sort_rank(&self) -> u8 {
+        match self {
+            UpgradeRow::Change(item) => item.sort_rank(),
+            UpgradeRow::Added(_) | UpgradeRow::Removed(_) => APPLIED_RANK,
+        }
+    }
+}
+
+impl Serialize for UpgradeRow {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: Serializer,
+    {
+        match self {
+            UpgradeRow::Change(item) => item.serialize(serializer),
+            UpgradeRow::Added(entry) => MembershipJson {
+                from: None,
+                to: Some(&entry.version),
+                ..MembershipJson::of(entry)
+            }
+            .serialize(serializer),
+            UpgradeRow::Removed(entry) => MembershipJson {
+                from: Some(&entry.version),
+                to: None,
+                ..MembershipJson::of(entry)
+            }
+            .serialize(serializer),
+        }
+    }
+}
+
+/// The JSON of an addition or removal row.
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct MembershipJson<'a> {
+    name: &'a str,
+    tool: &'a str,
+    project: &'a str,
+    downgrade: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    registry: Option<&'a str>,
+    from: Option<&'a str>,
+    to: Option<&'a str>,
+    kind: Option<UpdateKind>,
+    applied: bool,
+}
+
+impl<'a> MembershipJson<'a> {
+    /// The JSON of a row naming `entry`, both of its ends `null`.
+    fn of(entry: &'a LockEntry) -> Self {
+        MembershipJson {
+            name: &entry.name,
+            tool: &entry.tool,
+            project: &entry.project,
+            downgrade: false,
+            registry: entry.registry.as_deref(),
+            from: None,
+            to: None,
+            kind: None,
+            applied: true,
         }
     }
 }
@@ -610,8 +755,14 @@ impl UpgradeItem {
 #[serde(rename_all = "camelCase")]
 pub struct UpgradeSummary {
     /// The number of package version changes that were applied.
-    /// Edge rows are counted separately.
+    /// Edge rows, additions and removals are counted separately.
     pub applied: usize,
+    /// The number of releases the run added to a lock that no version change reports
+    /// ([`UpgradeRow::Added`]).
+    pub added: usize,
+    /// The number of releases the run removed from a lock that no version change reports
+    /// ([`UpgradeRow::Removed`]).
+    pub removed: usize,
     /// The number of planned changes that were skipped.
     pub skipped: usize,
     /// The number of changes that errored.

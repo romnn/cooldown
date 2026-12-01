@@ -4877,7 +4877,8 @@ fn replay_seeded_follows(
 }
 
 /// The comparison of two images of `Cargo.lock` and of the manifests captured beside it (see
-/// [`moves::compare`]); an image without the lock compares to nothing.
+/// [`moves::compare`]); a lock captured absent holds no block, and an image that did not capture
+/// the lock compares to nothing.
 ///
 /// A manifest that does not parse identifies no declaration.
 ///
@@ -4892,11 +4893,11 @@ fn compare_images(
     let parse = |images: &FileImages| {
         images
             .get(Utf8Path::new("Cargo.lock"))
-            .and_then(Option::as_deref)
-            .map(|bytes| {
-                std::str::from_utf8(bytes)
+            .map(|captured| match captured {
+                Some(bytes) => std::str::from_utf8(bytes)
                     .map_err(|err| CoreError::LockUnreadable(format!("Cargo.lock: {err}")))
-                    .and_then(CargoLock::parse)
+                    .and_then(CargoLock::parse),
+                None => Ok(CargoLock::default()),
             })
             .transpose()
     };
@@ -7704,24 +7705,14 @@ mod tests {
         Ok(())
     }
 
-    /// Two images of a lock with the root manifest beside each pair a declaration's move across
-    /// a major and name the moved crate as a crates.io row names it; a crate that joined or left
-    /// the lock moves nothing, and neither does an absent lock.
-    #[test]
-    fn compare_lock_pairs_a_declared_crate_and_skips_added_and_dropped_ones() -> eyre::Result<()> {
-        let cache = tempfile::tempdir()?;
-        let tool = CargoTool::from_http(SharedHttp::new(
-            cache.path(),
-            cooldown_registry::HttpOptions::default(),
-        )?);
-        let project = Project {
-            manifest: Utf8PathBuf::from("/workspace/Cargo.toml"),
-            root: Utf8PathBuf::from("/workspace"),
-            kind: CARGO_ID,
-            exclude_newer: None,
-            exclude_newer_package: std::collections::BTreeMap::new(),
-            generated_members: cooldown_core::GeneratedMembers::undeclared(),
-        };
+    /// Two images of a lock, each with the root manifest beside it.
+    struct LockImages {
+        before: FileImages,
+        after: FileImages,
+    }
+
+    /// The images of a run that moves `itoa` onto its next major, drops `foo` and adds `ryu`.
+    fn itoa_images() -> LockImages {
         let lock = |member: &str, packages: &str| {
             formatdoc! {r#"
                 version = 4
@@ -7747,7 +7738,6 @@ mod tests {
                 source = "registry+https://github.com/rust-lang/crates.io-index"
             "#},
         );
-        // The run moves `itoa` onto its next major, drops `foo` and adds `ryu`.
         let after = lock(
             r#""itoa", "ryu""#,
             indoc::indoc! {r#"
@@ -7786,11 +7776,42 @@ mod tests {
                 ),
             ])
         };
-        let before = image(&before, &manifest("0.4", r#"foo = "1""#));
-        let after = image(&after, &manifest("1", r#"ryu = "1""#));
-        let absent = FileImages::from([(Utf8PathBuf::from("Cargo.lock"), None)]);
+        LockImages {
+            before: image(&before, &manifest("0.4", r#"foo = "1""#)),
+            after: image(&after, &manifest("1", r#"ryu = "1""#)),
+        }
+    }
 
-        let compared = tool.compare_lock(&project, &before, &after)?;
+    /// Each release as its name and version, its registry label, and the index of every move that
+    /// ends at it.
+    fn listed(releases: &[cooldown_core::LockRelease]) -> Vec<String> {
+        releases
+            .iter()
+            .map(|release| {
+                let label = release.package.registry.as_deref().unwrap_or("-");
+                let moves = release
+                    .moves
+                    .iter()
+                    .map(|index| format!(" by #{index}"))
+                    .collect::<Vec<_>>()
+                    .concat();
+                format!(
+                    "{} {} {label}{moves}",
+                    release.package.name, release.version
+                )
+            })
+            .collect()
+    }
+
+    /// Two images of a lock with the root manifest beside each pair a declaration's move across
+    /// a major and name the moved crate as a crates.io row names it; a crate that joined or left
+    /// the lock moves nothing and is a release of its own.
+    #[test]
+    fn compare_images_pairs_a_declared_crate_and_lists_added_and_dropped_ones() -> eyre::Result<()>
+    {
+        let LockImages { before, after } = itoa_images();
+
+        let compared = compare_images(&before, &after, &GeneratedMembers::undeclared())?;
 
         let [moved] = compared.moves.as_slice() else {
             eyre::bail!("one move expected: {compared:?}");
@@ -7803,14 +7824,52 @@ mod tests {
         );
         assert_eq!(moved.kind, UpdateKind::Major);
         assert!(!moved.members.is_empty() && !moved.downgrade);
-        assert!(!compared.unpaired);
-        // A lock that was absent at either end has no requirement to continue.
+        // Both ends of the move are releases the move ends at; `foo` left and `ryu` arrived with
+        // no move to report them.
         assert_eq!(
-            tool.compare_lock(&project, &absent, &after)?,
-            LockComparison::default()
+            listed(&compared.departed),
+            ["foo 1.0.0 crates.io", "itoa 0.4.8 crates.io by #0"]
         );
         assert_eq!(
-            tool.compare_lock(&project, &before, &absent)?,
+            listed(&compared.arrived),
+            ["itoa 1.0.15 crates.io by #0", "ryu 1.0.20 crates.io"]
+        );
+        Ok(())
+    }
+
+    /// A lock captured absent holds no release, so every block of the other image, the source-less
+    /// member's included, arrived or departed, and no requirement continues; an image that did not
+    /// capture the lock compares to nothing.
+    #[test]
+    fn a_lock_captured_absent_holds_no_release() -> eyre::Result<()> {
+        let LockImages { before, after } = itoa_images();
+        let absent = FileImages::from([(Utf8PathBuf::from("Cargo.lock"), None)]);
+        let undeclared = GeneratedMembers::undeclared();
+
+        let created = compare_images(&absent, &after, &undeclared)?;
+        assert!(created.moves.is_empty() && created.departed.is_empty());
+        assert_eq!(
+            listed(&created.arrived),
+            [
+                "member 0.1.0 -",
+                "itoa 1.0.15 crates.io",
+                "ryu 1.0.20 crates.io"
+            ]
+        );
+
+        let deleted = compare_images(&before, &absent, &undeclared)?;
+        assert!(deleted.moves.is_empty() && deleted.arrived.is_empty());
+        assert_eq!(
+            listed(&deleted.departed),
+            [
+                "member 0.1.0 -",
+                "foo 1.0.0 crates.io",
+                "itoa 0.4.8 crates.io"
+            ]
+        );
+
+        assert_eq!(
+            compare_images(&FileImages::new(), &after, &undeclared)?,
             LockComparison::default()
         );
         Ok(())

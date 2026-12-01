@@ -402,7 +402,7 @@ pub(super) mod tests {
     use super::*;
     use crate::lock::Pnpm;
     use color_eyre::eyre;
-    use cooldown_core::{FileImages, LockComparison, PackageId, UpdateKind, Version};
+    use cooldown_core::{FileImages, LockRelease, PackageId, UpdateKind, Version};
     use indoc::{formatdoc, indoc};
 
     fn ledger(before: &str, after: &str) -> eyre::Result<CopyLedger> {
@@ -964,20 +964,33 @@ pub(super) mod tests {
     }
 
     /// A requirement whose versions differ after the resolve pairs nothing, even when one version is
-    /// on both sides, and the lock comparison says so instead of claiming a move.
+    /// on both sides, and the lock comparison lists the versions that left and arrived instead of
+    /// claiming a move.
     #[test]
-    fn a_requirement_whose_versions_changed_leaves_the_lock_unpaired() -> eyre::Result<()> {
+    fn a_requirement_whose_versions_changed_moves_nothing_in_the_lock() -> eyre::Result<()> {
         let before = two_copies("7.29.12", "1.0.0", "8.0.10", "2.0.0");
         let after = two_copies("7.29.13", "1.0.0", "8.1.0", "3.0.0");
 
         let landing = ledger(&before, &after)?.landing(&transitive("leaf", "2.0.0", "3.0.0"));
         assert!(!landing.replaced(), "{landing:?}");
+        let compared = Pnpm::compare_lock(&before, &after, &FileImages::new())?;
+        assert_eq!(compared.moves, []);
+        let listed = |releases: &[LockRelease]| -> Vec<String> {
+            releases
+                .iter()
+                .map(|release| {
+                    assert!(release.moves.is_empty(), "{release:?}");
+                    format!("{} {}", release.package.name, release.version)
+                })
+                .collect()
+        };
         assert_eq!(
-            Pnpm::compare_lock(&before, &after, &FileImages::new())?,
-            LockComparison {
-                moves: vec![],
-                unpaired: true,
-            }
+            listed(&compared.departed),
+            ["leaf 2.0.0", "p 7.29.12", "p 8.0.10"]
+        );
+        assert_eq!(
+            listed(&compared.arrived),
+            ["leaf 3.0.0", "p 7.29.13", "p 8.1.0"]
         );
         Ok(())
     }

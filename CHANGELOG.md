@@ -2,14 +2,17 @@
 
 ## Unreleased
 
+- **Breaking:** `upgrade` and `fix` list each package a run adds to or removes from a Cargo, pnpm
+  or uv lock as an `added` or `removed` row instead of an `unpaired_move` warning. In `--json` such
+  a row has a `null` `from` or `to`, and the new `summary.added` and `summary.removed` count them,
+  so `schemaVersion` is now `9`.
 - **`upgrade`, `fix` and `outdated` warn that an advisory's fix is no longer locked only when the
   lock the run leaves holds the fixed release nowhere.** An `advisory_rollback` that cannot be
   checked against that lock says so instead of claiming the fix is gone.
 - **`upgrade` and `fix` report a Cargo edge that a run rebinds onto a Git dependency, which they
   missed when the lock's dependency entry omits the Git commit, as Cargo writes it.**
 - **`upgrade` and `fix` report a uv lock's moves, collateral ones included, where the lock proves
-  them.** Any other change warns with `unpaired_move`, a package the run adds or drops included,
-  until those get rows of their own.
+  them.**
 - **Breaking:** `--json` edge rows of `upgrade` and `fix` carry source labels such as `crates.io`
   and `registry:host#1` in `registry` and `edge.dependentSource` instead of URLs, so they no
   longer show a credential carried in a private registry's or Git remote's URL path. Each source

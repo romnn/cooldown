@@ -1,5 +1,5 @@
 //! The comparison of two images of a `pnpm-lock.yaml`: the moves each proven by a requirement
-//! both images hold, and whether a package changed versions in a way no proven move accounts for.
+//! both images hold, and the release records one image holds and the other does not.
 //!
 //! A requirement is the record that holds it, a workspace importer or one peer context of a
 //! resolved package, with the dependency group it is listed under and its declared key.
@@ -10,6 +10,8 @@
 //! equal in both, since a package replaced under the same key may require anything.
 //! Pairing departing copies with arriving ones by name, newest version, or count would invent
 //! moves between unrelated copies.
+//! A release record is a `snapshots:` entry, one peer or patch context of a package, with the
+//! `resolution` of its `packages:` entry, or a `packages:` entry no snapshot holds a context of.
 
 use super::bindings::split_snapshot_key;
 use super::yarn::tarball_registry;
@@ -22,8 +24,8 @@ use crate::registry::NPM;
 use crate::version;
 use camino::{Utf8Path, Utf8PathBuf};
 use cooldown_core::{
-    CoreError, FileImages, LockComparison, LockMove, MemberRef, PackageId, Result, UpdateKind,
-    Version,
+    CoreError, FileImages, LockComparison, LockMove, LockRelease, MemberRef, PackageId, Result,
+    UpdateKind, Version,
 };
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet};
@@ -114,6 +116,10 @@ struct Image {
     resolutions: BTreeMap<String, PnpmResolution>,
     /// Every release the lock records with an established origin.
     releases: BTreeSet<Release>,
+    /// Every release record by its locator, the `snapshots:` key of one context of a package or
+    /// the key of a `packages:` entry no snapshot holds a context of, with the record's
+    /// `resolution`.
+    records: BTreeMap<String, Option<PnpmResolution>>,
 }
 
 impl Image {
@@ -198,10 +204,32 @@ impl Image {
                 })
             })
             .collect();
+
+        // Every peer or patch context is a record, and so is a package no context names.
+        let mut records: BTreeMap<String, Option<PnpmResolution>> = snapshot_keys
+            .iter()
+            .map(|key| {
+                let resolution = resolutions.get(strip_pnpm_peer_suffixes(key)).cloned();
+                ((*key).to_owned(), resolution)
+            })
+            .collect();
+        let contexts: BTreeSet<&str> = snapshot_keys
+            .iter()
+            .map(|key| strip_pnpm_peer_suffixes(key))
+            .collect();
+        for (key, package) in document.packages.entries() {
+            if !contexts.contains(key) {
+                let resolution = package
+                    .known()
+                    .and_then(|package| package.resolution.clone());
+                records.insert(key.to_owned(), resolution);
+            }
+        }
         Ok(Self {
             bound,
             resolutions,
             releases,
+            records,
         })
     }
 
@@ -396,20 +424,23 @@ fn step(from: &str, to: &str) -> Option<Step> {
 /// A record whose key changed, such as a package whose peer context or version moved, holds no
 /// requirement of the other lock; an alias retargeted onto another package, a move between two
 /// explicit registries, and a change of peer context or build metadata alone move nothing.
+/// Neither does a requirement the locks do not prove the same requirement of the same origin:
+/// its holder's `resolution` differs or is missing, or one side names its registry and the other
+/// does not.
 /// Each peer context of a release is its own record, so the moves of two contexts stay apart.
 /// A move names the importers among its requirements by the `package.json` that `manifests`
 /// captured for each.
 ///
-/// The comparison is `unpaired` when a requirement would move but the locks do not prove it the
-/// same requirement of the same origin: its holder's `resolution` differs or is missing, or one
-/// side names its registry and the other does not.
-/// It is also `unpaired` when, for some package from one origin, a release left the lock and
-/// another arrived, and one of them is no endpoint of a move.
+/// Every record one lock holds and the other does not, by its locator and `resolution`, is a
+/// departed or arrived release, labelled `npm` where its resolution establishes a registry origin
+/// and unlabelled otherwise.
+/// An empty lock, as a lock captured absent is read, holds no record.
 ///
 /// # Errors
 ///
 /// Returns the lock parse error of either side, and [`CoreError::LockUnreadable`] for a lock
-/// that lists a key twice ([`lists_a_key_twice`]).
+/// that lists a key twice ([`lists_a_key_twice`]), or whose record that left or entered the lock
+/// names no npm version, such as one a URL or a path keys.
 pub(crate) fn compare_lock(
     before: &str,
     after: &str,
@@ -420,7 +451,6 @@ pub(crate) fn compare_lock(
 
     // Group the continuing requirements by the records they moved between
     let mut grouped: BTreeMap<Endpoints<'_>, BTreeSet<MemberRef>> = BTreeMap::new();
-    let mut unproven = false;
     for (requirement, from) in &before.bound {
         let Some(to) = after.bound.get(requirement) else {
             continue;
@@ -436,35 +466,17 @@ pub(crate) fn compare_lock(
                 .holder_resolution(key)
                 .is_some_and(|resolution| after.holder_resolution(key) == Some(resolution)),
         };
-        match same_origin(&from.release.source.origin, &to.release.source.origin) {
-            Some(true) if holder_continues => {
-                grouped
-                    .entry(Endpoints { from, to })
-                    .or_default()
-                    .extend(requirement.member(manifests));
-            }
-            // Another explicit registry serves another source, so this is no version move.
-            Some(false) => {}
-            Some(true) | None => unproven = true,
+        // Another explicit registry serves another source, and an unnamed registry beside a
+        // named one may too, so only one known origin proves a move.
+        if holder_continues
+            && same_origin(&from.release.source.origin, &to.release.source.origin) == Some(true)
+        {
+            grouped
+                .entry(Endpoints { from, to })
+                .or_default()
+                .extend(requirement.member(manifests));
         }
     }
-
-    // Whether any package moved in a way the moves do not account for
-    let endpoints: BTreeSet<&Release> = grouped
-        .keys()
-        .flat_map(|Endpoints { from, to }| [&from.release, &to.release])
-        .collect();
-    let departed: BTreeSet<&Release> = before.releases.difference(&after.releases).collect();
-    let arrived: BTreeSet<&Release> = after.releases.difference(&before.releases).collect();
-    let replaced = |source: &Source| {
-        departed.iter().any(|release| &release.source == source)
-            && arrived.iter().any(|release| &release.source == source)
-    };
-    let unpaired = unproven
-        || departed
-            .iter()
-            .chain(&arrived)
-            .any(|release| replaced(&release.source) && !endpoints.contains(release));
 
     // Report rows label every origin `npm`, so a package served from two origins shares a label
     let mut origins: BTreeMap<&str, BTreeSet<&Origin>> = BTreeMap::new();
@@ -475,25 +487,77 @@ pub(crate) fn compare_lock(
             .insert(&source.origin);
     }
 
-    let moves = grouped
-        .into_iter()
-        .filter_map(|(Endpoints { from, to }, members)| {
-            let Step { kind, downgrade } = step(&from.release.version, &to.release.version)?;
-            let name = &from.release.source.name;
-            Some(LockMove {
-                package: PackageId::new(Pnpm::ID, name.clone(), Some(NPM.to_string())),
-                from: Version::new(from.release.version.clone()),
-                to: Version::new(to.release.version.clone()),
-                kind,
-                downgrade,
-                label_shared: origins
-                    .get(name.as_str())
-                    .is_some_and(|origins| origins.len() > 1),
-                members: members.into_iter().collect(),
-            })
-        })
-        .collect();
-    Ok(LockComparison { moves, unpaired })
+    let mut ends: Vec<Endpoints<'_>> = Vec::new();
+    let mut moves = Vec::new();
+    for (endpoints, members) in grouped {
+        let Endpoints { from, to } = endpoints;
+        let Some(Step { kind, downgrade }) = step(&from.release.version, &to.release.version)
+        else {
+            continue;
+        };
+        let name = &from.release.source.name;
+        moves.push(LockMove {
+            package: PackageId::new(Pnpm::ID, name.clone(), Some(NPM.to_string())),
+            from: Version::new(from.release.version.clone()),
+            to: Version::new(to.release.version.clone()),
+            kind,
+            downgrade,
+            label_shared: origins
+                .get(name.as_str())
+                .is_some_and(|origins| origins.len() > 1),
+            members: members.into_iter().collect(),
+        });
+        ends.push(endpoints);
+    }
+    Ok(LockComparison {
+        departed: releases(&before, &after, &ends, |ends| ends.from)?,
+        arrived: releases(&after, &before, &ends, |ends| ends.to)?,
+        moves,
+    })
+}
+
+/// The records `image` holds and `other` does not, by locator and `resolution`, each with the
+/// indices of the moves in `ends` whose `end` it is.
+///
+/// # Errors
+///
+/// Returns [`CoreError::LockUnreadable`] for such a record whose locator names no npm version.
+fn releases<'image>(
+    image: &Image,
+    other: &Image,
+    ends: &[Endpoints<'image>],
+    end: impl Fn(&Endpoints<'image>) -> &'image Record,
+) -> Result<Vec<LockRelease>> {
+    let mut releases = Vec::new();
+    for (locator, resolution) in &image.records {
+        if other.records.get(locator) == Some(resolution) {
+            continue;
+        }
+        let base = strip_pnpm_peer_suffixes(locator);
+        // The message quotes nothing from the lock, whose keys may carry credentials.
+        let Some((name, version)) =
+            split_snapshot_key(base).filter(|(_, version)| version::parse(version).is_some())
+        else {
+            return Err(CoreError::LockUnreadable(format!(
+                "{}: a package that left or entered the lock has no version",
+                Pnpm::LOCKFILE
+            )));
+        };
+        let origin = resolution
+            .as_ref()
+            .and_then(|resolution| origin(base, resolution));
+        releases.push(LockRelease {
+            package: PackageId::new(Pnpm::ID, name, origin.map(|_| NPM.to_string())),
+            version: Version::new(version),
+            moves: ends
+                .iter()
+                .enumerate()
+                .filter(|(_, ends)| end(ends).locator == *locator)
+                .map(|(index, _)| index)
+                .collect(),
+        });
+    }
+    Ok(releases)
 }
 
 #[cfg(test)]

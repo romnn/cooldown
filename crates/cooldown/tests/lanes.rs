@@ -6,7 +6,7 @@
 use async_trait::async_trait;
 use camino::Utf8PathBuf;
 use color_eyre::eyre;
-use cooldown::app::{AdapterSet, Baseline, ProjectCtx, RunOpts, Workspace};
+use cooldown::app::{AdapterSet, Baseline, ProjectCtx, RunOpts, UpgradeRow, Workspace};
 use cooldown_core::config::builtin_default_layer;
 use cooldown_core::{
     Capabilities, CoreError, DepScope, Dependency, LockStatus, LockVerifyReport, MajorKey,
@@ -646,6 +646,7 @@ async fn a_dry_run_apply_takes_the_source_roots_environment() -> eyre::Result<()
     let failed: Vec<&str> = out
         .items
         .iter()
+        .filter_map(UpgradeRow::change)
         .filter(|item| item.error.is_some())
         .map(|item| item.tool.as_str())
         .collect();

@@ -5330,16 +5330,20 @@ impl<L: NodeLock> ToolWrite for NpmTool<L> {
         after: &FileImages,
     ) -> Result<LockComparison> {
         let lock = Utf8Path::new(L::LOCKFILE);
-        let before_lock = before.get(lock).and_then(Option::as_deref);
-        let after_lock = after.get(lock).and_then(Option::as_deref);
-        let (Some(before_lock), Some(after_lock)) = (before_lock, after_lock) else {
+        let (Some(before_lock), Some(after_lock)) = (before.get(lock), after.get(lock)) else {
             return Ok(LockComparison::default());
         };
-        let text = |bytes| {
-            std::str::from_utf8(bytes)
-                .map_err(|err| CoreError::LockUnreadable(format!("{}: {err}", L::LOCKFILE)))
+        // A lock captured absent records no release, as an empty one does.
+        let text = |bytes| match bytes {
+            Some(bytes) => std::str::from_utf8(bytes)
+                .map_err(|err| CoreError::LockUnreadable(format!("{}: {err}", L::LOCKFILE))),
+            None => Ok(""),
         };
-        L::compare_lock(text(before_lock)?, text(after_lock)?, after)
+        L::compare_lock(
+            text(before_lock.as_deref())?,
+            text(after_lock.as_deref())?,
+            after,
+        )
     }
 
     fn locks_advisory_release(
@@ -9470,6 +9474,7 @@ packages:
     /// importer's `a` and the surviving `b@1.0.0`'s `ms` move, while the `ms` binding of `a@1.0.0`
     /// has no continuation, since its holder became `a@1.1.0`, and `debug` joined the lock and is
     /// no move of anything.
+    /// Every record that left or arrived is a release, each move's ends among them.
     #[test]
     fn pnpm_compare_lock_pairs_each_continuing_requirement() -> color_eyre::eyre::Result<()> {
         let project = Project {
@@ -9501,7 +9506,12 @@ packages:
         )?;
 
         // The importer's move names its member from the later image's root manifest, and
-        // `ms@2.1.2`, which left with its holder, leaves the comparison unpaired.
+        // `ms@2.1.2`, which left with its holder, and the new `debug` are releases no move ends at.
+        let release = |name: &str, version: &str, moves: Vec<usize>| cooldown_core::LockRelease {
+            package: npm(name),
+            version: Version::new(version),
+            moves,
+        };
         assert_eq!(
             comparison,
             LockComparison {
@@ -9528,14 +9538,37 @@ packages:
                         members: vec![],
                     },
                 ],
-                unpaired: true,
+                departed: vec![
+                    release("a", "1.0.0", vec![0]),
+                    release("ms", "2.1.2", vec![]),
+                    release("ms", "2.1.3", vec![1]),
+                ],
+                arrived: vec![
+                    release("a", "1.1.0", vec![0]),
+                    release("debug", "4.0.0", vec![]),
+                    release("ms", "2.1.4", vec![1]),
+                ],
             }
         );
 
-        // A lock absent from either image compares to nothing.
+        // A lock captured absent records no release, so every record of the other image arrived;
+        // an image that did not capture the lock compares to nothing.
         let absent = FileImages::from([(Utf8PathBuf::from("pnpm-lock.yaml"), None)]);
+        let after = image(PNPM_BINDINGS_AFTER, None);
         assert_eq!(
-            pnpm_tool().compare_lock(&project, &absent, &image(PNPM_BINDINGS_AFTER, None))?,
+            pnpm_tool().compare_lock(&project, &absent, &after)?,
+            LockComparison {
+                arrived: vec![
+                    release("a", "1.1.0", vec![]),
+                    release("b", "1.0.0", vec![]),
+                    release("debug", "4.0.0", vec![]),
+                    release("ms", "2.1.4", vec![]),
+                ],
+                ..LockComparison::default()
+            }
+        );
+        assert_eq!(
+            pnpm_tool().compare_lock(&project, &FileImages::new(), &after)?,
             LockComparison::default()
         );
         Ok(())
@@ -12952,7 +12985,7 @@ mod whole_graph_tests {
 
     /// A dependent whose rewritten records leave no single pairing of old and new versions credits
     /// no planned move of its copies and reports none as a row or a warning: only the run's
-    /// comparison of its first and last lock may warn of it.
+    /// comparison of its first and last lock may report it.
     #[tokio::test]
     async fn an_unpaired_requirement_is_neither_a_move_nor_a_warning() -> eyre::Result<()> {
         use super::copies::tests::{UNPAIRED_AFTER, UNPAIRED_BEFORE};

@@ -253,9 +253,10 @@ pub trait NodeLock: Send + Sync + 'static {
     /// Compares two images of this manager's lock, each move proven by a requirement both
     /// identify (see [`cooldown_core::ToolWrite::compare_lock`]).
     ///
+    /// An empty image, as a lock captured absent is passed, records no release.
     /// `manifests` holds the later image's captured files, which name the workspace members the
     /// moves bind.
-    /// Default: no move.
+    /// Default: no move and no release.
     ///
     /// # Errors
     ///

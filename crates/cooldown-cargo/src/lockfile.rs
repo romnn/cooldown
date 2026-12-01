@@ -228,7 +228,7 @@ pub(crate) type LockedSlots = BTreeMap<SlotKey, BTreeSet<String>>;
 /// The `Cargo.lock`'s `[[package]]` array, parsed for the before/after version diff and the
 /// edge-binding policies.
 /// Only the fields those need are read; Cargo owns the canonical format.
-#[derive(Clone, serde::Deserialize)]
+#[derive(Clone, Default, serde::Deserialize)]
 pub(crate) struct CargoLock {
     #[serde(default)]
     pub(crate) package: Vec<LockPackage>,

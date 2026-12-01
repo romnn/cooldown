@@ -147,6 +147,29 @@ pub fn json_schema() -> Value {
         "additionalProperties": false
     });
 
+    // A release a run added to or removed from a lock, which carries one version and no direction,
+    // kind, membership or security verdict, so only its ends tell the two apart.
+    let lock_membership = |from: Value, to: Value| {
+        json!({
+            "type": "object",
+            "required": ["name", "tool", "project", "downgrade", "from", "to", "kind", "applied"],
+            "properties": {
+                "name": { "type": "string" },
+                "tool": { "type": "string" },
+                "project": { "type": "string" },
+                "downgrade": { "const": false },
+                "registry": { "type": "string" },
+                "from": from,
+                "to": to,
+                "kind": { "type": "null" },
+                "applied": { "const": true }
+            },
+            "additionalProperties": false
+        })
+    };
+    let lock_addition = lock_membership(json!({ "type": "null" }), json!({ "type": "string" }));
+    let lock_removal = lock_membership(json!({ "type": "string" }), json!({ "type": "null" }));
+
     let effective = json!({
         "type": "object",
         "required": ["minAgeDays", "decidedBy"],
@@ -260,9 +283,11 @@ pub fn json_schema() -> Value {
         },
         "upgradeSummary": {
             "type": "object",
-            "required": ["applied", "skipped", "errors", "edgesCorrected", "edgesRebound", "edgesHeld", "edgesUnaddressable"],
+            "required": ["applied", "added", "removed", "skipped", "errors", "edgesCorrected", "edgesRebound", "edgesHeld", "edgesUnaddressable"],
             "properties": {
                 "applied": { "type": "integer", "minimum": 0 },
+                "added": { "type": "integer", "minimum": 0 },
+                "removed": { "type": "integer", "minimum": 0 },
                 "skipped": { "type": "integer", "minimum": 0 },
                 "errors": { "type": "integer", "minimum": 0 },
                 "edgesCorrected": { "type": "integer", "minimum": 0 },
@@ -272,6 +297,17 @@ pub fn json_schema() -> Value {
             },
             "additionalProperties": false
         },
+        // Exactly one of a version change or edge outcome, an addition, or a removal: a change
+        // names both versions, an addition only its `to`, and a removal only its `from`.
+        "upgradeRow": {
+            "oneOf": [
+                { "$ref": "#/$defs/upgradeItem" },
+                { "$ref": "#/$defs/lockAddition" },
+                { "$ref": "#/$defs/lockRemoval" }
+            ]
+        },
+        "lockAddition": lock_addition,
+        "lockRemoval": lock_removal,
         "upgradeItem": {
             "type": "object",
             "required": ["name", "tool", "project", "direct", "downgrade", "from", "to", "kind", "applied"],
@@ -527,7 +563,7 @@ pub fn json_schema() -> Value {
                 ]),
                 vec!["applied", "dryRun", "lockStatus", "build"],
                 "#/$defs/upgradeSummary",
-                "#/$defs/upgradeItem"
+                "#/$defs/upgradeRow"
             ),
             envelope(
                 "fix",
@@ -547,7 +583,7 @@ pub fn json_schema() -> Value {
                 ]),
                 vec!["applied", "dryRun", "lockStatus", "build"],
                 "#/$defs/upgradeSummary",
-                "#/$defs/upgradeItem"
+                "#/$defs/upgradeRow"
             ),
             envelope(
                 "explain",
@@ -676,9 +712,9 @@ mod tests {
         AdvisoryConfigInfo, BaselineItem, BaselineMeta, BaselineSummary, BuildInfo, CheckItem,
         CheckMeta, CheckStatus, CheckSummary, ConfigItem, ConfigMeta, ConfigSummary, EffectiveInfo,
         Envelope, ExplainDeclaration, ExplainMeta, ExplainStep, ExplainSummary,
-        GeneratedMembersInfo, LatestInfo, OutdatedItem, OutdatedMeta, OutdatedStatus,
+        GeneratedMembersInfo, LatestInfo, LockEntry, OutdatedItem, OutdatedMeta, OutdatedStatus,
         OutdatedSummary, RecoveryItem, RecoveryMeta, RecoveryStatus, RecoverySummary, SecurityInfo,
-        SkippedInfo, UpgradeEdgeInfo, UpgradeItem, UpgradeMeta, UpgradeSummary, Window,
+        SkippedInfo, UpgradeEdgeInfo, UpgradeItem, UpgradeMeta, UpgradeRow, UpgradeSummary, Window,
     };
     use color_eyre::eyre;
     use cooldown_core::{
@@ -686,7 +722,7 @@ mod tests {
         MemberRef, SkipReason, UpdateKind,
     };
     use serde::Serialize;
-    use serde_json::Value;
+    use serde_json::{Value, json};
     use std::collections::BTreeSet;
 
     #[test]
@@ -787,6 +823,91 @@ mod tests {
         Ok(())
     }
 
+    /// An upgrade row is exactly one of a version change, an addition or a removal: a change
+    /// names both versions, an addition only its `to` and a removal only its `from`, so no branch
+    /// admits a row with two `null` ends.
+    /// The two membership rows are closed, so a field only a version change carries, such as its
+    /// members or security verdict, is rejected on them.
+    #[test]
+    fn membership_rows_are_closed_and_tell_apart_by_their_null_end() {
+        let schema = json_schema();
+        let defs = &schema["$defs"];
+        assert_eq!(
+            defs["upgradeRow"]["oneOf"],
+            json!([
+                { "$ref": "#/$defs/upgradeItem" },
+                { "$ref": "#/$defs/lockAddition" },
+                { "$ref": "#/$defs/lockRemoval" }
+            ])
+        );
+
+        // Ends
+        let ends = |def: &str| {
+            let properties = &defs[def]["properties"];
+            (properties["from"].clone(), properties["to"].clone())
+        };
+        let string = json!({ "type": "string" });
+        let null = json!({ "type": "null" });
+        assert_eq!(ends("upgradeItem"), (string.clone(), string.clone()));
+        assert_eq!(ends("lockAddition"), (null.clone(), string.clone()));
+        assert_eq!(ends("lockRemoval"), (string, null));
+
+        // Closed membership rows that always apply and never downgrade
+        for def in ["lockAddition", "lockRemoval"] {
+            let membership = &defs[def];
+            assert_eq!(membership["additionalProperties"], false, "{def}");
+            assert_eq!(
+                membership["properties"]["applied"],
+                json!({ "const": true })
+            );
+            assert_eq!(
+                membership["properties"]["downgrade"],
+                json!({ "const": false })
+            );
+            assert_eq!(membership["properties"]["kind"], json!({ "type": "null" }));
+            for required in ["from", "to", "kind", "applied", "downgrade"] {
+                let listed = membership["required"]
+                    .as_array()
+                    .is_some_and(|fields| fields.contains(&json!(required)));
+                assert!(listed, "{def} requires {required}");
+            }
+            for move_only in ["direct", "members", "security", "skipped", "error", "edge"] {
+                assert!(
+                    membership["properties"].get(move_only).is_none(),
+                    "{def} admits {move_only}"
+                );
+            }
+        }
+    }
+
+    /// An addition spells its version as `to` and a removal as `from`, the other end and the kind
+    /// `null`, and both apply without a direction.
+    #[test]
+    fn membership_rows_serialize_their_one_version_on_its_end() -> eyre::Result<()> {
+        assert_eq!(
+            serde_json::to_value(UpgradeRow::Added(lock_entry()))?,
+            json!({
+                "name": "itoa",
+                "tool": "cargo",
+                "project": ".",
+                "downgrade": false,
+                "registry": "crates.io",
+                "from": null,
+                "to": "1.0.15",
+                "kind": null,
+                "applied": true
+            })
+        );
+        let removed = serde_json::to_value(UpgradeRow::Removed(LockEntry {
+            registry: None,
+            ..lock_entry()
+        }))?;
+        assert_eq!(removed["from"], "1.0.15");
+        assert_eq!(removed["to"], Value::Null);
+        assert!(removed.get("registry").is_none());
+        Ok(())
+    }
+
     #[test]
     fn ceiling_skips_rank_beside_needs_major() {
         for reason in [
@@ -862,6 +983,8 @@ mod tests {
             schema_keys(&schema["$defs"]["upgradeItem"]),
             "$defs.upgradeItem is out of sync"
         );
+        assert_def_keys(schema, "lockAddition", UpgradeRow::Added(lock_entry()));
+        assert_def_keys(schema, "lockRemoval", UpgradeRow::Removed(lock_entry()));
         assert_def_keys(schema, "upgradeEdgeInfo", upgrade_edge_info());
         assert_def_keys(schema, "explainSummary", ExplainSummary {});
         assert_def_keys(schema, "explainStep", explain_step());
@@ -910,7 +1033,7 @@ mod tests {
                 generated_at(),
                 upgrade_meta(),
                 upgrade_summary(),
-                vec![upgrade_version_item()],
+                upgrade_rows(),
             ),
         );
         assert_envelope_keys(
@@ -922,7 +1045,7 @@ mod tests {
                 generated_at(),
                 upgrade_meta(),
                 upgrade_summary(),
-                vec![upgrade_version_item()],
+                upgrade_rows(),
             ),
         );
         assert_envelope_keys(
@@ -1190,6 +1313,8 @@ mod tests {
     fn upgrade_summary() -> UpgradeSummary {
         UpgradeSummary {
             applied: 1,
+            added: 1,
+            removed: 1,
             skipped: 1,
             errors: 0,
             edges_corrected: 1,
@@ -1236,6 +1361,26 @@ mod tests {
             error: None,
             edge: Some(upgrade_edge_info()),
             security: None,
+        }
+    }
+
+    /// Every kind of row an `upgrade` or `fix` report holds.
+    fn upgrade_rows() -> Vec<UpgradeRow> {
+        vec![
+            UpgradeRow::Change(Box::new(upgrade_version_item())),
+            UpgradeRow::Change(Box::new(upgrade_edge_item())),
+            UpgradeRow::Added(lock_entry()),
+            UpgradeRow::Removed(lock_entry()),
+        ]
+    }
+
+    fn lock_entry() -> LockEntry {
+        LockEntry {
+            name: "itoa".to_string(),
+            tool: "cargo".to_string(),
+            project: ".".to_string(),
+            registry: Some("crates.io".to_string()),
+            version: "1.0.15".to_string(),
         }
     }
 

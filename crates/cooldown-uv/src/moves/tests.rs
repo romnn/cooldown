@@ -3,7 +3,7 @@ use crate::lock::UvLock;
 use crate::pypi::PYPI;
 use color_eyre::eyre;
 use cooldown_core::{
-    CoreError, LockComparison, LockMove, MemberRef, PackageId, UpdateKind, Version,
+    CoreError, LockComparison, LockMove, LockRelease, MemberRef, PackageId, UpdateKind, Version,
 };
 use indoc::formatdoc;
 
@@ -124,6 +124,32 @@ fn compare_locks(before: &Workspace<'_>, after: &Workspace<'_>) -> eyre::Result<
     )?)
 }
 
+/// Each release one image holds alone, `-` where it departed and `+` where it arrived, with its
+/// registry label, `-` for none, then the index of every move that ends at it.
+fn releases(comparison: &LockComparison) -> Vec<String> {
+    let listed = |sign: &'static str, releases: &[LockRelease]| -> Vec<String> {
+        releases
+            .iter()
+            .map(|release| {
+                let label = release.package.registry.as_deref().unwrap_or("-");
+                let moves = release
+                    .moves
+                    .iter()
+                    .map(|index| format!(" by #{index}"))
+                    .collect::<Vec<_>>()
+                    .concat();
+                format!(
+                    "{sign}{} {} {label}{moves}",
+                    release.package.name, release.version
+                )
+            })
+            .collect()
+    };
+    let mut lines = listed("-", &comparison.departed);
+    lines.extend(listed("+", &comparison.arrived));
+    lines
+}
+
 fn package(name: &str) -> PackageId {
     PackageId::new(crate::UV_ID, name, Some(PYPI.to_owned()))
 }
@@ -173,23 +199,31 @@ fn workspace_moves() -> Vec<LockMove> {
 /// chained 2.0.0 → 1.10.0.
 /// A dependency entry of a package that kept its version, source and fork proves its move too,
 /// naming no member.
+/// Every release that left or arrived is an end of one of the moves.
 #[test]
 fn each_fork_of_each_member_moves_on_its_own() -> eyre::Result<()> {
     let comparison = compare_locks(&BEFORE, &AFTER)?;
 
     // PEP 440 orders 1.10.0 after 1.9.0 and 1.9.0 before 2.0.0, whatever the string order says.
     assert_eq!(comparison.moves, workspace_moves());
-    assert!(!comparison.unpaired);
+    assert_eq!(
+        releases(&comparison),
+        [
+            "-numpy 2.0.0 pypi by #1",
+            "-pytz 2024.1 pypi by #2",
+            "+numpy 1.10.0 pypi by #0",
+            "+pytz 2024.2 pypi by #2"
+        ]
+    );
     Ok(())
 }
 
 /// A fork split and a move to another index sit beside the workspace's moves and add none.
 ///
 /// `idna` splits into one release per fork, so no entry of `app` continues and nothing says which
-/// release replaced 3.6: no row, and the comparison is unpaired, which the run reports as its one
-/// `unpaired_move` warning.
+/// release replaced 3.6: no move, and 3.6 is a release that left beside two that arrived.
 /// `certifi` moves to another index, a source switch rather than a version move, so it gets no
-/// row either, and the releases it left and arrived at warn like any other change no row reports.
+/// move either, and the releases it left and arrived at are listed like any other.
 #[test]
 fn an_ambiguous_fork_and_another_index_move_nothing() -> eyre::Result<()> {
     let before = Workspace {
@@ -236,9 +270,22 @@ fn an_ambiguous_fork_and_another_index_move_nothing() -> eyre::Result<()> {
 
     let split = compare_locks(&before, &after)?;
     assert_eq!(split.moves, workspace_moves());
-    assert!(split.unpaired);
+    assert_eq!(
+        releases(&split),
+        [
+            "-certifi 2024.2.2 pypi",
+            "-idna 3.6 pypi",
+            "-numpy 2.0.0 pypi by #1",
+            "-pytz 2024.1 pypi by #2",
+            "+certifi 2024.6.2 pypi",
+            "+idna 3.7 pypi",
+            "+idna 3.8 pypi",
+            "+numpy 1.10.0 pypi by #0",
+            "+pytz 2024.2 pypi by #2"
+        ]
+    );
 
-    // Without the split, the index switch alone warns too.
+    // Without the split, the index switch alone is a departure and an arrival.
     let unsplit = Workspace {
         app_entries: r#"{ name = "certifi" }, { name = "idna" },"#,
         packages: indoc::indoc! {r#"
@@ -256,16 +303,26 @@ fn an_ambiguous_fork_and_another_index_move_nothing() -> eyre::Result<()> {
     };
     let switched = compare_locks(&before, &unsplit)?;
     assert_eq!(switched.moves, workspace_moves());
-    assert!(switched.unpaired);
+    assert_eq!(
+        releases(&switched),
+        [
+            "-certifi 2024.2.2 pypi",
+            "-numpy 2.0.0 pypi by #1",
+            "-pytz 2024.1 pypi by #2",
+            "+certifi 2024.6.2 pypi",
+            "+numpy 1.10.0 pypi by #0",
+            "+pytz 2024.2 pypi by #2"
+        ]
+    );
     Ok(())
 }
 
 /// A requirement of a package that moved with it is another requirement, so pytz, which only
-/// `pandas` requires, moved with nothing to say which release replaced which: no row, and the
-/// comparison is unpaired.
+/// `pandas` requires, moved with nothing to say which release replaced which: no move ends at
+/// either pytz release.
 /// `pandas` itself moved through `lib`'s continuing declaration.
 #[test]
-fn a_move_only_a_replaced_holder_binds_is_unpaired() -> eyre::Result<()> {
+fn a_move_only_a_replaced_holder_binds_is_no_move() -> eyre::Result<()> {
     let after = Workspace {
         pandas: "2.2.1",
         ..AFTER
@@ -286,7 +343,17 @@ fn a_move_only_a_replaced_holder_binds_is_unpaired() -> eyre::Result<()> {
     expected.retain(|moved| moved.package.name != "pytz");
     expected.push(pandas);
     assert_eq!(comparison.moves, expected);
-    assert!(comparison.unpaired);
+    assert_eq!(
+        releases(&comparison),
+        [
+            "-numpy 2.0.0 pypi by #1",
+            "-pandas 2.2.0 pypi by #2",
+            "-pytz 2024.1 pypi",
+            "+numpy 1.10.0 pypi by #0",
+            "+pandas 2.2.1 pypi by #2",
+            "+pytz 2024.2 pypi"
+        ]
+    );
     Ok(())
 }
 
@@ -311,7 +378,7 @@ fn compare_texts(before: &str, after: &str) -> cooldown_core::Result<LockCompari
 /// The project declares `x==1` for Python before 3.11 and `x==2` from 3.11 on.
 /// Each lock's `requires-python` leaves one declaration unconditional, so uv records neither
 /// marker, and the two entries look alike although the declaration that binds them changed: no
-/// row, and the change is unpaired.
+/// move ends at either release of `x`.
 #[test]
 fn a_marker_under_another_requires_python_is_another_requirement() -> eyre::Result<()> {
     let packages = |x: &str| {
@@ -335,16 +402,16 @@ fn a_marker_under_another_requires_python_is_another_requirement() -> eyre::Resu
     )?;
 
     assert_eq!(comparison.moves, []);
-    assert!(comparison.unpaired);
+    assert_eq!(releases(&comparison), ["-x 1.0 pypi", "+x 2.0 pypi"]);
     Ok(())
 }
 
 /// `h`, the only requirer of `x` 1.0, moved to a version that requires the `x` 2.0 another fork
 /// already holds, so `x` gained no release.
-/// Nothing proves `h`'s requirement moved, so `x` has no row, and the comparison is unpaired
-/// although the releases `x` lost and gained alone would show no replacement.
+/// Nothing proves `h`'s requirement moved, so `x` 1.0 is a release that left with no move to end
+/// at it.
 #[test]
-fn a_replaced_holder_rebinding_onto_another_forks_release_is_unpaired() -> eyre::Result<()> {
+fn a_replaced_holder_rebinding_onto_another_forks_release_is_no_move() -> eyre::Result<()> {
     let before = lock_text(
         ">=3.10",
         indoc::indoc! {r#"
@@ -416,16 +483,18 @@ fn a_replaced_holder_rebinding_onto_another_forks_release_is_unpaired() -> eyre:
         .map(|moved| moved.package.name.as_str())
         .collect();
     assert_eq!(moved, ["h"]);
-    assert!(comparison.unpaired);
+    assert_eq!(
+        releases(&comparison),
+        ["-h 1.0 pypi by #0", "-x 1.0 pypi", "+h 1.1 pypi by #0"]
+    );
     Ok(())
 }
 
 /// `x` lost 1.0 at one index and gained 3.0 at another, while `h`'s replacement rebound onto the
-/// 2.0 the first index already served: the change at each index alone looks like a departure or
-/// an arrival, yet `h`'s requirement may have moved from 1.0 to 2.0, so the comparison is
-/// unpaired.
+/// 2.0 the first index already served: `h`'s requirement may have moved from 1.0 to 2.0, but
+/// nothing proves it, so each is a release no move ends at.
 #[test]
-fn a_departure_at_one_index_beside_an_arrival_at_another_is_unpaired() -> eyre::Result<()> {
+fn a_departure_at_one_index_beside_an_arrival_at_another_is_no_move() -> eyre::Result<()> {
     let before = lock_text(
         ">=3.10",
         indoc::indoc! {r#"
@@ -505,7 +574,16 @@ fn a_departure_at_one_index_beside_an_arrival_at_another_is_unpaired() -> eyre::
         .map(|moved| moved.package.name.as_str())
         .collect();
     assert_eq!(moved, ["h"]);
-    assert!(comparison.unpaired);
+    assert_eq!(
+        releases(&comparison),
+        [
+            "-h 1.0 pypi by #0",
+            "-x 1.0 pypi",
+            "+h 1.1 pypi by #0",
+            "+j 1.0 pypi",
+            "+x 3.0 pypi"
+        ]
+    );
     Ok(())
 }
 
@@ -621,7 +699,9 @@ fn a_lock_uv_refuses_to_read_cannot_be_compared() {
 }
 
 /// A local archive rebuilt in place keeps its path and version but records another hash, so it
-/// is another holder: its requirement of `x` proves no move, and the comparison is unpaired.
+/// is another holder: its requirement of `x` proves no move.
+/// It is another release too, a removal and an addition at one version, with no label for a local
+/// path.
 #[test]
 fn a_rebuilt_archive_is_another_holder() -> eyre::Result<()> {
     let packages = |hash: &str, x: &str| {
@@ -652,13 +732,21 @@ fn a_rebuilt_archive_is_another_holder() -> eyre::Result<()> {
     )?;
 
     assert_eq!(comparison.moves, []);
-    assert!(comparison.unpaired);
+    assert_eq!(
+        releases(&comparison),
+        [
+            "-localpkg 1.0.0 -",
+            "-x 1.0 pypi",
+            "+localpkg 1.0.0 -",
+            "+x 2.0 pypi"
+        ]
+    );
     Ok(())
 }
 
 /// `h` moved to a version that requires `x` with another extra and binds another release of it,
-/// so the requirement that bound `x` 1.0 is not the one that binds `x` 2.0: `h` has its row, `x`
-/// none, and the release `x` left and the one it arrived at make the comparison unpaired.
+/// so the requirement that bound `x` 1.0 is not the one that binds `x` 2.0: `h` has its move, and
+/// no move ends at the release `x` left or the one it arrived at.
 #[test]
 fn a_requirement_whose_extras_changed_proves_no_move() -> eyre::Result<()> {
     let packages = |h: &str, extra: &str, x: &str| {
@@ -693,13 +781,21 @@ fn a_requirement_whose_extras_changed_proves_no_move() -> eyre::Result<()> {
         .map(|moved| moved.package.name.as_str())
         .collect();
     assert_eq!(moved, ["h"]);
-    assert!(comparison.unpaired);
+    assert_eq!(
+        releases(&comparison),
+        [
+            "-h 1.0 pypi by #0",
+            "-x 1.0 pypi",
+            "+h 2.0 pypi by #0",
+            "+x 2.0 pypi"
+        ]
+    );
     Ok(())
 }
 
 /// Both locks cover the same Python versions, but the run resolved for another supported
 /// environment, which uv factors out of every marker it records, so an entry without a marker can
-/// stand for another declaration: no row, and the change is unpaired.
+/// stand for another declaration: no move ends at either release of `x`.
 #[test]
 fn a_marker_under_another_supported_environment_is_another_requirement() -> eyre::Result<()> {
     let lock = |environment: &str, x: &str| {
@@ -728,13 +824,13 @@ fn a_marker_under_another_supported_environment_is_another_requirement() -> eyre
     )?;
 
     assert_eq!(comparison.moves, []);
-    assert!(comparison.unpaired);
+    assert_eq!(releases(&comparison), ["-x 1.0 pypi", "+x 2.0 pypi"]);
     Ok(())
 }
 
 /// `p` is installed only on Linux, and uv records the markers of its entries relative to that, so
 /// its entry of `x` without a marker can stand for another declaration in each lock: it proves
-/// no move, although `p` itself did not change, and the change is unpaired.
+/// no move, although `p` itself did not change.
 #[test]
 fn an_entry_of_a_package_installed_only_somewhere_proves_no_move() -> eyre::Result<()> {
     let packages = |x: &str| {
@@ -764,14 +860,14 @@ fn an_entry_of_a_package_installed_only_somewhere_proves_no_move() -> eyre::Resu
     )?;
 
     assert_eq!(comparison.moves, []);
-    assert!(comparison.unpaired);
+    assert_eq!(releases(&comparison), ["-x 1.0 pypi", "+x 2.0 pypi"]);
     Ok(())
 }
 
 /// `h` itself is always installed, but its `fast` extra is requested on Linux before and on
 /// Windows after, and uv records the extra's entries relative to where the extra is installed,
 /// which the lock does not say: its entry of `x` without a marker can stand for `x==1` on Linux
-/// before and `x==2` on Windows after, so it proves no move, and the change is unpaired.
+/// before and `x==2` on Windows after, so it proves no move.
 #[test]
 fn an_entry_of_a_packages_extra_proves_no_move() -> eyre::Result<()> {
     let packages = |platform: &str, x: &str| {
@@ -806,7 +902,7 @@ fn an_entry_of_a_packages_extra_proves_no_move() -> eyre::Result<()> {
     )?;
 
     assert_eq!(comparison.moves, []);
-    assert!(comparison.unpaired);
+    assert_eq!(releases(&comparison), ["-x 1.0 pypi", "+x 2.0 pypi"]);
     Ok(())
 }
 
@@ -814,8 +910,8 @@ fn an_entry_of_a_packages_extra_proves_no_move() -> eyre::Result<()> {
 /// `gpu`. uv leaves out a conflict marker that every path to an entry implies, so `h`'s entry of
 /// `x` carries none in either lock although it binds `x==1` for `cpu` and `x==2` for `gpu`: a
 /// path through a member's extra makes no package unconditional. The paths into a member's extra
-/// can differ in the same way, so `gpu`'s own entry of `y` proves no move either: no row, and the
-/// changes are unpaired.
+/// can differ in the same way, so `gpu`'s own entry of `y` proves no move either, and no move
+/// ends at any release of `x` or `y`.
 #[test]
 fn a_path_through_a_conflicting_extra_proves_no_move() -> eyre::Result<()> {
     let lock = |cpu: &str, gpu: &str, x: &str, y: &str| {
@@ -866,6 +962,84 @@ fn a_path_through_a_conflicting_extra_proves_no_move() -> eyre::Result<()> {
     )?;
 
     assert_eq!(comparison.moves, []);
-    assert!(comparison.unpaired);
+    assert_eq!(
+        releases(&comparison),
+        ["-x 1.0 pypi", "-y 1.0 pypi", "+x 2.0 pypi", "+y 2.0 pypi"]
+    );
+    Ok(())
+}
+
+/// A lock of nothing, as a lock captured absent reads, records no release, so every versioned
+/// package of the other lock arrived: an index's labelled `pypi`, a git or URL source's by its kind
+/// and host alone, whatever credential or path its URL carries, and a local one's not at all.
+/// A versionless project directory is no release.
+#[test]
+fn every_versioned_package_of_a_created_lock_arrived() -> eyre::Result<()> {
+    let created = UvLock::parse(&lock_text(
+        ">=3.10",
+        indoc::indoc! {r#"
+            [[package]]
+            name = "app"
+            version = "0.1.0"
+            source = { virtual = "." }
+
+            [[package]]
+            name = "dynamic"
+            source = { directory = "vendor/dynamic" }
+
+            [[package]]
+            name = "fork"
+            version = "1.0.0"
+            source = { git = "https://user:TOKEN@git.example.com/org/fork?rev=main#0123abcd" }
+
+            [[package]]
+            name = "wheel"
+            version = "2.0.0"
+            source = { url = "https://files.example.com/TOKEN/wheel-2.0.0.tar.gz" }
+
+            [[package]]
+            name = "x"
+            version = "1.0"
+            source = { registry = "https://pypi.org/simple" }
+        "#},
+    ))?;
+
+    let comparison = compare(&UvLock::default(), &created)?;
+
+    assert_eq!(comparison.moves, []);
+    assert_eq!(
+        releases(&comparison),
+        [
+            "+app 0.1.0 -",
+            "+fork 1.0.0 git:git.example.com",
+            "+wheel 2.0.0 url:files.example.com",
+            "+x 1.0 pypi"
+        ]
+    );
+    let deleted = compare(&created, &UvLock::default())?;
+    assert_eq!(deleted.arrived, []);
+    assert_eq!(deleted.departed.len(), 4);
+    Ok(())
+}
+
+/// A version uv respells under PEP 440 equality is the same release, so it neither left nor
+/// arrived.
+#[test]
+fn a_respelled_version_is_the_same_release() -> eyre::Result<()> {
+    let x = |version: &str| {
+        lock_text(
+            ">=3.10",
+            &formatdoc! {r#"
+                [[package]]
+                name = "x"
+                version = "{version}"
+                source = {{ registry = "https://pypi.org/simple" }}
+            "#},
+        )
+    };
+
+    let comparison = compare_texts(&x("1.0"), &x("1.0.0"))?;
+
+    assert_eq!(releases(&comparison), Vec::<String>::new());
     Ok(())
 }

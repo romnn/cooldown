@@ -837,28 +837,51 @@ fn upgrade_converges_to_a_fixed_point() {
     );
 }
 
-/// The releases a pnpm lock records in its `packages:` section, as `(name, version)`.
-fn pnpm_releases(lock: &[u8]) -> std::collections::BTreeSet<(String, String)> {
+/// The unquoted keys of a top-level section of a pnpm lock, such as `packages:`.
+fn section_keys(lock: &[u8], section: &str) -> std::collections::BTreeSet<String> {
     let text = String::from_utf8_lossy(lock);
-    let mut in_packages = false;
-    let mut releases = std::collections::BTreeSet::new();
+    let mut in_section = false;
+    let mut keys = std::collections::BTreeSet::new();
     for line in text.lines() {
         if !line.starts_with(' ') && !line.is_empty() {
-            in_packages = line == "packages:";
+            in_section = line == section;
             continue;
         }
         let Some(key) = line.strip_prefix("  ").filter(|key| !key.starts_with(' ')) else {
             continue;
         };
-        if !in_packages {
-            continue;
-        }
-        let key = key.trim_end_matches(':').trim_matches('\'');
-        if let Some((name, version)) = key.rsplit_once('@').filter(|(name, _)| !name.is_empty()) {
-            releases.insert((name.to_owned(), version.to_owned()));
+        if in_section {
+            keys.insert(key.trim_end_matches(':').trim_matches('\'').to_owned());
         }
     }
-    releases
+    keys
+}
+
+/// The releases a pnpm lock records in its `packages:` section, as `(name, version)`.
+fn pnpm_releases(lock: &[u8]) -> std::collections::BTreeSet<(String, String)> {
+    section_keys(lock, "packages:")
+        .iter()
+        .filter_map(|key| key.rsplit_once('@').filter(|(name, _)| !name.is_empty()))
+        .map(|(name, version)| (name.to_owned(), version.to_owned()))
+        .collect()
+}
+
+/// The release records of a pnpm lock as `upgrade` compares them: every `snapshots:` key, one peer
+/// or patch context of a package, and every `packages:` key no snapshot holds a context of.
+fn pnpm_records(lock: &[u8]) -> std::collections::BTreeSet<String> {
+    let snapshots = section_keys(lock, "snapshots:");
+    let contexts: std::collections::BTreeSet<&str> =
+        snapshots.iter().map(|key| release_of(key)).collect();
+    let bare: Vec<String> = section_keys(lock, "packages:")
+        .into_iter()
+        .filter(|key| !contexts.contains(key.as_str()))
+        .collect();
+    snapshots.iter().cloned().chain(bare).collect()
+}
+
+/// The `name@version` a pnpm record key names, its peer or patch context dropped.
+fn release_of(key: &str) -> &str {
+    key.split('(').next().unwrap_or(key)
 }
 
 /// The version each requirement of a pnpm lock's `snapshots:` section binds, by holder snapshot
@@ -900,8 +923,8 @@ fn snapshot_requirements(lock: &[u8]) -> std::collections::BTreeMap<(String, Str
 /// importer declares that moved has exactly its own move's row.
 ///
 /// The joint resolve also moves transitives whose every holder moved with them, such as eslint's
-/// own dependencies: no surviving requirement proves where such a package went, so it has no row,
-/// and one warning says the lock changed versions it could not pair.
+/// own dependencies: no surviving requirement proves where such a package went, so it has no
+/// move row, and the versions the lock lost and gained are rows of their own instead.
 #[test]
 fn upgrade_reports_only_moves_the_lock_proves() {
     skip_if_missing!("pnpm");
@@ -985,7 +1008,33 @@ fn upgrade_reports_only_moves_the_lock_proves() {
     }
     assert_eq!(surviving_moves, []);
     assert_eq!(report.applied_names(), declared_moves);
-    assert_eq!(report.warnings_of_kind("unpaired_move").len(), 1);
+    // Each release row names a record, one peer context of a package, that the lock lost or
+    // gained, so a version that stayed under another peer context is a removal and an addition.
+    let releases = report.lock_releases(".");
+    assert!(!releases.is_empty(), "{:?}", report.items());
+    let (records_before, records_after) = (pnpm_records(&lock_before), pnpm_records(&lock_after));
+    let changed = |records: &std::collections::BTreeSet<String>,
+                   other: &std::collections::BTreeSet<String>,
+                   release: &str| {
+        records
+            .difference(other)
+            .any(|key| release_of(key) == release)
+    };
+    for row in &releases {
+        let (sign, rest) = row.split_at(1);
+        let (name, version) = rest.rsplit_once(' ').expect("a release names its version");
+        let release = format!("{name}@{version}");
+        let listed = if sign == "-" {
+            changed(&records_before, &records_after, &release)
+        } else {
+            changed(&records_after, &records_before, &release)
+        };
+        assert!(
+            listed,
+            "{row} names a record one lock holds and the other does not"
+        );
+    }
+    assert!(report.warnings_of_kind("unpaired_move").is_empty());
 }
 
 #[test]

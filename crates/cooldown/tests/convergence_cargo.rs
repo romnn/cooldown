@@ -543,14 +543,21 @@ fn upgrade_holds_back_a_cargo_floated_transitive_instead_of_skipping() {
         upgrade.applied_names()
     );
     // Every crate requiring quote, syn and clap_derive, moved too, so no requirement survives
-    // to prove quote's move: the report claims none, and one warning says the lock changed
-    // versions it could not pair; the lock below shows where quote went.
+    // to prove quote's move: the report claims none, and lists the version the lock lost and the
+    // one it gained instead, which the lock below confirms.
     assert!(
         !upgrade.applied_names().contains("quote"),
         "no surviving requirement proves quote's move, got {:?}",
         upgrade.applied_names()
     );
-    assert_eq!(upgrade.warnings_of_kind("unpaired_move").len(), 1);
+    let releases = upgrade.lock_releases(".");
+    for quote in ["-quote 1.0.44", "+quote 1.0.45"] {
+        assert!(
+            releases.iter().any(|release| release == quote),
+            "{releases:?}"
+        );
+    }
+    assert!(upgrade.warnings_of_kind("unpaired_move").is_empty());
     assert!(
         !upgrade.skipped_reasons().contains("transitive_in_cooldown"),
         "a reducible floated transitive must not skip the batch: {:?}",
@@ -567,6 +574,77 @@ fn upgrade_holds_back_a_cargo_floated_transitive_instead_of_skipping() {
         cargo_lock_versions_of("quote", &lock_after),
         vec!["1.0.45".to_owned()],
         "cargo floats quote to latest semver-compatible, but cooldown must hold it at the newest mature version; {REGISTRY_HISTORY}"
+    );
+}
+
+/// The cargo horizons of the repository's example project as its documentation capture evaluates
+/// it.
+const EXAMPLE_AS_OF: CargoAsOf = CargoAsOf {
+    seed: "2026-06-22T00:00:00Z",
+    run: "2026-06-22T00:00:00Z",
+};
+
+/// A dry run on the repository's one-package example project, as its documentation capture runs
+/// it, reports each move the lock proves, such as the direct `clap`, and every crate the
+/// re-resolve added to or dropped from the lock as a row of its own, never an `unpaired_move`
+/// warning, and leaves the project's files as they were.
+#[test]
+fn a_single_package_dry_run_lists_what_its_lock_gains_and_loses() {
+    skip_if_missing!("cargo");
+    let fixture = Fixture::cargo(EXAMPLE_AS_OF);
+    let example = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../examples/polyglot/cargo");
+    let files = ["Cargo.toml", "Cargo.lock", "cooldown.toml", "src/lib.rs"];
+    for file in files {
+        let contents = std::fs::read_to_string(example.join(file))
+            .unwrap_or_else(|err| panic!("example {file}: {err}"));
+        fixture.write(file, &contents);
+    }
+    let before: Vec<Vec<u8>> = files.iter().map(|file| fixture.read_bytes(file)).collect();
+
+    let upgrade = fixture.cooldown_json(&[
+        "upgrade",
+        "--tool",
+        "cargo",
+        "--major",
+        "--dry-run",
+        "--now",
+        "2026-06-22",
+    ]);
+
+    assert!(upgrade.ok(), "{:?}", upgrade.error_messages());
+    // A move the member's own declaration proves
+    assert_eq!(
+        upgrade
+            .direct_changes_for("clap")
+            .iter()
+            .map(|change| change.from.as_str())
+            .collect::<Vec<_>>(),
+        ["4.1.0"]
+    );
+    // The crates clap's new major line brought in and the ones it dropped
+    let releases = upgrade.lock_releases(".");
+    for listed in ["-os_str_bytes ", "+anstream ", "+clap_builder "] {
+        assert!(
+            releases.iter().any(|release| release.starts_with(listed)),
+            "{listed}: {releases:?}"
+        );
+    }
+    // The summary counts the same rows.
+    let added = releases
+        .iter()
+        .filter(|release| release.starts_with('+'))
+        .count();
+    let count = |rows: usize| u64::try_from(rows).unwrap();
+    assert_eq!(
+        (count(added), count(releases.len() - added)),
+        (upgrade.summary_added(), upgrade.summary_removed())
+    );
+    assert!(upgrade.meta_applied());
+    assert!(upgrade.warnings_of_kind("unpaired_move").is_empty());
+    let after: Vec<Vec<u8>> = files.iter().map(|file| fixture.read_bytes(file)).collect();
+    assert!(
+        before == after,
+        "a dry run leaves the project's files alone"
     );
 }
 
@@ -2196,8 +2274,8 @@ fn run_staled_fixture(workspace: &str, standalone: &str, member_from_standalone:
 ///
 /// The standalone project binds `itoa` only through the workspace's path member, whose manifest
 /// lies outside the standalone project, so nothing there proves which declaration moved: no row
-/// of the standalone project claims the move, and a warning says its lock changed versions it
-/// could not pair.
+/// of the standalone project claims the move, and its lock reports the `itoa` it lost and the one
+/// it gained instead.
 fn assert_run_absorbs_the_lock_it_staled(fixture: &Fixture, workspace: &str, standalone: &str) {
     let seeded_itoa = toml_lock_pins(&fixture.read_bytes(&under(standalone, "Cargo.lock")))
         .get("itoa")
@@ -2269,6 +2347,8 @@ fn assert_run_absorbs_the_lock_it_staled(fixture: &Fixture, workspace: &str, sta
         .items()
         .iter()
         .filter(|item| field(item, "project") == standalone && field(item, "name") == "itoa")
+        .filter(|item| item.get("from").is_some_and(serde_json::Value::is_string))
+        .filter(|item| item.get("to").is_some_and(serde_json::Value::is_string))
         .map(|item| format!("{} → {}", field(item, "from"), field(item, "to")))
         .collect();
     assert_ne!(
@@ -2281,10 +2361,18 @@ fn assert_run_absorbs_the_lock_it_staled(fixture: &Fixture, workspace: &str, sta
         "{:?}",
         upgraded.items()
     );
+    // No requirement proves the standalone lock's move, so it reports the version it lost and
+    // the one it gained.
+    let itoa = |sign: &str, version: &Option<String>| {
+        format!("{sign}itoa {}", version.as_deref().unwrap_or_default())
+    };
+    let releases = upgraded.lock_releases(standalone);
     assert!(
-        !upgraded.warnings_of_kind("unpaired_move").is_empty(),
-        "the standalone lock's unpaired change is not silent"
+        releases.contains(&itoa("-", &seeded_itoa))
+            && releases.contains(&itoa("+", &standalone_itoa)),
+        "the standalone lock's unpaired change is not silent: {releases:?}"
     );
+    assert!(upgraded.warnings_of_kind("unpaired_move").is_empty());
     let checked = fixture.cooldown_json(&["check", "--freeze", FREEZE]);
     assert!(
         checked.ok(),

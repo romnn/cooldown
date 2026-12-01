@@ -283,7 +283,7 @@ struct UvLockToml {
 }
 
 /// The context a lock was resolved for, which uv simplifies every marker it records against.
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug, Default, PartialEq, Eq)]
 pub struct Resolution {
     /// `requires-python`: the Python versions the lock covers.
     pub requires_python: Option<String>,
@@ -305,6 +305,9 @@ struct Manifest {
 /// uv stores the resolution as a flat array of [`Package`] nodes plus their
 /// dependency edges; this type wraps that array and offers the queries the
 /// adapter needs (direct set, graph floors, lookup by name+version).
+///
+/// The default is the lock of nothing, as a lock captured absent reads.
+#[derive(Default)]
 pub struct UvLock {
     /// Every resolved `[[package]]` entry, including the root project.
     pub packages: Vec<Package>,

@@ -21,15 +21,17 @@
 //! entry's holder implies, and the paths into a member's extra can differ between images, so
 //! there a member's extra and group entries prove no move either.
 //!
-//! The comparison fails closed: it is unpaired whenever a locked package appeared or
-//! disappeared, by its version, source or archive, without being an end of a move.
+//! Every versioned package one image locks and the other does not, by its name, PEP 440 version,
+//! source and archive hashes, is a release that departed or arrived, whether or not a move ends at
+//! it.
 
 use crate::lock::{Dep, Package, Source, UvLock};
 use crate::pypi::PYPI;
 use crate::tool::UV_ID;
 use crate::version;
 use cooldown_core::{
-    CoreError, LockComparison, LockMove, MemberRef, PackageId, Result, UpdateKind, Version,
+    CoreError, LockComparison, LockMove, LockRelease, MemberRef, PackageId, Result, UpdateKind,
+    Version,
 };
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet};
@@ -85,12 +87,9 @@ struct Identity<'lock> {
 
 impl<'lock> Identity<'lock> {
     fn of(package: &'lock Package) -> Self {
-        let version = package.version.as_deref().map(|spelled| {
-            version::parse(spelled).map_or(VersionKey::Spelled(spelled), VersionKey::Pep440)
-        });
         Identity {
             name: &package.name,
-            version,
+            version: package.version.as_deref().map(VersionKey::of),
             source: package.source.as_ref(),
         }
     }
@@ -101,6 +100,33 @@ impl<'lock> Identity<'lock> {
 enum VersionKey<'lock> {
     Pep440(pep440_rs::Version),
     Spelled(&'lock str),
+}
+
+impl<'lock> VersionKey<'lock> {
+    fn of(spelled: &'lock str) -> Self {
+        version::parse(spelled).map_or(VersionKey::Spelled(spelled), VersionKey::Pep440)
+    }
+}
+
+/// A locked package as the comparison of two images tells it apart: by its identity and, for an
+/// archive at a fixed local path or URL, its content hashes.
+#[derive(PartialEq, Eq, PartialOrd, Ord)]
+struct Release<'lock> {
+    identity: Identity<'lock>,
+    archives: &'lock [&'lock str],
+}
+
+impl<'lock> Release<'lock> {
+    fn of(package: &'lock Sourced<'lock>) -> Self {
+        Release {
+            identity: Identity {
+                name: package.name,
+                version: package.version.map(VersionKey::of),
+                source: package.source,
+            },
+            archives: &package.archives,
+        }
+    }
 }
 
 /// The record holding one requirement of a uv lock.
@@ -394,8 +420,9 @@ fn step(from: &str, to: &str) -> Option<Step> {
 /// ([`Resolution`](crate::lock::Resolution)), and an entry of a package continues only where both images reach the package
 /// through entries without a marker.
 ///
-/// The comparison is unpaired when a package one lock records and the other does not is no end of
-/// a move, so a package the run added or dropped counts too.
+/// Every versioned package one lock records and the other does not is a departed or arrived
+/// release ([`Release`]), labelled `pypi` from an index, by its kind and host from git or a URL,
+/// and unlabelled from a local path.
 ///
 /// # Errors
 ///
@@ -433,9 +460,10 @@ pub(crate) fn compare(before: &UvLock, after: &UvLock) -> Result<LockComparison>
     }
 
     // Each pair of endpoints is classified once, however many requirements prove it
-    let mut ends: BTreeSet<Sourced<'_>> = BTreeSet::new();
+    let mut ends: Vec<Endpoints<'_>> = Vec::new();
     let mut moves = Vec::new();
-    for (Endpoints { from, to }, members) in proven {
+    for (endpoints, members) in proven {
+        let Endpoints { from, to } = &endpoints;
         let (Some(from_version), Some(to_version)) = (from.version, to.version) else {
             continue;
         };
@@ -453,14 +481,58 @@ pub(crate) fn compare(before: &UvLock, after: &UvLock) -> Result<LockComparison>
                 .is_some_and(|indexes| indexes.len() > 1),
             members: members.into_iter().collect(),
         });
-        ends.extend([from, to]);
+        ends.push(endpoints);
     }
 
-    let unpaired = earlier
+    Ok(LockComparison {
+        departed: releases(&earlier, &later, &ends, |ends| &ends.from),
+        arrived: releases(&later, &earlier, &ends, |ends| &ends.to),
+        moves,
+    })
+}
+
+/// The versioned packages `image` records and `other` does not ([`Release`]), each with the
+/// indices of the moves in `ends` whose `end` it is.
+fn releases<'lock>(
+    image: &Image<'lock>,
+    other: &Image<'lock>,
+    ends: &[Endpoints<'lock>],
+    end: impl for<'ends> Fn(&'ends Endpoints<'lock>) -> &'ends Sourced<'lock>,
+) -> Vec<LockRelease> {
+    let recorded: BTreeSet<Release<'_>> = other.inventory.iter().map(Release::of).collect();
+    image
         .inventory
-        .symmetric_difference(&later.inventory)
-        .any(|package| !ends.contains(package));
-    Ok(LockComparison { moves, unpaired })
+        .iter()
+        .filter(|package| !recorded.contains(&Release::of(package)))
+        .filter_map(|package| {
+            Some(LockRelease {
+                package: PackageId::new(UV_ID, package.name, label(package.source)),
+                version: Version::new(package.version?),
+                moves: ends
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, ends)| end(ends) == package)
+                    .map(|(index, _)| index)
+                    .collect(),
+            })
+        })
+        .collect()
+}
+
+/// The registry label of a package from `source`: `pypi` for any index, the kind and host of a git
+/// or URL source, and none for a local one.
+fn label(source: Option<&Source>) -> Option<String> {
+    let source = source?;
+    if source.registry.is_some() {
+        Some(PYPI.to_owned())
+    } else if let Some(git) = &source.git {
+        Some(cooldown_core::redact::host_label("git", git))
+    } else {
+        source
+            .url
+            .as_deref()
+            .map(|url| cooldown_core::redact::host_label("url", url))
+    }
 }
 
 #[cfg(test)]
