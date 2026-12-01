@@ -37,7 +37,7 @@
 mod support;
 
 use indoc::indoc;
-use support::{ChangeVersions, Fixture, changed_packages, toml_lock_pins};
+use support::{ChangeVersions, Envelope, Fixture, changed_packages, toml_lock_pins};
 
 /// The absolute resolution cutoff. At this instant the huggingface-hub/typer conflict exists in
 /// PyPI's immutable history, so the resolve is reproducible forever.
@@ -77,6 +77,34 @@ fn seed_lock(fixture: &Fixture, cutoff: &str) {
         .expect_success();
 }
 
+/// The applied rows of `report` that name `name`.
+fn applied_rows<'report>(
+    report: &'report Envelope,
+    name: &str,
+) -> impl Iterator<Item = &'report serde_json::Value> {
+    report.items().iter().filter(move |item| {
+        item.get("name").and_then(serde_json::Value::as_str) == Some(name)
+            && item.get("applied").and_then(serde_json::Value::as_bool) == Some(true)
+    })
+}
+
+/// The member paths every applied row of `name` in `report` names, in report order.
+fn member_paths<'report>(report: &'report Envelope, name: &str) -> Vec<&'report str> {
+    applied_rows(report, name)
+        .filter_map(|item| item.get("members").and_then(serde_json::Value::as_array))
+        .flatten()
+        .filter_map(|member| member.get("path").and_then(serde_json::Value::as_str))
+        .collect()
+}
+
+/// The `unpaired_move` warnings a run whose every version change is a row gives between the
+/// locks `before` and `after`: one when it added or dropped a package, which uv.lock reports as
+/// no move, and none otherwise.
+fn added_or_dropped_warnings(before: &[u8], after: &[u8]) -> usize {
+    let (before, after) = (toml_lock_pins(before), toml_lock_pins(after));
+    usize::from(before.keys().ne(after.keys()))
+}
+
 fn conflict_fixture(seed_cutoff: &str) -> Fixture {
     let fixture = Fixture::new();
     fixture.write("pyproject.toml", PYPROJECT);
@@ -89,11 +117,13 @@ fn conflict_fixture(seed_cutoff: &str) -> Fixture {
 fn upgrade_converges_to_a_fixed_point() {
     skip_if_missing!("uv");
     let fixture = conflict_fixture(FREEZE);
+    let lock_before = fixture.read_bytes("uv.lock");
 
-    // First upgrade: cooldown re-resolves the whole graph under the freeze cutoff. It cannot land
-    // both newest-huggingface-hub and newest-typer, so it adopts newest typer and accepts a
-    // collateral huggingface-hub downgrade, which uv.lock cannot pair yet: the typer row reports
-    // the one, a warning the other.
+    // First upgrade: cooldown re-resolves the whole graph under the freeze cutoff.
+    // It cannot land both newest-huggingface-hub and newest-typer, so it adopts newest typer and
+    // accepts a collateral huggingface-hub downgrade.
+    // The project's own declarations of both continue in uv.lock, so each move is a row, and only
+    // a package the re-resolve added or dropped warns.
     let first = fixture.cooldown_json(&["upgrade", "--freeze", FREEZE]);
     assert!(first.ok(), "first upgrade should succeed");
     assert_eq!(
@@ -106,8 +136,11 @@ fn upgrade_converges_to_a_fixed_point() {
         "first upgrade should apply the conflict move, got {}",
         first.summary_applied()
     );
-    assert_eq!(first.warnings_of_kind("unpaired_move").len(), 1);
     let lock_after_first = fixture.read_bytes("uv.lock");
+    assert_eq!(
+        first.warnings_of_kind("unpaired_move").len(),
+        added_or_dropped_warnings(&lock_before, &lock_after_first)
+    );
 
     // Second upgrade: already at the fixed point, so nothing moves and the lock is byte-identical.
     let second = fixture.cooldown_json(&["upgrade", "--freeze", FREEZE]);
@@ -132,30 +165,51 @@ fn upgrade_reports_every_moved_version_no_silent_change() {
     let report = fixture.cooldown_json(&["upgrade", "--freeze", FREEZE]);
     let lock_after = fixture.read_bytes("uv.lock");
 
-    // Compute the set of packages whose pinned version changed in the lock, independent of the
-    // report: every reported package moved, and the forced collateral huggingface-hub downgrade,
-    // which uv.lock cannot pair yet, is never silent but announced as unavailable.
+    // Compute the packages whose pinned version changed in the lock, independent of the report:
+    // each is exactly one applied row, from its pin before the run to its pin after it, since the
+    // project's own declaration of each continues in uv.lock.
+    // Only a package the re-resolve added or dropped is left to the `unpaired_move` warning, as
+    // the click the new typer no longer needs is at this freeze.
     let moved_in_lock = changed_packages(&lock_before, &lock_after, toml_lock_pins);
     assert!(
         !moved_in_lock.is_empty(),
         "the upgrade should have moved at least one package"
     );
-    let reported = report.applied_names();
-    assert!(
-        reported.is_subset(&moved_in_lock),
-        "every reported package moved\nreported={reported:?}\nlock-diff={moved_in_lock:?}"
-    );
-    if reported != moved_in_lock {
-        assert_eq!(report.warnings_of_kind("unpaired_move").len(), 1);
+    let (pins_before, pins_after) = (toml_lock_pins(&lock_before), toml_lock_pins(&lock_after));
+    for name in &moved_in_lock {
+        let rows: Vec<ChangeVersions> = applied_rows(&report, name)
+            .filter_map(|item| {
+                Some(ChangeVersions::new(
+                    item.get("from")?.as_str()?,
+                    item.get("to")?.as_str()?,
+                ))
+            })
+            .collect();
+        assert_eq!(
+            rows,
+            [ChangeVersions::new(&pins_before[name], &pins_after[name])],
+            "{name}: {report:?}"
+        );
+        // The root declares every package the conflict moves.
+        assert_eq!(member_paths(&report, name), ["."], "{name}: {report:?}");
     }
+    assert_eq!(
+        report.applied_names(),
+        moved_in_lock,
+        "no row reports a package the lock did not move"
+    );
+    assert_eq!(
+        report.warnings_of_kind("unpaired_move").len(),
+        added_or_dropped_warnings(&lock_before, &lock_after),
+        "{report:?}"
+    );
 
     // The collateral move specifically: huggingface-hub is downgraded to make room for newest
-    // typer, a move the warning covers rather than a row.
+    // typer.
     assert!(
-        moved_in_lock.contains("huggingface-hub"),
-        "{moved_in_lock:?}"
+        report.downgraded_names().contains("huggingface-hub"),
+        "{report:?}"
     );
-    assert!(report.change_for("huggingface-hub").is_none(), "{report:?}");
 }
 
 /// The cutoff pair for the transitive-advance fixture. Seeding at the earlier cutoff locks the
@@ -549,10 +603,16 @@ fn upgrade_raises_the_build_backend_floor_without_touching_the_lock() {
         "upgrade should succeed: {}",
         upgrade.held_conflict_names().len()
     );
+    // The floor row stands on the manifest alone, so it survives the replacement of the lock's
+    // rows by its proven moves, of which an identical lock has none and leaves nothing unpaired.
+    assert_eq!(
+        upgrade.applied_names(),
+        ["hatchling".to_owned()].into_iter().collect(),
+        "upgrade must report the build-backend floor as its only applied row"
+    );
     assert!(
-        upgrade.applied_names().contains("hatchling"),
-        "upgrade must report the build-backend floor as applied, got {:?}",
-        upgrade.applied_names()
+        upgrade.warnings_of_kind("unpaired_move").is_empty(),
+        "{upgrade:?}"
     );
 
     // The floor was raised in pyproject.toml…
@@ -646,6 +706,12 @@ fn upgrade_moves_a_member_declared_dependency() {
         .change_for("certifi")
         .expect("certifi should be in the report");
     assert_ne!(from, to, "certifi must move to a newer matured version");
+    // The lock lists the member among its workspace members, so the row names it by its path.
+    assert_eq!(
+        member_paths(&upgrade, "certifi"),
+        ["packages/app"],
+        "{upgrade:?}"
+    );
 
     // The landed version is within the cooldown window (no overshoot): `check` is clean.
     let check = fixture.cooldown_json(&["check", "--freeze", FREEZE]);

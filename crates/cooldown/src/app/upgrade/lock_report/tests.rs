@@ -248,7 +248,6 @@ fn unpaired_evidence(root: &Root, batches: &[(&str, &str, &str)]) -> ProjectLock
             from: digest(Some(from.as_bytes())),
             to: digest(Some(to.as_bytes())),
             rows: vec![applied(name)],
-            floors: Vec::new(),
         })
         .collect();
     lock

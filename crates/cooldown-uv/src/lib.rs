@@ -11,6 +11,7 @@ mod constraints;
 pub mod cutoff;
 pub mod lock;
 mod manifest;
+mod moves;
 mod native;
 pub mod pypi;
 pub mod requirement;

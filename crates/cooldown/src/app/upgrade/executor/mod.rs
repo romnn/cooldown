@@ -1,4 +1,4 @@
-use super::lock_report::{ProjectLock, TrailBreak, VerifiedBatch};
+use super::lock_report::{ProjectLock, TrailBreak, VerifiedBatch, kept_lock};
 use super::{ProjectExecution, UpgradeAccum, UpgradeCtx};
 mod batch;
 mod outcome;
@@ -7,8 +7,8 @@ mod report;
 mod transitive_gate;
 
 use self::batch::{
-    BatchOutcome, CommittedBatch, HoldAttestation, VerifiedBatchReport, indeterminate_trial,
-    trial_errors,
+    BatchEvidence, BatchOutcome, CommittedBatch, HoldAttestation, VerifiedBatchReport,
+    indeterminate_trial, trial_errors,
 };
 use self::outcome::Provenance;
 pub(crate) use self::outcome::{CopyOutcome, PlannedCopy};
@@ -2323,10 +2323,12 @@ impl<'a, 'b> ProjectUpgradeExecutor<'a, 'b> {
         let restore_conflict = outcome.has_restore_conflict();
         self.lock_refreshed_by_apply |= outcome.lock_refreshed;
         if let BatchOutcome::Committed { state, .. } = &mut outcome
-            && let Some(verified) = state.verified.take()
+            && let Some(evidence) = state.verified.take()
             && let Some(lock) = &mut self.lock
         {
-            lock.verified.push(*verified);
+            let BatchEvidence { rows, floors } = *evidence;
+            lock.verified.extend(rows);
+            lock.floors.extend(floors);
         }
         self.committed_edge_rebinds
             .extend(outcome.edge_rebinds.iter().cloned());
@@ -3551,9 +3553,7 @@ impl<'a, 'b> ProjectUpgradeExecutor<'a, 'b> {
         self.capture_reintroduction_evidence(&changes, &report)
             .await;
         self.retain_lock(&expected);
-        committed.verified = self
-            .verify_batch(journal, &expected, &changes, &report.applied)
-            .map(Box::new);
+        committed.verified = self.verify_batch(&settlement, &expected).map(Box::new);
         self.commit_batch_report(&mut outcome, &changes, report, committed, notes);
         if let Some(rollback) = rollback
             && let Err(error) = rollback.accept(expected)
@@ -3885,39 +3885,76 @@ impl<'a, 'b> ProjectUpgradeExecutor<'a, 'b> {
         }
     }
 
-    /// The rows of the planned changes a batch of a writer that cannot pair its lock verified,
-    /// with the lock the batch found in `journal` and the lock it left, `expected` (see
-    /// [`VerifiedBatch`]).
+    /// The changes the batch `settlement` describes applied that raised a manifest-only floor:
+    /// its applied changes of manifest-only packages, when it left the lock as `expected` holds
+    /// it just as it found it, so each landed in the manifest alone.
     ///
-    /// A change raising a manifest-only floor stands on the manifest alone, so its row is kept
-    /// apart.
+    /// A manifest-only package can enter the lock later in the run, and a batch that then moves
+    /// it changes the lock, whose own report is the only one that may claim that move.
+    fn floor_changes<'batch>(
+        &self,
+        settlement: &BatchSettlement<'batch>,
+        expected: &ProjectMutationState,
+    ) -> Vec<&'batch Change> {
+        let (LockReporting::Paired { lock } | LockReporting::Unpaired { lock }) =
+            self.ctx.writer.lock_reporting()
+        else {
+            return Vec::new();
+        };
+        let floors: Vec<&Change> = settlement
+            .changes
+            .iter()
+            .filter(|change| {
+                settlement.report.applied.contains(&ChangeKey::of(change))
+                    && self.manifest_only.contains(&change.package)
+            })
+            .collect();
+        if floors.is_empty() || !kept_lock(lock, settlement.journal.files(), expected.files()) {
+            return Vec::new();
+        }
+        floors
+    }
+
+    /// The rows of the planned changes the batch `settlement` describes verified, which it left
+    /// as `expected` holds them: those of the manifest-only floors it raised
+    /// ([`floor_changes`](Self::floor_changes)), and for a writer that cannot pair its lock, the
+    /// others, with the locks the batch found and left (see [`VerifiedBatch`]).
+    ///
+    /// `None` for a writer that writes no lock, and for one that pairs its lock when the batch
+    /// raised no floor.
     fn verify_batch(
         &self,
-        journal: &ProjectMutationJournal,
+        settlement: &BatchSettlement<'_>,
         expected: &ProjectMutationState,
-        changes: &[Change],
-        applied: &HashSet<ChangeKey>,
-    ) -> Option<VerifiedBatch> {
-        let LockReporting::Unpaired { lock } = self.ctx.writer.lock_reporting() else {
-            return None;
+    ) -> Option<BatchEvidence> {
+        let floors = self.floor_changes(settlement, expected);
+        let rows = match self.ctx.writer.lock_reporting() {
+            LockReporting::Unpaired { lock } => {
+                let floor_keys: HashSet<ChangeKey> =
+                    floors.iter().map(|change| ChangeKey::of(change)).collect();
+                let rows = settlement
+                    .changes
+                    .iter()
+                    .filter(|change| {
+                        let key = ChangeKey::of(change);
+                        settlement.report.applied.contains(&key) && !floor_keys.contains(&key)
+                    })
+                    .map(|change| self.change_applied_item(change))
+                    .collect();
+                let found = settlement.journal.files();
+                Some(VerifiedBatch::new(lock, found, expected.files(), rows))
+            }
+            LockReporting::Paired { .. } if floors.is_empty() => return None,
+            LockReporting::Paired { .. } => None,
+            LockReporting::NoLock => return None,
         };
-        let (floors, rows): (Vec<&Change>, Vec<&Change>) = changes
-            .iter()
-            .filter(|change| applied.contains(&ChangeKey::of(change)))
-            .partition(|change| self.manifest_only.contains(&change.package));
-        let items = |changes: Vec<&Change>| {
-            changes
+        Some(BatchEvidence {
+            rows,
+            floors: floors
                 .into_iter()
                 .map(|change| self.change_applied_item(change))
-                .collect()
-        };
-        Some(VerifiedBatch::new(
-            lock,
-            journal.files(),
-            expected.files(),
-            items(rows),
-            items(floors),
-        ))
+                .collect(),
+        })
     }
 
     fn commit_batch_report(

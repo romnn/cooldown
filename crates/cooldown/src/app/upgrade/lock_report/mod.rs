@@ -285,6 +285,19 @@ pub(super) struct EdgeAudit {
     pub(super) incomplete: bool,
 }
 
+/// Whether a step that found its files as `found` holds them and left them as `left` does left
+/// the lock at `lock` as it found it, both having captured it.
+pub(super) fn kept_lock(
+    lock: &str,
+    found: &[ProjectMutationFile],
+    left: &[ProjectMutationFile],
+) -> bool {
+    match (captured_lock(found, lock), captured_lock(left, lock)) {
+        (Some(found), Some(left)) => found.contents() == left.contents(),
+        _ => false,
+    }
+}
+
 /// The applied rows of the planned changes one committed batch of a writer that cannot pair its
 /// lock verified, with the lock the batch found and the lock it left.
 ///
@@ -296,9 +309,6 @@ pub(super) struct VerifiedBatch {
     pub(super) to: LockDigest,
     /// The rows of planned changes the lock bears on.
     pub(super) rows: Vec<UpgradeItem>,
-    /// The rows of planned changes that raised a manifest-only floor, which stand on the manifest
-    /// alone.
-    pub(super) floors: Vec<UpgradeItem>,
 }
 
 impl VerifiedBatch {
@@ -309,7 +319,6 @@ impl VerifiedBatch {
         found: &[ProjectMutationFile],
         left: &[ProjectMutationFile],
         rows: Vec<UpgradeItem>,
-        floors: Vec<UpgradeItem>,
     ) -> Self {
         let lock_digest =
             |files| digest(captured_lock(files, lock).and_then(ProjectMutationFile::contents));
@@ -317,7 +326,6 @@ impl VerifiedBatch {
             from: lock_digest(found),
             to: lock_digest(left),
             rows,
-            floors,
         }
     }
 }
@@ -418,6 +426,9 @@ pub(super) struct ProjectLock {
     pub(super) edges: Option<EdgeAudit>,
     /// The committed batches of a writer that cannot pair its lock that verified planned changes.
     pub(super) verified: Vec<VerifiedBatch>,
+    /// The rows of the manifest-only floors committed batches raised while leaving the lock as
+    /// they found it, which stand on the manifest alone whatever the lock's moves.
+    pub(super) floors: Vec<UpgradeItem>,
     pub(super) security: SecurityFacts,
 }
 
@@ -432,6 +443,7 @@ impl ProjectLock {
             root: root.map(Utf8Path::to_owned),
             edges: None,
             verified: Vec::new(),
+            floors: Vec::new(),
             security: SecurityFacts::default(),
         }
     }
@@ -633,6 +645,7 @@ impl UpgradeAccum {
         earlier.root = later.root.or(earlier.root);
         earlier.edges = later.edges.or(earlier.edges);
         earlier.verified.extend(later.verified);
+        earlier.floors.extend(later.floors);
         earlier.security.extend(later.security);
         self.locks.push(earlier);
     }
@@ -744,6 +757,8 @@ impl LockReport<'_> {
 /// No rows report the moves of a trail that cannot be compared, such as one no step captured
 /// although the passes reported rows on the lock, or one whose lock changed after the run's last
 /// step.
+/// A row raising a manifest-only floor stands on the manifest alone, so it is kept whatever the
+/// lock's moves.
 fn report_paired<'a>(
     report: &LockReport<'a>,
     writer: &dyn ToolWrite,
@@ -757,6 +772,9 @@ fn report_paired<'a>(
         .into_iter()
         .partition(|item| of_project(item, tool, project) && is_applied_version_row(item));
     acc.items = kept;
+    if let Some(evidence) = &report.evidence {
+        acc.items.extend(evidence.floors.iter().cloned());
+    }
     let audit = report
         .evidence
         .as_ref()
@@ -833,7 +851,7 @@ fn report_paired<'a>(
                 warnings.push(Diagnostic::new(
                     DiagnosticKind::UnpairedMove,
                     format!(
-                        "some versions in {lock} changed with no surviving requirement to tell which version replaced which, so no row reports them"
+                        "some changes to {lock} could not be paired with a move, so no row reports them"
                     ),
                 ));
             }
@@ -911,7 +929,9 @@ fn report_unpaired(
         if spans(batch) {
             acc.items.extend(batch.rows.iter().cloned());
         }
-        acc.items.extend(batch.floors.iter().cloned());
+    }
+    if let Some(evidence) = evidence {
+        acc.items.extend(evidence.floors.iter().cloned());
     }
     let owned = evidence.is_some_and(|evidence| evidence.trail.is_some());
     let changed = owned && ends.is_none_or(|(first, last)| first != last);

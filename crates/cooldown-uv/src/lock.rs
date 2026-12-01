@@ -12,7 +12,10 @@ use std::collections::HashMap;
 /// Each variant field is the URL or path for one source kind; at most one is set
 /// for a given package. A registry source is an installable PyPI-style index;
 /// the `virtual`/`editable` markers identify the workspace root project itself.
-#[derive(Debug, Clone, serde::Deserialize)]
+///
+/// Two sources are equal when every recorded field is, which is how a dependency entry's
+/// `source` names the package it binds.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, serde::Deserialize)]
 pub struct Source {
     /// The index URL when the package comes from a package registry (e.g. PyPI).
     #[serde(default)]
@@ -32,6 +35,12 @@ pub struct Source {
     /// The repository URL for a git source.
     #[serde(default)]
     pub git: Option<String>,
+    /// The archive URL for a direct URL source.
+    #[serde(default)]
+    pub url: Option<String>,
+    /// The directory within a direct URL source's archive that holds the package.
+    #[serde(default)]
+    pub subdirectory: Option<String>,
 }
 
 impl Source {
@@ -81,13 +90,33 @@ pub struct File {
     /// [`Package::newest_upload_time`].
     #[serde(default, rename = "upload-time")]
     pub upload_time: Option<String>,
+    /// The file's content hash (`sha256:…`), which tells a rebuilt archive at an unchanged path
+    /// or URL from the one it replaced.
+    #[serde(default)]
+    pub hash: Option<String>,
 }
 
-/// A single entry in a package's dependency list (a referenced package name).
+/// A single entry in a package's dependency list: a reference to the locked package it binds, and
+/// what the entry requires of it.
+///
+/// uv writes the reference's `version` and `source` only when the name alone does not identify
+/// one locked package, as when a package is locked at one version per fork.
 #[derive(Debug, Clone, serde::Deserialize)]
 pub struct Dep {
     /// The depended-on package name, PEP 503-normalised by uv.
     pub name: String,
+    /// The referenced package's version, when the name alone does not identify it.
+    #[serde(default)]
+    pub version: Option<String>,
+    /// The referenced package's source, when the name alone does not identify it.
+    #[serde(default)]
+    pub source: Option<Source>,
+    /// The extras of the referenced package the entry requests.
+    #[serde(default)]
+    pub extra: Vec<String>,
+    /// The environment marker gating the entry, as uv recorded it.
+    #[serde(default)]
+    pub marker: Option<String>,
 }
 
 /// A `[package.metadata] requires-dist` entry: a declared requirement *with* its version specifier —
@@ -127,6 +156,10 @@ pub struct Package {
     /// Where uv resolved this package from; `None` is treated as non-registry.
     #[serde(default)]
     pub source: Option<Source>,
+    /// `resolution-markers`: the forks of the resolution this package was locked in, empty for a
+    /// package locked once for every fork.
+    #[serde(default, rename = "resolution-markers")]
+    pub resolution_markers: Vec<String>,
     /// The package's runtime dependency edges (`[[package.dependencies]]`).
     #[serde(default)]
     pub dependencies: Vec<Dep>,
@@ -237,6 +270,34 @@ fn parse_time(s: Option<&str>) -> Option<Timestamp> {
 struct UvLockToml {
     #[serde(default)]
     package: Vec<Package>,
+    #[serde(default, rename = "requires-python")]
+    requires_python: Option<String>,
+    #[serde(default, rename = "resolution-markers")]
+    resolution_markers: Vec<String>,
+    #[serde(default, rename = "supported-markers")]
+    supported_markers: Vec<String>,
+    #[serde(default)]
+    conflicts: Vec<serde::de::IgnoredAny>,
+    #[serde(default)]
+    manifest: Manifest,
+}
+
+/// The context a lock was resolved for, which uv simplifies every marker it records against.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Resolution {
+    /// `requires-python`: the Python versions the lock covers.
+    pub requires_python: Option<String>,
+    /// `resolution-markers`: the forks the resolution split into.
+    pub forks: Vec<String>,
+    /// `supported-markers`: the environments `tool.uv.environments` limits the resolution to.
+    pub environments: Vec<String>,
+}
+
+/// The lock's `[manifest]` table: the workspace the resolution was made for.
+#[derive(Debug, Default, serde::Deserialize)]
+struct Manifest {
+    #[serde(default)]
+    members: Vec<String>,
 }
 
 /// A parsed `uv.lock` file: the flat list of resolved packages.
@@ -247,6 +308,13 @@ struct UvLockToml {
 pub struct UvLock {
     /// Every resolved `[[package]]` entry, including the root project.
     pub packages: Vec<Package>,
+    /// The context the lock was resolved for.
+    pub resolution: Resolution,
+    /// The names of the workspace members `[manifest] members` lists; empty for the lock of a
+    /// single project, whose root is its only member.
+    pub members: Vec<String>,
+    /// Whether the lock declares `conflicts`: extras or groups that cannot be installed together.
+    pub declares_conflicts: bool,
 }
 
 impl UvLock {
@@ -261,6 +329,13 @@ impl UvLock {
             .map_err(|e| CoreError::LockUnreadable(format!("uv.lock: {e}")))?;
         Ok(UvLock {
             packages: raw.package,
+            resolution: Resolution {
+                requires_python: raw.requires_python,
+                forks: raw.resolution_markers,
+                environments: raw.supported_markers,
+            },
+            members: raw.manifest.members,
+            declares_conflicts: !raw.conflicts.is_empty(),
         })
     }
 
@@ -404,6 +479,8 @@ mod tests {
             directory: None,
             path: None,
             git: None,
+            url: None,
+            subdirectory: None,
         };
         let path_dep = Source {
             registry: None,
@@ -412,6 +489,8 @@ mod tests {
             directory: None,
             path: None,
             git: None,
+            url: None,
+            subdirectory: None,
         };
         assert!(own.is_project_root());
         assert!(!path_dep.is_project_root());

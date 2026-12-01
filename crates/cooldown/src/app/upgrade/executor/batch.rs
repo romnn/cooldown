@@ -82,12 +82,23 @@ pub(super) struct CommittedBatch {
     ///
     /// [`NativeAssessment::edit`]: cooldown_core::NativeAssessment::edit
     pub(super) native_edit: Option<NativeEdit>,
-    /// What the batch verified of a lock its writer cannot pair, which a restored batch drops
-    /// with the rest of this state.
+    /// What the batch verified for the report of the lock its writer writes, which a restored
+    /// batch drops with the rest of this state.
     ///
     /// Boxed because a batch holds this state by value across its awaits, and the trial futures
     /// must fit a small thread stack.
-    pub(super) verified: Option<Box<VerifiedBatch>>,
+    pub(super) verified: Option<Box<BatchEvidence>>,
+}
+
+/// What a committed batch verified for the report of its project's lock.
+#[derive(Debug)]
+pub(super) struct BatchEvidence {
+    /// The batch's planned rows with the locks it found and left, for a writer that cannot pair
+    /// its lock.
+    pub(super) rows: Option<VerifiedBatch>,
+    /// The rows of the manifest-only floors the batch raised while it left the lock as it found
+    /// it, which stand on the manifest alone whatever the lock's moves.
+    pub(super) floors: Vec<UpgradeItem>,
 }
 
 impl Default for BatchOutcome {
