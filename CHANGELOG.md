@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- **`upgrade` and `fix` report a Cargo edge that a run rebinds onto a Git dependency, which they
+  missed when the lock's dependency entry omits the Git commit, as Cargo writes it.**
 - **`upgrade` and `fix` report a uv lock's moves, collateral ones included, where the lock proves
   them.** Any other change warns with `unpaired_move`, a package the run adds or drops included,
   until those get rows of their own.

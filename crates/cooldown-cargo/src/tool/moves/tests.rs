@@ -282,6 +282,40 @@ fn a_rebind_between_coexisting_copies_is_no_version_move() -> eyre::Result<()> {
     Ok(())
 }
 
+/// `app` binds git `foo 1.0.0` throughout; once `newcomer` brings crates.io `foo 1.0.0`, Cargo
+/// respells `app`'s entry with its git source, which binds the same block, so nothing moved and
+/// nothing is left unpaired.
+#[test]
+fn a_git_entry_respelled_with_its_source_moves_nothing() -> eyre::Result<()> {
+    let git = "git+https://example.com/foo?branch=main#abc123";
+    let before = [
+        dependent("app", &["foo 1.0.0"]),
+        dependent("holder", &["foo 2.0.0"]),
+        block("foo", "1.0.0", Some(git), &[]),
+        leaf("foo", "2.0.0"),
+    ];
+    let after = [
+        dependent(
+            "app",
+            &["foo 1.0.0 (git+https://example.com/foo?branch=main)"],
+        ),
+        dependent("holder", &["foo 2.0.0"]),
+        dependent(
+            "newcomer",
+            &["foo 1.0.0 (registry+https://github.com/rust-lang/crates.io-index)"],
+        ),
+        block("foo", "1.0.0", Some(git), &[]),
+        leaf("foo", "1.0.0"),
+        leaf("foo", "2.0.0"),
+    ];
+
+    let compared = compare_locks(&before, &after)?;
+
+    assert_eq!(compared.moves, []);
+    assert!(!compared.unpaired);
+    Ok(())
+}
+
 /// A crate whose every requirer changed version has no requirement continuing across the locks,
 /// so it moves only through a declaration both images captured, such as a member's own; without
 /// one the comparison says a change went unpaired.

@@ -276,10 +276,28 @@ impl LockPackage {
     }
 }
 
-/// A source spelling without its `#commit` fragment — the form a dependency entry uses for a
-/// git package whose block spells the precise revision.
+/// A source spelling without a git source's `#commit` fragment — the form a dependency entry
+/// uses for a git package whose block spells the precise revision.
+///
+/// Any other source keeps its fragment: Cargo reads only a git source's fragment as the commit,
+/// and keeps a registry URL's fragment as part of the URL, so `registry+file:///index#blue` and
+/// `registry+file:///index#green` are two registries.
 fn without_precise(source: &str) -> &str {
+    if !source.starts_with("git+") {
+        return source;
+    }
     source.split_once('#').map_or(source, |(base, _)| base)
+}
+
+/// Whether a dependency entry's `(source)` suffix names a block whose `source` is `block_source`.
+///
+/// Cargo writes an entry's source without the `#commit` fragment that a git block's `source`
+/// carries (`encodable_package_id` encodes `without_precise()`), so both are compared with a git
+/// commit stripped.
+/// Two blocks that differ only by commit under one base source both match, which leaves the
+/// entry ambiguous.
+pub(crate) fn entry_source_names(entry_source: &str, block_source: Option<&str>) -> bool {
+    block_source.map(without_precise) == Some(without_precise(entry_source))
 }
 
 /// Resolves the dependency entries of a lock's packages to the blocks they bind.
@@ -317,8 +335,7 @@ impl<'lock> EntryIndex<'lock> {
             .filter(|version| !version.is_empty());
         let source = remainder
             .split_once(" (")
-            .and_then(|(_, source)| source.strip_suffix(')'))
-            .map(without_precise);
+            .and_then(|(_, source)| source.strip_suffix(')'));
         self.by_name
             .get(name)
             .into_iter()
@@ -328,7 +345,7 @@ impl<'lock> EntryIndex<'lock> {
                 self.lock.package.get(index).is_some_and(|package| {
                     version.is_none_or(|version| package.version.as_deref() == Some(version))
                         && source.is_none_or(|source| {
-                            package.source.as_deref().map(without_precise) == Some(source)
+                            entry_source_names(source, package.source.as_deref())
                         })
                 })
             })
