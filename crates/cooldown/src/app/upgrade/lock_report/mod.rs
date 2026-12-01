@@ -23,8 +23,8 @@
 //!   pair its lock verified ([`VerifiedBatch`]).
 //!
 //! A step's move away from an advisory's fix is such a fact too, but its warning says the fix is
-//! no longer locked, so it is reported only when the lock the run leaves locks the fix nowhere
-//! ([`AbandonedFix`]).
+//! no longer locked, which the writer decides from the run's last image of the lock
+//! ([`fix_loss`]).
 //!
 //! Ownership follows the mutation-state model: a write cooldown checked is its own, and so is a
 //! native command's change to its declared outputs, an edit someone makes to them while the
@@ -34,6 +34,7 @@
 //! lock's moves are then reported as uncomparable rather than credited to the run.
 
 mod edge_rows;
+mod fix_loss;
 
 use super::UpgradeAccum;
 use crate::app::change_key::ChangeKey;
@@ -44,6 +45,7 @@ use cooldown_core::{
     PackageId, ProjectMutationFile, ToolId, ToolRead, ToolWrite, UpdateKind, Version,
 };
 use edge_rows::{EdgeRow, edge_items};
+pub(super) use fix_loss::{AbandonedFix, fix_loss_warning, fix_loss_warnings};
 use std::collections::hash_map::Entry;
 use std::collections::{BTreeSet, HashMap, HashSet};
 
@@ -332,46 +334,6 @@ impl VerifiedBatch {
             rows,
         }
     }
-}
-
-/// A committed change that moved a package away from a version fixing an advisory, and the
-/// warning that the fix is no longer locked.
-///
-/// The batch's outcome carries it until the run accepts the batch, so a trial the run restores
-/// discards it with the outcome.
-#[derive(Debug, Clone, PartialEq)]
-pub(super) struct AbandonedFix {
-    pub(super) package: PackageId,
-    /// The version the change moved away from, which fixes the advisories the warning names.
-    pub(super) fixed: Version,
-    pub(super) warning: Diagnostic,
-}
-
-/// The warnings of the fixes in `fixes` that the lock the run leaves no longer locks, one per
-/// fixed version of a package, from the latest change that moved away from it.
-///
-/// `locked` holds the versions that lock locks, as its writer's comparison read them; `None`
-/// keeps every warning, for a lock no comparison read.
-fn abandoned_fix_warnings(
-    fixes: &[AbandonedFix],
-    locked: Option<&HashMap<PackageId, HashSet<Version>>>,
-) -> Vec<Diagnostic> {
-    let mut latest: Vec<&AbandonedFix> = Vec::new();
-    for fix in fixes {
-        latest.retain(|earlier| earlier.package != fix.package || earlier.fixed != fix.fixed);
-        latest.push(fix);
-    }
-    latest
-        .into_iter()
-        .filter(|fix| {
-            !locked.is_some_and(|locked| {
-                locked
-                    .get(&fix.package)
-                    .is_some_and(|versions| versions.contains(&fix.fixed))
-            })
-        })
-        .map(|fix| fix.warning.clone())
-        .collect()
 }
 
 /// One security verdict on a pair of endpoints or a version, or the note that two disagree.
@@ -730,6 +692,8 @@ impl Workspace {
     /// report it.
     /// Edge rows name sources by labels drawn over every edge row of the run, so one source keeps
     /// one label across projects ([`edge_items`]).
+    /// A fix a committed change moved away from is warned of from the trail's last image
+    /// ([`fix_loss_warnings`]).
     pub(super) fn report_lock_moves(&self, opts: &RunOpts, acc: &mut UpgradeAccum) {
         let mut locks = std::mem::take(&mut acc.locks);
         let mut edges = Vec::new();
@@ -747,7 +711,7 @@ impl Workspace {
                 .iter()
                 .position(|evidence| evidence.is_of(pctx))
                 .map(|index| locks.swap_remove(index));
-            let diagnostics = if paired {
+            let (diagnostics, evidence) = if paired {
                 let evidence = evidence.map(|mut evidence| {
                     if let Some(root) = &evidence.root {
                         evidence.trail = evidence.trail.map(|trail| trail.close(root, lock));
@@ -763,9 +727,13 @@ impl Workspace {
                     lock,
                     evidence,
                 };
-                report_paired(&report, writer, reader, acc, &mut edges)
+                let diagnostics = report_paired(&report, writer, reader, acc, &mut edges);
+                (diagnostics, report.evidence)
             } else {
-                report_unpaired(pctx, lock, evidence.as_ref(), acc)
+                (
+                    report_unpaired(pctx, lock, evidence.as_ref(), acc),
+                    evidence,
+                )
             };
             acc.warnings
                 .extend(diagnostics.into_iter().map(|diagnostic| {
@@ -774,6 +742,10 @@ impl Workspace {
                         .with_project(pctx.rel_path.as_str())
                         .with_path(lock)
                 }));
+            if let Some(evidence) = &evidence {
+                acc.warnings
+                    .extend(fix_loss_warnings(evidence, writer, opts.dry_run));
+            }
         }
         match edge_items(edges) {
             Some(rows) => acc.items.extend(rows),
@@ -807,8 +779,6 @@ impl LockReport<'_> {
 /// step.
 /// A row raising a manifest-only floor stands on the manifest alone, so it is kept whatever the
 /// lock's moves.
-/// A fix the run moved away from is warned of only when the trail's last image locks it nowhere,
-/// and whenever no comparison read that image ([`abandoned_fix_warnings`]).
 fn report_paired<'a>(
     report: &LockReport<'a>,
     writer: &dyn ToolWrite,
@@ -829,16 +799,12 @@ fn report_paired<'a>(
         .evidence
         .as_ref()
         .and_then(|evidence| evidence.edges.as_ref());
-    let fixes = report
-        .evidence
-        .as_ref()
-        .map_or(&[][..], |evidence| evidence.abandoned_fixes.as_slice());
-    let Some(trail) = report.trail() else {
-        acc.warnings.extend(abandoned_fix_warnings(fixes, None));
-        if pass_rows.is_empty() && audit.is_none() {
-            return Vec::new();
+    let trail = match report.trail() {
+        Some(trail) => trail,
+        None if !pass_rows.is_empty() || audit.is_some() => {
+            return vec![TrailBreak::Uncaptured.diagnostic(lock)];
         }
-        return vec![TrailBreak::Uncaptured.diagnostic(lock)];
+        None => return Vec::new(),
     };
     let mut warnings = Vec::new();
     let ends = trail.ends();
@@ -872,9 +838,8 @@ fn report_paired<'a>(
     }
     let comparison = match ends {
         Err(reason) => Err(reason.diagnostic(lock)),
-        // Equal images hold equal locks and equal evidence, so they prove no move, and the
-        // versions they lock matter only to a fix the run moved away from.
-        Ok((first, last)) if first == last && fixes.is_empty() => Ok(LockComparison::default()),
+        // Equal images hold equal locks and equal evidence, so they prove no move.
+        Ok((first, last)) if first == last => Ok(LockComparison::default()),
         Ok((first, last)) => writer
             .compare_lock(&pctx.project, first, last)
             .map_err(|err| {
@@ -885,11 +850,6 @@ fn report_paired<'a>(
                 )
             }),
     };
-    let locked = comparison
-        .as_ref()
-        .ok()
-        .map(|comparison| &comparison.locked);
-    acc.warnings.extend(abandoned_fix_warnings(fixes, locked));
     match comparison {
         Ok(comparison) => {
             let security = report.evidence.as_ref().map(|evidence| &evidence.security);
@@ -961,7 +921,6 @@ fn edge_rows<'a>(
 /// A build that put the first lock back leaves neither.
 /// A lock that cannot be read when the run ends keeps no row and counts as changed.
 /// A row raising a manifest-only floor stands on the manifest alone.
-/// No comparison reads such a lock, so every fix the run moved away from is warned of.
 fn report_unpaired(
     pctx: &ProjectCtx,
     lock: &str,
@@ -993,8 +952,6 @@ fn report_unpaired(
     }
     if let Some(evidence) = evidence {
         acc.items.extend(evidence.floors.iter().cloned());
-        acc.warnings
-            .extend(abandoned_fix_warnings(&evidence.abandoned_fixes, None));
     }
     let owned = evidence.is_some_and(|evidence| evidence.trail.is_some());
     let changed = owned && ends.is_none_or(|(first, last)| first != last);

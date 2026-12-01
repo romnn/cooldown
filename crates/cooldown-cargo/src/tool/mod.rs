@@ -5661,6 +5661,22 @@ impl ToolWrite for CargoTool {
         compare_images(before, after, &project.generated_members)
     }
 
+    /// Only crates.io releases carry an advisory identity, so only a crates.io block counts.
+    fn locks_advisory_release(
+        &self,
+        image: &FileImages,
+        name: &str,
+        version: &Version,
+    ) -> Option<bool> {
+        let bytes = image.get(Utf8Path::new("Cargo.lock"))?.as_deref()?;
+        let lock = CargoLock::parse(std::str::from_utf8(bytes).ok()?).ok()?;
+        Some(lock.package.iter().any(|package| {
+            package.is_crates_io()
+                && package.name == name
+                && package.version.as_deref() == Some(version.as_str())
+        }))
+    }
+
     /// Releases the locked nodes Cargo's version-selection conflict names, round by round, until
     /// the lock resolves: `cargo update --workspace` keeps every node the manifests still admit
     /// on its own, so a raised floor that a locked dependent's requirement also binds (handlebars
@@ -7653,6 +7669,38 @@ mod tests {
             cooldown_core::fs::ManifestFamily::named(crate::CARGO_MANIFEST)
         );
         assert!(!tool.mutation_installs());
+        Ok(())
+    }
+
+    /// Only a crates.io block counts as a locked advisory release, so another registry's
+    /// namesake at the same version cannot stand in for it.
+    #[test]
+    fn a_crates_io_release_is_locked_only_from_crates_io() -> eyre::Result<()> {
+        let cache = tempfile::tempdir()?;
+        let tool = CargoTool::from_http(SharedHttp::new(
+            cache.path(),
+            cooldown_registry::HttpOptions::default(),
+        )?);
+        let image = |source: &str, version: &str| {
+            let lock = formatdoc! {r#"
+                version = 4
+
+                [[package]]
+                name = "itoa"
+                version = "{version}"
+                source = "{source}"
+            "#};
+            FileImages::from([(Utf8PathBuf::from("Cargo.lock"), Some(lock.into_bytes()))])
+        };
+        let crates_io = "registry+https://github.com/rust-lang/crates.io-index";
+        let private = "sparse+https://registry.example.com/index/";
+        let held = |image: &FileImages| {
+            tool.locks_advisory_release(image, "itoa", &Version::new("1.0.15"))
+        };
+
+        assert_eq!(held(&image(crates_io, "1.0.15")), Some(true));
+        assert_eq!(held(&image(private, "1.0.15")), Some(false));
+        assert_eq!(held(&image(crates_io, "1.0.14")), Some(false));
         Ok(())
     }
 

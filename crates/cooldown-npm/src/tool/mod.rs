@@ -5342,6 +5342,16 @@ impl<L: NodeLock> ToolWrite for NpmTool<L> {
         L::compare_lock(text(before_lock)?, text(after_lock)?, after)
     }
 
+    fn locks_advisory_release(
+        &self,
+        image: &FileImages,
+        name: &str,
+        version: &Version,
+    ) -> Option<bool> {
+        let bytes = image.get(Utf8Path::new(L::LOCKFILE))?.as_deref()?;
+        L::locks_advisory_release(std::str::from_utf8(bytes).ok()?, name, version.as_str())
+    }
+
     fn successful_apply_proves_lock_current(&self) -> bool {
         true
     }
@@ -9519,13 +9529,6 @@ packages:
                     },
                 ],
                 unpaired: true,
-                // Every release the later lock records, each under the label its moves carry
-                locked: HashMap::from([
-                    (npm("a"), HashSet::from([Version::new("1.1.0")])),
-                    (npm("b"), HashSet::from([Version::new("1.0.0")])),
-                    (npm("debug"), HashSet::from([Version::new("4.0.0")])),
-                    (npm("ms"), HashSet::from([Version::new("2.1.4")])),
-                ]),
             }
         );
 

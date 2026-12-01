@@ -402,7 +402,7 @@ pub(super) mod tests {
     use super::*;
     use crate::lock::Pnpm;
     use color_eyre::eyre;
-    use cooldown_core::{FileImages, PackageId, UpdateKind, Version};
+    use cooldown_core::{FileImages, LockComparison, PackageId, UpdateKind, Version};
     use indoc::{formatdoc, indoc};
 
     fn ledger(before: &str, after: &str) -> eyre::Result<CopyLedger> {
@@ -972,9 +972,13 @@ pub(super) mod tests {
 
         let landing = ledger(&before, &after)?.landing(&transitive("leaf", "2.0.0", "3.0.0"));
         assert!(!landing.replaced(), "{landing:?}");
-        let comparison = Pnpm::compare_lock(&before, &after, &FileImages::new())?;
-        assert!(comparison.moves.is_empty(), "{comparison:?}");
-        assert!(comparison.unpaired);
+        assert_eq!(
+            Pnpm::compare_lock(&before, &after, &FileImages::new())?,
+            LockComparison {
+                moves: vec![],
+                unpaired: true,
+            }
+        );
         Ok(())
     }
 

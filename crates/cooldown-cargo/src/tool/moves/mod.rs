@@ -19,7 +19,7 @@ use crate::version;
 use camino::{Utf8Path, Utf8PathBuf};
 use cooldown_core::{GeneratedMembers, LockComparison, LockMove, MemberRef, PackageId, Version};
 use std::cmp::Ordering;
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use toml_edit::DocumentMut;
 
 /// One image of a `Cargo.lock` and of the manifests captured beside it, keyed by their
@@ -126,28 +126,7 @@ pub(crate) fn compare(
                         && !explained(change, &before_bound, &after_bound)
                 }),
         moves,
-        locked: registry_versions(after.lock),
     }
-}
-
-/// Every version `lock` holds of each crate in a registry source, the crate labeled as a move
-/// labels it.
-fn registry_versions(lock: &CargoLock) -> HashMap<PackageId, HashSet<Version>> {
-    let mut locked: HashMap<PackageId, HashSet<Version>> = HashMap::new();
-    for package in &lock.package {
-        let (Some(source), Some(version)) = (package.source.as_deref(), &package.version) else {
-            continue;
-        };
-        if !is_registry_source(source) {
-            continue;
-        }
-        let label = cooldown_core::redact::source_label(source);
-        locked
-            .entry(PackageId::new(CARGO_ID, package.name.clone(), Some(label)))
-            .or_default()
-            .insert(Version::new(version.clone()));
-    }
-    locked
 }
 
 /// The version row of moving the requirements of `members` from the block `from` to the block

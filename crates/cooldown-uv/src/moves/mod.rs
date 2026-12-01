@@ -32,7 +32,7 @@ use cooldown_core::{
     CoreError, LockComparison, LockMove, MemberRef, PackageId, Result, UpdateKind, Version,
 };
 use std::cmp::Ordering;
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet};
 
 /// A locked package as either image names it.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
@@ -460,21 +460,7 @@ pub(crate) fn compare(before: &UvLock, after: &UvLock) -> Result<LockComparison>
         .inventory
         .symmetric_difference(&later.inventory)
         .any(|package| !ends.contains(package));
-
-    let mut locked: HashMap<PackageId, HashSet<Version>> = HashMap::new();
-    for package in &later.inventory {
-        if let (Some(_), Some(version)) = (package.index(), package.version) {
-            locked
-                .entry(PackageId::new(UV_ID, package.name, Some(PYPI.to_owned())))
-                .or_default()
-                .insert(Version::new(version));
-        }
-    }
-    Ok(LockComparison {
-        moves,
-        unpaired,
-        locked,
-    })
+    Ok(LockComparison { moves, unpaired })
 }
 
 #[cfg(test)]

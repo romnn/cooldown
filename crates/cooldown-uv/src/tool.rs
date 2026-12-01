@@ -1019,6 +1019,19 @@ impl ToolWrite for UvTool {
         crate::moves::compare(&parse(before)?, &parse(after)?)
     }
 
+    /// Only a release from the canonical PyPI index carries an advisory identity, so a namesake
+    /// from another index does not count; versions compare under PEP 440, so `1.0` is `1.0.0`.
+    fn locks_advisory_release(
+        &self,
+        image: &FileImages,
+        name: &str,
+        version: &Version,
+    ) -> Option<bool> {
+        let bytes = image.get(Utf8Path::new("uv.lock"))?.as_deref()?;
+        let lock = UvLock::parse(std::str::from_utf8(bytes).ok()?).ok()?;
+        Some(locks_pypi_release(&lock, name, version.as_str()))
+    }
+
     fn supports_transitive_advance(&self) -> bool {
         // `uv lock --upgrade-package name==version` re-pins any locked package, declared or not.
         true
@@ -1373,6 +1386,32 @@ fn exclude_newer_package_table(
     Some(table.into())
 }
 
+/// Whether `lock` locks `name` at `version` from the canonical PyPI index.
+fn locks_pypi_release(lock: &UvLock, name: &str, version: &str) -> bool {
+    let name = cooldown_adapter_util::pep503_normalize(name);
+    lock.packages.iter().any(|package| {
+        package
+            .source
+            .as_ref()
+            .and_then(|source| source.registry.as_deref())
+            .is_some_and(crate::pypi::is_pypi_index)
+            && cooldown_adapter_util::pep503_normalize(&package.name) == name
+            && package
+                .version
+                .as_deref()
+                .is_some_and(|locked| same_version(locked, version))
+    })
+}
+
+/// Whether `a` and `b` are one version under PEP 440, or spelled alike where either does not
+/// parse.
+fn same_version(a: &str, b: &str) -> bool {
+    match (crate::version::parse(a), crate::version::parse(b)) {
+        (Some(a), Some(b)) => a.cmp(&b).is_eq(),
+        _ => a == b,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1380,7 +1419,7 @@ mod tests {
     use color_eyre::eyre;
     use cooldown_adapter_util::skipped_on_apply_error;
     use cooldown_core::{ArtifactId, Change, CoreError, FetchContext, RawArtifact, RawRelease};
-    use indoc::indoc;
+    use indoc::{formatdoc, indoc};
     use jiff::Timestamp;
 
     /// A uv project whose `uv` is a script that writes `uv.lock` from `locked.toml` and then runs
@@ -1602,6 +1641,48 @@ mod tests {
             std::fs::read_to_string(root.join("pyproject.toml"))?,
             format!("{MANIFEST}# edited elsewhere\n")
         );
+        Ok(())
+    }
+
+    /// Only the canonical PyPI index's release of a name counts, so a namesake from a private
+    /// index at the same version cannot stand in for it, and versions match under PEP 440.
+    #[test]
+    fn a_pypi_release_is_locked_only_from_the_pypi_index() -> eyre::Result<()> {
+        let lock = |index: &str, version: &str| {
+            UvLock::parse(&formatdoc! {r#"
+                version = 1
+                revision = 3
+
+                [[package]]
+                name = "Requests"
+                version = "{version}"
+                source = {{ registry = "{index}" }}
+            "#})
+        };
+        let (public, private) = (
+            "https://pypi.org/simple",
+            "https://pypi.corp.example/simple",
+        );
+
+        // The public release, spelled alike or as PEP 440 equal
+        assert!(locks_pypi_release(&lock(public, "2.0")?, "requests", "2.0"));
+        assert!(locks_pypi_release(
+            &lock(public, "2.0")?,
+            "requests",
+            "2.0.0"
+        ));
+
+        // A private namesake, or another version
+        assert!(!locks_pypi_release(
+            &lock(private, "2.0")?,
+            "requests",
+            "2.0"
+        ));
+        assert!(!locks_pypi_release(
+            &lock(public, "2.1")?,
+            "requests",
+            "2.0"
+        ));
         Ok(())
     }
 

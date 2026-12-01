@@ -18,7 +18,7 @@ mod run_staled;
 
 pub(super) use self::executor::{CopyOutcome, Judged, PlannedCopy, upgrade_verdict};
 use self::executor::{PlanMode, ProjectRunStatus, ProjectUpgradeExecutor};
-use self::lock_report::{EdgeBaseline, LockTrail, ProjectLock};
+use self::lock_report::{EdgeBaseline, LockTrail, ProjectLock, fix_loss_warnings};
 use self::run_staled::{CurrentAtStart, ProjectPass, TurnLock, refresh_gate};
 use super::lanes::LaneAccess;
 use super::{
@@ -462,6 +462,8 @@ impl Workspace {
     /// `outdated` reports from it, so its rows say what `upgrade` does with each dependency: the
     /// pass's own rows and diagnostics, and what it read and settled for each dependency
     /// ([`PlanFacts`]).
+    /// The fixes the pass moved away from are warned of from the copy's last lock image, as
+    /// `upgrade --dry-run` warns of them ([`fix_loss_warnings`]).
     pub(super) async fn dry_run_upgrade(
         &self,
         pctx: &super::ProjectCtx,
@@ -482,6 +484,11 @@ impl Workspace {
         };
         self.run_plan_pass(pctx, &opts, mode, progress, &mut acc)
             .await;
+        let evidence = acc.locks.iter().find(|lock| lock.is_of(pctx));
+        if let (Some(writer), Some(evidence)) = (self.mutator(pctx.tool), evidence) {
+            let warnings = fix_loss_warnings(evidence, writer, opts.dry_run);
+            acc.warnings.extend(warnings);
+        }
         acc
     }
 

@@ -14,10 +14,12 @@ use color_eyre::eyre;
 use cooldown::app::{AdapterSet, Baseline, Exit, ProjectCtx, RunOpts, Workspace};
 use cooldown_core::config::builtin_default_layer;
 use cooldown_core::{
-    Capabilities, CoreError, DepScope, Dependency, Diagnostic, LockComparison, LockMove,
-    LockReporting, LockStatus, LockVerifyReport, MajorKey, MemberRef, NativePolicyLayer, PackageId,
-    PolicyStack, Project, ProjectMarker, ProjectMutationState, Release, ReleaseOrder,
-    ReleaseQuality, ToolId, ToolRead, ToolWrite, UpdateKind, Version,
+    AdvisoryFetch, AdvisoryMode, AdvisoryPolicy, AdvisorySeverity, AdvisorySource,
+    AdvisorySourceId, Capabilities, CoreError, DepScope, Dependency, Diagnostic, DiagnosticKind,
+    LockComparison, LockMove, LockReporting, LockStatus, LockVerifyReport, MajorKey, MemberRef,
+    NativePolicyLayer, Origin, PackageAdvisories, PackageId, PolicyLayer, PolicyStack, Project,
+    ProjectMarker, ProjectMutationState, RawAdvisory, Release, ReleaseOrder, ReleaseQuality,
+    ToolId, ToolRead, ToolWrite, UpdateKind, Version,
 };
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::sync::{Arc, Mutex};
@@ -192,8 +194,12 @@ impl ToolRead for StalingFake {
         FAKE
     }
 
+    /// The feed is inert unless a test's repository enables advisories.
     fn capabilities(&self) -> Capabilities {
-        Capabilities::default()
+        Capabilities {
+            advisory_ecosystem: Some("Go"),
+            ..Capabilities::default()
+        }
     }
 
     fn project_marker(&self) -> ProjectMarker {
@@ -216,8 +222,8 @@ impl ToolRead for StalingFake {
         Ok(lock_of(&project.root)?
             .into_iter()
             .map(|(name, current)| Dependency {
+                advisory_identity: Some(name.clone()),
                 package: package(&name),
-                advisory_identity: None,
                 current: Version::new(current),
                 current_quality: ReleaseQuality::Stable,
                 direct: true,
@@ -531,15 +537,24 @@ impl ToolWrite for StalingFake {
                 })
             })
             .collect();
-        let locked = after
-            .into_iter()
-            .map(|(name, version)| (package(&name), HashSet::from([Version::new(version)])))
-            .collect();
         Ok(LockComparison {
             moves,
             unpaired: false,
-            locked,
         })
+    }
+
+    fn locks_advisory_release(
+        &self,
+        image: &cooldown_core::FileImages,
+        name: &str,
+        version: &Version,
+    ) -> Option<bool> {
+        let bytes = image.get(Utf8Path::new(LOCK))?.as_deref()?;
+        let lock = parse_lock(bytes).ok()?;
+        Some(
+            lock.get(name)
+                .is_some_and(|locked| locked == version.as_str()),
+        )
     }
 
     async fn refresh_conflicted_lock(
@@ -581,6 +596,27 @@ fn scripted_repo(
     staling: impl FnOnce(&Utf8PathBuf) -> Staling,
     script: LockScript,
 ) -> eyre::Result<Repo> {
+    advised_repo(roots, staling, script, None)
+}
+
+/// [`scripted_repo`], with the advisory feed `advisories` enabled in its shorten mode when given.
+fn advised_repo(
+    roots: [&str; 2],
+    staling: impl FnOnce(&Utf8PathBuf) -> Staling,
+    script: LockScript,
+    advisories: Option<Arc<dyn AdvisorySource>>,
+) -> eyre::Result<Repo> {
+    let mut layers = vec![builtin_default_layer()];
+    if advisories.is_some() {
+        let mut layer = PolicyLayer::new(Origin::Cli);
+        layer.advisories = Some(AdvisoryPolicy {
+            enabled: Some(true),
+            mode: Some(AdvisoryMode::Shorten),
+            min_age: Some(jiff::SignedDuration::from_hours(24)),
+            ..AdvisoryPolicy::default()
+        });
+        layers.push(layer);
+    }
     // A non-Git temp directory coordinates project access under its own `.cooldown/locks`, so
     // the leases the run takes are real.
     let dir = tempfile::tempdir()?;
@@ -610,7 +646,7 @@ fn scripted_repo(
             },
             rel_path: Utf8PathBuf::from(rel),
             policy: PolicyStack {
-                layers: vec![builtin_default_layer()],
+                layers: layers.clone(),
                 strict_native: false,
             },
             edge_policy: cooldown_core::EdgePolicy::default(),
@@ -629,14 +665,17 @@ fn scripted_repo(
     });
     let mut adapters = AdapterSet::new();
     adapters.register_target_verified_mutator(Arc::clone(&fake))?;
-    let ws = Workspace::new(
+    let mut ws = Workspace::new(
         adapters,
         projects,
         "2026-06-17T00:00:00Z".parse()?,
         Baseline::default(),
         root.clone(),
-        vec![builtin_default_layer()],
+        layers,
     );
+    if let Some(advisories) = advisories {
+        ws = ws.with_advisory_source(advisories);
+    }
     Ok(Repo {
         _dir: dir,
         root,
@@ -1169,6 +1208,98 @@ async fn an_unresolvable_lock_whose_inputs_did_not_change_is_not_refreshed() -> 
         stale_lock_projects(&out.warnings).is_empty(),
         "{:?}",
         out.warnings
+    );
+    Ok(())
+}
+
+/// A feed with one advisory, `GHSA-FIX`, against `fixed`: its 1.0.0 is the fix, and its 1.1.0 is
+/// affected again.
+struct FixedAtOne;
+
+#[async_trait]
+impl AdvisorySource for FixedAtOne {
+    fn id(&self) -> AdvisorySourceId {
+        AdvisorySourceId("osv")
+    }
+
+    async fn advisories(
+        &self,
+        _ecosystem: &str,
+        packages: &[String],
+    ) -> cooldown_core::Result<AdvisoryFetch> {
+        let advisory = RawAdvisory {
+            id: "GHSA-FIX".to_owned(),
+            aliases: Vec::new(),
+            severity: AdvisorySeverity::High,
+            withdrawn: false,
+            summary: String::new(),
+            ranges: Vec::new(),
+            affected_versions: vec!["1.1.0".to_owned()],
+            fixes: vec!["1.0.0".to_owned()],
+        };
+        Ok(AdvisoryFetch {
+            packages: packages
+                .iter()
+                .filter(|package| *package == "fixed")
+                .map(|package| PackageAdvisories {
+                    package: package.clone(),
+                    advisories: vec![advisory.clone()],
+                })
+                .collect(),
+            stale: false,
+        })
+    }
+}
+
+/// A move off a fix that a rerun makes is warned of at the run's end, once its pass's evidence
+/// joined what the earlier passes left of the lock.
+/// `fixed` starts on its affected 1.1.0, so the first pass leaves it; the rerun's refresh takes it
+/// to the fix 1.0.0, and the rerun's upgrade moves it on to 1.1.0 again, which the lock keeps.
+#[tokio::test]
+async fn a_reruns_move_off_a_fix_is_warned_of_at_the_runs_end() -> eyre::Result<()> {
+    let repo = advised_repo(
+        ["aa-fuzz", "ws"],
+        |root| Staling::OnApply {
+            applied_in: root.join("ws"),
+            stales: root.join("aa-fuzz"),
+        },
+        LockScript {
+            start: &[Pin {
+                name: "fixed",
+                version: "1.1.0",
+            }],
+            refresh: &[Pin {
+                name: "fixed",
+                version: "1.0.0",
+            }],
+            ..LockScript::default()
+        },
+        Some(Arc::new(FixedAtOne)),
+    )?;
+
+    let out = repo.ws.upgrade(&RunOpts::default()).await;
+
+    assert!(out.errors.is_empty(), "{:?}", out.errors);
+    assert_eq!(refreshes(&repo)?, [repo.root.join("aa-fuzz")]);
+    assert_eq!(
+        lock_of(&repo.root.join("aa-fuzz"))?
+            .get("fixed")
+            .map(String::as_str),
+        Some("1.1.0")
+    );
+    // The rerun's move is the only one off the fix, and the lock the run leaves lost it.
+    let rollbacks: Vec<(Option<&str>, &str)> = out
+        .warnings
+        .iter()
+        .filter(|warning| warning.kind == DiagnosticKind::AdvisoryRollback)
+        .map(|warning| (warning.project.as_deref(), warning.message.as_str()))
+        .collect();
+    assert_eq!(
+        rollbacks,
+        [(
+            Some("aa-fuzz"),
+            "the resolve moved fixed from 1.0.0 — the fix for GHSA-FIX — to 1.1.0, a version listed as affected again; the fix is no longer locked (pin or `baseline` it to keep it)"
+        )]
     );
     Ok(())
 }

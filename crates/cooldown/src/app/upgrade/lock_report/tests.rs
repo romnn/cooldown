@@ -1,6 +1,6 @@
 use super::{
     AbandonedFix, EdgeAudit, LockTrail, MoveRows, ProjectLock, RowEvidence, SecurityFacts,
-    TrailBreak, VerifiedBatch, abandoned_fix_warnings, digest, move_rows, report_unpaired,
+    TrailBreak, VerifiedBatch, digest, fix_loss_warnings, move_rows, report_unpaired,
 };
 use crate::app::change_key::ChangeKey;
 use crate::app::upgrade::UpgradeAccum;
@@ -9,11 +9,11 @@ use crate::app::{SecurityInfo, SkippedInfo, UpgradeItem};
 use camino::{Utf8Path, Utf8PathBuf};
 use color_eyre::eyre;
 use cooldown_core::{
-    AdvisorySeverity, AdvisorySourceId, Change, Diagnostic, DiagnosticKind, EdgeBindingAction,
-    EdgeRebind, FileImages, LockComparison, LockMove, MemberRef, PackageId, ProjectMutationFile,
-    ProjectMutationJournal, SkipReason, ToolId, UpdateKind, Version,
+    AdvisorySeverity, AdvisorySourceId, ApplyAttempt, ApplyObserver, ApplyReport, Change,
+    DiagnosticKind, EdgeBindingAction, EdgeRebind, FileImages, LockComparison, LockMove, MemberRef,
+    PackageId, Plan, PreparedMutation, Project, ProjectMutationFile, ProjectMutationJournal,
+    SkipReason, ToolId, ToolWrite, UpdateKind, VerifyReport, Version,
 };
-use std::collections::{HashMap, HashSet};
 
 const CARGO: ToolId = ToolId("cargo");
 const LOCK: &str = "Cargo.lock";
@@ -365,51 +365,125 @@ fn an_uncompared_lock_warns_in_fixed_words() {
     }
 }
 
-/// The warning of a fix the run moved away from stands only where the lock the run leaves locks
-/// the fix nowhere, once per fix from the latest move away from it, and wherever no comparison
-/// read that lock.
-#[test]
-fn a_fix_is_warned_of_only_where_the_last_lock_locks_it_nowhere() {
-    let abandoned = |to: &str| AbandonedFix {
+/// A writer whose lock holds the releases `held`, by `name@version`, answering for no other.
+struct HeldReleases {
+    held: &'static [&'static str],
+}
+
+#[async_trait::async_trait]
+impl ToolWrite for HeldReleases {
+    fn mutation_tool(&self) -> ToolId {
+        CARGO
+    }
+
+    async fn mutation_journal(
+        &self,
+        project: &Project,
+        _plan: &Plan,
+    ) -> cooldown_core::Result<ProjectMutationJournal> {
+        ProjectMutationJournal::capture(&project.root, std::iter::empty::<&Utf8Path>())
+    }
+
+    async fn apply(&self, _mutation: &PreparedMutation) -> cooldown_core::Result<ApplyReport> {
+        Ok(ApplyReport::default())
+    }
+
+    async fn apply_with_observer(
+        &self,
+        mutation: &PreparedMutation,
+        _observer: &dyn ApplyObserver,
+    ) -> cooldown_core::Result<ApplyAttempt> {
+        let journal = mutation.journal();
+        let prepared = journal.state_for(journal)?;
+        mutation.finished_attempt(self.apply(mutation).await, &prepared)
+    }
+
+    async fn build(&self, _project: &Project) -> cooldown_core::Result<VerifyReport> {
+        Ok(VerifyReport {
+            ok: true,
+            detail: String::new(),
+        })
+    }
+
+    fn locks_advisory_release(
+        &self,
+        _image: &FileImages,
+        name: &str,
+        version: &Version,
+    ) -> Option<bool> {
+        Some(self.held.contains(&format!("{name}@{version}").as_str()))
+    }
+}
+
+/// The departure of `t` from `fixed` that `step` tells.
+fn departure(fixed: &str, step: &str) -> AbandonedFix {
+    AbandonedFix {
         package: package("t"),
-        fixed: Version::new("1.0.2"),
-        warning: Diagnostic::new(
-            DiagnosticKind::AdvisoryRollback,
-            format!("the resolve rolled t back from 1.0.2 to {to}"),
+        fixed: Version::new(fixed),
+        step: step.to_owned(),
+    }
+}
+
+/// One warning per fixed release carries every step that left it, each step once, and a release
+/// the last lock still holds, or no read could check, is warned of accordingly.
+#[test]
+fn a_fix_is_warned_of_once_per_release_from_the_last_lock() -> eyre::Result<()> {
+    let root = Root::new()?;
+    root.write(LOCK, "after")?;
+    let mut lock = evidence(&root);
+    lock.trail = Some(LockTrail::Closed {
+        first: lock_only("before"),
+        last: lock_only("after"),
+    });
+    // Two copies left 1.0.2, fixing A and B, each toward a release another advisory affects; a
+    // rerun repeats the first step; 2.0.0 was left too but is still locked.
+    let to_1 = "the resolve moved t from 1.0.2 — the fix for A — to 1.1.0";
+    let to_2 = "the resolve moved t from 1.0.2 — the fix for B — to 1.2.0";
+    lock.abandoned_fixes = vec![
+        departure("1.0.2", to_1),
+        departure(
+            "2.0.0",
+            "the resolve rolled t back from 2.0.0 — the fix for C — to 1.9.0",
         ),
-    };
-    // Two batches moved away from the fix, a rerun having locked it again between them.
-    let fixes = [abandoned("1.0.1"), abandoned("1.0.0")];
-    let warned = |locked: Option<&HashMap<PackageId, HashSet<Version>>>| -> Vec<String> {
-        abandoned_fix_warnings(&fixes, locked)
+        departure("1.0.2", to_2),
+        departure("1.0.2", to_1),
+    ];
+    let writer = HeldReleases { held: &["t@2.0.0"] };
+
+    let messages = |lock: &ProjectLock, dry_run: bool| -> Vec<String> {
+        fix_loss_warnings(lock, &writer, dry_run)
             .into_iter()
             .map(|warning| warning.message)
             .collect()
     };
-    let locking = |versions: &[&str]| {
-        HashMap::from([(
-            package("t"),
-            versions.iter().copied().map(Version::new).collect(),
-        )])
-    };
 
-    // Another copy still binds the fix beside the one that moved away
+    // The release the last lock lost
     assert_eq!(
-        warned(Some(&locking(&["1.0.0", "1.0.2"]))),
-        Vec::<String>::new()
+        messages(&lock, false),
+        [format!(
+            "{to_1}; {to_2}; the fix is no longer locked (pin or `baseline` it to keep it)"
+        )]
+    );
+    assert_eq!(
+        messages(&lock, true),
+        [format!(
+            "{to_1}; {to_2}; the fix would no longer be locked (pin or `baseline` it to keep it)"
+        )]
     );
 
-    // The fix left the lock
+    // A trail broken by someone else's change has no last image to ask
+    lock.trail = Some(LockTrail::Broken(TrailBreak::Changed));
     assert_eq!(
-        warned(Some(&locking(&["1.0.0"]))),
-        ["the resolve rolled t back from 1.0.2 to 1.0.0"]
+        messages(&lock, false),
+        [
+            format!(
+                "{to_1}; {to_2}; cooldown could not confirm whether the final lock still holds t 1.0.2"
+            ),
+            "the resolve rolled t back from 2.0.0 — the fix for C — to 1.9.0; cooldown could not confirm whether the final lock still holds t 2.0.0"
+                .to_owned(),
+        ]
     );
-
-    // No comparison read the lock the run leaves
-    assert_eq!(
-        warned(None),
-        ["the resolve rolled t back from 1.0.2 to 1.0.0"]
-    );
+    Ok(())
 }
 
 /// An edge rebind of `uuid` under `diesel` with `action`.
@@ -503,7 +577,7 @@ fn rows(moves: Vec<LockMove>, items: &[UpgradeItem], security: &SecurityFacts) -
     move_rows(
         &LockComparison {
             moves,
-            ..LockComparison::default()
+            unpaired: false,
         },
         &RowEvidence {
             tool: CARGO,

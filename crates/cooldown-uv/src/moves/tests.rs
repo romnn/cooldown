@@ -6,7 +6,6 @@ use cooldown_core::{
     CoreError, LockComparison, LockMove, MemberRef, PackageId, UpdateKind, Version,
 };
 use indoc::formatdoc;
-use std::collections::{HashMap, HashSet};
 
 /// One image of a two-member workspace locked in two forks.
 ///
@@ -337,14 +336,6 @@ fn a_marker_under_another_requires_python_is_another_requirement() -> eyre::Resu
 
     assert_eq!(comparison.moves, []);
     assert!(comparison.unpaired);
-    // The later lock still locks `x` at its one registry release, which no member is.
-    assert_eq!(
-        comparison.locked,
-        HashMap::from([(
-            PackageId::new(crate::UV_ID, "x", Some(PYPI.to_owned())),
-            HashSet::from([Version::new("2.0")]),
-        )])
-    );
     Ok(())
 }
 

@@ -268,6 +268,15 @@ pub trait NodeLock: Send + Sync + 'static {
         Ok(cooldown_core::LockComparison::default())
     }
 
+    /// Whether the lock `content` still locks `name` at `version` from the public registry, the
+    /// one source whose releases carry an advisory identity; `None` when the lock cannot tell
+    /// (see [`ToolWrite::locks_advisory_release`](cooldown_core::ToolWrite::locks_advisory_release)).
+    /// Default: `None`.
+    #[must_use]
+    fn locks_advisory_release(_content: &str, _name: &str, _version: &str) -> Option<bool> {
+        None
+    }
+
     /// Every workspace member directory the lock records, whatever it declares — pnpm's
     /// `importers:` keys, npm's non-`node_modules` `packages` keys (the root as `.`). A member
     /// that declares no dependencies appears nowhere in [`member_sources`](NodeLock::member_sources)
@@ -2292,6 +2301,19 @@ impl NodeLock for Pnpm {
         manifests: &cooldown_core::FileImages,
     ) -> Result<cooldown_core::LockComparison> {
         pnpm_moves::compare_lock(before, after, manifests)
+    }
+
+    /// A namesake from another registry, which the lock names by its tarball URL, does not count.
+    fn locks_advisory_release(content: &str, name: &str, version: &str) -> Option<bool> {
+        let entries = parse_pnpm(content).ok()?;
+        Some(entries.iter().any(|entry| {
+            let public = match &entry.origin {
+                LockOrigin::ConfiguredRegistry => true,
+                LockOrigin::Url(url) => crate::npmrc::resolved_from_npmjs(url),
+                LockOrigin::Unrecorded => false,
+            };
+            public && entry.name == name && entry.version == version
+        }))
     }
 
     fn relock_args(_before: Option<&str>) -> Vec<String> {
@@ -4707,6 +4729,49 @@ mod tests {
             origin_of("bare"),
             LockOrigin::Unrecorded,
             "no resolution record, no evidence"
+        );
+    }
+
+    /// A release counts as still locked only from the public registry, which pnpm records as an
+    /// integrity alone or an npmjs tarball, so a private registry's namesake at the same version
+    /// cannot stand in for it.
+    #[test]
+    fn a_public_release_is_locked_only_from_the_public_registry() {
+        let lock = |resolution: &str| {
+            formatdoc! {"
+                lockfileVersion: '9.0'
+
+                packages:
+
+                  leaf@1.0.0:
+                    resolution: {resolution}
+            "}
+        };
+        let configured = lock("{integrity: sha512-a}");
+        let npmjs = lock(
+            "{integrity: sha512-a, tarball: https://registry.npmjs.org/leaf/-/leaf-1.0.0.tgz}",
+        );
+        let private =
+            lock("{integrity: sha512-a, tarball: https://npm.corp.example/leaf/-/leaf-1.0.0.tgz}");
+
+        // The public release
+        assert_eq!(
+            Pnpm::locks_advisory_release(&configured, "leaf", "1.0.0"),
+            Some(true)
+        );
+        assert_eq!(
+            Pnpm::locks_advisory_release(&npmjs, "leaf", "1.0.0"),
+            Some(true)
+        );
+
+        // A private namesake, or another version
+        assert_eq!(
+            Pnpm::locks_advisory_release(&private, "leaf", "1.0.0"),
+            Some(false)
+        );
+        assert_eq!(
+            Pnpm::locks_advisory_release(&configured, "leaf", "1.1.0"),
+            Some(false)
         );
     }
 
