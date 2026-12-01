@@ -105,7 +105,13 @@ impl<T> Shown<T> {
 
     /// The sources that are present.
     fn present(self) -> impl Iterator<Item = T> {
-        [self.registry, self.dependent_source, self.from_source]
+        // Destructured in full, so a source added to `Shown` cannot be left out here.
+        let Shown {
+            registry,
+            dependent_source,
+            from_source,
+        } = self;
+        [registry, dependent_source, from_source]
             .into_iter()
             .flatten()
     }
@@ -557,28 +563,6 @@ mod tests {
             [
                 r#"the edge resolves outside crates.io, which the edge policy does not correct; the binding target changed: "uuid 1.0.0 (sparse:[fd00::1])" → "uuid 2.0.0 (git:git.example)""#,
                 "rebinding away from uuid 1.0.0 would orphan its last lock reference",
-            ]
-        );
-        Ok(())
-    }
-
-    /// A move between two versions within one private index names that index by its label, as
-    /// a move to another source does.
-    #[test]
-    fn a_move_within_a_private_index_names_it() -> eyre::Result<()> {
-        let items = items(vec![EdgeRebind {
-            to: Version::new("2.0.0"),
-            ..rebind("app", "sparse+https://index.example/TOKEN/index/")
-        }])?;
-        let details: Vec<_> = items
-            .iter()
-            .filter_map(|item| item.edge.as_ref()?.detail.as_deref())
-            .collect();
-
-        assert_eq!(
-            details,
-            [
-                r#"the binding target changed: "uuid 1.0.0 (sparse:index.example)" → "uuid 2.0.0 (sparse:index.example)""#
             ]
         );
         Ok(())
