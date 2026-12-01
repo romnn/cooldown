@@ -120,6 +120,8 @@ pub(crate) fn unforced_changes(before: &LockEdgeView, after: &LockEdgeView) -> V
 /// them alike ([`forced_pairing`]); otherwise the lock cannot say which entry moved where, and
 /// no rebind is claimed.
 /// A pair whose entries differ only in source is a change too, between its two complete targets.
+/// A pair whose entries resolve to one block is not: Cargo respells an entry with its source once
+/// another source locks the same version, and the binding stays where it was.
 ///
 /// Changed block identities, unpaired entries, and endpoints absent from either lock are not
 /// rebinds.
@@ -148,7 +150,7 @@ pub(crate) fn binding_changes(before: &LockEdgeView, after: &LockEdgeView) -> Ve
             let Some(to) = after.dependency_target(dependency, &to_entry) else {
                 continue;
             };
-            if !after.contains_package(&from) || !before.contains_package(&to) {
+            if from == to || !after.contains_package(&from) || !before.contains_package(&to) {
                 continue;
             }
             changes.push(BindingChange {

@@ -378,6 +378,41 @@ mod tests {
         assert_eq!(ambiguous.dependency_target("foo", entry), None);
     }
 
+    /// Cargo keeps a registry URL's fragment as part of the URL, so two registries that differ
+    /// only by fragment are two sources, and an entry naming one binds that one alone.
+    #[test]
+    fn a_registry_fragment_names_its_own_registry() {
+        let lock = indoc! {r#"
+            version = 4
+
+            [[package]]
+            name = "app"
+            version = "0.1.0"
+            dependencies = [
+             "foo 1.0.0 (registry+file:///srv/index#blue)",
+            ]
+
+            [[package]]
+            name = "foo"
+            version = "1.0.0"
+            source = "registry+file:///srv/index#blue"
+
+            [[package]]
+            name = "foo"
+            version = "1.0.0"
+            source = "registry+file:///srv/index#green"
+        "#};
+
+        assert_eq!(
+            view(lock).dependency_target("foo", "1.0.0 (registry+file:///srv/index#blue)"),
+            Some(LockPackageId::new(
+                "foo",
+                "1.0.0",
+                Some("registry+file:///srv/index#blue")
+            ))
+        );
+    }
+
     /// Twin blocks sharing a `(name, version)` identity keep distinct bindings because their full
     /// lock identities include source.
     #[test]

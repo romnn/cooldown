@@ -452,12 +452,10 @@ fn observed_row(
 
 #[cfg(test)]
 mod tests {
-    use super::super::tests::{
-        GIT_ENTRY, GIT_SECOND_COMMIT, REGISTRY_ENTRY, git_rebind_lock, path_key, view,
-    };
+    use super::super::tests::{GIT_ENTRY, REGISTRY_ENTRY, git_rebind_lock, path_key, view};
     use super::*;
     use crate::cargocmd::Cargo;
-    use indoc::indoc;
+    use indoc::{formatdoc, indoc};
 
     fn generated_row(
         dependent: &str,
@@ -851,12 +849,60 @@ mod tests {
         );
     }
 
-    /// Two git blocks of one base source at different commits leave the commit-less entry
-    /// ambiguous, so no policy reports a rebind onto either.
+    /// `app` binds git `foo 1.0.0` throughout, while `holder` keeps `foo 2.0.0` locked.
+    /// Once `newcomer` brings crates.io `foo 1.0.0`, Cargo respells `app`'s entry `foo 1.0.0` with
+    /// its git source; both spellings resolve to the same git block, so no policy reports a
+    /// rebind and the move is not unverifiable.
     #[test]
-    fn an_ambiguous_git_entry_reports_no_rebind() {
-        let before = view(&git_rebind_lock(REGISTRY_ENTRY, GIT_SECOND_COMMIT));
-        let after = view(&git_rebind_lock(GIT_ENTRY, GIT_SECOND_COMMIT));
+    fn a_git_entry_respelled_with_its_source_is_no_rebind() {
+        let lock = |entry: &str, newcomer: &str| {
+            indoc::formatdoc! {r#"
+                version = 4
+
+                [[package]]
+                name = "app"
+                version = "0.1.0"
+                dependencies = [
+                 "{entry}",
+                ]
+
+                [[package]]
+                name = "holder"
+                version = "1.0.0"
+                source = "registry+https://github.com/rust-lang/crates.io-index"
+                dependencies = [
+                 "foo 2.0.0",
+                ]
+
+                [[package]]
+                name = "foo"
+                version = "1.0.0"
+                source = "git+https://example.com/foo?branch=main#abc123"
+
+                [[package]]
+                name = "foo"
+                version = "2.0.0"
+                source = "registry+https://github.com/rust-lang/crates.io-index"
+                {newcomer}
+            "#}
+        };
+        let newcomer = formatdoc! {r#"
+
+            [[package]]
+            name = "newcomer"
+            version = "1.0.0"
+            source = "registry+https://github.com/rust-lang/crates.io-index"
+            dependencies = [
+             "{REGISTRY_ENTRY}",
+            ]
+
+            [[package]]
+            name = "foo"
+            version = "1.0.0"
+            source = "registry+https://github.com/rust-lang/crates.io-index"
+        "#};
+        let before = view(&lock("foo 1.0.0", ""));
+        let after = view(&lock(GIT_ENTRY, &newcomer));
 
         for policy in [
             EdgePolicy::Preserve,
@@ -868,6 +914,7 @@ mod tests {
                 "{policy:?}"
             );
         }
+        assert!(!has_unverifiable_change(&before, &after));
     }
 
     /// `app` holds crates.io `foo 1.0.0` and `foo 2.0.0`, then crates.io and git `foo 1.0.0`, all
