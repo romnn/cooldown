@@ -11,10 +11,11 @@
 //!
 //! uv records every marker relative to the lock's resolution context, so under another context no
 //! requirement continues.
-//! uv 0.11.25 and later also record an entry's marker relative to where its holder can be
-//! installed, which the lock does not say, so a package's entries continue only where a chain of
-//! entries without a marker reaches the package from a workspace member in both images: such a
-//! package is installed wherever the resolution applies.
+//! uv 0.11.25 and later also record an entry's marker relative to where its holder's base,
+//! extra or group can be installed, which the lock does not say.
+//! `uv lock` requests every member with all its extras and groups, so a member's entries hold
+//! everywhere; a package's base entries continue only where a chain of entries without a marker
+//! reaches the package from a member in both images, and its extra and group entries never do.
 //!
 //! The comparison fails closed: it is unpaired whenever a locked package appeared or
 //! disappeared, by its version, source or archive, without being an end of a move.
@@ -67,6 +68,35 @@ impl<'lock> Sourced<'lock> {
     fn index(&self) -> Option<&'lock str> {
         self.source?.registry.as_deref()
     }
+}
+
+/// A locked package as uv tells it apart from the others: by name, by version under PEP 440
+/// equality, so `1.0` is `1.0.0`, and by source.
+#[derive(PartialEq, Eq, PartialOrd, Ord)]
+struct Identity<'lock> {
+    name: &'lock str,
+    version: Option<VersionKey<'lock>>,
+    source: Option<&'lock Source>,
+}
+
+impl<'lock> Identity<'lock> {
+    fn of(package: &'lock Package) -> Self {
+        let version = package.version.as_deref().map(|spelled| {
+            version::parse(spelled).map_or(VersionKey::Spelled(spelled), VersionKey::Pep440)
+        });
+        Identity {
+            name: &package.name,
+            version,
+            source: package.source.as_ref(),
+        }
+    }
+}
+
+/// A version as uv compares it: by PEP 440 where it parses, else by its spelling.
+#[derive(PartialEq, Eq, PartialOrd, Ord)]
+enum VersionKey<'lock> {
+    Pep440(pep440_rs::Version),
+    Spelled(&'lock str),
 }
 
 /// The record holding one requirement of a uv lock.
@@ -132,25 +162,15 @@ impl<'lock> Image<'lock> {
     /// then that requirement's alone.
     fn read(lock: &'lock UvLock) -> Result<Self> {
         let mut by_name: BTreeMap<&str, Vec<&Package>> = BTreeMap::new();
+        let mut identities = BTreeSet::new();
         for package in &lock.packages {
+            if !identities.insert(Identity::of(package)) {
+                return Err(unreadable("a package is locked twice"));
+            }
             by_name
                 .entry(package.name.as_str())
                 .or_default()
                 .push(package);
-        }
-        let twice = by_name.values().any(|packages| {
-            packages.iter().any(|package| {
-                packages
-                    .iter()
-                    .filter(|other| {
-                        other.version == package.version && other.source == package.source
-                    })
-                    .count()
-                    > 1
-            })
-        });
-        if twice {
-            return Err(unreadable("a package is locked twice"));
         }
 
         let mut requirements = BTreeMap::new();
@@ -196,7 +216,12 @@ impl<'lock> Image<'lock> {
             .filter(|package| member_path(lock, package).is_some())
             .collect();
         while let Some(package) = reached.pop() {
-            for (_, dep) in sections(package).filter(|(_, dep)| dep.marker.is_none()) {
+            let member = member_path(lock, package).is_some();
+            for (section, dep) in sections(package) {
+                // A package's extra or group is installed only where something requests it.
+                if dep.marker.is_some() || !(member || section == Section::Runtime) {
+                    continue;
+                }
                 if let Some(target) = resolve(&by_name, dep)
                     && unconditional.insert(Sourced::of(target))
                 {
@@ -212,11 +237,14 @@ impl<'lock> Image<'lock> {
         })
     }
 
-    /// Whether the entries `holder` lists record markers relative to the whole resolution.
-    fn standalone(&self, holder: &Holder<'_>) -> bool {
-        match holder {
-            Holder::Member(_) => true,
-            Holder::Package { package, .. } => self.unconditional.contains(package),
+    /// Whether uv recorded the marker of `requirement` relative to the whole resolution.
+    fn standalone(&self, requirement: &Requirement<'_>) -> bool {
+        match (&requirement.holder, requirement.section) {
+            (Holder::Member(_), _) => true,
+            (Holder::Package { package, .. }, Section::Runtime) => {
+                self.unconditional.contains(package)
+            }
+            (Holder::Package { .. }, Section::Extra(_) | Section::Group(_)) => false,
         }
     }
 }
@@ -376,7 +404,7 @@ pub(crate) fn compare(before: &UvLock, after: &UvLock) -> Result<LockComparison>
             let Some(now) = later.requirements.get(requirement) else {
                 continue;
             };
-            if !earlier.standalone(&requirement.holder) || !later.standalone(&requirement.holder) {
+            if !earlier.standalone(requirement) || !later.standalone(requirement) {
                 continue;
             }
             if let Some(endpoints) = move_between(&earlier, &later, &was.target, &now.target) {

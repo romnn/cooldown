@@ -3482,8 +3482,8 @@ async fn a_move_only_the_edge_normalization_made_is_reported() {
     assert_eq!(moved, [("t", "v1.0.0", "v1.0.1")]);
 }
 
-/// A comparison that left a changed version it could not pair warns once for the lock, beside
-/// the rows of the moves it did prove.
+/// A comparison that left a change it could not pair warns once for the lock, beside the rows of
+/// the moves it did prove.
 #[tokio::test]
 async fn an_unpaired_change_in_a_paired_lock_warns_once() {
     let TmpRoot { guard: _g, root } = tmp_root();
@@ -3519,6 +3519,10 @@ async fn an_unpaired_change_in_a_paired_lock_warns_once() {
         .collect();
     assert_eq!(unpaired.len(), 1, "{unpaired:?}");
     assert_eq!(unpaired[0].path.as_deref(), Some("fake.lock"));
+    assert_eq!(
+        unpaired[0].message,
+        "some changes to fake.lock could not be paired with a move, so no row reports them"
+    );
 }
 
 #[tokio::test]

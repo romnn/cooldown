@@ -514,7 +514,7 @@ fn a_departure_at_one_index_beside_an_arrival_at_another_is_unpaired() -> eyre::
 /// `app`'s requirement could have moved to the 2.0 `g` holds, between the same releases a row
 /// would report, so the later image is unreadable and the run reports that the lock could not be
 /// compared, with no row at all.
-/// So is a lock that records one package twice.
+/// So is a lock that records one package twice, even under two spellings of one version.
 #[test]
 fn a_lock_uv_refuses_to_read_cannot_be_compared() {
     let before = lock_text(
@@ -593,7 +593,7 @@ fn a_lock_uv_refuses_to_read_cannot_be_compared() {
         Err(CoreError::LockUnreadable(_))
     ));
 
-    // The same package locked twice
+    // The same package locked twice, as `1.0` and as `1.0.0`
     let twice = lock_text(
         ">=3.10",
         indoc::indoc! {r#"
@@ -610,7 +610,7 @@ fn a_lock_uv_refuses_to_read_cannot_be_compared() {
 
             [[package]]
             name = "x"
-            version = "1.0"
+            version = "1.0.0"
             source = { registry = "https://pypi.org/simple" }
         "#},
     );
@@ -761,6 +761,48 @@ fn an_entry_of_a_package_installed_only_somewhere_proves_no_move() -> eyre::Resu
     let comparison = compare_texts(
         &lock_text(">=3.10", &packages("1.0")),
         &lock_text(">=3.10", &packages("2.0")),
+    )?;
+
+    assert_eq!(comparison.moves, []);
+    assert!(comparison.unpaired);
+    Ok(())
+}
+
+/// `h` itself is always installed, but its `fast` extra is requested on Linux before and on
+/// Windows after, and uv records the extra's entries relative to where the extra is installed,
+/// which the lock does not say: its entry of `x` without a marker can stand for `x==1` on Linux
+/// before and `x==2` on Windows after, so it proves no move, and the change is unpaired.
+#[test]
+fn an_entry_of_a_packages_extra_proves_no_move() -> eyre::Result<()> {
+    let packages = |platform: &str, x: &str| {
+        formatdoc! {r#"
+            [[package]]
+            name = "app"
+            version = "0.1.0"
+            source = {{ virtual = "." }}
+            dependencies = [
+                {{ name = "h" }},
+                {{ name = "h", extra = ["fast"], marker = "sys_platform == '{platform}'" }},
+            ]
+
+            [[package]]
+            name = "h"
+            version = "1.0"
+            source = {{ registry = "https://pypi.org/simple" }}
+
+            [package.optional-dependencies]
+            fast = [{{ name = "x" }}]
+
+            [[package]]
+            name = "x"
+            version = "{x}"
+            source = {{ registry = "https://pypi.org/simple" }}
+        "#}
+    };
+
+    let comparison = compare_texts(
+        &lock_text(">=3.10", &packages("linux", "1.0")),
+        &lock_text(">=3.10", &packages("win32", "2.0")),
     )?;
 
     assert_eq!(comparison.moves, []);

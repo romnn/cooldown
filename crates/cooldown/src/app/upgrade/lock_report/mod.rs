@@ -851,7 +851,7 @@ fn report_paired<'a>(
                 warnings.push(Diagnostic::new(
                     DiagnosticKind::UnpairedMove,
                     format!(
-                        "some versions in {lock} changed with no surviving requirement to tell which version replaced which, so no row reports them"
+                        "some changes to {lock} could not be paired with a move, so no row reports them"
                     ),
                 ));
             }
