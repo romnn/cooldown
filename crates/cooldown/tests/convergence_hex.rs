@@ -806,6 +806,11 @@ fn a_hexpm_mirror_refuses_the_relock() {
     let mirror = "https://user:secret@hex.example.invalid";
     let assert_refused = |upgrade: &Envelope, label: &str| {
         assert!(upgrade.summary_errors() > 0, "{label}: {upgrade:#?}");
+        // The mirror refusal itself, not any other failure that also leaves the project alone.
+        assert!(
+            format!("{upgrade:?}").contains("served in place of hex.pm"),
+            "{label}: {upgrade:#?}"
+        );
         assert!(upgrade.applied_names().is_empty(), "{label}: {upgrade:#?}");
         assert!(
             !format!("{upgrade:?}").contains("secret"),
