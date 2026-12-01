@@ -19,12 +19,12 @@ use cooldown_adapter_util::{
 };
 use cooldown_core::{
     ApplyAttempt, ApplyObserver, ApplyReport, ArtifactScope, Capabilities, Change, CoreError,
-    DepScope, Dependency, Diagnostic, DiagnosticKind, FetchContext, LockVerifyReport, MemberRef,
-    NativePolicyLayer, PackageId, PackageRegistry, Plan, PreparedMutation, Project, ProjectMarker,
-    ProjectMutationFile, ProjectMutationJournal, ProjectMutationState, RawRelease, Release,
-    ReleaseFetcher, ReleaseOrder, ReleaseQuality, ResolveInputs, ResolvedPolicy, Result,
-    RewriteMode, SkipReason, Skipped, SyncReport, SyncScope, ToolId, ToolRead, ToolWrite,
-    UpdateKind, VerifyReport, Version,
+    DepScope, Dependency, Diagnostic, DiagnosticKind, FetchContext, FileImages, LockComparison,
+    LockReporting, LockVerifyReport, MemberRef, NativePolicyLayer, PackageId, PackageRegistry,
+    Plan, PreparedMutation, Project, ProjectMarker, ProjectMutationFile, ProjectMutationJournal,
+    ProjectMutationState, RawRelease, Release, ReleaseFetcher, ReleaseOrder, ReleaseQuality,
+    ResolveInputs, ResolvedPolicy, Result, RewriteMode, SkipReason, Skipped, SyncReport, SyncScope,
+    ToolId, ToolRead, ToolWrite, UpdateKind, VerifyReport, Version,
 };
 use cooldown_registry::SharedHttp;
 use jiff::Timestamp;
@@ -993,8 +993,30 @@ impl ToolWrite for UvTool {
         UV_ID
     }
 
-    fn lock_reporting(&self) -> cooldown_core::LockReporting {
-        cooldown_core::LockReporting::Unpaired { lock: "uv.lock" }
+    fn lock_reporting(&self) -> LockReporting {
+        LockReporting::Paired { lock: "uv.lock" }
+    }
+
+    fn compare_lock(
+        &self,
+        _project: &Project,
+        before: &FileImages,
+        after: &FileImages,
+    ) -> Result<LockComparison> {
+        // The lock alone records every member, requirement and package each binds, so the
+        // manifest captured beside it is evidence for nothing here.
+        let lock = Utf8Path::new("uv.lock");
+        let before = before.get(lock).and_then(Option::as_deref);
+        let after = after.get(lock).and_then(Option::as_deref);
+        let (Some(before), Some(after)) = (before, after) else {
+            return Ok(LockComparison::default());
+        };
+        let parse = |bytes| {
+            std::str::from_utf8(bytes)
+                .map_err(|err| CoreError::LockUnreadable(format!("uv.lock: {err}")))
+                .and_then(UvLock::parse)
+        };
+        Ok(crate::moves::compare(&parse(before)?, &parse(after)?))
     }
 
     fn supports_transitive_advance(&self) -> bool {

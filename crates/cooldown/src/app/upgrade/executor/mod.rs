@@ -3885,8 +3885,8 @@ impl<'a, 'b> ProjectUpgradeExecutor<'a, 'b> {
         }
     }
 
-    /// The rows of the planned changes a batch of a writer that cannot pair its lock verified,
-    /// with the lock the batch found in `journal` and the lock it left, `expected` (see
+    /// The rows of the planned changes a batch of a writer that writes a lock verified, with the
+    /// lock the batch found in `journal` and the lock it left, `expected` (see
     /// [`VerifiedBatch`]).
     ///
     /// A change raising a manifest-only floor stands on the manifest alone, so its row is kept
@@ -3898,7 +3898,9 @@ impl<'a, 'b> ProjectUpgradeExecutor<'a, 'b> {
         changes: &[Change],
         applied: &HashSet<ChangeKey>,
     ) -> Option<VerifiedBatch> {
-        let LockReporting::Unpaired { lock } = self.ctx.writer.lock_reporting() else {
+        let (LockReporting::Paired { lock } | LockReporting::Unpaired { lock }) =
+            self.ctx.writer.lock_reporting()
+        else {
             return None;
         };
         let (floors, rows): (Vec<&Change>, Vec<&Change>) = changes

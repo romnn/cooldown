@@ -82,8 +82,8 @@ pub(super) struct CommittedBatch {
     ///
     /// [`NativeAssessment::edit`]: cooldown_core::NativeAssessment::edit
     pub(super) native_edit: Option<NativeEdit>,
-    /// What the batch verified of a lock its writer cannot pair, which a restored batch drops
-    /// with the rest of this state.
+    /// What the batch verified of the lock its writer writes, which a restored batch drops with
+    /// the rest of this state.
     ///
     /// Boxed because a batch holds this state by value across its awaits, and the trial futures
     /// must fit a small thread stack.

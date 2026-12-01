@@ -285,8 +285,8 @@ pub(super) struct EdgeAudit {
     pub(super) incomplete: bool,
 }
 
-/// The applied rows of the planned changes one committed batch of a writer that cannot pair its
-/// lock verified, with the lock the batch found and the lock it left.
+/// The applied rows of the planned changes one committed batch of a writer that writes a lock
+/// verified, with the lock the batch found and the lock it left.
 ///
 /// The batch's outcome carries it until the run accepts the batch, so a trial the run restores
 /// discards it with the outcome.
@@ -294,10 +294,11 @@ pub(super) struct EdgeAudit {
 pub(super) struct VerifiedBatch {
     pub(super) from: LockDigest,
     pub(super) to: LockDigest,
-    /// The rows of planned changes the lock bears on.
+    /// The rows of planned changes the lock bears on, which only a writer that cannot pair its
+    /// lock reports.
     pub(super) rows: Vec<UpgradeItem>,
     /// The rows of planned changes that raised a manifest-only floor, which stand on the manifest
-    /// alone.
+    /// alone, so every writer reports them whatever its lock's moves.
     pub(super) floors: Vec<UpgradeItem>,
 }
 
@@ -416,7 +417,7 @@ pub(super) struct ProjectLock {
     pub(super) root: Option<Utf8PathBuf>,
     /// The last edge audit of the lock, if an edge normalization ran.
     pub(super) edges: Option<EdgeAudit>,
-    /// The committed batches of a writer that cannot pair its lock that verified planned changes.
+    /// The committed batches that verified planned changes.
     pub(super) verified: Vec<VerifiedBatch>,
     pub(super) security: SecurityFacts,
 }
@@ -744,6 +745,8 @@ impl LockReport<'_> {
 /// No rows report the moves of a trail that cannot be compared, such as one no step captured
 /// although the passes reported rows on the lock, or one whose lock changed after the run's last
 /// step.
+/// A row raising a manifest-only floor stands on the manifest alone, so it is kept whatever the
+/// lock's moves.
 fn report_paired<'a>(
     report: &LockReport<'a>,
     writer: &dyn ToolWrite,
@@ -757,6 +760,10 @@ fn report_paired<'a>(
         .into_iter()
         .partition(|item| of_project(item, tool, project) && is_applied_version_row(item));
     acc.items = kept;
+    if let Some(evidence) = &report.evidence {
+        let floors = evidence.verified.iter().flat_map(|batch| &batch.floors);
+        acc.items.extend(floors.cloned());
+    }
     let audit = report
         .evidence
         .as_ref()
