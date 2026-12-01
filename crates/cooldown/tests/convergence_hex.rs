@@ -162,11 +162,17 @@ fn shared_hex(fixture: &Fixture, version: &str) -> PathBuf {
             .tempdir_in(&runtime)
             .expect("create a staging dir");
         let archives = staging.path().to_str().expect("a UTF-8 target dir");
+        // The install outlives this run, so it always comes from Hex's own builds: an ambient
+        // `HEX_BUILDS_URL` or `HEX_MIRROR`, which `HEX_BUILDS_URL` takes precedence over, would
+        // otherwise leave a mirror's build cached for later runs.
         fixture
             .run_tool(
                 "mix",
                 &["local.hex", version, "--force"],
-                &[("MIX_ARCHIVES", archives)],
+                &[
+                    ("MIX_ARCHIVES", archives),
+                    ("HEX_BUILDS_URL", "https://builds.hex.pm"),
+                ],
             )
             .expect_success();
         std::fs::rename(staging.keep(), &installed).expect("move the install into place");
