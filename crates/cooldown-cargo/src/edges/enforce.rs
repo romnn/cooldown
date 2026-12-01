@@ -780,6 +780,50 @@ mod tests {
         assert!(!has_unverifiable_change(&view(&before), &view(&after)));
     }
 
+    /// `app` binds registry `foo 1.0.0` and a local `foo 1.0.0`, and its local entry moves to a
+    /// local `foo 2.0.0`, while registry and local copies of both versions stay locked. Cargo
+    /// spells a path target without a source, so neither local entry names one block, and the
+    /// equal unresolved targets must not pass for a respelling.
+    #[test]
+    fn an_unresolved_entry_move_is_no_respelling() {
+        let lock = |local: &str| {
+            indoc::formatdoc! {r#"
+                version = 4
+
+                [[package]]
+                name = "app"
+                version = "0.1.0"
+                dependencies = [
+                 "foo 1.0.0 (registry+https://github.com/rust-lang/crates.io-index)",
+                 "{local}",
+                ]
+
+                [[package]]
+                name = "foo"
+                version = "1.0.0"
+
+                [[package]]
+                name = "foo"
+                version = "1.0.0"
+                source = "registry+https://github.com/rust-lang/crates.io-index"
+
+                [[package]]
+                name = "foo"
+                version = "2.0.0"
+
+                [[package]]
+                name = "foo"
+                version = "2.0.0"
+                source = "registry+https://github.com/rust-lang/crates.io-index"
+            "#}
+        };
+
+        assert!(has_unverifiable_change(
+            &view(&lock("foo 1.0.0")),
+            &view(&lock("foo 2.0.0"))
+        ));
+    }
+
     #[test]
     fn observation_policy_allows_the_same_ambiguous_churn() {
         let after_text = AMBIGUOUS_LOCK.replace(

@@ -105,7 +105,15 @@ pub(crate) fn unforced_changes(before: &LockEdgeView, after: &LockEdgeView) -> V
         };
         // An entry respelled with its source, as Cargo does once another source has the same
         // version, binds the same block, so only the text changed.
-        if multiset_difference(&change.before, &change.after).is_empty()
+        // That holds only when every entry resolves: two unresolved entries compare equal
+        // whichever blocks they bind.
+        let resolved = change
+            .before
+            .iter()
+            .chain(&change.after)
+            .all(Option::is_some);
+        if resolved
+            && multiset_difference(&change.before, &change.after).is_empty()
             && multiset_difference(&change.after, &change.before).is_empty()
         {
             continue;
