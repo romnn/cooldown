@@ -60,6 +60,7 @@ tempfile.workspace = true
 same-file.workspace = true
 libc.workspace = true
 zstd.workspace = true
+url.workspace = true
 
 [dev-dependencies]
 cooldown-core.workspace = true

@@ -65,8 +65,6 @@ pub(crate) struct BindingChange {
     pub(crate) before: LockPackageId,
     /// The complete binding target in the later lock.
     pub(crate) after: LockPackageId,
-    /// Extra context when versions alone understate the source-bearing move.
-    pub(crate) detail: Option<String>,
 }
 
 /// The declared version requirements each locked package imposes on its dependencies, read from
@@ -153,7 +151,7 @@ pub(crate) struct RejectedRewrite {
     /// The withheld rewrite (its `from` binding stays in the lock).
     pub(crate) rewrite: EdgeRewrite,
     /// Why the guard withheld it.
-    pub(crate) reason: String,
+    pub(crate) reason: cooldown_core::EdgeReason,
 }
 
 /// The guard verdict over a policy's proposed rewrites: what may be applied and what was withheld.

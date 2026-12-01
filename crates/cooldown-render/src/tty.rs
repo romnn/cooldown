@@ -772,11 +772,11 @@ fn edge_group_status(group: &[&UpgradeItem]) -> MutationStatus {
         .filter_map(|it| it.edge.as_ref())
         .map(|edge| {
             // Same-name/version dependents from different sources are distinct facts; the
-            // abbreviated source keeps them tellable apart, matching the single-row phrasing.
+            // source label keeps them tellable apart, matching the single-row phrasing.
             let source = edge
                 .dependent_source
                 .as_deref()
-                .map(|source| format!(" ({})", abbreviated_source(source)))
+                .map(|source| format!(" ({source})"))
                 .unwrap_or_default();
             format!("{} {}{source}", edge.dependent, edge.dependent_version)
         })
@@ -842,7 +842,7 @@ fn edge_status(it: &UpgradeItem, edge: &UpgradeEdgeInfo) -> MutationStatus {
     let source = edge
         .dependent_source
         .as_deref()
-        .map(|source| format!(" ({})", abbreviated_source(source)))
+        .map(|source| format!(" ({source})"))
         .unwrap_or_default();
     let dependent = format!("{} {}{source}", edge.dependent, edge.dependent_version);
     let subject = format!("{dependent}'s {} edge binding", it.name);
@@ -863,10 +863,7 @@ fn edge_status(it: &UpgradeItem, edge: &UpgradeEdgeInfo) -> MutationStatus {
         cooldown_core::EdgeBindingAction::Rebound => MutationStatus {
             status: "rebound",
             reason: match &edge.detail {
-                Some(detail) => format!(
-                    "the re-resolve moved {subject}; left as bound: {}",
-                    cooldown_core::redact::url_secrets(detail)
-                ),
+                Some(detail) => format!("the re-resolve moved {subject}; left as bound: {detail}"),
                 None => format!("the re-resolve moved {subject}; left as bound"),
             },
             color: Color::Yellow,
@@ -874,10 +871,7 @@ fn edge_status(it: &UpgradeItem, edge: &UpgradeEdgeInfo) -> MutationStatus {
         cooldown_core::EdgeBindingAction::Held => MutationStatus {
             status: "held",
             reason: match &edge.detail {
-                Some(detail) => format!(
-                    "{subject} left in place: {}",
-                    cooldown_core::redact::url_secrets(detail)
-                ),
+                Some(detail) => format!("{subject} left in place: {detail}"),
                 None => format!("{subject} left in place; correction withheld"),
             },
             color: Color::Yellow,
@@ -885,10 +879,7 @@ fn edge_status(it: &UpgradeItem, edge: &UpgradeEdgeInfo) -> MutationStatus {
         cooldown_core::EdgeBindingAction::Unaddressable => MutationStatus {
             status: "unaddressable",
             reason: match &edge.detail {
-                Some(detail) => format!(
-                    "{subject} could not be corrected: {}",
-                    cooldown_core::redact::url_secrets(detail)
-                ),
+                Some(detail) => format!("{subject} could not be corrected: {detail}"),
                 None => format!("{subject} could not be corrected safely"),
             },
             color: Color::Yellow,
@@ -977,10 +968,6 @@ fn plain_status(it: &UpgradeItem) -> MutationStatus {
             color: Color::Cyan,
         }
     }
-}
-
-fn abbreviated_source(source: &str) -> String {
-    cooldown_core::redact::source_label(source)
 }
 
 fn edge_summary_note(summary: &UpgradeSummary) -> String {
@@ -1412,10 +1399,9 @@ pub fn check_status_of(status: Status, acknowledged: bool) -> Option<CheckStatus
 #[cfg(test)]
 mod tests {
     use super::{
-        RenderOptions, abbreviated_source, check_cooldown_cell, check_notes_cell,
-        has_distinct_project, members_cell, mutation_status, outdated_status_cell, path_label,
-        render_check, render_explain, render_fix, render_outdated, render_upgrade,
-        stale_project_word,
+        RenderOptions, check_cooldown_cell, check_notes_cell, has_distinct_project, members_cell,
+        mutation_status, outdated_status_cell, path_label, render_check, render_explain,
+        render_fix, render_outdated, render_upgrade, stale_project_word,
     };
     use crate::{
         BuildInfo, CheckItem, CheckMeta, CheckStatus, CheckSummary, EffectiveInfo,
@@ -1424,46 +1410,29 @@ mod tests {
     };
     use cooldown_core::{Diagnostic, DiagnosticKind, MemberRef, SkipReason, UpdateKind};
 
+    /// The report hands edge rows source labels, which the reason shows as they are.
     #[test]
-    fn edge_sources_are_short_and_credential_free() {
-        assert_eq!(
-            abbreviated_source("registry+https://github.com/rust-lang/crates.io-index"),
-            "crates.io"
-        );
-        assert_eq!(
-            abbreviated_source(
-                "git+https://token@example.com/private/repo.git?branch=release#abcdef"
-            ),
-            "git:example.com/private/repo"
-        );
-        assert_eq!(
-            abbreviated_source("git+file:///home/user/private/repo#abcdef"),
-            "git:local"
-        );
-    }
-
-    #[test]
-    fn rebound_status_shows_sanitized_source_detail() {
+    fn rebound_status_shows_the_labelled_source_detail() {
         let mut item = needs_major_item("foo", "1.0.0", "1.0.0", UpdateKind::Patch, ".");
         item.applied = true;
         item.skipped = None;
         item.edge = Some(crate::UpgradeEdgeInfo {
             dependent: "app".to_string(),
             dependent_version: "0.1.0".to_string(),
-            dependent_source: None,
+            dependent_source: Some("git:example.com".to_string()),
             action: cooldown_core::EdgeBindingAction::Rebound,
             detail: Some(
-                "source git+https://token@example.com/foo#aaaa → git+https://example.com/foo#bbbb"
+                r#"the binding target changed: "foo 1.0.0 (git:example.com#1)" → "foo 1.0.0 (git:example.com#2)""#
                     .to_string(),
             ),
         });
 
         let status = mutation_status(&item, true);
 
-        assert!(status.reason.contains("git+https://example.com/foo"));
-        assert!(!status.reason.contains("token"));
-        assert!(!status.reason.contains("aaaa"));
-        assert!(!status.reason.contains("bbbb"));
+        assert_eq!(
+            status.reason,
+            r#"the re-resolve moved app 0.1.0 (git:example.com)'s foo edge binding; left as bound: the binding target changed: "foo 1.0.0 (git:example.com#1)" → "foo 1.0.0 (git:example.com#2)""#
+        );
     }
 
     #[test]
@@ -1543,9 +1512,7 @@ mod tests {
             edge: Some(crate::UpgradeEdgeInfo {
                 dependent: dependent.to_string(),
                 dependent_version: "0.14.6".to_string(),
-                dependent_source: Some(
-                    "registry+https://github.com/rust-lang/crates.io-index".to_string(),
-                ),
+                dependent_source: Some("crates.io".to_string()),
                 action: cooldown_core::EdgeBindingAction::Restored,
                 detail: None,
             }),

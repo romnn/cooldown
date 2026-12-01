@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- **Breaking:** `--json` edge rows of `upgrade` and `fix` carry source labels such as `crates.io`
+  and `registry:host#1` in `registry` and `edge.dependentSource` instead of URLs, so they no
+  longer show a credential carried in a private registry's or Git remote's URL path. Each source
+  is named by its kind and host, numbered `#1`, `#2` where two sources in one report share that
+  label, and `edge.detail` and the terminal report name sources the same way.
 - **`upgrade` and `fix` report a Cargo or pnpm lock's moves only where the lock proves them, from
   the version it had before the run to the one it is left at.** Other tools' locks keep only the
   planned changes cooldown verified and warn with `unpaired_move`; the `upgrade` docs describe

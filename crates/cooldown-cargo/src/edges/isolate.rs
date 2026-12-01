@@ -10,13 +10,11 @@ use crate::cargocmd::ResolvedGraph;
 use crate::locked_reads::LockedReader;
 use crate::lockfile::CargoLock;
 use camino::Utf8Path;
-use cooldown_core::{ApplyObserver, Project, ProjectMutationState, Result};
+use cooldown_core::{ApplyObserver, EdgeReason, Project, ProjectMutationState, Result};
 use std::collections::{BTreeSet, VecDeque};
 
 /// Bounds every Cargo validation spawned after the initial all-rewrites candidate fails.
 const MAX_ISOLATION_PROBES: usize = 64;
-const ISOLATION_BUDGET_REASON: &str =
-    "the correction isolation budget was exhausted before cargo could validate this edge";
 
 pub(super) enum CommittedRewrites {
     Unchanged,
@@ -29,12 +27,6 @@ pub(super) enum CommittedRewrites {
 
 pub(super) struct RewriteApplication {
     pub(super) committed: CommittedRewrites,
-}
-
-#[derive(Clone, Copy)]
-enum CandidateFailure {
-    TextMismatch,
-    Verification,
 }
 
 pub(super) async fn apply_rewrites(
@@ -52,10 +44,7 @@ pub(super) async fn apply_rewrites(
         });
     }
     let Some(rewritten) = rewrite_lock_text(resolver_text, &guarded.accepted) else {
-        reject_all(
-            guarded,
-            "the lock text did not match the parsed entry; correction skipped",
-        );
+        reject_all(guarded, &EdgeReason::TextMismatch);
         return Ok(RewriteApplication {
             committed: CommittedRewrites::Unchanged,
         });
@@ -177,7 +166,7 @@ async fn isolate_rewrites(
                 current_text = candidate_text;
                 verified_graph = Some(graph);
             }
-            IsolationCandidate::Rejected(failure) if component.len() > 1 => {
+            IsolationCandidate::Rejected(reason) if component.len() > 1 => {
                 match verified_subset(
                     reader,
                     project,
@@ -207,24 +196,24 @@ async fn isolate_rewrites(
                     }
                     SubsetSearch::Exhausted => {
                         for rewrite in component {
-                            reject(guarded, rewrite, ISOLATION_BUDGET_REASON);
+                            reject(guarded, rewrite, EdgeReason::IsolationBudgetExhausted);
                         }
                     }
                     SubsetSearch::Rejected => {
                         for rewrite in component {
-                            reject(guarded, rewrite, failure_reason(failure));
+                            reject(guarded, rewrite, reason.clone());
                         }
                     }
                 }
             }
-            IsolationCandidate::Rejected(failure) => {
+            IsolationCandidate::Rejected(reason) => {
                 for rewrite in component {
-                    reject(guarded, rewrite, failure_reason(failure));
+                    reject(guarded, rewrite, reason.clone());
                 }
             }
             IsolationCandidate::Exhausted => {
                 for rewrite in component {
-                    reject(guarded, rewrite, ISOLATION_BUDGET_REASON);
+                    reject(guarded, rewrite, EdgeReason::IsolationBudgetExhausted);
                 }
             }
         }
@@ -254,7 +243,7 @@ enum SubsetSearch {
 
 enum IsolationCandidate {
     Verified(String, Box<ResolvedGraph>),
-    Rejected(CandidateFailure),
+    Rejected(EdgeReason),
     Exhausted,
 }
 
@@ -392,7 +381,7 @@ async fn try_isolation_candidate(
         .await?
         {
             Ok((lock_text, graph)) => IsolationCandidate::Verified(lock_text, Box::new(graph)),
-            Err(failure) => IsolationCandidate::Rejected(failure),
+            Err(reason) => IsolationCandidate::Rejected(reason),
         },
     )
 }
@@ -404,9 +393,9 @@ async fn try_candidate(
     current_text: &str,
     rewrites: &[EdgeRewrite],
     observer: Option<&dyn ApplyObserver>,
-) -> Result<Result<(String, ResolvedGraph), CandidateFailure>> {
+) -> Result<Result<(String, ResolvedGraph), EdgeReason>> {
     let Some(candidate_text) = rewrite_lock_text(current_text, rewrites) else {
-        return Ok(Err(CandidateFailure::TextMismatch));
+        return Ok(Err(EdgeReason::TextMismatch));
     };
     transaction.stage(&candidate_text)?;
     if let Some(observer) = observer {
@@ -421,7 +410,7 @@ async fn try_candidate(
         // caller reports as such rather than failing the run.
         Err(cooldown_core::CoreError::StaleLock(_)) => {
             transaction.reject()?;
-            Ok(Err(CandidateFailure::Verification))
+            Ok(Err(EdgeReason::VerificationFailed))
         }
         Err(error) => {
             transaction.reject()?;
@@ -430,29 +419,15 @@ async fn try_candidate(
     }
 }
 
-fn failure_reason(failure: CandidateFailure) -> &'static str {
-    match failure {
-        CandidateFailure::TextMismatch => {
-            "the lock text did not match the parsed entry; correction skipped"
-        }
-        CandidateFailure::Verification => {
-            "the corrected lock failed cargo's --locked verification; kept the resolver's binding"
-        }
-    }
+fn reject(guarded: &mut GuardedRewrites, rewrite: EdgeRewrite, reason: EdgeReason) {
+    guarded.rejected.push(RejectedRewrite { rewrite, reason });
 }
 
-fn reject(guarded: &mut GuardedRewrites, rewrite: EdgeRewrite, reason: &str) {
-    guarded.rejected.push(RejectedRewrite {
-        rewrite,
-        reason: reason.to_string(),
-    });
-}
-
-fn reject_all(guarded: &mut GuardedRewrites, reason: &str) {
+fn reject_all(guarded: &mut GuardedRewrites, reason: &EdgeReason) {
     for rewrite in guarded.accepted.drain(..) {
         guarded.rejected.push(RejectedRewrite {
             rewrite,
-            reason: reason.to_string(),
+            reason: reason.clone(),
         });
     }
 }
@@ -683,9 +658,12 @@ mod tests {
                 from: "1.0.0".to_string(),
                 to: "2.0.0".to_string(),
             },
-            ISOLATION_BUDGET_REASON,
+            EdgeReason::IsolationBudgetExhausted,
         );
 
-        assert_eq!(guarded.rejected[0].reason, ISOLATION_BUDGET_REASON);
+        assert_eq!(
+            guarded.rejected[0].reason,
+            EdgeReason::IsolationBudgetExhausted
+        );
     }
 }

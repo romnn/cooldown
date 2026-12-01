@@ -1243,7 +1243,7 @@ mod tests {
         UpgradeEdgeInfo {
             dependent: "diesel".to_string(),
             dependent_version: "2.3.11".to_string(),
-            dependent_source: Some("registry+https://example.invalid/index".to_string()),
+            dependent_source: Some("registry:example.invalid".to_string()),
             action: cooldown_core::EdgeBindingAction::Held,
             detail: Some("would orphan its last lock reference".to_string()),
         }

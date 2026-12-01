@@ -311,7 +311,14 @@ Every corrected, withheld, unaddressable, or surviving rebind is reported as its
 (`restored`, `canonicalized`, `held`, `unaddressable`, or `rebound`) naming the dependent whose
 edge moved. A `restored` row shows the binding the lock kept in both From and To, and its reason
 names the binding the re-resolve had chosen (`kept 0.11.0 for prost-derive 0.14.6 (crates.io); the
-re-resolve had rebound it to 0.14.0`); in JSON its `from` stays that transient binding. Observation excludes a dependent whose own lock identity changed, an unpaired entry
+re-resolve had rebound it to 0.14.0`); in JSON its `from` stays that transient binding. An edge
+row names every source, in its `registry`, its `dependentSource` and its `detail`, by a label of
+the source's kind and host, such as `sparse:index.example.com` or `git:github.com`, or
+`crates.io`, so a token in a private index's or Git remote's URL path never shows. Two sources
+that share a label in one report, such as two indexes on one host, are numbered `#1`, `#2` in the
+order the report lists them in, and each keeps its number on every row of the report; the
+numbers say nothing about the sources themselves, and only rows alike in everything else they
+show take their numbers in a random order. Observation excludes a dependent whose own lock identity changed, an unpaired entry
 that appeared or vanished, renamed entries of one dependent whose moves could pair in more than one
 way, and an endpoint that did not coexist in both snapshots; those are package-set changes rather
 than attributable binding-only moves. Under `preserve` or `canonicalize`, renamed entries that moved

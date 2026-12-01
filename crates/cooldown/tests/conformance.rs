@@ -2951,16 +2951,20 @@ async fn a_build_that_writes_an_untouched_lock_is_the_runs_change() {
     }
 }
 
+/// The source the fake's edges bind through, spelled as a lock records one.
+const PROXY_SOURCE: &str = "registry+https://proxy.example/index";
+
 fn diesel_rebind(dependent_source: Option<String>, action: EdgeBindingAction) -> EdgeRebind {
     EdgeRebind {
         dependent: "diesel".to_string(),
         dependent_version: Version::new("2.3.11"),
         dependent_source,
-        dependency: PackageId::new(GO, "uuid", Some("proxy.example".into())),
+        dependency: PackageId::new(GO, "uuid", Some(PROXY_SOURCE.into())),
         from: Version::new("v0.8.2"),
+        from_source: Some(PROXY_SOURCE.into()),
         to: Version::new("v1.24.0"),
         action,
-        detail: None,
+        reason: None,
     }
 }
 
@@ -3027,10 +3031,7 @@ fn assert_source_distinct_restorations(items: &[cooldown::app::UpgradeItem]) {
         .collect();
     assert_eq!(
         dependent_sources,
-        std::collections::BTreeSet::from([
-            Some("registry+https://github.com/rust-lang/crates.io-index"),
-            Some("git+https://example.com/diesel#REDACTED"),
-        ])
+        std::collections::BTreeSet::from([Some("crates.io"), Some("git:example.com")])
     );
     for restored in restored {
         assert!(
@@ -3052,8 +3053,9 @@ fn assert_source_distinct_restorations(items: &[cooldown::app::UpgradeItem]) {
 
 fn incomplete_edge_fake(root: Utf8PathBuf, action: EdgeBindingAction) -> FakeEco {
     let mut rebind = diesel_rebind(None, action);
-    rebind.detail =
-        Some("rebinding away from uuid v0.8.2 would orphan its last lock reference".to_string());
+    rebind.reason = Some(EdgeReason::WouldOrphan {
+        version: Version::new("v0.8.2"),
+    });
     edge_reporting_fake(root, vec![rebind])
 }
 
@@ -3090,11 +3092,12 @@ async fn upgrade_surfaces_adapter_edge_rebinds_as_rows_beside_the_version_counts
                 dependent: "arboard".to_string(),
                 dependent_version: Version::new("3.6.1"),
                 dependent_source: None,
-                dependency: PackageId::new(GO, "windows-sys", Some("proxy.example".into())),
+                dependency: PackageId::new(GO, "windows-sys", Some(PROXY_SOURCE.into())),
                 from: Version::new("v0.60.2"),
+                from_source: Some(PROXY_SOURCE.into()),
                 to: Version::new("v0.52.0"),
                 action: EdgeBindingAction::Rebound,
-                detail: None,
+                reason: None,
             },
         ],
     );
@@ -3140,48 +3143,205 @@ async fn upgrade_surfaces_adapter_edge_rebinds_as_rows_beside_the_version_counts
     assert!(a_position < uuid_position);
 }
 
-#[tokio::test]
-async fn edge_report_redacts_source_secrets_at_the_app_boundary() -> eyre::Result<()> {
-    let TmpRoot { guard: _g, root } = tmp_root();
-    let mut rebind = diesel_rebind(
-        Some(
-            "git+https://token@example.com/diesel?branch=next&access_token=hidden#abcdef"
-                .to_string(),
+/// Edge rebinds whose sources carry credentials in their user information, path, query and
+/// fragment: a dependent from a Git remote whose edge moved in a sparse index with a token path,
+/// a dependent from an index on an IPv6 host whose edge moved in crates.io, the same edge move in
+/// two indexes on one host, and an edge that moved from one of those indexes to the Git remote.
+fn secret_bearing_rebinds() -> Vec<EdgeRebind> {
+    let crates_io = "registry+https://github.com/rust-lang/crates.io-index";
+    let git = concat!(
+        "git+https://user:USER-SECRET@git.example/GIT-TOKEN/diesel.git",
+        "?branch=main#0123456789abcdef0123456789abcdef01234567"
+    );
+    let first_twin = "registry+https://twins.example/TWIN-A-TOKEN/index";
+    let rebind =
+        |dependent: &str, dependent_source: &str, dependency: &str, registry: &str| EdgeRebind {
+            dependent: dependent.to_string(),
+            dependent_version: Version::new("1.0.0"),
+            dependent_source: Some(dependent_source.to_string()),
+            dependency: PackageId::new(GO, dependency, Some(registry.to_string())),
+            from: Version::new("v1.0.0"),
+            from_source: Some(registry.to_string()),
+            to: Version::new("v1.1.0"),
+            action: EdgeBindingAction::Rebound,
+            reason: None,
+        };
+    let source_move = EdgeRebind {
+        dependent_source: None,
+        from: Version::new("v1.0.0"),
+        from_source: Some(first_twin.to_string()),
+        to: Version::new("v2.0.0"),
+        action: EdgeBindingAction::Unaddressable,
+        reason: Some(EdgeReason::OutsideCratesIo),
+        ..rebind("app", crates_io, "foo", git)
+    };
+    vec![
+        rebind(
+            "diesel",
+            git,
+            "uuid",
+            "sparse+https://index.example/SPARSE-TOKEN/index/",
         ),
-        EdgeBindingAction::Rebound,
-    );
-    rebind.dependency.registry =
-        Some("git+https://user:secret@example.com/uuid?signature=signed#abcdef".into());
-    rebind.detail = Some(
-        "the binding moved to git+https://another-secret@example.com/uuid?token=hidden#abcdef"
-            .to_string(),
-    );
-    let out = workspace(edge_reporting_fake(root, vec![rebind]), Baseline::default())
-        .upgrade(&opts())
-        .await;
-    let row = out
+        rebind(
+            "arboard",
+            "sparse+https://[fd00::1]/IPV6-TOKEN/index/",
+            "windows-sys",
+            crates_io,
+        ),
+        rebind("serde_json", crates_io, "itoa", first_twin),
+        rebind(
+            "serde_json",
+            crates_io,
+            "itoa",
+            "registry+https://twins.example/TWIN-B-TOKEN/index",
+        ),
+        source_move,
+    ]
+}
+
+/// Edge rows name every source by a path-free label, in their JSON and in the rendered reason
+/// alike, so a credential a private index or Git remote carries in its URL path never shows.
+/// Two indexes on one host stay apart by report-local numbers, and crates.io stays `crates.io`.
+#[tokio::test]
+async fn edge_rows_name_sources_by_path_free_labels() -> eyre::Result<()> {
+    let TmpRoot { guard: _g, root } = tmp_root();
+    let fake = edge_reporting_fake(root, secret_bearing_rebinds());
+
+    let out = workspace(fake, Baseline::default()).upgrade(&opts()).await;
+
+    // Each row names the dependency's and the dependent's source by its label.
+    let mut rows: Vec<_> = out
         .items
         .iter()
-        .find(|item| item.name == "uuid")
-        .ok_or_else(|| eyre::eyre!("missing edge report row"))?;
-    let edge = row
-        .edge
-        .as_ref()
-        .ok_or_else(|| eyre::eyre!("missing edge report detail"))?;
+        .filter_map(|item| {
+            let edge = item.edge.as_ref()?;
+            Some((
+                item.name.as_str(),
+                item.registry.as_deref(),
+                edge.dependent_source.as_deref(),
+                edge.detail.as_deref(),
+            ))
+        })
+        .collect();
+    rows.sort_unstable();
+    assert_eq!(
+        rows,
+        [
+            (
+                "foo",
+                Some("git:git.example"),
+                None,
+                Some(
+                    r#"the edge resolves outside crates.io, which the edge policy does not correct; the binding target changed: "foo v1.0.0 (registry:twins.example#1)" → "foo v2.0.0 (git:git.example)""#
+                ),
+            ),
+            (
+                "itoa",
+                Some("registry:twins.example#1"),
+                Some("crates.io"),
+                Some(
+                    r#"the binding target changed: "itoa v1.0.0 (registry:twins.example#1)" → "itoa v1.1.0 (registry:twins.example#1)""#
+                ),
+            ),
+            (
+                "itoa",
+                Some("registry:twins.example#2"),
+                Some("crates.io"),
+                Some(
+                    r#"the binding target changed: "itoa v1.0.0 (registry:twins.example#2)" → "itoa v1.1.0 (registry:twins.example#2)""#
+                ),
+            ),
+            (
+                "uuid",
+                Some("sparse:index.example"),
+                Some("git:git.example"),
+                Some(
+                    r#"the binding target changed: "uuid v1.0.0 (sparse:index.example)" → "uuid v1.1.0 (sparse:index.example)""#
+                ),
+            ),
+            (
+                "windows-sys",
+                Some("crates.io"),
+                Some("sparse:[fd00::1]"),
+                None
+            ),
+        ]
+    );
 
-    assert_eq!(
-        edge.dependent_source.as_deref(),
-        Some("git+https://example.com/diesel?branch=next&access_token=REDACTED#REDACTED")
+    // Neither the serialized rows nor the rendered report show any part of a source's path,
+    // user information, query or fragment.
+    let json = serde_json::to_string(&out.items)?;
+    let rendered = cooldown_render::tty::render_upgrade(
+        &out.meta,
+        &out.summary,
+        &out.items,
+        &out.warnings,
+        &out.errors,
+        &cooldown_render::tty::RenderOptions::default(),
     );
-    assert_eq!(
-        row.registry.as_deref(),
-        Some("git+https://example.com/uuid?signature=REDACTED#REDACTED")
+    assert!(
+        rendered.contains(
+            r#""foo v1.0.0 (registry:twins.example#1)" → "foo v2.0.0 (git:git.example)""#
+        ),
+        "{rendered}"
     );
-    assert_eq!(
-        edge.detail.as_deref(),
-        Some("the binding moved to git+https://example.com/uuid?token=REDACTED#REDACTED")
-    );
+    for secret in [
+        "TOKEN",
+        "USER-SECRET",
+        "index/",
+        "diesel.git",
+        "branch",
+        "0123456789abcdef",
+        "https://",
+    ] {
+        assert!(!json.contains(secret), "{secret} in {json}");
+        assert!(!rendered.contains(secret), "{secret} in {rendered}");
+    }
     Ok(())
+}
+
+/// A binding that moves between two versions within one private index still names that index in
+/// the terminal report, by its label: two members rebinding `foo` 1.x → 2.x, each in its own
+/// private index, read as two moves in two indexes, and neither index's token shows.
+#[tokio::test]
+async fn the_terminal_report_names_the_private_index_a_binding_moved_within() {
+    let rebind = |member: &str, index: &str| EdgeRebind {
+        dependent: member.to_string(),
+        dependent_version: Version::new("0.1.0"),
+        dependent_source: None,
+        dependency: PackageId::new(GO, "foo", Some(index.to_string())),
+        from: Version::new("v1.0.0"),
+        from_source: Some(index.to_string()),
+        to: Version::new("v2.0.0"),
+        action: EdgeBindingAction::Rebound,
+        reason: None,
+    };
+    let TmpRoot { guard: _g, root } = tmp_root();
+    let fake = edge_reporting_fake(
+        root,
+        vec![
+            rebind("api", "sparse+https://first.example/FIRST-TOKEN/index/"),
+            rebind("web", "sparse+https://second.example/SECOND-TOKEN/index/"),
+        ],
+    );
+
+    let out = workspace(fake, Baseline::default()).upgrade(&opts()).await;
+    let rendered = cooldown_render::tty::render_upgrade(
+        &out.meta,
+        &out.summary,
+        &out.items,
+        &out.warnings,
+        &out.errors,
+        &cooldown_render::tty::RenderOptions::default(),
+    );
+
+    for moved in [
+        r#""foo v1.0.0 (sparse:first.example)" → "foo v2.0.0 (sparse:first.example)""#,
+        r#""foo v1.0.0 (sparse:second.example)" → "foo v2.0.0 (sparse:second.example)""#,
+    ] {
+        assert!(rendered.contains(moved), "{moved} in {rendered}");
+    }
+    assert!(!rendered.contains("TOKEN"), "{rendered}");
 }
 
 /// The run's last audit, whose corrective policy could not verify a binding no row reports,
@@ -3366,7 +3526,7 @@ async fn final_edge_audit_replaces_superseded_batch_history() {
     let TmpRoot { guard: _g, root } = tmp_root();
     std::fs::write(root.join("edge.snapshot"), b"run start").expect("edge snapshot");
     let mut held = diesel_rebind(None, EdgeBindingAction::Held);
-    held.detail = Some("temporary verification failure".to_string());
+    held.reason = Some(EdgeReason::VerificationFailed);
     let corrected = diesel_rebind(None, EdgeBindingAction::Canonicalized);
     let fake = edge_reporting_fake(root, vec![held, corrected]);
 

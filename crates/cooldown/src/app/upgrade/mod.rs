@@ -992,6 +992,19 @@ fn record_pre_mutation_failure(
     }
 }
 
+/// The order the report lists its rows in: by project, then status first
+/// ([`UpgradeItem::sort_rank`]), package name and from version.
+///
+/// The sort is stable, so rows this leaves tied keep the order they were added in, which the edge
+/// rows rely on ([`lock_report`]).
+fn report_order(left: &UpgradeItem, right: &UpgradeItem) -> std::cmp::Ordering {
+    left.project
+        .cmp(&right.project)
+        .then_with(|| left.sort_rank().cmp(&right.sort_rank()))
+        .then_with(|| left.name.cmp(&right.name))
+        .then_with(|| left.from.cmp(&right.from))
+}
+
 /// Distills the accumulated per-project state into the final report: dedupes and sorts the rows,
 /// derives the counts, folds edge outcomes into strict/meta, and decides the exit.
 fn finalize_outcome(opts: &RunOpts, mut acc: UpgradeAccum) -> UpgradeOutcome {
@@ -999,13 +1012,7 @@ fn finalize_outcome(opts: &RunOpts, mut acc: UpgradeAccum) -> UpgradeOutcome {
     // items explicitly so the output is stable, status-first (errored/skipped lead, applied last).
     // A `--dry-run` runs the same whole-graph resolve against a throwaway copy, so its items carry
     // the real applied/skipped outcome and sort identically to the real run.
-    acc.items.sort_by(|a, b| {
-        a.project
-            .cmp(&b.project)
-            .then_with(|| a.sort_rank().cmp(&b.sort_rank()))
-            .then_with(|| a.name.cmp(&b.name))
-            .then_with(|| a.from.cmp(&b.from))
-    });
+    acc.items.sort_by(report_order);
     let applied = acc
         .items
         .iter()

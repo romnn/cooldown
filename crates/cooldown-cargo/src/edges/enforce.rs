@@ -7,11 +7,10 @@ use super::{
 };
 use crate::CARGO_ID;
 use crate::cargocmd::{CRATES_IO_SOURCE, ResolvedGraph};
-use crate::index::CRATES_IO;
 use crate::locked_reads::LockedReader;
 use crate::lockfile::CargoLock;
 use cooldown_core::{
-    ApplyObserver, EdgeBindingAction, EdgePolicy, EdgeRebind, PackageId, Project,
+    ApplyObserver, EdgeBindingAction, EdgePolicy, EdgeReason, EdgeRebind, PackageId, Project,
     ProjectMutationState, Result, Version,
 };
 use std::collections::{BTreeMap, BTreeSet};
@@ -30,7 +29,7 @@ enum BindingOutcome {
     },
     Withheld {
         rewrite: EdgeRewrite,
-        reason: String,
+        reason: EdgeReason,
     },
     /// A withheld correction whose edge binding demonstrably moved baseline → final: one row
     /// carrying the real bindings, with the failed attempt in the reason. Splitting it into a
@@ -38,12 +37,12 @@ enum BindingOutcome {
     /// proposal's To naming a version the final lock does not contain.
     HeldObserved {
         change: BindingChange,
-        reason: String,
+        reason: EdgeReason,
     },
     ObservedAllowed(BindingChange),
     Unaddressable {
         change: BindingChange,
-        reason: String,
+        reason: EdgeReason,
     },
 }
 
@@ -124,7 +123,7 @@ pub(crate) async fn enforce(
             action: corrected_action,
         })
         .collect();
-    let mut withheld_by_key: BTreeMap<(super::LockPackageId, String), (EdgeRewrite, String)> =
+    let mut withheld_by_key: BTreeMap<(super::LockPackageId, String), (EdgeRewrite, EdgeReason)> =
         guarded
             .rejected
             .iter()
@@ -200,7 +199,7 @@ fn drop_generated_follows(rebinds: &mut Vec<EdgeRebind>, generated: &[super::Loc
 fn merge_residuals_with_withheld(
     outcomes: &mut Vec<BindingOutcome>,
     residuals: Vec<BindingOutcome>,
-    withheld_by_key: &mut BTreeMap<(super::LockPackageId, String), (EdgeRewrite, String)>,
+    withheld_by_key: &mut BTreeMap<(super::LockPackageId, String), (EdgeRewrite, EdgeReason)>,
 ) {
     for outcome in residuals {
         let change = match &outcome {
@@ -348,22 +347,19 @@ fn corrective_limitation(
     after: &LockEdgeView,
     requirements: Option<&RequirementIndex<'_>>,
     change: &BindingChange,
-) -> Option<String> {
+) -> Option<EdgeReason> {
     if !matches!(policy, EdgePolicy::Preserve | EdgePolicy::Canonicalize) {
         return None;
     }
     if let Some(reason) = after.unaddressable_reason(&change.dependent, &change.dependency) {
-        return Some(reason.to_string());
+        return Some(reason.clone());
     }
     // The corrective policies rewrite crates.io bindings only, and `RequirementIndex::identifies`
     // maps lock edges through crates.io identities alone — so an edge resolving to a git, path, or
     // alternate-registry target is never identified even when metadata names its requirement fine.
     // Blaming a metadata gap there would mislead; the true limitation is policy scope.
     if change.after.source() != Some(CRATES_IO_SOURCE) {
-        return Some(
-            "the edge resolves outside crates.io, which the edge policy does not correct"
-                .to_string(),
-        );
+        return Some(EdgeReason::OutsideCratesIo);
     }
     match requirements {
         Some(requirements)
@@ -375,14 +371,8 @@ fn corrective_limitation(
         {
             None
         }
-        Some(_) => Some(
-            "cargo metadata did not identify the dependent's requirement for this lock edge"
-                .to_string(),
-        ),
-        None => Some(
-            "cargo metadata was unavailable to identify the dependent's requirement for this lock edge"
-                .to_string(),
-        ),
+        Some(_) => Some(EdgeReason::RequirementUnidentified),
+        None => Some(EdgeReason::MetadataUnavailable),
     }
 }
 
@@ -419,7 +409,7 @@ fn outcome_row(outcome: BindingOutcome) -> EdgeRebind {
 fn corrective_row(
     rewrite: &EdgeRewrite,
     action: EdgeBindingAction,
-    detail: Option<String>,
+    reason: Option<EdgeReason>,
 ) -> EdgeRebind {
     EdgeRebind {
         dependent: rewrite.dependent.name.clone(),
@@ -428,41 +418,35 @@ fn corrective_row(
         dependency: PackageId::new(
             CARGO_ID,
             rewrite.dependency.clone(),
-            Some(CRATES_IO.to_string()),
+            Some(CRATES_IO_SOURCE.to_string()),
         ),
         from: Version::new(rewrite.from.clone()),
+        from_source: Some(CRATES_IO_SOURCE.to_string()),
         to: Version::new(rewrite.to.clone()),
         action,
-        detail,
+        reason,
     }
 }
 
 fn observed_row(
     change: BindingChange,
     action: EdgeBindingAction,
-    limitation: Option<String>,
+    reason: Option<EdgeReason>,
 ) -> EdgeRebind {
-    let dependent_source = change.dependent.source().map(str::to_string);
-    let after_source = change.after.source().map(str::to_string);
-    let registry = if after_source.as_deref() == Some(CRATES_IO_SOURCE) {
-        Some(CRATES_IO.to_string())
-    } else {
-        after_source
-    };
-    let detail = match (limitation, change.detail) {
-        (Some(reason), Some(observation)) => Some(format!("{reason}; {observation}")),
-        (Some(reason), None) => Some(reason),
-        (None, observation) => observation,
-    };
     EdgeRebind {
+        dependent_source: change.dependent.source().map(str::to_string),
         dependent: change.dependent.name,
         dependent_version: Version::new(change.dependent.version),
-        dependent_source,
-        dependency: PackageId::new(CARGO_ID, change.dependency, registry),
+        dependency: PackageId::new(
+            CARGO_ID,
+            change.dependency,
+            change.after.source().map(str::to_string),
+        ),
+        from_source: change.before.source().map(str::to_string),
         from: Version::new(change.before.version),
         to: Version::new(change.after.version),
         action,
-        detail,
+        reason,
     }
 }
 
@@ -491,19 +475,16 @@ mod tests {
             dependent: dependent.to_string(),
             dependent_version: Version::new(version),
             dependent_source: source.map(str::to_string),
-            dependency: PackageId::new(
-                crate::CARGO_ID,
-                "nom",
-                Some(crate::index::CRATES_IO.to_string()),
-            ),
+            dependency: PackageId::new(crate::CARGO_ID, "nom", Some(CRATES_IO_SOURCE.to_string())),
             from: Version::new("7.1.3"),
+            from_source: Some(CRATES_IO_SOURCE.to_string()),
             to: Version::new("8.0.0"),
             action,
-            detail: matches!(
+            reason: matches!(
                 action,
                 EdgeBindingAction::Held | EdgeBindingAction::Unaddressable
             )
-            .then(|| "detail".to_string()),
+            .then_some(EdgeReason::VerificationFailed),
         }
     }
 
@@ -665,7 +646,7 @@ mod tests {
             [BindingOutcome::Unaddressable { change, reason }]
                 if change.before.version == "2.0.0"
                     && change.after.version == "1.0.0"
-            && reason.contains("several version-qualified entries"));
+            && *reason == EdgeReason::SharedEntryName);
     }
 
     /// Renamed entries `1.0.0`, `2.0.0` becoming `2.0.0`, `3.0.0`, all three blocks coexisting,
@@ -883,7 +864,7 @@ mod tests {
 
         std::assert_matches!(outcomes.as_slice(),
             [BindingOutcome::Unaddressable { reason, .. }]
-        if reason.contains("did not identify"));
+        if *reason == EdgeReason::RequirementUnidentified);
     }
 
     const GIT_LOCK: &str = indoc! {r#"
@@ -935,7 +916,7 @@ mod tests {
 
             std::assert_matches!(outcomes.as_slice(),
                 [BindingOutcome::Unaddressable { reason, .. }]
-            if reason.contains("outside crates.io") && !reason.contains("identify"));
+            if *reason == EdgeReason::OutsideCratesIo);
         }
     }
 
@@ -949,7 +930,7 @@ mod tests {
         };
         let withheld = BindingOutcome::Withheld {
             rewrite,
-            reason: "verification failed".to_string(),
+            reason: EdgeReason::VerificationFailed,
         };
         let graph = graph_with_app_requirement();
         let requirements = RequirementIndex::new(&graph);

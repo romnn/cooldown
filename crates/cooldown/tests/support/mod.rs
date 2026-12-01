@@ -832,7 +832,7 @@ pub struct EdgeRow {
     pub dependency: String,
     /// The dependent package whose edge it is.
     pub dependent: String,
-    /// The dependent package's source-bearing lock identity, when present.
+    /// The label of the dependent package's source, when it has one.
     pub dependent_source: Option<String>,
     /// The policy outcome: `restored`, `canonicalized`, `rebound`, `held`, or `unaddressable`.
     pub action: String,
