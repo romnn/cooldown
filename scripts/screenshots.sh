@@ -19,6 +19,9 @@ out="$repo/docs/screenshots"
 command -v ghost-shot >/dev/null || { echo "ghost-shot not found — run 'mise install'" >&2; exit 1; }
 mkdir -p "$out"
 
+# TODO: draw with recto's own terminal theme files once hugo-recto ships them, found from docs/ with
+# `go list -m -f '{{.Dir}}' github.com/romnn/hugo-recto`. Until then the light image uses Ghostty's
+# plain Ayu Light, without the deeper red and yellow the site uses, so it differs slightly from it.
 for name in hero; do
   ghost-shot "$captures/$name.ansi" -o "$out/$name.png" \
     --theme dark="GitHub Dark High Contrast" --theme light="Ayu Light" \
