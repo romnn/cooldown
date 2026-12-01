@@ -164,7 +164,9 @@ pub(crate) fn binding_changes(before: &LockEdgeView, after: &LockEdgeView) -> Ve
 
 #[cfg(test)]
 mod tests {
-    use super::super::tests::{CHURNED_LOCK, key, view};
+    use super::super::tests::{
+        CHURNED_LOCK, GIT_ENTRY, GIT_SECOND_COMMIT, REGISTRY_ENTRY, git_rebind_lock, key, view,
+    };
     use super::*;
     use indoc::formatdoc;
 
@@ -448,6 +450,42 @@ mod tests {
             changes[0].after.source(),
             Some("git+https://example.com/foo#abcdef")
         );
+    }
+
+    /// A rebind onto a git block is observed although the entry omits the commit: the target is
+    /// the block's complete identity, which both locks hold.
+    #[test]
+    fn binding_changes_observe_a_rebind_onto_a_git_entry_without_its_commit() {
+        let before = view(&git_rebind_lock(REGISTRY_ENTRY, ""));
+        let after = view(&git_rebind_lock(GIT_ENTRY, ""));
+
+        assert_eq!(
+            binding_changes(&before, &after),
+            vec![BindingChange {
+                dependent: super::super::tests::path_key("app", "0.1.0"),
+                dependency: "foo".to_string(),
+                before: super::super::LockPackageId::new(
+                    "foo",
+                    "1.0.0",
+                    Some(crate::cargocmd::CRATES_IO_SOURCE),
+                ),
+                after: super::super::LockPackageId::new(
+                    "foo",
+                    "1.0.0",
+                    Some("git+https://example.com/foo?branch=main#abc123"),
+                ),
+            }]
+        );
+    }
+
+    /// Two git blocks of one base source at different commits leave the commit-less entry naming
+    /// neither, so no rebind is claimed onto either.
+    #[test]
+    fn binding_changes_claim_no_rebind_onto_an_ambiguous_git_entry() {
+        let before = view(&git_rebind_lock(REGISTRY_ENTRY, GIT_SECOND_COMMIT));
+        let after = view(&git_rebind_lock(GIT_ENTRY, GIT_SECOND_COMMIT));
+
+        assert_eq!(binding_changes(&before, &after), []);
     }
 
     #[test]

@@ -3,7 +3,7 @@
 //! observation diff need.
 
 use super::{LockPackageId, PackageKey};
-use crate::lockfile::CargoLock;
+use crate::lockfile::{CargoLock, entry_source_names};
 use crate::version;
 use cooldown_core::EdgeReason;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -50,10 +50,8 @@ pub(crate) struct LockEdgeView {
     /// Versions present per crate name, restricted to crates.io packages — the only versions a
     /// rewrite may bind to.
     pub(super) crates_io_versions: BTreeMap<String, BTreeSet<String>>,
-    /// Sources present for each `(name, version)` package identity.
-    package_sources: BTreeMap<PackageKey, BTreeSet<Option<String>>>,
-    /// Every source-bearing package identity present in the lock.
-    packages: BTreeSet<LockPackageId>,
+    /// Every block identity present in the lock, per `(name, version)`.
+    blocks: BTreeMap<PackageKey, BTreeSet<LockPackageId>>,
     /// How many dependency entries reference each locked `(name, version)`, counting every entry
     /// form (qualified, source-suffixed, and unqualified resolved via the single package of that
     /// name).
@@ -90,21 +88,20 @@ fn parse_entry(entry: &str) -> DependencyEntry<'_> {
 }
 
 /// The package-level survey of one lock, built before the entry pass: which versions exist per
-/// crate name (all sources and crates.io-only), plus the sources behind each package identity.
+/// crate name (all sources and crates.io-only), plus every block identity behind each
+/// `(name, version)`.
 struct PackageSurvey<'a> {
     crates_io_versions: BTreeMap<String, BTreeSet<String>>,
     /// Version list per name across ALL sources, to resolve unqualified entries: cargo only
     /// writes a bare `"name"` entry when the lock holds exactly one package of that name.
     versions_by_name: BTreeMap<&'a str, Vec<&'a str>>,
-    package_sources: BTreeMap<PackageKey, BTreeSet<Option<String>>>,
-    packages: BTreeSet<LockPackageId>,
+    blocks: BTreeMap<PackageKey, BTreeSet<LockPackageId>>,
 }
 
 fn survey_packages(lock: &CargoLock) -> PackageSurvey<'_> {
     let mut crates_io_versions: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
     let mut versions_by_name: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
-    let mut package_sources: BTreeMap<PackageKey, BTreeSet<Option<String>>> = BTreeMap::new();
-    let mut packages = BTreeSet::new();
+    let mut blocks: BTreeMap<PackageKey, BTreeSet<LockPackageId>> = BTreeMap::new();
     for package in &lock.package {
         let Some(package_version) = package.version.as_deref() else {
             continue;
@@ -113,15 +110,14 @@ fn survey_packages(lock: &CargoLock) -> PackageSurvey<'_> {
             .entry(package.name.as_str())
             .or_default()
             .push(package_version);
-        package_sources
+        blocks
             .entry(PackageKey::new(&*package.name, package_version))
             .or_default()
-            .insert(package.source.clone());
-        packages.insert(LockPackageId::new(
-            &package.name,
-            package_version,
-            package.source.as_deref(),
-        ));
+            .insert(LockPackageId::new(
+                &package.name,
+                package_version,
+                package.source.as_deref(),
+            ));
         if package.source.as_deref() == Some(crate::cargocmd::CRATES_IO_SOURCE) {
             crates_io_versions
                 .entry(package.name.clone())
@@ -132,8 +128,7 @@ fn survey_packages(lock: &CargoLock) -> PackageSurvey<'_> {
     PackageSurvey {
         crates_io_versions,
         versions_by_name,
-        package_sources,
-        packages,
+        blocks,
     }
 }
 
@@ -142,8 +137,7 @@ impl LockEdgeView {
         let PackageSurvey {
             crates_io_versions,
             versions_by_name,
-            package_sources,
-            packages,
+            blocks,
         } = survey_packages(lock);
 
         let mut bindings: BTreeMap<(LockPackageId, String), String> = BTreeMap::new();
@@ -211,8 +205,7 @@ impl LockEdgeView {
             qualified,
             unaddressable,
             crates_io_versions,
-            package_sources,
-            packages,
+            blocks,
             refcounts,
         }
     }
@@ -252,22 +245,28 @@ impl LockEdgeView {
             .get(&(dependent.clone(), dependency.to_string()))
     }
 
+    /// The block an entry of `dependency` spelled `remainder` binds, with the block's complete
+    /// identity, or `None` when the lock holds no such block or several.
+    ///
+    /// A git entry's source lacks the `#commit` its block carries, so the identity comes from the
+    /// block, never from the entry's spelling.
     pub(crate) fn dependency_target(
         &self,
         dependency: &str,
         remainder: &str,
     ) -> Option<LockPackageId> {
-        let version = remainder_version(remainder);
-        if let Some(source) = remainder_source(remainder) {
-            return Some(LockPackageId::new(dependency, version, Some(source)));
+        let entry_source = remainder_source(remainder);
+        let mut selected = self
+            .blocks
+            .get(&PackageKey::new(dependency, remainder_version(remainder)))?
+            .iter()
+            .filter(|block| {
+                entry_source.is_none_or(|source| entry_source_names(source, block.source()))
+            });
+        match (selected.next(), selected.next()) {
+            (Some(only), None) => Some(only.clone()),
+            _ => None,
         }
-        let key = PackageKey::new(dependency, version);
-        let sources = self.package_sources.get(&key)?;
-        if sources.len() != 1 {
-            return None;
-        }
-        let source = sources.iter().next()?.as_deref();
-        Some(LockPackageId::new(dependency, version, source))
     }
 
     pub(crate) fn dependency_source(&self, dependency: &str, remainder: &str) -> Option<String> {
@@ -276,13 +275,18 @@ impl LockEdgeView {
     }
 
     pub(crate) fn contains_package(&self, package: &LockPackageId) -> bool {
-        self.packages.contains(package)
+        self.blocks
+            .get(&PackageKey::new(&*package.name, &*package.version))
+            .is_some_and(|blocks| blocks.contains(package))
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::super::tests::{CHURNED_LOCK, key, package_key, path_key, view};
+    use super::super::tests::{
+        CHURNED_LOCK, GIT_ENTRY, GIT_SECOND_COMMIT, git_rebind_lock, key, package_key, path_key,
+        view,
+    };
     use super::LockPackageId;
     use indoc::indoc;
 
@@ -347,6 +351,31 @@ mod tests {
                 "1.0.0 (registry+https://other.example/index)".to_string()
             ])
         );
+    }
+
+    /// Cargo spells a git entry's source without the `#commit` its block carries, so the entry
+    /// binds the block's complete identity, commit included; once a second block of the same base
+    /// source at another commit is locked, the entry names neither.
+    #[test]
+    fn a_git_entry_binds_its_block_with_the_commit() {
+        let entry = "1.0.0 (git+https://example.com/foo?branch=main)";
+        let block = LockPackageId::new(
+            "foo",
+            "1.0.0",
+            Some("git+https://example.com/foo?branch=main#abc123"),
+        );
+
+        let unique = view(&git_rebind_lock(GIT_ENTRY, ""));
+        let target = unique.dependency_target("foo", entry);
+        assert_eq!(target.as_ref(), Some(&block));
+        assert_eq!(
+            target.as_ref().and_then(LockPackageId::source),
+            Some("git+https://example.com/foo?branch=main#abc123")
+        );
+        assert!(unique.contains_package(&block));
+
+        let ambiguous = view(&git_rebind_lock(GIT_ENTRY, GIT_SECOND_COMMIT));
+        assert_eq!(ambiguous.dependency_target("foo", entry), None);
     }
 
     /// Twin blocks sharing a `(name, version)` identity keep distinct bindings because their full

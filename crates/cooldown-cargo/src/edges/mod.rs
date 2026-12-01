@@ -211,6 +211,48 @@ pub(crate) mod tests {
         checksum = "dd"
     "#};
 
+    /// The lock `app` binds `foo 1.0.0` from crates.io and from git in, its entry spelled
+    /// `entry` as Cargo writes it: a git source without the `#commit` its block carries.
+    pub(crate) fn git_rebind_lock(entry: &str, extra_blocks: &str) -> String {
+        indoc::formatdoc! {r#"
+            version = 4
+
+            [[package]]
+            name = "app"
+            version = "0.1.0"
+            dependencies = [
+             "{entry}",
+            ]
+
+            [[package]]
+            name = "foo"
+            version = "1.0.0"
+            source = "registry+https://github.com/rust-lang/crates.io-index"
+
+            [[package]]
+            name = "foo"
+            version = "1.0.0"
+            source = "git+https://example.com/foo?branch=main#abc123"
+            {extra_blocks}
+        "#}
+    }
+
+    /// `app`'s entry of the crates.io `foo 1.0.0` in [`git_rebind_lock`].
+    pub(crate) const REGISTRY_ENTRY: &str =
+        "foo 1.0.0 (registry+https://github.com/rust-lang/crates.io-index)";
+    /// `app`'s entry of the git `foo 1.0.0` in [`git_rebind_lock`], without the block's commit.
+    pub(crate) const GIT_ENTRY: &str = "foo 1.0.0 (git+https://example.com/foo?branch=main)";
+
+    /// A second `foo 1.0.0` block of [`GIT_ENTRY`]'s base source at another commit, which leaves
+    /// that entry ambiguous.
+    pub(crate) const GIT_SECOND_COMMIT: &str = indoc! {r#"
+
+        [[package]]
+        name = "foo"
+        version = "1.0.0"
+        source = "git+https://example.com/foo?branch=main#def456"
+    "#};
+
     pub(crate) fn view(lock_text: &str) -> LockEdgeView {
         LockEdgeView::from_lock(&CargoLock::parse(lock_text).expect("lock parses"))
     }

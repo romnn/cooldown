@@ -452,7 +452,9 @@ fn observed_row(
 
 #[cfg(test)]
 mod tests {
-    use super::super::tests::{path_key, view};
+    use super::super::tests::{
+        GIT_ENTRY, GIT_SECOND_COMMIT, REGISTRY_ENTRY, git_rebind_lock, path_key, view,
+    };
     use super::*;
     use crate::cargocmd::Cargo;
     use indoc::indoc;
@@ -805,6 +807,104 @@ mod tests {
             &view(&lock("foo 1.0.0")),
             &view(&lock("foo 2.0.0"))
         ));
+    }
+
+    /// A rebind onto a git block whose entry omits the commit, as Cargo spells it, is one row
+    /// naming both complete targets: rebound under `none`, and under a corrective policy
+    /// unaddressable because the entry carries a source suffix.
+    #[test]
+    fn a_rebind_onto_a_git_entry_without_its_commit_is_one_row() {
+        let before = view(&git_rebind_lock(REGISTRY_ENTRY, ""));
+        let after = view(&git_rebind_lock(GIT_ENTRY, ""));
+        let row = |action, reason| EdgeRebind {
+            dependent: "app".to_string(),
+            dependent_version: Version::new("0.1.0"),
+            dependent_source: None,
+            dependency: PackageId::new(
+                crate::CARGO_ID,
+                "foo",
+                Some("git+https://example.com/foo?branch=main#abc123".to_string()),
+            ),
+            from: Version::new("1.0.0"),
+            from_source: Some(CRATES_IO_SOURCE.to_string()),
+            to: Version::new("1.0.0"),
+            action,
+            reason,
+        };
+        let rows = |policy| -> Vec<EdgeRebind> {
+            residual_outcomes(policy, &before, &after, &BTreeSet::new(), None)
+                .into_iter()
+                .map(outcome_row)
+                .collect()
+        };
+
+        assert_eq!(
+            rows(EdgePolicy::None),
+            [row(EdgeBindingAction::Rebound, None)]
+        );
+        assert_eq!(
+            rows(EdgePolicy::Preserve),
+            [row(
+                EdgeBindingAction::Unaddressable,
+                Some(EdgeReason::SourceSuffixedEntry)
+            )]
+        );
+    }
+
+    /// Two git blocks of one base source at different commits leave the commit-less entry
+    /// ambiguous, so no policy reports a rebind onto either.
+    #[test]
+    fn an_ambiguous_git_entry_reports_no_rebind() {
+        let before = view(&git_rebind_lock(REGISTRY_ENTRY, GIT_SECOND_COMMIT));
+        let after = view(&git_rebind_lock(GIT_ENTRY, GIT_SECOND_COMMIT));
+
+        for policy in [
+            EdgePolicy::Preserve,
+            EdgePolicy::Canonicalize,
+            EdgePolicy::None,
+        ] {
+            assert!(
+                residual_outcomes(policy, &before, &after, &BTreeSet::new(), None).is_empty(),
+                "{policy:?}"
+            );
+        }
+    }
+
+    /// `app` holds crates.io `foo 1.0.0` and `foo 2.0.0`, then crates.io and git `foo 1.0.0`, all
+    /// three blocks locked throughout: the entries moved in a way no matching pairs, among blocks
+    /// both locks hold once the commit-less git entry resolves to its block, so a corrective
+    /// policy cannot verify the move.
+    #[test]
+    fn an_unpairable_move_onto_a_git_entry_without_its_commit_is_unverifiable() {
+        let lock = |entries: &str| {
+            indoc::formatdoc! {r#"
+                version = 4
+
+                [[package]]
+                name = "app"
+                version = "0.1.0"
+                dependencies = [{entries}]
+
+                [[package]]
+                name = "foo"
+                version = "1.0.0"
+                source = "registry+https://github.com/rust-lang/crates.io-index"
+
+                [[package]]
+                name = "foo"
+                version = "1.0.0"
+                source = "git+https://example.com/foo?branch=main#abc123"
+
+                [[package]]
+                name = "foo"
+                version = "2.0.0"
+                source = "registry+https://github.com/rust-lang/crates.io-index"
+            "#}
+        };
+        let before = lock(&format!(r#""{REGISTRY_ENTRY}", "foo 2.0.0""#));
+        let after = lock(&format!(r#""{GIT_ENTRY}", "{REGISTRY_ENTRY}""#));
+
+        assert!(has_unverifiable_change(&view(&before), &view(&after)));
     }
 
     #[test]
