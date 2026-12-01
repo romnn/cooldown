@@ -824,6 +824,61 @@ mod tests {
         ));
     }
 
+    /// `app` binds a local `foo 1.0.0`, which never names one block since a registry copy of
+    /// 1.0.0 stays locked, and registry `foo 2.0.0`. Once a second source brings `foo 2.0.0`,
+    /// Cargo qualifies the registry entry with its source. Only that entry changed and it binds
+    /// the same block, so the unchanged local entry must not turn the respelling unverifiable.
+    #[test]
+    fn an_unchanged_unresolved_entry_leaves_a_respelling_verifiable() {
+        let lock = |registry_entry: &str, other: &str| {
+            indoc::formatdoc! {r#"
+                version = 4
+
+                [[package]]
+                name = "app"
+                version = "0.1.0"
+                dependencies = [
+                 "foo 1.0.0",
+                 "{registry_entry}",
+                ]
+                {other}
+                [[package]]
+                name = "foo"
+                version = "1.0.0"
+
+                [[package]]
+                name = "foo"
+                version = "1.0.0"
+                source = "registry+https://github.com/rust-lang/crates.io-index"
+
+                [[package]]
+                name = "foo"
+                version = "2.0.0"
+                source = "registry+https://github.com/rust-lang/crates.io-index"
+            "#}
+        };
+        let other = indoc! {r#"
+            [[package]]
+            name = "other"
+            version = "0.1.0"
+            dependencies = [
+             "foo 2.0.0 (registry+https://alt.example/index)",
+            ]
+
+            [[package]]
+            name = "foo"
+            version = "2.0.0"
+            source = "registry+https://alt.example/index"
+        "#};
+        let before = lock("foo 2.0.0", "");
+        let after = lock(
+            "foo 2.0.0 (registry+https://github.com/rust-lang/crates.io-index)",
+            other,
+        );
+
+        assert!(!has_unverifiable_change(&view(&before), &view(&after)));
+    }
+
     #[test]
     fn observation_policy_allows_the_same_ambiguous_churn() {
         let after_text = AMBIGUOUS_LOCK.replace(
