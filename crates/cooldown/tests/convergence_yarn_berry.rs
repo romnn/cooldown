@@ -38,7 +38,7 @@ mod support;
 use color_eyre::eyre;
 use indoc::indoc;
 use std::collections::{BTreeMap, BTreeSet};
-use support::Fixture;
+use support::{Fixture, copy_tree};
 
 /// The Yarn release the fixtures declare and require.
 const YARN: &str = "4.18.1";
@@ -904,25 +904,6 @@ fn snapshot(root: &std::path::Path) -> eyre::Result<BTreeMap<String, String>> {
         }
     }
     Ok(entries)
-}
-
-/// Copies the tree at `from` to `to`, links as links.
-fn copy_tree(from: &std::path::Path, to: &std::path::Path) -> eyre::Result<()> {
-    std::fs::create_dir_all(to)?;
-    for entry in std::fs::read_dir(from)? {
-        let entry = entry?;
-        let target = to.join(entry.file_name());
-        let file_type = entry.file_type()?;
-        if file_type.is_dir() {
-            copy_tree(&entry.path(), &target)?;
-        } else if file_type.is_symlink() {
-            #[cfg(unix)]
-            std::os::unix::fs::symlink(std::fs::read_link(entry.path())?, &target)?;
-        } else {
-            std::fs::copy(entry.path(), &target)?;
-        }
-    }
-    Ok(())
 }
 
 /// `lock` with its `__metadata` schema changed from `from` to `to`, whatever line ending Yarn
