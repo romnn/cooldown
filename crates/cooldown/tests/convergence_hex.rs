@@ -10,6 +10,8 @@
 //! Every fixture gives Mix and Hex private homes (see the harness's `tool_env`) and installs Hex
 //! into its own archive dir, so nothing reaches the user's `~/.mix` or `~/.hex` or the Elixir
 //! install mise shares between projects.
+//! The Hex it installs is a copy of one the suite downloads from builds.hex.pm only once (see
+//! [`shared_hex`]), so the fixtures do not each depend on that host being reachable.
 //!
 //! # Determinism
 //!
@@ -46,9 +48,10 @@
 mod support;
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::path::{Path, PathBuf};
 
 use indoc::formatdoc;
-use support::{Envelope, Fixture, changed_packages, project_files};
+use support::{Envelope, Fixture, changed_packages, copy_tree, project_files};
 
 /// The Hex release every fixture installs.
 const HEX: &str = "2.7.0";
@@ -120,10 +123,83 @@ fn fixture(seed: Seed) -> Fixture {
 /// at the release the suite was verified with rather than whatever is newest.
 fn fixture_with_hex() -> Fixture {
     let fixture = Fixture::new();
+    install_hex(&fixture, HEX, &fixture.mix_archives());
     fixture
-        .run_tool("mix", &["local.hex", HEX, "--force"], &[])
-        .expect_success();
-    fixture
+}
+
+/// Installs Hex `version` into the Mix archive dir `archives`, copied from the suite's
+/// [shared install](shared_hex) of it.
+fn install_hex(fixture: &Fixture, version: &str, archives: &Path) {
+    copy_tree(&shared_hex(fixture, version), archives).expect("copy the shared Hex install");
+}
+
+/// The Mix archive dir holding Hex `version` that every test of the suite running the same Elixir
+/// and OTP copies its Hex from.
+///
+/// Mix downloads Hex from builds.hex.pm, so a test that fetched its own failed whenever that host
+/// was unreachable, while a shared install is fetched once and then reused.
+/// The first test to need a release installs it into a staging directory and renames that into
+/// place while it holds a file lock, so concurrent test processes wait for its download instead of
+/// starting their own, and an install cut short never takes the release's place.
+/// It lives in Cargo's scratch dir for integration tests, so it outlives a run, below a directory
+/// per Elixir and OTP release, since builds.hex.pm serves a build of each Hex release per pair.
+fn shared_hex(fixture: &Fixture, version: &str) -> PathBuf {
+    let runtime = Path::new(env!("CARGO_TARGET_TMPDIR"))
+        .join("cooldown-it-hex")
+        .join(elixir_runtime(fixture));
+    std::fs::create_dir_all(&runtime).expect("create the shared Hex dir");
+    let lock = std::fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(runtime.join(format!("{version}.lock")))
+        .expect("open the install lock");
+    lock.lock().expect("take the install lock");
+    let installed = runtime.join(version);
+    if !installed.exists() {
+        let staging = tempfile::Builder::new()
+            .prefix(".staging-")
+            .tempdir_in(&runtime)
+            .expect("create a staging dir");
+        let archives = staging.path().to_str().expect("a UTF-8 target dir");
+        // The install outlives this run, so it always comes from Hex's own builds: an ambient
+        // `HEX_BUILDS_URL` or `HEX_MIRROR`, which `HEX_BUILDS_URL` takes precedence over, would
+        // otherwise leave a mirror's build cached for later runs.
+        fixture
+            .run_tool(
+                "mix",
+                &["local.hex", version, "--force"],
+                &[
+                    ("MIX_ARCHIVES", archives),
+                    ("HEX_BUILDS_URL", "https://builds.hex.pm"),
+                ],
+            )
+            .expect_success();
+        std::fs::rename(staging.keep(), &installed).expect("move the install into place");
+    }
+    installed
+}
+
+/// The Elixir and OTP release `elixir` runs on, such as `1.20.1-otp-29`.
+fn elixir_runtime(fixture: &Fixture) -> String {
+    let banner = fixture
+        .run_tool("elixir", &["--version"], &[])
+        .expect_success()
+        .stdout_str();
+    // The banner names the running OTP before Elixir:
+    // `Erlang/OTP 29 [erts-…]` and then `Elixir 1.20.1 (compiled with Erlang/OTP 29)`.
+    let word_after = |marker: &str| {
+        banner
+            .split_once(marker)
+            .and_then(|(_, rest)| rest.split_whitespace().next())
+            .unwrap_or_else(|| panic!("no {marker:?} in elixir --version\n{banner}"))
+            .to_owned()
+    };
+    format!(
+        "{}-otp-{}",
+        word_after("Elixir "),
+        word_after("Erlang/OTP ")
+    )
 }
 
 /// A project declaring `deps` whose `mix.lock` the real `mix deps.get` resolved to `seed`, with its
@@ -816,14 +892,8 @@ fn an_unsupported_hex_is_refused() {
     let fixture = fixture(SEED_OLD);
     let before = project_files(fixture.root());
     let older = tempfile::tempdir().expect("create an archive dir");
+    install_hex(&fixture, "2.5.1", older.path());
     let older = older.path().to_str().expect("a UTF-8 temp dir");
-    fixture
-        .run_tool(
-            "mix",
-            &["local.hex", "2.5.1", "--force"],
-            &[("MIX_ARCHIVES", older)],
-        )
-        .expect_success();
     let empty = tempfile::tempdir().expect("create an archive dir");
     let empty = empty.path().to_str().expect("a UTF-8 temp dir");
     // A Hex archive that reports a version past every floor but has no `Hex.State`.

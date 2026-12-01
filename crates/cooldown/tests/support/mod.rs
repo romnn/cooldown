@@ -290,6 +290,12 @@ impl Fixture {
         self.tool_home.path().join("gradle")
     }
 
+    /// The Mix archive dir (`MIX_ARCHIVES`) every process of this fixture loads archives such as
+    /// Hex from.
+    pub fn mix_archives(&self) -> PathBuf {
+        self.tool_home.path().join("mix-archives")
+    }
+
     /// The gem install path (`BUNDLE_PATH`) every process of this fixture uses.
     pub fn bundle_path(&self) -> PathBuf {
         self.tool_home.path().join("gems")
@@ -365,7 +371,7 @@ impl Fixture {
             ("BUNDLE_USER_HOME", home.join("bundle").into()),
             ("BUNDLE_PATH", self.bundle_path().into()),
             ("MIX_HOME", home.join("mix").into()),
-            ("MIX_ARCHIVES", home.join("mix-archives").into()),
+            ("MIX_ARCHIVES", self.mix_archives().into()),
             ("HEX_HOME", home.join("hex").into()),
             ("MAVEN_OPTS", maven_opts),
             ("MAVEN_ARGS", OsString::new()),
@@ -763,6 +769,9 @@ impl CapturedOutput {
             "http 504",
             "failed to download",
             "download of config.json failed",
+            // Erlang's `httpc`, which Mix and Hex download through, on a refused connection or an
+            // unresolved host.
+            "failed_connect",
         ]
         .iter()
         .any(|needle| haystack.contains(needle))
@@ -1371,6 +1380,25 @@ macro_rules! skip_if_missing {
     ($tool:expr) => {
         $crate::skip_if_missing!($tool, ());
     };
+}
+
+/// Copies the tree at `from` to `to`, links as links.
+pub fn copy_tree(from: &Path, to: &Path) -> eyre::Result<()> {
+    std::fs::create_dir_all(to)?;
+    for entry in std::fs::read_dir(from)? {
+        let entry = entry?;
+        let target = to.join(entry.file_name());
+        let file_type = entry.file_type()?;
+        if file_type.is_dir() {
+            copy_tree(&entry.path(), &target)?;
+        } else if file_type.is_symlink() {
+            #[cfg(unix)]
+            std::os::unix::fs::symlink(std::fs::read_link(entry.path())?, &target)?;
+        } else {
+            std::fs::copy(entry.path(), &target)?;
+        }
+    }
+    Ok(())
 }
 
 /// Extracts the `name -> pinned version` map from a lock file's raw bytes. Each lock format has its
