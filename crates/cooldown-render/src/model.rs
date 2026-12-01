@@ -510,8 +510,7 @@ pub struct UpgradeEdgeInfo {
     /// The label of the dependent's package source, absent for path and workspace packages.
     ///
     /// The label is the source's kind and host, such as `sparse:index.example.com`, or
-    /// `crates.io`, numbered as `#1`, `#2` where two sources the report names share one
-    /// ([`SourceLabels`](cooldown_core::redact::SourceLabels)).
+    /// `crates.io`, numbered as `#1`, `#2` where two sources the report names share one.
     /// The row's `registry` names the dependency's source the same way.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub dependent_source: Option<String>,

@@ -880,7 +880,7 @@ edge_binding_actions! {
     /// A concrete corrective target was withheld; [`EdgeRebind::to`] carries that target.
     Held = "held",
     /// A binding moved, but the lock does not identify the requirement precisely enough to correct
-    /// it safely; [`EdgeRebind::detail`] explains the limitation.
+    /// it safely; [`EdgeRebind::reason`] explains the limitation.
     Unaddressable = "unaddressable",
 }
 
@@ -894,8 +894,8 @@ edge_binding_actions! {
 /// committed one; for [`Held`](EdgeBindingAction::Held) the committed binding **stays at** `from`
 /// and `to` is the correction that was withheld.
 ///
-/// Every source it holds is a complete source identity, which may carry a credential, so a report
-/// names each one by its [`SourceLabels`](crate::redact::SourceLabels) label instead.
+/// Its sources are complete source identities, which may carry a credential, so a report never
+/// shows them as they are.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EdgeRebind {
     /// The dependent package whose edge moved (e.g. `diesel`).
@@ -910,6 +910,8 @@ pub struct EdgeRebind {
     /// The superseded binding version (or, for [`Held`](EdgeBindingAction::Held), the binding that
     /// remains in place).
     pub from: Version,
+    /// The source of the block bound at `from`, absent for a path package.
+    pub from_source: Option<String>,
     /// The binding version the committed lock ends with (or, for
     /// [`Held`](EdgeBindingAction::Held), the withheld correction target).
     pub to: Version,
@@ -918,59 +920,47 @@ pub struct EdgeRebind {
     /// Why the policy withheld or could not make a correction.
     /// Required for [`Held`](EdgeBindingAction::Held) and
     /// [`Unaddressable`](EdgeBindingAction::Unaddressable).
-    /// It names no source: [`source_move`](Self::source_move) carries those.
-    pub detail: Option<String>,
-    /// The sources of the two blocks the edge moved between, for a move whose versions alone
-    /// understate it, such as one to or from another source.
-    pub source_move: Option<EdgeSourceMove>,
+    pub reason: Option<EdgeReason>,
 }
 
-/// The sources of the two blocks a lock edge moved between.
+/// Why an edge policy withheld a correction or could not make one.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct EdgeSourceMove {
-    /// The source of the block bound at [`EdgeRebind::from`], absent for a path package.
-    pub from: Option<String>,
-    /// The source of the block bound at [`EdgeRebind::to`], absent for a path package.
-    pub to: Option<String>,
+pub enum EdgeReason {
+    /// The dependent's entry carries a source suffix, so its requirement cannot be identified.
+    SourceSuffixedEntry,
+    /// Several version-qualified entries of the dependent share the dependency's name, so their
+    /// requirements cannot be identified.
+    SharedEntryName,
+    /// The edge resolves outside crates.io, which the edge policy does not correct.
+    OutsideCratesIo,
+    /// `cargo metadata` did not identify the dependent's requirement for the edge.
+    RequirementUnidentified,
+    /// `cargo metadata` was unavailable to identify the dependent's requirement for the edge.
+    MetadataUnavailable,
+    /// Rebinding away from the dependency's `version` would orphan its last lock reference.
+    WouldOrphan {
+        /// The version the rebinding would leave unreferenced.
+        version: Version,
+    },
+    /// The lock text did not match the parsed entry, so the correction was skipped.
+    TextMismatch,
+    /// The corrected lock failed Cargo's `--locked` verification, so the resolver's binding stays.
+    VerificationFailed,
+    /// The correction isolation budget ran out before Cargo could validate the edge.
+    IsolationBudgetExhausted,
 }
 
 impl EdgeRebind {
-    /// Every source the rebind names: its dependency's, its dependent's and those of its source
-    /// move.
-    pub fn sources(&self) -> impl Iterator<Item = &str> {
-        let moved = self
-            .source_move
-            .iter()
-            .flat_map(|moved| [moved.from.as_deref(), moved.to.as_deref()]);
-        [
-            self.dependency.registry.as_deref(),
-            self.dependent_source.as_deref(),
-        ]
-        .into_iter()
-        .chain(moved)
-        .flatten()
-    }
-
     /// Validates the action-specific invariants required by the report contract.
     ///
     /// # Errors
     ///
-    /// Returns [`CoreError::Serialization`](crate::CoreError::Serialization) when a required detail
-    /// is absent or any provided detail is empty.
+    /// Returns [`CoreError::Serialization`](crate::CoreError::Serialization) when an action that
+    /// requires a reason has none.
     pub fn validate(&self) -> crate::Result<()> {
-        let detail = self
-            .detail
-            .as_deref()
-            .filter(|detail| !detail.trim().is_empty());
-        if self.detail.is_some() && detail.is_none() {
+        if self.action.requires_detail() && self.reason.is_none() {
             return Err(crate::CoreError::Serialization(format!(
-                "edge action `{}` has an empty detail",
-                self.action.wire_value()
-            )));
-        }
-        if self.action.requires_detail() && detail.is_none() {
-            return Err(crate::CoreError::Serialization(format!(
-                "edge action `{}` requires a detail",
+                "edge action `{}` requires a reason",
                 self.action.wire_value()
             )));
         }
@@ -1744,8 +1734,8 @@ mod tests {
     }
 
     #[test]
-    fn edge_rebind_validation_requires_non_empty_policy_reasons() {
-        use super::{EdgeBindingAction, EdgeRebind, PackageId, ToolId, Version};
+    fn edge_rebind_validation_requires_policy_reasons() {
+        use super::{EdgeBindingAction, EdgeReason, EdgeRebind, PackageId, ToolId, Version};
 
         let mut rebind = EdgeRebind {
             dependent: "consumer".to_string(),
@@ -1753,19 +1743,17 @@ mod tests {
             dependent_source: None,
             dependency: PackageId::new(ToolId("cargo"), "dependency", None),
             from: Version::new("1.0.0"),
+            from_source: None,
             to: Version::new("2.0.0"),
             action: EdgeBindingAction::Held,
-            detail: None,
-            source_move: None,
+            reason: None,
         };
 
         assert!(rebind.validate().is_err());
-        rebind.detail = Some("   ".to_string());
-        assert!(rebind.validate().is_err());
-        rebind.detail = Some("candidate would orphan a lock block".to_string());
+        rebind.reason = Some(EdgeReason::VerificationFailed);
         assert!(rebind.validate().is_ok());
         rebind.action = EdgeBindingAction::Rebound;
-        rebind.detail = None;
+        rebind.reason = None;
         assert!(rebind.validate().is_ok());
     }
 }

@@ -61,10 +61,9 @@ pub(crate) fn guard_rewrites(
             break;
         };
         let rewrite = candidates.remove(position);
-        let reason = format!(
-            "rebinding away from {} {} would orphan its last lock reference",
-            rewrite.dependency, rewrite.from
-        );
+        let reason = cooldown_core::EdgeReason::WouldOrphan {
+            version: cooldown_core::Version::new(rewrite.from.clone()),
+        };
         rejected.push(RejectedRewrite { rewrite, reason });
     }
     GuardedRewrites {
@@ -192,10 +191,12 @@ mod tests {
         );
         assert_eq!(orphaning.accepted, []);
         assert_eq!(orphaning.rejected.len(), 1);
-        assert!(
-            orphaning.rejected[0].reason.contains("orphan"),
-            "the withheld reason names the orphan guard: {}",
-            orphaning.rejected[0].reason
+        // The withheld reason names the orphan guard and the version it protects.
+        assert_eq!(
+            orphaning.rejected[0].reason,
+            cooldown_core::EdgeReason::WouldOrphan {
+                version: cooldown_core::Version::new("1.24.0"),
+            }
         );
 
         // `uuid 0.8.2` has two references; rebinding diesel's edge keeps app's, so it passes.

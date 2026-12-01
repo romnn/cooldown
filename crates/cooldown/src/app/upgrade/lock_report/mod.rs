@@ -29,15 +29,17 @@
 //! A change between two of cooldown's steps, or after its last one, breaks the trail, and the
 //! lock's moves are then reported as uncomparable rather than credited to the run.
 
+mod edge_rows;
+
 use super::UpgradeAccum;
 use crate::app::change_key::ChangeKey;
-use crate::app::{ProjectCtx, RunOpts, SecurityInfo, UpgradeEdgeInfo, UpgradeItem, Workspace};
+use crate::app::{ProjectCtx, RunOpts, SecurityInfo, UpgradeItem, Workspace};
 use camino::{Utf8Path, Utf8PathBuf};
-use cooldown_core::redact::SourceLabels;
 use cooldown_core::{
     Diagnostic, DiagnosticKind, EdgePolicy, EdgeRebind, FileImages, LockComparison, LockReporting,
     PackageId, ProjectMutationFile, ToolId, ToolRead, ToolWrite, UpdateKind, Version,
 };
+use edge_rows::{EdgeRow, edge_items};
 use std::collections::hash_map::Entry;
 use std::collections::{BTreeSet, HashMap, HashSet};
 
@@ -666,7 +668,7 @@ impl Workspace {
     /// The run counts as having applied something once a lock it owned changed, whatever rows
     /// report it.
     /// Edge rows name sources by labels drawn over every edge row of the run, so one source keeps
-    /// one label across projects ([`SourceLabels`]).
+    /// one label across projects ([`edge_items`]).
     pub(super) fn report_lock_moves(&self, opts: &RunOpts, acc: &mut UpgradeAccum) {
         let mut locks = std::mem::take(&mut acc.locks);
         let mut edges = Vec::new();
@@ -712,9 +714,13 @@ impl Workspace {
                         .with_path(lock)
                 }));
         }
-        let labels = SourceLabels::new(edges.iter().flat_map(|edge| edge.rebind.sources()));
-        acc.items
-            .extend(edges.iter().map(|edge| edge_item(edge, &labels)));
+        match edge_items(edges) {
+            Some(rows) => acc.items.extend(rows),
+            None => acc.errors.push(Diagnostic::new(
+                DiagnosticKind::Serialization,
+                "an edge row names a source the report did not label, so no edge row is reported",
+            )),
+        }
     }
 }
 
@@ -865,75 +871,6 @@ fn edge_rows<'a>(
             })
             .collect()
     })
-}
-
-/// One lock-edge rebind in `pctx`'s project that the report shows, before its sources are labelled.
-struct EdgeRow<'a> {
-    pctx: &'a ProjectCtx,
-    kind: UpdateKind,
-    rebind: EdgeRebind,
-}
-
-/// The report row for one lock-edge rebind: the package column names the dependency whose binding
-/// moved, From/To carry the binding versions, and the `edge` block names the dependent and the
-/// policy outcome.
-/// Version summary counts exclude edge rows explicitly.
-///
-/// Every source the row shows is its label in `labels`, never the source itself, which may carry
-/// a credential in its path.
-fn edge_item(row: &EdgeRow<'_>, labels: &SourceLabels) -> UpgradeItem {
-    let EdgeRow { pctx, kind, rebind } = row;
-    let label = |source: Option<&str>| source.map(|source| labels.label(source));
-    UpgradeItem {
-        name: rebind.dependency.name.clone(),
-        tool: pctx.tool.as_str().to_string(),
-        project: pctx.rel_path.to_string(),
-        direct: false,
-        downgrade: false,
-        members: Vec::new(),
-        registry: label(rebind.dependency.registry.as_deref()),
-        from: rebind.from.to_string(),
-        to: rebind.to.to_string(),
-        kind: *kind,
-        applied: rebind.action.is_applied(),
-        skipped: None,
-        error: None,
-        edge: Some(UpgradeEdgeInfo {
-            dependent: rebind.dependent.clone(),
-            dependent_version: rebind.dependent_version.to_string(),
-            dependent_source: label(rebind.dependent_source.as_deref()),
-            action: rebind.action,
-            detail: edge_detail(rebind, labels),
-        }),
-        security: None,
-    }
-}
-
-/// The detail of an edge row: the policy's reason, then the move between the sources of the two
-/// blocks the edge bound, each block spelled as its lock entry with its source's label.
-fn edge_detail(rebind: &EdgeRebind, labels: &SourceLabels) -> Option<String> {
-    // A reason names no source, but scrubbing it keeps an adapter's slip from showing user
-    // information.
-    let reason = rebind
-        .detail
-        .as_deref()
-        .map(cooldown_core::redact::url_secrets);
-    let moved = rebind.source_move.as_ref().map(|moved| {
-        let name = &rebind.dependency.name;
-        let block = |version: &Version, source: Option<&str>| match source {
-            Some(source) => format!("{name} {version} ({})", labels.label(source)),
-            None => format!("{name} {version}"),
-        };
-        format!(
-            r#"the binding target changed: "{}" → "{}""#,
-            block(&rebind.from, moved.from.as_deref()),
-            block(&rebind.to, moved.to.as_deref())
-        )
-    });
-    match (reason, moved) {
-        (Some(reason), Some(moved)) => Some(format!("{reason}; {moved}")),
-        (reason, moved) => reason.or(moved),
-    }
 }
 
 /// Replaces a lock's applied rows, for a writer that cannot pair it, with the planned rows of a

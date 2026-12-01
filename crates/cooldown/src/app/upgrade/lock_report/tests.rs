@@ -371,12 +371,12 @@ fn rebind(action: EdgeBindingAction) -> EdgeRebind {
         dependent: "diesel".to_owned(),
         dependent_version: Version::new("2.3.11"),
         dependent_source: None,
+        from_source: package("uuid").registry,
         dependency: package("uuid"),
         from: Version::new("0.8.2"),
         to: Version::new("1.24.0"),
         action,
-        detail: None,
-        source_move: None,
+        reason: None,
     }
 }
 

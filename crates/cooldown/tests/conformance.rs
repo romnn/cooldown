@@ -2951,17 +2951,20 @@ async fn a_build_that_writes_an_untouched_lock_is_the_runs_change() {
     }
 }
 
+/// The source the fake's edges bind through, spelled as a lock records one.
+const PROXY_SOURCE: &str = "registry+https://proxy.example/index";
+
 fn diesel_rebind(dependent_source: Option<String>, action: EdgeBindingAction) -> EdgeRebind {
     EdgeRebind {
         dependent: "diesel".to_string(),
         dependent_version: Version::new("2.3.11"),
         dependent_source,
-        dependency: PackageId::new(GO, "uuid", Some("proxy.example".into())),
+        dependency: PackageId::new(GO, "uuid", Some(PROXY_SOURCE.into())),
         from: Version::new("v0.8.2"),
+        from_source: Some(PROXY_SOURCE.into()),
         to: Version::new("v1.24.0"),
         action,
-        detail: None,
-        source_move: None,
+        reason: None,
     }
 }
 
@@ -3050,8 +3053,9 @@ fn assert_source_distinct_restorations(items: &[cooldown::app::UpgradeItem]) {
 
 fn incomplete_edge_fake(root: Utf8PathBuf, action: EdgeBindingAction) -> FakeEco {
     let mut rebind = diesel_rebind(None, action);
-    rebind.detail =
-        Some("rebinding away from uuid v0.8.2 would orphan its last lock reference".to_string());
+    rebind.reason = Some(EdgeReason::WouldOrphan {
+        version: Version::new("v0.8.2"),
+    });
     edge_reporting_fake(root, vec![rebind])
 }
 
@@ -3088,12 +3092,12 @@ async fn upgrade_surfaces_adapter_edge_rebinds_as_rows_beside_the_version_counts
                 dependent: "arboard".to_string(),
                 dependent_version: Version::new("3.6.1"),
                 dependent_source: None,
-                dependency: PackageId::new(GO, "windows-sys", Some("proxy.example".into())),
+                dependency: PackageId::new(GO, "windows-sys", Some(PROXY_SOURCE.into())),
                 from: Version::new("v0.60.2"),
+                from_source: Some(PROXY_SOURCE.into()),
                 to: Version::new("v0.52.0"),
                 action: EdgeBindingAction::Rebound,
-                detail: None,
-                source_move: None,
+                reason: None,
             },
         ],
     );
@@ -3157,24 +3161,18 @@ fn secret_bearing_rebinds() -> Vec<EdgeRebind> {
             dependent_source: Some(dependent_source.to_string()),
             dependency: PackageId::new(GO, dependency, Some(registry.to_string())),
             from: Version::new("v1.0.0"),
+            from_source: Some(registry.to_string()),
             to: Version::new("v1.1.0"),
             action: EdgeBindingAction::Rebound,
-            detail: None,
-            source_move: None,
+            reason: None,
         };
     let source_move = EdgeRebind {
         dependent_source: None,
         from: Version::new("v1.0.0"),
+        from_source: Some(first_twin.to_string()),
         to: Version::new("v2.0.0"),
         action: EdgeBindingAction::Unaddressable,
-        detail: Some(
-            "the edge resolves outside crates.io, which the edge policy does not correct"
-                .to_string(),
-        ),
-        source_move: Some(EdgeSourceMove {
-            from: Some(first_twin.to_string()),
-            to: Some(git.to_string()),
-        }),
+        reason: Some(EdgeReason::OutsideCratesIo),
         ..rebind("app", crates_io, "foo", git)
     };
     vec![
@@ -3478,7 +3476,7 @@ async fn final_edge_audit_replaces_superseded_batch_history() {
     let TmpRoot { guard: _g, root } = tmp_root();
     std::fs::write(root.join("edge.snapshot"), b"run start").expect("edge snapshot");
     let mut held = diesel_rebind(None, EdgeBindingAction::Held);
-    held.detail = Some("temporary verification failure".to_string());
+    held.reason = Some(EdgeReason::VerificationFailed);
     let corrected = diesel_rebind(None, EdgeBindingAction::Canonicalized);
     let fake = edge_reporting_fake(root, vec![held, corrected]);
 

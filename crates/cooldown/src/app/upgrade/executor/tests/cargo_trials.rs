@@ -1145,10 +1145,10 @@ async fn a_dry_run_gives_every_batch_the_starting_lock() -> eyre::Result<()> {
         dependent_source: Some("crates.io".to_string()),
         dependency: PackageId::new(CARGO, "child", Some("crates.io".to_string())),
         from: Version::new("1.1.0"),
+        from_source: Some("crates.io".to_string()),
         to: Version::new("1.0.0"),
         action: EdgeBindingAction::Restored,
-        detail: None,
-        source_move: None,
+        reason: None,
     };
     let CargoFixture {
         directory: _directory,

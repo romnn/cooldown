@@ -5,6 +5,7 @@
 use super::{LockPackageId, PackageKey};
 use crate::lockfile::CargoLock;
 use crate::version;
+use cooldown_core::EdgeReason;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 /// One unambiguous edge binding of a lock, as [`LockEdgeView::bindings`] yields it.
@@ -45,7 +46,7 @@ pub(crate) struct LockEdgeView {
     /// entries — is still visible per block.
     pub(super) qualified: BTreeMap<(LockPackageId, String), Vec<String>>,
     /// Why a qualified binding cannot be mapped safely to one declared requirement and rewritten.
-    unaddressable: BTreeMap<(LockPackageId, String), String>,
+    unaddressable: BTreeMap<(LockPackageId, String), EdgeReason>,
     /// Versions present per crate name, restricted to crates.io packages — the only versions a
     /// rewrite may bind to.
     pub(super) crates_io_versions: BTreeMap<String, BTreeSet<String>>,
@@ -147,7 +148,7 @@ impl LockEdgeView {
 
         let mut bindings: BTreeMap<(LockPackageId, String), String> = BTreeMap::new();
         let mut qualified: BTreeMap<(LockPackageId, String), Vec<String>> = BTreeMap::new();
-        let mut unaddressable: BTreeMap<(LockPackageId, String), String> = BTreeMap::new();
+        let mut unaddressable: BTreeMap<(LockPackageId, String), EdgeReason> = BTreeMap::new();
         let mut refcounts: HashMap<PackageKey, usize> = HashMap::new();
         for package in &lock.package {
             let Some(dependent) = package.id() else {
@@ -172,8 +173,7 @@ impl LockEdgeView {
                             // whole (dependent, name) pair is off-limits.
                             unaddressable.insert(
                                 (dependent.clone(), parsed.name.to_string()),
-                                "the dependency entry carries a source suffix, so its requirement cannot be identified safely"
-                                    .to_string(),
+                                EdgeReason::SourceSuffixedEntry,
                             );
                             continue;
                         }
@@ -182,11 +182,7 @@ impl LockEdgeView {
                             // Two qualified entries of one name under one dependent (renamed deps
                             // at two versions): which entry belongs to which requirement is
                             // unknowable from the lock, so the pair is untouchable.
-                            unaddressable.insert(
-                                key,
-                                "several version-qualified entries share the dependency name, so their requirements cannot be identified safely"
-                                    .to_string(),
-                            );
+                            unaddressable.insert(key, EdgeReason::SharedEntryName);
                         }
                     }
                     None => {
@@ -251,10 +247,9 @@ impl LockEdgeView {
         &self,
         dependent: &LockPackageId,
         dependency: &str,
-    ) -> Option<&str> {
+    ) -> Option<&EdgeReason> {
         self.unaddressable
             .get(&(dependent.clone(), dependency.to_string()))
-            .map(String::as_str)
     }
 
     pub(crate) fn dependency_target(
