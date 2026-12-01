@@ -772,11 +772,11 @@ fn edge_group_status(group: &[&UpgradeItem]) -> MutationStatus {
         .filter_map(|it| it.edge.as_ref())
         .map(|edge| {
             // Same-name/version dependents from different sources are distinct facts; the
-            // source label keeps them tellable apart, matching the single-row phrasing.
+            // abbreviated source keeps them tellable apart, matching the single-row phrasing.
             let source = edge
                 .dependent_source
                 .as_deref()
-                .map(|source| format!(" ({source})"))
+                .map(|source| format!(" ({})", abbreviated_source(source)))
                 .unwrap_or_default();
             format!("{} {}{source}", edge.dependent, edge.dependent_version)
         })
@@ -842,7 +842,7 @@ fn edge_status(it: &UpgradeItem, edge: &UpgradeEdgeInfo) -> MutationStatus {
     let source = edge
         .dependent_source
         .as_deref()
-        .map(|source| format!(" ({source})"))
+        .map(|source| format!(" ({})", abbreviated_source(source)))
         .unwrap_or_default();
     let dependent = format!("{} {}{source}", edge.dependent, edge.dependent_version);
     let subject = format!("{dependent}'s {} edge binding", it.name);
@@ -977,6 +977,10 @@ fn plain_status(it: &UpgradeItem) -> MutationStatus {
             color: Color::Cyan,
         }
     }
+}
+
+fn abbreviated_source(source: &str) -> String {
+    cooldown_core::redact::source_label(source)
 }
 
 fn edge_summary_note(summary: &UpgradeSummary) -> String {
@@ -1408,9 +1412,10 @@ pub fn check_status_of(status: Status, acknowledged: bool) -> Option<CheckStatus
 #[cfg(test)]
 mod tests {
     use super::{
-        RenderOptions, check_cooldown_cell, check_notes_cell, has_distinct_project, members_cell,
-        mutation_status, outdated_status_cell, path_label, render_check, render_explain,
-        render_fix, render_outdated, render_upgrade, stale_project_word,
+        RenderOptions, abbreviated_source, check_cooldown_cell, check_notes_cell,
+        has_distinct_project, members_cell, mutation_status, outdated_status_cell, path_label,
+        render_check, render_explain, render_fix, render_outdated, render_upgrade,
+        stale_project_word,
     };
     use crate::{
         BuildInfo, CheckItem, CheckMeta, CheckStatus, CheckSummary, EffectiveInfo,
@@ -1418,6 +1423,24 @@ mod tests {
         SecurityInfo, SkippedInfo, UpgradeItem, UpgradeMeta, UpgradeSummary, Window,
     };
     use cooldown_core::{Diagnostic, DiagnosticKind, MemberRef, SkipReason, UpdateKind};
+
+    #[test]
+    fn edge_sources_are_short_and_credential_free() {
+        assert_eq!(
+            abbreviated_source("registry+https://github.com/rust-lang/crates.io-index"),
+            "crates.io"
+        );
+        assert_eq!(
+            abbreviated_source(
+                "git+https://token@example.com/private/repo.git?branch=release#abcdef"
+            ),
+            "git:example.com/private/repo"
+        );
+        assert_eq!(
+            abbreviated_source("git+file:///home/user/private/repo#abcdef"),
+            "git:local"
+        );
+    }
 
     #[test]
     fn rebound_status_shows_sanitized_source_detail() {
@@ -1520,7 +1543,9 @@ mod tests {
             edge: Some(crate::UpgradeEdgeInfo {
                 dependent: dependent.to_string(),
                 dependent_version: "0.14.6".to_string(),
-                dependent_source: Some("crates.io".to_string()),
+                dependent_source: Some(
+                    "registry+https://github.com/rust-lang/crates.io-index".to_string(),
+                ),
                 action: cooldown_core::EdgeBindingAction::Restored,
                 detail: None,
             }),

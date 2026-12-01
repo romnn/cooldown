@@ -97,31 +97,22 @@ pub(crate) fn unforced_changes(before: &LockEdgeView, after: &LockEdgeView) -> V
                 .map(|entry| view.dependency_target(dependency, entry))
                 .collect()
         };
-        changes.push(UnforcedChange {
+        let change = UnforcedChange {
             dependent: dependent.clone(),
             dependency: dependency.clone(),
             before: targets(before, before_entries),
             after: targets(after, after_entries),
-        });
+        };
+        // An entry respelled with its source, as Cargo does once another source has the same
+        // version, binds the same block, so only the text changed.
+        if multiset_difference(&change.before, &change.after).is_empty()
+            && multiset_difference(&change.after, &change.before).is_empty()
+        {
+            continue;
+        }
+        changes.push(change);
     }
     changes
-}
-
-/// The detail of a binding that moved from the block `from` to `to`, each spelled by its version
-/// and the label of its source, so no part of a source's URL reaches the report.
-fn transition(from: &LockPackageId, to: &LockPackageId) -> String {
-    let labels =
-        cooldown_core::redact::distinct_source_labels(from.source().into_iter().chain(to.source()));
-    let spell = |target: &LockPackageId| match target.source().and_then(|source| labels.get(source))
-    {
-        Some(label) => format!("{} ({label})", target.version),
-        None => target.version.clone(),
-    };
-    format!(
-        "the binding target changed: \"{}\" → \"{}\"",
-        spell(from),
-        spell(to)
-    )
 }
 
 /// Bindings that moved between `before` and `after` for `[[package]]` blocks present in both locks
@@ -167,7 +158,11 @@ pub(crate) fn binding_changes(before: &LockEdgeView, after: &LockEdgeView) -> Ve
             }
             let crates_io_move = from.source() == Some(crate::cargocmd::CRATES_IO_SOURCE)
                 && to.source() == Some(crate::cargocmd::CRATES_IO_SOURCE);
-            let detail = (!crates_io_move).then(|| transition(&from, &to));
+            let detail = (!crates_io_move).then(|| {
+                let from_entry = cooldown_core::redact::url_secrets(&from_entry);
+                let to_entry = cooldown_core::redact::url_secrets(&to_entry);
+                format!("the binding target changed: \"{from_entry}\" → \"{to_entry}\"")
+            });
             changes.push(BindingChange {
                 dependent: block.clone(),
                 dependency: dependency.clone(),
@@ -472,7 +467,7 @@ mod tests {
         );
         let detail = changes[0].detail.as_deref().unwrap_or_default();
         assert!(
-            detail.contains("git:example.com/foo"),
+            detail.contains("git+https://example.com/foo"),
             "the source move must be spelled out: {detail}"
         );
     }
@@ -557,52 +552,8 @@ mod tests {
 
         assert_eq!(changes.len(), 1);
         let detail = changes[0].detail.as_deref().unwrap_or_default();
-        assert_eq!(
-            detail,
-            r#"the binding target changed: "1.0.0 (crates.io)" → "2.0.0 (git:example.com/foo)""#
-        );
-    }
-
-    /// A source is spelled by its label, built from the parsed source rather than found in the
-    /// entry's text, so a private index on a bracketed IPv6 host keeps its path, and the
-    /// credential in it, out of the detail.
-    #[test]
-    fn a_source_move_detail_spells_no_part_of_an_index_path() {
-        let index = "sparse+https://[fd00::1]/TOKEN/index/";
-        let before_text = indoc::formatdoc! {r#"
-            version = 4
-
-            [[package]]
-            name = "app"
-            version = "0.1.0"
-            dependencies = [
-             "foo 1.0.0 (registry+https://github.com/rust-lang/crates.io-index)",
-            ]
-
-            [[package]]
-            name = "foo"
-            version = "1.0.0"
-            source = "registry+https://github.com/rust-lang/crates.io-index"
-
-            [[package]]
-            name = "foo"
-            version = "1.0.0"
-            source = "{index}"
-        "#};
-        let after_text = before_text.replace(
-            "foo 1.0.0 (registry+https://github.com/rust-lang/crates.io-index)",
-            &format!("foo 1.0.0 ({index})"),
-        );
-
-        let changes = binding_changes(&view(&before_text), &view(&after_text));
-
-        let [change] = changes.as_slice() else {
-            panic!("one rebind: {changes:?}");
-        };
-        assert_eq!(
-            change.detail.as_deref(),
-            Some(r#"the binding target changed: "1.0.0 (crates.io)" → "1.0.0 (sparse:[fd00::1])""#)
-        );
+        assert!(detail.contains("registry+https://github.com/rust-lang/crates.io-index"));
+        assert!(detail.contains("git+https://example.com/foo#REDACTED"));
     }
 
     #[test]
@@ -638,8 +589,7 @@ mod tests {
             .and_then(|change| change.detail.as_deref())
             .unwrap_or_default();
 
-        // Two commits of one repository share a label, so each carries its own digest.
-        assert!(detail.contains("git:example.com/foo~"), "{detail}");
+        assert!(detail.contains("git+https://example.com/foo"));
         assert!(!detail.contains("old-token"));
         assert!(!detail.contains("new-token"));
         assert!(!detail.contains("aaaaaa"));

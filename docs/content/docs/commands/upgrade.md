@@ -311,16 +311,13 @@ Every corrected, withheld, unaddressable, or surviving rebind is reported as its
 (`restored`, `canonicalized`, `held`, `unaddressable`, or `rebound`) naming the dependent whose
 edge moved. A `restored` row shows the binding the lock kept in both From and To, and its reason
 names the binding the re-resolve had chosen (`kept 0.11.0 for prost-derive 0.14.6 (crates.io); the
-re-resolve had rebound it to 0.14.0`); in JSON its `from` stays that transient binding. A row names
-each source by its label, such as `crates.io` or `git:example.com/repo`, never the full URL, whose
-path can carry a private registry's credential; two sources that share a label, such as two indexes
-on one host, each add a short digest, as in `registry:packages.example.com~1a2b3c4d`. Observation excludes a dependent whose own lock identity changed, an unpaired entry
+re-resolve had rebound it to 0.14.0`); in JSON its `from` stays that transient binding. Observation excludes a dependent whose own lock identity changed, an unpaired entry
 that appeared or vanished, renamed entries of one dependent whose moves could pair in more than one
 way, and an endpoint that did not coexist in both snapshots; those are package-set changes rather
 than attributable binding-only moves. Under `preserve` or `canonicalize`, renamed entries that moved
 among versions the lock keeps in a way that pairs more than one way still get no row, since no row
-could say which entry moved where; a warning says the policy cannot verify them, and the run is
-incomplete under `--strict`. The report is audited from the
+could say which entry moved where; when the run's last audit finds such entries, a warning says the
+policy cannot verify them, and the run is incomplete under `--strict`. The report is audited from the
 run-start and final locks, so a temporary held attempt
 that a later batch resolves does not fail `--strict`, and a correction later overwritten does not
 remain `applied`. Across passes and reruns, each later pass that starts from the lock the

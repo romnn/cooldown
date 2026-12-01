@@ -334,18 +334,13 @@ fn residual_outcomes(
         .collect()
 }
 
-/// Whether a corrective `policy` cannot verify every binding from `before` to `after`: a
+/// Whether a corrective policy cannot verify every binding from `before` to `after`: a
 /// dependent's entries of one crate moved among blocks both locks keep in a way the lock cannot
 /// pair, so no row may say which entry moved where.
-pub(crate) fn has_unverifiable_change(
-    policy: EdgePolicy,
-    before: &LockEdgeView,
-    after: &LockEdgeView,
-) -> bool {
-    policy != EdgePolicy::None
-        && unforced_changes(before, after)
-            .iter()
-            .any(|change| change.coexists(before, after))
+pub(crate) fn has_unverifiable_change(before: &LockEdgeView, after: &LockEdgeView) -> bool {
+    unforced_changes(before, after)
+        .iter()
+        .any(|change| change.coexists(before, after))
 }
 
 fn corrective_limitation(
@@ -725,8 +720,6 @@ mod tests {
             )
         };
 
-        let unverifiable = |policy| has_unverifiable_change(policy, &view(&before), &view(&after));
-
         for policy in [
             EdgePolicy::Preserve,
             EdgePolicy::Canonicalize,
@@ -734,9 +727,57 @@ mod tests {
         ] {
             assert!(outcomes(policy).is_empty(), "{policy:?}");
         }
-        assert!(unverifiable(EdgePolicy::Preserve));
-        assert!(unverifiable(EdgePolicy::Canonicalize));
-        assert!(!unverifiable(EdgePolicy::None));
+        assert!(has_unverifiable_change(&view(&before), &view(&after)));
+    }
+
+    /// `app` binds crates.io `foo 1.0.0` and `foo 2.0.0`; once another package brings an
+    /// alternate-source `foo 1.0.0`, Cargo qualifies `app`'s first entry with its source. The
+    /// entry text changed, but both targets stayed, so nothing moved that the policy must verify.
+    #[test]
+    fn a_source_qualified_respelling_is_no_unverifiable_change() {
+        let lock = |entry: &str, other: &str| {
+            indoc::formatdoc! {r#"
+                version = 4
+
+                [[package]]
+                name = "app"
+                version = "0.1.0"
+                dependencies = [
+                 "{entry}",
+                 "foo 2.0.0",
+                ]
+                {other}
+                [[package]]
+                name = "foo"
+                version = "1.0.0"
+                source = "registry+https://github.com/rust-lang/crates.io-index"
+
+                [[package]]
+                name = "foo"
+                version = "2.0.0"
+                source = "registry+https://github.com/rust-lang/crates.io-index"
+            "#}
+        };
+        let other = indoc! {r#"
+            [[package]]
+            name = "other"
+            version = "0.1.0"
+            dependencies = [
+             "foo 1.0.0 (registry+https://alt.example/index)",
+            ]
+
+            [[package]]
+            name = "foo"
+            version = "1.0.0"
+            source = "registry+https://alt.example/index"
+        "#};
+        let before = lock("foo 1.0.0", "");
+        let after = lock(
+            "foo 1.0.0 (registry+https://github.com/rust-lang/crates.io-index)",
+            other,
+        );
+
+        assert!(!has_unverifiable_change(&view(&before), &view(&after)));
     }
 
     #[test]

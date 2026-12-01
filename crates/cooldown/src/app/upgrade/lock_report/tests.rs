@@ -140,6 +140,7 @@ fn a_later_step_continues_the_trail_and_its_audit_replaces_the_earlier_one() -> 
                 from: Some(first.as_bytes().to_vec()),
                 to: Some(last.as_bytes().to_vec()),
                 rebinds,
+                incomplete: false,
             }),
             ..ProjectLock::of_trail(&pctx, LOCK, trail, Some(&root.path))
         })

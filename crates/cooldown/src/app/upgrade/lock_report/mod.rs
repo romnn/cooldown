@@ -38,7 +38,7 @@ use cooldown_core::{
     PackageId, ProjectMutationFile, ToolId, ToolRead, ToolWrite, UpdateKind, Version,
 };
 use std::collections::hash_map::Entry;
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 
 /// The contents of a lock, `None` for an absent one.
 type LockBytes = Option<Vec<u8>>;
@@ -270,7 +270,8 @@ impl LockTrail {
 }
 
 /// The last edge audit of a lock: the rebinds an edge normalization reported between the lock
-/// it measured from and the lock it left.
+/// it measured from and the lock it left, and whether its corrective policy could not verify a
+/// binding change no rebind reports.
 #[derive(Debug, Clone, PartialEq)]
 pub(super) struct EdgeAudit {
     /// The lock the audit measured from.
@@ -278,6 +279,7 @@ pub(super) struct EdgeAudit {
     /// The lock the normalization left.
     pub(super) to: LockBytes,
     pub(super) rebinds: Vec<EdgeRebind>,
+    pub(super) incomplete: bool,
 }
 
 /// The applied rows of the planned changes one committed batch of a writer that cannot pair its
@@ -492,13 +494,15 @@ impl ProjectLock {
         }
     }
 
-    /// Records the edge audit `rebinds` of a normalization that measured from the lock `from` and
-    /// left the lock as `left` holds it, replacing any earlier audit.
+    /// Records the edge audit `rebinds`, `incomplete` where its corrective policy could not verify
+    /// a binding change, of a normalization that measured from the lock `from` and left the lock
+    /// as `left` holds it, replacing any earlier audit.
     pub(super) fn audit_edges(
         &mut self,
         from: LockBytes,
         left: &[ProjectMutationFile],
         rebinds: Vec<EdgeRebind>,
+        incomplete: bool,
     ) {
         self.edges = Some(EdgeAudit {
             from,
@@ -506,6 +510,7 @@ impl ProjectLock {
                 .and_then(ProjectMutationFile::contents)
                 .map(<[u8]>::to_vec),
             rebinds,
+            incomplete,
         });
     }
 
@@ -754,6 +759,15 @@ fn report_paired(
     if let Some(audit) = audit {
         if let Some(rows) = edge_rows(audit, trail, report, reader) {
             acc.items.extend(rows);
+            if audit.incomplete {
+                acc.strict_incomplete = true;
+                warnings.push(Diagnostic::new(
+                    DiagnosticKind::LockConflict,
+                    format!(
+                        "the edge policy could not verify every binding change in {lock}, so no edge row reports those it could not"
+                    ),
+                ));
+            }
         } else {
             acc.strict_incomplete |= matches!(
                 pctx.edge_policy,
@@ -830,17 +844,10 @@ fn edge_rows(
 ) -> Option<Vec<UpgradeItem>> {
     let (first, last) = trail.lock_ends(report.lock)?;
     (*first == audit.from && *last == audit.to).then(|| {
-        // Each field spells its sources apart from the other's, which may name one registry in
-        // another form, such as `crates.io` beside its index URL.
-        let labels = |field: fn(&EdgeRebind) -> Option<&str>| {
-            cooldown_core::redact::distinct_source_labels(audit.rebinds.iter().filter_map(field))
-        };
-        let registries = labels(|rebind| rebind.dependency.registry.as_deref());
-        let dependents = labels(|rebind| rebind.dependent_source.as_deref());
         audit
             .rebinds
             .iter()
-            .map(|rebind| edge_item(rebind, &registries, &dependents, report.pctx, reader))
+            .map(|rebind| edge_item(rebind, report.pctx, reader))
             .collect()
     })
 }
@@ -849,23 +856,7 @@ fn edge_rows(
 /// dependency whose binding moved, From/To carry the binding versions, and the `edge` block names
 /// the dependent and the policy outcome.
 /// Version summary counts exclude edge rows explicitly.
-///
-/// The row spells its registry and its dependent's source by their entries in `registries` and
-/// `dependents`: a URL's path, which the full identity the audit keeps carries, can hold a private
-/// registry's credential.
-fn edge_item(
-    rebind: &EdgeRebind,
-    registries: &BTreeMap<&str, String>,
-    dependents: &BTreeMap<&str, String>,
-    pctx: &ProjectCtx,
-    reader: &dyn ToolRead,
-) -> UpgradeItem {
-    let label = |labels: &BTreeMap<&str, String>, source: &Option<String>| {
-        source
-            .as_deref()
-            .and_then(|source| labels.get(source))
-            .cloned()
-    };
+fn edge_item(rebind: &EdgeRebind, pctx: &ProjectCtx, reader: &dyn ToolRead) -> UpgradeItem {
     UpgradeItem {
         name: rebind.dependency.name.clone(),
         tool: pctx.tool.as_str().to_string(),
@@ -873,7 +864,11 @@ fn edge_item(
         direct: false,
         downgrade: false,
         members: Vec::new(),
-        registry: label(registries, &rebind.dependency.registry),
+        registry: rebind
+            .dependency
+            .registry
+            .as_deref()
+            .map(cooldown_core::redact::url_secrets),
         from: rebind.from.to_string(),
         to: rebind.to.to_string(),
         // Informational: the kind of the binding jump, when classifiable.
@@ -886,9 +881,15 @@ fn edge_item(
         edge: Some(UpgradeEdgeInfo {
             dependent: rebind.dependent.clone(),
             dependent_version: rebind.dependent_version.to_string(),
-            dependent_source: label(dependents, &rebind.dependent_source),
+            dependent_source: rebind
+                .dependent_source
+                .as_deref()
+                .map(cooldown_core::redact::url_secrets),
             action: rebind.action,
-            detail: rebind.detail.clone(),
+            detail: rebind
+                .detail
+                .as_deref()
+                .map(cooldown_core::redact::url_secrets),
         }),
         security: None,
     }

@@ -991,7 +991,6 @@ impl<'a, 'b> ProjectUpgradeExecutor<'a, 'b> {
         self.retain_lock(&owned);
         match normalized {
             Ok(report) => {
-                self.acc.strict_incomplete |= report.incomplete;
                 for warning in report.warnings {
                     self.acc.warnings.push(
                         warning
@@ -1009,7 +1008,7 @@ impl<'a, 'b> ProjectUpgradeExecutor<'a, 'b> {
                     }
                 }
                 if let Some(lock) = &mut self.lock {
-                    lock.audit_edges(Some(before), owned.files(), rebinds);
+                    lock.audit_edges(Some(before), owned.files(), rebinds, report.incomplete);
                 }
                 ControlFlow::Continue(())
             }

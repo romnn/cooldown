@@ -477,19 +477,27 @@ impl ToolWrite for StalingFake {
         Ok(Some(snapshot))
     }
 
-    /// Puts back the lock the normalization measures from, as `preserve` restores bindings.
+    /// A `restores-edges` marker puts back the lock the normalization measures from, as
+    /// `preserve` restores bindings; an `incomplete-once` marker makes the first audit find a
+    /// binding change its policy cannot verify.
     async fn normalize_lock_edges(
         &self,
-        _mutation: &cooldown_core::PreparedMutation,
+        mutation: &cooldown_core::PreparedMutation,
         owned: &mut ProjectMutationState,
         _policy: cooldown_core::EdgePolicy,
         before: Option<&[u8]>,
         _committed: &[cooldown_core::EdgeRebind],
     ) -> cooldown_core::Result<cooldown_core::EdgeNormalizationReport> {
-        if let Some(before) = before {
+        let (project, _, _) = mutation.parts_for(self)?;
+        if let Some(before) = before
+            && project.root.join("restores-edges").exists()
+        {
             owned.write_owned(Utf8Path::new(LOCK), before)?;
         }
-        Ok(cooldown_core::EdgeNormalizationReport::default())
+        Ok(cooldown_core::EdgeNormalizationReport {
+            incomplete: std::fs::remove_file(project.root.join("incomplete-once")).is_ok(),
+            ..cooldown_core::EdgeNormalizationReport::default()
+        })
     }
 
     fn compare_lock(
@@ -706,8 +714,9 @@ fn refreshed_fuzz_repo(script: LockScript) -> eyre::Result<Repo> {
 async fn an_edit_after_the_snapshot_survives_the_edge_policy() -> eyre::Result<()> {
     let repo = refreshed_fuzz_repo(LockScript::default())?;
     let fuzz = repo.root.join("zz-fuzz");
-    std::fs::write(fuzz.join("edges"), "")?;
-    std::fs::write(fuzz.join("edit-after-snapshot"), "")?;
+    for marker in ["edges", "restores-edges", "edit-after-snapshot"] {
+        std::fs::write(fuzz.join(marker), "")?;
+    }
 
     let out = repo
         .ws
@@ -735,6 +744,50 @@ async fn an_edit_after_the_snapshot_survives_the_edge_policy() -> eyre::Result<(
         .collect();
     assert_eq!(skipped, [Some("zz-fuzz")], "{:?}", out.warnings);
     assert_eq!(out.exit, Exit::Policy);
+    Ok(())
+}
+
+/// The refresh gate's audit cannot verify a binding change, but the upgrade's audit after it
+/// can: only the run's last audit decides, so no warning remains and `--strict` passes.
+#[tokio::test]
+async fn a_later_complete_edge_audit_replaces_an_incomplete_one() -> eyre::Result<()> {
+    let repo = refreshed_fuzz_repo(LockScript {
+        refresh: &[Pin {
+            name: "added",
+            version: "2.1.0",
+        }],
+        ..LockScript::default()
+    })?;
+    let fuzz = repo.root.join("zz-fuzz");
+    std::fs::write(fuzz.join("edges"), "")?;
+    std::fs::write(fuzz.join("incomplete-once"), "")?;
+
+    let out = repo
+        .ws
+        .upgrade(&RunOpts {
+            strict: true,
+            ..RunOpts::default()
+        })
+        .await;
+
+    assert!(out.errors.is_empty(), "{:?}", out.errors);
+    assert!(
+        !fuzz.join("incomplete-once").exists(),
+        "an audit was incomplete"
+    );
+    // The gate matured the addition, then the upgrade moved it on: two audits of the lock.
+    assert_eq!(
+        lock_of(&fuzz)?.get("added").map(String::as_str),
+        Some("2.2.0")
+    );
+    assert!(
+        out.warnings.iter().all(|warning| !warning
+            .message
+            .starts_with("the edge policy could not verify")),
+        "{:?}",
+        out.warnings
+    );
+    assert_eq!(out.exit, Exit::Ok);
     Ok(())
 }
 

@@ -987,19 +987,10 @@ impl ToolWrite for FakeEco {
         }
         // An `unverifiable-edges` marker makes the audit incomplete, as a corrective policy that
         // cannot verify a binding no row reports does.
-        let incomplete = project.root.join("unverifiable-edges").exists();
         Ok(cooldown_core::EdgeNormalizationReport {
             rebinds,
-            warnings: incomplete
-                .then(|| {
-                    Diagnostic::new(
-                        DiagnosticKind::LockConflict,
-                        "the audit could not verify a binding",
-                    )
-                })
-                .into_iter()
-                .collect(),
-            incomplete,
+            warnings: Vec::new(),
+            incomplete: project.root.join("unverifiable-edges").exists(),
         })
     }
 }
@@ -3036,7 +3027,10 @@ fn assert_source_distinct_restorations(items: &[cooldown::app::UpgradeItem]) {
         .collect();
     assert_eq!(
         dependent_sources,
-        std::collections::BTreeSet::from([Some("crates.io"), Some("git:example.com/diesel"),])
+        std::collections::BTreeSet::from([
+            Some("registry+https://github.com/rust-lang/crates.io-index"),
+            Some("git+https://example.com/diesel#REDACTED"),
+        ])
     );
     for restored in restored {
         assert!(
@@ -3146,55 +3140,52 @@ async fn upgrade_surfaces_adapter_edge_rebinds_as_rows_beside_the_version_counts
     assert!(a_position < uuid_position);
 }
 
-/// An edge row spells each source by its label, since a URL's path can carry a private
-/// registry's credential; two dependents from two indexes on one host share a label, so each
-/// gets its own digest, and their otherwise equal rows stay apart.
 #[tokio::test]
-async fn edge_report_labels_sources_at_the_app_boundary() -> eyre::Result<()> {
+async fn edge_report_redacts_source_secrets_at_the_app_boundary() -> eyre::Result<()> {
     let TmpRoot { guard: _g, root } = tmp_root();
-    let rebind = |team: &str| {
-        let mut rebind = diesel_rebind(
-            Some(format!(
-                "registry+https://packages.example.com/{team}/TOKEN/index"
-            )),
-            EdgeBindingAction::Rebound,
-        );
-        rebind.dependency.registry =
-            Some("sparse+https://packages.example.com/bearer-secret/index/".into());
-        rebind
-    };
-    let fake = edge_reporting_fake(root, vec![rebind("team-a"), rebind("team-b")]);
-
-    let out = workspace(fake, Baseline::default()).upgrade(&opts()).await;
-
-    let rows: Vec<String> = out
+    let mut rebind = diesel_rebind(
+        Some(
+            "git+https://token@example.com/diesel?branch=next&access_token=hidden#abcdef"
+                .to_string(),
+        ),
+        EdgeBindingAction::Rebound,
+    );
+    rebind.dependency.registry =
+        Some("git+https://user:secret@example.com/uuid?signature=signed#abcdef".into());
+    rebind.detail = Some(
+        "the binding moved to git+https://another-secret@example.com/uuid?token=hidden#abcdef"
+            .to_string(),
+    );
+    let out = workspace(edge_reporting_fake(root, vec![rebind]), Baseline::default())
+        .upgrade(&opts())
+        .await;
+    let row = out
         .items
         .iter()
-        .filter(|item| item.name == "uuid")
-        .map(serde_json::to_string)
-        .collect::<Result<_, _>>()?;
-    let [team_a, team_b] = rows.as_slice() else {
-        eyre::bail!("two edge rows expected: {rows:?}");
-    };
-    assert_ne!(team_a, team_b);
-    for row in [team_a, team_b] {
-        assert!(
-            row.contains(r#""registry":"sparse:packages.example.com""#),
-            "{row}"
-        );
-        assert!(
-            row.contains(r#""dependentSource":"registry:packages.example.com~"#),
-            "{row}"
-        );
-        for secret in ["team-", "TOKEN", "bearer-secret", "/index"] {
-            assert!(!row.contains(secret), "{secret} leaked into {row}");
-        }
-    }
+        .find(|item| item.name == "uuid")
+        .ok_or_else(|| eyre::eyre!("missing edge report row"))?;
+    let edge = row
+        .edge
+        .as_ref()
+        .ok_or_else(|| eyre::eyre!("missing edge report detail"))?;
+
+    assert_eq!(
+        edge.dependent_source.as_deref(),
+        Some("git+https://example.com/diesel?branch=next&access_token=REDACTED#REDACTED")
+    );
+    assert_eq!(
+        row.registry.as_deref(),
+        Some("git+https://example.com/uuid?signature=REDACTED#REDACTED")
+    );
+    assert_eq!(
+        edge.detail.as_deref(),
+        Some("the binding moved to git+https://example.com/uuid?token=REDACTED#REDACTED")
+    );
     Ok(())
 }
 
-/// An audit whose corrective policy could not verify a binding no row reports leaves the run
-/// incomplete under `--strict`, with the audit's warning and no edge row.
+/// The run's last audit, whose corrective policy could not verify a binding no row reports,
+/// leaves the run incomplete under `--strict`, with one warning and no edge row.
 #[tokio::test]
 async fn an_unverifiable_edge_audit_fails_strict_without_a_row() {
     let TmpRoot { guard: _g, root } = tmp_root();
@@ -3213,13 +3204,16 @@ async fn an_unverifiable_edge_audit_fails_strict_without_a_row() {
         "{:?}",
         out.items
     );
-    assert!(
-        out.warnings
-            .iter()
-            .any(|warning| warning.message == "the audit could not verify a binding"),
-        "{:?}",
-        out.warnings
-    );
+    let unverified = out
+        .warnings
+        .iter()
+        .filter(|warning| {
+            warning
+                .message
+                .starts_with("the edge policy could not verify")
+        })
+        .count();
+    assert_eq!(unverified, 1, "{:?}", out.warnings);
     assert_eq!(out.exit, Exit::Policy);
 }
 
