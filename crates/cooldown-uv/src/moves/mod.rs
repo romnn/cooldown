@@ -14,8 +14,12 @@
 //! uv 0.11.25 and later also record an entry's marker relative to where its holder's base,
 //! extra or group can be installed, which the lock does not say.
 //! `uv lock` requests every member with all its extras and groups, so a member's entries hold
-//! everywhere; a package's base entries continue only where a chain of entries without a marker
-//! reaches the package from a member in both images, and its extra and group entries never do.
+//! everywhere; a package's base entries continue only where a chain of runtime entries without a
+//! marker reaches the package from a member's own runtime entries in both images, and its extra
+//! and group entries never do.
+//! Under declared `conflicts`, uv also drops a conflict predicate that every path into the
+//! entry's holder implies, and the paths into a member's extra can differ between images, so
+//! there a member's extra and group entries prove no move either.
 //!
 //! The comparison fails closed: it is unpaired whenever a locked package appeared or
 //! disappeared, by its version, source or archive, without being an end of a move.
@@ -145,8 +149,10 @@ struct Bound<'lock> {
 /// The requirements of one uv lock and the packages it records.
 struct Image<'lock> {
     requirements: BTreeMap<Requirement<'lock>, Bound<'lock>>,
-    /// The packages a chain of entries without a marker reaches from a workspace member.
+    /// The packages a chain of runtime entries without a marker reaches from a workspace member.
     unconditional: BTreeSet<Sourced<'lock>>,
+    /// Whether the lock declares `conflicts`.
+    conflicts: bool,
     /// Every package the lock records.
     inventory: BTreeSet<Sourced<'lock>>,
 }
@@ -208,7 +214,9 @@ impl<'lock> Image<'lock> {
         }
 
         // A member is installed wherever the resolution applies, and so is every package such a
-        // package requires through an entry without a marker.
+        // package requires through a runtime entry without a marker. An extra or group is
+        // installed only where something requests it, and under declared conflicts a path
+        // through one can drop the marker of every entry below it.
         let mut unconditional = BTreeSet::new();
         let mut reached: Vec<&Package> = lock
             .packages
@@ -216,10 +224,8 @@ impl<'lock> Image<'lock> {
             .filter(|package| member_path(lock, package).is_some())
             .collect();
         while let Some(package) = reached.pop() {
-            let member = member_path(lock, package).is_some();
             for (section, dep) in sections(package) {
-                // A package's extra or group is installed only where something requests it.
-                if dep.marker.is_some() || !(member || section == Section::Runtime) {
+                if dep.marker.is_some() || section != Section::Runtime {
                     continue;
                 }
                 if let Some(target) = resolve(&by_name, dep)
@@ -233,6 +239,7 @@ impl<'lock> Image<'lock> {
         Ok(Image {
             requirements,
             unconditional,
+            conflicts: lock.declares_conflicts,
             inventory: lock.packages.iter().map(Sourced::of).collect(),
         })
     }
@@ -240,7 +247,8 @@ impl<'lock> Image<'lock> {
     /// Whether uv recorded the marker of `requirement` relative to the whole resolution.
     fn standalone(&self, requirement: &Requirement<'_>) -> bool {
         match (&requirement.holder, requirement.section) {
-            (Holder::Member(_), _) => true,
+            (Holder::Member(_), Section::Runtime) => true,
+            (Holder::Member(_), Section::Extra(_) | Section::Group(_)) => !self.conflicts,
             (Holder::Package { package, .. }, Section::Runtime) => {
                 self.unconditional.contains(package)
             }

@@ -809,3 +809,63 @@ fn an_entry_of_a_packages_extra_proves_no_move() -> eyre::Result<()> {
     assert!(comparison.unpaired);
     Ok(())
 }
+
+/// The member's `cpu` and `gpu` extras conflict, and the only path to `h` moves from `cpu` to
+/// `gpu`. uv leaves out a conflict marker that every path to an entry implies, so `h`'s entry of
+/// `x` carries none in either lock although it binds `x==1` for `cpu` and `x==2` for `gpu`: a
+/// path through a member's extra makes no package unconditional. The paths into a member's extra
+/// can differ in the same way, so `gpu`'s own entry of `y` proves no move either: no row, and the
+/// changes are unpaired.
+#[test]
+fn a_path_through_a_conflicting_extra_proves_no_move() -> eyre::Result<()> {
+    let lock = |cpu: &str, gpu: &str, x: &str, y: &str| {
+        formatdoc! {r#"
+            version = 1
+            revision = 3
+            requires-python = ">=3.10"
+            conflicts = [[
+                {{ package = "app", extra = "cpu" }},
+                {{ package = "app", extra = "gpu" }},
+            ]]
+
+            [manifest]
+            members = ["app"]
+
+            [[package]]
+            name = "app"
+            version = "0.1.0"
+            source = {{ editable = "." }}
+
+            [package.optional-dependencies]
+            cpu = [{cpu}]
+            gpu = [{gpu}]
+
+            [[package]]
+            name = "h"
+            version = "1.0"
+            source = {{ registry = "https://pypi.org/simple" }}
+            dependencies = [{{ name = "x" }}]
+
+            [[package]]
+            name = "x"
+            version = "{x}"
+            source = {{ registry = "https://pypi.org/simple" }}
+
+            [[package]]
+            name = "y"
+            version = "{y}"
+            source = {{ registry = "https://pypi.org/simple" }}
+        "#}
+    };
+    let h = r#"{ name = "h" }"#;
+    let y = r#"{ name = "y" }"#;
+
+    let comparison = compare_texts(
+        &lock(h, y, "1.0", "1.0"),
+        &lock("", &format!("{h}, {y}"), "2.0", "2.0"),
+    )?;
+
+    assert_eq!(comparison.moves, []);
+    assert!(comparison.unpaired);
+    Ok(())
+}

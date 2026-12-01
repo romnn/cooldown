@@ -277,6 +277,8 @@ struct UvLockToml {
     #[serde(default, rename = "supported-markers")]
     supported_markers: Vec<String>,
     #[serde(default)]
+    conflicts: Vec<serde::de::IgnoredAny>,
+    #[serde(default)]
     manifest: Manifest,
 }
 
@@ -311,6 +313,8 @@ pub struct UvLock {
     /// The names of the workspace members `[manifest] members` lists; empty for the lock of a
     /// single project, whose root is its only member.
     pub members: Vec<String>,
+    /// Whether the lock declares `conflicts`: extras or groups that cannot be installed together.
+    pub declares_conflicts: bool,
 }
 
 impl UvLock {
@@ -331,6 +335,7 @@ impl UvLock {
                 environments: raw.supported_markers,
             },
             members: raw.manifest.members,
+            declares_conflicts: !raw.conflicts.is_empty(),
         })
     }
 
