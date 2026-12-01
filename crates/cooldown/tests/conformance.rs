@@ -330,6 +330,14 @@ fn apply_versions(
 }
 
 impl FakeEco {
+    /// The copy a `second-copy` marker (`<name> <version>`) adds beside the graph's own copy of
+    /// that name: no apply moves it, and the paired lock keeps it under `<name>#2`.
+    fn second_copy(&self) -> Option<Dependency> {
+        let marker = std::fs::read_to_string(self.root.join("second-copy")).ok()?;
+        let (name, version) = marker.trim().split_once(' ')?;
+        Some(dep(name, version, false))
+    }
+
     /// Whether the root holds a `paired-lock` marker: the fake then keeps its resolved graph in
     /// `fake.lock`, a JSON map from package name to version, and pairs two images of it by name,
     /// as a writer that proves its lock's moves does.
@@ -353,10 +361,17 @@ impl FakeEco {
         {
             graph.extend(apply_versions(vec![fresh.clone()], &state.applied_versions));
         }
-        let versions: BTreeMap<&str, &str> = graph
+        let mut versions: BTreeMap<String, &str> = graph
             .iter()
-            .map(|dep| (dep.package.name.as_str(), dep.current.as_str()))
+            .map(|dep| (dep.package.name.clone(), dep.current.as_str()))
             .collect();
+        let second = self.second_copy();
+        if let Some(second) = &second {
+            versions.insert(
+                format!("{}#2", second.package.name),
+                second.current.as_str(),
+            );
+        }
         let bytes =
             serde_json::to_vec(&versions).map_err(|err| CoreError::System(err.to_string()))?;
         std::fs::write(root.join("fake.lock"), bytes)?;
@@ -477,6 +492,7 @@ impl ToolRead for FakeEco {
                 // floated-up transitive back is visible on the next graph probe.
                 out.extend(apply_versions(vec![ft.clone()], &state.applied_versions));
             }
+            out.extend(self.second_copy());
         }
         Ok(out)
     }
@@ -773,6 +789,23 @@ impl ToolWrite for FakeEco {
             moves,
             unpaired: self.root.join("unpaired-changes").exists(),
         })
+    }
+
+    /// Every copy in the fake's lock comes from the source the advisories describe, a second
+    /// copy of a name under `<name>#2`.
+    fn locks_advisory_release(
+        &self,
+        image: &cooldown_core::FileImages,
+        name: &str,
+        version: &Version,
+    ) -> Option<bool> {
+        let bytes = image.get(Utf8Path::new("fake.lock"))?.as_deref()?;
+        let lock: BTreeMap<String, String> = serde_json::from_slice(bytes).ok()?;
+        Some(
+            lock.iter().any(|(key, locked)| {
+                key.split('#').next() == Some(name) && locked == version.as_str()
+            }),
+        )
     }
 
     async fn mutation_journal(&self, p: &Project, _plan: &Plan) -> Result<ProjectMutationJournal> {
@@ -8478,12 +8511,9 @@ async fn a_collateral_security_fix_keeps_its_provenance() {
     assert!(security.applied, "the security window admits the young pin");
 }
 
-/// A collateral downgrade off an advisory's exact fix version must not commit in silence: the
-/// landing version is old and matured, so the residual gate passes it — the promised rollback
-/// warning is the only signal left.
-#[tokio::test]
-async fn a_collateral_rollback_off_a_fix_warns() {
-    let TmpRoot { guard: _g, root } = tmp_root();
+/// A project whose `a` upgrade rolls the collateral `t` back from `v1.0.2`, the exact fix of
+/// `GHSA-COLL`, to the older matured `v1.0.1`, with its lock paired.
+fn collateral_rollback_off_a_fix(root: Utf8PathBuf) -> FakeEco {
     let mut eco = collateral_fixture(
         root,
         vec![
@@ -8499,22 +8529,41 @@ async fn a_collateral_rollback_off_a_fix_warns() {
     );
     eco.collateral_on_apply = vec![collateral_move("v1.0.2", "v1.0.1", UpdateKind::Patch, true)];
     pair_the_lock(&eco);
+    eco
+}
+
+/// The workspace of `eco`, its advisory feed listing `t` `v1.0.2` as the fix of `GHSA-COLL`.
+fn workspace_beside_the_fix(eco: FakeEco) -> Workspace {
     let feed = Arc::new(StaticAdvisories {
         advisories: vec![("t".to_string(), ghsa_fixed_by("GHSA-COLL", "v1.0.2"))],
         stale: false,
         unreachable: false,
     });
-    let out = workspace_with_layers(
+    workspace_with_layers(
         eco,
         Baseline::default(),
         advisory_layers(Some(AdvisoryMode::Shorten)),
     )
     .with_advisory_source(feed)
-    .upgrade(&RunOpts {
+}
+
+/// The options that upgrade `a` alone.
+fn upgrade_only_a() -> RunOpts {
+    RunOpts {
         package: vec![PatternGlob::new("a").expect("glob")],
         ..opts()
-    })
-    .await;
+    }
+}
+
+/// A collateral downgrade off an advisory's exact fix version must not commit in silence: the
+/// landing version is old and matured, so the residual gate passes it — the promised rollback
+/// warning is the only signal left.
+#[tokio::test]
+async fn a_collateral_rollback_off_a_fix_warns() {
+    let TmpRoot { guard: _g, root } = tmp_root();
+    let out = workspace_beside_the_fix(collateral_rollback_off_a_fix(root))
+        .upgrade(&upgrade_only_a())
+        .await;
 
     assert!(out.errors.is_empty(), "errors: {:?}", out.errors);
     let collateral_row = out
@@ -8528,14 +8577,178 @@ async fn a_collateral_rollback_off_a_fix_warns() {
         collateral_row.security.is_none(),
         "the landing version fixes nothing"
     );
+    // The lock the run leaves locks `t` at `v1.0.1` only, so the fix truly left it: one warning.
+    let rollbacks: Vec<&Diagnostic> = out
+        .warnings
+        .iter()
+        .filter(|warning| warning.kind == DiagnosticKind::AdvisoryRollback)
+        .collect();
+    assert_eq!(rollbacks.len(), 1, "{rollbacks:?}");
     assert!(
-        out.warnings.iter().any(|warning| {
-            warning.kind == DiagnosticKind::AdvisoryRollback
-                && warning.message.contains("GHSA-COLL")
-                && warning.message.contains("rolled t back")
-        }),
-        "the rollback off the fix must warn: {:?}",
+        rollbacks[0].message.contains("GHSA-COLL")
+            && rollbacks[0].message.contains("rolled t back"),
+        "the rollback off the fix must warn: {rollbacks:?}"
+    );
+}
+
+/// The rollback warning says the fix is no longer locked, which only the lock the run leaves can
+/// tell: a later step of the run that locks `t` at the fix again, here the final edge
+/// normalization, leaves nothing to warn of.
+#[tokio::test]
+async fn a_rollback_off_a_fix_a_later_step_locks_again_does_not_warn() {
+    let TmpRoot { guard: _g, root } = tmp_root();
+    std::fs::write(root.join("edge.snapshot"), b"run start").unwrap();
+    std::fs::write(root.join("normalization-moves"), b"t v1.0.2").unwrap();
+    let out = workspace_beside_the_fix(collateral_rollback_off_a_fix(root))
+        .upgrade(&upgrade_only_a())
+        .await;
+
+    assert!(out.errors.is_empty(), "errors: {:?}", out.errors);
+    // The batch did roll `t` back, but the run's net change to the lock is `a` alone.
+    let moved: Vec<&str> = out
+        .items
+        .iter()
+        .filter(|item| item.applied && item.edge.is_none())
+        .map(|item| item.name.as_str())
+        .collect();
+    assert_eq!(moved, ["a"]);
+    assert!(
+        !out.warnings
+            .iter()
+            .any(|warning| warning.kind == DiagnosticKind::AdvisoryRollback),
+        "the fix is locked again: {:?}",
         out.warnings
+    );
+}
+
+/// The advisory rollback warnings of `diagnostics`.
+fn rollback_warnings(diagnostics: &[Diagnostic]) -> Vec<&Diagnostic> {
+    diagnostics
+        .iter()
+        .filter(|warning| warning.kind == DiagnosticKind::AdvisoryRollback)
+        .collect()
+}
+
+/// A copy of `t` that no apply moves still binds the fix, so the batch's move of the other copy
+/// leaves the fix locked and nothing to warn of.
+#[tokio::test]
+async fn a_rollback_off_a_fix_another_copy_still_binds_does_not_warn() {
+    let TmpRoot { guard: _g, root } = tmp_root();
+    std::fs::write(root.join("second-copy"), b"t v1.0.2").unwrap();
+    let out = workspace_beside_the_fix(collateral_rollback_off_a_fix(root))
+        .upgrade(&upgrade_only_a())
+        .await;
+
+    assert!(out.errors.is_empty(), "errors: {:?}", out.errors);
+    assert!(
+        out.items
+            .iter()
+            .any(|item| item.name == "t" && item.applied && item.to == "v1.0.1"),
+        "the batch rolled one copy back: {:?}",
+        out.items
+    );
+    assert_eq!(rollback_warnings(&out.warnings), Vec::<&Diagnostic>::new());
+}
+
+/// The batch records its move off the fix even while another copy still binds it, so a later
+/// step that drops that last copy, here the final edge normalization, leaves the fix gone and
+/// the run warns of it.
+#[tokio::test]
+async fn a_rollback_off_a_fix_whose_last_copy_a_later_step_drops_warns() {
+    let TmpRoot { guard: _g, root } = tmp_root();
+    std::fs::write(root.join("second-copy"), b"t v1.0.2").unwrap();
+    std::fs::write(root.join("edge.snapshot"), b"run start").unwrap();
+    std::fs::write(root.join("normalization-moves"), b"t#2 v1.0.1").unwrap();
+    let out = workspace_beside_the_fix(collateral_rollback_off_a_fix(root))
+        .upgrade(&upgrade_only_a())
+        .await;
+
+    assert!(out.errors.is_empty(), "errors: {:?}", out.errors);
+    let rollbacks = rollback_warnings(&out.warnings);
+    assert_eq!(rollbacks.len(), 1, "{rollbacks:?}");
+    assert!(
+        rollbacks[0].message.contains("rolled t back from v1.0.2")
+            && rollbacks[0].message.contains("the fix is no longer locked"),
+        "{rollbacks:?}"
+    );
+}
+
+/// A lock whose last image cannot be read for the fix, here one rewritten by the build after
+/// cooldown last checked it, keeps the verified rollback but does not claim the fix is gone.
+#[tokio::test]
+async fn a_rollback_off_a_fix_the_last_lock_cannot_confirm_is_qualified() {
+    let TmpRoot { guard: _g, root } = tmp_root();
+    let eco = collateral_rollback_off_a_fix(root.clone());
+    // The build puts the lock the run started from back.
+    std::fs::copy(root.join("fake.lock"), root.join("build-writes-lock")).unwrap();
+    let out = workspace_beside_the_fix(eco)
+        .upgrade(&RunOpts {
+            build: true,
+            ..upgrade_only_a()
+        })
+        .await;
+
+    let rollbacks = rollback_warnings(&out.warnings);
+    assert_eq!(rollbacks.len(), 1, "{rollbacks:?}");
+    assert!(
+        rollbacks[0].message.contains("rolled t back from v1.0.2")
+            && rollbacks[0]
+                .message
+                .contains("cooldown could not confirm whether the final lock still holds t v1.0.2")
+            && !rollbacks[0].message.contains("no longer locked"),
+        "{rollbacks:?}"
+    );
+}
+
+/// A writer that cannot pair its lock still answers for the lock its run leaves, and a real run
+/// and `outdated`'s preview of it decide the warning alike.
+#[tokio::test]
+async fn an_unpaired_lock_warns_alike_in_runs_and_previews() {
+    for preview in [false, true] {
+        let TmpRoot { guard: _g, root } = tmp_root();
+        let mut eco = collateral_rollback_off_a_fix(root.clone());
+        std::fs::remove_file(root.join("paired-lock")).unwrap();
+        std::fs::write(root.join("unpaired-lock"), b"").unwrap();
+        eco.collateral_on_apply =
+            vec![collateral_move("v1.0.2", "v1.0.1", UpdateKind::Patch, true)];
+        let ws = workspace_beside_the_fix(eco);
+        let warnings = if preview {
+            ws.outdated(&upgrade_only_a()).await.warnings
+        } else {
+            ws.upgrade(&upgrade_only_a()).await.warnings
+        };
+
+        let rollbacks = rollback_warnings(&warnings);
+        assert_eq!(rollbacks.len(), 1, "preview {preview}: {rollbacks:?}");
+        // A preview speaks in the conditional throughout, a real run in the past and present.
+        let expected = if preview {
+            "the resolve would roll t back from v1.0.2 — the fix for GHSA-COLL — to v1.0.1; the fix would no longer be locked (pin or `baseline` it to keep it)"
+        } else {
+            "the resolve rolled t back from v1.0.2 — the fix for GHSA-COLL — to v1.0.1; the fix is no longer locked (pin or `baseline` it to keep it)"
+        };
+        assert_eq!(rollbacks[0].message, expected, "preview {preview}");
+    }
+}
+
+/// `outdated` previews the same rollback `upgrade` lands, and warns of the fix its copy's lock
+/// no longer holds.
+#[tokio::test]
+async fn outdated_warns_of_a_fix_its_preview_rolls_back() {
+    let TmpRoot { guard: _g, root } = tmp_root();
+    let out = workspace_beside_the_fix(collateral_rollback_off_a_fix(root))
+        .outdated(&upgrade_only_a())
+        .await;
+
+    let rollbacks = rollback_warnings(&out.warnings);
+    assert_eq!(rollbacks.len(), 1, "{rollbacks:?}");
+    assert!(
+        rollbacks[0]
+            .message
+            .contains("the resolve would roll t back from v1.0.2")
+            && rollbacks[0]
+                .message
+                .contains("the fix would no longer be locked"),
+        "{rollbacks:?}"
     );
 }
 

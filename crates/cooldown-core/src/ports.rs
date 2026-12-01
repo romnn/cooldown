@@ -1273,6 +1273,26 @@ pub trait ToolWrite: Send + Sync {
         Ok(LockComparison::default())
     }
 
+    /// Whether the lock in `image` still locks the package `name` at `version` from the source
+    /// whose releases this tool's reader gives an advisory identity, under the tool's own version
+    /// equality.
+    ///
+    /// The run asks it of the last image of its lock for each release that fixes an advisory and
+    /// that a committed change moved away from, so a warning that the fix is no longer locked
+    /// rests on the lock the run leaves.
+    /// A release of the same name and version from another source, such as a private index,
+    /// does not count.
+    /// `None` when the writer cannot tell, as for an image it cannot read; the default, for a
+    /// writer that does not read its lock's releases.
+    fn locks_advisory_release(
+        &self,
+        _image: &FileImages,
+        _name: &str,
+        _version: &Version,
+    ) -> Option<bool> {
+        None
+    }
+
     /// Whether [`refresh_lock`](ToolWrite::refresh_lock) can perform a standalone lock refresh.
     ///
     /// The application uses this to avoid taking a project mutation lock and printing refresh

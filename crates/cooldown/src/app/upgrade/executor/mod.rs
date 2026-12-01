@@ -1,4 +1,6 @@
-use super::lock_report::{ProjectLock, TrailBreak, VerifiedBatch, kept_lock};
+use super::lock_report::{
+    AbandonedFix, ProjectLock, TrailBreak, VerifiedBatch, fix_loss_warning, kept_lock,
+};
 use super::{ProjectExecution, UpgradeAccum, UpgradeCtx};
 mod batch;
 mod outcome;
@@ -181,23 +183,26 @@ struct FixWarning {
 struct FixPlan {
     changes: Vec<Change>,
     warnings: Vec<FixWarning>,
-    /// Warnings about planned changes, keyed by the change each one describes.
+    /// The rollbacks that re-enter an advisory, each told as the step of its planned change and
+    /// keyed by that change.
     ///
-    /// Handed to the batch apply, which attaches each note to the outcome only once its
-    /// change's landing is verified (the committed-batch seam) — published at plan time, a
-    /// note would survive a rejected apply or a restored batch and claim a rollback that
-    /// never happened.
+    /// Handed to the batch apply, which records each note only once its change's landing is
+    /// verified (the committed-batch seam) — published at plan time, a note would survive a
+    /// rejected apply or a restored batch and claim a rollback that never happened.
+    /// Even then the note is a fix the change abandoned, warned of from the lock the run leaves
+    /// (see [`AbandonedFix`](super::lock_report::AbandonedFix)).
     /// They never mark the run incomplete: the change each one annotates did apply.
     ///
     /// Keyed by [`ChangeKey`] — source version included — because two coexisting
     /// copies of one package can converge on the same rollback target while only one of them
     /// re-enters the advisory.
-    notes: Vec<(ChangeKey, Diagnostic)>,
+    notes: Vec<(ChangeKey, String)>,
     errors: Vec<Diagnostic>,
 }
 
-/// The warning for a rollback that re-enters an advisory the current pin escapes — a security
-/// bump `fix` is about to undo because the bump is younger than even the security window.
+/// The step of a rollback that re-enters an advisory the current pin escapes — a security bump
+/// `fix` is about to undo because the bump is younger than even the security window — for the
+/// warning that the fix is gone.
 ///
 /// A warning, not a hold: `fix` exists to make `check` pass and the feed is explicitly not a
 /// vulnerability gate, so the verdict is unchanged and the user decides (`baseline` the pin to
@@ -207,13 +212,13 @@ struct FixPlan {
 /// The message matches the run's mood: a dry run *would* roll the pin back, a real run *is*
 /// rolling it back — and even then the caller holds the note until the rollback verifiably
 /// lands (see [`FixPlan`]'s `notes`).
-fn reintroduces_advisory_warning(
+fn reintroduction_step(
     dep: &Dependency,
     releases: &[Release],
     target: &Version,
     advisories: Option<&cooldown_core::AdvisoryContext<'_>>,
     dry_run: bool,
-) -> Option<Diagnostic> {
+) -> Option<String> {
     let advisories = advisories?;
     let release_of = |version: &Version| releases.iter().find(|rel| rel.version == *version);
     let (current, target) = (release_of(&dep.current)?, release_of(target)?);
@@ -231,18 +236,12 @@ fn reintroduces_advisory_warning(
     } else {
         format!("rolling it back to {} re-enters", target.version)
     };
-    Some(
-        Diagnostic::new(
-            DiagnosticKind::AdvisoryRollback,
-            format!(
-                "{}@{} is younger than its cooldown; {rollback} {} — `baseline` the current pin instead to keep the fix",
-                dep.package.name,
-                dep.current,
-                ids.join(", ")
-            ),
-        )
-        .with_package(&dep.package.name),
-    )
+    Some(format!(
+        "{}@{} is younger than its cooldown; {rollback} {}",
+        dep.package.name,
+        dep.current,
+        ids.join(", ")
+    ))
 }
 
 /// Why a too-fresh pin is left in place rather than downgraded, as the deferred warning `fix`
@@ -499,7 +498,10 @@ pub(super) struct ProjectUpgradeExecutor<'a, 'b> {
     excluded_members: Vec<MemberRef>,
     /// The pass's evidence for its writer's lock, if the writer writes one, handed to the run's
     /// accumulator when the pass ends.
-    lock: Option<ProjectLock>,
+    ///
+    /// Boxed because the pass holds the executor by value across its awaits, and the trial
+    /// futures must fit a small thread stack.
+    lock: Option<Box<ProjectLock>>,
     /// The security provenance of planned changes.
     ///
     /// The report's rows are built from [`Change`]s, which carry no policy provenance, so the
@@ -642,7 +644,7 @@ impl<'a, 'b> ProjectUpgradeExecutor<'a, 'b> {
                 // by then and an isolated trial's publication reports its own trail.
                 let root = matches!(ctx.access, ProjectExecution::Source)
                     .then_some(ctx.pctx.project.root.as_path());
-                Some(ProjectLock::new(ctx.pctx, lock, root))
+                Some(Box::new(ProjectLock::new(ctx.pctx, lock, root)))
             }
             LockReporting::NoLock => None,
         };
@@ -769,7 +771,7 @@ impl<'a, 'b> ProjectUpgradeExecutor<'a, 'b> {
             );
             lock.end_preview(&self.ctx.pctx.project.root, paired);
         }
-        self.acc.record_lock(lock);
+        self.acc.record_lock(*lock);
     }
 
     /// Notes the files a step's journal captured for the project's lock.
@@ -951,7 +953,7 @@ impl<'a, 'b> ProjectUpgradeExecutor<'a, 'b> {
         let (before, mut committed) = match self.ctx.edge_baseline.take() {
             None => (snapshot, Vec::new()),
             Some(baseline) => {
-                let Some(baseline) = baseline.continued_by(self.lock.as_ref(), &snapshot) else {
+                let Some(baseline) = baseline.continued_by(self.lock.as_deref(), &snapshot) else {
                     self.acc.strict_incomplete |= matches!(
                         self.ctx.pctx.edge_policy,
                         EdgePolicy::Preserve | EdgePolicy::Canonicalize
@@ -2324,11 +2326,37 @@ impl<'a, 'b> ProjectUpgradeExecutor<'a, 'b> {
         self.lock_refreshed_by_apply |= outcome.lock_refreshed;
         if let BatchOutcome::Committed { state, .. } = &mut outcome
             && let Some(evidence) = state.verified.take()
-            && let Some(lock) = &mut self.lock
         {
-            let BatchEvidence { rows, floors } = *evidence;
-            lock.verified.extend(rows);
-            lock.floors.extend(floors);
+            let BatchEvidence {
+                rows,
+                floors,
+                abandoned_fixes,
+            } = *evidence;
+            match &mut self.lock {
+                Some(lock) => {
+                    lock.verified.extend(rows);
+                    lock.floors.extend(floors);
+                    lock.abandoned_fixes.extend(abandoned_fixes);
+                }
+                // A writer that writes no lock leaves no image to read the fix in, so the graph
+                // the batch left decided it is gone (see `fix_loss_step`).
+                None => {
+                    for fix in abandoned_fixes {
+                        let warning = fix_loss_warning(
+                            &fix.package,
+                            &fix.fixed,
+                            &[&fix.step],
+                            Some(false),
+                            self.ctx.opts.dry_run,
+                        );
+                        self.acc.warnings.extend(warning.map(|warning| {
+                            warning
+                                .with_tool(self.ctx.tool_name())
+                                .with_project(self.project_label.clone())
+                        }));
+                    }
+                }
+            }
         }
         self.committed_edge_rebinds
             .extend(outcome.edge_rebinds.iter().cloned());
@@ -3200,18 +3228,14 @@ impl<'a, 'b> ProjectUpgradeExecutor<'a, 'b> {
                 ChangeKey::of(&change),
                 admitting_cutoff(&fix.current.window, self.ws.now()),
             );
-            if let Some(note) = reintroduces_advisory_warning(
+            if let Some(note) = reintroduction_step(
                 &dep,
                 &releases,
                 &change.to,
                 advisory_ctx.as_ref(),
                 self.ctx.opts.dry_run,
             ) {
-                notes.push((
-                    ChangeKey::of(&change),
-                    note.with_tool(self.ctx.tool_name())
-                        .with_project(self.project_label.clone()),
-                ));
+                notes.push((ChangeKey::of(&change), note));
             }
             planned.push(change);
         }
@@ -3434,7 +3458,7 @@ impl<'a, 'b> ProjectUpgradeExecutor<'a, 'b> {
 
     /// `withheld` are planned candidates the batch leaves out, which the writer only observes
     /// ([`PreparedMutation::withheld`](cooldown_core::PreparedMutation::withheld)).
-    /// `notes` carries the advisory-rollback warnings parked for this batch's changes, keyed by
+    /// `notes` carries the advisory-rollback steps parked for this batch's changes, keyed by
     /// the change each one describes; a note whose change never verifiably lands is dropped
     /// with the batch, so a rejected apply or a restored batch cannot publish a claim about a
     /// mutation that never happened.
@@ -3445,7 +3469,7 @@ impl<'a, 'b> ProjectUpgradeExecutor<'a, 'b> {
         withheld: &[Change],
         state: &TrialState,
         mut rollback: Option<&mut TrialRollback>,
-        notes: HashMap<ChangeKey, Diagnostic>,
+        notes: HashMap<ChangeKey, String>,
         search: TargetSearch,
     ) -> BatchOutcome {
         let mut outcome = BatchOutcome::default();
@@ -3954,6 +3978,7 @@ impl<'a, 'b> ProjectUpgradeExecutor<'a, 'b> {
                 .into_iter()
                 .map(|change| self.change_applied_item(change))
                 .collect(),
+            abandoned_fixes: Vec::new(),
         })
     }
 
@@ -3962,8 +3987,8 @@ impl<'a, 'b> ProjectUpgradeExecutor<'a, 'b> {
         outcome: &mut BatchOutcome,
         changes: &[Change],
         report: VerifiedBatchReport,
-        committed: CommittedBatch,
-        mut notes: HashMap<ChangeKey, Diagnostic>,
+        mut committed: CommittedBatch,
+        mut notes: HashMap<ChangeKey, String>,
     ) {
         let VerifiedBatchReport {
             applied,
@@ -3974,7 +3999,7 @@ impl<'a, 'b> ProjectUpgradeExecutor<'a, 'b> {
             planned_applied: _,
         } = report;
         outcome.lock_refreshed = self.ctx.writer.successful_apply_proves_lock_current();
-        outcome.mark_committed(committed);
+        let mut abandoned_fixes = Vec::new();
         outcome.warnings.extend(
             warnings
                 .into_iter()
@@ -3993,15 +4018,12 @@ impl<'a, 'b> ProjectUpgradeExecutor<'a, 'b> {
             let key = ChangeKey::of(change);
             if applied.contains(&key) {
                 // This is the first point that knows the change verifiably landed, so it is
-                // where a parked advisory-rollback note may finally surface. A planned move
-                // can abandon a fix with no parked note to say so — an upgrade landing where
-                // an OSV range reintroduces the vulnerability — so the gate's pin evidence is
-                // consulted for exactly the changes the notes do not already cover.
-                if let Some(note) = notes.remove(&key) {
-                    outcome.warnings.push(note);
-                } else if let Some(warning) = self.fix_loss_warning(change) {
-                    outcome.warnings.push(warning);
-                }
+                // where a parked advisory-rollback note becomes a fix the change abandoned. A
+                // planned move can abandon a fix with no parked note to say so — an upgrade
+                // landing where an OSV range reintroduces the vulnerability — so the gate's pin
+                // evidence is consulted for exactly the changes the notes do not already cover.
+                let step = notes.remove(&key).or_else(|| self.fix_loss_step(change));
+                abandoned_fixes.extend(step.map(|step| abandoned_fix(change, step)));
                 outcome.items.push(self.change_applied_item(change));
             }
         }
@@ -4022,34 +4044,48 @@ impl<'a, 'b> ProjectUpgradeExecutor<'a, 'b> {
             {
                 item.security = Some(crate::app::workspace::security_info(relevance, &change.to));
             }
-            if let Some(warning) = self.fix_loss_warning(change) {
-                outcome.warnings.push(warning);
-            }
+            abandoned_fixes.extend(
+                self.fix_loss_step(change)
+                    .map(|step| abandoned_fix(change, step)),
+            );
             outcome.items.push(item);
         }
         outcome.edge_rebinds.extend(edge_rebinds);
+        if !abandoned_fixes.is_empty() {
+            committed
+                .verified
+                .get_or_insert_default()
+                .abandoned_fixes
+                .extend(abandoned_fixes);
+        }
+        outcome.mark_committed(committed);
     }
 
-    /// The warning for a committed version change that abandons an advisory's exact fix: the
+    /// The step of a committed version change that abandons an advisory's exact fix: the
     /// departed version was a listed fix, the landed one is not — and the change would
     /// otherwise read as routine, because the landing version passes the residual gate on
     /// ordinary age. Runs for planned and collateral rows alike; a landing version that is
     /// itself a listed fix for the same advisory (a patched older series) never warns.
     ///
+    /// Whether the fix is still locked is not the step's to say: the batch records it as an
+    /// [`AbandonedFix`], and the run's end asks the lock it leaves.
+    ///
     /// Decidable from the gate's pin evidence alone, with direction setting the burden of
     /// proof. A *downgrade* off a fix boundary warns on exact fix membership by itself —
     /// whether the landing version is affected would need the full release list, so the
-    /// message claims exactly what is provable: the listed fix is no longer locked. A
-    /// *forward* move past a fix boundary ordinarily lands on a still-fixed version, so it
-    /// warns only on positive evidence that the landing version is affected *again* — OSV
-    /// ranges may reintroduce a vulnerability (fixed at 1.0.2, affected anew from 3.0.0), and
-    /// the gate's [`pin_affected`](Self::pin_affected) capture proves exactly that.
-    fn fix_loss_warning(&self, change: &Change) -> Option<Diagnostic> {
-        // The fix stays locked while another requirement still binds it, whatever this move did.
-        if self
-            .last_gate_graph
-            .iter()
-            .any(|dep| dep.package == change.package && dep.current == change.from)
+    /// message claims exactly what is provable: the listed fix was left. A *forward* move past
+    /// a fix boundary ordinarily lands on a still-fixed version, so it warns only on positive
+    /// evidence that the landing version is affected *again* — OSV ranges may reintroduce a
+    /// vulnerability (fixed at 1.0.2, affected anew from 3.0.0), and the gate's
+    /// [`pin_affected`](Self::pin_affected) capture proves exactly that.
+    fn fix_loss_step(&self, change: &Change) -> Option<String> {
+        // A writer without a lock leaves no last image to ask, so the graph the batch left
+        // decides: the fix stays while another requirement still binds it.
+        if self.lock.is_none()
+            && self
+                .last_gate_graph
+                .iter()
+                .any(|dep| dep.package == change.package && dep.current == change.from)
         {
             return None;
         }
@@ -4069,9 +4105,11 @@ impl<'a, 'b> ProjectUpgradeExecutor<'a, 'b> {
         if abandoned.is_empty() {
             return None;
         }
-        let message = if change.downgrade {
+        let dry_run = self.ctx.opts.dry_run;
+        let step = if change.downgrade {
             format!(
-                "the resolve rolled {} back from {} — the fix for {} — to {}; the fix is no longer locked (pin it to keep it)",
+                "the resolve {} {} back from {} — the fix for {} — to {}",
+                if dry_run { "would roll" } else { "rolled" },
                 change.package.name,
                 change.from,
                 advisory_id_list(&abandoned),
@@ -4091,17 +4129,15 @@ impl<'a, 'b> ProjectUpgradeExecutor<'a, 'b> {
                 return None; // moving past a fix normally lands on a still-fixed version
             }
             format!(
-                "the resolve moved {} from {} — the fix for {} — to {}, a version listed as affected again; the fix is no longer locked (pin it to keep it)",
+                "the resolve {} {} from {} — the fix for {} — to {}, a version listed as affected again",
+                if dry_run { "would move" } else { "moved" },
                 change.package.name,
                 change.from,
                 advisory_id_list(&reentered),
                 change.to
             )
         };
-        Some(
-            Diagnostic::new(DiagnosticKind::AdvisoryRollback, message)
-                .with_package(&change.package.name),
-        )
+        Some(step)
     }
 
     /// Completes the forward half of the fix-loss evidence for this batch's committed moves.
@@ -4114,7 +4150,7 @@ impl<'a, 'b> ProjectUpgradeExecutor<'a, 'b> {
     /// against its full candidate release list — cache-served when the planner already probed
     /// the package — so an orderable reintroduction range convicts the landing version too.
     /// A fetch or classification failure leaves the evidence absent and the move unwarned:
-    /// [`fix_loss_warning`](Self::fix_loss_warning) claims only what is provable.
+    /// [`fix_loss_step`](Self::fix_loss_step) claims only what is provable.
     async fn capture_reintroduction_evidence(
         &mut self,
         changes: &[Change],
@@ -5251,6 +5287,15 @@ fn pin_security_key(package: &cooldown_core::PackageId, version: &Version) -> Pi
         version.as_str().to_string(),
         package.registry.clone(),
     )
+}
+
+/// The fix `change` moved away from, as `step` tells it.
+fn abandoned_fix(change: &Change, step: String) -> AbandonedFix {
+    AbandonedFix {
+        package: change.package.clone(),
+        fixed: change.from.clone(),
+        step,
+    }
 }
 
 /// Advisory ids joined for a diagnostic message.

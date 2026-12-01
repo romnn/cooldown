@@ -271,7 +271,7 @@ impl LockPackage {
             .is_some_and(|source| source.starts_with("registry+"))
     }
 
-    fn is_crates_io(&self) -> bool {
+    pub(crate) fn is_crates_io(&self) -> bool {
         self.source.as_deref() == Some(CRATES_IO_SOURCE)
     }
 }

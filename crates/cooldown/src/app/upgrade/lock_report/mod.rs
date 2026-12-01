@@ -22,6 +22,10 @@
 //!   ([`EdgeAudit`]), and the planned changes the one lock-changing batch of a writer that cannot
 //!   pair its lock verified ([`VerifiedBatch`]).
 //!
+//! A step's move away from an advisory's fix is such a fact too, but its warning says the fix is
+//! no longer locked, which the writer decides from the run's last image of the lock
+//! ([`fix_loss`]).
+//!
 //! Ownership follows the mutation-state model: a write cooldown checked is its own, and so is a
 //! native command's change to its declared outputs, an edit someone makes to them while the
 //! command runs included (see
@@ -30,6 +34,7 @@
 //! lock's moves are then reported as uncomparable rather than credited to the run.
 
 mod edge_rows;
+mod fix_loss;
 
 use super::UpgradeAccum;
 use crate::app::change_key::ChangeKey;
@@ -40,6 +45,7 @@ use cooldown_core::{
     PackageId, ProjectMutationFile, ToolId, ToolRead, ToolWrite, UpdateKind, Version,
 };
 use edge_rows::{EdgeRow, edge_items};
+pub(super) use fix_loss::{AbandonedFix, fix_loss_warning, fix_loss_warnings};
 use std::collections::hash_map::Entry;
 use std::collections::{BTreeSet, HashMap, HashSet};
 
@@ -430,6 +436,8 @@ pub(super) struct ProjectLock {
     /// they found it, which stand on the manifest alone whatever the lock's moves.
     pub(super) floors: Vec<UpgradeItem>,
     pub(super) security: SecurityFacts,
+    /// The fixes committed changes moved away from, in the order of their batches.
+    pub(super) abandoned_fixes: Vec<AbandonedFix>,
 }
 
 impl ProjectLock {
@@ -445,6 +453,7 @@ impl ProjectLock {
             verified: Vec::new(),
             floors: Vec::new(),
             security: SecurityFacts::default(),
+            abandoned_fixes: Vec::new(),
         }
     }
 
@@ -475,6 +484,12 @@ impl ProjectLock {
             }
             _ => None,
         }
+    }
+
+    /// The lock the read that closed the trail found, which is the lock the run leaves.
+    pub(super) fn last_lock(&self) -> Option<&LockBytes> {
+        let (_, last) = self.trail.as_ref()?.lock_ends(self.lock)?;
+        Some(last)
     }
 
     /// Whether this is the evidence of `pctx`'s lock.
@@ -647,6 +662,7 @@ impl UpgradeAccum {
         earlier.verified.extend(later.verified);
         earlier.floors.extend(later.floors);
         earlier.security.extend(later.security);
+        earlier.abandoned_fixes.extend(later.abandoned_fixes);
         self.locks.push(earlier);
     }
 
@@ -682,6 +698,8 @@ impl Workspace {
     /// report it.
     /// Edge rows name sources by labels drawn over every edge row of the run, so one source keeps
     /// one label across projects ([`edge_items`]).
+    /// A fix a committed change moved away from is warned of from the trail's last image
+    /// ([`fix_loss_warnings`]).
     pub(super) fn report_lock_moves(&self, opts: &RunOpts, acc: &mut UpgradeAccum) {
         let mut locks = std::mem::take(&mut acc.locks);
         let mut edges = Vec::new();
@@ -715,9 +733,21 @@ impl Workspace {
                     lock,
                     evidence,
                 };
-                report_paired(&report, writer, reader, acc, &mut edges)
+                let diagnostics = report_paired(&report, writer, reader, acc, &mut edges);
+                if let Some(evidence) = &report.evidence {
+                    let last = evidence.last_lock();
+                    acc.warnings
+                        .extend(fix_loss_warnings(evidence, last, writer, opts.dry_run));
+                }
+                diagnostics
             } else {
-                report_unpaired(pctx, lock, evidence.as_ref(), acc)
+                let ends = evidence.as_ref().and_then(ProjectLock::run_ends);
+                if let Some(evidence) = &evidence {
+                    let last = ends.as_ref().map(|(_, last)| last);
+                    acc.warnings
+                        .extend(fix_loss_warnings(evidence, last, writer, opts.dry_run));
+                }
+                report_unpaired(pctx, lock, evidence.as_ref(), ends.as_ref(), acc)
             };
             acc.warnings
                 .extend(diagnostics.into_iter().map(|diagnostic| {
@@ -899,23 +929,23 @@ fn edge_rows<'a>(
 /// Once two committed batches changed the lock, none keeps its rows, whatever the ends show: the
 /// run reports no applied row there, only the warning.
 /// A build that put the first lock back leaves neither.
-/// A lock that cannot be read when the run ends keeps no row and counts as changed.
+/// `ends` holds the lock the run's first step found and the lock it leaves
+/// ([`ProjectLock::run_ends`]); a lock that cannot be read when the run ends keeps no row and
+/// counts as changed.
 /// A row raising a manifest-only floor stands on the manifest alone.
 fn report_unpaired(
     pctx: &ProjectCtx,
     lock: &str,
     evidence: Option<&ProjectLock>,
+    ends: Option<&(LockBytes, LockBytes)>,
     acc: &mut UpgradeAccum,
 ) -> Vec<Diagnostic> {
-    let ends = evidence.and_then(ProjectLock::run_ends);
     let verified = evidence.map_or(&[][..], |evidence| evidence.verified.as_slice());
     let lock_batches = verified
         .iter()
         .filter(|batch| batch.from != batch.to)
         .count();
-    let run_digests = ends
-        .as_ref()
-        .map(|(first, last)| (digest(first.as_deref()), digest(last.as_deref())));
+    let run_digests = ends.map(|(first, last)| (digest(first.as_deref()), digest(last.as_deref())));
     let spans = |batch: &VerifiedBatch| {
         lock_batches < 2
             && run_digests
