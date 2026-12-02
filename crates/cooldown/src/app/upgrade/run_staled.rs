@@ -33,7 +33,7 @@
 
 use super::UpgradeAccum;
 use super::executor::{PlanMode, unauthorized_crossings, violation_identity};
-use super::lock_report::{LockTrail, ProjectLock, TrailBreak, read_image};
+use super::lock_report::{LockTrail, ProjectLock, TrailBreak};
 use crate::app::lanes::LaneAccess;
 use crate::app::workspace::LockRefreshKind;
 use crate::app::{
@@ -670,18 +670,9 @@ async fn refresh_step(
     let root = Some(pctx.project.root.as_path());
     match (paired, captured) {
         (Some(lock), Some(Ok((journal, mut state)))) => {
-            let mut first: cooldown_core::FileImages = journal
-                .files()
-                .iter()
-                .map(|file| (file.path().to_owned(), file.contents().map(<[u8]>::to_vec)))
-                .collect();
-            for path in own_inputs {
-                if let Ok(contents) = read_image(&pctx.project.root, &path) {
-                    first.entry(path).or_insert(contents);
-                }
-            }
+            let trail = LockTrail::capture(journal.files(), &pctx.project.root, own_inputs, lock);
             let report = refresh(writer, pctx, kind, Some(&mut state)).await;
-            if let Some(trail) = LockTrail::start(first, lock) {
+            if let Some(trail) = trail {
                 let mut step = ProjectLock::of_trail(pctx, lock, trail, root);
                 step.left(state.files());
                 acc.record_lock(step);

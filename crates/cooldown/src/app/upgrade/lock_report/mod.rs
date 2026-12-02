@@ -160,6 +160,31 @@ pub(super) enum LockTrail {
 }
 
 impl LockTrail {
+    /// Captures the first report image from the journal and the readable member manifests.
+    pub(super) fn capture(
+        files: &[ProjectMutationFile],
+        root: &Utf8Path,
+        manifests: Vec<Utf8PathBuf>,
+        lock: &str,
+    ) -> Option<Self> {
+        let mut first: FileImages = files
+            .iter()
+            .map(|file| (file.path().to_owned(), file.contents().map(<[u8]>::to_vec)))
+            .collect();
+        for path in manifests {
+            if !path.as_str().is_empty()
+                && path
+                    .components()
+                    .all(|component| matches!(component, camino::Utf8Component::Normal(_)))
+                && let std::collections::btree_map::Entry::Vacant(entry) = first.entry(path)
+                && let Ok(contents) = read_image(root, entry.key())
+            {
+                entry.insert(contents);
+            }
+        }
+        Self::start(first, lock)
+    }
+
     /// The trail of a run whose first step found `first`, or `None` when it did not capture the
     /// lock at `lock`.
     pub(super) fn start(first: FileImages, lock: &str) -> Option<Self> {
@@ -502,15 +527,16 @@ impl ProjectLock {
     }
 
     /// Continues the trail with a step that found `files`, or starts it there.
-    pub(super) fn found(&mut self, files: &[ProjectMutationFile]) {
+    pub(super) fn found(
+        &mut self,
+        files: &[ProjectMutationFile],
+        root: &Utf8Path,
+        manifests: Vec<Utf8PathBuf>,
+    ) {
         if let Some(trail) = &mut self.trail {
             trail.found(files, self.lock);
         } else {
-            let first = files
-                .iter()
-                .map(|file| (file.path().to_owned(), file.contents().map(<[u8]>::to_vec)))
-                .collect();
-            self.trail = LockTrail::start(first, self.lock);
+            self.trail = LockTrail::capture(files, root, manifests, self.lock);
         }
     }
 

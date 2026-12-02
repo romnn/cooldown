@@ -774,15 +774,32 @@ impl<'a, 'b> ProjectUpgradeExecutor<'a, 'b> {
         self.acc.record_lock(*lock);
     }
 
-    /// Notes the files a step's journal captured for the project's lock.
+    /// Notes the files a step's journal captured for the project's lock. The first step also
+    /// reads the member manifests needed to pair moves across the run.
     ///
     /// An isolated trial's publication reports the trail of the source lock itself, so its steps
     /// in the trial's copy are not followed.
-    fn observe_lock(&mut self, journal: &ProjectMutationJournal) {
+    async fn observe_lock(&mut self, journal: &ProjectMutationJournal) {
         if let Some(lock) = &mut self.lock
             && !matches!(self.ctx.access, ProjectExecution::Isolated(_))
         {
-            lock.found(journal.files());
+            let project = &self.ctx.pctx.project;
+            let manifests = if lock.trail.is_none()
+                && matches!(
+                    self.ctx.writer.lock_reporting(),
+                    LockReporting::Paired { .. }
+                ) {
+                match self.ctx.writer.lock_report_manifest_paths(project).await {
+                    Ok(paths) => paths,
+                    Err(error) => {
+                        tracing::debug!(%error, "could not discover manifests for lock reporting");
+                        Vec::new()
+                    }
+                }
+            } else {
+                Vec::new()
+            };
+            lock.found(journal.files(), &project.root, manifests);
         }
     }
 
@@ -949,7 +966,7 @@ impl<'a, 'b> ProjectUpgradeExecutor<'a, 'b> {
                 return ControlFlow::Break(MutationTerminated);
             }
         };
-        self.observe_lock(mutation.journal());
+        self.observe_lock(mutation.journal()).await;
         let (before, mut committed) = match self.ctx.edge_baseline.take() {
             None => (snapshot, Vec::new()),
             Some(baseline) => {
@@ -3749,7 +3766,7 @@ impl<'a, 'b> ProjectUpgradeExecutor<'a, 'b> {
             .prepare_mutation(plan, &self.leased_shared_files)
             .await?
             .withholding(withheld);
-        self.observe_lock(prepared.journal());
+        self.observe_lock(prepared.journal()).await;
         if let Some(rollback) = rollback {
             rollback.preserve(prepared.journal())?;
         }
