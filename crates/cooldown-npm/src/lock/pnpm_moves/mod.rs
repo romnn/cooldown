@@ -119,9 +119,51 @@ struct Image {
     resolutions: BTreeMap<String, PnpmResolution>,
     /// Every release the lock records with an established origin.
     releases: BTreeSet<Release>,
+}
+
+/// A parsed pnpm lock that [`Image::of`] reads moves from and [`Inventory::of`] reads releases
+/// from.
+struct ParsedLock {
+    document: PnpmLockDocument,
+    snapshots: PnpmSnapshotsDocument,
+}
+
+impl ParsedLock {
+    /// Parses `content`.
+    ///
+    /// # Errors
+    ///
+    /// Returns the lock parse error, and [`CoreError::LockUnreadable`] for a lock that lists a key
+    /// twice in a mapping a requirement is read from, since no single entry then says which
+    /// record it is, or holds an importer or snapshot whose requirements cannot be read.
+    fn read(content: &str) -> Result<Self> {
+        let document = parse_pnpm_document_strict(content)?;
+        let snapshots: PnpmSnapshotsDocument = parse_pnpm_yaml(content)?;
+        // The message quotes nothing from the lock, whose keys and URLs may carry credentials.
+        if lists_a_key_twice(&document, &snapshots) {
+            return Err(CoreError::LockUnreadable(format!(
+                "{}: a mapping lists one key twice",
+                Pnpm::LOCKFILE
+            )));
+        }
+        if hides_a_holder(&document, &snapshots) {
+            return Err(CoreError::LockUnreadable(format!(
+                "{}: an importer or snapshot cannot be read",
+                Pnpm::LOCKFILE
+            )));
+        }
+        Ok(Self {
+            document,
+            snapshots,
+        })
+    }
+}
+
+/// The releases of one pnpm lock, as its comparison with another lists those that changed.
+struct Inventory {
     /// The key of every `packages:` entry.
     entries: BTreeSet<String>,
-    /// Every member of the lock ([`members`]) with what the lock records of it.
+    /// Every member of the lock with what the lock records of it.
     members: BTreeMap<Member, Entry>,
 }
 
@@ -145,33 +187,16 @@ struct Entry {
 }
 
 impl Image {
-    /// Reads the requirements of `content` ([`listed`]) and the releases it records.
+    /// The requirements of `lock` ([`listed`]) and the releases it records.
     ///
     /// A requirement binds a record only when its value names a registry version whose
     /// `packages:` entry establishes an origin, and whose value with peer context names a
     /// `snapshots:` entry.
-    ///
-    /// # Errors
-    ///
-    /// Returns the lock parse error, and [`CoreError::LockUnreadable`] for a lock that lists a key
-    /// twice in a mapping a requirement is read from, since no single entry then says which
-    /// record it is, or holds an importer or snapshot whose requirements cannot be read.
-    fn read(content: &str) -> Result<Self> {
-        let document = parse_pnpm_document_strict(content)?;
-        let snapshots: PnpmSnapshotsDocument = parse_pnpm_yaml(content)?;
-        // The message quotes nothing from the lock, whose keys and URLs may carry credentials.
-        if lists_a_key_twice(&document, &snapshots) {
-            return Err(CoreError::LockUnreadable(format!(
-                "{}: a mapping lists one key twice",
-                Pnpm::LOCKFILE
-            )));
-        }
-        if hides_a_holder(&document, &snapshots) {
-            return Err(CoreError::LockUnreadable(format!(
-                "{}: an importer or snapshot cannot be read",
-                Pnpm::LOCKFILE
-            )));
-        }
+    fn of(lock: &ParsedLock) -> Self {
+        let ParsedLock {
+            document,
+            snapshots,
+        } = lock;
         let resolutions: BTreeMap<String, PnpmResolution> = document
             .packages
             .entries()
@@ -184,7 +209,7 @@ impl Image {
 
         // The record each requirement binds
         let mut bound = BTreeMap::new();
-        for (requirement, value) in listed(&document, &snapshots) {
+        for (requirement, value) in listed(document, snapshots) {
             let Some(target) = target(&requirement.key, value) else {
                 continue;
             };
@@ -227,20 +252,11 @@ impl Image {
             })
             .collect();
 
-        let entries: BTreeSet<String> = document.packages.keys().map(str::to_owned).collect();
-        let members = members(&document, &snapshot_keys, &entries);
-        Ok(Self {
+        Self {
             bound,
             resolutions,
             releases,
-            entries,
-            members,
-        })
-    }
-
-    /// The member the record `locator` is a context of ([`member_of`]).
-    fn member(&self, locator: &str) -> Member {
-        member_of(locator, &self.entries)
+        }
     }
 
     /// The `resolution` of the package whose snapshot `key` is, peer suffix stripped.
@@ -249,50 +265,69 @@ impl Image {
     }
 }
 
-/// Every member of a lock: the member of each `snapshots:` key, and each `packages:` entry no
-/// snapshot is a context of, with what the lock records of its entry.
-fn members(
-    document: &PnpmLockDocument,
-    snapshot_keys: &BTreeSet<&str>,
-    entries: &BTreeSet<String>,
-) -> BTreeMap<Member, Entry> {
-    let recorded: BTreeMap<&str, Entry> = document
-        .packages
-        .entries()
-        .map(|(key, package)| {
-            let package = package.known();
-            let entry = Entry {
-                resolution: package.and_then(|package| package.resolution.clone()),
-                version: package
-                    .and_then(|package| package.version.as_ref())
-                    .and_then(Tolerant::known)
-                    .cloned(),
-            };
-            (key, entry)
-        })
-        .collect();
-    let mut members: BTreeMap<Member, Entry> = snapshot_keys
-        .iter()
-        .map(|key| {
-            let member = member_of(key, entries);
-            let entry = recorded
-                .get(member.entry.as_str())
-                .cloned()
-                .unwrap_or_default();
-            (member, entry)
-        })
-        .collect();
-    let contexts: BTreeSet<String> = members.keys().map(|member| member.entry.clone()).collect();
-    for (key, entry) in recorded {
-        if !contexts.contains(key) {
-            let member = Member {
-                entry: key.to_owned(),
-                patch: None,
-            };
-            members.insert(member, entry);
+impl Inventory {
+    /// The members of `lock`: the member of each `snapshots:` key, and each `packages:` entry no
+    /// snapshot is a context of, with what the lock records of its entry.
+    fn of(lock: &ParsedLock) -> Self {
+        let ParsedLock {
+            document,
+            snapshots,
+        } = lock;
+        let entries: BTreeSet<String> = document.packages.keys().map(str::to_owned).collect();
+        let recorded: BTreeMap<&str, Entry> = document
+            .packages
+            .entries()
+            .map(|(key, package)| {
+                let package = package.known();
+                let entry = Entry {
+                    resolution: package.and_then(|package| package.resolution.clone()),
+                    version: package
+                        .and_then(|package| package.version.as_ref())
+                        .and_then(Tolerant::known)
+                        .cloned(),
+                };
+                (key, entry)
+            })
+            .collect();
+        let mut members: BTreeMap<Member, Entry> = snapshots
+            .snapshots
+            .keys()
+            .map(|key| {
+                let member = member_of(key, &entries);
+                let entry = recorded
+                    .get(member.entry.as_str())
+                    .cloned()
+                    .unwrap_or_default();
+                (member, entry)
+            })
+            .collect();
+        let contexts: BTreeSet<String> =
+            members.keys().map(|member| member.entry.clone()).collect();
+        for (key, entry) in recorded {
+            if !contexts.contains(key) {
+                let member = Member {
+                    entry: key.to_owned(),
+                    patch: None,
+                };
+                members.insert(member, entry);
+            }
         }
+        Self { entries, members }
     }
-    members
+
+    /// The indices of the moves in `proven` whose `end` is a context of each member.
+    fn ends<'image>(
+        &self,
+        proven: &[Proven<'image>],
+        end: impl Fn(&Endpoints<'image>) -> &'image Record,
+    ) -> BTreeMap<Member, Vec<usize>> {
+        let mut ends: BTreeMap<Member, Vec<usize>> = BTreeMap::new();
+        for (index, proven) in proven.iter().enumerate() {
+            let member = member_of(&end(&proven.ends).locator, &self.entries);
+            ends.entry(member).or_default().push(index);
+        }
+        ends
+    }
 }
 
 /// The member the record `locator` is a context of: the `packages:` entry left once its trailing
@@ -366,7 +401,7 @@ fn repeats<'a>(mut keys: impl Iterator<Item = &'a str>) -> bool {
 /// Every requirement entry of a lock, each importer's direct entries and each snapshot's
 /// `dependencies` and `optionalDependencies`, with its value.
 ///
-/// Each requirement occurs once, since [`Image::read`] refuses a lock that lists a key twice.
+/// Each requirement occurs once, since [`ParsedLock::read`] refuses a lock that lists a key twice.
 fn listed<'a>(
     document: &'a PnpmLockDocument,
     snapshots: &'a PnpmSnapshotsDocument,
@@ -515,8 +550,8 @@ pub(crate) fn lock_moves(
     after: &str,
     manifests: &FileImages,
 ) -> Result<Vec<LockMove>> {
-    let before = Image::read(before)?;
-    let after = Image::read(after)?;
+    let before = Image::of(&ParsedLock::read(before)?);
+    let after = Image::of(&ParsedLock::read(after)?);
     Ok(prove(&before, &after, manifests)
         .into_iter()
         .map(|proven| proven.moved)
@@ -543,12 +578,17 @@ pub(crate) fn compare_lock(
     after: &str,
     manifests: &FileImages,
 ) -> Result<LockComparison> {
-    let before = Image::read(before)?;
-    let after = Image::read(after)?;
-    let proven = prove(&before, &after, manifests);
+    let (first, last) = (ParsedLock::read(before)?, ParsedLock::read(after)?);
+    let (earlier, later) = (Image::of(&first), Image::of(&last));
+    let proven = prove(&earlier, &later, manifests);
+    let (held_first, held_last) = (Inventory::of(&first), Inventory::of(&last));
+    let (departing, arriving) = (
+        held_first.ends(&proven, |ends| ends.from),
+        held_last.ends(&proven, |ends| ends.to),
+    );
     Ok(LockComparison {
-        departed: releases(&before, &after, &proven, |ends| ends.from)?,
-        arrived: releases(&after, &before, &proven, |ends| ends.to)?,
+        departed: releases(&held_first, &held_last, &departing)?,
+        arrived: releases(&held_last, &held_first, &arriving)?,
         moves: proven.into_iter().map(|proven| proven.moved).collect(),
     })
 }
@@ -634,16 +674,15 @@ fn prove<'image>(
 }
 
 /// The members `image` holds and `other` does not, or records otherwise, each with the indices
-/// of the moves in `proven` whose `end` is a context of it.
+/// of the moves `ends` lists for it ([`Inventory::ends`]).
 ///
 /// # Errors
 ///
 /// Returns [`CoreError::LockUnreadable`] for such a member that names no npm version.
-fn releases<'image>(
-    image: &Image,
-    other: &Image,
-    proven: &[Proven<'image>],
-    end: impl Fn(&Endpoints<'image>) -> &'image Record,
+fn releases(
+    image: &Inventory,
+    other: &Inventory,
+    ends: &BTreeMap<Member, Vec<usize>>,
 ) -> Result<Vec<LockRelease>> {
     let mut releases = Vec::new();
     for (member, entry) in &image.members {
@@ -664,12 +703,7 @@ fn releases<'image>(
         releases.push(LockRelease {
             package: PackageId::new(Pnpm::ID, name, origin.map(|_| NPM.to_string())),
             version: Version::new(version),
-            moves: proven
-                .iter()
-                .enumerate()
-                .filter(|(_, proven)| image.member(&end(&proven.ends).locator) == *member)
-                .map(|(index, _)| index)
-                .collect(),
+            moves: ends.get(member).cloned().unwrap_or_default(),
         });
     }
     Ok(releases)
