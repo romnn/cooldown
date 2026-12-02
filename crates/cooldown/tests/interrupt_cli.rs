@@ -59,15 +59,19 @@ fn interrupted_command(command: &str, recording: Recording) -> eyre::Result<()> 
     )?;
     // Every pnpm invocation announces itself and blocks on a background `sleep` that inherits the
     // captured output pipes, the shape that kept a wait on the direct child alone from returning.
+    // The descendant's PID is renamed into place: the test signals as soon as the file exists, and
+    // a redirect creates the file before it writes the PID, so the signal could leave it empty.
     let fake = root.join("fake-pnpm.sh");
     std::fs::write(
         &fake,
         indoc! {r#"
             #!/bin/sh
-            echo $$ > "$(dirname "$0")/pnpm-started"
+            here="$(dirname "$0")"
+            echo $$ > "$here/pnpm-started"
             echo native-process-started
             sleep 300 &
-            echo $! > "$(dirname "$0")/descendant"
+            echo $! > "$here/descendant.partial"
+            mv "$here/descendant.partial" "$here/descendant"
             wait
         "#},
     )?;
