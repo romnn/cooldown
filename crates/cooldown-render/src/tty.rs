@@ -43,9 +43,21 @@ pub struct RenderOptions {
     pub why: bool,
 }
 
-/// Whether the "Used by" column should appear: at least one row attributes a source package.
-fn has_attribution<T>(items: &[T], members: impl Fn(&T) -> &[MemberRef]) -> bool {
-    items.iter().any(|it| !members(it).is_empty())
+/// Shows the "Used by" column when it distinguishes at least two workspace members.
+fn needs_used_by_column<T>(
+    items: &[T],
+    project: impl Fn(&T) -> &str,
+    members: impl Fn(&T) -> &[MemberRef],
+) -> bool {
+    // Member paths are relative to their own project.
+    let mut members = items.iter().flat_map(|item| {
+        let project = project(item);
+        members(item).iter().map(move |member| (project, member))
+    });
+    let Some(first) = members.next() else {
+        return false;
+    };
+    members.any(|member| member != first)
 }
 
 /// Whether some row's project is not just the root. A repo whose only project is the root (`.`) has
@@ -426,7 +438,7 @@ pub fn render_outdated(
             out.push_str("No dependencies match the current display filters.\n");
         }
     } else {
-        let used_by = has_attribution(items, |it| &it.members);
+        let used_by = needs_used_by_column(items, |it| &it.project, |it| &it.members);
         let project = project_column_needed(
             items,
             show_projects,
@@ -580,7 +592,7 @@ pub fn render_check(
             );
         }
     } else if !items.is_empty() {
-        let used_by = has_attribution(items, |it| &it.members);
+        let used_by = needs_used_by_column(items, |it| &it.project, |it| &it.members);
         let project = project_column_needed(
             items,
             show_projects,
@@ -1127,7 +1139,7 @@ fn mutation_table(items: &[UpgradeRow], committed: bool, opts: RenderOptions) ->
         paths,
         ..
     } = opts;
-    let used_by = has_attribution(items, |row| {
+    let used_by = needs_used_by_column(items, UpgradeRow::project, |row| {
         row.change().map_or(&[][..], |it| it.members.as_slice())
     });
     let project = mutation_project_column_needed(items, used_by, opts, committed);
@@ -2548,6 +2560,37 @@ mod tests {
             2,
             "both rows must remain:\n{out}"
         );
+    }
+
+    #[test]
+    fn outdated_shows_used_by_only_for_distinct_members() {
+        let summary = two_adoptable_summary();
+        let mut items = [
+            project_outdated_item("ruff", "."),
+            project_outdated_item("uvicorn", "."),
+        ];
+        items[0].members = members(&["app"]);
+        items[1].members = items[0].members.clone();
+        items[1].direct = false;
+        let render = |items: &[OutdatedItem]| {
+            render_outdated(&summary, items, &[], &[], &RenderOptions::default())
+        };
+
+        assert!(!render(&items).contains("Used by"));
+
+        items[1].members = members(&["worker"]);
+        let output = render(&items);
+        assert!(output.contains("Used by"), "{output}");
+        assert!(output.contains("worker"), "{output}");
+
+        items[1].members.clear();
+        assert!(!render(&items).contains("Used by"));
+
+        items[1].members = items[0].members.clone();
+        items[1].project = "projects/worker".into();
+        let output = render(&items);
+        assert!(output.contains("Used by"), "{output}");
+        assert!(output.contains("via app"), "{output}");
     }
 
     #[test]

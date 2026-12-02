@@ -22,7 +22,7 @@ cooldown outdated
 | Column | Meaning |
 |---|---|
 | **Package** | The dependency name. |
-| **Used by** | The workspace member(s) that declare it (`first (+N others)` when several do). On npm a member is credited only with the copy its own lookup in the lock's install tree reaches, so a copy of the name nested under another dependency is transitive. |
+| **Used by** | The workspace members that declare it (`first (+N others)` when several do). The column appears when the report names multiple members. On npm a member is credited only with the copy its own lookup in the lock's install tree reaches, so a copy of the name nested under another dependency is transitive. |
 | **Current** | The version currently locked. |
 | **Adoptable** | The version that has cleared its cooldown and that `upgrade` lands — which can be older than the newest matured one (see [Agreeing with `upgrade`](#agreeing-with-upgrade)) — blank (`—`) if nothing new has matured. |
 | **Latest** | The newest version that exists, cooled down or not — on the current major under `--no-major`, where a version another package's move carries a dependency to can sit above it. |
