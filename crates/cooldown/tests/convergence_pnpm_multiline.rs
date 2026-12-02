@@ -693,10 +693,8 @@ const MOVING_DEPENDENT_PACKAGE_JSON: &str = indoc::indoc! {r#"
 
 const MOVING_DEPENDENT_FREEZE: &str = "2024-12-01T00:00:00Z";
 
-/// One copy of a duplicated undeclared package advances while the other stays, even when the
-/// copy's own dependent, another duplicated undeclared package, moves in the same run: the
-/// advance follows the dependent to its target, so the run lands both moves, reports the one the
-/// lock proves, and the next run is a no-op.
+/// A duplicated package can follow its holder to a new release, while both commands withhold
+/// credit for the candidate whose original requirement the lock cannot trace.
 #[test]
 fn one_copy_advances_beside_another_while_its_dependent_moves() {
     skip_if_missing!("pnpm");
@@ -715,6 +713,21 @@ fn one_copy_advances_beside_another_while_its_dependent_moves() {
         ["6.0.1".to_string(), "7.0.1".to_string()].into(),
         "seed sanity: two strip-ansi copies"
     );
+
+    let outdated = fixture.cooldown_json(&[
+        "outdated",
+        "--transitive",
+        "--freeze",
+        MOVING_DEPENDENT_FREEZE,
+    ]);
+    assert!(outdated.ok(), "{outdated:?}");
+    let ansi_regex = outdated
+        .items()
+        .iter()
+        .find(|row| row["name"] == "ansi-regex" && row["current"] == "6.0.1")
+        .expect("outdated reports the transitive 6.0.1 copy");
+    assert_eq!(ansi_regex["status"], "blocked", "{ansi_regex}");
+    assert_eq!(fixture.read_bytes("pnpm-lock.yaml"), seeded);
 
     let upgrade = fixture.cooldown_json(&["upgrade", "--freeze", MOVING_DEPENDENT_FREEZE]);
     assert!(
@@ -765,8 +778,9 @@ fn one_copy_advances_beside_another_while_its_dependent_moves() {
         );
     }
     assert!(upgrade.warnings_of_kind("unpaired_move").is_empty());
-    assert!(
-        upgrade.skipped_reasons_for("ansi-regex").is_empty(),
+    assert_eq!(
+        held_moves(&upgrade, "ansi-regex"),
+        ["6.0.1 -> 6.1.0"],
         "report: {:?}",
         upgrade.items()
     );
@@ -860,26 +874,23 @@ fn a_held_copy_does_not_hold_back_its_sibling_on_the_same_target() {
         "report: {:?}",
         upgrade.items()
     );
-    for name in ["seroval", "seroval-plugins"] {
-        assert_eq!(
-            applied_moves(&upgrade, name),
-            ["1.7.1 -> 1.7.2"],
-            "report: {:?}",
-            upgrade.items()
-        );
-        // The tilde dependent's copy keeps its own hold, which does not absorb the sibling's
-        // move.
-        assert_eq!(
-            held_moves(&upgrade, name),
-            ["1.6.12 -> 1.7.2"],
-            "report: {:?}",
-            upgrade.items()
-        );
-        let detail = upgrade.skip_detail_for(name).unwrap_or_default();
+    // The plugin's own move stays proven. Its changed snapshot leaves a requirement into
+    // `seroval` unpaired, so the final report records that release replacement separately.
+    assert_eq!(
+        applied_moves(&upgrade, "seroval-plugins"),
+        ["1.7.1 -> 1.7.2"]
+    );
+    assert_eq!(held_moves(&upgrade, "seroval-plugins"), ["1.6.12 -> 1.7.2"]);
+    assert_eq!(applied_moves(&upgrade, "seroval"), Vec::<String>::new());
+    assert_eq!(
+        held_moves(&upgrade, "seroval"),
+        ["1.6.12 -> 1.7.2", "1.7.1 -> 1.7.2"]
+    );
+    let releases = upgrade.lock_releases(".");
+    for release in ["-seroval 1.7.1", "+seroval 1.7.2"] {
         assert!(
-            detail.contains(&format!("solid-js@1.9.17 still resolves {name} 1.6.12"))
-                && !detail.contains("1.7.1"),
-            "{detail}"
+            releases.iter().any(|entry| entry == release),
+            "{releases:?}"
         );
     }
 

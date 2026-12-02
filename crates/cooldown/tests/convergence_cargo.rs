@@ -3233,11 +3233,25 @@ const ZBUS_CHAIN_MANIFEST: &str = indoc! {r#"
 
 fn zbus_chain_fixture() -> Fixture {
     let fixture = Fixture::cargo(FAMILY_AS_OF);
+    // The historical pin-project-lite releases this graph admits were yanked.
+    // Cargo keeps the original release in the seed lock while resolving the rest of the graph.
     fixture
         .write("Cargo.toml", ZBUS_CHAIN_MANIFEST)
-        .write("src/lib.rs", "");
+        .write("src/lib.rs", "")
+        .write(
+            "Cargo.lock",
+            indoc! {r#"
+                version = 4
+
+                [[package]]
+                name = "pin-project-lite"
+                version = "0.2.17"
+                source = "registry+https://github.com/rust-lang/crates.io-index"
+                checksum = "a89322df9ebe1c1578d689c92318e070967d1042b512afbe49518723f4e6d5cd"
+            "#},
+        );
     fixture
-        .run_tool("cargo", &["generate-lockfile"], &[])
+        .run_tool("cargo", &["update", "--workspace"], &[])
         .expect_success();
     // Seed a fully matured (pre-freeze) zbus line: zbus 5.12.0 admits macros ^5.12 / names ^4.2, so
     // the seed holds no violation. The upgrade to 5.16.0 (`zbus_macros ^5.16.0`) then floats macros

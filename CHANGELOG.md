@@ -17,6 +17,8 @@
   These changes fail `--strict` under `preserve` and `canonicalize`.
 - **`upgrade` and `fix` report a uv lock's moves, collateral ones included, where the lock proves
   them.**
+- **pnpm transitive candidates are held when their original requirements cannot be traced.**
+  A move that changes the dependent's lock record can still add or remove releases.
 - **Breaking:** `--json` edge rows of `upgrade` and `fix` carry source labels such as `crates.io`
   and `registry:host#1` in `registry` and `edge.dependentSource` instead of URLs, so they no
   longer show a credential carried in a private registry's or Git remote's URL path. Each source
