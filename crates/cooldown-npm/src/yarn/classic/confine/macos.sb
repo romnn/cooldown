@@ -1,0 +1,11 @@
+(version 1)
+(allow default)
+(deny file-write*
+  (require-not
+    (require-any
+      (subpath (param "SCRATCH"))
+      (subpath (param "CACHE"))
+      (literal "/dev/null")
+      (literal "/dev/tty"))))
+; F_MAKECOMPRESSED and F_TRANSFEREXTENTS can write through read-only descriptors.
+(deny system-fcntl (fcntl-command 80 110))

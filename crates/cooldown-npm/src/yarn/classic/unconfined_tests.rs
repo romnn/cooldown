@@ -1,20 +1,18 @@
 //! Where a Classic landing declines every candidate, nothing runs Yarn, tested on every platform
 //! Yarn can be faked on.
 
-use super::confine;
-
-/// Off Linux there is no Landlock, so Yarn's writes are never confined.
-#[cfg(not(target_os = "linux"))]
+/// Platforms without a confinement backend cannot launch Yarn Classic landings.
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
 #[test]
-fn yarn_is_never_confined_off_linux() {
-    assert!(confine::available().is_err());
+fn yarn_is_held_without_a_confinement_backend() {
+    assert!(super::confine::available().is_err());
 }
 
 /// On this kernel, which the tests require to offer Landlock ABI 3, Yarn's writes are confined.
 #[cfg(target_os = "linux")]
 #[test]
 fn yarn_is_confined_on_linux() {
-    assert_eq!(confine::available(), Ok(()));
+    assert_eq!(super::confine::available(), Ok(()));
 }
 
 #[cfg(unix)]
