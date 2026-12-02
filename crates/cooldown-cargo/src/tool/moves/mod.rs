@@ -100,7 +100,7 @@ pub(crate) fn compare(
     let mut proven: Vec<Proven<'_>> = Vec::new();
     for ((from, to), members) in rebound {
         // A rebind between two blocks both locks hold is the edge audit's, never a version row:
-        // the exact complement of the observation in `edges::binding_changes`.
+        // the exact complement of Cargo's binding observation.
         if after_blocks.contains(from) && before_blocks.contains(to) {
             continue;
         }

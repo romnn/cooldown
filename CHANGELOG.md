@@ -13,6 +13,8 @@
   checked against that lock says so instead of claiming the fix is gone.
 - **`upgrade` and `fix` report a Cargo edge that a run rebinds onto a Git dependency, which they
   missed when the lock's dependency entry omits the Git commit, as Cargo writes it.**
+- **Cargo's corrective edge policies flag binding changes whose entries match no single block.**
+  These changes fail `--strict` under `preserve` and `canonicalize`.
 - **`upgrade` and `fix` report a uv lock's moves, collateral ones included, where the lock proves
   them.**
 - **Breaking:** `--json` edge rows of `upgrade` and `fix` carry source labels such as `crates.io`

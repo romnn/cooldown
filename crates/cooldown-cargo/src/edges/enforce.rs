@@ -1,10 +1,8 @@
 //! Proposes, guards, verifies, commits, and reports edge-policy outcomes.
 
 use super::isolate::{CommittedRewrites, apply_rewrites};
-use super::{
-    BindingChange, EdgeRewrite, LockEdgeView, RequirementIndex, binding_changes, guard_rewrites,
-    unforced_changes,
-};
+use super::observe::observe_bindings;
+use super::{BindingChange, EdgeRewrite, LockEdgeView, RequirementIndex, guard_rewrites};
 use crate::CARGO_ID;
 use crate::cargocmd::{CRATES_IO_SOURCE, ResolvedGraph};
 use crate::locked_reads::LockedReader;
@@ -19,6 +17,8 @@ use std::collections::{BTreeMap, BTreeSet};
 pub(crate) struct EnforcementResult {
     pub(crate) rebinds: Vec<EdgeRebind>,
     pub(crate) graph: Option<ResolvedGraph>,
+    /// A binding change between the baseline and the enforced lock could not be verified.
+    pub(crate) unverifiable: bool,
 }
 
 #[derive(Debug)]
@@ -99,9 +99,8 @@ pub(crate) async fn enforce(
         observer,
     )
     .await?;
-    let committed = application.committed;
 
-    let (corrected, final_text, verified_graph) = match committed {
+    let (corrected, final_text, verified_graph) = match application.committed {
         CommittedRewrites::Unchanged => (Vec::new(), None, None),
         CommittedRewrites::Changed {
             corrected,
@@ -116,8 +115,7 @@ pub(crate) async fn enforce(
         EdgePolicy::None => EdgeBindingAction::Rebound,
     };
     let mut outcomes: Vec<BindingOutcome> = corrected
-        .iter()
-        .cloned()
+        .into_iter()
         .map(|rewrite| BindingOutcome::Corrected {
             rewrite,
             action: corrected_action,
@@ -138,6 +136,7 @@ pub(crate) async fn enforce(
             })
             .collect();
 
+    let mut unverifiable = false;
     if let Some(before_view) = &before_view {
         let final_view = match final_text {
             Some(final_text) => LockEdgeView::from_lock(&CargoLock::parse(&final_text)?),
@@ -145,9 +144,11 @@ pub(crate) async fn enforce(
         };
         let covered: BTreeSet<_> = outcomes.iter().filter_map(outcome_edge_key).collect();
         let requirements = graph.as_ref().map(RequirementIndex::new);
+        let observation = observe_bindings(before_view, &final_view);
+        unverifiable = observation.unverifiable;
         let residuals = residual_outcomes(
             policy,
-            before_view,
+            observation.changes,
             &final_view,
             &covered,
             requirements.as_ref(),
@@ -164,7 +165,11 @@ pub(crate) async fn enforce(
 
     let mut rebinds: Vec<EdgeRebind> = outcomes.into_iter().map(outcome_row).collect();
     drop_generated_follows(&mut rebinds, generated);
-    Ok(EnforcementResult { rebinds, graph })
+    Ok(EnforcementResult {
+        rebinds,
+        graph,
+        unverifiable,
+    })
 }
 
 /// Drops the observed moves of a generated member's own edges: its requirements are rewritten
@@ -312,12 +317,12 @@ fn outcome_matches_final_binding(final_view: &LockEdgeView, outcome: &EdgeRebind
 
 fn residual_outcomes(
     policy: EdgePolicy,
-    before: &LockEdgeView,
+    changes: Vec<BindingChange>,
     after: &LockEdgeView,
     covered: &BTreeSet<(super::LockPackageId, String)>,
     requirements: Option<&RequirementIndex<'_>>,
 ) -> Vec<BindingOutcome> {
-    binding_changes(before, after)
+    changes
         .into_iter()
         .filter_map(|change| {
             let key = (change.dependent.clone(), change.dependency.clone());
@@ -331,15 +336,6 @@ fn residual_outcomes(
             })
         })
         .collect()
-}
-
-/// Whether a corrective policy cannot verify every binding from `before` to `after`: a
-/// dependent's entries of one crate moved among blocks both locks keep in a way the lock cannot
-/// pair, so no row may say which entry moved where.
-pub(crate) fn has_unverifiable_change(before: &LockEdgeView, after: &LockEdgeView) -> bool {
-    unforced_changes(before, after)
-        .iter()
-        .any(|change| change.coexists(before, after))
 }
 
 fn corrective_limitation(
@@ -452,7 +448,9 @@ fn observed_row(
 
 #[cfg(test)]
 mod tests {
-    use super::super::tests::{GIT_ENTRY, REGISTRY_ENTRY, git_rebind_lock, path_key, view};
+    use super::super::tests::{
+        GIT_ENTRY, GIT_SECOND_COMMIT, REGISTRY_ENTRY, git_rebind_lock, path_key, view,
+    };
     use super::*;
     use crate::cargocmd::Cargo;
     use indoc::{formatdoc, indoc};
@@ -636,7 +634,7 @@ mod tests {
         );
         let outcomes = residual_outcomes(
             EdgePolicy::Canonicalize,
-            &view(AMBIGUOUS_LOCK),
+            observe_bindings(&view(AMBIGUOUS_LOCK), &view(&after_text)).changes,
             &view(&after_text),
             &BTreeSet::new(),
             None,
@@ -694,7 +692,7 @@ mod tests {
         let outcomes = |policy| {
             residual_outcomes(
                 policy,
-                &view(&before),
+                observe_bindings(&view(&before), &view(&after)).changes,
                 &view(&after),
                 &BTreeSet::new(),
                 None,
@@ -708,7 +706,7 @@ mod tests {
         ] {
             assert!(outcomes(policy).is_empty(), "{policy:?}");
         }
-        assert!(has_unverifiable_change(&view(&before), &view(&after)));
+        assert!(observe_bindings(&view(&before), &view(&after)).unverifiable);
     }
 
     /// `app` binds crates.io `foo 1.0.0` and `foo 2.0.0`; once another package brings an
@@ -760,7 +758,7 @@ mod tests {
             other,
         );
 
-        assert!(has_unverifiable_change(&view(&before), &view(&after)));
+        assert!(observe_bindings(&view(&before), &view(&after)).unverifiable);
     }
 
     /// `app` binds registry `foo 1.0.0` and a local `foo 1.0.0`, and its local entry moves to a
@@ -801,10 +799,9 @@ mod tests {
             "#}
         };
 
-        assert!(has_unverifiable_change(
-            &view(&lock("foo 1.0.0")),
-            &view(&lock("foo 2.0.0"))
-        ));
+        assert!(
+            observe_bindings(&view(&lock("foo 1.0.0")), &view(&lock("foo 2.0.0"))).unverifiable
+        );
     }
 
     /// A rebind onto a git block whose entry omits the commit, as Cargo spells it, is one row
@@ -830,10 +827,16 @@ mod tests {
             reason,
         };
         let rows = |policy| -> Vec<EdgeRebind> {
-            residual_outcomes(policy, &before, &after, &BTreeSet::new(), None)
-                .into_iter()
-                .map(outcome_row)
-                .collect()
+            residual_outcomes(
+                policy,
+                observe_bindings(&before, &after).changes,
+                &after,
+                &BTreeSet::new(),
+                None,
+            )
+            .into_iter()
+            .map(outcome_row)
+            .collect()
         };
 
         assert_eq!(
@@ -910,20 +913,25 @@ mod tests {
             EdgePolicy::None,
         ] {
             assert!(
-                residual_outcomes(policy, &before, &after, &BTreeSet::new(), None).is_empty(),
+                residual_outcomes(
+                    policy,
+                    observe_bindings(&before, &after).changes,
+                    &after,
+                    &BTreeSet::new(),
+                    None,
+                )
+                .is_empty(),
                 "{policy:?}"
             );
         }
-        assert!(!has_unverifiable_change(&before, &after));
+        assert!(!observe_bindings(&before, &after).unverifiable);
     }
 
-    /// `app` holds crates.io `foo 1.0.0` and `foo 2.0.0`, then crates.io and git `foo 1.0.0`, all
-    /// three blocks locked throughout: the entries moved in a way no matching pairs, among blocks
-    /// both locks hold once the commit-less git entry resolves to its block, so a corrective
-    /// policy cannot verify the move.
+    /// `app` holds crates.io `foo 1.0.0` and `foo 2.0.0`, then crates.io and git `foo 1.0.0`.
+    /// The entry matching stays unverifiable whether the git entry names one commit or two.
     #[test]
     fn an_unpairable_move_onto_a_git_entry_without_its_commit_is_unverifiable() {
-        let lock = |entries: &str| {
+        let lock = |entries: &str, extra_blocks: &str| {
             indoc::formatdoc! {r#"
                 version = 4
 
@@ -946,12 +954,17 @@ mod tests {
                 name = "foo"
                 version = "2.0.0"
                 source = "registry+https://github.com/rust-lang/crates.io-index"
+                {extra_blocks}
             "#}
         };
-        let before = lock(&format!(r#""{REGISTRY_ENTRY}", "foo 2.0.0""#));
-        let after = lock(&format!(r#""{GIT_ENTRY}", "{REGISTRY_ENTRY}""#));
+        for extra in ["", GIT_SECOND_COMMIT] {
+            let before = lock(&format!(r#""{REGISTRY_ENTRY}", "foo 2.0.0""#), extra);
+            let after = lock(&format!(r#""{GIT_ENTRY}", "{REGISTRY_ENTRY}""#), extra);
 
-        assert!(has_unverifiable_change(&view(&before), &view(&after)));
+            let observation = observe_bindings(&view(&before), &view(&after));
+            assert_eq!(observation.changes, []);
+            assert!(observation.unverifiable);
+        }
     }
 
     #[test]
@@ -962,7 +975,7 @@ mod tests {
         );
         let outcomes = residual_outcomes(
             EdgePolicy::None,
-            &view(AMBIGUOUS_LOCK),
+            observe_bindings(&view(AMBIGUOUS_LOCK), &view(&after_text)).changes,
             &view(&after_text),
             &BTreeSet::new(),
             None,
@@ -979,7 +992,7 @@ mod tests {
         assert!(
             residual_outcomes(
                 EdgePolicy::Canonicalize,
-                &lock,
+                observe_bindings(&lock, &lock).changes,
                 &lock,
                 &BTreeSet::new(),
                 None,
@@ -1003,7 +1016,7 @@ mod tests {
 
         let outcomes = residual_outcomes(
             EdgePolicy::Preserve,
-            &view(SIMPLE_LOCK),
+            observe_bindings(&view(SIMPLE_LOCK), &view(&after_text)).changes,
             &view(&after_text),
             &BTreeSet::new(),
             Some(&requirements),
@@ -1055,7 +1068,7 @@ mod tests {
         for requirements in [Some(&requirements), None] {
             let outcomes = residual_outcomes(
                 EdgePolicy::Preserve,
-                &view(GIT_LOCK),
+                observe_bindings(&view(GIT_LOCK), &view(&after_text)).changes,
                 &view(&after_text),
                 &BTreeSet::new(),
                 requirements,
@@ -1086,7 +1099,7 @@ mod tests {
 
         let observed = residual_outcomes(
             EdgePolicy::Canonicalize,
-            &view(SIMPLE_LOCK),
+            observe_bindings(&view(SIMPLE_LOCK), &view(&after_text)).changes,
             &view(&after_text),
             &covered,
             Some(&requirements),
