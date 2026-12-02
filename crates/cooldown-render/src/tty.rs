@@ -631,24 +631,28 @@ pub fn render_check(
         out.push_str(&dim_borders(&t.to_string(), use_color));
         out.push('\n');
     }
-    let _ = write!(
-        out,
-        "\nchecked {} ({} direct) · {} stale {} skipped · {} violations · {} acknowledged · {} allowed · {} exempt · {} unknown-age · {} errors",
-        summary.checked,
-        summary.direct,
-        summary.skipped_stale_projects,
-        stale_project_word(summary.skipped_stale_projects),
-        summary.violations,
-        summary.acknowledged,
-        summary.allowed,
-        summary.exempt,
-        summary.unknown_age,
-        summary.errors,
-    );
-    // The optional clause joins the summary *before* its newline, or it would start a
-    // malformed, unterminated line that runs into the first diagnostic.
-    if summary.security_relevant > 0 {
-        let _ = write!(out, " · {} security-relevant", summary.security_relevant);
+    let _ = write!(out, "\nchecked {}", summary.checked);
+    if summary.direct > 0 {
+        let _ = write!(out, " ({} direct)", summary.direct);
+    }
+    let skipped = summary.skipped_stale_projects;
+    if skipped > 0 {
+        let projects = stale_project_word(skipped);
+        let _ = write!(out, " · {skipped} stale {projects} skipped");
+    }
+    let _ = write!(out, " · {} violations", summary.violations);
+    // Keep every optional count on the summary line before the first diagnostic.
+    for (count, label) in [
+        (summary.acknowledged, "acknowledged"),
+        (summary.allowed, "allowed"),
+        (summary.exempt, "exempt"),
+        (summary.unknown_age, "unknown-age"),
+        (summary.errors, "errors"),
+        (summary.security_relevant, "security-relevant"),
+    ] {
+        if count > 0 {
+            let _ = write!(out, " · {count} {label}");
+        }
     }
     out.push('\n');
     push_diagnostics(&mut out, warnings, errors, use_color);
@@ -1946,11 +1950,9 @@ mod tests {
         assert!(out.contains("13d/14d"));
     }
 
-    /// The security-relevant clause extends the summary *line*: it must sit between the error
-    /// count and the summary's newline, never start an unterminated line that runs into the
-    /// first diagnostic.
+    /// The summary keeps the violation tally even at zero and ends before the first diagnostic.
     #[test]
-    fn check_summary_security_clause_stays_on_the_summary_line() {
+    fn check_summary_omits_zero_counts_except_violations() {
         let out = render_check(
             &CheckMeta {
                 scope: "lockfile-graph".into(),
@@ -1959,7 +1961,7 @@ mod tests {
             &CheckSummary {
                 checked: 3,
                 direct: 3,
-                exempt: 0,
+                exempt: 1,
                 acknowledged: 0,
                 allowed: 0,
                 unknown_age: 0,
@@ -1981,7 +1983,10 @@ mod tests {
             .lines()
             .find(|line| line.contains("checked 3"))
             .expect("the summary line");
-        assert!(summary_line.ends_with("· 2 security-relevant"));
+        assert_eq!(
+            summary_line,
+            "checked 3 (3 direct) · 0 violations · 1 exempt · 2 security-relevant"
+        );
         assert!(out.contains("advisory source `osv` is unavailable"));
     }
 

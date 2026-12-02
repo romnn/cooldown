@@ -6,6 +6,7 @@
   or uv lock as an `added` or `removed` row instead of an `unpaired_move` warning. In `--json` such
   a row has a `null` `from` or `to`, and the new `summary.added` and `summary.removed` count them,
   so `schemaVersion` is now `9`.
+- **The `check` terminal summary keeps the checked and violation totals and omits other zero counts.**
 - **`upgrade`, `fix` and `outdated` warn that an advisory's fix is no longer locked only when the
   lock the run leaves holds the fixed release nowhere.** An `advisory_rollback` that cannot be
   checked against that lock says so instead of claiming the fix is gone.
