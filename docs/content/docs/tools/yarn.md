@@ -94,9 +94,9 @@ Before running Yarn on a Classic lock, `cooldown` checks that the Yarn the proje
 - **For `--build`:** in the project, through `yarnPath` or Corepack.
 - **For a landing:** only in its confined copy, with `yarnPath` ignored.
 
-Otherwise it refuses rather than let a Berry Yarn migrate the lock. Classic landings run on Linux
-only, in a confined throwaway copy; [`upgrade`]({{< ref "../commands/upgrade.md#lock-versus-manifest" >}})
-describes them.
+Otherwise it refuses rather than let a Berry Yarn migrate the lock. Classic landings run in a
+throwaway copy under Landlock on Linux or `sandbox-exec` on macOS. See
+[`upgrade`]({{< ref "../commands/upgrade.md#lock-versus-manifest" >}}).
 
 ### Checking a Classic lock
 
@@ -176,7 +176,7 @@ serve an `--offline` landing. A global folder inside the project, or inside any 
 On Yarn Classic, the lock is `lock_unknown`:
 
 - under `--offline`, since the install fetches every package;
-- off Linux, where no Yarn Classic install is confined;
+- where Landlock or `sandbox-exec` is unavailable;
 - when `packageManager` names another manager;
 - when an rc file Yarn's launcher reads mentions `yarn-path` or `yarnPath`, since the project may
   then run another Yarn;

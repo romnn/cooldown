@@ -38,9 +38,9 @@ pub(super) use confine::available as confinement;
 #[cfg(test)]
 mod unconfined_tests;
 
-use super::executable;
 use super::mutate::{Manifests, pin_in_copy, write};
 use super::verify::{self, Copied, ResolveCopy};
+use super::{directory, executable};
 use crate::apply::landing::{CandidateLanding, CandidateRunner};
 use crate::lock::{
     MemberResolution, WorkspaceDialect, WorkspaceManifests, Yarn, YarnBindings, classic_seed,
@@ -439,11 +439,6 @@ impl Landing<'_> {
         let scratch = copy.scratch();
         let temporary = scratch.join("tmp");
         std::fs::create_dir_all(&temporary)?;
-        let mut writable = vec![
-            scratch,
-            Utf8Path::new("/dev/null"),
-            Utf8Path::new("/dev/tty"),
-        ];
         let mut overrides = vec![
             EnvOverride {
                 name: "YARN_IGNORE_PATH",
@@ -466,15 +461,14 @@ impl Landing<'_> {
             },
         ];
         let cache = self.cache.clone().unwrap_or_else(|| scratch.join("cache"));
-        writable.push(&cache);
         overrides.push(EnvOverride {
             name: "YARN_CACHE_FOLDER",
             value: cache.clone().into_string().into(),
         });
         let args: Vec<String> = args.iter().map(ToString::to_string).collect();
         let program = self.driver.program();
-        let mut command = self.driver.command(&copy.copy_root, &args, &overrides);
-        confine::confine(&mut command, &writable)?;
+        let command = self.driver.command(&copy.copy_root, &args, &overrides);
+        let mut command = confine::command(command, scratch, &cache)?;
         let output = cooldown_adapter_util::supervised_output(&mut command, program, || {
             format!("{program} {}", args.join(" "))
         })
@@ -513,7 +507,7 @@ fn entries(lock: &str) -> Vec<&str> {
 fn complaints(stderr: &str) -> Vec<String> {
     stderr
         .lines()
-        .filter(|line| !line.trim().is_empty())
+        .filter(|line| !line.trim().is_empty() && !confine::is_launcher_notice(line.trim()))
         .filter_map(|line| {
             let record = serde_json::from_str::<serde_json::Value>(line).ok();
             match record
@@ -575,20 +569,26 @@ pub(super) fn launcher_rc_files(
     files
 }
 
-/// Yarn Classic's default cache folder on Linux, `$XDG_CACHE_HOME/yarn` or `~/.cache/yarn`,
-/// resolved through every symbolic link and created when missing, or `None` when a landing must
+/// Yarn Classic's platform cache folder, resolved through every symbolic link and created when
+/// missing, or `None` when a landing must
 /// not write there: it cannot be resolved, or it lies inside the source project at `root` or
 /// holds it.
 ///
 /// The folder is created only below a directory that resolves outside the project.
 fn yarn_cache(environment: &YarnEnvironment, root: &Utf8Path) -> Option<Utf8PathBuf> {
-    let caches = match &environment.xdg_cache_home {
-        Some(caches) => caches.clone(),
-        None => environment.home.as_ref()?.join(".cache"),
+    let (caches, name) = if let Some(caches) = &environment.xdg_cache_home {
+        (caches.clone(), "yarn")
+    } else {
+        let home = environment.home.as_ref()?;
+        std::cfg_select! {
+            target_os = "macos" => { (home.join("Library/Caches"), "Yarn") }
+            _ => { (home.join(".cache"), "yarn") }
+        }
     };
     let root = root.canonicalize_utf8().ok()?;
-    let clear = |path: &Utf8Path| !path.starts_with(&root) && !root.starts_with(path);
-    let cache = caches.canonicalize_utf8().ok()?.join("yarn");
+    let clear =
+        |path: &Utf8Path| !directory::contains(&root, path) && !directory::contains(path, &root);
+    let cache = caches.canonicalize_utf8().ok()?.join(name);
     if !clear(&cache) {
         return None;
     }

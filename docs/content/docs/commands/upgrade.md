@@ -108,17 +108,17 @@ to a Berry Yarn either, since that Yarn's first install would migrate the lock: 
 `packageManager` declares Yarn 2 or later, or `yarn --version` in the project reports it, through
 a `yarnPath` or Corepack, the run refuses the project and says what to do instead.
 
-On Yarn Classic (v1), `upgrade` and `fix` land each target exactly on Linux, in a throwaway copy of
+On Yarn Classic (v1), `upgrade` and `fix` land each target exactly on Linux and macOS, in a throwaway copy of
 the project: Yarn installs there with the target pinned, the lock's own selectors are bound to the
 entry it recorded, and a second install settles what the target requires, after which only
 `yarn.lock` is written back. Every Yarn process runs the Yarn Classic `cooldown` found, whatever a
-`yarn-path` names, with lifecycle scripts off, and Linux Landlock (ABI 3, Linux 6.2 or later)
-confines what it writes, file contents and directory entries though not metadata such as
-permissions, to the copy, Yarn's default cache folder (unless that lies in the project), and the
-devices Node opens. A setting that sends such a write elsewhere, such as a modules folder or an
-offline mirror, fails the landing with Yarn's own message, and one that keeps Yarn from writing
-the lock, such as `pure-lockfile`, publishes nothing. On macOS, Windows, a kernel without
-Landlock, or while `YARN_CONFIG` is set, `upgrade`, `fix`, and `outdated` hold Yarn Classic rows
+`yarn-path` names, with lifecycle scripts off. Linux Landlock (ABI 3, Linux 6.2 or later) or macOS
+`sandbox-exec` confines writes to the copy, Yarn's default cache folder outside the project, and the
+devices Node opens. Landlock covers file contents and directory entries. Linux still applies its
+ordinary permission checks to other file metadata. A setting that sends a write elsewhere, such as
+a modules folder or an offline mirror, fails the landing with Yarn's own message. A setting that
+keeps Yarn from writing the lock, such as `pure-lockfile`, publishes nothing. Where confinement is unavailable or while
+`YARN_CONFIG` is set, `upgrade`, `fix`, and `outdated` hold Yarn Classic rows
 as `not_eligible` before Yarn runs. `--build` runs `yarn install --frozen-lockfile`, which a
 `no-lockfile` setting makes ignore the lock.
 
@@ -145,7 +145,7 @@ The lock-only default is honored where the tool can pin an exact in-range versio
 | cargo | `update --precise` | lock-only |
 | uv | `lock --upgrade-package` | lock-only |
 | pnpm | `update --no-save` | lock-only |
-| yarn (Classic) | selector seeding in a confined copy, Linux only | lock-only |
+| yarn (Classic) | selector seeding in a confined copy on Linux and macOS | lock-only |
 | yarn (Berry) | landing in a copy of the project, writing back only `yarn.lock` | lock-only |
 | Bundler | relock with the target as the only candidate | lock-only |
 | Hex | relock with the target as the only candidate | lock-only |

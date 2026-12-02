@@ -28,6 +28,7 @@
 
 mod age_gate;
 mod classic;
+mod directory;
 mod executable;
 mod mutate;
 mod prune;

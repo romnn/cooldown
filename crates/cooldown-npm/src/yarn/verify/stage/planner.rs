@@ -6,6 +6,7 @@ use crate::lock::{BerryLock, percent_decode};
 use crate::manifest::display_rel;
 use crate::manifest::workspaces::{DEFAULT_RC_FILENAME, YarnEnvironment, parse_settings};
 use crate::yarn::LockFormat;
+use crate::yarn::directory;
 use crate::yarn::verify::settings::{self, RcFile};
 use camino::{Utf8Component, Utf8Path, Utf8PathBuf};
 use cooldown_core::CoreError;
@@ -711,8 +712,11 @@ impl<'a> Planner<'a> {
                 reasons.push(format!("{base} lies {side} the home directory"));
                 continue;
             }
-            if base.starts_with(&self.root)
-                || self.folders.iter().any(|folder| base.starts_with(folder))
+            if directory::contains(&self.root, &base)
+                || self
+                    .folders
+                    .iter()
+                    .any(|folder| directory::contains(folder, &base))
             {
                 reasons.push(format!(
                     "{base} lies inside the project or a folder it copies"

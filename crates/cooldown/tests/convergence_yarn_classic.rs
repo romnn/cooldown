@@ -8,8 +8,8 @@
 //! the lock, moves nothing it did not report, leaves a lock Yarn's own frozen install accepts, and
 //! converges, while its `--dry-run` disposes of every row as the real run does.
 //! `check` proves a Classic lock current or stale by letting Yarn Classic write it in a copy.
-//! Only Linux confines the writes of the Yarn a landing runs, so elsewhere every landing test
-//! asserts instead that cooldown holds its rows and leaves the lock ([`declined_off_linux`]).
+//! Linux and macOS confine the Yarn a landing runs. Elsewhere every landing test
+//! asserts instead that cooldown holds its rows and leaves the lock ([`declined_without_confinement`]).
 //!
 //! # Yarn Classic beside Yarn Berry
 //!
@@ -56,7 +56,7 @@ const FREEZE: &str = "2020-11-01";
 const CHALK_TARGET: &str = "4.1.0";
 
 /// The cache home cooldown is pointed at through `XDG_CACHE_HOME`, so Yarn's default cache folder
-/// on Linux, the one a landing lets Yarn write, is the fixture's own, the one [`yarn`] caches in.
+/// on Linux and macOS, where a landing can write, is the one [`yarn`] caches in.
 fn cache_home(fixture: &Fixture) -> eyre::Result<String> {
     let home = fixture.yarn_cache_home();
     home.to_str()
@@ -66,7 +66,7 @@ fn cache_home(fixture: &Fixture) -> eyre::Result<String> {
 
 /// Runs Yarn Classic with `args` at the fixture root and requires it to succeed.
 ///
-/// It caches in the folder Yarn Classic defaults to below the cache home on Linux, named through
+/// It caches in the folder Yarn Classic defaults to below the cache home on Linux and macOS, named through
 /// `YARN_CACHE_FOLDER`, since on Windows Yarn Classic ignores `XDG_CACHE_HOME` for a shared
 /// cache that would lock [`locked_behind`]'s ranges at whatever release other runs cached.
 fn yarn(fixture: &Fixture, args: &[&str]) -> eyre::Result<CapturedOutput> {
@@ -88,12 +88,10 @@ fn cooldown(fixture: &Fixture, args: &[&str]) -> eyre::Result<Envelope> {
     ))
 }
 
-/// Off Linux, where cooldown confines no Yarn Classic install and so lands none, asserts that
-/// `report` applied nothing and held its rows as not eligible, saying why, and that the lock is
-/// still `lock_before`, and returns `true`, so a landing test ends there; on Linux it returns
-/// `false`.
-fn declined_off_linux(fixture: &Fixture, report: &Envelope, lock_before: &[u8]) -> bool {
-    if cfg!(target_os = "linux") {
+/// Checks the held candidates and unchanged lock on platforms without confinement.
+/// Returns whether the test has checked that unsupported outcome.
+fn declined_without_confinement(fixture: &Fixture, report: &Envelope, lock_before: &[u8]) -> bool {
+    if cfg!(any(target_os = "linux", target_os = "macos")) {
         return false;
     }
     assert_eq!(report.summary_applied(), 0, "{report:#?}");
@@ -105,7 +103,7 @@ fn declined_off_linux(fixture: &Fixture, report: &Envelope, lock_before: &[u8]) 
         report.items().iter().any(|item| item
             .pointer("/skipped/message")
             .and_then(Value::as_str)
-            .is_some_and(|message| message.contains("Linux Landlock"))),
+            .is_some_and(|message| message.contains("can confine Yarn's writes"))),
         "{report:#?}"
     );
     assert_eq!(fixture.read_bytes("yarn.lock"), lock_before);
@@ -463,11 +461,10 @@ fn installed_version(
     }
 }
 
-/// Off Linux, where cooldown confines no Yarn Classic install and so asks Yarn for no verdict,
-/// asserts that `check` failed closed with `lock_unknown` alone, saying why, and returns `true`,
-/// so a check test ends there; on Linux it returns `false`.
-fn unknown_off_linux(check: &Envelope) -> bool {
-    if cfg!(target_os = "linux") {
+/// Checks the unknown verdict on platforms without confinement.
+/// Returns whether the test has checked that unsupported outcome.
+fn unknown_without_confinement(check: &Envelope) -> bool {
+    if cfg!(any(target_os = "linux", target_os = "macos")) {
         return false;
     }
     assert_eq!(
@@ -492,7 +489,7 @@ fn check_proves_a_classic_lock_current() -> eyre::Result<()> {
         changed(&before, &project_files(fixture.root())),
         Vec::<String>::new()
     );
-    if unknown_off_linux(&check) {
+    if unknown_without_confinement(&check) {
         return Ok(());
     }
     // The locked `chalk` is younger than the freeze, a violation, so only the lock's verdict is
@@ -527,7 +524,7 @@ fn check_reports_a_lock_the_manifest_dropped_a_dependency_from_as_stale() -> eyr
         changed(&before, &project_files(fixture.root())),
         Vec::<String>::new()
     );
-    if unknown_off_linux(&check) {
+    if unknown_without_confinement(&check) {
         return Ok(());
     }
     assert!(check.error_kinds().contains("stale_lock"), "{check:#?}");
@@ -547,7 +544,7 @@ fn check_proves_a_crlf_classic_lock_current() -> eyre::Result<()> {
 
     let check = cooldown(&fixture, &["check", "--freeze", FREEZE])?;
 
-    if unknown_off_linux(&check) {
+    if unknown_without_confinement(&check) {
         return Ok(());
     }
     assert_eq!(check.error_kinds(), BTreeSet::new(), "{check:#?}");
@@ -606,7 +603,7 @@ fn check_proves_a_lock_with_a_yarn_json_member_current() -> eyre::Result<()> {
 
     let check = cooldown(&fixture, &["check", "--freeze", FREEZE])?;
 
-    if unknown_off_linux(&check) {
+    if unknown_without_confinement(&check) {
         return Ok(());
     }
     assert_eq!(check.error_kinds(), BTreeSet::new(), "{check:#?}");
@@ -642,7 +639,7 @@ fn check_declines_when_classic_reads_a_workspace_the_copy_omits() -> eyre::Resul
         BTreeSet::from(["lock_unknown".to_owned()]),
         "{checked:#?}"
     );
-    if cfg!(target_os = "linux") {
+    if cfg!(any(target_os = "linux", target_os = "macos")) {
         assert!(format!("{checked:#?}").contains("outside the resolver copy"));
     }
     assert_eq!(project_files(fixture.root()), before);
@@ -679,7 +676,7 @@ fn a_classic_landing_holds_when_the_resolver_copy_omits_a_member() -> eyre::Resu
         vec!["upgrade", "--freeze", FREEZE, "--dry-run"],
     ] {
         let report = cooldown(&fixture, &args)?;
-        if declined_off_linux(&fixture, &report, &lock_before) {
+        if declined_without_confinement(&fixture, &report, &lock_before) {
             return Ok(());
         }
         assert_eq!(report.summary_applied(), 0, "{report:#?}");
@@ -735,7 +732,7 @@ fn outdated_reads_yarns_lock_and_agrees_with_upgrade() -> eyre::Result<()> {
         "nothing outdated calls adoptable may be held by upgrade\nadoptable={adoptable:?}\nheld={held:?}"
     );
 
-    if !cfg!(target_os = "linux") {
+    if !cfg!(any(target_os = "linux", target_os = "macos")) {
         assert!(blocked.contains("chalk"), "{outdated:#?}");
         return Ok(());
     }
@@ -780,7 +777,7 @@ fn upgrade_lands_the_exact_target_in_the_lock_alone_and_converges() -> eyre::Res
     let beside = beside_the_lock(&fixture);
 
     let upgrade = cooldown(&fixture, &["upgrade", "--freeze", FREEZE])?;
-    if declined_off_linux(&fixture, &upgrade, &lock_before) {
+    if declined_without_confinement(&fixture, &upgrade, &lock_before) {
         return Ok(());
     }
 
@@ -831,7 +828,7 @@ fn fix_matures_a_too_fresh_version_down_to_its_target_and_converges() -> eyre::R
     let beside = beside_the_lock(&fixture);
 
     let fixed = cooldown(&fixture, &["fix", "--freeze", FREEZE])?;
-    if declined_off_linux(&fixture, &fixed, &lock_before) {
+    if declined_without_confinement(&fixture, &fixed, &lock_before) {
         return Ok(());
     }
 
@@ -884,7 +881,7 @@ fn upgrade_dry_run_agrees_with_real_upgrade() -> eyre::Result<()> {
     let real_fixture = chalk_behind()?;
     let lock_before = real_fixture.read_bytes("yarn.lock");
     let real = cooldown(&real_fixture, &["upgrade", "--freeze", FREEZE])?;
-    if declined_off_linux(&real_fixture, &real, &lock_before) {
+    if declined_without_confinement(&real_fixture, &real, &lock_before) {
         assert_eq!(dispositions(&dry), dispositions(&real));
         return Ok(());
     }
@@ -924,7 +921,7 @@ fn a_dry_run_never_caches_inside_the_project() -> eyre::Result<()> {
         !fixture.root().join(".cache").join("yarn").exists(),
         "the dry run cached inside the project\n{dry:#?}"
     );
-    if cfg!(target_os = "linux") {
+    if cfg!(any(target_os = "linux", target_os = "macos")) {
         assert_eq!(
             dry.applied_names(),
             BTreeSet::from(["chalk".to_owned()]),
@@ -952,7 +949,7 @@ fn a_lock_yarn_never_wrote_is_never_published() -> eyre::Result<()> {
         Vec::<String>::new(),
         "{upgrade:#?}"
     );
-    if declined_off_linux(&fixture, &upgrade, &lock_before) {
+    if declined_without_confinement(&fixture, &upgrade, &lock_before) {
         return Ok(());
     }
     assert_eq!(upgrade.summary_applied(), 0, "{upgrade:#?}");
@@ -983,14 +980,15 @@ fn a_landing_that_would_write_outside_its_copy_fails() -> eyre::Result<()> {
         "{upgrade:#?}"
     );
     assert!(!outside.exists(), "Yarn wrote outside its copy");
-    if declined_off_linux(&fixture, &upgrade, &lock_before) {
+    if declined_without_confinement(&fixture, &upgrade, &lock_before) {
         return Ok(());
     }
     assert_eq!(upgrade.summary_applied(), 0, "{upgrade:#?}");
     assert!(
         upgrade.items().iter().any(|item| item["error"]["message"]
             .as_str()
-            .is_some_and(|message| message.contains("EACCES: permission denied"))),
+            .is_some_and(|message| message.contains("EACCES: permission denied")
+                || message.contains("EPERM: operation not permitted"))),
         "{upgrade:#?}"
     );
     Ok(())
@@ -1015,7 +1013,7 @@ fn a_transitive_dependency_never_moves_unreported() -> eyre::Result<()> {
         &["outdated", "--freeze", BEFORE_ANSI_STYLES, "--transitive"],
     )?;
     let fixed = cooldown(&fixture, &["fix", "--freeze", BEFORE_ANSI_STYLES])?;
-    if declined_off_linux(&fixture, &fixed, &lock_before) {
+    if declined_without_confinement(&fixture, &fixed, &lock_before) {
         return Ok(());
     }
 
@@ -1072,7 +1070,7 @@ fn a_target_that_brings_in_a_too_fresh_package_is_held() -> eyre::Result<()> {
     );
 
     let upgrade = cooldown(&fixture, &["upgrade", "--freeze", FREEZE])?;
-    if declined_off_linux(&fixture, &upgrade, &lock_before) {
+    if declined_without_confinement(&fixture, &upgrade, &lock_before) {
         return Ok(());
     }
 
@@ -1135,7 +1133,7 @@ fn workspace_members_land_through_their_own_declarations() -> eyre::Result<()> {
 
     let outdated = cooldown(&fixture, &["outdated", "--freeze", FREEZE, "--all"])?;
     let upgrade = cooldown(&fixture, &["upgrade", "--freeze", FREEZE])?;
-    if declined_off_linux(&fixture, &upgrade, &lock_before) {
+    if declined_without_confinement(&fixture, &upgrade, &lock_before) {
         return Ok(());
     }
 
@@ -1201,7 +1199,7 @@ fn a_grouped_selector_moves_alone() -> eyre::Result<()> {
     );
 
     let upgrade = cooldown(&fixture, &["upgrade", "--freeze", FREEZE])?;
-    if declined_off_linux(&fixture, &upgrade, &lock_before) {
+    if declined_without_confinement(&fixture, &upgrade, &lock_before) {
         return Ok(());
     }
 
@@ -1235,7 +1233,7 @@ fn upgrade_build_installs_the_landed_lock() -> eyre::Result<()> {
     let lock_before = fixture.read_bytes("yarn.lock");
 
     let upgrade = cooldown(&fixture, &["upgrade", "--freeze", FREEZE, "--build"])?;
-    if declined_off_linux(&fixture, &upgrade, &lock_before) {
+    if declined_without_confinement(&fixture, &upgrade, &lock_before) {
         return Ok(());
     }
 

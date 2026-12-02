@@ -79,6 +79,7 @@ mod workspace_probe;
 
 use crate::manifest::display_rel;
 use crate::manifest::workspaces::YarnEnvironment;
+use crate::yarn::directory;
 use camino::{Utf8Path, Utf8PathBuf};
 use cooldown_core::trace::{ArtifactSource, EvidenceInput, InputRole};
 use cooldown_core::{CoreError, Result};
@@ -376,11 +377,10 @@ impl Plan {
             directory,
             root: anchor.clone(),
         };
-        if anchor.starts_with(&self.root)
-            || self
-                .folders
-                .iter()
-                .any(|folder| anchor.starts_with(folder) || folder.starts_with(&anchor))
+        if directory::contains(&self.root, &anchor)
+            || self.folders.iter().any(|folder| {
+                directory::contains(folder, &anchor) || directory::contains(&anchor, folder)
+            })
         {
             return Ok(Materialized::Declined(format!(
                 "the scratch directory {anchor} overlaps the project or a folder it copies"
