@@ -1,11 +1,11 @@
 use super::releases::{build_releases, classify_kind, classify_quality, major_key_for_path};
 use super::*;
 use crate::proxy::ProxyBase;
-use camino::{Utf8Path, Utf8PathBuf};
+use camino::Utf8PathBuf;
 use color_eyre::eyre;
 use cooldown_core::{
-    ArtifactScope, CandidateScope, Change, Dependency, FetchContext, MajorKey, PackageId, Plan,
-    Project, RawRelease, ReleaseQuality, UpdateKind, Version,
+    CandidateScope, Change, Dependency, MajorKey, PackageId, Plan, RawRelease, ReleaseQuality,
+    UpdateKind, Version,
 };
 use cooldown_registry::{HttpOptions, SharedHttp};
 use std::collections::HashMap;
@@ -342,25 +342,6 @@ fn dep(name: &str, current: &str) -> Dependency {
     }
 }
 
-fn project(root: &Utf8Path) -> Project {
-    Project {
-        root: root.to_owned(),
-        kind: GO_ID,
-        manifest: root.join("go.mod"),
-        exclude_newer: None,
-        exclude_newer_package: std::collections::BTreeMap::new(),
-        generated_members: cooldown_core::GeneratedMembers::undeclared(),
-    }
-}
-
-fn fetch_ctx(project: &Project) -> FetchContext<'_> {
-    FetchContext {
-        project,
-        artifacts: ArtifactScope::Environment,
-        batch: None,
-    }
-}
-
 #[test]
 fn mutation_journal_restore_reverts_import_rewrites_and_removes_created_go_sum() -> eyre::Result<()>
 {
@@ -434,7 +415,14 @@ async fn the_reported_workspace_is_leased_and_journaled() -> eyre::Result<()> {
         go: Go::with_program(script.as_str()),
         version_lists: Mutex::new(HashMap::new()),
     };
-    let project = project(&root);
+    let project = Project {
+        manifest: root.join("go.mod"),
+        root,
+        kind: GO_ID,
+        exclude_newer: None,
+        exclude_newer_package: std::collections::BTreeMap::new(),
+        generated_members: cooldown_core::GeneratedMembers::undeclared(),
+    };
 
     // Workspace mode
     std::fs::write(workspace.join("reported"), format!("{work}\n"))?;
@@ -470,23 +458,11 @@ async fn releases_skip_cross_major_probe_when_scope_is_current_major_only() {
         ),
     ]);
     let server = TestServer::new(routes);
-    let cache = tempfile::tempdir().expect("tempdir");
-    let http = SharedHttp::new(cache.path(), HttpOptions::default()).expect("http");
-    let tool = GoTool::new(crate::proxy::GoProxy::new(
-        http,
-        vec![ProxyBase {
-            url: server.base_url.clone(),
-            fallback_on_errors: false,
-        }],
-    ));
-    let repo = tempfile::tempdir().expect("tempdir");
-    let root = Utf8PathBuf::from_path_buf(repo.path().to_path_buf()).expect("utf8 path");
-    let project = project(&root);
+    let proxied = ProxyFixture::new(&server, HttpOptions::default()).expect("proxy fixture");
 
-    let releases = tool
+    let releases = proxied
         .releases(
             &dep("example.com/mod", "v1.0.0"),
-            &fetch_ctx(&project),
             CandidateScope::CurrentMajorOnly,
         )
         .await
@@ -512,32 +488,20 @@ async fn releases_skip_cross_major_when_probe_fails_transiently() {
         ),
     ]);
     let server = TestServer::new(routes);
-    let cache = tempfile::tempdir().expect("tempdir");
     // Exercise discovery's transient classification without spending the HTTP client's retry
     // budget on the fixture's deliberate 500 response.
-    let http = SharedHttp::new(
-        cache.path(),
+    let proxied = ProxyFixture::new(
+        &server,
         HttpOptions {
             max_retries: 0,
             ..HttpOptions::default()
         },
     )
-    .expect("http");
-    let tool = GoTool::new(crate::proxy::GoProxy::new(
-        http,
-        vec![ProxyBase {
-            url: server.base_url.clone(),
-            fallback_on_errors: false,
-        }],
-    ));
-    let repo = tempfile::tempdir().expect("tempdir");
-    let root = Utf8PathBuf::from_path_buf(repo.path().to_path_buf()).expect("utf8 path");
-    let project = project(&root);
+    .expect("proxy fixture");
 
-    let releases = tool
+    let releases = proxied
         .releases(
             &dep("example.com/mod", "v1.0.0"),
-            &fetch_ctx(&project),
             CandidateScope::AllowCrossMajor,
         )
         .await
@@ -572,23 +536,11 @@ async fn releases_do_not_fetch_info_for_versions_older_than_the_current_pin() {
         ),
     ]);
     let server = TestServer::new(routes);
-    let cache = tempfile::tempdir().expect("tempdir");
-    let http = SharedHttp::new(cache.path(), HttpOptions::default()).expect("http");
-    let tool = GoTool::new(crate::proxy::GoProxy::new(
-        http,
-        vec![ProxyBase {
-            url: server.base_url.clone(),
-            fallback_on_errors: false,
-        }],
-    ));
-    let repo = tempfile::tempdir().expect("tempdir");
-    let root = Utf8PathBuf::from_path_buf(repo.path().to_path_buf()).expect("utf8 path");
-    let project = project(&root);
+    let proxied = ProxyFixture::new(&server, HttpOptions::default()).expect("proxy fixture");
 
-    let releases = tool
+    let releases = proxied
         .releases(
             &dep("example.com/mod", "v1.2.0"),
-            &fetch_ctx(&project),
             CandidateScope::CurrentMajorOnly,
         )
         .await
@@ -633,23 +585,11 @@ async fn releases_discover_lower_major_paths_for_cross_major_downgrade() {
         "/example.com/mod/@v/list",
         Duration::from_millis(250),
     );
-    let cache = tempfile::tempdir().expect("tempdir");
-    let http = SharedHttp::new(cache.path(), HttpOptions::default()).expect("http");
-    let tool = GoTool::new(crate::proxy::GoProxy::new(
-        http,
-        vec![ProxyBase {
-            url: server.base_url.clone(),
-            fallback_on_errors: false,
-        }],
-    ));
-    let repo = tempfile::tempdir().expect("tempdir");
-    let root = Utf8PathBuf::from_path_buf(repo.path().to_path_buf()).expect("utf8 path");
-    let project = project(&root);
+    let proxied = ProxyFixture::new(&server, HttpOptions::default()).expect("proxy fixture");
 
-    let releases = tool
+    let releases = proxied
         .releases(
             &dep("example.com/mod/v2", "v2.0.0"),
-            &fetch_ctx(&project),
             CandidateScope::AllowCrossMajor,
         )
         .await
@@ -672,39 +612,44 @@ async fn releases_discover_lower_major_paths_for_cross_major_downgrade() {
     assert_eq!(v1.major.0, "");
 }
 
-/// A [`GoTool`] whose proxy is `server`, with a fresh HTTP cache.
-struct ProxiedTool {
-    tool: GoTool,
+/// Registry-only discovery with a fresh cache and no native Go version list.
+struct ProxyFixture {
+    proxy: GoProxy,
     #[expect(
         dead_code,
         reason = "dropping the guard deletes the HTTP cache directory"
     )]
     cache: tempfile::TempDir,
-    #[expect(dead_code, reason = "dropping the guard deletes the project directory")]
-    repo: tempfile::TempDir,
-    project: Project,
 }
 
-fn proxied_tool(server: &TestServer) -> eyre::Result<ProxiedTool> {
-    let cache = tempfile::tempdir()?;
-    let http = SharedHttp::new(cache.path(), HttpOptions::default())?;
-    let tool = GoTool::new(crate::proxy::GoProxy::new(
-        http,
-        vec![ProxyBase {
-            url: server.base_url.clone(),
-            fallback_on_errors: false,
-        }],
-    ));
-    let repo = tempfile::tempdir()?;
-    let root = Utf8PathBuf::from_path_buf(repo.path().to_path_buf())
-        .map_err(|path| eyre::eyre!("non-UTF-8 path {}", path.display()))?;
-    let project = project(&root);
-    Ok(ProxiedTool {
-        tool,
-        cache,
-        repo,
-        project,
-    })
+impl ProxyFixture {
+    fn new(server: &TestServer, options: HttpOptions) -> eyre::Result<Self> {
+        let cache = tempfile::tempdir()?;
+        let http = SharedHttp::new(cache.path(), options)?;
+        let proxy = GoProxy::new(
+            http,
+            vec![ProxyBase {
+                url: server.base_url.clone(),
+                fallback_on_errors: false,
+            }],
+        );
+        Ok(Self { proxy, cache })
+    }
+
+    async fn releases(
+        &self,
+        dependency: &Dependency,
+        scope: CandidateScope,
+    ) -> Result<Vec<Release>> {
+        super::releases::releases(
+            &self.proxy,
+            dependency,
+            scope,
+            self.proxy.registry_name(),
+            None,
+        )
+        .await
+    }
 }
 
 /// Proxy routes serving `module` at `versions`, each `(version, declared module path)`: a `.info`
@@ -772,13 +717,11 @@ async fn a_version_whose_go_mod_declares_another_path_is_not_a_release() -> eyre
         ],
     ));
     let server = TestServer::new(routes);
-    let proxied = proxied_tool(&server)?;
+    let proxied = ProxyFixture::new(&server, HttpOptions::default())?;
 
     let releases = proxied
-        .tool
         .releases(
             &dep("example.com/mod", "v0.29.2"),
-            &fetch_ctx(&proxied.project),
             CandidateScope::AllowCrossMajor,
         )
         .await?;
@@ -804,17 +747,12 @@ async fn a_foreign_declaration_below_the_current_version_is_not_a_downgrade_targ
             ("v0.33.0", Some("example.com/mod")),
         ],
     ));
-    let proxied = proxied_tool(&server)?;
+    let proxied = ProxyFixture::new(&server, HttpOptions::default())?;
     let mut too_fresh = dep("example.com/mod", "v0.33.0");
     too_fresh.graph_floor = Some(Version::new("v0.31.0"));
 
     let releases = proxied
-        .tool
-        .releases(
-            &too_fresh,
-            &fetch_ctx(&proxied.project),
-            CandidateScope::CurrentMajorOnly,
-        )
+        .releases(&too_fresh, CandidateScope::CurrentMajorOnly)
         .await?;
 
     assert_eq!(release_versions(&releases), ["v0.31.0", "v0.33.0"]);
@@ -832,13 +770,11 @@ async fn a_module_whose_current_version_declares_another_path_keeps_every_releas
             ("v1.1.0", Some("example.com/upstream")),
         ],
     ));
-    let proxied = proxied_tool(&server)?;
+    let proxied = ProxyFixture::new(&server, HttpOptions::default())?;
 
     let releases = proxied
-        .tool
         .releases(
             &dep("example.com/fork", "v1.0.0"),
-            &fetch_ctx(&proxied.project),
             CandidateScope::CurrentMajorOnly,
         )
         .await?;
@@ -857,13 +793,11 @@ async fn an_up_to_date_module_fetches_no_go_mod() -> eyre::Result<()> {
         (500, "the current version must not be checked"),
     );
     let server = TestServer::new(routes);
-    let proxied = proxied_tool(&server)?;
+    let proxied = ProxyFixture::new(&server, HttpOptions::default())?;
 
     let releases = proxied
-        .tool
         .releases(
             &dep("example.com/mod", "v1.2.0"),
-            &fetch_ctx(&proxied.project),
             CandidateScope::CurrentMajorOnly,
         )
         .await?;

@@ -5653,6 +5653,10 @@ impl ToolWrite for CargoTool {
         LockReporting::Paired { lock: "Cargo.lock" }
     }
 
+    async fn lock_report_manifest_paths(&self, project: &Project) -> Result<Vec<Utf8PathBuf>> {
+        self.cargo.workspace_manifest_paths(&project.root).await
+    }
+
     fn compare_lock(
         &self,
         project: &Project,

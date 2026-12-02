@@ -1247,6 +1247,19 @@ pub trait ToolWrite: Send + Sync {
         LockReporting::NoLock
     }
 
+    /// Project-relative manifests a paired writer reads beside the lock at its first
+    /// in-place write. Reading these files grants no authority to edit or restore them.
+    ///
+    /// The default names no extra manifests.
+    ///
+    /// # Errors
+    ///
+    /// Returns a `CoreError` when the writer cannot discover the manifests. The report can still
+    /// use the files from the mutation journal.
+    async fn lock_report_manifest_paths(&self, _project: &Project) -> Result<Vec<Utf8PathBuf>> {
+        Ok(Vec::new())
+    }
+
     /// Compares `before` and `after`, two images of the lock a [`LockReporting::Paired`] writer
     /// names.
     ///

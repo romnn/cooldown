@@ -14,6 +14,7 @@ use cooldown_core::{
     PackageId, Plan, PreparedMutation, Project, ProjectMutationFile, ProjectMutationJournal,
     SkipReason, ToolId, ToolWrite, UpdateKind, VerifyReport, Version,
 };
+use indoc::{formatdoc, indoc};
 
 const CARGO: ToolId = ToolId("cargo");
 const LOCK: &str = "Cargo.lock";
@@ -62,10 +63,10 @@ fn a_trail_keeps_its_ends_only_while_each_step_continues_the_last() -> eyre::Res
     let root = Root::new()?;
     root.write(LOCK, "a")?;
     let mut lock = evidence(&root);
-    lock.found(&root.capture(&[LOCK])?);
+    lock.found(&root.capture(&[LOCK])?, &root.path, Vec::new());
     root.write(LOCK, "b")?;
     lock.left(&root.capture(&[LOCK])?);
-    lock.found(&root.capture(&[LOCK])?);
+    lock.found(&root.capture(&[LOCK])?, &root.path, Vec::new());
     root.write(LOCK, "c")?;
     lock.left(&root.capture(&[LOCK])?);
     let trail = lock.trail.clone().ok_or_else(|| eyre::eyre!("no trail"))?;
@@ -87,9 +88,9 @@ fn a_trail_keeps_its_ends_only_while_each_step_continues_the_last() -> eyre::Res
     );
 
     // Someone else's edit between two steps, which a later matching step cannot repair
-    lock.found(&root.capture(&[LOCK])?);
+    lock.found(&root.capture(&[LOCK])?, &root.path, Vec::new());
     root.write(LOCK, "c")?;
-    lock.found(&root.capture(&[LOCK])?);
+    lock.found(&root.capture(&[LOCK])?, &root.path, Vec::new());
     assert_eq!(lock.trail, Some(LockTrail::Broken(TrailBreak::Changed)));
     Ok(())
 }
@@ -103,13 +104,17 @@ fn a_file_first_captured_later_never_enters_the_first_image() -> eyre::Result<()
     root.write(LOCK, "a")?;
     root.write("Cargo.toml", "m0")?;
     let mut lock = evidence(&root);
-    lock.found(&root.capture(&[LOCK])?);
+    lock.found(&root.capture(&[LOCK])?, &root.path, Vec::new());
     root.write(LOCK, "b")?;
     lock.left(&root.capture(&[LOCK])?);
-    lock.found(&root.capture(&[LOCK])?);
+    lock.found(&root.capture(&[LOCK])?, &root.path, Vec::new());
     root.write(LOCK, "a")?;
     lock.left(&root.capture(&[LOCK])?);
-    lock.found(&root.capture(&[LOCK, "Cargo.toml"])?);
+    lock.found(
+        &root.capture(&[LOCK, "Cargo.toml"])?,
+        &root.path,
+        Vec::new(),
+    );
     root.write("Cargo.toml", "m1")?;
     let trail = lock.trail.ok_or_else(|| eyre::eyre!("no trail"))?;
 
@@ -121,6 +126,111 @@ fn a_file_first_captured_later_never_enters_the_first_image() -> eyre::Result<()
             first: lock_only("a"),
             last: end,
         }
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_cargo_member_outside_the_write_set_can_prove_a_move() -> eyre::Result<()> {
+    let root = Root::new()?;
+    root.write(
+        "Cargo.toml",
+        indoc! {r#"
+            [workspace]
+            resolver = "3"
+            members = ["members/*"]
+            exclude = ["members/excluded"]
+        "#},
+    )?;
+    for (name, manifest) in [
+        ("early", "members/early/Cargo.toml"),
+        ("late", "linked.toml"),
+        ("excluded", "members/excluded/Cargo.toml"),
+    ] {
+        let member = root.path.join("members").join(name);
+        std::fs::create_dir_all(member.join("src"))?;
+        std::fs::write(member.join("src/lib.rs"), "")?;
+        root.write(
+            manifest,
+            &formatdoc! {r#"
+                [package]
+                name = "{name}"
+                version = "0.1.0"
+                edition = "2024"
+
+                [dependencies]
+                itoa = "1"
+            "#},
+        )?;
+    }
+    let late = Utf8Path::new("members/late/Cargo.toml");
+    let linked = root.path.join("linked.toml");
+    std::fs::hard_link(&linked, root.path.join(late))?;
+
+    let lock_text = |version| {
+        formatdoc! {r#"
+            version = 4
+
+            [[package]]
+            name = "late"
+            version = "0.1.0"
+            dependencies = ["itoa"]
+
+            [[package]]
+            name = "itoa"
+            version = "{version}"
+            source = "registry+https://github.com/rust-lang/crates.io-index"
+        "#}
+    };
+    root.write(LOCK, &lock_text("1.0.10"))?;
+    let mut pctx = project_ctx(CARGO, root.path.as_str());
+    pctx.project.manifest = root.path.join("Cargo.toml");
+    let tool = cooldown_cargo::CargoTool::from_http(cooldown_registry::SharedHttp::new(
+        root.path.join("cache").as_std_path(),
+        cooldown_registry::HttpOptions::default(),
+    )?);
+    let journal = tool
+        .mutation_journal(&pctx.project, &Plan::default())
+        .await?;
+    assert!(journal.files().iter().all(|file| file.path() != late));
+    let manifests = tool.lock_report_manifest_paths(&pctx.project).await?;
+    assert!(manifests.iter().any(|path| path == late));
+    assert!(
+        !manifests
+            .iter()
+            .any(|path| path == "members/excluded/Cargo.toml")
+    );
+
+    let mut lock = evidence(&root);
+    lock.found(journal.files(), &root.path, manifests);
+    let mut owned = journal.state_for(&journal)?;
+    owned.write_owned(Utf8Path::new(LOCK), lock_text("1.0.11").as_bytes())?;
+    lock.left(owned.files());
+    let trail = lock
+        .trail
+        .ok_or_else(|| eyre::eyre!("no trail"))?
+        .close(&root.path, LOCK);
+    let LockTrail::Closed { first, last } = trail else {
+        eyre::bail!("the owned lock move must close its trail");
+    };
+    let comparison = tool.compare_lock(&pctx.project, &first, &last)?;
+    let [moved] = comparison.moves.as_slice() else {
+        eyre::bail!("expected exactly one proved version move");
+    };
+    assert_eq!(moved.package.name, "itoa");
+    assert_eq!(moved.from.as_str(), "1.0.10");
+    assert_eq!(moved.to.as_str(), "1.0.11");
+    assert_eq!(
+        moved.members,
+        [MemberRef {
+            name: "late".to_string(),
+            path: "members/late".to_string(),
+        }]
+    );
+    root.write("linked.toml", "still linked")?;
+    assert_eq!(
+        std::fs::read_to_string(root.path.join(late))?,
+        "still linked"
     );
     Ok(())
 }

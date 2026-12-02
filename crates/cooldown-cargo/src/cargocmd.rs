@@ -1662,6 +1662,48 @@ impl Cargo {
         Self::parse_graph(&stdout, generated)
     }
 
+    /// Reads workspace membership without resolving dependencies or requiring a current lock.
+    pub(crate) async fn workspace_manifest_paths(
+        &self,
+        dir: &Utf8Path,
+    ) -> Result<Vec<camino::Utf8PathBuf>, CoreError> {
+        let command = self.command_line(
+            dir,
+            &[
+                "metadata",
+                "--locked",
+                "--offline",
+                "--no-deps",
+                "--format-version",
+                "1",
+            ],
+        )?;
+        let out = self
+            .spawn_retrying(dir, &command.args, Rerun::ReadOnly)
+            .await?;
+        let raw: RawMeta = serde_json::from_str(&self.stdout_of(&out)?)
+            .map_err(|error| CoreError::LockUnreadable(format!("cargo metadata: {error}")))?;
+        let workspace_root = Utf8Path::new(&raw.workspace_root);
+        if !workspace_root.is_absolute() {
+            return Err(CoreError::LockUnreadable(
+                "cargo metadata returned a relative or empty workspace root".to_string(),
+            ));
+        }
+        let members: HashSet<_> = raw.workspace_members.into_iter().collect();
+        let paths = raw
+            .packages
+            .into_iter()
+            .filter(|package| members.contains(&package.id))
+            .filter_map(|package| {
+                Utf8Path::new(&package.manifest_path)
+                    .strip_prefix(workspace_root)
+                    .ok()
+                    .map(Utf8Path::to_owned)
+            })
+            .collect();
+        Ok(paths)
+    }
+
     /// Reads the locked package and target topology without allowing Cargo to rewrite the source.
     ///
     /// # Errors
