@@ -2,6 +2,7 @@
 title: Supported ecosystems
 description: "Every package manager cooldown supports, with a page for each, and how several ecosystems run at once."
 weight: 4
+collapsed: true
 ---
 
 # Supported ecosystems

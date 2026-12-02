@@ -8,8 +8,8 @@
 # `task docs:screenshots`, which captures first.
 #
 # Every shot is drawn twice, so the README can follow the reader's color scheme through `<picture>`:
-# docs/screenshots/<name>.png in a dark terminal theme and <name>-light.png in a light one. They are
-# the terminal themes the site shows captures in.
+# docs/screenshots/<name>.png in ghost-shot's dark default theme and <name>-light.png in its light
+# one, the terminal palette the site shows captures in.
 set -euo pipefail
 
 repo="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -19,13 +19,9 @@ out="$repo/docs/screenshots"
 command -v ghost-shot >/dev/null || { echo "ghost-shot not found — run 'mise install'" >&2; exit 1; }
 mkdir -p "$out"
 
-# TODO: drop both theme names once a ghost-shot release defaults to recto's terminal palette (Ayu
-# Light with deeper red and yellow, and GitHub Dark High Contrast), keeping its light variant. The
-# images then match the site's sessions exactly; until then the light one uses Ghostty's plain Ayu
-# Light, so its red and yellow are lighter than the site's.
 for name in hero; do
   ghost-shot "$captures/$name.ansi" -o "$out/$name.png" \
-    --theme dark="GitHub Dark High Contrast" --theme light="Ayu Light" \
+    --theme dark=default --theme light=default \
     --window --border.radius 8
   echo "wrote $out/$name.png and $out/$name-light.png"
 done
