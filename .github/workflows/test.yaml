@@ -80,6 +80,16 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           cache-on-failure: true
+      # The Gradle and Maven suites share one module cache and local repository across their
+      # fixtures. Keeping those warm between runs spares Maven Central the downloads it throttles
+      # with 429s.
+      - uses: actions/cache@v5
+        with:
+          path: |
+            target/tmp/cooldown-it-gradle-home/caches/modules-2
+            target/tmp/cooldown-it-maven-repository
+          key: it-jvm-${{ runner.os }}-${{ hashFiles('mise.lock', 'crates/cooldown/tests/convergence_gradle.rs', 'crates/cooldown/tests/convergence_maven.rs') }}
+          restore-keys: it-jvm-${{ runner.os }}-
       - name: Test integrations
         run: task test:integration
 
