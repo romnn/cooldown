@@ -900,8 +900,8 @@ fn snapshot_requirements(lock: &[u8]) -> std::collections::BTreeMap<(String, Str
 /// importer declares that moved has exactly its own move's row.
 ///
 /// The joint resolve also moves transitives whose every holder moved with them, such as eslint's
-/// own dependencies: no surviving requirement proves where such a package went, so it has no row,
-/// and one warning says the lock changed versions it could not pair.
+/// own dependencies: no surviving requirement proves where such a package went, so it has no
+/// move row, and the versions the lock lost and gained are rows of their own instead.
 #[test]
 fn upgrade_reports_only_moves_the_lock_proves() {
     skip_if_missing!("pnpm");
@@ -985,7 +985,26 @@ fn upgrade_reports_only_moves_the_lock_proves() {
     }
     assert_eq!(surviving_moves, []);
     assert_eq!(report.applied_names(), declared_moves);
-    assert_eq!(report.warnings_of_kind("unpaired_move").len(), 1);
+    // Each release row names a `packages:` entry the lock lost or gained, so a package that kept
+    // its version and only binds other peers, as `@eslint-community/eslint-utils` does after the
+    // eslint major, is no row.
+    let releases = report.lock_releases(".");
+    assert!(!releases.is_empty(), "{:?}", report.items());
+    for release in &releases {
+        let (sign, rest) = release.split_at(1);
+        let (name, version) = rest.rsplit_once(' ').expect("a release names its version");
+        let release = (name.to_owned(), version.to_owned());
+        let (lost, gained) = (before.contains(&release), after.contains(&release));
+        assert!(
+            if sign == "-" {
+                lost && !gained
+            } else {
+                gained && !lost
+            },
+            "{sign}{name} {version}"
+        );
+    }
+    assert!(report.warnings_of_kind("unpaired_move").is_empty());
 }
 
 #[test]

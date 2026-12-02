@@ -13,13 +13,14 @@
 mod declared;
 
 use crate::CARGO_ID;
-use crate::edges::{LockEdgeView, UnforcedChange, multiset_difference, unforced_changes};
 use crate::lockfile::{CargoLock, EntryIndex, LockPackage, LockPackageId};
 use crate::version;
 use camino::{Utf8Path, Utf8PathBuf};
-use cooldown_core::{GeneratedMembers, LockComparison, LockMove, MemberRef, PackageId, Version};
+use cooldown_core::{
+    GeneratedMembers, LockComparison, LockMove, LockRelease, MemberRef, PackageId, Version,
+};
 use std::cmp::Ordering;
-use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet};
 use toml_edit::DocumentMut;
 
 /// One image of a `Cargo.lock` and of the manifests captured beside it, keyed by their
@@ -48,12 +49,18 @@ enum Requirement {
     },
 }
 
-/// The block one requirement binds in one image, the block holding the requirement, and the
-/// authored member whose declaration it is.
+/// The block one requirement binds in one image, and the authored member whose declaration it
+/// is.
 struct Bound {
     target: LockPackageId,
-    dependent: LockPackageId,
     member: Option<MemberRef>,
+}
+
+/// One version move and the two blocks it moved between.
+struct Proven<'lock> {
+    moved: LockMove,
+    from: &'lock LockPackageId,
+    to: &'lock LockPackageId,
 }
 
 /// The comparison of the lock `before` with the lock `after`, its moves sorted by package,
@@ -64,6 +71,8 @@ struct Bound {
 /// Only a move within one registry source between two versions of different precedence is
 /// representable as a version row; a move to another source or a git revision is left out.
 /// So is a rebind between two blocks both locks hold, which the edge audit reports.
+/// Every versioned block one lock holds and the other does not is a departed or arrived release,
+/// a git or source-less block included, labelled by its source's kind and host alone.
 pub(crate) fn compare(
     before: &LockState<'_>,
     after: &LockState<'_>,
@@ -83,26 +92,24 @@ pub(crate) fn compare(
                 .extend(to.member.clone());
         }
     }
-    let blocks = |lock: &CargoLock| -> HashSet<LockPackageId> {
+    let blocks = |lock: &CargoLock| -> BTreeSet<LockPackageId> {
         lock.package.iter().filter_map(LockPackage::id).collect()
     };
     let (before_blocks, after_blocks) = (blocks(before.lock), blocks(after.lock));
     let label_sources = label_sources(before.lock, after.lock);
-    let mut paired: HashSet<&LockPackageId> = HashSet::new();
-    let mut moves: Vec<LockMove> = Vec::new();
+    let mut proven: Vec<Proven<'_>> = Vec::new();
     for ((from, to), members) in rebound {
         // A rebind between two blocks both locks hold is the edge audit's, never a version row:
         // the exact complement of the observation in `edges::binding_changes`.
         if after_blocks.contains(from) && before_blocks.contains(to) {
             continue;
         }
-        let Some(version_row) = version_move(from, to, members, &label_sources) else {
-            continue;
-        };
-        paired.extend([from, to]);
-        moves.push(version_row);
+        if let Some(moved) = version_move(from, to, members, &label_sources) {
+            proven.push(Proven { moved, from, to });
+        }
     }
-    moves.sort_by(|a, b| {
+    proven.sort_by(|a, b| {
+        let (a, b) = (&a.moved, &b.moved);
         a.package
             .name
             .cmp(&b.package.name)
@@ -110,23 +117,38 @@ pub(crate) fn compare(
             .then_with(|| version::compare(a.from.as_str(), b.from.as_str()))
             .then_with(|| version::compare(a.to.as_str(), b.to.as_str()))
     });
-    // Entries of one dependent that moved in a way the lock alone cannot pair can hide a version
-    // move, unless every block they bind stays in both locks, which moves only bindings the edge
-    // audit reports, or the dependent's declarations account for every entry that moved.
-    let (before_view, after_view) = (
-        LockEdgeView::from_lock(before.lock),
-        LockEdgeView::from_lock(after.lock),
-    );
     LockComparison {
-        unpaired: has_unpaired_change(before.lock, after.lock, &paired)
-            || unforced_changes(&before_view, &after_view)
-                .iter()
-                .any(|change| {
-                    !change.coexists(&before_view, &after_view)
-                        && !explained(change, &before_bound, &after_bound)
-                }),
-        moves,
+        departed: releases(&before_blocks, &after_blocks, &proven, |proven| proven.from),
+        arrived: releases(&after_blocks, &before_blocks, &proven, |proven| proven.to),
+        moves: proven.into_iter().map(|proven| proven.moved).collect(),
     }
+}
+
+/// The blocks `blocks` holds and `other` does not, by their full identity, each with the indices
+/// in `proven` of the moves whose `end` it is.
+fn releases<'lock>(
+    blocks: &BTreeSet<LockPackageId>,
+    other: &BTreeSet<LockPackageId>,
+    proven: &[Proven<'lock>],
+    end: impl Fn(&Proven<'lock>) -> &'lock LockPackageId,
+) -> Vec<LockRelease> {
+    blocks
+        .difference(other)
+        .map(|block| LockRelease {
+            moves: proven
+                .iter()
+                .enumerate()
+                .filter(|(_, proven)| end(proven) == block)
+                .map(|(index, _)| index)
+                .collect(),
+            package: PackageId::new(
+                CARGO_ID,
+                block.name.clone(),
+                block.source().map(cooldown_core::redact::source_host_label),
+            ),
+            version: Version::new(block.version.clone()),
+        })
+        .collect()
 }
 
 /// The version row of moving the requirements of `members` from the block `from` to the block
@@ -194,7 +216,6 @@ fn requirements(
                 };
                 let bound_to = Bound {
                     target: target.clone(),
-                    dependent: dependent.clone(),
                     member: None,
                 };
                 bound.insert(requirement, bound_to);
@@ -212,65 +233,6 @@ fn requirements(
         state.lock, &index, &manifests, workspace, generated,
     ));
     bound
-}
-
-/// Whether a crate in one registry source lost a version and gained another that the paired
-/// moves, whose endpoint blocks `paired` holds, do not account for.
-fn has_unpaired_change(
-    before: &CargoLock,
-    after: &CargoLock,
-    paired: &HashSet<&LockPackageId>,
-) -> bool {
-    let registry_blocks = |lock: &CargoLock| -> HashSet<LockPackageId> {
-        lock.package
-            .iter()
-            .filter(|package| package.source.as_deref().is_some_and(is_registry_source))
-            .filter_map(LockPackage::id)
-            .collect()
-    };
-    let (before_blocks, after_blocks) = (registry_blocks(before), registry_blocks(after));
-    let departed: Vec<&LockPackageId> = before_blocks.difference(&after_blocks).collect();
-    let arrived: Vec<&LockPackageId> = after_blocks.difference(&before_blocks).collect();
-    let same_crate =
-        |a: &LockPackageId, b: &LockPackageId| a.name == b.name && a.source() == b.source();
-    departed.iter().any(|left| {
-        let replacements: Vec<&&LockPackageId> = arrived
-            .iter()
-            .filter(|came| same_crate(left, came))
-            .collect();
-        !replacements.is_empty()
-            && (!paired.contains(*left) || replacements.iter().any(|came| !paired.contains(**came)))
-    })
-}
-
-/// Whether the requirements both images identify account for `change`, entries of one dependent
-/// that moved in a way no matching of the entries alone pairs, as a member's declarations can:
-/// the entries no continuing requirement of the dependent binds are the same in both images, so
-/// every entry that moved is a requirement's, and the requirements pair it.
-fn explained(
-    change: &UnforcedChange,
-    before: &BTreeMap<Requirement, Bound>,
-    after: &BTreeMap<Requirement, Bound>,
-) -> bool {
-    let unbound = |entries: &[Option<LockPackageId>],
-                   image: &BTreeMap<Requirement, Bound>,
-                   other: &BTreeMap<Requirement, Bound>| {
-        let bound: Vec<Option<LockPackageId>> = image
-            .iter()
-            .filter(|(requirement, bound)| {
-                other.contains_key(*requirement)
-                    && bound.dependent == change.dependent
-                    && bound.target.name == change.dependency
-            })
-            .map(|(_, bound)| Some(bound.target.clone()))
-            .collect();
-        multiset_difference(entries, &bound)
-    };
-    let (left, right) = (
-        unbound(&change.before, before, after),
-        unbound(&change.after, after, before),
-    );
-    multiset_difference(&left, &right).is_empty() && multiset_difference(&right, &left).is_empty()
 }
 
 /// Whether a lock `source` is a registry, whose blocks carry a version Cargo orders.

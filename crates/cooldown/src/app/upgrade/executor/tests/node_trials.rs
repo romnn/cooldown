@@ -3,7 +3,8 @@
 //! replay the lower-line fallback uses.
 
 use crate::app::{
-    AdapterSet, Baseline, Exit, OutdatedStatus, ProjectCtx, RunOpts, TransitiveGate, Workspace,
+    AdapterSet, Baseline, Exit, OutdatedStatus, ProjectCtx, RunOpts, TransitiveGate, UpgradeRow,
+    Workspace,
 };
 use async_trait::async_trait;
 use camino::{Utf8Path, Utf8PathBuf};
@@ -1115,9 +1116,10 @@ struct Row {
     message: Option<String>,
 }
 
-fn rows(items: &[crate::app::UpgradeItem]) -> Vec<Row> {
+fn rows(items: &[UpgradeRow]) -> Vec<Row> {
     let mut rows: Vec<Row> = items
         .iter()
+        .filter_map(UpgradeRow::change)
         .map(|item| Row {
             name: item.name.clone(),
             from: item.from.clone(),
@@ -1207,6 +1209,7 @@ async fn held_major_lands_its_current_line_target_beside_the_held_row() -> eyre:
     let held = outcome
         .items
         .iter()
+        .filter_map(UpgradeRow::change)
         .find(|item| !item.applied)
         .and_then(|item| item.skipped.as_ref())
         .and_then(|skipped| skipped.offending.as_deref());
@@ -1604,7 +1607,13 @@ async fn restoration_conflict_after_a_current_line_trial_stops_the_project() -> 
 
     assert!(!outcome.errors.is_empty(), "{:?}", outcome.items);
     assert_ne!(outcome.exit, Exit::Ok);
-    assert!(outcome.items.iter().all(|item| !item.applied));
+    assert!(
+        outcome
+            .items
+            .iter()
+            .filter_map(UpgradeRow::change)
+            .all(|item| !item.applied)
+    );
     assert_eq!(
         std::fs::read_to_string(fixture.project.root.join(MANIFEST))?,
         r#"{"drift":true}"#
@@ -1624,11 +1633,7 @@ const CRASH: &str = "corrupted double-linked list";
 
 /// Asserts that the failure naming `needle` is reported once, as a project error naming no
 /// package, and that no row carries an error.
-fn assert_project_error(
-    errors: &[cooldown_core::Diagnostic],
-    items: &[crate::app::UpgradeItem],
-    needle: &str,
-) {
+fn assert_project_error(errors: &[cooldown_core::Diagnostic], items: &[UpgradeRow], needle: &str) {
     let reported: Vec<_> = errors
         .iter()
         .filter(|error| error.message.contains(needle))
@@ -1638,7 +1643,13 @@ fn assert_project_error(
         reported.iter().all(|error| error.package.is_none()),
         "{errors:?}"
     );
-    assert!(items.iter().all(|item| item.error.is_none()), "{items:?}");
+    assert!(
+        items
+            .iter()
+            .filter_map(UpgradeRow::change)
+            .all(|item| item.error.is_none()),
+        "{items:?}"
+    );
 }
 
 /// A current-line trial that fails is reported for the project, while the companion the first
@@ -1799,12 +1810,23 @@ async fn a_failed_current_line_trial_with_a_restore_conflict_stops_without_a_rep
         let outcome = fixture.workspace.upgrade(&major()).await;
 
         assert!(
-            !outcome.errors.is_empty() || outcome.items.iter().any(|item| item.error.is_some()),
+            !outcome.errors.is_empty()
+                || outcome
+                    .items
+                    .iter()
+                    .filter_map(UpgradeRow::change)
+                    .any(|item| item.error.is_some()),
             "{:?}",
             outcome.items
         );
         assert_ne!(outcome.exit, Exit::Ok);
-        assert!(outcome.items.iter().all(|item| !item.applied));
+        assert!(
+            outcome
+                .items
+                .iter()
+                .filter_map(UpgradeRow::change)
+                .all(|item| !item.applied)
+        );
         assert_eq!(locked(&fixture, "beta")?.as_deref(), Some("1.0.0"));
         let expected = if matches!(failure, Failure::Drift) {
             r#"{"drift":true}"#.to_string()
@@ -1975,6 +1997,7 @@ async fn a_major_landed_as_collateral_is_not_also_reported_held() -> eyre::Resul
     let collateral = outcome
         .items
         .iter()
+        .filter_map(UpgradeRow::change)
         .find(|item| item.name == "c" && item.applied)
         .ok_or_else(|| eyre::eyre!("missing collateral row"))?;
     assert!(!collateral.direct);
@@ -2302,6 +2325,7 @@ async fn security_provenance_follows_each_target() -> eyre::Result<()> {
         outcome
             .items
             .iter()
+            .filter_map(UpgradeRow::change)
             .find(|item| item.name == "dom" && item.to == to)
             .and_then(|item| item.security.as_ref())
             .map(|security| {
@@ -2731,6 +2755,7 @@ async fn an_aborted_partition_trial_keeps_the_candidates_already_verified() -> e
     let other: Vec<_> = outcome
         .items
         .iter()
+        .filter_map(UpgradeRow::change)
         .filter(|item| item.name == "other")
         .collect();
     assert!(
@@ -2744,7 +2769,11 @@ async fn an_aborted_partition_trial_keeps_the_candidates_already_verified() -> e
     // The failure is reported once for the project, never on the row of a change it did not
     // decide.
     assert!(
-        outcome.items.iter().all(|item| item.name != "safe"),
+        outcome
+            .items
+            .iter()
+            .filter_map(UpgradeRow::change)
+            .all(|item| item.name != "safe"),
         "{:?}",
         outcome.items
     );
@@ -2764,7 +2793,13 @@ async fn an_aborted_partition_trial_keeps_the_candidates_already_verified() -> e
         outcome
             .errors
             .iter()
-            .chain(outcome.items.iter().filter_map(|item| item.error.as_ref()))
+            .chain(
+                outcome
+                    .items
+                    .iter()
+                    .filter_map(UpgradeRow::change)
+                    .filter_map(|item| item.error.as_ref())
+            )
             .all(|error| !error.message.contains("indeterminate")),
         "{:?}",
         outcome.errors
@@ -2793,12 +2828,23 @@ async fn a_partition_trial_with_a_restore_conflict_stops_without_a_replay() -> e
         let outcome = fixture.workspace.upgrade(&allow).await;
 
         assert!(
-            !outcome.errors.is_empty() || outcome.items.iter().any(|item| item.error.is_some()),
+            !outcome.errors.is_empty()
+                || outcome
+                    .items
+                    .iter()
+                    .filter_map(UpgradeRow::change)
+                    .any(|item| item.error.is_some()),
             "{:?}",
             outcome.items
         );
         assert_ne!(outcome.exit, Exit::Ok);
-        assert!(outcome.items.iter().all(|item| !item.applied));
+        assert!(
+            outcome
+                .items
+                .iter()
+                .filter_map(UpgradeRow::change)
+                .all(|item| !item.applied)
+        );
         assert_eq!(locked(&fixture, "other")?.as_deref(), Some("1.0.0"));
         let expected = if matches!(failure, Failure::Drift) {
             r#"{"drift":true}"#.to_string()
@@ -2853,7 +2899,7 @@ async fn a_native_backstop_refusal_rolls_the_written_list_back_and_holds_the_can
         std::fs::read_to_string(fixture.project.root.join(NATIVE))?,
         "before"
     );
-    let [held] = outcome.items.as_slice() else {
+    let [UpgradeRow::Change(held)] = outcome.items.as_slice() else {
         panic!("one held row: {:?}", outcome.items);
     };
     let skipped = held.skipped.as_ref().expect("the candidate is held");
@@ -2896,16 +2942,28 @@ async fn only_an_accepting_backstop_owns_the_lock_it_rewrites() -> eyre::Result<
                 outcome
                     .errors
                     .iter()
-                    .chain(outcome.items.iter().filter_map(|item| item.error.as_ref()))
+                    .chain(
+                        outcome
+                            .items
+                            .iter()
+                            .filter_map(UpgradeRow::change)
+                            .filter_map(|item| item.error.as_ref())
+                    )
                     .any(|error| error.message.contains("cannot tell the change")),
                 "{:?}",
                 outcome.errors
             );
-            assert!(outcome.items.iter().all(|item| !item.applied));
+            assert!(
+                outcome
+                    .items
+                    .iter()
+                    .filter_map(UpgradeRow::change)
+                    .all(|item| !item.applied)
+            );
             assert_ne!(outcome.exit, Exit::Ok);
         } else {
             assert!(outcome.errors.is_empty(), "{:?}", outcome.errors);
-            let [row] = outcome.items.as_slice() else {
+            let [UpgradeRow::Change(row)] = outcome.items.as_slice() else {
                 panic!("one row: {:?}", outcome.items);
             };
             assert!(row.applied, "{row:?}");
@@ -2944,7 +3002,13 @@ async fn a_backstop_restore_never_writes_over_an_edit_made_during_it() -> eyre::
         outcome
             .errors
             .iter()
-            .chain(outcome.items.iter().filter_map(|item| item.error.as_ref()))
+            .chain(
+                outcome
+                    .items
+                    .iter()
+                    .filter_map(UpgradeRow::change)
+                    .filter_map(|item| item.error.as_ref())
+            )
             .any(|error| error.message.contains("changed independently")),
         "{:?}",
         outcome.errors
@@ -2978,7 +3042,13 @@ async fn a_trial_rollback_never_writes_over_an_edit_made_before_it_preserved_the
         outcome
             .errors
             .iter()
-            .chain(outcome.items.iter().filter_map(|item| item.error.as_ref()))
+            .chain(
+                outcome
+                    .items
+                    .iter()
+                    .filter_map(UpgradeRow::change)
+                    .filter_map(|item| item.error.as_ref())
+            )
             .any(|error| error.message.contains("changed independently")),
         "{:?}",
         outcome.errors
@@ -3026,6 +3096,7 @@ async fn a_restored_fix_round_drops_its_left_in_place_warning() -> eyre::Result<
     let held = outcome
         .items
         .iter()
+        .filter_map(UpgradeRow::change)
         .find_map(|item| item.skipped.as_ref())
         .expect("the downgrade is held");
     assert_eq!(held.reason, SkipReason::TransitiveInCooldown);
@@ -3089,15 +3160,28 @@ async fn a_failed_native_write_restores_the_batch_as_an_error() -> eyre::Result<
     let failed = outcome
         .items
         .iter()
+        .filter_map(UpgradeRow::change)
         .find_map(|item| item.error.as_ref())
         .expect("the candidate reports the write failure");
     assert!(failed.message.contains("outside.yaml"), "{failed:?}");
-    assert!(outcome.items.iter().all(|item| !item.applied));
+    assert!(
+        outcome
+            .items
+            .iter()
+            .filter_map(UpgradeRow::change)
+            .all(|item| !item.applied)
+    );
     assert!(
         !outcome
             .errors
             .iter()
-            .chain(outcome.items.iter().filter_map(|item| item.error.as_ref()))
+            .chain(
+                outcome
+                    .items
+                    .iter()
+                    .filter_map(UpgradeRow::change)
+                    .filter_map(|item| item.error.as_ref())
+            )
             .any(|error| error.message.contains("changed independently")),
         "the rollback takes back cooldown's own write: {:?}",
         outcome.errors
@@ -3134,6 +3218,7 @@ async fn transitive_allow_holds_a_candidate_whose_young_transitive_the_native_ga
     let held = outcome
         .items
         .iter()
+        .filter_map(UpgradeRow::change)
         .find(|item| item.name == "safe")
         .and_then(|item| item.skipped.as_ref())
         .expect("the candidate is held");
@@ -3166,6 +3251,7 @@ async fn a_refusal_the_starting_lock_already_had_holds_no_candidate() -> eyre::R
         outcome
             .items
             .iter()
+            .filter_map(UpgradeRow::change)
             .any(|item| item.name == "safe" && item.applied && item.skipped.is_none()),
         "{:?}",
         outcome.items
@@ -3207,6 +3293,7 @@ async fn an_incomplete_starting_verdict_grants_and_excuses_nothing() -> eyre::Re
     let held = outcome
         .items
         .iter()
+        .filter_map(UpgradeRow::change)
         .find(|item| item.name == "safe")
         .and_then(|item| item.skipped.as_ref())
         .expect("the candidate is held");
@@ -3292,12 +3379,24 @@ async fn a_skipped_starting_verification_never_restores_over_an_edit() -> eyre::
         outcome
             .errors
             .iter()
-            .chain(outcome.items.iter().filter_map(|item| item.error.as_ref()))
+            .chain(
+                outcome
+                    .items
+                    .iter()
+                    .filter_map(UpgradeRow::change)
+                    .filter_map(|item| item.error.as_ref())
+            )
             .any(|error| error.message.contains("changed independently")),
         "{:?}",
         outcome.errors
     );
-    assert!(outcome.items.iter().all(|item| !item.applied));
+    assert!(
+        outcome
+            .items
+            .iter()
+            .filter_map(UpgradeRow::change)
+            .all(|item| !item.applied)
+    );
     Ok(())
 }
 
@@ -3327,12 +3426,24 @@ async fn a_failed_starting_verification_that_rewrote_the_lock_stops_the_run() ->
         outcome
             .errors
             .iter()
-            .chain(outcome.items.iter().filter_map(|item| item.error.as_ref()))
+            .chain(
+                outcome
+                    .items
+                    .iter()
+                    .filter_map(UpgradeRow::change)
+                    .filter_map(|item| item.error.as_ref())
+            )
             .any(|error| error.message.contains("changed independently")),
         "{:?}",
         outcome.errors
     );
-    assert!(outcome.items.iter().all(|item| !item.applied));
+    assert!(
+        outcome
+            .items
+            .iter()
+            .filter_map(UpgradeRow::change)
+            .all(|item| !item.applied)
+    );
     Ok(())
 }
 
@@ -3374,7 +3485,13 @@ async fn a_fix_stops_where_the_starting_verification_found_an_edit() -> eyre::Re
         "{:?}",
         outcome.errors
     );
-    assert!(outcome.items.iter().all(|item| !item.applied));
+    assert!(
+        outcome
+            .items
+            .iter()
+            .filter_map(UpgradeRow::change)
+            .all(|item| !item.applied)
+    );
     Ok(())
 }
 
@@ -3414,6 +3531,7 @@ async fn a_native_refusal_isolates_the_candidate_that_caused_it() -> eyre::Resul
     let held = outcome
         .items
         .iter()
+        .filter_map(UpgradeRow::change)
         .find(|item| item.name == "safe")
         .and_then(|item| item.skipped.as_ref())
         .expect("the candidate that floats the refused child is held");
@@ -3423,6 +3541,7 @@ async fn a_native_refusal_isolates_the_candidate_that_caused_it() -> eyre::Resul
         outcome
             .items
             .iter()
+            .filter_map(UpgradeRow::change)
             .any(|item| item.name == "other" && item.applied),
         "{:?}",
         outcome.items

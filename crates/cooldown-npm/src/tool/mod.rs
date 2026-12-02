@@ -4413,7 +4413,7 @@ fn copy_hold<L: NodeLock>(change: &Change, landing: &CopyLanding) -> Skipped {
 /// `after` that `applied` does not already state, as collateral rows by package name.
 ///
 /// Each row is one move the two locks prove through requirements both identify
-/// ([`NodeLock::compare_lock`]), so a copy that is not the name's newest is reported too, and a copy
+/// ([`NodeLock::lock_moves`]), so a copy that is not the name's newest is reported too, and a copy
 /// added for other dependents is no move of an old one.
 /// An applied row covers only the exact move it states: a planned candidate the resolve held can
 /// still have had its copy moved, and an applied row claiming a different landing (an overshoot the
@@ -4437,8 +4437,7 @@ fn copy_collateral<L: NodeLock>(
                 && version::compare(change.to.as_str(), moved.to.as_str()).is_eq()
         })
     };
-    Ok(L::compare_lock(before, after, &FileImages::new())?
-        .moves
+    Ok(L::lock_moves(before, after, &FileImages::new())?
         .into_iter()
         .filter(|moved| !stated(moved))
         .map(|moved| {
@@ -5330,16 +5329,20 @@ impl<L: NodeLock> ToolWrite for NpmTool<L> {
         after: &FileImages,
     ) -> Result<LockComparison> {
         let lock = Utf8Path::new(L::LOCKFILE);
-        let before_lock = before.get(lock).and_then(Option::as_deref);
-        let after_lock = after.get(lock).and_then(Option::as_deref);
-        let (Some(before_lock), Some(after_lock)) = (before_lock, after_lock) else {
+        let (Some(before_lock), Some(after_lock)) = (before.get(lock), after.get(lock)) else {
             return Ok(LockComparison::default());
         };
-        let text = |bytes| {
-            std::str::from_utf8(bytes)
-                .map_err(|err| CoreError::LockUnreadable(format!("{}: {err}", L::LOCKFILE)))
+        // A lock captured absent records no release, as an empty one does.
+        let text = |bytes| match bytes {
+            Some(bytes) => std::str::from_utf8(bytes)
+                .map_err(|err| CoreError::LockUnreadable(format!("{}: {err}", L::LOCKFILE))),
+            None => Ok(""),
         };
-        L::compare_lock(text(before_lock)?, text(after_lock)?, after)
+        L::compare_lock(
+            text(before_lock.as_deref())?,
+            text(after_lock.as_deref())?,
+            after,
+        )
     }
 
     fn locks_advisory_release(
@@ -9470,6 +9473,7 @@ packages:
     /// importer's `a` and the surviving `b@1.0.0`'s `ms` move, while the `ms` binding of `a@1.0.0`
     /// has no continuation, since its holder became `a@1.1.0`, and `debug` joined the lock and is
     /// no move of anything.
+    /// Every record that left or arrived is a release, each move's ends among them.
     #[test]
     fn pnpm_compare_lock_pairs_each_continuing_requirement() -> color_eyre::eyre::Result<()> {
         let project = Project {
@@ -9501,7 +9505,12 @@ packages:
         )?;
 
         // The importer's move names its member from the later image's root manifest, and
-        // `ms@2.1.2`, which left with its holder, leaves the comparison unpaired.
+        // `ms@2.1.2`, which left with its holder, and the new `debug` are releases no move ends at.
+        let release = |name: &str, version: &str, moves: Vec<usize>| cooldown_core::LockRelease {
+            package: npm(name),
+            version: Version::new(version),
+            moves,
+        };
         assert_eq!(
             comparison,
             LockComparison {
@@ -9528,14 +9537,37 @@ packages:
                         members: vec![],
                     },
                 ],
-                unpaired: true,
+                departed: vec![
+                    release("a", "1.0.0", vec![0]),
+                    release("ms", "2.1.2", vec![]),
+                    release("ms", "2.1.3", vec![1]),
+                ],
+                arrived: vec![
+                    release("a", "1.1.0", vec![0]),
+                    release("debug", "4.0.0", vec![]),
+                    release("ms", "2.1.4", vec![1]),
+                ],
             }
         );
 
-        // A lock absent from either image compares to nothing.
+        // A lock captured absent records no release, so every record of the other image arrived;
+        // an image that did not capture the lock compares to nothing.
         let absent = FileImages::from([(Utf8PathBuf::from("pnpm-lock.yaml"), None)]);
+        let after = image(PNPM_BINDINGS_AFTER, None);
         assert_eq!(
-            pnpm_tool().compare_lock(&project, &absent, &image(PNPM_BINDINGS_AFTER, None))?,
+            pnpm_tool().compare_lock(&project, &absent, &after)?,
+            LockComparison {
+                arrived: vec![
+                    release("a", "1.1.0", vec![]),
+                    release("b", "1.0.0", vec![]),
+                    release("debug", "4.0.0", vec![]),
+                    release("ms", "2.1.4", vec![]),
+                ],
+                ..LockComparison::default()
+            }
+        );
+        assert_eq!(
+            pnpm_tool().compare_lock(&project, &FileImages::new(), &after)?,
             LockComparison::default()
         );
         Ok(())
@@ -12950,9 +12982,90 @@ mod whole_graph_tests {
         Ok(())
     }
 
+    /// A resolve that drops a tarball pin whose entry records no version settles on its moves
+    /// alone, so the planned move lands; only the run's final comparison of the two locks, which
+    /// cannot name the dropped release, fails and warns instead of listing rows.
+    #[tokio::test]
+    async fn a_dropped_release_no_row_can_name_does_not_reject_the_resolve() -> eyre::Result<()> {
+        let before = indoc! {"
+            lockfileVersion: '9.0'
+
+            importers:
+
+              .:
+                dependencies:
+                  a:
+                    specifier: ^1.0.0
+                    version: 1.0.0
+
+            packages:
+
+              a@1.0.0:
+                resolution: {integrity: sha512-a1}
+
+              pin@https://codeload.github.com/org/pin/tar.gz/aaaa:
+                resolution: {tarball: https://codeload.github.com/org/pin/tar.gz/aaaa}
+
+            snapshots:
+
+              a@1.0.0:
+                dependencies:
+                  pin: https://codeload.github.com/org/pin/tar.gz/aaaa
+
+              pin@https://codeload.github.com/org/pin/tar.gz/aaaa: {}
+        "};
+        let after = indoc! {"
+            lockfileVersion: '9.0'
+
+            importers:
+
+              .:
+                dependencies:
+                  a:
+                    specifier: ^1.0.0
+                    version: 1.1.0
+
+            packages:
+
+              a@1.1.0:
+                resolution: {integrity: sha512-a2}
+
+            snapshots:
+
+              a@1.1.0: {}
+        "};
+        let (_directory, root, tool) =
+            settling_project(&serde_json::json!({ "a": "^1.0.0" }), before, after)?;
+        let planned = change("a", "1.0.0", "1.1.0", &[("app", ".")]);
+        let plan = Plan {
+            changes: vec![planned.clone()],
+            ..Plan::default()
+        };
+
+        let report = apply(&tool, &project(&root), plan).await?;
+
+        // The resolve commits its planned move.
+        assert_eq!(report.applied, [planned], "{report:?}");
+        assert_eq!(read(&root, "pnpm-lock.yaml")?, after);
+
+        // The final comparison fails on the dropped pin, which the run reports as a warning.
+        let image = |lock: &str| {
+            FileImages::from([(
+                Utf8PathBuf::from("pnpm-lock.yaml"),
+                Some(lock.as_bytes().to_vec()),
+            )])
+        };
+        let compared = tool.compare_lock(&project(&root), &image(before), &image(after));
+        assert!(
+            matches!(compared, Err(CoreError::LockUnreadable(_))),
+            "{compared:?}"
+        );
+        Ok(())
+    }
+
     /// A dependent whose rewritten records leave no single pairing of old and new versions credits
     /// no planned move of its copies and reports none as a row or a warning: only the run's
-    /// comparison of its first and last lock may warn of it.
+    /// comparison of its first and last lock may report it.
     #[tokio::test]
     async fn an_unpaired_requirement_is_neither_a_move_nor_a_warning() -> eyre::Result<()> {
         use super::copies::tests::{UNPAIRED_AFTER, UNPAIRED_BEFORE};

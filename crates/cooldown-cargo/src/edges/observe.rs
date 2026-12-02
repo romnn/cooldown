@@ -46,8 +46,6 @@ fn forced_pairing(before: &[String], vacated: &[String], adopted: &[String]) -> 
 /// its entries pairs ([`forced_pairing`]), so [`binding_changes`] claims no rebind for it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct UnforcedChange {
-    pub(crate) dependent: LockPackageId,
-    pub(crate) dependency: String,
     /// The block each of the dependent's entries binds in the earlier lock, `None` where the lock
     /// names no single block for it.
     pub(crate) before: Vec<Option<LockPackageId>>,
@@ -101,8 +99,6 @@ pub(crate) fn unforced_changes(before: &LockEdgeView, after: &LockEdgeView) -> V
         // version, counts as a change too: the lock alone cannot tell a respelling from a move
         // whose entry kept its text, so such a change is never passed off as verified.
         changes.push(UnforcedChange {
-            dependent: dependent.clone(),
-            dependency: dependency.clone(),
             before: targets(before, before_entries),
             after: targets(after, after_entries),
         });

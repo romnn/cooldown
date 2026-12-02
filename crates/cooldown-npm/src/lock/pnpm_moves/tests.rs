@@ -3,7 +3,8 @@ use crate::lock::{NodeLock as _, Pnpm};
 use camino::Utf8PathBuf;
 use color_eyre::eyre;
 use cooldown_core::{
-    CoreError, FileImages, LockComparison, LockMove, MemberRef, PackageId, UpdateKind, Version,
+    CoreError, FileImages, LockComparison, LockMove, LockRelease, MemberRef, PackageId, UpdateKind,
+    Version,
 };
 use indoc::{formatdoc, indoc};
 
@@ -106,6 +107,32 @@ fn compare(before: &str, after: &str) -> eyre::Result<LockComparison> {
     Ok(compare_lock(before, after, &FileImages::new())?)
 }
 
+/// Each release one image holds alone, `-` where it departed and `+` where it arrived, with its
+/// registry label, `-` for none, then the index of every move that ends at it.
+fn inventory(compared: &LockComparison) -> Vec<String> {
+    let listed = |sign: &'static str, releases: &[LockRelease]| -> Vec<String> {
+        releases
+            .iter()
+            .map(|release| {
+                let label = release.package.registry.as_deref().unwrap_or("-");
+                let moves = release
+                    .moves
+                    .iter()
+                    .map(|index| format!(" by #{index}"))
+                    .collect::<Vec<_>>()
+                    .concat();
+                format!(
+                    "{sign}{} {} {label}{moves}",
+                    release.package.name, release.version
+                )
+            })
+            .collect()
+    };
+    let mut lines = listed("-", &compared.departed);
+    lines.extend(listed("+", &compared.arrived));
+    lines
+}
+
 /// The importer at `path`, its member named `name`.
 fn importer(path: &str, name: &str) -> MemberRef {
     MemberRef {
@@ -158,28 +185,30 @@ fn touching_moves_of_two_importers_stay_two_moves() -> eyre::Result<()> {
     );
 
     // Each importer's requirement moves on its own, and the departed 1.0.0 and the arrived 3.0.0
-    // are both endpoints, so nothing is unpaired.
+    // are each an end of one of the moves.
+    let compared = compare(&before, &after)?;
     assert_eq!(
-        compare(&before, &after)?,
-        LockComparison {
-            moves: vec![
-                moved(
-                    "leaf",
-                    "1.0.0",
-                    "2.0.0",
-                    UpdateKind::Major,
-                    vec![importer("apps/web", "apps/web")],
-                ),
-                moved(
-                    "leaf",
-                    "2.0.0",
-                    "3.0.0",
-                    UpdateKind::Major,
-                    vec![importer("apps/api", "apps/api")],
-                ),
-            ],
-            unpaired: false,
-        }
+        compared.moves,
+        [
+            moved(
+                "leaf",
+                "1.0.0",
+                "2.0.0",
+                UpdateKind::Major,
+                vec![importer("apps/web", "apps/web")],
+            ),
+            moved(
+                "leaf",
+                "2.0.0",
+                "3.0.0",
+                UpdateKind::Major,
+                vec![importer("apps/api", "apps/api")],
+            ),
+        ]
+    );
+    assert_eq!(
+        inventory(&compared),
+        ["-leaf 1.0.0 npm by #0", "+leaf 3.0.0 npm by #1"]
     );
     Ok(())
 }
@@ -209,18 +238,24 @@ fn a_copy_added_for_another_dependent_is_no_move() -> eyre::Result<()> {
 
     // One `leaf` release left and another arrived with no move between them, while `old` and
     // `new` only left and joined.
+    let compared = compare(&before, &after)?;
+    assert_eq!(compared.moves, []);
     assert_eq!(
-        compare(&before, &after)?,
-        LockComparison {
-            moves: vec![],
-            unpaired: true,
-        }
+        inventory(&compared),
+        [
+            "-leaf 1.0.0 npm",
+            "-old 1.0.0 npm",
+            "+leaf 1.1.0 npm",
+            "+new 1.0.0 npm"
+        ]
     );
     Ok(())
 }
 
 /// A requirement of a holder whose key changed, by its peer context or its version, has no
-/// continuation, so the release it bound and the one it binds are unpaired.
+/// continuation, so no move ends at the release it bound or the one it binds.
+/// A peer context is no part of a release, so `p` moving to another context at one version
+/// neither left nor entered the lock.
 #[test]
 fn a_changed_holder_continues_no_requirement() -> eyre::Result<()> {
     let holder = |key: &str, leaf: &str| {
@@ -243,12 +278,16 @@ fn a_changed_holder_continues_no_requirement() -> eyre::Result<()> {
         &holder("p@1.0.0(peer@2.0.0)", "1.1.0"),
     );
     // `p` itself kept its version and changed only its peer context, which is no move either.
+    let compared = compare(&before, &after)?;
+    assert_eq!(compared.moves, []);
     assert_eq!(
-        compare(&before, &after)?,
-        LockComparison {
-            moves: vec![],
-            unpaired: true,
-        }
+        inventory(&compared),
+        [
+            "-leaf 1.0.0 npm",
+            "-peer 1.0.0 npm",
+            "+leaf 1.1.0 npm",
+            "+peer 2.0.0 npm"
+        ]
     );
 
     // Version
@@ -263,18 +302,25 @@ fn a_changed_holder_continues_no_requirement() -> eyre::Result<()> {
         &holder("p@1.1.0", "1.1.0"),
     );
     // The importer's `p` moves, while `leaf`, held by `p@1.0.0` and then by `p@1.1.0`, does not.
+    let compared = compare(&before, &after)?;
     assert_eq!(
-        compare(&before, &after)?,
-        LockComparison {
-            moves: vec![moved(
-                "p",
-                "1.0.0",
-                "1.1.0",
-                UpdateKind::Minor,
-                vec![importer(".", ".")],
-            )],
-            unpaired: true,
-        }
+        compared.moves,
+        [moved(
+            "p",
+            "1.0.0",
+            "1.1.0",
+            UpdateKind::Minor,
+            vec![importer(".", ".")],
+        )]
+    );
+    assert_eq!(
+        inventory(&compared),
+        [
+            "-leaf 1.0.0 npm",
+            "-p 1.0.0 npm by #0",
+            "+leaf 1.1.0 npm",
+            "+p 1.1.0 npm by #0"
+        ]
     );
     Ok(())
 }
@@ -315,15 +361,22 @@ fn each_peer_context_of_a_holder_moves_its_own_requirement() -> eyre::Result<()>
         &snapshots("1.1.0", "2.1.0"),
     );
 
+    let compared = compare(&before, &after)?;
     assert_eq!(
-        compare(&before, &after)?,
-        LockComparison {
-            moves: vec![
-                moved("leaf", "1.0.0", "1.1.0", UpdateKind::Minor, vec![],),
-                moved("leaf", "2.0.0", "2.1.0", UpdateKind::Minor, vec![],),
-            ],
-            unpaired: false,
-        }
+        compared.moves,
+        [
+            moved("leaf", "1.0.0", "1.1.0", UpdateKind::Minor, vec![]),
+            moved("leaf", "2.0.0", "2.1.0", UpdateKind::Minor, vec![]),
+        ]
+    );
+    assert_eq!(
+        inventory(&compared),
+        [
+            "-leaf 1.0.0 npm by #0",
+            "-leaf 2.0.0 npm by #1",
+            "+leaf 1.1.0 npm by #0",
+            "+leaf 2.1.0 npm by #1"
+        ]
     );
     Ok(())
 }
@@ -353,15 +406,19 @@ fn peer_variants_of_a_target_are_not_merged() -> eyre::Result<()> {
     let before = lock(&importers, &releases("leaf@1.0.0"), &snapshots("1.0.0"));
     let after = lock(&importers, &releases("leaf@1.1.0"), &snapshots("1.1.0"));
 
+    let compared = compare(&before, &after)?;
     assert_eq!(
-        compare(&before, &after)?,
-        LockComparison {
-            moves: vec![
-                moved("leaf", "1.0.0", "1.1.0", UpdateKind::Minor, vec![],),
-                moved("leaf", "1.0.0", "1.1.0", UpdateKind::Minor, vec![],),
-            ],
-            unpaired: false,
-        }
+        compared.moves,
+        [
+            moved("leaf", "1.0.0", "1.1.0", UpdateKind::Minor, vec![]),
+            moved("leaf", "1.0.0", "1.1.0", UpdateKind::Minor, vec![]),
+        ]
+    );
+    // The contexts, and the context-free snapshot the fixture also records, fold into one
+    // release per version, which both moves end at.
+    assert_eq!(
+        inventory(&compared),
+        ["-leaf 1.0.0 npm by #0 by #1", "+leaf 1.1.0 npm by #0 by #1"]
     );
     Ok(())
 }
@@ -389,12 +446,14 @@ fn an_alias_moves_by_its_own_key_and_real_package() -> eyre::Result<()> {
         &["p@1.0.0", "leaf@1.1.0", "leaf@2.0.0"],
         &snapshots("2.0.0", "leaf@1.1.0"),
     );
+    let compared = compare(&before, &after)?;
     assert_eq!(
-        compare(&before, &after)?,
-        LockComparison {
-            moves: vec![moved("leaf", "1.0.0", "1.1.0", UpdateKind::Minor, vec![],)],
-            unpaired: false,
-        }
+        compared.moves,
+        [moved("leaf", "1.0.0", "1.1.0", UpdateKind::Minor, vec![])]
+    );
+    assert_eq!(
+        inventory(&compared),
+        ["-leaf 1.0.0 npm by #0", "+leaf 1.1.0 npm by #0"]
     );
 
     // Retargeted onto `other`, the alias ends on another package, and `leaf@1.0.0` merely left.
@@ -403,12 +462,11 @@ fn an_alias_moves_by_its_own_key_and_real_package() -> eyre::Result<()> {
         &["p@1.0.0", "other@1.1.0", "leaf@2.0.0"],
         &snapshots("2.0.0", "other@1.1.0"),
     );
+    let compared = compare(&before, &retargeted)?;
+    assert_eq!(compared.moves, []);
     assert_eq!(
-        compare(&before, &retargeted)?,
-        LockComparison {
-            moves: vec![],
-            unpaired: false,
-        }
+        inventory(&compared),
+        ["-leaf 1.0.0 npm", "+other 1.1.0 npm"]
     );
     Ok(())
 }
@@ -433,24 +491,26 @@ fn an_importer_requirement_is_kept_per_group() -> eyre::Result<()> {
     let before = lock(&importers("2.0.0"), &["leaf@1.0.0", "leaf@2.0.0"], "");
     let after = lock(&importers("2.1.0"), &["leaf@1.0.0", "leaf@2.1.0"], "");
 
+    let compared = compare(&before, &after)?;
     assert_eq!(
-        compare(&before, &after)?,
-        LockComparison {
-            moves: vec![moved(
-                "leaf",
-                "2.0.0",
-                "2.1.0",
-                UpdateKind::Minor,
-                vec![importer(".", ".")],
-            )],
-            unpaired: false,
-        }
+        compared.moves,
+        [moved(
+            "leaf",
+            "2.0.0",
+            "2.1.0",
+            UpdateKind::Minor,
+            vec![importer(".", ".")],
+        )]
+    );
+    assert_eq!(
+        inventory(&compared),
+        ["-leaf 2.0.0 npm by #0", "+leaf 2.1.0 npm by #0"]
     );
     Ok(())
 }
 
 /// Direction and kind follow npm semver precedence, so a change of build metadata alone is no
-/// move, and a release without a registry resolution moves nothing.
+/// move, and a release without a registry resolution moves nothing and carries no label.
 #[test]
 fn direction_and_kind_follow_semver_precedence() -> eyre::Result<()> {
     let registry = "{integrity: sha512-x}";
@@ -488,27 +548,27 @@ fn direction_and_kind_follow_semver_precedence() -> eyre::Result<()> {
     );
 
     // Equal precedence: one release left and another arrived with no move between them.
+    let compared = compare_versions("1.2.3+a", "1.2.3+b")?;
+    assert_eq!(compared.moves, []);
     assert_eq!(
-        compare_versions("1.2.3+a", "1.2.3+b")?,
-        LockComparison {
-            moves: vec![],
-            unpaired: true,
-        }
+        inventory(&compared),
+        ["-leaf 1.2.3+a npm", "+leaf 1.2.3+b npm"]
     );
 
     // A directory resolution is no registry release.
     let directory = single("2.0.0", "{directory: vendor/leaf, type: directory}");
-    assert_eq!(
-        compare(&single("1.0.0", registry), &directory)?,
-        LockComparison::default()
-    );
+    let compared = compare(&single("1.0.0", registry), &directory)?;
+    assert_eq!(compared.moves, []);
+    assert_eq!(inventory(&compared), ["-leaf 1.0.0 npm", "+leaf 2.0.0 -"]);
     Ok(())
 }
 
 /// A record's origin is part of its identity: a release that moved to another tarball host is no
 /// version move, while the same registry's tarballs pair.
 /// The configured registry on one side and an explicit one on the other may or may not be one
-/// origin, so the comparison claims no move and is unpaired.
+/// origin, so the comparison claims no move.
+/// Either way the record that left and the one that arrived are releases of their own, which
+/// share the `npm` label even at one version.
 #[test]
 fn a_change_of_origin_is_no_version_move() -> eyre::Result<()> {
     let tarball = |host: &str, version: &str| {
@@ -535,25 +595,28 @@ fn a_change_of_origin_is_no_version_move() -> eyre::Result<()> {
     );
 
     // Another tarball host
-    assert_eq!(
-        compare(
-            &single("1.0.0", &tarball(public, "1.0.0")),
-            &single("1.1.0", &tarball(mirror, "1.1.0")),
-        )?,
-        LockComparison::default()
-    );
+    let compared = compare(
+        &single("1.0.0", &tarball(public, "1.0.0")),
+        &single("1.1.0", &tarball(mirror, "1.1.0")),
+    )?;
+    assert_eq!(compared.moves, []);
+    assert_eq!(inventory(&compared), ["-leaf 1.0.0 npm", "+leaf 1.1.0 npm"]);
 
     // The configured registry to an explicit one
-    assert_eq!(
-        compare(
-            &single("1.0.0", integrity),
-            &single("1.1.0", &tarball(public, "1.1.0")),
-        )?,
-        LockComparison {
-            moves: vec![],
-            unpaired: true,
-        }
-    );
+    let compared = compare(
+        &single("1.0.0", integrity),
+        &single("1.1.0", &tarball(public, "1.1.0")),
+    )?;
+    assert_eq!(compared.moves, []);
+    assert_eq!(inventory(&compared), ["-leaf 1.0.0 npm", "+leaf 1.1.0 npm"]);
+
+    // One version served from another origin
+    let compared = compare(
+        &single("1.0.0", integrity),
+        &single("1.0.0", &tarball(mirror, "1.0.0")),
+    )?;
+    assert_eq!(compared.moves, []);
+    assert_eq!(inventory(&compared), ["-leaf 1.0.0 npm", "+leaf 1.0.0 npm"]);
     Ok(())
 }
 
@@ -700,11 +763,12 @@ fn a_lock_with_an_unreadable_importer_is_not_compared() {
 
 /// A resolved package holds the same requirement in both locks only when its `resolution` is
 /// equal in both: `p@1.0.0` served from another tarball host may require anything, so its new
-/// `leaf` proves no move and leaves the comparison unpaired.
+/// `leaf` proves no move, and the two `p@1.0.0` records are a release that left and one that
+/// arrived.
 #[test]
 fn a_holder_whose_resolution_changed_moves_nothing() -> eyre::Result<()> {
     // The root importer keeps `leaf@1.0.0`, and both locks record `leaf@2.0.0`, so no release of
-    // `leaf` leaves or arrives and only the holder's change can leave the comparison unpaired.
+    // `leaf` leaves or arrives and only the holder's record can change.
     let lock = |host: &str, leaf: &str| {
         formatdoc! {"
             lockfileVersion: '9.0'
@@ -741,22 +805,17 @@ fn a_holder_whose_resolution_changed_moves_nothing() -> eyre::Result<()> {
     let (public, mirror) = ("registry.npmjs.org", "mirror.example.com");
 
     // The same `p` moves its `leaf`.
+    let compared = compare(&lock(public, "1.0.0"), &lock(public, "2.0.0"))?;
     assert_eq!(
-        compare(&lock(public, "1.0.0"), &lock(public, "2.0.0"))?,
-        LockComparison {
-            moves: vec![moved("leaf", "1.0.0", "2.0.0", UpdateKind::Major, vec![])],
-            unpaired: false,
-        }
+        compared.moves,
+        [moved("leaf", "1.0.0", "2.0.0", UpdateKind::Major, vec![])]
     );
+    assert_eq!(inventory(&compared), Vec::<String>::new());
 
     // A `p` from another host proves nothing.
-    assert_eq!(
-        compare(&lock(public, "1.0.0"), &lock(mirror, "2.0.0"))?,
-        LockComparison {
-            moves: vec![],
-            unpaired: true,
-        }
-    );
+    let compared = compare(&lock(public, "1.0.0"), &lock(mirror, "2.0.0"))?;
+    assert_eq!(compared.moves, []);
+    assert_eq!(inventory(&compared), ["-p 1.0.0 npm", "+p 1.0.0 npm"]);
     Ok(())
 }
 
@@ -800,5 +859,138 @@ fn an_importer_binding_names_its_member_from_the_captured_manifest() -> eyre::Re
             vec![importer(".", "."), importer("apps/web", "@x/web"),],
         )]
     );
+    Ok(())
+}
+
+/// A lock captured absent is read as an empty one, so every record of the other image is a
+/// release that arrived or left, and nothing moves.
+#[test]
+fn an_empty_lock_holds_no_release() -> eyre::Result<()> {
+    let created = single("1.0.0", "{integrity: sha512-x}");
+
+    let compared = compare("", &created)?;
+    assert_eq!(compared.moves, []);
+    assert_eq!(inventory(&compared), ["+leaf 1.0.0 npm"]);
+
+    let compared = compare(&created, "")?;
+    assert_eq!(inventory(&compared), ["-leaf 1.0.0 npm"]);
+    Ok(())
+}
+
+/// A record keyed by a URL names no version a row could show, so a lock where one left or
+/// arrived is not compared, in a fixed message that quotes nothing from the lock.
+#[test]
+fn a_record_without_a_version_that_changed_fails_the_comparison() {
+    let tarball = |commit: &str| {
+        formatdoc! {"
+            lockfileVersion: '9.0'
+
+            importers:
+
+              .:
+                dependencies:
+                  leaf:
+                    specifier: github:org/leaf
+                    version: https://codeload.github.com/org/leaf/tar.gz/{commit}
+
+            packages:
+
+              leaf@https://codeload.github.com/org/leaf/tar.gz/{commit}:
+                resolution: {{tarball: https://codeload.github.com/org/leaf/tar.gz/{commit}}}
+
+            snapshots:
+
+              leaf@https://codeload.github.com/org/leaf/tar.gz/{commit}: {{}}
+        "}
+    };
+
+    std::assert_matches!(
+        compare(&tarball("aaaa"), &tarball("bbbb")),
+        Err(error) if matches!(
+            error.downcast_ref::<CoreError>(),
+            Some(CoreError::LockUnreadable(message))
+                if message == "pnpm-lock.yaml: a package that left or entered the lock has no version"
+        )
+    );
+    // Unchanged, the same record needs no version.
+    assert!(compare(&tarball("aaaa"), &tarball("aaaa")).is_ok());
+}
+
+/// pnpm hashes a long peer context into a group with neither `@` nor `=`, which is no part of the
+/// version: a hashed context that changed is no release, one that left names its version, and a
+/// patch at one version is a release of its own.
+#[test]
+fn a_hashed_peer_context_folds_into_its_release() -> eyre::Result<()> {
+    let hashed = |context: &str| {
+        formatdoc! {"
+            lockfileVersion: '9.0'
+
+            importers:
+
+              .:
+                dependencies:
+                  leaf:
+                    specifier: '*'
+                    version: 1.0.0{context}
+
+            packages:
+
+              leaf@1.0.0:
+                resolution: {{integrity: sha512-x}}
+
+            snapshots:
+
+              leaf@1.0.0{context}: {{}}
+        "}
+    };
+    let before = hashed("(4yqcytc6x3u4ky4rfqutcbsqty)");
+
+    // Peer context alone
+    let compared = compare(&before, &hashed("(7mzvmtcjlkd5qyl3kzgxgxz6ca)"))?;
+    assert_eq!(inventory(&compared), Vec::<String>::new());
+
+    // The release left the lock
+    let compared = compare(&before, "")?;
+    assert_eq!(inventory(&compared), ["-leaf 1.0.0 npm"]);
+
+    // A patch applied at the same version
+    let patched = hashed("(patch_hash=abc)(7mzvmtcjlkd5qyl3kzgxgxz6ca)");
+    let compared = compare(&before, &patched)?;
+    assert_eq!(inventory(&compared), ["-leaf 1.0.0 npm", "+leaf 1.0.0 npm"]);
+    Ok(())
+}
+
+/// A record keyed by a URL is named by the version its `packages:` entry records, so it left or
+/// entered the lock like any other release.
+#[test]
+fn a_url_keyed_release_is_named_by_its_recorded_version() -> eyre::Result<()> {
+    let tarball = |commit: &str, version: &str| {
+        formatdoc! {"
+            lockfileVersion: '9.0'
+
+            importers:
+
+              .:
+                dependencies:
+                  leaf:
+                    specifier: github:org/leaf
+                    version: https://codeload.github.com/org/leaf/tar.gz/{commit}
+
+            packages:
+
+              leaf@https://codeload.github.com/org/leaf/tar.gz/{commit}:
+                resolution: {{tarball: https://codeload.github.com/org/leaf/tar.gz/{commit}}}
+                version: {version}
+
+            snapshots:
+
+              leaf@https://codeload.github.com/org/leaf/tar.gz/{commit}: {{}}
+        "}
+    };
+
+    let compared = compare(&tarball("aaaa", "1.2.0"), &tarball("bbbb", "1.3.0"))?;
+
+    assert_eq!(compared.moves, []);
+    assert_eq!(inventory(&compared), ["-leaf 1.2.0 -", "+leaf 1.3.0 -"]);
     Ok(())
 }

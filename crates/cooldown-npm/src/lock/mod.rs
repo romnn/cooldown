@@ -250,9 +250,11 @@ pub trait NodeLock: Send + Sync + 'static {
         Ok(Vec::new())
     }
 
-    /// Compares two images of this manager's lock, each move proven by a requirement both
-    /// identify (see [`cooldown_core::ToolWrite::compare_lock`]).
+    /// The moves between two images of this manager's lock, each proven by a requirement both
+    /// identify, as [`compare_lock`](NodeLock::compare_lock) reports them.
     ///
+    /// Settling a batch needs only these, so a release no report row could name never rejects a
+    /// resolve.
     /// `manifests` holds the later image's captured files, which name the workspace members the
     /// moves bind.
     /// Default: no move.
@@ -260,6 +262,25 @@ pub trait NodeLock: Send + Sync + 'static {
     /// # Errors
     ///
     /// Returns a [`CoreError`] when either image cannot be parsed.
+    fn lock_moves(
+        _before: &str,
+        _after: &str,
+        _manifests: &cooldown_core::FileImages,
+    ) -> Result<Vec<cooldown_core::LockMove>> {
+        Ok(Vec::new())
+    }
+
+    /// Compares two images of this manager's lock: its [`lock_moves`](NodeLock::lock_moves), and
+    /// the releases one image holds and the other does not (see
+    /// [`cooldown_core::ToolWrite::compare_lock`]).
+    ///
+    /// An empty image, as a lock captured absent is passed, records no release.
+    /// Default: no move and no release.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`CoreError`] when either image cannot be parsed, or holds a changed release
+    /// whose version it does not record.
     fn compare_lock(
         _before: &str,
         _after: &str,
@@ -1295,7 +1316,7 @@ struct PnpmSnapshot {
     optional_dependencies: YamlEntries<Tolerant<String>>,
 }
 
-/// One `packages:` entry: its resolution record and declared peer ranges.
+/// One `packages:` entry: its resolution record, declared peer ranges, and recorded version.
 ///
 /// `peerDependenciesMeta` needs no field of its own — the typed model scopes each mapping, so
 /// meta children can never be misread as `peerDependencies:` entries.
@@ -1305,6 +1326,9 @@ struct PnpmPackage {
     resolution: Option<PnpmResolution>,
     #[serde(rename = "peerDependencies")]
     peer_dependencies: YamlEntries<Tolerant<String>>,
+    /// The package's own version, which pnpm records for an entry whose key spells a URL, a path
+    /// or a git reference instead.
+    version: Option<Tolerant<String>>,
 }
 
 /// A package's `resolution:` record: the injected-directory shape (`{directory: …, type:
@@ -2293,6 +2317,14 @@ impl NodeLock for Pnpm {
 
     fn copy_bindings(content: &str) -> Result<Vec<CopyBinding>> {
         bindings::parse_pnpm_copy_bindings(content)
+    }
+
+    fn lock_moves(
+        before: &str,
+        after: &str,
+        manifests: &cooldown_core::FileImages,
+    ) -> Result<Vec<cooldown_core::LockMove>> {
+        pnpm_moves::lock_moves(before, after, manifests)
     }
 
     fn compare_lock(

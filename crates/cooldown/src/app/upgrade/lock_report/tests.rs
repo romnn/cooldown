@@ -1,16 +1,16 @@
 use super::{
-    AbandonedFix, EdgeAudit, LockTrail, MoveRows, ProjectLock, RowEvidence, SecurityFacts,
-    TrailBreak, VerifiedBatch, digest, fix_loss_warnings, move_rows, report_unpaired,
+    AbandonedFix, EdgeAudit, LockRows, LockTrail, ProjectLock, RowEvidence, SecurityFacts,
+    TrailBreak, VerifiedBatch, digest, fix_loss_warnings, lock_rows, report_unpaired,
 };
 use crate::app::change_key::ChangeKey;
 use crate::app::upgrade::UpgradeAccum;
 use crate::app::workspace::tests::project_ctx;
-use crate::app::{SecurityInfo, SkippedInfo, UpgradeItem};
+use crate::app::{LockEntry, SecurityInfo, SkippedInfo, UpgradeItem, UpgradeRow};
 use camino::{Utf8Path, Utf8PathBuf};
 use color_eyre::eyre;
 use cooldown_core::{
     AdvisorySeverity, AdvisorySourceId, ApplyAttempt, ApplyObserver, ApplyReport, Change,
-    DiagnosticKind, EdgeBindingAction, EdgeRebind, FileImages, LockComparison, LockMove, MemberRef,
+    EdgeBindingAction, EdgeRebind, FileImages, LockComparison, LockMove, LockRelease, MemberRef,
     PackageId, Plan, PreparedMutation, Project, ProjectMutationFile, ProjectMutationJournal,
     SkipReason, ToolId, ToolWrite, UpdateKind, VerifyReport, Version,
 };
@@ -588,12 +588,25 @@ fn held(from: &str, to: &str) -> UpgradeItem {
     }
 }
 
-fn rows(moves: Vec<LockMove>, items: &[UpgradeItem], security: &SecurityFacts) -> MoveRows {
-    move_rows(
+fn rows(moves: Vec<LockMove>, items: &[UpgradeItem], security: &SecurityFacts) -> LockRows {
+    compared(
         &LockComparison {
             moves,
-            unpaired: false,
+            ..LockComparison::default()
         },
+        items,
+        security,
+    )
+}
+
+/// The rows of `comparison` beside the project's rows `items`.
+fn compared(
+    comparison: &LockComparison,
+    items: &[UpgradeItem],
+    security: &SecurityFacts,
+) -> LockRows {
+    lock_rows(
+        comparison,
         &RowEvidence {
             tool: CARGO,
             project: ".",
@@ -603,11 +616,34 @@ fn rows(moves: Vec<LockMove>, items: &[UpgradeItem], security: &SecurityFacts) -
     )
 }
 
+/// The release `name` `version`, labelled `registry`, that the moves `moves` end at.
+fn release(name: &str, version: &str, registry: Option<&str>, moves: &[usize]) -> LockRelease {
+    LockRelease {
+        package: PackageId::new(CARGO, name, registry.map(str::to_owned)),
+        version: Version::new(version),
+        moves: moves.to_vec(),
+    }
+}
+
+/// The row entry of the release `name` `version` of the `cargo` project at `.`.
+fn entry(name: &str, version: &str, registry: Option<&str>) -> LockEntry {
+    LockEntry {
+        name: name.to_owned(),
+        tool: CARGO.as_str().to_owned(),
+        project: ".".to_owned(),
+        registry: registry.map(str::to_owned),
+        version: version.to_owned(),
+    }
+}
+
 /// `web` moving 1 → 2 beside `api` moving 2 → 3 is two rows, each with its own members, never
 /// one chained move.
 #[test]
 fn each_move_is_one_row_with_its_own_members() {
-    let MoveRows { rows, warnings } = rows(
+    let LockRows {
+        moves: rows,
+        releases,
+    } = rows(
         vec![
             proven("1.0.0", "2.0.0", &["web"]),
             proven("2.0.0", "3.0.0", &["api"]),
@@ -634,7 +670,7 @@ fn each_move_is_one_row_with_its_own_members() {
             ("2.0.0", "3.0.0", [member("api")].as_slice(), true),
         ]
     );
-    assert!(warnings.is_empty(), "{warnings:?}");
+    assert!(releases.is_empty(), "{releases:?}");
 }
 
 /// A move carries a security block only from a verdict on exactly its endpoints, or else from the
@@ -655,7 +691,7 @@ fn a_moves_security_is_a_fact_about_its_exact_endpoints() {
     );
     let block = |facts: &SecurityFacts, moved: LockMove| {
         rows(vec![moved], &[], facts)
-            .rows
+            .moves
             .first()
             .and_then(|row| row.security.clone())
     };
@@ -699,27 +735,70 @@ fn a_moves_security_is_a_fact_about_its_exact_endpoints() {
 }
 
 /// A move with the exact package and versions of a change the run held would read as that
-/// candidate landing, such as a copy that advanced for only some of its dependents, so it is a
-/// warning instead of a row, whichever members it moved.
+/// candidate landing, such as a copy that advanced for only some of its dependents, so it is no
+/// row, whichever members it moved: the hold stays, and the target that arrived beside the source
+/// that stayed is an addition of its own.
 #[test]
-fn a_move_matching_a_held_change_is_a_warning_not_a_row() {
-    let MoveRows { rows, warnings } = rows(
-        vec![
+fn a_move_matching_a_held_change_leaves_its_ends_to_release_rows() {
+    let comparison = LockComparison {
+        moves: vec![
             proven("1.0.0", "1.2.0", &["api"]),
             proven("2.0.0", "2.1.0", &[]),
         ],
+        departed: vec![release("foo", "2.0.0", Some("crates.io"), &[1])],
+        arrived: vec![
+            release("foo", "1.2.0", Some("crates.io"), &[0]),
+            release("foo", "2.1.0", Some("crates.io"), &[1]),
+        ],
+    };
+
+    let LockRows { moves, releases } = compared(
+        &comparison,
         &[held("1.0.0", "1.2.0")],
         &SecurityFacts::default(),
     );
 
-    let shown: Vec<(&str, &str)> = rows
+    let shown: Vec<(&str, &str)> = moves
         .iter()
         .map(|row| (row.from.as_str(), row.to.as_str()))
         .collect();
     assert_eq!(shown, [("2.0.0", "2.1.0")]);
-    let [warning] = warnings.as_slice() else {
-        panic!("one warning: {warnings:?}");
+    assert_eq!(
+        releases,
+        [UpgradeRow::Added(entry("foo", "1.2.0", Some("crates.io")))]
+    );
+}
+
+/// Every release that left or arrived is a row unless a reported move ends at it: a removal and an
+/// addition each name their one version and the label the writer gave, none for a local release,
+/// and a source switch at one version is one of each even where both sources share a label.
+#[test]
+fn releases_no_reported_move_ends_at_are_rows_of_their_own() {
+    let shared = Some("sparse:index.example.com");
+    let comparison = LockComparison {
+        moves: vec![proven("1.0.0", "2.0.0", &["web"])],
+        departed: vec![
+            release("foo", "1.0.0", Some("crates.io"), &[0]),
+            release("gone", "0.3.0", Some("crates.io"), &[]),
+            release("twin", "1.0.0", shared, &[]),
+        ],
+        arrived: vec![
+            release("foo", "2.0.0", Some("crates.io"), &[0]),
+            release("local", "0.1.0", None, &[]),
+            release("twin", "1.0.0", shared, &[]),
+        ],
     };
-    assert_eq!(warning.kind, DiagnosticKind::UnpairedMove);
-    assert_eq!(warning.package.as_deref(), Some("foo"));
+
+    let LockRows { moves, releases } = compared(&comparison, &[], &SecurityFacts::default());
+
+    assert_eq!(moves.len(), 1, "{moves:?}");
+    assert_eq!(
+        releases,
+        [
+            UpgradeRow::Removed(entry("gone", "0.3.0", Some("crates.io"))),
+            UpgradeRow::Removed(entry("twin", "1.0.0", shared)),
+            UpgradeRow::Added(entry("local", "0.1.0", None)),
+            UpgradeRow::Added(entry("twin", "1.0.0", shared)),
+        ]
+    );
 }

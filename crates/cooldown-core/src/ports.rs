@@ -1252,18 +1252,22 @@ pub trait ToolWrite: Send + Sync {
     ///
     /// Each image holds the lock at its path and any manifests captured beside it, which can
     /// identify a declaration the lock alone cannot; a file a side lacks is evidence for neither.
+    /// A lock captured absent records no release, and an image that did not capture the lock
+    /// compares to nothing.
     /// A move is claimed only through a requirement both images identify uniquely, so a package
     /// that joined or left the lock, a requirement whose holder changed, and an ambiguous entry
     /// move nothing; nor do a change of source and a version the tool cannot order.
-    /// Whatever the comparison declines for lack of evidence, such as an ambiguous entry, sets
-    /// [`LockComparison::unpaired`], so the run warns of a change no row reports.
+    /// Every release that left or entered the lock is listed whether or not a move ends at it
+    /// ([`LockComparison::departed`], [`LockComparison::arrived`]), so the report can name each
+    /// change no move accounts for.
     /// The comparison reads no file: `project` supplies only its configuration, such as its
     /// generated members.
-    /// The default, for a writer without such a lock, proves no move.
+    /// The default, for a writer without such a lock, proves no move and lists no release.
     ///
     /// # Errors
     ///
-    /// Returns [`CoreError::LockUnreadable`] when an image cannot be parsed.
+    /// Returns [`CoreError::LockUnreadable`] when an image cannot be parsed, or when a release
+    /// that left or entered the lock has no version a report row could name.
     fn compare_lock(
         &self,
         _project: &Project,

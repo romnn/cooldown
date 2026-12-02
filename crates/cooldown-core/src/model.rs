@@ -1537,10 +1537,10 @@ pub enum LockReporting {
     },
     /// The tool writes the lock at `lock`, relative to the project root, and
     /// [`ToolWrite::compare_lock`](crate::ToolWrite::compare_lock) proves the moves between two
-    /// images of it.
+    /// images of it and lists the releases one holds and the other does not.
     ///
-    /// Those moves, from the lock before the run's first write to the lock the run leaves, are
-    /// the only source of the run's applied rows there.
+    /// Those moves and releases, from the lock before the run's first write to the lock the run
+    /// leaves, are the only source of the run's applied rows there.
     Paired {
         /// The lock file, relative to the project root.
         lock: &'static str,
@@ -1554,17 +1554,34 @@ pub type FileImages = std::collections::BTreeMap<Utf8PathBuf, Option<Vec<u8>>>;
 
 /// The result of comparing two images of a lock (see
 /// [`ToolWrite::compare_lock`](crate::ToolWrite::compare_lock)).
+///
+/// Together, the departed and arrived releases are every difference between the two images'
+/// inventories, whatever moves the images prove.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct LockComparison {
     /// The moves the two images prove, each through requirements both identify.
     pub moves: Vec<LockMove>,
-    /// Whether the comparison declined to pair a change for lack of evidence, such as a crate
-    /// whose every requirer changed with it, so one version left and another arrived with nothing
-    /// to say the one replaced the other, or an entry that could bind more than one version.
-    ///
-    /// A change the comparison positively classifies as no version move, such as a package that
-    /// joined or left the lock or moved to another source, does not count.
-    pub unpaired: bool,
+    /// Every release the earlier image records and the later one does not.
+    pub departed: Vec<LockRelease>,
+    /// Every release the later image records and the earlier one does not.
+    pub arrived: Vec<LockRelease>,
+}
+
+/// One release that left or entered a lock between two images of it.
+///
+/// The writer tells releases apart by their full native identity, such as a source or an
+/// archive's hashes, but names one here only as a report row may.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LockRelease {
+    /// The package, its registry a label that holds no credential, path, commit or hash, and none
+    /// for a local or source-less release.
+    /// Distinct releases can share a label.
+    pub package: PackageId,
+    /// The release's version.
+    pub version: Version,
+    /// The indices in [`LockComparison::moves`] of the moves this exact release is an end of:
+    /// their `from` for a departed release, their `to` for an arrived one.
+    pub moves: Vec<usize>,
 }
 
 /// One move a writer proves between two images of its lock: requirements that bound `from` in

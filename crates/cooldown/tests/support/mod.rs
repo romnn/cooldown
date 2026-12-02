@@ -920,6 +920,17 @@ impl Envelope {
         self.summary_u64("applied")
     }
 
+    /// `summary.added`: the releases an `upgrade`/`fix` run added to a lock that no move reports.
+    pub fn summary_added(&self) -> u64 {
+        self.summary_u64("added")
+    }
+
+    /// `summary.removed`: the releases an `upgrade`/`fix` run removed from a lock that no move
+    /// reports.
+    pub fn summary_removed(&self) -> u64 {
+        self.summary_u64("removed")
+    }
+
     pub fn summary_skipped(&self) -> u64 {
         self.summary_u64("skipped")
     }
@@ -1013,13 +1024,35 @@ impl Envelope {
         self.items().first().cloned()
     }
 
-    /// Names of items the mutation actually moved (`applied == true`).
+    /// Names of items the mutation actually moved (`applied == true`), leaving out the releases a
+    /// lock gained or lost ([`lock_releases`](Self::lock_releases)).
     pub fn applied_names(&self) -> BTreeSet<String> {
         self.filter_names(|item| {
-            item.get("applied")
-                .and_then(serde_json::Value::as_bool)
-                .unwrap_or(false)
+            let ends = |key: &str| item.get(key).is_some_and(serde_json::Value::is_string);
+            ends("from")
+                && ends("to")
+                && item
+                    .get("applied")
+                    .and_then(serde_json::Value::as_bool)
+                    .unwrap_or(false)
         })
+    }
+
+    /// The releases an `upgrade`/`fix` report says the lock of `project` gained, as
+    /// `+name version`, or lost, as `-name version`, in report order.
+    pub fn lock_releases(&self, project: &str) -> Vec<String> {
+        self.items()
+            .iter()
+            .filter(|item| item.get("project").and_then(serde_json::Value::as_str) == Some(project))
+            .filter_map(|item| {
+                let name = item.get("name")?.as_str()?;
+                match (item.get("from")?.as_str(), item.get("to")?.as_str()) {
+                    (None, Some(version)) => Some(format!("+{name} {version}")),
+                    (Some(version), None) => Some(format!("-{name} {version}")),
+                    _ => None,
+                }
+            })
+            .collect()
     }
 
     /// Names of applied changes reported as version downgrades.

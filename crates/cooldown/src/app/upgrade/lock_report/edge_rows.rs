@@ -7,6 +7,7 @@
 //! from text an adapter wrote.
 
 use crate::app::{ProjectCtx, UpgradeEdgeInfo, UpgradeItem};
+use cooldown_core::redact::source_host_label;
 use cooldown_core::{EdgeReason, EdgeRebind, UpdateKind};
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet};
@@ -163,7 +164,7 @@ impl Draft<'_> {
             draft
                 .row
                 .shown_sources()
-                .try_map(|source| Some(host_label(source)))
+                .try_map(|source| Some(source_host_label(source)))
         };
         let (left_edge, right_edge) = (&left.row.rebind, &right.row.rebind);
         super::super::report_order(&left.item, &right.item)
@@ -272,7 +273,7 @@ fn reason_text(reason: &EdgeReason, dependency: &str) -> String {
 
 /// The labels of the sources one report's edge rows show.
 ///
-/// Each source is labelled by its [`host_label`].
+/// Each source is labelled by its [`source_host_label`].
 /// Distinct sources that share one, such as two indexes on one host, are numbered in the order
 /// they first appear, as `sparse:host#1` and `sparse:host#2`.
 struct SourceLabels {
@@ -285,7 +286,10 @@ impl SourceLabels {
         let mut seen = BTreeSet::new();
         let mut by_label: BTreeMap<String, Vec<&str>> = BTreeMap::new();
         for source in sources.into_iter().filter(|source| seen.insert(*source)) {
-            by_label.entry(host_label(source)).or_default().push(source);
+            by_label
+                .entry(source_host_label(source))
+                .or_default()
+                .push(source);
         }
         let mut labels = BTreeMap::new();
         for (label, sources) in by_label {
@@ -308,43 +312,9 @@ impl SourceLabels {
     }
 }
 
-/// Returns the path-free label of a lock source: `crates.io` for the crates.io index, and
-/// otherwise its kind and host, such as `sparse:index.example.com` or `git:github.com`, or
-/// `git:local` for a `file:` URL.
-///
-/// It is read from the parsed URL's host and port alone, so nothing a source carries in its user
-/// information, path, query or fragment reaches it.
-/// A source that does not parse is labelled by its kind alone, or as `source`.
-fn host_label(source: &str) -> String {
-    if source == CRATES_IO_SOURCE {
-        return "crates.io".to_string();
-    }
-    // The kind is whatever precedes the first `+`, which a malformed source could place inside
-    // its URL, so only a plain word is trusted to be one.
-    let Some((kind, address)) = source.split_once('+').filter(|(kind, _)| {
-        !kind.is_empty()
-            && kind
-                .chars()
-                .all(|character| character.is_ascii_alphanumeric() || character == '-')
-    }) else {
-        return "source".to_string();
-    };
-    let Ok(url) = url::Url::parse(address) else {
-        return kind.to_string();
-    };
-    if url.scheme() == "file" {
-        return format!("{kind}:local");
-    }
-    match (url.host_str(), url.port()) {
-        (Some(host), Some(port)) => format!("{kind}:{host}:{port}"),
-        (Some(host), None) => format!("{kind}:{host}"),
-        (None, _) => kind.to_string(),
-    }
-}
-
 #[cfg(test)]
 mod tests {
-    use super::{CRATES_IO_SOURCE, EdgeRow, SourceLabels, edge_items, host_label};
+    use super::{CRATES_IO_SOURCE, EdgeRow, SourceLabels, edge_items};
     use crate::app::UpgradeItem;
     use crate::app::workspace::tests::project_ctx;
     use color_eyre::eyre::{self, OptionExt as _};
@@ -398,45 +368,6 @@ mod tests {
                     .is_some_and(|edge| edge.dependent == dependent)
             })
             .and_then(|item| item.registry.as_deref())
-    }
-
-    /// A host label keeps the kind and host of every source shape a Cargo lock records, and
-    /// nothing a credential could ride in: user information, a path segment, a query or a
-    /// fragment.
-    #[test]
-    fn host_labels_carry_no_path_or_credential() {
-        assert_eq!(host_label(CRATES_IO_SOURCE), "crates.io");
-
-        // Registries whose path holds a token
-        assert_eq!(
-            host_label("sparse+https://host.example/TOKEN/index/"),
-            "sparse:host.example"
-        );
-        assert_eq!(
-            host_label("registry+https://user:secret@host.example:8443/TOKEN/index"),
-            "registry:host.example:8443"
-        );
-        // A bracketed IPv6 host closes with `]`, which must not end the parse early.
-        assert_eq!(
-            host_label("sparse+https://[fd00::1]/TOKEN/index/"),
-            "sparse:[fd00::1]"
-        );
-
-        // Git remotes, local and remote
-        assert_eq!(
-            host_label("git+https://host.example/TOKEN/repo.git?branch=main#0123abcd"),
-            "git:host.example"
-        );
-        assert_eq!(
-            host_label("git+ssh://git@host.example/org/repo"),
-            "git:host.example"
-        );
-        assert_eq!(host_label("git+file:///home/user/TOKEN/repo"), "git:local");
-
-        // Shapes that do not parse fall back to the kind, or to no name at all.
-        assert_eq!(host_label("sparse+not a url TOKEN"), "sparse");
-        assert_eq!(host_label("https://user:TO+KEN@host.example/"), "source");
-        assert_eq!(host_label("proxy.example"), "source");
     }
 
     /// Which row's source is `#1` follows the fields the rows show in the clear, so swapping which

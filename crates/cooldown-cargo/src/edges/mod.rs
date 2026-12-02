@@ -30,7 +30,7 @@ mod rewrite;
 mod transaction;
 
 pub(crate) use lock_view::LockEdgeView;
-pub(crate) use observe::{UnforcedChange, binding_changes, multiset_difference, unforced_changes};
+pub(crate) use observe::{binding_changes, unforced_changes};
 pub(crate) use rewrite::{guard_rewrites, rewrite_lock_text};
 
 use crate::cargocmd::{CRATES_IO_SOURCE, ResolvedGraph};

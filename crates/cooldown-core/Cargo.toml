@@ -25,6 +25,7 @@ thiserror.workspace = true
 camino.workspace = true
 same-file.workspace = true
 sha2.workspace = true
+url.workspace = true
 
 [target.'cfg(unix)'.dependencies]
 libc.workspace = true

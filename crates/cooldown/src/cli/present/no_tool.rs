@@ -110,6 +110,8 @@ fn no_tool_mutation(
             },
             render::UpgradeSummary {
                 applied: 0,
+                added: 0,
+                removed: 0,
                 skipped: 0,
                 errors: 0,
                 edges_corrected: 0,
@@ -117,7 +119,7 @@ fn no_tool_mutation(
                 edges_held: 0,
                 edges_unaddressable: 0,
             },
-            Vec::<render::UpgradeItem>::new(),
+            Vec::<render::UpgradeRow>::new(),
         ),
         error,
     ))

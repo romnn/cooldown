@@ -742,7 +742,8 @@ fn one_copy_advances_beside_another_while_its_dependent_moves() {
     );
     // `wrap-ansi` kept its version, so its requirement proves the `strip-ansi` move; the
     // `ansi-regex` copy's only holder, that `strip-ansi`, moved too, so nothing proves which
-    // version replaced which: no row claims it, and one warning says so.
+    // version replaced which: no move row claims it, and the version the lock lost and the one
+    // it gained are rows of their own.
     assert_eq!(
         applied_moves(&upgrade, "ansi-regex"),
         Vec::<String>::new(),
@@ -755,7 +756,15 @@ fn one_copy_advances_beside_another_while_its_dependent_moves() {
         "report: {:?}",
         upgrade.items()
     );
-    assert_eq!(upgrade.warnings_of_kind("unpaired_move").len(), 1);
+    let releases = upgrade.lock_releases(".");
+    for ansi_regex in ["-ansi-regex 6.0.1", "+ansi-regex 6.1.0"] {
+        assert!(
+            releases.iter().any(|release| release == ansi_regex),
+            "report: {:?}",
+            upgrade.items()
+        );
+    }
+    assert!(upgrade.warnings_of_kind("unpaired_move").is_empty());
     assert!(
         upgrade.skipped_reasons_for("ansi-regex").is_empty(),
         "report: {:?}",

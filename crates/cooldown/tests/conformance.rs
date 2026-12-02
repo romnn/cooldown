@@ -18,8 +18,8 @@ use async_trait::async_trait;
 use camino::{Utf8Path, Utf8PathBuf};
 use color_eyre::eyre;
 use cooldown::app::{
-    AdapterSet, Baseline, CheckStatus, Exit, MemberExcludes, OutdatedStatus, ProjectCtx, RunOpts,
-    RunScope, SkippedInfo, UpgradeItem, Workspace,
+    AdapterSet, Baseline, CheckStatus, Exit, LockEntry, MemberExcludes, OutdatedStatus, ProjectCtx,
+    RunOpts, RunScope, SkippedInfo, UpgradeItem, UpgradeRow, Workspace,
 };
 use cooldown_core::config::builtin_default_layer;
 use cooldown_core::*;
@@ -30,6 +30,14 @@ use std::sync::Arc;
 use std::sync::Mutex;
 
 const GO: ToolId = ToolId("go");
+
+/// The version-change and edge rows of a report, without the releases its locks gained or lost.
+fn changes(rows: &[UpgradeRow]) -> Vec<UpgradeItem> {
+    rows.iter()
+        .filter_map(UpgradeRow::change)
+        .cloned()
+        .collect()
+}
 
 fn ts(s: &str) -> jiff::Timestamp {
     s.parse().unwrap()
@@ -784,10 +792,36 @@ impl ToolWrite for FakeEco {
                 })
             })
             .collect();
-        // An `unpaired-changes` marker stands for a lock whose comparison left a change unpaired.
+        // An `unproven-moves` marker stands for a writer that proves no move, as when every
+        // requirer of a package changed with it, so each change is only a release that left and
+        // one that arrived.
+        let mut moves: Vec<LockMove> = moves;
+        if self.root.join("unproven-moves").exists() {
+            moves.clear();
+        }
+        let release = |name: &str, version: &str, moves: &[LockMove]| LockRelease {
+            package: PackageId::new(GO, name, Some("proxy.example".into())),
+            version: Version::new(version),
+            moves: moves
+                .iter()
+                .position(|moved| moved.package.name == name)
+                .into_iter()
+                .collect(),
+        };
+        let departed = before
+            .iter()
+            .filter(|(name, version)| after.get(*name) != Some(*version))
+            .map(|(name, version)| release(name, version, &moves))
+            .collect();
+        let arrived = after
+            .iter()
+            .filter(|(name, version)| before.get(*name) != Some(*version))
+            .map(|(name, version)| release(name, version, &moves))
+            .collect();
         Ok(LockComparison {
             moves,
-            unpaired: self.root.join("unpaired-changes").exists(),
+            departed,
+            arrived,
         })
     }
 
@@ -1612,7 +1646,13 @@ async fn pending_adapter_recovery_prevents_outer_rollback_and_build() -> eyre::R
         outcome
             .errors
             .iter()
-            .chain(outcome.items.iter().filter_map(|item| item.error.as_ref()))
+            .chain(
+                outcome
+                    .items
+                    .iter()
+                    .filter_map(UpgradeRow::change)
+                    .filter_map(|item| item.error.as_ref())
+            )
             .any(|error| error.kind == DiagnosticKind::PendingRecovery)
     );
     Ok(())
@@ -1978,12 +2018,14 @@ async fn upgrade_dedupes_a_planned_transitive_with_its_mvs_collateral_while_fix_
     let a = upgraded
         .items
         .iter()
+        .filter_map(UpgradeRow::change)
         .find(|item| item.name == "a")
         .expect("a advanced");
     assert_eq!(a.to, "v2.0.1");
     let t = upgraded
         .items
         .iter()
+        .filter_map(UpgradeRow::change)
         .find(|item| item.name == "t")
         .expect("t carried forward as collateral");
     assert_eq!(t.to, "v1.0.1");
@@ -2061,6 +2103,7 @@ async fn upgrade_advances_a_matured_in_range_transitive_no_direct_pin_drags() {
     let t = out
         .items
         .iter()
+        .filter_map(UpgradeRow::change)
         .find(|item| item.name == "t")
         .expect("the transitive is planned and applied on its own");
     assert_eq!(t.to, "v1.0.1");
@@ -2068,6 +2111,7 @@ async fn upgrade_advances_a_matured_in_range_transitive_no_direct_pin_drags() {
     assert!(
         !out.items
             .iter()
+            .filter_map(UpgradeRow::change)
             .any(|item| item.name == "capped" && item.applied),
         "a ceiling-capped transitive is not advanced"
     );
@@ -2092,6 +2136,7 @@ async fn upgrade_advances_a_matured_in_range_transitive_no_direct_pin_drags() {
         "a capability-less engine must not plan transitives: {:?}",
         out.items
             .iter()
+            .filter_map(UpgradeRow::change)
             .map(|item| item.name.as_str())
             .collect::<Vec<_>>()
     );
@@ -2589,8 +2634,8 @@ async fn upgrade_applies_clean_change() -> eyre::Result<()> {
     let out = ws.upgrade(&opts()).await;
     assert_eq!(out.exit, Exit::Ok);
     assert_eq!(out.summary.applied, 1);
-    assert!(out.items[0].applied);
-    assert_eq!(out.items[0].to, "v1.1.0");
+    assert!(changes(&out.items)[0].applied);
+    assert_eq!(changes(&out.items)[0].to, "v1.1.0");
     assert!(
         out.warnings
             .iter()
@@ -2858,6 +2903,7 @@ async fn upgrade_surfaces_a_forced_non_candidate_downgrade_never_silent() {
     let a = out
         .items
         .iter()
+        .filter_map(UpgradeRow::change)
         .find(|item| item.name == "a")
         .expect("a row");
     assert!(a.applied);
@@ -2865,6 +2911,7 @@ async fn upgrade_surfaces_a_forced_non_candidate_downgrade_never_silent() {
     let b = out
         .items
         .iter()
+        .filter_map(UpgradeRow::change)
         .find(|item| item.name == "b")
         .expect("the forced non-candidate downgrade must be reported, never silent");
     assert!(b.applied);
@@ -2888,6 +2935,7 @@ async fn an_unpaired_lock_reports_its_collateral_as_unavailable() {
     let moved: Vec<(&str, &str, &str)> = out
         .items
         .iter()
+        .filter_map(UpgradeRow::change)
         .filter(|item| item.applied)
         .map(|item| (item.name.as_str(), item.from.as_str(), item.to.as_str()))
         .collect();
@@ -2923,7 +2971,10 @@ async fn an_unpaired_lock_a_build_restored_reports_nothing() {
 
         assert!(out.errors.is_empty(), "dry run {dry_run}: {:?}", out.errors);
         assert!(
-            out.items.iter().all(|item| !item.applied),
+            out.items
+                .iter()
+                .filter_map(UpgradeRow::change)
+                .all(|item| !item.applied),
             "dry run {dry_run}: {:?}",
             out.items
         );
@@ -2970,7 +3021,10 @@ async fn a_build_that_writes_an_untouched_lock_is_the_runs_change() {
 
         assert!(out.errors.is_empty(), "{marker}: {:?}", out.errors);
         assert!(
-            out.items.iter().all(|item| !item.applied),
+            out.items
+                .iter()
+                .filter_map(UpgradeRow::change)
+                .all(|item| !item.applied),
             "{marker}: {:?}",
             out.items
         );
@@ -3047,8 +3101,12 @@ fn edge_reporting_fake(root: Utf8PathBuf, edge_rebinds_on_apply: Vec<EdgeRebind>
     eco
 }
 
-fn assert_source_distinct_restorations(items: &[cooldown::app::UpgradeItem]) {
-    let restored: Vec<_> = items.iter().filter(|item| item.name == "uuid").collect();
+fn assert_source_distinct_restorations(items: &[UpgradeRow]) {
+    let restored: Vec<_> = items
+        .iter()
+        .filter_map(UpgradeRow::change)
+        .filter(|item| item.name == "uuid")
+        .collect();
     assert_eq!(
         restored.len(),
         2,
@@ -3101,7 +3159,12 @@ async fn invalid_edge_outcomes_fail_at_the_apply_boundary() {
 
     assert_eq!(out.exit, Exit::Environment);
     assert_eq!(out.summary.errors, 1);
-    assert!(out.items.iter().all(|item| item.edge.is_none()));
+    assert!(
+        out.items
+            .iter()
+            .filter_map(UpgradeRow::change)
+            .all(|item| item.edge.is_none())
+    );
 }
 
 #[tokio::test]
@@ -3149,6 +3212,7 @@ async fn upgrade_surfaces_adapter_edge_rebinds_as_rows_beside_the_version_counts
     let rebound = out
         .items
         .iter()
+        .filter_map(UpgradeRow::change)
         .find(|item| item.name == "windows-sys")
         .expect("the uncorrected rebind must surface too — never silent");
     assert_eq!(
@@ -3166,11 +3230,13 @@ async fn upgrade_surfaces_adapter_edge_rebinds_as_rows_beside_the_version_counts
     let a_position = out
         .items
         .iter()
+        .filter_map(UpgradeRow::change)
         .position(|item| item.name == "a")
         .expect("the applied version row for `a` must be present");
     let uuid_position = out
         .items
         .iter()
+        .filter_map(UpgradeRow::change)
         .position(|item| item.name == "uuid")
         .expect("an edge rebind row for `uuid` must be present");
     assert!(a_position < uuid_position);
@@ -3246,6 +3312,7 @@ async fn edge_rows_name_sources_by_path_free_labels() -> eyre::Result<()> {
     let mut rows: Vec<_> = out
         .items
         .iter()
+        .filter_map(UpgradeRow::change)
         .filter_map(|item| {
             let edge = item.edge.as_ref()?;
             Some((
@@ -3393,7 +3460,10 @@ async fn an_unverifiable_edge_audit_fails_strict_without_a_row() {
         .await;
 
     assert!(
-        out.items.iter().all(|item| item.edge.is_none()),
+        out.items
+            .iter()
+            .filter_map(UpgradeRow::change)
+            .all(|item| item.edge.is_none()),
         "{:?}",
         out.items
     );
@@ -3431,6 +3501,7 @@ async fn upgrade_fails_strict_when_an_edge_policy_is_incomplete() {
     let held = out
         .items
         .iter()
+        .filter_map(UpgradeRow::change)
         .find(|item| item.edge.is_some())
         .expect("held row");
     assert!(!held.applied, "a withheld target was not committed");
@@ -3475,6 +3546,7 @@ async fn upgrade_fails_strict_when_an_edge_policy_is_incomplete() {
     let unaddressable = unaddressable_out
         .items
         .iter()
+        .filter_map(UpgradeRow::change)
         .find(|item| item.edge.is_some())
         .expect("unaddressable row");
     assert!(
@@ -3509,20 +3581,22 @@ async fn a_move_only_the_edge_normalization_made_is_reported() {
     let moved: Vec<(&str, &str, &str)> = out
         .items
         .iter()
+        .filter_map(UpgradeRow::change)
         .filter(|item| item.applied && item.edge.is_none())
         .map(|item| (item.name.as_str(), item.from.as_str(), item.to.as_str()))
         .collect();
     assert_eq!(moved, [("t", "v1.0.0", "v1.0.1")]);
 }
 
-/// A comparison that left a change it could not pair warns once for the lock, beside the rows of
-/// the moves it did prove.
+/// A change no move proves is a removal of the version that left and an addition of the one that
+/// arrived, with no `unpaired_move` warning: the summary counts them apart from the applied
+/// version changes, and the run counts as having applied something.
 #[tokio::test]
-async fn an_unpaired_change_in_a_paired_lock_warns_once() {
+async fn a_change_no_move_proves_is_a_removal_and_an_addition() {
     let TmpRoot { guard: _g, root } = tmp_root();
     std::fs::write(root.join("edge.snapshot"), b"run start").unwrap();
     std::fs::write(root.join("normalization-moves"), b"t v1.0.1").unwrap();
-    std::fs::write(root.join("unpaired-changes"), b"").unwrap();
+    std::fs::write(root.join("unproven-moves"), b"").unwrap();
     let current = || rel("v1.0.0", 0, Some("2026-01-01T00:00:00Z"), None);
     let eco = fake(
         root,
@@ -3538,23 +3612,31 @@ async fn an_unpaired_change_in_a_paired_lock_warns_once() {
 
     let out = workspace(eco, Baseline::default()).upgrade(&opts()).await;
 
-    let moved: Vec<&str> = out
-        .items
-        .iter()
-        .filter(|item| item.applied && item.edge.is_none())
-        .map(|item| item.name.as_str())
-        .collect();
-    assert_eq!(moved, ["t"]);
-    let unpaired: Vec<&Diagnostic> = out
-        .warnings
-        .iter()
-        .filter(|warning| warning.kind == DiagnosticKind::UnpairedMove)
-        .collect();
-    assert_eq!(unpaired.len(), 1, "{unpaired:?}");
-    assert_eq!(unpaired[0].path.as_deref(), Some("fake.lock"));
+    let entry = |version: &str| LockEntry {
+        name: "t".to_owned(),
+        tool: "go".to_owned(),
+        project: ".".to_owned(),
+        registry: Some("proxy.example".to_owned()),
+        version: version.to_owned(),
+    };
     assert_eq!(
-        unpaired[0].message,
-        "some changes to fake.lock could not be paired with a move, so no row reports them"
+        out.items,
+        [
+            UpgradeRow::Removed(entry("v1.0.0")),
+            UpgradeRow::Added(entry("v1.0.1")),
+        ]
+    );
+    assert_eq!(
+        (out.summary.applied, out.summary.added, out.summary.removed),
+        (0, 1, 1)
+    );
+    assert!(out.meta.applied);
+    assert!(
+        out.warnings
+            .iter()
+            .all(|warning| warning.kind != DiagnosticKind::UnpairedMove),
+        "{:?}",
+        out.warnings
     );
 }
 
@@ -3580,6 +3662,7 @@ async fn final_edge_audit_replaces_superseded_batch_history() {
     let edges: Vec<_> = out
         .items
         .iter()
+        .filter_map(UpgradeRow::change)
         .filter_map(|item| item.edge.as_ref())
         .collect();
     std::assert_matches!(edges.as_slice(),
@@ -3604,7 +3687,10 @@ async fn a_lock_written_after_the_edge_audit_reports_no_edge_row() {
         .await;
 
     assert!(
-        out.items.iter().all(|item| item.edge.is_none()),
+        out.items
+            .iter()
+            .filter_map(UpgradeRow::change)
+            .all(|item| item.edge.is_none()),
         "{:?}",
         out.items
     );
@@ -3621,6 +3707,36 @@ async fn a_lock_written_after_the_edge_audit_reports_no_edge_row() {
             "the changes to fake.lock could not be compared (it changed outside cooldown's checked writes), so no row reports them"
         ]
     );
+    assert_eq!(out.exit, Exit::Policy);
+}
+
+/// A lock that cannot be compared reports none of its edge rows either, so no edge row stands
+/// beside rows of a lock the report cannot describe, but a correction its audit withheld still
+/// fails `--strict`, as the row would have.
+#[tokio::test]
+async fn an_uncompared_lock_withholds_its_edge_rows_but_not_their_strict_verdict() {
+    let TmpRoot { guard: _g, root } = tmp_root();
+    std::fs::write(root.join("garbled-lock"), b"").unwrap();
+    let mut held = diesel_rebind(None, EdgeBindingAction::Held);
+    held.reason = Some(EdgeReason::VerificationFailed);
+    let fake = edge_reporting_fake(root, vec![held]);
+
+    let out = workspace(fake, Baseline::default())
+        .upgrade(&RunOpts {
+            strict: true,
+            ..opts()
+        })
+        .await;
+
+    assert!(
+        out.items
+            .iter()
+            .filter_map(UpgradeRow::change)
+            .all(|item| item.edge.is_none()),
+        "{:?}",
+        out.items
+    );
+    assert_eq!(out.summary.edges_held, 0);
     assert_eq!(out.exit, Exit::Policy);
 }
 
@@ -3643,7 +3759,7 @@ async fn an_unparsable_lock_warns_without_quoting_its_parser() {
     assert_eq!(
         warnings,
         [
-            "the changes to fake.lock could not be compared (one of its images did not parse), so no row reports them"
+            "the changes to fake.lock could not be compared (one of its images could not be read), so no row reports them"
         ]
     );
     assert!(
@@ -3671,6 +3787,7 @@ async fn a_failed_edge_normalization_keeps_the_runs_earlier_rows() {
     let moved: Vec<(&str, &str, &str)> = out
         .items
         .iter()
+        .filter_map(UpgradeRow::change)
         .filter(|item| item.applied)
         .map(|item| (item.name.as_str(), item.from.as_str(), item.to.as_str()))
         .collect();
@@ -3752,6 +3869,7 @@ async fn upgrade_surfaces_adoptable_major_update_held_back_by_default() {
     let held: Vec<_> = out
         .items
         .iter()
+        .filter_map(UpgradeRow::change)
         .filter(|it| {
             it.skipped
                 .as_ref()
@@ -3779,9 +3897,9 @@ async fn upgrade_major_adopts_the_update_instead_of_hinting() {
         .await;
     // With `--major` the same update is adopted, not held back — so no `needs --major` item.
     assert_eq!(out.summary.applied, 1);
-    assert_eq!(out.items[0].to, "v2.0.0");
+    assert_eq!(changes(&out.items)[0].to, "v2.0.0");
     assert!(
-        !out.items.iter().any(|it| {
+        !out.items.iter().filter_map(UpgradeRow::change).any(|it| {
             it.skipped
                 .as_ref()
                 .is_some_and(|s| s.reason == SkipReason::NeedsMajor)
@@ -3808,17 +3926,23 @@ async fn upgrade_reports_a_matured_target_held_by_a_declared_bound() {
     assert_eq!(out.exit, Exit::Ok);
     assert_eq!(out.summary.applied, 0);
     assert_eq!(out.summary.skipped, 1);
-    let held = out.items.first().expect("bound-held row");
+    let held = out
+        .items
+        .first()
+        .and_then(UpgradeRow::change)
+        .expect("bound-held row");
     assert_eq!(held.to, "v2.0.0");
     assert_eq!(
         held.skipped.as_ref().map(|skip| skip.reason),
         Some(SkipReason::DeclaredBoundHeld)
     );
-    assert!(!out.items.iter().any(|item| {
-        item.skipped
-            .as_ref()
-            .is_some_and(|skip| skip.reason == SkipReason::NeedsMajor)
-    }));
+    assert!(
+        !out.items.iter().filter_map(UpgradeRow::change).any(|item| {
+            item.skipped
+                .as_ref()
+                .is_some_and(|skip| skip.reason == SkipReason::NeedsMajor)
+        })
+    );
 }
 
 #[tokio::test]
@@ -3852,9 +3976,10 @@ async fn upgrade_applies_an_in_bound_update_and_reports_the_bound_held_major() {
     assert!(
         out.items
             .iter()
+            .filter_map(UpgradeRow::change)
             .any(|item| item.applied && item.to == "v1.1.0")
     );
-    assert!(out.items.iter().any(|item| {
+    assert!(out.items.iter().filter_map(UpgradeRow::change).any(|item| {
         item.to == "v2.0.0"
             && item
                 .skipped
@@ -3959,6 +4084,7 @@ async fn upgrade_plans_bundler_gems_inside_their_gemfile_requirements() -> eyre:
         assert!(
             out.items
                 .iter()
+                .filter_map(UpgradeRow::change)
                 .any(|item| item.name == "bounded" && item.applied && item.to == "1.8.5"),
             "{rewrite:?}: {:?}",
             out.items
@@ -3968,6 +4094,7 @@ async fn upgrade_plans_bundler_gems_inside_their_gemfile_requirements() -> eyre:
         let bound_held = out
             .items
             .iter()
+            .filter_map(UpgradeRow::change)
             .filter(|item| item.name == "bounded" && item.to == "1.14.5")
             .find_map(|item| item.skipped.as_ref());
         assert_eq!(
@@ -3987,6 +4114,7 @@ async fn upgrade_plans_bundler_gems_inside_their_gemfile_requirements() -> eyre:
         let pinned: Vec<_> = out
             .items
             .iter()
+            .filter_map(UpgradeRow::change)
             .filter(|item| item.name == "exact")
             .collect();
         let [held] = pinned.as_slice() else {
@@ -4197,6 +4325,7 @@ async fn upgrade_plans_hex_deps_inside_their_mix_exs_requirements() -> eyre::Res
         assert!(
             out.items
                 .iter()
+                .filter_map(UpgradeRow::change)
                 .any(|item| item.name == "bounded" && item.applied && item.to == "1.1.2"),
             "{rewrite:?}: {:?}",
             out.items
@@ -4204,6 +4333,7 @@ async fn upgrade_plans_hex_deps_inside_their_mix_exs_requirements() -> eyre::Res
         let pinned: Vec<_> = out
             .items
             .iter()
+            .filter_map(UpgradeRow::change)
             .filter(|item| item.name == "exact")
             .collect();
         let [held] = pinned.as_slice() else {
@@ -4273,6 +4403,7 @@ async fn a_hex_child_pinned_by_its_parent_moves_only_with_that_parent() -> eyre:
         let moved = |name: &str, to: &str| {
             out.items
                 .iter()
+                .filter_map(UpgradeRow::change)
                 .any(|item| item.name == name && item.applied && item.to == to)
         };
         if parent_fresh {
@@ -4337,9 +4468,10 @@ fn matured_minor_fake(root: Utf8PathBuf, direct: Vec<Dependency>) -> FakeEco {
 }
 
 /// The skip rows among `items` that report `name`.
-fn skips_for<'a>(items: &'a [UpgradeItem], name: &str) -> Vec<&'a SkippedInfo> {
+fn skips_for<'a>(items: &'a [UpgradeRow], name: &str) -> Vec<&'a SkippedInfo> {
     items
         .iter()
+        .filter_map(UpgradeRow::change)
         .filter(|item| item.name == name)
         .filter_map(|item| item.skipped.as_ref())
         .collect()
@@ -4364,7 +4496,7 @@ async fn upgrade_reports_a_direct_dependency_its_exact_pin_holds() {
     assert_eq!(out.exit, Exit::Ok, "{:?}", out.errors);
     assert_eq!(out.summary.applied, 0);
     assert_eq!(out.summary.skipped, 1);
-    let [held] = out.items.as_slice() else {
+    let [UpgradeRow::Change(held)] = out.items.as_slice() else {
         panic!("one pin-held row: {:?}", out.items);
     };
     assert_eq!((held.from.as_str(), held.to.as_str()), ("v1.0.0", "v1.1.0"));
@@ -4485,8 +4617,8 @@ async fn upgrade_rewrite_crosses_a_declared_bound() {
         .await;
 
     assert_eq!(out.summary.applied, 1);
-    assert_eq!(out.items[0].to, "v2.0.0");
-    assert!(out.items[0].skipped.is_none());
+    assert_eq!(changes(&out.items)[0].to, "v2.0.0");
+    assert!(changes(&out.items)[0].skipped.is_none());
 }
 
 #[tokio::test]
@@ -4515,9 +4647,12 @@ async fn upgrade_reports_a_matured_target_held_by_max_major() {
     assert_eq!(out.exit, Exit::Ok);
     assert_eq!(out.summary.applied, 0);
     assert_eq!(out.summary.skipped, 1);
-    assert_eq!(out.items[0].to, "v2.0.0");
+    assert_eq!(changes(&out.items)[0].to, "v2.0.0");
     assert_eq!(
-        out.items[0].skipped.as_ref().map(|skip| skip.reason),
+        changes(&out.items)[0]
+            .skipped
+            .as_ref()
+            .map(|skip| skip.reason),
         Some(SkipReason::MaxMajorHeld)
     );
 }
@@ -4552,9 +4687,12 @@ async fn upgrade_reports_a_matured_target_held_by_the_dist_tag() {
     assert_eq!(out.exit, Exit::Ok);
     assert_eq!(out.summary.applied, 0);
     assert_eq!(out.summary.skipped, 1);
-    assert_eq!(out.items[0].to, "v2.0.0");
+    assert_eq!(changes(&out.items)[0].to, "v2.0.0");
     assert_eq!(
-        out.items[0].skipped.as_ref().map(|skip| skip.reason),
+        changes(&out.items)[0]
+            .skipped
+            .as_ref()
+            .map(|skip| skip.reason),
         Some(SkipReason::DistTagHeld)
     );
 }
@@ -4611,7 +4749,10 @@ async fn upgrade_strict_passes_over_a_not_eligible_hold() {
     assert_eq!(out.summary.applied, 0);
     assert_eq!(out.summary.skipped, 1);
     assert_eq!(
-        out.items[0].skipped.as_ref().map(|skip| skip.reason),
+        changes(&out.items)[0]
+            .skipped
+            .as_ref()
+            .map(|skip| skip.reason),
         Some(SkipReason::NotEligible)
     );
 }
@@ -4649,7 +4790,10 @@ async fn fix_strict_still_fails_on_a_not_eligible_hold() {
     assert_eq!(out.exit, Exit::Policy);
     assert_eq!(out.summary.applied, 0);
     assert_eq!(
-        out.items[0].skipped.as_ref().map(|skip| skip.reason),
+        changes(&out.items)[0]
+            .skipped
+            .as_ref()
+            .map(|skip| skip.reason),
         Some(SkipReason::NotEligible)
     );
 }
@@ -4667,8 +4811,8 @@ async fn upgrade_ignoring_dist_tags_crosses_the_tag() {
         .await;
 
     assert_eq!(out.summary.applied, 1);
-    assert_eq!(out.items[0].to, "v2.0.0");
-    assert!(out.items[0].skipped.is_none());
+    assert_eq!(changes(&out.items)[0].to, "v2.0.0");
+    assert!(changes(&out.items)[0].skipped.is_none());
 }
 
 #[tokio::test]
@@ -4738,13 +4882,17 @@ async fn upgrade_major_crosses_a_direct_but_not_a_transitive() {
     let a = out
         .items
         .iter()
+        .filter_map(UpgradeRow::change)
         .find(|it| it.name == "a")
         .expect("a planned");
     assert_eq!(a.to, "v2.0.0");
     assert!(a.applied);
     // The transitive dep is not carried across the major — it produces no item at all.
     assert!(
-        !out.items.iter().any(|it| it.name == "t"),
+        !out.items
+            .iter()
+            .filter_map(UpgradeRow::change)
+            .any(|it| it.name == "t"),
         "a transitive must not be cross-major'd under --major: {:?}",
         out.items
     );
@@ -4762,7 +4910,7 @@ async fn upgrade_does_not_hint_a_transitive_major_update() {
     );
     let out = ws.upgrade(&opts()).await;
     assert!(
-        !out.items.iter().any(|it| {
+        !out.items.iter().filter_map(UpgradeRow::change).any(|it| {
             it.skipped
                 .as_ref()
                 .is_some_and(|s| s.reason == SkipReason::NeedsMajor)
@@ -4795,12 +4943,18 @@ async fn upgrade_applies_the_in_range_update_and_still_hints_the_major() {
     let ws = workspace(major_update_fake(root, true, releases), Baseline::default());
     let out = ws.upgrade(&opts()).await;
     assert_eq!(out.summary.applied, 1);
-    assert!(out.items.iter().any(|it| it.applied && it.to == "v1.1.0"));
+    assert!(
+        out.items
+            .iter()
+            .filter_map(UpgradeRow::change)
+            .any(|it| it.applied && it.to == "v1.1.0")
+    );
     // The major is still flagged as `needs --major` (to = the major, not the just-applied minor),
     // and is informational — not counted in the skipped tally.
     let held: Vec<_> = out
         .items
         .iter()
+        .filter_map(UpgradeRow::change)
         .filter(|it| {
             it.skipped
                 .as_ref()
@@ -4839,12 +4993,12 @@ async fn fix_downgrades_too_fresh_direct_to_newest_matured() {
     assert_eq!(out.summary.applied, 1);
     assert_eq!(out.summary.skipped, 0);
     assert_eq!(out.warnings, []);
-    assert_eq!(out.items[0].name, "a");
-    assert_eq!(out.items[0].from, "v1.0.2");
-    assert_eq!(out.items[0].to, "v1.0.1");
-    assert!(out.items[0].applied);
+    assert_eq!(changes(&out.items)[0].name, "a");
+    assert_eq!(changes(&out.items)[0].from, "v1.0.2");
+    assert_eq!(changes(&out.items)[0].to, "v1.0.1");
+    assert!(changes(&out.items)[0].applied);
     // The rollback is flagged a downgrade (so the report says "downgraded", not "upgraded").
-    assert!(out.items[0].downgrade);
+    assert!(changes(&out.items)[0].downgrade);
 }
 
 #[tokio::test]
@@ -4880,7 +5034,12 @@ async fn fix_downgrades_two_simultaneously_too_fresh_deps_in_one_batch() {
     assert_eq!(out.summary.skipped, 0);
     assert_eq!(out.warnings, []);
     for name in ["a", "b"] {
-        let item = out.items.iter().find(|item| item.name == name).expect(name);
+        let item = out
+            .items
+            .iter()
+            .filter_map(UpgradeRow::change)
+            .find(|item| item.name == name)
+            .expect(name);
         assert_eq!(item.from, "v1.0.2");
         assert_eq!(item.to, "v1.0.1");
         assert!(item.applied);
@@ -4960,7 +5119,7 @@ async fn fix_downgrades_exact_pin_when_opted_in() {
 
     assert_eq!(out.exit, Exit::Ok);
     assert_eq!(out.summary.applied, 1);
-    assert_eq!(out.items[0].to, "v1.0.1");
+    assert_eq!(changes(&out.items)[0].to, "v1.0.1");
 }
 
 #[tokio::test]
@@ -5023,7 +5182,12 @@ async fn fix_plans_a_mutually_held_family_through_the_discount() {
         out.warnings
     );
     for name in ["a", "b"] {
-        let item = out.items.iter().find(|item| item.name == name).expect(name);
+        let item = out
+            .items
+            .iter()
+            .filter_map(UpgradeRow::change)
+            .find(|item| item.name == name)
+            .expect(name);
         assert_eq!(
             item.to, "v1.0.1",
             "{name} matures to the newest matured release"
@@ -5116,7 +5280,12 @@ async fn fix_discounting_a_family_keeps_the_security_window_on_the_re_judged_ver
         out.warnings
     );
     for name in ["a", "b"] {
-        let item = out.items.iter().find(|item| item.name == name).expect(name);
+        let item = out
+            .items
+            .iter()
+            .filter_map(UpgradeRow::change)
+            .find(|item| item.name == name)
+            .expect(name);
         assert_eq!(
             item.to, "v1.0.1",
             "{name} rolls back to the other patched release, not past the advisory's fix"
@@ -5255,7 +5424,12 @@ async fn fix_discounts_a_hold_from_an_untargetable_violation() {
         "the held violation moves: {:?}",
         out.items
     );
-    let unblocked = out.items.iter().find(|item| item.name == "y").expect("y");
+    let unblocked = out
+        .items
+        .iter()
+        .filter_map(UpgradeRow::change)
+        .find(|item| item.name == "y")
+        .expect("y");
     assert_eq!(unblocked.to, "v1.0.1");
     // `x` itself remains: no matured release exists for it.
     assert!(
@@ -5326,7 +5500,12 @@ async fn fix_pinned_hold_follows_the_downgrade_pinned_flag() {
     assert_eq!(out.exit, Exit::Ok);
     assert_eq!(out.summary.applied, 2, "{:?}", out.items);
     for name in ["p", "v"] {
-        let item = out.items.iter().find(|item| item.name == name).expect(name);
+        let item = out
+            .items
+            .iter()
+            .filter_map(UpgradeRow::change)
+            .find(|item| item.name == name)
+            .expect(name);
         assert_eq!(item.to, "v1.0.1");
     }
 }
@@ -5391,7 +5570,14 @@ async fn only_fix_downgrade_pinned_lets_the_adapter_rewrite_pins() {
         ..opts()
     })
     .await;
-    assert!(out.items.iter().any(|item| item.applied), "{:?}", out.items);
+    assert!(
+        out.items
+            .iter()
+            .filter_map(UpgradeRow::change)
+            .any(|item| item.applied),
+        "{:?}",
+        out.items
+    );
     assert_eq!(std::fs::read_to_string(&recorder).unwrap(), "false\n");
 }
 
@@ -5492,8 +5678,8 @@ async fn fix_downgrades_transitive_deps_by_default_with_modes_to_relax() {
     let out = make().fix(&opts()).await;
     assert_eq!(out.exit, Exit::Ok);
     assert_eq!(out.summary.applied, 1);
-    assert_eq!(out.items[0].name, "t");
-    assert_eq!(out.items[0].to, "v1.0.1");
+    assert_eq!(changes(&out.items)[0].name, "t");
+    assert_eq!(changes(&out.items)[0].to, "v1.0.1");
 
     // `--transitive hide`: direct-only, so the transitive is neither evaluated nor touched.
     let mut hide = opts();
@@ -5597,11 +5783,17 @@ async fn fix_reports_a_round_one_float_and_its_round_two_downgrade_as_one_net_ro
     let a = out
         .items
         .iter()
+        .filter_map(UpgradeRow::change)
         .find(|item| item.name == "a")
         .expect("a downgraded");
     assert_eq!((a.from.as_str(), a.to.as_str()), ("v1.0.2", "v1.0.1"));
     assert!(a.downgrade);
-    let t_rows: Vec<_> = out.items.iter().filter(|item| item.name == "t").collect();
+    let t_rows: Vec<_> = out
+        .items
+        .iter()
+        .filter_map(UpgradeRow::change)
+        .filter(|item| item.name == "t")
+        .collect();
     assert_eq!(
         t_rows.len(),
         1,
@@ -5634,6 +5826,7 @@ async fn fix_reports_no_row_of_two_batches_on_an_unpaired_lock() {
     let moved: Vec<(&str, &str, &str)> = out
         .items
         .iter()
+        .filter_map(UpgradeRow::change)
         .filter(|item| item.applied)
         .map(|item| (item.name.as_str(), item.from.as_str(), item.to.as_str()))
         .collect();
@@ -5707,6 +5900,7 @@ async fn upgrade_rolls_back_when_change_introduces_fresh_transitive() -> eyre::R
     let sk = out
         .items
         .first()
+        .and_then(UpgradeRow::change)
         .and_then(|item| item.skipped.as_ref())
         .ok_or_else(|| eyre::eyre!("expected a skipped upgrade row"))?;
     assert_eq!(sk.reason, SkipReason::TransitiveInCooldown);
@@ -5781,6 +5975,7 @@ async fn upgrade_keeps_earlier_singleton_holds_when_later_selection_aborts() -> 
     let held = outcome
         .items
         .iter()
+        .filter_map(UpgradeRow::change)
         .find(|item| item.skipped.is_some())
         .ok_or_else(|| eyre::eyre!("earlier rejected singleton was not reported"))?;
     assert_eq!(held.name, "a");
@@ -5954,7 +6149,13 @@ async fn partial_outer_restore_reports_no_applied_rows() -> eyre::Result<()> {
     assert_eq!(outcome.exit, Exit::Environment);
     assert_eq!(outcome.summary.applied, 0);
     assert!(!outcome.meta.applied);
-    assert!(outcome.items.iter().all(|item| !item.applied));
+    assert!(
+        outcome
+            .items
+            .iter()
+            .filter_map(UpgradeRow::change)
+            .all(|item| !item.applied)
+    );
     assert!(
         outcome
             .errors
@@ -6024,13 +6225,21 @@ async fn upgrade_reconciles_a_floated_up_transitive_instead_of_rolling_back() {
     // The residual gate would roll `a` back if `t` were still too fresh, so `a`'s row proves the
     // reconcile.
     assert_eq!(out.exit, Exit::Ok);
-    let upgraded = out.items.iter().find(|item| item.name == "a").expect("a");
+    let upgraded = out
+        .items
+        .iter()
+        .filter_map(UpgradeRow::change)
+        .find(|item| item.name == "a")
+        .expect("a");
     assert_eq!(upgraded.to, "v1.1.0");
     // `t` joined the lock during this run, so its reconcile from a version the user never had gets
     // no row (#189): it would read as `v1.0.2 → v1.0.1 downgraded`.
     assert_eq!(out.summary.applied, 1);
     assert!(
-        out.items.iter().all(|item| item.name != "t"),
+        out.items
+            .iter()
+            .filter_map(UpgradeRow::change)
+            .all(|item| item.name != "t"),
         "a package the run added has no version-move row: {:?}",
         out.items
     );
@@ -6100,6 +6309,7 @@ async fn a_build_backend_the_lock_drags_in_gets_no_floor_row_for_its_reconcile()
     let applied: Vec<(&str, &str, &str)> = out
         .items
         .iter()
+        .filter_map(UpgradeRow::change)
         .filter(|item| item.applied)
         .map(|item| (item.name.as_str(), item.from.as_str(), item.to.as_str()))
         .collect();
@@ -6178,10 +6388,25 @@ async fn upgrade_reconcile_discounts_a_hold_from_a_co_violating_requirer() {
         out.summary.applied, 2,
         "forward move plus the pre-existing violation"
     );
-    let upgraded = out.items.iter().find(|item| item.name == "a").expect("a");
+    let upgraded = out
+        .items
+        .iter()
+        .filter_map(UpgradeRow::change)
+        .find(|item| item.name == "a")
+        .expect("a");
     assert_eq!(upgraded.to, "v1.1.0");
-    assert!(out.items.iter().all(|item| item.name != "t"));
-    let unblocked = out.items.iter().find(|item| item.name == "u").expect("u");
+    assert!(
+        out.items
+            .iter()
+            .filter_map(UpgradeRow::change)
+            .all(|item| item.name != "t")
+    );
+    let unblocked = out
+        .items
+        .iter()
+        .filter_map(UpgradeRow::change)
+        .find(|item| item.name == "u")
+        .expect("u");
     assert_eq!(
         unblocked.to, "v1.0.1",
         "the discount plans the violation its co-violating requirer held"
@@ -6247,11 +6472,21 @@ async fn upgrade_attempts_reconcile_without_a_known_floor_prediction() {
     let out = workspace(fake, Baseline::default()).upgrade(&opts()).await;
 
     assert_eq!(out.exit, Exit::Ok);
-    let upgraded = out.items.iter().find(|item| item.name == "a").expect("a");
+    let upgraded = out
+        .items
+        .iter()
+        .filter_map(UpgradeRow::change)
+        .find(|item| item.name == "a")
+        .expect("a");
     assert_eq!(upgraded.to, "v1.1.0");
     // `t` joined the lock during this run, so its reconcile has no row (#189).
     assert_eq!(out.summary.applied, 1);
-    assert!(out.items.iter().all(|item| item.name != "t"));
+    assert!(
+        out.items
+            .iter()
+            .filter_map(UpgradeRow::change)
+            .all(|item| item.name != "t")
+    );
 }
 
 #[tokio::test]
@@ -6308,7 +6543,8 @@ async fn upgrade_checks_full_graph_even_when_package_filtered() {
 
     assert_eq!(out.summary.applied, 0);
     assert_eq!(out.summary.skipped, 1);
-    let skipped = out.items[0].skipped.as_ref().expect("skip recorded");
+    let changes = changes(&out.items);
+    let skipped = changes[0].skipped.as_ref().expect("skip recorded");
     assert_eq!(skipped.reason, SkipReason::TransitiveInCooldown);
     assert_eq!(skipped.offending.as_deref(), Some("t from proxy.example"));
 }
@@ -6390,6 +6626,7 @@ async fn upgrade_rejects_a_replacement_of_a_pre_existing_violating_version() {
     let a = out
         .items
         .iter()
+        .filter_map(UpgradeRow::change)
         .find(|item| item.name == "a")
         .expect("a row");
     assert!(!a.applied);
@@ -6447,7 +6684,7 @@ async fn upgrade_fails_closed_when_post_apply_validation_errors() {
     assert_eq!(out.exit, Exit::Environment);
     assert_eq!(out.summary.applied, 0);
     assert_eq!(out.summary.errors, 1);
-    assert!(out.items[0].error.is_some());
+    assert!(changes(&out.items)[0].error.is_some());
 }
 
 #[tokio::test]
@@ -6497,7 +6734,7 @@ async fn upgrade_fails_closed_when_post_apply_locked_release_errors() {
     assert_eq!(out.exit, Exit::Environment);
     assert_eq!(out.summary.applied, 0);
     assert_eq!(out.summary.errors, 1);
-    assert!(out.items[0].error.is_some());
+    assert!(changes(&out.items)[0].error.is_some());
 }
 
 #[tokio::test]
@@ -7428,9 +7665,10 @@ struct HeldCandidate {
 /// The held/blocked set a run reports: every typer-or-other candidate that came back skipped, with
 /// the blocker the resolve named. Shared by the real and dry-run assertions so the two are compared
 /// by the exact same extraction.
-fn held_set(items: &[cooldown::app::UpgradeItem]) -> Vec<HeldCandidate> {
+fn held_set(items: &[UpgradeRow]) -> Vec<HeldCandidate> {
     let mut held: Vec<HeldCandidate> = items
         .iter()
+        .filter_map(UpgradeRow::change)
         .filter_map(|item| {
             item.skipped.as_ref().map(|skipped| HeldCandidate {
                 package: item.name.clone(),
@@ -7465,6 +7703,7 @@ async fn dry_run_reports_the_truly_held_candidate_matching_the_real_run() {
     let typer = dry
         .items
         .iter()
+        .filter_map(UpgradeRow::change)
         .find(|item| item.name == "typer")
         .expect("typer row");
     assert!(
@@ -8029,6 +8268,7 @@ async fn advisory_shorten_mode_upgrades_the_fix_and_the_residual_gate_keeps_it()
     let item = out
         .items
         .iter()
+        .filter_map(UpgradeRow::change)
         .find(|item| item.name == "a")
         .expect("the planned fix");
     assert!(item.applied, "rolled back: {:?}", item.skipped);
@@ -8099,13 +8339,19 @@ async fn advisory_shortened_direct_and_transitive_trials_keep_native_exclusions(
                 .iter()
                 .all(|error| error.kind != DiagnosticKind::StaleLock)
         );
-        assert!(outcome.items.iter().any(|item| {
-            item.applied
-                && item
-                    .security
-                    .as_ref()
-                    .is_some_and(|security| security.applied)
-        }));
+        assert!(
+            outcome
+                .items
+                .iter()
+                .filter_map(UpgradeRow::change)
+                .any(|item| {
+                    item.applied
+                        && item
+                            .security
+                            .as_ref()
+                            .is_some_and(|security| security.applied)
+                })
+        );
         assert!(std::fs::read_to_string(root.join("pnpm-workspace.yaml"))?.contains("a@v1.1.0"));
         assert_eq!(
             std::fs::read_to_string(root.join("fake.lock"))?,
@@ -8146,11 +8392,17 @@ async fn rejected_advisory_trial_restores_native_workspace_bytes() -> eyre::Resu
         .await;
 
     assert_eq!(outcome.summary.applied, 0, "{:?}", outcome.items);
-    assert!(outcome.items.iter().any(|item| {
-        item.skipped
-            .as_ref()
-            .is_some_and(|skipped| skipped.reason == SkipReason::TransitiveInCooldown)
-    }));
+    assert!(
+        outcome
+            .items
+            .iter()
+            .filter_map(UpgradeRow::change)
+            .any(|item| {
+                item.skipped
+                    .as_ref()
+                    .is_some_and(|skipped| skipped.reason == SkipReason::TransitiveInCooldown)
+            })
+    );
     assert_eq!(
         std::fs::read(root.join("pnpm-workspace.yaml"))?,
         native_before.as_bytes()
@@ -8206,6 +8458,7 @@ async fn a_held_back_major_security_fix_keeps_its_provenance() {
     let held = out
         .items
         .iter()
+        .filter_map(UpgradeRow::change)
         .find(|item| {
             item.skipped
                 .as_ref()
@@ -8250,6 +8503,7 @@ async fn a_bound_held_security_fix_keeps_its_provenance() {
     let held = out
         .items
         .iter()
+        .filter_map(UpgradeRow::change)
         .find(|item| {
             item.skipped
                 .as_ref()
@@ -8285,6 +8539,7 @@ async fn a_pin_held_security_fix_keeps_its_provenance() {
     let held = out
         .items
         .iter()
+        .filter_map(UpgradeRow::change)
         .find(|item| {
             item.skipped
                 .as_ref()
@@ -8499,6 +8754,7 @@ async fn a_collateral_security_fix_keeps_its_provenance() {
     let collateral_row = out
         .items
         .iter()
+        .filter_map(UpgradeRow::change)
         .find(|item| item.name == "t" && item.applied)
         .expect("the collateral applied row");
     assert_eq!(collateral_row.to, "v2.0.0");
@@ -8569,6 +8825,7 @@ async fn a_collateral_rollback_off_a_fix_warns() {
     let collateral_row = out
         .items
         .iter()
+        .filter_map(UpgradeRow::change)
         .find(|item| item.name == "t" && item.applied)
         .expect("the collateral applied row");
     assert_eq!(collateral_row.to, "v1.0.1");
@@ -8608,6 +8865,7 @@ async fn a_rollback_off_a_fix_a_later_step_locks_again_does_not_warn() {
     let moved: Vec<&str> = out
         .items
         .iter()
+        .filter_map(UpgradeRow::change)
         .filter(|item| item.applied && item.edge.is_none())
         .map(|item| item.name.as_str())
         .collect();
@@ -8643,6 +8901,7 @@ async fn a_rollback_off_a_fix_another_copy_still_binds_does_not_warn() {
     assert!(
         out.items
             .iter()
+            .filter_map(UpgradeRow::change)
             .any(|item| item.name == "t" && item.applied && item.to == "v1.0.1"),
         "the batch rolled one copy back: {:?}",
         out.items
@@ -8997,6 +9256,7 @@ async fn a_planned_move_onto_a_range_only_reintroduction_warns() {
     let row = out
         .items
         .iter()
+        .filter_map(UpgradeRow::change)
         .find(|item| item.name == "a" && item.applied)
         .expect("the planned applied row");
     assert_eq!(row.to, "v1.9.0");
@@ -9062,6 +9322,7 @@ async fn a_planned_move_onto_a_reintroduced_advisory_warns() {
     let row = out
         .items
         .iter()
+        .filter_map(UpgradeRow::change)
         .find(|item| item.name == "a" && item.applied)
         .expect("the planned applied row");
     assert_eq!(row.to, "v1.1.0");
@@ -9138,6 +9399,7 @@ async fn fix_warns_when_a_rollback_re_enters_an_advisory() {
     let rolled_back = out
         .items
         .iter()
+        .filter_map(UpgradeRow::change)
         .find(|item| item.name == "a")
         .expect("the planned rollback");
     assert_eq!(rolled_back.to, "v1.0.0", "the verdict is unchanged");
@@ -9200,6 +9462,7 @@ async fn a_rejected_rollback_takes_its_advisory_warning_down_with_it() {
     let rejected = out
         .items
         .iter()
+        .filter_map(UpgradeRow::change)
         .find(|item| item.name == "a")
         .expect("the failed rollback row");
     assert!(
@@ -9338,6 +9601,7 @@ async fn a_terminated_real_run_is_not_reported_as_a_dry_run() {
     let item = out
         .items
         .iter()
+        .filter_map(UpgradeRow::change)
         .find(|item| item.name == "a")
         .expect("the fast-tracked adoption");
     assert!(item.applied, "the batch committed before the termination");
@@ -9483,6 +9747,7 @@ async fn advisory_snapshot_grows_to_cover_a_relock_introduced_fix() {
         flag_out
             .items
             .first()
+            .and_then(UpgradeRow::change)
             .and_then(|item| item.skipped.as_ref())
             .map(|skipped| skipped.reason),
         Some(SkipReason::TransitiveInCooldown)

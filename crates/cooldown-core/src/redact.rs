@@ -54,12 +54,15 @@ pub fn url_secrets(value: &str) -> String {
     redacted
 }
 
+/// The crates.io index as a Cargo lock spells its source.
+const CRATES_IO_SOURCE: &str = "registry+https://github.com/rust-lang/crates.io-index";
+
 /// Returns a compact, credential-free label for a package-manager source identity.
 #[must_use]
 pub fn source_label(source: &str) -> String {
     let source = url_secrets(source);
     let source = source.as_str();
-    if source == "registry+https://github.com/rust-lang/crates.io-index" {
+    if source == CRATES_IO_SOURCE {
         return "crates.io".to_string();
     }
     let Some((kind, address)) = source.split_once('+') else {
@@ -101,6 +104,49 @@ pub fn source_label(source: &str) -> String {
         kind.to_string()
     } else {
         format!("{kind}:{location}")
+    }
+}
+
+/// Returns the path-free label of a `kind+url` lock source, as Cargo spells one: `crates.io` for
+/// the crates.io index, and otherwise the [`host_label`] of its kind and URL.
+///
+/// A source without a plain word before its first `+` is labelled `source`.
+#[must_use]
+pub fn source_host_label(source: &str) -> String {
+    if source == CRATES_IO_SOURCE {
+        return "crates.io".to_string();
+    }
+    // The kind is whatever precedes the first `+`, which a malformed source could place inside
+    // its URL, so only a plain word is trusted to be one.
+    let Some((kind, address)) = source.split_once('+').filter(|(kind, _)| {
+        !kind.is_empty()
+            && kind
+                .chars()
+                .all(|character| character.is_ascii_alphanumeric() || character == '-')
+    }) else {
+        return "source".to_string();
+    };
+    host_label(kind, address)
+}
+
+/// Returns the path-free label of a source of `kind` at the URL `address`: its kind and host,
+/// such as `sparse:index.example.com` or `git:github.com`, or `git:local` for a `file:` URL.
+///
+/// It is read from the parsed URL's host and port alone, so nothing a source carries in its user
+/// information, path, query or fragment reaches it.
+/// An address that does not parse, or names no host, is labelled by its kind alone.
+#[must_use]
+pub fn host_label(kind: &str, address: &str) -> String {
+    let Ok(url) = url::Url::parse(address) else {
+        return kind.to_string();
+    };
+    if url.scheme() == "file" {
+        return format!("{kind}:local");
+    }
+    match (url.host_str(), url.port()) {
+        (Some(host), Some(port)) => format!("{kind}:{host}:{port}"),
+        (Some(host), None) => format!("{kind}:{host}"),
+        (None, _) => kind.to_string(),
     }
 }
 
@@ -310,7 +356,7 @@ fn embedded_scheme_start(url: &str) -> Option<usize> {
 
 #[cfg(test)]
 mod tests {
-    use super::{source_label, url_secrets};
+    use super::{CRATES_IO_SOURCE, source_host_label, source_label, url_secrets};
 
     #[test]
     fn redacts_credentials_queries_and_fragments_without_losing_git_provenance() {
@@ -474,5 +520,50 @@ mod tests {
             source_label("registry+https://user:token@host.example/@scope/index"),
             "registry:host.example"
         );
+    }
+
+    /// A host label keeps the kind and host of every source shape a Cargo lock records, and
+    /// nothing a credential could ride in: user information, a path segment, a query or a
+    /// fragment.
+    #[test]
+    fn host_labels_carry_no_path_or_credential() {
+        assert_eq!(source_host_label(CRATES_IO_SOURCE), "crates.io");
+
+        // Registries whose path holds a token
+        assert_eq!(
+            source_host_label("sparse+https://host.example/TOKEN/index/"),
+            "sparse:host.example"
+        );
+        assert_eq!(
+            source_host_label("registry+https://user:secret@host.example:8443/TOKEN/index"),
+            "registry:host.example:8443"
+        );
+        // A bracketed IPv6 host closes with `]`, which must not end the parse early.
+        assert_eq!(
+            source_host_label("sparse+https://[fd00::1]/TOKEN/index/"),
+            "sparse:[fd00::1]"
+        );
+
+        // Git remotes, local and remote
+        assert_eq!(
+            source_host_label("git+https://host.example/TOKEN/repo.git?branch=main#0123abcd"),
+            "git:host.example"
+        );
+        assert_eq!(
+            source_host_label("git+ssh://git@host.example/org/repo"),
+            "git:host.example"
+        );
+        assert_eq!(
+            source_host_label("git+file:///home/user/TOKEN/repo"),
+            "git:local"
+        );
+
+        // Shapes that do not parse fall back to the kind, or to no name at all.
+        assert_eq!(source_host_label("sparse+not a url TOKEN"), "sparse");
+        assert_eq!(
+            source_host_label("https://user:TO+KEN@host.example/"),
+            "source"
+        );
+        assert_eq!(source_host_label("proxy.example"), "source");
     }
 }

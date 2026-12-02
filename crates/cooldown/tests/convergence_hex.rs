@@ -156,7 +156,17 @@ fn shared_hex(fixture: &Fixture, version: &str) -> PathBuf {
         .expect("open the install lock");
     lock.lock().expect("take the install lock");
     let installed = runtime.join(version);
-    if !installed.exists() {
+    let archive_name = format!("hex-{version}");
+    let hex_module = installed
+        .join(&archive_name)
+        .join(&archive_name)
+        .join("ebin")
+        .join("Elixir.Hex.beam");
+    // The Rust CI cache can strip the archive's files while leaving its directories.
+    if !hex_module.is_file() {
+        if installed.exists() {
+            std::fs::remove_dir_all(&installed).expect("remove the incomplete Hex install");
+        }
         let staging = tempfile::Builder::new()
             .prefix(".staging-")
             .tempdir_in(&runtime)

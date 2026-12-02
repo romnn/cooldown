@@ -481,17 +481,11 @@ diagnostic_kinds! {
     ExcludedMoved = "excluded_moved",
     /// A change of a lock the run leaves that no applied row reports.
     ///
-    /// The lock's two images changed in a way its comparison could not pair for lack of
-    /// evidence, such as a dependent whose every record changed with its requirement, so no
-    /// requirement proves which version replaced which.
-    ///
-    /// It also reports a move whose exact package and versions are those of a planned change
-    /// the run held, such as a copy that advanced for only some of its dependents: a row with
-    /// that source and target would read as the held change landing.
-    ///
     /// For a lock whose moves the tool cannot pair yet, it says that the lock's collateral moves
     /// are unavailable and that only the planned changes of a batch that spans the whole run are
     /// reported.
+    /// A lock the tool pairs reports every change as a move or as a release it gained or lost
+    /// instead.
     UnpairedMove = "unpaired_move",
     /// The advisory feed could not be reached or its response could not be parsed.
     ///
