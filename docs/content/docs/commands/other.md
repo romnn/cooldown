@@ -129,7 +129,7 @@ Write the resolved policy **down into native configs** — for example uv's `exc
 cooldown sync
 ```
 
-The same behavior is available as a global `--sync` flag, which syncs before `outdated`, `upgrade`, `fix` and `check` run (a no-op under `--dry-run`). See [Supported ecosystems]({{< ref "../tools/_index.md" >}}) for which tools have a native cooldown that `sync` can write to.
+The same behavior is available as a global `--sync` flag, which syncs before `outdated`, `upgrade`, `fix` and `check` run (a no-op under `--dry-run`). See [Registries and native cooldowns]({{< ref "../tools/_index.md#registries-and-native-cooldowns" >}}) for which tools have a native cooldown that `sync` can write to.
 
 The default window `sync` writes is the one a package no rule names gets: the bare `min-age`, or a package rule that matches every name, such as `[package."*"]`, when it sets one. When that window is an exemption (`latest`, `min-age = "0d"` or `allow` on such a package rule), `sync` writes the bare `min-age` instead, since the native window still applies to every package whose native exemption is withheld.
 
@@ -377,7 +377,7 @@ Cargo has one age per registry and nothing more, so `sync` cannot write everythi
 `cooldown` enforces the window itself and never lets Cargo apply its age inside `cooldown`'s own runs:
 a cutoff Cargo applied mid-upgrade could refuse a version that cooldown still needs on the way to
 its target.
-See [Cargo's own publish age]({{< ref "../tools/_index.md" >}}#cargos-own-publish-age) for how
+See [Cargo's own publish age]({{< ref "../tools/cargo.md#cargos-own-publish-age" >}}) for how
 `cooldown` reads it.
 
 ## `recover`

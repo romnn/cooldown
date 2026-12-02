@@ -96,7 +96,7 @@ root `package.json` alone:
 
 On Yarn Berry (v2+), `upgrade` and `fix` land each target exactly under Yarn 4: every candidate
 resolves in a throwaway copy of the project, and only `yarn.lock` is written back, once Yarn proves
-it current there. See [Yarn Berry]({{< ref "../tools/_index.md" >}}) for the age gate a landing
+it current there. See [Landing on Berry]({{< ref "../tools/yarn.md#landing-on-berry" >}}) for the age gate a landing
 runs under and the declarations it holds. A Classic lock is never handed
 to a Berry Yarn either, since that Yarn's first install would migrate the lock: when the root
 `packageManager` declares Yarn 2 or later, or `yarn --version` in the project reports it, through
