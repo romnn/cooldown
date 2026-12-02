@@ -12,6 +12,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "app"
+version = "0.1.0"
+dependencies = [
+ "bytes",
+ "clap",
+ "hex",
+ "itertools",
+ "lettre",
+ "log",
+ "once_cell",
+ "regex",
+ "serde",
+ "tokio",
+]
+
+[[package]]
 name = "autocfg"
 version = "1.5.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -55,22 +71,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "033f6b7a4acb1f358c742aaca805c939ee73b4c6209ae4318ec7aca81c42e646"
 dependencies = [
  "os_str_bytes",
-]
-
-[[package]]
-name = "cooldown-example-cargo"
-version = "0.1.0"
-dependencies = [
- "bytes",
- "clap",
- "hex",
- "itertools",
- "lettre",
- "log",
- "once_cell",
- "regex",
- "serde",
- "tokio",
 ]
 
 [[package]]

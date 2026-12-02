@@ -1,13 +1,24 @@
 ---
 title: Run traces
-description: Inspect dependency decisions and resolver timings from their original evidence.
+weight: 6
+description: "Inspect dependency decisions and resolver timings from their original evidence."
 ---
 
-Cooldown records a diagnostic trace for `upgrade`, `fix`, and `outdated` by default. The trace includes the
-invocation, host, evaluation clock, effective policy, native tool versions, input files and native
-graph documents, registry responses, candidate decisions, native commands and output, resolver
-trials and rollbacks, final project observations, and command results. Console verbosity does not
-affect recording.
+# Run traces
+
+`cooldown` records a diagnostic trace for `upgrade`, `fix`, and `outdated` by default. Console
+verbosity does not affect recording. The trace includes:
+
+- the invocation and host
+- the evaluation clock and effective policy
+- native tool versions
+- input files and native graph documents
+- registry responses
+- candidate decisions
+- native commands and output
+- resolver trials and rollbacks
+- final project observations
+- command results
 
 Traces are compressed with zstd, and by default they leave out repetition that does not help
 debugging (see [Compact and full traces](#compact-and-full-traces)), so a typical run stays well
@@ -38,18 +49,30 @@ Without an override, an absolute `XDG_CONFIG_HOME` takes precedence. Otherwise t
 | macOS | `~/Library/Application Support/cooldown/traces/` |
 | Windows | `%APPDATA%\cooldown\traces\` |
 
-Names contain the actual UTC start time, repository directory name, and an atomically allocated
-random suffix: `upgrade-<time>-<repository>-<suffix>.jsonl.zst` (or `fix-` / `outdated-`). Concurrent commands use separate files.
+Names take the form `upgrade-<time>-<directory>-<suffix>.jsonl.zst` (or `fix-` / `outdated-`):
+
+- **`<time>`:** the actual UTC start time.
+- **`<directory>`:** the name of the selected directory (the working directory, or the one `-C`
+  names), cut to 64 characters, with every character other than ASCII letters, digits, `-` and
+  `_` turned into `_`.
+- **`<suffix>`:** an atomically allocated random suffix. Concurrent commands use separate files.
+
 Nothing uploads automatically. Inspect a trace before sharing it: native configuration, registry
 URLs, environment settings, local paths, and command output can contain credentials or private data.
-An evidence snapshot lists the environment variables an adapter reads as native configuration,
-such as `UV_INDEX_URL` or any `YARN_*` variable, by name and a `summary` of the value's length and
-SHA-256 (`null` when unset), never by value, since a value can hold a registry token or a password.
-The `invocation` event records every `COOLDOWN_*` variable the same way, as `settings`. A
-registry request records its URL and cache key without user information, so a `GOPROXY` of
-`https://user:token@proxy.corp/` is recorded as `https://proxy.corp/`, as is the URL each HTTP
-cache entry records. The output of the configuration queries of Yarn, npm, pnpm and pip, which
-print registry URLs and tokens, is recorded by length and digest.
+
+Four kinds of evidence are recorded without the secrets they can carry:
+
+- **Adapter environment variables:** an evidence snapshot lists the environment variables an
+  adapter reads as native configuration, such as `UV_INDEX_URL` or any `YARN_*` variable, by name
+  and a `summary` of the value's length and SHA-256 (`null` when unset), never by value, since a
+  value can hold a registry token or a password.
+- **`COOLDOWN_*` variables:** the `invocation` event records every one the same way, as
+  `settings`.
+- **Registry URLs:** a registry request records its URL and cache key without user information,
+  so a `GOPROXY` of `https://user:token@proxy.corp/` is recorded as `https://proxy.corp/`, as is
+  the URL each HTTP cache entry records.
+- **Configuration queries:** the output of the configuration queries of Yarn, npm, pnpm and pip,
+  which print registry URLs and tokens, is recorded by length and digest.
 
 ## Reading a trace
 
@@ -57,26 +80,40 @@ A trace is a zstd-compressed stream of JSON Lines. Decompress it with the `zstd`
 which needs no extra options:
 
 ```sh
-zstd -dc upgrade-<time>-<repository>-<suffix>.jsonl.zst | jq -c 'select(.event.kind == "evaluation")'
+zstd -dc upgrade-<time>-<directory>-<suffix>.jsonl.zst | jq -c 'select(.event.kind == "evaluation")'
 ```
 
-Traces written by cooldown versions before compression are plain `.jsonl` files and read as they
+Traces written by `cooldown` versions before compression are plain `.jsonl` files and read as they
 are.
 
-Each line is an independent JSON record with `producer: "cooldown"`, `schemaVersion`, `runId`, `sequence`, actual UTC
-`timestamp`, monotonic `elapsedUs`, `event`, and its enclosing `spans`. The event types are tagged
-by `kind` and defined in `cooldown-core/src/trace.rs`. Diagnostic log fields supplement these
-events. Operation records and span references carry stable IDs and parent IDs; command start/end
-pairs also have their own operation ID and duration.
+Each line is an independent JSON record with these fields:
 
-The first event is `run_started`; its record contains the actual UTC start `timestamp`, command,
-original working directory, cooldown version, and whether the trace is `compact` or `full`
-(`detail`). The following `invocation` event contains the
-arguments, environment overrides, cooldown's own settings and selected directory, keeping the header small even for large
-invocations. Read dates and identity from
-these fields rather than parsing filenames, whose format is only a browsing convenience. A completed recording ends with `run_finished`, including the exit
-code, interruption status, and any dispatch error. A missing terminal record means the recording is
-incomplete.
+- `producer: "cooldown"`
+- `schemaVersion`
+- `runId`
+- `sequence`
+- `timestamp`, the actual UTC time
+- `elapsedUs`, monotonic
+- `event`
+- `spans`, the event's enclosing spans
+
+The event types are tagged by `kind` and defined in `crates/cooldown-core/src/trace.rs`.
+Diagnostic log fields supplement these events. Operation records and span references carry stable
+IDs and parent IDs; command start/end pairs also have their own operation ID and duration.
+
+Three events describe the run itself:
+
+- **`run_started`:** the first event. Its record contains the actual UTC start `timestamp`, the
+  command, the original working directory, the `cooldown` version, and whether the trace is
+  `compact` or `full` (`detail`).
+- **`invocation`:** the following event. It contains the arguments, environment overrides,
+  `cooldown`'s own settings and selected directory, keeping the header small even for large
+  invocations.
+- **`run_finished`:** ends a completed recording, including the exit code, interruption status,
+  and any dispatch error. A missing terminal record means the recording is incomplete.
+
+Read dates and identity from these fields rather than parsing filenames, whose format is only a
+browsing convenience.
 
 Compression runs on a background thread, so it does not hold up the run. While the compressor keeps
 up, the trace reaches the file within about a second, rather than at the end of the command. After an abrupt termination the
@@ -89,7 +126,12 @@ the frozen clock used for release-age decisions, which can differ because of a c
 Operation and command durations measure elapsed time, including waiting for tools, locks, or I/O.
 
 Snapshots declare exact adapter-owned inputs and native graph sources. Each file or process stream
-has `artifact_started`, bounded `artifact_chunk` records with byte offsets, and `artifact_finished`.
+has three kinds of record:
+
+- `artifact_started`
+- bounded `artifact_chunk` records with byte offsets
+- `artifact_finished`
+
 Chunks use UTF-8 text where lossless and byte arrays otherwise. Concatenate decoded chunks by
 artifact ID and offset to recover the original bytes. Only a `complete` file artifact establishes
 available graph evidence; `missing`, `failed`, and `changed` outcomes never do.
@@ -102,7 +144,7 @@ introduced these references; version 1 traces repeat every chunk.
 
 Native lock documents retain distinct copies, sources, workspace packages, and dependency bindings.
 Formats containing only pins explicitly declare inventory coverage. Missing locks, unreadable
-inputs, and additional inputs that an adapter cannot establish are recorded as limitations. Cooldown
+inputs, and additional inputs that an adapter cannot establish are recorded as limitations. `cooldown`
 does not run an extra dependency resolve to fill those gaps. Dynamic build scripts and arbitrary
 native plugins can read additional files, so a trace is diagnostic evidence, not a guaranteed
 hermetic replay bundle.
@@ -115,13 +157,13 @@ mutation inputs also preserve evidence read while resolving staged projects.
 ## Compact and full traces
 
 A long run judges the same packages many times, so most of a complete record is repetition. By
-default, cooldown records a compact trace (schema version 5) with the same decisions and evidence:
+default, `cooldown` records a compact trace with the same decisions and evidence:
 
 - Each distinct release list is recorded once as a `release_set` event, with its `sha256` and
   `releases`. An `evaluation` names its list in `releaseSet` instead of carrying `releases`.
 - Each distinct member list is recorded once as a `member_set` event, with its `sha256` and
   `members`. An `evaluation`'s `dependency` names its list in `memberSet` instead of carrying
-  `members`; schema version 4 traces carry `members` inline.
+  `members`; traces before schema version 5 carry `members` inline.
 - An identical `policy_resolved` event, the same query resolved to the same result at the same
   evaluation time, is recorded once, with the timestamp and spans of its first occurrence.
 - Every `evaluation` lists the releases its candidate filters rejected, with the reason, in
@@ -130,31 +172,51 @@ default, cooldown records a compact trace (schema version 5) with the same decis
   interrupted, times out, or fails, so identical output, such as repeated `cargo metadata` graphs,
   is a `duplicate_of` reference. Output of a command that is still running at an abrupt termination
   is not in a compact trace.
-- An npm package document that cooldown decoded is an `artifact_summary` with its `http` `source`,
+- An npm package document that `cooldown` decoded is an `artifact_summary` with its `http` `source`,
   length (`bytes`) and `sha256`, not its body; its releases are in the `release_set`. A 404, error
   or malformed body is recorded in full. Use `--full-trace` to see the document itself, such as the
-  literal `latest` tag or publish times before cooldown's monotonic guard.
+  literal `latest` tag or publish times before `cooldown`'s monotonic guard.
 
-`--full-trace` records the trace as it happens: release and member lists inline in every
-`evaluation`, every `policy_resolved` event, one `release_filtered` event per rejected release with
-the full dependency, and native output chunks as they arrive. Use it to reproduce a problem whose cause the compact trace does not show; it is
-larger and takes more time to compress.
+`--full-trace` records the trace as it happens:
+
+- release and member lists inline in every `evaluation`
+- every `policy_resolved` event
+- one `release_filtered` event per rejected release, with the full dependency
+- native output chunks as they arrive
+
+Use it to reproduce a problem whose cause the compact trace does not show; it is larger and takes
+more time to compress.
 
 ## Pruning
 
 Run `cooldown prune` to remove inactive traces and disposable cache artifacts older than 30 days.
-Use `--older-than 7d` to change the threshold, `--dry-run` to inspect the selection, and `--json` for a
-structured summary.
+Three flags adjust it:
+
+- **`--older-than 7d`:** changes the threshold.
+- **`--dry-run`:** inspects the selection.
+- **`--json`:** prints a structured summary.
 
 Pruning uses the last modification time for age and validates trace ownership from JSON headers,
-without parsing dates or command names from filenames. Compressed traces and the uncompressed
-`.jsonl` traces of earlier versions are both pruned. It covers owned HTTP cache entries and abandoned Yarn verification copies in cooldown's cache.
-It skips active trace files, skips caches held by a running registry-backed adapter, and leaves
-unrelated files alone. The monotonic `publish-times.json` trust store is always retained: deleting
-that evidence could make a backdated registry publication appear safe. Cargo's resolver-rejection
-memo is in memory and has no persisted files to prune.
+without parsing dates or command names from filenames. It covers:
 
-The [architecture decision](https://github.com/romnn/cooldown/blob/main/adr/0001-default-run-traces.md)
-explains ownership, graph fidelity, and incremental recording, and
-[its amendment](https://github.com/romnn/cooldown/blob/main/adr/0002-compressed-compact-traces.md)
-compression and compact traces.
+- compressed traces
+- the uncompressed `.jsonl` traces of earlier versions
+- owned HTTP cache entries in `cooldown`'s cache
+- abandoned Yarn verification copies in `cooldown`'s cache
+
+It leaves these alone:
+
+- active trace files
+- caches held by a running registry-backed adapter
+- unrelated files
+- the monotonic `publish-times.json` trust store, which is always retained, because deleting that
+  evidence could make a backdated registry publication appear safe
+
+Cargo's resolver-rejection memo is in memory and has no persisted files to prune.
+
+Two architecture decision records explain the design:
+
+- **[The original decision](https://github.com/romnn/cooldown/blob/main/adr/0001-default-run-traces.md):**
+  ownership, graph fidelity, and incremental recording.
+- **[Its amendment](https://github.com/romnn/cooldown/blob/main/adr/0002-compressed-compact-traces.md):**
+  compression and compact traces.

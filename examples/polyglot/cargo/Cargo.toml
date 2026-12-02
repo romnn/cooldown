@@ -3,7 +3,7 @@
 # versions in Cargo.lock so a newer one has matured (adoptable); the rest are deliberately arranged
 # to land on the other statuses. `[workspace]` keeps it out of the parent cooldown workspace.
 [package]
-name = "cooldown-example-cargo"
+name = "app"
 version = "0.1.0"
 edition = "2021"
 publish = false

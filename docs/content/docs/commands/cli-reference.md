@@ -1,13 +1,31 @@
 ---
 title: CLI reference
+description: "Every global flag and environment variable, grouped by what it controls, and the exit codes."
 weight: 6
 ---
 
 # CLI reference
 
-The commands are documented on their own pages ([`outdated`]({{< relref "outdated.md" >}}), [`upgrade`]({{< relref "upgrade.md" >}}), [`fix`]({{< relref "fix.md" >}}), [`check`]({{< relref "check.md" >}}), [others]({{< relref "other.md" >}})). This page lists the **global flags** they share and the **exit-code** contract. `cooldown --help` prints the authoritative, version-specific list.
+The commands are documented on their own pages:
+
+- [`outdated`]({{< ref "outdated.md" >}})
+- [`upgrade`]({{< ref "upgrade.md" >}})
+- [`fix`]({{< ref "fix.md" >}})
+- [`check`]({{< ref "check.md" >}})
+- [the smaller commands]({{< ref "other.md" >}})
+
+This page lists the **global flags** they share and the **exit-code** contract. `cooldown --help` prints the authoritative, version-specific list.
 
 Global flags may appear before or after the subcommand: `cooldown --dry-run upgrade` and `cooldown upgrade --dry-run` are equivalent.
+
+[`recover`]({{< ref "other.md#recover" >}}) is the exception. It takes only these and rejects every other global flag with exit code `2`:
+
+- `--tool` and `--cargo`
+- `--no-gitignore`
+- `-C, --dir`
+- `--json` and `--color`
+- `--log-level` and `--no-progress`
+- `--no-trace`, `--trace-dir` and `--full-trace`
 
 ## Policy and window
 
@@ -21,11 +39,11 @@ Global flags may appear before or after the subcommand: `cooldown --dry-run upgr
 | `--freeze <DATE>` | An absolute cutoff instead of a rolling window — publication-time eligibility is fixed; live registry state (unpublish/yank, npm dist-tags) still applies. |
 | `--allow <GLOB>` | Exempt matching packages from the cooldown (repeatable, audited). |
 
-`--min-age`, `--latest`, and `--freeze` are mutually exclusive. Every escape hatch shows up in [`explain`]({{< relref "other.md" >}}).
+`--min-age`, `--latest`, and `--freeze` are mutually exclusive. Every escape hatch shows up in [`explain`]({{< ref "other.md" >}}).
 
 ## Advisories
 
-The [advisory feed]({{< relref "../configuration/advisories.md" >}}) flags (usually set once in `cooldown.toml` instead):
+The [advisory feed]({{< ref "../configuration/advisories.md" >}}) flags (usually set once in `cooldown.toml` instead):
 
 | Flag | Effect |
 |---|---|
@@ -49,14 +67,14 @@ The [advisory feed]({{< relref "../configuration/advisories.md" >}}) flags (usua
 | `--include-hidden <GLOB>` | Dot-directories scanned after all, `.gitignore`-style (repeatable; `.git` never is). |
 | `--no-gitignore` | Don't honor `.gitignore` during project detection. |
 
-See [Exclusions]({{< relref "../configuration/excludes.md" >}}) for the folder, package, and hidden-directory glob semantics.
+See [Exclusions]({{< ref "../configuration/excludes.md" >}}) for the folder, package, and hidden-directory glob semantics.
 
 ## Execution and network
 
 | Flag | Effect |
 |---|---|
-| `--sync` | Sync the policy into native config before running (no-op under `--dry-run`). |
-| `-n, --dry-run` | Resolve and print the plan; never mutate. |
+| `--sync` | Sync the policy into native config before `outdated`, `upgrade`, `fix` and `check` (no-op under `--dry-run`). |
+| `-n, --dry-run` | Resolve and print the plan; never mutate. `upgrade` and `fix` reject it together with `--offline`, because the preview runs the real resolver. |
 | `--offline` | Cache only; a cache miss becomes `unknown-age`, never a false "ok". |
 | `--fresh` | Ignore the HTTP cache and Cargo memos; always hit the registry (alias `--no-cache`; use in CI gates). |
 | `--no-memo` | Disable Cargo's reuse of rejections and command outcomes for this run while retaining HTTP caching. |
@@ -71,9 +89,9 @@ See [Exclusions]({{< relref "../configuration/excludes.md" >}}) for the folder, 
 | `--config <PATH>` | Load one extra, highest-precedence file layer (still below env / flags). |
 | `--no-native` | Ignore the native config layer (reproducibility / debugging). |
 | `--no-global` | Ignore the global config layer. |
-| `-C, --dir <PATH>` | Run as if from `<path>`. Below the repo root this scopes the run to the workspace member containing it, or the members below it, plus every dependency the tool attributes to no member (so `fix`/`upgrade` under `-C <member>` can move a transitive only a sibling needs), and outranks an `exclude-folders` entry naming it; a directory `.gitignore` hides is an error unless `--no-gitignore` is passed (see [Exclusions]({{< relref "../configuration/excludes.md" >}})). |
+| `-C, --dir <PATH>` | Run as if from `<path>`. Below the repo root this scopes the run to the workspace member containing it, or the members below it, plus every dependency the tool attributes to no member (so `fix`/`upgrade` under `-C <member>` can move a transitive only a sibling needs), and outranks an `exclude-folders` entry naming it; a directory `.gitignore` hides is an error unless `--no-gitignore` is passed (see [Exclusions]({{< ref "../configuration/excludes.md" >}})). |
 
-See [Precedence]({{< relref "../configuration/precedence.md" >}}) for how the layers combine.
+See [Precedence]({{< ref "../configuration/precedence.md" >}}) for how the layers combine.
 
 ## Output and presentation
 
@@ -87,7 +105,7 @@ See [Precedence]({{< relref "../configuration/precedence.md" >}}) for how the la
 | `--paths` | Show the **Used by** column as workspace paths instead of package names. |
 | `--show-projects` | Add a **Project** column attributing each row to its project. |
 | `--no-suggestions` | Suppress actionable tips (the reports and their counts are unaffected). |
-| `--no-trace` | Do not record the diagnostic [run trace]({{< relref "../traces.md" >}}) of `upgrade`, `fix`, and `outdated`. |
+| `--no-trace` | Do not record the diagnostic [run trace]({{< ref "../traces.md" >}}) of `upgrade`, `fix`, and `outdated`. |
 | `--trace-dir <PATH>` | Store run traces in this directory instead of the user configuration directory. |
 | `--full-trace` | Record the run trace in full instead of the compact default. |
 
@@ -97,6 +115,13 @@ Several flags mirror an environment variable, so CI can set policy once:
 
 | Variable | Equivalent |
 |---|---|
+| `COOLDOWN_MIN_AGE` | `--min-age` |
+| `COOLDOWN_MIN_AGE_MAJOR` | `--min-age-major` |
+| `COOLDOWN_MIN_AGE_MINOR` | `--min-age-minor` |
+| `COOLDOWN_MIN_AGE_PATCH` | `--min-age-patch` |
+| `COOLDOWN_LATEST` | `--latest` (set to `1`, `true`, `yes` or `on`) |
+| `COOLDOWN_FREEZE` | `--freeze` |
+| `COOLDOWN_ALLOW` | `--allow` (comma-separated globs) |
 | `COOLDOWN_TOOL` | `--tool` |
 | `COOLDOWN_CONFIG` | `--config` |
 | `COOLDOWN_DRY_RUN` | `--dry-run` |
@@ -113,8 +138,14 @@ Several flags mirror an environment variable, so CI can set policy once:
 | `COOLDOWN_TRACE_DIR` | `--trace-dir` |
 | `COOLDOWN_FULL_TRACE` | `--full-trace` |
 | `RUST_LOG` | overrides `--log-level` |
+| `NO_COLOR` | a non-empty value turns off color under `--color auto` |
 
-A `COOLDOWN_*` environment layer also feeds config values; it sits above the file cascade and below CLI flags in [precedence]({{< relref "../configuration/precedence.md" >}}).
+Two variables have no flag:
+
+- `COOLDOWN_LOCK_WAIT`: how long to wait for a project lock another `cooldown` run holds, as a duration such as `30s` (default `10m`). `0` or `none` fails at once; a value that does not parse keeps the default.
+- `COOLDOWN_<BIN>`: runs a different program in place of a package manager, see [Which binary runs]({{< ref "../tools/_index.md#which-binary-runs" >}}).
+
+A `COOLDOWN_*` environment layer also feeds config values; it sits above the file cascade and below CLI flags in [precedence]({{< ref "../configuration/precedence.md" >}}).
 
 ## Exit codes
 
@@ -124,7 +155,8 @@ A `COOLDOWN_*` environment layer also feeds config values; it sits above the fil
 |---|---|
 | `0` | Clean / nothing to do. |
 | `1` | Policy violation (`check`), or an incomplete mutation under `upgrade` / `fix --strict`. |
-| `2` | Usage / config error (bad duration, unknown `--tool`, mutually-exclusive flags, …). |
+| `2` | Usage / config error (bad duration, unknown `--tool`, mutually-exclusive flags, …), a tripped `check --fail-on-stricter-native` or `strict-native`, or `init` refusing to overwrite an existing `cooldown.toml`. |
 | `3` | No tool detected. |
 | `4` | Stale/absent lock, registry unreachable, a tool failed, or unknown-age under a flag. |
+| `N` | `outdated --exit-code[=N]` found adoptable updates. |
 | `130` | Interrupted by a signal (`SIGINT`, `SIGTERM`, `SIGHUP`). The first signal stops the package manager and rolls back the trial in progress; a second quits at once, without finishing the rollback. |
