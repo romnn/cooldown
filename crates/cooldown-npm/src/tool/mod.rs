@@ -12228,6 +12228,12 @@ mod whole_graph_tests {
                     esac
                 fi
                 cp() {{ command cp "$fixture_root/$1" "$2"; }}
+                cache=
+                for arg do
+                    case "$arg" in
+                      --config.cache-dir=*) cache=${{arg#--config.cache-dir=}} ;;
+                    esac
+                done
                 case "$*" in
                   *"config get minimumReleaseAgeExclude"*)
                     {exclusion_answer} ;;
@@ -13379,7 +13385,8 @@ mod whole_graph_tests {
 
     /// The answer of a scripted pnpm whose frozen verification passes and records itself under
     /// the cache it was given, as pnpm does.
-    const RECORDS_AND_PASSES: &str = r#"cache="${*##*--config.cache-dir=}"; cache="${cache%% *}"; echo '{}' > "$cache/lockfile-verified.jsonl"; exit 0"#;
+    const RECORDS_AND_PASSES: &str =
+        r#"test -n "$cache" || exit 1; echo '{}' > "$cache/lockfile-verified.jsonl"; exit $?"#;
 
     /// A verification that passes without recording itself under the cache cooldown gave it ran
     /// under another cache, as a pnpmfile can arrange, so its verdict is an error from a pnpm that
@@ -14136,9 +14143,9 @@ mod whole_graph_tests {
             &root,
             indoc! {r#"
                   *"--frozen-lockfile"*)
-                    cache="${*##*--config.cache-dir=}"; cache="${cache%% *}"
+                    test -n "$cache" || exit 1
                     if [ -e "$cache/lockfile-verified.jsonl" ]; then echo "record found" >&2; exit 1; fi
-                    echo '{}' > "$cache/lockfile-verified.jsonl"; exit 0 ;;
+                    echo '{}' > "$cache/lockfile-verified.jsonl"; exit $? ;;
             "#},
             &[],
         )?;
