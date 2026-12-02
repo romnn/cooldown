@@ -14,6 +14,9 @@
 - **`upgrade` and `fix` report a Cargo edge that a run rebinds onto a Git dependency, which they
   missed when the lock's dependency entry omits the Git commit, as Cargo writes it.**
 - **In-place Cargo `upgrade` and `fix` report proven moves from every member inside the project.**
+- **Breaking:** pnpm's age verification and joint updates publish only a successful lock from
+  a private copy. Copies with pnpmfile hooks require pnpm 11.28.1 or later on 11.x, or 12.8 or
+  later on 12.x.
 - **Cargo's corrective edge policies flag binding changes whose entries match no single block.**
   These changes fail `--strict` under `preserve` and `canonicalize`.
 - **`upgrade` and `fix` report a uv lock's moves, collateral ones included, where the lock proves

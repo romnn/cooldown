@@ -264,7 +264,16 @@ impl NodeCmd {
         lockfile: &str,
         is_stale: fn(&str) -> bool,
     ) -> Result<LockVerifyReport> {
-        let out = self.output(dir, args).await?;
+        self.lock_status(dir, &self.output(dir, args).await?, lockfile, is_stale)
+    }
+
+    pub(crate) fn lock_status(
+        &self,
+        dir: &Utf8Path,
+        out: &std::process::Output,
+        lockfile: &str,
+        is_stale: fn(&str) -> bool,
+    ) -> Result<LockVerifyReport> {
         if out.status.success() {
             return Ok(LockVerifyReport {
                 status: LockStatus::Current,
@@ -272,7 +281,7 @@ impl NodeCmd {
             });
         }
         let termination = ToolTermination::from_exit_status(out.status);
-        let detail = failure_detail(&out);
+        let detail = failure_detail(out);
         // Only the termination is checked, not the detail's broken-environment phrases: a stale
         // refusal quotes the manifest's dependency names, which can spell one of them.
         if termination.is_abnormal() || !is_stale(&detail) {
