@@ -111,6 +111,9 @@ describes them.
 `yarn install --frozen-lockfile` is no such check. It accepts a lock that still records a
 dependency the manifests dropped, or a workspace member's old range.
 
+Both Yarn checks ask Yarn about omitted workspace manifests before running an install. If those
+manifests change what Yarn reads, `check` reports `lock_unknown` and landings hold their candidates.
+
 ### Checking a Berry lock
 
 `check` asks Yarn itself whether a Berry lock is current, with Yarn 2.4 through 4: the `yarn` that

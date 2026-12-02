@@ -70,7 +70,7 @@ impl World {
 
     fn ready(&self, root: &Utf8Path) -> eyre::Result<Plan> {
         match self.planned(root)? {
-            Planned::Ready(plan) => Ok(plan),
+            Planned::Ready(plan) => Ok(*plan),
             Planned::Declined(reason) => Err(eyre::eyre!("declined: {reason}")),
         }
     }
@@ -289,7 +289,7 @@ fn ancestor_rc_files_are_shared_or_mirrored_outside_the_home_directory() -> eyre
     assert!(plan.in_place.contains_key(&world.top.join(".yarnrc.yml")));
     // A preview copy holds the shared one too, so it reads the same rc files above the project.
     assert!(
-        plan.copied_sources()
+        plan.copied_sources()?
             .contains(&world.top.join(".yarnrc.yml"))
     );
     Ok(())
@@ -451,12 +451,202 @@ fn a_workspace_pattern_that_may_leave_the_project_declines() -> eyre::Result<()>
             "packages/a/package.json",
             r#"{"name":"pkg-a","private":true,"workspaces":["sub/../../../x"]}"#,
         ),
+        (
+            "package.json",
+            r#"{"name":"root","private":true,"workspaces":[".{.,packages}/external/*"]}"#,
+        ),
     ] {
         let world = new_world()?;
         let root = world.project("project")?;
         write(&root.join(path), manifest)?;
         assert_mentions(&world.declined(&root)?, "declares the workspace pattern");
     }
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn a_workspace_exclusion_leaves_an_unreachable_directory_link_outside_the_probe() -> eyre::Result<()>
+{
+    let world = new_world()?;
+    let root = world.project("project")?;
+    let sibling = world.top.join("linked-project");
+    write(
+        &root.join("package.json"),
+        r#"{"name":"root","private":true,"workspaces":["packages/*","!**/node_modules/**"]}"#,
+    )?;
+    write(
+        &sibling.join("package.json"),
+        r#"{"name":"linked","version":"1.0.0"}"#,
+    )?;
+    std::fs::create_dir_all(root.join("node_modules"))?;
+    std::os::unix::fs::symlink(&sibling, root.join("node_modules/linked"))?;
+
+    let plan = world.ready(&root)?;
+
+    assert!(plan.workspace_probe.is_empty());
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn the_probe_includes_manifests_reached_through_a_directory_link() -> eyre::Result<()> {
+    let world = new_world()?;
+    let root = world.project("project")?;
+    write(
+        &root.join("package.json"),
+        r#"{"name":"root","private":true,"workspaces":["packages/.yarn/linked/*"]}"#,
+    )?;
+    write(
+        &root.join(".yarn/real/member/package.json"),
+        r#"{"name":"linked","version":"1.0.0"}"#,
+    )?;
+    std::fs::create_dir_all(root.join("packages/.yarn"))?;
+    std::os::unix::fs::symlink("../../.yarn/real", root.join("packages/.yarn/linked"))?;
+
+    let plan = world.ready(&root)?;
+    assert!(plan.copied_sources().is_err());
+    let Materialized::Ready(copy) = plan.materialize()? else {
+        return Err(eyre::eyre!("expected a resolver copy"));
+    };
+    copy.workspace_probe.add_to(&copy.copy_root)?;
+    assert!(
+        copy.copy_root
+            .join("packages/.yarn/linked/member/package.json")
+            .is_file()
+    );
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn a_workspace_link_to_an_asset_directory_keeps_its_target() -> eyre::Result<()> {
+    let world = new_world()?;
+    let root = world.project("project")?;
+    write(
+        &root.join("assets/images/content.txt"),
+        "an unrelated asset",
+    )?;
+    std::fs::create_dir_all(root.join("packages/a/public"))?;
+    std::os::unix::fs::symlink("../../../assets", root.join("packages/a/public/assets"))?;
+
+    let Materialized::Ready(copy) = world.ready(&root)?.materialize()? else {
+        return Err(eyre::eyre!("expected a resolver copy"));
+    };
+
+    assert!(copy.copy_root.join("packages/a/public/assets").is_dir());
+    assert!(copy.workspace_probe.is_empty());
+    Ok(())
+}
+
+#[test]
+fn classic_can_read_a_bang_prefixed_workspace_directory() -> eyre::Result<()> {
+    let world = new_world()?;
+    let root = world.project("project")?;
+    write(&root.join("yarn.lock"), "# yarn lockfile v1\n")?;
+    write(
+        &root.join("package.json"),
+        r#"{"name":"root","private":true,"workspaces":["packages/*","!**/node_modules/**"]}"#,
+    )?;
+    let member = root.join("!packages/node_modules/a/package.json");
+    write(&member, r#"{"name":"extra","version":"1.0.0"}"#)?;
+
+    assert!(
+        world
+            .ready(&root)?
+            .workspace_probe
+            .manifest_sources()
+            .any(|source| source == member)
+    );
+    Ok(())
+}
+
+#[test]
+fn an_unselected_invalid_manifest_does_not_decline_the_copy() -> eyre::Result<()> {
+    let world = new_world()?;
+    let root = world.project("project")?;
+    write(&root.join("tests/fixtures/package.json"), "{invalid}")?;
+
+    assert!(staged(&world.ready(&root)?).contains("tests/fixtures/package.json"));
+    Ok(())
+}
+
+#[test]
+fn a_workspace_manifest_directory_is_copied_or_declined() -> eyre::Result<()> {
+    let world = new_world()?;
+    let root = world.project("project")?;
+    std::fs::create_dir_all(root.join("packages/a/broken/package.json"))?;
+    assert!(staged(&world.ready(&root)?).contains("packages/a/broken/package.json"));
+
+    std::fs::create_dir_all(root.join("packages/.yarn/broken/package.json"))?;
+    assert_mentions(
+        &world.declined(&root)?,
+        "is not a readable workspace manifest",
+    );
+    Ok(())
+}
+
+#[test]
+fn a_copied_workspace_manifest_still_needs_screening() -> eyre::Result<()> {
+    let world = new_world()?;
+    let root = world.project("project")?;
+    write(
+        &root.join("package.json"),
+        r#"{"name":"root","private":true,"workspaces":[".yarn/releases/*"]}"#,
+    )?;
+    write(&root.join(".yarn/releases/extra/package.json"), "{}")?;
+
+    assert_mentions(&world.declined(&root)?, "without being screened");
+    Ok(())
+}
+
+#[test]
+fn a_case_alias_of_a_workspace_manifest_declines() -> eyre::Result<()> {
+    let world = new_world()?;
+    let root = world.project("project")?;
+    write(
+        &root.join("package.json"),
+        r#"{"name":"root","private":true,"workspaces":[".yarn/packages/*"]}"#,
+    )?;
+    write(
+        &root.join(".yarn/packages/member/Package.JSON"),
+        r#"{"name":"member","version":"1.0.0"}"#,
+    )?;
+
+    if root.join(".yarn/packages/member/package.json").is_file() {
+        assert_mentions(&world.declined(&root)?, "uses a case variant");
+    } else {
+        assert!(world.ready(&root)?.workspace_probe.is_empty());
+    }
+    Ok(())
+}
+
+#[test]
+fn classic_declines_when_install_and_discovery_can_read_different_configuration() -> eyre::Result<()>
+{
+    let world = new_world()?;
+    let root = world.project("project")?;
+    write(&root.join("yarn.lock"), "# yarn lockfile v1\n")?;
+    write(
+        &root.join("package.json"),
+        r#"{"name":"root","private":true,"workspaces":[".yarn/packages/*"]}"#,
+    )?;
+    write(
+        &root.join(".yarn/packages/member/package.json"),
+        r#"{"name":"member","version":"1.0.0"}"#,
+    )?;
+    write(
+        &root.join(".yarnrc"),
+        indoc::indoc! {"
+            workspaces-experimental false
+            --install.no-default-rc true
+        "},
+    )?;
+
+    assert_mentions(
+        &world.declined(&root)?,
+        "which workspaces Yarn Classic reads",
+    );
     Ok(())
 }
 

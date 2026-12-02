@@ -935,6 +935,97 @@ fn check(fixture: &Fixture, extra: &[&str]) -> eyre::Result<Run> {
     cooldown(fixture, &args)
 }
 
+#[test]
+fn check_uses_berry_discovery_to_decide_whether_an_omitted_manifest_matters() -> eyre::Result<()> {
+    let fixture = Fixture::new().tag_independent();
+    fixture
+        .write(
+            "packages/visible/package.json",
+            r#"{ "name": "visible", "version": "1.0.0" }"#,
+        )
+        .write(
+            ".yarn/packages/hidden/package.json",
+            r#"{ "name": "hidden", "version": "1.0.0" }"#,
+        );
+    for (pattern, expected) in [
+        ("packages/*", Vec::<&str>::new()),
+        ("{packages,.yarn/packages}/*", vec!["lock_unknown"]),
+    ] {
+        let manifest = indoc::formatdoc! {r#"
+                {{
+                  "name": "berry",
+                  "private": true,
+                  "packageManager": "yarn@{YARN}",
+                  "workspaces": ["{pattern}"]
+                }}
+        "#};
+        fixture.write("package.json", &format!("\u{feff}{manifest}"));
+        if !runs_pinned_yarn(&fixture) {
+            return Ok(());
+        }
+        seed_lock(&fixture)?;
+        let before = snapshot(fixture.root())?;
+
+        let checked = check(&fixture, &[])?;
+
+        assert_eq!(
+            lock_kinds(&checked.envelope, "errors"),
+            expected,
+            "{}",
+            checked.envelope
+        );
+        assert_eq!(snapshot(fixture.root())?, before);
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn check_declines_a_workspace_link_that_breaks_in_the_copy() -> eyre::Result<()> {
+    let fixture = Fixture::new().tag_independent();
+    fixture.write(
+        "package.json",
+        &indoc::formatdoc! {r#"
+            {{
+              "name": "berry",
+              "private": true,
+              "packageManager": "yarn@{YARN}",
+              "workspaces": [".yarn/releases/linked/*"]
+            }}
+        "#},
+    );
+    if !runs_pinned_yarn(&fixture) {
+        return Ok(());
+    }
+    seed_lock(&fixture)?;
+    fixture.write(
+        "vendor/real/member/package.json",
+        r#"{"name":"linked-member","version":"1.0.0"}"#,
+    );
+    let root = fixture.root();
+    std::fs::create_dir_all(root.join("node_modules"))?;
+    std::fs::create_dir_all(root.join(".yarn/releases"))?;
+    std::os::unix::fs::symlink("../vendor/real", root.join("node_modules/intermediate"))?;
+    for target in [
+        "../../node_modules/intermediate",
+        "../../node_modules/../vendor/real",
+    ] {
+        let link = root.join(".yarn/releases/linked");
+        std::os::unix::fs::symlink(target, &link)?;
+        let listed = fixture.run_tool("yarn", &["workspaces", "list", "--json"], &[]);
+        assert!(listed.status.success(), "{}", listed.stderr_str());
+        assert!(listed.stdout_str().contains(".yarn/releases/linked/member"));
+        let before = snapshot(root)?;
+
+        let checked = check(&fixture, &[])?;
+
+        assert_eq!(lock_kinds(&checked.envelope, "errors"), ["lock_unknown"]);
+        assert_eq!(snapshot(root)?, before);
+        std::fs::remove_file(link)?;
+    }
+    Ok(())
+}
+
 /// A freshly seeded lock is current: `check` evaluates it with no lock diagnostic, and leaves
 /// every file of the project, Yarn's project-local cache included, exactly as it was, down to
 /// its modification time.

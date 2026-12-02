@@ -244,7 +244,11 @@ impl Landing<'_> {
             Copied::Ready(copy) => copy,
             Copied::Declined(reason) => return Ok(unknown(&reason)),
         };
-        let written = match self.classic_install(&copy, &lock).await {
+        let installed = match self.check_workspaces(&copy).await {
+            Ok(()) => self.classic_install(&copy, &lock).await,
+            Err(error) => Err(error),
+        };
+        let written = match installed {
             Ok(written) => written,
             Err(
                 CoreError::Tool { stderr: reason, .. }
@@ -337,6 +341,7 @@ impl Landing<'_> {
             }
         };
         // Pinned install, which records the target's entry
+        self.check_workspaces(&copy).await?;
         let manifests = Manifests::take(&copy.copy_root)?;
         pin_in_copy(&copy.copy_root, change)?;
         let pinned_lock = self.classic_install(&copy, &started).await?;
@@ -407,6 +412,17 @@ impl Landing<'_> {
                  makes it, so the landing left the lock as it was"
             ))),
         }
+    }
+
+    async fn check_workspaces(&self, copy: &ResolveCopy) -> Result<()> {
+        copy.workspace_coverage(|| async {
+            let output = self
+                .yarn(copy, &["--offline", "--json", "workspaces", "info"])
+                .await?;
+            verify::classic_locations(&String::from_utf8_lossy(&output.stdout))
+                .map_err(CoreError::UnacceptableResolve)
+        })
+        .await
     }
 
     /// Runs the admitted Yarn Classic itself with `args` in `copy`, whatever a `yarn-path` names,
@@ -531,7 +547,10 @@ fn may_redirect(rc: &[u8]) -> bool {
 /// `root` and every directory above it, each `.yarnrc` with its `.yarnrc.yml`.
 ///
 /// `YARN_CONFIG`, the one further file, declines the check before ([`declined`]).
-fn launcher_rc_files(root: &Utf8Path, environment: &YarnEnvironment) -> Vec<Utf8PathBuf> {
+pub(super) fn launcher_rc_files(
+    root: &Utf8Path,
+    environment: &YarnEnvironment,
+) -> Vec<Utf8PathBuf> {
     let mut files = vec![
         Utf8PathBuf::from("/etc/yarn/config"),
         Utf8PathBuf::from("/etc/yarnrc"),

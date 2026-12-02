@@ -38,6 +38,7 @@
   read as if that member did not exist.** cooldown reports their members as undiscoverable, as for
   any workspace it cannot read, instead of crediting the member's dependencies to no member and
   landing changes without pinning it.
+- **Yarn lock checks and landings decline when their resolve copy omits a workspace Yarn reads.**
 - **Traces no longer record the registry tokens npm, pnpm and pip print in `config list`, and HTTP
   cache entries no longer record a URL's user information, such as a `GOPROXY` token.** That
   output is recorded by length and digest only. Cache entries written by earlier versions are no
