@@ -50,6 +50,7 @@
 mod support;
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::time::Duration;
 
 use indoc::{formatdoc, indoc};
 use support::{CapturedOutput, Envelope, Fixture, project_files};
@@ -134,10 +135,13 @@ fn build_gradle(seed: Seed) -> String {
 /// The cache is spelled by its long, canonical path: Windows hands out the temp dir by its short
 /// `RUNNER~1` spelling, under which Gradle cannot delete the lock it has just taken.
 ///
-/// The `dependencies` report marks a module it cannot resolve, such as one Maven Central
-/// throttles, `FAILED` and still succeeds, and `--write-locks` then leaves the module out of the
-/// lock, so such a report fails here rather than seed a lock that locks nothing.
+/// The `dependencies` report marks a module it cannot resolve `FAILED` and still succeeds, and
+/// `--write-locks` then leaves the module out of the lock. Maven Central answers a burst of
+/// downloads with `429 Too Many Requests`, which fails modules this way, so such a report is run
+/// again after a growing pause, fetching only what the shared Gradle home still lacks. A report
+/// that still fails then fails here rather than seed a lock that locks nothing.
 fn gradle(fixture: &Fixture, args: &[&str]) -> CapturedOutput {
+    const ATTEMPTS: u64 = 4;
     let cache = fixture.gradle_scratch().join("project-cache");
     std::fs::create_dir_all(&cache).expect("create the project cache");
     let cache = std::fs::canonicalize(&cache).expect("canonicalize the project cache");
@@ -145,16 +149,30 @@ fn gradle(fixture: &Fixture, args: &[&str]) -> CapturedOutput {
     let cache = cache.strip_prefix(r"\\?\").unwrap_or(cache);
     let mut full = vec!["-q", "--project-cache-dir", cache];
     full.extend_from_slice(args);
-    let output = fixture.run_tool("gradle", &full, &[]).expect_success();
-    let stdout = output.stdout_str();
-    assert!(
-        !stdout
+    let mut attempt = 1;
+    loop {
+        let output = fixture.run_tool("gradle", &full, &[]).expect_success();
+        let stdout = output.stdout_str();
+        let unresolved = stdout
             .lines()
-            .any(|line| line.trim_end().ends_with(" FAILED")),
-        "gradle {} could not resolve every dependency:\n{stdout}",
-        args.join(" ")
-    );
-    output
+            .any(|line| line.trim_end().ends_with(" FAILED"));
+        if !unresolved {
+            return output;
+        }
+        assert!(
+            attempt < ATTEMPTS,
+            "gradle {} could not resolve every dependency in {ATTEMPTS} attempts:\n{stdout}\n{}",
+            args.join(" "),
+            output.stderr_str()
+        );
+        eprintln!(
+            "gradle {} left modules unresolved, retrying ({}/{ATTEMPTS})",
+            args.join(" "),
+            attempt + 1
+        );
+        std::thread::sleep(Duration::from_secs(5 << attempt));
+        attempt += 1;
+    }
 }
 
 /// A single-project build declaring `seed`, whose `gradle.lockfile` Gradle itself wrote.
