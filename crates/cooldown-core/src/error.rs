@@ -316,6 +316,7 @@ fn detail_indicates_broken_environment(detail: &str) -> bool {
         "disk quota exceeded",
         "database is locked",
         "eacces",
+        "eperm: operation not permitted",
         "enospc",
         "erofs",
         "sqlite_cantopen",
@@ -647,6 +648,9 @@ mod tests {
         assert!(readonly.is_local_environment_failure());
         assert!(disk_full.is_local_environment_failure());
         assert!(git_auth.is_local_environment_failure());
+        assert!(detail_indicates_broken_environment(
+            "Error: EPERM: operation not permitted, mkdir '/outside'"
+        ));
         // A genuine resolver rejection and a plain not-found stay isolatable (bisected, not fatal).
         assert!(!resolver.is_local_environment_failure());
         assert!(!CoreError::StaleLock("lock is stale".into()).is_local_environment_failure());
