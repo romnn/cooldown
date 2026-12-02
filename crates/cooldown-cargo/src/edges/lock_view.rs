@@ -41,9 +41,9 @@ pub(crate) struct LockEdgeView {
     /// Every qualified entry per `(block, dependency name)`, keyed by the dependent's full block
     /// identity and holding the entry remainder verbatim (`"0.8.2"`, or `"0.8.2 (registry+…)"`
     /// when the entry needs a source suffix to disambiguate), each list sorted by bound version.
-    /// The observation diff ([`binding_changes`](super::binding_changes)) reads this, so a rebind
-    /// among entries too ambiguous to correct — renamed multi-version deps, source-suffixed
-    /// entries — is still visible per block.
+    /// The observation diff ([`observe_bindings`](super::observe::observe_bindings)) sees rebinds
+    /// per block, even among entries too ambiguous to rewrite, such as renamed multi-version
+    /// dependencies or entries with a source suffix.
     pub(super) qualified: BTreeMap<(LockPackageId, String), Vec<String>>,
     /// Why a qualified binding cannot be mapped safely to one declared requirement and rewritten.
     unaddressable: BTreeMap<(LockPackageId, String), EdgeReason>,

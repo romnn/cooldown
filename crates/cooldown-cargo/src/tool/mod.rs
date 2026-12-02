@@ -5819,17 +5819,10 @@ impl ToolWrite for CargoTool {
         .await?;
         let final_view = edges::LockEdgeView::from_lock(&read_lock(project)?);
         edges::enforce::reconcile_committed_outcomes(&final_view, &mut result.rebinds, committed);
-        let incomplete = policy != EdgePolicy::None
-            && before_lock.as_ref().is_some_and(|before_lock| {
-                edges::enforce::has_unverifiable_change(
-                    &edges::LockEdgeView::from_lock(before_lock),
-                    &final_view,
-                )
-            });
         Ok(EdgeNormalizationReport {
             rebinds: result.rebinds,
             warnings: Vec::new(),
-            incomplete,
+            incomplete: policy != EdgePolicy::None && result.unverifiable,
         })
     }
 }

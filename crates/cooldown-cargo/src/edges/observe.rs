@@ -42,68 +42,11 @@ fn forced_pairing(before: &[String], vacated: &[String], adopted: &[String]) -> 
             .all(|kept| kept == from || kept == to)
 }
 
-/// A dependent both locks hold whose entries of one name moved in a way no single matching of
-/// its entries pairs ([`forced_pairing`]), so [`binding_changes`] claims no rebind for it.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct UnforcedChange {
-    /// The block each of the dependent's entries binds in the earlier lock, `None` where the lock
-    /// names no single block for it.
-    pub(crate) before: Vec<Option<LockPackageId>>,
-    /// The block each of its entries binds in the later lock, likewise.
-    pub(crate) after: Vec<Option<LockPackageId>>,
-}
-
-impl UnforcedChange {
-    /// Whether every block the entries that left bound stays in `after`, and every block the
-    /// entries that arrived bind was already in `before`: then no matching of the entries moves
-    /// a version, only bindings among blocks both locks hold.
-    pub(crate) fn coexists(&self, before: &LockEdgeView, after: &LockEdgeView) -> bool {
-        let stays = |targets: &[Option<LockPackageId>], view: &LockEdgeView| {
-            targets.iter().all(|target| {
-                target
-                    .as_ref()
-                    .is_some_and(|target| view.contains_package(target))
-            })
-        };
-        stays(&multiset_difference(&self.before, &self.after), after)
-            && stays(&multiset_difference(&self.after, &self.before), before)
-    }
-}
-
-/// Every dependent both locks hold whose entries of one name moved in a way no single matching
-/// of its entries pairs.
-pub(crate) fn unforced_changes(before: &LockEdgeView, after: &LockEdgeView) -> Vec<UnforcedChange> {
-    let mut changes = Vec::new();
-    for ((dependent, dependency), after_entries) in &after.qualified {
-        let Some(before_entries) = before
-            .qualified
-            .get(&(dependent.clone(), dependency.clone()))
-        else {
-            continue;
-        };
-        let vacated = multiset_difference(before_entries, after_entries);
-        let adopted = multiset_difference(after_entries, before_entries);
-        if vacated.is_empty()
-            || adopted.is_empty()
-            || forced_pairing(before_entries, &vacated, &adopted)
-        {
-            continue;
-        }
-        let targets = |view: &LockEdgeView, entries: &[String]| -> Vec<Option<LockPackageId>> {
-            entries
-                .iter()
-                .map(|entry| view.dependency_target(dependency, entry))
-                .collect()
-        };
-        // An entry Cargo only respelled with its source, once another source locks the same
-        // version, counts as a change too: the lock alone cannot tell a respelling from a move
-        // whose entry kept its text, so such a change is never passed off as verified.
-        changes.push(UnforcedChange {
-            before: targets(before, before_entries),
-            after: targets(after, after_entries),
-        });
-    }
-    changes
+/// The rebinds the two locks prove and whether another binding change could not be verified.
+#[derive(Default)]
+pub(super) struct BindingObservation {
+    pub(super) changes: Vec<BindingChange>,
+    pub(super) unverifiable: bool,
 }
 
 /// Bindings that moved between `before` and `after` for `[[package]]` blocks present in both locks
@@ -119,16 +62,15 @@ pub(crate) fn unforced_changes(before: &LockEdgeView, after: &LockEdgeView) -> V
 /// A pair whose entries resolve to one block is not: Cargo respells an entry with its source once
 /// another source locks the same version, and the binding stays where it was.
 ///
-/// Changed block identities, unpaired entries, and endpoints absent from either lock are not
-/// rebinds.
-/// Those cases describe a legitimately re-resolved dependent or an edge following a slot-level
-/// version change already represented by an applied row.
-/// A genuine rebinding moves between versions that coexist throughout.
-pub(crate) fn binding_changes(before: &LockEdgeView, after: &LockEdgeView) -> Vec<BindingChange> {
-    let mut changes = Vec::new();
+/// A rebind needs one identifiable block at each end, and both blocks must coexist throughout.
+/// A re-resolve that replaces the dependent or a target block is covered by the lock comparison.
+/// A change with unresolved endpoints or unpairable coexisting targets leaves the observation
+/// unverifiable.
+pub(super) fn observe_bindings(before: &LockEdgeView, after: &LockEdgeView) -> BindingObservation {
+    let mut observation = BindingObservation::default();
     for ((block, dependency), after_entries) in &after.qualified {
-        let key = (block.clone(), dependency.clone());
-        let Some(before_entries) = before.qualified.get(&key) else {
+        let Some(before_entries) = before.qualified.get(&(block.clone(), dependency.clone()))
+        else {
             continue;
         };
         if before_entries == after_entries {
@@ -136,28 +78,57 @@ pub(crate) fn binding_changes(before: &LockEdgeView, after: &LockEdgeView) -> Ve
         }
         let vacated = multiset_difference(before_entries, after_entries);
         let adopted = multiset_difference(after_entries, before_entries);
+        let (Some(from_entry), Some(to_entry)) = (vacated.first(), adopted.first()) else {
+            continue;
+        };
         if !forced_pairing(before_entries, &vacated, &adopted) {
+            // Keep the spelling of an unresolved entry so distinct unknowns cannot cancel.
+            let targets = |view: &LockEdgeView, entries: &[String]| {
+                entries
+                    .iter()
+                    .map(|entry| {
+                        view.dependency_target(dependency, entry)
+                            .ok_or_else(|| entry.clone())
+                    })
+                    .collect::<Vec<_>>()
+            };
+            let before_targets = targets(before, before_entries);
+            let after_targets = targets(after, after_entries);
+            let departed = multiset_difference(&before_targets, &after_targets);
+            let arrived = multiset_difference(&after_targets, &before_targets);
+            // A respelled entry can keep the same target while another entry with the same
+            // crate name moves. Both cases leave the same spellings in the lock.
+            let stays = |targets: &[Result<LockPackageId, String>], view: &LockEdgeView| {
+                targets.iter().all(|target| {
+                    target
+                        .as_ref()
+                        .is_ok_and(|target| view.contains_package(target))
+                })
+            };
+            observation.unverifiable |= departed.iter().chain(&arrived).any(Result::is_err)
+                || (stays(&departed, after) && stays(&arrived, before));
             continue;
         }
-        for (from_entry, to_entry) in vacated.into_iter().zip(adopted) {
-            let Some(from) = before.dependency_target(dependency, &from_entry) else {
-                continue;
-            };
-            let Some(to) = after.dependency_target(dependency, &to_entry) else {
-                continue;
-            };
-            if from == to || !after.contains_package(&from) || !before.contains_package(&to) {
-                continue;
-            }
-            changes.push(BindingChange {
+        let (Some(from), Some(to)) = (
+            before.dependency_target(dependency, from_entry),
+            after.dependency_target(dependency, to_entry),
+        ) else {
+            observation.unverifiable = true;
+            continue;
+        };
+        if from == to || !after.contains_package(&from) || !before.contains_package(&to) {
+            continue;
+        }
+        observation
+            .changes
+            .extend((0..vacated.len()).map(|_| BindingChange {
                 dependent: block.clone(),
                 dependency: dependency.clone(),
-                before: from,
-                after: to,
-            });
-        }
+                before: from.clone(),
+                after: to.clone(),
+            }));
     }
-    changes
+    observation
 }
 
 #[cfg(test)]
@@ -185,7 +156,7 @@ mod tests {
         );
         assert_ne!(after_text, CHURNED_LOCK, "the fixture edit must apply");
         let after = view(&after_text);
-        let changes = binding_changes(&before, &after);
+        let changes = observe_bindings(&before, &after).changes;
         assert_eq!(
             changes,
             vec![BindingChange {
@@ -202,7 +173,7 @@ mod tests {
             "name = \"diesel\"\nversion = \"2.3.12\"",
         );
         let after_moved = view(&moved_dependent);
-        assert_eq!(binding_changes(&before, &after_moved), []);
+        assert_eq!(observe_bindings(&before, &after_moved).changes, []);
     }
 
     /// The observation diff must also see edges the policies cannot rewrite: `app` holds `uuid`
@@ -218,7 +189,7 @@ mod tests {
         assert_ne!(after_text, CHURNED_LOCK, "the fixture edit must apply");
         let after = view(&after_text);
 
-        let changes = binding_changes(&before, &after);
+        let changes = observe_bindings(&before, &after).changes;
         assert_eq!(
             changes,
             vec![BindingChange {
@@ -276,7 +247,7 @@ mod tests {
         let before = lock(r#""uuid 0.8.2", "uuid 1.24.0""#);
         let after = lock(r#""uuid 1.24.0", "uuid 1.25.0""#);
 
-        assert_eq!(binding_changes(&view(&before), &view(&after)), []);
+        assert_eq!(observe_bindings(&view(&before), &view(&after)).changes, []);
     }
 
     /// Twin blocks sharing one `(name, version)` identity are diffed per block: swapping their
@@ -324,7 +295,7 @@ mod tests {
             );
         assert_ne!(twins_after, twins_before, "the fixture edit must apply");
 
-        let mut changes = binding_changes(&view(twins_before), &view(&twins_after));
+        let mut changes = observe_bindings(&view(twins_before), &view(&twins_after)).changes;
         changes.sort_by(|a, b| a.before.cmp(&b.before));
         assert_eq!(
             changes,
@@ -386,7 +357,7 @@ mod tests {
         "#};
         let twins_after = twins_before.replace("\"dep 1.0.0\",", "\"dep 2.0.0\",");
 
-        let changes = binding_changes(&view(twins_before), &view(&twins_after));
+        let changes = observe_bindings(&view(twins_before), &view(&twins_after)).changes;
         assert_eq!(changes.len(), 2);
         assert!(changes.iter().all(|change| {
             change.before.version == "1.0.0"
@@ -436,7 +407,7 @@ mod tests {
         );
         assert_ne!(after_text, before_text, "the fixture edit must apply");
 
-        let changes = binding_changes(&view(before_text), &view(&after_text));
+        let changes = observe_bindings(&view(before_text), &view(&after_text)).changes;
         assert_eq!(changes.len(), 1);
         assert_eq!(changes[0].before.version, "1.0.0");
         assert_eq!(changes[0].after.version, "1.0.0");
@@ -458,7 +429,7 @@ mod tests {
         let after = view(&git_rebind_lock(GIT_ENTRY, ""));
 
         assert_eq!(
-            binding_changes(&before, &after),
+            observe_bindings(&before, &after).changes,
             vec![BindingChange {
                 dependent: super::super::tests::path_key("app", "0.1.0"),
                 dependency: "foo".to_string(),
@@ -483,7 +454,57 @@ mod tests {
         let before = view(&git_rebind_lock(REGISTRY_ENTRY, GIT_SECOND_COMMIT));
         let after = view(&git_rebind_lock(GIT_ENTRY, GIT_SECOND_COMMIT));
 
-        assert_eq!(binding_changes(&before, &after), []);
+        for (first, last) in [(&before, &after), (&after, &before)] {
+            let observation = observe_bindings(first, last);
+            assert_eq!(observation.changes, []);
+            assert!(observation.unverifiable);
+        }
+        assert!(!observe_bindings(&after, &after).unverifiable);
+    }
+
+    /// A retained path entry can have the same version as an unrelated registry copy.
+    /// Its unresolved spelling stays distinct from a different unresolved entry.
+    #[test]
+    fn a_retained_path_entry_allows_a_package_replacement() {
+        let before_text = indoc::indoc! {r#"
+            version = 4
+
+            [[package]]
+            name = "app"
+            version = "0.1.0"
+            dependencies = ["foo 1.0.0", "foo 2.0.0"]
+
+            [[package]]
+            name = "other"
+            version = "0.1.0"
+            dependencies = ["foo 1.0.0 (registry+https://github.com/rust-lang/crates.io-index)"]
+
+            [[package]]
+            name = "foo"
+            version = "1.0.0"
+
+            [[package]]
+            name = "foo"
+            version = "1.0.0"
+            source = "registry+https://github.com/rust-lang/crates.io-index"
+
+            [[package]]
+            name = "foo"
+            version = "2.0.0"
+            source = "registry+https://github.com/rust-lang/crates.io-index"
+        "#};
+        let before = view(before_text);
+        assert_eq!(before.dependency_target("foo", "1.0.0"), None);
+
+        let replacement = before_text.replace("2.0.0", "2.0.1");
+        let observation = observe_bindings(&before, &view(&replacement));
+        assert_eq!(observation.changes, []);
+        assert!(!observation.unverifiable);
+
+        let changed_path = replacement.replace("1.0.0", "1.0.1");
+        let observation = observe_bindings(&before, &view(&changed_path));
+        assert_eq!(observation.changes, []);
+        assert!(observation.unverifiable);
     }
 
     #[test]
@@ -530,7 +551,9 @@ mod tests {
         "#};
 
         assert!(
-            binding_changes(&view(before_text), &view(after_text)).is_empty(),
+            observe_bindings(&view(before_text), &view(after_text))
+                .changes
+                .is_empty(),
             "source-free version coexistence must not disguise a package-set replacement as a rebind"
         );
     }
@@ -562,7 +585,7 @@ mod tests {
             "foo 2.0.0 (git+https://example.com/foo#abcdef)",
         );
 
-        let changes = binding_changes(&view(before_text), &view(&after_text));
+        let changes = observe_bindings(&view(before_text), &view(&after_text)).changes;
 
         assert_eq!(changes.len(), 1);
         assert_eq!(
