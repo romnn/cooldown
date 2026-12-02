@@ -23,6 +23,10 @@ mod yarn_berry;
 
 pub use crate::manifest::workspaces::{WorkspaceDialect, WorkspaceManifests};
 pub use bindings::{BindingContext, CopyBinding};
+pub(crate) use pnpm_moves::CopyLanding;
+pub use pnpm_moves::CopyLedger;
+#[cfg(all(test, unix))]
+pub(crate) use pnpm_moves::copy_tests;
 pub use yarn::{UnattributedName, Unproven, UnprovenDeclaration, YarnBindings};
 pub(crate) use yarn::{classic_selector, seed as classic_seed};
 
@@ -237,17 +241,24 @@ pub trait NodeLock: Send + Sync + 'static {
         HashMap::new()
     }
 
-    /// Every requirement edge the lock records, one [`CopyBinding`] per importer entry or package
-    /// dependency, so a resolve's moves can be read per copy and incoming edge rather than per
-    /// name.
-    ///
-    /// Default: empty (only pnpm's lock records per-package edges in a form worth reading).
+    /// The incoming edges of the current lock, for scoping a temporary override to one copy.
     ///
     /// # Errors
     ///
     /// Returns a [`CoreError`] when the lock cannot be parsed.
     fn copy_bindings(_content: &str) -> Result<Vec<CopyBinding>> {
         Ok(Vec::new())
+    }
+
+    /// What a resolve did to each prior copy's incoming edges, as proved by the two locks.
+    ///
+    /// Default: empty (only pnpm's lock records per-package edges in a form worth reading).
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`CoreError`] when the lock cannot be parsed.
+    fn copy_ledger(_before: Option<&str>, _after: &str) -> Result<CopyLedger> {
+        Ok(CopyLedger::default())
     }
 
     /// The moves between two images of this manager's lock, each proven by a requirement both
@@ -2317,6 +2328,10 @@ impl NodeLock for Pnpm {
 
     fn copy_bindings(content: &str) -> Result<Vec<CopyBinding>> {
         bindings::parse_pnpm_copy_bindings(content)
+    }
+
+    fn copy_ledger(before: Option<&str>, after: &str) -> Result<CopyLedger> {
+        CopyLedger::read(before, after)
     }
 
     fn lock_moves(

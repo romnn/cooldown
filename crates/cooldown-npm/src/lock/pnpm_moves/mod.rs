@@ -16,6 +16,13 @@
 //! Its peer contexts are no part of it, so a package that only changed which peers it binds
 //! neither left nor entered the lock.
 
+mod copies;
+
+pub(crate) use copies::CopyLanding;
+pub use copies::CopyLedger;
+#[cfg(all(test, unix))]
+pub(crate) use copies::tests as copy_tests;
+
 use super::bindings::split_snapshot_key;
 use super::yarn::tarball_registry;
 use super::{
@@ -89,36 +96,41 @@ enum Origin {
     Registry(String),
 }
 
-/// A real package as one origin serves it.
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
-struct Source {
-    name: String,
-    origin: Origin,
-}
-
-/// One release a lock records: a `packages:` entry whose resolution establishes its origin.
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
-struct Release {
-    source: Source,
-    version: String,
-}
-
-/// The release record a requirement binds: its release and the `snapshots:` key of the peer
-/// context it binds.
+/// A requirement's registry target and the origin evidence the lock holds for it.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 struct Record {
-    release: Release,
+    name: String,
+    origin: Option<Origin>,
+    version: String,
     locator: String,
 }
 
-/// The requirements of one pnpm lock and the releases it records.
+impl Record {
+    /// Two known origins must agree, since a named registry and an unnamed one may differ.
+    /// Two configured registries count as one origin, since the lock cannot identify either.
+    fn same_package(&self, other: &Self) -> bool {
+        self.name == other.name
+            && self
+                .origin
+                .as_ref()
+                .is_some_and(|origin| other.origin.as_ref() == Some(origin))
+    }
+}
+
+/// What the later lock records under an earlier requirement's exact key.
+enum AfterBinding<'image> {
+    Missing,
+    ChangedHolder,
+    /// The same holder still lists this requirement. Its target may be unreadable.
+    SameHolder(Option<&'image Record>),
+}
+
+/// The requirements and package resolutions of one pnpm lock.
 struct Image {
-    /// Each requirement bound to a record the lock records with an established origin.
-    bound: BTreeMap<Requirement, Record>,
+    /// Each listed requirement, with its registry target where its value names one.
+    bindings: BTreeMap<Requirement, Option<Record>>,
     /// The `resolution` of each `packages:` entry that has one, by the entry's key.
     resolutions: BTreeMap<String, PnpmResolution>,
-    /// Every release the lock records with an established origin.
-    releases: BTreeSet<Release>,
 }
 
 /// A parsed pnpm lock that [`Image::of`] reads moves from and [`Inventory::of`] reads releases
@@ -187,11 +199,10 @@ struct Entry {
 }
 
 impl Image {
-    /// The requirements of `lock` ([`listed`]) and the releases it records.
+    /// The requirements of `lock` ([`listed`]) and the package resolutions it records.
     ///
-    /// A requirement binds a record only when its value names a registry version whose
-    /// `packages:` entry establishes an origin, and whose value with peer context names a
-    /// `snapshots:` entry.
+    /// A registry target has proof of origin when its `packages:` entry establishes the origin
+    /// and any peer context it names exists in `snapshots:`.
     fn of(lock: &ParsedLock) -> Self {
         let ParsedLock {
             document,
@@ -208,60 +219,65 @@ impl Image {
         let snapshot_keys: BTreeSet<&str> = snapshots.snapshots.keys().collect();
 
         // The record each requirement binds
-        let mut bound = BTreeMap::new();
+        let mut bindings = BTreeMap::new();
         for (requirement, value) in listed(document, snapshots) {
-            let Some(target) = target(&requirement.key, value) else {
-                continue;
-            };
-            // The `packages:` entry is the release's record, and a `snapshots:` entry the record
-            // of one peer context of it, so a peer-suffixed locator needs its own snapshot.
-            let base = format!("{}@{}", target.name, target.version);
-            if target.locator != base && !snapshot_keys.contains(target.locator.as_str()) {
-                continue;
-            }
-            let Some(origin) = resolutions
-                .get(&base)
-                .and_then(|resolution| origin(&base, resolution))
-            else {
-                continue;
-            };
-            let record = Record {
-                release: Release {
-                    source: Source {
-                        name: target.name,
+            let record = value.and_then(|value| target(&requirement.key, value)).map(
+                |Target {
+                     name,
+                     version,
+                     locator,
+                 }| {
+                    // A peer-suffixed locator needs its own snapshot in addition to the release.
+                    let base = format!("{name}@{version}");
+                    let origin = if locator == base || snapshot_keys.contains(locator.as_str()) {
+                        resolutions
+                            .get(&base)
+                            .and_then(|resolution| origin(&base, resolution))
+                    } else {
+                        None
+                    };
+                    Record {
+                        name,
                         origin,
-                    },
-                    version: target.version,
+                        version,
+                        locator,
+                    }
                 },
-                locator: target.locator,
-            };
-            bound.insert(requirement, record);
+            );
+            bindings.insert(requirement, record);
         }
 
-        let releases = resolutions
-            .iter()
-            .filter_map(|(key, resolution)| {
-                let (name, version) = split_snapshot_key(key)?;
-                Some(Release {
-                    source: Source {
-                        name: name.to_string(),
-                        origin: origin(key, resolution)?,
-                    },
-                    version: version.to_string(),
-                })
-            })
-            .collect();
-
         Self {
-            bound,
+            bindings,
             resolutions,
-            releases,
         }
     }
 
     /// The `resolution` of the package whose snapshot `key` is, peer suffix stripped.
     fn holder_resolution(&self, key: &str) -> Option<&PnpmResolution> {
         self.resolutions.get(strip_pnpm_peer_suffixes(key))
+    }
+
+    /// Whether `after` lists the requirement and both locks identify its holder.
+    fn binding_after<'after>(
+        &self,
+        after: &'after Self,
+        requirement: &Requirement,
+    ) -> AfterBinding<'after> {
+        let Some(target) = after.bindings.get(requirement) else {
+            return AfterBinding::Missing;
+        };
+        let same_holder = match &requirement.holder {
+            Holder::Importer(_) => true,
+            Holder::Snapshot(key) => self
+                .holder_resolution(key)
+                .is_some_and(|resolution| after.holder_resolution(key) == Some(resolution)),
+        };
+        if same_holder {
+            AfterBinding::SameHolder(target.as_ref())
+        } else {
+            AfterBinding::ChangedHolder
+        }
     }
 }
 
@@ -398,14 +414,13 @@ fn repeats<'a>(mut keys: impl Iterator<Item = &'a str>) -> bool {
     keys.any(|key| !seen.insert(key))
 }
 
-/// Every requirement entry of a lock, each importer's direct entries and each snapshot's
-/// `dependencies` and `optionalDependencies`, with its value.
+/// Every requirement entry of a lock, including entries whose values could not be read.
 ///
 /// Each requirement occurs once, since [`ParsedLock::read`] refuses a lock that lists a key twice.
 fn listed<'a>(
     document: &'a PnpmLockDocument,
     snapshots: &'a PnpmSnapshotsDocument,
-) -> Vec<(Requirement, &'a str)> {
+) -> Vec<(Requirement, Option<&'a str>)> {
     let mut listed = Vec::new();
     for (path, importer) in document.importers.entries() {
         let Some(importer) = importer.known() else {
@@ -416,9 +431,7 @@ fn listed<'a>(
         }
         for (group, entries) in DIRECT_GROUPS.into_iter().zip(importer.groups()) {
             for (key, entry) in entries.entries() {
-                let Some(value) = entry.known().and_then(|entry| entry.version.as_deref()) else {
-                    continue;
-                };
+                let value = entry.known().and_then(|entry| entry.version.as_deref());
                 let requirement = Requirement {
                     holder: Holder::Importer(path.to_string()),
                     group,
@@ -438,15 +451,13 @@ fn listed<'a>(
         ];
         for (group, entries) in groups {
             for (key, value) in entries.entries() {
-                let Some(value) = value.known() else {
-                    continue;
-                };
+                let value = value.known().map(String::as_str);
                 let requirement = Requirement {
                     holder: Holder::Snapshot(snapshot_key.to_string()),
                     group,
                     key: key.to_string(),
                 };
-                listed.push((requirement, value.as_str()));
+                listed.push((requirement, value));
             }
         }
     }
@@ -462,20 +473,6 @@ fn origin(key: &str, resolution: &PnpmResolution) -> Option<Origin> {
     }
     let (name, version) = split_snapshot_key(key)?;
     tarball_registry(name, version, resolution.tarball()?).map(Origin::Registry)
-}
-
-/// Whether `from` and `to` are one origin, or `None` when the lock cannot tell: one is the
-/// configured registry, which the lock does not name, and the other an explicit registry.
-///
-/// The configured registry on both sides counts as one origin, so a scope routed to another
-/// registry between the two locks goes unnoticed.
-fn same_origin(from: &Origin, to: &Origin) -> Option<bool> {
-    match (from, to) {
-        (Origin::ConfiguredRegistry, Origin::ConfiguredRegistry) => Some(true),
-        (Origin::Registry(from), Origin::Registry(to)) => Some(from == to),
-        (Origin::ConfiguredRegistry, Origin::Registry(_))
-        | (Origin::Registry(_), Origin::ConfiguredRegistry) => None,
-    }
 }
 
 /// The registry release a requirement value names.
@@ -615,52 +612,41 @@ fn prove<'image>(
 ) -> Vec<Proven<'image>> {
     // Group the continuing requirements by the records they moved between
     let mut grouped: BTreeMap<Endpoints<'_>, BTreeSet<MemberRef>> = BTreeMap::new();
-    for (requirement, from) in &before.bound {
-        let Some(to) = after.bound.get(requirement) else {
+    for (requirement, from) in &before.bindings {
+        let Some(from) = from else {
             continue;
         };
-        if from.release.source.name != to.release.source.name
-            || step(&from.release.version, &to.release.version).is_none()
-        {
+        let AfterBinding::SameHolder(Some(to)) = before.binding_after(after, requirement) else {
+            continue;
+        };
+        if !from.same_package(to) || step(&from.version, &to.version).is_none() {
             continue;
         }
-        let holder_continues = match &requirement.holder {
-            Holder::Importer(_) => true,
-            Holder::Snapshot(key) => before
-                .holder_resolution(key)
-                .is_some_and(|resolution| after.holder_resolution(key) == Some(resolution)),
-        };
-        // Another explicit registry serves another source, and an unnamed registry beside a
-        // named one may too, so only one known origin proves a move.
-        if holder_continues
-            && same_origin(&from.release.source.origin, &to.release.source.origin) == Some(true)
-        {
-            grouped
-                .entry(Endpoints { from, to })
-                .or_default()
-                .extend(requirement.member(manifests));
-        }
+        grouped
+            .entry(Endpoints { from, to })
+            .or_default()
+            .extend(requirement.member(manifests));
     }
 
     // Report rows label every origin `npm`, so a package served from two origins shares a label
-    let mut origins: BTreeMap<&str, BTreeSet<&Origin>> = BTreeMap::new();
-    for Release { source, .. } in before.releases.iter().chain(&after.releases) {
-        origins
-            .entry(source.name.as_str())
-            .or_default()
-            .insert(&source.origin);
+    let mut origins: BTreeMap<&str, BTreeSet<Origin>> = BTreeMap::new();
+    for (key, resolution) in before.resolutions.iter().chain(&after.resolutions) {
+        if let (Some((name, _)), Some(origin)) = (split_snapshot_key(key), origin(key, resolution))
+        {
+            origins.entry(name).or_default().insert(origin);
+        }
     }
 
     grouped
         .into_iter()
         .filter_map(|(ends, members)| {
             let Endpoints { from, to } = ends;
-            let Step { kind, downgrade } = step(&from.release.version, &to.release.version)?;
-            let name = &from.release.source.name;
+            let Step { kind, downgrade } = step(&from.version, &to.version)?;
+            let name = &from.name;
             let moved = LockMove {
                 package: PackageId::new(Pnpm::ID, name.clone(), Some(NPM.to_string())),
-                from: Version::new(from.release.version.clone()),
-                to: Version::new(to.release.version.clone()),
+                from: Version::new(from.version.clone()),
+                to: Version::new(to.version.clone()),
                 kind,
                 downgrade,
                 label_shared: origins

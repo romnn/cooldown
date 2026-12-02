@@ -548,7 +548,7 @@ fn a_reverted_advance_names_where_its_own_copy_settled() -> eyre::Result<()> {
     let higher = transitive("semver", "7.5.4", "7.6.2");
     let plan = plan(vec![transitive("semver", "7.3.8", "7.6.2"), higher.clone()]);
     let Advance { verdicts, .. } = advance(&plan, SAME_LINE_REVERTED)?;
-    let ledger = CopyLedger::read::<Pnpm>(Some(SAME_LINE_REVERTED), SAME_LINE_REVERTED)?;
+    let ledger = CopyLedger::read(Some(SAME_LINE_REVERTED), SAME_LINE_REVERTED)?;
     let members = crate::lock::MemberIndex::default();
 
     let verdict = settled_verdict::<Pnpm>(
@@ -688,14 +688,13 @@ const SPLIT_AFTER: &str = indoc! {"
       semver@7.5.4: {}
 "};
 
-/// A copy whose dependents settled at several versions short of the target is held with each
-/// dependent's own version, never the name's other copy on the line (`c`'s 7.0.0).
+/// A hold names the surviving binding and the earlier holder whose binding cannot be paired.
 #[test]
-fn a_copy_settled_at_several_versions_names_each_dependent() -> eyre::Result<()> {
+fn a_hold_explains_the_binding_of_each_original_dependent() -> eyre::Result<()> {
     let shared = transitive("semver", "7.3.8", "7.6.2");
     let plan = plan(vec![shared.clone()]);
     let Advance { verdicts, .. } = advance(&plan, SPLIT_BEFORE)?;
-    let ledger = CopyLedger::read::<Pnpm>(Some(SPLIT_BEFORE), SPLIT_AFTER)?;
+    let ledger = CopyLedger::read(Some(SPLIT_BEFORE), SPLIT_AFTER)?;
     let members = crate::lock::MemberIndex::default();
 
     let verdict = settled_verdict::<Pnpm>(
@@ -710,12 +709,12 @@ fn a_copy_settled_at_several_versions_names_each_dependent() -> eyre::Result<()>
     );
 
     let Settled::Held(hold) = verdict else {
-        eyre::bail!("a copy split across versions is held with its edges' detail");
+        eyre::bail!("a copy with an unpaired edge is held with its edges' detail");
     };
     let detail = hold.detail.unwrap_or_default();
     assert!(
         detail.contains("a@1.0.0 still resolves semver 7.3.8")
-            && detail.contains("b@1.1.0 still resolves semver 7.5.4")
+            && detail.contains("the lock does not pair the semver 7.3.8 requirement of b@1.0.0")
             && !detail.contains("7.0.0"),
         "{detail}"
     );

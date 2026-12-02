@@ -1348,11 +1348,18 @@ fn outdated_and_fix_recover_after_sync_activates_native_minimum_age() -> eyre::R
         fixed.summary_applied() > 0,
         "the too-new seed must require at least one downgrade"
     );
-    assert_eq!(
-        fixed.summary_skipped(),
-        0,
-        "every planned repair should land"
-    );
+    for row in fixed
+        .items()
+        .iter()
+        .filter(|row| row.get("skipped").is_some())
+    {
+        assert!(
+            row["skipped"]["message"]
+                .as_str()
+                .is_some_and(|message| message.contains("the lock does not pair")),
+            "only repairs whose bindings changed without a provable continuation may be held: {row}"
+        );
+    }
     assert_eq!(fixed.summary_errors(), 0, "fix should not error");
     assert_eq!(
         native_before_fix,

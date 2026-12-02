@@ -13,10 +13,10 @@ use crate::apply::landing::{
 };
 use crate::exclusions::{MatchSemantics, exact_exclusion};
 use crate::lock::{
-    AliasOnlyVersions, EffectiveRegistryQuery, FixedBinding, FixedOwner, LockBinding,
-    MemberAttribution, MemberIndex, MemberResolution, MinimumAgeRefusal, NameVersion, NodeLock,
-    SplitHold, SplitVerdict, UnattributedName, Unproven, UnprovenDeclaration, WorkspaceDialect,
-    WorkspaceManifests, YarnBindings,
+    AliasOnlyVersions, CopyLanding, CopyLedger, EffectiveRegistryQuery, FixedBinding, FixedOwner,
+    LockBinding, MemberAttribution, MemberIndex, MemberResolution, MinimumAgeRefusal, NameVersion,
+    NodeLock, SplitHold, SplitVerdict, UnattributedName, Unproven, UnprovenDeclaration,
+    WorkspaceDialect, WorkspaceManifests, YarnBindings,
 };
 use crate::manifest;
 use crate::native::{
@@ -54,10 +54,8 @@ use serde::de::DeserializeOwned;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::marker::PhantomData;
 
-mod copies;
 mod edges;
 
-use copies::{CopyLanding, CopyLedger};
 use edges::CopyEdges;
 
 struct WholeGraphInputs {
@@ -2872,7 +2870,7 @@ impl<L: NodeLock> NpmTool<L> {
         // target (a split converging under `--rewrite`), and rejecting one must not hide the row of
         // the sibling that landed.
         let rejected = |change: &Change| rejections.iter().any(|skip| skip.change == *change);
-        let ledger = CopyLedger::read::<L>(before_content, &after_content)?;
+        let ledger = L::copy_ledger(before_content, &after_content)?;
         for change in &plan.changes {
             let name = change.package.name.as_str();
             if rejected(change) {
@@ -12648,7 +12646,7 @@ mod whole_graph_tests {
     /// records, so no requirement continues across the two locks to prove it.
     #[tokio::test]
     async fn the_old_copy_move_is_reported_beside_the_declared_upgrade() -> eyre::Result<()> {
-        use super::copies::tests::{SEROVAL_AFTER, SEROVAL_BEFORE};
+        use crate::lock::copy_tests::{SEROVAL_AFTER, SEROVAL_BEFORE};
         let (_directory, root, tool) = settling_project(
             &serde_json::json!({
                 "seroval": "^1.5.6",
@@ -12848,7 +12846,7 @@ mod whole_graph_tests {
     /// The other dependent's move to another version is a collateral row of its own.
     #[tokio::test]
     async fn a_partly_advanced_copy_is_held_and_names_its_moves() -> eyre::Result<()> {
-        use super::copies::tests::shared_copy;
+        use crate::lock::copy_tests::shared_copy;
         let (_directory, root, tool) = settling_project(
             &serde_json::json!({ "p": "^1.0.0", "q": "^1.0.0" }),
             &shared_copy("1.0.0", "1.0.0"),
@@ -12888,7 +12886,7 @@ mod whole_graph_tests {
     /// of being folded into that hold.
     #[tokio::test]
     async fn a_sibling_copy_on_the_target_of_a_held_copy_keeps_its_row() -> eyre::Result<()> {
-        use super::copies::tests::shared_copy;
+        use crate::lock::copy_tests::shared_copy;
         let (_directory, root, tool) = settling_project(
             &serde_json::json!({ "p": "^1.0.0", "q": "^1.0.0" }),
             &shared_copy("1.2.0", "1.3.0"),
@@ -12947,7 +12945,7 @@ mod whole_graph_tests {
     #[tokio::test]
     async fn a_withheld_copy_moved_for_some_dependents_is_not_reported_as_its_landing()
     -> eyre::Result<()> {
-        use super::copies::tests::shared_copy;
+        use crate::lock::copy_tests::shared_copy;
         let withheld = transitive("leaf", "1.0.0", "1.2.0");
 
         let report = apply_withholding(
@@ -12968,7 +12966,7 @@ mod whole_graph_tests {
     /// dependent keeps the row with its exact move, so the caller credits the change as landed.
     #[tokio::test]
     async fn a_withheld_copy_replaced_for_every_dependent_keeps_its_row() -> eyre::Result<()> {
-        use super::copies::tests::shared_copy;
+        use crate::lock::copy_tests::shared_copy;
         let withheld = transitive("leaf", "1.0.0", "1.2.0");
 
         let report = apply_withholding(
@@ -13068,7 +13066,7 @@ mod whole_graph_tests {
     /// comparison of its first and last lock may report it.
     #[tokio::test]
     async fn an_unpaired_requirement_is_neither_a_move_nor_a_warning() -> eyre::Result<()> {
-        use super::copies::tests::{UNPAIRED_AFTER, UNPAIRED_BEFORE};
+        use crate::lock::copy_tests::{UNPAIRED_AFTER, UNPAIRED_BEFORE};
         let (_directory, root, tool) = settling_project(
             &serde_json::json!({ "a": "^1.0.0" }),
             UNPAIRED_BEFORE,
