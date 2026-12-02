@@ -7851,8 +7851,8 @@ mod tests {
         assert_eq!(
             listed(&created.arrived),
             [
-                "member 0.1.0 -",
                 "itoa 1.0.15 crates.io",
+                "member 0.1.0 -",
                 "ryu 1.0.20 crates.io"
             ]
         );
@@ -7862,9 +7862,9 @@ mod tests {
         assert_eq!(
             listed(&deleted.departed),
             [
-                "member 0.1.0 -",
                 "foo 1.0.0 crates.io",
-                "itoa 0.4.8 crates.io"
+                "itoa 0.4.8 crates.io",
+                "member 0.1.0 -"
             ]
         );
 

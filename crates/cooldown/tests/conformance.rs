@@ -353,31 +353,6 @@ impl FakeEco {
         self.root.join("paired-lock").exists()
     }
 
-    /// The move a `held-move` marker holding `<name> <from> <to>` stands for: a lock that moved
-    /// some of the package's requirers from `from` to `to` while others kept `from`, so `to`
-    /// arrived beside the `from` that stayed.
-    fn held_move(&self) -> Option<LockMove> {
-        let marker = std::fs::read_to_string(self.root.join("held-move")).ok()?;
-        let [name, from, to] = marker.split_whitespace().collect::<Vec<_>>()[..] else {
-            panic!("held-move marker: {marker:?}");
-        };
-        let dep = self
-            .direct
-            .iter()
-            .chain(&self.transitive)
-            .find(|dep| dep.package.name == name)
-            .expect("held-move names a dependency");
-        Some(LockMove {
-            package: dep.package.clone(),
-            from: Version::new(from),
-            to: Version::new(to),
-            kind: UpdateKind::Patch,
-            downgrade: to < from,
-            label_shared: false,
-            members: Vec::new(),
-        })
-    }
-
     /// Writes the graph `state` resolves to into `fake.lock`, as the paired and unpaired modes keep
     /// it.
     fn write_paired_lock(&self, root: &Utf8Path, state: &State) -> Result<()> {
@@ -838,19 +813,11 @@ impl ToolWrite for FakeEco {
             .filter(|(name, version)| after.get(*name) != Some(*version))
             .map(|(name, version)| release(name, version, &moves))
             .collect();
-        let mut arrived: Vec<LockRelease> = after
+        let arrived = after
             .iter()
             .filter(|(name, version)| before.get(*name) != Some(*version))
             .map(|(name, version)| release(name, version, &moves))
             .collect();
-        if let Some(held) = self.held_move() {
-            arrived.push(LockRelease {
-                package: held.package.clone(),
-                version: held.to.clone(),
-                moves: vec![moves.len()],
-            });
-            moves.push(held);
-        }
         Ok(LockComparison {
             moves,
             departed,
@@ -3671,102 +3638,6 @@ async fn a_change_no_move_proves_is_a_removal_and_an_addition() {
         "{:?}",
         out.warnings
     );
-}
-
-/// A move the lock proves for a change the run held reads as no landing: the hold keeps its row,
-/// the target that arrived beside the source that stayed is an addition, and nothing warns
-/// `unpaired_move`, whether `upgrade` or `fix` held it, and under `--transitive hide` too.
-#[tokio::test]
-async fn a_held_move_leaves_its_hold_and_an_addition() {
-    let cases = [
-        ("upgrade", "a v1.0.0 v1.1.0"),
-        ("upgrade --transitive hide", "a v1.0.0 v1.1.0"),
-        ("fix", "a v1.0.2 v1.0.1"),
-    ];
-    for (command, held_move) in cases {
-        let TmpRoot { guard: _g, root } = tmp_root();
-        std::fs::write(root.join("edge.snapshot"), b"run start").unwrap();
-        std::fs::write(root.join("normalization-moves"), b"t v1.0.1").unwrap();
-        std::fs::write(root.join("hold-not-eligible"), "a\n").unwrap();
-        std::fs::write(root.join("held-move"), held_move).unwrap();
-        let fixing = command == "fix";
-        let (a, a_releases) = if fixing {
-            (dep("a", "v1.0.2", true), too_fresh_fix_releases())
-        } else {
-            (
-                dep("a", "v1.0.0", true),
-                vec![
-                    rel("v1.0.0", 0, Some("2026-01-01T00:00:00Z"), None),
-                    rel(
-                        "v1.1.0",
-                        1,
-                        Some("2026-01-02T00:00:00Z"),
-                        Some(UpdateKind::Minor),
-                    ),
-                ],
-            )
-        };
-        let a_current = release_named(&a_releases, a.current.as_str());
-        let t_current = || rel("v1.0.0", 0, Some("2026-01-01T00:00:00Z"), None);
-        let eco = fake(
-            root,
-            vec![a],
-            vec![dep("t", "v1.0.0", false)],
-            HashMap::from([
-                ("a".to_string(), a_releases),
-                ("t".to_string(), vec![t_current()]),
-            ]),
-            HashMap::from([("a".to_string(), a_current), ("t".to_string(), t_current())]),
-        );
-        pair_the_lock(&eco);
-        let ws = workspace(eco, Baseline::default());
-        let out = match command {
-            "fix" => ws.fix(&opts()).await,
-            "upgrade --transitive hide" => {
-                ws.upgrade(&RunOpts {
-                    transitive_mode: cooldown::app::TransitiveGate::Hide,
-                    ..opts()
-                })
-                .await
-            }
-            _ => ws.upgrade(&opts()).await,
-        };
-
-        let [_, from, to] = held_move.split_whitespace().collect::<Vec<_>>()[..] else {
-            panic!("{held_move}");
-        };
-        let changes = changes(&out.items);
-        let held: Vec<(&str, &str, &str)> = changes
-            .iter()
-            .filter(|item| item.skipped.is_some())
-            .map(|item| (item.name.as_str(), item.from.as_str(), item.to.as_str()))
-            .collect();
-        assert_eq!(held, [("a", from, to)], "{command}: {:?}", out.items);
-        let added: Vec<&LockEntry> = out
-            .items
-            .iter()
-            .filter_map(|row| match row {
-                UpgradeRow::Added(entry) => Some(entry),
-                _ => None,
-            })
-            .collect();
-        assert_eq!(
-            added
-                .iter()
-                .map(|entry| (entry.name.as_str(), entry.version.as_str()))
-                .collect::<Vec<_>>(),
-            [("a", to)],
-            "{command}: {:?}",
-            out.items
-        );
-        assert!(
-            out.warnings
-                .iter()
-                .all(|warning| warning.kind != DiagnosticKind::UnpairedMove),
-            "{command}: {:?}",
-            out.warnings
-        );
-    }
 }
 
 #[tokio::test]

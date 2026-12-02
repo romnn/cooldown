@@ -1,5 +1,5 @@
 //! The comparison of two images of a `pnpm-lock.yaml`: the moves each proven by a requirement
-//! both images hold, and the release records one image holds and the other does not.
+//! both images hold, and the releases one image holds and the other does not.
 //!
 //! A requirement is the record that holds it, a workspace importer or one peer context of a
 //! resolved package, with the dependency group it is listed under and its declared key.
@@ -10,15 +10,18 @@
 //! equal in both, since a package replaced under the same key may require anything.
 //! Pairing departing copies with arriving ones by name, newest version, or count would invent
 //! moves between unrelated copies.
-//! A release record is a `snapshots:` entry, one peer or patch context of a package, with the
-//! `resolution` of its `packages:` entry, or a `packages:` entry no snapshot holds a context of.
+//!
+//! A release one image holds and the other does not is a `packages:` entry with the patch a
+//! context applies to it, told apart by the entry's `resolution`.
+//! Its peer contexts are no part of it, so a package that only changed which peers it binds
+//! neither left nor entered the lock.
 
 use super::bindings::split_snapshot_key;
 use super::yarn::tarball_registry;
 use super::{
     DIRECT_GROUPS, NodeLock as _, Pnpm, PnpmImporter, PnpmLockDocument, PnpmResolution,
-    PnpmSnapshotsDocument, is_workspace_relative, parse_pnpm_document_strict, parse_pnpm_yaml,
-    snapshot_edge_target, strip_pnpm_peer_suffixes,
+    PnpmSnapshotsDocument, Tolerant, is_workspace_relative, parse_pnpm_document_strict,
+    parse_pnpm_yaml, snapshot_edge_target, strip_pnpm_peer_suffixes, trailing_group_start,
 };
 use crate::registry::NPM;
 use crate::version;
@@ -116,10 +119,29 @@ struct Image {
     resolutions: BTreeMap<String, PnpmResolution>,
     /// Every release the lock records with an established origin.
     releases: BTreeSet<Release>,
-    /// Every release record by its locator, the `snapshots:` key of one context of a package or
-    /// the key of a `packages:` entry no snapshot holds a context of, with the record's
-    /// `resolution`.
-    records: BTreeMap<String, Option<PnpmResolution>>,
+    /// The key of every `packages:` entry.
+    entries: BTreeSet<String>,
+    /// Every member of the lock ([`members`]) with what the lock records of it.
+    members: BTreeMap<Member, Entry>,
+}
+
+/// A release as the inventory of a lock tells it apart: a `packages:` entry and the patch a
+/// context of it applies, its peer contexts folded.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+struct Member {
+    /// The `packages:` entry's key.
+    entry: String,
+    /// The `(patch_hash=…)` groups of a patched context, in key order.
+    patch: Option<String>,
+}
+
+/// What a lock records of a [`Member`]'s `packages:` entry.
+#[derive(Clone, Default, PartialEq)]
+struct Entry {
+    /// The entry's `resolution`, which tells two artifacts under one key apart.
+    resolution: Option<PnpmResolution>,
+    /// The version pnpm records for an entry whose key spells no version.
+    version: Option<String>,
 }
 
 impl Image {
@@ -205,37 +227,98 @@ impl Image {
             })
             .collect();
 
-        // Every peer or patch context is a record, and so is a package no context names.
-        let mut records: BTreeMap<String, Option<PnpmResolution>> = snapshot_keys
-            .iter()
-            .map(|key| {
-                let resolution = resolutions.get(strip_pnpm_peer_suffixes(key)).cloned();
-                ((*key).to_owned(), resolution)
-            })
-            .collect();
-        let contexts: BTreeSet<&str> = snapshot_keys
-            .iter()
-            .map(|key| strip_pnpm_peer_suffixes(key))
-            .collect();
-        for (key, package) in document.packages.entries() {
-            if !contexts.contains(key) {
-                let resolution = package
-                    .known()
-                    .and_then(|package| package.resolution.clone());
-                records.insert(key.to_owned(), resolution);
-            }
-        }
+        let entries: BTreeSet<String> = document.packages.keys().map(str::to_owned).collect();
+        let members = members(&document, &snapshot_keys, &entries);
         Ok(Self {
             bound,
             resolutions,
             releases,
-            records,
+            entries,
+            members,
         })
+    }
+
+    /// The member the record `locator` is a context of ([`member_of`]).
+    fn member(&self, locator: &str) -> Member {
+        member_of(locator, &self.entries)
     }
 
     /// The `resolution` of the package whose snapshot `key` is, peer suffix stripped.
     fn holder_resolution(&self, key: &str) -> Option<&PnpmResolution> {
         self.resolutions.get(strip_pnpm_peer_suffixes(key))
+    }
+}
+
+/// Every member of a lock: the member of each `snapshots:` key, and each `packages:` entry no
+/// snapshot is a context of, with what the lock records of its entry.
+fn members(
+    document: &PnpmLockDocument,
+    snapshot_keys: &BTreeSet<&str>,
+    entries: &BTreeSet<String>,
+) -> BTreeMap<Member, Entry> {
+    let recorded: BTreeMap<&str, Entry> = document
+        .packages
+        .entries()
+        .map(|(key, package)| {
+            let package = package.known();
+            let entry = Entry {
+                resolution: package.and_then(|package| package.resolution.clone()),
+                version: package
+                    .and_then(|package| package.version.as_ref())
+                    .and_then(Tolerant::known)
+                    .cloned(),
+            };
+            (key, entry)
+        })
+        .collect();
+    let mut members: BTreeMap<Member, Entry> = snapshot_keys
+        .iter()
+        .map(|key| {
+            let member = member_of(key, entries);
+            let entry = recorded
+                .get(member.entry.as_str())
+                .cloned()
+                .unwrap_or_default();
+            (member, entry)
+        })
+        .collect();
+    let contexts: BTreeSet<String> = members.keys().map(|member| member.entry.clone()).collect();
+    for (key, entry) in recorded {
+        if !contexts.contains(key) {
+            let member = Member {
+                entry: key.to_owned(),
+                patch: None,
+            };
+            members.insert(member, entry);
+        }
+    }
+    members
+}
+
+/// The member the record `locator` is a context of: the `packages:` entry left once its trailing
+/// groups are stripped, each a peer context, a hashed peer context or a patch, with the patch
+/// groups among them.
+/// A locator no entry of `entries` matches at any length names the entry its groups leave.
+fn member_of(locator: &str, entries: &BTreeSet<String>) -> Member {
+    let mut entry = locator;
+    let mut patch = String::new();
+    while !entries.contains(entry) {
+        let Some((rest, group)) = entry
+            .ends_with(')')
+            .then(|| trailing_group_start(entry))
+            .flatten()
+            .and_then(|open| entry.get(..open).zip(entry.get(open..)))
+        else {
+            break;
+        };
+        if group.starts_with("(patch_hash=") {
+            patch.insert_str(0, group);
+        }
+        entry = rest;
+    }
+    Member {
+        entry: entry.to_owned(),
+        patch: (!patch.is_empty()).then_some(patch),
     }
 }
 
@@ -415,8 +498,63 @@ fn step(from: &str, to: &str) -> Option<Step> {
     })
 }
 
-/// Compares the pnpm lock `before` with the lock `after`, the moves sorted by package, origin,
-/// versions and peer context.
+/// A move two images of a lock prove, with the records it moved between.
+struct Proven<'image> {
+    moved: LockMove,
+    ends: Endpoints<'image>,
+}
+
+/// The moves from the pnpm lock `before` to the lock `after`, as [`compare_lock`] reports them.
+///
+/// # Errors
+///
+/// Returns the lock parse error of either side, and [`CoreError::LockUnreadable`] for a lock
+/// that lists a key twice ([`lists_a_key_twice`]).
+pub(crate) fn lock_moves(
+    before: &str,
+    after: &str,
+    manifests: &FileImages,
+) -> Result<Vec<LockMove>> {
+    let before = Image::read(before)?;
+    let after = Image::read(after)?;
+    Ok(prove(&before, &after, manifests)
+        .into_iter()
+        .map(|proven| proven.moved)
+        .collect())
+}
+
+/// Compares the pnpm lock `before` with the lock `after`: the moves ([`prove`]), and the
+/// releases one lock holds and the other does not.
+///
+/// A release is a [`Member`], the `packages:` entry and patch of a record, and it changed when
+/// its entry's `resolution` or recorded version did.
+/// A change of peer context alone changes no release.
+/// Each is labelled `npm` where its resolution establishes a registry origin and unlabelled
+/// otherwise.
+/// An empty lock, as a lock captured absent is read, holds no release.
+///
+/// # Errors
+///
+/// Returns the lock parse error of either side, and [`CoreError::LockUnreadable`] for a lock
+/// that lists a key twice ([`lists_a_key_twice`]), or holds a changed release that names no npm
+/// version in its key or its entry, such as one a git URL keys without a `version`.
+pub(crate) fn compare_lock(
+    before: &str,
+    after: &str,
+    manifests: &FileImages,
+) -> Result<LockComparison> {
+    let before = Image::read(before)?;
+    let after = Image::read(after)?;
+    let proven = prove(&before, &after, manifests);
+    Ok(LockComparison {
+        departed: releases(&before, &after, &proven, |ends| ends.from)?,
+        arrived: releases(&after, &before, &proven, |ends| ends.to)?,
+        moves: proven.into_iter().map(|proven| proven.moved).collect(),
+    })
+}
+
+/// The moves from the image `before` to the image `after`, sorted by package, origin, versions
+/// and peer context.
 ///
 /// One move gathers every requirement both locks hold, under the same record, group and key, that
 /// bound one record before and another record after, of the same real package from the same
@@ -430,25 +568,11 @@ fn step(from: &str, to: &str) -> Option<Step> {
 /// Each peer context of a release is its own record, so the moves of two contexts stay apart.
 /// A move names the importers among its requirements by the `package.json` that `manifests`
 /// captured for each.
-///
-/// Every record one lock holds and the other does not, by its locator and `resolution`, is a
-/// departed or arrived release, labelled `npm` where its resolution establishes a registry origin
-/// and unlabelled otherwise.
-/// An empty lock, as a lock captured absent is read, holds no record.
-///
-/// # Errors
-///
-/// Returns the lock parse error of either side, and [`CoreError::LockUnreadable`] for a lock
-/// that lists a key twice ([`lists_a_key_twice`]), or whose record that left or entered the lock
-/// names no npm version, such as one a URL or a path keys.
-pub(crate) fn compare_lock(
-    before: &str,
-    after: &str,
+fn prove<'image>(
+    before: &'image Image,
+    after: &'image Image,
     manifests: &FileImages,
-) -> Result<LockComparison> {
-    let before = Image::read(before)?;
-    let after = Image::read(after)?;
-
+) -> Vec<Proven<'image>> {
     // Group the continuing requirements by the records they moved between
     let mut grouped: BTreeMap<Endpoints<'_>, BTreeSet<MemberRef>> = BTreeMap::new();
     for (requirement, from) in &before.bound {
@@ -487,77 +611,82 @@ pub(crate) fn compare_lock(
             .insert(&source.origin);
     }
 
-    let mut ends: Vec<Endpoints<'_>> = Vec::new();
-    let mut moves = Vec::new();
-    for (endpoints, members) in grouped {
-        let Endpoints { from, to } = endpoints;
-        let Some(Step { kind, downgrade }) = step(&from.release.version, &to.release.version)
-        else {
-            continue;
-        };
-        let name = &from.release.source.name;
-        moves.push(LockMove {
-            package: PackageId::new(Pnpm::ID, name.clone(), Some(NPM.to_string())),
-            from: Version::new(from.release.version.clone()),
-            to: Version::new(to.release.version.clone()),
-            kind,
-            downgrade,
-            label_shared: origins
-                .get(name.as_str())
-                .is_some_and(|origins| origins.len() > 1),
-            members: members.into_iter().collect(),
-        });
-        ends.push(endpoints);
-    }
-    Ok(LockComparison {
-        departed: releases(&before, &after, &ends, |ends| ends.from)?,
-        arrived: releases(&after, &before, &ends, |ends| ends.to)?,
-        moves,
-    })
+    grouped
+        .into_iter()
+        .filter_map(|(ends, members)| {
+            let Endpoints { from, to } = ends;
+            let Step { kind, downgrade } = step(&from.release.version, &to.release.version)?;
+            let name = &from.release.source.name;
+            let moved = LockMove {
+                package: PackageId::new(Pnpm::ID, name.clone(), Some(NPM.to_string())),
+                from: Version::new(from.release.version.clone()),
+                to: Version::new(to.release.version.clone()),
+                kind,
+                downgrade,
+                label_shared: origins
+                    .get(name.as_str())
+                    .is_some_and(|origins| origins.len() > 1),
+                members: members.into_iter().collect(),
+            };
+            Some(Proven { moved, ends })
+        })
+        .collect()
 }
 
-/// The records `image` holds and `other` does not, by locator and `resolution`, each with the
-/// indices of the moves in `ends` whose `end` it is.
+/// The members `image` holds and `other` does not, or records otherwise, each with the indices
+/// of the moves in `proven` whose `end` is a context of it.
 ///
 /// # Errors
 ///
-/// Returns [`CoreError::LockUnreadable`] for such a record whose locator names no npm version.
+/// Returns [`CoreError::LockUnreadable`] for such a member that names no npm version.
 fn releases<'image>(
     image: &Image,
     other: &Image,
-    ends: &[Endpoints<'image>],
+    proven: &[Proven<'image>],
     end: impl Fn(&Endpoints<'image>) -> &'image Record,
 ) -> Result<Vec<LockRelease>> {
     let mut releases = Vec::new();
-    for (locator, resolution) in &image.records {
-        if other.records.get(locator) == Some(resolution) {
+    for (member, entry) in &image.members {
+        if other.members.get(member) == Some(entry) {
             continue;
         }
-        let base = strip_pnpm_peer_suffixes(locator);
         // The message quotes nothing from the lock, whose keys may carry credentials.
-        let Some((name, version)) =
-            split_snapshot_key(base).filter(|(_, version)| version::parse(version).is_some())
-        else {
+        let Some((name, version)) = named(&member.entry, entry.version.as_deref()) else {
             return Err(CoreError::LockUnreadable(format!(
                 "{}: a package that left or entered the lock has no version",
                 Pnpm::LOCKFILE
             )));
         };
-        let origin = resolution
+        let origin = entry
+            .resolution
             .as_ref()
-            .and_then(|resolution| origin(base, resolution));
+            .and_then(|resolution| origin(&member.entry, resolution));
         releases.push(LockRelease {
             package: PackageId::new(Pnpm::ID, name, origin.map(|_| NPM.to_string())),
             version: Version::new(version),
-            moves: ends
+            moves: proven
                 .iter()
                 .enumerate()
-                .filter(|(_, ends)| end(ends).locator == *locator)
+                .filter(|(_, proven)| image.member(&end(&proven.ends).locator) == *member)
                 .map(|(index, _)| index)
                 .collect(),
         });
     }
     Ok(releases)
+}
+
+/// The name and version of the `packages:` entry `key`: the version its key spells, or else the
+/// version the entry records, as pnpm does for an entry a URL, a path or a git reference keys.
+fn named<'entry>(
+    key: &'entry str,
+    recorded: Option<&'entry str>,
+) -> Option<(&'entry str, &'entry str)> {
+    let (name, reference) = split_snapshot_key(key)?;
+    [Some(reference), recorded]
+        .into_iter()
+        .flatten()
+        .find(|version| version::parse(version).is_some())
+        .map(|version| (name, version))
 }
 
 #[cfg(test)]

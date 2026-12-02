@@ -343,7 +343,7 @@ fn a_git_entry_respelled_with_its_source_moves_nothing() -> eyre::Result<()> {
     let compared = compare_locks(&before, &after)?;
 
     assert_eq!(compared.moves, []);
-    assert_eq!(releases(&compared), ["+newcomer 1.0.0", "+foo 1.0.0"]);
+    assert_eq!(releases(&compared), ["+foo 1.0.0", "+newcomer 1.0.0"]);
     Ok(())
 }
 
@@ -386,10 +386,10 @@ fn a_changed_requirer_continues_no_binding_without_a_declaration() -> eyre::Resu
     assert_eq!(
         releases(&compared),
         [
-            "-parent 1.0.0 by #0",
             "-foo 1.0.0",
-            "+parent 1.1.0 by #0",
-            "+foo 1.1.0"
+            "-parent 1.0.0 by #0",
+            "+foo 1.1.0",
+            "+parent 1.1.0 by #0"
         ]
     );
 
@@ -407,10 +407,10 @@ fn a_changed_requirer_continues_no_binding_without_a_declaration() -> eyre::Resu
     assert_eq!(
         releases(&compared),
         [
-            "-parent 1.0.0 by #1",
             "-foo 1.0.0 by #0",
-            "+parent 1.1.0 by #1",
-            "+foo 1.1.0 by #0"
+            "-parent 1.0.0 by #1",
+            "+foo 1.1.0 by #0",
+            "+parent 1.1.0 by #1"
         ]
     );
     let app = MemberRef {

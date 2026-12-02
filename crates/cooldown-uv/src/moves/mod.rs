@@ -460,17 +460,16 @@ pub(crate) fn compare(before: &UvLock, after: &UvLock) -> Result<LockComparison>
     }
 
     // Each pair of endpoints is classified once, however many requirements prove it
-    let mut ends: Vec<Endpoints<'_>> = Vec::new();
-    let mut moves = Vec::new();
-    for (endpoints, members) in proven {
-        let Endpoints { from, to } = &endpoints;
+    let mut classified: Vec<Proven<'_>> = Vec::new();
+    for (ends, members) in proven {
+        let Endpoints { from, to } = &ends;
         let (Some(from_version), Some(to_version)) = (from.version, to.version) else {
             continue;
         };
         let Some(Step { kind, downgrade }) = step(from_version, to_version) else {
             continue;
         };
-        moves.push(LockMove {
+        let moved = LockMove {
             package: PackageId::new(UV_ID, from.name, Some(PYPI.to_owned())),
             from: Version::new(from_version),
             to: Version::new(to_version),
@@ -480,23 +479,29 @@ pub(crate) fn compare(before: &UvLock, after: &UvLock) -> Result<LockComparison>
                 .get(from.name)
                 .is_some_and(|indexes| indexes.len() > 1),
             members: members.into_iter().collect(),
-        });
-        ends.push(endpoints);
+        };
+        classified.push(Proven { moved, ends });
     }
 
     Ok(LockComparison {
-        departed: releases(&earlier, &later, &ends, |ends| &ends.from),
-        arrived: releases(&later, &earlier, &ends, |ends| &ends.to),
-        moves,
+        departed: releases(&earlier, &later, &classified, |ends| &ends.from),
+        arrived: releases(&later, &earlier, &classified, |ends| &ends.to),
+        moves: classified.into_iter().map(|proven| proven.moved).collect(),
     })
 }
 
+/// A move two images of a lock prove, with the releases it moved between.
+struct Proven<'lock> {
+    moved: LockMove,
+    ends: Endpoints<'lock>,
+}
+
 /// The versioned packages `image` records and `other` does not ([`Release`]), each with the
-/// indices of the moves in `ends` whose `end` it is.
+/// indices of the moves in `proven` whose `end` it is.
 fn releases<'lock>(
     image: &Image<'lock>,
     other: &Image<'lock>,
-    ends: &[Endpoints<'lock>],
+    proven: &[Proven<'lock>],
     end: impl for<'ends> Fn(&'ends Endpoints<'lock>) -> &'ends Sourced<'lock>,
 ) -> Vec<LockRelease> {
     let recorded: BTreeSet<Release<'_>> = other.inventory.iter().map(Release::of).collect();
@@ -508,10 +513,10 @@ fn releases<'lock>(
             Some(LockRelease {
                 package: PackageId::new(UV_ID, package.name, label(package.source)),
                 version: Version::new(package.version?),
-                moves: ends
+                moves: proven
                     .iter()
                     .enumerate()
-                    .filter(|(_, ends)| end(ends) == package)
+                    .filter(|(_, proven)| end(&proven.ends) == package)
                     .map(|(index, _)| index)
                     .collect(),
             })

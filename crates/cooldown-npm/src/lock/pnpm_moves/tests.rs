@@ -254,8 +254,8 @@ fn a_copy_added_for_another_dependent_is_no_move() -> eyre::Result<()> {
 
 /// A requirement of a holder whose key changed, by its peer context or its version, has no
 /// continuation, so no move ends at the release it bound or the one it binds.
-/// A peer context is a record of its own, so `p` moving to another context at one version left
-/// one record and added another.
+/// A peer context is no part of a release, so `p` moving to another context at one version
+/// neither left nor entered the lock.
 #[test]
 fn a_changed_holder_continues_no_requirement() -> eyre::Result<()> {
     let holder = |key: &str, leaf: &str| {
@@ -284,10 +284,8 @@ fn a_changed_holder_continues_no_requirement() -> eyre::Result<()> {
         inventory(&compared),
         [
             "-leaf 1.0.0 npm",
-            "-p 1.0.0 npm",
             "-peer 1.0.0 npm",
             "+leaf 1.1.0 npm",
-            "+p 1.0.0 npm",
             "+peer 2.0.0 npm"
         ]
     );
@@ -416,18 +414,11 @@ fn peer_variants_of_a_target_are_not_merged() -> eyre::Result<()> {
             moved("leaf", "1.0.0", "1.1.0", UpdateKind::Minor, vec![]),
         ]
     );
-    // Each context is a record that one move ends at; the fixture also records each version's
-    // context-free snapshot, which no requirement binds.
+    // The contexts, and the context-free snapshot the fixture also records, fold into one
+    // release per version, which both moves end at.
     assert_eq!(
         inventory(&compared),
-        [
-            "-leaf 1.0.0 npm",
-            "-leaf 1.0.0 npm by #0",
-            "-leaf 1.0.0 npm by #1",
-            "+leaf 1.1.0 npm",
-            "+leaf 1.1.0 npm by #0",
-            "+leaf 1.1.0 npm by #1"
-        ]
+        ["-leaf 1.0.0 npm by #0 by #1", "+leaf 1.1.0 npm by #0 by #1"]
     );
     Ok(())
 }
@@ -923,4 +914,83 @@ fn a_record_without_a_version_that_changed_fails_the_comparison() {
     );
     // Unchanged, the same record needs no version.
     assert!(compare(&tarball("aaaa"), &tarball("aaaa")).is_ok());
+}
+
+/// pnpm hashes a long peer context into a group with neither `@` nor `=`, which is no part of the
+/// version: a hashed context that changed is no release, one that left names its version, and a
+/// patch at one version is a release of its own.
+#[test]
+fn a_hashed_peer_context_folds_into_its_release() -> eyre::Result<()> {
+    let hashed = |context: &str| {
+        formatdoc! {"
+            lockfileVersion: '9.0'
+
+            importers:
+
+              .:
+                dependencies:
+                  leaf:
+                    specifier: '*'
+                    version: 1.0.0{context}
+
+            packages:
+
+              leaf@1.0.0:
+                resolution: {{integrity: sha512-x}}
+
+            snapshots:
+
+              leaf@1.0.0{context}: {{}}
+        "}
+    };
+    let before = hashed("(4yqcytc6x3u4ky4rfqutcbsqty)");
+
+    // Peer context alone
+    let compared = compare(&before, &hashed("(7mzvmtcjlkd5qyl3kzgxgxz6ca)"))?;
+    assert_eq!(inventory(&compared), Vec::<String>::new());
+
+    // The release left the lock
+    let compared = compare(&before, "")?;
+    assert_eq!(inventory(&compared), ["-leaf 1.0.0 npm"]);
+
+    // A patch applied at the same version
+    let patched = hashed("(patch_hash=abc)(7mzvmtcjlkd5qyl3kzgxgxz6ca)");
+    let compared = compare(&before, &patched)?;
+    assert_eq!(inventory(&compared), ["-leaf 1.0.0 npm", "+leaf 1.0.0 npm"]);
+    Ok(())
+}
+
+/// A record keyed by a URL is named by the version its `packages:` entry records, so it left or
+/// entered the lock like any other release.
+#[test]
+fn a_url_keyed_release_is_named_by_its_recorded_version() -> eyre::Result<()> {
+    let tarball = |commit: &str, version: &str| {
+        formatdoc! {"
+            lockfileVersion: '9.0'
+
+            importers:
+
+              .:
+                dependencies:
+                  leaf:
+                    specifier: github:org/leaf
+                    version: https://codeload.github.com/org/leaf/tar.gz/{commit}
+
+            packages:
+
+              leaf@https://codeload.github.com/org/leaf/tar.gz/{commit}:
+                resolution: {{tarball: https://codeload.github.com/org/leaf/tar.gz/{commit}}}
+                version: {version}
+
+            snapshots:
+
+              leaf@https://codeload.github.com/org/leaf/tar.gz/{commit}: {{}}
+        "}
+    };
+
+    let compared = compare(&tarball("aaaa", "1.2.0"), &tarball("bbbb", "1.3.0"))?;
+
+    assert_eq!(compared.moves, []);
+    assert_eq!(inventory(&compared), ["-leaf 1.2.0 -", "+leaf 1.3.0 -"]);
+    Ok(())
 }

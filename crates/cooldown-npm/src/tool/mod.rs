@@ -4413,7 +4413,7 @@ fn copy_hold<L: NodeLock>(change: &Change, landing: &CopyLanding) -> Skipped {
 /// `after` that `applied` does not already state, as collateral rows by package name.
 ///
 /// Each row is one move the two locks prove through requirements both identify
-/// ([`NodeLock::compare_lock`]), so a copy that is not the name's newest is reported too, and a copy
+/// ([`NodeLock::lock_moves`]), so a copy that is not the name's newest is reported too, and a copy
 /// added for other dependents is no move of an old one.
 /// An applied row covers only the exact move it states: a planned candidate the resolve held can
 /// still have had its copy moved, and an applied row claiming a different landing (an overshoot the
@@ -4437,8 +4437,7 @@ fn copy_collateral<L: NodeLock>(
                 && version::compare(change.to.as_str(), moved.to.as_str()).is_eq()
         })
     };
-    Ok(L::compare_lock(before, after, &FileImages::new())?
-        .moves
+    Ok(L::lock_moves(before, after, &FileImages::new())?
         .into_iter()
         .filter(|moved| !stated(moved))
         .map(|moved| {
@@ -12980,6 +12979,87 @@ mod whole_graph_tests {
         .await?;
 
         assert!(report.applied.contains(&withheld), "{report:?}");
+        Ok(())
+    }
+
+    /// A resolve that drops a tarball pin whose entry records no version settles on its moves
+    /// alone, so the planned move lands; only the run's final comparison of the two locks, which
+    /// cannot name the dropped release, fails and warns instead of listing rows.
+    #[tokio::test]
+    async fn a_dropped_release_no_row_can_name_does_not_reject_the_resolve() -> eyre::Result<()> {
+        let before = indoc! {"
+            lockfileVersion: '9.0'
+
+            importers:
+
+              .:
+                dependencies:
+                  a:
+                    specifier: ^1.0.0
+                    version: 1.0.0
+
+            packages:
+
+              a@1.0.0:
+                resolution: {integrity: sha512-a1}
+
+              pin@https://codeload.github.com/org/pin/tar.gz/aaaa:
+                resolution: {tarball: https://codeload.github.com/org/pin/tar.gz/aaaa}
+
+            snapshots:
+
+              a@1.0.0:
+                dependencies:
+                  pin: https://codeload.github.com/org/pin/tar.gz/aaaa
+
+              pin@https://codeload.github.com/org/pin/tar.gz/aaaa: {}
+        "};
+        let after = indoc! {"
+            lockfileVersion: '9.0'
+
+            importers:
+
+              .:
+                dependencies:
+                  a:
+                    specifier: ^1.0.0
+                    version: 1.1.0
+
+            packages:
+
+              a@1.1.0:
+                resolution: {integrity: sha512-a2}
+
+            snapshots:
+
+              a@1.1.0: {}
+        "};
+        let (_directory, root, tool) =
+            settling_project(&serde_json::json!({ "a": "^1.0.0" }), before, after)?;
+        let planned = change("a", "1.0.0", "1.1.0", &[("app", ".")]);
+        let plan = Plan {
+            changes: vec![planned.clone()],
+            ..Plan::default()
+        };
+
+        let report = apply(&tool, &project(&root), plan).await?;
+
+        // The resolve commits its planned move.
+        assert_eq!(report.applied, [planned], "{report:?}");
+        assert_eq!(read(&root, "pnpm-lock.yaml")?, after);
+
+        // The final comparison fails on the dropped pin, which the run reports as a warning.
+        let image = |lock: &str| {
+            FileImages::from([(
+                Utf8PathBuf::from("pnpm-lock.yaml"),
+                Some(lock.as_bytes().to_vec()),
+            )])
+        };
+        let compared = tool.compare_lock(&project(&root), &image(before), &image(after));
+        assert!(
+            matches!(compared, Err(CoreError::LockUnreadable(_))),
+            "{compared:?}"
+        );
         Ok(())
     }
 

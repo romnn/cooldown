@@ -13,7 +13,6 @@
 mod declared;
 
 use crate::CARGO_ID;
-use crate::edges::multiset_difference;
 use crate::lockfile::{CargoLock, EntryIndex, LockPackage, LockPackageId};
 use crate::version;
 use camino::{Utf8Path, Utf8PathBuf};
@@ -93,7 +92,7 @@ pub(crate) fn compare(
                 .extend(to.member.clone());
         }
     }
-    let blocks = |lock: &CargoLock| -> Vec<LockPackageId> {
+    let blocks = |lock: &CargoLock| -> BTreeSet<LockPackageId> {
         lock.package.iter().filter_map(LockPackage::id).collect()
     };
     let (before_blocks, after_blocks) = (blocks(before.lock), blocks(after.lock));
@@ -125,21 +124,21 @@ pub(crate) fn compare(
     }
 }
 
-/// The blocks `blocks` holds beyond those `other` holds, each with the indices in `proven` of the
-/// moves whose `end` it is.
+/// The blocks `blocks` holds and `other` does not, by their full identity, each with the indices
+/// in `proven` of the moves whose `end` it is.
 fn releases<'lock>(
-    blocks: &[LockPackageId],
-    other: &[LockPackageId],
+    blocks: &BTreeSet<LockPackageId>,
+    other: &BTreeSet<LockPackageId>,
     proven: &[Proven<'lock>],
     end: impl Fn(&Proven<'lock>) -> &'lock LockPackageId,
 ) -> Vec<LockRelease> {
-    multiset_difference(blocks, other)
-        .into_iter()
+    blocks
+        .difference(other)
         .map(|block| LockRelease {
             moves: proven
                 .iter()
                 .enumerate()
-                .filter(|(_, proven)| *end(proven) == block)
+                .filter(|(_, proven)| end(proven) == block)
                 .map(|(index, _)| index)
                 .collect(),
             package: PackageId::new(
@@ -147,7 +146,7 @@ fn releases<'lock>(
                 block.name.clone(),
                 block.source().map(cooldown_core::redact::source_host_label),
             ),
-            version: Version::new(block.version),
+            version: Version::new(block.version.clone()),
         })
         .collect()
 }
