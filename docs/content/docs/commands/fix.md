@@ -23,9 +23,9 @@ Nothing to fix.
 When there are violations, each is rolled back to a matured version:
 
 ```text
- Package   Used by        From      To        Status        Reason
-─────────────────────────────────────────────────────────────────────
- left-pad  app            3.1.0     3.0.9     downgraded
+ Package   From      To        Status        Reason
+───────────────────────────────────────────────────
+ left-pad  3.1.0     3.0.9     downgraded
 ```
 
 A row that landed cleanly has an empty **Reason**: the status says it all. The summary line ends with what the run did to the lock, such as `lock re-verified`, or `dry-run (lock untouched)` under `--dry-run`.
