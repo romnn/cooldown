@@ -413,6 +413,7 @@ impl Landing<'_> {
                 )));
             }
         };
+        copy.check_berry_landing_workspaces(self.driver).await?;
         // Yarn rewrites every manifest it reads, so each install is followed by a restore of the
         // bytes cooldown authorized, which the next step must read.
         let manifests = Manifests::take(&copy.copy_root)?;

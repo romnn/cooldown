@@ -613,6 +613,85 @@ fn check_proves_a_lock_with_a_yarn_json_member_current() -> eyre::Result<()> {
     Ok(())
 }
 
+#[test]
+fn check_declines_when_classic_reads_a_workspace_the_copy_omits() -> eyre::Result<()> {
+    skip_if_missing!(YARN_CLASSIC, Ok(()));
+    let root = formatdoc! {r#"
+        {{
+          "name": "classic",
+          "version": "1.0.0",
+          "private": true,
+          "packageManager": "yarn@{YARN}",
+          "workspaces": ["{{packages,.yarn/packages}}/*"]
+        }}
+    "#};
+    let fixture = locked(&[
+        ("package.json", &root),
+        (
+            ".yarn/packages/hidden/yarn.json",
+            r#"{ "name": "hidden", "version": "1.0.0" }"#,
+        ),
+    ])?;
+    let before = project_files(fixture.root());
+    let listed = yarn(&fixture, &["--json", "workspaces", "info"])?;
+    assert!(listed.stdout_str().contains(".yarn/packages/hidden"));
+
+    let checked = cooldown(&fixture, &["check", "--freeze", FREEZE])?;
+    assert_eq!(
+        checked.error_kinds(),
+        BTreeSet::from(["lock_unknown".to_owned()]),
+        "{checked:#?}"
+    );
+    if cfg!(target_os = "linux") {
+        assert!(format!("{checked:#?}").contains("outside the resolver copy"));
+    }
+    assert_eq!(project_files(fixture.root()), before);
+    Ok(())
+}
+
+#[test]
+fn a_classic_landing_holds_when_the_resolver_copy_omits_a_member() -> eyre::Result<()> {
+    skip_if_missing!(YARN_CLASSIC, Ok(()));
+    let root = |range| {
+        formatdoc! {r#"
+            {{
+              "name": "classic",
+              "version": "1.0.0",
+              "private": true,
+              "packageManager": "yarn@{YARN}",
+              "dependencies": {{ "chalk": "{range}" }},
+              "workspaces": [".yarn/packages/*"]
+            }}
+        "#}
+    };
+    let member = (
+        ".yarn/packages/hidden/package.json",
+        r#"{ "name": "hidden", "version": "1.0.0" }"#,
+    );
+    let fixture = locked_behind(
+        &[("package.json", &root("4.0.0")), member],
+        &[("package.json", &root("^4.0.0")), member],
+    )?;
+    let before = project_files(fixture.root());
+    let lock_before = fixture.read_bytes("yarn.lock");
+    for args in [
+        vec!["upgrade", "--freeze", FREEZE],
+        vec!["upgrade", "--freeze", FREEZE, "--dry-run"],
+    ] {
+        let report = cooldown(&fixture, &args)?;
+        if declined_off_linux(&fixture, &report, &lock_before) {
+            return Ok(());
+        }
+        assert_eq!(report.summary_applied(), 0, "{report:#?}");
+        assert!(
+            format!("{report:#?}").contains("outside the resolver copy"),
+            "{report:#?}"
+        );
+        assert_eq!(project_files(fixture.root()), before);
+    }
+    Ok(())
+}
+
 /// `outdated` reads exactly the releases Yarn's own `yarn list` reads from the lock, `chalk` as
 /// the dependency the manifest declares and every package it locks as a transitive one.
 /// It agrees with `upgrade` on the plan: nothing caps `chalk` in this graph, so it is adoptable at

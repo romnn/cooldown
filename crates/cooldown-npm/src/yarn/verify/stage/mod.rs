@@ -37,12 +37,10 @@
 //! Local references are followed from every copied manifest, those of `file:`, `portal:`, and
 //! `link:` targets included.
 //!
-//! The manifests are a superset of the workspaces Yarn's glob finds outside those three folders,
-//! but not inside them.
-//! Either Yarn finds members there through a pattern that spells its way in, such as
-//! `.yarn/packages/*` or `{packages,.yarn/packages}/*`, and Yarn Classic also through a wildcard
-//! that matches one, such as `.y*` or a `*` matching an installed `node_modules`.
-//! The copy does not hold such a member, so Yarn resolves the copy without it.
+//! Yarn's workspace patterns can reach manifests under the skipped folders.
+//! Before resolving, Yarn checks its workspace list with and without those manifest candidates
+//! in the scratch copy.
+//! The copy is declined if those candidates affect workspace discovery.
 //!
 //! Yarn's own output folders are redirected into the scratch directory by the run's settings
 //! ([`Outputs`]).
@@ -77,6 +75,7 @@
 mod planner;
 #[cfg(test)]
 mod tests;
+mod workspace_probe;
 
 use crate::manifest::display_rel;
 use crate::manifest::workspaces::YarnEnvironment;
@@ -86,6 +85,7 @@ use cooldown_core::{CoreError, Result};
 use planner::{Planner, canonical};
 use sha2::{Digest as _, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
+pub(super) use workspace_probe::WorkspaceProbe;
 
 /// A SHA-256 digest of every input a verification copied or read in place.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -118,7 +118,7 @@ impl Outputs {
 
 /// Whether a project can be copied for verification, and the copy if it can.
 pub(super) enum Planned {
-    Ready(Plan),
+    Ready(Box<Plan>),
     /// Why the copy could not reproduce what Yarn reads for the project.
     Declined(String),
 }
@@ -140,6 +140,8 @@ pub(super) struct Plan {
     in_place: BTreeMap<Utf8PathBuf, InPlace>,
     /// Every rc file planning read, copied or in place, which may hold registry credentials.
     rc_files: BTreeSet<Utf8PathBuf>,
+    /// Omitted manifest candidates to show Yarn only when verifying workspace coverage.
+    workspace_probe: WorkspaceProbe,
 }
 
 /// One entry of the copy.
@@ -232,6 +234,7 @@ pub(super) struct Staged {
     pub(super) outputs: Outputs,
     /// The digest of exactly the bytes copied and the inputs read in place.
     pub(super) digest: InputDigest,
+    pub(super) workspace_probe: WorkspaceProbe,
 }
 
 /// Why planning stopped: a reason to decline, or an input that could not be read.
@@ -260,7 +263,7 @@ pub(super) fn plan(
     bases: &[Utf8PathBuf],
 ) -> Result<Planned> {
     match Planner::plan(root, lock, environment, bases) {
-        Ok(plan) => Ok(Planned::Ready(plan)),
+        Ok(plan) => Ok(Planned::Ready(Box::new(plan))),
         Err(Refusal::Decline(reason)) => Ok(Planned::Declined(reason)),
         Err(Refusal::Error(err)) => Err(err),
     }
@@ -315,7 +318,13 @@ impl Plan {
     ///
     /// A preview copy holding them sees the rc files above the project that the project itself
     /// has, which its own copy would otherwise read from wherever the preview copy lies.
-    pub(super) fn copied_sources(&self) -> Vec<Utf8PathBuf> {
+    pub(super) fn copied_sources(&self) -> Result<Vec<Utf8PathBuf>> {
+        if self.workspace_probe.requires_directory_links() {
+            return Err(CoreError::Config(
+                "a preview cannot reproduce directory links needed by Yarn workspace discovery"
+                    .to_owned(),
+            ));
+        }
         let copied = self.entries.values().filter_map(|entry| match entry {
             Entry::File { source }
             | Entry::Screened { source, .. }
@@ -327,7 +336,10 @@ impl Plan {
             .iter()
             .filter(|(_, read)| matches!(read, InPlace::Screened(Some(_))))
             .map(|(path, _)| path.clone());
-        copied.chain(read_in_place).collect()
+        Ok(copied
+            .chain(read_in_place)
+            .chain(self.workspace_probe.manifest_sources())
+            .collect())
     }
 
     /// The digest the copy would have if it were written now, or `None` when a screened input
@@ -384,11 +396,18 @@ impl Plan {
             Err(_) => tree.clone(),
         };
         std::fs::create_dir_all(&copy_root).map_err(|err| filesystem(&copy_root, &err))?;
+        if let Some(link) = self.workspace_probe.broken_resolver_link(&copy_root) {
+            return Ok(Materialized::Declined(format!(
+                "{} does not reach its workspace directory in the resolver copy",
+                display_rel(link)
+            )));
+        }
         Ok(Materialized::Ready(Box::new(Staged {
             outputs: Outputs::under(&anchor),
             scratch,
             copy_root,
             digest,
+            workspace_probe: self.workspace_probe,
         })))
     }
 
@@ -468,6 +487,9 @@ impl Plan {
                 }
                 None => digest.record(Record::Absent, path, &[]),
             }
+        }
+        if let Some(changed) = self.workspace_probe.record(&self.root, &mut digest)? {
+            return Ok(Copied::Changed(changed));
         }
         Ok(Copied::Digest(digest.finish()))
     }

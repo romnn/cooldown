@@ -1,7 +1,7 @@
 //! Planning a copy: walking the project, following every range a manifest declares to the files
 //! it makes Yarn read, and choosing where the copy may go.
 
-use super::{Entry, InPlace, Merge, Plan, Refusal, filesystem, merge};
+use super::{Entry, InPlace, Merge, Plan, Refusal, WorkspaceProbe, filesystem, merge};
 use crate::lock::{BerryLock, percent_decode};
 use crate::manifest::display_rel;
 use crate::manifest::workspaces::{DEFAULT_RC_FILENAME, YarnEnvironment, parse_settings};
@@ -71,6 +71,7 @@ pub(super) struct Planner<'a> {
     /// Manifests whose ranges are still to be followed, by the path Yarn reads them at.
     pending: Vec<Utf8PathBuf>,
     followed: BTreeSet<Utf8PathBuf>,
+    skipped: Vec<Utf8PathBuf>,
 }
 
 impl<'a> Planner<'a> {
@@ -121,6 +122,7 @@ impl<'a> Planner<'a> {
             expected_links: BTreeMap::new(),
             pending: Vec::new(),
             followed: BTreeSet::new(),
+            skipped: Vec::new(),
         };
 
         // Project inputs, then everything their ranges reach
@@ -129,7 +131,15 @@ impl<'a> Planner<'a> {
 
         // Where the copy goes decides which rc files it holds and which it shares
         let base = planner.choose_base(&home, under_home, bases)?;
-        let rc_files = planner.stage_rc_files(&home, &base)?;
+        let workspace_probe = planner.workspace_probe()?;
+        for target in workspace_probe.resolver_link_targets() {
+            let source = planner.root.join(target);
+            planner.insert(planner.relative(&source)?, Entry::Directory { source })?;
+        }
+        let rc_files = planner.stage_rc_files(&home, &base, &workspace_probe)?;
+        if format == LockFormat::Classic && !workspace_probe.is_empty() {
+            planner.observe_classic_discovery_config()?;
+        }
         let root = planner.root.clone();
         // Yarn Classic reads none of these settings, and a landing runs it with `yarn-path`
         // ignored.
@@ -148,6 +158,7 @@ impl<'a> Planner<'a> {
             entries: planner.entries,
             in_place: planner.in_place,
             rc_files: planner.rc_files,
+            workspace_probe,
         })
     }
 
@@ -176,16 +187,213 @@ impl<'a> Planner<'a> {
         for Child { name, file_type } in children(&self.root, directory)? {
             let path = directory.join(&name);
             if file_type.is_dir() {
-                if !SKIPPED.contains(&name.as_str()) {
+                if SKIPPED.contains(&name.as_str()) {
+                    self.skipped.push(path);
+                } else {
+                    // Berry tries to read an existing manifest path even if it is a directory.
+                    if self.format == LockFormat::Berry
+                        && self.is_workspace_manifest(&path, &name)?
+                    {
+                        self.insert(
+                            self.relative(&path)?,
+                            Entry::Directory {
+                                source: path.clone(),
+                            },
+                        )?;
+                    }
                     self.walk(&path)?;
                 }
             } else if file_type.is_symlink() {
                 self.walk_link(&path, &name)?;
-            } else if file_type.is_file() && self.manifests().contains(&name.as_str()) {
+            } else if file_type.is_file() && self.is_workspace_manifest(&path, &name)? {
                 self.pending.push(path);
             }
         }
         Ok(())
+    }
+
+    fn workspace_probe(&self) -> std::result::Result<WorkspaceProbe, Refusal> {
+        let mut probe = WorkspaceProbe::default();
+        let Some(patterns) = self.project_workspace_patterns()? else {
+            if self.format == LockFormat::Classic {
+                self.check_classic_workspace_root()?;
+            }
+            return Ok(probe);
+        };
+        if patterns.is_empty() {
+            return Ok(probe);
+        }
+        let prefixes = literal_workspace_roots(self.format, &patterns);
+        let reachable = |path: &Utf8Path| {
+            prefixes.as_ref().is_none_or(|prefixes| {
+                path.strip_prefix(&self.root)
+                    .ok()
+                    .and_then(|path| path.components().next())
+                    .is_some_and(|component| {
+                        let name = component.as_str();
+                        !name.is_ascii()
+                            || prefixes.iter().any(|prefix| {
+                                prefix.eq_ignore_ascii_case(name)
+                                    || (*prefix == "!" && name.starts_with('!'))
+                            })
+                    })
+            })
+        };
+        let mut directories: Vec<_> = self
+            .skipped
+            .iter()
+            .filter(|path| reachable(path))
+            .cloned()
+            .collect();
+        for (location, entry) in &self.entries {
+            if matches!(
+                entry,
+                Entry::Link {
+                    directory: true,
+                    ..
+                }
+            ) {
+                let path = self.boundary.join(location);
+                if path.starts_with(&self.root) && reachable(&path) {
+                    let reached = self.workspace_link_target(&path)?;
+                    probe.require_directory_link(
+                        self.project_relative(&path)?,
+                        self.project_relative(&reached)?,
+                    );
+                    directories.push(reached);
+                }
+            }
+        }
+        let mut visited = BTreeSet::new();
+        while let Some(directory) = directories.pop() {
+            if !visited.insert(directory.clone()) {
+                continue;
+            }
+            for Child { name, file_type } in children(&self.root, &directory)? {
+                let path = directory.join(&name);
+                let manifest = self.is_workspace_manifest(&path, &name)?;
+                if self.format == LockFormat::Berry && manifest && !is_file(&path)? {
+                    return decline(format!(
+                        "{} is not a readable workspace manifest",
+                        shown(&self.root, &path)
+                    ));
+                }
+                if file_type.is_dir() {
+                    directories.push(path);
+                    continue;
+                }
+                let position = self.relative(&path)?;
+                let staged = self.entries.get(&position);
+                if file_type.is_symlink() && is_directory(&path)? {
+                    let reached = self.workspace_link_target(&path)?;
+                    directories.push(reached.clone());
+                    let target = self.project_relative(&reached)?;
+                    let location = self.project_relative(&path)?;
+                    if staged.is_some() {
+                        probe.require_directory_link(location, target);
+                        continue;
+                    }
+                    let mut in_copy = Utf8PathBuf::new();
+                    for _ in parent(&location).components() {
+                        in_copy.push("..");
+                    }
+                    in_copy.push(target);
+                    probe.link(location, path, reached, in_copy);
+                } else if manifest && is_file(&path)? {
+                    self.probe_manifest(&mut probe, path, staged)?;
+                }
+            }
+        }
+        Ok(probe)
+    }
+
+    fn probe_manifest(
+        &self,
+        probe: &mut WorkspaceProbe,
+        path: Utf8PathBuf,
+        staged: Option<&Entry>,
+    ) -> std::result::Result<(), Refusal> {
+        match staged {
+            Some(Entry::Screened { .. }) => {}
+            Some(_) => {
+                return decline(format!(
+                    "{} can enter workspace discovery without being screened",
+                    shown(&self.root, &path)
+                ));
+            }
+            None => {
+                // Berry queues a workspace based on manifest existence. Classic also checks
+                // its name and version, so its discovery command needs the actual contents.
+                let bytes = if self.format == LockFormat::Classic {
+                    Some(std::fs::read(&path).map_err(|error| filesystem(&path, &error))?)
+                } else {
+                    None
+                };
+                probe.manifest(self.project_relative(&path)?, path, bytes);
+            }
+        }
+        Ok(())
+    }
+
+    fn check_classic_workspace_root(&self) -> std::result::Result<(), Refusal> {
+        for ancestor in self.root.ancestors().skip(1) {
+            for manifest in self.manifests() {
+                let Some(bytes) = read_optional(&ancestor.join(manifest))? else {
+                    continue;
+                };
+                if parse_manifest(&bytes)
+                    .is_none_or(|document| workspace_patterns(&document).is_some())
+                {
+                    return decline("the Yarn Classic workspace root may be above the project");
+                }
+                break;
+            }
+        }
+        Ok(())
+    }
+
+    fn workspace_link_target(&self, path: &Utf8Path) -> std::result::Result<Utf8PathBuf, Refusal> {
+        let reached = canonical(path.as_std_path())?;
+        if !reached.starts_with(&self.root) {
+            return decline(format!(
+                "{} links outside the project during workspace discovery",
+                shown(&self.root, path)
+            ));
+        }
+        if path.starts_with(&reached) {
+            return decline(format!(
+                "{} would send workspace discovery back into its ancestors",
+                shown(&self.root, path)
+            ));
+        }
+        Ok(reached)
+    }
+
+    fn project_workspace_patterns(&self) -> std::result::Result<Option<Vec<Value>>, Refusal> {
+        for manifest in self.manifests() {
+            let path = self.root.join(manifest);
+            if let Some(Entry::Screened { bytes, .. }) = self.entries.get(&self.relative(&path)?) {
+                let Some(document) = parse_manifest(bytes) else {
+                    return decline(format!(
+                        "cannot screen {} for inputs Yarn may read",
+                        shown(&self.root, &path)
+                    ));
+                };
+                return Ok(workspace_patterns(&document).map(<[Value]>::to_vec));
+            }
+        }
+        Ok(None)
+    }
+
+    fn project_relative(&self, path: &Utf8Path) -> std::result::Result<Utf8PathBuf, Refusal> {
+        path.strip_prefix(&self.root)
+            .map(Utf8Path::to_owned)
+            .map_err(|_| {
+                Refusal::Decline(format!(
+                    "{} is outside the Yarn project",
+                    shown(&self.root, path)
+                ))
+            })
     }
 
     /// The manifest names Yarn reads for the lock's format.
@@ -194,6 +402,30 @@ impl<'a> Planner<'a> {
             LockFormat::Classic => &CLASSIC_MANIFESTS,
             LockFormat::Berry => &BERRY_MANIFESTS,
         }
+    }
+
+    fn is_workspace_manifest(
+        &self,
+        path: &Utf8Path,
+        name: &str,
+    ) -> std::result::Result<bool, Refusal> {
+        for manifest in self.manifests() {
+            if name == *manifest {
+                return Ok(true);
+            }
+            if name.eq_ignore_ascii_case(manifest) {
+                let expected = path.with_file_name(manifest);
+                if (is_file(&expected)? || is_directory(&expected)?)
+                    && canonical(path.as_std_path())? == canonical(expected.as_std_path())?
+                {
+                    return decline(format!(
+                        "{} uses a case variant of a Yarn workspace manifest",
+                        shown(&self.root, path)
+                    ));
+                }
+            }
+        }
+        Ok(false)
     }
 
     /// Stages a symbolic link the walk meets.
@@ -213,7 +445,7 @@ impl<'a> Planner<'a> {
         };
         let metadata = std::fs::metadata(path).map_err(|err| filesystem(path, &err))?;
         if metadata.is_file() {
-            if self.manifests().contains(&name) {
+            if self.is_workspace_manifest(path, name)? {
                 self.pending.push(path.to_owned());
             }
             return Ok(());
@@ -261,8 +493,7 @@ impl<'a> Planner<'a> {
             }
             let content = std::fs::read(&manifest).map_err(|err| filesystem(&manifest, &err))?;
             self.stage_screened(&manifest, content.clone())?;
-            // Yarn reports a manifest it cannot parse itself, before any verdict.
-            let Ok(document) = serde_json::from_slice::<Value>(&content) else {
+            let Some(document) = parse_manifest(&content) else {
                 continue;
             };
             self.screen_workspaces(&manifest, &document)?;
@@ -283,18 +514,11 @@ impl<'a> Planner<'a> {
         manifest: &Utf8Path,
         document: &Value,
     ) -> std::result::Result<(), Refusal> {
-        let patterns = match document.get("workspaces") {
-            Some(Value::Array(patterns)) => patterns,
-            Some(Value::Object(object)) => match object.get("packages") {
-                Some(Value::Array(patterns)) => patterns,
-                _ => return Ok(()),
-            },
-            _ => return Ok(()),
+        let Some(patterns) = workspace_patterns(document) else {
+            return Ok(());
         };
         for pattern in patterns.iter().filter_map(Value::as_str) {
-            let parent_step = pattern.split(['/', '\\']).any(|segment| segment == "..");
-            let absolute = pattern.starts_with(['/', '\\']) || Utf8Path::new(pattern).is_absolute();
-            if parent_step || absolute {
+            if !workspace_pattern_is_local(pattern) {
                 return decline(format!(
                     "{} declares the workspace pattern `{pattern}`, which may match outside the \
                      project the verification copy holds",
@@ -562,6 +786,7 @@ impl<'a> Planner<'a> {
         &mut self,
         home: &Utf8Path,
         base: &Utf8Path,
+        workspace_probe: &WorkspaceProbe,
     ) -> std::result::Result<Vec<RcFile>, Refusal> {
         let names = match self.format {
             LockFormat::Classic => CLASSIC_RC_FILES.to_vec(),
@@ -582,7 +807,7 @@ impl<'a> Planner<'a> {
                 let Some(content) = content else {
                     continue;
                 };
-                let settings = self.rc_settings(&path, &content)?;
+                let settings = self.rc_settings(&path, &content, workspace_probe)?;
                 if !shared {
                     self.stage_screened(&path, content)?;
                 }
@@ -603,7 +828,7 @@ impl<'a> Planner<'a> {
             self.in_place
                 .insert(path.clone(), InPlace::Screened(content.clone()));
             if let Some(content) = content {
-                let settings = self.rc_settings(&path, &content)?;
+                let settings = self.rc_settings(&path, &content, workspace_probe)?;
                 rc_files.push(RcFile {
                     path,
                     staged: false,
@@ -631,11 +856,36 @@ impl<'a> Planner<'a> {
         &self,
         path: &Utf8Path,
         content: &[u8],
+        workspace_probe: &WorkspaceProbe,
     ) -> std::result::Result<serde_json::Map<String, Value>, Refusal> {
         if self.format == LockFormat::Classic {
+            if !workspace_probe.is_empty() && classic_workspace_flags(content) {
+                return decline(format!(
+                    "{} can change which workspaces Yarn Classic reads during an install",
+                    shown(&self.root, path)
+                ));
+            }
             return Ok(serde_json::Map::new());
         }
         parse_settings(&self.root, path, content).map_err(Refusal::Decline)
+    }
+
+    fn observe_classic_discovery_config(&mut self) -> std::result::Result<(), Refusal> {
+        for path in crate::yarn::classic::launcher_rc_files(&self.root, self.environment) {
+            if self.rc_files.contains(&path) || is_directory(&path)? {
+                continue;
+            }
+            let content = read_optional(&path)?;
+            if content.as_deref().is_some_and(classic_workspace_flags) {
+                return decline(format!(
+                    "{} can change which workspaces Yarn Classic reads during an install",
+                    shown(&self.root, &path)
+                ));
+            }
+            self.rc_files.insert(path.clone());
+            self.in_place.insert(path, InPlace::Screened(content));
+        }
+        Ok(())
     }
 
     /// Stages or records the Yarn release each `yarnPath` names, in an rc file or the
@@ -812,6 +1062,93 @@ impl<'a> Planner<'a> {
             )),
         }
     }
+}
+
+fn parse_manifest(bytes: &[u8]) -> Option<Value> {
+    let bytes = bytes.strip_prefix(b"\xef\xbb\xbf").unwrap_or(bytes);
+    serde_json::from_str(&String::from_utf8_lossy(bytes)).ok()
+}
+
+fn workspace_patterns(document: &Value) -> Option<&[Value]> {
+    let patterns = match document.get("workspaces")? {
+        Value::Object(object) => object.get("packages")?,
+        patterns => patterns,
+    };
+    patterns.as_array().map(Vec::as_slice)
+}
+
+/// Identifies top-level directories that a prefix can reach without interpreting any glob.
+fn literal_workspace_roots(format: LockFormat, patterns: &[Value]) -> Option<BTreeSet<&str>> {
+    let mut roots = BTreeSet::new();
+    for pattern in patterns {
+        let mut pattern = pattern.as_str()?;
+        if pattern == "!**/node_modules/**" {
+            // Classic's glob reads a leading `!` literally. Berry treats it as an exclusion.
+            if format == LockFormat::Classic {
+                roots.insert("!");
+            }
+            continue;
+        }
+        while let Some(relative) = pattern.strip_prefix("./") {
+            pattern = relative;
+        }
+        let prefix = pattern.split('/').next()?;
+        if prefix.is_empty()
+            || !prefix
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'-' | b'_'))
+        {
+            return None;
+        }
+        roots.insert(prefix);
+    }
+    (!roots.is_empty()).then_some(roots)
+}
+
+/// Command-specific flags can make Classic's install look at a different workspace tree.
+fn classic_workspace_flags(content: &[u8]) -> bool {
+    let text = String::from_utf8_lossy(content);
+    if text.contains('\\') {
+        return true;
+    }
+    text.lines().any(|line| {
+        let line = line.trim_start();
+        !line.starts_with('#')
+            && ["--install.", "--workspaces."].iter().any(|command| {
+                line.split_once(command).is_some_and(|(_, flag)| {
+                    [
+                        "modules-folder",
+                        "cwd",
+                        "workspaces-experimental",
+                        "use-yarnrc",
+                        "no-default-rc",
+                    ]
+                    .iter()
+                    .any(|option| flag.starts_with(option))
+                })
+            })
+    })
+}
+
+/// Braces expand before Yarn decides which directories a glob can read.
+fn workspace_pattern_is_local(pattern: &str) -> bool {
+    let pattern = pattern.trim_start_matches('!');
+    if pattern.starts_with('/') || pattern.contains(['\\', ':']) {
+        return false;
+    }
+    if ["{/", ",/", "{,", ",}", ",,"]
+        .iter()
+        .any(|shape| pattern.contains(shape))
+    {
+        return false;
+    }
+    pattern.split('/').all(|segment| {
+        segment != ".."
+            && (!segment.contains(['{', '}'])
+                || !segment
+                    .split(['{', '}', ','])
+                    .any(|part| part == "." || part.contains("..")))
+    })
 }
 
 /// How a local range reaches its package.

@@ -39,7 +39,8 @@ use camino::{Utf8Path, Utf8PathBuf};
 use cooldown_core::{CoreError, LockStatus, LockVerifyReport, Project, Result};
 use profile::Profile;
 use report::Verdict;
-use stage::{Materialized, Planned, Staged};
+use stage::{Materialized, Planned, Staged, WorkspaceProbe};
+use std::collections::BTreeSet;
 
 /// The lockfile Berry reads and verification copies.
 const LOCKFILE: &str = "yarn.lock";
@@ -88,38 +89,27 @@ pub(super) async fn lock_current(
             "{lock_path} is no Yarn Berry lock"
         )));
     }
-    let plan = match stage::plan(
-        &project.root,
-        &lock_text,
-        &context.environment,
-        &context.bases,
-    )? {
-        Planned::Ready(plan) => plan,
-        Planned::Declined(reason) => return Ok(unknown(&project.root, &reason)),
+    let copy = match resolve_copy(project, &lock_text, context)? {
+        Copied::Ready(copy) => copy,
+        Copied::Declined(reason) => return Ok(unknown(&project.root, &reason)),
     };
-    let staged = match plan.materialize()? {
-        Materialized::Ready(staged) => staged,
-        Materialized::Declined(reason) => return Ok(unknown(&project.root, &reason)),
-    };
-    let Staged {
-        scratch,
-        copy_root,
-        outputs,
-        digest,
-    } = *staged;
     let root = &project.root;
-    let mut overrides = profile::base_overrides(&outputs);
-    let probe = probe(driver, &copy_root, &overrides).await?;
+    let copy_root = &copy.copy_root;
+    let mut overrides = profile::base_overrides(&copy.outputs);
+    let probe = probe(driver, copy_root, &overrides).await?;
     let probed = match probe.and_then(|version| Profile::of(&version)) {
         Ok(probed) => probed,
-        Err(reason) => return Ok(unknown(root, &relabel(&reason, &copy_root))),
+        Err(reason) => return Ok(unknown(root, &relabel(&reason, copy_root))),
     };
     overrides.extend(probed.profile.overrides());
+    match copy.berry_workspace_coverage(driver, &overrides).await {
+        Ok(()) => {}
+        Err(CoreError::UnacceptableResolve(reason)) => return Ok(unknown(root, &reason)),
+        Err(error) => return Err(error),
+    }
     let output = driver
-        .output_overriding(&copy_root, &probed.profile.args(), &overrides)
+        .output_overriding(copy_root, &probed.profile.args(), &overrides)
         .await?;
-    // Yarn has exited, so nothing reads the copy any more.
-    drop(scratch);
     let stdout = String::from_utf8_lossy(&output.stdout);
     let stderr = String::from_utf8_lossy(&output.stderr);
     let version = &probed.version;
@@ -132,7 +122,7 @@ pub(super) async fn lock_current(
                      {root})"
                 ),
             },
-            digest: Some(digest),
+            digest: Some(copy.digest.clone()),
         },
         Verdict::Stale { diff } => Verification {
             report: LockVerifyReport {
@@ -143,7 +133,7 @@ pub(super) async fn lock_current(
                          (`yarn install --immutable` fails with YN0028):\n{}",
                         quoted(&diff, QUOTED_DIFF)
                     ),
-                    &copy_root,
+                    copy_root,
                 ),
             },
             digest: None,
@@ -157,7 +147,7 @@ pub(super) async fn lock_current(
                      `yarn install`: {}",
                     quoted(&errors, QUOTED_ERRORS)
                 ),
-                &copy_root,
+                copy_root,
             ),
         ),
         Verdict::NoReport => unknown(
@@ -167,7 +157,7 @@ pub(super) async fn lock_current(
                     "Yarn {version} printed no install report: {}",
                     first_lines(&format!("{stdout}\n{stderr}"), QUOTED_ERRORS)
                 ),
-                &copy_root,
+                copy_root,
             ),
         ),
     })
@@ -186,12 +176,68 @@ pub(super) struct ResolveCopy {
     /// The digest of the project's inputs the copy holds, which [`live_digest`] gives again only
     /// while none of them changed.
     pub(super) digest: InputDigest,
+    workspace_probe: WorkspaceProbe,
 }
 
 impl ResolveCopy {
     /// The scratch directory, below which the copy and Yarn's output lie.
     pub(super) fn scratch(&self) -> &Utf8Path {
         self.scratch.root()
+    }
+
+    /// Declines a copy whose omitted files change the workspaces Yarn reads.
+    pub(super) async fn workspace_coverage<L, F>(&self, list: L) -> Result<()>
+    where
+        L: Fn() -> F,
+        F: Future<Output = Result<BTreeSet<Utf8PathBuf>>>,
+    {
+        if self.workspace_probe.is_empty() {
+            return Ok(());
+        }
+        let before = list().await?;
+        self.workspace_probe
+            .add_to(&self.copy_root)
+            .map_err(|error| {
+                CoreError::UnacceptableResolve(relabel(&error.to_string(), &self.copy_root))
+            })?;
+        let after = list().await?;
+        if before != after
+            || self
+                .workspace_probe
+                .adds_manifest_to(&self.copy_root, &after)?
+        {
+            return Err(CoreError::UnacceptableResolve(
+                "Yarn reads workspace manifests outside the resolver copy".to_owned(),
+            ));
+        }
+        self.workspace_probe.remove_from(&self.copy_root)
+    }
+
+    async fn berry_workspace_coverage(
+        &self,
+        driver: &NodeCmd,
+        overrides: &[EnvOverride],
+    ) -> Result<()> {
+        self.workspace_coverage(|| async {
+            let args = ["workspaces", "list", "--json"].map(str::to_owned);
+            let output = driver
+                .output_overriding(&self.copy_root, &args, overrides)
+                .await?;
+            if !output.status.success() {
+                return Err(CoreError::UnacceptableResolve(
+                    "Yarn did not list its workspaces".to_owned(),
+                ));
+            }
+            berry_locations(&String::from_utf8_lossy(&output.stdout))
+                .map_err(CoreError::UnacceptableResolve)
+        })
+        .await
+    }
+
+    pub(super) async fn check_berry_landing_workspaces(&self, driver: &NodeCmd) -> Result<()> {
+        let mut overrides = profile::base_overrides(&self.outputs);
+        overrides.extend(Profile::Yarn4.overrides());
+        self.berry_workspace_coverage(driver, &overrides).await
     }
 }
 
@@ -223,16 +269,78 @@ pub(super) fn resolve_copy(project: &Project, lock: &str, context: &Context) -> 
                 copy_root,
                 outputs,
                 digest,
+                workspace_probe,
             } = *staged;
             Copied::Ready(Box::new(ResolveCopy {
                 scratch,
                 copy_root,
                 outputs,
                 digest,
+                workspace_probe,
             }))
         }
         Materialized::Declined(reason) => Copied::Declined(reason),
     })
+}
+
+#[derive(serde::Deserialize)]
+struct WorkspaceLocation {
+    location: Utf8PathBuf,
+}
+
+fn local_locations(
+    locations: impl IntoIterator<Item = WorkspaceLocation>,
+) -> std::result::Result<BTreeSet<Utf8PathBuf>, String> {
+    locations
+        .into_iter()
+        .map(|member| {
+            let path = member.location;
+            if path.as_str() == "."
+                || (!path.as_str().is_empty()
+                    && path
+                        .components()
+                        .all(|part| matches!(part, camino::Utf8Component::Normal(_))))
+            {
+                Ok(path)
+            } else {
+                Err("Yarn listed a workspace outside the project".to_owned())
+            }
+        })
+        .collect()
+}
+
+fn berry_locations(output: &str) -> std::result::Result<BTreeSet<Utf8PathBuf>, String> {
+    let members = output
+        .lines()
+        .filter(|line| !line.trim().is_empty())
+        .map(serde_json::from_str::<WorkspaceLocation>)
+        .collect::<std::result::Result<Vec<_>, _>>()
+        .map_err(|_| "Yarn printed an unreadable workspace list".to_owned())?;
+    let locations = local_locations(members)?;
+    if !locations.contains(Utf8Path::new(".")) {
+        return Err("Yarn did not list the project root as a workspace".to_owned());
+    }
+    Ok(locations)
+}
+
+pub(super) fn classic_locations(
+    output: &str,
+) -> std::result::Result<BTreeSet<Utf8PathBuf>, String> {
+    let members = output
+        .lines()
+        .find_map(|line| {
+            let event: serde_json::Value = serde_json::from_str(line).ok()?;
+            (event.get("type")?.as_str()? == "log")
+                .then(|| {
+                    serde_json::from_str::<std::collections::BTreeMap<String, WorkspaceLocation>>(
+                        event.get("data")?.as_str()?,
+                    )
+                    .ok()
+                })
+                .flatten()
+        })
+        .ok_or_else(|| "Yarn Classic printed no readable workspace info".to_owned())?;
+    local_locations(members.into_values())
 }
 
 /// Yarn 4's verdict on the lock `copy` holds, from the same offline immutable install a
@@ -308,7 +416,7 @@ pub(super) fn copied_sources(project: &Project, context: &Context) -> Result<Vec
         Err(err) => return Err(err.into()),
     };
     match stage::plan(&project.root, &lock, &context.environment, &context.bases)? {
-        Planned::Ready(plan) => Ok(plan.copied_sources()),
+        Planned::Ready(plan) => plan.copied_sources(),
         Planned::Declined(reason) => Err(CoreError::Config(reason)),
     }
 }
