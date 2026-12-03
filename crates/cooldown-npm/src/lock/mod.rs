@@ -1426,6 +1426,94 @@ pub(crate) fn parse_pnpm_document_strict(content: &str) -> Result<PnpmLockDocume
     Ok(doc)
 }
 
+/// Checks the local paths pnpm resolved before a lock is reused in another directory.
+///
+/// Importer links are relative to the importer. File resolutions and links from package snapshots
+/// are relative to the lock directory. A manifest specifier can keep a different spelling, such as
+/// a home-relative path or a bare archive name, so it cannot establish where pnpm read the package.
+pub(crate) fn check_pnpm_copy_paths(bytes: &[u8]) -> Result<()> {
+    let content = std::str::from_utf8(bytes)
+        .map_err(|error| CoreError::LockUnreadable(format!("pnpm-lock.yaml: {error}")))?;
+    let doc = parse_pnpm_document_strict(content)?;
+    if let Some(version) = &doc.lockfile_version
+        && version.major() != Some(9)
+    {
+        return Err(CoreError::System(format!(
+            "pnpm lockfile version {} cannot be checked for local paths in the resolver copy",
+            version.0
+        )));
+    }
+    let path = |base: &str, path: &str| {
+        if path == "~" || path.starts_with("~/") || normalize_local_target(base, path).is_none() {
+            return Err(CoreError::System(format!(
+                "pnpm resolves {path} outside the workspace cooldown can copy"
+            )));
+        }
+        Ok(())
+    };
+    let reference = |importer: &str, version: &str| -> Result<()> {
+        if let Some(target) = version.strip_prefix("link:") {
+            path(importer, target)?;
+        } else if let Some(target) = version.strip_prefix("file:").or_else(|| {
+            let (_, reference) = version.trim_start_matches('@').split_once('@')?;
+            reference.strip_prefix("file:")
+        }) {
+            path(".", strip_pnpm_peer_suffixes(target))?;
+        }
+        Ok(())
+    };
+    for (importer, groups) in doc.importers.entries() {
+        if !is_workspace_relative(importer) {
+            return Err(CoreError::System(format!(
+                "pnpm's lock names an importer outside the workspace: {importer}"
+            )));
+        }
+        if let Some(groups) = groups.known() {
+            for group in groups.groups() {
+                for (_, entry) in group.entries() {
+                    if let Some(version) = entry.known().and_then(|entry| entry.version.as_deref())
+                    {
+                        reference(importer, version)?;
+                    }
+                }
+            }
+        }
+    }
+    for (key, package) in doc.packages.entries() {
+        reference(".", key)?;
+        if let Some(resolution) = package
+            .known()
+            .and_then(|package| package.resolution.as_ref())
+        {
+            if let Some(directory) = &resolution.directory {
+                path(".", directory)?;
+            }
+            if let Some(tarball) = resolution
+                .other
+                .get("tarball")
+                .and_then(serde_json::Value::as_str)
+            {
+                reference(".", tarball)?;
+            }
+        }
+    }
+    if doc.snapshots.keys().next().is_some() {
+        let snapshots: PnpmSnapshotsDocument = parse_pnpm_yaml(content)?;
+        for (_, package) in snapshots.snapshots.entries() {
+            if let Some(package) = package.known() {
+                for group in [&package.dependencies, &package.optional_dependencies] {
+                    for (_, version) in group.entries() {
+                        if let Some(version) = version.known() {
+                            reference(".", version)?;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Parses `pnpm-lock.yaml` into any typed view of it under the one set of parser options every
 /// lock reader shares ([`parse_lock_yaml`]).
 /// An empty or whitespace-only document is a legitimately empty lock and reads as the default.

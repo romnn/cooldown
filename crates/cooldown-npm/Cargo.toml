@@ -33,6 +33,9 @@ toml.workspace = true
 [target.'cfg(target_os = "linux")'.dependencies]
 landlock.workspace = true
 
+[target.'cfg(windows)'.dependencies]
+junction.workspace = true
+
 [dev-dependencies]
 color-eyre.workspace = true
 tokio = { workspace = true, features = ["rt", "macros"] }

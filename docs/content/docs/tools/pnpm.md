@@ -33,6 +33,16 @@ project's `pnpm-workspace.yaml` as `minimumReleaseAge` and `minimumReleaseAgeExc
   describes.
 - **`--build`:** runs `pnpm install`.
 
+The native age gate in `upgrade` and `fix`, and the joint update, resolve in a private copy. A
+successful result can change the checkout lock only while its resolver inputs still match. Joint
+updates use the configured metadata cache. The age gate uses its own verification cache.
+
+Workspaces with pnpmfile hooks require pnpm 11.28.1 or later on 11.x, or 12.8 or later on 12.x,
+so pnpm keeps lock writes in the copy even when a hook changes its settings. The copy supports
+a shared v9 workspace lock and project-relative inputs. Separate member lockfiles, branch
+lockfiles, config dependencies, and local paths that leave the workspace can require a native
+resolve outside cooldown.
+
 The frozen check's refusals that count as a stale lock, which `--allow-stale-lock` waives:
 
 - `ERR_PNPM_OUTDATED_LOCKFILE`

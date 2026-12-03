@@ -55,6 +55,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::marker::PhantomData;
 
 mod edges;
+mod pnpm_copy;
 
 use edges::CopyEdges;
 
@@ -3279,13 +3280,7 @@ impl<L: NodeLock> NpmTool<L> {
         ) else {
             return Ok(());
         };
-        state
-            .run_native(
-                &[Utf8Path::new(L::LOCKFILE)],
-                self.cmd.run(&project.root, &args),
-                pnpm_wrote_lock,
-            )
-            .await?
+        pnpm_copy::run(&self.cmd, &project.root, state, args, None).await?
     }
 
     /// The release-age exclusions the joint update passes so pnpm's native gate admits every pin.
@@ -3768,8 +3763,7 @@ impl<L: NodeLock> NpmTool<L> {
     /// refusal of young versions, or `None` when it accepts the lock.
     ///
     /// A non-empty `excludes` replaces pnpm's effective `minimumReleaseAgeExclude` for the run.
-    /// The run may write the lock and nothing else, and `expected` takes whatever the run leaves
-    /// there, whatever it returned ([`pnpm_wrote_lock`], [`ProjectMutationState::run_native`]).
+    /// Only a verified lock from a successful run is published to `expected`.
     ///
     /// # Errors
     ///
@@ -3792,7 +3786,6 @@ impl<L: NodeLock> NpmTool<L> {
         // The probe therefore runs under cooldown's own cache, whose records it removes first,
         // while the registry metadata in that cache stays warm for the run.
         let cache_dir = self.verification_cache(project).await?;
-        clear_verification_records(&cache_dir)?;
         args.push(format!("--config.cache-dir={cache_dir}"));
         // pnpm skips the verification of a lock it believes it installed unchanged before.
         args.push("--config.optimistic-repeat-install=false".to_string());
@@ -3800,36 +3793,10 @@ impl<L: NodeLock> NpmTool<L> {
         // `cleanupUnusedCatalogs` prunes from pnpm-workspace.yaml.
         args.push("--no-save".to_string());
         crate::lock::push_minimum_age_excludes(&mut args, excludes);
-        let verified = expected
-            .run_native(
-                &[Utf8Path::new(L::LOCKFILE)],
-                async {
-                    match self
-                        .cmd
-                        .lock_report(
-                            &project.root,
-                            &args,
-                            L::LOCKFILE,
-                            L::verify_refusal_is_stale,
-                        )
-                        .await?
-                    {
-                        LockVerifyReport {
-                            status: LockStatus::Current,
-                            ..
-                        } => Ok(()),
-                        LockVerifyReport { detail, .. } => Err(CoreError::StaleLock(detail)),
-                    }
-                },
-                pnpm_wrote_lock,
-            )
-            .await?;
+        let verified =
+            pnpm_copy::run(&self.cmd, &project.root, expected, args, Some(&cache_dir)).await?;
         match verified {
-            Ok(()) => {
-                self.ensure_verification_recorded(project, &cache_dir)
-                    .await?;
-                Ok(None)
-            }
+            Ok(()) => Ok(None),
             Err(CoreError::Tool {
                 tool,
                 termination,
@@ -3852,45 +3819,6 @@ impl<L: NodeLock> NpmTool<L> {
             },
             Err(error) => Err(error),
         }
-    }
-
-    /// Accepts a passing verification only when pnpm recorded it under `cache_dir`, the cache
-    /// cooldown gave it, so a pnpmfile that moves the cache cannot pass off a verdict reached
-    /// with records cooldown never cleared.
-    ///
-    /// A pnpm that keeps such records ([`crate::admissions::records_verifications`]) records
-    /// every verification it runs, so only a lock it trusts without verifying leaves no record,
-    /// and then it refuses no entry either.
-    /// An earlier pnpm, or one whose version cannot be read, is taken at its word.
-    async fn ensure_verification_recorded(
-        &self,
-        project: &Project,
-        cache_dir: &Utf8Path,
-    ) -> Result<()> {
-        if cache_dir.join(VERIFICATION_RECORDS).is_file() {
-            return Ok(());
-        }
-        let records = self
-            .manager_version(&project.root)
-            .await
-            .is_ok_and(|version| crate::admissions::records_verifications(&version));
-        if !records || self.trusts_lockfile(project).await? {
-            return Ok(());
-        }
-        Err(CoreError::System(
-            "pnpm did not use the verification cache cooldown provided, so its verdict cannot \
-             be trusted"
-                .to_string(),
-        ))
-    }
-
-    /// Whether the bare manager trusts `project`'s lock without verifying its entries
-    /// (`trust-lockfile`), so its release-age gate refuses none of them.
-    async fn trusts_lockfile(&self, project: &Project) -> Result<bool> {
-        Ok(self
-            .configured_value::<Option<bool>>(project, "trustLockfile")
-            .await?
-            .unwrap_or(false))
     }
 
     /// The versions among the lock `entries` whose publish time cooldown's registry client can
@@ -4883,21 +4811,6 @@ fn minimum_age_lock_rejected(error: &CoreError) -> bool {
         CoreError::Tool { stderr, .. }
             if stderr.contains("[ERR_PNPM_MINIMUM_RELEASE_AGE_VIOLATION]")
     )
-}
-
-/// Whether a pnpm run in the project counts as having written the lock: always, whatever it
-/// returned, as before cooldown tracked which command wrote what (#248).
-///
-/// pnpm verifies the lock it started from while it installs and reports a refusal or a fetch
-/// error once both settle, so a failed run may have written the lock first, as a frozen run writes
-/// it back in pnpm's own serialization and an update writes what it resolved, or may have stopped
-/// before writing.
-/// Nothing in the result tells the two apart, so whatever the lock holds after the run is pnpm's,
-/// which keeps it cooldown's to restore.
-/// The cost is that an edit someone else makes to the lock during such a run is taken for pnpm's
-/// as well, and a later rollback can overwrite it.
-fn pnpm_wrote_lock(_result: &Result<()>) -> bool {
-    true
 }
 
 /// Keeps a failed repair out of resilient apply's candidate-conflict isolation.
@@ -10347,12 +10260,15 @@ packages:
             &script,
             indoc::indoc! {r#"
                 #!/bin/sh
+                fixture_root=$(dirname "$0")
                 case "$*" in
+                  *"config list"*)
+                    echo '{}'; exit 0 ;;
                   *"config get"*)
                     echo 'null'; exit 0 ;;
                   *" update "*)
-                    echo update >> legs.log
-                    cp floated.yaml pnpm-lock.yaml; exit 0 ;;
+                    echo update >> "$fixture_root/legs.log"
+                    cp "$fixture_root/floated.yaml" pnpm-lock.yaml; exit 0 ;;
                   *"--resolution-only"*)
                     echo repair >> legs.log
                     cp pnpm-workspace.yaml overrides-at-repair.yaml
@@ -10529,11 +10445,14 @@ packages:
             &script,
             indoc! {r#"
                 #!/bin/sh
+                fixture_root=$(dirname "$0")
                 case "$*" in
+                  *"config list"*)
+                    echo '{}'; exit 0 ;;
                   *"config get"*)
                     echo 'null'; exit 0 ;;
                   *" update "*)
-                    cp floated.yaml pnpm-lock.yaml; exit 0 ;;
+                    cp "$fixture_root/floated.yaml" pnpm-lock.yaml; exit 0 ;;
                   *"--resolution-only"*)
                     touch resolving
                     exec sleep 60 ;;
@@ -10624,11 +10543,14 @@ packages:
             &script,
             indoc! {r#"
                 #!/bin/sh
+                fixture_root=$(dirname "$0")
                 case "$*" in
+                  *"config list"*)
+                    echo '{}'; exit 0 ;;
                   *"config get"*)
                     echo 'null'; exit 0 ;;
                   *" update "*)
-                    cp floated.yaml pnpm-lock.yaml; exit 0 ;;
+                    cp "$fixture_root/floated.yaml" pnpm-lock.yaml; exit 0 ;;
                   *"--resolution-only"*)
                     echo '# edited elsewhere' >> pnpm-workspace.yaml
                     cp pnpm-workspace.yaml edited.yaml
@@ -10674,9 +10596,8 @@ packages:
         Ok(())
     }
 
-    /// pnpm writes the lock it resolved before its release-age check refuses it, so a refused
-    /// update's lock is pnpm's own write: it is restored as cooldown's, the repair starts from the
-    /// starting lock byte for byte, and the repaired lock lands.
+    /// A native age refusal can leave a new lock in the resolver copy. The repair starts from the
+    /// original lock byte for byte and publishes the repaired lock.
     #[cfg(unix)]
     #[tokio::test]
     async fn a_refused_update_that_wrote_the_lock_is_repaired_from_the_starting_lock()
@@ -10691,11 +10612,14 @@ packages:
             &script,
             indoc! {r#"
                 #!/bin/sh
+                fixture_root=$(dirname "$0")
                 case "$*" in
+                  *"config list"*)
+                    echo '{}'; exit 0 ;;
                   *"config get"*)
                     echo 'null'; exit 0 ;;
                   *" update "*)
-                    cp floated.yaml pnpm-lock.yaml
+                    cp "$fixture_root/floated.yaml" pnpm-lock.yaml
                     echo '[ERR_PNPM_MINIMUM_RELEASE_AGE_VIOLATION] lock rejected' >&2; exit 1 ;;
                   *"--resolution-only"*)
                     cp pnpm-lock.yaml lock-at-repair.yaml
@@ -10798,11 +10722,14 @@ packages:
             &script,
             indoc! {r#"
                 #!/bin/sh
+                fixture_root=$(dirname "$0")
                 case "$*" in
+                  *"config list"*)
+                    echo '{}'; exit 0 ;;
                   *"config get"*)
                     echo 'null'; exit 0 ;;
                   *)
-                    cp malformed.yaml pnpm-lock.yaml; exit 0 ;;
+                    cp "$fixture_root/malformed.yaml" pnpm-lock.yaml; exit 0 ;;
                 esac
             "#},
         )?;
@@ -12290,11 +12217,31 @@ mod whole_graph_tests {
             &script,
             formatdoc! {r#"
                 #!/bin/sh
-                echo "$*" >> legs.log
+                fixture_root="$(dirname "$(dirname "$0")")/$(basename "$PWD")"
+                mkdir -p "$fixture_root/.git"
+                if [ "$PWD" = "$fixture_root" ]; then
+                    echo "$*" >> "$fixture_root/.git/legs.log"
+                else
+                    case "$*" in
+                      'config list --json'|'--version'|'config get '*) ;;
+                      *) echo "$*" >> "$fixture_root/.git/legs.log" ;;
+                    esac
+                fi
+                cp() {{ command cp "$fixture_root/$1" "$2"; }}
+                cache=
+                for arg do
+                    case "$arg" in
+                      --config.cache-dir=*) cache=${{arg#--config.cache-dir=}} ;;
+                    esac
+                done
                 case "$*" in
                   *"config get minimumReleaseAgeExclude"*)
                     {exclusion_answer} ;;
                 {body}
+                  'config list --json')
+                    echo '{{}}'; exit 0 ;;
+                  '--version')
+                    echo '11.28.1'; exit 0 ;;
                   *"config get"*)
                     echo 'null'; exit 0 ;;
                 esac
@@ -13326,7 +13273,7 @@ mod whole_graph_tests {
         );
         for exclusion in effective_exclusions {
             assert!(
-                read(&root, "legs.log")?.contains(exclusion),
+                read(&root, ".git/legs.log")?.contains(exclusion),
                 "effective config should remain available to repair CLI arguments"
             );
         }
@@ -13438,7 +13385,8 @@ mod whole_graph_tests {
 
     /// The answer of a scripted pnpm whose frozen verification passes and records itself under
     /// the cache it was given, as pnpm does.
-    const RECORDS_AND_PASSES: &str = r#"cache="${*##*--config.cache-dir=}"; cache="${cache%% *}"; echo '{}' > "$cache/lockfile-verified.jsonl"; exit 0"#;
+    const RECORDS_AND_PASSES: &str =
+        r#"test -n "$cache" || exit 1; echo '{}' > "$cache/lockfile-verified.jsonl"; exit $?"#;
 
     /// A verification that passes without recording itself under the cache cooldown gave it ran
     /// under another cache, as a pnpmfile can arrange, so its verdict is an error from a pnpm that
@@ -13496,7 +13444,7 @@ mod whole_graph_tests {
             let (_dir, root) = tempdir_root()?;
             single_direct_dependency(&root)?;
             let routing_answer = if routing.is_empty() {
-                "echo 'unreachable' >&2; exit 1".to_string()
+                "if [ \"$NPM_CONFIG_IGNORE_PNPMFILE\" = true ]; then echo '{}'; exit 0; fi; echo 'unreachable' >&2; exit 1".to_string()
             } else {
                 format!("echo '{routing}'; exit 0")
             };
@@ -13850,7 +13798,8 @@ mod whole_graph_tests {
             age_refusal("pkg", 0..20, 25)
         );
         let runaway = indoc! {r#"
-            run=$(cat runs 2>/dev/null || echo 0); echo $((run + 1)) > runs
+            run=$(cat "$fixture_root/runs" 2>/dev/null || echo 0)
+            echo $((run + 1)) > "$fixture_root/runs"
             { echo "[ERR_PNPM_MINIMUM_RELEASE_AGE_VIOLATION] 21 lockfile entries failed verification:"; index=0; while [ $index -lt 20 ]; do echo "  run$run-pkg-$index@1.0.0 was published at 2026-11-19T00:00:00.000Z, within the minimumReleaseAge cutoff (2026-11-06T00:00:00.000Z)"; index=$((index + 1)); done; echo "  …and 1 more"; } >&2; exit 1
         "#};
         for (answer, runs, reason) in [
@@ -13924,17 +13873,15 @@ mod whole_graph_tests {
         Ok(())
     }
 
-    /// pnpm's frozen verification may rewrite the lock before it passes, refuses, or fails, and the
-    /// rewrite is cooldown's own in each case ([`pnpm_wrote_lock`]): cooldown expects those bytes,
-    /// so a rollback takes them back.
+    /// Only a passing frozen verification publishes its scratch rewrite to the checkout.
     #[tokio::test]
-    async fn a_verification_owns_the_lock_it_rewrites_whatever_it_returns() -> eyre::Result<()> {
+    async fn a_verification_publishes_only_a_passing_lock() -> eyre::Result<()> {
         let refusal = format!("printf '%s' '{}' >&2; exit 1", age_refusal("pkg", 0..1, 1));
         let failure = "echo '[ERR_PNPM_META_FETCH_FAIL] registry unreachable' >&2; exit 1";
-        for (verdict, fails) in [
-            (RECORDS_AND_PASSES, false),
-            (refusal.as_str(), false),
-            (failure, true),
+        for (verdict, publishes, fails) in [
+            (RECORDS_AND_PASSES, true, false),
+            (refusal.as_str(), false, false),
+            (failure, false, true),
         ] {
             let (_dir, root) = tempdir_root()?;
             single_direct_dependency(&root)?;
@@ -13966,7 +13913,11 @@ mod whole_graph_tests {
                 )
                 .await;
 
-            let rewritten = format!("{original}# verified\n");
+            let rewritten = if publishes {
+                format!("{original}# verified\n")
+            } else {
+                original.clone()
+            };
             assert_eq!(read_lock::<Pnpm>(&project)?, rewritten, "fails {fails}");
             // A fetch failure is pnpm's own error, never a lock conflict.
             if fails {
@@ -13977,6 +13928,171 @@ mod whole_graph_tests {
             journal.restore_if_unchanged(&expected)?;
             assert_eq!(read_lock::<Pnpm>(&project)?, original);
         }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn an_independent_edit_survives_verification_and_rollback() -> eyre::Result<()> {
+        use std::time::Duration;
+
+        let refusal = format!("printf '%s' '{}' >&2; exit 1", age_refusal("pkg", 0..1, 1));
+        for verdict in [RECORDS_AND_PASSES, refusal.as_str()] {
+            let (_dir, root) = tempdir_root()?;
+            single_direct_dependency(&root)?;
+            let script = fake_pnpm(
+                &root,
+                &formatdoc! {r#"
+                *"--frozen-lockfile"*)
+                  echo '# pnpm wrote this in scratch' >> pnpm-lock.yaml
+                  touch "$fixture_root/verifying"
+                  attempts=0
+                  while [ ! -e "$fixture_root/edited" ] && [ "$attempts" -lt 500 ]; do
+                    sleep 0.01
+                    attempts=$((attempts + 1))
+                  done
+                  {verdict} ;;
+            "#},
+            )?;
+            let tool = tool_with(&script)?;
+            let project = project(&root);
+            let original = read_lock::<Pnpm>(&project)?;
+            let independent = format!("{original}# independent edit\n");
+            let journal =
+                ProjectMutationJournal::capture(&root, ["pnpm-lock.yaml", "pnpm-workspace.yaml"])?;
+            let mut expected = journal.state_for(&journal)?;
+
+            let edit = async {
+                tokio::time::timeout(Duration::from_secs(5), async {
+                    while !root.join("verifying").exists() {
+                        tokio::time::sleep(Duration::from_millis(10)).await;
+                    }
+                })
+                .await?;
+                std::fs::write(root.join("pnpm-lock.yaml"), &independent)?;
+                std::fs::write(root.join("edited"), "")?;
+                Ok::<_, eyre::Report>(())
+            };
+            let (verified, edited) =
+                tokio::join!(tool.verify_native_gate(&project, &[], &mut expected), edit,);
+
+            edited?;
+            assert!(
+                matches!(verified, Err(CoreError::LockConflict(_))),
+                "{:?}",
+                verified.as_ref().err()
+            );
+            assert!(journal.restore_if_unchanged(&expected).is_err());
+            assert_eq!(read_lock::<Pnpm>(&project)?, independent);
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn an_older_pnpm_with_a_hook_cannot_start_lock_verification() -> eyre::Result<()> {
+        let (_dir, root) = tempdir_root()?;
+        single_direct_dependency(&root)?;
+        std::fs::write(root.join(".pnpmfile.cjs"), "module.exports = {};")?;
+        let script = fake_pnpm(&root, "  '--version') echo 11.8.0; exit 0 ;;")?;
+        let tool = tool_with(&script)?;
+        let project = project(&root);
+        let before = read_lock::<Pnpm>(&project)?;
+
+        let verdict = tool
+            .verify_native_gate(&project, &[], &mut gate_state(&project)?)
+            .await;
+
+        assert!(matches!(verdict, Err(CoreError::System(reason)) if reason.contains("11.28.1")));
+        assert!(
+            legs(&root)
+                .iter()
+                .all(|leg| !leg.contains("--frozen-lockfile"))
+        );
+        assert_eq!(read_lock::<Pnpm>(&project)?, before);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_lock_resolving_an_outside_archive_cannot_cross_the_copy_boundary() -> eyre::Result<()>
+    {
+        let outside = indoc! {"
+            lockfileVersion: '9.0'
+            importers:
+              .:
+                dependencies:
+                  archive:
+                    specifier: '../archive.tgz'
+                    version: archive@file:../archive.tgz
+        "};
+        for seed in [false, true] {
+            let (_dir, root) = tempdir_root()?;
+            single_direct_dependency(&root)?;
+            if seed {
+                std::fs::write(root.join("pnpm-lock.yaml"), outside)?;
+            }
+            let script = fake_pnpm(
+                &root,
+                &formatdoc! {r#"
+                *"--frozen-lockfile"*)
+                  cat > pnpm-lock.yaml <<'LOCK'
+                {outside}LOCK
+                  {RECORDS_AND_PASSES} ;;
+                "#},
+            )?;
+            let tool = tool_with(&script)?;
+            let project = project(&root);
+            let before = read_lock::<Pnpm>(&project)?;
+
+            let verdict = tool
+                .verify_native_gate(&project, &[], &mut gate_state(&project)?)
+                .await;
+
+            std::assert_matches!(
+                verdict.err(),
+                Some(CoreError::System(reason)) if reason.contains("outside the workspace")
+            );
+            assert_eq!(read_lock::<Pnpm>(&project)?, before);
+            assert_eq!(
+                legs(&root)
+                    .iter()
+                    .any(|leg| leg.contains("--frozen-lockfile")),
+                !seed
+            );
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_hook_enabled_run_uses_the_probed_path_but_not_its_bootstrap_lock() -> eyre::Result<()>
+    {
+        let (_dir, root) = tempdir_root()?;
+        single_direct_dependency(&root)?;
+        std::fs::write(root.join(".pnpmfile.cjs"), "module.exports = {};")?;
+        let script = fake_pnpm(
+            &root,
+            indoc! {r#"
+            '--version')
+              echo '# bootstrap write' >> pnpm-lock.yaml
+              printf '%s' "$PWD" > "$fixture_root/.git/version-cwd"
+              echo 11.28.1; exit 0 ;;
+            *"--frozen-lockfile"*)
+              test "$PWD" = "$(cat "$fixture_root/.git/version-cwd")" || exit 2
+              if grep -q 'bootstrap write' pnpm-lock.yaml; then exit 3; fi
+              echo '# verified' >> pnpm-lock.yaml; exit 0 ;;
+        "#},
+        )?;
+        let tool = tool_with(&script)?;
+        let project = project(&root);
+        let before = read_lock::<Pnpm>(&project)?;
+
+        assert!(
+            tool.verify_native_gate(&project, &[], &mut gate_state(&project)?)
+                .await?
+                .is_none()
+        );
+        assert_eq!(
+            read_lock::<Pnpm>(&project)?,
+            format!("{before}# verified\n")
+        );
         Ok(())
     }
 
@@ -14027,9 +14143,9 @@ mod whole_graph_tests {
             &root,
             indoc! {r#"
                   *"--frozen-lockfile"*)
-                    cache="${*##*--config.cache-dir=}"; cache="${cache%% *}"
+                    test -n "$cache" || exit 1
                     if [ -e "$cache/lockfile-verified.jsonl" ]; then echo "record found" >&2; exit 1; fi
-                    echo '{}' > "$cache/lockfile-verified.jsonl"; exit 0 ;;
+                    echo '{}' > "$cache/lockfile-verified.jsonl"; exit $? ;;
             "#},
             &[],
         )?;
@@ -14306,7 +14422,7 @@ mod whole_graph_tests {
         root: &Utf8Path,
         effective_exclusions: &[&str],
     ) -> eyre::Result<()> {
-        let legs = read(root, "legs.log")?;
+        let legs = read(root, ".git/legs.log")?;
         let update = legs
             .lines()
             .find(|leg| leg.contains(" update "))
@@ -14383,7 +14499,7 @@ mod whole_graph_tests {
     }
 
     fn legs(root: &Utf8Path) -> Vec<String> {
-        std::fs::read_to_string(root.join("legs.log"))
+        std::fs::read_to_string(root.join(".git/legs.log"))
             .unwrap_or_default()
             .lines()
             .filter(|line| !line.starts_with("config get "))

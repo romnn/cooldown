@@ -19,6 +19,23 @@ use std::collections::{BTreeMap, BTreeSet};
 /// Best-effort: an unreadable or malformed file contributes nothing, and a declared patch that does
 /// not exist is skipped, so the resolver reports the missing file exactly as it would in place.
 pub(crate) fn declared_patch_files(root: &Utf8Path) -> Vec<Utf8PathBuf> {
+    let mut patches = BTreeSet::new();
+    for path in declared_patch_paths(root) {
+        let Ok(canonical) = std::fs::canonicalize(root.join(path).as_std_path()) else {
+            continue;
+        };
+        let Ok(canonical) = Utf8PathBuf::from_path_buf(canonical) else {
+            continue;
+        };
+        if canonical.is_file() {
+            patches.insert(canonical);
+        }
+    }
+    patches.into_iter().collect()
+}
+
+/// Patch paths as named by the resolver configuration, before following any symlinks.
+pub(crate) fn declared_patch_paths(root: &Utf8Path) -> Vec<String> {
     let mut relative = Vec::new();
     if let Ok(content) = std::fs::read_to_string(root.join("pnpm-workspace.yaml"))
         && let Ok(workspace) = serde_saphyr::from_str::<PnpmWorkspace>(&content)
@@ -34,19 +51,7 @@ pub(crate) fn declared_patch_files(root: &Utf8Path) -> Vec<Utf8PathBuf> {
         }
     }
 
-    let mut patches = BTreeSet::new();
-    for path in relative {
-        let Ok(canonical) = std::fs::canonicalize(root.join(path).as_std_path()) else {
-            continue;
-        };
-        let Ok(canonical) = Utf8PathBuf::from_path_buf(canonical) else {
-            continue;
-        };
-        if canonical.is_file() {
-            patches.insert(canonical);
-        }
-    }
-    patches.into_iter().collect()
+    relative
 }
 
 #[derive(serde::Deserialize)]
