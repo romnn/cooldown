@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- **Compact traces store each distinct evaluation once and keep a reference at every occurrence.**
+
 ## v0.1.0
 
 - **Yarn Classic lock checks and exact landings also run on macOS with `sandbox-exec`.**

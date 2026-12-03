@@ -30,6 +30,8 @@ pub enum Detail {
     ///
     /// A release list is recorded once as a [`Event::ReleaseSet`] and evaluations refer to it,
     /// as is a dependency's member list as a [`Event::MemberSet`].
+    /// Each distinct evaluation has one [`Event::EvaluationDefinition`] with an
+    /// [`Event::EvaluationRef`] at every occurrence.
     /// An identical [`Event::PolicyResolved`] is recorded once.
     /// Rejected releases are summarized in their evaluation instead of one
     /// [`Event::ReleaseFiltered`] each, and a native output stream is recorded once complete, so
@@ -61,6 +63,13 @@ pub fn emit(event: &Event<'_>) {
     }
     match serde_json::to_string(event) {
         Ok(payload) => {
+            if matches!(event, Event::Evaluation { .. })
+                && Detail::current() == Some(Detail::Compact)
+            {
+                let sha256 = hex_sha256(payload.as_bytes());
+                tracing::debug!(target: TARGET, trace_event = payload.as_str(), trace_evaluation_sha256 = sha256.as_str());
+                return;
+            }
             let artifact = match event {
                 Event::ArtifactStarted { artifact, .. }
                 | Event::ArtifactChunk { artifact, .. }
@@ -599,6 +608,18 @@ pub enum Event<'a> {
         decision: Decision<'a>,
         /// Actual candidate ceiling mask; absent for locked-pin and fix evaluations.
         filters: Option<CandidateFilters>,
+    },
+    /// The inputs and verdict shared by identical evaluations in a compact trace.
+    EvaluationDefinition {
+        /// The lowercase hex SHA-256 of the evaluation's JSON.
+        sha256: &'a str,
+        /// The compact [`Event::Evaluation`] payload, including any release and member references.
+        evaluation: &'a serde_json::value::RawValue,
+    },
+    /// One occurrence of an evaluation recorded in a compact trace.
+    EvaluationRef {
+        /// The hash of the preceding [`Event::EvaluationDefinition`] this occurrence used.
+        sha256: &'a str,
     },
     /// The field-by-field derivation of a policy window.
     PolicyResolved {

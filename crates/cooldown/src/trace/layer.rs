@@ -16,8 +16,7 @@ pub(crate) struct TraceLayer {
     /// The keys of the records this recorder writes once per run, such as release and member sets
     /// by kind and hash.
     ///
-    /// Its lock is held while a new record is recorded, so a set always precedes the evaluations
-    /// that refer to it.
+    /// Its lock is held through recording, so a definition always precedes its references.
     written_once: Mutex<HashSet<String>>,
 }
 
@@ -146,6 +145,39 @@ impl TraceLayer {
             serde_json::value::to_raw_value(&event)
                 .inspect_err(|err| self.recorder.fail(err.to_string()))
                 .ok()
+        }
+    }
+
+    fn record_evaluation(
+        &self,
+        sha256: &str,
+        metadata: &tracing::Metadata<'_>,
+        fields: Fields,
+        spans: &[Value],
+    ) {
+        use cooldown_core::trace::Event;
+
+        let key = format!("evaluation:{sha256}");
+        if let Some(mut written) = self.unwritten_once(&key) {
+            let Some(evaluation) = self.payload(metadata, fields) else {
+                return;
+            };
+            let definition = Event::EvaluationDefinition {
+                sha256,
+                evaluation: &evaluation,
+            };
+            match serde_json::value::to_raw_value(&definition) {
+                Ok(payload) => self.recorder.record(&payload, &[]),
+                Err(err) => {
+                    self.recorder.fail(err.to_string());
+                    return;
+                }
+            }
+            written.insert(key);
+        }
+        match serde_json::value::to_raw_value(&Event::EvaluationRef { sha256 }) {
+            Ok(payload) => self.recorder.record(&payload, spans),
+            Err(err) => self.recorder.fail(err.to_string()),
         }
     }
 
@@ -294,6 +326,12 @@ where
     fn on_event(&self, event: &Event<'_>, ctx: Context<'_, S>) {
         let mut fields = Fields::default();
         event.record(&mut fields);
+        if event.metadata().target() == cooldown_core::trace::TARGET
+            && let Some(Value::String(sha256)) = fields.values.remove("trace_evaluation_sha256")
+        {
+            self.record_evaluation(&sha256, event.metadata(), fields, &scope(event, &ctx));
+            return;
+        }
         let artifact = if event.metadata().target() == cooldown_core::trace::TARGET {
             fields.values.get("trace_artifact").and_then(Value::as_u64)
         } else {
@@ -352,13 +390,7 @@ where
                 return;
             }
         };
-        let spans: Vec<Value> = ctx
-            .event_scope(event)
-            .into_iter()
-            .flat_map(tracing_subscriber::registry::Scope::from_root)
-            .filter_map(|span| span.extensions().get::<SpanFields>().cloned())
-            .map(|span| serde_json::json!({"operation": span.operation, "parent": span.parent, "name": span.name, "fields": span.values}))
-            .collect();
+        let spans = scope(event, &ctx);
         self.recorder.record(&payload, &spans);
         if let (Some(written), Some(key)) = (&mut written_once, once) {
             written.insert(key);
@@ -405,6 +437,26 @@ where
     }
 }
 
+fn scope<S>(event: &Event<'_>, context: &Context<'_, S>) -> Vec<Value>
+where
+    S: Subscriber + for<'lookup> LookupSpan<'lookup>,
+{
+    context
+        .event_scope(event)
+        .into_iter()
+        .flat_map(tracing_subscriber::registry::Scope::from_root)
+        .filter_map(|span| span.extensions().get::<SpanFields>().cloned())
+        .map(|span| {
+            serde_json::json!({
+                "operation": span.operation,
+                "parent": span.parent,
+                "name": span.name,
+                "fields": span.values,
+            })
+        })
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -415,12 +467,19 @@ mod tests {
 
     /// The events a recorder at `detail` writes for what `emit` observes.
     fn recorded(detail: Detail, emit: impl FnOnce()) -> eyre::Result<Vec<Value>> {
+        Ok(recorded_records(detail, emit)?
+            .into_iter()
+            .filter_map(|mut record| record.as_object_mut()?.remove("event"))
+            .collect())
+    }
+
+    fn recorded_records(detail: Detail, emit: impl FnOnce()) -> eyre::Result<Vec<Value>> {
         let directory = tempfile::tempdir()?;
         let recorder = Recorder::in_directory(
             directory.path(),
             std::path::Path::new("project"),
             TraceCommand::Upgrade,
-            cooldown_core::trace::Detail::Compact,
+            detail,
         )?;
         let dispatch = tracing::Dispatch::new(
             tracing_subscriber::registry()
@@ -429,12 +488,9 @@ mod tests {
         tracing::dispatcher::with_default(&dispatch, emit);
         recorder.finish();
         let mut records = crate::trace::records(&recorder.path)?;
-        let events = records
-            .by_ref()
-            .map(|record| record.map(|record| record["event"].clone()))
-            .collect::<Result<Vec<_>, _>>()?;
+        let read = records.by_ref().collect::<Result<Vec<_>, _>>()?;
         eyre::ensure!(!records.truncated(), "the finished trace is complete");
-        Ok(events)
+        Ok(read)
     }
 
     fn artifact_events<'e>(events: &'e [Value], kind: &str, artifact: u64) -> Vec<&'e Value> {
@@ -577,6 +633,99 @@ mod tests {
         })?;
         let kinds: Vec<&Value> = events.iter().map(|event| &event["kind"]).collect();
         assert_eq!(kinds, ["release_set", "member_set"]);
+        Ok(())
+    }
+
+    #[test]
+    fn compact_evaluations_share_definitions_across_trial_spans() -> eyre::Result<()> {
+        use cooldown_core::{
+            Dependency, PackageId, ReleaseQuality, ResolveContext, ToolId, Version,
+        };
+
+        let tool = ToolId("cargo");
+        let dependency = Dependency {
+            package: PackageId::new(tool, "itoa", None),
+            advisory_identity: None,
+            current: Version::new("1.0.0"),
+            current_quality: ReleaseQuality::Stable,
+            direct: true,
+            artifacts: Vec::new(),
+            graph_floor: None,
+            graph_ceiling: None,
+            declared_bound: None,
+            members: Vec::new(),
+            pinned: false,
+            hold_edges: Vec::new(),
+        };
+        let context = ResolveContext {
+            tool,
+            project: camino::Utf8Path::new("."),
+            allow_major: false,
+            honor_declared_bounds: true,
+            honor_latest_tag: true,
+        };
+        let now = jiff::Timestamp::UNIX_EPOCH;
+        let later: jiff::Timestamp = "2026-01-02T00:00:00Z".parse()?;
+        let evaluate_in_trials = || {
+            tracing::debug_span!(target: "cooldown", "resolver_trial", trial = 1).in_scope(|| {
+                let _verdict = cooldown_core::evaluate(&dependency, &[], &[], &context, now);
+            });
+            tracing::debug_span!(target: "cooldown", "resolver_trial", trial = 2).in_scope(|| {
+                let _repeated = cooldown_core::evaluate(&dependency, &[], &[], &context, now);
+                let _changed = cooldown_core::evaluate(&dependency, &[], &[], &context, later);
+            });
+        };
+
+        let compact = recorded_records(Detail::Compact, evaluate_in_trials)?;
+        let select = |kind: &str| {
+            compact
+                .iter()
+                .filter(|record| record["event"]["kind"] == kind)
+                .collect::<Vec<_>>()
+        };
+        let definitions = select("evaluation_definition");
+        let [first, changed] = definitions.as_slice() else {
+            eyre::bail!("expected two evaluation definitions, got {definitions:?}");
+        };
+        let occurrences = select("evaluation_ref");
+        let [first_use, repeated_use, changed_use] = occurrences.as_slice() else {
+            eyre::bail!("expected three evaluation references, got {occurrences:?}");
+        };
+        assert_eq!(first_use["event"]["sha256"], first["event"]["sha256"]);
+        assert_eq!(repeated_use["event"]["sha256"], first["event"]["sha256"]);
+        assert_eq!(changed_use["event"]["sha256"], changed["event"]["sha256"]);
+        assert_ne!(first["event"]["sha256"], changed["event"]["sha256"]);
+        assert!(first["sequence"].as_u64() < first_use["sequence"].as_u64());
+        assert!(first_use["sequence"].as_u64() < repeated_use["sequence"].as_u64());
+        assert!(changed["sequence"].as_u64() < changed_use["sequence"].as_u64());
+        assert_eq!(first_use["spans"][0]["fields"]["trial"], 1);
+        assert_eq!(repeated_use["spans"][0]["fields"]["trial"], 2);
+        assert_eq!(repeated_use["spans"], changed_use["spans"]);
+        assert_eq!(
+            first["event"]["evaluation"]["evaluationAt"],
+            now.to_string()
+        );
+        assert_eq!(
+            changed["event"]["evaluation"]["evaluationAt"],
+            later.to_string()
+        );
+        assert_eq!(select("evaluation"), Vec::<&Value>::new());
+
+        let full = recorded(Detail::Full, evaluate_in_trials)?;
+        let evaluations: Vec<&Value> = full
+            .iter()
+            .filter(|event| event["kind"] == "evaluation")
+            .collect();
+        let [first, repeated, changed] = evaluations.as_slice() else {
+            eyre::bail!("expected three inline evaluations, got {evaluations:?}");
+        };
+        assert_eq!(first, repeated);
+        assert_ne!(first, changed);
+        assert!(
+            full.iter()
+                .all(|event| event["kind"] != "evaluation_definition"
+                    && event["kind"] != "evaluation_ref")
+        );
         Ok(())
     }
 

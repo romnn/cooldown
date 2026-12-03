@@ -27,7 +27,10 @@ use std::time::Instant;
 /// Version 6 records an input that may hold credentials, of the `credentials` role, as an
 /// `artifact_summary`.
 /// Version 7 records an evidence snapshot's ambient variables by length and digest alone.
-const SCHEMA_VERSION: u32 = 8;
+/// Version 8 records cooldown's own settings by length and digest alone.
+/// Version 9 records each distinct compact evaluation as a definition with a reference at every
+/// occurrence.
+const SCHEMA_VERSION: u32 = 9;
 /// The oldest schema whose files this producer still recognizes as its own, so pruning keeps
 /// removing traces written before the current version.
 const OLDEST_OWNED_SCHEMA_VERSION: u32 = 1;

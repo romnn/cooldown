@@ -583,6 +583,11 @@ impl OfflineEvaluation {
     fn evaluation(&self) -> eyre::Result<&Value> {
         self.events("evaluation")
             .into_iter()
+            .chain(
+                self.events("evaluation_definition")
+                    .into_iter()
+                    .filter_map(|definition| definition.get("evaluation")),
+            )
             .find(|event| {
                 event
                     .pointer("/decision/kind")

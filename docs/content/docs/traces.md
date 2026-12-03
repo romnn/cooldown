@@ -80,7 +80,8 @@ A trace is a zstd-compressed stream of JSON Lines. Decompress it with the `zstd`
 which needs no extra options:
 
 ```sh
-zstd -dc upgrade-<time>-<directory>-<suffix>.jsonl.zst | jq -c 'select(.event.kind == "evaluation")'
+zstd -dc upgrade-<time>-<directory>-<suffix>.jsonl.zst |
+  jq -c 'select(.event.kind == "evaluation" or .event.kind == "evaluation_definition" or .event.kind == "evaluation_ref")'
 ```
 
 Traces written by `cooldown` versions before compression are plain `.jsonl` files and read as they
@@ -159,14 +160,18 @@ mutation inputs also preserve evidence read while resolving staged projects.
 A long run judges the same packages many times, so most of a complete record is repetition. By
 default, `cooldown` records a compact trace with the same decisions and evidence:
 
+- Since schema version 9, each distinct evaluation has an `evaluation_definition` with its
+  `sha256` and an `evaluation` payload. At every occurrence an `evaluation_ref` names that
+  preceding definition by `sha256` and carries the occurrence's sequence, timestamp and spans.
+  Earlier compact traces carry the payload inline in each `evaluation` event.
 - Each distinct release list is recorded once as a `release_set` event, with its `sha256` and
-  `releases`. An `evaluation` names its list in `releaseSet` instead of carrying `releases`.
+  `releases`. An evaluation payload names its list in `releaseSet`.
 - Each distinct member list is recorded once as a `member_set` event, with its `sha256` and
-  `members`. An `evaluation`'s `dependency` names its list in `memberSet` instead of carrying
-  `members`; traces before schema version 5 carry `members` inline.
+  `members`. An evaluation's `dependency` names its list in `memberSet`. Traces before schema
+  version 5 carry `members` inline.
 - An identical `policy_resolved` event, the same query resolved to the same result at the same
   evaluation time, is recorded once, with the timestamp and spans of its first occurrence.
-- Every `evaluation` lists the releases its candidate filters rejected, with the reason, in
+- Every evaluation payload lists the releases its candidate filters rejected, with the reason, in
   `filtered`. A compact trace has no separate `release_filtered` event per release.
 - Native stdout and stderr are recorded when the stream ends, including when the command is
   interrupted, times out, or fails, so identical output, such as repeated `cargo metadata` graphs,
