@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## v0.1.0
+
 - **Yarn Classic lock checks and exact landings also run on macOS with `sandbox-exec`.**
 - **Terminal reports leave out the Used by column when only one workspace member is named.**
 - **Breaking:** `upgrade` and `fix` list each package a run adds to or removes from a Cargo, pnpm
