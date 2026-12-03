@@ -14,6 +14,7 @@
 # joins its family's group automatically instead of silently running unthrottled.
 cargo-registry = { max-threads = 8 }
 go-registry = { max-threads = 8 }
+maven-central = { max-threads = 2 }
 npm-registry = { max-threads = 4 }
 pypi-registry = { max-threads = 8 }
 
@@ -45,6 +46,10 @@ filter = 'binary(/^convergence_go/)'
 test-group = 'go-registry'
 
 [[profile.integration.overrides]]
+filter = 'binary(/^(convergence_gradle|convergence_maven)/)'
+test-group = 'maven-central'
+
+[[profile.integration.overrides]]
 filter = 'binary(/^(convergence_deno|convergence_npm|convergence_pnpm|convergence_yarn)/)'
 test-group = 'npm-registry'
 
@@ -67,6 +72,10 @@ test-group = 'cargo-registry'
 [[profile.ci.overrides]]
 filter = 'binary(/^convergence_go/)'
 test-group = 'go-registry'
+
+[[profile.ci.overrides]]
+filter = 'binary(/^(convergence_gradle|convergence_maven)/)'
+test-group = 'maven-central'
 
 [[profile.ci.overrides]]
 filter = 'binary(/^(convergence_deno|convergence_npm|convergence_pnpm|convergence_yarn)/)'
