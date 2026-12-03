@@ -13,6 +13,7 @@
 
 mod support;
 
+use cooldown_registry::{CacheEntry, cache::write_entry};
 use indoc::{formatdoc, indoc};
 use support::{Fixture, project_files};
 
@@ -143,7 +144,34 @@ fn upgrade_lands_a_matured_pin_that_swift_accepts_and_keeps() {
         .expect_success();
 
     let args = ["upgrade", "--freeze", "2024-05-01T00:00:00Z"];
-    let upgraded = fixture.cooldown_json(&args);
+    let cache_home = tempfile::tempdir().expect("private release cache");
+    // Replay the release dates around the cutoff through cooldown's cache. The runner's shared
+    // unauthenticated GitHub API quota can be exhausted even while Swift can fetch the repository.
+    write_entry(
+        &cache_home.path().join("cooldown"),
+        "https://api.github.com/repos/apple/swift-argument-parser/releases?per_page=100",
+        &CacheEntry {
+            fetched_at: jiff::Timestamp::now().to_string(),
+            etag: None,
+            status: 200,
+            body: indoc! {r#"
+                [
+                  {"tag_name":"1.4.0","published_at":"2024-05-21T22:53:56Z"},
+                  {"tag_name":"1.3.1","published_at":"2024-03-16T18:23:19Z"},
+                  {"tag_name":"1.3.0","published_at":"2023-12-07T05:27:53Z"}
+                ]
+            "#}
+            .to_owned(),
+            request_body: None,
+            last_modified: None,
+        },
+    )
+    .expect("seed the GitHub release dates");
+    let env = [(
+        "XDG_CACHE_HOME",
+        cache_home.path().to_str().expect("UTF-8 cache path"),
+    )];
+    let upgraded = fixture.cooldown_json_env(&args, &env);
 
     assert!(upgraded.ok(), "{upgraded:#?}");
     assert_eq!(upgraded.lock_status(), Some("current"));
@@ -165,7 +193,7 @@ fn upgrade_lands_a_matured_pin_that_swift_accepts_and_keeps() {
         .expect_success();
     assert_eq!(fixture.read_bytes("Package.resolved"), landed);
 
-    let again = fixture.cooldown_json(&args);
+    let again = fixture.cooldown_json_env(&args, &env);
     assert!(again.ok(), "{again:#?}");
     assert_eq!(again.summary_applied(), 0, "{again:#?}");
     assert_eq!(fixture.read_bytes("Package.resolved"), landed);
