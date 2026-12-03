@@ -260,8 +260,8 @@ pub(in crate::cli) enum Command {
         edge_policy: Option<EdgePolicyArg>,
         /// Trade optimality for speed: skip the slow searches that can only find further
         /// upgrades.
-        /// Cargo skips the older-version fallback trials for a held target and drops every
-        /// candidate a joint resolve names as a culprit at once.
+        /// Cargo skips retrying held targets with newly verified companions or at older versions,
+        /// and drops every candidate a joint resolve names as a culprit at once.
         /// Every landed version still passes the same policy gates and lock verification, but
         /// fewer upgrades may land, and the run names the held candidates a full run may still
         /// land.
