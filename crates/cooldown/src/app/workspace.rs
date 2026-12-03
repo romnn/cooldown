@@ -295,8 +295,8 @@ pub struct RunOpts {
     pub build: bool,
     /// `--fast` (upgrade, config `fast`): skip the searches that can only find further upgrades.
     ///
-    /// Cargo's older-version fallback trials are skipped, and its joint widen probe drops every
-    /// culprit a resolve names at once.
+    /// Cargo skips companion retries and older-version fallback trials, and its joint widen probe
+    /// drops every culprit a resolve names at once.
     /// Every gate that keeps a landed version within policy still runs, so the run lands fewer
     /// upgrades at most, and it names the held candidates a full run may still land.
     pub fast: bool,

@@ -151,6 +151,87 @@ fn floated_transitive_fixture() -> Fixture {
     fixture
 }
 
+#[test]
+fn policy_isolation_retries_a_target_with_its_verified_companion() {
+    skip_if_missing!("cargo");
+    let fixture = Fixture::cargo(CargoAsOf {
+        seed: "2026-10-25T00:00:00Z",
+        run: "2026-12-03T02:00:00Z",
+    });
+    fixture
+        .write(
+            "Cargo.toml",
+            indoc! {r#"
+                [package]
+                name = "cargo-policy-isolation-companions"
+                version = "0.1.0"
+                edition = "2021"
+
+                [dependencies]
+                clap = { version = "4.6", features = ["derive"] }
+                nix = "0.31"
+                syn = "3"
+                wezterm-blob-leases = "=0.1.1"
+            "#},
+        )
+        .write("src/lib.rs", "");
+    fixture
+        .run_tool("cargo", &["generate-lockfile"], &[])
+        .expect_success();
+    let before = fixture.read_bytes("Cargo.lock");
+    for (name, version) in [
+        ("clap", "4.6.7"),
+        ("nix", "0.31.3"),
+        ("syn", "3.0.9"),
+        ("mac_address", "1.2.1"),
+    ] {
+        let versions = cargo_lock_versions_of(name, &before);
+        assert!(
+            versions.contains(&version.to_owned()),
+            "expected {name} {version} in seed, found {versions:?}; {REGISTRY_HISTORY}"
+        );
+    }
+
+    // clap 4.6.8 needs syn 3.0.10. The nix upgrade floats mac_address above the
+    // cutoff, so the first trial rolls back and isolation tries clap before syn.
+    let upgrade = fixture.cooldown_json(&[
+        "upgrade",
+        "--major",
+        "--freeze",
+        "2026-11-19T17:10:48Z",
+        "--concurrency",
+        "1",
+        "-p",
+        "clap",
+        "-p",
+        "nix",
+        "-p",
+        "syn",
+    ]);
+    assert_eq!(upgrade.summary_errors(), 0);
+    assert_eq!(upgrade.summary_skipped(), 1);
+    let after = fixture.read_bytes("Cargo.lock");
+    for (name, from, to) in [("clap", "4.6.7", "4.6.8"), ("syn", "3.0.9", "3.0.10")] {
+        assert_eq!(
+            upgrade.applied_change_for(name),
+            Some(ChangeVersions::new(from, to))
+        );
+        let versions = cargo_lock_versions_of(name, &after);
+        assert!(versions.contains(&to.to_owned()), "{name}: {versions:?}");
+        assert!(!versions.contains(&from.to_owned()), "{name}: {versions:?}");
+    }
+    assert_eq!(
+        upgrade.skipped_reasons_for("nix"),
+        ["transitive_in_cooldown".to_owned()].into_iter().collect()
+    );
+    assert_eq!(
+        upgrade.skipped_offending_for("nix").as_deref(),
+        Some("mac_address")
+    );
+    assert_eq!(cargo_lock_versions_of("nix", &after), ["0.31.3"]);
+    assert_eq!(cargo_lock_versions_of("mac_address", &after), ["1.2.1"]);
+}
+
 /// The cutoff admits the paired `jsonschema` / `referencing` 0.46.6 releases from 2026-06-23,
 /// while excluding their paired 0.46.7 releases from 2026-06-30.
 const INVALIDATED_PIN_FREEZE: &str = "2026-06-29T00:00:00Z";

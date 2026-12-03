@@ -1359,7 +1359,8 @@ impl<'a, 'b> ProjectUpgradeExecutor<'a, 'b> {
     /// still land.
     ///
     /// Only a writer with [`TargetFallback::LowerOnSelectedLine`] has a search `--fast` shortens:
-    /// its older-version fallback trials are skipped, and the adapter shortens its joint resolves.
+    /// its companion retries and older-version fallback trials are skipped, and the adapter
+    /// shortens its joint resolves.
     /// The notice is built from the committed rows, so it names exactly the candidates held at
     /// the end, whichever trial held them, and none that a replay landed after all.
     fn note_fast_holds(&mut self, planned: &[Change]) {
@@ -1610,6 +1611,9 @@ impl<'a, 'b> ProjectUpgradeExecutor<'a, 'b> {
     /// singletons — delta-debugging partitioning over `accepted + group` trials, like
     /// `apply_resilient`, with the tool's whole pipeline (apply, reconcile, residual gate) as the
     /// oracle.
+    ///
+    /// In the full Cargo search, a resolver hold can become stale as the verified subset grows.
+    /// Reconsider it with those companions before trying lower versions.
     async fn select_safe_upgrade_changes(
         &mut self,
         lock_changes: Vec<Change>,
@@ -1621,66 +1625,67 @@ impl<'a, 'b> ProjectUpgradeExecutor<'a, 'b> {
         // accepted candidate. A later whole-graph resolve therefore cannot silently displace an
         // earlier target; only the final joint replay contributes rows to the report.
         let mut accepted = Vec::new();
-        let mut rejected = Vec::new();
+        let mut rejected: Vec<RejectedUpgrade> = Vec::new();
         let mut work = Vec::new();
+        let retry_held_targets = !self.ctx.opts.fast
+            && self.ctx.writer.target_fallback() == TargetFallback::LowerOnSelectedLine;
+        let mut stale_holds = 0;
         if lock_changes.len() == 1 {
             work.push(lock_changes);
         } else {
             push_upgrade_halves(&mut work, lock_changes);
         }
-        while let Some(group) = work.pop() {
-            let mut trial_changes = accepted.clone();
-            trial_changes.extend(group.iter().cloned());
+        while let Some(group) = work.pop().or_else(|| {
+            if !retry_held_targets || stale_holds == 0 {
+                return None;
+            }
+            let earlier_holds = std::mem::take(&mut stale_holds);
+            let retry: Vec<Change> = rejected
+                .extract_if(..earlier_holds, |hold| {
+                    hold.residual.is_empty()
+                        && hold.skipped.as_ref().is_none_or(|skip| {
+                            matches!(
+                                skip.reason,
+                                SkipReason::ResolverConflict | SkipReason::GraphCeilingHeld
+                            )
+                        })
+                })
+                .map(|hold| hold.change)
+                .collect();
+            (!retry.is_empty()).then_some(retry)
+        }) {
+            let mut trial = accepted.clone();
+            trial.extend(group.iter().cloned());
             let result = self
-                .try_upgrade_group(trial_changes, &[], baseline, state, rollback)
+                .try_upgrade_group(trial.clone(), &[], baseline, state, rollback)
                 .await;
             match result {
                 UpgradeTrialResult::Settled(outcomes) => {
-                    let mut trial = accepted.clone();
-                    trial.extend(group.iter().cloned());
                     let landed = landed_upgrade_changes(&trial, &outcomes, &self.last_gate_graph);
-                    let preserves_accepted = accepted.iter().all(|change| {
-                        landed
-                            .iter()
-                            .any(|item| ChangeKey::of(item) == ChangeKey::of(change))
-                    });
-                    let held: Vec<_> = group
+                    let preserves_accepted = accepted
                         .iter()
-                        .filter(|change| {
-                            !landed
-                                .iter()
-                                .any(|item| ChangeKey::of(item) == ChangeKey::of(change))
-                        })
-                        .cloned()
-                        .collect();
+                        .all(|change| contains_upgrade(&landed, change));
                     let mut outcome = BatchOutcome::default();
                     if !self.restore_upgrade_trial(rollback, baseline, state, &mut outcome) {
                         return UpgradeSelectionResult::Aborted { outcome, rejected };
                     }
-                    if !preserves_accepted {
-                        if group.len() > 1 {
-                            push_upgrade_halves(&mut work, group);
-                        } else {
-                            rejected.extend(group.into_iter().map(|change| RejectedUpgrade {
-                                skipped: held_upgrade_info(&change, &outcomes),
-                                change,
-                                residual: PolicyResidual::default(),
-                            }));
-                        }
+                    if !preserves_accepted && group.len() > 1 {
+                        push_upgrade_halves(&mut work, group);
                         continue;
                     }
+                    if preserves_accepted && landed.len() > accepted.len() {
+                        // Only the holds from earlier trials missed these newly verified targets.
+                        stale_holds = rejected.len();
+                    }
                     for change in group {
-                        if held
-                            .iter()
-                            .any(|item| ChangeKey::of(item) == ChangeKey::of(&change))
-                        {
+                        if preserves_accepted && contains_upgrade(&landed, &change) {
+                            accepted.push(change);
+                        } else {
                             rejected.push(RejectedUpgrade {
                                 skipped: held_upgrade_info(&change, &outcomes),
                                 change,
                                 residual: PolicyResidual::default(),
                             });
-                        } else {
-                            accepted.push(change);
                         }
                     }
                 }

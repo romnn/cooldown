@@ -3,6 +3,7 @@
 ## Unreleased
 
 - **Compact traces store each distinct evaluation once and keep a reference at every occurrence.**
+- **Cargo upgrade retries resolver-held targets when policy isolation verifies their companions.**
 
 ## v0.1.0
 

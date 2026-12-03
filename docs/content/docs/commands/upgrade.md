@@ -301,14 +301,13 @@ app; loosen the requirement to adopt 0.3.11`). Like every forward move a pin hol
 
 ## Fast mode
 
-By default `upgrade` searches until it has landed every upgrade it can, however long that takes.
-`--fast` trades that optimality for speed. It never trades correctness: every version it lands
-passes the same cooldown, `max-major`, pin, and transitive gates and the same lock verification
-as a full run. It may land fewer upgrades, but each one it lands is a planned target in a
-resolve those gates checked.
+By default, `upgrade` makes extra resolver attempts to land more Cargo upgrades. `--fast`
+shortens that search. Every landed target still passes the cooldown, `max-major`, pin and
+transitive gates and lock verification.
 
-It shortens two Cargo searches; every other tool runs exactly as without it:
-
+- **Held targets with verified companions.** If the cooldown holds part of the batch, a full run
+  retries earlier resolver-held targets alongside the companions it verified during isolation.
+  `--fast` skips those retries.
 - **Older-version fallback.** When the resolve cannot land a candidate's target, a full run
   retries up to three older matured versions on the same line, first for all held candidates
   together and then for each alone. `--fast` skips those retries and commits what the planned
@@ -538,7 +537,7 @@ mutates only a throwaway copy, so it never stales, probes, or refreshes a lock.
 | `--major` | Allow cross-major bumps; explicit manifest bounds, config `max-major` ceilings, and the npm `latest` dist-tag still hold. |
 | `--no-respect-dist-tags` | Adopt npm-family releases above the `latest` dist-tag too. |
 | `--strict` | Exit `1` if the mutation cannot complete cleanly. |
-| `--fast` | Trade optimality for speed: Cargo skips the older-version fallback trials and drops every joint-resolve culprit at once. Every landed version still passes the same gates; fewer upgrades may land, and a `config` warning names the candidates that stayed held (see [Fast mode](#fast-mode)). `--no-fast` overrides a config `fast = true`. Config: `[global]`/`[upgrade] fast`. |
+| `--fast` | Shorten Cargo's search and report the candidates that stayed held. See [Fast mode](#fast-mode). Set `fast = true` under `[global]` or `[upgrade]` to use it by default. `--no-fast` runs the full search. |
 | `--fail-on-new-duplicate` | Cargo and pnpm: refuse a resolve that gives *any* package a second resolved copy — the candidate whose landing added it is held with the copy and its requirer named and the lock restored — instead of committing it with a `duplicate_copy` warning. Config: `[global]`/`[upgrade] fail-on-new-duplicate`; `[tool.pnpm] single-copy` gates named packages on every run. On a tool without Cargo or pnpm's settlement guard the flag has no effect and the run says so. |
 | `-n, --dry-run` | Resolve and print the plan; never mutate (env `COOLDOWN_DRY_RUN`). |
 
