@@ -10,10 +10,37 @@ const INTERRUPTED_EXIT: u8 = 130;
 /// How long a child process may take to exit after the termination request before it is killed.
 const CHILD_GRACE: std::time::Duration = std::time::Duration::from_secs(10);
 
+/// The stack of the thread a run works on.
+///
+/// The operating system's default for the main thread is as small as 1 MiB on Windows, while the
+/// deepest path, an `upgrade` trial's reconcile pass, takes about 300 KiB in a debug build, and the
+/// stack-budget tests hold a debug run under 512 KiB (2 MiB on Windows). The run gets a thread of
+/// its own whose stack is reserved, and committed only as it is used, with ample headroom over
+/// those budgets, so no platform default decides whether it overflows.
+const WORK_STACK: usize = 16 * 1024 * 1024;
+
 fn main() -> std::process::ExitCode {
     let _ = color_eyre::install();
-    let (cli, overrides) = Cli::parse_with_overrides();
+    let thread = std::thread::Builder::new()
+        .name("cooldown".to_string())
+        .stack_size(WORK_STACK)
+        .spawn(work);
+    match thread {
+        Ok(thread) => match thread.join() {
+            Ok(exit) => exit,
+            // The panic hook already reported it; the process ends as the panic would have.
+            Err(panic) => std::panic::resume_unwind(panic),
+        },
+        // Where the process may not reserve that much, such as under a tight address-space limit,
+        // the run works on the main thread's own stack instead.
+        Err(_) => work(),
+    }
+}
 
+/// Parses the command line, runs the command on a tokio runtime, and returns the process's exit
+/// code.
+fn work() -> std::process::ExitCode {
+    let (cli, overrides) = Cli::parse_with_overrides();
     let runtime = match tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()

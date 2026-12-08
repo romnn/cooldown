@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- **cooldown runs on a stack of its own instead of the platform's main-thread default,** whose
+  1 MiB on Windows left a deep `upgrade` little headroom.
+
 ## v0.1.1
 
 - **Compact traces store each distinct evaluation once and keep a reference at every occurrence.**
