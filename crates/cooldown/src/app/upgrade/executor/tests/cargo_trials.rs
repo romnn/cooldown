@@ -1370,29 +1370,32 @@ fn upgrade_reconcile_fits_a_small_thread_stack() -> eyre::Result<()> {
 }
 
 /// An upgrade whose new `parent` floats `holder` up and with it the too-fresh `child` it holds
-/// reconciles by moving `holder` back down with `child`, inside the trial.
-#[tokio::test]
-async fn upgrade_reconciles_by_moving_the_holding_requirer_down() -> eyre::Result<()> {
-    let CargoFixture {
-        directory: _directory,
-        workspace,
-        project,
-    } = holder_fixture(
-        &[],
-        ("1.0.0", "1.0.0"),
-        &[
-            ("parent@1.4.0", "holder", "1.1.0"),
-            ("parent@1.4.0", "child", "1.2.0"),
-        ],
-        Vec::new(),
-    )?;
-    let outcome = workspace.upgrade(&RunOpts::default()).await;
-    assert_eq!(outcome.exit, Exit::Ok, "{:?}", outcome.errors);
-    let versions = lock(&project)?;
-    assert_eq!(versions.get("parent").map(String::as_str), Some("1.4.0"));
-    assert_eq!(versions.get("child").map(String::as_str), Some("1.0.0"));
-    assert_eq!(versions.get("holder").map(String::as_str), Some("1.0.0"));
-    Ok(())
+/// reconciles by moving `holder` back down with `child`, inside the trial. A room inside a trial's
+/// reconcile pass is the deepest path, so it runs on the small stack.
+#[test]
+fn upgrade_reconciles_by_moving_the_holding_requirer_down() -> eyre::Result<()> {
+    on_a_small_stack(|runtime| {
+        let CargoFixture {
+            directory: _directory,
+            workspace,
+            project,
+        } = holder_fixture(
+            &[],
+            ("1.0.0", "1.0.0"),
+            &[
+                ("parent@1.4.0", "holder", "1.1.0"),
+                ("parent@1.4.0", "child", "1.2.0"),
+            ],
+            Vec::new(),
+        )?;
+        let outcome = runtime.block_on(workspace.upgrade(&RunOpts::default()));
+        assert_eq!(outcome.exit, Exit::Ok, "{:?}", outcome.errors);
+        let versions = lock(&project)?;
+        assert_eq!(versions.get("parent").map(String::as_str), Some("1.4.0"));
+        assert_eq!(versions.get("child").map(String::as_str), Some("1.0.0"));
+        assert_eq!(versions.get("holder").map(String::as_str), Some("1.0.0"));
+        Ok(())
+    })
 }
 
 /// The room search and its batch fit the same stack as the upgrade trials.
