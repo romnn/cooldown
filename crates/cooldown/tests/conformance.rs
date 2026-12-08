@@ -5144,7 +5144,13 @@ async fn fix_warns_and_leaves_graph_held_violation() {
     assert_eq!(out.items, []);
     assert_eq!(out.warnings.len(), 1);
     assert_eq!(out.warnings[0].kind, DiagnosticKind::Held);
-    assert!(out.warnings[0].message.contains("resolved graph requires"));
+    assert!(
+        out.warnings[0]
+            .message
+            .contains("the resolved graph excludes v1.0.1"),
+        "{}",
+        out.warnings[0].message
+    );
 }
 
 /// The circular-hold discount through the `fix` planning entry: two violations flooring each
@@ -5433,9 +5439,9 @@ async fn fix_discounts_a_hold_from_an_untargetable_violation() {
     assert_eq!(unblocked.to, "v1.0.1");
     // `x` itself remains: no matured release exists for it.
     assert!(
-        out.warnings
-            .iter()
-            .any(|warning| warning.message.contains("no older version has matured")),
+        out.warnings.iter().any(|warning| warning
+            .message
+            .contains("no older version is known to have matured")),
         "{:?}",
         out.warnings
     );

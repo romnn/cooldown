@@ -4,12 +4,13 @@ use super::planning::{
     plan_baseline_violations, target_package, upgrade_view,
 };
 use super::{
-    AttestedHolds, BatchOutcome, CommittedBatch, PlanMode, TrialRollback, admitted_crossings,
-    candidate_scope, collateral_rows, combine_lock_status, compact_duration, conflict_skip_message,
-    conservative_hold, followed_manifest_warning, indeterminate_trial, insert_graph_violation,
-    is_downgrade, landed_as_collateral, landed_upgrade_changes, newly_introduced_violations,
-    package_label, planned_changes_landed, preserve_rollback_entries, sort_planned_changes,
-    unauthorized_crossings, verify_applied_targets, violation_identity,
+    AttestedHolds, BatchOutcome, CommittedBatch, FixAuthority, FixStep, PlanMode, TrialRollback,
+    admitted_crossings, candidate_scope, collateral_rows, combine_lock_status, compact_duration,
+    conflict_skip_message, conservative_hold, fix_step, followed_manifest_warning,
+    indeterminate_trial, insert_graph_violation, is_downgrade, landed_as_collateral,
+    landed_upgrade_changes, newly_introduced_violations, package_label, planned_changes_landed,
+    preserve_rollback_entries, sort_planned_changes, unauthorized_crossings,
+    verify_applied_targets, violation_identity,
 };
 use crate::app::change_key::ChangeKey;
 use crate::app::{TransitiveGate, UpgradeItem};
@@ -586,7 +587,12 @@ fn a_hold_from_co_moving_violations_is_discounted() {
     assert!(effective.discounted);
     assert_eq!(effective.dep.graph_floor, None);
     assert_eq!(effective.dep.graph_ceiling, None);
-    assert!(effective.compliant_holder.is_none());
+    assert_eq!(
+        effective
+            .strictest_holder(&releases)
+            .map(|edge| edge.requirer.as_str()),
+        None
+    );
 }
 
 /// A compliant requirer's floor survives the discount and clamps the downgrade range without
@@ -606,7 +612,12 @@ fn a_compliant_floor_clamps_but_does_not_hold() {
 
     assert!(effective.discounted);
     assert_eq!(effective.dep.graph_floor, Some(Version::new("0.11.2")));
-    assert!(effective.compliant_holder.is_none());
+    assert_eq!(
+        effective
+            .strictest_holder(&releases)
+            .map(|edge| edge.requirer.as_str()),
+        Some("hayagriva")
+    );
 }
 
 /// A compliant requirer flooring the dep at its current version is a genuine hold, and the edge
@@ -626,10 +637,12 @@ fn a_compliant_hold_at_current_stays_held_and_names_the_requirer() {
 
     assert!(effective.discounted);
     assert_eq!(effective.dep.graph_floor, Some(Version::new("2.3.0")));
-    let holder = effective
-        .compliant_holder
-        .expect("the compliant requirer must be surfaced for the warning");
-    assert_eq!(holder.requirer, "hayagriva");
+    assert_eq!(
+        effective
+            .strictest_holder(&releases)
+            .map(|edge| edge.requirer.as_str()),
+        Some("hayagriva")
+    );
 }
 
 /// Without attribution the collapsed constraints stand: nothing is discounted and the verdict is
@@ -645,7 +658,12 @@ fn missing_attribution_disables_discounting() {
 
     assert!(!effective.discounted);
     assert_eq!(effective.dep.graph_floor, Some(Version::new("2.3.0")));
-    assert!(effective.compliant_holder.is_none());
+    assert_eq!(
+        effective
+            .strictest_holder(&releases)
+            .map(|edge| edge.requirer.as_str()),
+        None
+    );
 }
 
 /// An exact-pin ceiling from a violating requirer is discounted with it; one from a compliant
@@ -666,16 +684,22 @@ fn ceiling_edges_follow_their_requirers() {
     let discounted = effective_hold(&serde, &releases, &violations);
     assert!(discounted.discounted);
     assert_eq!(discounted.dep.graph_ceiling, None);
-    assert!(discounted.compliant_holder.is_none());
+    assert_eq!(
+        discounted
+            .strictest_holder(&releases)
+            .map(|edge| edge.requirer.as_str()),
+        None
+    );
 
     let compliant_only = violation_set(&[("serde", "1.0.300")]);
     let kept = effective_hold(&serde, &releases, &compliant_only);
     assert!(!kept.discounted);
     assert_eq!(kept.dep.graph_ceiling, Some(Version::new("1.0.300")));
-    let holder = kept
-        .compliant_holder
-        .expect("the pinning requirer must be surfaced for the warning");
-    assert_eq!(holder.requirer, "fresh-pinner");
+    assert_eq!(
+        kept.strictest_holder(&releases)
+            .map(|edge| edge.requirer.as_str()),
+        Some("fresh-pinner")
+    );
 }
 
 /// A declared dependency's upgrade targets disregard a third-party exact pin's ceiling, while an
@@ -1616,4 +1640,98 @@ fn an_attested_hold_does_not_cover_a_change_from_another_version() {
 
     assert!(attested.covers(0, &required, &held));
     assert!(!attested.covers(0, &required, &sibling));
+}
+
+/// `pin-project-lite` 0.2.19 is too fresh, every release `tracing` 0.1.44's `^0.2.9` admits
+/// below it is yanked, and the matured, unyanked 0.2.6 is below that floor (#301, #302).
+fn held_below_its_requirer() -> (Dependency, Vec<Release>) {
+    let published = |release: Release, at: &str| Release {
+        published_at: at.parse().ok(),
+        ..release
+    };
+    let mut pin = dep("pin-project-lite", "0.2.19");
+    pin.direct = false;
+    pin.graph_floor = Some(Version::new("0.2.9"));
+    pin.hold_edges = vec![hold_edge(
+        "tracing",
+        "0.1.44",
+        "0.2.9",
+        GraphHoldKind::Floor,
+    )];
+    let releases = vec![
+        published(rel("0.2.6", 1), "2021-03-04T00:00:00Z"),
+        published(
+            Release {
+                yanked: true,
+                ..rel("0.2.9", 2)
+            },
+            "2022-04-26T00:00:00Z",
+        ),
+        published(rel("0.2.19", 3), "2026-12-02T00:00:00Z"),
+    ];
+    (pin, releases)
+}
+
+/// The message of the warning `fix` holds `pin` with, on 2026-12-08 under a 14-day window.
+fn hold_message(pin: &Dependency, releases: &[Release], baselined: bool) -> String {
+    let mut layer = cooldown_core::PolicyLayer::new(cooldown_core::Origin::Default);
+    let mut rule = cooldown_core::Rule::new(cooldown_core::Selector::Default);
+    rule.window = cooldown_core::ByKind::scalar(cooldown_core::WindowSpec::MinAge(
+        jiff::SignedDuration::from_hours(24 * 14),
+    ));
+    layer.rules.push(rule);
+    let ctx = cooldown_core::ResolveContext {
+        tool: ToolId("mock"),
+        project: camino::Utf8Path::new("."),
+        allow_major: false,
+        honor_declared_bounds: true,
+        honor_latest_tag: true,
+    };
+    let now = "2026-12-08T00:00:00Z".parse().expect("a valid instant");
+    let fix = cooldown_core::evaluate_fix(pin, releases, &[layer], &ctx, now);
+    let effective = effective_hold(pin, releases, &HashSet::new());
+    let authority = FixAuthority {
+        transitive: TransitiveGate::Enforce,
+        downgrade_pinned: false,
+        repins_exact_pins: false,
+    };
+    match fix_step(pin, releases, &fix, &effective, authority, baselined) {
+        FixStep::Hold(warning) => warning.message,
+        FixStep::Downgrade(target) => panic!("expected a hold, planned {target}"),
+    }
+}
+
+/// The warning names the requirer whose requirement excludes the matured release, and suggests a
+/// baseline only for a pin the baseline does not acknowledge yet (#302).
+#[test]
+fn a_held_pin_names_the_requirer_that_excludes_its_matured_release() {
+    let (pin, releases) = held_below_its_requirer();
+    assert_eq!(
+        hold_message(&pin, &releases, false),
+        "pin-project-lite@0.2.19 is younger than its cooldown, but tracing 0.1.44 requires `^0.2.9`, \
+         which excludes 0.2.6, the newest matured release fix could move to; baseline it or relax that \
+         dependency"
+    );
+    assert_eq!(
+        hold_message(&pin, &releases, true),
+        "pin-project-lite@0.2.19 is younger than its cooldown, but tracing 0.1.44 requires `^0.2.9`, \
+         which excludes 0.2.6, the newest matured release fix could move to; relax that dependency"
+    );
+}
+
+/// With every matured older release yanked, the warning says so instead of claiming none matured.
+#[test]
+fn a_held_pin_whose_matured_releases_are_yanked_says_so() {
+    let (pin, mut releases) = held_below_its_requirer();
+    releases.remove(0);
+    assert_eq!(
+        hold_message(&pin, &releases, false),
+        "pin-project-lite@0.2.19 is younger than its cooldown and every eligible older version \
+         that has matured is yanked; `baseline` it or wait"
+    );
+    assert_eq!(
+        hold_message(&pin, &releases, true),
+        "pin-project-lite@0.2.19 is younger than its cooldown and every eligible older version \
+         that has matured is yanked; wait"
+    );
 }

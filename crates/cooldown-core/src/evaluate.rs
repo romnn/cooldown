@@ -1192,13 +1192,29 @@ pub fn check_pin_advised(
 #[derive(Debug, Clone, serde::Serialize)]
 pub struct FixVerdict {
     /// The current pin's [`check_pin`] verdict. Only [`Status::CurrentInCooldown`] needs fixing;
-    /// [`PinVerdict::graph_held`] means the graph itself requires the too-fresh version, so `fix`
-    /// must leave it in place for a human to baseline or resolve upstream.
+    /// [`PinVerdict::graph_held`] means the resolved graph requires the too-fresh version.
     pub current: PinVerdict,
-    /// The newest matured version older than the current pin — the downgrade target. `None` when the
-    /// pin is already compliant, no older version has matured, or the graph holds the pin at the
-    /// violating version.
+    /// The newest matured version older than the current pin that the resolved graph admits — the
+    /// downgrade target. `None` when the pin is already compliant or no such version exists.
     pub target: Option<Version>,
+    /// Why a pin that needs fixing has no [`target`](Self::target); `None` otherwise.
+    pub held: Option<FixHold>,
+}
+
+/// Why a too-fresh pin has no version to roll back to.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FixHold {
+    /// The resolved graph's floor or ceiling excludes every older version that would do, the
+    /// newest of which this carries: only moving the requirers that hold the pin reaches it.
+    Graph(Version),
+    /// No older release has a known publish time past the pin's window.
+    NoneMatured,
+    /// Older releases have matured, but policy excludes each of them: another major or one beyond
+    /// `max-major`, a prerelease, or a version past a declared upper bound.
+    Ineligible,
+    /// Every older release that matured and policy admits is yanked.
+    Yanked,
 }
 
 /// Decide whether `dep`'s locked version is too fresh and, if so, the newest matured version older
@@ -1262,13 +1278,15 @@ fn evaluate_fix_inner(
         return FixVerdict {
             current: unknown_pin_verdict(dep, layers, ctx, now),
             target: None,
+            held: None,
         };
     };
     let pin = check_pin_advised(dep, current, advisory, layers, ctx, now);
-    if pin.status != Status::CurrentInCooldown || pin.graph_held {
+    if pin.status != Status::CurrentInCooldown {
         return FixVerdict {
             current: pin,
             target: None,
+            held: None,
         };
     }
     let cutoff = pin.window.cutoff(now);
@@ -1281,26 +1299,62 @@ fn evaluate_fix_inner(
         .as_ref()
         .and_then(|floor| releases.iter().find(|r| r.version == *floor))
         .map(|r| r.order.clone());
-    let target = releases
-        .iter()
-        .filter(|r| r.order < current.order)
-        .filter(|r| floor_order.as_ref().is_none_or(|floor| r.order >= *floor))
-        .filter(|r| {
-            quality_eligible(r, dep.current_quality)
-                && major_eligible(r, &current.major, ctx.allow_major)
-                && within_max_major(r, max_major.as_ref())
-                && !(ctx.honor_declared_bounds
-                    && dep.declared_bound.is_some()
-                    && r.beyond_declared_bound)
-                && !r.yanked
-        })
-        .filter(|r| matches!(r.published_at, Some(published) if published <= cutoff))
-        .max_by(|a, b| a.order.cmp(&b.order))
-        .map(|r| r.version.clone());
+    // One scan over the older releases keeps the newest target, the newest version the graph
+    // excludes, and how far the others got, which says why the pin stays when no target exists.
+    let (mut matured, mut eligible) = (false, false);
+    let mut newest: Option<&Release> = None;
+    let mut target: Option<&Release> = None;
+    let newer =
+        |candidate: Option<&Release>, r: &Release| candidate.is_none_or(|c| r.order > c.order);
+    for r in releases.iter().filter(|r| r.order < current.order) {
+        if !matches!(r.published_at, Some(published) if published <= cutoff) {
+            continue;
+        }
+        matured = true;
+        if !downgrade_eligible(r, dep, current, max_major.as_ref(), ctx) {
+            continue;
+        }
+        eligible = true;
+        if r.yanked {
+            continue;
+        }
+        if newer(newest, r) {
+            newest = Some(r);
+        }
+        let admitted =
+            !pin.graph_held && floor_order.as_ref().is_none_or(|floor| r.order >= *floor);
+        if admitted && newer(target, r) {
+            target = Some(r);
+        }
+    }
+    let held = match (target, newest) {
+        (Some(_), _) => None,
+        (None, Some(newest)) => Some(FixHold::Graph(newest.version.clone())),
+        (None, None) if !matured => Some(FixHold::NoneMatured),
+        (None, None) if !eligible => Some(FixHold::Ineligible),
+        (None, None) => Some(FixHold::Yanked),
+    };
     FixVerdict {
         current: pin,
-        target,
+        target: target.map(|r| r.version.clone()),
+        held,
     }
+}
+
+/// Whether policy lets `fix` move `dep` from its `current` release to the older `r`: a quality
+/// it accepts, on its major (unless majors are allowed), within `max-major`, and inside a declared
+/// upper bound.
+fn downgrade_eligible(
+    r: &Release,
+    dep: &Dependency,
+    current: &Release,
+    max_major: Option<&MaxMajorPick>,
+    ctx: &ResolveContext<'_>,
+) -> bool {
+    quality_eligible(r, dep.current_quality)
+        && major_eligible(r, &current.major, ctx.allow_major)
+        && within_max_major(r, max_major)
+        && !(ctx.honor_declared_bounds && dep.declared_bound.is_some() && r.beyond_declared_bound)
 }
 
 fn unknown_pin_verdict(
@@ -1855,6 +1909,35 @@ mod tests {
         assert_eq!(verdict.current.status, Status::CurrentInCooldown);
         assert!(!verdict.current.graph_held, "floor 1.0.2 < pin 1.0.3");
         assert_eq!(verdict.target, None);
+        // The graph excludes 1.0.1, which moving the requirers that demand 1.0.2 would admit.
+        assert_eq!(verdict.held, Some(FixHold::Graph(Version::new("1.0.1"))));
+    }
+
+    #[test]
+    fn fix_names_why_no_older_version_qualifies() {
+        let now: Timestamp = "2026-01-08T00:00:00Z".parse().expect("now");
+        let held_with = |releases: &[Release]| {
+            evaluate_fix(
+                &fix_dep("1.0.3"),
+                releases,
+                &[seven_day_layer()],
+                &ctx(),
+                now,
+            )
+            .held
+        };
+        let pin = dated("1.0.3", 3, "2026-01-07T00:00:00Z");
+
+        let fresh = dated("1.0.2", 2, "2026-01-06T00:00:00Z");
+        assert_eq!(held_with(&[fresh, pin.clone()]), Some(FixHold::NoneMatured));
+
+        let mut yanked = dated("1.0.2", 2, "2025-12-01T00:00:00Z");
+        yanked.yanked = true;
+        assert_eq!(held_with(&[yanked, pin.clone()]), Some(FixHold::Yanked));
+
+        let mut prerelease = dated("1.0.2-rc.1", 2, "2025-12-01T00:00:00Z");
+        prerelease.quality = ReleaseQuality::Prerelease;
+        assert_eq!(held_with(&[prerelease, pin]), Some(FixHold::Ineligible));
     }
 
     #[test]
@@ -1870,6 +1953,7 @@ mod tests {
         assert_eq!(verdict.current.status, Status::CurrentInCooldown);
         assert!(verdict.current.graph_held);
         assert_eq!(verdict.target, None);
+        assert_eq!(verdict.held, Some(FixHold::Graph(Version::new("1.0.0"))));
     }
 
     #[test]
