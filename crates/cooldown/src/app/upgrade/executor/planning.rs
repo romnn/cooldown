@@ -302,9 +302,30 @@ pub(super) struct EffectiveHold {
     pub(super) dep: Dependency,
     /// Whether any hold edge was discounted (so the effective verdict must be re-evaluated).
     pub(super) discounted: bool,
-    /// A non-discounted edge that still holds the dependency at its current version, if any — the
-    /// requirer a genuine-hold warning names.
-    pub(super) compliant_holder: Option<GraphHoldEdge>,
+    /// The hold edges left once the discounted ones are set aside.
+    pub(super) kept: Vec<GraphHoldEdge>,
+}
+
+impl EffectiveHold {
+    /// The kept requirer that bounds the dependency the most: an exact-pin ceiling, or else the
+    /// floor ordered highest in `releases`, a bound absent from them ranking lowest.
+    pub(super) fn strictest_holder(&self, releases: &[Release]) -> Option<&GraphHoldEdge> {
+        let order = |edge: &GraphHoldEdge| {
+            releases
+                .iter()
+                .find(|release| release.version == edge.bound)
+                .map(|release| release.order.clone())
+        };
+        self.kept
+            .iter()
+            .find(|edge| matches!(edge.kind, GraphHoldKind::Ceiling))
+            .or_else(|| {
+                self.kept
+                    .iter()
+                    .filter(|edge| matches!(edge.kind, GraphHoldKind::Floor))
+                    .max_by_key(|edge| order(edge))
+            })
+    }
 }
 
 /// Computes the [`EffectiveHold`] of `dep` against this round's violation set (package name and
@@ -326,10 +347,10 @@ pub(super) fn effective_hold(
         return EffectiveHold {
             dep: dep.clone(),
             discounted: false,
-            compliant_holder: None,
+            kept: Vec::new(),
         };
     }
-    let kept: Vec<&GraphHoldEdge> = dep
+    let kept_edges: Vec<GraphHoldEdge> = dep
         .hold_edges
         .iter()
         .filter(|edge| {
@@ -338,32 +359,24 @@ pub(super) fn effective_hold(
                 edge.requirer_version.as_str().to_string(),
             ))
         })
+        .cloned()
         .collect();
-    let discounted = kept.len() != dep.hold_edges.len();
-    let holding = |edge: &GraphHoldEdge| match edge.kind {
-        GraphHoldKind::Floor => edge.bound == dep.current,
-        // The adapter invariant guarantees an active exact-pin ceiling equals the resolved
-        // version, so any kept ceiling edge caps the node at `current`.
-        GraphHoldKind::Ceiling => true,
-    };
-    let compliant_holder = kept
-        .iter()
-        .find(|edge| holding(edge))
-        .map(|edge| (*edge).clone());
+    let discounted = kept_edges.len() != dep.hold_edges.len();
     if !discounted {
         return EffectiveHold {
             dep: dep.clone(),
             discounted,
-            compliant_holder,
+            kept: kept_edges,
         };
     }
-    let held_at_current = kept
+    let held_at_current = kept_edges
         .iter()
         .any(|edge| matches!(edge.kind, GraphHoldKind::Floor) && edge.bound == dep.current);
     let effective_floor = if held_at_current {
         Some(dep.current.clone())
     } else {
-        kept.iter()
+        kept_edges
+            .iter()
             .filter(|edge| matches!(edge.kind, GraphHoldKind::Floor))
             .filter_map(|edge| {
                 releases
@@ -374,7 +387,7 @@ pub(super) fn effective_hold(
             .max_by(|(a, _), (b, _)| a.cmp(b))
             .map(|(_, bound)| bound)
     };
-    let effective_ceiling = kept
+    let effective_ceiling = kept_edges
         .iter()
         .any(|edge| matches!(edge.kind, GraphHoldKind::Ceiling))
         .then(|| dep.current.clone());
@@ -384,7 +397,7 @@ pub(super) fn effective_hold(
     EffectiveHold {
         dep: effective,
         discounted,
-        compliant_holder,
+        kept: kept_edges,
     }
 }
 

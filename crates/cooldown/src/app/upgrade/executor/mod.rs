@@ -39,11 +39,12 @@ use crate::app::{
 };
 use cooldown_core::{
     ApplyReport, BaselineViolation, CeilingReason, Change, DepScope, Dependency, Diagnostic,
-    DiagnosticKind, EdgePolicy, FixVerdict, JudgedPin, LockReporting, LockStatus, LockedVersion,
-    MemberRef, NativeAdmissionQuery, NativeAssessment, NativeGateQuery, NativeGateRefusal,
-    PackageId, Plan, ProjectMutationJournal, ProjectMutationState, Release, ResolveContext,
-    SkipReason, Skipped, Status, TargetFallback, UpdateKind, Version, check_pin_advised,
-    evaluate_advised, evaluate_ceiling_hold_advised, evaluate_fix_advised, exceeds_max_major,
+    DiagnosticKind, EdgePolicy, FixHold, FixVerdict, JudgedPin, LockReporting, LockStatus,
+    LockedVersion, MemberRef, NativeAdmissionQuery, NativeAssessment, NativeGateQuery,
+    NativeGateRefusal, PackageId, Plan, ProjectMutationJournal, ProjectMutationState, Release,
+    ResolveContext, SkipReason, Skipped, Status, TargetFallback, UpdateKind, Version,
+    check_pin_advised, evaluate_advised, evaluate_ceiling_hold_advised, evaluate_fix_advised,
+    exceeds_max_major,
 };
 use std::collections::{HashMap, HashSet};
 use std::ops::ControlFlow;
@@ -244,60 +245,97 @@ fn reintroduction_step(
     ))
 }
 
-/// Why a too-fresh pin is left in place rather than downgraded, as the deferred warning `fix`
-/// surfaces once the fixpoint settles — or `None` when the downgrade may proceed.
-fn fix_hold_warning(
-    dep: &Dependency,
-    fix: &FixVerdict,
-    effective: &EffectiveHold,
+/// What `fix` does with one too-fresh pin.
+enum FixStep {
+    /// Downgrade the pin to this version.
+    Downgrade(Version),
+    /// Leave the pin in place, with the warning saying why.
+    Hold(FixWarning),
+}
+
+/// What the run lets `fix` do with a too-fresh pin, beside the pin's own verdict.
+#[derive(Clone, Copy)]
+struct FixAuthority {
     transitive: TransitiveGate,
     downgrade_pinned: bool,
+    /// Whether the writer repins an exact pin ([`ToolWrite::repins_exact_pins`]).
     repins_exact_pins: bool,
-) -> Option<FixWarning> {
+}
+
+/// Decides what `fix` does with the too-fresh `dep`: downgrade it to its target, or leave it in
+/// place with the deferred warning `fix` surfaces once the fixpoint settles — a dep held in an
+/// early round may become fixable in a later one.
+///
+/// `baselined` says the baseline already acknowledges the pin, so the warning never suggests
+/// recording it there.
+fn fix_step(
+    dep: &Dependency,
+    releases: &[Release],
+    fix: &FixVerdict,
+    effective: &EffectiveHold,
+    authority: FixAuthority,
+    baselined: bool,
+) -> FixStep {
+    let pin = format!("{}@{}", dep.package.name, dep.current);
+    let hold = |message: String| {
+        FixStep::Hold(FixWarning {
+            package: dep.package.name.clone(),
+            message,
+        })
+    };
     // `--transitive allow`: leave a too-fresh transitive in place (still reported), only
     // downgrade direct deps.
     // `hide` never reaches here — transitives aren't in scope.
-    let message = if transitive == TransitiveGate::Allow && !dep.direct {
-        format!(
-            "{}@{} is younger than its cooldown; left in place by --transitive allow",
-            dep.package.name, dep.current
-        )
-    } else if fix.current.graph_held {
-        match &effective.compliant_holder {
-            // Attribution names the genuine obstacle: a *compliant* requirer whose requirement
-            // demands the too-fresh version.
-            Some(holder) => format!(
-                "{}@{} is younger than its cooldown, but {} {} requires `{}`; baseline it or relax that dependency",
-                dep.package.name,
-                dep.current,
-                holder.requirer,
-                holder.requirer_version,
-                holder.requirement
-            ),
-            None => format!(
-                "{}@{} is younger than its cooldown, but the resolved graph requires that version; baseline it or relax the dependency forcing it",
-                dep.package.name, dep.current
-            ),
-        }
-    } else if dep.pinned && !downgrade_pinned {
+    if authority.transitive == TransitiveGate::Allow && !dep.direct {
+        return hold(format!(
+            "{pin} is younger than its cooldown; left in place by --transitive allow"
+        ));
+    }
+    if dep.pinned && !authority.downgrade_pinned {
         // An exact pin is a deliberate choice: warn and leave it unless `--downgrade-pinned`,
         // which is no remedy where the writer cannot repin it.
-        let remedy = if repins_exact_pins {
+        let remedy = if authority.repins_exact_pins {
             "downgrade it manually or rerun with --downgrade-pinned"
         } else {
             "lower the pin in its manifest to downgrade it"
         };
-        format!(
-            "{}@{} is pinned and younger than its cooldown; {remedy}",
-            dep.package.name, dep.current
-        )
+        return hold(format!(
+            "{pin} is pinned and younger than its cooldown; {remedy}"
+        ));
+    }
+    if let Some(target) = &fix.target {
+        return FixStep::Downgrade(target.clone());
+    }
+    let wait = if baselined {
+        "wait"
     } else {
-        return None;
+        "`baseline` it or wait"
     };
-    Some(FixWarning {
-        package: dep.package.name.clone(),
-        message,
-    })
+    let reason = match &fix.held {
+        Some(FixHold::Graph(excluded)) => {
+            let baseline_or = if baselined { "" } else { "baseline it or " };
+            let excluded = format!("{excluded}, the newest matured release fix could move to");
+            // Attribution names the genuine obstacle: a compliant requirer whose requirement
+            // excludes that version.
+            return hold(match effective.strictest_holder(releases) {
+                Some(holder) => format!(
+                    "{pin} is younger than its cooldown, but {} {} requires `{}`, which excludes {excluded}; {baseline_or}relax that dependency",
+                    holder.requirer, holder.requirer_version, holder.requirement
+                ),
+                None => format!(
+                    "{pin} is younger than its cooldown, but the resolved graph excludes {excluded}; {baseline_or}relax the dependency forcing it"
+                ),
+            });
+        }
+        Some(FixHold::Yanked) => "every eligible older version that has matured is yanked",
+        Some(FixHold::Ineligible) => {
+            "no older version that has matured is eligible (on another major, a prerelease, or past a declared bound)"
+        }
+        Some(FixHold::NoneMatured) | None => "no older version is known to have matured",
+    };
+    hold(format!(
+        "{pin} is younger than its cooldown and {reason}; {wait}"
+    ))
 }
 
 struct MutationTerminated;
@@ -3183,7 +3221,11 @@ impl<'a, 'b> ProjectUpgradeExecutor<'a, 'b> {
             deps.len()
         ));
         let rctx = Workspace::resolve_ctx(self.ctx.pctx, self.ctx.opts);
-        let repins = self.ctx.writer.repins_exact_pins();
+        let authority = FixAuthority {
+            transitive,
+            downgrade_pinned,
+            repins_exact_pins: self.ctx.writer.repins_exact_pins(),
+        };
         let advisories = self.advisories.clone();
         let mut planned = Vec::new();
         let mut warnings = Vec::new();
@@ -3223,21 +3265,20 @@ impl<'a, 'b> ProjectUpgradeExecutor<'a, 'b> {
             } else {
                 fix
             };
-            if let Some(warning) =
-                fix_hold_warning(&dep, &fix, &effective, transitive, downgrade_pinned, repins)
-            {
-                warnings.push(warning);
-                continue;
-            }
-            let Some(target) = fix.target else {
-                warnings.push(FixWarning {
-                    package: dep.package.name.clone(),
-                    message: format!(
-                        "{}@{} is younger than its cooldown and no older version has matured; `baseline` it or wait",
-                        dep.package.name, dep.current
-                    ),
-                });
-                continue;
+            let baselined = self.ws.baseline.is_acknowledged(
+                self.ctx.pctx.tool.as_str(),
+                &self.project_label,
+                &dep.package.name,
+                dep.current.as_str(),
+                dep.package.registry.as_deref(),
+                self.ws.now(),
+            );
+            let target = match fix_step(&dep, &releases, &fix, &effective, authority, baselined) {
+                FixStep::Hold(warning) => {
+                    warnings.push(warning);
+                    continue;
+                }
+                FixStep::Downgrade(target) => target,
             };
             let kind = releases
                 .iter()

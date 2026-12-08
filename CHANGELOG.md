@@ -4,6 +4,9 @@
 
 - **cooldown runs on a stack of its own instead of the platform's main-thread default,** whose
   1 MiB on Windows left a deep `upgrade` little headroom.
+- **`fix` says why it holds a too-fresh pin.** The warning names the requirer whose requirement
+  excludes the newest matured release `fix` could move to, or says the matured releases are yanked
+  or ineligible, and no longer suggests baselining a version the baseline acknowledges.
 
 ## v0.1.1
 
