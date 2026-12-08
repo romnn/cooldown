@@ -719,8 +719,8 @@ fn compared(
     stepped(comparison, items, security, &[])
 }
 
-/// The rows of `comparison` beside the project's rows `items`, its passes having verified the
-/// moves `steps`.
+/// The rows of `comparison` beside the project's rows `items`, its room batches having verified
+/// the moves `steps`.
 fn stepped(
     comparison: &LockComparison,
     items: &[UpgradeItem],
@@ -735,7 +735,7 @@ fn stepped(
             items,
             security: Some(security),
             made_room: &std::collections::HashMap::new(),
-            steps,
+            rooms: steps,
         },
     )
 }
@@ -927,8 +927,8 @@ fn releases_no_reported_move_ends_at_are_rows_of_their_own() {
     );
 }
 
-/// A step's move whose exact ends the comparison could not pair, because its only dependent moved
-/// too, is that move: one row, the step's, and neither end a row of its own (#301).
+/// A room's move whose exact ends the comparison could not pair, because its only dependent moved
+/// too, is that move: one row, the room's, and neither end a row of its own (#301).
 #[test]
 fn a_step_pairs_the_ends_the_comparison_could_not() {
     let comparison = LockComparison {
@@ -952,7 +952,7 @@ fn a_step_pairs_the_ends_the_comparison_could_not() {
     assert_eq!(releases, []);
 }
 
-/// A step pairs nothing when an end is missing, another copy of the package also departed, or the
+/// A room move pairs nothing when an end is missing, another copy of the package also departed, or the
 /// run held the change: those ends stay release rows.
 #[test]
 fn a_step_pairs_only_its_exact_unambiguous_ends() {

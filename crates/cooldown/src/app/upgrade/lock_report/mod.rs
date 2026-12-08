@@ -21,9 +21,9 @@
 //! - a step's claim stored with the two locks it was made about, kept only when those are the
 //!   lock before the run's first step and the lock the run leaves: the last edge audit
 //!   ([`EdgeAudit`]), and the planned changes the one lock-changing batch of a writer that cannot
-//!   pair its lock verified ([`VerifiedBatch`]); or a move a step verified whose two exact ends
-//!   the run's comparison holds as a departure and an arrival it could not pair, because no
-//!   requirement binds both, as when the release's only dependent moved too ([`lock_rows`]).
+//!   pair its lock verified ([`VerifiedBatch`]); or a move a room batch verified, which landed
+//!   whole, whose two exact ends the run's comparison holds as a departure and an arrival it
+//!   could not pair because the release's only dependent moved too ([`lock_rows`]).
 //!
 //! A step's move away from an advisory's fix is such a fact too, but its warning says the fix is
 //! no longer locked, which the writer decides from the run's last image of the lock
@@ -469,6 +469,10 @@ pub(super) struct ProjectLock {
     pub(super) security: SecurityFacts,
     /// The fixes committed changes moved away from, in the order of their batches.
     pub(super) abandoned_fixes: Vec<AbandonedFix>,
+    /// The rows of the room batches that committed, each landed whole: the moves the run verified
+    /// that may pair ends the lock's comparison cannot, and the packages they made room for
+    /// ([`lock_rows`]).
+    pub(super) rooms: Vec<UpgradeItem>,
 }
 
 impl ProjectLock {
@@ -485,6 +489,7 @@ impl ProjectLock {
             floors: Vec::new(),
             security: SecurityFacts::default(),
             abandoned_fixes: Vec::new(),
+            rooms: Vec::new(),
         }
     }
 
@@ -695,6 +700,7 @@ impl UpgradeAccum {
         earlier.floors.extend(later.floors);
         earlier.security.extend(later.security);
         earlier.abandoned_fixes.extend(later.abandoned_fixes);
+        earlier.rooms.extend(later.rooms);
         self.locks.push(earlier);
     }
 
@@ -918,7 +924,11 @@ fn report_paired<'a>(
     match comparison {
         Ok(comparison) => {
             let security = report.evidence.as_ref().map(|evidence| &evidence.security);
-            let made_room = made_room(&pass_rows);
+            let rooms = report
+                .evidence
+                .as_ref()
+                .map_or(&[][..], |evidence| evidence.rooms.as_slice());
+            let made_room = made_room(rooms);
             let LockRows {
                 moves,
                 releases: lock_releases,
@@ -930,7 +940,7 @@ fn report_paired<'a>(
                     items: &acc.items,
                     security,
                     made_room: &made_room,
-                    steps: &pass_rows,
+                    rooms,
                 },
             );
             acc.items.extend(moves);
@@ -1027,10 +1037,10 @@ fn report_unpaired(
     )]
 }
 
-/// The package each of `pass_rows` made room for, by its member-blind key: a committed pass row
-/// lends its reason to the lock's row of the same move.
-fn made_room(pass_rows: &[UpgradeItem]) -> HashMap<ChangeKey, String> {
-    pass_rows
+/// The package each room row made room for, by its member-blind key: a committed room row lends
+/// its reason to the lock's row of the same move.
+fn made_room(rooms: &[UpgradeItem]) -> HashMap<ChangeKey, String> {
+    rooms
         .iter()
         .filter_map(|item| {
             let held = item.made_room_for.clone()?;
@@ -1049,8 +1059,8 @@ pub(super) struct RowEvidence<'a> {
     pub(super) security: Option<&'a SecurityFacts>,
     /// The package each committed move made room for, by the move's member-blind key.
     pub(super) made_room: &'a HashMap<ChangeKey, String>,
-    /// The applied version rows the project's passes verified, each a step's move.
-    pub(super) steps: &'a [UpgradeItem],
+    /// The rows of the project's committed room batches ([`ProjectLock::rooms`]).
+    pub(super) rooms: &'a [UpgradeItem],
 }
 
 /// The applied rows of a lock's comparison.
@@ -1073,9 +1083,9 @@ pub(super) struct LockRows {
 /// that stayed.
 /// A release a reported move ends at is no row of its own, so moves the lock proves separately,
 /// such as `1 → 2` beside `2 → 3`, stay two rows and list none of their ends again.
-/// A step's move whose exact ends are the only departure and the only arrival of its package and
+/// A room's move whose exact ends are the only departure and the only arrival of its package and
 /// source that no reported move ends at is still that move, which the comparison could not pair
-/// when no requirement binds both ends; its row is the step's.
+/// because the release's only dependent moved too; its row is the room's.
 pub(super) fn lock_rows(comparison: &LockComparison, evidence: &RowEvidence<'_>) -> LockRows {
     let RowEvidence {
         tool,
@@ -1083,7 +1093,7 @@ pub(super) fn lock_rows(comparison: &LockComparison, evidence: &RowEvidence<'_>)
         items,
         security,
         made_room,
-        steps,
+        rooms,
     } = *evidence;
     let held: HashSet<ChangeKey> = items
         .iter()
@@ -1127,11 +1137,11 @@ pub(super) fn lock_rows(comparison: &LockComparison, evidence: &RowEvidence<'_>)
     }
     let unreported =
         |release: &LockRelease| !release.moves.iter().any(|index| reported.contains(index));
-    let StepMoves {
+    let RoomMoves {
         rows,
         departed: departed_paired,
         arrived: arrived_paired,
-    } = step_moves(comparison, steps, &held, unreported);
+    } = room_moves(comparison, rooms, &held, unreported);
     moves.extend(rows);
     let entry = |release: &LockRelease| LockEntry {
         name: release.package.name.clone(),
@@ -1158,8 +1168,8 @@ pub(super) fn lock_rows(comparison: &LockComparison, evidence: &RowEvidence<'_>)
     }
 }
 
-/// The rows of the steps' moves whose ends a comparison left unpaired, and those ends.
-struct StepMoves {
+/// The rows of the room moves whose ends a comparison left unpaired, and those ends.
+struct RoomMoves {
     rows: Vec<UpgradeItem>,
     /// The indices of the departed releases the rows start at.
     departed: HashSet<usize>,
@@ -1167,20 +1177,20 @@ struct StepMoves {
     arrived: HashSet<usize>,
 }
 
-/// Each of `steps`, unless the run held it, whose exact ends are the only departure and the only
+/// Each of `rooms`, unless the run held it, whose exact ends are the only departure and the only
 /// arrival of its package and source that `unreported` keeps ([`lock_rows`]).
-fn step_moves(
+fn room_moves(
     comparison: &LockComparison,
-    steps: &[UpgradeItem],
+    rooms: &[UpgradeItem],
     held: &HashSet<ChangeKey>,
     unreported: impl Fn(&LockRelease) -> bool,
-) -> StepMoves {
-    let mut paired = StepMoves {
+) -> RoomMoves {
+    let mut paired = RoomMoves {
         rows: Vec::new(),
         departed: HashSet::new(),
         arrived: HashSet::new(),
     };
-    for step in steps {
+    for step in rooms {
         if held.contains(&ChangeKey::of_item(step).member_blind()) {
             continue;
         }

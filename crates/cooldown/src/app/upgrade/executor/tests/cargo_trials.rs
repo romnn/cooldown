@@ -115,6 +115,9 @@ struct FakeCargo {
     /// A `name@target` whose landing drops another package from the lock, the way Cargo drops a
     /// crate nothing requires any more.
     drops: Option<(&'static str, &'static str)>,
+    /// The `(name@target, package, version)`s whose landing locks `package` at `version` too, the
+    /// way Cargo floats a transitive the new target requires.
+    floats: &'static [(&'static str, &'static str, &'static str)],
 }
 
 fn timestamp(value: &str) -> jiff::Timestamp {
@@ -354,12 +357,20 @@ impl FakeCargo {
 
     /// Drops the package [`drops`](Self::drops) names once its trigger is among `applied`.
     fn drop_as_scripted(&self, versions: &mut BTreeMap<String, String>, applied: &[Change]) {
-        if let Some((trigger, dropped)) = self.drops
-            && applied
+        let landed = |trigger: &str| {
+            applied
                 .iter()
                 .any(|change| format!("{}@{}", change.package.name, change.to) == trigger)
+        };
+        if let Some((trigger, dropped)) = self.drops
+            && landed(trigger)
         {
             versions.remove(dropped);
+        }
+        for (trigger, package, version) in self.floats {
+            if landed(trigger) {
+                versions.insert((*package).to_string(), (*version).to_string());
+            }
         }
     }
 
@@ -913,6 +924,7 @@ fn fixture_adapter(
         unavailable_releases: &[],
         unreadable_with: None,
         drops: None,
+        floats: &[],
         releases: BTreeMap::from([
             ("parent".to_string(), parents),
             (
@@ -1054,6 +1066,8 @@ struct Overrides {
     unreadable_with: Option<&'static str>,
     /// A `name@target` whose landing drops another package from the lock.
     drops: Option<(&'static str, &'static str)>,
+    /// The `(name@target, package, version)`s whose landing floats `package` to `version`.
+    floats: &'static [(&'static str, &'static str, &'static str)],
     /// Releases replacing the registry's for their packages.
     releases: BTreeMap<String, Vec<Release>>,
     /// Policy layers after the built-in default.
@@ -1124,6 +1138,7 @@ fn fixture_with(
         unavailable_releases: overrides.unavailable,
         unreadable_with: overrides.unreadable_with,
         drops: overrides.drops,
+        floats: overrides.floats,
         ..fixture_adapter(resolver, newest, edge_rebinds_on_apply)
     };
     fake.releases.extend(overrides.releases);
@@ -1352,6 +1367,31 @@ fn upgrade_reconcile_fits_a_small_thread_stack() -> eyre::Result<()> {
         assert!(trials.contains("child@2.0.0"), "{trials}");
         Ok(())
     })
+}
+
+/// An upgrade whose new `parent` floats `holder` up and with it the too-fresh `child` it holds
+/// reconciles by moving `holder` back down with `child`, inside the trial.
+#[tokio::test]
+async fn upgrade_reconciles_by_moving_the_holding_requirer_down() -> eyre::Result<()> {
+    let CargoFixture {
+        directory: _directory,
+        workspace,
+        project,
+    } = holder_fixture(
+        &[],
+        ("1.0.0", "1.0.0"),
+        &[
+            ("parent@1.4.0", "holder", "1.1.0"),
+            ("parent@1.4.0", "child", "1.2.0"),
+        ],
+    )?;
+    let outcome = workspace.upgrade(&RunOpts::default()).await;
+    assert_eq!(outcome.exit, Exit::Ok, "{:?}", outcome.errors);
+    let versions = lock(&project)?;
+    assert_eq!(versions.get("parent").map(String::as_str), Some("1.4.0"));
+    assert_eq!(versions.get("child").map(String::as_str), Some("1.0.0"));
+    assert_eq!(versions.get("holder").map(String::as_str), Some("1.0.0"));
+    Ok(())
 }
 
 /// The room search and its batch fit the same stack as the upgrade trials.
@@ -3243,6 +3283,16 @@ async fn fix_matures_a_version_already_above_its_ceiling() -> eyre::Result<()> {
 /// `child` 1.1.0 is yanked and the matured 1.0.0 sits below the floor, which `holder` 1.0.0 lowers.
 /// The resolver holds each `name@target` in `held`.
 fn held_by_holder(held: &'static [&'static str]) -> eyre::Result<CargoFixture> {
+    holder_fixture(held, ("1.2.0", "1.1.0"), &[])
+}
+
+/// The [`held_by_holder`] registry, with `child` and `holder` locked at `locked` and the
+/// scripted `floats`.
+fn holder_fixture(
+    held: &'static [&'static str],
+    locked: (&str, &str),
+    floats: &'static [(&'static str, &'static str, &'static str)],
+) -> eyre::Result<CargoFixture> {
     let yanked = Release {
         yanked: true,
         ..release("1.1.0", false)
@@ -3263,11 +3313,13 @@ fn held_by_holder(held: &'static [&'static str]) -> eyre::Result<CargoFixture> {
         false,
         Vec::new(),
         Overrides {
+            floats,
             releases,
             ..Overrides::default()
         },
     )?;
-    let lock = BTreeMap::from([("parent", "1.0.0"), ("child", "1.2.0"), ("holder", "1.1.0")]);
+    let (child, holder) = locked;
+    let lock = BTreeMap::from([("parent", "1.0.0"), ("child", child), ("holder", holder)]);
     std::fs::write(
         fixture.project.root.join("Cargo.lock"),
         serde_json::to_vec(&lock)?,
@@ -3320,7 +3372,7 @@ async fn a_room_the_resolver_lands_partly_is_restored_whole() -> eyre::Result<()
         messages,
         [
             "child@1.2.0 is younger than its cooldown, but holder 1.1.0 requires `^1.1.0`, which \
-          excludes 1.0.0, the newest older version that has matured, and the resolver refused \
+          excludes 1.0.0, the newest matured release fix could move to, and the resolver refused \
           moving holder to 1.0.0; baseline it or relax that dependency"
         ]
     );

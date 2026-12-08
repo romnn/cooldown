@@ -66,14 +66,19 @@ impl IndexDep {
     }
 }
 
-/// The releases among `lines` with an entry on `dependency` whose requirement admits `version`.
+/// The releases among `lines` that admit `dependency` at `version`: an entry for it matches, or
+/// none requires it.
 fn admitting(lines: Vec<IndexDepsLine>, dependency: &str, version: &str) -> Vec<Version> {
     lines
         .into_iter()
         .filter(|line| {
-            line.deps.iter().any(|dep| {
-                dep.requires(dependency) && crate::version::version_in_range(&dep.req, version)
-            })
+            let mut entries = line
+                .deps
+                .iter()
+                .filter(|dep| dep.requires(dependency))
+                .peekable();
+            entries.peek().is_none()
+                || entries.any(|dep| crate::version::version_in_range(&dep.req, version))
         })
         .map(|line| Version::new(line.vers))
         .collect()
@@ -140,13 +145,13 @@ impl CratesIoIndex {
         Ok(out)
     }
 
-    /// The releases of `requirer` with a normal or build dependency on `dependency` whose
-    /// requirement admits `version`.
+    /// The releases of `requirer` that admit `dependency` at `version`: those with a normal or
+    /// build entry for it whose requirement matches, and those with no such entry, which leave the
+    /// version to its other requirers.
     ///
     /// An entry whose requirement matches admits the version, whatever another entry for the same
     /// crate on another alias, target or feature says: the answer only proposes requirer versions,
-    /// which Cargo's resolver then accepts or refuses. A release without an entry for the crate
-    /// does not admit it, since the crate would leave the graph instead.
+    /// which Cargo's resolver then accepts or refuses.
     ///
     /// # Errors
     ///
@@ -228,12 +233,13 @@ mod tests {
     }
 
     /// A release admits a version through any normal or build entry for the crate, renamed ones
-    /// included, but not through a dev-dependency, another registry's crate, or no entry at all.
+    /// included, and when no such entry requires it: a dev-dependency or another registry's crate
+    /// of the same name does not count.
     #[test]
     fn a_release_admits_a_version_its_requirement_matches() {
         let lines = [
             r#"{"vers":"0.1.35","deps":[{"name":"pin-project-lite","req":"^0.2"}]}"#,
-            r#"{"vers":"0.1.36","deps":[{"name":"pin-project-lite","req":"^0.2.9"}]}"#,
+            r#"{"vers":"0.1.36","deps":[{"name":"pin-project-lite","req":"^0.2.9"},{"name":"pin-project-lite","req":"^0.2.9","kind":"dev"}]}"#,
             r#"{"vers":"0.1.37","deps":[{"name":"pin","package":"pin-project-lite","req":"^0.2","kind":"build"}]}"#,
             r#"{"vers":"0.1.38","deps":[{"name":"pin-project-lite","req":"^0.2","kind":"dev"}]}"#,
             r#"{"vers":"0.1.39","deps":[{"name":"pin-project-lite","req":"^0.2","registry":"https://example.com/index"}]}"#,
@@ -245,7 +251,7 @@ mod tests {
             .collect();
         assert_eq!(
             admitting(lines, "pin-project-lite", "0.2.6"),
-            [Version::new("0.1.35"), Version::new("0.1.37")]
+            ["0.1.35", "0.1.37", "0.1.38", "0.1.39", "0.1.40"].map(Version::new)
         );
     }
 }

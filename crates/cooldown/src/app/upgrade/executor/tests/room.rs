@@ -337,3 +337,39 @@ fn a_room_needs_requirements_and_a_holding_edge() {
         Proposals::Unknown
     );
 }
+
+/// A requirer further up that may not move blocks only the held versions that need it moved: an
+/// older held version whose requirer stays within what that ancestor admits still gets its room.
+#[test]
+fn a_blocked_ancestor_leaves_older_held_versions_to_try() {
+    let packages = vec![
+        package(
+            "c",
+            &["1.1.0", "1.2.0", "1.3.0"],
+            "1.3.0",
+            &[("p", "2.3.0", "1.3.0")],
+        ),
+        package(
+            "p",
+            &["2.1.0", "2.2.0", "2.3.0"],
+            "2.3.0",
+            &[("a", "1.0.0", "2.2.0")],
+        ),
+        package("a", &["1.0.0"], "1.0.0", &[]),
+    ];
+    let admission = Requirements::default()
+        .admit("p", "c", "1.2.0", &["2.1.0"])
+        .admit("p", "c", "1.1.0", &["2.1.0", "2.2.0"]);
+    let graph = graph(&packages, &[("a", Immovable::Pinned)]);
+
+    let proposed = futures::executor::block_on(propose(&key("c", "1.3.0"), &graph, &admission, 3))
+        .expect("the lookups succeed");
+
+    assert_eq!(
+        rooms(proposed),
+        [vec![
+            ("c".to_string(), "1.1.0".to_string()),
+            ("p".to_string(), "2.2.0".to_string()),
+        ]]
+    );
+}

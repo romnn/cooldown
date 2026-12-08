@@ -72,7 +72,7 @@ When the requirers of a too-fresh crate admit no matured release of it, Cargo's 
  tracing            0.1.44   0.1.35   downgraded   made room for pin-project-lite
 ```
 
-A requirer moved this way was not too fresh itself, so its row names the crate it made room for, as `madeRoomFor` in `--json`. `fix` reads the requirements crates.io publishes for each release to choose these versions, whether or not Cargo enforces `min-publish-age`, and Cargo then confirms the whole set resolves. `upgrade` does the same for a crate its upgrade floats, but never moves a package it upgrades below the version it started from. Resolving is not building, so preview a large rollback with `--dry-run`.
+A requirer moved this way was not too fresh itself, so its row names the crate it made room for, as `madeRoomFor` in `--json`. `fix` reads the requirements crates.io publishes for each release to choose these versions, whether or not Cargo enforces `min-publish-age`, and Cargo then confirms the whole set resolves. `upgrade` does the same for a crate its upgrade floats, but never moves a package it upgrades below the version it started from. The search takes the newest release that works at each step rather than trying every combination, and follows only requirements whose lowest admitted version it can name, so a crate can still be reported held where some other set of versions would work. Resolving is not building, so preview a large rollback with `--dry-run`.
 
 `--transitive` relaxes this, mirroring `check`:
 

@@ -102,6 +102,8 @@ pub(super) struct BatchEvidence {
     /// The fixes the batch's changes moved away from, whose warnings the lock the run leaves
     /// decides, or which stand as they are for a writer that writes no lock.
     pub(super) abandoned_fixes: Vec<AbandonedFix>,
+    /// The rows of a room batch, which landed whole (see `ProjectLock::rooms`).
+    pub(super) rooms: Vec<UpgradeItem>,
 }
 
 impl Default for BatchOutcome {

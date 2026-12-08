@@ -3288,8 +3288,8 @@ fn fix_moves_a_pinned_requirer_only_with_downgrade_pinned() {
     let messages = held.warning_messages();
     assert!(
         messages.iter().any(|message| message.contains(
-            "tracing 0.1.44 requires `^0.2.9`, which excludes 0.2.6, the newest older version \
-             that has matured, and tracing 0.1.44 is pinned (rerun with --downgrade-pinned to \
+            "tracing 0.1.44 requires `^0.2.9`, which excludes 0.2.6, the newest matured release \
+             fix could move to, and tracing 0.1.44 is pinned (rerun with --downgrade-pinned to \
              move it)"
         )),
         "{held:?}"
@@ -3309,6 +3309,57 @@ fn fix_moves_a_pinned_requirer_only_with_downgrade_pinned() {
     );
     let manifest = String::from_utf8(fixture.read_bytes("Cargo.toml")).expect("UTF-8 manifest");
     assert!(manifest.contains(r#"tracing = "=0.1.35""#), "{manifest}");
+}
+
+/// A declared `pin-project-lite` held by the transitive `tracing`: `--transitive allow` leaves
+/// `tracing` in place and says so, and the default `fix` moves it to make room.
+#[test]
+fn transitive_allow_keeps_a_transitive_requirer_in_place() {
+    skip_if_missing!("cargo");
+    let fixture = Fixture::cargo(HELD_BY_PARENT_AS_OF);
+    fixture
+        .write(
+            "Cargo.toml",
+            indoc! {r#"
+                [package]
+                name = "cargo-held-by-a-transitive"
+                version = "0.1.0"
+                edition = "2021"
+
+                [dependencies]
+                tracing-error = "0.2"
+                pin-project-lite = "0.2"
+            "#},
+        )
+        .write("src/lib.rs", "");
+    fixture
+        .run_tool("cargo", &["generate-lockfile"], &[])
+        .expect_success();
+    let lock = fixture.read_bytes("Cargo.lock");
+
+    let allowed = fixture.cooldown_json(&[
+        "fix",
+        "--transitive",
+        "allow",
+        "--freeze",
+        HELD_BY_PARENT_FREEZE,
+    ]);
+    assert_eq!(fixture.read_bytes("Cargo.lock"), lock, "{allowed:?}");
+    assert!(
+        allowed
+            .warning_messages()
+            .iter()
+            .any(|message| message.contains("--transitive allow leaves tracing 0.1.44 in place")),
+        "{allowed:?}"
+    );
+
+    let fixed = fixture.cooldown_json(&["fix", "--freeze", HELD_BY_PARENT_FREEZE]);
+    assert!(fixed.ok(), "{fixed:?}");
+    assert_eq!(
+        locked_versions(&fixture, &["tracing", "pin-project-lite"]),
+        ["0.1.35", "0.2.6"],
+        "{fixed:?}"
+    );
 }
 
 /// `upgrade` moving `tracing-error` to 0.2.1 floats `tracing` to 0.1.44 and its
