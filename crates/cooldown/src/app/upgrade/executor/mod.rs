@@ -501,6 +501,39 @@ fn graph_hold_warning(
     }
 }
 
+/// Drops the `candidates` of `dep` below where `upgrade`'s trial found its copy: below the highest
+/// start among the `trial`'s changes that end or start on the copy's compatibility line. Whichever
+/// of them produced the copy started no higher, so the copy never moves below its own start,
+/// however an earlier round moved it on that line; a start the releases do not know drops them
+/// all.
+fn floor_at_trial_start(
+    dep: &Dependency,
+    releases: &[Release],
+    trial: &[Change],
+    candidates: &mut Vec<Version>,
+) {
+    let release = |version: &Version| releases.iter().find(|release| release.version == *version);
+    let Some(line) = release(&dep.current).map(|release| &release.major) else {
+        return;
+    };
+    let on_line =
+        |version: &Version| release(version).is_some_and(|release| release.major == *line);
+    let mut floor = None;
+    for change in trial.iter().filter(|change| {
+        change.package == dep.package && (on_line(&change.from) || on_line(&change.to))
+    }) {
+        let Some(start) = release(&change.from).map(|release| &release.order) else {
+            candidates.clear();
+            return;
+        };
+        floor = floor.max(Some(start));
+    }
+    if let Some(floor) = floor {
+        candidates
+            .retain(|candidate| release(candidate).is_some_and(|release| release.order >= *floor));
+    }
+}
+
 /// Why the room search could not move the requirers of a graph-held pin, as its warning says.
 fn blocked_obstacle(blocked: &room::Blocked) -> String {
     use room::{Blocked, Immovable};
@@ -3645,24 +3678,7 @@ impl<'a, 'b> ProjectUpgradeExecutor<'a, 'b> {
                 &self.ctx.pctx.policy.layers,
                 &dep_resolve_ctx(rctx, dep),
             );
-            // An upgrade never takes a copy it changes below where the trial found it, wherever an
-            // earlier round moved it on its compatibility line.
-            let release =
-                |version: &Version| releases.iter().find(|release| release.version == *version);
-            let line = release(&dep.current).map(|release| &release.major);
-            if let Some(change) = limits.trial.iter().find(|change| {
-                change.package == dep.package
-                    && line.is_some()
-                    && [&change.from, &change.to]
-                        .into_iter()
-                        .any(|end| release(end).map(|release| &release.major) == line)
-            }) {
-                let order = |version: &Version| release(version).map(|release| &release.order);
-                let start = order(&change.from);
-                candidates.retain(|candidate| {
-                    start.is_some_and(|start| order(candidate).is_some_and(|at| at >= start))
-                });
-            }
+            floor_at_trial_start(dep, releases, limits.trial, &mut candidates);
             let key: room::NodeKey = (dep.package.name.clone(), dep.current.clone());
             positions.insert(key.clone(), index);
             graph.insert(
