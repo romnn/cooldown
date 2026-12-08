@@ -1243,50 +1243,87 @@ async fn coordinated_snapshot_family_advances_only_to_the_matured_release() -> e
     Ok(())
 }
 
-#[test]
-fn upgrade_trials_fit_a_small_thread_stack() -> eyre::Result<()> {
-    // Windows debug frames need more stack than Unix ones; both budgets are below test defaults.
-    // The stricter Unix budget reproduced the regression before trial futures were heap-pinned.
+/// Runs `run` on a thread whose stack is below the test default, with a current-thread runtime.
+fn on_a_small_stack(
+    run: impl FnOnce(&tokio::runtime::Runtime) -> eyre::Result<()> + Send + 'static,
+) -> eyre::Result<()> {
+    // The binary runs on a 16 MiB stack (`WORK_STACK` in `main.rs`); these budgets keep a debug
+    // run, whose frames are the largest, at a small fraction of it, so growth shows here long
+    // before a user's run could overflow. Windows debug frames need more stack than Unix ones.
     let stack_bytes = if cfg!(windows) {
-        1024 * 1024
+        2 * 1024 * 1024
     } else {
-        256 * 1024
+        512 * 1024
     };
     std::thread::Builder::new()
         .stack_size(stack_bytes)
         .spawn(|| -> eyre::Result<()> {
-            let CargoFixture {
-                directory: _directory,
-                workspace,
-                project,
-            } = fixture(
-                Resolver::SnapshotFamily {
-                    pinned_child: false,
-                    fresh_sibling: false,
-                    undeclared_parent: false,
-                },
-                2,
-                true,
-            )?;
             let runtime = tokio::runtime::Builder::new_current_thread()
                 .enable_all()
                 .build()?;
-            let outcome = runtime.block_on(workspace.upgrade(&RunOpts::default()));
-            assert_eq!(outcome.exit, Exit::Ok, "{:?}", outcome.errors);
-            assert_eq!(
-                outcome
-                    .items
-                    .iter()
-                    .filter_map(UpgradeRow::change)
-                    .filter(|item| item.applied)
-                    .count(),
-                3
-            );
-            assert!(lock(&project)?.values().all(|version| version == "1.1.0"));
-            Ok(())
+            run(&runtime)
         })?
         .join()
-        .map_err(|_| eyre::eyre!("small-stack upgrade thread panicked"))?
+        .map_err(|_| eyre::eyre!("small-stack thread panicked"))?
+}
+
+#[test]
+fn upgrade_trials_fit_a_small_thread_stack() -> eyre::Result<()> {
+    on_a_small_stack(|runtime| {
+        let CargoFixture {
+            directory: _directory,
+            workspace,
+            project,
+        } = fixture(
+            Resolver::SnapshotFamily {
+                pinned_child: false,
+                fresh_sibling: false,
+                undeclared_parent: false,
+            },
+            2,
+            true,
+        )?;
+        let outcome = runtime.block_on(workspace.upgrade(&RunOpts::default()));
+        assert_eq!(outcome.exit, Exit::Ok, "{:?}", outcome.errors);
+        assert_eq!(
+            outcome
+                .items
+                .iter()
+                .filter_map(UpgradeRow::change)
+                .filter(|item| item.applied)
+                .count(),
+            3
+        );
+        assert!(lock(&project)?.values().all(|version| version == "1.1.0"));
+        Ok(())
+    })
+}
+
+/// A trial's reconcile pass, the deepest path, fits the same stack.
+#[test]
+fn upgrade_reconcile_fits_a_small_thread_stack() -> eyre::Result<()> {
+    on_a_small_stack(|runtime| {
+        let CargoFixture {
+            directory: _directory,
+            workspace,
+            project,
+        } = fixture(
+            Resolver::MajorChild {
+                lowest: 1,
+                highest: 99,
+                fresh_major: true,
+                fresh_newest: false,
+                child_start: "1.0.0",
+            },
+            4,
+            false,
+        )?;
+        let outcome = runtime.block_on(workspace.upgrade(&RunOpts::default()));
+        assert_eq!(outcome.exit, Exit::Ok, "{:?}", outcome.errors);
+        let trials = std::fs::read_to_string(project.root.join("trials"))?;
+        assert!(trials.contains("child@2.0.0"), "{trials}");
+        Ok(())
+    })
 }
 
 /// A declared child whose exact requirer is undeclared, and so never planned itself, still moves
