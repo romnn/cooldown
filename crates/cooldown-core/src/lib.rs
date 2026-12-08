@@ -28,9 +28,9 @@ pub use advisory::{
 pub use error::{CoreError, Diagnostic, DiagnosticKind, Result, ToolTermination, failure_detail};
 pub use evaluate::{
     CeilingHold, CeilingReason, FixHold, FixVerdict, ResolveContext, advisories_reintroduced_by,
-    check_pin, check_pin_advised, evaluate, evaluate_advised, evaluate_ceiling_hold,
-    evaluate_ceiling_hold_advised, evaluate_fix, evaluate_fix_advised, exceeds_max_major,
-    newest_eligible,
+    check_pin, check_pin_advised, downgrade_candidates, evaluate, evaluate_advised,
+    evaluate_ceiling_hold, evaluate_ceiling_hold_advised, evaluate_fix, evaluate_fix_advised,
+    exceeds_max_major, newest_eligible,
 };
 pub use model::*;
 pub use mutation::{

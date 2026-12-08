@@ -21,7 +21,9 @@
 //! - a step's claim stored with the two locks it was made about, kept only when those are the
 //!   lock before the run's first step and the lock the run leaves: the last edge audit
 //!   ([`EdgeAudit`]), and the planned changes the one lock-changing batch of a writer that cannot
-//!   pair its lock verified ([`VerifiedBatch`]).
+//!   pair its lock verified ([`VerifiedBatch`]); or a move a step verified whose two exact ends
+//!   the run's comparison holds as a departure and an arrival it could not pair, because no
+//!   requirement binds both, as when the release's only dependent moved too ([`lock_rows`]).
 //!
 //! A step's move away from an advisory's fix is such a fact too, but its warning says the fix is
 //! no longer locked, which the writer decides from the run's last image of the lock
@@ -916,6 +918,7 @@ fn report_paired<'a>(
     match comparison {
         Ok(comparison) => {
             let security = report.evidence.as_ref().map(|evidence| &evidence.security);
+            let made_room = made_room(&pass_rows);
             let LockRows {
                 moves,
                 releases: lock_releases,
@@ -926,6 +929,8 @@ fn report_paired<'a>(
                     project,
                     items: &acc.items,
                     security,
+                    made_room: &made_room,
+                    steps: &pass_rows,
                 },
             );
             acc.items.extend(moves);
@@ -1022,6 +1027,18 @@ fn report_unpaired(
     )]
 }
 
+/// The package each of `pass_rows` made room for, by its member-blind key: a committed pass row
+/// lends its reason to the lock's row of the same move.
+fn made_room(pass_rows: &[UpgradeItem]) -> HashMap<ChangeKey, String> {
+    pass_rows
+        .iter()
+        .filter_map(|item| {
+            let held = item.made_room_for.clone()?;
+            Some((ChangeKey::of_item(item).member_blind(), held))
+        })
+        .collect()
+}
+
 /// What a project's rows and passes say beside its lock's moves.
 pub(super) struct RowEvidence<'a> {
     pub(super) tool: ToolId,
@@ -1030,6 +1047,10 @@ pub(super) struct RowEvidence<'a> {
     pub(super) items: &'a [UpgradeItem],
     /// The security facts of the project's passes.
     pub(super) security: Option<&'a SecurityFacts>,
+    /// The package each committed move made room for, by the move's member-blind key.
+    pub(super) made_room: &'a HashMap<ChangeKey, String>,
+    /// The applied version rows the project's passes verified, each a step's move.
+    pub(super) steps: &'a [UpgradeItem],
 }
 
 /// The applied rows of a lock's comparison.
@@ -1052,12 +1073,17 @@ pub(super) struct LockRows {
 /// that stayed.
 /// A release a reported move ends at is no row of its own, so moves the lock proves separately,
 /// such as `1 → 2` beside `2 → 3`, stay two rows and list none of their ends again.
+/// A step's move whose exact ends are the only departure and the only arrival of its package and
+/// source that no reported move ends at is still that move, which the comparison could not pair
+/// when no requirement binds both ends; its row is the step's.
 pub(super) fn lock_rows(comparison: &LockComparison, evidence: &RowEvidence<'_>) -> LockRows {
     let RowEvidence {
         tool,
         project,
         items,
         security,
+        made_room,
+        steps,
     } = *evidence;
     let held: HashSet<ChangeKey> = items
         .iter()
@@ -1085,6 +1111,7 @@ pub(super) fn lock_rows(comparison: &LockComparison, evidence: &RowEvidence<'_>)
             error: None,
             edge: None,
             security: None,
+            made_room_for: None,
         };
         if held.contains(&ChangeKey::of_item(&row).member_blind()) {
             continue;
@@ -1092,11 +1119,20 @@ pub(super) fn lock_rows(comparison: &LockComparison, evidence: &RowEvidence<'_>)
         if !moved.label_shared {
             row.security = security.and_then(|facts| facts.of(&row, &moved.package, to));
         }
+        row.made_room_for = made_room
+            .get(&ChangeKey::of_item(&row).member_blind())
+            .cloned();
         moves.push(row);
         reported.insert(index);
     }
     let unreported =
-        |release: &&LockRelease| !release.moves.iter().any(|index| reported.contains(index));
+        |release: &LockRelease| !release.moves.iter().any(|index| reported.contains(index));
+    let StepMoves {
+        rows,
+        departed: departed_paired,
+        arrived: arrived_paired,
+    } = step_moves(comparison, steps, &held, unreported);
+    moves.extend(rows);
     let entry = |release: &LockRelease| LockEntry {
         name: release.package.name.clone(),
         tool: tool.as_str().to_string(),
@@ -1107,17 +1143,71 @@ pub(super) fn lock_rows(comparison: &LockComparison, evidence: &RowEvidence<'_>)
     let removed = comparison
         .departed
         .iter()
-        .filter(unreported)
-        .map(|release| UpgradeRow::Removed(entry(release)));
+        .enumerate()
+        .filter(|(index, release)| unreported(release) && !departed_paired.contains(index))
+        .map(|(_, release)| UpgradeRow::Removed(entry(release)));
     let added = comparison
         .arrived
         .iter()
-        .filter(unreported)
-        .map(|release| UpgradeRow::Added(entry(release)));
+        .enumerate()
+        .filter(|(index, release)| unreported(release) && !arrived_paired.contains(index))
+        .map(|(_, release)| UpgradeRow::Added(entry(release)));
     LockRows {
         moves,
         releases: removed.chain(added).collect(),
     }
+}
+
+/// The rows of the steps' moves whose ends a comparison left unpaired, and those ends.
+struct StepMoves {
+    rows: Vec<UpgradeItem>,
+    /// The indices of the departed releases the rows start at.
+    departed: HashSet<usize>,
+    /// The indices of the arrived releases the rows end at.
+    arrived: HashSet<usize>,
+}
+
+/// Each of `steps`, unless the run held it, whose exact ends are the only departure and the only
+/// arrival of its package and source that `unreported` keeps ([`lock_rows`]).
+fn step_moves(
+    comparison: &LockComparison,
+    steps: &[UpgradeItem],
+    held: &HashSet<ChangeKey>,
+    unreported: impl Fn(&LockRelease) -> bool,
+) -> StepMoves {
+    let mut paired = StepMoves {
+        rows: Vec::new(),
+        departed: HashSet::new(),
+        arrived: HashSet::new(),
+    };
+    for step in steps {
+        if held.contains(&ChangeKey::of_item(step).member_blind()) {
+            continue;
+        }
+        let end = |releases: &[LockRelease], version: &str| {
+            let mut ends = releases.iter().enumerate().filter(|(_, release)| {
+                unreported(release)
+                    && release.package.name == step.name
+                    && release.package.registry == step.registry
+            });
+            match (ends.next(), ends.next()) {
+                (Some((index, release)), None) if release.version.as_str() == version => {
+                    Some(index)
+                }
+                _ => None,
+            }
+        };
+        let (Some(departed), Some(arrived)) = (
+            end(&comparison.departed, &step.from),
+            end(&comparison.arrived, &step.to),
+        ) else {
+            continue;
+        };
+        if paired.departed.insert(departed) && paired.arrived.insert(arrived) {
+            paired.rows.push(step.clone());
+        }
+    }
+    paired
 }
 
 #[cfg(test)]

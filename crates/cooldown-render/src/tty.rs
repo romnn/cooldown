@@ -952,7 +952,7 @@ fn mutation_status(it: &UpgradeItem, committed: bool) -> MutationStatus {
 /// The applied word is per-item, not per-command: a too-fresh pin an `upgrade` rolls back is
 /// `downgraded`, not `upgraded`.
 /// A held-back cross-major is a `skipped` row whose reason is `needs --major`; a clean apply has
-/// an empty reason because Status already says it.
+/// an empty reason because Status already says it, unless the move made room for another package.
 fn plain_status(it: &UpgradeItem) -> MutationStatus {
     if it.applied {
         MutationStatus {
@@ -961,7 +961,11 @@ fn plain_status(it: &UpgradeItem) -> MutationStatus {
             } else {
                 "upgraded"
             },
-            reason: String::new(),
+            reason: it
+                .made_room_for
+                .as_ref()
+                .map(|held| format!("made room for {held}"))
+                .unwrap_or_default(),
             color: Color::Green,
         }
     } else if let Some(sk) = &it.skipped {
@@ -2695,6 +2699,7 @@ mod tests {
             error: None,
             edge: None,
             security: None,
+            made_room_for: None,
         }
     }
 
@@ -2757,6 +2762,7 @@ mod tests {
             error: None,
             edge: None,
             security: None,
+            made_room_for: None,
         }
     }
 

@@ -4,6 +4,9 @@
 
 - **cooldown runs on a stack of its own instead of the platform's main-thread default,** whose
   1 MiB on Windows left a deep `upgrade` little headroom.
+- **Cargo `fix` moves the requirers of a too-fresh crate down when they admit no matured release of
+  it,** and so does the reconcile step of `upgrade`. Each moved requirer's row names the crate it
+  made room for, as `madeRoomFor` in `--json`, whose `schemaVersion` is now `10`.
 - **`fix` says why it holds a too-fresh pin.** The warning names the requirer whose requirement
   excludes the newest matured release `fix` could move to, or says the matured releases are yanked
   or ineligible, and no longer suggests baselining a version the baseline acknowledges.

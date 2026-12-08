@@ -448,6 +448,25 @@ pub trait ReleaseFetcher: Send + Sync {
     fn releases_are_project_scoped(&self) -> bool {
         false
     }
+
+    /// The releases of `requirer` whose own requirements admit `dependency` at `version`, or
+    /// `None` when this tool cannot tell.
+    ///
+    /// `fix` reads this to propose older requirer versions that make room for a too-fresh
+    /// dependency their current versions hold; the tool's resolver still decides whether a
+    /// proposal resolves, so the answer only has to be good enough to propose and order.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`CoreError`] if the registry lookup fails.
+    async fn releases_admitting(
+        &self,
+        _requirer: &crate::model::PackageId,
+        _dependency: &crate::model::PackageId,
+        _version: &Version,
+    ) -> Result<Option<Vec<Version>>> {
+        Ok(None)
+    }
 }
 
 /// Observes candidate-level work hidden inside a tool's logical apply operation.

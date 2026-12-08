@@ -31,6 +31,54 @@ struct IndexLine {
     pubtime: Option<String>,
 }
 
+/// An index line with its release's dependency requirements, read only when a search asks which
+/// releases admit a version ([`CratesIoIndex::releases_admitting`]), so the release listing does
+/// not parse them.
+#[derive(serde::Deserialize)]
+struct IndexDepsLine {
+    vers: String,
+    #[serde(default)]
+    deps: Vec<IndexDep>,
+}
+
+/// One dependency of an index line: its declaration key, the package it names when renamed, its
+/// requirement, its kind (`normal` when absent), and the registry it comes from (this index when
+/// absent).
+#[derive(serde::Deserialize)]
+struct IndexDep {
+    name: String,
+    req: String,
+    #[serde(default)]
+    kind: Option<String>,
+    #[serde(default)]
+    package: Option<String>,
+    #[serde(default)]
+    registry: Option<String>,
+}
+
+impl IndexDep {
+    /// Whether this entry is a normal or build dependency on the crates.io package `name`: a
+    /// published crate's dev-dependencies never reach its consumers.
+    fn requires(&self, name: &str) -> bool {
+        self.kind.as_deref() != Some("dev")
+            && self.registry.is_none()
+            && self.package.as_deref().unwrap_or(&self.name) == name
+    }
+}
+
+/// The releases among `lines` with an entry on `dependency` whose requirement admits `version`.
+fn admitting(lines: Vec<IndexDepsLine>, dependency: &str, version: &str) -> Vec<Version> {
+    lines
+        .into_iter()
+        .filter(|line| {
+            line.deps.iter().any(|dep| {
+                dep.requires(dependency) && crate::version::version_in_range(&dep.req, version)
+            })
+        })
+        .map(|line| Version::new(line.vers))
+        .collect()
+}
+
 impl CratesIoIndex {
     /// Creates a client for the default crates.io sparse index over the shared HTTP layer.
     ///
@@ -62,7 +110,11 @@ impl CratesIoIndex {
         }
     }
 
-    async fn fetch_lines(&self, name: &str) -> Result<Vec<IndexLine>, CoreError> {
+    /// The crate's index lines, each read as `T`.
+    async fn fetch_lines<T: serde::de::DeserializeOwned>(
+        &self,
+        name: &str,
+    ) -> Result<Vec<T>, CoreError> {
         let url = format!(
             "{}/{}",
             self.base.trim_end_matches('/'),
@@ -81,11 +133,32 @@ impl CratesIoIndex {
             if line.is_empty() {
                 continue;
             }
-            let parsed: IndexLine = serde_json::from_str(line)
+            let parsed: T = serde_json::from_str(line)
                 .map_err(|e| CoreError::Parse(format!("{name} index line: {e}")))?;
             out.push(parsed);
         }
         Ok(out)
+    }
+
+    /// The releases of `requirer` with a normal or build dependency on `dependency` whose
+    /// requirement admits `version`.
+    ///
+    /// An entry whose requirement matches admits the version, whatever another entry for the same
+    /// crate on another alias, target or feature says: the answer only proposes requirer versions,
+    /// which Cargo's resolver then accepts or refuses. A release without an entry for the crate
+    /// does not admit it, since the crate would leave the graph instead.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`CoreError`] when the index cannot be read or a line does not parse.
+    pub async fn releases_admitting(
+        &self,
+        requirer: &str,
+        dependency: &str,
+        version: &str,
+    ) -> Result<Vec<Version>, CoreError> {
+        let lines = self.fetch_lines(requirer).await?;
+        Ok(admitting(lines, dependency, version))
     }
 
     fn guard(&self, name: &str, vers: &str, t: Option<Timestamp>) -> Option<Timestamp> {
@@ -102,7 +175,7 @@ impl CratesIoIndex {
 #[async_trait]
 impl PackageRegistry for CratesIoIndex {
     async fn releases(&self, package: &PackageId) -> Result<Vec<RawRelease>, CoreError> {
-        let lines = self.fetch_lines(&package.name).await?;
+        let lines: Vec<IndexLine> = self.fetch_lines(&package.name).await?;
         Ok(lines
             .into_iter()
             .map(|l| {
@@ -127,7 +200,7 @@ impl PackageRegistry for CratesIoIndex {
         version: &Version,
         _artifacts: &[ArtifactId],
     ) -> Result<Option<Timestamp>, CoreError> {
-        let lines = self.fetch_lines(&pkg.name).await?;
+        let lines: Vec<IndexLine> = self.fetch_lines(&pkg.name).await?;
         match lines.into_iter().find(|l| l.vers == version.as_str()) {
             Some(l) => {
                 let t = l
@@ -152,5 +225,27 @@ mod tests {
         assert_eq!(CratesIoIndex::index_path("log"), "3/l/log");
         assert_eq!(CratesIoIndex::index_path("serde"), "se/rd/serde");
         assert_eq!(CratesIoIndex::index_path("Serde"), "se/rd/serde"); // lowercased
+    }
+
+    /// A release admits a version through any normal or build entry for the crate, renamed ones
+    /// included, but not through a dev-dependency, another registry's crate, or no entry at all.
+    #[test]
+    fn a_release_admits_a_version_its_requirement_matches() {
+        let lines = [
+            r#"{"vers":"0.1.35","deps":[{"name":"pin-project-lite","req":"^0.2"}]}"#,
+            r#"{"vers":"0.1.36","deps":[{"name":"pin-project-lite","req":"^0.2.9"}]}"#,
+            r#"{"vers":"0.1.37","deps":[{"name":"pin","package":"pin-project-lite","req":"^0.2","kind":"build"}]}"#,
+            r#"{"vers":"0.1.38","deps":[{"name":"pin-project-lite","req":"^0.2","kind":"dev"}]}"#,
+            r#"{"vers":"0.1.39","deps":[{"name":"pin-project-lite","req":"^0.2","registry":"https://example.com/index"}]}"#,
+            r#"{"vers":"0.1.40"}"#,
+        ];
+        let lines = lines
+            .iter()
+            .map(|line| serde_json::from_str(line).expect("a valid index line"))
+            .collect();
+        assert_eq!(
+            admitting(lines, "pin-project-lite", "0.2.6"),
+            [Version::new("0.1.35"), Version::new("0.1.37")]
+        );
     }
 }

@@ -3043,6 +3043,310 @@ fn fix_matures_too_fresh_deps_and_is_idempotent() {
     );
 }
 
+/// The instant `pin-project-lite` 0.2.19 was the newest release, six days after it shipped and
+/// its 0.2.7 to 0.2.18 were yanked.
+const HELD_BY_PARENT_AS_OF: CargoAsOf = CargoAsOf {
+    seed: "2026-12-08T00:00:00Z",
+    run: "2026-12-08T00:00:00Z",
+};
+
+/// Two weeks before [`HELD_BY_PARENT_AS_OF`], so `pin-project-lite` 0.2.19 is too fresh.
+const HELD_BY_PARENT_FREEZE: &str = "2026-11-24T00:00:00Z";
+
+const HELD_BY_PARENT_MANIFEST: &str = indoc! {r#"
+    [package]
+    name = "cargo-held-by-parent"
+    version = "0.1.0"
+    edition = "2021"
+
+    [dependencies]
+    tracing-error = "0.2"
+"#};
+
+/// `tracing` 0.1.44 requires `pin-project-lite = "^0.2.9"`, and every release that admits below
+/// the too-fresh 0.2.19 is yanked.
+/// `fix` moves `tracing` down to 0.1.35, whose `^0.2` admits the matured 0.2.6, reports that move
+/// as made room for `pin-project-lite`, and leaves a graph `check` passes (#301).
+#[test]
+fn fix_moves_a_parent_down_to_admit_a_matured_release() {
+    skip_if_missing!("cargo");
+    let fixture = Fixture::cargo(HELD_BY_PARENT_AS_OF);
+    fixture
+        .write("Cargo.toml", HELD_BY_PARENT_MANIFEST)
+        .write("src/lib.rs", "");
+    fixture
+        .run_tool("cargo", &["generate-lockfile"], &[])
+        .expect_success();
+    let seeded = toml_lock_pins(&fixture.read_bytes("Cargo.lock"));
+    assert_eq!(
+        (
+            seeded["tracing"].as_str(),
+            seeded["pin-project-lite"].as_str()
+        ),
+        ("0.1.44", "0.2.19"),
+        "{REGISTRY_HISTORY}"
+    );
+
+    let fixed = fixture.cooldown_json(&["fix", "--freeze", HELD_BY_PARENT_FREEZE]);
+    assert!(fixed.ok(), "{fixed:?}");
+    let locked = toml_lock_pins(&fixture.read_bytes("Cargo.lock"));
+    assert_eq!(
+        (
+            locked["tracing"].as_str(),
+            locked["pin-project-lite"].as_str()
+        ),
+        ("0.1.35", "0.2.6"),
+        "{fixed:?}"
+    );
+    let tracing = fixed
+        .items()
+        .iter()
+        .find(|item| item["name"] == "tracing")
+        .unwrap_or_else(|| panic!("no tracing row: {fixed:?}"));
+    assert_eq!(tracing["downgrade"], true, "{tracing}");
+    assert_eq!(tracing["madeRoomFor"], "pin-project-lite", "{tracing}");
+    // The held crate's only requirer moved too, and its row still reads as one downgrade.
+    let held = fixed
+        .items()
+        .iter()
+        .filter(|item| item["name"] == "pin-project-lite")
+        .collect::<Vec<_>>();
+    assert_eq!(held.len(), 1, "{fixed:?}");
+    assert_eq!(
+        (held[0]["from"].as_str(), held[0]["to"].as_str()),
+        (Some("0.2.19"), Some("0.2.6")),
+        "{fixed:?}"
+    );
+
+    let check = fixture.cooldown_json(&["check", "--freeze", HELD_BY_PARENT_FREEZE]);
+    assert_eq!(check.summary_violations(), 0, "{check:?}");
+    let again = fixture.cooldown_json(&["fix", "--freeze", HELD_BY_PARENT_FREEZE]);
+    assert!(again.ok(), "{again:?}");
+    assert!(again.items().is_empty(), "{again:?}");
+}
+
+/// The locked versions of `names`, in order.
+fn locked_versions(fixture: &Fixture, names: &[&str]) -> Vec<String> {
+    let locked = toml_lock_pins(&fixture.read_bytes("Cargo.lock"));
+    names
+        .iter()
+        .map(|name| locked.get(*name).cloned().unwrap_or_default())
+        .collect()
+}
+
+/// The applied row of `name` in `envelope`.
+fn row_of<'a>(envelope: &'a Envelope, name: &str) -> &'a serde_json::Value {
+    envelope
+        .items()
+        .iter()
+        .find(|item| item["name"] == name)
+        .unwrap_or_else(|| panic!("no {name} row: {envelope:?}"))
+}
+
+/// A dry run of `fix` reports the rows the real run lands, and changes no file.
+#[test]
+fn a_dry_run_fix_reports_the_parent_it_would_move() {
+    skip_if_missing!("cargo");
+    let fixture = Fixture::cargo(HELD_BY_PARENT_AS_OF);
+    fixture
+        .write("Cargo.toml", HELD_BY_PARENT_MANIFEST)
+        .write("src/lib.rs", "");
+    fixture
+        .run_tool("cargo", &["generate-lockfile"], &[])
+        .expect_success();
+    let before = fixture.read_bytes("Cargo.lock");
+
+    let previewed = fixture.cooldown_json(&["fix", "--dry-run", "--freeze", HELD_BY_PARENT_FREEZE]);
+    assert!(previewed.ok(), "{previewed:?}");
+    assert_eq!(fixture.read_bytes("Cargo.lock"), before);
+    let fixed = fixture.cooldown_json(&["fix", "--freeze", HELD_BY_PARENT_FREEZE]);
+    assert_eq!(previewed.items(), fixed.items(), "{previewed:?}");
+}
+
+const HELD_BY_A_CHAIN_MANIFEST: &str = indoc! {r#"
+    [package]
+    name = "cargo-held-by-a-chain"
+    version = "0.1.0"
+    edition = "2021"
+
+    [dependencies]
+    tracing-subscriber = { version = "0.3", default-features = false, features = ["env-filter"] }
+"#};
+
+/// `tracing` 0.1.44 holds `pin-project-lite` 0.2.19, and the declared `tracing-subscriber`
+/// 0.3.23's `^0.1.43` holds `tracing` in turn.
+/// `fix` moves both requirers: `tracing` to 0.1.35, whose `^0.2` admits 0.2.6, and
+/// `tracing-subscriber` to 0.3.18, the newest whose `^0.1.35` admits that (#301).
+#[test]
+fn fix_moves_a_chain_of_requirers_down() {
+    skip_if_missing!("cargo");
+    let fixture = Fixture::cargo(HELD_BY_PARENT_AS_OF);
+    fixture
+        .write("Cargo.toml", HELD_BY_A_CHAIN_MANIFEST)
+        .write("src/lib.rs", "");
+    fixture
+        .run_tool("cargo", &["generate-lockfile"], &[])
+        .expect_success();
+    let names = ["tracing-subscriber", "tracing", "pin-project-lite"];
+    assert_eq!(
+        locked_versions(&fixture, &names),
+        ["0.3.23", "0.1.44", "0.2.19"],
+        "{REGISTRY_HISTORY}"
+    );
+
+    let fixed = fixture.cooldown_json(&["fix", "--freeze", HELD_BY_PARENT_FREEZE]);
+    assert!(fixed.ok(), "{fixed:?}");
+    assert_eq!(
+        locked_versions(&fixture, &names),
+        ["0.3.18", "0.1.35", "0.2.6"],
+        "{fixed:?}"
+    );
+    for requirer in ["tracing-subscriber", "tracing"] {
+        let row = row_of(&fixed, requirer);
+        assert_eq!(row["downgrade"], true, "{row}");
+        assert_eq!(row["madeRoomFor"], "pin-project-lite", "{row}");
+    }
+    assert_eq!(row_of(&fixed, "pin-project-lite")["to"], "0.2.6");
+    let check = fixture.cooldown_json(&["check", "--freeze", HELD_BY_PARENT_FREEZE]);
+    assert_eq!(check.summary_violations(), 0, "{check:?}");
+}
+
+/// `tokio` 1.54.1 and the declared `tokio-util` 0.7.20 both hold `pin-project-lite` 0.2.19, and
+/// `tokio-util` holds `tokio` too: `fix` moves `tokio` to 1.28.2, the newest that admits 0.2.6, and
+/// `tokio-util` to 0.7.8, the newest that admits both (#301).
+#[test]
+fn fix_moves_requirers_that_share_a_held_crate() {
+    skip_if_missing!("cargo");
+    let fixture = Fixture::cargo(HELD_BY_PARENT_AS_OF);
+    fixture
+        .write(
+            "Cargo.toml",
+            indoc! {r#"
+                [package]
+                name = "cargo-held-by-a-diamond"
+                version = "0.1.0"
+                edition = "2021"
+
+                [dependencies]
+                tokio-util = "0.7"
+            "#},
+        )
+        .write("src/lib.rs", "");
+    fixture
+        .run_tool("cargo", &["generate-lockfile"], &[])
+        .expect_success();
+    let names = ["tokio-util", "tokio", "pin-project-lite"];
+    assert_eq!(
+        locked_versions(&fixture, &names),
+        ["0.7.20", "1.54.1", "0.2.19"],
+        "{REGISTRY_HISTORY}"
+    );
+
+    let fixed = fixture.cooldown_json(&["fix", "--freeze", HELD_BY_PARENT_FREEZE]);
+    assert!(fixed.ok(), "{fixed:?}");
+    assert_eq!(
+        locked_versions(&fixture, &names),
+        ["0.7.8", "1.28.2", "0.2.6"],
+        "{fixed:?}"
+    );
+    for requirer in ["tokio-util", "tokio"] {
+        assert_eq!(row_of(&fixed, requirer)["madeRoomFor"], "pin-project-lite");
+    }
+}
+
+const PINNED_PARENT_MANIFEST: &str = indoc! {r#"
+    [package]
+    name = "cargo-held-by-a-pinned-parent"
+    version = "0.1.0"
+    edition = "2021"
+
+    [dependencies]
+    tracing-error = "0.2"
+    tracing = "=0.1.44"
+"#};
+
+/// An exact pin on the requirer holds the crate: `fix` leaves the lock and the manifest as they
+/// are and says the pin is the obstacle, and with `--downgrade-pinned` it moves the pin too.
+#[test]
+fn fix_moves_a_pinned_requirer_only_with_downgrade_pinned() {
+    skip_if_missing!("cargo");
+    let fixture = Fixture::cargo(HELD_BY_PARENT_AS_OF);
+    fixture
+        .write("Cargo.toml", PINNED_PARENT_MANIFEST)
+        .write("src/lib.rs", "");
+    fixture
+        .run_tool("cargo", &["generate-lockfile"], &[])
+        .expect_success();
+    let (lock, manifest) = (
+        fixture.read_bytes("Cargo.lock"),
+        fixture.read_bytes("Cargo.toml"),
+    );
+
+    let held = fixture.cooldown_json(&["fix", "--freeze", HELD_BY_PARENT_FREEZE]);
+    assert_eq!(fixture.read_bytes("Cargo.lock"), lock, "{held:?}");
+    assert_eq!(fixture.read_bytes("Cargo.toml"), manifest, "{held:?}");
+    let messages = held.warning_messages();
+    assert!(
+        messages.iter().any(|message| message.contains(
+            "tracing 0.1.44 requires `^0.2.9`, which excludes 0.2.6, the newest older version \
+             that has matured, and tracing 0.1.44 is pinned (rerun with --downgrade-pinned to \
+             move it)"
+        )),
+        "{held:?}"
+    );
+
+    let moved = fixture.cooldown_json(&[
+        "fix",
+        "--downgrade-pinned",
+        "--freeze",
+        HELD_BY_PARENT_FREEZE,
+    ]);
+    assert!(moved.ok(), "{moved:?}");
+    assert_eq!(
+        locked_versions(&fixture, &["tracing", "pin-project-lite"]),
+        ["0.1.35", "0.2.6"],
+        "{moved:?}"
+    );
+    let manifest = String::from_utf8(fixture.read_bytes("Cargo.toml")).expect("UTF-8 manifest");
+    assert!(manifest.contains(r#"tracing = "=0.1.35""#), "{manifest}");
+}
+
+/// `upgrade` moving `tracing-error` to 0.2.1 floats `tracing` to 0.1.44 and its
+/// `pin-project-lite` to the too-fresh 0.2.19; the reconcile moves `tracing` back to 0.1.35, which
+/// 0.2.1's `^0.1.35` still admits, so the upgrade lands with a matured leaf (#301).
+#[test]
+fn upgrade_reconciles_a_floated_crate_by_moving_its_requirer() {
+    skip_if_missing!("cargo");
+    let fixture = Fixture::cargo(HELD_BY_PARENT_AS_OF);
+    fixture
+        .write("Cargo.toml", HELD_BY_PARENT_MANIFEST)
+        .write("src/lib.rs", "");
+    fixture
+        .run_tool("cargo", &["generate-lockfile"], &[])
+        .expect_success();
+    for (spec, precise) in [("tracing-error", "0.2.0"), ("tracing", "0.1.21")] {
+        fixture
+            .run_tool("cargo", &["update", "-p", spec, "--precise", precise], &[])
+            .expect_success();
+    }
+    let names = ["tracing-error", "tracing", "pin-project-lite"];
+    assert_eq!(
+        locked_versions(&fixture, &names),
+        ["0.2.0", "0.1.21", "0.1.12"],
+        "{REGISTRY_HISTORY}"
+    );
+
+    let upgraded = fixture.cooldown_json(&["upgrade", "--freeze", HELD_BY_PARENT_FREEZE]);
+    assert!(upgraded.ok(), "{upgraded:?}");
+    assert_eq!(
+        locked_versions(&fixture, &names),
+        ["0.2.1", "0.1.35", "0.2.6"],
+        "{upgraded:?}"
+    );
+    let check = fixture.cooldown_json(&["check", "--freeze", HELD_BY_PARENT_FREEZE]);
+    assert_eq!(check.summary_violations(), 0, "{check:?}");
+}
+
 /// Two workspace members that depend on the SAME crate at DIFFERENT, semver-incompatible majors.
 /// cargo keeps both versions in one `Cargo.lock` (like pnpm, unlike uv's single environment), so the
 /// whole-graph resolve must preserve both lines. cooldown targets each instance with `update -p

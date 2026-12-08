@@ -7,10 +7,10 @@ use super::{
     AttestedHolds, BatchOutcome, CommittedBatch, FixAuthority, FixStep, PlanMode, TrialRollback,
     admitted_crossings, candidate_scope, collateral_rows, combine_lock_status, compact_duration,
     conflict_skip_message, conservative_hold, fix_step, followed_manifest_warning,
-    indeterminate_trial, insert_graph_violation, is_downgrade, landed_as_collateral,
-    landed_upgrade_changes, newly_introduced_violations, package_label, planned_changes_landed,
-    preserve_rollback_entries, sort_planned_changes, unauthorized_crossings,
-    verify_applied_targets, violation_identity,
+    graph_hold_warning, indeterminate_trial, insert_graph_violation, is_downgrade,
+    landed_as_collateral, landed_upgrade_changes, newly_introduced_violations, package_label,
+    planned_changes_landed, preserve_rollback_entries, sort_planned_changes,
+    unauthorized_crossings, verify_applied_targets, violation_identity,
 };
 use crate::app::change_key::ChangeKey;
 use crate::app::{TransitiveGate, UpgradeItem};
@@ -25,6 +25,7 @@ use std::collections::HashSet;
 
 mod cargo_trials;
 mod node_trials;
+mod room;
 
 /// A residual hold names its offender's age and window in the largest whole unit, so a window
 /// under a day still reads as more than zero.
@@ -1184,6 +1185,7 @@ fn applied_item(name: &str, from: &str, to: &str, downgrade: bool) -> UpgradeIte
         error: None,
         edge: None,
         security: None,
+        made_room_for: None,
     }
 }
 
@@ -1695,8 +1697,11 @@ fn hold_message(pin: &Dependency, releases: &[Release], baselined: bool) -> Stri
         downgrade_pinned: false,
         repins_exact_pins: false,
     };
-    match fix_step(pin, releases, &fix, &effective, authority, baselined) {
+    match fix_step(pin, &fix, authority, baselined) {
         FixStep::Hold(warning) => warning.message,
+        FixStep::GraphHeld(excluded) => {
+            graph_hold_warning(pin, releases, &effective, &excluded, None, baselined).message
+        }
         FixStep::Downgrade(target) => panic!("expected a hold, planned {target}"),
     }
 }

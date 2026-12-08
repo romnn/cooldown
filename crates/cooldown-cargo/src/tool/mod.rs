@@ -702,6 +702,23 @@ impl ReleaseFetcher for CargoTool {
     ) -> Option<Release> {
         derive_locked_release(dep, releases)
     }
+
+    async fn releases_admitting(
+        &self,
+        requirer: &PackageId,
+        dependency: &PackageId,
+        version: &Version,
+    ) -> Result<Option<Vec<Version>>> {
+        // Only the crates.io index carries per-release requirements cooldown reads.
+        let on_crates_io = |package: &PackageId| package.registry.as_deref() == Some(CRATES_IO);
+        if !on_crates_io(requirer) || !on_crates_io(dependency) {
+            return Ok(None);
+        }
+        self.index
+            .releases_admitting(&requirer.name, &dependency.name, version.as_str())
+            .await
+            .map(Some)
+    }
 }
 
 /// Selects the currently resolved node that represents a planned change without changing the
