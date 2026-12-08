@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## v0.1.2
+
 - **cooldown runs on a stack of its own instead of the platform's main-thread default,** whose
   1 MiB on Windows left a deep `upgrade` little headroom.
 - **Cargo `fix` moves the requirers of a too-fresh crate down when they admit no matured release of
