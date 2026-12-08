@@ -70,5 +70,6 @@ pub(in crate::app::upgrade) fn plan_item(
         error: None,
         edge: None,
         security: None,
+        made_room_for: None,
     }
 }

@@ -24,6 +24,16 @@ pub(super) struct BatchReport {
     pub(super) attestation: Option<Box<HoldAttestation>>,
 }
 
+impl BatchReport {
+    /// Drops what an attempt the run discards decided about its changes, its skip rows, its
+    /// warnings and the incompleteness they implied, and keeps the errors the report still owes.
+    pub(super) fn discard_verdicts(&mut self) {
+        self.items.retain(|item| item.error.is_some());
+        self.warnings.clear();
+        self.strict_incomplete = false;
+    }
+}
+
 /// The skipped changes a writer attested it would skip again beside exactly the planned changes
 /// its apply applied (see [`ApplyReport::independent_holds`]).
 ///
@@ -102,6 +112,8 @@ pub(super) struct BatchEvidence {
     /// The fixes the batch's changes moved away from, whose warnings the lock the run leaves
     /// decides, or which stand as they are for a writer that writes no lock.
     pub(super) abandoned_fixes: Vec<AbandonedFix>,
+    /// The rows of a room batch, which landed whole (see `ProjectLock::rooms`).
+    pub(super) rooms: Vec<UpgradeItem>,
 }
 
 impl Default for BatchOutcome {

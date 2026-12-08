@@ -78,6 +78,7 @@ impl EdgeRow<'_> {
                 detail: None,
             }),
             security: None,
+            made_room_for: None,
         }
     }
 }

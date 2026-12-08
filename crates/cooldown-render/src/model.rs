@@ -11,7 +11,7 @@ use cooldown_core::{
 use serde::{Serialize, Serializer};
 
 /// The JSON schema version.
-pub const SCHEMA_VERSION: u32 = 9;
+pub const SCHEMA_VERSION: u32 = 10;
 
 /// The one common envelope, identical in shape across tools and commands.
 ///
@@ -574,6 +574,11 @@ pub struct UpgradeItem {
     /// whether the security window is what let it be adopted this early (see [`SecurityInfo`]).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub security: Option<SecurityInfo>,
+    /// The too-fresh package this row's move made room for: the package's requirement on it
+    /// excluded every older version that has matured, so `fix` moved the package to a version
+    /// that admits one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub made_room_for: Option<String>,
 }
 
 /// The [`UpgradeRow::sort_rank`] of the applied rows: applied version changes, and the releases

@@ -63,6 +63,17 @@ By default `fix` works on the **whole resolved graph** — the same surface `che
 
 This is safe by construction: the graph floor *is* a version every requirer already accepts, and a mature direct dependency was built against versions from before the window anyway — so a fresh transitive it didn't ask for is the riskier state, not the rollback.
 
+When the requirers of a too-fresh crate admit no matured release of it, Cargo's `fix` moves those requirers down too, each to its newest matured release that admits one, and walks further up when a requirer it moves is held in turn. The crate and its requirers land together or not at all. Here every `pin-project-lite` release below 0.2.19 that `tracing` 0.1.44 admits is yanked, so `fix` moves `tracing` to 0.1.35, whose `^0.2` admits the matured 0.2.6:
+
+```text
+ Package            From     To       Status       Reason
+──────────────────────────────────────────────────────────────────────────────────
+ pin-project-lite   0.2.19   0.2.6    downgraded
+ tracing            0.1.44   0.1.35   downgraded   made room for pin-project-lite
+```
+
+A requirer moved this way was not too fresh itself, so its row names the crate it made room for, as `madeRoomFor` in `--json`. `fix` reads the requirements crates.io publishes for each release to choose these versions, whether or not Cargo enforces `min-publish-age`, and Cargo then confirms the whole set resolves. `upgrade` does the same for a crate its upgrade floats, but never moves a package it upgrades below the version it started from. The search takes the newest release that works at each step rather than trying every combination, and follows only requirements whose lowest admitted version it can name, so a crate can still be reported held where some other set of versions would work. Resolving is not building, so preview a large rollback with `--dry-run`.
+
 `--transitive` relaxes this, mirroring `check`:
 
 - **`--transitive hide`** — direct-only: ignore transitive dependencies entirely.
@@ -72,7 +83,7 @@ This is safe by construction: the graph floor *is* a version every requirer alre
 
 `fix` is conservative — it reports, rather than forces, the cases where a downgrade would be wrong or impossible:
 
-- **A graph-pinned transitive.** If no lower version satisfies the dependency's requirers, it can't be rolled back on its own. `fix` reports it, naming the requirer whose requirement excludes the newest matured release `fix` could move to, so you can address the dependency that forces the fresh pin, instead of breaking resolution.
+- **A graph-pinned transitive.** If no lower version satisfies the dependency's requirers and `fix` cannot move them, it reports the pin, naming the requirer whose requirement excludes the newest matured release `fix` could move to, and what stopped `fix`: an exact pin (`--downgrade-pinned` moves it), `--transitive allow`, a requirer with no older matured release that admits it, or Cargo refusing the move. Outside Cargo `fix` does not move requirers. Address the dependency that forces the fresh pin instead of breaking resolution.
 - **An exact pin.** A pinned violation is left in place with a warning, since a pin is a deliberate choice. Pass `--downgrade-pinned` to downgrade and rewrite it too. On the npm family this includes a pin in one install field beside a range in another (`"devDependencies": { "chalk": "4.1.2" }` beside `"dependencies": { "chalk": "^4.1.0" }`): the downgrade is held as `pin_held`, with a row naming the pin and `--downgrade-pinned`, and fails `fix --strict`. On pnpm a pin beside another workspace member's range stays held even under `--downgrade-pinned`; edit the pin to move it.
 - **No matured fallback.** A violation with no older version to fall back to is reported rather than downgraded to nothing. The warning says why: no older version is known to have matured, every eligible one that has is yanked, or none is eligible (on another major, a prerelease, or past a declared bound). It suggests [`baseline`]({{< ref "other.md" >}}) only for a version the baseline does not acknowledge already.
 

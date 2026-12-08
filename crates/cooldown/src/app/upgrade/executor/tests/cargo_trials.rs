@@ -115,6 +115,9 @@ struct FakeCargo {
     /// A `name@target` whose landing drops another package from the lock, the way Cargo drops a
     /// crate nothing requires any more.
     drops: Option<(&'static str, &'static str)>,
+    /// The `(name@target, package, version)`s whose landing locks `package` at `version` too, the
+    /// way Cargo floats a transitive the new target requires.
+    floats: &'static [(&'static str, &'static str, &'static str)],
 }
 
 fn timestamp(value: &str) -> jiff::Timestamp {
@@ -354,12 +357,20 @@ impl FakeCargo {
 
     /// Drops the package [`drops`](Self::drops) names once its trigger is among `applied`.
     fn drop_as_scripted(&self, versions: &mut BTreeMap<String, String>, applied: &[Change]) {
-        if let Some((trigger, dropped)) = self.drops
-            && applied
+        let landed = |trigger: &str| {
+            applied
                 .iter()
                 .any(|change| format!("{}@{}", change.package.name, change.to) == trigger)
+        };
+        if let Some((trigger, dropped)) = self.drops
+            && landed(trigger)
         {
             versions.remove(dropped);
+        }
+        for (trigger, package, version) in self.floats {
+            if landed(trigger) {
+                versions.insert((*package).to_string(), (*version).to_string());
+            }
         }
     }
 
@@ -640,6 +651,34 @@ impl ReleaseFetcher for FakeCargo {
             .cloned()
             .ok_or_else(|| CoreError::NotFound(format!("{}@{}", dep.package.name, dep.current)))
     }
+
+    /// `holder` 1.1.0 requires `child` from 1.1.0, its older releases from 1.0.0.
+    async fn releases_admitting(
+        &self,
+        requirer: &PackageId,
+        dependency: &PackageId,
+        version: &Version,
+    ) -> cooldown_core::Result<Option<Vec<Version>>> {
+        if (requirer.name.as_str(), dependency.name.as_str()) != ("holder", "child") {
+            return Ok(Some(Vec::new()));
+        }
+        let floor = |holder: &Version| {
+            if holder.as_str() == "1.1.0" {
+                "1.1.0"
+            } else {
+                "1.0.0"
+            }
+        };
+        Ok(Some(
+            self.releases
+                .get("holder")
+                .into_iter()
+                .flatten()
+                .filter(|release| version.as_str() >= floor(&release.version))
+                .map(|release| release.version.clone())
+                .collect(),
+        ))
+    }
 }
 
 #[async_trait]
@@ -885,6 +924,7 @@ fn fixture_adapter(
         unavailable_releases: &[],
         unreadable_with: None,
         drops: None,
+        floats: &[],
         releases: BTreeMap::from([
             ("parent".to_string(), parents),
             (
@@ -1026,6 +1066,8 @@ struct Overrides {
     unreadable_with: Option<&'static str>,
     /// A `name@target` whose landing drops another package from the lock.
     drops: Option<(&'static str, &'static str)>,
+    /// The `(name@target, package, version)`s whose landing floats `package` to `version`.
+    floats: &'static [(&'static str, &'static str, &'static str)],
     /// Releases replacing the registry's for their packages.
     releases: BTreeMap<String, Vec<Release>>,
     /// Policy layers after the built-in default.
@@ -1096,6 +1138,7 @@ fn fixture_with(
         unavailable_releases: overrides.unavailable,
         unreadable_with: overrides.unreadable_with,
         drops: overrides.drops,
+        floats: overrides.floats,
         ..fixture_adapter(resolver, newest, edge_rebinds_on_apply)
     };
     fake.releases.extend(overrides.releases);
@@ -1322,6 +1365,54 @@ fn upgrade_reconcile_fits_a_small_thread_stack() -> eyre::Result<()> {
         assert_eq!(outcome.exit, Exit::Ok, "{:?}", outcome.errors);
         let trials = std::fs::read_to_string(project.root.join("trials"))?;
         assert!(trials.contains("child@2.0.0"), "{trials}");
+        Ok(())
+    })
+}
+
+/// An upgrade whose new `parent` floats `holder` up and with it the too-fresh `child` it holds
+/// reconciles by moving `holder` back down with `child`, inside the trial. A room inside a trial's
+/// reconcile pass is the deepest path, so it runs on the small stack.
+#[test]
+fn upgrade_reconciles_by_moving_the_holding_requirer_down() -> eyre::Result<()> {
+    on_a_small_stack(|runtime| {
+        let CargoFixture {
+            directory: _directory,
+            workspace,
+            project,
+        } = holder_fixture(
+            &[],
+            ("1.0.0", "1.0.0"),
+            &[
+                ("parent@1.4.0", "holder", "1.1.0"),
+                ("parent@1.4.0", "child", "1.2.0"),
+            ],
+            Vec::new(),
+        )?;
+        let outcome = runtime.block_on(workspace.upgrade(&RunOpts::default()));
+        assert_eq!(outcome.exit, Exit::Ok, "{:?}", outcome.errors);
+        let versions = lock(&project)?;
+        assert_eq!(versions.get("parent").map(String::as_str), Some("1.4.0"));
+        assert_eq!(versions.get("child").map(String::as_str), Some("1.0.0"));
+        assert_eq!(versions.get("holder").map(String::as_str), Some("1.0.0"));
+        Ok(())
+    })
+}
+
+/// The room search and its batch fit the same stack as the upgrade trials.
+#[test]
+fn fix_rooms_fit_a_small_thread_stack() -> eyre::Result<()> {
+    on_a_small_stack(|runtime| {
+        let CargoFixture {
+            directory: _directory,
+            workspace,
+            project,
+        } = held_by_holder(&[])?;
+        let outcome = runtime.block_on(workspace.fix(&RunOpts::default()));
+        assert_eq!(outcome.exit, Exit::Ok, "{:?}", outcome.errors);
+        assert_eq!(
+            lock(&project)?.get("holder").map(String::as_str),
+            Some("1.0.0")
+        );
         Ok(())
     })
 }
@@ -3189,6 +3280,143 @@ async fn fix_matures_a_version_already_above_its_ceiling() -> eyre::Result<()> {
     let child = item(&outcome, "child")?;
     assert!(child.applied, "{child:?}");
     assert_eq!(child.to, "2.0.0");
+    Ok(())
+}
+
+/// A fixture whose too-fresh `child` 1.2.0 is held by `holder` 1.1.0's floor: the matured
+/// `child` 1.1.0 is yanked and the matured 1.0.0 sits below the floor, which `holder` 1.0.0 lowers.
+/// The resolver holds each `name@target` in `held`.
+fn held_by_holder(held: &'static [&'static str]) -> eyre::Result<CargoFixture> {
+    holder_fixture(held, ("1.2.0", "1.1.0"), &[], Vec::new())
+}
+
+/// The [`held_by_holder`] registry, with `child` and `holder` locked at `locked`, the scripted
+/// `floats`, and the trials that fail as `failures` script.
+fn holder_fixture(
+    held: &'static [&'static str],
+    locked: (&str, &str),
+    floats: &'static [(&'static str, &'static str, &'static str)],
+    failures: Vec<(&'static str, Failure)>,
+) -> eyre::Result<CargoFixture> {
+    let yanked = Release {
+        yanked: true,
+        ..release("1.1.0", false)
+    };
+    let releases = BTreeMap::from([
+        (
+            "child".to_string(),
+            vec![release("1.0.0", false), yanked, release("1.2.0", true)],
+        ),
+        (
+            "holder".to_string(),
+            vec![release("1.0.0", false), release("1.1.0", false)],
+        ),
+    ]);
+    let fixture = fixture_with(
+        Resolver::Scripted { held },
+        4,
+        false,
+        Vec::new(),
+        Overrides {
+            trials: failures,
+            floats,
+            releases,
+            ..Overrides::default()
+        },
+    )?;
+    let (child, holder) = locked;
+    let lock = BTreeMap::from([("parent", "1.0.0"), ("child", child), ("holder", holder)]);
+    std::fs::write(
+        fixture.project.root.join("Cargo.lock"),
+        serde_json::to_vec(&lock)?,
+    )?;
+    Ok(fixture)
+}
+
+/// `fix` moves the requirer that holds a too-fresh crate down with it, as one batch, and the
+/// requirer's row names the crate it made room for (#301).
+#[tokio::test]
+async fn fix_moves_the_holding_requirer_down_with_the_held_crate() -> eyre::Result<()> {
+    let CargoFixture {
+        directory: _directory,
+        workspace,
+        project,
+    } = held_by_holder(&[])?;
+    let outcome = workspace.fix(&RunOpts::default()).await;
+    assert_eq!(outcome.exit, Exit::Ok, "{:?}", outcome.errors);
+    let versions = lock(&project)?;
+    assert_eq!(versions.get("child").map(String::as_str), Some("1.0.0"));
+    assert_eq!(versions.get("holder").map(String::as_str), Some("1.0.0"));
+    let holder = item(&outcome, "holder")?;
+    assert!(holder.applied && holder.downgrade, "{holder:?}");
+    assert_eq!(holder.made_room_for.as_deref(), Some("child"), "{holder:?}");
+    assert_eq!(item(&outcome, "child")?.made_room_for, None);
+    assert!(outcome.warnings.is_empty(), "{:?}", outcome.warnings);
+    Ok(())
+}
+
+/// A room the resolver lands only part of is restored whole: no row claims the requirer moved,
+/// no skip row stands for the parts, and the held warning says the resolver refused the move.
+#[tokio::test]
+async fn a_room_the_resolver_lands_partly_is_restored_whole() -> eyre::Result<()> {
+    let CargoFixture {
+        directory: _directory,
+        workspace,
+        project,
+    } = held_by_holder(&["child@1.0.0"])?;
+    let before = lock(&project)?;
+    let outcome = workspace.fix(&RunOpts::default()).await;
+    assert_eq!(outcome.exit, Exit::Ok, "{:?}", outcome.errors);
+    assert_eq!(lock(&project)?, before);
+    assert_eq!(rows(&outcome), []);
+    let messages: Vec<&str> = outcome
+        .warnings
+        .iter()
+        .map(|warning| warning.message.as_str())
+        .collect();
+    assert_eq!(
+        messages,
+        [
+            "child@1.2.0 is younger than its cooldown, but holder 1.1.0 requires `^1.1.0`, which \
+          excludes 1.0.0, the newest matured release fix could move to, and the resolver refused \
+          moving holder to 1.0.0; baseline it or relax that dependency"
+        ]
+    );
+    Ok(())
+}
+
+/// A room whose apply fails keeps its errors, restores the lock, and still warns that the pin is
+/// held, rather than ending in silence.
+#[tokio::test]
+async fn a_room_that_fails_keeps_its_error_and_warns() -> eyre::Result<()> {
+    let CargoFixture {
+        directory: _directory,
+        workspace,
+        project,
+    } = holder_fixture(
+        &[],
+        ("1.2.0", "1.1.0"),
+        &[],
+        vec![("holder@1.0.0", Failure::Crash)],
+    )?;
+    let before = lock(&project)?;
+    let outcome = workspace.fix(&RunOpts::default()).await;
+    assert_ne!(outcome.exit, Exit::Ok);
+    let errors: Vec<&str> = outcome
+        .items
+        .iter()
+        .filter_map(UpgradeRow::change)
+        .filter_map(|item| item.error.as_ref().map(|_| item.name.as_str()))
+        .collect();
+    assert_eq!(errors, ["child", "holder"], "{:?}", outcome.items);
+    assert_eq!(lock(&project)?, before);
+    assert!(
+        outcome.warnings.iter().any(|warning| warning
+            .message
+            .starts_with("child@1.2.0 is younger than its cooldown, but holder 1.1.0 requires")),
+        "{:?}",
+        outcome.warnings
+    );
     Ok(())
 }
 

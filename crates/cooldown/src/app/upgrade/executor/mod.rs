@@ -6,6 +6,7 @@ mod batch;
 mod outcome;
 mod planning;
 mod report;
+mod room;
 mod transitive_gate;
 
 use self::batch::{
@@ -43,8 +44,8 @@ use cooldown_core::{
     LockedVersion, MemberRef, NativeAdmissionQuery, NativeAssessment, NativeGateQuery,
     NativeGateRefusal, PackageId, Plan, ProjectMutationJournal, ProjectMutationState, Release,
     ResolveContext, SkipReason, Skipped, Status, TargetFallback, UpdateKind, Version,
-    check_pin_advised, evaluate_advised, evaluate_ceiling_hold_advised, evaluate_fix_advised,
-    exceeds_max_major,
+    check_pin_advised, downgrade_candidates, evaluate_advised, evaluate_ceiling_hold_advised,
+    evaluate_fix_advised, exceeds_max_major,
 };
 use std::collections::{HashMap, HashSet};
 use std::ops::ControlFlow;
@@ -198,8 +199,150 @@ struct FixPlan {
     /// copies of one package can converge on the same rollback target while only one of them
     /// re-enters the advisory.
     notes: Vec<(ChangeKey, String)>,
+    /// The pins the resolved graph holds, whose rooms a round searches only once its changes
+    /// land nothing.
+    held: HeldPins,
     errors: Vec<Diagnostic>,
 }
+
+/// What a batch's committed rows carry beyond its changes.
+#[derive(Default)]
+struct BatchProvenance {
+    /// The advisory-rollback steps parked for the batch's changes, keyed by the change each one
+    /// describes ([`FixPlan::notes`]); a note whose change never verifiably lands is dropped
+    /// with the batch, so a rejected apply or a restored batch cannot publish a claim about a
+    /// mutation that never happened.
+    notes: HashMap<ChangeKey, String>,
+    /// The too-fresh package a room batch makes room for. The batch then lands whole or not at
+    /// all, and each of its other rows names the package.
+    made_room_for: Option<String>,
+}
+
+/// The requirer downgrades `fix` tries for one graph-held pin, each with the pin's own
+/// downgrade, when a round's ordinary changes land nothing.
+struct RoomPlan {
+    held: String,
+    /// The rooms in the order to try them, each one batch.
+    proposals: Vec<RoomProposal>,
+    /// The warning the pin is held with when the resolver refuses every proposal.
+    refused: FixWarning,
+    /// The warning the pin is held with when its proposals are not all tried.
+    untried: FixWarning,
+}
+
+struct RoomProposal {
+    changes: Vec<Change>,
+    notes: Vec<(ChangeKey, String)>,
+}
+
+/// One dependency as a fix round evaluated it: its releases, its verdict, and its advisories.
+type EvaluatedDep<'p> = (
+    Dependency,
+    Vec<Release>,
+    FixVerdict,
+    Option<ClassifiedAdvisories<'p>>,
+);
+
+/// One dependency of a round's graph as the room search reads it: its releases and verdict.
+type HeldDep = (Dependency, Vec<Release>, FixVerdict);
+
+/// The too-fresh pins a round's resolved graph holds, beside the round's graph.
+#[derive(Default)]
+struct HeldPins {
+    /// The round's evaluated dependencies, kept only when it holds a pin.
+    graph: Vec<HeldDep>,
+    pins: Vec<GraphHeldPin>,
+}
+
+impl HeldPins {
+    /// Each pin's warning without a room search, for a round that searches none.
+    fn unsearched(&self) -> Vec<FixWarning> {
+        self.pins
+            .iter()
+            .filter_map(|pin| {
+                let (dep, releases, _) = self.graph.get(pin.index)?;
+                Some(pin.warning(dep, releases, None))
+            })
+            .collect()
+    }
+
+    /// The name and locked version of each pin.
+    fn names(&self) -> impl Iterator<Item = (&String, &Version)> {
+        self.pins.iter().filter_map(|pin| {
+            let (dep, _, _) = self.graph.get(pin.index)?;
+            Some((&dep.package.name, &dep.current))
+        })
+    }
+}
+
+/// What a stalled round's room search planned: the rooms to try and the pins' warnings.
+#[derive(Default)]
+struct RoundRooms {
+    rooms: Vec<RoomPlan>,
+    warnings: Vec<FixWarning>,
+    errors: Vec<Diagnostic>,
+}
+
+/// A too-fresh pin the resolved graph holds, waiting for its room search.
+struct GraphHeldPin {
+    /// Its position in the round's graph ([`HeldPins::graph`]).
+    index: usize,
+    /// The newest older version that would do, which the graph excludes.
+    excluded: Version,
+    effective: EffectiveHold,
+    baselined: bool,
+}
+
+impl GraphHeldPin {
+    /// The warning the pin is held with, saying why `fix` could not move its requirers when
+    /// `obstacle` does.
+    fn warning(
+        &self,
+        dep: &Dependency,
+        releases: &[Release],
+        obstacle: Option<&str>,
+    ) -> FixWarning {
+        graph_hold_warning(
+            dep,
+            releases,
+            &self.effective,
+            &self.excluded,
+            obstacle,
+            self.baselined,
+        )
+    }
+}
+
+/// The tool's per-release requirements, read through the workspace for the room search.
+struct WorkspaceAdmission<'a> {
+    ws: &'a Workspace,
+    reader: &'a dyn cooldown_core::ToolRead,
+}
+
+impl room::Admission for WorkspaceAdmission<'_> {
+    async fn admitting(
+        &self,
+        requirer: &PackageId,
+        dependency: &PackageId,
+        version: &Version,
+    ) -> cooldown_core::Result<Option<Vec<Version>>> {
+        self.ws
+            .releases_admitting(self.reader, requirer, dependency, version)
+            .await
+    }
+}
+
+/// What limits the rooms a fix round makes. In `upgrade`'s reconcile, rooms are made only for
+/// the violations in `rooms_for`, those the trial introduced, and the copies `trial` changes
+/// never move below where the trial found them.
+#[derive(Clone, Copy)]
+struct RoomLimits<'a> {
+    rooms_for: Option<&'a HashSet<BaselineViolation>>,
+    trial: &'a [Change],
+}
+
+/// The most rooms `fix` tries for one held pin in a round, newest held version first.
+const MAX_ROOM_TRIALS: usize = 3;
 
 /// The step of a rollback that re-enters an advisory the current pin escapes — a security bump
 /// `fix` is about to undo because the bump is younger than even the security window — for the
@@ -249,6 +392,9 @@ fn reintroduction_step(
 enum FixStep {
     /// Downgrade the pin to this version.
     Downgrade(Version),
+    /// The resolved graph excludes this version, the newest older one that would do: only moving
+    /// the requirers that hold the pin reaches it.
+    GraphHeld(Version),
     /// Leave the pin in place, with the warning saying why.
     Hold(FixWarning),
 }
@@ -270,9 +416,7 @@ struct FixAuthority {
 /// recording it there.
 fn fix_step(
     dep: &Dependency,
-    releases: &[Release],
     fix: &FixVerdict,
-    effective: &EffectiveHold,
     authority: FixAuthority,
     baselined: bool,
 ) -> FixStep {
@@ -312,21 +456,7 @@ fn fix_step(
         "`baseline` it or wait"
     };
     let reason = match &fix.held {
-        Some(FixHold::Graph(excluded)) => {
-            let baseline_or = if baselined { "" } else { "baseline it or " };
-            let excluded = format!("{excluded}, the newest matured release fix could move to");
-            // Attribution names the genuine obstacle: a compliant requirer whose requirement
-            // excludes that version.
-            return hold(match effective.strictest_holder(releases) {
-                Some(holder) => format!(
-                    "{pin} is younger than its cooldown, but {} {} requires `{}`, which excludes {excluded}; {baseline_or}relax that dependency",
-                    holder.requirer, holder.requirer_version, holder.requirement
-                ),
-                None => format!(
-                    "{pin} is younger than its cooldown, but the resolved graph excludes {excluded}; {baseline_or}relax the dependency forcing it"
-                ),
-            });
-        }
+        Some(FixHold::Graph(excluded)) => return FixStep::GraphHeld(excluded.clone()),
         Some(FixHold::Yanked) => "every eligible older version that has matured is yanked",
         Some(FixHold::Ineligible) => {
             "no older version that has matured is eligible (on another major, a prerelease, or past a declared bound)"
@@ -336,6 +466,91 @@ fn fix_step(
     hold(format!(
         "{pin} is younger than its cooldown and {reason}; {wait}"
     ))
+}
+
+/// The warning `fix` holds a graph-held pin with: the requirer whose requirement excludes
+/// `excluded`, and `obstacle`, why `fix` could not move the requirers itself.
+fn graph_hold_warning(
+    dep: &Dependency,
+    releases: &[Release],
+    effective: &EffectiveHold,
+    excluded: &Version,
+    obstacle: Option<&str>,
+    baselined: bool,
+) -> FixWarning {
+    let pin = format!("{}@{}", dep.package.name, dep.current);
+    let baseline_or = if baselined { "" } else { "baseline it or " };
+    let excluded = format!("{excluded}, the newest matured release fix could move to");
+    let obstacle = obstacle
+        .map(|obstacle| format!(", and {obstacle}"))
+        .unwrap_or_default();
+    // Attribution names the genuine obstacle: a compliant requirer whose requirement excludes
+    // that version.
+    let message = match effective.strictest_holder(releases) {
+        Some(holder) => format!(
+            "{pin} is younger than its cooldown, but {} {} requires `{}`, which excludes {excluded}{obstacle}; {baseline_or}relax that dependency",
+            holder.requirer, holder.requirer_version, holder.requirement
+        ),
+        None => format!(
+            "{pin} is younger than its cooldown, but the resolved graph excludes {excluded}{obstacle}; {baseline_or}relax the dependency forcing it"
+        ),
+    };
+    FixWarning {
+        package: dep.package.name.clone(),
+        message,
+    }
+}
+
+/// Drops the `candidates` of `dep` below where `upgrade`'s trial found its copy: below the highest
+/// start among the `trial`'s changes that end or start on the copy's compatibility line. Whichever
+/// of them produced the copy started no higher, so the copy never moves below its own start,
+/// however an earlier round moved it on that line; a start the releases do not know drops them
+/// all.
+fn floor_at_trial_start(
+    dep: &Dependency,
+    releases: &[Release],
+    trial: &[Change],
+    candidates: &mut Vec<Version>,
+) {
+    let release = |version: &Version| releases.iter().find(|release| release.version == *version);
+    let Some(line) = release(&dep.current).map(|release| &release.major) else {
+        return;
+    };
+    let on_line =
+        |version: &Version| release(version).is_some_and(|release| release.major == *line);
+    let mut floor = None;
+    for change in trial.iter().filter(|change| {
+        change.package == dep.package && (on_line(&change.from) || on_line(&change.to))
+    }) {
+        let Some(start) = release(&change.from).map(|release| &release.order) else {
+            candidates.clear();
+            return;
+        };
+        floor = floor.max(Some(start));
+    }
+    if let Some(floor) = floor {
+        candidates
+            .retain(|candidate| release(candidate).is_some_and(|release| release.order >= *floor));
+    }
+}
+
+/// Why the room search could not move the requirers of a graph-held pin, as its warning says.
+fn blocked_obstacle(blocked: &room::Blocked) -> String {
+    use room::{Blocked, Immovable};
+    match blocked {
+        Blocked::OutOfScope((name, version)) => {
+            format!("{name} {version} is not among the dependencies fix may move")
+        }
+        Blocked::Immovable((name, version), Immovable::Pinned) => {
+            format!("{name} {version} is pinned (rerun with --downgrade-pinned to move it)")
+        }
+        Blocked::Immovable((name, version), Immovable::TransitiveAllowed) => {
+            format!("--transitive allow leaves {name} {version} in place")
+        }
+        Blocked::NoRelease((name, version)) => {
+            format!("no release of {name} older than {version} that has matured admits it")
+        }
+    }
 }
 
 struct MutationTerminated;
@@ -2198,7 +2413,7 @@ impl<'a, 'b> ProjectUpgradeExecutor<'a, 'b> {
                 withheld,
                 state,
                 Some(rollback),
-                HashMap::new(),
+                BatchProvenance::default(),
                 search,
             )
             .await;
@@ -2219,7 +2434,15 @@ impl<'a, 'b> ProjectUpgradeExecutor<'a, 'b> {
             && upgraded_cleanly
             && state.reconcile_needed
         {
-            pending.extend(self.reconcile_to_fixpoint(state, rollback, &observed).await);
+            pending.extend(
+                self.reconcile_to_fixpoint(
+                    state,
+                    rollback,
+                    &observed,
+                    &policy_baseline.baseline_violations,
+                )
+                .await,
+            );
         }
         if pending.iter().any(|outcome| outcome.errored_count() > 0) {
             return UpgradeTrialResult::Aborted(pending);
@@ -2391,12 +2614,14 @@ impl<'a, 'b> ProjectUpgradeExecutor<'a, 'b> {
                 rows,
                 floors,
                 abandoned_fixes,
+                rooms,
             } = *evidence;
             match &mut self.lock {
                 Some(lock) => {
                     lock.verified.extend(rows);
                     lock.floors.extend(floors);
                     lock.abandoned_fixes.extend(abandoned_fixes);
+                    lock.rooms.extend(rooms);
                 }
                 // A writer that writes no lock leaves no image to read the fix in, so the graph
                 // the batch left decided it is gone (see `fix_loss_step`).
@@ -3147,15 +3372,7 @@ impl<'a, 'b> ProjectUpgradeExecutor<'a, 'b> {
         rctx: &ResolveContext<'_>,
         advisories: Option<&'p ProjectAdvisories>,
         errors: &mut Vec<Diagnostic>,
-    ) -> (
-        Vec<(
-            Dependency,
-            Vec<Release>,
-            FixVerdict,
-            Option<ClassifiedAdvisories<'p>>,
-        )>,
-        HashSet<(String, String)>,
-    ) {
+    ) -> (Vec<EvaluatedDep<'p>>, HashSet<(String, String)>) {
         let fctx = Workspace::fetch_context(self.ctx.pctx, self.ctx.opts);
         let fetched = self
             .ws
@@ -3221,11 +3438,7 @@ impl<'a, 'b> ProjectUpgradeExecutor<'a, 'b> {
             deps.len()
         ));
         let rctx = Workspace::resolve_ctx(self.ctx.pctx, self.ctx.opts);
-        let authority = FixAuthority {
-            transitive,
-            downgrade_pinned,
-            repins_exact_pins: self.ctx.writer.repins_exact_pins(),
-        };
+        let authority = self.fix_authority(transitive, downgrade_pinned);
         let advisories = self.advisories.clone();
         let mut planned = Vec::new();
         let mut warnings = Vec::new();
@@ -3241,7 +3454,8 @@ impl<'a, 'b> ProjectUpgradeExecutor<'a, 'b> {
                 &mut errors,
             )
             .await;
-        for (dep, releases, fix, advised) in evaluated {
+        let mut graph_held = Vec::new();
+        for (index, (dep, releases, fix, advised)) in evaluated.iter().enumerate() {
             // Only a too-fresh pin needs fixing; a compliant (or exempt / unknown-age) dep is left
             // alone, so `fix` only ever touches what `check` would reject.
             if fix.current.status != Status::CurrentInCooldown {
@@ -3252,18 +3466,18 @@ impl<'a, 'b> ProjectUpgradeExecutor<'a, 'b> {
             // too-fresh versions holding each other in place is planned as a whole instead of
             // being reported graph-held member by member. The advisory context rides along, so a
             // discounted re-judge keeps any advisory-shortened window the first pass applied.
-            let effective = effective_hold(&dep, &releases, &violations);
+            let effective = effective_hold(dep, releases, &violations);
             let fix = if effective.discounted {
                 evaluate_fix_advised(
                     &effective.dep,
-                    &releases,
+                    releases,
                     advisory_ctx.as_ref(),
                     &self.ctx.pctx.policy.layers,
-                    &dep_resolve_ctx(&rctx, &dep),
+                    &dep_resolve_ctx(&rctx, dep),
                     self.ws.now(),
                 )
             } else {
-                fix
+                fix.clone()
             };
             let baselined = self.ws.baseline.is_acknowledged(
                 self.ctx.pctx.tool.as_str(),
@@ -3273,42 +3487,244 @@ impl<'a, 'b> ProjectUpgradeExecutor<'a, 'b> {
                 dep.package.registry.as_deref(),
                 self.ws.now(),
             );
-            let target = match fix_step(&dep, &releases, &fix, &effective, authority, baselined) {
+            let target = match fix_step(dep, &fix, authority, baselined) {
                 FixStep::Hold(warning) => {
                     warnings.push(warning);
                     continue;
                 }
+                FixStep::GraphHeld(excluded) => {
+                    graph_held.push(GraphHeldPin {
+                        index,
+                        excluded,
+                        effective,
+                        baselined,
+                    });
+                    continue;
+                }
                 FixStep::Downgrade(target) => target,
             };
-            let kind = releases
-                .iter()
-                .find(|release| release.version == target)
-                .and_then(|release| release.kind_from_current)
-                .unwrap_or(UpdateKind::Minor);
-            let change = fix_change(&releases, &dep, target, kind);
-            // A fix target is judged against the window the pin itself failed.
-            self.cutoff_by_change.insert(
-                ChangeKey::of(&change),
-                admitting_cutoff(&fix.current.window, self.ws.now()),
-            );
-            if let Some(note) = reintroduction_step(
-                &dep,
-                &releases,
-                &change.to,
-                advisory_ctx.as_ref(),
-                self.ctx.opts.dry_run,
-            ) {
-                notes.push((ChangeKey::of(&change), note));
-            }
+            let (change, note) =
+                self.fix_target_change(dep, releases, &fix, advisory_ctx.as_ref(), target);
+            notes.extend(note);
             planned.push(change);
         }
         sort_planned_changes(&mut planned);
+        let held = if graph_held.is_empty() {
+            HeldPins::default()
+        } else {
+            HeldPins {
+                graph: evaluated
+                    .into_iter()
+                    .map(|(dep, releases, fix, _)| (dep, releases, fix))
+                    .collect(),
+                pins: graph_held,
+            }
+        };
         FixPlan {
             changes: planned,
             warnings,
             notes,
+            held,
             errors,
         }
+    }
+
+    fn fix_authority(&self, transitive: TransitiveGate, downgrade_pinned: bool) -> FixAuthority {
+        FixAuthority {
+            transitive,
+            downgrade_pinned,
+            repins_exact_pins: self.ctx.writer.repins_exact_pins(),
+        }
+    }
+
+    /// The downgrade of `dep` to `target`, recording the window it is judged against, and the
+    /// advisory it re-enters, if any, as the change's note.
+    fn fix_target_change(
+        &mut self,
+        dep: &Dependency,
+        releases: &[Release],
+        fix: &FixVerdict,
+        advisory_ctx: Option<&cooldown_core::AdvisoryContext<'_>>,
+        target: Version,
+    ) -> (Change, Option<(ChangeKey, String)>) {
+        let kind = releases
+            .iter()
+            .find(|release| release.version == target)
+            .and_then(|release| release.kind_from_current)
+            .unwrap_or(UpdateKind::Minor);
+        let change = fix_change(releases, dep, target, kind);
+        // A fix target is judged against the window the pin itself failed.
+        self.cutoff_by_change.insert(
+            ChangeKey::of(&change),
+            admitting_cutoff(&fix.current.window, self.ws.now()),
+        );
+        let note = reintroduction_step(
+            dep,
+            releases,
+            &change.to,
+            advisory_ctx,
+            self.ctx.opts.dry_run,
+        )
+        .map(|note| (ChangeKey::of(&change), note));
+        (change, note)
+    }
+
+    /// Plans the rooms for a stalled round's graph-held pins: older requirer versions that admit
+    /// an older version of each pin (see [`room`]), or the warning saying why there is none.
+    async fn plan_rooms(
+        &mut self,
+        held: HeldPins,
+        authority: FixAuthority,
+        limits: RoomLimits<'_>,
+    ) -> RoundRooms {
+        let mut round = RoundRooms::default();
+        if held.pins.is_empty() {
+            return round;
+        }
+        let rctx = Workspace::resolve_ctx(self.ctx.pctx, self.ctx.opts);
+        let (graph, positions) = self.room_graph(&held.graph, authority, limits, &rctx);
+        let admission = WorkspaceAdmission {
+            ws: self.ws,
+            reader: self.ctx.reader,
+        };
+        for pin in &held.pins {
+            let Some((dep, releases, _)) = held.graph.get(pin.index) else {
+                continue;
+            };
+            let warning = |obstacle: Option<&str>| pin.warning(dep, releases, obstacle);
+            let violation = BaselineViolation {
+                package: dep.package.clone(),
+                version: dep.current.clone(),
+            };
+            if limits
+                .rooms_for
+                .is_some_and(|rooms_for| !rooms_for.contains(&violation))
+            {
+                round.warnings.push(warning(None));
+                continue;
+            }
+            let key: room::NodeKey = (dep.package.name.clone(), dep.current.clone());
+            let proposals = match room::propose(&key, &graph, &admission, MAX_ROOM_TRIALS).await {
+                Ok(room::Proposals::Rooms(proposals)) => proposals,
+                Ok(room::Proposals::Blocked(blocked)) => {
+                    round
+                        .warnings
+                        .push(warning(Some(&blocked_obstacle(&blocked))));
+                    continue;
+                }
+                Ok(room::Proposals::Unknown) => {
+                    round.warnings.push(warning(None));
+                    continue;
+                }
+                Err(error) => {
+                    round
+                        .errors
+                        .push(self.project_diag(&error, Some(&dep.package.name)));
+                    round.warnings.push(warning(None));
+                    continue;
+                }
+            };
+            let planned = self.room_proposals(proposals, &held.graph, &positions);
+            let moves = planned
+                .first()
+                .map(|proposal| {
+                    proposal
+                        .changes
+                        .iter()
+                        .filter(|change| change.package.name != dep.package.name)
+                        .map(|change| format!("{} to {}", change.package.name, change.to))
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                })
+                .unwrap_or_default();
+            round.rooms.push(RoomPlan {
+                held: dep.package.name.clone(),
+                proposals: planned,
+                refused: warning(Some(&format!("the resolver refused moving {moves}"))),
+                untried: warning(None),
+            });
+        }
+        round
+    }
+
+    /// The round's graph as the room search reads it, each package with the versions it may move
+    /// to and whether it may move, beside each package's position among `evaluated`.
+    fn room_graph<'e>(
+        &self,
+        evaluated: &'e [HeldDep],
+        authority: FixAuthority,
+        limits: RoomLimits<'_>,
+        rctx: &ResolveContext<'_>,
+    ) -> (
+        HashMap<room::NodeKey, room::Node<'e>>,
+        HashMap<room::NodeKey, usize>,
+    ) {
+        let now = self.ws.now();
+        let mut positions = HashMap::new();
+        let mut graph = HashMap::new();
+        for (index, (dep, releases, fix)) in evaluated.iter().enumerate() {
+            let cutoff = admitting_cutoff(&fix.current.window, now).unwrap_or(now);
+            let immovable = if dep.pinned && !authority.downgrade_pinned {
+                Some(room::Immovable::Pinned)
+            } else if authority.transitive == TransitiveGate::Allow && !dep.direct {
+                Some(room::Immovable::TransitiveAllowed)
+            } else {
+                None
+            };
+            let mut candidates = downgrade_candidates(
+                dep,
+                releases,
+                cutoff,
+                &self.ctx.pctx.policy.layers,
+                &dep_resolve_ctx(rctx, dep),
+            );
+            floor_at_trial_start(dep, releases, limits.trial, &mut candidates);
+            let key: room::NodeKey = (dep.package.name.clone(), dep.current.clone());
+            positions.insert(key.clone(), index);
+            graph.insert(
+                key,
+                room::Node {
+                    dep,
+                    releases,
+                    candidates,
+                    immovable,
+                },
+            );
+        }
+        (graph, positions)
+    }
+
+    /// The batches of `proposals`, each the downgrade of every package its room moves.
+    fn room_proposals(
+        &mut self,
+        proposals: Vec<room::Room>,
+        evaluated: &[HeldDep],
+        positions: &HashMap<room::NodeKey, usize>,
+    ) -> Vec<RoomProposal> {
+        let advisories = self.advisories.clone();
+        let mut planned = Vec::new();
+        for proposal in proposals {
+            let mut changes = Vec::new();
+            let mut notes = Vec::new();
+            for (node, target) in proposal {
+                let Some((dep, releases, fix)) =
+                    positions.get(&node).and_then(|index| evaluated.get(*index))
+                else {
+                    continue;
+                };
+                let advised = advisories
+                    .as_deref()
+                    .and_then(|project| project.classify(self.ctx.reader, dep, releases));
+                let advisory_ctx = advised.as_ref().map(ClassifiedAdvisories::context);
+                let (change, note) =
+                    self.fix_target_change(dep, releases, fix, advisory_ctx.as_ref(), target);
+                notes.extend(note);
+                changes.push(change);
+            }
+            sort_planned_changes(&mut changes);
+            planned.push(RoomProposal { changes, notes });
+        }
+        planned
     }
 
     /// Apply `fix` downgrades round by round until the graph stops changing: each round re-discovers
@@ -3323,43 +3739,73 @@ impl<'a, 'b> ProjectUpgradeExecutor<'a, 'b> {
         state: &mut TrialState,
     ) -> MutationFlow {
         let budget = self.ctx.opts.fix_round_budget.unwrap_or(MAX_FIX_ROUNDS);
+        let limits = RoomLimits {
+            rooms_for: None,
+            trial: &[],
+        };
         for _ in 0..budget {
             let FixPlan {
                 changes,
-                warnings,
+                mut warnings,
                 notes,
+                held,
                 errors,
             } = self
                 .plan_fix_changes(&deps, transitive, downgrade_pinned)
                 .await;
             self.acc.errors.extend(errors);
-            if changes.is_empty() {
-                self.emit_fix_warnings(warnings);
-                return ControlFlow::Continue(());
-            }
-            self.ctx
-                .progress
-                .candidates(&changes, "checking cooldown fixes");
-            let decided = changes.clone();
-            let outcome = self
-                .apply_batch_with_rollback(
-                    changes,
-                    &[],
-                    state,
-                    None,
-                    notes.into_iter().collect(),
-                    TargetSearch::Exhaustive,
-                )
-                .await;
-            self.ctx.progress.candidates_decided(&decided);
-            let applied = outcome.applied_count();
-            Self::advance_trial_state(&outcome, state);
-            if let ControlFlow::Break(conflict) = self.merge_batch_outcome(outcome) {
-                return ControlFlow::Break(conflict);
+            let mut applied = 0;
+            let mut failed = false;
+            if !changes.is_empty() {
+                self.ctx
+                    .progress
+                    .candidates(&changes, "checking cooldown fixes");
+                let decided = changes.clone();
+                let outcome = self
+                    .apply_batch_with_rollback(
+                        changes,
+                        &[],
+                        state,
+                        None,
+                        BatchProvenance {
+                            notes: notes.into_iter().collect(),
+                            made_room_for: None,
+                        },
+                        TargetSearch::Exhaustive,
+                    )
+                    .await;
+                self.ctx.progress.candidates_decided(&decided);
+                applied = outcome.applied_count();
+                failed = outcome.errored_count() > 0;
+                Self::advance_trial_state(&outcome, state);
+                if let ControlFlow::Break(conflict) = self.merge_batch_outcome(outcome) {
+                    return ControlFlow::Break(conflict);
+                }
             }
             if applied == 0 {
-                self.emit_fix_warnings(warnings);
-                return ControlFlow::Continue(());
+                // Rooms are searched only once a round's own changes landed nothing and failed
+                // nothing: a later round may free a held pin, and a failed one says the project
+                // is in no state for another trial.
+                if failed {
+                    warnings.extend(held.unsearched());
+                    self.emit_fix_warnings(warnings);
+                    return ControlFlow::Continue(());
+                }
+                let authority = self.fix_authority(transitive, downgrade_pinned);
+                let round = Box::pin(self.plan_rooms(held, authority, limits)).await;
+                self.acc.errors.extend(round.errors);
+                warnings.extend(round.warnings);
+                let (outcomes, landed) =
+                    Box::pin(self.make_room(round.rooms, &[], state, None, &mut warnings)).await;
+                for outcome in outcomes {
+                    if let ControlFlow::Break(conflict) = self.merge_batch_outcome(outcome) {
+                        return ControlFlow::Break(conflict);
+                    }
+                }
+                if !landed {
+                    self.emit_fix_warnings(warnings);
+                    return ControlFlow::Continue(());
+                }
             }
             let Some(next) = self.scoped_deps(GraphRead::Replan).await else {
                 return ControlFlow::Continue(());
@@ -3379,17 +3825,22 @@ impl<'a, 'b> ProjectUpgradeExecutor<'a, 'b> {
             // This pass deliberately applies nothing, and a note may only publish once its
             // change's landing is verified — see `FixPlan::notes`.
             notes: _,
+            held,
             errors,
         } = self
             .plan_fix_changes(&deps, transitive, downgrade_pinned)
             .await;
         self.acc.errors.extend(errors);
-        for change in &changes {
+        // A graph-held pin may still have a room this pass does not search.
+        let pins = changes
+            .iter()
+            .map(|change| (&change.package.name, &change.from))
+            .chain(held.names());
+        for (name, from) in pins {
             warnings.push(FixWarning {
-                package: change.package.name.clone(),
+                package: name.clone(),
                 message: format!(
-                    "{}@{} is still younger than its cooldown after {budget} fix rounds; rerun fix",
-                    change.package.name, change.from
+                    "{name}@{from} is still younger than its cooldown after {budget} fix rounds; rerun fix"
                 ),
             });
         }
@@ -3416,6 +3867,7 @@ impl<'a, 'b> ProjectUpgradeExecutor<'a, 'b> {
         state: &mut TrialState,
         rollback: &mut TrialRollback,
         withheld: &[Change],
+        known: &HashSet<BaselineViolation>,
     ) -> Vec<BatchOutcome> {
         let mut outcomes = Vec::new();
         if !state.reconcile_needed {
@@ -3438,8 +3890,9 @@ impl<'a, 'b> ProjectUpgradeExecutor<'a, 'b> {
             };
             let FixPlan {
                 changes,
-                warnings,
+                mut warnings,
                 notes,
+                held,
                 errors,
             } = self
                 .plan_fix_changes(&deps, TransitiveGate::Enforce, false)
@@ -3451,29 +3904,126 @@ impl<'a, 'b> ProjectUpgradeExecutor<'a, 'b> {
                 outcomes.push(outcome);
                 return outcomes;
             }
-            if changes.is_empty() {
-                outcomes.push(self.fix_warnings_outcome(warnings));
-                return outcomes;
+            let mut applied = 0;
+            if !changes.is_empty() {
+                let outcome = self
+                    .apply_batch_with_rollback(
+                        changes,
+                        withheld,
+                        state,
+                        Some(&mut *rollback),
+                        BatchProvenance {
+                            notes: notes.into_iter().collect(),
+                            made_room_for: None,
+                        },
+                        TargetSearch::Exhaustive,
+                    )
+                    .await;
+                applied = outcome.applied_count();
+                let failed = outcome.errored_count() > 0 || outcome.has_restore_conflict();
+                Self::advance_trial_state(&outcome, state);
+                outcomes.push(outcome);
+                if failed && applied == 0 {
+                    warnings.extend(held.unsearched());
+                    outcomes.push(self.fix_warnings_outcome(warnings));
+                    return outcomes;
+                }
             }
-            let outcome = self
-                .apply_batch_with_rollback(
-                    changes,
+            if applied == 0 {
+                // The trial answers only for the violations it introduced.
+                let introduced: HashSet<BaselineViolation> = state
+                    .baseline_violations
+                    .difference(known)
+                    .cloned()
+                    .collect();
+                let limits = RoomLimits {
+                    rooms_for: Some(&introduced),
+                    trial: withheld,
+                };
+                let authority = self.fix_authority(TransitiveGate::Enforce, false);
+                let round = Box::pin(self.plan_rooms(held, authority, limits)).await;
+                warnings.extend(round.warnings);
+                if !round.errors.is_empty() {
+                    let mut outcome = self.fix_warnings_outcome(warnings);
+                    outcome.errors = round.errors;
+                    outcomes.push(outcome);
+                    return outcomes;
+                }
+                let (room_outcomes, landed) = Box::pin(self.make_room(
+                    round.rooms,
                     withheld,
                     state,
-                    Some(rollback),
-                    notes.into_iter().collect(),
-                    TargetSearch::Exhaustive,
-                )
+                    Some(&mut *rollback),
+                    &mut warnings,
+                ))
                 .await;
-            let applied = outcome.applied_count();
-            Self::advance_trial_state(&outcome, state);
-            outcomes.push(outcome);
-            if applied == 0 {
-                outcomes.push(self.fix_warnings_outcome(warnings));
-                return outcomes;
+                outcomes.extend(room_outcomes);
+                if !landed {
+                    outcomes.push(self.fix_warnings_outcome(warnings));
+                    return outcomes;
+                }
             }
         }
         outcomes
+    }
+
+    /// Tries each room in turn, every proposal as a batch that lands whole, until one lands.
+    ///
+    /// Returns the attempts' outcomes and whether one landed. An attempt that does not land keeps
+    /// only its errors ([`BatchReport::discard_verdicts`]). A room none of whose proposals lands
+    /// adds its warning to `warnings`; an attempt that errs or cannot restore ends the search,
+    /// since a later one would meet the same state, and every room left warns of its pin.
+    async fn make_room(
+        &mut self,
+        rooms: Vec<RoomPlan>,
+        withheld: &[Change],
+        state: &mut TrialState,
+        mut rollback: Option<&mut TrialRollback>,
+        warnings: &mut Vec<FixWarning>,
+    ) -> (Vec<BatchOutcome>, bool) {
+        let mut outcomes = Vec::new();
+        let mut rooms = rooms.into_iter();
+        while let Some(room) = rooms.next() {
+            for proposal in room.proposals {
+                self.ctx
+                    .progress
+                    .candidates(&proposal.changes, format!("making room for {}", room.held));
+                let decided = proposal.changes.clone();
+                let mut outcome = self
+                    .apply_batch_with_rollback(
+                        proposal.changes,
+                        withheld,
+                        state,
+                        rollback.as_deref_mut(),
+                        BatchProvenance {
+                            notes: proposal.notes.into_iter().collect(),
+                            made_room_for: Some(room.held.clone()),
+                        },
+                        TargetSearch::Exhaustive,
+                    )
+                    .await;
+                self.ctx.progress.candidates_decided(&decided);
+                Self::advance_trial_state(&outcome, state);
+                let landed = outcome.applied_count() > 0;
+                let failed = outcome.errored_count() > 0 || outcome.has_restore_conflict();
+                if !landed {
+                    // A room that did not land whole is told by its held warning: what the
+                    // attempt decided about its parts describes a lock the run did not keep.
+                    outcome.discard_verdicts();
+                }
+                outcomes.push(outcome);
+                if landed {
+                    return (outcomes, true);
+                }
+                if failed {
+                    warnings.push(room.untried);
+                    warnings.extend(rooms.map(|room| room.untried));
+                    return (outcomes, false);
+                }
+            }
+            warnings.push(room.refused);
+        }
+        (outcomes, false)
     }
 
     fn emit_fix_warnings(&mut self, warnings: Vec<FixWarning>) {
@@ -3513,7 +4063,7 @@ impl<'a, 'b> ProjectUpgradeExecutor<'a, 'b> {
             &[],
             state,
             None,
-            HashMap::new(),
+            BatchProvenance::default(),
             TargetSearch::Exhaustive,
         )
         .await
@@ -3521,10 +4071,8 @@ impl<'a, 'b> ProjectUpgradeExecutor<'a, 'b> {
 
     /// `withheld` are planned candidates the batch leaves out, which the writer only observes
     /// ([`PreparedMutation::withheld`](cooldown_core::PreparedMutation::withheld)).
-    /// `notes` carries the advisory-rollback steps parked for this batch's changes, keyed by
-    /// the change each one describes; a note whose change never verifiably lands is dropped
-    /// with the batch, so a rejected apply or a restored batch cannot publish a claim about a
-    /// mutation that never happened.
+    /// `provenance` carries what the batch's committed rows say beyond the changes; a room batch
+    /// lands whole or not at all ([`BatchProvenance::made_room_for`]).
     #[tracing::instrument(skip_all, fields(project = %self.ctx.pctx.rel_path, tool = %self.ctx.pctx.tool))]
     async fn apply_batch_with_rollback(
         &mut self,
@@ -3532,7 +4080,7 @@ impl<'a, 'b> ProjectUpgradeExecutor<'a, 'b> {
         withheld: &[Change],
         state: &TrialState,
         mut rollback: Option<&mut TrialRollback>,
-        notes: HashMap<ChangeKey, String>,
+        provenance: BatchProvenance,
         search: TargetSearch,
     ) -> BatchOutcome {
         let mut outcome = BatchOutcome::default();
@@ -3586,8 +4134,12 @@ impl<'a, 'b> ProjectUpgradeExecutor<'a, 'b> {
             self.add_change_errors(&mut outcome, &error, &changes);
             return outcome;
         }
+        let whole = provenance.made_room_for.is_some();
         if report.applied.is_empty() {
-            self.add_batch_skips(&mut outcome, report.skipped);
+            // A refused room is told by its held warning, not by skip rows for its parts.
+            if !whole {
+                self.add_batch_skips(&mut outcome, report.skipped);
+            }
             self.restore_journal_into_outcome(journal, &expected, &mut outcome);
             return outcome;
         }
@@ -3600,10 +4152,11 @@ impl<'a, 'b> ProjectUpgradeExecutor<'a, 'b> {
             }
         };
 
-        let report = self.classify_batch_report(report, &changes, &mut outcome);
+        let report = self.classify_batch_report(report, &changes, whole, &mut outcome);
         if !report.planned_applied {
-            // No requested target landed: roll any incidental resolver movement back to the captured
-            // state instead of committing a collateral-only mutation.
+            // No requested target landed, or a room did not land whole: roll any resolver movement
+            // back to the captured state instead of committing a collateral-only or partial
+            // mutation.
             self.restore_journal_into_outcome(journal, &expected, &mut outcome);
             return outcome;
         }
@@ -3641,7 +4194,7 @@ impl<'a, 'b> ProjectUpgradeExecutor<'a, 'b> {
             .await;
         self.retain_lock(&expected);
         committed.verified = self.verify_batch(&settlement, &expected).map(Box::new);
-        self.commit_batch_report(&mut outcome, &changes, report, committed, notes);
+        self.commit_batch_report(&mut outcome, &changes, report, committed, provenance);
         if let Some(rollback) = rollback
             && let Err(error) = rollback.accept(expected)
         {
@@ -3861,21 +4414,32 @@ impl<'a, 'b> ProjectUpgradeExecutor<'a, 'b> {
         }
     }
 
+    /// `whole` asks every planned change to land, as a room batch does; then a partial landing
+    /// counts as none and adds no skip rows.
     fn classify_batch_report(
         &self,
         report: ApplyReport,
         changes: &[Change],
+        whole: bool,
         outcome: &mut BatchOutcome,
     ) -> VerifiedBatchReport {
         let applied: HashSet<ChangeKey> = report.applied.iter().map(ChangeKey::of).collect();
-        let planned_applied = planned_changes_landed(changes, &applied);
+        let planned_applied = if whole {
+            changes
+                .iter()
+                .all(|change| applied.contains(&ChangeKey::of(change)))
+        } else {
+            planned_changes_landed(changes, &applied)
+        };
         // Net version changes the resolve forced beyond the plan's own claimed rows (a transitive
         // pushed backward for consistency, matured down by a downgrade, or a held candidate's real
         // float off its baseline). These are part of the committed lock and must be surfaced, never
         // silent — the whole point of the full-lock-diff report. They are recorded as applied rows
         // once the batch commits below.
         let collateral = collateral_rows(&report.applied, changes);
-        self.add_batch_skips(outcome, report.skipped);
+        if planned_applied || !whole {
+            self.add_batch_skips(outcome, report.skipped);
+        }
         VerifiedBatchReport {
             applied,
             collateral,
@@ -4042,6 +4606,7 @@ impl<'a, 'b> ProjectUpgradeExecutor<'a, 'b> {
                 .map(|change| self.change_applied_item(change))
                 .collect(),
             abandoned_fixes: Vec::new(),
+            rooms: Vec::new(),
         })
     }
 
@@ -4051,8 +4616,13 @@ impl<'a, 'b> ProjectUpgradeExecutor<'a, 'b> {
         changes: &[Change],
         report: VerifiedBatchReport,
         mut committed: CommittedBatch,
-        mut notes: HashMap<ChangeKey, String>,
+        provenance: BatchProvenance,
     ) {
+        let BatchProvenance {
+            mut notes,
+            made_room_for,
+        } = provenance;
+        let mut rooms = Vec::new();
         let VerifiedBatchReport {
             applied,
             collateral,
@@ -4087,7 +4657,15 @@ impl<'a, 'b> ProjectUpgradeExecutor<'a, 'b> {
                 // evidence is consulted for exactly the changes the notes do not already cover.
                 let step = notes.remove(&key).or_else(|| self.fix_loss_step(change));
                 abandoned_fixes.extend(step.map(|step| abandoned_fix(change, step)));
-                outcome.items.push(self.change_applied_item(change));
+                let mut item = self.change_applied_item(change);
+                if let Some(held) = &made_room_for {
+                    // A room lands whole, so each requirer it moved made room for the held
+                    // package, and each of its moves is one the lock report may pair.
+                    item.made_room_for =
+                        Some(held.clone()).filter(|held| *held != change.package.name);
+                    rooms.push(item.clone());
+                }
+                outcome.items.push(item);
             }
         }
         for change in &collateral {
@@ -4114,6 +4692,13 @@ impl<'a, 'b> ProjectUpgradeExecutor<'a, 'b> {
             outcome.items.push(item);
         }
         outcome.edge_rebinds.extend(edge_rebinds);
+        if !rooms.is_empty() {
+            committed
+                .verified
+                .get_or_insert_default()
+                .rooms
+                .extend(rooms);
+        }
         if !abandoned_fixes.is_empty() {
             committed
                 .verified

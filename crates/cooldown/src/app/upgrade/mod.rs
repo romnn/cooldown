@@ -1186,6 +1186,7 @@ mod tests {
                 detail: None,
             }),
             security: None,
+            made_room_for: None,
         }
     }
 
@@ -1387,6 +1388,7 @@ mod relabel_tests {
             error: None,
             edge: None,
             security: None,
+            made_room_for: None,
         });
 
         relabel_copy_paths(

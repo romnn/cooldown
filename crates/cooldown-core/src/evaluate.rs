@@ -1341,6 +1341,35 @@ fn evaluate_fix_inner(
     }
 }
 
+/// The older versions `fix` may move `dep` to, newest first, whatever the resolved graph
+/// requires: published by `cutoff`, unyanked, and eligible by quality, major, `max-major` and a
+/// declared bound, as [`evaluate_fix`] judges a target.
+///
+/// `cutoff` is the newest publish instant the pin's own window admits; the caller supplies the
+/// one its verdict used, advisory shortening included. Empty when `releases` lacks the locked
+/// version.
+#[must_use]
+pub fn downgrade_candidates(
+    dep: &Dependency,
+    releases: &[Release],
+    cutoff: Timestamp,
+    layers: &[PolicyLayer],
+    ctx: &ResolveContext<'_>,
+) -> Vec<Version> {
+    let Some(current) = releases.iter().find(|r| r.version == dep.current) else {
+        return Vec::new();
+    };
+    let max_major = active_max_major(current, dep, layers, ctx, true);
+    let mut candidates: Vec<&Release> = releases
+        .iter()
+        .filter(|r| r.order < current.order && !r.yanked)
+        .filter(|r| matches!(r.published_at, Some(published) if published <= cutoff))
+        .filter(|r| downgrade_eligible(r, dep, current, max_major.as_ref(), ctx))
+        .collect();
+    candidates.sort_by(|a, b| b.order.cmp(&a.order));
+    candidates.into_iter().map(|r| r.version.clone()).collect()
+}
+
 /// Whether policy lets `fix` move `dep` from its `current` release to the older `r`: a quality
 /// it accepts, on its major (unless majors are allowed), within `max-major`, and inside a declared
 /// upper bound.

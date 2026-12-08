@@ -6,11 +6,11 @@ use super::planning::{
 use super::{
     AttestedHolds, BatchOutcome, CommittedBatch, FixAuthority, FixStep, PlanMode, TrialRollback,
     admitted_crossings, candidate_scope, collateral_rows, combine_lock_status, compact_duration,
-    conflict_skip_message, conservative_hold, fix_step, followed_manifest_warning,
-    indeterminate_trial, insert_graph_violation, is_downgrade, landed_as_collateral,
-    landed_upgrade_changes, newly_introduced_violations, package_label, planned_changes_landed,
-    preserve_rollback_entries, sort_planned_changes, unauthorized_crossings,
-    verify_applied_targets, violation_identity,
+    conflict_skip_message, conservative_hold, fix_step, floor_at_trial_start,
+    followed_manifest_warning, graph_hold_warning, indeterminate_trial, insert_graph_violation,
+    is_downgrade, landed_as_collateral, landed_upgrade_changes, newly_introduced_violations,
+    package_label, planned_changes_landed, preserve_rollback_entries, sort_planned_changes,
+    unauthorized_crossings, verify_applied_targets, violation_identity,
 };
 use crate::app::change_key::ChangeKey;
 use crate::app::{TransitiveGate, UpgradeItem};
@@ -25,6 +25,7 @@ use std::collections::HashSet;
 
 mod cargo_trials;
 mod node_trials;
+mod room;
 
 /// A residual hold names its offender's age and window in the largest whole unit, so a window
 /// under a day still reads as more than zero.
@@ -1184,6 +1185,7 @@ fn applied_item(name: &str, from: &str, to: &str, downgrade: bool) -> UpgradeIte
         error: None,
         edge: None,
         security: None,
+        made_room_for: None,
     }
 }
 
@@ -1695,8 +1697,11 @@ fn hold_message(pin: &Dependency, releases: &[Release], baselined: bool) -> Stri
         downgrade_pinned: false,
         repins_exact_pins: false,
     };
-    match fix_step(pin, releases, &fix, &effective, authority, baselined) {
+    match fix_step(pin, &fix, authority, baselined) {
         FixStep::Hold(warning) => warning.message,
+        FixStep::GraphHeld(excluded) => {
+            graph_hold_warning(pin, releases, &effective, &excluded, None, baselined).message
+        }
         FixStep::Downgrade(target) => panic!("expected a hold, planned {target}"),
     }
 }
@@ -1734,4 +1739,37 @@ fn a_held_pin_whose_matured_releases_are_yanked_says_so() {
         "pin-project-lite@0.2.19 is younger than its cooldown and every eligible older version \
          that has matured is yanked; wait"
     );
+}
+
+/// In `upgrade`'s reconcile a copy the trial changed never moves below where the trial found it:
+/// two changes onto one compatibility line floor it at the higher start, whichever landed, and a
+/// change on another line does not count.
+#[test]
+fn a_trial_copy_is_floored_at_the_highest_start_on_its_line() {
+    let on_line = |version: &str, order: u8| Release {
+        major: MajorKey(version[..1].to_string()),
+        ..rel(version, order)
+    };
+    let releases: Vec<Release> = [
+        ("1.4.0", 1),
+        ("2.4.0", 2),
+        ("2.5.0", 3),
+        ("2.8.0", 4),
+        ("2.9.0", 5),
+        ("3.0.0", 6),
+        ("3.1.0", 7),
+    ]
+    .into_iter()
+    .map(|(version, order)| on_line(version, order))
+    .collect();
+    let trial = [
+        change("t", "1.4.0", "2.8.0"),
+        change("t", "2.5.0", "2.9.0"),
+        change("t", "3.0.0", "3.1.0"),
+    ];
+    let mut candidates: Vec<Version> = ["2.8.0", "2.5.0", "2.4.0"].map(Version::new).to_vec();
+
+    floor_at_trial_start(&dep("t", "2.9.0"), &releases, &trial, &mut candidates);
+
+    assert_eq!(candidates, ["2.8.0", "2.5.0"].map(Version::new));
 }

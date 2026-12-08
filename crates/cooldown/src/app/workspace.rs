@@ -1495,6 +1495,27 @@ impl Workspace {
         results
     }
 
+    /// The releases of `requirer` whose requirements admit `dependency` at `version`, as the
+    /// tool's fetcher reads them, or `None` when the tool cannot tell.
+    ///
+    /// # Errors
+    ///
+    /// Returns the fetcher's error.
+    pub(crate) async fn releases_admitting(
+        &self,
+        adapter: &dyn ToolRead,
+        requirer: &cooldown_core::PackageId,
+        dependency: &cooldown_core::PackageId,
+        version: &cooldown_core::Version,
+    ) -> cooldown_core::Result<Option<Vec<cooldown_core::Version>>> {
+        let Some(fetcher) = self.adapters.release_fetcher(adapter.id()) else {
+            return Ok(None);
+        };
+        fetcher
+            .releases_admitting(requirer, dependency, version)
+            .await
+    }
+
     /// Fetch the candidate releases for each dep through the run's release cache, concurrently. See
     /// [`fetch_locked_releases`](Self::fetch_locked_releases) for why this is the only fetch path
     /// and what the batch shares.

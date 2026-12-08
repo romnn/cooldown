@@ -390,7 +390,8 @@ pub fn json_schema() -> Value {
                 "skipped": { "$ref": "#/$defs/skippedInfo" },
                 "error": { "$ref": "#/$defs/diagnostic" },
                 "edge": { "$ref": "#/$defs/upgradeEdgeInfo" },
-                "security": { "$ref": "#/$defs/securityInfo" }
+                "security": { "$ref": "#/$defs/securityInfo" },
+                "madeRoomFor": { "type": "string" }
             },
             "additionalProperties": false
         },
@@ -1341,6 +1342,7 @@ mod tests {
             error: Some(diagnostic()),
             edge: None,
             security: Some(security_info()),
+            made_room_for: Some("serde_derive".to_string()),
         }
     }
 
@@ -1361,6 +1363,7 @@ mod tests {
             error: None,
             edge: Some(upgrade_edge_info()),
             security: None,
+            made_room_for: None,
         }
     }
 

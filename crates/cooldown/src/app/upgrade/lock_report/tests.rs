@@ -695,6 +695,7 @@ fn held(from: &str, to: &str) -> UpgradeItem {
         error: None,
         edge: None,
         security: None,
+        made_room_for: None,
     }
 }
 
@@ -715,6 +716,17 @@ fn compared(
     items: &[UpgradeItem],
     security: &SecurityFacts,
 ) -> LockRows {
+    stepped(comparison, items, security, &[])
+}
+
+/// The rows of `comparison` beside the project's rows `items`, its room batches having verified
+/// the moves `steps`.
+fn stepped(
+    comparison: &LockComparison,
+    items: &[UpgradeItem],
+    security: &SecurityFacts,
+    steps: &[UpgradeItem],
+) -> LockRows {
     lock_rows(
         comparison,
         &RowEvidence {
@@ -722,6 +734,8 @@ fn compared(
             project: ".",
             items,
             security: Some(security),
+            made_room: &std::collections::HashMap::new(),
+            rooms: steps,
         },
     )
 }
@@ -911,4 +925,64 @@ fn releases_no_reported_move_ends_at_are_rows_of_their_own() {
             UpgradeRow::Added(entry("twin", "1.0.0", shared)),
         ]
     );
+}
+
+/// A room's move whose exact ends the comparison could not pair, because its only dependent moved
+/// too, is that move: one row, the room's, and neither end a row of its own (#301).
+#[test]
+fn a_step_pairs_the_ends_the_comparison_could_not() {
+    let comparison = LockComparison {
+        departed: vec![release("foo", "0.2.19", Some("crates.io"), &[])],
+        arrived: vec![release("foo", "0.2.6", Some("crates.io"), &[])],
+        ..LockComparison::default()
+    };
+    let step = UpgradeItem {
+        downgrade: true,
+        ..applied_move("0.2.19", "0.2.6")
+    };
+
+    let LockRows { moves, releases } = stepped(
+        &comparison,
+        &[],
+        &SecurityFacts::default(),
+        std::slice::from_ref(&step),
+    );
+
+    assert_eq!(moves, [step]);
+    assert_eq!(releases, []);
+}
+
+/// A room move pairs nothing when an end is missing, another copy of the package also departed, or the
+/// run held the change: those ends stay release rows.
+#[test]
+fn a_step_pairs_only_its_exact_unambiguous_ends() {
+    let unpaired = |departed: Vec<LockRelease>, items: &[UpgradeItem]| {
+        let comparison = LockComparison {
+            departed,
+            arrived: vec![release("foo", "0.2.6", Some("crates.io"), &[])],
+            ..LockComparison::default()
+        };
+        let rows = stepped(
+            &comparison,
+            items,
+            &SecurityFacts::default(),
+            &[applied_move("0.2.19", "0.2.6")],
+        );
+        rows.moves.is_empty()
+    };
+    let foo = |version: &str| release("foo", version, Some("crates.io"), &[]);
+
+    assert!(unpaired(Vec::new(), &[]));
+    assert!(unpaired(vec![foo("0.2.18")], &[]));
+    assert!(unpaired(vec![foo("0.2.19"), foo("0.1.0")], &[]));
+    assert!(unpaired(vec![foo("0.2.19")], &[held("0.2.19", "0.2.6")]));
+}
+
+/// The applied row of a pass's move of `foo` from `from` to `to`.
+fn applied_move(from: &str, to: &str) -> UpgradeItem {
+    UpgradeItem {
+        applied: true,
+        skipped: None,
+        ..held(from, to)
+    }
 }

@@ -301,6 +301,7 @@ mod tests {
             error: None,
             edge: None,
             security: None,
+            made_room_for: None,
         }
     }
 
