@@ -224,8 +224,10 @@ struct RoomPlan {
     held: String,
     /// The rooms in the order to try them, each one batch.
     proposals: Vec<RoomProposal>,
-    /// The warning the pin is held with when no proposal lands.
+    /// The warning the pin is held with when the resolver refuses every proposal.
     refused: FixWarning,
+    /// The warning the pin is held with when its proposals are not all tried.
+    untried: FixWarning,
 }
 
 struct RoomProposal {
@@ -3606,6 +3608,7 @@ impl<'a, 'b> ProjectUpgradeExecutor<'a, 'b> {
                 held: dep.package.name.clone(),
                 proposals: planned,
                 refused: warning(Some(&format!("the resolver refused moving {moves}"))),
+                untried: warning(None),
             });
         }
         round
@@ -3642,17 +3645,19 @@ impl<'a, 'b> ProjectUpgradeExecutor<'a, 'b> {
                 &self.ctx.pctx.policy.layers,
                 &dep_resolve_ctx(rctx, dep),
             );
-            // An upgrade never takes a copy it changes below where the trial found it.
+            // An upgrade never takes a copy it changes below where the trial found it, wherever an
+            // earlier round moved it on its compatibility line.
+            let release =
+                |version: &Version| releases.iter().find(|release| release.version == *version);
+            let line = release(&dep.current).map(|release| &release.major);
             if let Some(change) = limits.trial.iter().find(|change| {
                 change.package == dep.package
-                    && (change.to == dep.current || change.from == dep.current)
+                    && line.is_some()
+                    && [&change.from, &change.to]
+                        .into_iter()
+                        .any(|end| release(end).map(|release| &release.major) == line)
             }) {
-                let order = |version: &Version| {
-                    releases
-                        .iter()
-                        .find(|release| release.version == *version)
-                        .map(|release| &release.order)
-                };
+                let order = |version: &Version| release(version).map(|release| &release.order);
                 let start = order(&change.from);
                 candidates.retain(|candidate| {
                     start.is_some_and(|start| order(candidate).is_some_and(|at| at >= start))
@@ -3948,9 +3953,10 @@ impl<'a, 'b> ProjectUpgradeExecutor<'a, 'b> {
 
     /// Tries each room in turn, every proposal as a batch that lands whole, until one lands.
     ///
-    /// Returns the attempts' outcomes and whether one landed. A room none of whose proposals
-    /// lands adds its warning to `warnings`; an attempt that errs or cannot restore ends the
-    /// search, since a later one would meet the same state.
+    /// Returns the attempts' outcomes and whether one landed. An attempt that does not land keeps
+    /// only its errors ([`BatchReport::discard_verdicts`]). A room none of whose proposals lands
+    /// adds its warning to `warnings`; an attempt that errs or cannot restore ends the search,
+    /// since a later one would meet the same state, and every room left warns of its pin.
     async fn make_room(
         &mut self,
         rooms: Vec<RoomPlan>,
@@ -3960,7 +3966,8 @@ impl<'a, 'b> ProjectUpgradeExecutor<'a, 'b> {
         warnings: &mut Vec<FixWarning>,
     ) -> (Vec<BatchOutcome>, bool) {
         let mut outcomes = Vec::new();
-        for room in rooms {
+        let mut rooms = rooms.into_iter();
+        while let Some(room) = rooms.next() {
             for proposal in room.proposals {
                 self.ctx
                     .progress
@@ -3984,16 +3991,17 @@ impl<'a, 'b> ProjectUpgradeExecutor<'a, 'b> {
                 let landed = outcome.applied_count() > 0;
                 let failed = outcome.errored_count() > 0 || outcome.has_restore_conflict();
                 if !landed {
-                    // A room that did not land whole is told by its held warning: rows or gate
-                    // warnings about its parts describe a lock the run did not keep.
-                    outcome.items.clear();
-                    outcome.warnings.clear();
+                    // A room that did not land whole is told by its held warning: what the
+                    // attempt decided about its parts describes a lock the run did not keep.
+                    outcome.discard_verdicts();
                 }
                 outcomes.push(outcome);
                 if landed {
                     return (outcomes, true);
                 }
                 if failed {
+                    warnings.push(room.untried);
+                    warnings.extend(rooms.map(|room| room.untried));
                     return (outcomes, false);
                 }
             }

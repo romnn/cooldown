@@ -97,20 +97,7 @@ pub(super) async fn propose(
             Walk::Unknown => return Ok(Proposals::Unknown),
             Walk::Room(room) => rooms.push(room),
             Walk::Blocked(blocked) => {
-                // A requirer of the held package that cannot move excludes every older version of
-                // it too; one further up may not hold an older version at all.
-                let stop = match &blocked {
-                    Blocked::OutOfScope(requirer) | Blocked::Immovable(requirer, _) => {
-                        node.dep.hold_edges.iter().any(|edge| {
-                            edge.requirer == requirer.0 && edge.requirer_version == requirer.1
-                        })
-                    }
-                    Blocked::NoRelease(_) => false,
-                };
                 first_blocked.get_or_insert(blocked);
-                if stop {
-                    break;
-                }
             }
         }
     }

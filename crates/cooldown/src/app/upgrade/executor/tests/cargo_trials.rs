@@ -1384,6 +1384,7 @@ async fn upgrade_reconciles_by_moving_the_holding_requirer_down() -> eyre::Resul
             ("parent@1.4.0", "holder", "1.1.0"),
             ("parent@1.4.0", "child", "1.2.0"),
         ],
+        Vec::new(),
     )?;
     let outcome = workspace.upgrade(&RunOpts::default()).await;
     assert_eq!(outcome.exit, Exit::Ok, "{:?}", outcome.errors);
@@ -3283,15 +3284,16 @@ async fn fix_matures_a_version_already_above_its_ceiling() -> eyre::Result<()> {
 /// `child` 1.1.0 is yanked and the matured 1.0.0 sits below the floor, which `holder` 1.0.0 lowers.
 /// The resolver holds each `name@target` in `held`.
 fn held_by_holder(held: &'static [&'static str]) -> eyre::Result<CargoFixture> {
-    holder_fixture(held, ("1.2.0", "1.1.0"), &[])
+    holder_fixture(held, ("1.2.0", "1.1.0"), &[], Vec::new())
 }
 
-/// The [`held_by_holder`] registry, with `child` and `holder` locked at `locked` and the
-/// scripted `floats`.
+/// The [`held_by_holder`] registry, with `child` and `holder` locked at `locked`, the scripted
+/// `floats`, and the trials that fail as `failures` script.
 fn holder_fixture(
     held: &'static [&'static str],
     locked: (&str, &str),
     floats: &'static [(&'static str, &'static str, &'static str)],
+    failures: Vec<(&'static str, Failure)>,
 ) -> eyre::Result<CargoFixture> {
     let yanked = Release {
         yanked: true,
@@ -3313,6 +3315,7 @@ fn holder_fixture(
         false,
         Vec::new(),
         Overrides {
+            trials: failures,
             floats,
             releases,
             ..Overrides::default()
@@ -3375,6 +3378,41 @@ async fn a_room_the_resolver_lands_partly_is_restored_whole() -> eyre::Result<()
           excludes 1.0.0, the newest matured release fix could move to, and the resolver refused \
           moving holder to 1.0.0; baseline it or relax that dependency"
         ]
+    );
+    Ok(())
+}
+
+/// A room whose apply fails keeps its errors, restores the lock, and still warns that the pin is
+/// held, rather than ending in silence.
+#[tokio::test]
+async fn a_room_that_fails_keeps_its_error_and_warns() -> eyre::Result<()> {
+    let CargoFixture {
+        directory: _directory,
+        workspace,
+        project,
+    } = holder_fixture(
+        &[],
+        ("1.2.0", "1.1.0"),
+        &[],
+        vec![("holder@1.0.0", Failure::Crash)],
+    )?;
+    let before = lock(&project)?;
+    let outcome = workspace.fix(&RunOpts::default()).await;
+    assert_ne!(outcome.exit, Exit::Ok);
+    let errors: Vec<&str> = outcome
+        .items
+        .iter()
+        .filter_map(UpgradeRow::change)
+        .filter_map(|item| item.error.as_ref().map(|_| item.name.as_str()))
+        .collect();
+    assert_eq!(errors, ["child", "holder"], "{:?}", outcome.items);
+    assert_eq!(lock(&project)?, before);
+    assert!(
+        outcome.warnings.iter().any(|warning| warning
+            .message
+            .starts_with("child@1.2.0 is younger than its cooldown, but holder 1.1.0 requires")),
+        "{:?}",
+        outcome.warnings
     );
     Ok(())
 }

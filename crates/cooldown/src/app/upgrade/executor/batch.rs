@@ -24,6 +24,16 @@ pub(super) struct BatchReport {
     pub(super) attestation: Option<Box<HoldAttestation>>,
 }
 
+impl BatchReport {
+    /// Drops what an attempt the run discards decided about its changes, its skip rows, its
+    /// warnings and the incompleteness they implied, and keeps the errors the report still owes.
+    pub(super) fn discard_verdicts(&mut self) {
+        self.items.retain(|item| item.error.is_some());
+        self.warnings.clear();
+        self.strict_incomplete = false;
+    }
+}
+
 /// The skipped changes a writer attested it would skip again beside exactly the planned changes
 /// its apply applied (see [`ApplyReport::independent_holds`]).
 ///

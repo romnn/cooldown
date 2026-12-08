@@ -283,8 +283,8 @@ fn a_leaf_version_no_requirer_admits_falls_back_to_the_next() {
     );
 }
 
-/// The search names the requirer it could not move, and stops at one that may not move, which
-/// excludes every older leaf release as well.
+/// When no leaf release gets a room, the search names the requirer it could not move for the
+/// newest one.
 #[test]
 fn a_requirer_that_may_not_move_blocks_the_room() {
     let packages = tracing_holds_the_leaf();
@@ -338,8 +338,9 @@ fn a_room_needs_requirements_and_a_holding_edge() {
     );
 }
 
-/// A requirer further up that may not move blocks only the held versions that need it moved: an
-/// older held version whose requirer stays within what that ancestor admits still gets its room.
+/// A requirer further up that may not move blocks only the held versions that need it moved, even
+/// where it requires the held package too: an older held version whose requirer stays within what
+/// that ancestor admits still gets its room.
 #[test]
 fn a_blocked_ancestor_leaves_older_held_versions_to_try() {
     let packages = vec![
@@ -347,7 +348,7 @@ fn a_blocked_ancestor_leaves_older_held_versions_to_try() {
             "c",
             &["1.1.0", "1.2.0", "1.3.0"],
             "1.3.0",
-            &[("p", "2.3.0", "1.3.0")],
+            &[("p", "2.3.0", "1.3.0"), ("a", "1.0.0", "1.1.0")],
         ),
         package(
             "p",
