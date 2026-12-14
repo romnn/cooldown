@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- **pnpm upgrades no longer leave a held package's new range in `package.json` when the same run
+  applies another change,** such as a package a workspace `overrides` entry keeps back, and its
+  row says where pnpm left it instead of blaming another package's requirement.
 - **pnpm upgrades hold a package whose `patchedDependencies` entry the upgrade would leave unused
   after one extra resolve,** when pnpm's error names it alone and the rest of the batch resolves,
   instead of narrowing the batch down to it one resolve at a time; the held row shows pnpm's error.

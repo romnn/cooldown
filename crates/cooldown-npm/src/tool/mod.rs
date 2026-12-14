@@ -1602,7 +1602,7 @@ fn satisfies_target(change: &Change, landed: &str) -> bool {
 /// Checking only the newest copy would falsely report such a candidate as landed.
 ///
 /// Every member must have reached the target: an exact-pinned candidate is all-or-nothing by
-/// construction (the resolve loop rolls a partial landing back — [`partial_landings`]), and a
+/// construction (the resolve loop rolls a missed landing back — [`missed_landings`]), and a
 /// range-floated candidate the resolver moved in only some members has not landed the planned move
 /// either — it is held, and the float itself surfaces as a collateral row.
 /// Falls back to the newest copy when the change carries no member attribution (a collateral move)
@@ -1625,20 +1625,21 @@ fn reached(
     })
 }
 
-/// An exact-pinned candidate the joint resolve landed in only some of its declaring importers — not
-/// the move that was requested.
+/// An exact-pinned candidate the joint resolve did not land at its exact target in every declaring
+/// importer — not the move that was requested.
 ///
 /// A pin is a request for *every* declaring importer: pnpm can leave one behind (a peer-bound
-/// subtree that keeps its copy).
-/// Committing that would split a name that resolved at one version before the run and report
-/// nothing — so the candidate is rejected and the graph re-resolved without it
-/// ([`NpmTool::resolve_and_verify`]).
+/// subtree that keeps its copy), all of them (an override that holds the name), or move one past
+/// the target.
+/// Committing a partial landing would split a name that resolved at one version before the run,
+/// and committing any miss would keep the manifest edit of a change the report holds — so the
+/// candidate is rejected and the graph re-resolved without it ([`NpmTool::resolve_and_verify`]).
 /// Importers the run excludes are not part of this contract.
 /// The filtered update never names them, but the override repair ([`NpmTool::resolve_round`])
 /// re-resolves the whole workspace under temporary overrides for the planned targets.
 /// An excluded importer whose declared range intersects the override's key can therefore move to
 /// the target, and the settled-lock guard reports or refuses that move ([`report_excluded_moves`]).
-struct PartialLanding {
+struct MissedLanding {
     index: usize,
     /// The in-scope importers that reached the target.
     landed: Vec<String>,
@@ -1648,16 +1649,16 @@ struct PartialLanding {
 }
 
 /// Judges every exact-pinned candidate of `active` against the post-resolve importer index (see
-/// [`PartialLanding`]).
+/// [`MissedLanding`]), at the exact target the executor verifies.
 /// A candidate the resolve was never asked to pin — a transitive advance, a held workspace split —
 /// has no all-or-nothing contract to enforce, and one without member attribution has nothing to
 /// judge per importer.
-fn partial_landings(
+fn missed_landings(
     active: &Plan,
     multi_version: &HashSet<String>,
     after: &MemberIndex,
-) -> Vec<PartialLanding> {
-    let mut partial = Vec::new();
+) -> Vec<MissedLanding> {
+    let mut missed = Vec::new();
     for (index, change) in active.changes.iter().enumerate() {
         let name = change.package.name.as_str();
         if !change.direct || multi_version.contains(name) || change.members.is_empty() {
@@ -1667,34 +1668,36 @@ fn partial_landings(
         let mut stayed = Vec::new();
         for member in &change.members {
             match after.resolved_version(&member.path, name) {
-                Some(version) if satisfies_target(change, version) => {
+                Some(version) if version::compare(version, change.to.as_str()).is_eq() => {
                     landed.push(member.name.clone());
                 }
                 version => stayed.push((member.clone(), version.map(str::to_string))),
             }
         }
-        if !landed.is_empty() && !stayed.is_empty() {
-            partial.push(PartialLanding {
+        if !stayed.is_empty() {
+            missed.push(MissedLanding {
                 index,
                 landed,
                 stayed,
             });
         }
     }
-    partial
+    missed
 }
 
-/// The skip row for a rolled-back partial landing: a resolver conflict that names the importers
+/// The skip row for a rolled-back missed landing: a resolver conflict that names the importers
 /// that did and did not take the target, so the rollback is never mistaken for a plain rejection.
+/// A miss alone proves only that the target did not land, so a pin no importer took is never
+/// blamed on another package's requirement either.
 /// Blame goes to the peer-suffixed sibling that held the importer back when one is uniquely
 /// identifiable, else to the candidate itself.
 /// An importer that declares the package only in `peerDependencies` is the one structural cause
 /// cooldown can name ([`peer_only_remedy`]), so the row then says what would let it move instead of
 /// ending at the importer's name.
-fn partial_landing_skip<L: NodeLock>(
+fn missed_landing_skip<L: NodeLock>(
     root: &Utf8Path,
     change: &Change,
-    partial: &PartialLanding,
+    partial: &MissedLanding,
     after_content: &str,
 ) -> Result<Skipped> {
     let name = change.package.name.as_str();
@@ -1710,14 +1713,27 @@ fn partial_landing_skip<L: NodeLock>(
             )
         })
         .collect::<Vec<_>>();
-    let offender = peer_conflict_blocker(after_content, name).unwrap_or_else(|| name.to_string());
-    let mut detail = format!(
-        "the resolve landed {target} in {} of {} importers ({}) and left {}; rolled back rather than split {name} across importers",
-        partial.landed.len(),
-        partial.landed.len() + partial.stayed.len(),
-        list_members(&partial.landed),
-        list_members(&stayed),
-    );
+    // A pin no importer took is blamed on no package: any peer-suffixed key in the lock would
+    // otherwise read as the requirement that held it.
+    let offending = (!partial.landed.is_empty()).then(|| {
+        let offender =
+            peer_conflict_blocker(after_content, name).unwrap_or_else(|| name.to_string());
+        PackageId::new(L::ID, offender, Some(NPM.to_string()))
+    });
+    let mut detail = if partial.landed.is_empty() {
+        format!(
+            "the resolve left {} instead of {target}; rolled back",
+            list_members(&stayed)
+        )
+    } else {
+        format!(
+            "the resolve landed {target} in {} of {} importers ({}) and left {}; rolled back rather than split {name} across importers",
+            partial.landed.len(),
+            partial.landed.len() + partial.stayed.len(),
+            list_members(&partial.landed),
+            list_members(&stayed),
+        )
+    };
     if let Some(remedy) = peer_only_remedy(root, name, &partial.stayed)? {
         detail.push_str("; ");
         detail.push_str(&remedy);
@@ -1725,7 +1741,7 @@ fn partial_landing_skip<L: NodeLock>(
     Ok(Skipped {
         change: change.clone(),
         reason: SkipReason::ResolverConflict,
-        offending: Some(PackageId::new(L::ID, offender, Some(NPM.to_string()))),
+        offending,
         detail: Some(detail),
     })
 }
@@ -2928,7 +2944,7 @@ impl<L: NodeLock> NpmTool<L> {
     /// Each round runs the resolve, then diffs the proven violations against the pre-apply baseline
     /// (gathered once — see [`PeerBaseline`]) and rejects every candidate a violation uniquely
     /// proves culpable ([`plan_peer_rejections`]) with structured `peer_held` blame, and rejects
-    /// every pin that landed partially ([`partial_landings`]) with a resolver-conflict row naming
+    /// every pin that missed its exact target anywhere ([`missed_landings`]) with a resolver-conflict row naming
     /// the importers that did and did not take it; the journal is restored and the remainder
     /// re-resolved, so unrelated moves survive without the caller's bisect and extra rounds
     /// correspond only to real cascades.
@@ -2961,9 +2977,9 @@ impl<L: NodeLock> NpmTool<L> {
             } = self.resolve_round(project, inputs, &active, state).await?;
             let current = proven_peer_violations::<L>(&after_content, workspace);
             let peer = plan_peer_rejections(&baseline, &current, &active, multi_version)?;
-            let partial =
-                partial_landings(&active, multi_version, &L::member_sources(&after_content));
-            if peer.is_empty() && partial.is_empty() {
+            let missed =
+                missed_landings(&active, multi_version, &L::member_sources(&after_content));
+            if peer.is_empty() && missed.is_empty() {
                 return Ok(SettledResolve {
                     content: after_content,
                     authorized,
@@ -2971,9 +2987,9 @@ impl<L: NodeLock> NpmTool<L> {
             }
             // One verdict per candidate; a peer contract's blame is the more specific one when a
             // candidate earned both.
-            let mut verdicts: BTreeMap<usize, Rejection> = partial
+            let mut verdicts: BTreeMap<usize, Rejection> = missed
                 .into_iter()
-                .map(|landing| (landing.index, Rejection::Partial(landing)))
+                .map(|landing| (landing.index, Rejection::Missed(landing)))
                 .collect();
             verdicts.extend(
                 peer.into_iter()
@@ -2986,8 +3002,8 @@ impl<L: NodeLock> NpmTool<L> {
                     Rejection::Peer(rejection) => {
                         peer_held_skip::<L>(&change, &rejection.violation, rejection.offending)
                     }
-                    Rejection::Partial(landing) => {
-                        partial_landing_skip::<L>(&project.root, &change, &landing, &after_content)?
+                    Rejection::Missed(landing) => {
+                        missed_landing_skip::<L>(&project.root, &change, &landing, &after_content)?
                     }
                 });
             }
@@ -5122,8 +5138,8 @@ fn planned_targets(plan: &Plan) -> HashMap<&str, BTreeSet<&str>> {
 enum Rejection {
     /// A proven peer contract uniquely blames it.
     Peer(crate::peers::PeerRejection),
-    /// Its pin landed in only some of its importers.
-    Partial(PartialLanding),
+    /// Its pin missed its exact target in some of its importers.
+    Missed(MissedLanding),
 }
 
 #[async_trait]
@@ -12985,13 +13001,25 @@ mod whole_graph_tests {
             before,
             after,
         )?;
-        let replayed = change("q", "1.0.0", "1.0.1", &[("app", ".")]);
+        // The fixture's resolve never moves `q`; without member attribution its miss is the
+        // ordinary hold rather than a rejected pin, so the round that moved `leaf` stands.
+        let replayed = change("q", "1.0.0", "1.0.1", &[]);
         let plan = Plan {
             changes: vec![withheld.clone(), replayed.clone()],
             ..Plan::default()
         };
         let prepared = PreparedMutation::prepare(&tool, &project(&root), &plan).await?;
-        Ok(tool.apply(&prepared.subset(vec![replayed])?).await?)
+        let report = tool.apply(&prepared.subset(vec![replayed])?).await?;
+        // The round that moved `leaf` was committed and judged, not rolled back.
+        eyre::ensure!(
+            report
+                .skipped
+                .iter()
+                .any(|row| row.change.package.name == "q")
+                && read(&root, "pnpm-lock.yaml")? == after,
+            "{report:?}"
+        );
+        Ok(report)
     }
 
     /// A change left out of the resolve whose copy the rest of the plan moved for only some of
@@ -15013,6 +15041,75 @@ mod whole_graph_tests {
         assert!(
             detail.contains("6.4.3 in apps/b") && detail.contains("6.5.0 in apps/a"),
             "the importers on each side: {detail}"
+        );
+        Ok(())
+    }
+
+    /// The exclusion exception is exact: an excluded importer left on the old version is what the
+    /// run asked for, but the managed importers must still agree on one version of a name the
+    /// resolver moved on its own, so two new versions among them fail the batch.
+    #[tokio::test]
+    async fn a_collateral_split_fails_despite_an_excluded_straggler() -> eyre::Result<()> {
+        let (_dir, root) = tempdir_root()?;
+        let lock = workspace(
+            &root,
+            &[
+                Importer {
+                    path: "apps/a",
+                    name: "a",
+                    deps: vec![
+                        ("vite", "^6.0.0", "6.4.3"),
+                        ("lodash", "^4.17.20", "4.17.20"),
+                    ],
+                },
+                Importer {
+                    path: "apps/b",
+                    name: "b",
+                    deps: vec![("vite", "^6.0.0", "6.4.3")],
+                },
+                Importer {
+                    path: "legacy",
+                    name: "legacy",
+                    deps: vec![("vite", "^6.0.0", "6.4.3")],
+                },
+            ],
+        )?;
+        std::fs::write(root.join("pnpm-lock.yaml"), &lock)?;
+        let vite = ("^6.0.0", "6.4.3");
+        let floated = moved(
+            &lock,
+            "apps/a",
+            "lodash",
+            ("^4.17.20", "4.17.20"),
+            ("^4.17.20", "4.17.21"),
+        );
+        let floated = moved(&floated, "apps/a", "vite", vite, ("^6.0.0", "6.5.0"));
+        let floated = moved(&floated, "apps/b", "vite", vite, ("^6.0.0", "6.6.0"));
+        std::fs::write(root.join("floated.yaml"), floated)?;
+        let script = fake_pnpm(
+            &root,
+            indoc! {r#"
+                  *"update "*)
+                    cp floated.yaml pnpm-lock.yaml; exit 0 ;;
+            "#},
+        )?;
+        let tool = tool_with(&script)?;
+        let plan = Plan {
+            changes: vec![change("lodash", "4.17.20", "4.17.21", &[("a", "apps/a")])],
+            excluded_members: vec![member("legacy", "legacy")],
+            ..Plan::default()
+        };
+
+        let error = apply(&tool, &project(&root), plan)
+            .await
+            .expect_err("two managed versions are a split whatever the excluded importer did");
+
+        let CoreError::UnacceptableResolve(detail) = error else {
+            panic!("{error:?}");
+        };
+        assert!(
+            detail.contains("6.5.0 in apps/a") && detail.contains("6.6.0 in apps/b"),
+            "{detail}"
         );
         Ok(())
     }
@@ -19187,10 +19284,10 @@ mod whole_graph_tests {
     }
 
     /// The exclusion exception is exact: an excluded importer left on the old version is what the
-    /// run asked for, but the importers the run manages must still agree on one version — two new
-    /// versions among them is a split the resolver introduced, and it fails the batch.
+    /// run asked for, but an in-scope importer the resolve floated past the pin missed it, so the
+    /// candidate is rolled back rather than split across two new versions.
     #[tokio::test]
-    async fn in_scope_importers_split_across_new_versions_fail_despite_an_excluded_straggler()
+    async fn an_in_scope_importer_past_the_pin_rolls_back_despite_an_excluded_straggler()
     -> eyre::Result<()> {
         let (_dir, root) = tempdir_root()?;
         let foo = ("^1.0.0", "1.0.0");
@@ -19238,16 +19335,22 @@ mod whole_graph_tests {
             ..Plan::default()
         };
 
-        let error = apply(&tool, &project(&root), plan)
-            .await
-            .expect_err("two in-scope versions are a split whatever the excluded importer did");
+        let report = apply(&tool, &project(&root), plan).await?;
 
-        let CoreError::UnacceptableResolve(detail) = error else {
-            panic!("{error:?}");
+        assert!(report.applied.is_empty(), "{report:?}");
+        let [held] = report.skipped.as_slice() else {
+            panic!("{report:?}");
         };
+        assert_eq!(held.reason, SkipReason::ResolverConflict);
+        let detail = held.detail.as_deref().unwrap_or_default();
         assert!(
-            detail.contains("1.2.0 in app") && detail.contains("1.5.0 in web"),
+            detail.contains("1 of 2 importers (app)") && detail.contains("web at 1.5.0"),
             "{detail}"
+        );
+        assert_eq!(
+            read(&root, "pnpm-lock.yaml")?,
+            lock,
+            "the split never lands"
         );
         Ok(())
     }
