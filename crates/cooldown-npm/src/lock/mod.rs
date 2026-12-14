@@ -3042,7 +3042,7 @@ fn parse_pnpm_local_package_consumers(content: &str) -> HashMap<String, Vec<Stri
 /// dependencies (`packages/shim: {}`), which [`walk_pnpm_importer_entries`] never visits. This is
 /// the canonical set of workspace member directories, used as the ground truth when recovering a
 /// local package path from an injected `file:` version whose peer-suffix boundary is ambiguous.
-fn pnpm_importer_paths(content: &str) -> HashSet<String> {
+pub(crate) fn pnpm_importer_paths(content: &str) -> HashSet<String> {
     parse_pnpm_document(content)
         .map(|doc| importer_paths_of(&doc))
         .unwrap_or_default()

@@ -10456,6 +10456,8 @@ packages:
                   *"--resolution-only"*)
                     touch resolving
                     exec sleep 60 ;;
+                  '--version')
+                    echo '11.8.0'; exit 0 ;;
                 esac
                 echo "unexpected args: $*" >&2; exit 1
             "#},
@@ -10555,6 +10557,8 @@ packages:
                     echo '# edited elsewhere' >> pnpm-workspace.yaml
                     cp pnpm-workspace.yaml edited.yaml
                     cp repaired.yaml pnpm-lock.yaml; exit 0 ;;
+                  '--version')
+                    echo '11.8.0'; exit 0 ;;
                 esac
                 echo "unexpected args: $*" >&2; exit 1
             "#},

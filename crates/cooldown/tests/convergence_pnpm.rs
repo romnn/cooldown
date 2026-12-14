@@ -3839,3 +3839,45 @@ fn find_metadata_entry(
     }
     Ok(None)
 }
+
+/// A directory link out of the workspace inside a member's build output, such as one `cxx-build`
+/// leaves in a Cargo `target/`, lies where pnpm finds no member, so the upgrade neither refuses it
+/// nor loses an importer.
+#[cfg(unix)]
+#[test]
+fn upgrade_ignores_a_link_out_of_the_workspace_where_pnpm_finds_no_member() -> eyre::Result<()> {
+    skip_if_missing!("pnpm", Ok(()));
+    let fixture = Fixture::pnpm().tag_independent();
+    fixture.write("pnpm-workspace.yaml", "packages:\n  - 'packages/*'\n");
+    fixture.write(
+        "package.json",
+        r#"{"name": "root", "version": "0.0.0", "private": true}"#,
+    );
+    fixture.write(
+        "packages/a/package.json",
+        r#"{"name": "a", "version": "0.0.0", "dependencies": {"is-number": "^6.0.0", "b": "workspace:*"}}"#,
+    );
+    fixture.write(
+        "packages/b/package.json",
+        r#"{"name": "b", "version": "0.0.0", "dependencies": {"is-odd": "^2.0.0"}}"#,
+    );
+    seed_lock(&fixture, FREEZE);
+    let outside = tempfile::tempdir()?;
+    let build = fixture.root().join("packages/a/target/out");
+    std::fs::create_dir_all(&build)?;
+    std::os::unix::fs::symlink(outside.path(), build.join("outside"))?;
+
+    let report = fixture.cooldown_json(&["upgrade", "--major", "--freeze", FREEZE]);
+    assert!(
+        report.ok() && report.summary_applied() >= 2,
+        "both members should upgrade: {}",
+        fixture
+            .cooldown(&["upgrade", "--major", "--freeze", FREEZE])
+            .stderr_str()
+    );
+    let lock = String::from_utf8(fixture.read_bytes("pnpm-lock.yaml"))?;
+    for importer in ["  packages/a:", "  packages/b:"] {
+        assert!(lock.contains(importer), "{importer} kept in\n{lock}");
+    }
+    assert_bare_pnpm_accepts_the_lock(&fixture, "bare pnpm reads the upgraded workspace")
+}
