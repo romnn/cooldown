@@ -65,19 +65,28 @@ pub(crate) struct Lock {
     pub unsupported: Option<String>,
 }
 
+/// Reads a key with nothing under it as an empty collection, as pixi's own reader does.
+fn null_as_empty<'de, D, T>(deserializer: D) -> std::result::Result<T, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: serde::Deserialize<'de> + Default,
+{
+    Ok(<Option<T> as serde::Deserialize>::deserialize(deserializer)?.unwrap_or_default())
+}
+
 #[derive(serde::Deserialize)]
 struct RawLock {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_as_empty")]
     environments: BTreeMap<String, RawEnvironment>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_as_empty")]
     packages: Vec<RawRecord>,
 }
 
 #[derive(serde::Deserialize)]
 struct RawEnvironment {
-    /// The records each platform binds, by platform.
-    #[serde(default)]
-    packages: BTreeMap<String, Vec<RawRef>>,
+    /// The records each platform binds, by platform; `None` for a platform with none listed.
+    #[serde(default, deserialize_with = "null_as_empty")]
+    packages: BTreeMap<String, Option<Vec<RawRef>>>,
 }
 
 /// A reference from an environment to a record, by its location.
@@ -101,9 +110,9 @@ struct RawRecord {
     channel: Option<String>,
     /// The index a version 7 PyPI record was resolved from, elided for [`PUBLIC_PYPI`].
     index: Option<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_as_empty")]
     depends: Vec<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_as_empty")]
     constrains: Vec<String>,
     /// When the build was made, in seconds or milliseconds since the epoch.
     timestamp: Option<i64>,
@@ -179,7 +188,7 @@ pub(crate) fn read(content: &str) -> Result<Lock> {
     let mut pins: BTreeMap<Slot, Vec<String>> = BTreeMap::new();
     for (environment, env) in &raw.environments {
         for (platform, references) in &env.packages {
-            for reference in references {
+            for reference in references.iter().flatten() {
                 let Some(location) = Location::of(
                     reference.conda.as_deref(),
                     reference.conda_source.as_deref(),
@@ -367,6 +376,32 @@ mod tests {
 
     /// A build's time is when its channel indexed it, else when it was built, and a build time in
     /// seconds is read as one, as pixi reads them all.
+    /// A key with nothing under it reads as an empty collection, as pixi reads it.
+    #[test]
+    fn a_blank_collection_reads_as_empty() -> Result<(), Box<dyn std::error::Error>> {
+        let lock = indoc! {"
+            version: 7
+            environments:
+              default:
+                packages:
+                  win-64:
+                  linux-64:
+                  - conda: https://conda.anaconda.org/conda-forge/linux-64/zlib-1.3.1-h0_0.conda
+            packages:
+            - conda: https://conda.anaconda.org/conda-forge/linux-64/zlib-1.3.1-h0_0.conda
+              depends:
+        "};
+        let lock = read(lock)?;
+        assert_eq!(
+            lock.bindings[&slot("default", "linux-64", Kind::Conda, "zlib")].version,
+            "1.3.1"
+        );
+        for blank in ["version: 7\nenvironments:\npackages:\n", "version: 7\n"] {
+            assert!(read(blank)?.bindings.is_empty(), "{blank:?}");
+        }
+        Ok(())
+    }
+
     #[test]
     fn an_index_time_wins_and_a_build_time_may_be_in_seconds()
     -> Result<(), Box<dyn std::error::Error>> {

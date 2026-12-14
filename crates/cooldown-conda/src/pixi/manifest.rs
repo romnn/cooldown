@@ -457,7 +457,7 @@ fn native_window(cutoff: &str) -> Option<RawWindow> {
         let next = date
             .tomorrow()
             .ok()?
-            .to_zoned(jiff::tz::TimeZone::UTC)
+            .to_zoned_datetime(jiff::tz::TimeZone::UTC)
             .ok()?;
         return Some(RawWindow::AbsoluteDate(next.timestamp()));
     }

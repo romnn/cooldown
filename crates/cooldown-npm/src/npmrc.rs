@@ -278,7 +278,11 @@ fn settings_yaml_layer(content: &str) -> LayerOverrides {
     if content.trim().is_empty() {
         return LayerOverrides::default();
     }
-    let Ok(document) = serde_saphyr::from_str::<HashMap<String, serde_json::Value>>(content) else {
+    // A document that is only `---` or `null` routes nothing, as pnpm reads it.
+    let Ok(document) =
+        serde_saphyr::from_str::<Option<HashMap<String, serde_json::Value>>>(content)
+            .map(Option::unwrap_or_default)
+    else {
         return LayerOverrides::opaque();
     };
     let mut layer = LayerOverrides::default();
@@ -542,7 +546,12 @@ mod tests {
         ]);
         assert!(rerouted.reroutes("lodash"));
 
-        assert!(!RegistryOverrides::merge([settings_yaml_layer("")]).reroutes("lodash"));
+        for empty in ["", "---\n", "null\n"] {
+            assert!(
+                !RegistryOverrides::merge([settings_yaml_layer(empty)]).reroutes("lodash"),
+                "{empty:?}"
+            );
+        }
         assert!(
             RegistryOverrides::merge([settings_yaml_layer("registry: [not, a, url]\n")])
                 .reroutes("lodash"),
