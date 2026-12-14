@@ -193,7 +193,7 @@ pub(crate) async fn apply_resilient_with_observer(
             ));
         }
     };
-    match first_report {
+    let first_error = match first_report {
         Ok(report) => {
             return Ok(AppliedMutation {
                 report,
@@ -214,11 +214,24 @@ pub(crate) async fn apply_resilient_with_observer(
             return Err(ApplyFailure::Failed(error));
         }
         // The set is unsatisfiable as a whole. Fall through to isolate the culprits and apply the rest.
-        Err(_) => {}
-    }
+        Err(error) => error,
+    };
 
-    let (accepted, dropped, trial_state) =
-        verified_satisfiable_subset(writer, mutation, first_state, observer, environment).await?;
+    let (accepted, dropped, trial_state) = match without_named_culprit(
+        writer,
+        mutation,
+        first_error,
+        first_state,
+        observer,
+        environment,
+    )
+    .await?
+    {
+        Ok(subset) => subset,
+        Err(state) => {
+            verified_satisfiable_subset(writer, mutation, state, observer, environment).await?
+        }
+    };
     // Sibling changes can share `(name, registry, target)`: two direct members bumping one crate,
     // or two copies of one package converging on one version.
     // Keying each by its full identity (`ChangeKey`, which includes the source version and a
@@ -324,6 +337,70 @@ fn account_for_excluded(
     rejected
 }
 
+/// The changes a recovery commits, the changes it drops with the error that rejected each, and the
+/// project state its last trial left.
+type Subset = (
+    Vec<Change>,
+    Vec<(Change, cooldown_core::CoreError)>,
+    ProjectMutationState,
+);
+
+/// Tries the batch without the one planned change its first failure names, when the tool's error
+/// names exactly one.
+///
+/// A batch that resolves without it holds that change alone, with the error the whole batch failed
+/// with.
+/// Otherwise the original batch goes to the partition search from the returned state, since a
+/// change can be named for a patch another upgrade orphaned, and two named changes may only
+/// orphan it together.
+async fn without_named_culprit(
+    writer: &dyn ToolWrite,
+    mutation: &PreparedMutation,
+    error: cooldown_core::CoreError,
+    state: ProjectMutationState,
+    observer: &dyn ApplyObserver,
+    environment: &Utf8Path,
+) -> ApplyResult<Result<Subset, ProjectMutationState>> {
+    let plan = mutation.plan();
+    let Some(position) = writer.named_culprit(&error, &plan.changes) else {
+        return Ok(Err(state));
+    };
+    if plan.changes.len() < 2 {
+        return Ok(Err(state));
+    }
+    let mut rest = plan.changes.clone();
+    let culprit = rest.remove(position);
+    let journal = mutation.journal();
+    journal
+        .restore_if_unchanged(&state)
+        .map_err(ApplyFailure::RestoreConflict)?;
+    let trial = mutation
+        .subset(rest.clone())
+        .map_err(ApplyFailure::RestoreConflict)?;
+    match apply_checked(writer, &trial, observer, environment).await? {
+        cooldown_core::ApplyAttemptOutcome::Finished {
+            report: Ok(_),
+            postimage,
+        } => Ok(Ok((rest, vec![(culprit, error)], postimage))),
+        cooldown_core::ApplyAttemptOutcome::Finished {
+            report: Err(error), ..
+        } if is_mutation_state_conflict(&error) => Err(ApplyFailure::RestoreConflict(error)),
+        cooldown_core::ApplyAttemptOutcome::Finished {
+            report: Err(error),
+            postimage,
+        } if error.is_local_environment_failure() => {
+            journal
+                .restore_if_unchanged(&postimage)
+                .map_err(ApplyFailure::RestoreConflict)?;
+            Err(ApplyFailure::Failed(error))
+        }
+        cooldown_core::ApplyAttemptOutcome::Finished { postimage, .. } => Ok(Err(postimage)),
+        cooldown_core::ApplyAttemptOutcome::PendingRecovery { detail } => Err(
+            ApplyFailure::RestoreConflict(cooldown_core::CoreError::PendingRecovery(detail)),
+        ),
+    }
+}
+
 /// A deterministic subset of `changes` that `apply` can resolve together, found by
 /// delta-debugging partitioning.
 ///
@@ -340,11 +417,7 @@ async fn verified_satisfiable_subset(
     mut current_state: ProjectMutationState,
     observer: &dyn ApplyObserver,
     environment: &Utf8Path,
-) -> ApplyResult<(
-    Vec<Change>,
-    Vec<(Change, cooldown_core::CoreError)>,
-    ProjectMutationState,
-)> {
+) -> ApplyResult<Subset> {
     let plan = mutation.plan();
     let journal = mutation.journal();
     let mut accepted: Vec<Change> = Vec::new();
@@ -460,9 +533,10 @@ fn rejection_detail(error: &cooldown_core::CoreError) -> Option<String> {
     let cooldown_core::CoreError::Tool { stderr, .. } = error else {
         return None;
     };
-    // Start at the tool's own failure sentence — cargo/uv/pnpm prefix it `error`, uv's resolver
-    // conflicts prefix it `×` ("× No solution found when resolving dependencies") — rather than
-    // at the progress noise around it ("Updating crates.io index", "Using CPython 3.12.13"),
+    // Start at the tool's own failure sentence — cargo and uv prefix it `error`, pnpm its error
+    // code (`[ERR_PNPM_…]`, or `ERR_PNPM_…` before pnpm 11), uv's resolver conflicts `×` ("× No
+    // solution found when resolving dependencies") — rather than at the progress noise around it
+    // ("Updating crates.io index", "Using CPython 3.12.13", pnpm's `Progress: resolved …`),
     // which says nothing about the rejection.
     // The fallback still skips the known chatter prefixes so a stderr with no marked sentence
     // starts at its first substantive line, not the banner.
@@ -480,7 +554,11 @@ fn rejection_detail(error: &cooldown_core::CoreError) -> Option<String> {
     let lines: Vec<&str> = stderr.lines().map(str::trim).collect();
     let start = lines
         .iter()
-        .position(|line| line.starts_with("error") || line.starts_with('×'))
+        .position(|line| {
+            line.starts_with("error")
+                || line.starts_with('×')
+                || line.trim_start_matches('[').starts_with("ERR_PNPM_")
+        })
         .or_else(|| {
             lines
                 .iter()
@@ -560,6 +638,29 @@ mod tests {
         let detail = super::rejection_detail(&runaway).expect("stderr yields a detail");
         assert!(detail.ends_with('…'), "{detail}");
         assert!(detail.chars().count() <= super::REJECTION_DETAIL_CHARS + 60);
+    }
+
+    /// pnpm opens its failure with the error code, after its progress lines.
+    #[test]
+    fn rejection_detail_starts_at_pnpms_error_code() {
+        let unused = CoreError::Tool {
+            tool: "pnpm".into(),
+            termination: ToolTermination::ExitCode(1),
+            stderr: indoc::indoc! {r#"
+                Progress: resolved 4, reused 0, downloaded 0, added 0
+                [ERR_PNPM_UNUSED_PATCH] The following patches were not used: is-odd@2.0.0
+
+                Either remove them from "patchedDependencies" or update them to match packages in your dependencies.
+            "#}
+            .into(),
+        };
+        let detail = super::rejection_detail(&unused).expect("tool stderr yields a detail");
+        assert!(
+            detail.starts_with(
+                "the resolver rejected this change: [ERR_PNPM_UNUSED_PATCH] The following patches"
+            ),
+            "{detail}"
+        );
     }
 
     #[test]
@@ -702,6 +803,10 @@ mod tests {
         /// Whether a successful apply also moves every withheld change onto its target, reported as
         /// a transitive collateral row the way a lock diff reports it.
         lands_withheld: bool,
+        /// The package a failed apply's error names as its cause, rightly or not.
+        named: Option<&'static str>,
+        /// The package names of every apply, in order.
+        trials: std::sync::Mutex<Vec<Vec<String>>>,
     }
 
     impl MockWriter {
@@ -714,7 +819,19 @@ mod tests {
                 apply_calls: AtomicUsize::new(0),
                 installs: false,
                 lands_withheld: false,
+                named: None,
+                trials: std::sync::Mutex::default(),
             }
+        }
+
+        /// A failed apply's error names `package` as its cause.
+        fn naming(mut self, package: &'static str) -> Self {
+            self.named = Some(package);
+            self
+        }
+
+        fn trials(&self) -> Vec<Vec<String>> {
+            self.trials.lock().expect("trial log").clone()
         }
 
         fn stale_lock(resolves: impl Fn(&[String]) -> bool + Send + Sync + 'static) -> Self {
@@ -762,6 +879,12 @@ mod tests {
             self.installs
         }
 
+        fn named_culprit(&self, _error: &CoreError, changes: &[Change]) -> Option<usize> {
+            changes
+                .iter()
+                .position(|change| Some(change.package.name.as_str()) == self.named)
+        }
+
         async fn mutation_journal(
             &self,
             project: &Project,
@@ -794,6 +917,7 @@ mod tests {
                 .iter()
                 .map(|change| change.package.name.clone())
                 .collect();
+            self.trials.lock().expect("trial log").push(names.clone());
             if (self.resolves)(&names) {
                 let collateral = mutation
                     .withheld()
@@ -845,6 +969,81 @@ mod tests {
                 detail: String::new(),
             })
         }
+    }
+
+    /// A change the failure names alone is held after one trial without it, and the rest commits
+    /// without any partition search.
+    #[tokio::test]
+    async fn a_culprit_the_failure_names_is_held_without_a_search() -> eyre::Result<()> {
+        let temp = temp_project();
+        let writer =
+            MockWriter::new(|names| !names.iter().any(|name| name == "kobalte")).naming("kobalte");
+        let report = apply_resilient(
+            &writer,
+            &temp.project,
+            &plan(&["a", "b", "kobalte", "c", "d"]),
+        )
+        .await?;
+
+        let rest = ["a", "b", "c", "d"].map(str::to_owned).to_vec();
+        let full = ["a", "b", "kobalte", "c", "d"].map(str::to_owned).to_vec();
+        assert_eq!(writer.trials(), [full, rest.clone(), rest]);
+        assert_eq!(
+            names(&report.applied),
+            BTreeSet::from(["a", "b", "c", "d"].map(str::to_owned))
+        );
+        let held: Vec<_> = report
+            .skipped
+            .iter()
+            .map(|skip| skip.change.package.name.as_str())
+            .collect();
+        assert_eq!(held, ["kobalte"]);
+        Ok(())
+    }
+
+    /// A change named for a failure another change causes is not held: the batch without it still
+    /// fails, so the search runs over the original batch and holds only the real culprit.
+    #[tokio::test]
+    async fn a_wrongly_named_change_costs_one_trial_and_no_hold() -> eyre::Result<()> {
+        let temp = temp_project();
+        let writer =
+            MockWriter::new(|names| !names.iter().any(|name| name == "parent")).naming("patched");
+        let report = apply_resilient(
+            &writer,
+            &temp.project,
+            &plan(&["patched", "parent", "other"]),
+        )
+        .await?;
+
+        let logged = writer.trials();
+        let trials: Vec<Vec<&str>> = logged
+            .iter()
+            .map(|trial| trial.iter().map(String::as_str).collect())
+            .collect();
+        assert_eq!(
+            trials,
+            [
+                vec!["patched", "parent", "other"],
+                vec!["parent", "other"],
+                vec!["patched"],
+                vec!["patched", "parent", "other"],
+                vec!["patched", "parent"],
+                vec!["patched", "other"],
+                vec!["patched", "other"],
+            ],
+            "one probe, then the search over the original batch"
+        );
+        assert_eq!(
+            names(&report.applied),
+            BTreeSet::from(["patched", "other"].map(str::to_owned))
+        );
+        let held: Vec<_> = report
+            .skipped
+            .iter()
+            .map(|skip| skip.change.package.name.as_str())
+            .collect();
+        assert_eq!(held, ["parent"]);
+        Ok(())
     }
 
     fn names(changes: &[Change]) -> BTreeSet<String> {

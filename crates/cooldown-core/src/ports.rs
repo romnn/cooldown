@@ -1069,6 +1069,16 @@ pub trait ToolWrite: Send + Sync {
         TargetFallback::None
     }
 
+    /// The position in `changes` of the one planned change a failed apply's `error` names as its
+    /// cause, when the tool's own message identifies exactly one.
+    ///
+    /// Recovery tries the batch without that change before it isolates culprits by trial, so a
+    /// wrong name costs one trial and never a hold.
+    /// The default names none.
+    fn named_culprit(&self, _error: &CoreError, _changes: &[Change]) -> Option<usize> {
+        None
+    }
+
     /// Absolute paths that this tool's resolver must read during a trial resolve but that the
     /// selective preview copy would not stage on its own — local path/editable dependency
     /// sources whose relative references would otherwise escape a throwaway project copy and

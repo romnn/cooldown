@@ -5132,6 +5132,24 @@ impl<L: NodeLock> ToolWrite for NpmTool<L> {
         L::ID
     }
 
+    /// The change that moves a release away from the version an exact patch key names, when the
+    /// resolve failed because that patch went unused and one change alone does so.
+    fn named_culprit(&self, error: &CoreError, changes: &[Change]) -> Option<usize> {
+        let CoreError::Tool { stderr, .. } = error else {
+            return None;
+        };
+        let unused = L::unused_patch_releases(stderr);
+        let mut named = changes.iter().enumerate().filter(|(_, change)| {
+            unused.iter().any(|release| {
+                release.name == change.package.name && release.version == change.from
+            })
+        });
+        match (named.next(), named.next()) {
+            (Some((position, _)), None) => Some(position),
+            _ => None,
+        }
+    }
+
     fn guards_duplicate_copies(&self) -> bool {
         L::supports_whole_graph_resolve()
     }
@@ -9857,6 +9875,39 @@ packages:
             advance.get(&pinned_key),
             Some(TransitiveAdvance::Pin(_))
         ));
+    }
+
+    /// pnpm's unused-patch refusal names the change that moves away from the patched release,
+    /// and no change of the same package from another version.
+    #[test]
+    fn an_unused_patch_names_the_change_leaving_the_patched_release() -> eyre::Result<()> {
+        let cache = tempfile::tempdir()?;
+        let tool = NpmTool::<Pnpm>::from_http(cooldown_registry::SharedHttp::new(
+            cache.path(),
+            cooldown_registry::HttpOptions::default(),
+        )?);
+        let changes = [
+            change("@kobalte/core", "2.0.0", "2.1.0"),
+            change("@kobalte/core", "1.9.0", "1.9.4"),
+            change("nanoid", "3.3.7", "3.3.8"),
+        ];
+        let error = CoreError::Tool {
+            tool: "pnpm".into(),
+            termination: cooldown_core::ToolTermination::ExitCode(1),
+            stderr:
+                "[ERR_PNPM_UNUSED_PATCH] The following patches were not used: @kobalte/core@2.0.0"
+                    .into(),
+        };
+        assert_eq!(tool.named_culprit(&error, &changes), Some(0));
+        assert_eq!(
+            tool.named_culprit(&error, &[changes[0].clone(), changes[0].clone()]),
+            None
+        );
+        assert_eq!(
+            tool.named_culprit(&CoreError::System("x".into()), &changes),
+            None
+        );
+        Ok(())
     }
 
     #[test]
