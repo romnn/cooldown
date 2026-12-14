@@ -142,21 +142,7 @@ async fn resolve(
     };
     let staged = cmd
         .lock_status(source, &output, LOCKFILE, stale)
-        .map_err(|error| {
-            let CoreError::Tool {
-                tool,
-                termination,
-                stderr,
-            } = error
-            else {
-                return error;
-            };
-            CoreError::Tool {
-                tool,
-                termination,
-                stderr: stderr.replace(copy.root.as_str(), source.as_str()),
-            }
-        })
+        .map_err(|error| as_source_failure(error, &copy.root, source))
         .and_then(|report| {
             if report.status == LockStatus::Stale {
                 Err(CoreError::StaleLock(
@@ -182,6 +168,31 @@ async fn resolve(
         hooks,
         result: staged,
     })
+}
+
+/// A failure of pnpm in the copy at `root`, as it reads for the project at `source`.
+///
+/// pnpm colors its error header under an inherited `FORCE_COLOR`, and recovery and the held row
+/// both read that header, so the text loses its escapes too.
+fn as_source_failure(error: CoreError, root: &Utf8Path, source: &Utf8Path) -> CoreError {
+    let CoreError::Tool {
+        tool,
+        termination,
+        stderr,
+    } = error
+    else {
+        return error;
+    };
+    let stderr = stderr
+        .lines()
+        .map(crate::lock::strip_ansi)
+        .collect::<Vec<_>>()
+        .join("\n");
+    CoreError::Tool {
+        tool,
+        termination,
+        stderr: stderr.replace(root.as_str(), source.as_str()),
+    }
 }
 
 async fn read_version(cmd: &NodeCmd, root: &Utf8Path, env: &[EnvOverride]) -> Result<String> {

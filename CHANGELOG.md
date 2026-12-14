@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- **pnpm upgrades hold a package whose `patchedDependencies` entry the upgrade would leave unused
+  after one extra resolve,** when pnpm's error names it alone and the rest of the batch resolves,
+  instead of narrowing the batch down to it one resolve at a time; the held row shows pnpm's error.
 - **pnpm upgrades no longer add nested projects or local packages to the lock of a project
   without `pnpm-workspace.yaml`.**
 

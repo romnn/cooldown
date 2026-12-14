@@ -3917,3 +3917,41 @@ fn upgrade_keeps_a_standalone_projects_lock_to_its_root() -> eyre::Result<()> {
     }
     assert_bare_pnpm_accepts_the_lock(&fixture, "bare pnpm reads the upgraded project")
 }
+
+/// An upgrade that would leave a `patchedDependencies` entry unused is held with pnpm's own
+/// refusal, and the other candidates land beside it.
+#[test]
+fn upgrade_holds_a_package_whose_patch_it_would_orphan() -> eyre::Result<()> {
+    skip_if_missing!("pnpm", Ok(()));
+    let fixture = Fixture::pnpm().tag_independent();
+    fixture.write(
+        "package.json",
+        r#"{"name": "root", "version": "0.0.0", "dependencies": {"is-number": "^6.0.0", "is-odd": "^2.0.0"}}"#,
+    );
+    fixture.write(
+        "patches/is-odd.patch",
+        "diff --git a/index.js b/index.js\n--- a/index.js\n+++ b/index.js\n@@ -1 +1,2 @@\n+// patched\n",
+    );
+    fixture.write(
+        "pnpm-workspace.yaml",
+        "patchedDependencies:\n  is-odd@2.0.0: patches/is-odd.patch\n",
+    );
+    seed_lock(&fixture, FREEZE);
+
+    let report = fixture.cooldown_json(&["upgrade", "--major", "--freeze", FREEZE]);
+    assert!(
+        report.ok(),
+        "{}",
+        fixture
+            .cooldown(&["upgrade", "--major", "--freeze", FREEZE])
+            .stderr_str()
+    );
+    assert!(
+        report.applied_names().contains("is-number"),
+        "{:?}",
+        report.applied_names()
+    );
+    let detail = report.skip_detail_for("is-odd").unwrap_or_default();
+    assert!(detail.contains("ERR_PNPM_UNUSED_PATCH"), "{detail}");
+    assert_bare_pnpm_accepts_the_lock(&fixture, "bare pnpm reads the upgraded project")
+}

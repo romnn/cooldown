@@ -144,6 +144,42 @@ pub(crate) fn minimum_age_refusals(output: &str) -> Option<MinimumAgeRefusal> {
     )
 }
 
+/// The exact releases whose patches a failed resolve left unused, as pnpm's error names them.
+///
+/// pnpm 11 raises `UNUSED_PATCH` (`The following patches were not used: <keys>`), pnpm 9 and 10
+/// `PATCH_NOT_APPLIED` (`… were not applied: <keys>`), each listing `patchedDependencies` keys.
+/// A key naming every version or a range is left out, since no single release orphans it.
+pub(crate) fn unused_patch_releases(output: &str) -> Vec<LockedVersion> {
+    let mut releases = Vec::new();
+    for line in output.lines().map(strip_ansi) {
+        if !matches!(
+            error_header(&line),
+            Some(ErrorHeader::Coded("UNUSED_PATCH" | "PATCH_NOT_APPLIED"))
+        ) {
+            continue;
+        }
+        let Some((_, keys)) = line
+            .split_once("were not used: ")
+            .or_else(|| line.split_once("were not applied: "))
+        else {
+            continue;
+        };
+        for key in keys.split(", ") {
+            // A scope's leading `@` belongs to the name, so the version follows the last `@`.
+            if let Some((name, version)) = key.trim().rsplit_once('@')
+                && !name.is_empty()
+                && semver::Version::parse(version).is_ok()
+            {
+                releases.push(LockedVersion {
+                    name: name.to_string(),
+                    version: Version::new(version),
+                });
+            }
+        }
+    }
+    releases
+}
+
 /// The number of entries the tail line pnpm closes a truncated list with, `…and <n> more`,
 /// leaves out.
 fn omitted_count(entry: &str) -> Option<usize> {
@@ -227,7 +263,9 @@ pub(crate) fn strip_ansi(line: &str) -> Cow<'_, str> {
 
 #[cfg(test)]
 mod tests {
-    use super::{MinimumAgeRefusal, frozen_refusal_is_stale, minimum_age_refusals};
+    use super::{
+        MinimumAgeRefusal, frozen_refusal_is_stale, minimum_age_refusals, unused_patch_releases,
+    };
     use cooldown_core::{LockedVersion, Version};
     use indoc::indoc;
 
@@ -476,5 +514,26 @@ mod tests {
         for output in cases {
             assert!(!frozen_refusal_is_stale(output), "{output}");
         }
+    }
+
+    /// Both spellings name only exact releases; a name-only or range key and an unrelated
+    /// error name none.
+    #[test]
+    fn an_unused_patch_names_the_exact_releases_it_lists() {
+        let pnpm11 = indoc::indoc! {"
+            \u{1b}[31m[ERR_PNPM_UNUSED_PATCH]\u{1b}[39m The following patches were not used: @kobalte/core@2.0.0, left-pad, is-odd@^3.0.0, nanoid@3.3.8
+
+            Either remove them from \"patchedDependencies\" or update them to match packages in your dependencies.
+        "};
+        let named: Vec<_> = unused_patch_releases(pnpm11)
+            .into_iter()
+            .map(|release| format!("{}@{}", release.name, release.version.as_str()))
+            .collect();
+        assert_eq!(named, ["@kobalte/core@2.0.0", "nanoid@3.3.8"]);
+
+        let pnpm10 = "\u{2009}ERR_PNPM_PATCH_NOT_APPLIED\u{2009} The following patches were not applied: a@1.0.0";
+        assert_eq!(unused_patch_releases(pnpm10).len(), 1);
+        let other = "[ERR_PNPM_NO_MATCHING_VERSION] The following patches were not used: a@1.0.0";
+        assert_eq!(unused_patch_releases(other), []);
     }
 }

@@ -447,6 +447,14 @@ pub trait NodeLock: Send + Sync + 'static {
         None
     }
 
+    /// The exact releases whose patches a failed resolve's `output` says it left unused.
+    ///
+    /// The default recognizes no such refusal.
+    #[must_use]
+    fn unused_patch_releases(_output: &str) -> Vec<cooldown_core::LockedVersion> {
+        Vec::new()
+    }
+
     /// The mutating driver args that refresh the lock before a read-only command evaluates it.
     ///
     /// `window_minutes` carries the project-default cooldown floor when the package manager can
@@ -2485,6 +2493,10 @@ impl NodeLock for Pnpm {
 
     fn minimum_age_refusals(output: &str) -> Option<MinimumAgeRefusal> {
         pnpm_frozen::minimum_age_refusals(output)
+    }
+
+    fn unused_patch_releases(output: &str) -> Vec<cooldown_core::LockedVersion> {
+        pnpm_frozen::unused_patch_releases(output)
     }
 
     fn refresh_lock_args(window_minutes: Option<i64>) -> Option<Vec<String>> {
