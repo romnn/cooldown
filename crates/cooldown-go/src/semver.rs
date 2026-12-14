@@ -516,7 +516,7 @@ fn parse_pseudo_timestamp(ts: &[u8]) -> Option<Timestamp> {
     let sec = i8::try_from(field(12..14)?).ok()?;
     civil::date(year, month, day)
         .at(hour, min, sec, 0)
-        .to_zoned(TimeZone::UTC)
+        .to_zoned_datetime(TimeZone::UTC)
         .ok()
         .map(|z| z.timestamp())
 }

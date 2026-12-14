@@ -92,6 +92,7 @@ fn violated<L: NodeLock>(
 /// A pnpm lock whose importers each declare `chalk` as `(path, specifier, version)`, with a
 /// `packages:` entry per listed version.
 fn pnpm_lock(importers: &[(&str, &str, &str)], packages: &[&str]) -> String {
+    use std::fmt::Write as _;
     let importers = importers
         .iter()
         .map(|(path, specifier, version)| {
@@ -101,18 +102,23 @@ fn pnpm_lock(importers: &[(&str, &str, &str)], packages: &[&str]) -> String {
         })
         .collect::<Vec<_>>()
         .join("\n");
-    let packages = packages
-        .iter()
-        .map(|version| format!("  chalk@{version}: {{resolution: {{integrity: sha512-x}}}}"))
-        .collect::<Vec<_>>()
-        .join("\n");
+    // pnpm leaves out a section with no entries rather than writing it empty.
+    let mut section = String::new();
+    if !packages.is_empty() {
+        section.push_str("\npackages:\n");
+        for version in packages {
+            let _ = writeln!(
+                section,
+                "  chalk@{version}: {{resolution: {{integrity: sha512-x}}}}"
+            );
+        }
+    }
+    let packages = section;
     formatdoc! {"
         lockfileVersion: '9.0'
 
         importers:
         {importers}
-
-        packages:
         {packages}
     "}
 }

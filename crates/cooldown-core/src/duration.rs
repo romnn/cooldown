@@ -96,7 +96,7 @@ pub fn parse_freeze(s: &str) -> Result<Timestamp, CoreError> {
         ))
     })?;
     date.at(0, 0, 0, 0)
-        .to_zoned(TimeZone::UTC)
+        .to_zoned_datetime(TimeZone::UTC)
         .map(|z| z.timestamp())
         .map_err(|e| CoreError::Config(format!("invalid freeze date {trimmed:?}: {e}")))
 }

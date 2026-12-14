@@ -77,7 +77,7 @@ impl AckEntry {
             None => true,
             Some(s) => match s.parse::<Date>() {
                 Ok(until) => {
-                    let today = now.to_zoned(jiff::tz::TimeZone::UTC).date();
+                    let today = now.to_zoned_datetime(jiff::tz::TimeZone::UTC).date();
                     until >= today
                 }
                 Err(_) => true, // unparsable `until` errs on the side of keeping the ack
