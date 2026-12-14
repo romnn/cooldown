@@ -141,6 +141,9 @@ pub struct Fixture {
     pnpm_pool: Option<PnpmPool>,
     tag_independent: bool,
     cargo_as_of: Option<CargoAsOf>,
+    /// The cache home cooldown itself runs with, for a fixture that shares
+    /// [`jvm_cache_home`](Self::jvm_cache_home).
+    cooldown_cache_home: Option<PathBuf>,
 }
 
 impl Fixture {
@@ -158,6 +161,25 @@ impl Fixture {
     /// Create an empty fixture rooted at a fresh temp dir.
     pub fn new() -> Self {
         Self::stamp_git(Self::new_non_git())
+    }
+
+    /// Creates an empty fixture like [`new`](Self::new) for a test that drives Gradle or Maven.
+    ///
+    /// cooldown runs with [`jvm_cache_home`](Self::jvm_cache_home) as its cache home, so its
+    /// registry responses outlive the run as Gradle's and Maven's caches do, and a later run reuses
+    /// every response that is still fresh instead of asking Maven Central again.
+    pub fn jvm() -> Self {
+        let mut fixture = Self::new();
+        fixture.cooldown_cache_home = Some(Self::jvm_cache_home());
+        fixture
+    }
+
+    /// The cache home (`XDG_CACHE_HOME`) of cooldown in every [`jvm`](Self::jvm) fixture.
+    ///
+    /// Only cooldown's own launches use it: the variable would also move the caches of the tools
+    /// other suites drive.
+    pub fn jvm_cache_home() -> PathBuf {
+        Path::new(env!("CARGO_TARGET_TMPDIR")).join("cooldown-it-jvm-cache")
     }
 
     /// Creates an empty fixture like [`new`](Self::new) for a test that drives pnpm.
@@ -213,6 +235,7 @@ impl Fixture {
             pnpm_pool,
             tag_independent: false,
             cargo_as_of: None,
+            cooldown_cache_home: None,
         };
         if let Some(pool) = &fixture.pnpm_pool {
             pool.seed(&fixture.pnpm_cache_dir());
@@ -382,6 +405,13 @@ impl Fixture {
             ("PIXI_CACHE_DIR", home.join("pixi-cache").into()),
             ("PIXI_NO_CONFIG", "1".into()),
         ]
+    }
+
+    /// The cache home of cooldown's own launches, for a fixture that has one.
+    fn cooldown_cache_env(&self) -> Option<(&'static str, &Path)> {
+        self.cooldown_cache_home
+            .as_deref()
+            .map(|home| ("XDG_CACHE_HOME", home))
     }
 
     /// Publishes the private pnpm cache's new entries to the pool once a command has exited.
@@ -555,6 +585,7 @@ impl Fixture {
             .current_dir(self.dir.path())
             .envs(self.tool_env())
             .envs(self.run_horizon())
+            .envs(self.cooldown_cache_env())
             .envs(envs.iter().copied())
             .args(args)
             .args(self.tag_independent.then_some("--no-respect-dist-tags"))
@@ -580,6 +611,7 @@ impl Fixture {
             .current_dir(self.dir.path())
             .envs(self.tool_env())
             .envs(self.run_horizon())
+            .envs(self.cooldown_cache_env())
             .args(args)
             .args(self.tag_independent.then_some("--no-respect-dist-tags"))
             .arg("--dir")

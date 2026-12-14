@@ -177,7 +177,7 @@ fn gradle(fixture: &Fixture, args: &[&str]) -> CapturedOutput {
 
 /// A single-project build declaring `seed`, whose `gradle.lockfile` Gradle itself wrote.
 fn fixture(seed: Seed) -> Fixture {
-    let fixture = Fixture::new();
+    let fixture = Fixture::jvm();
     fixture.write("settings.gradle", SETTINGS);
     fixture.write("build.gradle", &build_gradle(seed));
     gradle(&fixture, &["dependencies", "--write-locks"]);
@@ -702,7 +702,7 @@ fn a_transitive_dependency_never_moves_unreported() {
 #[test]
 fn each_project_of_a_multi_project_build_lands_in_its_own_lock() {
     skip_if_missing!("gradle");
-    let fixture = Fixture::new();
+    let fixture = Fixture::jvm();
     fixture.write(
         "settings.gradle",
         indoc! {"
@@ -770,7 +770,7 @@ fn refusals(report: &Envelope) -> Vec<String> {
 #[test]
 fn a_repository_besides_maven_central_is_refused() {
     skip_if_missing!("gradle");
-    let fixture = Fixture::new();
+    let fixture = Fixture::jvm();
     fixture.write("settings.gradle", SETTINGS);
     let build = build_gradle(SEED_OLD).replace("mavenCentral()", "google(); mavenCentral()");
     fixture.write("build.gradle", &build);
@@ -816,7 +816,7 @@ fn a_maven_settings_mirror_is_refused() {
 #[test]
 fn a_lenient_lock_is_refused() {
     skip_if_missing!("gradle");
-    let fixture = Fixture::new();
+    let fixture = Fixture::jvm();
     fixture.write("settings.gradle", SETTINGS);
     let build = build_gradle(SEED_OLD).replace(
         "lockAllConfigurations()",
@@ -842,7 +842,7 @@ fn a_lenient_lock_is_refused() {
 #[test]
 fn a_target_moves_only_the_configurations_that_locked_its_old_version() {
     skip_if_missing!("gradle");
-    let fixture = Fixture::new();
+    let fixture = Fixture::jvm();
     fixture.write("settings.gradle", SETTINGS);
     // `integrationRuntime` extends `runtimeClasspath`, which the target pins, and requires the
     // newer release itself.
@@ -919,7 +919,7 @@ fn a_run_that_writes_another_file_publishes_nothing() {
         ),
     ];
     for (written, statement) in builds {
-        let fixture = Fixture::new();
+        let fixture = Fixture::jvm();
         fixture.write("settings.gradle", SETTINGS);
         let build = formatdoc! {"
             {build}
@@ -945,7 +945,7 @@ fn a_run_that_writes_another_file_publishes_nothing() {
 #[test]
 fn a_remapped_project_directory_lands_in_its_lock() {
     skip_if_missing!("gradle");
-    let fixture = Fixture::new();
+    let fixture = Fixture::jvm();
     fixture.write(
         "settings.gradle",
         indoc! {"
@@ -981,7 +981,7 @@ fn a_remapped_project_directory_lands_in_its_lock() {
 #[test]
 fn a_moved_root_project_lands_in_its_lock() {
     skip_if_missing!("gradle");
-    let fixture = Fixture::new();
+    let fixture = Fixture::jvm();
     fixture.write(
         "settings.gradle",
         indoc! {"
@@ -1025,7 +1025,7 @@ fn build_runs_where_gradle_configures_on_demand() {
 #[test]
 fn build_leaves_out_a_broken_subproject_below_the_project() {
     skip_if_missing!("gradle");
-    let fixture = Fixture::new();
+    let fixture = Fixture::jvm();
     fixture.write(
         "settings.gradle",
         indoc! {"
