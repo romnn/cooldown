@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## v0.1.3
+
 - **pnpm upgrades no longer fail on a directory link out of the repository in a tree cooldown
   can rule out from the `pnpm-workspace.yaml` patterns,** such as a Cargo `target/` or a
   virtualenv, and no longer walk such trees.
