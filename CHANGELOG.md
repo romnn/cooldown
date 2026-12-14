@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- **pnpm upgrades no longer add nested projects or local packages to the lock of a project
+  without `pnpm-workspace.yaml`.**
+
 ## v0.1.3
 
 - **pnpm upgrades no longer fail on a directory link out of the repository in a tree cooldown

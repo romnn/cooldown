@@ -503,7 +503,7 @@ pub trait NodeLock: Send + Sync + 'static {
     #[must_use]
     fn whole_graph_args(
         _pins: &[(String, String)],
-        _filters: &[String],
+        _scope: &UpdateScope,
         _window_minutes: Option<i64>,
         _minimum_age_excludes: &[String],
     ) -> Option<Vec<String>> {
@@ -2505,7 +2505,7 @@ impl NodeLock for Pnpm {
 
     fn whole_graph_args(
         pins: &[(String, String)],
-        filters: &[String],
+        scope: &UpdateScope,
         window_minutes: Option<i64>,
         minimum_age_excludes: &[String],
     ) -> Option<Vec<String>> {
@@ -2529,17 +2529,17 @@ impl NodeLock for Pnpm {
             return None;
         }
         let mut args = Vec::new();
-        for filter in filters {
-            args.push("--filter".to_string());
-            args.push(filter.clone());
-        }
-        if !filters.is_empty() {
+        if let UpdateScope::Members(filters) = scope {
+            for filter in filters {
+                args.push("--filter".to_string());
+                args.push(filter.clone());
+            }
             // A successful zero-selection update is indistinguishable from a resolver rejection in
             // the resulting lock diff, so an invalid location selector must fail explicitly.
             args.push("--fail-if-no-match".to_string());
         }
         args.push("update".to_string());
-        if filters.is_empty() {
+        if *scope == UpdateScope::Workspace {
             args.push("--recursive".to_string());
         }
         for (name, target) in pins {
@@ -2583,6 +2583,20 @@ impl NodeLock for Pnpm {
     fn build_args(_before: Option<&str>) -> Vec<String> {
         vec!["install".into()]
     }
+}
+
+/// The importers a joint pnpm update runs in.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum UpdateScope {
+    /// The project alone, which has no `pnpm-workspace.yaml`.
+    ///
+    /// A recursive or filtered command discovers nested projects even then, a local package's
+    /// directory included, and records every one as an importer.
+    Project,
+    /// The workspace members these location filters select.
+    Members(Vec<String>),
+    /// Every workspace member.
+    Workspace,
 }
 
 /// Turns off pnpm's `minimumReleaseAgeStrict` for one command.
