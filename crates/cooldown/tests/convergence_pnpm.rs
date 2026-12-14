@@ -3918,6 +3918,43 @@ fn upgrade_keeps_a_standalone_projects_lock_to_its_root() -> eyre::Result<()> {
     assert_bare_pnpm_accepts_the_lock(&fixture, "bare pnpm reads the upgraded project")
 }
 
+/// A direct dependency that a workspace override holds back is skipped without a trace in the
+/// manifest, even when the same run applies another change.
+#[test]
+fn upgrade_leaves_the_manifest_of_a_package_an_override_holds() -> eyre::Result<()> {
+    skip_if_missing!("pnpm", Ok(()));
+    let fixture = Fixture::pnpm().tag_independent();
+    let manifest = r#"{"name": "root", "version": "0.0.0", "dependencies": {"is-number": "^6.0.0", "is-odd": "^2.0.0"}}"#;
+    fixture.write("package.json", manifest);
+    fixture.write("pnpm-workspace.yaml", "overrides:\n  is-number: ^6.0.0\n");
+    seed_lock(&fixture, FREEZE);
+
+    let report = fixture.cooldown_json(&["upgrade", "--major", "--freeze", FREEZE]);
+    assert!(
+        report.ok(),
+        "{}",
+        fixture
+            .cooldown(&["upgrade", "--major", "--freeze", FREEZE])
+            .stderr_str()
+    );
+    assert!(
+        report.applied_names().contains("is-odd"),
+        "{:?}",
+        report.applied_names()
+    );
+    assert!(
+        !report.applied_names().contains("is-number"),
+        "{:?}",
+        report.applied_names()
+    );
+    // The row says where pnpm left the package rather than blaming a dependent.
+    let detail = report.skip_detail_for("is-number").unwrap_or_default();
+    assert!(detail.contains("left root at 6.0.0 instead of"), "{detail}");
+    let manifest = String::from_utf8(fixture.read_bytes("package.json"))?;
+    assert!(manifest.contains(r#""is-number": "^6.0.0""#), "{manifest}");
+    assert_bare_pnpm_accepts_the_lock(&fixture, "bare pnpm reads the upgraded project")
+}
+
 /// An upgrade that would leave a `patchedDependencies` entry unused is held with pnpm's own
 /// refusal, and the other candidates land beside it.
 #[test]
