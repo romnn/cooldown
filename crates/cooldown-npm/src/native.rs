@@ -107,8 +107,12 @@ impl NativeAge {
     }
 
     /// Reads the settings from `content`, the text of the file at `path`.
+    ///
+    /// A document that is only `---` or `null` holds no settings, as pnpm reads it.
     pub(crate) fn parse(content: &str, path: &Utf8Path) -> Result<Self> {
-        serde_saphyr::from_str(content).map_err(|err| CoreError::Parse(format!("{path}: {err}")))
+        serde_saphyr::from_str::<Option<Self>>(content)
+            .map(Option::unwrap_or_default)
+            .map_err(|err| CoreError::Parse(format!("{path}: {err}")))
     }
 }
 
@@ -565,6 +569,20 @@ mod tests {
 
     /// Only selectors pnpm reads exactly as cooldown does are written; the others are returned
     /// for reporting, both sorted and deduplicated.
+    /// An empty document holds no settings, however it is spelled.
+    #[test]
+    fn an_empty_document_holds_no_settings() -> eyre::Result<()> {
+        for empty in ["", "---\n", "null\n"] {
+            let age = NativeAge::parse(empty, Utf8Path::new("pnpm-workspace.yaml"))?;
+            assert_eq!(
+                (age.minutes, age.exclusions.is_none()),
+                (None, true),
+                "{empty:?}"
+            );
+        }
+        Ok(())
+    }
+
     #[test]
     fn native_selectors_split_written_from_omitted() {
         let selectors = [

@@ -90,7 +90,12 @@ impl<'de, V: Deserialize<'de>> Deserialize<'de> for YamlEntries<V> {
             fn visit_unit<E>(self) -> std::result::Result<Self::Value, E> {
                 Ok(YamlEntries(Vec::new()))
             }
+
+            fn visit_none<E>(self) -> std::result::Result<Self::Value, E> {
+                Ok(YamlEntries(Vec::new()))
+            }
         }
-        deserializer.deserialize_map(EntriesVisitor(std::marker::PhantomData))
+        // Asked for a mapping, the YAML reader rejects a null before the visitor sees it.
+        deserializer.deserialize_any(EntriesVisitor(std::marker::PhantomData))
     }
 }
