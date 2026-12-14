@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+- **pnpm upgrades no longer fail on a directory link out of the repository in a tree cooldown
+  can rule out from the `pnpm-workspace.yaml` patterns,** such as a Cargo `target/` or a
+  virtualenv, and no longer walk such trees.
+  A workspace that declares a local path dependency or runs pnpmfile hooks still copies the whole
+  tree.
+- **pnpm upgrades no longer add nested projects to the lock of a project without
+  `pnpm-workspace.yaml`** unless it declares a local path dependency.
+
 ## v0.1.2
 
 - **cooldown runs on a stack of its own instead of the platform's main-thread default,** whose
