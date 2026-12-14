@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## v0.1.4
+
 - **pnpm upgrades no longer leave a held package's new range in `package.json` when the same run
   applies another change,** such as a package a workspace `overrides` entry keeps back, and its
   row says where pnpm left it instead of blaming another package's requirement.
