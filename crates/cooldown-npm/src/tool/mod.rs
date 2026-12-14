@@ -16,7 +16,7 @@ use crate::lock::{
     AliasOnlyVersions, CopyLanding, CopyLedger, EffectiveRegistryQuery, FixedBinding, FixedOwner,
     LockBinding, MemberAttribution, MemberIndex, MemberResolution, MinimumAgeRefusal, NameVersion,
     NodeLock, SplitHold, SplitVerdict, UnattributedName, Unproven, UnprovenDeclaration,
-    WorkspaceDialect, WorkspaceManifests, YarnBindings,
+    UpdateScope, WorkspaceDialect, WorkspaceManifests, YarnBindings,
 };
 use crate::manifest;
 use crate::native::{
@@ -61,7 +61,7 @@ use edges::CopyEdges;
 
 struct WholeGraphInputs {
     exact_pins: Vec<(String, String)>,
-    importer_filters: Vec<String>,
+    scope: UpdateScope,
     /// The exact pins the widen rewrote with the user's authority.
     authorized: AuthorizedPins,
 }
@@ -75,7 +75,7 @@ struct SettledResolve {
 /// One importer-filtered exact-pin update, as [`NodeLock::whole_graph_args`] renders it.
 struct JointUpdate<'a> {
     pins: &'a [(String, String)],
-    filters: &'a [String],
+    scope: &'a UpdateScope,
     window_minutes: Option<i64>,
     minimum_age_excludes: &'a [String],
 }
@@ -3169,7 +3169,7 @@ impl<L: NodeLock> NpmTool<L> {
                 project,
                 &JointUpdate {
                     pins: &inputs.exact_pins,
-                    filters: &inputs.importer_filters,
+                    scope: &inputs.scope,
                     window_minutes,
                     minimum_age_excludes: &minimum_age_excludes,
                 },
@@ -3190,7 +3190,7 @@ impl<L: NodeLock> NpmTool<L> {
         Ok(inputs.authorized)
     }
 
-    /// The joint update's pins and filters for `plan`, with the manifests their exact pins need
+    /// The joint update's pins and importers for `plan`, with the manifests their exact pins need
     /// widened through `state`.
     fn prepare_whole_graph_inputs(
         project: &Project,
@@ -3255,13 +3255,21 @@ impl<L: NodeLock> NpmTool<L> {
                 pins.push(pin);
             }
         }
-        let filters = match importer_filters {
-            Some(filters) => filters.into_iter().collect::<Vec<_>>(),
-            None => Vec::new(),
+        // A filtered or recursive update records every project pnpm discovers, so a project
+        // without a workspace updates only itself, unless a pin belongs to another importer its
+        // lock already records.
+        let standalone = !project.root.join("pnpm-workspace.yaml").is_file();
+        let scope = match importer_filters {
+            Some(filters) if standalone && filters.iter().all(|filter| filter == ".") => {
+                UpdateScope::Project
+            }
+            None if standalone => UpdateScope::Project,
+            Some(filters) => UpdateScope::Members(filters.into_iter().collect()),
+            None => UpdateScope::Workspace,
         };
         Ok(WholeGraphInputs {
             exact_pins: pins,
-            importer_filters: filters,
+            scope,
             authorized,
         })
     }
@@ -3274,7 +3282,7 @@ impl<L: NodeLock> NpmTool<L> {
     ) -> Result<()> {
         let Some(args) = L::whole_graph_args(
             update.pins,
-            update.filters,
+            update.scope,
             update.window_minutes,
             update.minimum_age_excludes,
         ) else {
@@ -5926,7 +5934,7 @@ mod tests {
                 "8.0.0".to_string(),
             ),
         ];
-        let filters = vec![".".to_string(), "./packages/app".to_string()];
+        let filters = UpdateScope::Members(vec![".".to_string(), "./packages/app".to_string()]);
         let pin_exclusions = [
             "@typescript-eslint/eslint-plugin@8.0.0".to_string(),
             "eslint@9.5.0".to_string(),
@@ -5952,10 +5960,23 @@ mod tests {
             ])
         );
         assert_eq!(
-            Pnpm::whole_graph_args(&pins, &[], None, &[]),
+            Pnpm::whole_graph_args(&pins, &UpdateScope::Workspace, None, &[]),
             Some(vec![
                 "update".to_string(),
                 "--recursive".to_string(),
+                "eslint@9.5.0".to_string(),
+                "@typescript-eslint/eslint-plugin@8.0.0".to_string(),
+                "--lockfile-only".to_string(),
+                "--no-save".to_string(),
+                "--config.minimumReleaseAgeStrict=false".to_string(),
+            ])
+        );
+        // A project without a workspace updates only itself, since a recursive or filtered command
+        // would record nested projects as importers.
+        assert_eq!(
+            Pnpm::whole_graph_args(&pins, &UpdateScope::Project, None, &[]),
+            Some(vec![
+                "update".to_string(),
                 "eslint@9.5.0".to_string(),
                 "@typescript-eslint/eslint-plugin@8.0.0".to_string(),
                 "--lockfile-only".to_string(),
@@ -6025,7 +6046,7 @@ mod tests {
         ];
         let update = Pnpm::whole_graph_args(
             &[("lodash".to_string(), "4.17.21".to_string())],
-            &[".".to_string()],
+            &UpdateScope::Members(vec![".".to_string()]),
             Some(20160),
             &single,
         )
@@ -9850,6 +9871,7 @@ packages:
             root.join("package.json"),
             r#"{ "dependencies": { "chalk": "^5.0.0" } }"#,
         )?;
+        std::fs::write(root.join("pnpm-workspace.yaml"), "packages: []\n")?;
         let project = Project {
             root: root.clone(),
             kind: Pnpm::ID,
@@ -9884,8 +9906,34 @@ packages:
             "only the direct candidate is a targeted-update pin"
         );
         assert!(
-            !inputs.importer_filters.is_empty(),
+            matches!(inputs.scope, UpdateScope::Members(_)),
             "the transitive's empty member set must not force the recursive fallback"
+        );
+
+        // Without a workspace a root pin updates the project alone, while a pin another recorded
+        // importer owns still names its importers.
+        std::fs::remove_file(root.join("pnpm-workspace.yaml"))?;
+        let inputs = NpmTool::<Pnpm>::prepare_whole_graph_inputs(
+            &project,
+            &plan,
+            &HashSet::new(),
+            &mut journal.state_for(&journal)?,
+        )?;
+        assert_eq!(inputs.scope, UpdateScope::Project);
+        let mut shared = plan.clone();
+        shared.changes[0].members.push(cooldown_core::MemberRef {
+            name: "demo".to_string(),
+            path: "examples/demo".to_string(),
+        });
+        let inputs = NpmTool::<Pnpm>::prepare_whole_graph_inputs(
+            &project,
+            &shared,
+            &HashSet::new(),
+            &mut journal.state_for(&journal)?,
+        )?;
+        assert_eq!(
+            inputs.scope,
+            UpdateScope::Members(vec![".".to_string(), "./examples/demo".to_string()])
         );
         Ok(())
     }
@@ -10266,7 +10314,7 @@ packages:
                     echo '{}'; exit 0 ;;
                   *"config get"*)
                     echo 'null'; exit 0 ;;
-                  *" update "*)
+                  *"update "*)
                     echo update >> "$fixture_root/legs.log"
                     cp "$fixture_root/floated.yaml" pnpm-lock.yaml; exit 0 ;;
                   *"--resolution-only"*)
@@ -10451,7 +10499,7 @@ packages:
                     echo '{}'; exit 0 ;;
                   *"config get"*)
                     echo 'null'; exit 0 ;;
-                  *" update "*)
+                  *"update "*)
                     cp "$fixture_root/floated.yaml" pnpm-lock.yaml; exit 0 ;;
                   *"--resolution-only"*)
                     touch resolving
@@ -10551,7 +10599,7 @@ packages:
                     echo '{}'; exit 0 ;;
                   *"config get"*)
                     echo 'null'; exit 0 ;;
-                  *" update "*)
+                  *"update "*)
                     cp "$fixture_root/floated.yaml" pnpm-lock.yaml; exit 0 ;;
                   *"--resolution-only"*)
                     echo '# edited elsewhere' >> pnpm-workspace.yaml
@@ -10622,7 +10670,7 @@ packages:
                     echo '{}'; exit 0 ;;
                   *"config get"*)
                     echo 'null'; exit 0 ;;
-                  *" update "*)
+                  *"update "*)
                     cp "$fixture_root/floated.yaml" pnpm-lock.yaml
                     echo '[ERR_PNPM_MINIMUM_RELEASE_AGE_VIOLATION] lock rejected' >&2; exit 1 ;;
                   *"--resolution-only"*)
@@ -12089,6 +12137,11 @@ mod whole_graph_tests {
     /// Writes each importer's `package.json` and returns the `pnpm-lock.yaml` body describing the
     /// workspace, with a `packages:` entry per distinct resolved `name@version`.
     fn workspace(root: &Utf8Path, importers: &[Importer]) -> eyre::Result<String> {
+        let mut members = String::from("packages:\n");
+        for importer in importers {
+            let _ = writeln!(members, "  - {}", importer.path);
+        }
+        std::fs::write(root.join("pnpm-workspace.yaml"), members)?;
         let mut lock = String::from("lockfileVersion: '9.0'\n\nimporters:\n");
         let mut packages: BTreeSet<(String, String)> = BTreeSet::new();
         for importer in importers {
@@ -12415,7 +12468,7 @@ mod whole_graph_tests {
             &root,
             indoc! {r#"
                   *"--frozen-lockfile"*) exit 0 ;;
-                  *" update "*|*"install"*)
+                  *"update "*|*"install"*)
                     cp settled.yaml pnpm-lock.yaml; exit 0 ;;
             "#},
         )?;
@@ -12575,7 +12628,7 @@ mod whole_graph_tests {
             &root,
             indoc! {r#"
                   *"--frozen-lockfile"*) exit 0 ;;
-                  *" update "*|*"install"*)
+                  *"update "*|*"install"*)
                     cp settled.yaml pnpm-lock.yaml; exit 0 ;;
             "#},
         )?;
@@ -13146,7 +13199,7 @@ mod whole_graph_tests {
             let script = fake_pnpm_answering_exclusions(
                 &root,
                 indoc! {r#"
-                      *" update "*)
+                      *"update "*)
                         exit 0 ;;
                 "#},
                 &format!("echo '{}'; exit 0", serde_json::to_string(scalar)?),
@@ -13242,7 +13295,7 @@ mod whole_graph_tests {
                       *"--frozen-lockfile"*)
                         grep -q 'foo@1.1.0' pnpm-workspace.yaml || exit 1
                         exit 0 ;;
-                      *" update "*|*"install"*)
+                      *"update "*|*"install"*)
                         cp settled.yaml pnpm-lock.yaml; exit 0 ;;
                 "#},
             effective_exclusions,
@@ -14888,7 +14941,7 @@ mod whole_graph_tests {
         let script = fake_pnpm(
             &root,
             indoc! {r#"
-                  *" update "*)
+                  *"update "*)
                     cp floated.yaml pnpm-lock.yaml; exit 0 ;;
             "#},
         )?;
@@ -15045,7 +15098,7 @@ mod whole_graph_tests {
         let script = fake_pnpm(
             &root,
             indoc! {r#"
-                  *" update "*)
+                  *"update "*)
                     cp app-only.yaml pnpm-lock.yaml; exit 0 ;;
             "#},
         )?;
@@ -15116,7 +15169,7 @@ mod whole_graph_tests {
         let script = fake_pnpm(
             &root,
             indoc! {r#"
-                  *" update "*)
+                  *"update "*)
                     echo '[ERR_PNPM_MINIMUM_RELEASE_AGE_VIOLATION] lock rejected' >&2; exit 1 ;;
                   *"--resolution-only"*)
                     grep -q 'mongoose@^9.0.0' pnpm-workspace.yaml || exit 1
@@ -15126,6 +15179,7 @@ mod whole_graph_tests {
                     exit 0 ;;
             "#},
         )?;
+        let settings = read(&root, "pnpm-workspace.yaml")?;
         let tool = tool_with(&script)?;
         let plan = Plan {
             changes: vec![change("mongoose", "9.9.1", "9.9.3", &[("app", "app")])],
@@ -15197,8 +15251,9 @@ mod whole_graph_tests {
         // The exclusion is honored where cooldown writes: no excluded manifest edit, and no
         // temporary override left in the workspace configuration.
         assert_eq!(read(&root, "legacy/package.json")?, legacy_manifest);
-        assert!(
-            !root.join("pnpm-workspace.yaml").exists(),
+        assert_eq!(
+            read(&root, "pnpm-workspace.yaml")?,
+            settings,
             "the temporary overrides must not persist"
         );
         Ok(())
@@ -15246,7 +15301,7 @@ mod whole_graph_tests {
         let script = fake_pnpm(
             &root,
             indoc! {r#"
-                  *" update "*)
+                  *"update "*)
                     cp settled.yaml pnpm-lock.yaml; exit 0 ;;
             "#},
         )?;
@@ -15312,7 +15367,7 @@ mod whole_graph_tests {
         let script = fake_pnpm(
             &root,
             indoc! {r#"
-                  *" update "*)
+                  *"update "*)
                     cp app-only.yaml pnpm-lock.yaml; exit 0 ;;
             "#},
         )?;
@@ -16299,6 +16354,7 @@ mod whole_graph_tests {
         let (_dir, root) = tempdir_root()?;
         let (lock, script) = sibling_moves_pin_fixture(&root)?;
         let manifest = read(&root, "apps/app/package.json")?;
+        let settings = read(&root, "pnpm-workspace.yaml")?;
         let tool = tool_with(&script)?;
         let project = project(&root);
         let nanoid = change("nanoid", "3.3.7", "3.3.8", &HIDDEN_PIN_MEMBERS);
@@ -16337,7 +16393,7 @@ mod whole_graph_tests {
         assert!(!settled.contains("happy-dom@20.14.6"), "{settled}");
         assert!(settled.contains("nanoid@3.3.8:"), "{settled}");
         assert_eq!(read(&root, "apps/app/package.json")?, manifest);
-        assert!(!root.join("pnpm-workspace.yaml").exists());
+        assert_eq!(read(&root, "pnpm-workspace.yaml")?, settings);
         Ok(())
     }
 
@@ -16499,7 +16555,7 @@ mod whole_graph_tests {
         let script = fake_pnpm(
             &root,
             indoc! {r#"
-                  *" update "*)
+                  *"update "*)
                     cp both.yaml pnpm-lock.yaml; exit 0 ;;
             "#},
         )?;
@@ -16682,7 +16738,7 @@ mod whole_graph_tests {
         let script = fake_pnpm(
             root,
             indoc! {r#"
-                  *" update "*)
+                  *"update "*)
                     cp floated.yaml pnpm-lock.yaml; exit 0 ;;
                   *"install"*)
                     cp repaired.yaml pnpm-lock.yaml; exit 0 ;;
@@ -16818,7 +16874,7 @@ mod whole_graph_tests {
         let script = fake_pnpm(
             root,
             indoc! {r#"
-                  *" update "*)
+                  *"update "*)
                     cp floated.yaml pnpm-lock.yaml; exit 0 ;;
                   *"install"*)
                     cp repaired.yaml pnpm-lock.yaml; exit 0 ;;
@@ -17543,7 +17599,7 @@ mod whole_graph_tests {
         let script = fake_pnpm(
             &root,
             indoc! {r#"
-                  *" update "*)
+                  *"update "*)
                     cp settled.yaml pnpm-lock.yaml; exit 0 ;;
             "#},
         )?;
@@ -17632,7 +17688,7 @@ mod whole_graph_tests {
             let script = fake_pnpm(
                 &root,
                 indoc! {r#"
-                      *" update "*)
+                      *"update "*)
                         cp settled.yaml pnpm-lock.yaml; exit 0 ;;
                 "#},
             )?;
@@ -17710,7 +17766,7 @@ mod whole_graph_tests {
             let script = fake_pnpm(
                 &root,
                 indoc! {r#"
-                      *" update "*)
+                      *"update "*)
                         cp settled.yaml pnpm-lock.yaml; exit 0 ;;
                 "#},
             )?;
@@ -17789,7 +17845,7 @@ mod whole_graph_tests {
         let script = fake_pnpm(
             &root,
             indoc! {r#"
-                  *" update "*)
+                  *"update "*)
                     cp settled.yaml pnpm-lock.yaml; exit 0 ;;
             "#},
         )?;
@@ -17869,7 +17925,7 @@ mod whole_graph_tests {
             let script = fake_pnpm(
                 &root,
                 indoc! {r#"
-                      *" update "*)
+                      *"update "*)
                         cp settled.yaml pnpm-lock.yaml; exit 0 ;;
                 "#},
             )?;
@@ -17967,7 +18023,7 @@ mod whole_graph_tests {
             let script = fake_pnpm(
                 &root,
                 indoc! {r#"
-                      *" update "*)
+                      *"update "*)
                         cp settled.yaml pnpm-lock.yaml; exit 0 ;;
                 "#},
             )?;
@@ -18054,7 +18110,7 @@ mod whole_graph_tests {
             let script = fake_pnpm(
                 &root,
                 indoc! {r#"
-                      *" update "*)
+                      *"update "*)
                         cp settled.yaml pnpm-lock.yaml; exit 0 ;;
                 "#},
             )?;
@@ -18140,7 +18196,7 @@ mod whole_graph_tests {
             let script = fake_pnpm(
                 &root,
                 indoc! {r#"
-                      *" update "*)
+                      *"update "*)
                         cp settled.yaml pnpm-lock.yaml; exit 0 ;;
                 "#},
             )?;
@@ -18473,7 +18529,7 @@ mod whole_graph_tests {
             let script = fake_pnpm(
                 &root,
                 indoc! {r#"
-                      *" update "*)
+                      *"update "*)
                         cp settled.yaml pnpm-lock.yaml; exit 0 ;;
                 "#},
             )?;
@@ -18559,7 +18615,7 @@ mod whole_graph_tests {
         let script = fake_pnpm(
             &root,
             indoc! {r#"
-                  *" update "*)
+                  *"update "*)
                     cp settled.yaml pnpm-lock.yaml; exit 0 ;;
             "#},
         )?;
@@ -18646,7 +18702,7 @@ mod whole_graph_tests {
             let script = fake_pnpm(
                 &root,
                 indoc! {r#"
-                      *" update "*)
+                      *"update "*)
                         cp settled.yaml pnpm-lock.yaml; exit 0 ;;
                 "#},
             )?;
@@ -18797,7 +18853,7 @@ mod whole_graph_tests {
         let script = fake_pnpm(
             &root,
             indoc! {r#"
-                  *" update "*)
+                  *"update "*)
                     cp settled.yaml pnpm-lock.yaml; exit 0 ;;
             "#},
         )?;
@@ -18958,7 +19014,7 @@ mod whole_graph_tests {
         let script = fake_pnpm(
             &root,
             indoc! {r#"
-                  *" update "*)
+                  *"update "*)
                     cp settled.yaml pnpm-lock.yaml; exit 0 ;;
             "#},
         )?;
@@ -19115,7 +19171,7 @@ mod whole_graph_tests {
         let script = fake_pnpm(
             &root,
             indoc! {r#"
-                  *" update "*)
+                  *"update "*)
                     cp split.yaml pnpm-lock.yaml; exit 0 ;;
             "#},
         )?;

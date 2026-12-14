@@ -3881,3 +3881,39 @@ fn upgrade_ignores_a_link_out_of_the_workspace_where_pnpm_finds_no_member() -> e
     }
     assert_bare_pnpm_accepts_the_lock(&fixture, "bare pnpm reads the upgraded workspace")
 }
+
+/// A project without `pnpm-workspace.yaml` whose local package makes the resolver copy hold the
+/// whole tree records neither a nested example nor the local package as an importer, as a plain
+/// `pnpm install` does not.
+#[test]
+fn upgrade_keeps_a_standalone_projects_lock_to_its_root() -> eyre::Result<()> {
+    skip_if_missing!("pnpm", Ok(()));
+    let fixture = Fixture::pnpm().tag_independent();
+    fixture.write(
+        "package.json",
+        r#"{"name": "root", "version": "0.0.0", "dependencies": {"is-number": "^6.0.0", "x": "file:./vendor/x"}}"#,
+    );
+    fixture.write(
+        "vendor/x/package.json",
+        r#"{"name": "x", "version": "1.0.0"}"#,
+    );
+    fixture.write(
+        "examples/demo/package.json",
+        r#"{"name": "demo", "version": "0.0.0", "dependencies": {"is-odd": "^2.0.0"}}"#,
+    );
+    seed_lock(&fixture, FREEZE);
+
+    let report = fixture.cooldown_json(&["upgrade", "--major", "--freeze", FREEZE]);
+    assert!(
+        report.ok() && report.summary_applied() >= 1,
+        "the root should upgrade: {}",
+        fixture
+            .cooldown(&["upgrade", "--major", "--freeze", FREEZE])
+            .stderr_str()
+    );
+    let lock = String::from_utf8(fixture.read_bytes("pnpm-lock.yaml"))?;
+    for importer in ["  examples/demo:", "  vendor/x:"] {
+        assert!(!lock.contains(importer), "{importer} recorded in\n{lock}");
+    }
+    assert_bare_pnpm_accepts_the_lock(&fixture, "bare pnpm reads the upgraded project")
+}
