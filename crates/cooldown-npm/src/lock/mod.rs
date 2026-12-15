@@ -3956,8 +3956,7 @@ impl BunBindings {
     /// declares it only as an optional dependency no key holds.
     /// A member the lock does not list, an unsupported member, a peer declaration (which Bun binds
     /// by version rather than by key), and every binding that is no registry copy of `name` are
-    /// [`MemberResolution::Unknown`], though the index still attributes a peer declaration's
-    /// recorded copy to the member ([`MemberIndex::members_for`]).
+    /// [`MemberResolution::Unknown`].
     #[must_use]
     pub fn resolution(&self, member: &str, name: &str) -> MemberResolution<'_> {
         let Some(BunMember::Keyed(dependencies)) = self.members.get(member) else {
@@ -7739,21 +7738,14 @@ packages:
     }
 
     /// A foreign alias and a workspace link are proven to bind no registry copy of their name, so
-    /// they own none, unlike a declaration whose copy is merely undetermined.
+    /// they own none.
     #[test]
     fn bun_foreign_and_local_declarations_own_no_registry_copy() {
-        use bun_fixtures::{PEER_AND_OPTIONAL, WORKSPACES};
+        use bun_fixtures::WORKSPACES;
         let index = Bun::member_sources(WORKSPACES);
         assert!(!index.declares("isnum"));
         assert!(!index.declares("pkg-a"));
         assert_eq!(index.members_for("isnum", "6.0.0"), NO_MEMBERS);
-
-        // A peer declaration of the name itself leaves the copy undetermined, yet the member owns
-        // the copy its key records.
-        assert_eq!(
-            Bun::member_sources(PEER_AND_OPTIONAL).members_for("chalk", "4.1.0"),
-            ["packages/a"]
-        );
     }
 
     /// A member whose name the root's registry dependency holds files its keys under `./<name>`

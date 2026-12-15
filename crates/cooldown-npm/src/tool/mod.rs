@@ -1091,11 +1091,11 @@ impl LandedLock {
                     bindings.resolution(&member.path, name) == MemberResolution::Resolved(target)
                 });
             }
-            // Bun judges every member on the copy the index attributes to it, the one its package
-            // key records, which is the copy the executor's final check reads too.
+            // Bun judges every member on the copy the index attributes to it, which is the copy the
+            // executor's final check reads too.
             // So another member's newer copy never stands in for it, even for a member whose
             // binding the lock leaves undetermined, such as one that also declares the name as a
-            // peer, and a foreign or local binding owns no copy of the name at all.
+            // peer.
             MemberAttribution::PackageKeys(_) => {
                 let owners = self.members.members_for(name, target);
                 return change
@@ -11787,9 +11787,8 @@ packages:
     }
 
     /// Bun's landing is judged at each declaring member's own binding: a newer copy another member
-    /// binds never stands in for the member's own, an alias is never landed by a copy of the name
-    /// elsewhere, and only a member whose own copy the lock leaves undetermined falls back to the
-    /// name's newest copy.
+    /// binds never stands in for the member's own, and an alias is never landed by a copy of the
+    /// name elsewhere.
     #[test]
     fn bun_landing_is_verified_at_each_declaring_member() -> eyre::Result<()> {
         let dir = tempfile::tempdir()?;
@@ -11830,9 +11829,8 @@ packages:
         assert!(!exact_target_reached::<Bun>(&project, &to("4.1.2"), None)?);
         assert!(!exact_target_reached::<Bun>(&project, &to("4.1.0"), None)?);
 
-        // A member that also declares the name as a peer binds a copy the lock leaves
-        // undetermined, so the name's newest copy is the evidence, as before Bun members were
-        // attributed.
+        // A member that also declares the name as a peer is judged on the copy its key records,
+        // here the root's bare key, since it has no nested one.
         let peer = lock("^4.1.0", "").replace(
             r#""dependencies": { "chalk": "^4.1.0" } },"#,
             r#""dependencies": { "chalk": "^4.1.0" }, "peerDependencies": { "chalk": "^4.0.0" } },"#,
