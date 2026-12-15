@@ -423,7 +423,8 @@ async fn run_pin_restore_resync<C: CandidateCommand>(
 /// Cooldown owns every manifest write, so the manager writes the lock alone and a manifest it or
 /// anyone else changes meanwhile is a conflict.
 /// Every exit puts back each pinned manifest that still holds cooldown's pin before it reports,
-/// so no temporary pin outlives the landing, even one a conflict ends.
+/// and an exit before a successful relock also the lock that relock may have written from the
+/// pins, so no temporary pin outlives the landing, even one a conflict ends.
 async fn run_pinned_declarations<C: CandidateCommand>(
     command: &C,
     project: &Project,
@@ -449,6 +450,7 @@ async fn run_pinned_declarations<C: CandidateCommand>(
             pins.push((file.clone(), pinned));
         }
     }
+    let lock_preimage = state.file(lock).cloned();
     let relocked = match state.write_owned_all(
         pins.iter()
             .map(|(file, pinned)| (file.path(), pinned.as_bytes())),
@@ -464,8 +466,13 @@ async fn run_pinned_declarations<C: CandidateCommand>(
         }
         Err(error) => Err(error),
     };
+    let aborted = !matches!(relocked, Ok(Ok(())));
     let mut restored = Ok(());
-    for (file, _) in &pins {
+    for file in pins
+        .iter()
+        .map(|(file, _)| file)
+        .chain(lock_preimage.iter().filter(|_| aborted))
+    {
         let attempt = state.restore_file(file);
         if restored.is_ok() {
             restored = attempt;
@@ -1348,6 +1355,7 @@ mod tests {
             root.join("packages/lib/package.json"),
             PINNED_MEMBER_MANIFEST,
         )?;
+        std::fs::write(root.join("bun.lock"), "baseline")?;
         let project = fallback_project(root);
         let mut change = change("chalk", "5.6.0", "5.6.2");
         change.members = vec![
@@ -1421,7 +1429,8 @@ mod tests {
     }
 
     /// A member edited while Bun relocks ends the landing with a conflict that keeps the edit, and
-    /// still takes cooldown's temporary pin out of the root's manifest.
+    /// still takes cooldown's temporary pin out of the root's manifest and the lock written from
+    /// it.
     #[tokio::test]
     async fn a_conflict_during_the_pinned_relock_leaves_no_pin_behind() -> eyre::Result<()> {
         let dir = tempfile::tempdir()?;
@@ -1444,6 +1453,7 @@ mod tests {
             std::fs::read_to_string(root.join("packages/lib/package.json"))?,
             edit
         );
+        assert_eq!(std::fs::read_to_string(root.join("bun.lock"))?, "baseline");
         Ok(())
     }
 
