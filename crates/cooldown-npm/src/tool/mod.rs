@@ -8,15 +8,15 @@
 
 use crate::admissions::Listed;
 use crate::apply::landing::{
-    CandidateLanding, CandidateRunner, LandingPlan, absolute_cutoff_from_project,
-    candidate_landing, holds_exact_pins, target_in_declared_range, window_minutes_from_cutoff,
+    CandidateRunner, LandingPlan, absolute_cutoff_from_project, candidate_landing,
+    holds_exact_pins, target_in_declared_range, window_minutes_from_cutoff,
 };
 use crate::exclusions::{MatchSemantics, exact_exclusion};
 use crate::lock::{
-    AliasOnlyVersions, CopyLanding, CopyLedger, EffectiveRegistryQuery, FixedBinding, FixedOwner,
-    LockBinding, MemberAttribution, MemberIndex, MemberResolution, MinimumAgeRefusal, NameVersion,
-    NodeLock, SplitHold, SplitVerdict, UnattributedName, Unproven, UnprovenDeclaration,
-    UpdateScope, WorkspaceDialect, WorkspaceManifests, YarnBindings,
+    AliasOnlyVersions, CopyLanding, CopyLedger, EffectiveRegistryQuery, ExactLanding, FixedBinding,
+    FixedOwner, LockBinding, MemberAttribution, MemberIndex, MemberResolution, MinimumAgeRefusal,
+    NameVersion, NodeLock, SplitHold, SplitVerdict, UnattributedName, Unproven,
+    UnprovenDeclaration, UpdateScope, WorkspaceDialect, WorkspaceManifests, YarnBindings,
 };
 use crate::manifest;
 use crate::native::{
@@ -1145,7 +1145,7 @@ enum CandidateDecision {
     /// Land it through this transaction, judging the settled lock against these pin rewrites and
     /// reading its selectors through these manifest edits.
     Land {
-        landing: CandidateLanding,
+        landing: ExactLanding,
         authorized: AuthorizedPins,
         edits: ManifestEdits,
     },
@@ -11669,13 +11669,12 @@ packages:
                 echo "$*" >> legs.log
                 land() {
                     sed -e "s|\"$1\": \[\"$1@1.0.0\"|\"$1\": [\"$1@1.1.0\"|" \
-                        -e "s|\"$1\": \"^1.0.0\"|\"$1\": \"^1.1.0\"|" \
                       bun.lock > bun.next && mv bun.next bun.lock
                 }
                 case "$*" in
                   "install --lockfile-only --ignore-scripts")
-                    if grep -q '"first": "^1.1.0"' package.json; then land first; fi
-                    if grep -q '"second": "^1.1.0"' package.json; then
+                    if grep -q '"first": "1.1.0"' package.json; then land first; fi
+                    if grep -q '"second": "1.1.0"' package.json; then
                       land second
                       grep -v '"pkg-a/pinned"' bun.lock > bun.next && mv bun.next bun.lock
                     fi
@@ -11771,17 +11770,15 @@ packages:
             )
         );
 
-        // The lock and manifests are the first candidate's post-state, the member's nested copy
-        // and the second caret restored.
-        let first_landed = baseline
-            .replace(r#""first@1.0.0""#, r#""first@1.1.0""#)
-            .replace(r#""first": "^1.0.0""#, r#""first": "^1.1.0""#);
+        // The lock is the first candidate's post-state, with the member's nested copy restored,
+        // and both carets stay as they were, since each admits its target.
+        let first_landed = baseline.replace(r#""first@1.0.0""#, r#""first@1.1.0""#);
         assert_eq!(
             std::fs::read_to_string(root.join("bun.lock"))?,
             first_landed
         );
         let declared = std::fs::read_to_string(root.join("package.json"))?;
-        assert!(declared.contains(r#""first": "^1.1.0""#), "{declared}");
+        assert!(declared.contains(r#""first": "^1.0.0""#), "{declared}");
         assert!(declared.contains(r#""second": "^1.0.0""#), "{declared}");
         Ok(())
     }
@@ -12146,7 +12143,7 @@ packages:
         Ok(())
     }
 
-    /// An install that changes nothing never lands a candidate whose only declaring member aliases
+    /// A landing that changes nothing never lands a candidate whose only declaring member aliases
     /// the name, even though a registry copy of the name elsewhere already sits at the target.
     #[cfg(unix)]
     #[tokio::test]
@@ -12182,7 +12179,7 @@ packages:
         let mutation = PreparedMutation::prepare(&tool, &bun_project(&root), &plan).await?;
         let report = tool.apply(&mutation).await?;
 
-        // The no-op install ran, yet nothing is reported applied.
+        // The no-op relock ran, yet nothing is reported applied.
         assert!(std::fs::read_to_string(root.join("legs.log"))?.contains("install"));
         assert_eq!(report.applied, []);
         let [skip] = report.skipped.as_slice() else {

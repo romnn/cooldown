@@ -726,7 +726,7 @@ impl CandidateRunner for ScriptedLanding<'_> {
         &self,
         project: &Project,
         change: &Change,
-        _landing: &CandidateLanding,
+        _landing: &ExactLanding,
         state: &mut ProjectMutationState,
     ) -> Result<Result<()>> {
         let args = ["install".to_string(), change.package.name.clone()];

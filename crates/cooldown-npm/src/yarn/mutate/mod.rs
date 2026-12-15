@@ -41,7 +41,8 @@
 mod tests;
 
 use super::verify::{self, Copied, ResolveCopy};
-use crate::apply::landing::{CandidateLanding, CandidateRunner};
+use crate::apply::landing::CandidateRunner;
+use crate::lock::ExactLanding;
 use crate::lock::berry_seed::{self, Seeding};
 use crate::lock::{NameVersion, NodeLock as _, YarnBerry};
 use crate::manifest;
@@ -365,10 +366,10 @@ impl CandidateRunner for Landing<'_> {
         &self,
         project: &Project,
         change: &Change,
-        landing: &CandidateLanding,
+        landing: &ExactLanding,
         state: &mut ProjectMutationState,
     ) -> Result<Result<()>> {
-        if !matches!(landing, CandidateLanding::Seeded) {
+        if !matches!(landing, ExactLanding::Seeded) {
             return Err(CoreError::System(
                 "a Yarn Berry landing seeds its descriptors; it runs no other transaction".into(),
             ));

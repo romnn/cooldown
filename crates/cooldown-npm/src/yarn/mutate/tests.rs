@@ -2,7 +2,8 @@
 //! verification, configuration queries, and lock-only installs, and records what each run saw.
 
 use super::{NativeGate, floor_minutes};
-use crate::apply::landing::{CandidateLanding, CandidateRunner};
+use crate::apply::landing::CandidateRunner;
+use crate::lock::ExactLanding;
 use crate::lock::{NodeLock as _, Yarn};
 use crate::manifest::workspaces::YarnEnvironment;
 use crate::registry::NPM;
@@ -692,7 +693,7 @@ impl CandidateRunner for Credentialed {
         &self,
         _project: &Project,
         _change: &Change,
-        _landing: &CandidateLanding,
+        _landing: &ExactLanding,
         _state: &mut cooldown_core::ProjectMutationState,
     ) -> cooldown_core::Result<cooldown_core::Result<()>> {
         Ok(Err(CoreError::UnacceptableResolve(
@@ -969,7 +970,7 @@ impl CandidateRunner for ReplacedDuringHold {
         &self,
         _project: &Project,
         _change: &Change,
-        _landing: &CandidateLanding,
+        _landing: &ExactLanding,
         _state: &mut cooldown_core::ProjectMutationState,
     ) -> cooldown_core::Result<cooldown_core::Result<()>> {
         Err(CoreError::System("a held candidate never lands".into()))
@@ -1028,7 +1029,7 @@ async fn a_landing_never_publishes_over_a_lock_edited_after_it_was_authorized() 
         .land(
             &world.project,
             &chalk_change(),
-            &CandidateLanding::Seeded,
+            &ExactLanding::Seeded,
             &mut state,
         )
         .await?;
@@ -1061,7 +1062,7 @@ impl CandidateRunner for EditedAfterPublication {
         &self,
         _project: &Project,
         _change: &Change,
-        _landing: &CandidateLanding,
+        _landing: &ExactLanding,
         state: &mut cooldown_core::ProjectMutationState,
     ) -> cooldown_core::Result<cooldown_core::Result<()>> {
         let result = state.write_owned(Utf8Path::new("yarn.lock"), SETTLED.as_bytes());
