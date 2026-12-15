@@ -14,6 +14,9 @@
 - **Bun upgrades land the planned version when a newer release satisfies the range,** such as the
   newest release before a `--freeze` cutoff, instead of rolling the change back because Bun
   resolved the newer one. A range that already admits the planned version stays as it is.
+- **A Bun workspace member whose name another member or a root dependency also uses no longer
+  hides every other member's dependencies,** which cooldown now still attributes, reports and
+  upgrades per member; only the names that member declares lose their attribution.
 - **cooldown pauses every request to a registry that answers 429 and keeps retrying a refused
   request for up to 2 minutes,** instead of failing after three quick retries per request.
   `--retry-for` (or `COOLDOWN_RETRY_FOR`) sets how long; `0` gives up at the first refusal.

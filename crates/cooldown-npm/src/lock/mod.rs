@@ -723,10 +723,9 @@ pub struct MemberIndex {
     /// `(name, version)` pairs every registry declaration binding them pins exactly (pnpm, npm,
     /// Bun, and yarn).
     exact_version: HashSet<(String, String)>,
-    /// The names some member declares with a binding no lock evidence proves (Yarn Berry), each
-    /// with those members.
+    /// The names some member declares with a binding no lock evidence proves (Yarn and Bun).
     /// No copy of such a name is credited to any member, and every copy of it counts as direct.
-    unattributed: HashMap<String, Vec<String>>,
+    unattributed: HashSet<String>,
     /// The distinct declared *range specifiers* per name across importers (pnpm records a
     /// `specifier:` per importer).
     /// Whether disagreeing ranges (`~7.3.0` vs `^7.0.0`, `<4` vs `^4`) split a name depends on the
@@ -811,8 +810,8 @@ impl MemberIndex {
     /// their bindings is proven.
     fn unattributed_only(declarations: HashMap<String, Vec<String>>) -> Self {
         Self {
-            by_name: declarations.clone(),
-            unattributed: declarations,
+            unattributed: declarations.keys().cloned().collect(),
+            by_name: declarations,
             authoritative: true,
             ..Default::default()
         }
@@ -822,7 +821,7 @@ impl MemberIndex {
     /// it has an owner and every copy of it counts as direct.
     #[must_use]
     pub fn is_unattributed(&self, name: &str) -> bool {
-        self.unattributed.contains_key(name)
+        self.unattributed.contains(name)
     }
 
     /// Whether `name`@`version` is exact-pinned by every member that declares it, so it is held: it
@@ -2838,6 +2837,10 @@ impl NodeLock for Bun {
             .map_or(MemberAttribution::Unknown, MemberAttribution::PackageKeys)
     }
 
+    fn alias_only_versions(content: &str) -> AliasOnlyVersions {
+        bun_alias_only_versions(content)
+    }
+
     /// The relock installs no package, so a candidate rolled back from its journal leaves no
     /// installed copy of the versions it tried, and no lifecycle script runs while it is tried.
     fn exact_landing(
@@ -3798,6 +3801,17 @@ fn parse_pnpm_exact_pins(content: &str, excluded: &HashSet<String>) -> HashSet<(
 /// `workspace:` protocol, or a repository path, names no registry release and is left out.
 fn parse_bun(content: &str) -> Result<Vec<NameVersion>> {
     let doc = decode_bun(content)?;
+    if let Some(workspaces) = doc.get("workspaces")
+        && !workspaces
+            .as_object()
+            .is_some_and(|workspaces| workspaces.values().all(|w| bun_groups(w).is_some()))
+    {
+        return Err(CoreError::LockUnreadable(
+            "bun.lock records a workspace whose entry or dependency group is no object, which Bun \
+             does not load"
+                .into(),
+        ));
+    }
     let mut out = Vec::new();
     if let Some(packages) = doc.get("packages").and_then(|v| v.as_object()) {
         for val in packages.values() {
@@ -3843,8 +3857,9 @@ const BUN_KEYED_LOCK_VERSIONS: std::ops::RangeInclusive<u64> = 1..=3;
 /// Package keys are Bun's own lookup paths, not npm install paths, so nothing else is read from
 /// them.
 ///
-/// Only a lock of version 1 through 3 (`BUN_KEYED_LOCK_VERSIONS`) with a root workspace is read.
-/// A member is unsupported when the lock does not prove its key prefix: its name's root key must
+/// Only a lock of version 1 through 3 (`BUN_KEYED_LOCK_VERSIONS`) with a root workspace, whose
+/// workspace entries and their dependency groups are objects, is read.
+/// A member is unattributed when the lock does not prove its key prefix: its name's root key must
 /// hold the member itself, `name@workspace:<path>`, and no other member may carry its name.
 /// When a root dependency of the same name holds that key, current Bun's loader reads the member's
 /// keys under `./<name>`, while Bun 1.3.0's reads them under `<name>`, where that root
@@ -3859,8 +3874,9 @@ pub struct BunBindings {
 enum BunMember {
     /// The member's dependencies resolve through package keys the reader models, by name.
     Keyed(BTreeMap<String, BunDependency>),
-    /// The lock does not prove which keys the member's dependencies resolve through.
-    Unsupported,
+    /// The lock does not prove which keys the member's dependencies resolve through; these are
+    /// the names it declares.
+    Unattributed(BTreeSet<String>),
 }
 
 /// One dependency a member's lock entry declares, in every field that declares it.
@@ -3954,13 +3970,11 @@ impl BunBindings {
                 // Member paths are joined onto the project root, so a crafted or stale key that
                 // could address a manifest outside the workspace is rejected here.
                 is_workspace_relative(path).then(|| {
-                    (
-                        path.to_string(),
-                        bun_member(key, workspace, packages, &shared),
-                    )
+                    bun_member(key, workspace, packages, &shared)
+                        .map(|member| (path.to_string(), member))
                 })
             })
-            .collect();
+            .collect::<Option<_>>()?;
         Some(BunBindings { members })
     }
 
@@ -3968,7 +3982,7 @@ impl BunBindings {
     ///
     /// [`MemberResolution::Missing`] means the member's lock entry declares no such dependency, or
     /// declares it only as an optional dependency no key holds.
-    /// A member the lock does not list, an unsupported member, a peer declaration (which Bun binds
+    /// A member the lock does not list, an unattributed member, a peer declaration (which Bun binds
     /// by version rather than by key), and every binding that is no registry copy of `name` are
     /// [`MemberResolution::Unknown`].
     #[must_use]
@@ -3993,16 +4007,12 @@ impl BunBindings {
     /// name.
     /// A foreign, local, or unresolved binding owns no registry copy of the name at all.
     ///
-    /// A lock with an unsupported member yields the empty, non-authoritative index: an index
-    /// without that member's declarations would classify its dependencies as transitive.
+    /// A name an included unattributed member declares is unattributed: no copy of it is credited
+    /// to any member, its proven owners included, since the unattributed member may bind any of
+    /// them, while every other name keeps the ownership the lock proves.
     fn member_index(&self, excluded: &HashSet<String>) -> MemberIndex {
-        if self
-            .members
-            .values()
-            .any(|member| matches!(member, BunMember::Unsupported))
-        {
-            return MemberIndex::default();
-        }
+        let unattributed = self.unattributed(excluded);
+        let mut by_name: HashMap<String, Vec<String>> = HashMap::new();
         let mut by_version: HashMap<(String, String), Vec<String>> = HashMap::new();
         let mut declared_copies: HashMap<(String, String), Vec<String>> = HashMap::new();
         let mut declared: HashMap<(String, String), usize> = HashMap::new();
@@ -4011,13 +4021,23 @@ impl BunBindings {
         let mut specifiers: HashMap<String, HashSet<String>> = HashMap::new();
         let mut entries: HashMap<String, BTreeMap<String, ImporterEntry>> = HashMap::new();
         for (path, member) in &self.members {
-            let BunMember::Keyed(dependencies) = member else {
-                continue;
-            };
             if excluded.contains(path) {
                 continue;
             }
+            let dependencies = match member {
+                BunMember::Keyed(dependencies) => dependencies,
+                BunMember::Unattributed(names) => {
+                    for name in names {
+                        by_name.entry(name.clone()).or_default().push(path.clone());
+                    }
+                    continue;
+                }
+            };
             for (name, dependency) in dependencies {
+                if unattributed.contains(name) {
+                    by_name.entry(name.clone()).or_default().push(path.clone());
+                    continue;
+                }
                 let BunDependency {
                     declarations,
                     binding,
@@ -4097,52 +4117,144 @@ impl BunBindings {
             .collect();
         MemberIndex {
             by_version,
+            by_name,
             declared_copies,
             exact_version,
+            unattributed,
             declared_specifiers: specifiers,
             importer_entries: entries,
             authoritative: true,
             ..MemberIndex::default()
         }
     }
+
+    /// Every name an unattributed member outside `excluded` declares.
+    fn unattributed(&self, excluded: &HashSet<String>) -> HashSet<String> {
+        self.members
+            .iter()
+            .filter(|(path, _)| !excluded.contains(*path))
+            .filter_map(|(_, member)| match member {
+                BunMember::Unattributed(names) => Some(names),
+                BunMember::Keyed(_) => None,
+            })
+            .flatten()
+            .cloned()
+            .collect()
+    }
 }
 
 /// Reads one `workspaces` entry of a `bun.lock`, keyed `key` (the root's is empty), against the
-/// lock's `packages`, where `shared` lists the names several members carry.
+/// lock's `packages`, where `shared` lists the names several members carry, or `None` when the
+/// entry or one of its dependency groups is no object, which Bun itself does not load.
 fn bun_member(
     key: &str,
     workspace: &serde_json::Value,
     packages: &serde_json::Map<String, serde_json::Value>,
     shared: &HashSet<&str>,
-) -> BunMember {
-    let Some(workspace) = workspace.as_object() else {
-        return BunMember::Unsupported;
-    };
+) -> Option<BunMember> {
+    let declared = bun_declarations(workspace)?;
     // The root's dependencies resolve through bare keys; another member's go through its name.
     let prefix = if key.is_empty() {
         None
     } else {
-        let Some(name) = workspace
+        let proven = workspace
             .get("name")
             .and_then(serde_json::Value::as_str)
             .filter(|name| !name.is_empty() && !shared.contains(name))
-        else {
-            return BunMember::Unsupported;
+            .filter(|name| {
+                bun_identity(packages.get(*name))
+                    == Some(format!("{name}@workspace:{key}").as_str())
+            });
+        let Some(name) = proven else {
+            return Some(BunMember::Unattributed(declared.into_keys().collect()));
         };
-        let linked = format!("{name}@workspace:{key}");
-        if bun_identity(packages.get(name)) != Some(linked.as_str()) {
-            return BunMember::Unsupported;
-        }
         Some(name)
     };
-    let mut declared: BTreeMap<String, Vec<BunDeclaration>> = BTreeMap::new();
-    for field in DIRECT_GROUPS {
-        let Some(section) = workspace.get(field) else {
+    let dependencies = declared
+        .into_iter()
+        .map(|(name, declarations)| {
+            let binding = bun_binding(prefix, &name, &declarations, packages);
+            let dependency = BunDependency {
+                declarations,
+                binding,
+            };
+            (name, dependency)
+        })
+        .collect();
+    Some(BunMember::Keyed(dependencies))
+}
+
+/// The registry releases of a `bun.lock` that only npm aliases install: every package key holding
+/// the release is the slot of another name (`"old-chalk": ["chalk@4.0.0", …]`).
+///
+/// A lock that does not decode has none.
+fn bun_alias_only_versions(content: &str) -> AliasOnlyVersions {
+    let Ok(doc) = decode_bun(content) else {
+        return AliasOnlyVersions::default();
+    };
+    let Some(packages) = doc.get("packages").and_then(serde_json::Value::as_object) else {
+        return AliasOnlyVersions::default();
+    };
+    let mut own_name_bound: HashMap<(&str, &str), bool> = HashMap::new();
+    for (key, entry) in packages {
+        let Some(BunIdentity { name, reference }) =
+            bun_identity(Some(entry)).and_then(BunIdentity::parse)
+        else {
             continue;
         };
-        let Some(section) = section.as_object() else {
-            return BunMember::Unsupported;
-        };
+        if !is_registry_reference(reference) {
+            continue;
+        }
+        *own_name_bound.entry((name, reference)).or_default() |= bun_slot_name(key) == name;
+    }
+    let releases = own_name_bound
+        .into_iter()
+        .filter(|(_, bound)| !bound)
+        .map(|((name, version), _)| RegistryRelease {
+            name: name.to_string(),
+            version: version.to_string(),
+        })
+        .collect();
+    AliasOnlyVersions { releases }
+}
+
+/// The package name a `bun.lock` package key installs under: its last segment, or its last two
+/// for a scoped name (`debug/@scope/name` → `@scope/name`).
+fn bun_slot_name(key: &str) -> &str {
+    let Some((parent, last)) = key.rsplit_once('/') else {
+        return key;
+    };
+    let scope_start = parent.rfind('/').map_or(0, |slash| slash + 1);
+    match key.get(scope_start..) {
+        Some(scoped) if scoped.starts_with('@') => scoped,
+        _ => last,
+    }
+}
+
+/// The dependency groups one `workspaces` entry records, in [`DIRECT_GROUPS`] order, or `None`
+/// when the entry or one of them is no object, which Bun itself does not load.
+fn bun_groups(
+    workspace: &serde_json::Value,
+) -> Option<Vec<(&'static str, &serde_json::Map<String, serde_json::Value>)>> {
+    let workspace = workspace.as_object()?;
+    DIRECT_GROUPS
+        .into_iter()
+        .filter_map(|field| {
+            workspace
+                .get(field)
+                .map(|section| section.as_object().map(|section| (field, section)))
+        })
+        .collect()
+}
+
+/// Every dependency one `workspaces` entry declares, with its declarations in [`DIRECT_GROUPS`]
+/// order, or `None` when the entry or one of its dependency groups is no object, which Bun itself
+/// does not load.
+fn bun_declarations(
+    workspace: &serde_json::Value,
+) -> Option<BTreeMap<String, Vec<BunDeclaration>>> {
+    let mut declared: BTreeMap<String, Vec<BunDeclaration>> = BTreeMap::new();
+    for (field, section) in bun_groups(workspace)? {
         for (name, specifier) in section {
             if name.is_empty() {
                 continue;
@@ -4156,18 +4268,7 @@ fn bun_member(
                 });
         }
     }
-    let dependencies = declared
-        .into_iter()
-        .map(|(name, declarations)| {
-            let binding = bun_binding(prefix, &name, &declarations, packages);
-            let dependency = BunDependency {
-                declarations,
-                binding,
-            };
-            (name, dependency)
-        })
-        .collect();
-    BunMember::Keyed(dependencies)
+    Some(declared)
 }
 
 /// What a member whose keys start with `prefix` (its workspace name, `None` for the root) binds
@@ -7763,8 +7864,8 @@ packages:
     }
 
     /// A member whose name the root's registry dependency holds files its keys under `./<name>`
-    /// in current Bun and under `<name>` in Bun 1.3.0, so its bindings are unknown, its siblings'
-    /// stay readable, and the index is not authoritative.
+    /// in current Bun and under `<name>` in Bun 1.3.0, so its bindings are unknown and the names it
+    /// declares are unattributed, while its siblings keep the ownership the lock proves.
     #[test]
     fn bun_member_colliding_with_a_root_dependency_is_unknown() {
         use bun_fixtures::COLLIDING_MEMBER;
@@ -7782,8 +7883,22 @@ packages:
             MemberResolution::Resolved("7.0.0")
         );
         let index = Bun::member_sources(COLLIDING_MEMBER);
-        assert!(!index.is_authoritative());
-        assert!(index.all_paths().is_empty());
+        assert!(index.is_authoritative());
+        assert!(index.is_unattributed("chalk"));
+        assert_eq!(index.members_for("chalk", "4.1.2"), NO_MEMBERS);
+        assert_eq!(
+            index.declaring_members("chalk"),
+            [".", "packages/a", "packages/b"]
+        );
+        assert!(!index.is_unattributed("is-number"));
+        assert_eq!(index.members_for("is-number", "7.0.0"), ["."]);
+
+        // Excluding the colliding member leaves nothing unattributed, so the root and its sibling
+        // own the copy they bind.
+        let excluded = HashSet::from(["packages/a".to_string()]);
+        let index = Bun::member_sources_excluding(COLLIDING_MEMBER, &excluded);
+        assert!(!index.is_unattributed("chalk"));
+        assert_eq!(index.members_for("chalk", "4.1.2"), [".", "packages/b"]);
         assert_eq!(
             bun_member_paths(COLLIDING_MEMBER),
             [".", "packages/a", "packages/b"]
@@ -7810,12 +7925,26 @@ packages:
             MemberResolution::Resolved("4.1.0")
         );
 
-        // Version 0, an unreleased version, a non-numeric version, no root, and no JSON at all
+        // Version 0, an unreleased version, a non-numeric version, no root, a dependency group that
+        // is no object, which Bun itself does not load, and no JSON at all
+        let malformed_group = lock("1", "").replace(
+            r#""dependencies": { "chalk": "4.1.0" }"#,
+            r#""dependencies": ["chalk"]"#,
+        );
+        assert!(
+            malformed_group.contains(r#"["chalk"]"#),
+            "{malformed_group}"
+        );
+        assert!(matches!(
+            Bun::parse(&malformed_group),
+            Err(CoreError::LockUnreadable(_))
+        ));
         for lock in [
             lock("0", ""),
             lock("4", ""),
             lock(r#""1""#, ""),
             lock("1", "packages/a"),
+            malformed_group,
             "{ not json".to_string(),
         ] {
             assert!(
@@ -7848,7 +7977,6 @@ packages:
                 "packages/moved": { "name": "moved", "dependencies": { "chalk": "4.1.0" } },
                 "packages/twin-a": { "name": "twin", "dependencies": { "chalk": "4.1.0" } },
                 "packages/twin-b": { "name": "twin", "dependencies": { "chalk": "4.1.0" } },
-                "packages/broken": { "name": "broken", "dependencies": ["chalk"] },
               },
               "packages": {
                 "chalk": ["chalk@4.1.0", "", {}, "sha512-x"],
@@ -7856,7 +7984,6 @@ packages:
                 "git": ["git@git+ssh://git@github.com/acme/git.git#abc", {}, "abc"],
                 "moved": ["moved@workspace:packages/elsewhere"],
                 "twin": ["twin@workspace:packages/twin-a"],
-                "broken": ["broken@workspace:packages/broken"],
               },
             }
         "#};
@@ -7873,14 +8000,13 @@ packages:
             assert_eq!(resolution(".", name), MemberResolution::Unknown, "{name}");
         }
 
-        // An unsafe member path, a name whose key holds another path, a name two members share,
-        // and a malformed entry
+        // An unsafe member path, a name whose key holds another path, and a name two members
+        // share
         for member in [
             "../outside",
             "packages/moved",
             "packages/twin-a",
             "packages/twin-b",
-            "packages/broken",
         ] {
             assert_eq!(
                 resolution(member, "chalk"),
@@ -7890,14 +8016,33 @@ packages:
         }
         assert_eq!(
             bun_member_paths(lock),
-            [
-                ".",
-                "packages/broken",
-                "packages/moved",
-                "packages/twin-a",
-                "packages/twin-b"
-            ]
+            [".", "packages/moved", "packages/twin-a", "packages/twin-b"]
         );
+    }
+
+    /// A release every package key holds under another name is installed only through an alias,
+    /// while one any key holds under its own name is not, scoped or nested.
+    #[test]
+    fn bun_alias_only_releases_are_the_ones_no_own_name_slot_holds() {
+        let lock = indoc! {r#"
+            {
+              "lockfileVersion": 1,
+              "workspaces": { "": { "dependencies": { "chalk": "4.1.2", "old-chalk": "npm:chalk@4.0.0" } } },
+              "packages": {
+                "chalk": ["chalk@4.1.2", "", {}, "sha512-x"],
+                "old-chalk": ["chalk@4.0.0", "", {}, "sha512-x"],
+                "debug/@acme/ui": ["@acme/ui@1.0.0", "", {}, "sha512-x"],
+                "old-ui": ["@acme/ui@0.9.0", "", {}, "sha512-x"],
+                "ui": ["@acme/ui@1.0.0", "", {}, "sha512-x"],
+              },
+            }
+        "#};
+        let aliases = Bun::alias_only_versions(lock);
+
+        assert!(aliases.contains("chalk", "4.0.0"));
+        assert!(!aliases.contains("chalk", "4.1.2"));
+        assert!(aliases.contains("@acme/ui", "0.9.0"));
+        assert!(!aliases.contains("@acme/ui", "1.0.0"));
     }
 
     /// A package identity splits at the first `@` after a scope, so neither a scoped name nor a
