@@ -322,17 +322,11 @@ impl YarnBindings {
                 .iter()
                 .filter(|(path, _)| !excluded.contains(*path))
         };
-        let mut unattributed: HashMap<String, Vec<String>> = HashMap::new();
-        for (path, dependencies) in included() {
-            for (name, dependency) in dependencies {
-                if matches!(dependency.binding, YarnBinding::Unproven(_)) {
-                    unattributed
-                        .entry(name.clone())
-                        .or_default()
-                        .push(path.clone());
-                }
-            }
-        }
+        let unattributed: HashSet<String> = included()
+            .flat_map(|(_, dependencies)| dependencies)
+            .filter(|(_, dependency)| matches!(dependency.binding, YarnBinding::Unproven(_)))
+            .map(|(name, _)| name.clone())
+            .collect();
         let mut by_name: HashMap<String, Vec<String>> = HashMap::new();
         let mut declared_copies: HashMap<(String, String), Vec<String>> = HashMap::new();
         let mut fixed_copies: HashMap<(String, String), Vec<FixedOwner>> = HashMap::new();
@@ -341,7 +335,7 @@ impl YarnBindings {
         for (path, dependencies) in included() {
             for (name, YarnDependency { install, binding }) in dependencies {
                 by_name.entry(name.clone()).or_default().push(path.clone());
-                if unattributed.contains_key(name) {
+                if unattributed.contains(name) {
                     continue;
                 }
                 let version = match binding {
