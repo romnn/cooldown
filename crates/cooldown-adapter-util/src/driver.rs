@@ -674,24 +674,35 @@ mod tests {
         "#};
         let mut command = tokio::process::Command::new("powershell");
         command.args(["-NoProfile", "-NonInteractive", "-Command", &script]);
-        let result = tokio::time::timeout(
-            Duration::from_secs(8),
-            super::observed_output(
-                &mut command,
-                "powershell",
-                || "powershell descendant fixture".into(),
-                super::InvocationKind::VersionQuery,
-            ),
-        )
-        .await;
-        assert!(
-            result.is_err(),
-            "the supervised wrapper must reach cancellation"
+        let supervised = super::observed_output(
+            &mut command,
+            "powershell",
+            || "powershell descendant fixture".into(),
+            super::InvocationKind::VersionQuery,
         );
-        let pid = std::fs::read_to_string(marker)?
-            .trim()
-            .parse::<u32>()
-            .map_err(|err| cooldown_core::CoreError::System(err.to_string()))?;
+        // The wrapper is cancelled once its descendant runs, however long a cold PowerShell takes
+        // to get there, rather than after a fixed delay that a slow runner can outlast.
+        let descendant = async {
+            loop {
+                if let Some(pid) = std::fs::read_to_string(&marker)
+                    .ok()
+                    .and_then(|pid| pid.trim().parse::<u32>().ok())
+                {
+                    return pid;
+                }
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+        };
+        let pid = tokio::select! {
+            ended = supervised => {
+                return Err(cooldown_core::CoreError::System(format!(
+                    "the supervised wrapper ended before its descendant started: {ended:?}"
+                )));
+            }
+            pid = tokio::time::timeout(Duration::from_secs(90), descendant) => {
+                pid.map_err(|err| cooldown_core::CoreError::System(err.to_string()))?
+            }
+        };
         let probe = format!(
             "Wait-Process -Id {pid} -Timeout 5 -ErrorAction SilentlyContinue; if (Get-Process -Id {pid} -ErrorAction SilentlyContinue) {{ exit 1 }} else {{ exit 0 }}"
         );
