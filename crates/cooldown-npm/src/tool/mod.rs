@@ -844,9 +844,8 @@ impl<L: NodeLock> ToolRead for NpmTool<L> {
     /// ([`NodeLock::WORKSPACE_MANIFESTS`]) warns when that evidence is lost: when discovery
     /// cannot establish every member, or the lock is one the manager's own reader would refuse.
     /// The warning names what is lost.
-    /// Yarn classic's rows then fall back to the root manifest's names, so no member owns a copy,
-    /// no candidate lands, and no exact manifest pin is protected from another candidate's
-    /// resolve.
+    /// Yarn classic's rows then fall back to the root manifest's names, so no member owns a copy
+    /// and no candidate lands.
     /// Yarn Berry's rows count every copy of a name a workspace declares as direct, owned by no
     /// member, so no landing is proven and no exact pin is protected.
     /// A refused lock whose rows cannot be read either has nothing to fall back to, so it is the
@@ -893,7 +892,7 @@ impl<L: NodeLock> ToolRead for NpmTool<L> {
         };
         let lost = match dialect {
             WorkspaceDialect::Classic => {
-                "the rows follow the root package.json alone, no candidate lands, and no member's exact manifest pin is protected from another candidate's resolve"
+                "the rows follow the root package.json alone and no candidate lands"
             }
             WorkspaceDialect::Berry => {
                 "every locked copy of a name a workspace declares is reported as a direct dependency of no member, no landing is proven, and no member's exact manifest pin is protected from another candidate's resolve"
@@ -1042,8 +1041,8 @@ impl LandedLock {
     /// Whether the re-locked graph resolves `change` at exactly its target in every declaring
     /// member: on its selector's binding (yarn, read through the manifests cooldown's edits left,
     /// which [`Self::of`] was given), on the copy the index attributes to it (bun, the copy the
-    /// executor's final check reads too), on its member-scoped entry (pnpm), or on its physical
-    /// install-tree instance (npm).
+    /// executor's final check reads too), or on its physical install-tree instance (npm).
+    /// pnpm lands every candidate through its joint resolve, so its importers never reach here.
     ///
     /// A change without members, or a lock that attributes nothing per member, proves no landing:
     /// a copy of the name elsewhere says nothing about the declaration that was moved.
@@ -1071,9 +1070,6 @@ impl LandedLock {
             MemberAttribution::Selectors(bindings) => members().all(|member| {
                 bindings.resolution(member, name) == MemberResolution::Resolved(target)
             }),
-            MemberAttribution::Importers(bindings) => members().all(|member| {
-                bindings.resolution(member, name) == MemberResolution::Resolved(target)
-            }),
             MemberAttribution::PackageKeys(_) => {
                 let owners = self.members.members_for(name, target);
                 members().all(|member| owners.iter().any(|owner| owner == member))
@@ -1085,7 +1081,8 @@ impl LandedLock {
                         && !non_registry.iter().any(|owner| owner == member)
                 })
             }
-            MemberAttribution::Unknown => false,
+            // pnpm lands every candidate through its joint resolve, never one at a time.
+            MemberAttribution::Importers(_) | MemberAttribution::Unknown => false,
         }
     }
 }
@@ -1575,19 +1572,9 @@ fn satisfies_target(change: &Change, landed: &str) -> bool {
 /// construction (the resolve loop rolls a missed landing back — [`missed_landings`]), and a
 /// range-floated candidate the resolver moved in only some members has not landed the planned move
 /// either — it is held, and the float itself surfaces as a collateral row.
-/// Falls back to the newest copy when the change carries no member attribution (a collateral move)
-/// or the lock has no per-member version data.
-fn reached(
-    after_newest: &HashMap<String, String>,
-    after_members: &MemberIndex,
-    change: &Change,
-) -> bool {
+/// A change without members is judged on its copy's own edges instead ([`settled_verdict`]).
+fn reached(after_members: &MemberIndex, change: &Change) -> bool {
     let name = change.package.name.as_str();
-    if change.members.is_empty() {
-        return after_newest
-            .get(name)
-            .is_some_and(|landed| satisfies_target(change, landed));
-    }
     change.members.iter().all(|member| {
         after_members
             .resolved_version(&member.path, name)
@@ -2856,7 +2843,7 @@ impl<L: NodeLock> NpmTool<L> {
             .await?;
         // Post-resolve content pnpm just wrote: a strict-parse failure fails the batch — an empty
         // default would report every candidate held and every collateral move invisible.
-        let after = locked_versions::<L>(&after_content)?;
+        L::parse(&after_content)?;
         // Per-importer resolved versions, so a candidate's landing is judged at *its* member rather
         // than the name's newest copy — the multi-version float leaves a lower line short of a
         // cross-line target the higher line already satisfies.
@@ -2896,7 +2883,7 @@ impl<L: NodeLock> NpmTool<L> {
             if rejected(change) {
                 continue;
             }
-            match settled_verdict::<L>(change, &advance, &ledger, &after, &members) {
+            match settled_verdict::<L>(change, &advance, &ledger, &members) {
                 Settled::Applied => report.applied.push(change.clone()),
                 Settled::Held(row) => report.skipped.push(*row),
                 // Judged with the holds `apply_with_runner` split off before the resolve.
@@ -4238,7 +4225,6 @@ fn settled_verdict<L: NodeLock>(
     change: &Change,
     advance: &HashMap<AdvanceKey, TransitiveAdvance>,
     ledger: &CopyLedger,
-    after_newest: &HashMap<String, String>,
     members: &MemberLocks<'_>,
 ) -> Settled {
     let verdict = advance.get(&advance_key(change));
@@ -4259,7 +4245,7 @@ fn settled_verdict<L: NodeLock>(
                 holder: landing.holder().map(str::to_string),
             })
         }
-    } else if !reached(after_newest, members.after, change) {
+    } else if !reached(members.after, change) {
         Settled::Short(Shortfall {
             advanced,
             ..Shortfall::default()
@@ -6572,24 +6558,31 @@ mod tests {
 
     #[test]
     fn reached_respects_move_direction() {
-        // These changes carry no members, so `reached` falls back to the name's newest copy.
-        let members = crate::lock::MemberIndex::default();
-        let mut after = HashMap::new();
-        after.insert("pkg-a".to_string(), "2.0.0".to_string());
-        let memberless = |from: &str, to: &str| Change {
-            members: Vec::new(),
-            ..change("pkg-a", from, to)
-        };
-        let forward = memberless("1.0.0", "2.0.0");
-        assert!(reached(&after, &members, &forward));
-        let forward_short = memberless("1.0.0", "2.1.0");
-        assert!(!reached(&after, &members, &forward_short));
-        let mut down = memberless("3.0.0", "2.0.0");
+        // The root's importer binds pkg-a 2.0.0.
+        let members = Pnpm::member_sources(indoc! {"
+            importers:
+
+              .:
+                dependencies:
+                  pkg-a:
+                    specifier: ^2.0.0
+                    version: 2.0.0
+
+            packages:
+
+              pkg-a@2.0.0:
+                resolution: {integrity: sha512-a}
+        "});
+        let forward = change("pkg-a", "1.0.0", "2.0.0");
+        assert!(reached(&members, &forward));
+        let forward_short = change("pkg-a", "1.0.0", "2.1.0");
+        assert!(!reached(&members, &forward_short));
+        let mut down = change("pkg-a", "3.0.0", "2.0.0");
         down.downgrade = true;
-        assert!(reached(&after, &members, &down));
-        let mut down_short = memberless("3.0.0", "1.0.0");
+        assert!(reached(&members, &down));
+        let mut down_short = change("pkg-a", "3.0.0", "1.0.0");
         down_short.downgrade = true;
-        assert!(!reached(&after, &members, &down_short));
+        assert!(!reached(&members, &down_short));
     }
 
     #[test]
@@ -6633,7 +6626,7 @@ packages:
             path: "pkgs/low".to_string(),
         }];
         assert!(
-            !reached(&after_newest, &after_members, &low),
+            !reached(&after_members, &low),
             "the v22 member did not reach 25 even though the name's newest copy is 25"
         );
 
@@ -6643,7 +6636,7 @@ packages:
             path: "pkgs/high".to_string(),
         }];
         assert!(
-            reached(&after_newest, &after_members, &high),
+            reached(&after_members, &high),
             "the v25 member's own copy is at the target"
         );
     }
@@ -9692,6 +9685,15 @@ packages:
         Ok(())
     }
 
+    /// A transitive npm change, which no member owns.
+    fn transitive(name: &str, from: &str, to: &str) -> Change {
+        Change {
+            direct: false,
+            members: Vec::new(),
+            ..change(name, from, to)
+        }
+    }
+
     /// A direct npm change the root declares, as a v2/v3 lock attributes it.
     fn change(name: &str, from: &str, to: &str) -> Change {
         Change {
@@ -9713,8 +9715,7 @@ packages:
     /// the advance verdicts and unrelated candidates keep the resolve path.
     #[test]
     fn catalog_managed_candidates_are_held_not_eligible_with_catalog_detail() {
-        let mut transitive_copy = change("react", "17.0.2", "17.0.3");
-        transitive_copy.direct = false;
+        let transitive_copy = transitive("react", "17.0.2", "17.0.3");
         let plan = Plan {
             changes: vec![
                 change("react", "18.3.1", "19.0.0"),
@@ -9761,8 +9762,7 @@ packages:
     /// would contradict the collateral row that shows the real landing.
     #[test]
     fn advanced_hold_detail_names_the_settled_version_not_the_stale_from() {
-        let mut advance = change("debug", "3.4.8", "3.5.0");
-        advance.direct = false;
+        let advance = transitive("debug", "3.4.8", "3.5.0");
         let after = indoc::indoc! {"
             importers:
 
@@ -9802,8 +9802,7 @@ packages:
     /// as the resolved-package parse.
     #[test]
     fn advanced_hold_verdict_fails_closed_on_an_unparsable_lock() {
-        let mut advance = change("debug", "3.4.8", "3.5.0");
-        advance.direct = false;
+        let advance = transitive("debug", "3.4.8", "3.5.0");
         let malformed = indoc! {"
             lockfileVersion: '9.0'
             packages:
@@ -9820,22 +9819,17 @@ packages:
 
     #[test]
     fn transitive_advance_pins_the_major_line_and_holds_every_ineligible_candidate() {
-        let mut deep = change("dompurify", "3.4.8", "3.4.12");
-        deep.direct = false;
-        let mut zero_major = change("proto-lite", "0.11.14", "0.11.16");
-        zero_major.direct = false;
+        let deep = transitive("dompurify", "3.4.8", "3.4.12");
+        let zero_major = transitive("proto-lite", "0.11.14", "0.11.16");
         // Declared by an importer (a direct `react@19` beside this transitive copy): the
         // targeted-update path owns the name, and a graph-wide override would drag the declared
         // copy — held, with a row saying so.
-        let mut declared_elsewhere = change("react", "18.2.0", "18.3.1");
-        declared_elsewhere.direct = false;
+        let declared_elsewhere = transitive("react", "18.2.0", "18.3.1");
         // Two resolved copies of one undeclared name, and no edge into this one to address it
         // by: held on its own line rather than moved through a key that reaches the other copy.
-        let mut duplicated = change("entities", "4.5.0", "4.5.3");
-        duplicated.direct = false;
+        let duplicated = transitive("entities", "4.5.0", "4.5.3");
         // No parsable major line: nothing safe to scope an override to.
-        let mut unscopable = change("weird", "not-semver", "1.0.0");
-        unscopable.direct = false;
+        let unscopable = transitive("weird", "not-semver", "1.0.0");
         let direct = change("chalk", "5.0.0", "5.3.0");
         let plan = Plan {
             changes: vec![
@@ -9963,8 +9957,7 @@ packages:
             name: "root".to_string(),
             path: ".".to_string(),
         }];
-        let mut transitive = change("dompurify", "3.4.8", "3.4.12");
-        transitive.direct = false;
+        let transitive = transitive("dompurify", "3.4.8", "3.4.12");
         let plan = Plan {
             changes: vec![direct, transitive],
             ..Plan::default()
@@ -10258,8 +10251,7 @@ packages:
         std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755))?;
         let mut tool = tool();
         tool.cmd = crate::nodecmd::NodeCmd::with_bin(script.as_str());
-        let mut planned = change("other", "1.2.0", "1.1.0");
-        planned.direct = false;
+        let mut planned = transitive("other", "1.2.0", "1.1.0");
         planned.downgrade = true;
         let plan = Plan {
             changes: vec![planned],

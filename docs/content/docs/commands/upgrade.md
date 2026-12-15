@@ -92,13 +92,10 @@ Such a copy is still the member's direct dependency, but `upgrade` and `fix` hol
 `not_eligible`, naming the member and the reason, and it takes no `pinned` status or declared
 bound. An npm alias and a selector the lock does not record bind no copy.
 
-When the members cannot all be discovered (a brace glob, a symbolic link on the way) or the lock
-is one Yarn's own reader refuses, `check`, `outdated`, and `upgrade` warn that the rows follow the
-root `package.json` alone:
-
-- no member owns a copy
-- no candidate lands, each reported `not_eligible`
-- no member's exact pin is protected from another candidate's resolve
+When the members cannot all be discovered (a brace glob, a symbolic link on the way), `check`,
+`outdated`, and `upgrade` warn that the rows follow the root `package.json` alone: no member owns a
+copy, and `upgrade` and `fix` report every candidate `not_eligible`. A lock Yarn's own reader
+refuses is an error.
 
 On Yarn Berry (v2+), `upgrade` and `fix` land each target exactly under Yarn 4: every candidate
 resolves in a throwaway copy of the project, and only `yarn.lock` is written back, once Yarn proves

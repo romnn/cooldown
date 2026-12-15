@@ -539,8 +539,7 @@ fn yarn_lock_of(descriptors: &str, name: &str, version: &str) -> String {
 async fn yarn_warns_when_the_selector_evidence_is_lost() -> eyre::Result<()> {
     let (_cache, tool) = tool()?;
     let lost = "so cooldown attributes no dependency to a workspace member: the rows follow the \
-                root package.json alone, no candidate lands, and no member's exact manifest pin \
-                is protected from another candidate's resolve";
+                root package.json alone and no candidate lands";
     let TempProject { _guard, project } = fixture_project(&yarn_fixtures::PINNED_MEMBERS)?;
     assert_eq!(tool.manifest_notices(&project).await?, []);
 
