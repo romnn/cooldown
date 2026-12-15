@@ -493,7 +493,7 @@ async fn releases_skip_cross_major_when_probe_fails_transiently() {
     let proxied = ProxyFixture::new(
         &server,
         HttpOptions {
-            max_retries: 0,
+            retry_for: std::time::Duration::ZERO,
             ..HttpOptions::default()
         },
     )

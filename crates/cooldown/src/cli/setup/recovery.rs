@@ -97,6 +97,7 @@ recovery_options! {
         "fresh" => ("--fresh", |global| global.fresh),
         "no_memo" => ("--no-memo", |global| global.no_memo),
         "concurrency" => ("--concurrency", |global| global.concurrency.is_some()),
+        "retry_for" => ("--retry-for", |global| global.retry_for.is_some()),
         "jobs" => ("--jobs", |global| global.jobs.is_some()),
         "no_native" => ("--no-native", |global| global.no_native),
         "no_global" => ("--no-global", |global| global.no_global),

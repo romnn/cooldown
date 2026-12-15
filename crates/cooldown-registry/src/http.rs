@@ -1,6 +1,6 @@
 //! The shared HTTP client: one `reqwest::Client`, an on-disk cache with ETag/TTL refresh, a
-//! per-host concurrency cap with optional per-host request pacing and 429 backoff, and
-//! offline/fresh modes.
+//! per-host concurrency cap with optional per-host request pacing, a per-host backoff from a
+//! throttling host within a retry budget, and offline/fresh modes.
 //!
 //! - `--offline`: cache only; a miss is a hard [`CoreError::OfflineMiss`] (the caller maps it to
 //!   `UnknownAge` — never a false "ok").
@@ -18,8 +18,16 @@ use std::time::{Duration, Instant};
 use tokio::sync::Semaphore;
 use tracing::Instrument as _;
 
-const DEFAULT_RETRY_DELAY: Duration = Duration::from_millis(750);
-const MAX_RETRY_AFTER: Duration = Duration::from_mins(1);
+/// The backoff before the first retry of a throttled request that names no `Retry-After`.
+const FIRST_BACKOFF: Duration = Duration::from_secs(1);
+/// The longest backoff between two retries that names no `Retry-After`.
+const MAX_BACKOFF: Duration = Duration::from_mins(1);
+/// The wait before the one retry of a request whose connection failed.
+const TRANSPORT_RETRY_DELAY: Duration = Duration::from_millis(500);
+/// How far apart the requests a host's pause held come back, at most.
+const PAUSE_SPREAD: Duration = Duration::from_secs(1);
+/// The longest pause a `Retry-After` can ask for; a longer one could not be scheduled.
+const MAX_PAUSE: Duration = Duration::from_hours(24);
 const MAX_RESPONSE_BYTES: usize = 64 * 1024 * 1024;
 
 /// Configuration knobs for a [`SharedHttp`] client.
@@ -41,8 +49,9 @@ pub struct HttpOptions {
     pub per_host_min_interval: HashMap<String, Duration>,
     /// The per-request timeout applied by the underlying `reqwest::Client`.
     pub request_timeout: Duration,
-    /// The number of times a 429/5xx backoff is retried before the request fails.
-    pub max_retries: usize,
+    /// How long a request may keep retrying a host that answers 429 or a 5xx, counted from its
+    /// first attempt; [`Duration::ZERO`] retries never.
+    pub retry_for: Duration,
 }
 
 impl Default for HttpOptions {
@@ -59,7 +68,7 @@ impl Default for HttpOptions {
             per_host_concurrency: 16,
             per_host_min_interval: default_host_min_intervals(),
             request_timeout: Duration::from_secs(30),
-            max_retries: 3,
+            retry_for: Duration::from_mins(2),
         }
     }
 }
@@ -126,8 +135,7 @@ struct Inner {
     cache_dir: PathBuf,
     opts: HttpOptions,
     publish: Arc<PublishStore>,
-    hosts: Mutex<HashMap<String, Arc<Semaphore>>>,
-    pacers: Mutex<HashMap<String, Arc<HostPacer>>>,
+    hosts: Mutex<HashMap<String, Arc<Host>>>,
     // This shared lease excludes pruning for the lifetime of every cloned HTTP client.
     #[expect(
         dead_code,
@@ -136,32 +144,150 @@ struct Inner {
     cache_lease: Option<std::fs::File>,
 }
 
-/// A per-host request pacer: requests to the host start at least `interval` apart, so a strict
-/// registry is never hit in a burst. Cloned [`SharedHttp`] handles share one pacer per host (it
-/// lives behind the [`Inner`] map), so the spacing holds across every adapter targeting that host.
-struct HostPacer {
+/// One registry host as every clone of a [`SharedHttp`] sees it: its concurrency cap and when it
+/// may be asked next.
+///
+/// Requests to a host with a minimum interval start at least that far apart, so a strict registry
+/// is never hit in a burst.
+/// A host that answers 429 is paused for every request at once, since requests retrying on their
+/// own would keep its throttle in force.
+struct Host {
+    permits: Semaphore,
     interval: Duration,
-    /// The earliest instant the next request may start. Behind an async mutex so callers queue on
-    /// it — awaiting their turn — instead of each polling a clock.
-    gate: tokio::sync::Mutex<Instant>,
+    turns: Mutex<Turns>,
 }
 
-impl HostPacer {
-    fn new(interval: Duration) -> Self {
-        HostPacer {
-            interval,
-            gate: tokio::sync::Mutex::new(Instant::now()),
+struct Turns {
+    /// The earliest instant the next request to a paced host may start.
+    next: Instant,
+    /// Until when the host asked to be left alone.
+    paused_until: Instant,
+}
+
+/// Whether a request holding a permit may go to its host now.
+enum Turn {
+    Go,
+    /// Release the permit and ask again at this instant.
+    Wait(Instant),
+    /// The host is paused past the request's retry budget.
+    GiveUp,
+}
+
+/// How long one request may keep starting retries, from its first refusal or the first pause it
+/// waits for, so time spent queued behind ordinary traffic costs it nothing.
+struct Budget {
+    retry_for: Duration,
+    deadline: Option<Instant>,
+}
+
+impl Budget {
+    fn new(retry_for: Duration) -> Self {
+        Budget {
+            retry_for,
+            deadline: None,
         }
     }
 
-    /// Await this host's turn, then claim the next slot. Callers serialize on the gate, and each
-    /// sleeps only until its reserved instant — a timer wait, never a poll — so consecutive requests
-    /// to the host begin at least `interval` apart.
-    async fn throttle(&self) {
-        let mut next = self.gate.lock().await;
-        let start = (*next).max(Instant::now());
-        tokio::time::sleep_until(tokio::time::Instant::from_std(start)).await;
-        *next = start + self.interval;
+    /// The instant past which the request starts no retry, fixed the first time it is asked.
+    fn deadline(&mut self) -> Instant {
+        *self.deadline.get_or_insert_with(|| {
+            let now = Instant::now();
+            now.checked_add(self.retry_for)
+                .unwrap_or_else(|| now + MAX_PAUSE)
+        })
+    }
+}
+
+impl Host {
+    fn new(concurrency: usize, interval: Duration) -> Self {
+        let now = Instant::now();
+        Host {
+            permits: Semaphore::new(concurrency.max(1)),
+            interval,
+            turns: Mutex::new(Turns {
+                next: now,
+                paused_until: now,
+            }),
+        }
+    }
+
+    fn turns(&self) -> std::sync::MutexGuard<'_, Turns> {
+        self.turns
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Decides whether a request that holds a permit may go now, and claims the host's next paced
+    /// turn when it may.
+    ///
+    /// A request held by a pause comes back at its own random instant just after the pause, so the
+    /// held requests do not all return at once.
+    /// Once a request's budget runs, no wait of any kind starts it past the deadline.
+    fn turn(&self, budget: &mut Budget) -> Turn {
+        let now = Instant::now();
+        let mut turns = self.turns();
+        let wait = if turns.paused_until > now {
+            // A pause starts the budget of a request it holds.
+            budget.deadline();
+            turns.paused_until + jitter(PAUSE_SPREAD)
+        } else {
+            turns.next
+        };
+        if budget
+            .deadline
+            .is_some_and(|deadline| wait.max(now) > deadline)
+        {
+            return Turn::GiveUp;
+        }
+        if wait > now {
+            return Turn::Wait(wait);
+        }
+        turns.next = now + self.interval;
+        Turn::Go
+    }
+
+    /// Waits for an in-flight slot and this host's turn, or returns `None` when the host is paused
+    /// past the request's `budget`.
+    ///
+    /// A request waits for its turn without its permit, so neither pacing nor a pause ever
+    /// occupies a slot, and it is admitted only while it holds one, so no turn is booked for a
+    /// request that cannot send.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreError::Transient`] if the semaphore was closed, which never happens.
+    async fn admit(
+        &self,
+        budget: &mut Budget,
+    ) -> Result<Option<tokio::sync::SemaphorePermit<'_>>, CoreError> {
+        loop {
+            let acquire = self.permits.acquire();
+            // Once the budget runs, a request waits for a slot only until its deadline.
+            let acquired = match budget.deadline {
+                Some(deadline) => {
+                    let deadline = tokio::time::Instant::from_std(deadline);
+                    match tokio::time::timeout_at(deadline, acquire).await {
+                        Ok(acquired) => acquired,
+                        Err(_) => return Ok(None),
+                    }
+                }
+                None => acquire.await,
+            };
+            let permit = acquired.map_err(|error| CoreError::transient(error.to_string()))?;
+            match self.turn(budget) {
+                Turn::Go => return Ok(Some(permit)),
+                Turn::GiveUp => return Ok(None),
+                Turn::Wait(until) => {
+                    drop(permit);
+                    tokio::time::sleep_until(tokio::time::Instant::from_std(until)).await;
+                }
+            }
+        }
+    }
+
+    fn pause_until(&self, until: Instant) {
+        let mut turns = self.turns();
+        turns.paused_until = turns.paused_until.max(until);
     }
 }
 
@@ -192,7 +318,6 @@ impl SharedHttp {
                 opts,
                 publish,
                 hosts: Mutex::new(HashMap::new()),
-                pacers: Mutex::new(HashMap::new()),
                 cache_lease,
             }),
         })
@@ -220,7 +345,9 @@ impl SharedHttp {
         &self.inner.cache_dir
     }
 
-    fn semaphore_for(&self, host: &str) -> Arc<Semaphore> {
+    /// The state of `host`, built lazily and shared across clones.
+    fn host(&self, host: &str) -> Arc<Host> {
+        let opts = &self.inner.opts;
         let mut hosts = self
             .inner
             .hosts
@@ -229,26 +356,14 @@ impl SharedHttp {
         hosts
             .entry(host.to_string())
             .or_insert_with(|| {
-                Arc::new(Semaphore::new(self.inner.opts.per_host_concurrency.max(1)))
+                let interval = opts
+                    .per_host_min_interval
+                    .get(host)
+                    .copied()
+                    .unwrap_or_default();
+                Arc::new(Host::new(opts.per_host_concurrency, interval))
             })
             .clone()
-    }
-
-    /// The pacer for `host`, or `None` when the host has no configured minimum interval (the common
-    /// case — only strict registries are paced). Built lazily and shared across clones.
-    fn pacer_for(&self, host: &str) -> Option<Arc<HostPacer>> {
-        let interval = self.inner.opts.per_host_min_interval.get(host).copied()?;
-        let mut pacers = self
-            .inner
-            .pacers
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        Some(
-            pacers
-                .entry(host.to_string())
-                .or_insert_with(|| Arc::new(HostPacer::new(interval)))
-                .clone(),
-        )
     }
 
     /// Performs a `GET` of `url`, honoring the cache `ttl`, offline/fresh modes, `ETag`
@@ -257,8 +372,8 @@ impl SharedHttp {
     /// Resolution order: an offline build serves a cached non-error copy or fails with
     /// [`CoreError::OfflineMiss`]; otherwise a fresh cached hit short-circuits (unless
     /// [`HttpOptions::fresh`] is set); otherwise the request goes out under the per-host
-    /// concurrency cap, retrying transient backoff up to [`HttpOptions::max_retries`] and falling
-    /// back to a stale cached copy when the network fails.
+    /// concurrency cap, backing off from a throttling host for up to [`HttpOptions::retry_for`] and
+    /// falling back to a stale cached copy when the network fails.
     ///
     /// # Errors
     ///
@@ -472,28 +587,27 @@ impl SharedHttp {
             .ok()
             .and_then(|parsed| parsed.host_str().map(str::to_string))
             .unwrap_or_else(|| "unknown".to_string());
-        // Pace a strict host before taking a concurrency permit, so the wait never occupies an
-        // in-flight slot. Hosts with no configured interval skip this entirely.
-        if let Some(pacer) = self.pacer_for(&host) {
-            tracing::trace!(host, "awaiting host pace");
-            pacer.throttle().await;
-        }
-        let sem = self.semaphore_for(&host);
-        // The per-host semaphores are never closed, so `acquire` only fails if one were; treat
-        // that impossible case as a transient error rather than panicking.
-        let _permit = sem
-            .acquire()
-            .await
-            .map_err(|error| CoreError::transient(error.to_string()))?;
-
+        let state = self.host(&host);
+        let mut budget = Budget::new(self.inner.opts.retry_for);
         let mut attempt = 0;
+        let mut refused = None;
+        let mut transport_failure = None;
         loop {
+            let Some(permit) = state.admit(&mut budget).await? else {
+                // A connection failure whose retry never started stays one, with its stale
+                // fallback, whatever held the retry back.
+                if let Some(error) = transport_failure {
+                    return self.stale_or(cached, error);
+                }
+                return Err(gave_up(shown, refused.unwrap_or(429), budget.retry_for));
+            };
+            transport_failure = None;
             attempt += 1;
             tracing::debug!(host, method = request.method(), attempt, "http request");
-            match self
+            let fetched = self
                 .fetch_once(url, shown, cache_key, cached.as_ref(), request)
-                .await
-            {
+                .await;
+            match fetched {
                 Ok(Fetched {
                     response,
                     network_status,
@@ -508,34 +622,53 @@ impl SharedHttp {
                         network_status: Some(network_status),
                     });
                 }
-                Err(FetchError::Backoff { delay, .. })
-                    if attempt <= self.inner.opts.max_retries =>
-                {
-                    tokio::time::sleep(delay).await;
+                Err(FetchError::Backoff {
+                    retry_after,
+                    status,
+                }) => {
+                    let delay = refusal_delay(retry_after, attempt);
+                    let resume = Instant::now() + delay;
+                    // Only a 429 speaks for the whole host: a 5xx can be one broken document.
+                    // The pause starts before the permit is released, so no queued request slips
+                    // in, and it holds even when this request gives up.
+                    if status == 429 {
+                        state.pause_until(resume);
+                    }
+                    drop(permit);
+                    if resume > budget.deadline() {
+                        return Err(gave_up(shown, status, budget.retry_for));
+                    }
+                    tracing::debug!(host, status, ?delay, "host refused; backing off");
+                    refused = Some(status);
+                    if status != 429 {
+                        tokio::time::sleep_until(tokio::time::Instant::from_std(resume)).await;
+                    }
                 }
                 // Both registry GETs and advisory query POSTs are safe to retry because the latter
                 // is a read-only query despite its transport verb.
-                Err(FetchError::Transient(error)) if attempt == 1 => {
+                Err(FetchError::Transient(error))
+                    if attempt == 1
+                        && Instant::now() + TRANSPORT_RETRY_DELAY <= budget.deadline() =>
+                {
+                    drop(permit);
                     tracing::debug!(host, error = %error, "transient transport failure; retrying once");
-                    tokio::time::sleep(Duration::from_millis(500)).await;
+                    transport_failure = Some(error);
+                    tokio::time::sleep(TRANSPORT_RETRY_DELAY).await;
                 }
-                Err(FetchError::Transient(error)) => {
-                    if !self.inner.opts.fresh
-                        && let Some(entry) = &cached
-                        && entry.status < 400
-                    {
-                        return Ok(Delivered::from_cache(entry.clone(), true));
-                    }
-                    return Err(CoreError::transient(error));
-                }
+                Err(FetchError::Transient(error)) => return self.stale_or(cached, error),
                 Err(FetchError::Fatal(error)) => return Err(error),
-                Err(FetchError::Backoff { status, .. }) => {
-                    return Err(CoreError::transient(format!(
-                        "{shown}: HTTP {status} after {} retries",
-                        self.inner.opts.max_retries
-                    )));
-                }
             }
+        }
+    }
+
+    /// The stale cached copy of a request whose connection failed with `error`, unless the run is
+    /// `--fresh` or the copy is an error.
+    fn stale_or(&self, cached: Option<CacheEntry>, error: String) -> Result<Delivered, CoreError> {
+        match cached {
+            Some(entry) if !self.inner.opts.fresh && entry.status < 400 => {
+                Ok(Delivered::from_cache(entry, true))
+            }
+            _ => Err(CoreError::transient(error)),
         }
     }
 
@@ -587,13 +720,17 @@ impl SharedHttp {
         }
 
         if status == 429 || (500..600).contains(&status) {
-            let delay = retry_after_delay(
+            let retry_after = retry_after_delay(
                 response
                     .headers()
                     .get(reqwest::header::RETRY_AFTER)
                     .and_then(|header| header.to_str().ok()),
+                Timestamp::now(),
             );
-            return Err(FetchError::Backoff { delay, status });
+            return Err(FetchError::Backoff {
+                retry_after,
+                status,
+            });
         }
 
         let etag = if request.uses_etag() {
@@ -759,9 +896,9 @@ fn cached_response(entry: CacheEntry, stale: bool) -> HttpResponse {
 
 enum FetchError {
     Transient(String),
-    /// A 429 or 5xx `status`, to be retried after `delay`.
+    /// A 429 or 5xx `status`, to be retried after the `Retry-After` the host named, if any.
     Backoff {
-        delay: Duration,
+        retry_after: Option<Duration>,
         status: u16,
     },
     Fatal(CoreError),
@@ -774,14 +911,55 @@ fn http_date(value: &str) -> Option<Timestamp> {
         .ok()
 }
 
-fn retry_after_delay(value: Option<&str>) -> Duration {
-    // RFC 9110 also allows an HTTP-date here. Treat that form as the short default rather than
-    // adding clock-dependent parsing; only explicit second counts extend the delay, and they are
-    // capped so one hostile response cannot stall the whole host queue for hours.
-    value
-        .and_then(|s| s.parse::<u64>().ok())
-        .map(Duration::from_secs)
-        .map_or(DEFAULT_RETRY_DELAY, |delay| delay.min(MAX_RETRY_AFTER))
+/// The wait a `Retry-After` header `value` asks for at `now`, in seconds or as an HTTP date.
+///
+/// The retry budget bounds it, so a host cannot stall a run for longer than the run allows.
+fn retry_after_delay(value: Option<&str>, now: Timestamp) -> Option<Duration> {
+    let value = value?.trim();
+    if let Ok(seconds) = value.parse::<u64>() {
+        return Some(Duration::from_secs(seconds));
+    }
+    let until = http_date(value)?;
+    Some(Duration::try_from(until.duration_since(now)).unwrap_or_default())
+}
+
+/// The wait before retry number `attempt` of a refused request, whose host asked for `retry_after`.
+///
+/// The host's `Retry-After` may only lengthen the backoff, so one that keeps answering `0` draws no
+/// burst of retries, and the wait stays short enough to schedule.
+fn refusal_delay(retry_after: Option<Duration>, attempt: u32) -> Duration {
+    let backoff = backoff_delay(attempt);
+    retry_after
+        .map_or(backoff, |asked| asked.max(backoff))
+        .min(MAX_PAUSE)
+}
+
+/// The backoff before retry number `attempt` of a refused request, unless the host asks for longer.
+///
+/// It doubles from [`FIRST_BACKOFF`] up to [`MAX_BACKOFF`], and a random half of it is dropped, so
+/// the requests a host refused at once do not all come back at once.
+fn backoff_delay(attempt: u32) -> Duration {
+    let doubled = FIRST_BACKOFF.saturating_mul(1 << attempt.saturating_sub(1).min(16));
+    let half = doubled.min(MAX_BACKOFF) / 2;
+    half + jitter(half)
+}
+
+/// A random duration from zero up to `max`, to the millisecond.
+fn jitter(max: Duration) -> Duration {
+    use std::hash::BuildHasher as _;
+    // A fresh `RandomState` is randomly seeded, which is all the jitter needs.
+    let random = std::collections::hash_map::RandomState::new().hash_one(Instant::now());
+    let millis = u64::try_from(max.as_millis()).unwrap_or(u64::MAX);
+    Duration::from_millis(random % millis.saturating_add(1))
+}
+
+/// The error of a request to a host that kept refusing it with `status` past the `retry_for`
+/// budget, or that is paused for longer.
+fn gave_up(shown: &str, status: u16, retry_for: Duration) -> CoreError {
+    CoreError::transient(format!(
+        "{shown}: HTTP {status}, and the {}s retry budget does not reach the host's next turn",
+        retry_for.as_secs()
+    ))
 }
 
 /// `url` as traces, diagnostics and the cache name it: without its user information, which can
@@ -948,25 +1126,199 @@ mod tests {
         assert!(!response.from_cache);
     }
 
-    #[tokio::test]
-    async fn host_pacer_serializes_calls_by_the_interval() {
-        let pacer = HostPacer::new(Duration::from_millis(50));
+    #[test]
+    fn a_paced_host_spaces_its_turns_by_the_interval() {
+        let mut budget = Budget::new(Duration::from_hours(1));
+        let paced = Host::new(1, Duration::from_millis(50));
         let started = Instant::now();
-        // The first call is immediate; the next two each await ~one more interval, so three calls
-        // span ~two intervals end to end.
-        pacer.throttle().await;
-        pacer.throttle().await;
-        pacer.throttle().await;
-        assert!(started.elapsed() >= Duration::from_millis(90));
+        assert!(matches!(paced.turn(&mut budget), Turn::Go));
+        let Turn::Wait(next) = paced.turn(&mut budget) else {
+            panic!("a second turn within the interval waits");
+        };
+        assert!(next >= started + Duration::from_millis(50));
+        // An unpaced host admits every request that holds a permit.
+        let free = Host::new(1, Duration::ZERO);
+        assert!(matches!(free.turn(&mut budget), Turn::Go));
+        assert!(matches!(free.turn(&mut budget), Turn::Go));
     }
 
     #[test]
-    fn pacer_is_built_only_for_configured_hosts() {
+    fn only_configured_hosts_are_paced() {
         let dir = tempfile::tempdir().expect("tempdir");
         let http = SharedHttp::new(dir.path(), HttpOptions::default()).expect("shared http");
         // The built-in default paces GitHub (strict budget) but leaves CDN-backed registries free.
-        assert!(http.pacer_for("api.github.com").is_some());
-        assert!(http.pacer_for("index.crates.io").is_none());
+        assert_eq!(http.host("api.github.com").interval, Duration::from_secs(1));
+        assert_eq!(http.host("index.crates.io").interval, Duration::ZERO);
+    }
+
+    /// A pacing wait past a running budget fails the request too, while a request whose budget has
+    /// not started waits for its turn like any other.
+    #[test]
+    fn a_pacing_wait_past_a_running_budget_refuses_a_turn() {
+        let paced = Host::new(1, Duration::from_secs(1));
+        assert!(matches!(
+            paced.turn(&mut Budget::new(Duration::ZERO)),
+            Turn::Go
+        ));
+        let mut running = Budget::new(Duration::from_millis(500));
+        running.deadline();
+        assert!(matches!(paced.turn(&mut running), Turn::GiveUp));
+        assert!(matches!(
+            paced.turn(&mut Budget::new(Duration::ZERO)),
+            Turn::Wait(_)
+        ));
+    }
+
+    /// A request whose budget runs waits for a busy host's slot only until its deadline.
+    #[tokio::test]
+    async fn a_running_budget_bounds_the_wait_for_a_slot() {
+        let host = Host::new(1, Duration::ZERO);
+        let _busy = host.permits.acquire().await.expect("the only slot");
+        let mut budget = Budget::new(Duration::from_millis(100));
+        budget.deadline();
+
+        let admitted = tokio::time::timeout(Duration::from_secs(5), host.admit(&mut budget))
+            .await
+            .expect("the wait ends at the deadline")
+            .expect("admission");
+        assert!(admitted.is_none());
+    }
+
+    /// A pause longer than a request's budget fails it without sending, and a pause within the
+    /// budget only delays it.
+    #[test]
+    fn a_pause_past_the_budget_refuses_a_turn() {
+        let host = Host::new(1, Duration::ZERO);
+        let now = Instant::now();
+        host.pause_until(now + Duration::from_secs(10));
+        assert!(matches!(
+            host.turn(&mut Budget::new(Duration::from_secs(5))),
+            Turn::GiveUp
+        ));
+        let Turn::Wait(until) = host.turn(&mut Budget::new(Duration::from_mins(1))) else {
+            panic!("a pause within the budget delays the turn");
+        };
+        assert!(until >= now + Duration::from_secs(10));
+    }
+
+    /// Serves `responses` in order, one per connection, each after its delay, and records when
+    /// each request arrived.
+    async fn scripted_server(
+        responses: Vec<(Duration, &'static str)>,
+    ) -> (std::net::SocketAddr, Arc<Mutex<Vec<Instant>>>) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let arrivals = Arc::new(Mutex::new(Vec::new()));
+        let recorded = Arc::clone(&arrivals);
+        tokio::spawn(async move {
+            for (delay, response) in responses {
+                let (mut stream, _) = listener.accept().await.expect("connection");
+                let mut buf = [0u8; 1024];
+                let _ = stream.read(&mut buf).await;
+                recorded.lock().expect("arrivals").push(Instant::now());
+                tokio::spawn(async move {
+                    tokio::time::sleep(delay).await;
+                    let _ = stream.write_all(response.as_bytes()).await;
+                });
+            }
+        });
+        (addr, arrivals)
+    }
+
+    const THROTTLED: &str = "HTTP/1.1 429 Too Many Requests\r\nretry-after: 1\r\ncontent-length: 0\r\nconnection: close\r\n\r\n";
+    const OK: &str = "HTTP/1.1 200 OK\r\ncontent-length: 2\r\nconnection: close\r\n\r\nok";
+
+    /// A host that refuses one request makes every request to it wait out the pause, including
+    /// one already queued for the host's only permit, so no request keeps the throttle in force.
+    #[tokio::test]
+    async fn a_refusal_holds_every_request_to_the_host() {
+        // The refusal leaves the host 300 ms after the first request arrives, with a one-second
+        // `Retry-After`.
+        let (addr, arrivals) = scripted_server(vec![
+            (Duration::from_millis(300), THROTTLED),
+            (Duration::ZERO, OK),
+            (Duration::ZERO, OK),
+        ])
+        .await;
+        let dir = tempfile::tempdir().expect("tempdir");
+        let http = SharedHttp::new(
+            dir.path(),
+            HttpOptions {
+                per_host_concurrency: 1,
+                ..Default::default()
+            },
+        )
+        .expect("shared http");
+
+        let (a, b) = (format!("http://{addr}/a"), format!("http://{addr}/b"));
+        let (first, second) =
+            tokio::join!(http.get(&a, Duration::ZERO), http.get(&b, Duration::ZERO));
+
+        assert_eq!(first.expect("served").body, "ok");
+        assert_eq!(second.expect("served").body, "ok");
+        // Both later requests reached the host only after the pause, measured where they arrived.
+        let arrivals = arrivals.lock().expect("arrivals").clone();
+        let [refused, later @ ..] = arrivals.as_slice() else {
+            panic!("{arrivals:?}");
+        };
+        assert_eq!(later.len(), 2, "{arrivals:?}");
+        for arrival in later {
+            assert!(
+                *arrival >= *refused + Duration::from_millis(1300),
+                "{arrivals:?}"
+            );
+        }
+    }
+
+    /// A `Retry-After` too large to schedule fails the request within its budget instead of
+    /// overflowing the clock.
+    #[tokio::test]
+    async fn a_retry_after_past_any_budget_fails_at_once() {
+        let (addr, _) = scripted_server(vec![(
+            Duration::ZERO,
+            "HTTP/1.1 429 Too Many Requests\r\nretry-after: 99999999999\r\ncontent-length: 0\r\nconnection: close\r\n\r\n",
+        )])
+        .await;
+        let dir = tempfile::tempdir().expect("tempdir");
+        let http = SharedHttp::new(dir.path(), HttpOptions::default()).expect("shared http");
+
+        let error = http
+            .get(&format!("http://{addr}/a"), Duration::ZERO)
+            .await
+            .expect_err("a pause past the budget");
+        assert!(error.to_string().contains("HTTP 429"), "{error}");
+    }
+
+    /// A backoff that would outlast the retry budget fails the request at once, naming the budget.
+    #[tokio::test]
+    async fn a_backoff_past_the_budget_fails_at_once() {
+        let (addr, arrivals) = scripted_server(vec![(Duration::ZERO, THROTTLED)]).await;
+        let dir = tempfile::tempdir().expect("tempdir");
+        let http = SharedHttp::new(
+            dir.path(),
+            HttpOptions {
+                retry_for: Duration::ZERO,
+                ..Default::default()
+            },
+        )
+        .expect("shared http");
+
+        let started = Instant::now();
+        let error = http
+            .get(&format!("http://{addr}/a"), Duration::ZERO)
+            .await
+            .expect_err("no budget to retry");
+        assert!(started.elapsed() < Duration::from_secs(1), "{error}");
+        assert!(
+            error
+                .to_string()
+                .contains("HTTP 429, and the 0s retry budget does not reach the host's next turn"),
+            "{error}"
+        );
+        assert_eq!(arrivals.lock().expect("arrivals").len(), 1);
     }
 
     /// The POST cache never serves a response for a *different* request body, even when the
@@ -1388,13 +1740,34 @@ mod tests {
     }
 
     #[test]
-    fn retry_after_seconds_are_capped_and_dates_use_default_delay() {
-        assert_eq!(retry_after_delay(Some("3")), Duration::from_secs(3));
-        assert_eq!(retry_after_delay(Some("100000")), MAX_RETRY_AFTER);
+    fn retry_after_takes_seconds_or_an_http_date() {
+        let now: Timestamp = "2026-12-15T07:28:00Z".parse().expect("a timestamp");
         assert_eq!(
-            retry_after_delay(Some("Wed, 21 Oct 2015 07:28:00 GMT")),
-            DEFAULT_RETRY_DELAY
+            retry_after_delay(Some("3"), now),
+            Some(Duration::from_secs(3))
         );
-        assert_eq!(retry_after_delay(None), DEFAULT_RETRY_DELAY);
+        assert_eq!(
+            retry_after_delay(Some("Tue, 15 Dec 2026 07:29:30 GMT"), now),
+            Some(Duration::from_secs(90))
+        );
+        // A date already past asks for no wait.
+        assert_eq!(
+            retry_after_delay(Some("Wed, 21 Oct 2015 07:28:00 GMT"), now),
+            Some(Duration::ZERO)
+        );
+        assert_eq!(retry_after_delay(Some("soon"), now), None);
+        assert_eq!(retry_after_delay(None, now), None);
+    }
+
+    #[test]
+    fn backoff_doubles_up_to_its_ceiling_with_jitter() {
+        for (attempt, ceiling) in [(1, 1), (2, 2), (3, 4), (7, 60), (40, 60)] {
+            let ceiling = Duration::from_secs(ceiling);
+            let delay = backoff_delay(attempt);
+            assert!(
+                delay >= ceiling / 2 && delay <= ceiling,
+                "{attempt}: {delay:?}"
+            );
+        }
     }
 }
