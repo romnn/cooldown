@@ -1018,104 +1018,132 @@ fn members_moved(change: &Change, before: &MemberIndex, after: &MemberIndex) -> 
     })
 }
 
-/// Whether the re-locked graph resolves `change` at exactly its target, judged per declaring
-/// member on its selector's binding (yarn classic, read through `workspace`, the manifests
-/// cooldown's edits left), its package-key binding (bun), its member-scoped entry (pnpm), or its
-/// physical install-tree instance when the lock records layout (npm), and by the name's newest
-/// copy only as the last resort, for a change without declaring members, a lock without any such
-/// record, or a bun member that declares the name itself while the lock leaves its copy
-/// undetermined.
-///
-/// Yarn classic has no such fallback: every declaring member must bind the target through its
-/// own selector, so a member whose binding the lock does not prove, or one left behind while a
-/// sibling's copy moved, never lands the change, and neither does any member when the selectors
-/// cannot be read at all, without `workspace`, with its members undiscovered, or with a lock
-/// Yarn's own reader would refuse.
-///
-/// A recorded install tree is authoritative for every declaring member: each must bind a registry
-/// copy of the name itself at the target
-/// ([`member_registry_version`](crate::lock::InstallPaths::member_registry_version)), one no
-/// declaration marks as a remote tarball ([`MemberIndex::non_registry_owners`]).
-/// A member bound to nothing, to a link, a git source, or a local or remote tarball, or to an npm
-/// alias that installs another package at the name's slot proves no landing, even when that
-/// slot's version equals the target or a genuine copy at the target sits elsewhere in the tree.
-/// The newest-copy fallback likewise leaves out releases only npm aliases install
-/// ([`landing_versions`]).
-///
-/// A successful install command is not proof: `npm install <name>@<version> --before=<cutoff>`
-/// exits 0 yet lands the newest pre-cutoff version when the requested one is newer than the
-/// cutoff, so the landing must be read back from the lock.
+/// Whether the lock on disk resolves `change` at exactly its target ([`LandedLock::reached`]).
+#[cfg(test)]
 fn exact_target_reached<L: NodeLock>(
     project: &Project,
     change: &Change,
     workspace: Option<&WorkspaceManifests>,
 ) -> Result<bool> {
     let content = read_lock::<L>(project)?;
-    let newest = landing_versions::<L>(&content)?;
-    let target = change.to.as_str();
-    let newest_reached = newest
-        .get(&change.package.name)
-        .is_some_and(|version| version == target);
-    if change.members.is_empty() {
-        return Ok(newest_reached);
+    Ok(LandedLock::of::<L>(&content, workspace)?.reached::<L>(change))
+}
+
+/// A settled lock read once, against which the landing of any number of changes is judged
+/// ([`exact_target_reached`]).
+struct LandedLock {
+    newest: HashMap<String, String>,
+    attribution: MemberAttribution,
+    members: MemberIndex,
+    install_paths: Option<crate::lock::InstallPaths>,
+}
+
+impl LandedLock {
+    fn of<L: NodeLock>(content: &str, workspace: Option<&WorkspaceManifests>) -> Result<Self> {
+        Ok(LandedLock {
+            newest: landing_versions::<L>(content)?,
+            attribution: L::member_attribution_in(content, workspace),
+            members: L::member_sources(content),
+            install_paths: L::install_paths(content),
+        })
     }
-    let name = change.package.name.as_str();
-    match L::member_attribution_in(&content, workspace) {
-        // A yarn classic member lands only through the copy its own selector binds.
-        MemberAttribution::Selectors(bindings) => {
-            return Ok(change.members.iter().all(|member| {
-                bindings.resolution(&member.path, name) == MemberResolution::Resolved(target)
-            }));
+
+    /// Whether the re-locked graph resolves `change` at exactly its target, judged per declaring
+    /// member on its selector's binding (yarn classic, read through the manifests cooldown's edits
+    /// left, which [`Self::of`] was given), its package-key binding (bun), its member-scoped entry
+    /// (pnpm), or its physical install-tree instance when the lock records layout (npm), and by the
+    /// name's newest copy only as the last resort, for a change without declaring members, a lock
+    /// without any such record, or a bun member that declares the name itself while the lock leaves
+    /// its copy undetermined.
+    ///
+    /// Yarn classic has no such fallback: every declaring member must bind the target through its
+    /// own selector, so a member whose binding the lock does not prove, or one left behind while a
+    /// sibling's copy moved, never lands the change, and neither does any member when the selectors
+    /// cannot be read at all, without those manifests, with its members undiscovered, or with a
+    /// lock Yarn's own reader would refuse.
+    ///
+    /// A recorded install tree is authoritative for every declaring member: each must bind a
+    /// registry copy of the name itself at the target
+    /// ([`member_registry_version`](crate::lock::InstallPaths::member_registry_version)), one no
+    /// declaration marks as a remote tarball ([`MemberIndex::non_registry_owners`]).
+    /// A member bound to nothing, to a link, a git source, or a local or remote tarball, or to an
+    /// npm alias that installs another package at the name's slot proves no landing, even when that
+    /// slot's version equals the target or a genuine copy at the target sits elsewhere in the tree.
+    /// The newest-copy fallback likewise leaves out releases only npm aliases install
+    /// ([`landing_versions`]).
+    ///
+    /// A successful install command is not proof: `npm install <name>@<version> --before=<cutoff>`
+    /// exits 0 yet lands the newest pre-cutoff version when the requested one is newer than the
+    /// cutoff, so the landing must be read back from the lock.
+    fn reached<L: NodeLock>(&self, change: &Change) -> bool {
+        let target = change.to.as_str();
+        let newest_reached = self
+            .newest
+            .get(&change.package.name)
+            .is_some_and(|version| version == target);
+        if change.members.is_empty() {
+            return newest_reached;
         }
-        // Bun's attribution judges every member with a known binding on that binding, so another
-        // member's newer copy never stands in for it.
-        // Only a member that declares the name itself while the lock leaves its copy
-        // undetermined, such as one that also declares the name as a peer, falls back to the
-        // name's newest copy, the one evidence there is for it.
-        // A foreign or local binding is no copy of the name, so no copy elsewhere lands it.
-        MemberAttribution::PackageKeys(bindings) => {
-            return Ok(change.members.iter().all(|member| {
-                match bindings.resolution(&member.path, name) {
-                    MemberResolution::Resolved(version) => version == target,
-                    MemberResolution::Missing | MemberResolution::Unproven => false,
-                    MemberResolution::Unknown => {
-                        newest_reached && bindings.is_uncertain(&member.path, name)
+        let name = change.package.name.as_str();
+        match &self.attribution {
+            // A yarn classic member lands only through the copy its own selector binds.
+            MemberAttribution::Selectors(bindings) => {
+                return change.members.iter().all(|member| {
+                    bindings.resolution(&member.path, name) == MemberResolution::Resolved(target)
+                });
+            }
+            // Bun's attribution judges every member with a known binding on that binding, so
+            // another member's newer copy never stands in for it.
+            // Only a member that declares the name itself while the lock leaves its copy
+            // undetermined, such as one that also declares the name as a peer, falls back to the
+            // name's newest copy, the one evidence there is for it.
+            // A foreign or local binding is no copy of the name, so no copy elsewhere lands it.
+            MemberAttribution::PackageKeys(bindings) => {
+                return change.members.iter().all(|member| {
+                    match bindings.resolution(&member.path, name) {
+                        MemberResolution::Resolved(version) => version == target,
+                        MemberResolution::Missing | MemberResolution::Unproven => false,
+                        MemberResolution::Unknown => {
+                            newest_reached && bindings.is_uncertain(&member.path, name)
+                        }
                     }
-                }
-            }));
+                });
+            }
+            // A manager whose members are attributed only through their manifests' declarations
+            // has no other evidence for a named member, so without it no landing is proven.
+            MemberAttribution::Unknown if L::WORKSPACE_MANIFESTS.is_some() => return false,
+            MemberAttribution::Importers(_)
+            | MemberAttribution::InstallTree(_)
+            | MemberAttribution::Unknown => {}
         }
-        // A manager whose members are attributed only through their manifests' declarations has
-        // no other evidence for a named member, so without it no landing is proven.
-        MemberAttribution::Unknown if L::WORKSPACE_MANIFESTS.is_some() => return Ok(false),
-        MemberAttribution::Importers(_)
-        | MemberAttribution::InstallTree(_)
-        | MemberAttribution::Unknown => {}
+        let member_versions: Vec<Option<&str>> = change
+            .members
+            .iter()
+            .map(|member| {
+                self.members
+                    .resolved_version(&member.path, &change.package.name)
+            })
+            .collect();
+        if member_versions.iter().any(Option::is_some) {
+            return member_versions
+                .into_iter()
+                .all(|version| version == Some(target));
+        }
+        // npm's index records no per-importer version, but its lock records the physical install
+        // tree: judge each declaring member on the registry copy its own lookup binds — the
+        // binding that made the member own the copy at planning — so a newer duplicate nested
+        // under another dependent cannot mask a landed root copy.
+        // The newest-copy fallback below would read the duplicate, roll the genuine landing back
+        // as a conflict, and do so again on every future run.
+        if let Some(paths) = &self.install_paths {
+            let non_registry = self.members.non_registry_owners(name, target);
+            return change.members.iter().all(|member| {
+                paths.member_registry_version(&member.path, name) == Some(target)
+                    && !non_registry.contains(&member.path)
+            });
+        }
+        newest_reached
     }
-    let members = L::member_sources(&content);
-    let member_versions: Vec<Option<&str>> = change
-        .members
-        .iter()
-        .map(|member| members.resolved_version(&member.path, &change.package.name))
-        .collect();
-    if member_versions.iter().any(Option::is_some) {
-        return Ok(member_versions
-            .into_iter()
-            .all(|version| version == Some(target)));
-    }
-    // npm's index records no per-importer version, but its lock records the physical install
-    // tree: judge each declaring member on the registry copy its own lookup binds — the binding
-    // that made the member own the copy at planning — so a newer duplicate nested under another
-    // dependent cannot mask a landed root copy.
-    // The newest-copy fallback below would read the duplicate, roll the genuine landing back as a
-    // conflict, and do so again on every future run.
-    if let Some(paths) = L::install_paths(&content) {
-        let non_registry = members.non_registry_owners(name, target);
-        return Ok(change.members.iter().all(|member| {
-            paths.member_registry_version(&member.path, name) == Some(target)
-                && !non_registry.contains(&member.path)
-        }));
-    }
-    Ok(newest_reached)
 }
 
 /// What the per-package apply does with one candidate, decided before anything is written.
@@ -2451,17 +2479,24 @@ fn guard_settled_lock<L: NodeLock>(
 struct LandedCandidate<'a> {
     change: &'a Change,
     journal: &'a ProjectMutationJournal,
+    /// The lock the landing settled.
+    settled: &'a str,
+    /// That lock, read through the manifests it was resolved under.
+    lock: &'a LandedLock,
 }
 
 /// Accepts a sequential candidate whose target landed, unless its lock newly violates a protected
-/// exact pin or a peer contract, and returns whether it was accepted.
+/// exact pin, moves an earlier accepted candidate off its target, or breaks a peer contract, and
+/// returns whether it was accepted.
 ///
 /// The pins are judged against the candidate's own baseline, the state the earlier accepted
 /// landings left, so neither an older violation nor an earlier candidate's authorized rewrite is
 /// charged to it, yet it cannot undo either.
 /// Each lock is read through the manifest edits it was resolved under ([`PinGuard::edits`]).
 /// A pin violation restores the candidate, while the disk holds what `state` expects, and reports
-/// a resolver conflict naming the pin; the peer contracts are then verified by
+/// a resolver conflict naming the pin.
+/// A landing that moved an earlier candidate is restored too, since that candidate's row would
+/// otherwise read unreached while its manifest edit stays; the peer contracts are then verified by
 /// [`settle_landed_candidate`].
 fn settle_sequential_landing<L: NodeLock>(
     project: &Project,
@@ -2472,11 +2507,15 @@ fn settle_sequential_landing<L: NodeLock>(
     report: &mut ApplyReport,
     state: &mut ProjectMutationState,
 ) -> Result<bool> {
-    let &LandedCandidate { change, journal } = landed;
-    let settled = read_lock::<L>(project)?;
+    let &LandedCandidate {
+        change,
+        journal,
+        settled,
+        lock,
+    } = landed;
     let violations = pins.protected.violations_between::<L>(
         journaled_lock::<L>(journal),
-        &settled,
+        settled,
         pins.authorized,
         pins.edits,
     );
@@ -2487,6 +2526,26 @@ fn settle_sequential_landing<L: NodeLock>(
             reason: SkipReason::ResolverConflict,
             offending: Some(change.package.clone()),
             detail: Some(crate::pins::refusal(&violations)),
+        });
+        return Ok(false);
+    }
+    // The candidates accepted so far are exactly the rows applied so far.
+    if let Some(earlier) = report
+        .applied
+        .iter()
+        .find(|earlier| !lock.reached::<L>(earlier))
+    {
+        let detail = format!(
+            "the resolve moved {} off {}, which its own change had landed; rolled back",
+            earlier.package.name, earlier.to
+        );
+        let offending = Some(earlier.package.clone());
+        state.restore_journal(journal)?;
+        report.skipped.push(Skipped {
+            change: change.clone(),
+            reason: SkipReason::ResolverConflict,
+            offending,
+            detail: Some(detail),
         });
         return Ok(false);
     }
@@ -2672,13 +2731,25 @@ impl<L: NodeLock> NpmTool<L> {
             let settled_edits = accepted_edits.union(&candidate_edits);
             let landed_workspace = workspace.map(|workspace| settled_edits.apply_to(workspace));
             match result {
-                Ok(())
-                    if exact_target_reached::<L>(project, change, landed_workspace.as_ref())? =>
-                {
+                Ok(()) => {
+                    // The settled lock is read once, and every landing judged against it.
+                    let settled = read_lock::<L>(project)?;
+                    let lock = LandedLock::of::<L>(&settled, landed_workspace.as_ref())?;
+                    if !lock.reached::<L>(change) {
+                        // The install ran without landing the target, and no cap is shown to
+                        // hold it.
+                        let unreached =
+                            unreached_row::<L>(project, change, landed_workspace.as_ref())?;
+                        state.restore_journal(&candidate_journal)?;
+                        report.skipped.push(unreached);
+                        continue;
+                    }
                     let authorized = accepted_pins.union(&candidate_pins);
                     let landed = LandedCandidate {
                         change,
                         journal: &candidate_journal,
+                        settled: &settled,
+                        lock: &lock,
                     };
                     let pins = PinGuard {
                         protected: protected_pins,
@@ -2700,12 +2771,6 @@ impl<L: NodeLock> NpmTool<L> {
                         accepted_pins = authorized;
                         accepted_edits = settled_edits;
                     }
-                }
-                Ok(()) => {
-                    // The install ran without landing the target, and no cap is shown to hold it.
-                    let unreached = unreached_row::<L>(project, change, landed_workspace.as_ref())?;
-                    state.restore_journal(&candidate_journal)?;
-                    report.skipped.push(unreached);
                 }
                 Err(error) if error.is_local_environment_failure() => {
                     state.restore_journal(&candidate_journal)?;
@@ -11295,6 +11360,9 @@ packages:
                     name="${2%@*}"; version="${2##*@}"
                     set_version "$name" "$version"
                     if [ "$name" = second ] || [ -f moves-pinned ]; then set_version pinned 1.1.0; fi
+                    if [ "$name" = second ] && [ -f displaces-first ]; then
+                        set_version first "$(cat displaces-first)"
+                    fi
                     exit 0 ;;
                 esac
                 echo "unexpected args: $*" >&2; exit 1
@@ -11385,6 +11453,77 @@ packages:
             declared.contains(r#""devDependencies": { "pinned": "1.0.0" }"#),
             "{declared}"
         );
+        Ok(())
+    }
+
+    /// A later candidate whose install moves an earlier landed candidate off its target is rolled
+    /// back, so the earlier change keeps its landing and the later one leaves no manifest edit.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn npm_rolls_back_a_candidate_that_displaces_an_earlier_landing() -> eyre::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let root = Utf8PathBuf::from_path_buf(dir.path().to_path_buf())
+            .map_err(|path| eyre::eyre!("temporary path is not UTF-8: {}", path.display()))?;
+        let tool = sibling_pin_fixture(
+            &root,
+            indoc! {r#"
+                {
+                  "name": "app",
+                  "dependencies": { "first": "^1.0.0", "second": "^1.0.0" }
+                }
+            "#},
+            &["first", "second"],
+        )?;
+        // Installing `second` dedupes `first` to another release inside its widened range.
+        std::fs::write(root.join("displaces-first"), "2.1.0")?;
+        let baseline = std::fs::read_to_string(root.join("package-lock.json"))?;
+        // Both changes are the root's own declarations, so each landing is judged on the copy the
+        // root binds rather than on the name's newest copy.
+        let declared_by_root = |name: &str| {
+            let mut planned = change(name, "1.0.0", "2.0.0");
+            planned.members = vec![MemberRef {
+                name: "app".to_string(),
+                path: ".".to_string(),
+            }];
+            planned
+        };
+        let plan = Plan {
+            changes: vec![declared_by_root("first"), declared_by_root("second")],
+            ..Plan::default()
+        };
+
+        let mutation = PreparedMutation::prepare(&tool, &npm_project(&root), &plan).await?;
+        let report = tool.apply(&mutation).await?;
+
+        assert_eq!(
+            report
+                .applied
+                .iter()
+                .map(|change| format!("{}@{}", change.package.name, change.to))
+                .collect::<Vec<_>>(),
+            ["first@2.0.0"]
+        );
+        let [skip] = report.skipped.as_slice() else {
+            eyre::bail!("one rolled-back candidate: {:?}", report.skipped)
+        };
+        assert_eq!(skip.change.package.name, "second");
+        assert_eq!(skip.reason, SkipReason::ResolverConflict);
+        assert_eq!(
+            skip.offending.as_ref().map(|package| package.name.as_str()),
+            Some("first")
+        );
+        // The lock holds the first candidate's landing, and only the first range was widened.
+        let first_landed = baseline.replace(
+            r#""node_modules/first": { "version": "1.0.0" }"#,
+            r#""node_modules/first": { "version": "2.0.0" }"#,
+        );
+        assert_eq!(
+            std::fs::read_to_string(root.join("package-lock.json"))?,
+            first_landed
+        );
+        let declared = std::fs::read_to_string(root.join("package.json"))?;
+        assert!(declared.contains(r#""first": "^2.0.0""#), "{declared}");
+        assert!(declared.contains(r#""second": "^1.0.0""#), "{declared}");
         Ok(())
     }
 
