@@ -167,6 +167,11 @@ tasks:
     cmds:
       - illumine serve --upstream http://127.0.0.1:1313 --listen 127.0.0.1:1314
 
+  cooldown:check:
+    desc: "fail if any resolved dependency is younger than the cooldown"
+    cmds:
+      - cargo run -- check --sync {{.CLI_ARGS}}
+
   outdated:
     desc: "list outdated deps (incl. new majors): adoptable now vs still in cooldown"
     cmds:

@@ -39,6 +39,7 @@ jobs:
       # Go, Hugo and illumine come from mise.
       - uses: jdx/mise-action@v5
         with:
+          auto_update: true
           install: false
           cache: true
           env: false
