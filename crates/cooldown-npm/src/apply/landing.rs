@@ -943,7 +943,10 @@ mod tests {
             ["install", "--lockfile-only"]
         );
         assert_eq!(crate::lock::Yarn::relock_args(None), ["install"]);
-        assert_eq!(crate::lock::Bun::relock_args(None), ["install"]);
+        assert_eq!(
+            crate::lock::Bun::relock_args(None),
+            ["install", "--lockfile-only", "--ignore-scripts"]
+        );
         // A Yarn Classic build installs the settled lock and refuses to rewrite it.
         assert_eq!(
             crate::lock::Yarn::build_args(None),

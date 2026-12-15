@@ -201,3 +201,53 @@ fn check_never_passes_a_binary_lock_alone() {
         "{check:#?}"
     );
 }
+
+/// An upgrade relocks without installing, so the project gains no `node_modules` and the lock
+/// holds the adopted release.
+#[test]
+fn upgrade_relocks_without_installing() {
+    skip_if_missing!("bun");
+    let fixture = Fixture::new().tag_independent();
+    fixture.write(
+        "package.json",
+        indoc! {r#"
+            {
+              "name": "cooldown-bun-upgrade",
+              "private": true,
+              "dependencies": {
+                "ms": "2.1.1"
+              }
+            }
+        "#},
+    );
+    fixture
+        .run_tool(
+            "bun",
+            &[
+                "install",
+                "--lockfile-only",
+                "--ignore-scripts",
+                "--no-progress",
+            ],
+            &[],
+        )
+        .expect_success();
+    // Widen the exact pin to a caret in the manifest and in the lock's record of it, leaving
+    // `ms@2.1.1` locked inside a range that admits `2.1.3`.
+    for file in ["package.json", "bun.lock"] {
+        let content = String::from_utf8(fixture.read_bytes(file)).unwrap();
+        assert!(content.contains(r#""ms": "2.1.1""#), "{file}: {content}");
+        fixture.write(
+            file,
+            &content.replace(r#""ms": "2.1.1""#, r#""ms": "^2.1.1""#),
+        );
+    }
+
+    let upgrade = fixture.cooldown_json(&["upgrade", "--freeze", FREEZE]);
+
+    assert!(upgrade.ok(), "{upgrade:#?}");
+    assert_eq!(upgrade.summary_applied(), 1, "{upgrade:#?}");
+    let lock = String::from_utf8(fixture.read_bytes("bun.lock")).unwrap();
+    assert!(lock.contains(r#""ms@2.1.3""#), "{lock}");
+    assert!(!fixture.root().join("node_modules").exists());
+}

@@ -5,6 +5,9 @@
 - **npm, Yarn and Bun upgrades no longer keep a change as landed after a later change in the same
   run moved it off its target;** the later change is held instead, naming the package it would
   have moved, and leaves no manifest edit.
+- **Bun upgrades no longer install packages while trying each change,** so a change cooldown rolls
+  back leaves nothing installed in `node_modules`, and no lifecycle script runs during the trial,
+  as with npm and pnpm. `--build` still installs the settled lock.
 - **cooldown pauses every request to a registry that answers 429 and keeps retrying a refused
   request for up to 2 minutes,** instead of failing after three quick retries per request.
   `--retry-for` (or `COOLDOWN_RETRY_FOR`) sets how long; `0` gives up at the first refusal.

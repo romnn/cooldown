@@ -2832,8 +2832,14 @@ impl NodeLock for Bun {
             .map_or(MemberAttribution::Unknown, MemberAttribution::PackageKeys)
     }
 
+    /// The relock installs no package, so a candidate rolled back from its journal leaves no
+    /// installed copy of the versions it tried, and no lifecycle script runs while it is tried.
     fn relock_args(_before: Option<&str>) -> Vec<String> {
-        vec!["install".into()]
+        vec![
+            "install".into(),
+            "--lockfile-only".into(),
+            "--ignore-scripts".into(),
+        ]
     }
 
     fn build_args(_before: Option<&str>) -> Vec<String> {
