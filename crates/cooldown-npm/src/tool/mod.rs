@@ -11679,7 +11679,7 @@ packages:
                       bun.lock > bun.next && mv bun.next bun.lock
                 }
                 case "$*" in
-                  install)
+                  "install --lockfile-only --ignore-scripts")
                     if grep -q '"first": "^1.1.0"' package.json; then land first; fi
                     if grep -q '"second": "^1.1.0"' package.json; then
                       land second
@@ -12170,7 +12170,7 @@ packages:
             indoc! {r#"
                 #!/bin/sh
                 echo "$*" >> legs.log
-                [ "$*" = install ] && exit 0
+                [ "$*" = "install --lockfile-only --ignore-scripts" ] && exit 0
                 echo "unexpected args: $*" >&2; exit 1
             "#},
         )?;
