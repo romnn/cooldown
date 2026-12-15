@@ -3804,7 +3804,7 @@ fn parse_bun(content: &str) -> Result<Vec<NameVersion>> {
     if let Some(workspaces) = doc.get("workspaces")
         && !workspaces
             .as_object()
-            .is_some_and(|workspaces| workspaces.values().all(|w| bun_declarations(w).is_some()))
+            .is_some_and(|workspaces| workspaces.values().all(|w| bun_groups(w).is_some()))
     {
         return Err(CoreError::LockUnreadable(
             "bun.lock records a workspace whose entry or dependency group is no object, which Bun \
@@ -4189,12 +4189,14 @@ fn bun_member(
 ///
 /// A lock that does not decode has none.
 fn bun_alias_only_versions(content: &str) -> AliasOnlyVersions {
-    let packages = decode_bun(content)
-        .ok()
-        .and_then(|doc| doc.get("packages").and_then(|p| p.as_object()).cloned())
-        .unwrap_or_default();
-    let mut own_name_bound: HashMap<RegistryRelease, bool> = HashMap::new();
-    for (key, entry) in &packages {
+    let Ok(doc) = decode_bun(content) else {
+        return AliasOnlyVersions::default();
+    };
+    let Some(packages) = doc.get("packages").and_then(serde_json::Value::as_object) else {
+        return AliasOnlyVersions::default();
+    };
+    let mut own_name_bound: HashMap<(&str, &str), bool> = HashMap::new();
+    for (key, entry) in packages {
         let Some(BunIdentity { name, reference }) =
             bun_identity(Some(entry)).and_then(BunIdentity::parse)
         else {
@@ -4203,15 +4205,15 @@ fn bun_alias_only_versions(content: &str) -> AliasOnlyVersions {
         if !is_registry_reference(reference) {
             continue;
         }
-        let release = RegistryRelease {
-            name: name.to_string(),
-            version: reference.to_string(),
-        };
-        *own_name_bound.entry(release).or_default() |= bun_slot_name(key) == name;
+        *own_name_bound.entry((name, reference)).or_default() |= bun_slot_name(key) == name;
     }
     let releases = own_name_bound
         .into_iter()
-        .filter_map(|(release, bound)| (!bound).then_some(release))
+        .filter(|(_, bound)| !bound)
+        .map(|((name, version), _)| RegistryRelease {
+            name: name.to_string(),
+            version: version.to_string(),
+        })
         .collect();
     AliasOnlyVersions { releases }
 }
@@ -4222,14 +4224,27 @@ fn bun_slot_name(key: &str) -> &str {
     let Some((parent, last)) = key.rsplit_once('/') else {
         return key;
     };
-    let scope = parent.rsplit_once('/').map_or(parent, |(_, scope)| scope);
-    if !scope.starts_with('@') {
-        return last;
+    let scope_start = parent.rfind('/').map_or(0, |slash| slash + 1);
+    match key.get(scope_start..) {
+        Some(scoped) if scoped.starts_with('@') => scoped,
+        _ => last,
     }
-    key.len()
-        .checked_sub(scope.len() + 1 + last.len())
-        .and_then(|start| key.get(start..))
-        .unwrap_or(last)
+}
+
+/// The dependency groups one `workspaces` entry records, in [`DIRECT_GROUPS`] order, or `None`
+/// when the entry or one of them is no object, which Bun itself does not load.
+fn bun_groups(
+    workspace: &serde_json::Value,
+) -> Option<Vec<(&'static str, &serde_json::Map<String, serde_json::Value>)>> {
+    let workspace = workspace.as_object()?;
+    DIRECT_GROUPS
+        .into_iter()
+        .filter_map(|field| {
+            workspace
+                .get(field)
+                .map(|section| section.as_object().map(|section| (field, section)))
+        })
+        .collect()
 }
 
 /// Every dependency one `workspaces` entry declares, with its declarations in [`DIRECT_GROUPS`]
@@ -4238,13 +4253,9 @@ fn bun_slot_name(key: &str) -> &str {
 fn bun_declarations(
     workspace: &serde_json::Value,
 ) -> Option<BTreeMap<String, Vec<BunDeclaration>>> {
-    let workspace = workspace.as_object()?;
     let mut declared: BTreeMap<String, Vec<BunDeclaration>> = BTreeMap::new();
-    for field in DIRECT_GROUPS {
-        let Some(section) = workspace.get(field) else {
-            continue;
-        };
-        for (name, specifier) in section.as_object()? {
+    for (field, section) in bun_groups(workspace)? {
+        for (name, specifier) in section {
             if name.is_empty() {
                 continue;
             }
