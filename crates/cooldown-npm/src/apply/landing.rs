@@ -1321,6 +1321,53 @@ mod tests {
         Ok(())
     }
 
+    /// Bun lands a member's candidate through its exact pin, scoped to that member by path, rather
+    /// than a relock that would resolve the widened range to its newest release.
+    #[test]
+    fn bun_pins_a_members_declaration_exactly_in_that_member() -> eyre::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let root = Utf8PathBuf::from_path_buf(dir.path().to_path_buf())
+            .map_err(|path| eyre::eyre!("temporary path is not UTF-8: {}", path.display()))?;
+        std::fs::create_dir_all(root.join("packages/lib"))?;
+        std::fs::write(root.join("package.json"), r#"{ "name": "root" }"#)?;
+        std::fs::write(
+            root.join("packages/lib/package.json"),
+            r#"{ "devDependencies": { "semver": "^7.6.0" } }"#,
+        )?;
+        let mut project = fallback_project(&root);
+        project.exclude_newer = Some("2026-06-30T00:00:00Z".to_string());
+        let mut change = change("semver", "7.6.0", "7.8.5");
+        change.members = vec![MemberRef {
+            name: "lib".into(),
+            path: "packages/lib".into(),
+        }];
+
+        let LandingPlan::Land { landing, .. } =
+            landing_plan::<crate::lock::Bun>(&project, &change, RewriteMode::Auto, false)?
+        else {
+            eyre::bail!("declared candidate had no landing transaction")
+        };
+        let CandidateLanding::PinRestoreResync {
+            pin, saves, resync, ..
+        } = &landing
+        else {
+            eyre::bail!("Bun's save-capable pin was not bracketed")
+        };
+        assert_eq!(
+            pin,
+            &[
+                "add",
+                "semver@7.8.5",
+                "--lockfile-only",
+                "--ignore-scripts",
+                "--filter=./packages/lib"
+            ]
+        );
+        assert_eq!(saves, &[Utf8PathBuf::from("packages/lib/package.json")]);
+        assert_eq!(resync, &["install", "--lockfile-only", "--ignore-scripts"]);
+        Ok(())
+    }
+
     #[test]
     fn a_target_is_in_range_only_when_every_declaring_manifest_admits_it() -> eyre::Result<()> {
         let dir = tempfile::tempdir()?;

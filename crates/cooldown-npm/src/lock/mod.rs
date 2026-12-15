@@ -600,8 +600,9 @@ pub trait NodeLock: Send + Sync + 'static {
 ///   silently does nothing.
 ///
 /// So the operation is modeled by what the manager can actually do, not by one argv.
-/// The manager's only exact pin also *saves* the range (npm's `install <name>@<version>`, which
-/// writes into whichever field already declares the package), so it runs bracketed: pin, restore
+/// The manager's only exact pin also *saves* the range (npm's `install <name>@<version>` and Bun's
+/// `add <name>@<version>`, which write into whichever field already declares the package), so it
+/// runs bracketed: pin, restore
 /// cooldown's authorized manifest bytes, then run a plain relock.
 /// The final step makes the restore consistent: the pin also rewrote the lock's own copy of the
 /// manifest metadata, and synchronization recopies the restored ranges while keeping the pinned
@@ -2840,6 +2841,42 @@ impl NodeLock for Bun {
             "--lockfile-only".into(),
             "--ignore-scripts".into(),
         ]
+    }
+
+    /// Bun's `add <name>@<version>` is its only exact pin, since a relock re-resolves a range whose
+    /// locked version no longer satisfies it to the range's newest release, and Bun has no
+    /// publish-date cutoff to hold it at the planned target.
+    /// The pin saves the version into whichever field already declares the name, so it runs
+    /// bracketed like npm's ([`PreservingPin`]), and the resync keeps the pinned version, which
+    /// the restored ranges admit.
+    fn preserving_pin(
+        name: &str,
+        version: &str,
+        _before: Option<&str>,
+        workspaces: &[String],
+    ) -> Option<PreservingPin> {
+        let mut pin = vec![
+            "add".into(),
+            format!("{name}@{version}"),
+            "--lockfile-only".into(),
+            "--ignore-scripts".into(),
+        ];
+        // A `--filter` that starts with `./` selects a member by its path rather than its name,
+        // and Bun then saves into that member's manifest alone.
+        // Without one, Bun saves into the root's.
+        for workspace in workspaces {
+            pin.push(format!("--filter=./{workspace}"));
+        }
+        let saves = if workspaces.is_empty() {
+            vec![Utf8PathBuf::from("package.json")]
+        } else {
+            workspaces
+                .iter()
+                .map(|workspace| Utf8Path::new(workspace).join("package.json"))
+                .collect()
+        };
+        let resync = Self::relock_args(None);
+        Some(PreservingPin { pin, saves, resync })
     }
 
     fn build_args(_before: Option<&str>) -> Vec<String> {
