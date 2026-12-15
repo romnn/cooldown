@@ -3956,7 +3956,7 @@ impl BunBindings {
     /// declares it only as an optional dependency no key holds.
     /// A member the lock does not list, an unsupported member, a peer declaration (which Bun binds
     /// by version rather than by key), and every binding that is no registry copy of `name` are
-    /// [`MemberResolution::Unknown`]; [`Self::is_uncertain`] tells the cases apart.
+    /// [`MemberResolution::Unknown`].
     #[must_use]
     pub fn resolution(&self, member: &str, name: &str) -> MemberResolution<'_> {
         let Some(BunMember::Keyed(dependencies)) = self.members.get(member) else {
@@ -3967,22 +3967,6 @@ impl BunBindings {
             Some(BunBinding::Registry(version)) => MemberResolution::Resolved(version),
             Some(BunBinding::Foreign | BunBinding::Uncertain { .. }) => MemberResolution::Unknown,
         }
-    }
-
-    /// Whether member `member` declares `name` itself while the lock leaves which copy it binds
-    /// undetermined, such as a name it also declares as a peer.
-    ///
-    /// Such a member's [`MemberResolution::Unknown`] is the only one that some copy of `name`
-    /// could answer; every other unknown binding is proven to be no registry copy of the name, or
-    /// belongs to a member the lock does not attribute.
-    #[must_use]
-    pub fn is_uncertain(&self, member: &str, name: &str) -> bool {
-        let Some(BunMember::Keyed(dependencies)) = self.members.get(member) else {
-            return false;
-        };
-        dependencies
-            .get(name)
-            .is_some_and(|dependency| matches!(dependency.binding, BunBinding::Uncertain { .. }))
     }
 
     /// The [`MemberIndex`] of every member's declarations, the members at `excluded` paths left
@@ -7754,29 +7738,14 @@ packages:
     }
 
     /// A foreign alias and a workspace link are proven to bind no registry copy of their name, so
-    /// they own none, unlike a declaration whose copy is merely undetermined.
+    /// they own none.
     #[test]
     fn bun_foreign_and_local_declarations_own_no_registry_copy() {
-        use bun_fixtures::{PEER_AND_OPTIONAL, WORKSPACES};
-        let bindings = BunBindings::read(WORKSPACES);
-        for name in ["isnum", "pkg-a"] {
-            assert!(
-                bindings
-                    .as_ref()
-                    .is_some_and(|bindings| !bindings.is_uncertain("packages/b", name)),
-                "{name}"
-            );
-        }
+        use bun_fixtures::WORKSPACES;
         let index = Bun::member_sources(WORKSPACES);
         assert!(!index.declares("isnum"));
         assert!(!index.declares("pkg-a"));
         assert_eq!(index.members_for("isnum", "6.0.0"), NO_MEMBERS);
-
-        // A peer declaration of the name itself is the uncertain case.
-        assert!(
-            BunBindings::read(PEER_AND_OPTIONAL)
-                .is_some_and(|bindings| bindings.is_uncertain("packages/a", "chalk"))
-        );
     }
 
     /// A member whose name the root's registry dependency holds files its keys under `./<name>`

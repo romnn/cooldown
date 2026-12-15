@@ -1052,9 +1052,8 @@ impl LandedLock {
     /// member on its selector's binding (yarn classic, read through the manifests cooldown's edits
     /// left, which [`Self::of`] was given), its package-key binding (bun), its member-scoped entry
     /// (pnpm), or its physical install-tree instance when the lock records layout (npm), and by the
-    /// name's newest copy only as the last resort, for a change without declaring members, a lock
-    /// without any such record, or a bun member that declares the name itself while the lock leaves
-    /// its copy undetermined.
+    /// name's newest copy only as the last resort, for a change without declaring members or a lock
+    /// without any such record.
     ///
     /// Yarn classic has no such fallback: every declaring member must bind the target through its
     /// own selector, so a member whose binding the lock does not prove, or one left behind while a
@@ -1092,22 +1091,17 @@ impl LandedLock {
                     bindings.resolution(&member.path, name) == MemberResolution::Resolved(target)
                 });
             }
-            // Bun's attribution judges every member with a known binding on that binding, so
-            // another member's newer copy never stands in for it.
-            // Only a member that declares the name itself while the lock leaves its copy
-            // undetermined, such as one that also declares the name as a peer, falls back to the
-            // name's newest copy, the one evidence there is for it.
-            // A foreign or local binding is no copy of the name, so no copy elsewhere lands it.
-            MemberAttribution::PackageKeys(bindings) => {
-                return change.members.iter().all(|member| {
-                    match bindings.resolution(&member.path, name) {
-                        MemberResolution::Resolved(version) => version == target,
-                        MemberResolution::Missing | MemberResolution::Unproven => false,
-                        MemberResolution::Unknown => {
-                            newest_reached && bindings.is_uncertain(&member.path, name)
-                        }
-                    }
-                });
+            // Bun judges every member on the copy the index attributes to it, which is the copy the
+            // executor's final check reads too.
+            // So another member's newer copy never stands in for it, even for a member whose
+            // binding the lock leaves undetermined, such as one that also declares the name as a
+            // peer.
+            MemberAttribution::PackageKeys(_) => {
+                let owners = self.members.members_for(name, target);
+                return change
+                    .members
+                    .iter()
+                    .all(|member| owners.contains(&member.path));
             }
             // A manager whose members are attributed only through their manifests' declarations
             // has no other evidence for a named member, so without it no landing is proven.
@@ -11793,9 +11787,8 @@ packages:
     }
 
     /// Bun's landing is judged at each declaring member's own binding: a newer copy another member
-    /// binds never stands in for the member's own, an alias is never landed by a copy of the name
-    /// elsewhere, and only a member whose own copy the lock leaves undetermined falls back to the
-    /// name's newest copy.
+    /// binds never stands in for the member's own, and an alias is never landed by a copy of the
+    /// name elsewhere.
     #[test]
     fn bun_landing_is_verified_at_each_declaring_member() -> eyre::Result<()> {
         let dir = tempfile::tempdir()?;
@@ -11836,9 +11829,8 @@ packages:
         assert!(!exact_target_reached::<Bun>(&project, &to("4.1.2"), None)?);
         assert!(!exact_target_reached::<Bun>(&project, &to("4.1.0"), None)?);
 
-        // A member that also declares the name as a peer binds a copy the lock leaves
-        // undetermined, so the name's newest copy is the evidence, as before Bun members were
-        // attributed.
+        // A member that also declares the name as a peer is judged on the copy its key records,
+        // here the root's bare key, since it has no nested one.
         let peer = lock("^4.1.0", "").replace(
             r#""dependencies": { "chalk": "^4.1.0" } },"#,
             r#""dependencies": { "chalk": "^4.1.0" }, "peerDependencies": { "chalk": "^4.0.0" } },"#,
@@ -12198,6 +12190,20 @@ packages:
         };
         assert_eq!(skip.change.package.name, "chalk");
         assert_eq!(std::fs::read_to_string(root.join("bun.lock"))?, lock);
+        Ok(())
+    }
+
+    /// A member whose binding the lock leaves undetermined lands on the copy its key records, the
+    /// one the executor's final check reads, never on the name's newest copy elsewhere: a newer
+    /// transitive copy does not miss a landed target, and one at the target does not land a member
+    /// left behind.
+    #[test]
+    fn bun_uncertain_member_lands_on_its_recorded_copy() -> eyre::Result<()> {
+        let after = LandedLock::of::<Bun>(crate::lock::bun_fixtures::PEER_BESIDE_TRANSITIVE, None)?;
+        let member = [("pkg-b", "packages/b")];
+
+        assert!(after.reached::<Bun>(&bun_change("chalk", "4.0.0", "4.1.0", &member)));
+        assert!(!after.reached::<Bun>(&bun_change("chalk", "4.1.0", "5.6.2", &member)));
         Ok(())
     }
 
