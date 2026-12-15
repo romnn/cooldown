@@ -11673,13 +11673,14 @@ packages:
                       bun.lock > bun.next && mv bun.next bun.lock
                 }
                 case "$*" in
-                  "install --lockfile-only --ignore-scripts")
-                    if grep -q '"first": "^1.1.0"' package.json; then land first; fi
-                    if grep -q '"second": "^1.1.0"' package.json; then
-                      land second
-                      grep -v '"pkg-a/pinned"' bun.lock > bun.next && mv bun.next bun.lock
-                    fi
+                  "add first@1.1.0 --lockfile-only --ignore-scripts")
+                    land first
                     exit 0 ;;
+                  "add second@1.1.0 --lockfile-only --ignore-scripts")
+                    land second
+                    grep -v '"pkg-a/pinned"' bun.lock > bun.next && mv bun.next bun.lock
+                    exit 0 ;;
+                  "install --lockfile-only --ignore-scripts") exit 0 ;;
                 esac
                 echo "unexpected args: $*" >&2; exit 1
             "#},
@@ -12146,7 +12147,7 @@ packages:
         Ok(())
     }
 
-    /// An install that changes nothing never lands a candidate whose only declaring member aliases
+    /// A landing that changes nothing never lands a candidate whose only declaring member aliases
     /// the name, even though a registry copy of the name elsewhere already sits at the target.
     #[cfg(unix)]
     #[tokio::test]
@@ -12162,7 +12163,10 @@ packages:
             indoc! {r#"
                 #!/bin/sh
                 echo "$*" >> legs.log
-                [ "$*" = "install --lockfile-only --ignore-scripts" ] && exit 0
+                case "$*" in
+                  "add chalk@4.1.2 --lockfile-only --ignore-scripts --filter=./packages/b") exit 0 ;;
+                  "install --lockfile-only --ignore-scripts") exit 0 ;;
+                esac
                 echo "unexpected args: $*" >&2; exit 1
             "#},
         )?;
@@ -12182,7 +12186,7 @@ packages:
         let mutation = PreparedMutation::prepare(&tool, &bun_project(&root), &plan).await?;
         let report = tool.apply(&mutation).await?;
 
-        // The no-op install ran, yet nothing is reported applied.
+        // The no-op pin and resync ran, yet nothing is reported applied.
         assert!(std::fs::read_to_string(root.join("legs.log"))?.contains("install"));
         assert_eq!(report.applied, []);
         let [skip] = report.skipped.as_slice() else {

@@ -113,13 +113,6 @@ impl NodeLock for YarnBerry {
             .unwrap_or_default()
     }
 
-    // A Berry landing seeds its descriptors ([`seed`]) through the `yarn` adapter's own runner,
-    // so no relock command ever runs; it names the lock-only install the runner runs only
-    // because the trait requires one.
-    fn relock_args(_before: Option<&str>) -> Vec<String> {
-        vec!["install".into(), "--mode=update-lockfile".into()]
-    }
-
     // The build links the lock the run settled, which Yarn's immutable install refuses to
     // change.
     fn build_args(_before: Option<&str>) -> Vec<String> {

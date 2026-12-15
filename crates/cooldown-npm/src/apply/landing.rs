@@ -95,11 +95,6 @@ impl CandidateRunner for NodeCmd {
 
 /// The transaction that lands one candidate after cooldown writes its authorized manifest edits.
 pub(crate) enum CandidateLanding {
-    /// The command preserves manifests itself, so it writes `lock` alone.
-    Direct {
-        command: Vec<String>,
-        lock: Utf8PathBuf,
-    },
     /// The exact pin may save another range into `saves`, the manifests it may write beside
     /// `lock`.
     ///
@@ -113,18 +108,6 @@ pub(crate) enum CandidateLanding {
     /// The declared descriptors are bound to the exact target in the lock itself
     /// ([`NodeLock::SEEDS_EXACT_DESCRIPTORS`]), by a runner of the manager's own that leaves the
     /// authorized manifests as they are.
-    Seeded,
-}
-
-/// The exact landing a manager offers ([`candidate_landing`]).
-enum ExactLanding {
-    /// None: a bare relock, steered to the target by shifting the declared ranges.
-    Relock,
-    /// An exact pin bracketed by a restore of the authorized manifests ([`PreservingPin`]).
-    ///
-    /// [`PreservingPin`]: crate::lock::PreservingPin
-    Pin(crate::lock::PreservingPin),
-    /// Descriptor seeding ([`CandidateLanding::Seeded`]).
     Seeded,
 }
 
@@ -163,7 +146,7 @@ pub(crate) enum LandingPlan {
 /// authorize an exact lock move.
 ///
 /// Only `mode` and `rewrite_pins` authorize rewriting an exact pin ([`AuthorizedPins::record`]):
-/// the manifest mode chosen internally to steer the relock never does.
+/// the shift chosen internally to steer the resync never does.
 ///
 /// # Errors
 ///
@@ -193,25 +176,26 @@ pub(crate) fn candidate_landing<L: NodeLock>(
     if declarations.absent() {
         return Ok(LandingPlan::NotEligible);
     }
-    let exact = if L::SEEDS_EXACT_DESCRIPTORS {
-        ExactLanding::Seeded
+    let landing = if L::SEEDS_EXACT_DESCRIPTORS {
+        CandidateLanding::Seeded
     } else {
-        preserving_pin::<L>(project, change, declarations.pin_workspaces())
-            .map_or(ExactLanding::Relock, ExactLanding::Pin)
-    };
-    // Without an exact landing, shifting even an in-range declaration is the only way to steer a
-    // bare relock to the planned target.
-    let manifest_mode = if mode == RewriteMode::Auto && matches!(exact, ExactLanding::Relock) {
-        RewriteMode::Always
-    } else {
-        mode
+        let crate::lock::PreservingPin { pin, saves, resync } =
+            preserving_pin::<L>(project, change, declarations.pin_workspaces()).ok_or_else(
+                || CoreError::System(format!("{} has no exact landing for one candidate", L::BIN)),
+            )?;
+        CandidateLanding::PinRestoreResync {
+            pin,
+            saves,
+            resync,
+            lock: Utf8PathBuf::from(L::LOCKFILE),
+        }
     };
     let rewrite = manifest::widen_constraints(
         state,
         &change.members,
         &change.package.name,
         change.to.as_str(),
-        manifest_mode,
+        mode,
     )?;
     let mut authorized = AuthorizedPins::default();
     authorized.record(change, mode, rewrite_pins, &rewrite);
@@ -220,9 +204,9 @@ pub(crate) fn candidate_landing<L: NodeLock>(
     if mode == RewriteMode::Auto
         && rewrite.modified.is_empty()
         && declarations.has_install()
-        && matches!(exact, ExactLanding::Pin(_))
+        && matches!(landing, CandidateLanding::PinRestoreResync { .. })
     {
-        // npm's resync can select the old lock again when every install range remains compatible.
+        // The resync can select the old lock again when every install range remains compatible.
         // Shift those ranges only when no declaration needed widening.
         // If one did, its edit already steers the resync and every compatible sibling stays intact.
         let shifted = manifest::widen_constraints(
@@ -235,28 +219,6 @@ pub(crate) fn candidate_landing<L: NodeLock>(
         authorized.record(change, mode, rewrite_pins, &shifted);
         edits.record(&shifted);
     }
-    let lock = Utf8PathBuf::from(L::LOCKFILE);
-    let landing = match exact {
-        ExactLanding::Pin(crate::lock::PreservingPin { pin, saves, resync }) => {
-            CandidateLanding::PinRestoreResync {
-                pin,
-                saves,
-                resync,
-                lock,
-            }
-        }
-        ExactLanding::Relock => {
-            let before = absolute_cutoff_from_project(
-                project.exclude_newer.as_deref(),
-                jiff::Timestamp::now(),
-            );
-            CandidateLanding::Direct {
-                command: L::relock_args(before.as_deref()),
-                lock,
-            }
-        }
-        ExactLanding::Seeded => CandidateLanding::Seeded,
-    };
     Ok(LandingPlan::Land {
         landing,
         authorized,
@@ -392,8 +354,8 @@ pub(crate) fn without_before(args: &[String]) -> Option<Vec<String>> {
 /// candidate were written, and returns the landing's own result.
 ///
 /// Each command runs in the project through [`ProjectMutationState::run_native`], with the files
-/// it may write: the relock and the resync the lock alone, the exact pin also the manifests it
-/// may save into.
+/// it may write: the exact pin the lock and the manifests it may save into, the resync the lock
+/// alone.
 /// A failed attempt that wrote nothing leaves `state` as it was, so the retry without npm's
 /// `--before` cutoff starts from the same bytes, while one that left a change behind is a
 /// conflict no retry runs over.
@@ -410,11 +372,13 @@ pub(crate) async fn run_candidate_landing_with<C: CandidateCommand>(
     landing: &CandidateLanding,
     state: &mut ProjectMutationState,
 ) -> Result<Result<()>> {
-    let (first_command, lock, saves) = match landing {
-        CandidateLanding::Direct { command, lock } => (command, lock, &[][..]),
+    let (pin, saves, resync, lock) = match landing {
         CandidateLanding::PinRestoreResync {
-            pin, saves, lock, ..
-        } => (pin, lock, saves.as_slice()),
+            pin,
+            saves,
+            resync,
+            lock,
+        } => (pin, saves, resync, lock),
         CandidateLanding::Seeded => {
             return Err(CoreError::System(
                 "a seeded landing runs only through its package manager's own runner".into(),
@@ -433,13 +397,13 @@ pub(crate) async fn run_candidate_landing_with<C: CandidateCommand>(
     let mut result = state
         .run_native(
             &outputs,
-            command.run_candidate(&project.root, first_command),
+            command.run_candidate(&project.root, pin),
             Result::is_ok,
         )
         .await?;
     let mut retried_without_cutoff = false;
     if matches!(result, Err(CoreError::Tool { .. }))
-        && let Some(fallback) = without_before(first_command)
+        && let Some(fallback) = without_before(pin)
     {
         // A baselined post-cutoff package can make npm's historical-tree resolve impossible.
         result = state
@@ -451,7 +415,7 @@ pub(crate) async fn run_candidate_landing_with<C: CandidateCommand>(
             .await?;
         retried_without_cutoff = true;
     }
-    if let (Ok(()), CandidateLanding::PinRestoreResync { resync, .. }) = (&result, landing) {
+    if result.is_ok() {
         // The pin may have saved a range of its own, so the authorized bytes go back before the
         // resync recopies them into the lock.
         for manifest in &authorized {
@@ -525,19 +489,17 @@ mod tests {
     const PARTIAL_SAVE: &str = r#"{"range":"first-attempt-save"}"#;
 
     /// npm's candidate commands for a landing whose first attempt fails on its `--before` cutoff:
-    /// the retry may save a range of its own, and every command after the first checks that it
-    /// starts from the authorized manifest.
+    /// the retry saves a range of its own, and every command after the first checks that it starts
+    /// from the authorized manifest.
     struct CutoffFallbackCommand {
         first_attempt_saves: bool,
-        pin_saves_manifest: bool,
         calls: Mutex<Vec<Vec<String>>>,
     }
 
     impl CutoffFallbackCommand {
-        fn new(first_attempt_saves: bool, pin_saves_manifest: bool) -> Self {
+        fn new(first_attempt_saves: bool) -> Self {
             CutoffFallbackCommand {
                 first_attempt_saves,
-                pin_saves_manifest,
                 calls: Mutex::new(Vec::new()),
             }
         }
@@ -581,9 +543,7 @@ mod tests {
                             "fallback saw `{live}` instead of the authorized manifest"
                         )));
                     }
-                    if self.pin_saves_manifest {
-                        std::fs::write(&manifest, r#"{"range":"fallback-pin-save"}"#)?;
-                    }
+                    std::fs::write(&manifest, r#"{"range":"fallback-pin-save"}"#)?;
                     Ok(())
                 }
                 2 => {
@@ -615,13 +575,6 @@ mod tests {
 
     const LOCK: &str = "package-lock.json";
 
-    fn direct_landing() -> CandidateLanding {
-        CandidateLanding::Direct {
-            command: vec!["install".to_string(), "--before=2026-01-01".to_string()],
-            lock: Utf8PathBuf::from(LOCK),
-        }
-    }
-
     fn pin_landing() -> CandidateLanding {
         CandidateLanding::PinRestoreResync {
             pin: vec!["install".to_string(), "--before=2026-01-01".to_string()],
@@ -642,43 +595,6 @@ mod tests {
         }
     }
 
-    /// A first attempt that fails cleanly on its cutoff leaves the authorized state, so the retry
-    /// without `--before` starts from the authorized manifest and the landing expects it.
-    #[tokio::test]
-    async fn a_clean_cutoff_failure_retries_from_the_authorized_state() -> eyre::Result<()> {
-        let directory = tempfile::tempdir()?;
-        let root = Utf8Path::from_path(directory.path())
-            .ok_or_else(|| eyre::eyre!("temporary path is not UTF-8"))?;
-        let mut state = authorized_state(root)?;
-        let command = CutoffFallbackCommand::new(false, false);
-
-        run_candidate_landing_with(
-            &command,
-            &fallback_project(root),
-            &direct_landing(),
-            &mut state,
-        )
-        .await??;
-
-        assert_eq!(
-            std::fs::read_to_string(root.join("package.json"))?,
-            AUTHORIZED_MANIFEST
-        );
-        assert_eq!(
-            state
-                .file(Utf8Path::new("package.json"))
-                .and_then(ProjectMutationFile::contents),
-            Some(AUTHORIZED_MANIFEST.as_bytes())
-        );
-        let calls = command.calls()?;
-        assert_eq!(calls.len(), 2);
-        let fallback = calls
-            .get(1)
-            .ok_or_else(|| eyre::eyre!("fallback command was not recorded"))?;
-        assert!(fallback.iter().all(|arg| !arg.starts_with("--before=")));
-        Ok(())
-    }
-
     /// The retried exact pin may save its own range, which is cooldown's to put back: the
     /// authorized bytes are restored against the pin's recorded save before the resync, which
     /// also runs without the cutoff.
@@ -688,7 +604,7 @@ mod tests {
         let root = Utf8Path::from_path(directory.path())
             .ok_or_else(|| eyre::eyre!("temporary path is not UTF-8"))?;
         let mut state = authorized_state(root)?;
-        let command = CutoffFallbackCommand::new(false, true);
+        let command = CutoffFallbackCommand::new(false);
 
         run_candidate_landing_with(
             &command,
@@ -723,31 +639,33 @@ mod tests {
     }
 
     /// A first attempt that saved a manifest and then failed may have been interrupted midway, so
-    /// its save is no write of cooldown's: whether the command may write the manifest or not, the
-    /// landing stops with a conflict before any retry, and the save stays byte for byte.
+    /// its save is no write of cooldown's: the landing stops with a conflict before any retry, and
+    /// the save stays byte for byte.
     #[tokio::test]
     async fn a_failed_attempt_that_saved_a_manifest_is_a_conflict() -> eyre::Result<()> {
-        for landing in [direct_landing(), pin_landing()] {
-            let directory = tempfile::tempdir()?;
-            let root = Utf8Path::from_path(directory.path())
-                .ok_or_else(|| eyre::eyre!("temporary path is not UTF-8"))?;
-            let mut state = authorized_state(root)?;
-            let command = CutoffFallbackCommand::new(true, true);
+        let directory = tempfile::tempdir()?;
+        let root = Utf8Path::from_path(directory.path())
+            .ok_or_else(|| eyre::eyre!("temporary path is not UTF-8"))?;
+        let mut state = authorized_state(root)?;
+        let command = CutoffFallbackCommand::new(true);
 
-            let attempt =
-                run_candidate_landing_with(&command, &fallback_project(root), &landing, &mut state)
-                    .await;
+        let attempt = run_candidate_landing_with(
+            &command,
+            &fallback_project(root),
+            &pin_landing(),
+            &mut state,
+        )
+        .await;
 
-            let Err(error) = attempt else {
-                eyre::bail!("the landing ran over the partial save");
-            };
-            std::assert_matches!(error, CoreError::LockConflict(_));
-            assert_eq!(command.calls()?.len(), 1);
-            assert_eq!(
-                std::fs::read_to_string(root.join("package.json"))?,
-                PARTIAL_SAVE
-            );
-        }
+        let Err(error) = attempt else {
+            eyre::bail!("the landing ran over the partial save");
+        };
+        std::assert_matches!(error, CoreError::LockConflict(_));
+        assert_eq!(command.calls()?.len(), 1);
+        assert_eq!(
+            std::fs::read_to_string(root.join("package.json"))?,
+            PARTIAL_SAVE
+        );
         Ok(())
     }
 
@@ -927,9 +845,9 @@ mod tests {
     }
 
     #[test]
-    fn relock_commands_refresh_locks_without_adding_dependencies() {
+    fn resync_commands_refresh_locks_without_adding_dependencies() {
         assert_eq!(
-            crate::lock::Npm::relock_args(None),
+            Npm::resync_args(None),
             [
                 "install",
                 "--package-lock-only",
@@ -939,12 +857,7 @@ mod tests {
             ]
         );
         assert_eq!(
-            crate::lock::Pnpm::relock_args(None),
-            ["install", "--lockfile-only"]
-        );
-        assert_eq!(crate::lock::Yarn::relock_args(None), ["install"]);
-        assert_eq!(
-            crate::lock::Bun::relock_args(None),
+            crate::lock::Bun::resync_args(),
             ["install", "--lockfile-only", "--ignore-scripts"]
         );
         // A Yarn Classic build installs the settled lock and refuses to rewrite it.
@@ -955,11 +868,11 @@ mod tests {
     }
 
     #[test]
-    fn npm_install_commands_apply_the_absolute_before_cutoff() -> eyre::Result<()> {
+    fn npm_install_commands_apply_the_absolute_before_cutoff() {
         let before = Some("2024-08-01T00:00:00Z");
 
         assert_eq!(
-            Npm::relock_args(before),
+            Npm::resync_args(before),
             [
                 "install",
                 "--package-lock-only",
@@ -970,8 +883,7 @@ mod tests {
             ]
         );
         assert_eq!(
-            Npm::pinned_relock_args("eslint", "10.6.0", before)
-                .ok_or_else(|| eyre::eyre!("npm did not provide an exact pin command"))?,
+            Npm::pin_args("eslint", "10.6.0", before),
             [
                 "install",
                 "eslint@10.6.0",
@@ -990,7 +902,6 @@ mod tests {
                 "--before=2024-08-01T00:00:00Z"
             ]
         );
-        Ok(())
     }
 
     /// The candidate state for `change` in `project` before cooldown's edits: its lock and every
@@ -1616,7 +1527,7 @@ mod tests {
     /// Only an explicit authority rewrites a prefixed pin, and the rewrite keeps it exact, never a
     /// caret: `--rewrite` for an upgrade, `fix --downgrade-pinned` for a downgrade.
     /// A prefixed pin already at the target is left verbatim, even by the shift that steers npm's
-    /// relock.
+    /// resync.
     #[test]
     fn a_prefixed_hidden_pin_is_rewritten_exactly_under_authority() -> eyre::Result<()> {
         let upgrade = change("nanoid", "3.1.0", "3.3.0");
@@ -1672,7 +1583,7 @@ mod tests {
             assert_eq!(declared_pin(&manifest)?, format!("{spelling}3.3.0"));
             assert!(
                 manifest.contains(r#""dependencies": { "nanoid": "^3.3.0" }"#),
-                "the relock is still steered by the shifted caret: {manifest}"
+                "the resync is still steered by the shifted caret: {manifest}"
             );
         }
         Ok(())

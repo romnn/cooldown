@@ -134,8 +134,8 @@ pub trait NodeLock: Send + Sync + 'static {
     const WORKSPACE_MANIFESTS: Option<WorkspaceDialect> = None;
 
     /// Whether this manager lands an exact target by binding the declared descriptors to it in the
-    /// lock itself, through a runner of its own, rather than through a command
-    /// ([`preserving_pin`](NodeLock::preserving_pin) or [`relock_args`](NodeLock::relock_args)).
+    /// lock itself, through a runner of its own, rather than through an exact pin
+    /// ([`preserving_pin`](NodeLock::preserving_pin)).
     ///
     /// Both Yarns do: each reuses every binding its lock records and resolves a range it lacks to
     /// the range's maximum, so no command lands a version below that maximum.
@@ -407,13 +407,6 @@ pub trait NodeLock: Send + Sync + 'static {
         AliasOnlyVersions::default()
     }
 
-    /// The driver args that refresh the lock after cooldown has rewritten the declaring
-    /// `package.json` range itself.
-    ///
-    /// `before` is the project's absolute publish-time cutoff when the manager can constrain the
-    /// complete resolved graph by release date. `None` omits that constraint.
-    fn relock_args(_before: Option<&str>) -> Vec<String>;
-
     /// The read-only driver args that prove the existing lock matches the current manifests.
     ///
     /// `None` means this manager has no supported frozen/check mode wired yet, so `check` must keep
@@ -543,26 +536,11 @@ pub trait NodeLock: Send + Sync + 'static {
         None
     }
 
-    /// The driver args that refresh the lock pinned to an exact `version`, for the manifest-rewrite
-    /// path (so the lock lands on exactly the cooldown-approved target instead of re-resolving the
-    /// widened range to its newest member).
-    ///
-    /// This may save a range as a side effect.
-    /// It is only safe inside a preserving transaction that restores cooldown's authorized manifest
-    /// bytes. `None` (the default) means the manager has no exact-pin install,
-    /// so the caller re-resolves.
-    #[must_use]
-    fn pinned_relock_args(
-        _name: &str,
-        _version: &str,
-        _before: Option<&str>,
-    ) -> Option<Vec<String>> {
-        None
-    }
-
     /// How this manager lands the EXACT planned version while preserving the manifest bytes
-    /// authorized by cooldown (see [`PreservingPin`]). `None` for a manager with no such
-    /// capability, which leaves the caller re-resolving.
+    /// authorized by cooldown (see [`PreservingPin`]).
+    /// Every manager that lands one candidate at a time and does not seed its descriptors
+    /// ([`NodeLock::SEEDS_EXACT_DESCRIPTORS`]) implements it, since a relock of the widened range
+    /// would resolve the range's newest release instead of the planned one.
     ///
     /// `workspaces` scopes managers whose root-level pin cannot safely reach a member-owned
     /// declaration.
@@ -581,7 +559,8 @@ pub trait NodeLock: Send + Sync + 'static {
 
     /// The driver args that install/verify the resolved graph (the opt-in `--build` step).
     ///
-    /// `before` has the same meaning as in [`NodeLock::relock_args`].
+    /// `before` is the project's absolute publish-time cutoff when the manager can constrain the
+    /// complete resolved graph by release date. `None` omits that constraint.
     fn build_args(_before: Option<&str>) -> Vec<String>;
 }
 
@@ -2266,6 +2245,47 @@ pub struct Yarn;
 /// stays out of its locks ([`NodeLock::PEER_CONTEXTS_MODELED`]).
 pub struct Bun;
 
+impl Npm {
+    /// The lock synchronization that follows the restore of an exact pin's saves
+    /// ([`PreservingPin`]).
+    ///
+    /// `before` is the project's absolute publish-time cutoff, or `None` without one.
+    pub(crate) fn resync_args(before: Option<&str>) -> Vec<String> {
+        // `--package-lock-only` re-resolves the lock without touching node_modules, keeping apply
+        // fast and side-effect-light.
+        // An install that names no package runs the root's lifecycle scripts after saving the lock,
+        // and a `prepare` hook there could write any file, so scripts stay off and the lock is all
+        // the command writes.
+        let mut args = vec![
+            "install".into(),
+            "--package-lock-only".into(),
+            "--ignore-scripts".into(),
+            "--no-audit".into(),
+            "--no-fund".into(),
+        ];
+        if let Some(before) = before {
+            args.push(format!("--before={before}"));
+        }
+        args
+    }
+
+    /// The exact pin of `name` to `version`, which saves a range into the selected install scope
+    /// as a side effect ([`PreservingPin`]).
+    pub(crate) fn pin_args(name: &str, version: &str, before: Option<&str>) -> Vec<String> {
+        let mut args = vec![
+            "install".into(),
+            format!("{name}@{version}"),
+            "--package-lock-only".into(),
+            "--no-audit".into(),
+            "--no-fund".into(),
+        ];
+        if let Some(before) = before {
+            args.push(format!("--before={before}"));
+        }
+        args
+    }
+}
+
 impl NodeLock for Npm {
     const ID: ToolId = ToolId("npm");
     const LOCKFILE: &'static str = "package-lock.json";
@@ -2306,41 +2326,6 @@ impl NodeLock for Npm {
             .unwrap_or_default()
     }
 
-    fn relock_args(before: Option<&str>) -> Vec<String> {
-        // `--package-lock-only` re-resolves the lock without touching node_modules, keeping apply
-        // fast and side-effect-light.
-        // An install that names no package runs the root's lifecycle scripts after saving the lock,
-        // and a `prepare` hook there could write any file, so scripts stay off and the lock is all
-        // the command writes.
-        let mut args = vec![
-            "install".into(),
-            "--package-lock-only".into(),
-            "--ignore-scripts".into(),
-            "--no-audit".into(),
-            "--no-fund".into(),
-        ];
-        if let Some(before) = before {
-            args.push(format!("--before={before}"));
-        }
-        args
-    }
-
-    fn pinned_relock_args(name: &str, version: &str, before: Option<&str>) -> Option<Vec<String>> {
-        // `npm install <name>@<version>` pins the lock to exactly that version (and saves the range
-        // to the selected install scope, which the preserving transaction restores afterward).
-        let mut args = vec![
-            "install".into(),
-            format!("{name}@{version}"),
-            "--package-lock-only".into(),
-            "--no-audit".into(),
-            "--no-fund".into(),
-        ];
-        if let Some(before) = before {
-            args.push(format!("--before={before}"));
-        }
-        Some(args)
-    }
-
     fn preserving_pin(
         name: &str,
         version: &str,
@@ -2351,7 +2336,7 @@ impl NodeLock for Npm {
         // the tree already satisfies the manifest), so cooldown restores its authorized manifest
         // bytes after the pin. A plain relock then recopies those ranges into package-lock metadata
         // while retaining the exact, compatible resolution. See [`PreservingPin`].
-        let mut pin = Self::pinned_relock_args(name, version, before)?;
+        let mut pin = Self::pin_args(name, version, before);
         for workspace in workspaces {
             pin.push(format!("--workspace={workspace}"));
         }
@@ -2366,7 +2351,7 @@ impl NodeLock for Npm {
                 .map(|workspace| Utf8Path::new(workspace).join("package.json"))
                 .collect()
         };
-        let resync = Self::relock_args(before);
+        let resync = Self::resync_args(before);
         Some(PreservingPin { pin, saves, resync })
     }
 
@@ -2467,10 +2452,6 @@ impl NodeLock for Pnpm {
             }
         }
         (!unnamed).then_some(false)
-    }
-
-    fn relock_args(_before: Option<&str>) -> Vec<String> {
-        vec!["install".into(), "--lockfile-only".into()]
     }
 
     fn verify_current_args() -> Option<Vec<String>> {
@@ -2705,10 +2686,6 @@ impl NodeLock for Yarn {
             .map_or(MemberAttribution::Unknown, MemberAttribution::Selectors)
     }
 
-    fn relock_args(_before: Option<&str>) -> Vec<String> {
-        vec!["install".into()]
-    }
-
     /// The build installs the lock the run settled, which `--frozen-lockfile` refuses to rewrite.
     ///
     /// A `no-lockfile` setting in the user's configuration still makes it install without reading
@@ -2805,6 +2782,21 @@ fn opens_berry_metadata(line: &str) -> bool {
     after.starts_with(':') || (explicit && (after.is_empty() || after.starts_with('#')))
 }
 
+impl Bun {
+    /// The lock synchronization that follows the restore of an exact pin's saves
+    /// ([`PreservingPin`]).
+    ///
+    /// It installs no package, so a candidate rolled back from its journal leaves no installed
+    /// copy of the versions it tried, and no lifecycle script runs while it is tried.
+    pub(crate) fn resync_args() -> Vec<String> {
+        vec![
+            "install".into(),
+            "--lockfile-only".into(),
+            "--ignore-scripts".into(),
+        ]
+    }
+}
+
 impl NodeLock for Bun {
     const ID: ToolId = ToolId("bun");
     const LOCKFILE: &'static str = "bun.lock";
@@ -2831,16 +2823,6 @@ impl NodeLock for Bun {
     fn member_attribution(content: &str) -> MemberAttribution {
         BunBindings::read(content)
             .map_or(MemberAttribution::Unknown, MemberAttribution::PackageKeys)
-    }
-
-    /// The relock installs no package, so a candidate rolled back from its journal leaves no
-    /// installed copy of the versions it tried, and no lifecycle script runs while it is tried.
-    fn relock_args(_before: Option<&str>) -> Vec<String> {
-        vec![
-            "install".into(),
-            "--lockfile-only".into(),
-            "--ignore-scripts".into(),
-        ]
     }
 
     /// Bun's `add <name>@<version>` is its only exact pin, since a relock re-resolves a range whose
@@ -2875,7 +2857,7 @@ impl NodeLock for Bun {
                 .map(|workspace| Utf8Path::new(workspace).join("package.json"))
                 .collect()
         };
-        let resync = Self::relock_args(None);
+        let resync = Self::resync_args();
         Some(PreservingPin { pin, saves, resync })
     }
 
