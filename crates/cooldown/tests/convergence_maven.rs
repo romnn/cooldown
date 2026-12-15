@@ -119,7 +119,7 @@ fn fixture(seed: Seed) -> Fixture {
 
 /// An empty fixture whose Maven user home `mvn` can take from `MAVEN_OPTS`.
 fn maven_fixture() -> Fixture {
-    let fixture = Fixture::new();
+    let fixture = Fixture::jvm();
     fixture.maven_user_home();
     fixture
 }
