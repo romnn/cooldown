@@ -79,6 +79,7 @@ See [Exclusions]({{< ref "../configuration/excludes.md" >}}) for the folder, pac
 | `--fresh` | Ignore the HTTP cache and Cargo memos; always hit the registry (alias `--no-cache`; use in CI gates). |
 | `--no-memo` | Disable Cargo's reuse of rejections and command outcomes for this run while retaining HTTP caching. |
 | `--concurrency <N>` | Registry request fan-out width and per-host in-flight cap (default `16`). |
+| `--retry-for <DUR>` | How long a request may keep starting retries against a registry that answers 429 or a 5xx, from its first refusal (default `2m`; `0` gives up at the first refusal). A 429 pauses every request to that host; a 5xx delays only the refused request. |
 | `--jobs <N>` | How many ecosystems run at once (default: every detected tool in its own lane; `1` runs them one after another). |
 | `--allow-stale-lock` | Demote a stale/absent lock to a warning and skip that project's dependency evaluation. |
 
@@ -128,6 +129,7 @@ Several flags mirror an environment variable, so CI can set policy once:
 | `COOLDOWN_OFFLINE` | `--offline` |
 | `COOLDOWN_NO_MEMO` | `--no-memo` |
 | `COOLDOWN_CONCURRENCY` | `--concurrency` |
+| `COOLDOWN_RETRY_FOR` | `--retry-for` |
 | `COOLDOWN_JOBS` | `--jobs` |
 | `COOLDOWN_ALLOW_STALE_LOCK` | `--allow-stale-lock` |
 | `COOLDOWN_ADVISORIES` | `--advisories` / `--no-advisories` |

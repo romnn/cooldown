@@ -821,7 +821,6 @@ mod tests {
             ("429", "429 Too Many Requests"),
             ("503", "503 Service Unavailable"),
         ] {
-            // `Retry-After: 0` spends the retry budget without waiting.
             let central = serve(move |path| match path {
                 "software/amazon/awssdk/s3/2.59.11/s3-2.59.11.pom" => retry_now(status),
                 other => repository(other),
@@ -829,7 +828,7 @@ mod tests {
             .await;
             let cache = tempfile::tempdir().expect("cache");
             let options = HttpOptions {
-                max_retries: 2,
+                retry_for: std::time::Duration::ZERO,
                 ..Default::default()
             };
 
@@ -839,13 +838,13 @@ mod tests {
                 .expect_err("a throttled POM");
 
             // The run reports a transient error naming the POM and Central's last status, after
-            // asking for the POM once and then once per retry.
+            // asking for the POM once, since the budget allows no retry.
             assert!(
                 matches!(error, CoreError::Transient(_)),
                 "{status}: {error}"
             );
             let cause = format!(
-                "{}/software/amazon/awssdk/s3/2.59.11/s3-2.59.11.pom: HTTP {code} after 2 retries",
+                "{}/software/amazon/awssdk/s3/2.59.11/s3-2.59.11.pom: HTTP {code}, and the 0s retry budget does not reach the host's next turn",
                 central.repository
             );
             assert!(error.to_string().contains(&cause), "{status}: {error}");
@@ -854,7 +853,7 @@ mod tests {
                 .iter()
                 .filter(|path| path.ends_with("s3-2.59.11.pom"))
                 .count();
-            assert_eq!(throttled, 3, "{status}");
+            assert_eq!(throttled, 1, "{status}");
         }
     }
 
@@ -869,10 +868,10 @@ mod tests {
         .await;
         let cache = tempfile::tempdir().expect("cache");
         // One request at a time, so the POMs go out in listing order and the throttled first one
-        // spends its retries before any other gets a turn.
+        // fails before any other gets a turn.
         let options = HttpOptions {
             per_host_concurrency: 1,
-            max_retries: 1,
+            retry_for: std::time::Duration::ZERO,
             ..Default::default()
         };
 
@@ -881,13 +880,12 @@ mod tests {
             .await
             .expect_err("a throttled POM");
 
-        // Only the metadata and the throttled POM, asked twice, ever reached Central.
+        // Only the metadata and the throttled POM ever reached Central.
         assert!(matches!(error, CoreError::Transient(_)), "{error}");
         assert_eq!(
             central.files(),
             [
                 "software/amazon/awssdk/s3/maven-metadata.xml",
-                "software/amazon/awssdk/s3/2.46.6/s3-2.46.6.pom",
                 "software/amazon/awssdk/s3/2.46.6/s3-2.46.6.pom",
             ]
         );
@@ -914,7 +912,7 @@ mod tests {
         // other, and the client's own 30 s request timeout outlasts the test's wait.
         let options = HttpOptions {
             per_host_concurrency: 2,
-            max_retries: 0,
+            retry_for: std::time::Duration::ZERO,
             ..Default::default()
         };
 

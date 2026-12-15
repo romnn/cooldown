@@ -81,6 +81,13 @@ impl SetupCommand {
     }
 }
 
+/// How long a refused registry request keeps retrying: `--retry-for`, else the client's default.
+fn retry_budget(global: &GlobalArgs) -> Duration {
+    global
+        .retry_for
+        .unwrap_or_else(|| HttpOptions::default().retry_for)
+}
+
 pub(crate) async fn prepare_run(
     global: &GlobalArgs,
     overrides: &CliOverrides,
@@ -138,7 +145,7 @@ pub(crate) async fn prepare_run(
             // raising `--concurrency` actually widens the registry fetch (the per-host semaphore,
             // not the fan-out, is otherwise the binding cap since every dep of one tool hits one host).
             per_host_concurrency: invocation.concurrency().max(1),
-            request_timeout: Duration::from_secs(30),
+            retry_for: retry_budget(global),
             ..Default::default()
         },
         global.rejection_memo_enabled(invocation.fresh()),

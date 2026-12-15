@@ -572,6 +572,17 @@ pub(in crate::cli) struct GlobalArgs {
     /// registry's rate limit. Defaults to 16; also settable per-section in config as `concurrency`.
     #[arg(long, global = true, value_name = "N", env = "COOLDOWN_CONCURRENCY")]
     pub(in crate::cli) concurrency: Option<usize>,
+    /// How long a request may keep starting retries against a registry that answers 429 or a 5xx,
+    /// from its first refusal ("90s", "10m"). A 429 pauses every request to that host; a 5xx
+    /// delays only the refused request. `0` gives up at the first refusal. Defaults to 2 minutes.
+    #[arg(
+        long,
+        global = true,
+        value_name = "DUR",
+        env = "COOLDOWN_RETRY_FOR",
+        value_parser = parse_retry_for
+    )]
+    pub(in crate::cli) retry_for: Option<std::time::Duration>,
     /// How many ecosystems run at once.
     /// Every detected tool runs in its own lane by default; `1` runs them one after another.
     /// Also settable per-section in config as `jobs`.
@@ -837,6 +848,25 @@ fn set_on_subcommand(matches: &ArgMatches, command: &str, id: &str) -> bool {
             Some(ValueSource::CommandLine | ValueSource::EnvVariable)
         )
     })
+}
+
+/// Parses `--retry-for` in the spelling of the other duration flags ("90s", "1.5s", "P1D"), keeping
+/// subseconds, and a bare `0` as no retry.
+fn parse_retry_for(value: &str) -> Result<std::time::Duration, cooldown_core::CoreError> {
+    let invalid = |reason: String| {
+        cooldown_core::CoreError::Config(format!("invalid duration {value:?}: {reason}"))
+    };
+    if value.trim() == "0" {
+        return Ok(std::time::Duration::ZERO);
+    }
+    let span: jiff::Span = value
+        .trim()
+        .parse()
+        .map_err(|error| invalid(format!("{error}")))?;
+    let duration = span
+        .to_duration(jiff::SpanRelativeTo::days_are_24_hours())
+        .map_err(|error| invalid(format!("{error}")))?;
+    std::time::Duration::try_from(duration).map_err(|_| invalid("it is negative".to_string()))
 }
 
 #[cfg(test)]
