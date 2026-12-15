@@ -3956,7 +3956,8 @@ impl BunBindings {
     /// declares it only as an optional dependency no key holds.
     /// A member the lock does not list, an unsupported member, a peer declaration (which Bun binds
     /// by version rather than by key), and every binding that is no registry copy of `name` are
-    /// [`MemberResolution::Unknown`]; [`Self::is_uncertain`] tells the cases apart.
+    /// [`MemberResolution::Unknown`], though the index still attributes a peer declaration's
+    /// recorded copy to the member ([`MemberIndex::members_for`]).
     #[must_use]
     pub fn resolution(&self, member: &str, name: &str) -> MemberResolution<'_> {
         let Some(BunMember::Keyed(dependencies)) = self.members.get(member) else {
@@ -3967,22 +3968,6 @@ impl BunBindings {
             Some(BunBinding::Registry(version)) => MemberResolution::Resolved(version),
             Some(BunBinding::Foreign | BunBinding::Uncertain { .. }) => MemberResolution::Unknown,
         }
-    }
-
-    /// Whether member `member` declares `name` itself while the lock leaves which copy it binds
-    /// undetermined, such as a name it also declares as a peer.
-    ///
-    /// Such a member's [`MemberResolution::Unknown`] is the only one that some copy of `name`
-    /// could answer; every other unknown binding is proven to be no registry copy of the name, or
-    /// belongs to a member the lock does not attribute.
-    #[must_use]
-    pub fn is_uncertain(&self, member: &str, name: &str) -> bool {
-        let Some(BunMember::Keyed(dependencies)) = self.members.get(member) else {
-            return false;
-        };
-        dependencies
-            .get(name)
-            .is_some_and(|dependency| matches!(dependency.binding, BunBinding::Uncertain { .. }))
     }
 
     /// The [`MemberIndex`] of every member's declarations, the members at `excluded` paths left
@@ -7758,24 +7743,16 @@ packages:
     #[test]
     fn bun_foreign_and_local_declarations_own_no_registry_copy() {
         use bun_fixtures::{PEER_AND_OPTIONAL, WORKSPACES};
-        let bindings = BunBindings::read(WORKSPACES);
-        for name in ["isnum", "pkg-a"] {
-            assert!(
-                bindings
-                    .as_ref()
-                    .is_some_and(|bindings| !bindings.is_uncertain("packages/b", name)),
-                "{name}"
-            );
-        }
         let index = Bun::member_sources(WORKSPACES);
         assert!(!index.declares("isnum"));
         assert!(!index.declares("pkg-a"));
         assert_eq!(index.members_for("isnum", "6.0.0"), NO_MEMBERS);
 
-        // A peer declaration of the name itself is the uncertain case.
-        assert!(
-            BunBindings::read(PEER_AND_OPTIONAL)
-                .is_some_and(|bindings| bindings.is_uncertain("packages/a", "chalk"))
+        // A peer declaration of the name itself leaves the copy undetermined, yet the member owns
+        // the copy its key records.
+        assert_eq!(
+            Bun::member_sources(PEER_AND_OPTIONAL).members_for("chalk", "4.1.0"),
+            ["packages/a"]
         );
     }
 
