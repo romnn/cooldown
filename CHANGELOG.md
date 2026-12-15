@@ -13,7 +13,7 @@
   the target elsewhere no longer passes a change that missed it.
 - **Bun upgrades land the planned version when a newer release satisfies the range,** such as the
   newest release before a `--freeze` cutoff, instead of rolling the change back because Bun
-  resolved the newer one.
+  resolved the newer one. A range that already admits the planned version stays as it is.
 - **cooldown pauses every request to a registry that answers 429 and keeps retrying a refused
   request for up to 2 minutes,** instead of failing after three quick retries per request.
   `--retry-for` (or `COOLDOWN_RETRY_FOR`) sets how long; `0` gives up at the first refusal.

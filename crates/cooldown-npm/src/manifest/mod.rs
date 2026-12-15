@@ -712,6 +712,44 @@ fn widen_manifest(
     }))
 }
 
+/// The manifest `content`, the text of `manifest`, with every declaration of `name` pinned to
+/// exactly `version`, or `None` when it declares none it can pin.
+///
+/// Unlike a widen, this is a temporary edit that the landing restores before it is judged, so it
+/// pins peer declarations too and every declaration whatever range it holds.
+/// A protocol-form specifier (`catalog:`, `workspace:`, `npm:` alias, `file:`) is no range of the
+/// name's registry releases, so it is left as it is.
+///
+/// # Errors
+///
+/// Returns [`CoreError::Parse`] when `content` is not a JSON document.
+pub(crate) fn pin_declarations(
+    content: &str,
+    manifest: &Utf8Path,
+    name: &str,
+    version: &str,
+) -> Result<Option<String>> {
+    let doc: Value =
+        serde_json::from_str(content).map_err(|e| CoreError::Parse(format!("{manifest}: {e}")))?;
+    let mut pinned = content.to_string();
+    for field in DEPENDENCY_FIELDS {
+        let Some(range) = doc
+            .get(field)
+            .and_then(|section| section.get(name))
+            .and_then(Value::as_str)
+        else {
+            continue;
+        };
+        if range.contains(':') || range == version {
+            continue;
+        }
+        pinned = replace_declared_range(&pinned, field, name, range, version).ok_or_else(|| {
+            CoreError::Parse(format!("{manifest}: could not locate {field}.{name}"))
+        })?;
+    }
+    Ok((pinned != content).then_some(pinned))
+}
+
 /// Produce an npm range admitting `target`, preserving safe leading operators.
 ///
 /// Build metadata on `target` (`1.2.3+build` → `1.2.3`) is stripped first: npm's semver ignores it in

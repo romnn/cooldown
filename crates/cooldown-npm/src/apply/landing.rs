@@ -1,6 +1,6 @@
 //! One-candidate manifest authorization, resolver execution, and cutoff fallback.
 
-use crate::lock::NodeLock;
+use crate::lock::{ExactLanding, NodeLock, PreservingPin};
 use crate::manifest;
 use crate::nodecmd::NodeCmd;
 use crate::pins::{AuthorizedPins, ManifestEdits};
@@ -85,11 +85,11 @@ impl CandidateRunner for NodeCmd {
     async fn land(
         &self,
         project: &Project,
-        _change: &Change,
+        change: &Change,
         landing: &CandidateLanding,
         state: &mut ProjectMutationState,
     ) -> Result<Result<()>> {
-        run_candidate_landing_with(self, project, landing, state).await
+        run_candidate_landing_with(self, project, change, landing, state).await
     }
 }
 
@@ -105,9 +105,16 @@ pub(crate) enum CandidateLanding {
         resync: Vec<String>,
         lock: Utf8PathBuf,
     },
-    /// The declared descriptors are bound to the exact target in the lock itself
-    /// ([`NodeLock::SEEDS_EXACT_DESCRIPTORS`]), by a runner of the manager's own that leaves the
-    /// authorized manifests as they are.
+    /// Cooldown pins the candidate's declarations to the exact target, `relock` writes `lock`
+    /// alone, and after the authorized bytes are restored it runs again to recopy them
+    /// ([`ExactLanding::PinnedDeclarations`]).
+    PinnedDeclarations {
+        relock: Vec<String>,
+        lock: Utf8PathBuf,
+    },
+    /// The declared descriptors are bound to the exact target in the lock itself, by a runner of
+    /// the manager's own that leaves the authorized manifests as they are
+    /// ([`ExactLanding::Seeded`]).
     Seeded,
 }
 
@@ -176,19 +183,34 @@ pub(crate) fn candidate_landing<L: NodeLock>(
     if declarations.absent() {
         return Ok(LandingPlan::NotEligible);
     }
-    let landing = if L::SEEDS_EXACT_DESCRIPTORS {
-        CandidateLanding::Seeded
-    } else {
-        let crate::lock::PreservingPin { pin, saves, resync } =
-            preserving_pin::<L>(project, change, declarations.pin_workspaces()).ok_or_else(
-                || CoreError::System(format!("{} has no exact landing for one candidate", L::BIN)),
-            )?;
-        CandidateLanding::PinRestoreResync {
-            pin,
-            saves,
-            resync,
-            lock: Utf8PathBuf::from(L::LOCKFILE),
+    let before =
+        absolute_cutoff_from_project(project.exclude_newer.as_deref(), jiff::Timestamp::now());
+    let exact = L::exact_landing(
+        &change.package.name,
+        change.to.as_str(),
+        before.as_deref(),
+        declarations.pin_workspaces(),
+    )
+    .ok_or_else(|| {
+        CoreError::System(format!(
+            "{} lands candidates only through its joint resolve",
+            L::BIN
+        ))
+    })?;
+    let lock = Utf8PathBuf::from(L::LOCKFILE);
+    let landing = match exact {
+        ExactLanding::Pin(PreservingPin { pin, saves, resync }) => {
+            CandidateLanding::PinRestoreResync {
+                pin,
+                saves,
+                resync,
+                lock,
+            }
         }
+        ExactLanding::PinnedDeclarations { relock } => {
+            CandidateLanding::PinnedDeclarations { relock, lock }
+        }
+        ExactLanding::Seeded => CandidateLanding::Seeded,
     };
     let rewrite = manifest::widen_constraints(
         state,
@@ -224,23 +246,6 @@ pub(crate) fn candidate_landing<L: NodeLock>(
         authorized,
         edits,
     })
-}
-
-/// Returns the manager's exact pin and any restore/resync transaction needed to keep authorized
-/// manifest bytes authoritative.
-pub(crate) fn preserving_pin<L: NodeLock>(
-    project: &Project,
-    change: &Change,
-    workspaces: &[String],
-) -> Option<crate::lock::PreservingPin> {
-    let before =
-        absolute_cutoff_from_project(project.exclude_newer.as_deref(), jiff::Timestamp::now());
-    L::preserving_pin(
-        &change.package.name,
-        change.to.as_str(),
-        before.as_deref(),
-        workspaces,
-    )
 }
 
 /// Reports whether the target satisfies every range declared by its possible owning manifests.
@@ -350,42 +355,56 @@ pub(crate) fn without_before(args: &[String]) -> Option<Vec<String>> {
     (filtered.len() != args.len()).then_some(filtered)
 }
 
-/// Runs `landing` with `command` from `state`, the apply's state once cooldown's own edits for the
-/// candidate were written, and returns the landing's own result.
+/// Runs `landing` for `change` with `command` from `state`, the apply's state once cooldown's own
+/// edits for the candidate were written, and returns the landing's own result.
 ///
 /// Each command runs in the project through [`ProjectMutationState::run_native`], with the files
-/// it may write: the exact pin the lock and the manifests it may save into, the resync the lock
-/// alone.
-/// A failed attempt that wrote nothing leaves `state` as it was, so the retry without npm's
-/// `--before` cutoff starts from the same bytes, while one that left a change behind is a
-/// conflict no retry runs over.
+/// it may write: the exact pin the lock and the manifests it may save into, every other command
+/// the lock alone.
 /// `state` holds what the landing left on every exit, an error's included.
 ///
 /// # Errors
 ///
 /// Returns [`CoreError::LockConflict`] when a file changed in a way a command does not explain or
-/// no longer holds what cooldown expects when the pin's saves are put back, and a filesystem
-/// error when a file cannot be read or restored.
+/// no longer holds what cooldown expects when the authorized manifests are put back, and a
+/// filesystem error when a file cannot be read or restored.
 pub(crate) async fn run_candidate_landing_with<C: CandidateCommand>(
     command: &C,
     project: &Project,
+    change: &Change,
     landing: &CandidateLanding,
     state: &mut ProjectMutationState,
 ) -> Result<Result<()>> {
-    let (pin, saves, resync, lock) = match landing {
+    match landing {
         CandidateLanding::PinRestoreResync {
             pin,
             saves,
             resync,
             lock,
-        } => (pin, saves, resync, lock),
-        CandidateLanding::Seeded => {
-            return Err(CoreError::System(
-                "a seeded landing runs only through its package manager's own runner".into(),
-            ));
+        } => run_pin_restore_resync(command, project, (pin, saves, resync), lock, state).await,
+        CandidateLanding::PinnedDeclarations { relock, lock } => {
+            run_pinned_declarations(command, project, change, relock, lock, state).await
         }
-    };
-    let outputs: Vec<&Utf8Path> = std::iter::once(lock.as_path())
+        CandidateLanding::Seeded => Err(CoreError::System(
+            "a seeded landing runs only through its package manager's own runner".into(),
+        )),
+    }
+}
+
+/// Runs an exact pin that may save into `saves`, puts the authorized manifests back, and runs
+/// `resync`.
+///
+/// A failed attempt that wrote nothing leaves `state` as it was, so the retry without npm's
+/// `--before` cutoff starts from the same bytes, while one that left a change behind is a
+/// conflict no retry runs over.
+async fn run_pin_restore_resync<C: CandidateCommand>(
+    command: &C,
+    project: &Project,
+    (pin, saves, resync): (&[String], &[Utf8PathBuf], &[String]),
+    lock: &Utf8Path,
+    state: &mut ProjectMutationState,
+) -> Result<Result<()>> {
+    let outputs: Vec<&Utf8Path> = std::iter::once(lock)
         .chain(saves.iter().map(Utf8PathBuf::as_path))
         .collect();
     // The bytes cooldown authorized in each manifest the pin may save into, which go back before
@@ -422,14 +441,67 @@ pub(crate) async fn run_candidate_landing_with<C: CandidateCommand>(
             state.restore_file(manifest)?;
         }
         let resync = if retried_without_cutoff {
-            without_before(resync).unwrap_or_else(|| resync.clone())
+            without_before(resync).unwrap_or_else(|| resync.to_vec())
         } else {
-            resync.clone()
+            resync.to_vec()
         };
         result = state
             .run_native(
-                &[lock.as_path()],
+                &[lock],
                 command.run_candidate(&project.root, &resync),
+                Result::is_ok,
+            )
+            .await?;
+    }
+    Ok(result)
+}
+
+/// Pins every declaration of `change`'s name in its manifests to the exact target through
+/// `state`, runs `relock`, puts the authorized manifests back, and, when the relock succeeded,
+/// runs `relock` again to recopy them into the lock.
+///
+/// Cooldown owns every manifest write, so the manager writes the lock alone and a manifest it
+/// or anyone else changes meanwhile is a conflict.
+async fn run_pinned_declarations<C: CandidateCommand>(
+    command: &C,
+    project: &Project,
+    change: &Change,
+    relock: &[String],
+    lock: &Utf8Path,
+    state: &mut ProjectMutationState,
+) -> Result<Result<()>> {
+    let mut authorized = Vec::new();
+    for rel in manifest::manifest_rels(&change.members) {
+        let Some(file) = state.file(&rel).cloned() else {
+            continue;
+        };
+        let Some(content) = file.contents() else {
+            continue;
+        };
+        let content =
+            std::str::from_utf8(content).map_err(|e| CoreError::Parse(format!("{rel}: {e}")))?;
+        if let Some(pinned) =
+            manifest::pin_declarations(content, &rel, &change.package.name, change.to.as_str())?
+        {
+            state.write_owned(&rel, pinned.as_bytes())?;
+            authorized.push(file);
+        }
+    }
+    let mut result = state
+        .run_native(
+            &[lock],
+            command.run_candidate(&project.root, relock),
+            Result::is_ok,
+        )
+        .await?;
+    for manifest in &authorized {
+        state.restore_file(manifest)?;
+    }
+    if result.is_ok() {
+        result = state
+            .run_native(
+                &[lock],
+                command.run_candidate(&project.root, relock),
                 Result::is_ok,
             )
             .await?;
@@ -609,6 +681,7 @@ mod tests {
         run_candidate_landing_with(
             &command,
             &fallback_project(root),
+            &change("nanoid", "3.1.0", "3.3.0"),
             &pin_landing(),
             &mut state,
         )
@@ -652,6 +725,7 @@ mod tests {
         let attempt = run_candidate_landing_with(
             &command,
             &fallback_project(root),
+            &change("nanoid", "3.1.0", "3.3.0"),
             &pin_landing(),
             &mut state,
         )
@@ -714,6 +788,7 @@ mod tests {
         let landed = run_candidate_landing_with(
             &command,
             &fallback_project(root),
+            &change("nanoid", "3.1.0", "3.3.0"),
             &pin_landing(),
             &mut state,
         )
@@ -855,10 +930,6 @@ mod tests {
                 "--no-audit",
                 "--no-fund"
             ]
-        );
-        assert_eq!(
-            crate::lock::Bun::resync_args(),
-            ["install", "--lockfile-only", "--ignore-scripts"]
         );
         // A Yarn Classic build installs the settled lock and refuses to rewrite it.
         assert_eq!(
@@ -1004,7 +1075,7 @@ mod tests {
             "cooldown applies the authorized range before npm runs"
         );
 
-        run_candidate_landing_with(&SavingPin, &project, &landing, &mut state).await??;
+        run_candidate_landing_with(&SavingPin, &project, &change, &landing, &mut state).await??;
         assert_eq!(
             std::fs::read_to_string(&project.manifest)?,
             r#"{ "dependencies": { "nanoid": "^5.1.11" } }"#,
@@ -1131,9 +1202,14 @@ mod tests {
 
         // The landing is the bracketed exact pin: the pin names the exact planned version, and the
         // plain resync recopies metadata from the restored manifest.
-        let pin = preserving_pin::<Npm>(&project, &change, declarations.pin_workspaces())
-            .ok_or_else(|| eyre::eyre!("npm did not provide an exact pin"))?;
-        let crate::lock::PreservingPin { pin, resync, .. } = pin;
+        let Some(ExactLanding::Pin(PreservingPin { pin, resync, .. })) = Npm::exact_landing(
+            &change.package.name,
+            change.to.as_str(),
+            None,
+            declarations.pin_workspaces(),
+        ) else {
+            eyre::bail!("npm did not provide an exact pin")
+        };
         assert_eq!(
             pin,
             [
@@ -1158,7 +1234,7 @@ mod tests {
         );
 
         // pnpm lands every candidate through its joint resolve, never one at a time.
-        assert!(preserving_pin::<crate::lock::Pnpm>(&project, &change, &[]).is_none());
+        assert!(crate::lock::Pnpm::exact_landing("chalk", "5.6.2", None, &[]).is_none());
         Ok(())
     }
 
@@ -1213,7 +1289,8 @@ mod tests {
             eyre::bail!("npm's peer-only exact pin was not bracketed")
         };
         assert_eq!(saves, &[Utf8PathBuf::from("packages/lib/package.json")]);
-        run_candidate_landing_with(&MemberSavingPin, &project, &landing, &mut state).await??;
+        run_candidate_landing_with(&MemberSavingPin, &project, &change, &landing, &mut state)
+            .await??;
 
         assert_eq!(
             std::fs::read_to_string(root.join("packages/lib/package.json"))?,
@@ -1232,50 +1309,99 @@ mod tests {
         Ok(())
     }
 
-    /// Bun lands a member's candidate through its exact pin, scoped to that member by path, rather
-    /// than a relock that would resolve the widened range to its newest release.
-    #[test]
-    fn bun_pins_a_members_declaration_exactly_in_that_member() -> eyre::Result<()> {
+    /// A relock that records the root's and the member's manifest on each run and writes the lock.
+    struct RecordingRelock {
+        seen: Mutex<Vec<[String; 2]>>,
+    }
+
+    #[async_trait]
+    impl CandidateCommand for RecordingRelock {
+        async fn run_candidate(&self, root: &Utf8Path, _args: &[String]) -> Result<()> {
+            let manifests = [
+                std::fs::read_to_string(root.join("package.json"))?,
+                std::fs::read_to_string(root.join("packages/lib/package.json"))?,
+            ];
+            self.seen
+                .lock()
+                .map_err(|_| CoreError::System("the relock log was poisoned".into()))?
+                .push(manifests);
+            std::fs::write(root.join("bun.lock"), "relocked")?;
+            Ok(())
+        }
+    }
+
+    /// Bun relocks under exact pins cooldown writes into every declaration of the candidate, the
+    /// root's and a member's dev and peer ones alike, then relocks again under the authorized
+    /// manifests, which a range that already admits the target leaves as they were.
+    #[tokio::test]
+    async fn bun_relocks_under_pinned_declarations_then_the_authorized_ones() -> eyre::Result<()> {
         let dir = tempfile::tempdir()?;
         let root = Utf8PathBuf::from_path_buf(dir.path().to_path_buf())
             .map_err(|path| eyre::eyre!("temporary path is not UTF-8: {}", path.display()))?;
+        let root_manifest = r#"{ "name": "root", "dependencies": { "chalk": "^5.6.0" } }"#;
+        let member_manifest = r#"{ "devDependencies": { "chalk": "^5.6.0" }, "peerDependencies": { "chalk": "^5.0.0" } }"#;
         std::fs::create_dir_all(root.join("packages/lib"))?;
-        std::fs::write(root.join("package.json"), r#"{ "name": "root" }"#)?;
-        std::fs::write(
-            root.join("packages/lib/package.json"),
-            r#"{ "devDependencies": { "semver": "^7.6.0" } }"#,
-        )?;
-        let mut project = fallback_project(&root);
-        project.exclude_newer = Some("2026-06-30T00:00:00Z".to_string());
-        let mut change = change("semver", "7.6.0", "7.8.5");
-        change.members = vec![MemberRef {
-            name: "lib".into(),
-            path: "packages/lib".into(),
-        }];
-
-        let LandingPlan::Land { landing, .. } =
-            landing_plan::<crate::lock::Bun>(&project, &change, RewriteMode::Auto, false)?
+        std::fs::write(root.join("package.json"), root_manifest)?;
+        std::fs::write(root.join("packages/lib/package.json"), member_manifest)?;
+        let project = fallback_project(&root);
+        let mut change = change("chalk", "5.6.0", "5.6.2");
+        change.members = vec![
+            MemberRef {
+                name: "root".into(),
+                path: ".".into(),
+            },
+            MemberRef {
+                name: "lib".into(),
+                path: "packages/lib".into(),
+            },
+        ];
+        let mut state = candidate_state::<crate::lock::Bun>(&project, &change)?;
+        let LandingPlan::Land { landing, .. } = candidate_landing::<crate::lock::Bun>(
+            &project,
+            &change,
+            RewriteMode::Auto,
+            false,
+            &mut state,
+        )?
         else {
             eyre::bail!("declared candidate had no landing transaction")
         };
-        let CandidateLanding::PinRestoreResync {
-            pin, saves, resync, ..
-        } = &landing
-        else {
-            eyre::bail!("Bun's save-capable pin was not bracketed")
+        let relock = RecordingRelock {
+            seen: Mutex::new(Vec::new()),
         };
+
+        run_candidate_landing_with(&relock, &project, &change, &landing, &mut state).await??;
+
+        let seen = relock
+            .seen
+            .lock()
+            .map_err(|_| eyre::eyre!("the relock log was poisoned"))?
+            .clone();
         assert_eq!(
-            pin,
-            &[
-                "add",
-                "semver@7.8.5",
-                "--lockfile-only",
-                "--ignore-scripts",
-                "--filter=./packages/lib"
+            seen,
+            [
+                [
+                    r#"{ "name": "root", "dependencies": { "chalk": "5.6.2" } }"#.to_string(),
+                    r#"{ "devDependencies": { "chalk": "5.6.2" }, "peerDependencies": { "chalk": "5.6.2" } }"#
+                        .to_string(),
+                ],
+                [root_manifest.to_string(), member_manifest.to_string()],
             ]
         );
-        assert_eq!(saves, &[Utf8PathBuf::from("packages/lib/package.json")]);
-        assert_eq!(resync, &["install", "--lockfile-only", "--ignore-scripts"]);
+        assert_eq!(
+            std::fs::read_to_string(root.join("package.json"))?,
+            root_manifest
+        );
+        assert_eq!(
+            std::fs::read_to_string(root.join("packages/lib/package.json"))?,
+            member_manifest
+        );
+        assert_eq!(
+            state
+                .file(Utf8Path::new("bun.lock"))
+                .and_then(ProjectMutationFile::contents),
+            Some("relocked".as_bytes())
+        );
         Ok(())
     }
 

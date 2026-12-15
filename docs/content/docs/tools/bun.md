@@ -22,9 +22,11 @@ Publish times come from the npm registry.
 `cooldown` runs `bun`, or the program `COOLDOWN_BUN` names:
 
 - **`check`:** proves the lock current, as described below.
-- **`upgrade` and `fix`:** relock each change with `bun install --lockfile-only --ignore-scripts`,
-  which installs no package and runs no lifecycle script, then verify the lock they wrote the same
-  way `check` does. A `yarn.lock` that Bun prints beside `bun.lock` is refreshed only by
+- **`upgrade` and `fix`:** land each change at exactly its planned version: cooldown pins every
+  declaration of the package to that version, relocks with
+  `bun install --lockfile-only --ignore-scripts`, which installs no package and runs no lifecycle
+  script, puts back the ranges it keeps, and relocks again, which keeps the pinned version. They
+  then verify the lock they wrote the same way `check` does. A `yarn.lock` that Bun prints beside `bun.lock` is refreshed only by
   `--build`.
 - **`--build`:** runs `bun install`. Since the relocks already wrote the lock it installs, Bun
   skips the cleanup a lock change triggers: a package the upgrade dropped can stay in

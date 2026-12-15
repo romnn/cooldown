@@ -23,8 +23,8 @@ pub(crate) mod seed;
 
 use super::yaml::{YamlEntries, parse_lock_yaml};
 use super::{
-    AliasOnlyVersions, LockOrigin, MemberAttribution, MemberIndex, NameVersion, NodeLock,
-    RegistryRelease, WorkspaceDialect, WorkspaceManifests, is_yarn_berry_lock,
+    AliasOnlyVersions, ExactLanding, LockOrigin, MemberAttribution, MemberIndex, NameVersion,
+    NodeLock, RegistryRelease, WorkspaceDialect, WorkspaceManifests, is_yarn_berry_lock,
 };
 use cooldown_core::{CoreError, Result, ToolId};
 use serde::Deserialize;
@@ -65,7 +65,15 @@ impl NodeLock for YarnBerry {
     const PEER_CONTEXTS_MODELED: bool = false;
     const WORKSPACE_MANIFESTS: Option<WorkspaceDialect> = Some(WorkspaceDialect::Berry);
     const NPMRC_ROUTING: bool = false;
-    const SEEDS_EXACT_DESCRIPTORS: bool = true;
+
+    fn exact_landing(
+        _name: &str,
+        _version: &str,
+        _before: Option<&str>,
+        _workspaces: &[String],
+    ) -> Option<ExactLanding> {
+        Some(ExactLanding::Seeded)
+    }
 
     fn parse(content: &str) -> Result<Vec<NameVersion>> {
         Ok(BerryLock::read(content)?.registry_releases())

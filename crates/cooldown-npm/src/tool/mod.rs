@@ -11669,18 +11669,16 @@ packages:
                 echo "$*" >> legs.log
                 land() {
                     sed -e "s|\"$1\": \[\"$1@1.0.0\"|\"$1\": [\"$1@1.1.0\"|" \
-                        -e "s|\"$1\": \"^1.0.0\"|\"$1\": \"^1.1.0\"|" \
                       bun.lock > bun.next && mv bun.next bun.lock
                 }
                 case "$*" in
-                  "add first@1.1.0 --lockfile-only --ignore-scripts")
-                    land first
+                  "install --lockfile-only --ignore-scripts")
+                    if grep -q '"first": "1.1.0"' package.json; then land first; fi
+                    if grep -q '"second": "1.1.0"' package.json; then
+                      land second
+                      grep -v '"pkg-a/pinned"' bun.lock > bun.next && mv bun.next bun.lock
+                    fi
                     exit 0 ;;
-                  "add second@1.1.0 --lockfile-only --ignore-scripts")
-                    land second
-                    grep -v '"pkg-a/pinned"' bun.lock > bun.next && mv bun.next bun.lock
-                    exit 0 ;;
-                  "install --lockfile-only --ignore-scripts") exit 0 ;;
                 esac
                 echo "unexpected args: $*" >&2; exit 1
             "#},
@@ -11772,17 +11770,15 @@ packages:
             )
         );
 
-        // The lock and manifests are the first candidate's post-state, the member's nested copy
-        // and the second caret restored.
-        let first_landed = baseline
-            .replace(r#""first@1.0.0""#, r#""first@1.1.0""#)
-            .replace(r#""first": "^1.0.0""#, r#""first": "^1.1.0""#);
+        // The lock is the first candidate's post-state, with the member's nested copy restored,
+        // and both carets stay as they were, since each admits its target.
+        let first_landed = baseline.replace(r#""first@1.0.0""#, r#""first@1.1.0""#);
         assert_eq!(
             std::fs::read_to_string(root.join("bun.lock"))?,
             first_landed
         );
         let declared = std::fs::read_to_string(root.join("package.json"))?;
-        assert!(declared.contains(r#""first": "^1.1.0""#), "{declared}");
+        assert!(declared.contains(r#""first": "^1.0.0""#), "{declared}");
         assert!(declared.contains(r#""second": "^1.0.0""#), "{declared}");
         Ok(())
     }
@@ -12163,10 +12159,7 @@ packages:
             indoc! {r#"
                 #!/bin/sh
                 echo "$*" >> legs.log
-                case "$*" in
-                  "add chalk@4.1.2 --lockfile-only --ignore-scripts --filter=./packages/b") exit 0 ;;
-                  "install --lockfile-only --ignore-scripts") exit 0 ;;
-                esac
+                [ "$*" = "install --lockfile-only --ignore-scripts" ] && exit 0
                 echo "unexpected args: $*" >&2; exit 1
             "#},
         )?;
@@ -12186,7 +12179,7 @@ packages:
         let mutation = PreparedMutation::prepare(&tool, &bun_project(&root), &plan).await?;
         let report = tool.apply(&mutation).await?;
 
-        // The no-op pin and resync ran, yet nothing is reported applied.
+        // The no-op relock ran, yet nothing is reported applied.
         assert!(std::fs::read_to_string(root.join("legs.log"))?.contains("install"));
         assert_eq!(report.applied, []);
         let [skip] = report.skipped.as_slice() else {

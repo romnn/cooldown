@@ -133,15 +133,6 @@ pub trait NodeLock: Send + Sync + 'static {
     /// ignore them.
     const WORKSPACE_MANIFESTS: Option<WorkspaceDialect> = None;
 
-    /// Whether this manager lands an exact target by binding the declared descriptors to it in the
-    /// lock itself, through a runner of its own, rather than through an exact pin
-    /// ([`preserving_pin`](NodeLock::preserving_pin)).
-    ///
-    /// Both Yarns do: each reuses every binding its lock records and resolves a range it lacks to
-    /// the range's maximum, so no command lands a version below that maximum.
-    /// The landing keeps every declaration that admits the target as it is.
-    const SEEDS_EXACT_DESCRIPTORS: bool = false;
-
     /// Parses the lockfile body into the flat list of resolved [`NameVersion`] pairs.
     ///
     /// # Errors
@@ -536,24 +527,23 @@ pub trait NodeLock: Send + Sync + 'static {
         None
     }
 
-    /// How this manager lands the EXACT planned version while preserving the manifest bytes
-    /// authorized by cooldown (see [`PreservingPin`]).
-    /// Every manager that lands one candidate at a time and does not seed its descriptors
-    /// ([`NodeLock::SEEDS_EXACT_DESCRIPTORS`]) implements it, since a relock of the widened range
-    /// would resolve the range's newest release instead of the planned one.
+    /// How this manager lands one candidate at exactly its planned `version` once cooldown has
+    /// written the candidate's authorized manifest edits ([`ExactLanding`]).
     ///
-    /// `workspaces` scopes managers whose root-level pin cannot safely reach a member-owned
+    /// A plain relock cannot: it re-resolves a range whose locked version no longer satisfies it
+    /// to the range's newest release, overshooting a plan that stays below it.
+    /// `workspaces` scopes a pin whose root-level form cannot safely reach a member-owned
     /// declaration.
     ///
-    /// A manager with a joint resolve ([`NodeLock::supports_whole_graph_resolve`]) never lands one
-    /// candidate at a time, so it does not implement this.
+    /// `None` (the default) is a manager with a joint resolve
+    /// ([`NodeLock::supports_whole_graph_resolve`]), which never lands one candidate at a time.
     #[must_use]
-    fn preserving_pin(
+    fn exact_landing(
         _name: &str,
         _version: &str,
         _before: Option<&str>,
         _workspaces: &[String],
-    ) -> Option<PreservingPin> {
+    ) -> Option<ExactLanding> {
         None
     }
 
@@ -562,6 +552,28 @@ pub trait NodeLock: Send + Sync + 'static {
     /// `before` is the project's absolute publish-time cutoff when the manager can constrain the
     /// complete resolved graph by release date. `None` omits that constraint.
     fn build_args(_before: Option<&str>) -> Vec<String>;
+}
+
+/// How a manager lands one candidate at exactly its planned version
+/// ([`NodeLock::exact_landing`]).
+#[derive(Debug)]
+pub enum ExactLanding {
+    /// An exact pin that saves into manifests, bracketed by a restore of the authorized ones
+    /// (npm).
+    Pin(PreservingPin),
+    /// Cooldown pins every declaration of the name in the candidate's manifests to the version,
+    /// and `relock`, which writes the lock alone, resolves them.
+    /// Once cooldown restores the authorized manifests, `relock` runs again and keeps the pinned
+    /// version, which they admit (Bun).
+    PinnedDeclarations {
+        /// The lock-only install.
+        relock: Vec<String>,
+    },
+    /// A runner of the manager's own binds the declared descriptors to the version in the lock
+    /// itself (both Yarns).
+    /// Each Yarn reuses every binding its lock records and resolves a range it lacks to the
+    /// range's maximum, so no command lands a version below that maximum.
+    Seeded,
 }
 
 /// How a manager lands one exact planned version while preserving cooldown's manifest edits.
@@ -579,9 +591,8 @@ pub trait NodeLock: Send + Sync + 'static {
 ///   silently does nothing.
 ///
 /// So the operation is modeled by what the manager can actually do, not by one argv.
-/// The manager's only exact pin also *saves* the range (npm's `install <name>@<version>` and Bun's
-/// `add <name>@<version>`, which write into whichever field already declares the package), so it
-/// runs bracketed: pin, restore
+/// The manager's only exact pin also *saves* the range (npm's `install <name>@<version>`, which
+/// writes into whichever field already declares the package), so it runs bracketed: pin, restore
 /// cooldown's authorized manifest bytes, then run a plain relock.
 /// The final step makes the restore consistent: the pin also rewrote the lock's own copy of the
 /// manifest metadata, and synchronization recopies the restored ranges while keeping the pinned
@@ -2326,12 +2337,12 @@ impl NodeLock for Npm {
             .unwrap_or_default()
     }
 
-    fn preserving_pin(
+    fn exact_landing(
         name: &str,
         version: &str,
         before: Option<&str>,
         workspaces: &[String],
-    ) -> Option<PreservingPin> {
+    ) -> Option<ExactLanding> {
         // npm has no exact pin that skips the save (`--no-save` makes the install a no-op whenever
         // the tree already satisfies the manifest), so cooldown restores its authorized manifest
         // bytes after the pin. A plain relock then recopies those ranges into package-lock metadata
@@ -2352,7 +2363,7 @@ impl NodeLock for Npm {
                 .collect()
         };
         let resync = Self::resync_args(before);
-        Some(PreservingPin { pin, saves, resync })
+        Some(ExactLanding::Pin(PreservingPin { pin, saves, resync }))
     }
 
     fn build_args(before: Option<&str>) -> Vec<String> {
@@ -2619,7 +2630,15 @@ impl NodeLock for Yarn {
     const BIN: &'static str = "yarn";
     const PEER_CONTEXTS_MODELED: bool = false;
     const WORKSPACE_MANIFESTS: Option<WorkspaceDialect> = Some(WorkspaceDialect::Classic);
-    const SEEDS_EXACT_DESCRIPTORS: bool = true;
+
+    fn exact_landing(
+        _name: &str,
+        _version: &str,
+        _before: Option<&str>,
+        _workspaces: &[String],
+    ) -> Option<ExactLanding> {
+        Some(ExactLanding::Seeded)
+    }
 
     fn parse(content: &str) -> Result<Vec<NameVersion>> {
         // A Berry lock shares the file name but none of the Classic grammar, so the Classic
@@ -2782,21 +2801,6 @@ fn opens_berry_metadata(line: &str) -> bool {
     after.starts_with(':') || (explicit && (after.is_empty() || after.starts_with('#')))
 }
 
-impl Bun {
-    /// The lock synchronization that follows the restore of an exact pin's saves
-    /// ([`PreservingPin`]).
-    ///
-    /// It installs no package, so a candidate rolled back from its journal leaves no installed
-    /// copy of the versions it tried, and no lifecycle script runs while it is tried.
-    pub(crate) fn resync_args() -> Vec<String> {
-        vec![
-            "install".into(),
-            "--lockfile-only".into(),
-            "--ignore-scripts".into(),
-        ]
-    }
-}
-
 impl NodeLock for Bun {
     const ID: ToolId = ToolId("bun");
     const LOCKFILE: &'static str = "bun.lock";
@@ -2825,40 +2829,21 @@ impl NodeLock for Bun {
             .map_or(MemberAttribution::Unknown, MemberAttribution::PackageKeys)
     }
 
-    /// Bun's `add <name>@<version>` is its only exact pin, since a relock re-resolves a range whose
-    /// locked version no longer satisfies it to the range's newest release, and Bun has no
-    /// publish-date cutoff to hold it at the planned target.
-    /// The pin saves the version into whichever field already declares the name, so it runs
-    /// bracketed like npm's ([`PreservingPin`]), and the resync keeps the pinned version, which
-    /// the restored ranges admit.
-    fn preserving_pin(
-        name: &str,
-        version: &str,
+    /// The relock installs no package, so a candidate rolled back from its journal leaves no
+    /// installed copy of the versions it tried, and no lifecycle script runs while it is tried.
+    fn exact_landing(
+        _name: &str,
+        _version: &str,
         _before: Option<&str>,
-        workspaces: &[String],
-    ) -> Option<PreservingPin> {
-        let mut pin = vec![
-            "add".into(),
-            format!("{name}@{version}"),
-            "--lockfile-only".into(),
-            "--ignore-scripts".into(),
-        ];
-        // A `--filter` that starts with `./` selects a member by its path rather than its name,
-        // and Bun then saves into that member's manifest alone.
-        // Without one, Bun saves into the root's.
-        for workspace in workspaces {
-            pin.push(format!("--filter=./{workspace}"));
-        }
-        let saves = if workspaces.is_empty() {
-            vec![Utf8PathBuf::from("package.json")]
-        } else {
-            workspaces
-                .iter()
-                .map(|workspace| Utf8Path::new(workspace).join("package.json"))
-                .collect()
-        };
-        let resync = Self::resync_args();
-        Some(PreservingPin { pin, saves, resync })
+        _workspaces: &[String],
+    ) -> Option<ExactLanding> {
+        Some(ExactLanding::PinnedDeclarations {
+            relock: vec![
+                "install".into(),
+                "--lockfile-only".into(),
+                "--ignore-scripts".into(),
+            ],
+        })
     }
 
     fn build_args(_before: Option<&str>) -> Vec<String> {

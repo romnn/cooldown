@@ -202,63 +202,33 @@ fn check_never_passes_a_binary_lock_alone() {
     );
 }
 
-/// An upgrade relocks without installing, so the project gains no `node_modules` and the lock
-/// holds the adopted release.
-#[test]
-fn upgrade_relocks_without_installing() {
-    skip_if_missing!("bun");
+/// Locks `semver@7.6.0` under `manifests`, given as `(path, contents)`, whose `semver` ranges admit
+/// newer releases, so the newest release before [`FREEZE`] (7.8.5) sits below the newest they
+/// admit (7.8.6, published after it).
+///
+/// Bun first locks the manifests with every range pinned to 7.6.0, then relocks under the ranges,
+/// which keeps the locked version they admit.
+fn semver_locked_below_its_range_maximum(manifests: &[(&str, &str)]) -> Fixture {
     let fixture = Fixture::new().tag_independent();
-    fixture.write(
-        "package.json",
-        indoc! {r#"
-            {
-              "name": "cooldown-bun-upgrade",
-              "private": true,
-              "dependencies": {
-                "ms": "2.1.1"
-              }
-            }
-        "#},
-    );
-    fixture
-        .run_tool(
-            "bun",
-            &[
-                "install",
-                "--lockfile-only",
-                "--ignore-scripts",
-                "--no-progress",
-            ],
-            &[],
-        )
-        .expect_success();
-    // Widen the exact pin to a caret in the manifest and in the lock's record of it, leaving
-    // `ms@2.1.1` locked inside a range that admits `2.1.3`.
-    for file in ["package.json", "bun.lock"] {
-        let content = String::from_utf8(fixture.read_bytes(file)).unwrap();
-        assert!(content.contains(r#""ms": "2.1.1""#), "{file}: {content}");
-        fixture.write(
-            file,
-            &content.replace(r#""ms": "2.1.1""#, r#""ms": "^2.1.1""#),
-        );
+    for (path, contents) in manifests {
+        let mut pinned = (*contents).to_string();
+        for range in ["^7.6.0", "~7.6.0", "^7.0.0"] {
+            pinned = pinned.replace(&format!(r#""{range}""#), r#""7.6.0""#);
+        }
+        fixture.write(path, &pinned);
     }
-
-    let upgrade = fixture.cooldown_json(&["upgrade", "--freeze", FREEZE]);
-
-    assert!(upgrade.ok(), "{upgrade:#?}");
-    assert_eq!(upgrade.summary_applied(), 1, "{upgrade:#?}");
+    lock(&fixture);
+    for (path, contents) in manifests {
+        fixture.write(path, contents);
+    }
+    lock(&fixture);
     let lock = String::from_utf8(fixture.read_bytes("bun.lock")).unwrap();
-    assert!(lock.contains(r#""ms@2.1.3""#), "{lock}");
-    assert!(!fixture.root().join("node_modules").exists());
+    assert!(lock.contains(r#""semver@7.6.0""#), "{lock}");
+    fixture
 }
 
-/// Locks `semver@7.6.0` under a `^7.6.0` range declared in `manifest`, whose `{range}` stands for
-/// the range, so the newest release before [`FREEZE`] (7.8.5) sits below the newest the range
-/// admits (7.8.6, published after it).
-fn semver_below_range_maximum(manifest: &str, contents: &str) -> Fixture {
-    let fixture = Fixture::new().tag_independent();
-    fixture.write("package.json", PACKAGE_JSON_ROOT);
-    fixture.write(manifest, &contents.replace("{range}", "7.6.0"));
+/// Runs Bun's own lock-only install in `fixture`.
+fn lock(fixture: &Fixture) {
     fixture
         .run_tool(
             "bun",
@@ -271,83 +241,82 @@ fn semver_below_range_maximum(manifest: &str, contents: &str) -> Fixture {
             &[],
         )
         .expect_success();
-    // Widen the exact pin to a caret in the manifest and in the lock's record of it.
-    for file in [manifest, "bun.lock"] {
-        let content = String::from_utf8(fixture.read_bytes(file)).unwrap();
-        assert!(
-            content.contains(r#""semver": "7.6.0""#),
-            "{file}: {content}"
-        );
-        fixture.write(
-            file,
-            &content.replace(r#""semver": "7.6.0""#, r#""semver": "^7.6.0""#),
-        );
-    }
-    fixture
 }
 
-/// A workspace root that declares no dependency of its own.
-const PACKAGE_JSON_ROOT: &str = indoc! {r#"
-    {
-      "name": "cooldown-bun-exact-pin",
-      "private": true,
-      "workspaces": ["packages/*"]
-    }
-"#};
-
-/// Asserts that an upgrade under [`FREEZE`] landed `semver@7.8.5`, the newest release before the
-/// cutoff, rather than the newest the widened range admits, and kept `manifest`'s range.
-fn assert_lands_the_planned_target(fixture: &Fixture, manifest: &str) {
+/// Upgrades under [`FREEZE`] and asserts that the one change landed `semver@7.8.5` alone, the
+/// newest release before the cutoff, without installing anything.
+fn assert_upgrade_lands_the_planned_target(fixture: &Fixture) {
     let upgrade = fixture.cooldown_json(&["upgrade", "--freeze", FREEZE]);
 
     assert!(upgrade.ok(), "{upgrade:#?}");
     assert_eq!(upgrade.summary_applied(), 1, "{upgrade:#?}");
     let lock = String::from_utf8(fixture.read_bytes("bun.lock")).unwrap();
     assert!(lock.contains(r#""semver@7.8.5""#), "{lock}");
-    let content = String::from_utf8(fixture.read_bytes(manifest)).unwrap();
-    assert!(content.contains(r#""semver": "^7.8.5""#), "{content}");
+    assert!(!lock.contains(r#""semver@7.6.0""#), "{lock}");
+    assert!(!lock.contains(r#""semver@7.8.6""#), "{lock}");
     assert!(!fixture.root().join("node_modules").exists());
 }
 
-/// An upgrade lands the root's planned target although a newer release satisfies the range.
+/// An upgrade lands the root's planned target although a newer release satisfies its range, which
+/// it keeps, and installs nothing.
 #[test]
 fn upgrade_lands_a_root_target_below_the_range_maximum() {
     skip_if_missing!("bun");
-    let fixture = semver_below_range_maximum(
-        "package.json",
-        indoc! {r#"
-            {
-              "name": "cooldown-bun-exact-pin",
-              "private": true,
-              "workspaces": ["packages/*"],
-              "dependencies": {
-                "semver": "{range}"
-              }
-            }
-        "#},
-    );
+    let manifest = indoc! {r#"
+        {
+          "name": "cooldown-bun-exact-pin",
+          "private": true,
+          "dependencies": {
+            "semver": "^7.6.0"
+          }
+        }
+    "#};
+    let fixture = semver_locked_below_its_range_maximum(&[("package.json", manifest)]);
 
-    assert_lands_the_planned_target(&fixture, "package.json");
+    assert_upgrade_lands_the_planned_target(&fixture);
+    assert_eq!(fixture.read_bytes("package.json"), manifest.as_bytes());
 }
 
-/// An upgrade lands a member's planned target in that member's development dependencies although
-/// a newer release satisfies the range.
+/// A change the root and a member both declare lands its target for both, the member's as a
+/// development dependency and a peer: the root's range that excludes the target is widened, and
+/// the member's, which admit it, stay as they were.
 #[test]
-fn upgrade_lands_a_member_target_below_the_range_maximum() {
+fn upgrade_lands_a_target_the_root_and_a_member_share() {
     skip_if_missing!("bun");
-    let manifest = "packages/member/package.json";
-    let fixture = semver_below_range_maximum(
-        manifest,
-        indoc! {r#"
-            {
-              "name": "member",
-              "version": "1.0.0",
-              "devDependencies": {
-                "semver": "{range}"
-              }
-            }
-        "#},
-    );
+    let root = indoc! {r#"
+        {
+          "name": "cooldown-bun-exact-pin",
+          "private": true,
+          "workspaces": ["packages/*"],
+          "dependencies": {
+            "semver": "~7.6.0"
+          }
+        }
+    "#};
+    let member = indoc! {r#"
+        {
+          "name": "member",
+          "version": "1.0.0",
+          "devDependencies": {
+            "semver": "^7.6.0"
+          },
+          "peerDependencies": {
+            "semver": "^7.0.0"
+          }
+        }
+    "#};
+    let fixture = semver_locked_below_its_range_maximum(&[
+        ("package.json", root),
+        ("packages/member/package.json", member),
+    ]);
 
-    assert_lands_the_planned_target(&fixture, manifest);
+    assert_upgrade_lands_the_planned_target(&fixture);
+    assert_eq!(
+        fixture.read_bytes("package.json"),
+        root.replace("~7.6.0", "~7.8.5").as_bytes()
+    );
+    assert_eq!(
+        fixture.read_bytes("packages/member/package.json"),
+        member.as_bytes()
+    );
 }
