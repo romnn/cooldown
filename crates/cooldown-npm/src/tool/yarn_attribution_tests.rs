@@ -539,8 +539,8 @@ fn yarn_lock_of(descriptors: &str, name: &str, version: &str) -> String {
 async fn yarn_warns_when_the_selector_evidence_is_lost() -> eyre::Result<()> {
     let (_cache, tool) = tool()?;
     let lost = "so cooldown attributes no dependency to a workspace member: the rows follow the \
-                root package.json alone, a landing is judged by the name's newest locked copy, \
-                and no member's exact manifest pin is protected from another candidate's resolve";
+                root package.json alone, no candidate lands, and no member's exact manifest pin \
+                is protected from another candidate's resolve";
     let TempProject { _guard, project } = fixture_project(&yarn_fixtures::PINNED_MEMBERS)?;
     assert_eq!(tool.manifest_notices(&project).await?, []);
 
@@ -1256,10 +1256,7 @@ fn yarn_landing_without_selector_evidence_is_never_proven() -> eyre::Result<()> 
     ] {
         write_lock(&refused)?;
         assert!(
-            matches!(
-                landing_versions::<Yarn>(&refused),
-                Err(CoreError::LockUnreadable(_))
-            ),
+            matches!(Yarn::parse(&refused), Err(CoreError::LockUnreadable(_))),
             "{refused}"
         );
         assert!(

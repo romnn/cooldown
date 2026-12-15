@@ -97,7 +97,7 @@ is one Yarn's own reader refuses, `check`, `outdated`, and `upgrade` warn that t
 root `package.json` alone:
 
 - no member owns a copy
-- a landing is judged by the name's newest locked copy
+- no candidate lands, each reported `not_eligible`
 - no member's exact pin is protected from another candidate's resolve
 
 On Yarn Berry (v2+), `upgrade` and `fix` land each target exactly under Yarn 4: every candidate
