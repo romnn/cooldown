@@ -715,8 +715,9 @@ fn widen_manifest(
 /// The manifest `content`, the text of `manifest`, with every declaration of `name` pinned to
 /// exactly `version`, or `None` when it declares none it can pin.
 ///
-/// Unlike a widen, this is a temporary edit that the landing restores before it is judged, so it
-/// pins peer declarations too and every declaration whatever range it holds.
+/// Unlike a widen, this is a temporary edit that the landing restores byte for byte before it is
+/// judged, so it pins peer declarations too, whatever range each holds, and serializes the
+/// document afresh rather than editing its text.
 /// A protocol-form specifier (`catalog:`, `workspace:`, `npm:` alias, `file:`) is no range of the
 /// name's registry releases, so it is left as it is.
 ///
@@ -729,25 +730,27 @@ pub(crate) fn pin_declarations(
     name: &str,
     version: &str,
 ) -> Result<Option<String>> {
-    let doc: Value =
-        serde_json::from_str(content).map_err(|e| CoreError::Parse(format!("{manifest}: {e}")))?;
-    let mut pinned = content.to_string();
+    let parse = |e: serde_json::Error| CoreError::Parse(format!("{manifest}: {e}"));
+    let mut doc: Value = serde_json::from_str(content).map_err(parse)?;
+    let mut pinned = false;
     for field in DEPENDENCY_FIELDS {
-        let Some(range) = doc
-            .get(field)
-            .and_then(|section| section.get(name))
-            .and_then(Value::as_str)
-        else {
-            continue;
-        };
-        if range.contains(':') || range == version {
-            continue;
+        if let Some(declared) = doc
+            .get_mut(field)
+            .and_then(|section| section.get_mut(name))
+            .filter(|declared| {
+                declared
+                    .as_str()
+                    .is_some_and(|range| !range.contains(':') && range != version)
+            })
+        {
+            *declared = Value::String(version.to_string());
+            pinned = true;
         }
-        pinned = replace_declared_range(&pinned, field, name, range, version).ok_or_else(|| {
-            CoreError::Parse(format!("{manifest}: could not locate {field}.{name}"))
-        })?;
     }
-    Ok((pinned != content).then_some(pinned))
+    if !pinned {
+        return Ok(None);
+    }
+    serde_json::to_string_pretty(&doc).map(Some).map_err(parse)
 }
 
 /// Produce an npm range admitting `target`, preserving safe leading operators.
@@ -971,6 +974,32 @@ fn skip_ws(bytes: &[u8], mut index: usize) -> usize {
 mod tests {
     use super::*;
     use camino::Utf8PathBuf;
+
+    /// Every declaration of the name is pinned, a JSON-escaped range among them, while a protocol
+    /// specifier and other names stay as they are.
+    #[test]
+    fn pin_declarations_pins_every_range_of_the_name() -> Result<()> {
+        let manifest = r#"{
+            "dependencies": { "semver": "^7.6.0", "ms": "^2.1.0" },
+            "devDependencies": { "semver": "npm:semver@7.6.0" },
+            "peerDependencies": { "semver": "\u003e=7.0.0" }
+        }"#;
+
+        let pinned = pin_declarations(manifest, Utf8Path::new("package.json"), "semver", "7.8.5")?
+            .ok_or_else(|| CoreError::System("nothing was pinned".into()))?;
+
+        let pinned: Value =
+            serde_json::from_str(&pinned).map_err(|e| CoreError::Parse(e.to_string()))?;
+        assert_eq!(
+            pinned,
+            serde_json::json!({
+                "dependencies": { "semver": "7.8.5", "ms": "^2.1.0" },
+                "devDependencies": { "semver": "npm:semver@7.6.0" },
+                "peerDependencies": { "semver": "7.8.5" }
+            })
+        );
+        Ok(())
+    }
 
     /// Widens `name` in the manifests under `root` as an apply does, from a write set holding
     /// them.

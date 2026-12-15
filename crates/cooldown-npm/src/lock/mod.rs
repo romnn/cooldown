@@ -568,6 +568,8 @@ pub enum ExactLanding {
     PinnedDeclarations {
         /// The lock-only install.
         relock: Vec<String>,
+        /// The lockfile `relock` writes, the only file it may write.
+        lock: Utf8PathBuf,
     },
     /// A runner of the manager's own binds the declared descriptors to the version in the lock
     /// itself (both Yarns).
@@ -606,6 +608,8 @@ pub struct PreservingPin {
     pub saves: Vec<Utf8PathBuf>,
     /// The manifest-preserving lock synchronization that follows the restore.
     pub resync: Vec<String>,
+    /// The lockfile the pin and the resync write.
+    pub lock: Utf8PathBuf,
 }
 
 /// How exact-pinning a workspace-declared name to one target relates to its declared ranges
@@ -2363,7 +2367,12 @@ impl NodeLock for Npm {
                 .collect()
         };
         let resync = Self::resync_args(before);
-        Some(ExactLanding::Pin(PreservingPin { pin, saves, resync }))
+        Some(ExactLanding::Pin(PreservingPin {
+            pin,
+            saves,
+            resync,
+            lock: Utf8PathBuf::from(Self::LOCKFILE),
+        }))
     }
 
     fn build_args(before: Option<&str>) -> Vec<String> {
@@ -2843,6 +2852,7 @@ impl NodeLock for Bun {
                 "--lockfile-only".into(),
                 "--ignore-scripts".into(),
             ],
+            lock: Utf8PathBuf::from(Self::LOCKFILE),
         })
     }
 

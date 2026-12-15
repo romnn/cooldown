@@ -5,7 +5,8 @@
 //! place outside the copy a landing lets it write.
 
 use super::{Landing, complaints, entries, may_redirect, selectors, yarn_cache};
-use crate::apply::landing::{CandidateLanding, CandidateRunner as _};
+use crate::apply::landing::CandidateRunner as _;
+use crate::lock::ExactLanding;
 use crate::lock::{NodeLock as _, WorkspaceDialect, WorkspaceManifests, Yarn};
 use crate::manifest::workspaces::YarnEnvironment;
 use crate::registry::NPM;
@@ -404,7 +405,7 @@ async fn another_yarn_lands_nothing() -> eyre::Result<()> {
         .land(
             &world.project,
             &chalk_change("4.0.0", &["."]),
-            &CandidateLanding::Seeded,
+            &ExactLanding::Seeded,
             &mut state,
         )
         .await?;
@@ -500,7 +501,7 @@ async fn an_unreached_target_is_never_published() -> eyre::Result<()> {
         .land(
             &world.project,
             &chalk_change("4.0.0", &["."]),
-            &CandidateLanding::Seeded,
+            &ExactLanding::Seeded,
             &mut state,
         )
         .await?;

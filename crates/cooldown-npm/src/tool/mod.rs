@@ -8,15 +8,15 @@
 
 use crate::admissions::Listed;
 use crate::apply::landing::{
-    CandidateLanding, CandidateRunner, LandingPlan, absolute_cutoff_from_project,
-    candidate_landing, holds_exact_pins, target_in_declared_range, window_minutes_from_cutoff,
+    CandidateRunner, LandingPlan, absolute_cutoff_from_project, candidate_landing,
+    holds_exact_pins, target_in_declared_range, window_minutes_from_cutoff,
 };
 use crate::exclusions::{MatchSemantics, exact_exclusion};
 use crate::lock::{
-    AliasOnlyVersions, CopyLanding, CopyLedger, EffectiveRegistryQuery, FixedBinding, FixedOwner,
-    LockBinding, MemberAttribution, MemberIndex, MemberResolution, MinimumAgeRefusal, NameVersion,
-    NodeLock, SplitHold, SplitVerdict, UnattributedName, Unproven, UnprovenDeclaration,
-    UpdateScope, WorkspaceDialect, WorkspaceManifests, YarnBindings,
+    AliasOnlyVersions, CopyLanding, CopyLedger, EffectiveRegistryQuery, ExactLanding, FixedBinding,
+    FixedOwner, LockBinding, MemberAttribution, MemberIndex, MemberResolution, MinimumAgeRefusal,
+    NameVersion, NodeLock, SplitHold, SplitVerdict, UnattributedName, Unproven,
+    UnprovenDeclaration, UpdateScope, WorkspaceDialect, WorkspaceManifests, YarnBindings,
 };
 use crate::manifest;
 use crate::native::{
@@ -1145,7 +1145,7 @@ enum CandidateDecision {
     /// Land it through this transaction, judging the settled lock against these pin rewrites and
     /// reading its selectors through these manifest edits.
     Land {
-        landing: CandidateLanding,
+        landing: ExactLanding,
         authorized: AuthorizedPins,
         edits: ManifestEdits,
     },

@@ -41,7 +41,8 @@ mod unconfined_tests;
 use super::mutate::{Manifests, pin_in_copy, write};
 use super::verify::{self, Copied, ResolveCopy};
 use super::{directory, executable};
-use crate::apply::landing::{CandidateLanding, CandidateRunner};
+use crate::apply::landing::CandidateRunner;
+use crate::lock::ExactLanding;
 use crate::lock::{
     MemberResolution, WorkspaceDialect, WorkspaceManifests, Yarn, YarnBindings, classic_seed,
     classic_selector,
@@ -179,10 +180,10 @@ impl CandidateRunner for Landing<'_> {
         &self,
         project: &Project,
         change: &Change,
-        landing: &CandidateLanding,
+        landing: &ExactLanding,
         state: &mut ProjectMutationState,
     ) -> Result<Result<()>> {
-        if !matches!(landing, CandidateLanding::Seeded) {
+        if !matches!(landing, ExactLanding::Seeded) {
             return Err(CoreError::System(
                 "a Yarn Classic landing seeds its selectors; it runs no other transaction".into(),
             ));
