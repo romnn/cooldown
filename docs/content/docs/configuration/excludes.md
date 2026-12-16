@@ -63,6 +63,8 @@ Drops a workspace member from reports when its **package name** matches a glob. 
 
 Because names differ per ecosystem (`my-pkg` vs `@scope/my-pkg`), reach for `[tool.<name>].exclude-packages` when a pattern is ecosystem-specific; a `[global]` entry applies to every tool.
 
+A member is recognized as excluded through the dependency rows it owns. A Bun member whose name another member or a root dependency also uses, or a Yarn Berry member whose every declaration Yarn's lock leaves unproven, owns no row: cooldown cannot tell which copy it binds, so the names it declares stay unattributed even when it is excluded, and `upgrade` and `fix` report their changes `not_eligible`.
+
 ## `include-hidden`
 
 Detection never enters a directory whose name starts with `.` — `.git`, `.venv`, `.cache`, and every other dot-directory — which also hides real projects kept in one, such as tooling scripts under `.github/scripts`. `include-hidden` opts named dot-directories back in:
