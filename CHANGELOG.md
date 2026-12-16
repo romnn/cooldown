@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## v0.1.5
+
 - **npm, Yarn and Bun upgrades no longer keep a change as landed after a later change in the same
   run moved it off its target;** the later change is held instead, naming the package it would
   have moved, and leaves no manifest edit.
