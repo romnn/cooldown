@@ -12153,6 +12153,66 @@ packages:
         Ok(())
     }
 
+    /// A name a colliding member declares is unattributed, so no member owns a copy of it, yet the
+    /// root and the sibling still show the copy the lock proves they bind; only the colliding
+    /// member's binding is unknown.
+    #[tokio::test]
+    async fn bun_declarations_show_proven_bindings_of_an_unattributed_name() -> eyre::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let root = Utf8PathBuf::from_path_buf(dir.path().to_path_buf())
+            .map_err(|path| eyre::eyre!("temporary path is not UTF-8: {}", path.display()))?;
+        std::fs::write(
+            root.join("bun.lock"),
+            crate::lock::bun_fixtures::COLLIDING_MEMBER,
+        )?;
+        let manifests = [
+            (
+                "package.json",
+                r#"{ "name": "root", "workspaces": ["packages/*"], "dependencies": { "chalk": "4.1.2", "is-number": "7.0.0" } }"#,
+            ),
+            (
+                "packages/a/package.json",
+                r#"{ "name": "is-number", "version": "1.0.0", "dependencies": { "chalk": "4.1.0" } }"#,
+            ),
+            (
+                "packages/b/package.json",
+                r#"{ "name": "pkg-b", "dependencies": { "chalk": "4.1.2" } }"#,
+            ),
+        ];
+        for (path, contents) in manifests {
+            let path = root.join(path);
+            if let Some(parent) = path.parent() {
+                std::fs::create_dir_all(parent)?;
+            }
+            std::fs::write(path, contents)?;
+        }
+        let tool = NpmTool::<Bun>::from_http(SharedHttp::new(
+            root.join(".cache").as_std_path(),
+            cooldown_registry::HttpOptions::default(),
+        )?);
+
+        let declarations = tool.declarations(&bun_project(&root), "chalk").await?;
+
+        let shown: Vec<(&str, Option<&str>)> = declarations
+            .iter()
+            .map(|declaration| {
+                (
+                    declaration.member.path.as_str(),
+                    declaration.resolved.as_deref(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            shown,
+            [
+                (".", Some("4.1.2")),
+                ("packages/a", None),
+                ("packages/b", Some("4.1.2")),
+            ]
+        );
+        Ok(())
+    }
+
     /// A landing that changes nothing never lands a candidate whose only declaring member aliases
     /// the name, even though a registry copy of the name elsewhere already sits at the target.
     #[cfg(unix)]

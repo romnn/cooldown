@@ -4018,8 +4018,8 @@ impl BunBindings {
         let mut by_name: HashMap<String, Vec<String>> = HashMap::new();
         let mut by_version: HashMap<(String, String), Vec<String>> = HashMap::new();
         let mut declared_copies: HashMap<(String, String), Vec<String>> = HashMap::new();
-        let mut declared: HashMap<(String, String), usize> = HashMap::new();
-        let mut exact: HashMap<(String, String), usize> = HashMap::new();
+        // Whether every declaration binding a copy is exact.
+        let mut all_exact: HashMap<(String, String), bool> = HashMap::new();
         let mut loose: HashSet<String> = HashSet::new();
         let mut specifiers: HashMap<String, HashSet<String>> = HashMap::new();
         let mut entries: HashMap<String, BTreeMap<String, ImporterEntry>> = HashMap::new();
@@ -4037,10 +4037,6 @@ impl BunBindings {
                 }
             };
             for (name, dependency) in dependencies {
-                if unattributed.contains(name) {
-                    by_name.entry(name.clone()).or_default().push(path.clone());
-                    continue;
-                }
                 let BunDependency {
                     declarations,
                     binding,
@@ -4050,6 +4046,20 @@ impl BunBindings {
                 let specifier = declarations
                     .first()
                     .and_then(|declaration| declaration.specifier.clone());
+                // A declaration shows its proven copy even under a name its member owns no copy of.
+                if let BunBinding::Registry(version) = binding {
+                    entries.entry(path.clone()).or_default().insert(
+                        name.clone(),
+                        ImporterEntry {
+                            specifier: specifier.clone(),
+                            version: version.clone(),
+                        },
+                    );
+                }
+                if unattributed.contains(name) {
+                    by_name.entry(name.clone()).or_default().push(path.clone());
+                    continue;
+                }
                 // A semver range never contains `:`, so the test drops every protocol and alias.
                 if let Some(range) = specifier
                     .as_deref()
@@ -4096,25 +4106,15 @@ impl BunBindings {
                     .or_default()
                     .push(path.clone());
                 for declaration in declarations {
-                    *declared.entry(key.clone()).or_default() += 1;
-                    if declaration.is_exact() {
-                        *exact.entry(key.clone()).or_default() += 1;
-                    }
+                    *all_exact.entry(key.clone()).or_insert(true) &= declaration.is_exact();
                 }
-                entries.entry(path.clone()).or_default().insert(
-                    name.clone(),
-                    ImporterEntry {
-                        specifier,
-                        version: version.clone(),
-                    },
-                );
             }
         }
         // A copy is exact-pinned only when every declaration binding it is exact, since any
         // range among them could still move it.
-        let exact_version = declared
+        let exact_version = all_exact
             .into_iter()
-            .filter(|(key, count)| exact.get(key) == Some(count))
+            .filter(|(_, all_exact)| *all_exact)
             .filter(|((name, _), _)| !loose.contains(name))
             .map(|(key, _)| key)
             .collect();
