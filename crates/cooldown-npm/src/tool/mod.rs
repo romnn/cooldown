@@ -12047,9 +12047,10 @@ packages:
         )?))
     }
 
-    /// A `bun.lock` of version 0 attributes no copy to a member, so the root's declared `ms` plans
-    /// without members: no declaration is proven to own it, so it is held before Bun runs rather
-    /// than judged by a copy of the name elsewhere, which a newer transitive one would hide.
+    /// A `bun.lock` of a version cooldown does not model attributes no copy to a member, so the
+    /// root's declared `ms` plans without members: no declaration is proven to own it, so it is
+    /// held before Bun runs rather than judged by a copy of the name elsewhere, which a newer
+    /// transitive one would hide.
     #[cfg(unix)]
     #[tokio::test]
     async fn bun_holds_a_candidate_no_member_owns() -> eyre::Result<()> {
@@ -12061,7 +12062,7 @@ packages:
             r#"{ "name": "root", "dependencies": { "ms": "~2.0.0", "debug": "4.3.7" } }"#;
         let lock = indoc! {r#"
             {
-              "lockfileVersion": 0,
+              "lockfileVersion": 4,
               "workspaces": {
                 "": { "name": "root", "dependencies": { "debug": "4.3.7", "ms": "~2.0.0" } },
               },

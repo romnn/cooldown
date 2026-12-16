@@ -3837,14 +3837,20 @@ pub(crate) fn decode_bun(content: &str) -> Result<serde_json::Value> {
         .map_err(|err| CoreError::Parse(format!("bun.lock: {err}")))
 }
 
+/// The `bun.lock` `lockfileVersion`s [`BunBindings`] reads.
+///
+/// Every one keys the root's direct dependencies by bare name, as Bun 1.1.43 writes version 0 and
+/// current Bun version 2; a newer version is unproven, so it stays unattributed.
+const BUN_READ_LOCK_VERSIONS: std::ops::RangeInclusive<u64> = 0..=3;
+
 /// The `bun.lock` `lockfileVersion`s whose member lookups [`BunBindings`] models.
 ///
 /// From version 1 on, Bun's loader binds a member's direct dependency to the package key
 /// `<workspace-name>/<dependency>`, else to the root key `<dependency>`, in Bun 1.3.0 and current
 /// Bun alike; version 2 only tightened parsing and version 3 only added scoped overrides.
-/// Version 0 resolved member dependencies through the workspace's own package row instead, and a
-/// newer version is unproven, so both stay unattributed.
-const BUN_KEYED_LOCK_VERSIONS: std::ops::RangeInclusive<u64> = 1..=3;
+/// Version 0 resolved member dependencies through the workspace's own package row instead, so its
+/// members other than the root stay unattributed.
+const BUN_KEYED_MEMBER_VERSIONS: std::ops::RangeInclusive<u64> = 1..=3;
 
 /// What a `bun.lock` binds each workspace member's direct dependencies to, read the way Bun's own
 /// loader binds them.
@@ -3857,9 +3863,10 @@ const BUN_KEYED_LOCK_VERSIONS: std::ops::RangeInclusive<u64> = 1..=3;
 /// Package keys are Bun's own lookup paths, not npm install paths, so nothing else is read from
 /// them.
 ///
-/// Only a lock of version 1 through 3 (`BUN_KEYED_LOCK_VERSIONS`) with a root workspace, whose
+/// Only a lock of version 0 through 3 (`BUN_READ_LOCK_VERSIONS`) with a root workspace, whose
 /// workspace entries and their dependency groups are objects, is read.
-/// A member is unattributed when the lock does not prove its key prefix: its name's root key must
+/// A member other than the root is unattributed when the lock does not prove its key prefix: the
+/// lock's version must model member keys (`BUN_KEYED_MEMBER_VERSIONS`), its name's root key must
 /// hold the member itself, `name@workspace:<path>`, and no other member may carry its name.
 /// When a root dependency of the same name holds that key, current Bun's loader reads the member's
 /// keys under `./<name>`, while Bun 1.3.0's reads them under `<name>`, where that root
@@ -3938,9 +3945,10 @@ impl BunBindings {
     fn read(content: &str) -> Option<Self> {
         let doc = decode_bun(content).ok()?;
         let version = doc.get("lockfileVersion")?.as_u64()?;
-        if !BUN_KEYED_LOCK_VERSIONS.contains(&version) {
+        if !BUN_READ_LOCK_VERSIONS.contains(&version) {
             return None;
         }
+        let members_keyed = BUN_KEYED_MEMBER_VERSIONS.contains(&version);
         let workspaces = doc.get("workspaces")?.as_object()?;
         // Bun always records the root, so a lock without it is no complete record of what any
         // member declares.
@@ -3970,7 +3978,7 @@ impl BunBindings {
                 // Member paths are joined onto the project root, so a crafted or stale key that
                 // could address a manifest outside the workspace is rejected here.
                 is_workspace_relative(path).then(|| {
-                    bun_member(key, workspace, packages, &shared)
+                    bun_member(key, workspace, packages, members_keyed, &shared)
                         .map(|member| (path.to_string(), member))
                 })
             })
@@ -4144,12 +4152,14 @@ impl BunBindings {
 }
 
 /// Reads one `workspaces` entry of a `bun.lock`, keyed `key` (the root's is empty), against the
-/// lock's `packages`, where `shared` lists the names several members carry, or `None` when the
-/// entry or one of its dependency groups is no object, which Bun itself does not load.
+/// lock's `packages`, where `members_keyed` says whether the lock's version models member keys and
+/// `shared` lists the names several members carry, or `None` when the entry or one of its
+/// dependency groups is no object, which Bun itself does not load.
 fn bun_member(
     key: &str,
     workspace: &serde_json::Value,
     packages: &serde_json::Map<String, serde_json::Value>,
+    members_keyed: bool,
     shared: &HashSet<&str>,
 ) -> Option<BunMember> {
     let declared = bun_declarations(workspace)?;
@@ -4160,7 +4170,7 @@ fn bun_member(
         let proven = workspace
             .get("name")
             .and_then(serde_json::Value::as_str)
-            .filter(|name| !name.is_empty() && !shared.contains(name))
+            .filter(|name| members_keyed && !name.is_empty() && !shared.contains(name))
             .filter(|name| {
                 bun_identity(packages.get(*name))
                     == Some(format!("{name}@workspace:{key}").as_str())
@@ -7905,6 +7915,41 @@ packages:
         );
     }
 
+    /// A version 0 lock, as Bun 1.1.43 writes it, keys the root's dependencies by bare name, so the
+    /// root owns its copies, while another member binds through its workspace package row, which
+    /// is not modeled, so the names that member declares stay unattributed.
+    #[test]
+    fn bun_v0_attributes_the_root_alone() {
+        let lock = indoc! {r#"
+            {
+              "lockfileVersion": 0,
+              "workspaces": {
+                "": { "name": "root", "dependencies": { "debug": "4.3.7", "ms": "2.0.0" } },
+                "packages/a": { "name": "pkg-a", "dependencies": { "ms": "2.1.2" } },
+              },
+              "packages": {
+                "debug": ["debug@4.3.7", "", { "dependencies": { "ms": "^2.1.3" } }, "sha512-x"],
+                "ms": ["ms@2.0.0", "", {}, "sha512-x"],
+                "pkg-a": ["pkg-a@workspace:packages/a", { "dependencies": { "ms": "2.1.2" } }],
+                "debug/ms": ["ms@2.1.3", "", {}, "sha512-x"],
+                "pkg-a/ms": ["ms@2.1.2", "", {}, "sha512-x"],
+              }
+            }
+        "#};
+        assert_eq!(
+            Bun::member_attribution(lock).resolution(".", "ms"),
+            MemberResolution::Resolved("2.0.0")
+        );
+        assert_eq!(
+            Bun::member_attribution(lock).resolution("packages/a", "ms"),
+            MemberResolution::Unknown
+        );
+        let index = Bun::member_sources(lock);
+        assert!(index.is_authoritative());
+        assert_eq!(index.members_for("debug", "4.3.7"), ["."]);
+        assert!(index.is_unattributed("ms"));
+    }
+
     /// A lock outside the supported schema attributes nothing: no member, no index, no binding.
     #[test]
     fn bun_unsupported_schemas_attribute_nothing() {
@@ -7925,8 +7970,8 @@ packages:
             MemberResolution::Resolved("4.1.0")
         );
 
-        // Version 0, an unreleased version, a non-numeric version, no root, a dependency group that
-        // is no object, which Bun itself does not load, and no JSON at all
+        // An unreleased version, a non-numeric version, no root, a dependency group that is no
+        // object, which Bun itself does not load, and no JSON at all
         let malformed_group = lock("1", "").replace(
             r#""dependencies": { "chalk": "4.1.0" }"#,
             r#""dependencies": ["chalk"]"#,
@@ -7940,7 +7985,6 @@ packages:
             Err(CoreError::LockUnreadable(_))
         ));
         for lock in [
-            lock("0", ""),
             lock("4", ""),
             lock(r#""1""#, ""),
             lock("1", "packages/a"),

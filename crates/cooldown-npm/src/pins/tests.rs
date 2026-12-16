@@ -559,15 +559,21 @@ fn unattributed_locks_protect_nothing() -> eyre::Result<()> {
             &Observed::Unknown
         );
     }
-    let pins = protected(&[(".", manifest)])?;
+    let pins = protected(&[("packages/a", manifest)])?;
     // A version 0 bun.lock resolves member dependencies through the workspace's package row, which
-    // the reader does not model, so it attributes nothing either.
+    // the reader does not model, so it attributes nothing to a member either.
     let bun_v0 = |version: &str| {
         formatdoc! {r#"
             {{
               "lockfileVersion": 0,
-              "workspaces": {{ "": {{ "devDependencies": {{ "chalk": "4.1.0" }} }} }},
-              "packages": {{ "chalk": ["chalk@{version}", "", {{}}, "sha512-x"] }}
+              "workspaces": {{
+                "": {{ "name": "root" }},
+                "packages/a": {{ "name": "pkg-a", "devDependencies": {{ "chalk": "4.1.0" }} }}
+              }},
+              "packages": {{
+                "chalk": ["chalk@{version}", "", {{}}, "sha512-x"],
+                "pkg-a": ["pkg-a@workspace:packages/a"]
+              }}
             }}
         "#}
     };

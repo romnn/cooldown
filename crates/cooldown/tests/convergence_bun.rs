@@ -277,6 +277,41 @@ fn upgrade_lands_a_root_target_below_the_range_maximum() {
     assert_eq!(fixture.read_bytes("package.json"), manifest.as_bytes());
 }
 
+/// A `bun.lock` of version 0, as Bun's first text-lock releases wrote it, keys the root's
+/// dependencies as later versions do, so the root's planned target lands without a rewrite first.
+#[test]
+fn upgrade_lands_a_root_target_in_a_version_0_lock() {
+    skip_if_missing!("bun");
+    let manifest = indoc! {r#"
+        {
+          "name": "cooldown-bun-v0",
+          "private": true,
+          "dependencies": {
+            "semver": "^7.6.0"
+          }
+        }
+    "#};
+    let fixture = semver_locked_below_its_range_maximum(&[("package.json", manifest)]);
+    let lock = String::from_utf8(fixture.read_bytes("bun.lock")).unwrap();
+    let v0: String = lock
+        .lines()
+        .filter(|line| !line.trim_start().starts_with(r#""configVersion""#))
+        .map(|line| {
+            if line.trim_start().starts_with(r#""lockfileVersion""#) {
+                r#"  "lockfileVersion": 0,"#.to_string()
+            } else {
+                line.to_string()
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(v0.contains(r#""lockfileVersion": 0,"#), "{v0}");
+    fixture.write("bun.lock", &v0);
+
+    assert_upgrade_lands_the_planned_target(&fixture);
+    assert_eq!(fixture.read_bytes("package.json"), manifest.as_bytes());
+}
+
 /// A change the root and a member both declare lands its target for both, the member's as a
 /// development dependency and a peer: the root's range that excludes the target is widened, and
 /// the member's, which admit it, stay as they were.
