@@ -572,9 +572,13 @@ impl<L: NodeLock> ToolRead for NpmTool<L> {
         let content = read_lock::<L>(project)?;
         let workspace = workspace_manifests::<L>(project);
         let index = L::member_sources_in(&content, workspace.as_ref(), &HashSet::new());
-        // The index withholds an entry the lock records no importer entry for (yarn classic) or
-        // whose name it cannot attribute, so the shown copy falls back to the lock's attribution.
-        let attribution = L::member_attribution_in(&content, workspace.as_ref());
+        // Yarn classic records no importer entry, so a member's resolved copy is the one its
+        // selector identifies, fixed in place or not; every other lock's declarations keep their
+        // importer entries alone.
+        let selectors = match L::member_attribution_in(&content, workspace.as_ref()) {
+            MemberAttribution::Selectors(bindings) => Some(bindings),
+            _ => None,
+        };
         // Every importer the lock lists, or for yarn classic every workspace member, whatever it
         // declares, so a manifest-only declaration (a peer pnpm did not auto-install) is still
         // found; a single-package lock lists no importers, and its one manifest is the root's.
@@ -604,7 +608,10 @@ impl<L: NodeLock> ToolRead for NpmTool<L> {
                 // beside an exact pin in `devDependencies` would otherwise show as the caret alone.
                 (Some(declared), entry) => {
                     let resolved = entry.map(|entry| entry.version).or_else(|| {
-                        bound_version(&attribution, &member.path, name).map(str::to_string)
+                        selectors
+                            .as_ref()?
+                            .bound_version(&member.path, name)
+                            .map(str::to_string)
                     });
                     for manifest::RangeFields { range, fields } in declared.by_range() {
                         declarations.push(Declaration {
@@ -4203,22 +4210,6 @@ struct Shortfall {
     settled: Option<String>,
     /// The first dependent package its copy's edges left behind ([`CopyLanding::holder`]).
     holder: Option<String>,
-}
-
-/// The version of the copy member `member` binds for `name`, as the lock's attribution reads it,
-/// or `None` when it proves none: a yarn classic selector also identifies a copy fixed in place.
-fn bound_version<'a>(
-    attribution: &'a MemberAttribution,
-    member: &str,
-    name: &str,
-) -> Option<&'a str> {
-    match attribution {
-        MemberAttribution::Selectors(bindings) => bindings.bound_version(member, name),
-        attribution => match attribution.resolution(member, name) {
-            MemberResolution::Resolved(version) => Some(version),
-            _ => None,
-        },
-    }
 }
 
 /// Judges one planned change against the settled lock.
