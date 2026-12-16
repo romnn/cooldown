@@ -18,9 +18,11 @@
   hides every other member's dependencies,** which cooldown now still attributes, reports and
   upgrades per member; only the names that member declares lose their attribution.
 - **Bun upgrades no longer roll back a change as unlanded, or land one on a guess, when the
-  `bun.lock` says no member owns its package,** as a `lockfileVersion` 0 lock from Bun's first
-  text-lock releases does; such a change is reported `not_eligible` until a current Bun rewrites
-  the lock.
+  `bun.lock` says no member owns its package;** such a change is reported `not_eligible`.
+- **Bun upgrades move the dependencies of a single package locked in a `bun.lock` of
+  `lockfileVersion` 0,** which Bun's first text-lock releases wrote; in a workspace locked that way,
+  every change is reported `not_eligible` until a current `bun install --lockfile-only` rewrites the
+  lock.
 - **cooldown pauses every request to a registry that answers 429 and keeps retrying a refused
   request for up to 2 minutes,** instead of failing after three quick retries per request.
   `--retry-for` (or `COOLDOWN_RETRY_FOR`) sets how long; `0` gives up at the first refusal.

@@ -28,9 +28,9 @@ Publish times come from the npm registry.
   script, puts back the ranges it keeps, and relocks again, which keeps the pinned version. They
   then verify the lock they wrote the same way `check` does. A `yarn.lock` that Bun prints beside `bun.lock` is refreshed only by
   `--build`. A `bun.lock` of `lockfileVersion` 0, which Bun's first text-lock releases wrote, binds
-  its members' dependencies through rows cooldown does not model, so cooldown attributes no copy to
-  a member and reports every change `not_eligible` until a current `bun install --lockfile-only`
-  rewrites the lock.
+  a single package's dependencies as later versions do, but a workspace member's through rows
+  cooldown does not model, so in a workspace every change is reported `not_eligible` until a
+  current `bun install --lockfile-only` rewrites the lock.
 - **`--build`:** runs `bun install`. Since the relocks already wrote the lock it installs, Bun
   skips the cleanup a lock change triggers: a package the upgrade dropped can stay in
   `node_modules` until `bun prune` or an install that changes the lock removes it.

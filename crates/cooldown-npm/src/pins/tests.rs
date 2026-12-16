@@ -559,22 +559,6 @@ fn unattributed_locks_protect_nothing() -> eyre::Result<()> {
             &Observed::Unknown
         );
     }
-    let pins = protected(&[(".", manifest)])?;
-    // A version 0 bun.lock resolves member dependencies through the workspace's package row, which
-    // the reader does not model, so it attributes nothing either.
-    let bun_v0 = |version: &str| {
-        formatdoc! {r#"
-            {{
-              "lockfileVersion": 0,
-              "workspaces": {{ "": {{ "devDependencies": {{ "chalk": "4.1.0" }} }} }},
-              "packages": {{ "chalk": ["chalk@{version}", "", {{}}, "sha512-x"] }}
-            }}
-        "#}
-    };
-    assert_eq!(
-        violated::<Bun>(&pins, Some(&bun_v0("4.1.0")), &bun_v0("4.1.2"), &none),
-        NO_VIOLATIONS
-    );
     Ok(())
 }
 

@@ -12047,9 +12047,11 @@ packages:
         )?))
     }
 
-    /// A `bun.lock` of version 0 attributes no copy to a member, so the root's declared `ms` plans
-    /// without members: no declaration is proven to own it, so it is held before Bun runs rather
-    /// than judged by a copy of the name elsewhere, which a newer transitive one would hide.
+    /// A version 0 `bun.lock` of a workspace binds a member through its workspace package row,
+    /// which cooldown does not model, so it attributes no copy to any member and the root's
+    /// declared `ms` plans without members: no declaration is proven to own it, so it is held
+    /// before Bun runs rather than judged by a copy of the name elsewhere, which a newer
+    /// transitive one would hide.
     #[cfg(unix)]
     #[tokio::test]
     async fn bun_holds_a_candidate_no_member_owns() -> eyre::Result<()> {
@@ -12057,23 +12059,15 @@ packages:
         let dir = tempfile::tempdir()?;
         let root = Utf8PathBuf::from_path_buf(dir.path().to_path_buf())
             .map_err(|path| eyre::eyre!("temporary path is not UTF-8: {}", path.display()))?;
-        let manifest =
-            r#"{ "name": "root", "dependencies": { "ms": "~2.0.0", "debug": "4.3.7" } }"#;
-        let lock = indoc! {r#"
-            {
-              "lockfileVersion": 0,
-              "workspaces": {
-                "": { "name": "root", "dependencies": { "debug": "4.3.7", "ms": "~2.0.0" } },
-              },
-              "packages": {
-                "debug": ["debug@4.3.7", "", { "dependencies": { "ms": "^2.1.3" } }, "sha512-x"],
-                "ms": ["ms@2.0.0", "", {}, "sha512-x"],
-                "debug/ms": ["ms@2.1.3", "", {}, "sha512-x"],
-              }
-            }
-        "#};
+        let manifest = r#"{ "name": "root", "workspaces": ["packages/*"], "dependencies": { "ms": "~2.0.0", "debug": "4.3.7" } }"#;
+        let lock = crate::lock::bun_fixtures::V0_WORKSPACE;
         std::fs::write(root.join("package.json"), manifest)?;
         std::fs::write(root.join("bun.lock"), lock)?;
+        std::fs::create_dir_all(root.join("packages/a"))?;
+        std::fs::write(
+            root.join("packages/a/package.json"),
+            r#"{ "name": "pkg-a", "dependencies": { "is-number": "7.0.0" } }"#,
+        )?;
         let script = root.join("fake-bun.sh");
         std::fs::write(
             &script,

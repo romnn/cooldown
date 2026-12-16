@@ -277,6 +277,50 @@ fn upgrade_lands_a_root_target_below_the_range_maximum() {
     assert_eq!(fixture.read_bytes("package.json"), manifest.as_bytes());
 }
 
+/// A `bun.lock` of version 0 for a single package, as Bun 1.1.43 wrote it, keys the root's
+/// dependencies as later versions do, so the root's planned target lands without a rewrite first.
+#[test]
+fn upgrade_lands_a_root_target_in_a_version_0_lock() {
+    skip_if_missing!("bun");
+    let manifest = indoc! {r#"
+        {
+          "name": "cooldown-bun-v0",
+          "private": true,
+          "dependencies": {
+            "semver": "^7.6.0"
+          }
+        }
+    "#};
+    let fixture = Fixture::new().tag_independent();
+    fixture.write("package.json", manifest);
+    fixture.write(
+        "bun.lock",
+        indoc! {r#"
+            {
+              "lockfileVersion": 0,
+              "workspaces": {
+                "": {
+                  "name": "cooldown-bun-v0",
+                  "dependencies": {
+                    "semver": "^7.6.0",
+                  },
+                },
+              },
+              "packages": {
+                "lru-cache": ["lru-cache@6.0.0", "", { "dependencies": { "yallist": "^4.0.0" } }, "sha512-Jo6dJ04CmSjuznwJSS3pUeWmd/H0ffTlkXXgwZi+eq1UCmqQwCh+eLsYOYCwY991i2Fah4h1BEMCx4qThGbsiA=="],
+
+                "semver": ["semver@7.6.0", "", { "dependencies": { "lru-cache": "^6.0.0" }, "bin": { "semver": "bin/semver.js" } }, "sha512-EnwXhrlwXMk9gKu5/flx5sv/an57AkRplG3hTK68W7FRDN+k+OWBj65M7719OkA82XLBxrcX0KSHj+X5COhOVg=="],
+
+                "yallist": ["yallist@4.0.0", "", {}, "sha512-3wdGidZyq5PB084XLES5TpOSRA3wjXAlIWMhum2kRcv/41Sn2emQ0dycQW4uZXLejwKvg6EsvbdlVL+FYEct7A=="],
+              }
+            }
+        "#},
+    );
+
+    assert_upgrade_lands_the_planned_target(&fixture);
+    assert_eq!(fixture.read_bytes("package.json"), manifest.as_bytes());
+}
+
 /// A change the root and a member both declare lands its target for both, the member's as a
 /// development dependency and a peer: the root's range that excludes the target is widened, and
 /// the member's, which admit it, stay as they were.
