@@ -555,7 +555,6 @@ fn a_reverted_advance_names_where_its_own_copy_settled() -> eyre::Result<()> {
         &higher,
         &verdicts,
         &ledger,
-        &HashMap::new(),
         &MemberLocks {
             before: &members,
             after: &members,
@@ -701,7 +700,6 @@ fn a_hold_explains_the_binding_of_each_original_dependent() -> eyre::Result<()> 
         &shared,
         &verdicts,
         &ledger,
-        &HashMap::new(),
         &MemberLocks {
             before: &members,
             after: &members,

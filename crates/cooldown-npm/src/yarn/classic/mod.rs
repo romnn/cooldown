@@ -49,7 +49,7 @@ use crate::lock::{
 };
 use crate::manifest::workspaces::YarnEnvironment;
 use crate::nodecmd::{EnvOverride, NodeCmd};
-use crate::tool::{member_paths, miss_detail};
+use crate::tool::miss_detail;
 use crate::version::{RangeMatch, range_match};
 use async_trait::async_trait;
 use camino::{Utf8Path, Utf8PathBuf};
@@ -360,8 +360,10 @@ impl Landing<'_> {
         })?;
         let settled = self.install(&copy, &seeded).await?;
         let reached = YarnBindings::read(&settled, &workspace).is_some_and(|bindings| {
-            member_paths(change)
-                .into_iter()
+            change
+                .members
+                .iter()
+                .map(|member| member.path.as_str())
                 .all(|member| bindings.resolution(member, name) == MemberResolution::Resolved(to))
         });
         if !reached {
@@ -615,7 +617,7 @@ fn selectors(
         ));
     }
     let mut selectors = Vec::new();
-    for member in member_paths(change) {
+    for member in change.members.iter().map(|member| member.path.as_str()) {
         let Some(selector) = classic_selector(workspace, member, name) else {
             return Err(format!("{member} declares no install range of {name}"));
         };
@@ -650,7 +652,7 @@ fn conflict(
             "cooldown cannot read which copy of {name} each member's selector binds"
         ));
     };
-    for member in member_paths(change) {
+    for member in change.members.iter().map(|member| member.path.as_str()) {
         if let Some(version) = bindings.bound_version(member, name)
             && version != change.from.as_str()
             && version != change.to.as_str()
