@@ -4,6 +4,7 @@ description = "Presentation for the cooldown CLI: the stable JSON envelope and c
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+readme.workspace = true
 repository.workspace = true
 homepage.workspace = true
 authors.workspace = true

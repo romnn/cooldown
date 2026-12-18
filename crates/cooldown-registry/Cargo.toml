@@ -4,6 +4,7 @@ description = "Shared HTTP client, on-disk metadata cache (with a monotonic publ
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+readme.workspace = true
 repository.workspace = true
 homepage.workspace = true
 authors.workspace = true

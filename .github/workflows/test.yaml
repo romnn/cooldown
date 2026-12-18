@@ -101,21 +101,21 @@ jobs:
       # The Gradle and Maven suites share one module cache and local repository across their
       # fixtures. Keeping those warm between runs spares Maven Central the downloads it throttles
       # with 429s.
-      - uses: actions/cache@v5
+      - uses: actions/cache@v6
         with:
           path: |
             target/tmp/cooldown-it-gradle-home/caches/modules-2
             target/tmp/cooldown-it-maven-repository
           key: it-jvm-${{ runner.os }}-${{ hashFiles('mise.lock', 'crates/cooldown/tests/convergence_gradle.rs', 'crates/cooldown/tests/convergence_maven.rs') }}
           restore-keys: it-jvm-${{ runner.os }}-
-      - uses: actions/cache/restore@v5
+      - uses: actions/cache/restore@v6
         with:
           path: target/tmp/cooldown-it-jvm-cache/cooldown/http
           key: it-jvm-http-${{ runner.os }}-${{ github.run_id }}-${{ github.run_attempt }}
           restore-keys: it-jvm-http-${{ runner.os }}-
       - name: Test integrations
         run: task test:integration
-      - uses: actions/cache/save@v5
+      - uses: actions/cache/save@v6
         if: always()
         with:
           path: target/tmp/cooldown-it-jvm-cache/cooldown/http

@@ -53,6 +53,8 @@ jobs:
         run: task audit
       - name: Check for unused dependencies
         run: task unused-dependencies
+      - name: Check the shared ast-grep rules
+        run: task ast-grep:shared:check
       - name: Lint (all feature combinations × targets)
         run: task lint:fc
       - name: Rustdoc (warnings denied)

@@ -219,6 +219,29 @@ url = "https://github.com/prefix-dev/pixi/releases/download/v0.85.0/pixi-x86_64-
 url_api = "https://api.github.com/repos/prefix-dev/pixi/releases/assets/791242922"
 provenance = "github-attestations"
 
+[[tools."github:romnn/ast-grep-rules"]]
+version = "0.1.0"
+backend = "github:romnn/ast-grep-rules"
+specifiers = ["latest"]
+
+[tools."github:romnn/ast-grep-rules"."platforms.linux-x64"]
+checksum = "sha256:501fcc25c94d8684e4974759f143966dcc1ea2f697b622c4b20785f70be12e32"
+url = "https://github.com/romnn/ast-grep-rules/releases/download/v0.1.0/ast-grep-rules.tar.gz"
+url_api = "https://api.github.com/repos/romnn/ast-grep-rules/releases/assets/892838707"
+provenance = "github-attestations"
+
+[tools."github:romnn/ast-grep-rules"."platforms.macos-arm64"]
+checksum = "sha256:501fcc25c94d8684e4974759f143966dcc1ea2f697b622c4b20785f70be12e32"
+url = "https://github.com/romnn/ast-grep-rules/releases/download/v0.1.0/ast-grep-rules.tar.gz"
+url_api = "https://api.github.com/repos/romnn/ast-grep-rules/releases/assets/892838707"
+provenance = "github-attestations"
+
+[tools."github:romnn/ast-grep-rules"."platforms.windows-x64"]
+checksum = "sha256:501fcc25c94d8684e4974759f143966dcc1ea2f697b622c4b20785f70be12e32"
+url = "https://github.com/romnn/ast-grep-rules/releases/download/v0.1.0/ast-grep-rules.tar.gz"
+url_api = "https://api.github.com/repos/romnn/ast-grep-rules/releases/assets/892838707"
+provenance = "github-attestations"
+
 [[tools."github:romnn/bumpversion"]]
 version = "0.0.14"
 backend = "github:romnn/bumpversion"

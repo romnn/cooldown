@@ -1,5 +1,5 @@
 [workspace]
-resolver = "2"
+resolver = "3"
 members = ["crates/*"]
 # Standalone example projects used only to generate README screenshots; not part of the build.
 exclude = ["examples"]
@@ -8,6 +8,7 @@ exclude = ["examples"]
 version = "0.1.5"
 edition = "2024"
 license = "MIT"
+readme = "README.md"
 repository = "https://github.com/romnn/cooldown"
 homepage = "https://romnn.github.io/cooldown/"
 authors = ["romnn <roman@airtype.de>"]
