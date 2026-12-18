@@ -26,25 +26,24 @@ url_api = "https://api.github.com/repos/rhysd/actionlint/releases/assets/3849249
 provenance = "github-attestations"
 
 [[tools."aqua:nextest-rs/nextest/cargo-nextest"]]
-version = "0.9.152"
+version = "0.9.154"
 backend = "aqua:nextest-rs/nextest/cargo-nextest"
 specifiers = ["latest"]
 
 [tools."aqua:nextest-rs/nextest/cargo-nextest"."platforms.linux-x64"]
-checksum = "sha256:d039b43c3e0958441b6ad0a39c8884d018b3d2e8fb9928f209074b1100b5e17a"
-checksum_source = "mise-versions"
-url = "https://github.com/nextest-rs/nextest/releases/download/cargo-nextest-0.9.152/cargo-nextest-0.9.152-x86_64-unknown-linux-gnu.tar.gz"
-url_api = "https://api.github.com/repos/nextest-rs/nextest/releases/assets/745393873"
+checksum = "sha256:4168dffaa1d41dd9490c7027e4f59fe654d0a139cebcc96bf418d42c7c4b0e31"
+url = "https://github.com/nextest-rs/nextest/releases/download/cargo-nextest-0.9.154/cargo-nextest-0.9.154-x86_64-unknown-linux-gnu.tar.gz"
+url_api = "https://api.github.com/repos/nextest-rs/nextest/releases/assets/882036753"
 
 [tools."aqua:nextest-rs/nextest/cargo-nextest"."platforms.macos-arm64"]
-checksum = "sha256:2fadf57df4243e691f088ee3bff4f4ab9af16da0c95a1db84b5cb1685e098a76"
-url = "https://github.com/nextest-rs/nextest/releases/download/cargo-nextest-0.9.152/cargo-nextest-0.9.152-universal-apple-darwin.tar.gz"
-url_api = "https://api.github.com/repos/nextest-rs/nextest/releases/assets/745423352"
+checksum = "sha256:0418664e66de28e13d9e2cf8c3e0db947b2f59c6d5133c593538aef4e23f4ca8"
+url = "https://github.com/nextest-rs/nextest/releases/download/cargo-nextest-0.9.154/cargo-nextest-0.9.154-universal-apple-darwin.tar.gz"
+url_api = "https://api.github.com/repos/nextest-rs/nextest/releases/assets/882059335"
 
 [tools."aqua:nextest-rs/nextest/cargo-nextest"."platforms.windows-x64"]
-checksum = "sha256:0384fc89a5a547d4fd5e183fcc101d31dba2837feafd8e64d5ea003a0ddb1941"
-url = "https://github.com/nextest-rs/nextest/releases/download/cargo-nextest-0.9.152/cargo-nextest-0.9.152-x86_64-pc-windows-msvc.tar.gz"
-url_api = "https://api.github.com/repos/nextest-rs/nextest/releases/assets/745407479"
+checksum = "sha256:f87b8ed439cdcee1a9d623a9535babf964ab02854904c8a25380d8bded267b40"
+url = "https://github.com/nextest-rs/nextest/releases/download/cargo-nextest-0.9.154/cargo-nextest-0.9.154-x86_64-pc-windows-msvc.tar.gz"
+url_api = "https://api.github.com/repos/nextest-rs/nextest/releases/assets/882050556"
 
 [[tools."aqua:rustsec/rustsec/cargo-audit"]]
 version = "0.23.0"
@@ -332,25 +331,24 @@ url = "https://github.com/romnn/ghost-shot/releases/download/v0.1.2/ghost-shot_0
 url_api = "https://api.github.com/repos/romnn/ghost-shot/releases/assets/825086885"
 
 [[tools."github:romnn/illumine"]]
-version = "0.2.1"
+version = "0.4.1"
 backend = "github:romnn/illumine"
 specifiers = ["latest"]
 
 [tools."github:romnn/illumine"."platforms.linux-x64"]
-checksum = "sha256:92e968f88a0db4e69b4ee3f7e98c5907bab2eb5b67a86f5cef8c6355e6314bb3"
-checksum_source = "mise-versions"
-url = "https://github.com/romnn/illumine/releases/download/v0.2.1/illumine_0.2.1_linux_amd64.tar.gz"
-url_api = "https://api.github.com/repos/romnn/illumine/releases/assets/819062361"
+checksum = "sha256:f13556ae88f2a8d96079628a553a116c405b0fc7f6cc34b1f8b3e628e978c091"
+url = "https://github.com/romnn/illumine/releases/download/v0.4.1/illumine_0.4.1_linux_amd64.tar.gz"
+url_api = "https://api.github.com/repos/romnn/illumine/releases/assets/898948466"
 
 [tools."github:romnn/illumine"."platforms.macos-arm64"]
-checksum = "sha256:eb080b35039f86d49c7f03a93fdd0f0cc252e5e5398252bcc927f1d14b35c023"
-url = "https://github.com/romnn/illumine/releases/download/v0.2.1/illumine_0.2.1_darwin_arm64.tar.gz"
-url_api = "https://api.github.com/repos/romnn/illumine/releases/assets/819062314"
+checksum = "sha256:d5559c524b8c7c5875806bbb9dbdf769a2ae27a6783629cf6a532181823fa84e"
+url = "https://github.com/romnn/illumine/releases/download/v0.4.1/illumine_0.4.1_darwin_arm64.tar.gz"
+url_api = "https://api.github.com/repos/romnn/illumine/releases/assets/898948347"
 
 [tools."github:romnn/illumine"."platforms.windows-x64"]
-checksum = "sha256:57e3b78bd20445e0f28dafb20c69f1bc2ca1b5549673c0921ee3e0e58be8cf4e"
-url = "https://github.com/romnn/illumine/releases/download/v0.2.1/illumine_0.2.1_windows_amd64.zip"
-url_api = "https://api.github.com/repos/romnn/illumine/releases/assets/819062312"
+checksum = "sha256:7cc4a66f90c9b04c73973eb5f04d19bbcf4d026da620b2199357356140c8aab4"
+url = "https://github.com/romnn/illumine/releases/download/v0.4.1/illumine_0.4.1_windows_amd64.zip"
+url_api = "https://api.github.com/repos/romnn/illumine/releases/assets/898948355"
 
 [[tools."github:rust-cross/cargo-zigbuild"]]
 version = "0.25.0"
@@ -413,24 +411,24 @@ url = "https://github.com/gradle/gradle-distributions/releases/download/v9.9.2/g
 url_api = "https://api.github.com/repos/gradle/gradle-distributions/releases/assets/769089888"
 
 [[tools.hugo]]
-version = "0.172.2"
+version = "0.172.3"
 backend = "aqua:gohugoio/hugo"
 specifiers = ["latest"]
 
 [tools.hugo."platforms.linux-x64"]
-checksum = "sha256:8f27e562529248dad36756f6f21a9b9564bf0bfa0e6e1c7157c35c8469e32980"
-url = "https://github.com/gohugoio/hugo/releases/download/v0.172.2/hugo_0.172.2_linux-amd64.tar.gz"
-url_api = "https://api.github.com/repos/gohugoio/hugo/releases/assets/870897934"
+checksum = "sha256:b05a8b1bb32e36b4e87e83b9f3ea26ccb1376c52385b9e9b919ddcf4832ad57f"
+url = "https://github.com/gohugoio/hugo/releases/download/v0.172.3/hugo_0.172.3_linux-amd64.tar.gz"
+url_api = "https://api.github.com/repos/gohugoio/hugo/releases/assets/880151846"
 
 [tools.hugo."platforms.macos-arm64"]
-checksum = "sha256:3d87f2f7ec9583e7a3de74378b1e9d8328c254fe7fed3be2554bc30f288ca9a5"
-url = "https://github.com/gohugoio/hugo/releases/download/v0.172.2/hugo_0.172.2_darwin-universal.pkg"
-url_api = "https://api.github.com/repos/gohugoio/hugo/releases/assets/870898153"
+checksum = "sha256:c6134da911965a3c6dbddb12be0cc49c8ed778a8768744336a7d693d7d15e10b"
+url = "https://github.com/gohugoio/hugo/releases/download/v0.172.3/hugo_0.172.3_darwin-universal.pkg"
+url_api = "https://api.github.com/repos/gohugoio/hugo/releases/assets/880152174"
 
 [tools.hugo."platforms.windows-x64"]
-checksum = "sha256:c1fe46a50ec1bf51b9ec65b5e87d3ee7791462ff32a49b3e0ff791589437adbb"
-url = "https://github.com/gohugoio/hugo/releases/download/v0.172.2/hugo_0.172.2_windows-amd64.zip"
-url_api = "https://api.github.com/repos/gohugoio/hugo/releases/assets/870898190"
+checksum = "sha256:93acad50b61426b30fbf09c39033a17f263696076d5c3103ab573473dd123b20"
+url = "https://github.com/gohugoio/hugo/releases/download/v0.172.3/hugo_0.172.3_windows-amd64.zip"
+url_api = "https://api.github.com/repos/gohugoio/hugo/releases/assets/880152288"
 
 [[tools.java]]
 version = "26.0.1"
@@ -491,6 +489,9 @@ version = "11.8.0"
 aube = { path = ".mise/locks/npm-pnpm/11.8.0", digest = "sha256:65281d5fc5f170186cf35e335ae4a1095ae0dca433b78746e467426621a8c3f2" }
 backend = "npm:pnpm"
 specifiers = ["11.8.0"]
+
+[tools."npm:pnpm".provenance]
+repository = "github.com/pnpm/pnpm"
 
 [[tools."pypi:poetry"]]
 version = "2.5.1"
