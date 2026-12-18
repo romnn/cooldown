@@ -306,7 +306,10 @@ impl<'a> CheckRunner<'a> {
             Some(deps) => self.confirm_verified_inputs(pctx, &read, deps).await,
             None => None,
         };
+        // The leases cover the project reads above; what follows reads no project file.
+        // ast-grep-ignore: no-explicit-drop
         drop(read_guard);
+        // ast-grep-ignore: no-explicit-drop
         drop(refresh_guard);
         if let Some(deps) = deps {
             self.evaluate_dependencies(pctx, &read, deps).await;

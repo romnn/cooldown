@@ -421,7 +421,7 @@ fn schema_of(entries: &YamlEntries<RawEntry>) -> Result<u64> {
 
 /// Decodes the package entry `entry` keyed by `key` under lock schema `schema`.
 fn decode_package(key: &str, entry: &RawEntry, schema: u64) -> Result<BerryPackage> {
-    let malformed = |detail: &str| unreadable(&format!("entry \"{key}\" {detail}"));
+    let malformed = |detail: &str| unreadable(&format!(r#"entry "{key}" {detail}"#));
     // Every field Yarn's reader dereferences unconditionally must be present.
     let Some(resolution) = entry.resolution.as_deref() else {
         return Err(malformed("records no `resolution`"));

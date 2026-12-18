@@ -267,6 +267,7 @@ fn config_files(get: &dyn Fn(&str) -> Option<OsString>) -> Vec<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use indoc::indoc;
 
     fn tmp_root() -> (tempfile::TempDir, Utf8PathBuf) {
         let dir = tempfile::tempdir().expect("tempdir");
@@ -279,7 +280,10 @@ mod tests {
         let (_guard, root) = tmp_root();
         std::fs::write(
             root.join("requirements.txt"),
-            "Django==5.0.0\n-r extra.txt\n",
+            indoc! {"
+                Django==5.0.0
+                -r extra.txt
+            "},
         )
         .expect("write");
         std::fs::write(root.join("extra.txt"), "ms==1.0.0  # comment\n").expect("write");
@@ -295,7 +299,10 @@ mod tests {
         let (_guard, root) = tmp_root();
         std::fs::write(
             root.join("requirements.txt"),
-            "Django==5.0.0\n-r extra.txt\n",
+            indoc! {"
+                Django==5.0.0
+                -r extra.txt
+            "},
         )
         .expect("write");
         std::fs::write(
@@ -309,7 +316,10 @@ mod tests {
 
         std::fs::write(
             root.join("requirements.txt"),
-            "Django==5.0.0\n--requirement=absent.txt\n",
+            indoc! {"
+                Django==5.0.0
+                --requirement=absent.txt
+            "},
         )
         .expect("write");
         assert!(
@@ -321,7 +331,14 @@ mod tests {
     #[test]
     fn an_include_cycle_terminates_clean() {
         let (_guard, root) = tmp_root();
-        std::fs::write(root.join("a.txt"), "-r b.txt\nDjango==5.0.0\n").expect("write");
+        std::fs::write(
+            root.join("a.txt"),
+            indoc! {"
+            -r b.txt
+            Django==5.0.0
+        "},
+        )
+        .expect("write");
         std::fs::write(root.join("b.txt"), "-r ./a.txt\n").expect("write");
         assert!(!requirements_tree_routes_custom(&root.join("a.txt")));
     }
@@ -329,8 +346,14 @@ mod tests {
     #[test]
     fn no_index_alone_routes_custom() {
         let (_guard, root) = tmp_root();
-        std::fs::write(root.join("requirements.txt"), "--no-index\nDjango==5.0.0\n")
-            .expect("write");
+        std::fs::write(
+            root.join("requirements.txt"),
+            indoc! {"
+            --no-index
+            Django==5.0.0
+        "},
+        )
+        .expect("write");
         assert!(requirements_tree_routes_custom(
             &root.join("requirements.txt")
         ));
@@ -342,9 +365,10 @@ mod tests {
     #[test]
     fn effective_config_output_is_the_confirmation_authority() {
         assert!(effective_config_is_clean(""));
-        assert!(effective_config_is_clean(
-            "global.timeout='60'\ninstall.progress-bar='off'\n"
-        ));
+        assert!(effective_config_is_clean(indoc! {"
+                global.timeout='60'
+                install.progress-bar='off'
+            "}));
         assert!(!effective_config_is_clean(
             "global.index-url='https://pypi.corp.example/simple'\n"
         ));
@@ -377,18 +401,28 @@ mod tests {
 
     #[test]
     fn config_index_keys_route_in_both_spellings() {
-        assert!(config_declares_index(
-            "[global]\nindex-url = https://pypi.corp.example/simple\n"
-        ));
-        assert!(config_declares_index("[install]\nno_index = true\n"));
+        assert!(config_declares_index(indoc! {"
+                [global]
+                index-url = https://pypi.corp.example/simple
+            "}));
+        assert!(config_declares_index(indoc! {"
+            [install]
+            no_index = true
+        "}));
         assert!(config_declares_index("find-links = /wheels\n"));
         assert!(
-            config_declares_index("[global]\nindex-url: https://pypi.corp.example/simple\n"),
+            config_declares_index(indoc! {"
+                [global]
+                index-url: https://pypi.corp.example/simple
+            "}),
             "RawConfigParser accepts colon assignments too"
         );
-        assert!(!config_declares_index(
-            "[global]\ntimeout = 60\n; index-url comment\n# find-links comment\n"
-        ));
+        assert!(!config_declares_index(indoc! {"
+                [global]
+                timeout = 60
+                ; index-url comment
+                # find-links comment
+            "}));
     }
 
     #[test]
@@ -397,12 +431,27 @@ mod tests {
         let manifest = root.join("pyproject.toml");
         std::fs::write(
             &manifest,
-            "[tool.poetry]\nname = \"demo\"\n\n[[tool.poetry.source]]\nname = \"corp\"\nurl = \"https://pypi.corp.example/simple\"\npriority = \"primary\"\n",
+            indoc! {r#"
+                [tool.poetry]
+                name = "demo"
+
+                [[tool.poetry.source]]
+                name = "corp"
+                url = "https://pypi.corp.example/simple"
+                priority = "primary"
+            "#},
         )
         .expect("write");
         assert!(poetry_declares_sources(&manifest));
 
-        std::fs::write(&manifest, "[tool.poetry]\nname = \"demo\"\n").expect("write");
+        std::fs::write(
+            &manifest,
+            indoc! {r#"
+            [tool.poetry]
+            name = "demo"
+        "#},
+        )
+        .expect("write");
         assert!(!poetry_declares_sources(&manifest));
 
         assert!(

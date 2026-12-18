@@ -12,6 +12,7 @@ use crate::nodecmd::NodeCmd;
 use camino::{Utf8Path, Utf8PathBuf};
 use color_eyre::eyre;
 use cooldown_core::{CoreError, LockStatus, Project};
+use indoc::indoc;
 use std::collections::BTreeMap;
 
 /// A project below a home directory of its own, a scratch base outside both, and a fake `yarn`
@@ -347,7 +348,10 @@ async fn a_declined_copy_runs_no_yarn() -> eyre::Result<()> {
     let fixture = new_fixture()?;
     write(
         &fixture.project.root.join(".yarnrc.yml"),
-        "plugins:\n  - .yarn/plugins/x.cjs\n",
+        indoc! {"
+            plugins:
+              - .yarn/plugins/x.cjs
+        "},
     )?;
 
     let verification = fixture.verify(&YARN_4).await?;
@@ -371,7 +375,10 @@ async fn a_malformed_lock_is_unreadable() -> eyre::Result<()> {
     let fixture = new_fixture()?;
     write(
         &fixture.project.root.join("yarn.lock"),
-        "__metadata:\n  version: [\n",
+        indoc! {"
+            __metadata:
+              version: [
+        "},
     )?;
 
     let verified = fixture.verify(&YARN_4).await;
@@ -397,7 +404,13 @@ async fn a_classic_lock_is_never_verified_as_berry() -> eyre::Result<()> {
     let fixture = new_fixture()?;
     write(
         &fixture.project.root.join("yarn.lock"),
-        "# yarn lockfile v1\n\n\nchalk@^4.0.0:\n  version \"4.1.2\"\n",
+        indoc! {r#"
+            # yarn lockfile v1
+
+
+            chalk@^4.0.0:
+              version "4.1.2"
+        "#},
     )?;
 
     let verified = fixture.verify(&YARN_4).await;

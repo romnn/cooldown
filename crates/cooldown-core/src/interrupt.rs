@@ -11,8 +11,8 @@
 //! local fault.
 
 use crate::CoreError;
+use parking_lot::Mutex;
 use std::collections::BTreeSet;
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 static REQUESTED: AtomicBool = AtomicBool::new(false);
@@ -24,7 +24,7 @@ static CHILDREN: Mutex<BTreeSet<u32>> = Mutex::new(BTreeSet::new());
 /// handler can treat a repeated signal as a demand to quit immediately.
 pub fn request() -> bool {
     let first = !REQUESTED.swap(true, Ordering::SeqCst);
-    for pid in children().iter() {
+    for pid in CHILDREN.lock().iter() {
         terminate(*pid);
     }
     first
@@ -33,7 +33,7 @@ pub fn request() -> bool {
 /// Kills every child process group still registered, for one that ignored the termination
 /// [`request`].
 pub fn kill_remaining() {
-    for pid in children().iter() {
+    for pid in CHILDREN.lock().iter() {
         kill(*pid);
     }
 }
@@ -77,7 +77,7 @@ pub fn ensure_not_requested(activity: &str) -> Result<(), CoreError> {
 /// between spawning it and the signal arriving.
 #[must_use = "dropping the guard unregisters the child at once"]
 pub fn register_child(pid: u32) -> ChildRegistration {
-    children().insert(pid);
+    CHILDREN.lock().insert(pid);
     if requested() {
         terminate(pid);
     }
@@ -99,42 +99,36 @@ impl ChildRegistration {
 
 impl Drop for ChildRegistration {
     fn drop(&mut self) {
-        children().remove(&self.pid);
+        CHILDREN.lock().remove(&self.pid);
     }
 }
 
-fn children() -> std::sync::MutexGuard<'static, BTreeSet<u32>> {
-    // The set holds plain process ids, so a panic while it was locked cannot leave it inconsistent.
-    CHILDREN
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
+std::cfg_select! {
+    unix => {
+        fn terminate(pid: u32) {
+            signal(pid, rustix::process::Signal::TERM);
+        }
+
+        fn kill(pid: u32) {
+            signal(pid, rustix::process::Signal::KILL);
+        }
+
+        fn signal(pid: u32, signal: rustix::process::Signal) {
+            let Some(group) = i32::try_from(pid)
+                .ok()
+                .and_then(rustix::process::Pid::from_raw)
+            else {
+                return;
+            };
+            // The group may already be gone; the request stands either way.
+            let _ = rustix::process::kill_process_group(group, signal);
+        }
+    }
+    _ => {
+        // A console interrupt already reaches every process attached to the console, children
+        // included.
+        fn terminate(_pid: u32) {}
+
+        fn kill(_pid: u32) {}
+    }
 }
-
-#[cfg(unix)]
-fn terminate(pid: u32) {
-    signal(pid, rustix::process::Signal::TERM);
-}
-
-#[cfg(unix)]
-fn kill(pid: u32) {
-    signal(pid, rustix::process::Signal::KILL);
-}
-
-#[cfg(unix)]
-fn signal(pid: u32, signal: rustix::process::Signal) {
-    let Some(group) = i32::try_from(pid)
-        .ok()
-        .and_then(rustix::process::Pid::from_raw)
-    else {
-        return;
-    };
-    // The group may already be gone; the request stands either way.
-    let _ = rustix::process::kill_process_group(group, signal);
-}
-
-// A console interrupt already reaches every process attached to the console, children included.
-#[cfg(not(unix))]
-fn terminate(_pid: u32) {}
-
-#[cfg(not(unix))]
-fn kill(_pid: u32) {}

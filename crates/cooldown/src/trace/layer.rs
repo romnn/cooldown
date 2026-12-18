@@ -1,8 +1,9 @@
 use super::Recorder;
 use cooldown_core::trace::Detail;
+use parking_lot::{Mutex, MutexGuard};
 use serde_json::{Map, Value, value::RawValue};
 use std::collections::{HashMap, HashSet};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::Arc;
 use tracing::field::{Field, Visit};
 use tracing::{Event, Subscriber};
 use tracing_subscriber::Layer;
@@ -72,7 +73,7 @@ impl TraceLayer {
     /// The terminal record of a duplicate still passes, so its outcome and byte count stay in the
     /// trace.
     fn skips_duplicate_chunk(&self, artifact: u64, finished: bool) -> bool {
-        let mut contents = self.contents.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut contents = self.contents.lock();
         if !contents.duplicates.contains(&artifact) {
             return false;
         }
@@ -85,7 +86,7 @@ impl TraceLayer {
     /// Returns the earlier artifact that already holds content `sha256` completely, or marks
     /// `artifact` as pending to become that artifact once it is complete.
     fn earlier_copy(&self, artifact: u64, sha256: String) -> Option<u64> {
-        let mut contents = self.contents.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut contents = self.contents.lock();
         if let Some(&first) = contents.written.get(&sha256) {
             contents.duplicates.insert(artifact);
             return Some(first);
@@ -97,7 +98,7 @@ impl TraceLayer {
     /// Makes a pending artifact a reference target after its terminal record, when it captured
     /// its whole content.
     fn finished_copy(&self, artifact: u64, complete: bool) {
-        let mut contents = self.contents.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut contents = self.contents.lock();
         if let Some(sha256) = contents.pending.remove(&artifact)
             && complete
         {
@@ -108,10 +109,7 @@ impl TraceLayer {
     /// The lock on the keys written once when `key` is not among them yet, held until the new
     /// record is recorded.
     fn unwritten_once(&self, key: &str) -> Option<MutexGuard<'_, HashSet<String>>> {
-        let written = self
-            .written_once
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
+        let written = self.written_once.lock();
         (!written.contains(key)).then_some(written)
     }
 
@@ -185,10 +183,7 @@ impl TraceLayer {
     /// chunk of a duplicate.
     fn skips_artifact_event(&self, artifact: u64, finished: bool) -> bool {
         let excluded = {
-            let mut excluded = self
-                .excluded_artifacts
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner);
+            let mut excluded = self.excluded_artifacts.lock();
             let contains = excluded.contains(&artifact);
             if contains && finished {
                 excluded.remove(&artifact);
@@ -395,15 +390,14 @@ where
         if let (Some(written), Some(key)) = (&mut written_once, once) {
             written.insert(key);
         }
+        // The once-set lock guards only the record above; the work below runs without it.
+        // ast-grep-ignore: no-explicit-drop
         drop(written_once);
         if let Some(artifact) = artifact.filter(|_| finished) {
             self.finished_copy(artifact, complete);
         }
         if let Some(artifact) = artifact.filter(|_| trace_input) {
-            self.excluded_artifacts
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .insert(artifact);
+            self.excluded_artifacts.lock().insert(artifact);
             let event = cooldown_core::trace::Event::ArtifactFinished {
                 artifact,
                 bytes: 0,
@@ -489,7 +483,7 @@ mod tests {
         recorder.finish();
         let mut records = crate::trace::records(&recorder.path)?;
         let read = records.by_ref().collect::<Result<Vec<_>, _>>()?;
-        eyre::ensure!(!records.truncated(), "the finished trace is complete");
+        assert!(!records.truncated(), "the finished trace is complete");
         Ok(read)
     }
 
@@ -739,7 +733,7 @@ mod tests {
         let repo = [
             cooldown_core::config::builtin_default_layer(),
             cooldown_core::config::parse_config(
-                "min-age = \"30d\"",
+                r#"min-age = "30d""#,
                 cooldown_core::Origin::Repo("cooldown.toml".into()),
             )?,
         ];

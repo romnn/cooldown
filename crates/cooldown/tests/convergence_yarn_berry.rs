@@ -28,15 +28,13 @@
 //! The seeded lock resolves the registry's current releases; the assertions compare cooldown with
 //! Yarn's own reading of the same lock, never with hard-coded versions.
 
-#[expect(
-    clippy::expect_used,
-    clippy::panic,
-    reason = "the shared integration harness deliberately panics on invalid fixture setup or malformed command output"
-)]
+// Marks the shared harness as test code, so clippy.toml's `allow-*-in-tests` covers the panics
+// it raises on a broken fixture or malformed command output.
+#[cfg(test)]
 mod support;
 
 use color_eyre::eyre;
-use indoc::indoc;
+use indoc::{formatdoc, indoc};
 use std::collections::{BTreeMap, BTreeSet};
 use support::{Fixture, copy_tree};
 
@@ -325,7 +323,7 @@ fn a_berry_yarn_never_migrates_a_classic_lock() -> eyre::Result<()> {
         }
         assert_eq!(upgrade.code, Some(4), "{:#}", upgrade.envelope);
         let expected = if declares_berry {
-            format!("\"packageManager\": \"yarn@{YARN}\"")
+            format!(r#""packageManager": "yarn@{YARN}""#)
         } else {
             format!("runs Yarn {YARN}")
         };
@@ -670,7 +668,11 @@ fn berry_rewritten_names_stay_unattributed() -> eyre::Result<()> {
         )
         .write(
             ".yarnrc.yml",
-            "enableTelemetry: false\ncatalog:\n  react: ^18.2.0\n",
+            indoc! {"
+                enableTelemetry: false
+                catalog:
+                  react: ^18.2.0
+            "},
         );
     if !runs_pinned_yarn(&fixture) {
         return Ok(());
@@ -767,7 +769,10 @@ fn berry_excluded_member_drops_only_its_copies() -> eyre::Result<()> {
 
     fixture.write(
         "cooldown.toml",
-        "[global]\nexclude-folders = [\"packages/a\"]\n",
+        indoc! {r#"
+            [global]
+            exclude-folders = ["packages/a"]
+        "#},
     );
     let after = rows(&read(&offline)?)?;
 
@@ -814,7 +819,12 @@ fn a_berry_plugin_makes_every_binding_unproven() -> eyre::Result<()> {
         )
         .write(
             ".yarnrc.yml",
-            "enableTelemetry: false\nplugins:\n  - path: .yarn/plugins/noop.cjs\n    spec: noop\n",
+            indoc! {"
+                enableTelemetry: false
+                plugins:
+                  - path: .yarn/plugins/noop.cjs
+                    spec: noop
+            "},
         );
     if !runs_pinned_yarn(&fixture) {
         return Ok(());
@@ -1039,7 +1049,10 @@ fn check_proves_a_seeded_lock_current_without_touching_the_project() -> eyre::Re
     let fixture = berry_workspace();
     fixture.write(
         ".yarnrc.yml",
-        "enableTelemetry: false\nenableGlobalCache: false\n",
+        indoc! {"
+            enableTelemetry: false
+            enableGlobalCache: false
+        "},
     );
     if !runs_pinned_yarn(&fixture) {
         return Ok(());
@@ -1144,7 +1157,10 @@ fn a_dropped_member_dependency_is_stale_and_waivable() -> eyre::Result<()> {
     );
     assert_eq!(refused.code, Some(4));
     let detail = messages(&refused.envelope, "errors").join("\n");
-    assert!(detail.contains("-    has-flag: \"npm:^4.0.0\""), "{detail}");
+    assert!(
+        detail.contains(r#"-    has-flag: "npm:^4.0.0""#),
+        "{detail}"
+    );
 
     let waived = check(&fixture, &["--allow-stale-lock"])?;
     assert!(
@@ -1338,7 +1354,13 @@ fn a_malformed_rc_file_is_unknown() -> eyre::Result<()> {
         return Ok(());
     }
     seed_lock(&fixture)?;
-    fixture.write(".yarnrc.yml", "enableTelemetry false\n  nodeLinker: [\n");
+    fixture.write(
+        ".yarnrc.yml",
+        indoc! {"
+        enableTelemetry false
+          nodeLinker: [
+    "},
+    );
 
     let refused = check(&fixture, &["--allow-stale-lock"])?;
 
@@ -1379,7 +1401,10 @@ fn age_gate_fixture(dir: &str, dependencies: &str, config: &str) -> Fixture {
         )
         .write(
             &file(".yarnrc.yml"),
-            "# Kept by every sync\nenableTelemetry: false\n",
+            indoc! {"
+                # Kept by every sync
+                enableTelemetry: false
+            "},
         )
         .write("cooldown.toml", config);
     fixture
@@ -1435,7 +1460,7 @@ fn quarantined(fixture: &Fixture, dir: &str, args: &[&str]) -> eyre::Result<bool
         return Ok(false);
     }
     let text = format!("{}{}", output.stdout_str(), output.stderr_str());
-    eyre::ensure!(
+    assert!(
         text.contains("quarantined"),
         "yarn {args:?} failed for another reason than the age gate: {text}"
     );
@@ -1448,7 +1473,7 @@ fn sync_statuses(fixture: &Fixture, extra: &[&str]) -> eyre::Result<Vec<String>>
     let mut args = vec!["sync", "--tool", "yarn"];
     args.extend_from_slice(extra);
     let run = cooldown(fixture, &args)?;
-    eyre::ensure!(run.code == Some(0), "sync failed: {:#}", run.envelope);
+    assert_eq!(run.code, Some(0), "sync failed: {:#}", run.envelope);
     Ok(run
         .envelope
         .get("items")
@@ -1484,7 +1509,10 @@ fn berry_sync_writes_the_age_gate_yarn_enforces() -> eyre::Result<()> {
     assert_eq!(sync_statuses(&fixture, &[])?, ["written"]);
     let rc = String::from_utf8(fixture.read_bytes(".yarnrc.yml"))?;
     assert!(
-        rc.starts_with("# Kept by every sync\nenableTelemetry: false\n"),
+        rc.starts_with(indoc! {"
+            # Kept by every sync
+            enableTelemetry: false
+        "}),
         "{rc}"
     );
     assert_eq!(
@@ -1577,7 +1605,13 @@ fn berry_sync_approves_the_young_locked_versions_cooldown_admits() -> eyre::Resu
 #[test]
 fn berry_sync_masks_inherited_approvals() -> eyre::Result<()> {
     let fixture = age_gate_fixture("app", r#"{ "is-odd": "3.0.1" }"#, "min-age = \"36500d\"\n");
-    fixture.write(".yarnrc.yml", "npmPreapprovedPackages:\n  - \"has-flag\"\n");
+    fixture.write(
+        ".yarnrc.yml",
+        indoc! {r#"
+        npmPreapprovedPackages:
+          - "has-flag"
+    "#},
+    );
     if !runs_pinned_yarn(&fixture) {
         return Ok(());
     }
@@ -1625,7 +1659,7 @@ fn berry_sync_gates_the_scopes_the_project_configures() -> eyre::Result<()> {
         scopes
             .get("sindresorhus")
             .cloned()
-            .ok_or_else(|| eyre::eyre!("Yarn reads no `sindresorhus` scope: {scopes}"))
+            .ok_or_else(|| eyre::eyre!("no `sindresorhus` scope in what Yarn reads: {scopes}"))
     };
     assert_eq!(
         scope(&fixture)?.get("npmMinimalAgeGate"),
@@ -1668,7 +1702,11 @@ fn berry_sync_leaves_an_empty_scope_entry_masking_its_inherited_one() -> eyre::R
         )
         .write(
             "app/.yarnrc.yml",
-            "enableTelemetry: false\nnpmScopes:\n  sindresorhus:\n",
+            indoc! {"
+                enableTelemetry: false
+                npmScopes:
+                  sindresorhus:
+            "},
         );
     if !runs_pinned_yarn(&fixture) {
         return Ok(());
@@ -1679,7 +1717,7 @@ fn berry_sync_leaves_an_empty_scope_entry_masking_its_inherited_one() -> eyre::R
         scopes
             .get("sindresorhus")
             .cloned()
-            .ok_or_else(|| eyre::eyre!("Yarn reads no `sindresorhus` scope: {scopes}"))
+            .ok_or_else(|| eyre::eyre!("no `sindresorhus` scope in what Yarn reads: {scopes}"))
     };
     let masked = scope(&fixture)?;
     assert_eq!(
@@ -1718,7 +1756,10 @@ fn landing_fixture(manifests: &[(&str, &str)], rc: &str) -> Fixture {
         let contents = if *path == "package.json" {
             body.replacen(
                 '{',
-                &format!("{{\n  \"private\": true,\n  \"packageManager\": \"yarn@{YARN}\","),
+                &formatdoc! {r#"
+                    {{
+                      "private": true,
+                      "packageManager": "yarn@{YARN}","#},
                 1,
             )
         } else {
@@ -2001,7 +2042,10 @@ fn berry_excluded_members_keep_their_bindings() -> eyre::Result<()> {
     );
     fixture.write(
         "cooldown.toml",
-        "[global]\nexclude-folders = [\"packages/legacy\"]\n",
+        indoc! {r#"
+            [global]
+            exclude-folders = ["packages/legacy"]
+        "#},
     );
     if !runs_pinned_yarn(&fixture) {
         return Ok(());
@@ -2042,7 +2086,10 @@ fn berry_excluded_members_keep_their_bindings() -> eyre::Result<()> {
     );
     fixture.write(
         "cooldown.toml",
-        "[global]\nexclude-folders = [\"packages/legacy\"]\n",
+        indoc! {r#"
+            [global]
+            exclude-folders = ["packages/legacy"]
+        "#},
     );
     seed_lock_at(&fixture, &[])?;
     let lock = fixture.read_bytes("yarn.lock");
@@ -2199,8 +2246,8 @@ fn berry_landing_leaves_aliases_and_local_sources() -> eyre::Result<()> {
         (!lines.is_empty()).then(|| lines.join("\n"))
     };
     let lock = String::from_utf8(fixture.read_bytes("yarn.lock"))?;
-    let local = entry(&lock, "\"local@file:");
-    let linked = entry(&lock, "\"linked@link:");
+    let local = entry(&lock, r#""local@file:"#);
+    let linked = entry(&lock, r#""linked@link:"#);
     assert!(local.is_some() && linked.is_some(), "{lock}");
     let before = snapshot(fixture.root())?;
 
@@ -2236,8 +2283,8 @@ fn berry_landing_leaves_aliases_and_local_sources() -> eyre::Result<()> {
         output.stdout_str()
     );
     let landed_lock = String::from_utf8(fixture.read_bytes("yarn.lock"))?;
-    assert_eq!(entry(&landed_lock, "\"local@file:"), local);
-    assert_eq!(entry(&landed_lock, "\"linked@link:"), linked);
+    assert_eq!(entry(&landed_lock, r#""local@file:"#), local);
+    assert_eq!(entry(&landed_lock, r#""linked@link:"#), linked);
     assert_current(&fixture)?;
     Ok(())
 }
@@ -2253,7 +2300,10 @@ fn berry_landing_leaves_the_linked_install_until_the_build() -> eyre::Result<()>
                 "package.json",
                 r#"{ "name": "berry-linked", "dependencies": { "chalk": "^4.0.0" } }"#,
             )],
-            &format!("enableTelemetry: false\nnodeLinker: {linker}\n"),
+            &formatdoc! {"
+                enableTelemetry: false
+                nodeLinker: {linker}
+            "},
         );
         if !runs_pinned_yarn(&fixture) {
             return Ok(());

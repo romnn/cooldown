@@ -526,7 +526,7 @@ fn subtable<'a>(table: &'a mut dyn TableLike, key: &str) -> Option<&'a mut dyn T
 #[cfg(test)]
 mod tests {
     use super::*;
-    use indoc::indoc;
+    use indoc::{formatdoc, indoc};
 
     fn manifest(file: &'static str, text: &str) -> Manifest {
         match Manifest::parse(file, text.to_owned()) {
@@ -689,8 +689,12 @@ mod tests {
         );
 
         for link in [
-            "[pypi-options]\nfind-links = [{ path = \"/opt/wheels\" }]",
-            "[[pypi-options.find-links]]\nurl = \"file:///opt/wheels\"",
+            indoc! {r#"
+                [pypi-options]
+                find-links = [{ path = "/opt/wheels" }]"#},
+            indoc! {r#"
+                [[pypi-options.find-links]]
+                url = "file:///opt/wheels""#},
         ] {
             assert!(manifest("pixi.toml", link).find_links().is_err(), "{link}");
         }
@@ -702,16 +706,22 @@ mod tests {
     #[test]
     fn the_workspace_cutoffs_are_native_windows() {
         let windows = |setting: &str| -> Vec<String> {
-            manifest("pixi.toml", &format!("[workspace]\n{setting}\n"))
-                .native_policy()
-                .map(|layer| {
-                    layer
-                        .rules
-                        .iter()
-                        .map(|rule| format!("{:?} {:?}", rule.selector, rule.window))
-                        .collect()
-                })
-                .unwrap_or_default()
+            manifest(
+                "pixi.toml",
+                &formatdoc! {"
+                [workspace]
+                {setting}
+            "},
+            )
+            .native_policy()
+            .map(|layer| {
+                layer
+                    .rules
+                    .iter()
+                    .map(|rule| format!("{:?} {:?}", rule.selector, rule.window))
+                    .collect()
+            })
+            .unwrap_or_default()
         };
 
         assert_eq!(
@@ -722,7 +732,7 @@ mod tests {
             [
                 "Default AbsoluteDate(2024-01-02T00:00:00Z)".to_owned(),
                 format!(
-                    "Registry(\"pypi\") RelativeDuration({:?})",
+                    r#"Registry("pypi") RelativeDuration({:?})"#,
                     jiff::SignedDuration::new(2_630_017, 500_000_000)
                 ),
             ]

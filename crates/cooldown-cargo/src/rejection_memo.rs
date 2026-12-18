@@ -1,6 +1,7 @@
+use parking_lot::Mutex;
 use std::collections::btree_map::Entry;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
 use camino::{Utf8Component, Utf8Path, Utf8PathBuf};
 use cooldown_core::{Change, CoreError, MemberRef, Project};
@@ -364,22 +365,14 @@ struct InputCache {
 impl InputCache {
     fn document(&self, bytes: &[u8]) -> Option<Arc<toml::Value>> {
         let digest: [u8; 32] = Sha256::digest(bytes).into();
-        if let Some(document) = self
-            .documents
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .get(&digest)
-        {
+        if let Some(document) = self.documents.lock().get(&digest) {
             return document.clone();
         }
         let document = std::str::from_utf8(bytes)
             .ok()
             .and_then(|text| toml::from_str(text).ok())
             .map(Arc::new);
-        self.documents
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .insert(digest, document.clone());
+        self.documents.lock().insert(digest, document.clone());
         document
     }
 }
@@ -437,12 +430,7 @@ impl RejectionMemo {
 
     /// The root keys name `project` by: the original of a staged copy, else its own.
     fn original_root(&self, project: &Project) -> Result<Utf8PathBuf, CoreError> {
-        let original_root = match self
-            .origins
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .get(&project.root)
-        {
+        let original_root = match self.origins.lock().get(&project.root) {
             Some(Some(original)) => original.clone(),
             Some(None) => {
                 return Err(CoreError::Filesystem(
@@ -459,16 +447,10 @@ impl RejectionMemo {
         staged: &Utf8Path,
         original: &Utf8Path,
     ) -> Result<(), CoreError> {
-        self.origins
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .insert(staged.to_path_buf(), None);
+        self.origins.lock().insert(staged.to_path_buf(), None);
         let canonical_staged = canonical_directory(staged)?;
         let canonical_original = canonical_directory(original)?;
-        let mut origins = self
-            .origins
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut origins = self.origins.lock();
         origins.insert(staged.to_path_buf(), Some(canonical_original.clone()));
         origins.insert(canonical_staged, Some(canonical_original));
         Ok(())
@@ -544,12 +526,7 @@ impl RejectionMemo {
         if !key.cacheable {
             return None;
         }
-        let result = self
-            .entries
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .get(key)
-            .cloned();
+        let result = self.entries.lock().get(key).cloned();
         tracing::trace!(project = %key.original_root, changes = ?key.changes, inputs = ?key.inputs, cache_hit = result.is_some(), "cargo rejection memo lookup");
         result
     }
@@ -558,10 +535,7 @@ impl RejectionMemo {
         if !key.cacheable {
             return;
         }
-        self.entries
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .insert(key, rejection);
+        self.entries.lock().insert(key, rejection);
     }
 }
 
@@ -1146,7 +1120,7 @@ mod tests {
     use super::*;
     use color_eyre::eyre;
     use cooldown_core::{GeneratedMembers, PackageId, UpdateKind, Version};
-    use indoc::indoc;
+    use indoc::{formatdoc, indoc};
 
     fn fixture() -> eyre::Result<(tempfile::TempDir, Project)> {
         let directory = tempfile::tempdir()?;
@@ -1163,7 +1137,11 @@ mod tests {
         for member in ["app", "other"] {
             std::fs::write(
                 root.join("members").join(member).join("Cargo.toml"),
-                format!("[package]\nname = {member:?}\nversion = \"1.0.0\"\n"),
+                formatdoc! {r#"
+                    [package]
+                    name = {member:?}
+                    version = "1.0.0"
+                "#},
             )?;
         }
         let project = Project {
@@ -1220,9 +1198,16 @@ mod tests {
                     .ok_or_else(|| eyre::eyre!("input has no parent"))?,
             )?;
             let content = if relative.ends_with("Cargo.toml") {
-                "[package]\nname = \"changed\"\nversion = \"1.0.0\"\n"
+                indoc! {r#"
+                    [package]
+                    name = "changed"
+                    version = "1.0.0"
+                "#}
             } else if relative.contains(".cargo") {
-                "[net]\noffline = true\n"
+                indoc! {"
+                    [net]
+                    offline = true
+                "}
             } else {
                 "changed"
             };
@@ -1293,7 +1278,11 @@ mod tests {
         std::fs::create_dir(first.root.join("members/new"))?;
         std::fs::write(
             first.root.join("members/new/Cargo.toml"),
-            "[package]\nname = \"new\"\nversion = \"1.0.0\"\n",
+            indoc! {r#"
+                [package]
+                name = "new"
+                version = "1.0.0"
+            "#},
         )?;
         assert_ne!(key(&first, &change)?, key(&second, &change)?);
         Ok(())
@@ -1328,19 +1317,31 @@ mod tests {
         let external_path = toml::Value::String(external.to_string()).to_string();
         std::fs::write(
             external.join("Cargo.toml"),
-            "[package]\nname = \"external\"\nversion = \"1.0.0\"\n",
+            indoc! {r#"
+                [package]
+                name = "external"
+                version = "1.0.0"
+            "#},
         )?;
         std::fs::write(
             project.root.join("members/app/Cargo.toml"),
-            format!(
-                "[package]\nname = \"app\"\nversion = \"1.0.0\"\n[dependencies.external]\npath = {external_path}\n"
-            ),
+            formatdoc! {r#"
+                [package]
+                name = "app"
+                version = "1.0.0"
+                [dependencies.external]
+                path = {external_path}
+            "#},
         )?;
         let change = change();
         let before = key(&project, &change)?;
         std::fs::write(
             external.join("Cargo.toml"),
-            "[package]\nname = \"external\"\nversion = \"2.0.0\"\n",
+            indoc! {r#"
+                [package]
+                name = "external"
+                version = "2.0.0"
+            "#},
         )?;
         assert_ne!(before, key(&project, &change)?);
         Ok(())
@@ -1351,13 +1352,19 @@ mod tests {
         let (_directory, project) = fixture()?;
         std::fs::write(
             &project.manifest,
-            "[workspace]\nmembers = [\"members/../members/*\"]\n",
+            indoc! {r#"
+                [workspace]
+                members = ["members/../members/*"]
+            "#},
         )?;
         let change = change();
         let before = key(&project, &change)?;
         std::fs::write(
             project.root.join("members/other/Cargo.toml"),
-            "[package]\nname = \"changed\"\n",
+            indoc! {r#"
+                [package]
+                name = "changed"
+            "#},
         )?;
         assert_ne!(before, key(&project, &change)?);
         Ok(())
@@ -1372,24 +1379,36 @@ mod tests {
         std::fs::create_dir_all(external.join("members/first"))?;
         std::fs::write(
             external.join("members/first/Cargo.toml"),
-            "[package]\nname = \"first\"\n",
+            indoc! {r#"
+                [package]
+                name = "first"
+            "#},
         )?;
         std::fs::write(
             &project.manifest,
-            format!("[workspace]\nmembers = [{pattern}]\n"),
+            formatdoc! {"
+                [workspace]
+                members = [{pattern}]
+            "},
         )?;
         let change = change();
         let before = key(&project, &change)?;
         std::fs::create_dir_all(external.join("members/new/.cargo"))?;
         std::fs::write(
             external.join("members/new/Cargo.toml"),
-            "[package]\nname = \"new\"\n",
+            indoc! {r#"
+                [package]
+                name = "new"
+            "#},
         )?;
         assert_ne!(before, key(&project, &change)?);
         let before_config = key(&project, &change)?;
         std::fs::write(
             external.join("members/new/.cargo/config.toml"),
-            "[net]\noffline = true\n",
+            indoc! {"
+                [net]
+                offline = true
+            "},
         )?;
         assert_ne!(before_config, key(&project, &change)?);
         Ok(())
@@ -1418,11 +1437,23 @@ mod tests {
         let (_directory, project) = fixture()?;
         let shared = project.root.join("shared-config");
         std::fs::create_dir(&shared)?;
-        std::fs::write(shared.join("config.toml"), "[net]\noffline = true\n")?;
+        std::fs::write(
+            shared.join("config.toml"),
+            indoc! {"
+            [net]
+            offline = true
+        "},
+        )?;
         std::os::unix::fs::symlink(&shared, project.root.join("members/app/.cargo"))?;
         let change = change();
         let before = key(&project, &change)?;
-        std::fs::write(shared.join("config.toml"), "[net]\noffline = false\n")?;
+        std::fs::write(
+            shared.join("config.toml"),
+            indoc! {"
+            [net]
+            offline = false
+        "},
+        )?;
         assert_ne!(before, key(&project, &change)?);
         Ok(())
     }
@@ -1437,7 +1468,11 @@ mod tests {
         std::fs::create_dir_all(external.join("dep"))?;
         std::fs::write(
             external.join("dep/Cargo.toml"),
-            "[package]\nname = \"dep\"\nversion = \"1.0.0\"\n",
+            indoc! {r#"
+                [package]
+                name = "dep"
+                version = "1.0.0"
+            "#},
         )?;
         std::os::unix::fs::symlink(
             external.join("linked"),
@@ -1464,7 +1499,11 @@ mod tests {
         )?;
         std::fs::write(
             external.join("dep/Cargo.toml"),
-            "[package]\nname = \"dep\"\nversion = \"2.0.0\"\n",
+            indoc! {r#"
+                [package]
+                name = "dep"
+                version = "2.0.0"
+            "#},
         )?;
         assert_ne!(
             before,
@@ -1534,14 +1573,22 @@ mod tests {
         for relative in ["project/deps/Cargo.toml", "deps/Cargo.toml"] {
             std::fs::write(
                 outer.join(relative),
-                "[package]\nname = \"dep\"\nversion = \"1.0.0\"\n",
+                indoc! {r#"
+                    [package]
+                    name = "dep"
+                    version = "1.0.0"
+                "#},
             )?;
         }
         let change = change();
         let before = key(&project, &change)?;
         std::fs::write(
             outer.join("deps/Cargo.toml"),
-            "[package]\nname = \"dep\"\nversion = \"2.0.0\"\n",
+            indoc! {r#"
+                [package]
+                name = "dep"
+                version = "2.0.0"
+            "#},
         )?;
         assert_ne!(before, key(&project, &change)?);
         Ok(())
@@ -1553,7 +1600,11 @@ mod tests {
         std::fs::create_dir(project.root.join("parked"))?;
         std::fs::write(
             project.root.join("parked/Cargo.toml"),
-            "[package]\nname = \"app\"\nversion = \"1.0.0\"\n",
+            indoc! {r#"
+                [package]
+                name = "app"
+                version = "1.0.0"
+            "#},
         )?;
         project.generated_members = GeneratedMembers::declared(vec!["other".into(), "app".into()]);
         assert_eq!(
@@ -1578,7 +1629,11 @@ mod tests {
         project.generated_members = GeneratedMembers::declared(vec!["other".into()]);
         std::fs::write(
             &project.manifest,
-            "[workspace]\nmembers = [\"members/app\"]\nexclude = [\"members/other\"]\n",
+            indoc! {r#"
+                [workspace]
+                members = ["members/app"]
+                exclude = ["members/other"]
+            "#},
         )?;
         assert!(matches!(
             RejectionMemo::default().followers(&project),
@@ -1586,11 +1641,18 @@ mod tests {
         ));
         std::fs::write(
             &project.manifest,
-            "[workspace]\nmembers = [\"members/*\"]\n",
+            indoc! {r#"
+                [workspace]
+                members = ["members/*"]
+            "#},
         )?;
         std::fs::write(
             project.root.join("members/app/Cargo.toml"),
-            "[package]\nname = \"other\"\nversion = \"1.0.0\"\n",
+            indoc! {r#"
+                [package]
+                name = "other"
+                version = "1.0.0"
+            "#},
         )?;
         assert!(matches!(
             RejectionMemo::default().followers(&project),
@@ -1605,7 +1667,10 @@ mod tests {
         project.generated_members = GeneratedMembers::declared(vec!["other".into()]);
         std::fs::write(
             &project.manifest,
-            "[workspace]\nmembers = [\"members/app\"]\n",
+            indoc! {r#"
+                [workspace]
+                members = ["members/app"]
+            "#},
         )?;
         std::fs::write(
             project.root.join("members/app/Cargo.toml"),
@@ -1632,7 +1697,11 @@ mod tests {
         std::fs::create_dir_all(&root)?;
         std::fs::write(
             root.join("Cargo.toml"),
-            "[package]\nname = \"app\"\nversion = \"1.0.0\"\n",
+            indoc! {r#"
+                [package]
+                name = "app"
+                version = "1.0.0"
+            "#},
         )?;
         Ok(Project {
             manifest: root.join("Cargo.toml"),
@@ -1654,7 +1723,10 @@ mod tests {
             std::fs::create_dir(base.join(ancestor).join(".cargo"))?;
             std::fs::write(
                 base.join(ancestor).join(".cargo/config.toml"),
-                "[net]\noffline = true\n",
+                indoc! {"
+                    [net]
+                    offline = true
+                "},
             )?;
         }
         let change = change();
@@ -1662,7 +1734,10 @@ mod tests {
         let before = key(&first, &change)?;
         std::fs::write(
             base.join("first/.cargo/config.toml"),
-            "[net]\noffline = false\n",
+            indoc! {"
+                [net]
+                offline = false
+            "},
         )?;
         assert_ne!(before, key(&first, &change)?);
         Ok(())
@@ -1684,7 +1759,11 @@ mod tests {
             std::fs::create_dir_all(&dependency)?;
             std::fs::write(
                 dependency.join("Cargo.toml"),
-                "[package]\nname = \"dep\"\nversion = \"1.0.0\"\n",
+                indoc! {r#"
+                    [package]
+                    name = "dep"
+                    version = "1.0.0"
+                "#},
             )?;
             std::fs::write(
                 &project.manifest,
@@ -1755,7 +1834,11 @@ mod tests {
         assert_eq!(first_key, second_key);
         std::fs::write(
             &patched.manifest,
-            "[package]\nname = \"app\"\nversion = \"2.0.0\"\n",
+            indoc! {r#"
+                [package]
+                name = "app"
+                version = "2.0.0"
+            "#},
         )?;
         assert_ne!(
             first_key,
@@ -1780,7 +1863,10 @@ mod tests {
             let index = toml::Value::String(format!("{prefix}{registry}")).to_string();
             std::fs::write(
                 project.root.join(".cargo/config.toml"),
-                format!("[registries.local]\nindex = {index}\n"),
+                formatdoc! {"
+                    [registries.local]
+                    index = {index}
+                "},
             )?;
             let memo = RejectionMemo::default();
             let key = memo.key(
@@ -1938,7 +2024,10 @@ mod tests {
         let (_directory, project) = fixture()?;
         std::fs::write(
             &project.manifest,
-            "[workspace]\nmembers = [\"members/**\"]\n",
+            indoc! {r#"
+                [workspace]
+                members = ["members/**"]
+            "#},
         )?;
         let memo = RejectionMemo::default();
         let key = memo.key(
@@ -1964,7 +2053,13 @@ mod tests {
                     "Signature: 8a477f597d28d172789f06886806bc55a",
                 )?;
             }
-            std::fs::write(nested.join("config.toml"), "[net]\noffline = true\n")?;
+            std::fs::write(
+                nested.join("config.toml"),
+                indoc! {"
+                [net]
+                offline = true
+            "},
+            )?;
         }
         let change = change();
         let before = key(&project, &change)?;
@@ -1974,7 +2069,10 @@ mod tests {
                     .root
                     .join(directory)
                     .join("nested/.cargo/config.toml"),
-                "[net]\noffline = false\n",
+                indoc! {"
+                    [net]
+                    offline = false
+                "},
             )?;
         }
         assert_eq!(before, key(&project, &change)?);
@@ -1990,14 +2088,20 @@ mod tests {
         std::fs::create_dir(external.join(".cargo"))?;
         std::fs::write(
             external.join(".cargo/config.toml"),
-            "[net]\noffline = true\n",
+            indoc! {"
+                [net]
+                offline = true
+            "},
         )?;
         std::os::unix::fs::symlink(&external, project.root.join("assets"))?;
         let change = change();
         let before = key(&project, &change)?;
         std::fs::write(
             external.join(".cargo/config.toml"),
-            "[net]\noffline = false\n",
+            indoc! {"
+                [net]
+                offline = false
+            "},
         )?;
         assert_eq!(before, key(&project, &change)?);
         Ok(())

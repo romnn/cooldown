@@ -236,8 +236,16 @@ mod tests {
     fn a_churned_wide_range_binding_is_restored() {
         let after = view(CHURNED_LOCK);
         let before_text = CHURNED_LOCK.replace(
-            "checksum = \"aa\"\ndependencies = [\n \"itoa\",\n \"uuid 0.8.2\",",
-            "checksum = \"aa\"\ndependencies = [\n \"itoa\",\n \"uuid 1.24.0\",",
+            indoc! {r#"
+                checksum = "aa"
+                dependencies = [
+                 "itoa",
+                 "uuid 0.8.2","#},
+            indoc! {r#"
+                checksum = "aa"
+                dependencies = [
+                 "itoa",
+                 "uuid 1.24.0","#},
         );
         assert_ne!(before_text, CHURNED_LOCK);
         let before = view(&before_text);
@@ -275,15 +283,31 @@ mod tests {
         // Before: diesel bound to the 1.x line at 1.20.0 (and the 1.x package is 1.20.0).
         let before_text = CHURNED_LOCK
             .replace(
-                "checksum = \"aa\"\ndependencies = [\n \"itoa\",\n \"uuid 0.8.2\",",
-                "checksum = \"aa\"\ndependencies = [\n \"itoa\",\n \"uuid 1.24.0\",",
+                indoc! {r#"
+                    checksum = "aa"
+                    dependencies = [
+                     "itoa",
+                     "uuid 0.8.2","#},
+                indoc! {r#"
+                    checksum = "aa"
+                    dependencies = [
+                     "itoa",
+                     "uuid 1.24.0","#},
             )
             .replace("1.24.0", "1.20.0");
         let before = view(&before_text);
         // After: the planned move replaced 1.20.0 with 1.24.0 and diesel's edge followed.
         let after_text = CHURNED_LOCK.replace(
-            "checksum = \"aa\"\ndependencies = [\n \"itoa\",\n \"uuid 0.8.2\",",
-            "checksum = \"aa\"\ndependencies = [\n \"itoa\",\n \"uuid 1.24.0\",",
+            indoc! {r#"
+                checksum = "aa"
+                dependencies = [
+                 "itoa",
+                 "uuid 0.8.2","#},
+            indoc! {r#"
+                checksum = "aa"
+                dependencies = [
+                 "itoa",
+                 "uuid 1.24.0","#},
         );
         let after = view(&after_text);
         let graph = graph_with(&[("diesel", "2.3.11", "uuid", ">=0.7.0, <2.0.0")]);
@@ -304,8 +328,16 @@ mod tests {
         // Before: diesel bound to the 1.x line at 1.25.0 (the 1.x node then in the lock).
         let before_text = CHURNED_LOCK
             .replace(
-                "checksum = \"aa\"\ndependencies = [\n \"itoa\",\n \"uuid 0.8.2\",",
-                "checksum = \"aa\"\ndependencies = [\n \"itoa\",\n \"uuid 1.24.0\",",
+                indoc! {r#"
+                    checksum = "aa"
+                    dependencies = [
+                     "itoa",
+                     "uuid 0.8.2","#},
+                indoc! {r#"
+                    checksum = "aa"
+                    dependencies = [
+                     "itoa",
+                     "uuid 1.24.0","#},
             )
             .replace("1.24.0", "1.25.0");
         let before = view(&before_text);
@@ -333,8 +365,16 @@ mod tests {
     fn a_vanished_line_without_a_successor_is_left_alone() {
         let before_text = CHURNED_LOCK
             .replace(
-                "checksum = \"aa\"\ndependencies = [\n \"itoa\",\n \"uuid 0.8.2\",",
-                "checksum = \"aa\"\ndependencies = [\n \"itoa\",\n \"uuid 1.24.0\",",
+                indoc! {r#"
+                    checksum = "aa"
+                    dependencies = [
+                     "itoa",
+                     "uuid 0.8.2","#},
+                indoc! {r#"
+                    checksum = "aa"
+                    dependencies = [
+                     "itoa",
+                     "uuid 1.24.0","#},
             )
             .replace("1.24.0", "1.25.0");
         let before = view(&before_text);
@@ -549,8 +589,16 @@ mod tests {
     fn a_successor_outside_the_requirement_is_not_forced() {
         let before_text = CHURNED_LOCK
             .replace(
-                "checksum = \"aa\"\ndependencies = [\n \"itoa\",\n \"uuid 0.8.2\",",
-                "checksum = \"aa\"\ndependencies = [\n \"itoa\",\n \"uuid 1.24.0\",",
+                indoc! {r#"
+                    checksum = "aa"
+                    dependencies = [
+                     "itoa",
+                     "uuid 0.8.2","#},
+                indoc! {r#"
+                    checksum = "aa"
+                    dependencies = [
+                     "itoa",
+                     "uuid 1.24.0","#},
             )
             .replace("1.24.0", "1.25.0");
         let before = view(&before_text);
@@ -568,8 +616,16 @@ mod tests {
     #[test]
     fn a_widened_requirement_blocks_restoration() {
         let before_text = CHURNED_LOCK.replace(
-            "checksum = \"aa\"\ndependencies = [\n \"itoa\",\n \"uuid 0.8.2\",",
-            "checksum = \"aa\"\ndependencies = [\n \"itoa\",\n \"uuid 1.24.0\",",
+            indoc! {r#"
+                checksum = "aa"
+                dependencies = [
+                 "itoa",
+                 "uuid 0.8.2","#},
+            indoc! {r#"
+                checksum = "aa"
+                dependencies = [
+                 "itoa",
+                 "uuid 1.24.0","#},
         );
         // Before: diesel bound 0.8.2; after: bound 1.24.0; requirement now demands ^1.
         let before = view(CHURNED_LOCK);
@@ -587,8 +643,16 @@ mod tests {
     fn an_unknown_requirement_blocks_restoration() {
         let after = view(CHURNED_LOCK);
         let before_text = CHURNED_LOCK.replace(
-            "checksum = \"aa\"\ndependencies = [\n \"itoa\",\n \"uuid 0.8.2\",",
-            "checksum = \"aa\"\ndependencies = [\n \"itoa\",\n \"uuid 1.24.0\",",
+            indoc! {r#"
+                checksum = "aa"
+                dependencies = [
+                 "itoa",
+                 "uuid 0.8.2","#},
+            indoc! {r#"
+                checksum = "aa"
+                dependencies = [
+                 "itoa",
+                 "uuid 1.24.0","#},
         );
         let before = view(&before_text);
         let graph = graph_with(&[]);
@@ -621,7 +685,7 @@ mod tests {
             version = "1.0.0"
             source = "registry+https://github.com/rust-lang/crates.io-index"
         "#};
-        let after_text = before_text.replace("\"foo 1.0.0\",", "\"foo 0.9.0\",");
+        let after_text = before_text.replace(r#""foo 1.0.0","#, r#""foo 0.9.0","#);
         let graph = graph_with(&[("app", "0.1.0", "foo", ">=0.9, <2")]);
 
         assert!(
@@ -658,7 +722,7 @@ mod tests {
              "dep 1.0.0",
             ]
         "#};
-        let after = before.replace("\"dep 1.0.0\",", "\"dep 1.1.0\",");
+        let after = before.replace(r#""dep 1.0.0","#, r#""dep 1.1.0","#);
         let graph = crate::cargocmd::Cargo::build_graph_from_json(indoc! {r#"
             {
                 "packages": [

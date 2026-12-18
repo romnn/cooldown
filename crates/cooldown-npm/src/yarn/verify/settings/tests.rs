@@ -69,7 +69,10 @@ fn settings_the_copy_reproduces_pass() {
         true,
     );
     let in_place = rc_file(
-        "enableHardenedMode: false\nenableNetwork: \"false\"\n",
+        indoc! {r#"
+            enableHardenedMode: false
+            enableNetwork: "false"
+        "#},
         false,
     );
     let quiet = environment(&[
@@ -85,7 +88,10 @@ fn settings_the_copy_reproduces_pass() {
 /// copy leaves out.
 #[test]
 fn a_configured_plugin_declines() {
-    let reason = declined_rc("plugins:\n  - .yarn/plugins/x.cjs\n");
+    let reason = declined_rc(indoc! {"
+        plugins:
+          - .yarn/plugins/x.cjs
+    "});
     assert!(
         reason
             .as_deref()
@@ -167,7 +173,7 @@ fn network_settings_and_an_enabled_network_decline() {
             .is_some_and(|reason| reason.contains("sets `networkSettings`")),
         "{reason:?}"
     );
-    for network in ["true", "\"1\"", "\"${NETWORK}\"", ""] {
+    for network in ["true", r#""1""#, r#""${NETWORK}""#, ""] {
         let reason = declined_rc(&format!("enableNetwork: {network}\n"));
         assert!(
             reason
@@ -184,7 +190,7 @@ fn network_settings_and_an_enabled_network_decline() {
 /// misspelled, in an rc file or the environment.
 #[test]
 fn hardened_mode_that_is_not_provably_off_declines() {
-    for hardened in ["true", "1", "\"true\"", "\"${CI}\"", "", "\"no\""] {
+    for hardened in ["true", "1", r#""true""#, r#""${CI}""#, "", r#""no""#] {
         let reason = declined_rc(&format!("enableHardenedMode: {hardened}\n"));
         assert!(
             reason
@@ -193,7 +199,7 @@ fn hardened_mode_that_is_not_provably_off_declines() {
             "{hardened}: {reason:?}"
         );
     }
-    for hardened in ["false", "0", "\"false\"", "\"0\""] {
+    for hardened in ["false", "0", r#""false""#, r#""0""#] {
         assert_eq!(
             declined_rc(&format!("enableHardenedMode: {hardened}\n")),
             None,

@@ -71,13 +71,13 @@ const MANIFEST: &str = indoc! {r#"
 fn lock(pkg: &str, sibling: &str, blocker: &str) -> String {
     let mut lock = String::from("version = 4\n");
     for (name, version) in [("blocker", blocker), ("pkg", pkg), ("sibling", sibling)] {
-        lock.push_str(&formatdoc! {r#"
+        let _ = writedoc! {lock, r#"
 
             [[package]]
             name = "{name}"
             version = "{version}"
             source = "registry+https://github.com/rust-lang/crates.io-index"
-        "#});
+        "#};
     }
     lock
 }

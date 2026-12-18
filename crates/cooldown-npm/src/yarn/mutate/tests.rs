@@ -408,13 +408,13 @@ async fn a_landing_resolves_in_a_copy_and_writes_back_only_the_lock() -> eyre::R
 
     // The pinned install read the exact pin, the seeded one the authorized range and a lock that
     // binds it to the pinned release.
-    assert!(world.read("seen1.json")?.contains("\"chalk\": \"4.1.1\""));
+    assert!(world.read("seen1.json")?.contains(r#""chalk": "4.1.1""#));
     assert_eq!(world.read("seen1.lock")?, STARTING);
     assert_eq!(world.read("seen2.json")?, MANIFEST);
     assert!(
         world
             .read("seen2.lock")?
-            .contains("\"chalk@npm:4.1.1, chalk@npm:^4.0.0\":"),
+            .contains(r#""chalk@npm:4.1.1, chalk@npm:^4.0.0":"#),
         "{}",
         world.read("seen2.lock")?
     );
@@ -466,7 +466,7 @@ async fn a_downward_landing_seeds_the_older_release() -> eyre::Result<()> {
     assert!(
         world
             .read("seen2.lock")?
-            .contains("\"chalk@npm:4.1.0, chalk@npm:^4.0.0\":")
+            .contains(r#""chalk@npm:4.1.0, chalk@npm:^4.0.0":"#)
     );
     Ok(())
 }
@@ -584,6 +584,8 @@ async fn a_global_folder_inside_a_package_tree_moves_into_the_scratch() -> eyre:
 async fn a_new_release_under_a_weaker_scope_gate_fails_the_landing() -> eyre::Result<()> {
     let scoped = SETTLED.replace(
         "      checksum: 10c0/3866c8b96e\n",
+        // Every line keeps leading spaces the lock text needs, which indoc! would strip.
+        // ast-grep-ignore: rust-multiline-string-needs-indoc
         "      dependencies:\n        \"@corp/child\": \"npm:^1.0.0\"\n      checksum: 10c0/3866c8b96e\n",
     ) + indoc! {r#"
 
@@ -799,7 +801,10 @@ async fn a_settled_lock_yarn_does_not_prove_current_is_not_written() -> eyre::Re
 #[tokio::test]
 async fn a_lock_changed_during_the_landing_is_left_as_it_was_changed() -> eyre::Result<()> {
     let world = single_world()?;
-    let elsewhere = format!("{STARTING}\n# edited elsewhere\n");
+    let elsewhere = formatdoc! {"
+        {STARTING}
+        # edited elsewhere
+    "};
     let lock = world.project.root.join("yarn.lock");
     world.answer("elsewhere.lock", &elsewhere)?;
     world.answer(
@@ -835,7 +840,7 @@ async fn a_descriptor_an_excluded_member_shares_is_held() -> eyre::Result<()> {
     let legacy =
         r#"{ "name": "legacy", "version": "1.0.0", "dependencies": { "chalk": "^4.0.0" } }"#;
     let lock = STARTING.replace(
-        "\"chalk@npm:^4.0.0\":",
+        r#""chalk@npm:^4.0.0":"#,
         indoc! {r#"
             "legacy@workspace:packages/legacy":
               version: 0.0.0-use.local
@@ -885,7 +890,7 @@ async fn a_descriptor_an_excluded_member_shares_is_held() -> eyre::Result<()> {
 /// runs.
 #[tokio::test]
 async fn an_alias_declaration_is_held() -> eyre::Result<()> {
-    let manifest = MANIFEST.replace("\"^4.0.0\"", "\"npm:chalk@^4.0.0\"");
+    let manifest = MANIFEST.replace(r#""^4.0.0""#, r#""npm:chalk@^4.0.0""#);
     let lock = STARTING.replace("npm:^4.0.0", "npm:chalk@^4.0.0");
     let world = new_world(&[("package.json", &manifest)], &lock)?;
 
@@ -983,7 +988,10 @@ impl CandidateRunner for ReplacedDuringHold {
 #[tokio::test]
 async fn a_hold_never_restores_over_a_concurrent_edit() -> eyre::Result<()> {
     let world = single_world()?;
-    let replacement = format!("{STARTING}\n# edited elsewhere\n");
+    let replacement = formatdoc! {"
+        {STARTING}
+        # edited elsewhere
+    "};
     let mutation = PreparedMutation::prepare(&world.tool, &world.project, &chalk_plan()).await?;
     let runner = ReplacedDuringHold {
         lock: world.project.root.join("yarn.lock"),
@@ -1014,7 +1022,10 @@ async fn a_landing_never_publishes_over_a_lock_edited_after_it_was_authorized() 
     let world = single_world()?;
     let mutation = PreparedMutation::prepare(&world.tool, &world.project, &chalk_plan()).await?;
     let mut state = mutation.journal().state_for(mutation.journal())?;
-    let edited = format!("{STARTING}\n# edited elsewhere\n");
+    let edited = formatdoc! {"
+        {STARTING}
+        # edited elsewhere
+    "};
     write(&world.project.root.join("yarn.lock"), &edited)?;
     let landing = super::Landing {
         driver: &world.tool.driver,
@@ -1045,8 +1056,10 @@ async fn a_landing_never_publishes_over_a_lock_edited_after_it_was_authorized() 
 /// The root manifest as someone else edits it once a landing published its lock.
 fn edited_manifest() -> String {
     MANIFEST.replace(
-        "\"private\": true,",
-        "\"private\": true,\n  \"description\": \"edited elsewhere\",",
+        r#""private": true,"#,
+        indoc! {r#"
+            "private": true,
+              "description": "edited elsewhere","#},
     )
 }
 

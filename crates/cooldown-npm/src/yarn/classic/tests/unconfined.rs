@@ -5,14 +5,14 @@
 #[cfg(not(any(target_os = "linux", target_os = "macos")))]
 #[test]
 fn yarn_is_held_without_a_confinement_backend() {
-    assert!(super::confine::available().is_err());
+    assert!(super::super::confine::available().is_err());
 }
 
 /// On this kernel, which the tests require to offer Landlock ABI 3, Yarn's writes are confined.
 #[cfg(target_os = "linux")]
 #[test]
 fn yarn_is_confined_on_linux() {
-    assert_eq!(super::confine::available(), Ok(()));
+    assert_eq!(super::super::confine::available(), Ok(()));
 }
 
 #[cfg(unix)]
@@ -28,7 +28,7 @@ mod declined {
         ToolWrite as _, UpdateKind, Version,
     };
     use cooldown_registry::{HttpOptions, SharedHttp};
-    use indoc::indoc;
+    use indoc::{formatdoc, indoc};
 
     const MANIFEST: &str = indoc! {r#"
         { "name": "classic-declined", "version": "1.0.0", "dependencies": { "chalk": "^4.0.0" } }
@@ -74,7 +74,11 @@ mod declined {
         let script = top.join("fake-yarn.sh");
         std::fs::write(
             &script,
-            format!("#!/bin/sh\necho \"$*\" >> \"{log}\"\necho 1.22.22\n"),
+            formatdoc! {r#"
+                #!/bin/sh
+                echo "$*" >> "{log}"
+                echo 1.22.22
+            "#},
         )?;
         std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755))?;
         let cache = tempfile::tempdir()?;

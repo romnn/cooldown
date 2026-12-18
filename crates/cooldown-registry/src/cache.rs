@@ -8,9 +8,9 @@ use crate::http::shown_url;
 use cooldown_core::CoreError;
 use cooldown_core::fs::{atomic_write, fnv1a_64, hex_sha256};
 use jiff::Timestamp;
+use parking_lot::Mutex;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
 
 pub(crate) fn protect_from_prune(cache_dir: &Path) -> Option<std::fs::File> {
     let path = cache_dir.join("maintenance.lock");
@@ -352,10 +352,7 @@ impl PublishStore {
     /// the guarded map is a plain string-to-string table with no cross-entry invariant, so a
     /// partial write cannot leave it inconsistent.
     pub fn guard(&self, key: &str, observed: Timestamp) -> GuardedTime {
-        let mut map = self
-            .inner
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut map = self.inner.lock();
         match map.get(key).and_then(|s| s.parse::<Timestamp>().ok()) {
             Some(stored) if stored > observed => GuardedTime {
                 effective: stored,
@@ -384,10 +381,7 @@ impl PublishStore {
         if let Some(parent) = self.path.parent() {
             std::fs::create_dir_all(parent)?;
         }
-        let map = self
-            .inner
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let map = self.inner.lock();
         let bytes = serde_json::to_vec_pretty(&*map)
             .map_err(|e| CoreError::Serialization(format!("serialize publish store: {e}")))?;
         atomic_write(&self.path, &bytes)
@@ -473,6 +467,8 @@ mod tests {
         let client = protect_from_prune(cache);
         assert!(client.is_some());
         assert!(prune(cache, cutoff, false)?.busy);
+        // A live client keeps the cache busy; dropping it lets the prune below run.
+        // ast-grep-ignore: no-explicit-drop
         drop(client);
         assert_eq!(
             prune(cache, std::time::SystemTime::UNIX_EPOCH, false)?.files,
@@ -599,7 +595,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let e = CacheEntry {
             fetched_at: "2026-06-17T00:00:00Z".into(),
-            etag: Some("\"abc\"".into()),
+            etag: Some(r#""abc""#.into()),
             status: 200,
             body: "hello".into(),
             request_body: None,
@@ -608,6 +604,6 @@ mod tests {
         write_entry(dir.path(), "https://example.com/x", &e).unwrap();
         let got = read_entry(dir.path(), "https://example.com/x").unwrap();
         assert_eq!(got.body, "hello");
-        assert_eq!(got.etag.as_deref(), Some("\"abc\""));
+        assert_eq!(got.etag.as_deref(), Some(r#""abc""#));
     }
 }

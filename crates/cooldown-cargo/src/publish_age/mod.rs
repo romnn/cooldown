@@ -305,7 +305,7 @@ const SECONDS_PER_UNIT: [(&str, i64); 6] = [
 /// Cargo rejects any other spelling, such as `14d`, an ISO-8601 span or surrounding whitespace,
 /// so this does too.
 pub(crate) fn parse_age(raw: &str) -> Result<SignedDuration, String> {
-    const EXPECTED: &str = "expected \"N seconds/minutes/hours/days/weeks/months\"";
+    const EXPECTED: &str = r#"expected "N seconds/minutes/hours/days/weeks/months""#;
     if raw == "0" {
         return Ok(SignedDuration::ZERO);
     }

@@ -1419,7 +1419,7 @@ mod tests {
     use color_eyre::eyre;
     use cooldown_adapter_util::skipped_on_apply_error;
     use cooldown_core::{ArtifactId, Change, CoreError, FetchContext, RawArtifact, RawRelease};
-    use indoc::{formatdoc, indoc};
+    use indoc::{formatdoc, indoc, writedoc};
     use jiff::Timestamp;
 
     /// A uv project whose `uv` is a script that writes `uv.lock` from `locked.toml` and then runs
@@ -1444,6 +1444,13 @@ mod tests {
         name = "httpx"
         version = "0.27.0"
         source = { registry = "https://pypi.org/simple" }
+    "#};
+
+    /// A project manifest that declares nothing but the project.
+    const DEMO_PROJECT: &str = indoc! {r#"
+        [project]
+        name = "demo"
+        version = "0.1.0"
     "#};
 
     #[cfg(unix)]
@@ -1697,12 +1704,18 @@ mod tests {
 
     fn lock_with(packages: &[(&str, &str)]) -> UvLock {
         use std::fmt::Write as _;
-        let mut content = String::from("version = 1\nrevision = 3\n");
+        let mut content = String::from(indoc! {"
+            version = 1
+            revision = 3
+        "});
         for (name, version) in packages {
-            write!(
-                content,
-                "\n[[package]]\nname = \"{name}\"\nversion = \"{version}\"\nsource = {{ registry = \"https://pypi.org/simple\" }}\n"
-            )
+            writedoc! {content, r#"
+
+                [[package]]
+                name = "{name}"
+                version = "{version}"
+                source = {{ registry = "https://pypi.org/simple" }}
+            "#}
             .expect("writing to a String never fails");
         }
         UvLock::parse(&content).expect("lock parses")
@@ -1972,11 +1985,7 @@ mod tests {
         let dir = tempfile::tempdir().expect("tempdir");
         let root = Utf8PathBuf::from_path_buf(dir.path().to_path_buf()).expect("utf8 path");
         let manifest = root.join("pyproject.toml");
-        std::fs::write(
-            &manifest,
-            "[project]\nname = \"demo\"\nversion = \"0.1.0\"\n",
-        )
-        .expect("write manifest");
+        std::fs::write(&manifest, DEMO_PROJECT).expect("write manifest");
         let lock = indoc! {r#"
             version = 1
             revision = 3
@@ -2157,11 +2166,7 @@ mod tests {
         let dir = tempfile::tempdir().expect("tempdir");
         let root = Utf8PathBuf::from_path_buf(dir.path().to_path_buf()).expect("utf8 path");
         let manifest = root.join("pyproject.toml");
-        std::fs::write(
-            &manifest,
-            "[project]\nname = \"demo\"\nversion = \"0.1.0\"\n",
-        )
-        .expect("write manifest");
+        std::fs::write(&manifest, DEMO_PROJECT).expect("write manifest");
         let lock = indoc! {r#"
             version = 1
             revision = 3
@@ -2222,7 +2227,14 @@ mod tests {
         // the manifest.
         std::fs::write(
             &project.manifest,
-            "[project]\nname = \"demo\"\nversion = \"0.1.0\"\n\n[tool.uv]\nindex-url = \"https://pypi.corp.example/simple\"\n",
+            indoc! {r#"
+                [project]
+                name = "demo"
+                version = "0.1.0"
+
+                [tool.uv]
+                index-url = "https://pypi.corp.example/simple"
+            "#},
         )
         .expect("write manifest");
         let graph = tool
@@ -2233,11 +2245,7 @@ mod tests {
             graph.iter().all(|dep| dep.advisory_identity.is_none()),
             "a manifest index override withholds every identity"
         );
-        std::fs::write(
-            &project.manifest,
-            "[project]\nname = \"demo\"\nversion = \"0.1.0\"\n",
-        )
-        .expect("restore manifest");
+        std::fs::write(&project.manifest, DEMO_PROJECT).expect("restore manifest");
 
         // A project `uv.toml` routing resolution through another index vetoes the same way.
         std::fs::write(
@@ -2269,11 +2277,7 @@ mod tests {
         let root = outer.join("proj");
         std::fs::create_dir(&root).expect("mkdir");
         let manifest = root.join("pyproject.toml");
-        std::fs::write(
-            &manifest,
-            "[project]\nname = \"demo\"\nversion = \"0.1.0\"\n",
-        )
-        .expect("write manifest");
+        std::fs::write(&manifest, DEMO_PROJECT).expect("write manifest");
         std::fs::write(
             root.join("uv.lock"),
             indoc! {r#"
@@ -2324,17 +2328,16 @@ mod tests {
         let outer = Utf8PathBuf::from_path_buf(dir.path().to_path_buf()).expect("utf8 path");
         std::fs::write(
             outer.join("pyproject.toml"),
-            "[tool.uv]\nindex-url = \"https://pypi.corp.example/simple\"\n",
+            indoc! {r#"
+                [tool.uv]
+                index-url = "https://pypi.corp.example/simple"
+            "#},
         )
         .expect("write ancestor pyproject.toml");
         let root = outer.join("proj");
         std::fs::create_dir(&root).expect("mkdir");
         let manifest = root.join("pyproject.toml");
-        std::fs::write(
-            &manifest,
-            "[project]\nname = \"demo\"\nversion = \"0.1.0\"\n",
-        )
-        .expect("write manifest");
+        std::fs::write(&manifest, DEMO_PROJECT).expect("write manifest");
         std::fs::write(
             root.join("uv.lock"),
             indoc! {r#"
@@ -2381,10 +2384,7 @@ mod tests {
         let root = Utf8PathBuf::from_path_buf(dir.path().to_path_buf())
             .map_err(|path| eyre::eyre!("temporary path is not UTF-8: {}", path.display()))?;
         let manifest = root.join("pyproject.toml");
-        std::fs::write(
-            &manifest,
-            "[project]\nname = \"demo\"\nversion = \"0.1.0\"\n",
-        )?;
+        std::fs::write(&manifest, DEMO_PROJECT)?;
         let cache_dir = tempfile::tempdir()?;
         let eco = UvTool::from_http(cooldown_registry::SharedHttp::new(
             cache_dir.path(),
@@ -2451,7 +2451,7 @@ mod tests {
         // The flat top-level key is written into the repo-root uv.toml, not the [tool.uv] nested form.
         let written = std::fs::read_to_string(&uv_toml).expect("read uv.toml");
         assert!(
-            written.contains("exclude-newer = \"14 days\""),
+            written.contains(r#"exclude-newer = "14 days""#),
             "unexpected uv.toml contents: {written}"
         );
         assert!(!written.contains("[tool.uv]"));
@@ -2496,7 +2496,13 @@ mod tests {
             .map_err(|path| eyre::eyre!("temporary path is not UTF-8: {}", path.display()))?;
         let uv_toml = root.join("uv.toml");
         // A hand-written comment and an unrelated uv setting must survive every rewrite.
-        std::fs::write(&uv_toml, "# repo uv config\nnative-tls = true\n")?;
+        std::fs::write(
+            &uv_toml,
+            indoc! {"
+            # repo uv config
+            native-tls = true
+        "},
+        )?;
         let tool = uv_tool();
         let days = |count: i64| {
             cooldown_core::WindowSpec::MinAge(jiff::SignedDuration::from_hours(24 * count))
@@ -2548,7 +2554,11 @@ mod tests {
         std::assert_matches!(removed, SyncReport::Written { .. });
         assert_eq!(
             std::fs::read_to_string(&uv_toml)?,
-            "# repo uv config\nnative-tls = true\nexclude-newer = \"14 days\"\n"
+            indoc! {r#"
+                # repo uv config
+                native-tls = true
+                exclude-newer = "14 days"
+            "#}
         );
         Ok(())
     }

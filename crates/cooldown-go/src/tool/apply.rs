@@ -926,7 +926,10 @@ mod tests {
         );
         assert_eq!(
             std::fs::read_to_string(&work)?,
-            "go 1.24.0\n// edited elsewhere\n"
+            indoc::indoc! {"
+                go 1.24.0
+                // edited elsewhere
+            "}
         );
         assert_eq!(
             std::fs::read_to_string(root.join("go.mod"))?,

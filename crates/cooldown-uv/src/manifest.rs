@@ -194,6 +194,7 @@ fn bump_specifier(specifier: &str, target: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use indoc::indoc;
 
     #[test]
     fn bump_requirement_preserves_name_extras_and_marker() {
@@ -235,7 +236,20 @@ mod tests {
 
     #[test]
     fn rewrites_across_all_pep621_sections_preserving_layout() {
-        let manifest = "[project]\ndependencies = [\n  # keep me\n  \"httpx>=0.27\",\n  \"protobuf==6.0\",\n]\n\n[project.optional-dependencies]\ngrpc = [\"httpx>=0.27\"]\n\n[dependency-groups]\ndev = [\"ruff>=0.1\", \"httpx>=0.27\"]\n";
+        let manifest = indoc! {r#"
+            [project]
+            dependencies = [
+              # keep me
+              "httpx>=0.27",
+              "protobuf==6.0",
+            ]
+
+            [project.optional-dependencies]
+            grpc = ["httpx>=0.27"]
+
+            [dependency-groups]
+            dev = ["ruff>=0.1", "httpx>=0.27"]
+        "#};
 
         let after = widen_dependency_constraint(manifest, "httpx", "0.30.0")
             .expect("widen")
@@ -255,7 +269,14 @@ mod tests {
 
     #[test]
     fn rewrites_build_system_requires_floor() {
-        let manifest = "[project]\ndependencies = [\"httpx>=0.27\"]\n\n[build-system]\nrequires = [\"hatchling>=1.28.0\"]\nbuild-backend = \"hatchling.build\"\n";
+        let manifest = indoc! {r#"
+            [project]
+            dependencies = ["httpx>=0.27"]
+
+            [build-system]
+            requires = ["hatchling>=1.28.0"]
+            build-backend = "hatchling.build"
+        "#};
 
         let after = widen_build_requirement(manifest, "hatchling", "1.30.1")
             .expect("widen")
@@ -265,7 +286,7 @@ mod tests {
             "build-backend floor raised: {after}"
         );
         assert!(
-            after.contains("build-backend = \"hatchling.build\""),
+            after.contains(r#"build-backend = "hatchling.build""#),
             "the build-backend key is untouched: {after}"
         );
 
@@ -282,7 +303,14 @@ mod tests {
     fn dependency_and_build_requirement_widens_stay_in_their_own_section() {
         // A package declared as BOTH a runtime dependency and the build backend, each with its own
         // floor. Widening one surface must never touch the other — they are independent constraints.
-        let manifest_text = "[project]\ndependencies = [\"setuptools>=60\"]\n\n[build-system]\nrequires = [\"setuptools>=70\"]\nbuild-backend = \"setuptools.build_meta\"\n";
+        let manifest_text = indoc! {r#"
+            [project]
+            dependencies = ["setuptools>=60"]
+
+            [build-system]
+            requires = ["setuptools>=70"]
+            build-backend = "setuptools.build_meta"
+        "#};
 
         let after = widen_dependency_constraint(manifest_text, "setuptools", "75.0")
             .expect("widen dep")
@@ -311,7 +339,10 @@ mod tests {
 
     #[test]
     fn unconstrained_or_absent_dependency_reports_no_change() {
-        let manifest = "[project]\ndependencies = [\"proto-shared\", \"httpx>=0.27\"]\n";
+        let manifest = indoc! {r#"
+            [project]
+            dependencies = ["proto-shared", "httpx>=0.27"]
+        "#};
         // A bare workspace dep has no specifier to widen.
         assert!(
             widen_dependency_constraint(manifest, "proto-shared", "1.0.0")

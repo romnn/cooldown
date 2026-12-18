@@ -651,7 +651,7 @@ fn the_registry_per_kind_windows_and_exemption_are_reported() {
         ["repo:cooldown.toml:registry=crates.io major"]
     );
 
-    for exemption in ["latest = true", "min-age = \"0d\""] {
+    for exemption in ["latest = true", r#"min-age = "0d""#] {
         let layers = repo_layers(&formatdoc! {r#"
             min-age = "14d"
 

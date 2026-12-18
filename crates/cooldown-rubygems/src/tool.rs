@@ -1037,7 +1037,10 @@ mod tests {
             let dir = tempfile::tempdir()?;
             let root = Utf8PathBuf::from_path_buf(std::fs::canonicalize(dir.path())?)
                 .map_err(|path| CoreError::PathEncoding(path.display().to_string()))?;
-            let gemfile = "source \"https://rubygems.org\"\ngem \"i18n\"\n";
+            let gemfile = indoc! {r#"
+                source "https://rubygems.org"
+                gem "i18n"
+            "#};
             let lock = gemfile_lock(&[("i18n", "1.8.11")], &[]);
             std::fs::write(root.join("Gemfile"), gemfile)?;
             std::fs::write(root.join("Gemfile.lock"), &lock)?;
@@ -1275,7 +1278,16 @@ mod tests {
         let root = Utf8PathBuf::from_path_buf(dir.path().to_path_buf()).expect("utf8");
         std::fs::write(
             root.join("Gemfile.lock"),
-            "GEM\n  remote: https://rubygems.org/\n  specs:\n    rake (13.0.6)\n    racc (1.6.0)\n\nDEPENDENCIES\n  rake (~> 13.0)\n",
+            indoc! {"
+                GEM
+                  remote: https://rubygems.org/
+                  specs:
+                    rake (13.0.6)
+                    racc (1.6.0)
+
+                DEPENDENCIES
+                  rake (~> 13.0)
+            "},
         )
         .expect("write lock");
         let project = project(&root);

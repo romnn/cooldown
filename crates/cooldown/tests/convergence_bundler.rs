@@ -136,7 +136,7 @@ fn fixture_with(gemfile: &str, seed: &[(&str, &str)]) -> Fixture {
         assert_eq!(
             pins.get(*gem).map(String::as_str),
             Some(*version),
-            "the relock must keep the seeded versions\n{pins:?}"
+            "the relock must keep the seeded versions: {pins:?}"
         );
     }
     fixture
@@ -269,7 +269,7 @@ fn assert_rows_landed_on_target(report: &Envelope, lock: &[u8]) {
         assert_eq!(
             pins.get(&name),
             Some(&to),
-            "{name} was applied {from} -> {to} but the lock holds {:?}\n{report:#?}",
+            "{name} was applied {from} -> {to} but the lock holds {:?}: {report:#?}",
             pins.get(&name),
         );
     }
@@ -321,7 +321,10 @@ fn check_reports_a_lock_the_gemfile_outgrew_as_stale() {
     // A Gemfile that prints a line it does not end leaves the verdict readable.
     fixture.write(
         "Gemfile",
-        &format!("{GEMFILE}print \"loading Gemfile... \"\ngem \"rake\"\n"),
+        &formatdoc! {r#"
+            {GEMFILE}print "loading Gemfile... "
+            gem "rake"
+        "#},
     );
     let before = project_files(fixture.root());
 
@@ -380,18 +383,18 @@ fn outdated_agrees_with_upgrade_on_the_matured_target() {
     let held = upgrade.held_conflict_names();
     assert!(
         held.is_subset(&blocked),
-        "every held candidate must be blocked by outdated\nheld={held:?}\nblocked={blocked:?}"
+        "every held candidate must be blocked by outdated: held={held:?}, blocked={blocked:?}"
     );
     assert!(
         adoptable.is_disjoint(&held),
-        "nothing outdated calls adoptable may be held by upgrade\nadoptable={adoptable:?}\nheld={held:?}"
+        "nothing outdated calls adoptable may be held by upgrade: adoptable={adoptable:?}, held={held:?}"
     );
 
     // Nothing in this graph caps `i18n`, so its matured upgrade is adoptable, not blocked, and
     // newer releases remain in cooldown past it.
     assert!(
         adoptable.contains("i18n") && !blocked.contains("i18n"),
-        "i18n must be adoptable\nadoptable={adoptable:?}\nblocked={blocked:?}\n{outdated:#?}"
+        "i18n must be adoptable: adoptable={adoptable:?}, blocked={blocked:?}, {outdated:#?}"
     );
     let target = outdated
         .item_field_str("i18n", "adoptableTarget")
@@ -420,11 +423,11 @@ fn upgrade_lands_each_planned_change_on_its_target() {
     assert_eq!(upgrade.lock_status(), Some("current"), "{upgrade:#?}");
     assert!(
         upgrade.applied_names().contains("i18n"),
-        "the matured i18n upgrade must apply\n{upgrade:#?}"
+        "the matured i18n upgrade must apply: {upgrade:#?}"
     );
     assert!(
         upgrade.held_conflict_names().is_empty(),
-        "nothing in this graph caps a gem, so nothing may be held\n{upgrade:#?}"
+        "nothing in this graph caps a gem, so nothing may be held: {upgrade:#?}"
     );
     assert_rows_landed_on_target(&upgrade, &fixture.read_bytes("Gemfile.lock"));
     assert_eq!(fixture.read_bytes("Gemfile"), GEMFILE.as_bytes());
@@ -448,7 +451,7 @@ fn upgrade_reports_every_moved_version_no_silent_change() {
     );
     assert!(
         !moved.is_empty(),
-        "the upgrade should have moved i18n\n{upgrade:#?}"
+        "the upgrade should have moved i18n: {upgrade:#?}"
     );
     assert_eq!(
         upgrade.applied_names(),
@@ -467,7 +470,7 @@ fn upgrade_converges_to_a_fixed_point() {
     assert!(first.ok(), "{first:#?}");
     assert!(
         first.summary_applied() >= 1,
-        "the first upgrade should apply the matured i18n move\n{first:#?}"
+        "the first upgrade should apply the matured i18n move: {first:#?}"
     );
     let lock_after_first = fixture.read_bytes("Gemfile.lock");
 
@@ -475,11 +478,11 @@ fn upgrade_converges_to_a_fixed_point() {
     assert_eq!(
         second.summary_applied(),
         0,
-        "the second upgrade must be a no-op\n{second:#?}"
+        "the second upgrade must be a no-op: {second:#?}"
     );
     assert!(
         rows(&second).is_empty(),
-        "a converged lock leaves nothing to plan\n{second:#?}"
+        "a converged lock leaves nothing to plan: {second:#?}"
     );
     assert_eq!(
         lock_after_first,
@@ -509,7 +512,7 @@ fn upgrade_dry_run_agrees_with_real_upgrade() {
     assert!(real.ok(), "{real:#?}");
     assert!(
         real.applied_names().contains("i18n"),
-        "the real run must land i18n\n{real:#?}"
+        "the real run must land i18n: {real:#?}"
     );
     assert_rows_landed_on_target(&real, &real_fixture.read_bytes("Gemfile.lock"));
     assert_eq!(real_fixture.read_bytes("Gemfile"), GEMFILE.as_bytes());
@@ -517,12 +520,12 @@ fn upgrade_dry_run_agrees_with_real_upgrade() {
 
     assert!(
         !rows(&dry).is_empty(),
-        "the dry run must plan i18n\n{dry:#?}"
+        "the dry run must plan i18n: {dry:#?}"
     );
     assert_eq!(
         rows(&dry),
         rows(&real),
-        "the dry run must report the real run's rows\ndry={dry:#?}\nreal={real:#?}"
+        "the dry run must report the real run's rows: dry={dry:#?}, real={real:#?}"
     );
     assert_eq!(
         dry.held_conflict_names(),
@@ -546,7 +549,7 @@ fn fix_matures_too_fresh_gems_to_their_targets_and_is_idempotent() {
     let applied = fixed.applied_names();
     assert!(
         applied.contains("i18n") && applied.contains("concurrent-ruby"),
-        "fix must mature both too-fresh gems\n{fixed:#?}"
+        "fix must mature both too-fresh gems: {fixed:#?}"
     );
     assert_eq!(
         fixed.downgraded_names(),
@@ -562,7 +565,7 @@ fn fix_matures_too_fresh_gems_to_their_targets_and_is_idempotent() {
     assert_eq!(
         again.summary_applied(),
         0,
-        "the second fix must be a no-op\n{again:#?}"
+        "the second fix must be a no-op: {again:#?}"
     );
     assert_eq!(
         lock_after_fix,
@@ -585,7 +588,7 @@ fn upgrade_advances_a_transitive_gem_on_its_own() {
     assert_eq!(
         upgrade.applied_names(),
         BTreeSet::from(["concurrent-ruby".to_owned()]),
-        "only the transitive has a matured upgrade\n{upgrade:#?}"
+        "only the transitive has a matured upgrade: {upgrade:#?}"
     );
     let lock_after = fixture.read_bytes("Gemfile.lock");
     assert_rows_landed_on_target(&upgrade, &lock_after);
@@ -702,12 +705,12 @@ fn a_bound_held_gem_is_held_while_the_others_land() {
     let applied = upgrade.applied_names();
     assert!(
         applied.contains("i18n") && !applied.contains("racc"),
-        "i18n must land and racc must not\n{upgrade:#?}"
+        "i18n must land and racc must not: {upgrade:#?}"
     );
     assert_eq!(
         upgrade.skipped_reasons_for("racc"),
         BTreeSet::from(["declared_bound_held".to_owned()]),
-        "racc must be reported held by its bound\n{upgrade:#?}"
+        "racc must be reported held by its bound: {upgrade:#?}"
     );
     let lock = fixture.read_bytes("Gemfile.lock");
     assert_rows_landed_on_target(&upgrade, &lock);
@@ -797,7 +800,10 @@ fn fixture_locked_with_bundler(version: &str) -> Fixture {
         .expect("the lock records its Bundler");
     fixture.write(
         "Gemfile.lock",
-        &format!("{sections}BUNDLED WITH\n  {version}\n"),
+        &formatdoc! {"
+            {sections}BUNDLED WITH
+              {version}
+        "},
     );
     fixture
 }
@@ -851,7 +857,13 @@ fn upgrade_lands_when_the_locked_bundler_is_another_installed_one() {
     // A newer Bundler would have recorded its own release, so the lock still naming 4.0.9 shows
     // that RubyGems loaded the locked one.
     let lock = String::from_utf8_lossy(&lock);
-    assert!(lock.ends_with("BUNDLED WITH\n  4.0.9\n"), "{lock}");
+    assert!(
+        lock.ends_with(indoc! {"
+        BUNDLED WITH
+          4.0.9
+    "}),
+        "{lock}"
+    );
 }
 
 /// A `.bundle/config` naming another Gemfile is not followed: the relock resolves the project's

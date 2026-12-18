@@ -640,7 +640,7 @@ fn resolve_allows(
 }
 
 #[cfg(test)]
-mod package_window_tests {
+mod tests {
     use super::package_windows;
     use crate::model::ToolId;
     use crate::{ByKind, Origin, PatternGlob, PolicyLayer, Rule, Selector, WindowSpec};

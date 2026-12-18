@@ -636,15 +636,14 @@ impl GlobalArgs {
     pub(in crate::cli) fn now_override(
         &self,
     ) -> Result<Option<jiff::Timestamp>, cooldown_core::CoreError> {
-        #[cfg(debug_assertions)]
-        let parsed = self
-            .now
-            .as_deref()
-            .map(cooldown_core::duration::parse_freeze)
-            .transpose();
-        #[cfg(not(debug_assertions))]
-        let parsed: Result<Option<jiff::Timestamp>, cooldown_core::CoreError> = Ok(None);
-        parsed
+        std::cfg_select! {
+            debug_assertions => self
+                .now
+                .as_deref()
+                .map(cooldown_core::duration::parse_freeze)
+                .transpose(),
+            _ => Ok(None),
+        }
     }
 }
 

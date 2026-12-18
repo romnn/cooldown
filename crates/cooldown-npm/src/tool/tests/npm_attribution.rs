@@ -2,7 +2,7 @@
 //! whose own lookup binds it, so a nested duplicate of a declared name is transitive in the
 //! dependency rows, their pins and bounds, the landing check, and the per-package apply.
 
-use super::*;
+use super::super::*;
 use crate::lock::Npm;
 use color_eyre::eyre;
 use indoc::{formatdoc, indoc};

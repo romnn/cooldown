@@ -358,6 +358,7 @@ pub(crate) fn is_npmjs_registry(url: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use indoc::indoc;
 
     fn overrides(content: &str) -> RegistryOverrides {
         RegistryOverrides::merge([LayerOverrides::parse(content)])
@@ -385,7 +386,10 @@ mod tests {
 
     #[test]
     fn a_scope_override_vetoes_exactly_that_scope() {
-        let overrides = overrides("@corp:registry=https://npm.corp.example\n; comment\n");
+        let overrides = overrides(indoc! {"
+            @corp:registry=https://npm.corp.example
+            ; comment
+        "});
         assert!(overrides.reroutes("@corp/api"));
         assert!(!overrides.reroutes("@corporate/api"), "prefix, not scope");
         assert!(!overrides.reroutes("lodash"));
@@ -393,9 +397,10 @@ mod tests {
 
     #[test]
     fn the_last_assignment_wins() {
-        let overrides = overrides(
-            "@corp:registry=https://npm.corp.example\n@corp:registry=https://registry.npmjs.org\n",
-        );
+        let overrides = overrides(indoc! {"
+                @corp:registry=https://npm.corp.example
+                @corp:registry=https://registry.npmjs.org
+            "});
         assert!(!overrides.reroutes("@corp/api"));
     }
 
@@ -403,9 +408,10 @@ mod tests {
     /// does not set keep the user layer's routing.
     #[test]
     fn a_higher_layer_overrides_per_key() {
-        let user = LayerOverrides::parse(
-            "registry=https://npm.corp.example\n@tools:registry=https://npm.corp.example\n",
-        );
+        let user = LayerOverrides::parse(indoc! {"
+                registry=https://npm.corp.example
+                @tools:registry=https://npm.corp.example
+            "});
         let project = LayerOverrides::parse("registry=https://registry.npmjs.org\n");
         let merged = RegistryOverrides::merge([user, project]);
         assert!(!merged.reroutes("lodash"), "the project routes back");
@@ -558,8 +564,11 @@ mod tests {
             "a routing value that is not a string cannot be read, so it vetoes"
         );
         assert!(
-            RegistryOverrides::merge([settings_yaml_layer("- just\n- a list\n")])
-                .reroutes("lodash"),
+            RegistryOverrides::merge([settings_yaml_layer(indoc! {"
+                - just
+                - a list
+            "})])
+            .reroutes("lodash"),
             "a document that is not a mapping is unknown routing"
         );
     }

@@ -1804,27 +1804,24 @@ fn validate_state(root: &Utf8Path, expected: &[ProjectMutationFile], context: &s
     Ok(())
 }
 
-#[cfg(unix)]
 fn permissions_equal(
     left: Option<&std::fs::Permissions>,
     right: Option<&std::fs::Permissions>,
 ) -> bool {
-    use std::os::unix::fs::PermissionsExt;
-    left.map(PermissionsExt::mode) == right.map(PermissionsExt::mode)
-}
-
-#[cfg(not(unix))]
-fn permissions_equal(
-    left: Option<&std::fs::Permissions>,
-    right: Option<&std::fs::Permissions>,
-) -> bool {
-    left.map(std::fs::Permissions::readonly) == right.map(std::fs::Permissions::readonly)
+    std::cfg_select! {
+        unix => {
+            use std::os::unix::fs::PermissionsExt;
+            left.map(PermissionsExt::mode) == right.map(PermissionsExt::mode)
+        }
+        _ => left.map(std::fs::Permissions::readonly) == right.map(std::fs::Permissions::readonly),
+    }
 }
 
 #[cfg(test)]
-mod mutation_journal_tests {
+mod tests {
     use super::*;
     use color_eyre::eyre;
+    use indoc::indoc;
 
     fn root(directory: &tempfile::TempDir) -> eyre::Result<Utf8PathBuf> {
         Utf8PathBuf::from_path_buf(directory.path().to_owned())
@@ -1910,7 +1907,11 @@ mod mutation_journal_tests {
         let journal = ProjectMutationJournal::capture(&root, [native, lock])?;
         let mut expected = journal.capture_state()?;
 
-        let granted = "minimumReleaseAge: 10\nminimumReleaseAgeExclude:\n  - \"a@1.0.0\"\n";
+        let granted = indoc! {r#"
+            minimumReleaseAge: 10
+            minimumReleaseAgeExclude:
+              - "a@1.0.0"
+        "#};
         expected.write_owned(native, granted.as_bytes())?;
         assert_eq!(std::fs::read_to_string(root.join(native))?, granted);
 

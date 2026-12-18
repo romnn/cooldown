@@ -26,9 +26,10 @@
 
 mod staged;
 
+use parking_lot::Mutex;
 use std::collections::VecDeque;
 use std::process::Output;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use camino::{Utf8Path, Utf8PathBuf};
@@ -159,10 +160,7 @@ impl CommandOutcomes {
     }
 
     fn get(&self, key: &CommandKey, needs: Needs) -> Option<Arc<Outcome>> {
-        let mut store = self
-            .store
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut store = self.store.lock();
         let position = store.entries.iter().position(|recorded| {
             recorded.key == *key && (needs == Needs::Status || recorded.outcome.stdout_kept)
         })?;
@@ -173,10 +171,7 @@ impl CommandOutcomes {
     }
 
     fn insert(&self, recorded: Recorded) {
-        let mut store = self
-            .store
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut store = self.store.lock();
         let Store { entries, charged } = &mut *store;
         if let Some(position) = entries.iter().position(|kept| kept.key == recorded.key)
             && let Some(replaced) = entries.remove(position)

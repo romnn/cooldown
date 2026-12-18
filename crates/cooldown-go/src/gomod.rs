@@ -183,7 +183,7 @@ pub(crate) fn declared_module_path(content: &str) -> Option<&str> {
             None => argument,
         };
         let plain = !path.is_empty()
-            && !path.contains(|c: char| c.is_whitespace() || "\"`()\\".contains(c));
+            && !path.contains(|c: char| c.is_whitespace() || r#""`()\"#.contains(c));
         if !plain {
             return None;
         }
@@ -213,6 +213,7 @@ fn language_at_least(version: &str, minor: u32) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use indoc::{formatdoc, indoc};
 
     const PINNED: &str = "v0.0.0-20240101000000-aaaaaaaaaaaa";
     const OTHER_COMMIT: &str = "v0.0.0-20250101000000-bbbbbbbbbbbb";
@@ -252,8 +253,8 @@ mod tests {
     #[test]
     fn a_version_qualified_replacement_wins_over_an_unversioned_one() -> color_eyre::eyre::Result<()>
     {
-        let facts = from_json(&format!(
-            r#"{{
+        let facts = from_json(&formatdoc! {r#"
+            {{
                 "Require": [{{"Path": "example.com/both", "Version": "{PINNED}"}}],
                 "Replace": [
                     {{"Old": {{"Path": "example.com/both"}}, "New": {{"Path": "../default"}}}},
@@ -261,8 +262,8 @@ mod tests {
                       "New": {{"Path": "../pinned fork"}}}},
                     {{"Old": {{"Path": "example.com/local"}}, "New": {{"Path": "../local"}}}}
                 ]
-            }}"#
-        ))?;
+            }}
+        "#})?;
         // Moving off the exactly replaced version switches the source to the unversioned rule.
         assert!(!facts.same_replacement("example.com/both", PINNED, OTHER_COMMIT));
         // An unversioned rule alone serves every version.
@@ -300,7 +301,10 @@ mod tests {
         "#});
         assert_eq!(declared, Some("cel.dev/cel-go"));
         assert_eq!(
-            declared_module_path("go 1.21\nmodule\texample.com/m/v2\n"),
+            declared_module_path(indoc! {"
+                go 1.21
+                module\texample.com/m/v2
+            "}),
             Some("example.com/m/v2")
         );
     }
@@ -311,11 +315,22 @@ mod tests {
         for content in [
             "",
             "go 1.21\n",
-            "module (\n\texample.com/m\n)\n",
+            indoc! {"
+                module (
+                \texample.com/m
+                )
+            "},
             "module \"example.com/\\u006d\"\n",
             "module example.com/a example.com/b\n",
-            "module example.com/a\nmodule example.com/b\n",
-            "require (\n\tmodule v1.0.0\n)\n",
+            indoc! {"
+                module example.com/a
+                module example.com/b
+            "},
+            indoc! {"
+                require (
+                \tmodule v1.0.0
+                )
+            "},
         ] {
             assert_eq!(declared_module_path(content), None, "{content:?}");
         }

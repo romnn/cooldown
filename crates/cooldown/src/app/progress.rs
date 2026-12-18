@@ -12,10 +12,11 @@
 use super::change_key::ChangeKey;
 use cooldown_core::{Change, ToolId};
 use indicatif::{MultiProgress, ProgressBar, ProgressDrawTarget, ProgressStyle};
+use parking_lot::Mutex;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt;
 use std::io::Write;
-use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 /// Run-scoped progress reporting: the run-level rows plus the factory for per-project blocks.
@@ -40,7 +41,7 @@ struct ProgressInner {
 
 impl Drop for ProgressInner {
     fn drop(&mut self) {
-        let mut run = lock(&self.run);
+        let mut run = self.run.lock();
         clear_interactive(self, &mut run);
     }
 }
@@ -289,7 +290,7 @@ impl Progress {
     pub(crate) fn completed_tools(&self) -> u64 {
         self.inner
             .as_ref()
-            .map_or(0, |inner| lock(&inner.run).completed_tools)
+            .map_or(0, |inner| inner.run.lock().completed_tools)
     }
 
     /// How many project blocks have finished, guarded or not; `0` without progress.
@@ -297,7 +298,7 @@ impl Progress {
     pub(crate) fn finished_blocks(&self) -> u64 {
         self.inner
             .as_ref()
-            .map_or(0, |inner| lock(&inner.run).finished_blocks)
+            .map_or(0, |inner| inner.run.lock().finished_blocks)
     }
 
     /// `project_tools` carries one entry per in-scope project (its tool), so per-tool project
@@ -306,7 +307,7 @@ impl Progress {
         let Some(inner) = &self.inner else {
             return;
         };
-        let mut run = lock(&inner.run);
+        let mut run = inner.run.lock();
         run.remaining_projects.clear();
         for tool in project_tools {
             *run.remaining_projects.entry(tool.as_str()).or_default() += 1;
@@ -368,14 +369,14 @@ impl Progress {
         let Some(inner) = &self.inner else {
             return;
         };
-        let mut run = lock(&inner.run);
+        let mut run = inner.run.lock();
         clear_interactive(inner, &mut run);
     }
 }
 
 impl ProgressInner {
     fn finish_project(&self, tool: &'static str) {
-        let mut run = lock(&self.run);
+        let mut run = self.run.lock();
         #[cfg(test)]
         {
             run.finished_blocks += 1;
@@ -423,7 +424,7 @@ impl ProjectProgress {
         let Some(inner) = &self.inner else {
             return;
         };
-        let mut tracker = lock(&inner.tracker);
+        let mut tracker = inner.tracker.lock();
         tracker.active_packages.clear();
         tracker.completed_packages = 0;
         tracker.package_total = usize_to_u64(total);
@@ -452,7 +453,7 @@ impl ProjectProgress {
         let Some(inner) = &self.inner else {
             return;
         };
-        let mut tracker = lock(&inner.tracker);
+        let mut tracker = inner.tracker.lock();
         *tracker.active_packages.entry(name.to_string()).or_default() += 1;
         if let Some(rows) = &inner.rows {
             rows.packages()
@@ -464,7 +465,7 @@ impl ProjectProgress {
         let Some(inner) = &self.inner else {
             return;
         };
-        let mut tracker = lock(&inner.tracker);
+        let mut tracker = inner.tracker.lock();
         let Some(active) = tracker.active_packages.get_mut(name) else {
             return;
         };
@@ -504,7 +505,7 @@ impl ProjectProgress {
         let Some(inner) = &self.inner else {
             return;
         };
-        let mut tracker = lock(&inner.tracker);
+        let mut tracker = inner.tracker.lock();
         tracker.candidates = CandidateTracker::start(changes);
         let detail = if changes.is_empty() {
             "complete"
@@ -532,7 +533,7 @@ impl ProjectProgress {
         let Some(inner) = &self.inner else {
             return;
         };
-        let mut tracker = lock(&inner.tracker);
+        let mut tracker = inner.tracker.lock();
         tracker.candidates.begin_resolver_operation();
         let detail = change.map_or_else(
             || "resolving dependency graph".to_string(),
@@ -557,7 +558,7 @@ impl ProjectProgress {
         let Some(inner) = &self.inner else {
             return;
         };
-        let mut tracker = lock(&inner.tracker);
+        let mut tracker = inner.tracker.lock();
         tracker.candidates.begin_policy_pass();
         let detail = if changes.len() == 1 {
             format!("{} {} → {}", first.package.name, first.from, first.to)
@@ -581,7 +582,7 @@ impl ProjectProgress {
         let Some(inner) = &self.inner else {
             return;
         };
-        let mut tracker = lock(&inner.tracker);
+        let mut tracker = inner.tracker.lock();
         tracker.candidates.decide(changes);
         let detail = if tracker.candidates.is_complete() {
             "complete"
@@ -604,7 +605,7 @@ impl ProjectProgress {
     pub(crate) fn decided_candidates(&self) -> usize {
         self.inner
             .as_ref()
-            .map_or(0, |inner| lock(&inner.tracker).candidates.decided.len())
+            .map_or(0, |inner| inner.tracker.lock().candidates.decided.len())
     }
 }
 
@@ -615,13 +616,6 @@ impl cooldown_core::ApplyObserver for ProjectProgress {
 
     fn candidate_started(&self, change: &Change) {
         self.resolver_operation(Some(change));
-    }
-}
-
-fn lock<T>(state: &Mutex<T>) -> MutexGuard<'_, T> {
-    match state.lock() {
-        Ok(state) => state,
-        Err(poisoned) => poisoned.into_inner(),
     }
 }
 
@@ -801,10 +795,12 @@ mod tests {
 
         // The cargo lane finishes first; the go lane's block and counters survive it.
         go.package_started("golang.org/x/text");
+        // ast-grep-ignore: no-explicit-drop
         drop(cargo);
         assert_eq!(completed_tools(&progress), 1);
         assert_eq!(active_packages(&go), 1);
         assert_eq!(completed_packages(&go), 1);
+        // ast-grep-ignore: no-explicit-drop
         drop(go);
         assert_eq!(completed_tools(&progress), 2);
     }
@@ -817,8 +813,10 @@ mod tests {
         let project = progress.project(CARGO, ".");
         let worker = project.clone();
 
+        // ast-grep-ignore: no-explicit-drop
         drop(project);
         assert_eq!(completed_tools(&progress), 0);
+        // ast-grep-ignore: no-explicit-drop
         drop(worker);
         assert_eq!(completed_tools(&progress), 1);
     }
@@ -980,27 +978,27 @@ mod tests {
 
     fn active_packages(project: &ProjectProgress) -> usize {
         let inner = project.inner.as_ref().expect("plain progress is enabled");
-        super::lock(&inner.tracker).active_packages.values().sum()
+        inner.tracker.lock().active_packages.values().sum()
     }
 
     fn completed_packages(project: &ProjectProgress) -> u64 {
         let inner = project.inner.as_ref().expect("plain progress is enabled");
-        super::lock(&inner.tracker).completed_packages
+        inner.tracker.lock().completed_packages
     }
 
     fn package_total(project: &ProjectProgress) -> u64 {
         let inner = project.inner.as_ref().expect("plain progress is enabled");
-        super::lock(&inner.tracker).package_total
+        inner.tracker.lock().package_total
     }
 
     fn decided_candidates(project: &ProjectProgress) -> usize {
         let inner = project.inner.as_ref().expect("plain progress is enabled");
-        super::lock(&inner.tracker).candidates.decided.len()
+        inner.tracker.lock().candidates.decided.len()
     }
 
     fn candidate_summary(project: &ProjectProgress, detail: &str) -> String {
         let inner = project.inner.as_ref().expect("plain progress is enabled");
-        super::lock(&inner.tracker).candidates.status(detail)
+        inner.tracker.lock().candidates.status(detail)
     }
 
     fn member_change(member: &str) -> Change {

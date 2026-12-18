@@ -1581,7 +1581,7 @@ mod tests {
         let tree = Tree::new().nested(&["vendor/itoa", "target/package/app-0.1.0"]);
         tree.write("Cargo.toml", PACKAGE)
             .write("vendor/itoa/Cargo.toml", NESTED_WORKSPACE)
-            .write("vendor/itoa/.cargo-checksum.json", "{\"files\":{}}")
+            .write("vendor/itoa/.cargo-checksum.json", r#"{"files":{}}"#)
             .write("target/package/app-0.1.0/Cargo.toml", PACKAGE);
 
         assert_eq!(tree.ownership("vendor/itoa"), NestedOwnership::Enclosing);
@@ -1596,8 +1596,12 @@ mod tests {
     #[test]
     fn a_broken_nested_manifest_stays_with_the_enclosing_root() {
         let tree = Tree::new().nested(&["member"]);
-        tree.write("Cargo.toml", "[workspace]\n")
-            .write("member/Cargo.toml", "[package\nname = ");
+        tree.write("Cargo.toml", "[workspace]\n").write(
+            "member/Cargo.toml",
+            indoc! {"
+                [package
+                name = "},
+        );
 
         assert_eq!(tree.ownership("member"), NestedOwnership::Enclosing);
     }
@@ -1828,7 +1832,13 @@ mod tests {
     #[test]
     fn workspace_table_marks_a_workspace_root() {
         let tree = Tree::new();
-        tree.write("Cargo.toml", "[workspace]\nmembers = [\"member\"]\n");
+        tree.write(
+            "Cargo.toml",
+            indoc! {r#"
+            [workspace]
+            members = ["member"]
+        "#},
+        );
 
         assert!(declares_workspace(&tree.root.join("Cargo.toml")));
     }

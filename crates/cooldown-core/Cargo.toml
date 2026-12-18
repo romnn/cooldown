@@ -27,6 +27,9 @@ camino.workspace = true
 same-file.workspace = true
 sha2.workspace = true
 url.workspace = true
+indoc.workspace = true
+parking_lot.workspace = true
+strum.workspace = true
 
 [target.'cfg(unix)'.dependencies]
 libc.workspace = true
@@ -41,4 +44,3 @@ jiff.workspace = true
 tempfile.workspace = true
 tokio.workspace = true
 camino.workspace = true
-indoc.workspace = true

@@ -30,43 +30,53 @@
 
 mod support;
 
+use indoc::indoc;
 use support::Fixture;
 
 /// pnpm warns (not errors) on peer mismatches and auto-installs missing peers, matching the realistic
 /// developer configuration the other pnpm tests use.
-const NPMRC: &str = "strict-peer-dependencies=false\nauto-install-peers=true\n";
+const NPMRC: &str = indoc! {"
+    strict-peer-dependencies=false
+    auto-install-peers=true
+"};
 
-const WORKSPACE_ROOT_PACKAGE_JSON: &str = r#"{
-  "name": "cooldown-pnpm-multiline-root",
-  "version": "0.1.0",
-  "private": true
-}
-"#;
+const WORKSPACE_ROOT_PACKAGE_JSON: &str = indoc! {r#"
+    {
+      "name": "cooldown-pnpm-multiline-root",
+      "version": "0.1.0",
+      "private": true
+    }
+"#};
 
-const WORKSPACE_YAML: &str = "packages:\n  - \"pkgs/*\"\n";
+const WORKSPACE_YAML: &str = indoc! {r#"
+    packages:
+      - "pkgs/*"
+"#};
 
 /// The member on the `semver` v6 line. `semver`'s v6 line has exactly one release after `6.3.0`
 /// (`6.3.1`, 2023-07-10), so seeding below the freeze gives this importer a single, unambiguous
 /// in-range forward move for cooldown to hold conservatively.
-const MEMBER_V6_PACKAGE_JSON: &str = r#"{
-  "name": "@cooldown/app-v6",
-  "version": "0.1.0",
-  "dependencies": {
-    "semver": "^6.0.0"
-  }
-}
-"#;
+const MEMBER_V6_PACKAGE_JSON: &str = indoc! {r#"
+    {
+      "name": "@cooldown/app-v6",
+      "version": "0.1.0",
+      "dependencies": {
+        "semver": "^6.0.0"
+      }
+    }
+"#};
 
 /// The member on the `semver` v7 line. Has its own forward move (`7.3.8` → `7.5.4` within the freeze
 /// window), so the split fixture has eligible updates on both lines.
-const MEMBER_V7_PACKAGE_JSON: &str = r#"{
-  "name": "@cooldown/app-v7",
-  "version": "0.1.0",
-  "dependencies": {
-    "semver": "^7.0.0"
-  }
-}
-"#;
+const MEMBER_V7_PACKAGE_JSON: &str = indoc! {r#"
+    {
+      "name": "@cooldown/app-v7",
+      "version": "0.1.0",
+      "dependencies": {
+        "semver": "^7.0.0"
+      }
+    }
+"#};
 
 /// Seed cutoff: `^6` resolves to `6.3.0` (6.3.1 is 2023-07, still ahead) and `^7` to `7.3.8`
 /// (2022-10-04; 7.4.0 is 2023-04, still ahead). Both lines sit strictly below their freeze target.
@@ -240,25 +250,27 @@ fn upgrade_holds_multi_version_dependency_without_mutating_lock() {
 /// constraint (the luup analogue is `airtype`'s `tailwindcss: ">=3.4.19 <4"` cap). It shares the
 /// resolved `7.3.8` with the `^7.0.0` member below, so the before-lock holds `semver` at a SINGLE
 /// resolved version even though the two members declare DIFFERENT ranges.
-const MEMBER_TILDE_PACKAGE_JSON: &str = r#"{
-  "name": "@cooldown/app-tilde",
-  "version": "0.1.0",
-  "dependencies": {
-    "semver": "~7.3.0"
-  }
-}
-"#;
+const MEMBER_TILDE_PACKAGE_JSON: &str = indoc! {r#"
+    {
+      "name": "@cooldown/app-tilde",
+      "version": "0.1.0",
+      "dependencies": {
+        "semver": "~7.3.0"
+      }
+    }
+"#};
 
 /// A member on the open `^7.0.0` range that has a forward move to `7.5.4` under the freeze. Its wider
 /// range must NOT drag the tilde member's lock past `7.3.x`.
-const MEMBER_CARET7_PACKAGE_JSON: &str = r#"{
-  "name": "@cooldown/app-caret7",
-  "version": "0.1.0",
-  "dependencies": {
-    "semver": "^7.0.0"
-  }
-}
-"#;
+const MEMBER_CARET7_PACKAGE_JSON: &str = indoc! {r#"
+    {
+      "name": "@cooldown/app-caret7",
+      "version": "0.1.0",
+      "dependencies": {
+        "semver": "^7.0.0"
+      }
+    }
+"#};
 
 /// The newest `7.3.x` release — the most the `~7.3.0` member may ever adopt. Both members seed here.
 const TILDE_MAX: &str = "7.3.8";
@@ -329,7 +341,7 @@ fn upgrade_holds_a_narrow_range_when_a_sibling_declares_a_wider_one() {
     // sibling's target.
     let manifest = String::from_utf8(fixture.read_bytes("pkgs/tilde/package.json")).unwrap();
     assert!(
-        manifest.contains("\"~7.3.0\""),
+        manifest.contains(r#""~7.3.0""#),
         "the tilde member's manifest must stay ~7.3.0 (its deliberate cap), not be widened: {manifest}"
     );
     // The caret member is held too; the important invariant is that cooldown never asks pnpm to write
@@ -370,7 +382,7 @@ fn upgrade_never_moves_an_importer_out_of_its_declared_range() {
     // manifest agree — the consistency the caret-crossing bug broke.
     let manifest = String::from_utf8(fixture.read_bytes("pkgs/v6/package.json")).unwrap();
     assert!(
-        manifest.contains("\"^6.0.0\""),
+        manifest.contains(r#""^6.0.0""#),
         "the v6 member's manifest must stay ^6.0.0 (never widened across the major): {manifest}"
     );
     assert_eq!(
@@ -402,7 +414,7 @@ fn outdated_marks_a_cross_line_multi_version_bump_blocked_not_adoptable() {
     let upgrade = fixture.cooldown_json(&["upgrade", "--major", "--freeze", FREEZE, "--dry-run"]);
     assert!(
         !upgrade.applied_names().contains("semver"),
-        "upgrade must not apply the cross-line multi-version bump\napplied={:?}",
+        "upgrade must not apply the cross-line multi-version bump: applied={:?}",
         upgrade.applied_names()
     );
 }

@@ -33,7 +33,7 @@ fn traces(config: &Path) -> eyre::Result<Vec<PathBuf>> {
 fn records(path: &Path) -> eyre::Result<Vec<Value>> {
     let mut records = cooldown::trace::records(path)?;
     let read = records.by_ref().collect::<Result<Vec<_>, _>>()?;
-    eyre::ensure!(
+    assert!(
         !records.truncated(),
         "trace {} is truncated",
         path.display()
@@ -245,7 +245,11 @@ fn rc_file_credentials_never_reach_the_trace() -> eyre::Result<()> {
     let yarn = root.path().join("yarn");
     std::fs::write(
         &yarn,
-        "#!/bin/sh\nif [ \"$1\" = --version ]; then echo 1.22.22; exit 0; fi\nexit 1\n",
+        indoc! {r#"
+            #!/bin/sh
+            if [ "$1" = --version ]; then echo 1.22.22; exit 0; fi
+            exit 1
+        "#},
     )?;
     std::fs::set_permissions(&yarn, std::fs::Permissions::from_mode(0o755))?;
     let config = root.path().join("config");
@@ -491,7 +495,7 @@ fn dep_document() -> String {
 /// the given trace detail.
 fn offline_evaluation(detail_args: &[&str]) -> eyre::Result<OfflineEvaluation> {
     let (output, events) = offline_outdated(&dep_document(), detail_args)?;
-    eyre::ensure!(output.status.success(), "{output:?}");
+    assert!(output.status.success(), "{output:?}");
     let report: Value = serde_json::from_slice(&output.stdout)?;
     Ok(OfflineEvaluation { report, events })
 }

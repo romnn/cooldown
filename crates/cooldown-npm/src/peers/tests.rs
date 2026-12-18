@@ -2081,13 +2081,33 @@ fn peer_conflict_blocker_names_a_unique_peer_suffixed_sibling() {
     // `pkg-b` carries a `(shared@1.4.0)` peer suffix, so its identity depends on the peer choice
     // that excluded the held `pkg-a`.
     // With a single such sibling, blame is unambiguous and `pkg-b` is named.
-    let lock = "lockfileVersion: '9.0'\n\npackages:\n\n  pkg-a@1.0.0:\n    resolution: {integrity: sha512-a}\n\n  pkg-b@2.0.0(shared@1.4.0):\n    resolution: {integrity: sha512-b}\n\n  shared@1.4.0:\n    resolution: {integrity: sha512-c}\n";
+    let lock = indoc! {"
+        lockfileVersion: '9.0'
+
+        packages:
+
+          pkg-a@1.0.0:
+            resolution: {integrity: sha512-a}
+
+          pkg-b@2.0.0(shared@1.4.0):
+            resolution: {integrity: sha512-b}
+
+          shared@1.4.0:
+            resolution: {integrity: sha512-c}
+    "};
     assert_eq!(
         peer_conflict_blocker(lock, "pkg-a"),
         Some("pkg-b".to_string())
     );
     // The held package's own peer-suffixed key never blames itself.
-    let self_only = "lockfileVersion: '9.0'\n\npackages:\n\n  pkg-a@1.0.0(shared@2.0.0):\n    resolution: {integrity: sha512-a}\n";
+    let self_only = indoc! {"
+        lockfileVersion: '9.0'
+
+        packages:
+
+          pkg-a@1.0.0(shared@2.0.0):
+            resolution: {integrity: sha512-a}
+    "};
     assert_eq!(peer_conflict_blocker(self_only, "pkg-a"), None);
 }
 
@@ -2129,7 +2149,17 @@ fn peer_conflict_blocker_reads_v9_snapshot_identities() {
 #[test]
 fn peer_conflict_blocker_is_generic_when_blame_is_ambiguous() {
     // Two distinct peer-suffixed siblings make blame ambiguous, so attribution stays generic.
-    let lock = "lockfileVersion: '9.0'\n\npackages:\n\n  pkg-b@2.0.0(shared@1.0.0):\n    resolution: {integrity: sha512-b}\n\n  pkg-c@2.0.0(shared@1.0.0):\n    resolution: {integrity: sha512-c}\n";
+    let lock = indoc! {"
+        lockfileVersion: '9.0'
+
+        packages:
+
+          pkg-b@2.0.0(shared@1.0.0):
+            resolution: {integrity: sha512-b}
+
+          pkg-c@2.0.0(shared@1.0.0):
+            resolution: {integrity: sha512-c}
+    "};
     assert_eq!(peer_conflict_blocker(lock, "pkg-a"), None);
 }
 
@@ -2252,28 +2282,31 @@ struct PluginSource {
 const PLUGIN_SOURCES: [PluginSource; 3] = [
     PluginSource {
         specifier: "github:user/plugin#v3.0.0",
-        entries: r#""node_modules/plugin": {
-            "version": "3.0.0",
-            "resolved": "git+ssh://git@github.com/user/plugin.git#0123abc",
-            "peerDependencies": { "host": "^1.0.0" }
-        }"#,
+        entries: indoc! {r#"
+            "node_modules/plugin": {
+                "version": "3.0.0",
+                "resolved": "git+ssh://git@github.com/user/plugin.git#0123abc",
+                "peerDependencies": { "host": "^1.0.0" }
+            }"#},
     },
     PluginSource {
         specifier: "file:vendor/plugin-3.0.0.tgz",
-        entries: r#""node_modules/plugin": {
-            "version": "3.0.0",
-            "resolved": "file:vendor/plugin-3.0.0.tgz",
-            "peerDependencies": { "host": "^1.0.0" }
-        }"#,
+        entries: indoc! {r#"
+            "node_modules/plugin": {
+                "version": "3.0.0",
+                "resolved": "file:vendor/plugin-3.0.0.tgz",
+                "peerDependencies": { "host": "^1.0.0" }
+            }"#},
     },
     PluginSource {
         specifier: "^3.0.0",
-        entries: r#""packages/plugin": {
-            "name": "plugin",
-            "version": "3.0.0",
-            "peerDependencies": { "host": "^1.0.0" }
-        },
-        "node_modules/plugin": { "resolved": "packages/plugin", "link": true }"#,
+        entries: indoc! {r#"
+            "packages/plugin": {
+                "name": "plugin",
+                "version": "3.0.0",
+                "peerDependencies": { "host": "^1.0.0" }
+            },
+            "node_modules/plugin": { "resolved": "packages/plugin", "link": true }"#},
     },
 ];
 

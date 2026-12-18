@@ -130,6 +130,7 @@ fn dependency_of(
 mod tests {
     use super::*;
     use color_eyre::eyre;
+    use indoc::{formatdoc, indoc};
 
     /// A project with a scripted `go` that prints a fixed module graph, `go.mod` and `GOWORK`.
     struct ScriptedGraph {
@@ -150,7 +151,7 @@ mod tests {
             .map_err(|path| eyre::eyre!("non-UTF-8 path {}", path.display()))?;
         std::fs::write(
             root.join("list.json"),
-            indoc::indoc! {r#"
+            indoc! {r#"
                 {"Path": "example.com/demo", "Main": true}
                 {"Path": "example.com/direct", "Version": "v1.0.0"}
                 {"Path": "example.com/indirect", "Version": "v1.1.0", "Indirect": true}
@@ -161,8 +162,8 @@ mod tests {
         )?;
         std::fs::write(
             root.join("gomod.json"),
-            format!(
-                r#"{{
+            formatdoc! {r#"
+                {{
                     "Module": {{"Path": "example.com/demo"}},
                     "Go": {go_directive},
                     "Require": [
@@ -170,14 +171,14 @@ mod tests {
                         {{"Path": "example.com/indirect", "Version": "v1.1.0", "Indirect": true}},
                         {{"Path": "example.com/forked", "Version": "v1.2.0"}}
                     ]
-                }}"#
-            ),
+                }}
+            "#},
         )?;
         std::fs::write(root.join("gowork.txt"), gowork)?;
         let script = root.join("go");
         std::fs::write(
             &script,
-            indoc::indoc! {r#"
+            indoc! {r#"
                 #!/bin/sh
                 case "$1 $2" in
                   "list -m") cat list.json ;;

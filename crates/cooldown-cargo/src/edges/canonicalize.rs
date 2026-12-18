@@ -82,6 +82,7 @@ mod tests {
     use crate::cargocmd::{
         CRATES_IO_SOURCE, DeclaredRequirement, LockPackageId, ResolvedGraph, RustVersion,
     };
+    use indoc::indoc;
     use std::collections::{HashMap, HashSet};
 
     fn graph_with(requirements: &[(&str, &str, &str, &str)]) -> ResolvedGraph {
@@ -158,8 +159,16 @@ mod tests {
     #[test]
     fn a_canonical_binding_produces_no_rewrite() {
         let healed = CHURNED_LOCK.replace(
-            "checksum = \"aa\"\ndependencies = [\n \"itoa\",\n \"uuid 0.8.2\",",
-            "checksum = \"aa\"\ndependencies = [\n \"itoa\",\n \"uuid 1.24.0\",",
+            indoc! {r#"
+                checksum = "aa"
+                dependencies = [
+                 "itoa",
+                 "uuid 0.8.2","#},
+            indoc! {r#"
+                checksum = "aa"
+                dependencies = [
+                 "itoa",
+                 "uuid 1.24.0","#},
         );
         let lock = view(&healed);
         let graph = graph_with(&[("diesel", "2.3.11", "uuid", ">=0.7.0, <2.0.0")]);

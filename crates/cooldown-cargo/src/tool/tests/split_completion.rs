@@ -104,9 +104,9 @@ fn lock(holder: &str, app_dep: &str, holder_dep: &str) -> String {
     let forked = app_dep != holder_dep;
     let binding = |version: &str| {
         if forked {
-            format!("\"dep {version}\"")
+            format!(r#""dep {version}""#)
         } else {
-            "\"dep\"".to_string()
+            r#""dep""#.to_string()
         }
     };
     let mut versions = vec![app_dep, holder_dep];
@@ -121,15 +121,15 @@ fn lock(holder: &str, app_dep: &str, holder_dep: &str) -> String {
         dependencies = [{app}, "fresh", "holder"]
     "#, app = binding(app_dep)};
     for version in versions {
-        content.push_str(&formatdoc! {r#"
+        let _ = writedoc! {content, r#"
 
             [[package]]
             name = "dep"
             version = "{version}"
             source = "registry+https://github.com/rust-lang/crates.io-index"
-        "#});
+        "#};
     }
-    content.push_str(&formatdoc! {r#"
+    let _ = writedoc! {content, r#"
 
         [[package]]
         name = "fresh"
@@ -141,7 +141,7 @@ fn lock(holder: &str, app_dep: &str, holder_dep: &str) -> String {
         version = "{holder}"
         source = "registry+https://github.com/rust-lang/crates.io-index"
         dependencies = [{bound}]
-    "#, bound = binding(holder_dep)});
+    "#, bound = binding(holder_dep)};
     content
 }
 
@@ -491,9 +491,9 @@ fn two_round_lock(holder: &str, app_dep: &str, app_other: &str) -> String {
     };
     let binding = |name: &str, version: &str, forked: bool| {
         if forked {
-            format!("\"{name} {version}\"")
+            format!(r#""{name} {version}""#)
         } else {
-            format!("\"{name}\"")
+            format!(r#""{name}""#)
         }
     };
     let (dep_forked, other_forked) = (app_dep != holder_dep, app_other != holder_other);
@@ -524,13 +524,13 @@ fn two_round_lock(holder: &str, app_dep: &str, app_other: &str) -> String {
         versions.sort_unstable();
         versions.dedup();
         for version in versions {
-            content.push_str(&formatdoc! {r#"
+            let _ = writedoc! {content, r#"
 
                 [[package]]
                 name = "{name}"
                 version = "{version}"
                 source = "{crates_io}"
-            "#});
+            "#};
         }
     }
     content
@@ -630,7 +630,7 @@ async fn a_refused_split_completion_hands_the_refusal_to_its_partner() -> eyre::
             .get(&key)
             .ok_or_else(|| eyre::eyre!("{rejections:?}"))?;
         assert_eq!(detail.origin, DiagnosticOrigin::Resolver, "{detail:?}");
-        assert!(detail.text.contains("other = \"^2.1\""), "{detail:?}");
+        assert!(detail.text.contains(r#"other = "^2.1""#), "{detail:?}");
     }
     // The first completion resolved both coalitions, and the repeat resolved both again.
     assert_eq!(calls, [2, 4]);
@@ -652,7 +652,7 @@ async fn a_split_completion_lands_once_its_overshoot_is_pinned_back() -> eyre::R
     assert_eq!(
         fixture.file("Cargo.lock")?,
         lock("1.1.0", "2.0.0", "2.0.0"),
-        "{rejections:?}\n{}",
+        "{rejections:?}: {}",
         fixture.file("invocations")?
     );
     assert!(fixture.file("Cargo.toml")?.contains(r#"dep = "2"#));
@@ -754,9 +754,9 @@ fn unlock_lock(holder: &str, glue: &str, app_dep: &str) -> String {
     let forked = app_dep != holder_dep;
     let binding = |version: &str| {
         if forked {
-            format!("\"dep {version}\"")
+            format!(r#""dep {version}""#)
         } else {
-            "\"dep\"".to_owned()
+            r#""dep""#.to_owned()
         }
     };
     let mut versions = vec![app_dep, holder_dep];
@@ -771,15 +771,15 @@ fn unlock_lock(holder: &str, glue: &str, app_dep: &str) -> String {
         dependencies = [{app}, "holder", "pal"]
     "#, app = binding(app_dep)};
     for version in versions {
-        content.push_str(&formatdoc! {r#"
+        let _ = writedoc! {content, r#"
 
             [[package]]
             name = "dep"
             version = "{version}"
             source = "registry+https://github.com/rust-lang/crates.io-index"
-        "#});
+        "#};
     }
-    content.push_str(&formatdoc! {r#"
+    let _ = writedoc! {content, r#"
 
         [[package]]
         name = "glue"
@@ -797,7 +797,7 @@ fn unlock_lock(holder: &str, glue: &str, app_dep: &str) -> String {
         version = "1.0.0"
         source = "registry+https://github.com/rust-lang/crates.io-index"
         dependencies = ["glue"]
-    "#, bound = binding(holder_dep)});
+    "#, bound = binding(holder_dep)};
     content
 }
 
@@ -967,16 +967,16 @@ fn chain_lock() -> String {
         ]
     "#});
     for name in ["d1", "d2", "d3", "d4", "d5", "fresh"] {
-        content.push_str(&formatdoc! {r#"
+        let _ = writedoc! {content, r#"
 
             [[package]]
             name = "{name}"
             version = "1.0.0"
             source = "{crates_io}"
-        "#});
+        "#};
     }
     for index in 1..=5 {
-        content.push_str(&formatdoc! {r#"
+        let _ = writedoc! {content, r#"
 
             [[package]]
             name = "h{index}"
@@ -985,7 +985,7 @@ fn chain_lock() -> String {
             dependencies = [
              "d{index}",
             ]
-        "#});
+        "#};
     }
     content
 }
@@ -1025,7 +1025,7 @@ async fn a_split_completion_grows_until_every_holder_moves() -> eyre::Result<()>
             lock.has_crates_io_package(&format!("d{index}"), "2.0.0")
                 && !lock.has_crates_io_package(&format!("d{index}"), "1.0.0")
                 && lock.has_crates_io_package(&format!("h{index}"), "1.1.0"),
-            "{}\n{}",
+            "{}: {}",
             fixture.file("Cargo.lock")?,
             fixture.file("invocations")?
         );

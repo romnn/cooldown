@@ -379,8 +379,14 @@ mod tests {
 
     #[test]
     fn edge_policy_is_rejected_under_non_cargo_tools() {
-        let err = parse_scan_config("[tool.npm]\nedge-policy = \"preserve\"\n", &Origin::Default)
-            .expect_err("edge-policy under a non-cargo tool must be rejected");
+        let err = parse_scan_config(
+            indoc! {r#"
+            [tool.npm]
+            edge-policy = "preserve"
+        "#},
+            &Origin::Default,
+        )
+        .expect_err("edge-policy under a non-cargo tool must be rejected");
         assert!(
             err.to_string().contains("[tool.cargo]"),
             "the error points at the correct placement: {err}"
@@ -391,29 +397,37 @@ mod tests {
     fn invalid_exclude_glob_is_rejected_at_parse() {
         assert!(
             parse_scan_config(
-                "[global]\nexclude-folders = [\"a/**/[\"]\n",
+                indoc! {r#"
+                    [global]
+                    exclude-folders = ["a/**/["]
+                "#},
                 &Origin::Default
             )
             .is_err()
         );
         assert!(
-            parse_scan_config("[tool.npm]\nexclude-packages = [\"[\"]\n", &Origin::Default)
-                .is_err()
+            parse_scan_config(
+                indoc! {r#"
+                [tool.npm]
+                exclude-packages = ["["]
+            "#},
+                &Origin::Default
+            )
+            .is_err()
         );
     }
 
     #[test]
     fn command_section_overrides_global_scalars() {
-        let cfg = scan(
-            r"
-[global]
-gitignore = true
-major = true
+        let cfg = scan(indoc! {r"
 
-[outdated]
-gitignore = false
-",
-        );
+                [global]
+                gitignore = true
+                major = true
+
+                [outdated]
+                gitignore = false
+            "});
         assert_eq!(
             cfg.resolved("outdated").gitignore,
             Some(false),
@@ -458,8 +472,16 @@ gitignore = false
 
     #[test]
     fn merge_concatenates_excludes_and_lets_later_scalars_win() {
-        let base = scan("[global]\nexclude-folders = [\"a\"]\ngitignore = true\n");
-        let over = scan("[global]\nexclude-folders = [\"b\"]\ngitignore = false\n");
+        let base = scan(indoc! {r#"
+            [global]
+            exclude-folders = ["a"]
+            gitignore = true
+        "#});
+        let over = scan(indoc! {r#"
+            [global]
+            exclude-folders = ["b"]
+            gitignore = false
+        "#});
         let merged = base.merge(over);
         assert_eq!(
             merged.resolved("outdated").exclude_folders.patterns(),
@@ -621,8 +643,14 @@ gitignore = false
         );
         // Scalars keep folding per key: a `[<command>]` value in any file beats `[global]` in
         // every file.
-        let scalar =
-            scan("[outdated]\ngitignore = false\n").merge(scan("[global]\ngitignore = true\n"));
+        let scalar = scan(indoc! {"
+                [outdated]
+                gitignore = false
+            "})
+        .merge(scan(indoc! {"
+                [global]
+                gitignore = true
+            "}));
         assert_eq!(scalar.resolved("outdated").gitignore, Some(false));
     }
 
@@ -672,7 +700,10 @@ gitignore = false
     #[test]
     fn malformed_exclude_merge_table_is_a_config_error() {
         let err = parse_scan_config(
-            "[tool.cargo]\nexclude-folders = { replac = [\"a\"] }\n",
+            indoc! {r#"
+                [tool.cargo]
+                exclude-folders = { replac = ["a"] }
+            "#},
             &Origin::Default,
         )
         .expect_err("a misspelt merge key must be rejected");
@@ -682,7 +713,10 @@ gitignore = false
         );
         assert!(
             parse_scan_config(
-                "[global]\nexclude-folders = { replace = [\"a\"], extend = [\"b\"] }\n",
+                indoc! {r#"
+                    [global]
+                    exclude-folders = { replace = ["a"], extend = ["b"] }
+                "#},
                 &Origin::Default,
             )
             .is_err()
@@ -690,7 +724,10 @@ gitignore = false
         // The replacement's own patterns are still validated as globs.
         assert!(
             parse_scan_config(
-                "[global]\nexclude-folders = { replace = [\"a/**/[\"] }\n",
+                indoc! {r#"
+                    [global]
+                    exclude-folders = { replace = ["a/**/["] }
+                "#},
                 &Origin::Default,
             )
             .is_err()
@@ -699,26 +736,25 @@ gitignore = false
 
     #[test]
     fn all_flags_resolve_with_command_over_global() {
-        let cfg = scan(
-            r"
-[global]
-strict = true
-offline = true
-concurrency = 4
-jobs = 2
+        let cfg = scan(indoc! {r"
 
-[upgrade]
-strict = false
-build = true
-jobs = 1
+                [global]
+                strict = true
+                offline = true
+                concurrency = 4
+                jobs = 2
 
-[fix]
-strict = false
-transitive = true
-downgrade-pinned = true
-dry-run = true
-",
-        );
+                [upgrade]
+                strict = false
+                build = true
+                jobs = 1
+
+                [fix]
+                strict = false
+                transitive = true
+                downgrade-pinned = true
+                dry-run = true
+            "});
         let upgrade = cfg.resolved("upgrade");
         assert_eq!(upgrade.strict, Some(false), "command overrides global");
         assert_eq!(upgrade.build, Some(true));
@@ -798,24 +834,35 @@ dry-run = true
             [] as [String; 0]
         );
 
-        let added = cfg
-            .clone()
-            .merge(scan("[global]\ninclude-hidden = [\".ci\"]\n"));
+        let added = cfg.clone().merge(scan(indoc! {r#"
+                [global]
+                include-hidden = [".ci"]
+            "#}));
         assert_eq!(
             added.resolved("upgrade").include_hidden.patterns(),
             [".agents", ".ci"]
         );
-        let cleared = cfg.merge(scan("[global]\ninclude-hidden = []\n"));
+        let cleared = cfg.merge(scan(indoc! {"
+            [global]
+            include-hidden = []
+        "}));
         assert_eq!(
             cleared.resolved("upgrade").include_hidden.patterns(),
             [] as [String; 0]
         );
         assert!(
-            scan("[global]\ninclude-hidden = [\".agents\"]\n").sets_scan_lists(),
+            scan(indoc! {r#"
+                [global]
+                include-hidden = [".agents"]
+            "#})
+            .sets_scan_lists(),
             "a nested file setting it is refused like an exclude list"
         );
         let error = parse_scan_config(
-            "[global]\ninclude-hidden = [\"a/**/[\"]\n",
+            indoc! {r#"
+                [global]
+                include-hidden = ["a/**/["]
+            "#},
             &Origin::Default,
         )
         .expect_err("an invalid glob is rejected at parse");

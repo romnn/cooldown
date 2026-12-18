@@ -139,6 +139,8 @@ pub(in crate::yarn) const NETWORK_NEEDED: &str = indoc! {r#"
 /// An excerpt: the project path is shortened to `/project` and the banner's colour gradient is cut.
 ///
 /// Yarn exited with status 1.
+// A line ends in a space and the text carries terminal escapes, which indoc! would hide.
+// ast-grep-ignore: rust-concat-lines-need-indoc
 pub(in crate::yarn) const MALFORMED_RC: &str = concat!(
     "\u{1b}[31m\u{1b}[1mUsage Error\u{1b}[22m\u{1b}[39m: Parse error when loading /project/.yarnrc.yml; please check it's proper Yaml (in particular, make sure you list the colons after each key name)\n",
     "\n",

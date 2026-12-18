@@ -289,10 +289,27 @@ pub fn environment_yml_direct(content: &str) -> HashSet<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use indoc::indoc;
 
     #[test]
     fn conda_lock_mixes_conda_and_pip() {
-        let lock = "version: 1\npackage:\n  - name: numpy\n    version: \"1.24.0\"\n    manager: conda\n    platform: linux-64\n  - name: numpy\n    version: \"1.24.0\"\n    manager: conda\n    platform: osx-64\n  - name: requests\n    version: \"2.28.0\"\n    manager: pip\n    platform: linux-64\nmetadata: {}\n";
+        let lock = indoc! {r#"
+            version: 1
+            package:
+              - name: numpy
+                version: "1.24.0"
+                manager: conda
+                platform: linux-64
+              - name: numpy
+                version: "1.24.0"
+                manager: conda
+                platform: osx-64
+              - name: requests
+                version: "2.28.0"
+                manager: pip
+                platform: linux-64
+            metadata: {}
+        "#};
         let deps = parse_conda_lock(lock);
         assert_eq!(deps.len(), 2); // numpy de-duplicated across platforms
         assert!(deps.contains(&CondaDep {
@@ -319,7 +336,19 @@ mod tests {
 
     #[test]
     fn environment_yml_direct_collects_and_normalizes_names() {
-        let yml = "name: myenv\nchannels:\n  - conda-forge\ndependencies:\n  - python=3.9\n  - conda-forge::numpy>=1.20\n  - pandas\n  - pip\n  - pip:\n    - Flask==2.0\n    - scikit_learn>=1.0\n";
+        let yml = indoc! {"
+            name: myenv
+            channels:
+              - conda-forge
+            dependencies:
+              - python=3.9
+              - conda-forge::numpy>=1.20
+              - pandas
+              - pip
+              - pip:
+                - Flask==2.0
+                - scikit_learn>=1.0
+        "};
         let direct = environment_yml_direct(yml);
         // PEP 503-normalized so the manifest spelling matches the URL-derived lock name
         // (`Flask`→`flask`, `scikit_learn`→`scikit-learn`).
@@ -334,7 +363,20 @@ mod tests {
     fn conda_lock_ceilings_reads_dependencies_mapping_exact_pins() {
         // numpy's `dependencies:` mapping pins libprotobuf exactly and python as a range; the
         // sibling `version:`/`manager:` fields are not mistaken for dependency entries.
-        let lock = "version: 1\npackage:\n  - name: numpy\n    version: \"1.24.0\"\n    manager: conda\n    dependencies:\n      libprotobuf: \"==6.31.1\"\n      python: \">=3.9,<3.13\"\n  - name: requests\n    version: \"2.28.0\"\n    manager: pip\nmetadata: {}\n";
+        let lock = indoc! {r#"
+            version: 1
+            package:
+              - name: numpy
+                version: "1.24.0"
+                manager: conda
+                dependencies:
+                  libprotobuf: "==6.31.1"
+                  python: ">=3.9,<3.13"
+              - name: requests
+                version: "2.28.0"
+                manager: pip
+            metadata: {}
+        "#};
         let ceilings = conda_lock_ceilings(lock);
         assert_eq!(
             ceilings.get("libprotobuf").map(Vec::as_slice),
@@ -348,7 +390,16 @@ mod tests {
     #[test]
     fn conda_lock_ceilings_drops_build_suffix_on_value() {
         // A build-qualified exact value (`6.31.1 h1234_0`) is recognized; the build string is dropped.
-        let lock = "version: 1\npackage:\n  - name: numpy\n    version: \"1.24.0\"\n    manager: conda\n    dependencies:\n      libprotobuf: \"6.31.1 h1234_0\"\nmetadata: {}\n";
+        let lock = indoc! {r#"
+            version: 1
+            package:
+              - name: numpy
+                version: "1.24.0"
+                manager: conda
+                dependencies:
+                  libprotobuf: "6.31.1 h1234_0"
+            metadata: {}
+        "#};
         let ceilings = conda_lock_ceilings(lock);
         assert_eq!(
             ceilings.get("libprotobuf").map(Vec::as_slice),
@@ -391,7 +442,7 @@ mod tests {
         );
         // A PEP 508 marker token must not be mistaken for a version (a pypi-style list entry).
         assert_eq!(
-            exact_match_spec("tomli ; python_full_version < \"3.11\""),
+            exact_match_spec(r#"tomli ; python_full_version < "3.11""#),
             None
         );
     }

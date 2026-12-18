@@ -3,6 +3,13 @@
 use super::*;
 use std::os::unix::fs::PermissionsExt as _;
 
+/// The operations that run a native resolver attempt the memo can remember.
+const NATIVE_ATTEMPTS: [MemoOperation; 3] = [
+    MemoOperation::Precise,
+    MemoOperation::Seed,
+    MemoOperation::Widen,
+];
+
 struct MemoFixture {
     directory: tempfile::TempDir,
     project: Project,
@@ -242,8 +249,8 @@ async fn a_hit_without_cached_generated_facts_does_not_spawn_discovery_cargo() -
     std::fs::write(
         &fixture.project.manifest,
         manifest.replace(
-            "members = [\"other\"]",
-            "members = [\"other\", \"follower\"]",
+            r#"members = ["other"]"#,
+            r#"members = ["other", "follower"]"#,
         ),
     )?;
     std::fs::create_dir(fixture.project.root.join("follower"))?;
@@ -461,11 +468,7 @@ async fn every_native_input_change_forces_a_precise_retry() -> eyre::Result<()> 
 
 #[tokio::test]
 async fn infrastructure_failures_and_signals_are_never_memoized() -> eyre::Result<()> {
-    for operation in [
-        MemoOperation::Precise,
-        MemoOperation::Seed,
-        MemoOperation::Widen,
-    ] {
+    for operation in NATIVE_ATTEMPTS {
         for marker in ["infrastructure", "signal"] {
             let fixture = MemoFixture::new()?;
             std::fs::write(fixture.project.root.join(marker), "")?;
@@ -503,11 +506,7 @@ async fn infrastructure_failures_and_signals_are_never_memoized() -> eyre::Resul
 
 #[tokio::test]
 async fn failed_attempt_with_unrestored_inputs_is_not_remembered() -> eyre::Result<()> {
-    for operation in [
-        MemoOperation::Precise,
-        MemoOperation::Seed,
-        MemoOperation::Widen,
-    ] {
+    for operation in NATIVE_ATTEMPTS {
         let fixture = MemoFixture::new()?;
         let member = fixture.project.root.join("other/Cargo.toml");
         let original_member = std::fs::read(&member)?;
@@ -540,11 +539,7 @@ async fn failed_attempt_with_unrestored_inputs_is_not_remembered() -> eyre::Resu
 
 #[tokio::test]
 async fn registry_transport_failures_remain_uncached_for_every_operation() -> eyre::Result<()> {
-    for operation in [
-        MemoOperation::Precise,
-        MemoOperation::Seed,
-        MemoOperation::Widen,
-    ] {
+    for operation in NATIVE_ATTEMPTS {
         let fixture = MemoFixture::new()?;
         std::fs::write(fixture.project.root.join("transport"), "")?;
         let journal = fixture.journal().await?;
@@ -621,11 +616,7 @@ async fn interruption_child() -> eyre::Result<()> {
 
 #[tokio::test]
 async fn disabled_memo_repeats_every_native_attempt_and_preserves_details() -> eyre::Result<()> {
-    for operation in [
-        MemoOperation::Precise,
-        MemoOperation::Seed,
-        MemoOperation::Widen,
-    ] {
+    for operation in NATIVE_ATTEMPTS {
         let mut fixture = MemoFixture::new()?;
         fixture.tool = fixture.tool.with_rejection_memo(false);
         let journal = fixture.journal().await?;

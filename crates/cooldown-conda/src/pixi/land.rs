@@ -1428,7 +1428,10 @@ mod tests {
             ("../linking", "holds the link a-1-py3-none-any.whl"),
             ("../missing", "cannot be read"),
         ] {
-            let text = format!("[pypi-options]\nfind-links = [{{ path = \"{link}\" }}]\n");
+            let text = indoc::formatdoc! {r#"
+                [pypi-options]
+                find-links = [{{ path = "{link}" }}]
+            "#};
             let held = find_links(&root, &manifest(&text));
             assert!(
                 held.as_ref().is_err_and(|detail| detail.contains(reason)),
@@ -1446,7 +1449,10 @@ mod tests {
         let (_dir, root) = tempdir()?;
         std::fs::create_dir_all(root.join("wheels"))?;
         std::fs::write(root.join("wheels").join("a-1-py3-none-any.whl"), "wheel")?;
-        let text = "[pypi-options]\nfind-links = [{ path = \"./wheels\" }]\n";
+        let text = indoc! {r#"
+            [pypi-options]
+            find-links = [{ path = "./wheels" }]
+        "#};
         std::fs::write(root.join("pixi.toml"), text)?;
         let manifest = manifest(text);
         let links = find_links(&root, &manifest).map_err(CoreError::System)?;
@@ -1489,7 +1495,10 @@ mod tests {
 
         std::fs::write(
             root.join("pyproject.toml"),
-            "[tool.pixi.workspace]\nname = \"x\"\n",
+            indoc! {r#"
+                [tool.pixi.workspace]
+                name = "x"
+            "#},
         )?;
         assert!(!scratch.inputs_unchanged(&root, &manifest)?);
         Ok(())

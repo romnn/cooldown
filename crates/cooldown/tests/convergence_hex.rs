@@ -154,6 +154,8 @@ fn shared_hex(fixture: &Fixture, version: &str) -> PathBuf {
         .truncate(false)
         .open(runtime.join(format!("{version}.lock")))
         .expect("open the install lock");
+    // A file lock rather than a mutex, so parking_lot has no counterpart for it.
+    // ast-grep-ignore: use-parking-lot
     lock.lock().expect("take the install lock");
     let installed = runtime.join(version);
     let archive_name = format!("hex-{version}");
@@ -202,7 +204,7 @@ fn elixir_runtime(fixture: &Fixture) -> String {
         banner
             .split_once(marker)
             .and_then(|(_, rest)| rest.split_whitespace().next())
-            .unwrap_or_else(|| panic!("no {marker:?} in elixir --version\n{banner}"))
+            .unwrap_or_else(|| panic!("no {marker:?} in elixir --version: {banner}"))
             .to_owned()
     };
     format!(
@@ -253,7 +255,7 @@ fn assert_seeded(fixture: &Fixture, seed: Seed) {
         assert_eq!(
             pins.get(*package).map(String::as_str),
             Some(*version),
-            "the relock must keep the seeded versions\n{pins:?}"
+            "the relock must keep the seeded versions: {pins:?}"
         );
     }
 }
@@ -266,7 +268,7 @@ fn mix_lock_pins(lock: &[u8]) -> BTreeMap<String, String> {
     let text = String::from_utf8_lossy(lock);
     let mut pins = BTreeMap::new();
     for line in text.lines() {
-        let Some((name, entry)) = line.trim().split_once("\": {:hex, ") else {
+        let Some((name, entry)) = line.trim().split_once(r#"": {:hex, "#) else {
             continue;
         };
         let Some(version) = entry.split('"').nth(1) else {
@@ -316,7 +318,7 @@ fn assert_rows_landed_on_target(report: &Envelope, lock: &[u8]) {
         assert_eq!(
             pins.get(&name),
             Some(&to),
-            "{name} was applied {from} -> {to} but the lock holds {:?}\n{report:#?}",
+            "{name} was applied {from} -> {to} but the lock holds {:?}: {report:#?}",
             pins.get(&name),
         );
     }
@@ -338,7 +340,7 @@ fn assert_fetched_deps_match_the_lock(fixture: &Fixture) {
     let status = status.stdout_str();
     assert!(
         !status.contains("lock mismatch") && !status.contains("out of date"),
-        "deps/ no longer matches mix.lock\n{status}\n{}",
+        "deps/ no longer matches mix.lock: {status}, {}",
         String::from_utf8_lossy(&fixture.read_bytes("mix.lock"))
     );
 }
@@ -431,18 +433,18 @@ fn outdated_agrees_with_upgrade_on_the_matured_target() {
     let held = upgrade.held_conflict_names();
     assert!(
         held.is_subset(&blocked),
-        "every held candidate must be blocked by outdated\nheld={held:?}\nblocked={blocked:?}"
+        "every held candidate must be blocked by outdated: held={held:?}, blocked={blocked:?}"
     );
     assert!(
         adoptable.is_disjoint(&held),
-        "nothing outdated calls adoptable may be held by upgrade\nadoptable={adoptable:?}\nheld={held:?}"
+        "nothing outdated calls adoptable may be held by upgrade: adoptable={adoptable:?}, held={held:?}"
     );
 
     // Nothing in this graph caps `makeup`, so its matured upgrade is adoptable, not blocked, and
     // newer releases remain in cooldown past it.
     assert!(
         adoptable.contains("makeup") && !blocked.contains("makeup"),
-        "makeup must be adoptable\nadoptable={adoptable:?}\nblocked={blocked:?}\n{outdated:#?}"
+        "makeup must be adoptable: adoptable={adoptable:?}, blocked={blocked:?}, {outdated:#?}"
     );
     let target = outdated
         .item_field_str("makeup", "adoptableTarget")
@@ -479,11 +481,11 @@ fn upgrade_lands_each_planned_change_on_its_target_and_converges() {
     assert_eq!(upgrade.lock_status(), Some("current"), "{upgrade:#?}");
     assert!(
         upgrade.held_conflict_names().is_empty(),
-        "nothing in this graph caps a package, so nothing may be held\n{upgrade:#?}"
+        "nothing in this graph caps a package, so nothing may be held: {upgrade:#?}"
     );
     assert!(
         upgrade.applied_names().contains("makeup"),
-        "the matured makeup upgrade must apply\n{upgrade:#?}"
+        "the matured makeup upgrade must apply: {upgrade:#?}"
     );
     let lock_after = fixture.read_bytes("mix.lock");
     assert_rows_landed_on_target(&upgrade, &lock_after);
@@ -500,11 +502,11 @@ fn upgrade_lands_each_planned_change_on_its_target_and_converges() {
     assert_eq!(
         second.summary_applied(),
         0,
-        "the second upgrade must be a no-op\n{second:#?}"
+        "the second upgrade must be a no-op: {second:#?}"
     );
     assert!(
         rows(&second).is_empty(),
-        "a converged lock leaves nothing to plan\n{second:#?}"
+        "a converged lock leaves nothing to plan: {second:#?}"
     );
     assert_eq!(
         fixture.read_bytes("mix.lock"),
@@ -532,18 +534,18 @@ fn upgrade_dry_run_agrees_with_real_upgrade() {
     assert!(real.ok(), "{real:#?}");
     assert!(
         real.applied_names().contains("makeup"),
-        "the real run must land makeup\n{real:#?}"
+        "the real run must land makeup: {real:#?}"
     );
     assert_rows_landed_on_target(&real, &real_fixture.read_bytes("mix.lock"));
 
     assert!(
         !rows(&dry).is_empty(),
-        "the dry run must plan makeup\n{dry:#?}"
+        "the dry run must plan makeup: {dry:#?}"
     );
     assert_eq!(
         rows(&dry),
         rows(&real),
-        "the dry run must report the real run's rows\ndry={dry:#?}\nreal={real:#?}"
+        "the dry run must report the real run's rows: dry={dry:#?}, real={real:#?}"
     );
     assert_eq!(
         dry.held_conflict_names(),
@@ -567,7 +569,7 @@ fn fix_matures_too_fresh_packages_to_their_targets_and_is_idempotent() {
     let applied = fixed.applied_names();
     assert!(
         applied.contains("makeup") && applied.contains("nimble_parsec"),
-        "fix must mature both too-fresh packages\n{fixed:#?}"
+        "fix must mature both too-fresh packages: {fixed:#?}"
     );
     assert_eq!(
         fixed.downgraded_names(),
@@ -582,7 +584,7 @@ fn fix_matures_too_fresh_packages_to_their_targets_and_is_idempotent() {
     assert_eq!(
         again.summary_applied(),
         0,
-        "the second fix must be a no-op\n{again:#?}"
+        "the second fix must be a no-op: {again:#?}"
     );
     assert_eq!(
         lock_after_fix,
@@ -633,7 +635,7 @@ fn upgrade_advances_a_transitive_package_on_its_own() {
     assert_eq!(
         upgrade.applied_names(),
         BTreeSet::from(["nimble_parsec".to_owned()]),
-        "only the transitive has a matured upgrade\n{upgrade:#?}"
+        "only the transitive has a matured upgrade: {upgrade:#?}"
     );
     let lock_after = fixture.read_bytes("mix.lock");
     assert_rows_landed_on_target(&upgrade, &lock_after);
@@ -666,7 +668,7 @@ fn a_rejected_change_leaves_the_checkout_matching_the_original_lock() {
     assert!(fixed.applied_names().is_empty(), "{fixed:#?}");
     assert!(
         !fixed.skipped_reasons_for("nimble_parsec").is_empty(),
-        "nimble_parsec must be reported held\n{fixed:#?}"
+        "nimble_parsec must be reported held: {fixed:#?}"
     );
     assert_eq!(fixture.read_bytes("mix.lock"), lock_before);
     assert_eq!(checkout(&fixture), checkout_before);
@@ -1342,15 +1344,15 @@ fn a_preview_reads_an_in_tree_rebar_dependency_like_the_relock() {
     assert!(real.applied_names().is_empty(), "{real:#?}");
     assert!(
         real.held_conflict_names().contains("makeup"),
-        "the real run must hold makeup\n{real:#?}"
+        "the real run must hold makeup: {real:#?}"
     );
     assert_eq!(fixture.read_bytes("mix.lock"), lock_before);
     assert_eq!(
         dry.held_conflict_names(),
         real.held_conflict_names(),
-        "the dry run must hold what the real run holds\ndry={dry:#?}\nreal={real:#?}"
+        "the dry run must hold what the real run holds: dry={dry:#?}, real={real:#?}"
     );
-    assert_eq!(rows(&dry), rows(&real), "dry={dry:#?}\nreal={real:#?}");
+    assert_eq!(rows(&dry), rows(&real), "dry={dry:#?}, real={real:#?}");
 }
 
 /// The relock judges its scratch directory by where a path leads, not how it is spelled: with

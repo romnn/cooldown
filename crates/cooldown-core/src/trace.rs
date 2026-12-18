@@ -744,8 +744,8 @@ fn compact_evaluation_parts(
     // `"members":` occurs once: it is the dependency's only key of that name, and a quote inside
     // a string value is escaped.
     let dependency = serde_json::to_string(record.dependency)?.replacen(
-        &format!("\"members\":{}", members.get()),
-        &format!("\"memberSet\":\"{member_set}\""),
+        &format!(r#""members":{}"#, members.get()),
+        &format!(r#""memberSet":"{member_set}""#),
         1,
     );
     Ok((

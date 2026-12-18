@@ -33,8 +33,10 @@ same-file.workspace = true
 dunce.workspace = true
 tracing.workspace = true
 tempfile.workspace = true
+parking_lot.workspace = true
 
 [dev-dependencies]
 color-eyre.workspace = true
 indoc.workspace = true
 tokio = { workspace = true, features = ["rt", "macros"] }
+strum.workspace = true

@@ -46,6 +46,7 @@
 mod support;
 
 use color_eyre::eyre;
+use indoc::{formatdoc, indoc};
 use support::{ChangeVersions, Fixture, pnpm_lock_pins};
 
 /// The absolute resolution cutoff. The npm registry's publish history before this instant is
@@ -65,21 +66,25 @@ const FREEZE_LATER: &str = "2024-10-01T00:00:00Z";
 /// being open ranges rather than exact pins, let cooldown actually *plan* the move (an exact pin is
 /// `held`, so plan-respecting apply would never touch it). The eslint split is cross-major, so the
 /// conflict tests pass `--major` to admit it.
-const PACKAGE_JSON: &str = r#"{
-  "name": "cooldown-pnpm-conflict-fixture",
-  "version": "0.1.0",
-  "private": true,
-  "dependencies": {
-    "eslint": "^8.40.0",
-    "@typescript-eslint/eslint-plugin": "^7.0.0"
-  }
-}
-"#;
+const PACKAGE_JSON: &str = indoc! {r#"
+    {
+      "name": "cooldown-pnpm-conflict-fixture",
+      "version": "0.1.0",
+      "private": true,
+      "dependencies": {
+        "eslint": "^8.40.0",
+        "@typescript-eslint/eslint-plugin": "^7.0.0"
+      }
+    }
+"#};
 
 /// pnpm warns (not errors) on peer mismatches by default and auto-installs missing peers, so the joint
 /// resolve can settle the eslint split rather than hard-failing on it — the realistic developer
 /// configuration this test exercises.
-const NPMRC: &str = "strict-peer-dependencies=false\nauto-install-peers=true\n";
+const NPMRC: &str = indoc! {"
+    strict-peer-dependencies=false
+    auto-install-peers=true
+"};
 
 /// The rolling `minimumReleaseAge` (whole minutes) that reproduces an absolute cutoff: everything
 /// younger than `now - cutoff` is excluded, i.e. everything published after `cutoff`. The seed and the
@@ -188,7 +193,7 @@ fn assert_shorter_package_window_persists_exact_native_exclusion(
     assert!(
         !native
             .lines()
-            .any(|line| { matches!(line.trim(), "- lodash" | "- \"lodash\"" | "- 'lodash'") })
+            .any(|line| { matches!(line.trim(), "- lodash" | r#"- "lodash""# | "- 'lodash'") })
     );
 
     let resynced =
@@ -402,10 +407,10 @@ fn assert_release_train_lands(
     // Both young versions are exempted exactly, and nothing package-wide.
     let native = String::from_utf8(fixture.read_bytes("pnpm-workspace.yaml"))?;
     assert!(native.contains(&format!("minimumReleaseAge: {native_minutes}")));
-    assert!(native.contains("\"@sentry/utils@5.30.0\""), "{native}");
-    assert!(native.contains("\"@sentry/types@5.30.0\""), "{native}");
+    assert!(native.contains(r#""@sentry/utils@5.30.0""#), "{native}");
+    assert!(native.contains(r#""@sentry/types@5.30.0""#), "{native}");
     assert!(
-        !native.contains("\"@sentry/*\""),
+        !native.contains(r#""@sentry/*""#),
         "only exact versions are exempted: {native}"
     );
 
@@ -501,10 +506,9 @@ fn upgrade_holds_a_pin_whose_young_transitive_no_rule_admits() -> eyre::Result<(
 fn upgrade_lands_an_unrelated_candidate_beside_a_pin_held_by_its_young_transitive()
 -> eyre::Result<()> {
     skip_if_missing!("pnpm", Ok(()));
-    let rules = format!(
-        "{UTILS_RULE}\n{}",
-        UTILS_RULE.replace("\"@sentry/utils\"", "lodash")
-    );
+    let rules = formatdoc! {"
+        {UTILS_RULE}
+        {}", UTILS_RULE.replace(r#""@sentry/utils""#, "lodash")};
     let (fixture, _) = release_train_fixture(&ReleaseTrain {
         package_rules: &rules,
         extra_dependencies: r#", "lodash": "^4.17.19""#,
@@ -533,7 +537,7 @@ fn upgrade_lands_an_unrelated_candidate_beside_a_pin_held_by_its_young_transitiv
         Some("5.22.3")
     );
     let native = String::from_utf8(fixture.read_bytes("pnpm-workspace.yaml"))?;
-    assert!(native.contains("\"lodash@4.17.21\""), "{native}");
+    assert!(native.contains(r#""lodash@4.17.21""#), "{native}");
     assert!(!native.contains("@sentry/"), "{native}");
     assert_bare_pnpm_accepts_the_lock(&fixture, "verify native policy accepts the partial upgrade")
 }
@@ -618,7 +622,11 @@ fn upgrade_persists_an_admission_into_the_packages_first_native_rule() -> eyre::
     assert_eq!(upgraded.summary_applied(), 1, "{upgraded:#?}");
     let native = String::from_utf8(fixture.read_bytes("pnpm-workspace.yaml"))?;
     assert!(
-        native.contains("minimumReleaseAgeExclude:\n  - \"lodash@4.17.21\"\n  - \"@types/*\"\n"),
+        native.contains(indoc! {r#"
+            minimumReleaseAgeExclude:
+              - "lodash@4.17.21"
+              - "@types/*"
+        "#}),
         "{native}"
     );
 
@@ -1138,12 +1146,12 @@ fn outdated_agrees_with_upgrade() {
     // an unrelated requirer can leave `blocked` a superset, so this is a subset check, not equality.)
     assert!(
         held.is_subset(&blocked),
-        "every held candidate must be blocked by outdated\nheld={held:?}\nblocked={blocked:?}"
+        "every held candidate must be blocked by outdated: held={held:?}, blocked={blocked:?}"
     );
     // Nothing `outdated` calls adoptable may be one `upgrade` holds.
     assert!(
         adoptable.is_disjoint(&held),
-        "nothing outdated calls adoptable may be held by upgrade\nadoptable={adoptable:?}\nheld={held:?}"
+        "nothing outdated calls adoptable may be held by upgrade: adoptable={adoptable:?}, held={held:?}"
     );
 }
 
@@ -1171,7 +1179,7 @@ fn upgrade_dry_run_agrees_with_real_upgrade() {
 
     assert_eq!(
         real_held, dry_held,
-        "dry-run held set must equal the real upgrade held set\nreal={real_held:?}\ndry={dry_held:?}"
+        "dry-run held set must equal the real upgrade held set: real={real_held:?}, dry={dry_held:?}"
     );
     assert_eq!(
         lock_before, lock_after,
@@ -1294,7 +1302,9 @@ fn assert_native_gate_rejects_starting_lock(fixture: &Fixture) -> eyre::Result<(
         &["install", "--lockfile-only"],
         &[],
     )?;
-    let rejection = format!("{}\n{}", rejected.stdout_str(), rejected.stderr_str());
+    let rejection = formatdoc! {"
+        {}
+        {}", rejected.stdout_str(), rejected.stderr_str()};
     assert!(
         !rejected.status.success(),
         "the fixture must reproduce pnpm's rejected-lock migration state"
@@ -1378,15 +1388,16 @@ fn outdated_and_fix_recover_after_sync_activates_native_minimum_age() -> eyre::R
 /// range, so the upgrade is free to float it within v9 (an exact pin would be `held`). eslint's dense
 /// 2024 release cadence (a minor every ~2 weeks) makes the project-default window and a stricter
 /// per-package window admit *different* newest versions, which is the whole point of the test.
-const PERPKG_PACKAGE_JSON: &str = r#"{
-  "name": "cooldown-pnpm-perpkg-fixture",
-  "version": "0.1.0",
-  "private": true,
-  "dependencies": {
-    "eslint": "^9.0.0"
-  }
-}
-"#;
+const PERPKG_PACKAGE_JSON: &str = indoc! {r#"
+    {
+      "name": "cooldown-pnpm-perpkg-fixture",
+      "version": "0.1.0",
+      "private": true,
+      "dependencies": {
+        "eslint": "^9.0.0"
+      }
+    }
+"#};
 
 /// The seed cutoff for the per-package fixture: old enough that the seeded `eslint` (9.0.0, published
 /// 2024-04-05) sits *below* both the project-default and the stricter per-package target, so the
@@ -1499,50 +1510,60 @@ fn upgrade_honors_a_stricter_per_package_window() {
 /// metacharacters in its path (`'app [literal]`), never the root `package.json`. The resolver must
 /// select that importer explicitly; a root-only update leaves the candidate in place and makes
 /// `outdated` report it falsely `blocked`.
-const WORKSPACE_ROOT_PACKAGE_JSON: &str = r#"{
-  "name": "cooldown-pnpm-workspace-root",
-  "version": "0.1.0",
-  "private": true
-}
-"#;
+const WORKSPACE_ROOT_PACKAGE_JSON: &str = indoc! {r#"
+    {
+      "name": "cooldown-pnpm-workspace-root",
+      "version": "0.1.0",
+      "private": true
+    }
+"#};
 
 /// A workspace root that alone declares `eslint`, so cooldown must select the root importer without
 /// running the update in unrelated members.
-const WORKSPACE_ROOT_DEP_PACKAGE_JSON: &str = r#"{
-  "name": "cooldown-pnpm-workspace-root-dep",
-  "version": "0.1.0",
-  "private": true,
-  "dependencies": {
-    "eslint": "^9.0.0"
-  }
-}
-"#;
+const WORKSPACE_ROOT_DEP_PACKAGE_JSON: &str = indoc! {r#"
+    {
+      "name": "cooldown-pnpm-workspace-root-dep",
+      "version": "0.1.0",
+      "private": true,
+      "dependencies": {
+        "eslint": "^9.0.0"
+      }
+    }
+"#};
 
-const WORKSPACE_YAML: &str = "packages:\n  - \"pkgs/*\"\n";
-const COMPLEX_MEMBER_WORKSPACE_YAML: &str = "packages:\n  - \"*\"\n";
+const WORKSPACE_YAML: &str = indoc! {r#"
+    packages:
+      - "pkgs/*"
+"#};
+const COMPLEX_MEMBER_WORKSPACE_YAML: &str = indoc! {r#"
+    packages:
+      - "*"
+"#};
 
 /// The member that actually declares `eslint`. Seeded on the old 9.0.0 line (a clear forward move to
 /// the project-default-window newest), declared only here — not in the workspace root.
-const WORKSPACE_MEMBER_PACKAGE_JSON: &str = r#"{
-  "name": "@cooldown/app",
-  "version": "0.1.0",
-  "dependencies": {
-    "eslint": "^9.0.0"
-  }
-}
-"#;
+const WORKSPACE_MEMBER_PACKAGE_JSON: &str = indoc! {r#"
+    {
+      "name": "@cooldown/app",
+      "version": "0.1.0",
+      "dependencies": {
+        "eslint": "^9.0.0"
+      }
+    }
+"#};
 
 /// An unrelated member held on the `vite` v4 line while v5 is available at the target cutoff. A
 /// broad recursive update can force it across the declared range and make the lock inconsistent.
-const WORKSPACE_UNRELATED_MEMBER_PACKAGE_JSON: &str = r#"{
-  "name": "@cooldown/unrelated",
-  "version": "0.1.0",
-  "private": true,
-  "dependencies": {
-    "vite": "^4.0.0"
-  }
-}
-"#;
+const WORKSPACE_UNRELATED_MEMBER_PACKAGE_JSON: &str = indoc! {r#"
+    {
+      "name": "@cooldown/unrelated",
+      "version": "0.1.0",
+      "private": true,
+      "dependencies": {
+        "vite": "^4.0.0"
+      }
+    }
+"#};
 
 fn workspace_member_fixture() -> Fixture {
     let fixture = Fixture::pnpm().tag_independent();
@@ -1588,7 +1609,7 @@ fn upgrade_moves_a_root_declared_dependency_in_a_workspace() {
     // cannot leave this root-only dependency unchanged.
     assert!(
         upgrade.applied_names().contains("eslint"),
-        "root-declared eslint must be upgraded\napplied={:?}\nheld={:?}",
+        "root-declared eslint must be upgraded: applied={:?}, held={:?}",
         upgrade.applied_names(),
         upgrade.held_conflict_names()
     );
@@ -1628,7 +1649,7 @@ fn upgrade_moves_a_member_declared_dependency() {
     // resolve must reach the member and report the lock movement.
     assert!(
         upgrade.applied_names().contains("eslint"),
-        "member-declared eslint must be upgraded\napplied={:?}\nheld={:?}",
+        "member-declared eslint must be upgraded: applied={:?}, held={:?}",
         upgrade.applied_names(),
         upgrade.held_conflict_names()
     );
@@ -1685,11 +1706,11 @@ fn outdated_does_not_falsely_block_a_member_declared_dependency() {
     // selector must identify the same member on every platform, so eslint remains adoptable.
     assert!(
         adoptable.contains("eslint"),
-        "member-declared eslint must be adoptable\nadoptable={adoptable:?}\nblocked={blocked:?}"
+        "member-declared eslint must be adoptable: adoptable={adoptable:?}, blocked={blocked:?}"
     );
     assert!(
         !blocked.contains("eslint"),
-        "member-declared eslint must NOT be falsely blocked\nblocked={blocked:?}"
+        "member-declared eslint must NOT be falsely blocked: blocked={blocked:?}"
     );
 }
 
@@ -1697,24 +1718,26 @@ fn outdated_does_not_falsely_block_a_member_declared_dependency() {
 /// `peerDependencies`: pnpm auto-installs the peer and records it in the library's lock entry, so
 /// both importers declare the name, but `pnpm update` has no install field to advance in the
 /// library and leaves it behind.
-const PEER_ONLY_APP_PACKAGE_JSON: &str = r#"{
-  "name": "@cooldown/app",
-  "version": "0.1.0",
-  "private": true,
-  "dependencies": {
-    "chalk": "^4.1.0"
-  }
-}
-"#;
+const PEER_ONLY_APP_PACKAGE_JSON: &str = indoc! {r#"
+    {
+      "name": "@cooldown/app",
+      "version": "0.1.0",
+      "private": true,
+      "dependencies": {
+        "chalk": "^4.1.0"
+      }
+    }
+"#};
 
-const PEER_ONLY_LIB_PACKAGE_JSON: &str = r#"{
-  "name": "@cooldown/lib",
-  "version": "0.1.0",
-  "peerDependencies": {
-    "chalk": "^4.1.0"
-  }
-}
-"#;
+const PEER_ONLY_LIB_PACKAGE_JSON: &str = indoc! {r#"
+    {
+      "name": "@cooldown/lib",
+      "version": "0.1.0",
+      "peerDependencies": {
+        "chalk": "^4.1.0"
+      }
+    }
+"#};
 
 /// A seed between chalk 4.1.0 (2020-11) and 4.1.1 (2021-04), so both importers start on 4.1.0 and
 /// the 4.1.2 (2021-07) matured under [`FREEZE`] is a forward move the shared range admits.
@@ -1784,18 +1807,22 @@ fn upgrade_names_a_peer_only_declaration_behind_a_partial_landing() {
 /// A root importer pinning `chalk` exactly beside `log-symbols`, whose next major (6.0.0) requires
 /// the chalk v5 line: upgrading `log-symbols` gives the graph a second `chalk` below the importer's
 /// view — the copy `single-copy` exists to refuse.
-const SINGLE_COPY_PACKAGE_JSON: &str = r#"{
-  "name": "cooldown-pnpm-single-copy-fixture",
-  "version": "0.1.0",
-  "private": true,
-  "dependencies": {
-    "chalk": "4.1.2",
-    "log-symbols": "^4.1.0"
-  }
-}
-"#;
+const SINGLE_COPY_PACKAGE_JSON: &str = indoc! {r#"
+    {
+      "name": "cooldown-pnpm-single-copy-fixture",
+      "version": "0.1.0",
+      "private": true,
+      "dependencies": {
+        "chalk": "4.1.2",
+        "log-symbols": "^4.1.0"
+      }
+    }
+"#};
 
-const SINGLE_COPY_CONFIG: &str = "[tool.pnpm]\nsingle-copy = [\"chalk\"]\n";
+const SINGLE_COPY_CONFIG: &str = indoc! {r#"
+    [tool.pnpm]
+    single-copy = ["chalk"]
+"#};
 
 fn single_copy_fixture(config: Option<&str>) -> Fixture {
     let fixture = Fixture::pnpm().tag_independent();
@@ -1857,7 +1884,7 @@ fn single_copy_refuses_a_second_copy_and_restores_the_lock() {
         );
         assert!(
             !upgrade.applied_names().contains("log-symbols"),
-            "the candidate that adds the copy must not land\napplied={:?}",
+            "the candidate that adds the copy must not land: applied={:?}",
             upgrade.applied_names()
         );
         let reasons = upgrade.skipped_reasons_for("log-symbols");
@@ -1931,7 +1958,7 @@ fn a_second_copy_is_committed_with_a_warning_naming_its_requirer() {
     );
     assert!(
         upgrade.applied_names().contains("log-symbols"),
-        "log-symbols lands\napplied={:?}\nheld={:?}",
+        "log-symbols lands: applied={:?}, held={:?}",
         upgrade.applied_names(),
         upgrade.held_conflict_names()
     );
@@ -1961,23 +1988,25 @@ fn a_second_copy_is_committed_with_a_warning_naming_its_requirer() {
 /// Two members that declare the SAME dependency at DIFFERENT majors. pnpm keeps both lines (like
 /// cargo, unlike uv's single flat environment), so the whole-graph resolve must preserve them:
 /// exact-pinning one target across the workspace would collapse every other copy onto it.
-const MULTI_VERSION_A_PACKAGE_JSON: &str = r#"{
-  "name": "@cooldown/app-v4",
-  "version": "0.1.0",
-  "dependencies": {
-    "chalk": "^4.1.0"
-  }
-}
-"#;
+const MULTI_VERSION_A_PACKAGE_JSON: &str = indoc! {r#"
+    {
+      "name": "@cooldown/app-v4",
+      "version": "0.1.0",
+      "dependencies": {
+        "chalk": "^4.1.0"
+      }
+    }
+"#};
 
-const MULTI_VERSION_B_PACKAGE_JSON: &str = r#"{
-  "name": "@cooldown/app-v5",
-  "version": "0.1.0",
-  "dependencies": {
-    "chalk": "^5.0.0"
-  }
-}
-"#;
+const MULTI_VERSION_B_PACKAGE_JSON: &str = indoc! {r#"
+    {
+      "name": "@cooldown/app-v5",
+      "version": "0.1.0",
+      "dependencies": {
+        "chalk": "^5.0.0"
+      }
+    }
+"#};
 
 /// An early seed so the chalk v5 line has a clear within-window forward move (the v4 line is already at
 /// its final 4.1.2). Both majors are present in the seed lock.
@@ -2957,13 +2986,24 @@ fn sync_writes_minimum_release_age_exclude_for_latest_packages() {
     let fixture = Fixture::pnpm().tag_independent();
     fixture.write(
         "package.json",
-        "{\n  \"name\": \"cooldown-sync-fixture\",\n  \"version\": \"0.1.0\",\n  \"private\": true\n}\n",
+        indoc! {r#"
+            {
+              "name": "cooldown-sync-fixture",
+              "version": "0.1.0",
+              "private": true
+            }
+        "#},
     );
     fixture.write("pnpm-workspace.yaml", "packages: []\n");
     fixture.write("pnpm-lock.yaml", "lockfileVersion: '9.0'\n");
     fixture.write(
         "cooldown.toml",
-        "min-age = \"14d\"\n\n[package.\"@typescript/native-preview\"]\nlatest = true\n",
+        indoc! {r#"
+            min-age = "14d"
+
+            [package."@typescript/native-preview"]
+            latest = true
+        "#},
     );
 
     let report = fixture.cooldown_json(&["sync", "--tool", "pnpm"]);
@@ -2995,7 +3035,13 @@ fn sync_reports_selectors_pnpm_would_match_differently() {
     let fixture = Fixture::pnpm().tag_independent();
     fixture.write(
         "package.json",
-        "{\n  \"name\": \"cooldown-sync-fixture\",\n  \"version\": \"0.1.0\",\n  \"private\": true\n}\n",
+        indoc! {r#"
+            {
+              "name": "cooldown-sync-fixture",
+              "version": "0.1.0",
+              "private": true
+            }
+        "#},
     );
     fixture.write("pnpm-workspace.yaml", "packages: []\n");
     fixture.write("pnpm-lock.yaml", "lockfileVersion: '9.0'\n");
@@ -3034,7 +3080,10 @@ fn sync_reports_selectors_pnpm_would_match_differently() {
 
     let yaml = String::from_utf8(fixture.read_bytes("pnpm-workspace.yaml")).expect("utf8");
     assert!(
-        yaml.contains("minimumReleaseAgeExclude:\n  - \"*-plugin\"\n"),
+        yaml.contains(indoc! {r#"
+            minimumReleaseAgeExclude:
+              - "*-plugin"
+        "#}),
         "the pnpm-safe selector is written: {yaml}"
     );
     assert!(
@@ -3112,7 +3161,7 @@ fn sync_withholds_a_partially_exempt_latest_glob() {
     // pnpm's single minute count has no per-kind window, so the 30-day major window is reported.
     assert!(
         report.warning_messages().iter().any(|message| message
-            .contains("`major = \"30d\"` from `repo:cooldown.toml` is not represented")),
+            .contains(r#"`major = "30d"` from `repo:cooldown.toml` is not represented"#)),
         "the per-kind window the native config omits is reported: {report:?}"
     );
 
@@ -3192,7 +3241,10 @@ fn sync_writes_a_fully_exempt_latest_glob() {
     assert!(report.warning_kinds().is_empty(), "{report:?}");
     let yaml = String::from_utf8(fixture.read_bytes("pnpm-workspace.yaml")).expect("utf8");
     assert!(
-        yaml.contains("minimumReleaseAgeExclude:\n  - \"@corp/*\"\n"),
+        yaml.contains(indoc! {r#"
+            minimumReleaseAgeExclude:
+              - "@corp/*"
+        "#}),
         "the glob is written: {yaml}"
     );
 }
@@ -3781,7 +3833,12 @@ fn pooled_pnpm_fixtures_share_only_finished_metadata_entries() -> eyre::Result<(
     // pnpm replaces an entry by renaming a fresh file over it, and can delete one; neither touches
     // the pooled entry or the first fixture's copy.
     let replacement = seeded.with_extension("jsonl_tmp_probe");
-    std::fs::write(&replacement, "{}\n{}")?;
+    std::fs::write(
+        &replacement,
+        indoc! {"
+        {}
+        {}"},
+    )?;
     std::fs::rename(&replacement, &seeded)?;
     std::fs::remove_file(&seeded)?;
     assert_eq!(std::fs::read(&pooled)?, pooled_bytes);
@@ -3792,13 +3849,25 @@ fn pooled_pnpm_fixtures_share_only_finished_metadata_entries() -> eyre::Result<(
     let valid = seeded.with_file_name("cooldown-valid-probe.jsonl");
     std::fs::write(
         &valid,
-        "{\"etag\":\"probe\"}\n{\"name\":\"cooldown-valid-probe\"}",
+        indoc! {r#"
+            {"etag":"probe"}
+            {"name":"cooldown-valid-probe"}"#},
     )?;
     let damaged = seeded.with_file_name("cooldown-damaged-probe.jsonl");
-    std::fs::write(&damaged, "{\"etag\":\"probe\"}\n{\"name\":")?;
+    std::fs::write(
+        &damaged,
+        indoc! {r#"
+        {"etag":"probe"}
+        {"name":"#},
+    )?;
     // A body that parses as JSON but is no object is just as unreadable to pnpm.
     let unloadable = seeded.with_file_name("cooldown-unloadable-probe.jsonl");
-    std::fs::write(&unloadable, "{\"etag\":\"probe\"}\nnull")?;
+    std::fs::write(
+        &unloadable,
+        indoc! {r#"
+        {"etag":"probe"}
+        null"#},
+    )?;
     second
         .run_tool("pnpm", &["--version"], &[])
         .require_success()?;
@@ -3848,7 +3917,13 @@ fn find_metadata_entry(
 fn upgrade_ignores_a_link_out_of_the_workspace_where_pnpm_finds_no_member() -> eyre::Result<()> {
     skip_if_missing!("pnpm", Ok(()));
     let fixture = Fixture::pnpm().tag_independent();
-    fixture.write("pnpm-workspace.yaml", "packages:\n  - 'packages/*'\n");
+    fixture.write(
+        "pnpm-workspace.yaml",
+        indoc! {"
+        packages:
+          - 'packages/*'
+    "},
+    );
     fixture.write(
         "package.json",
         r#"{"name": "root", "version": "0.0.0", "private": true}"#,
@@ -3877,7 +3952,7 @@ fn upgrade_ignores_a_link_out_of_the_workspace_where_pnpm_finds_no_member() -> e
     );
     let lock = String::from_utf8(fixture.read_bytes("pnpm-lock.yaml"))?;
     for importer in ["  packages/a:", "  packages/b:"] {
-        assert!(lock.contains(importer), "{importer} kept in\n{lock}");
+        assert!(lock.contains(importer), "{importer} kept in: {lock}");
     }
     assert_bare_pnpm_accepts_the_lock(&fixture, "bare pnpm reads the upgraded workspace")
 }
@@ -3913,7 +3988,7 @@ fn upgrade_keeps_a_standalone_projects_lock_to_its_root() -> eyre::Result<()> {
     );
     let lock = String::from_utf8(fixture.read_bytes("pnpm-lock.yaml"))?;
     for importer in ["  examples/demo:", "  vendor/x:"] {
-        assert!(!lock.contains(importer), "{importer} recorded in\n{lock}");
+        assert!(!lock.contains(importer), "{importer} recorded in: {lock}");
     }
     assert_bare_pnpm_accepts_the_lock(&fixture, "bare pnpm reads the upgraded project")
 }
@@ -3926,7 +4001,13 @@ fn upgrade_leaves_the_manifest_of_a_package_an_override_holds() -> eyre::Result<
     let fixture = Fixture::pnpm().tag_independent();
     let manifest = r#"{"name": "root", "version": "0.0.0", "dependencies": {"is-number": "^6.0.0", "is-odd": "^2.0.0"}}"#;
     fixture.write("package.json", manifest);
-    fixture.write("pnpm-workspace.yaml", "overrides:\n  is-number: ^6.0.0\n");
+    fixture.write(
+        "pnpm-workspace.yaml",
+        indoc! {"
+        overrides:
+          is-number: ^6.0.0
+    "},
+    );
     seed_lock(&fixture, FREEZE);
 
     let report = fixture.cooldown_json(&["upgrade", "--major", "--freeze", FREEZE]);
@@ -3967,11 +4048,20 @@ fn upgrade_holds_a_package_whose_patch_it_would_orphan() -> eyre::Result<()> {
     );
     fixture.write(
         "patches/is-odd.patch",
-        "diff --git a/index.js b/index.js\n--- a/index.js\n+++ b/index.js\n@@ -1 +1,2 @@\n+// patched\n",
+        indoc! {"
+            diff --git a/index.js b/index.js
+            --- a/index.js
+            +++ b/index.js
+            @@ -1 +1,2 @@
+            +// patched
+        "},
     );
     fixture.write(
         "pnpm-workspace.yaml",
-        "patchedDependencies:\n  is-odd@2.0.0: patches/is-odd.patch\n",
+        indoc! {"
+            patchedDependencies:
+              is-odd@2.0.0: patches/is-odd.patch
+        "},
     );
     seed_lock(&fixture, FREEZE);
 

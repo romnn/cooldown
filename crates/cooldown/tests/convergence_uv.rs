@@ -58,16 +58,17 @@ const PYTHON_VERSION: &str = "3.12";
 /// The conflict fixture manifest. `certifi` is a direct dep with a loose floor so the manifest
 /// admits older matured versions (this is what makes the `fix` downgrades land); huggingface-hub
 /// and typer carry the mutually-exclusive requirement that drives the upgrade conflict.
-const PYPROJECT: &str = r#"[project]
-name = "cooldown-conflict-fixture"
-version = "0.1.0"
-requires-python = ">=3.10"
-dependencies = [
-    "huggingface-hub>=0.30.0",
-    "typer>=0.24.0",
-    "certifi>=2026.1.1",
-]
-"#;
+const PYPROJECT: &str = indoc! {r#"
+    [project]
+    name = "cooldown-conflict-fixture"
+    version = "0.1.0"
+    requires-python = ">=3.10"
+    dependencies = [
+        "huggingface-hub>=0.30.0",
+        "typer>=0.24.0",
+        "certifi>=2026.1.1",
+    ]
+"#};
 
 /// Seed a uv.lock by resolving the fixture at `cutoff`, so the starting state is itself
 /// reproducible from PyPI history. uv records the cutoff in the lock, so cooldown's freshness check
@@ -465,11 +466,11 @@ fn outdated_agrees_with_upgrade() {
     );
     assert!(
         held.is_subset(&blocked),
-        "every held candidate must be blocked by outdated\nheld={held:?}\nblocked={blocked:?}"
+        "every held candidate must be blocked by outdated: held={held:?}, blocked={blocked:?}"
     );
     assert!(
         adoptable.is_disjoint(&held),
-        "nothing `outdated` calls adoptable may be held by upgrade\nadoptable={adoptable:?}\nheld={held:?}"
+        "nothing `outdated` calls adoptable may be held by upgrade: adoptable={adoptable:?}, held={held:?}"
     );
 }
 
@@ -498,7 +499,7 @@ fn upgrade_dry_run_agrees_with_real_upgrade() {
 
     assert_eq!(
         real_held, dry_held,
-        "dry-run held set must equal the real upgrade held set\nreal={real_held:?}\ndry={dry_held:?}"
+        "dry-run held set must equal the real upgrade held set: real={real_held:?}, dry={dry_held:?}"
     );
     assert_eq!(
         lock_before, lock_after,
@@ -555,18 +556,19 @@ fn fix_matures_too_fresh_deps_and_is_idempotent() {
 /// `[build-system].requires`, alongside one ordinary dependency. uv resolves the build backend in an
 /// isolated environment and never records it in `uv.lock`, so only cooldown's manifest-constraint
 /// path can surface it — these tests exercise that path end to end against the real resolver.
-const BUILD_BACKEND_PYPROJECT: &str = r#"[project]
-name = "cooldown-build-backend-fixture"
-version = "0.1.0"
-requires-python = ">=3.10"
-dependencies = [
-    "certifi>=2024.1.1",
-]
+const BUILD_BACKEND_PYPROJECT: &str = indoc! {r#"
+    [project]
+    name = "cooldown-build-backend-fixture"
+    version = "0.1.0"
+    requires-python = ">=3.10"
+    dependencies = [
+        "certifi>=2024.1.1",
+    ]
 
-[build-system]
-requires = ["hatchling>=1.18.0"]
-build-backend = "hatchling.build"
-"#;
+    [build-system]
+    requires = ["hatchling>=1.18.0"]
+    build-backend = "hatchling.build"
+"#};
 
 /// Seed the lock at `FREEZE` so the ordinary dependency (`certifi`) is already at its newest matured
 /// version: the only thing left to move is the build-backend floor, isolating the manifest-constraint
@@ -675,20 +677,22 @@ fn upgrade_raises_the_build_backend_floor_without_touching_the_lock() {
 /// uv resolves the whole workspace into one shared `uv.lock` (a single flat environment — unlike
 /// cargo/pnpm it cannot hold two versions of one package), so the upgrade must reach the member's
 /// declaration. This is the monorepo-conformance analog of the pnpm member-dep regression.
-const WORKSPACE_ROOT_PYPROJECT: &str = r#"[tool.uv.workspace]
-members = ["packages/app"]
-"#;
+const WORKSPACE_ROOT_PYPROJECT: &str = indoc! {r#"
+    [tool.uv.workspace]
+    members = ["packages/app"]
+"#};
 
 /// The member that actually declares `certifi`, with a loose floor so an older seed is a clear
 /// forward move. Declared only here — the workspace root carries no dependencies of its own.
-const WORKSPACE_MEMBER_PYPROJECT: &str = r#"[project]
-name = "cooldown-uv-workspace-member"
-version = "0.1.0"
-requires-python = ">=3.10"
-dependencies = [
-    "certifi>=2024.1.1",
-]
-"#;
+const WORKSPACE_MEMBER_PYPROJECT: &str = indoc! {r#"
+    [project]
+    name = "cooldown-uv-workspace-member"
+    version = "0.1.0"
+    requires-python = ">=3.10"
+    dependencies = [
+        "certifi>=2024.1.1",
+    ]
+"#};
 
 /// An early seed cutoff so the member's `certifi` resolves to an old version, strictly below the
 /// newest matured under `FREEZE` — a clear forward move the upgrade must land.
@@ -721,7 +725,7 @@ fn upgrade_moves_a_member_declared_dependency() {
     // re-resolve MUST reach the member and move it forward.
     assert!(
         upgrade.applied_names().contains("certifi"),
-        "member-declared certifi must be upgraded\napplied={:?}\nheld={:?}",
+        "member-declared certifi must be upgraded: applied={:?}, held={:?}",
         upgrade.applied_names(),
         upgrade.held_conflict_names()
     );
@@ -770,11 +774,11 @@ fn outdated_does_not_falsely_block_a_member_declared_dependency() {
 
     assert!(
         adoptable.contains("certifi"),
-        "member-declared certifi must be adoptable\nadoptable={adoptable:?}\nblocked={blocked:?}"
+        "member-declared certifi must be adoptable: adoptable={adoptable:?}, blocked={blocked:?}"
     );
     assert!(
         !blocked.contains("certifi"),
-        "member-declared certifi must NOT be falsely blocked\nblocked={blocked:?}"
+        "member-declared certifi must NOT be falsely blocked: blocked={blocked:?}"
     );
 }
 
@@ -886,7 +890,7 @@ fn package_exemption_reaches_uv_through_sync_and_cooldown_commands() {
     assert!(
         uv_toml.contains(r#"exclude-newer = "2026-06-07T00:00:00Z""#)
             && uv_toml.contains("exclude-newer-package = { certifi = false }"),
-        "unexpected uv.toml after sync:\n{uv_toml}\n{}",
+        "unexpected uv.toml after sync: {uv_toml}, {}",
         synced.stderr_str()
     );
 
@@ -918,7 +922,7 @@ fn package_exemption_reaches_uv_through_sync_and_cooldown_commands() {
     let uv_toml = String::from_utf8_lossy(&fixture.read_bytes("uv.toml")).into_owned();
     assert!(
         !uv_toml.contains("exclude-newer-package"),
-        "sync must remove the entry it wrote:\n{uv_toml}"
+        "sync must remove the entry it wrote: {uv_toml}"
     );
     let refused = fixture.cooldown_json(&["check", "--tool", "uv"]);
     assert!(

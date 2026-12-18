@@ -2,11 +2,11 @@
 //! the lock entry its own effective selector names, so the dependency rows, the exact-pin guard,
 //! and the landing check judge each member on its own copy.
 
-use super::*;
+use super::super::*;
 use crate::lock::yarn_fixtures::{self, YarnWorkspace};
 use crate::lock::{Npm, Yarn};
 use color_eyre::eyre;
-use indoc::indoc;
+use indoc::{formatdoc, indoc};
 
 fn tool() -> eyre::Result<(tempfile::TempDir, NpmTool<Yarn>)> {
     let cache = tempfile::tempdir()?;
@@ -213,7 +213,9 @@ async fn yarn_a_shared_release_takes_the_identity_any_entry_proves() -> eyre::Re
         .lock
         .split_once("\n\"isnum@")
         .ok_or_else(|| eyre::eyre!("the fixture lists the git entry before the alias"))?;
-    let reordered = format!("\"isnum@{alias}\n{git}");
+    let reordered = formatdoc! {r#"
+        "isnum@{alias}
+        {git}"#};
 
     for lock in [fixture.lock.to_string(), reordered] {
         let mut files: Vec<(&str, &str)> = fixture.manifests.to_vec();
@@ -795,8 +797,12 @@ async fn yarn_rolls_back_only_the_candidate_that_moves_an_excluded_members_pin()
     // in-range landings left the manifest as it was.
     let first_landed = SIBLING_PIN_LOCK
         .replace(
-            "first@^1.0.0:\n  version \"1.0.0\"",
-            "first@^1.0.0:\n  version \"1.1.0\"",
+            indoc! {r#"
+                first@^1.0.0:
+                  version "1.0.0""#},
+            indoc! {r#"
+                first@^1.0.0:
+                  version "1.1.0""#},
         )
         .replace("/first-1.0.0.tgz", "/first-1.1.0.tgz");
     assert_eq!(
@@ -1115,12 +1121,21 @@ fn yarn_landing_is_verified_at_each_members_selector() -> eyre::Result<()> {
     let write_lock = |entries: &[(&str, &str)]| -> eyre::Result<()> {
         let entries = entries
             .iter()
-            .map(|(descriptors, version)| format!("{descriptors}:\n  version \"{version}\"\n"))
+            .map(|(descriptors, version)| {
+                formatdoc! {r#"
+                {descriptors}:
+                  version "{version}"
+            "#}
+            })
             .collect::<Vec<_>>()
             .join("\n");
         std::fs::write(
             project.root.join("yarn.lock"),
-            format!("# yarn lockfile v1\n\n\n{entries}"),
+            formatdoc! {"
+                # yarn lockfile v1
+
+
+                {entries}"},
         )?;
         Ok(())
     };

@@ -11,6 +11,7 @@
 
 mod support;
 
+use indoc::indoc;
 use support::{ChangeVersions, Fixture};
 
 /// PyPI history before this instant is immutable. `requests` has a within-major target after 2.28.0
@@ -109,8 +110,11 @@ fn upgrade_rewrites_plain_requirements_file_and_converges() {
 
 #[test]
 fn upgrade_refuses_hash_checked_requirements_without_mutating_them() {
-    let fixture =
-        requirements_fixture("--require-hashes\nrequests==2.28.0 \\\n    --hash=sha256:old\n");
+    let fixture = requirements_fixture(indoc! {r"
+            --require-hashes
+            requests==2.28.0 \
+                --hash=sha256:old
+        "});
     let before = fixture.read_bytes("requirements.txt");
 
     let upgrade = fixture.cooldown_json(&[

@@ -328,10 +328,7 @@ mod tests {
     #[test]
     fn project_identity_is_slash_separated_on_windows() {
         assert_eq!(
-            scan_relative_project(
-                Utf8Path::new("C:\\repo\\tools\\x"),
-                Utf8Path::new("C:\\repo")
-            ),
+            scan_relative_project(Utf8Path::new(r"C:\repo\tools\x"), Utf8Path::new(r"C:\repo")),
             Utf8PathBuf::from("tools/x")
         );
     }

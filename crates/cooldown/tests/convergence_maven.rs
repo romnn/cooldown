@@ -96,7 +96,10 @@ fn dependencies(seed: Seed) -> String {
         .iter()
         .map(|(coordinate, version)| dependency(coordinate, version))
         .collect();
-    format!("<dependencies>\n{declared}</dependencies>\n")
+    formatdoc! {"
+        <dependencies>
+        {declared}</dependencies>
+    "}
 }
 
 /// A standalone pom for `demo:demo` with `sections` (whole top-level elements) inside `<project>`.
@@ -373,7 +376,7 @@ fn assert_maven_selects(fixture: &Fixture, dir: Option<&str>, rows: &BTreeSet<Ro
         assert_eq!(
             jar(&resolved, name).as_ref(),
             Some(to),
-            "Maven must resolve {name} at its target, not {from}\nresolved={resolved:?}"
+            "Maven must resolve {name} at its target, not {from}: resolved={resolved:?}"
         );
     }
 }
@@ -421,11 +424,11 @@ fn outdated_agrees_with_upgrade_on_the_matured_target() {
     let held = upgrade.held_conflict_names();
     assert!(
         held.is_subset(&blocked),
-        "every held candidate must be blocked by outdated\nheld={held:?}\nblocked={blocked:?}"
+        "every held candidate must be blocked by outdated: held={held:?}, blocked={blocked:?}"
     );
     assert!(
         adoptable.is_disjoint(&held),
-        "nothing outdated calls adoptable may be held by upgrade\nadoptable={adoptable:?}\nheld={held:?}"
+        "nothing outdated calls adoptable may be held by upgrade: adoptable={adoptable:?}, held={held:?}"
     );
 
     let resolved = maven_resolved(&fixture);
@@ -437,7 +440,7 @@ fn outdated_agrees_with_upgrade_on_the_matured_target() {
         );
         assert!(
             adoptable.contains(name) && !blocked.contains(name),
-            "{name} must be adoptable\n{outdated:#?}"
+            "{name} must be adoptable: {outdated:#?}"
         );
         let target = outdated
             .item_field_str(name, "adoptableTarget")
@@ -475,12 +478,12 @@ fn upgrade_lands_each_planned_change_on_its_target_and_converges() {
     );
     assert!(
         upgrade.held_conflict_names().is_empty(),
-        "nothing in this graph caps a dependency, so nothing may be held\n{upgrade:#?}"
+        "nothing in this graph caps a dependency, so nothing may be held: {upgrade:#?}"
     );
     assert_eq!(
         upgrade.applied_names(),
         BTreeSet::from([TEXT.to_owned(), LANG.to_owned()]),
-        "both matured upgrades must apply\n{upgrade:#?}"
+        "both matured upgrades must apply: {upgrade:#?}"
     );
     let pom_after = fixture.read_bytes("pom.xml");
     // The pom moves exactly the applied rows, so nothing moved in silence.
@@ -503,11 +506,11 @@ fn upgrade_lands_each_planned_change_on_its_target_and_converges() {
     assert_eq!(
         second.summary_applied(),
         0,
-        "the second upgrade must be a no-op\n{second:#?}"
+        "the second upgrade must be a no-op: {second:#?}"
     );
     assert!(
         rows(&second).is_empty(),
-        "a converged pom leaves nothing to plan\n{second:#?}"
+        "a converged pom leaves nothing to plan: {second:#?}"
     );
     assert_eq!(
         fixture.read_bytes("pom.xml"),
@@ -537,7 +540,7 @@ fn upgrade_dry_run_agrees_with_real_upgrade() {
     assert!(real.ok(), "{real:#?}");
     assert!(
         !real.applied_names().is_empty(),
-        "the real run must land the matured upgrades\n{real:#?}"
+        "the real run must land the matured upgrades: {real:#?}"
     );
     assert_only_versions_rewritten(
         &applied_rows(&real),
@@ -548,7 +551,7 @@ fn upgrade_dry_run_agrees_with_real_upgrade() {
     assert_eq!(
         dispositions(&dry),
         dispositions(&real),
-        "the dry run must dispose of every row as the real run does\ndry={dry:#?}\nreal={real:#?}"
+        "the dry run must dispose of every row as the real run does: dry={dry:#?}, real={real:#?}"
     );
 }
 
@@ -568,7 +571,7 @@ fn fix_matures_too_fresh_versions_to_their_targets_and_is_idempotent() {
     assert_eq!(
         applied,
         BTreeSet::from([TEXT.to_owned(), LANG.to_owned()]),
-        "fix must mature both too-fresh dependencies\n{fixed:#?}"
+        "fix must mature both too-fresh dependencies: {fixed:#?}"
     );
     assert_eq!(
         fixed.downgraded_names(),
@@ -588,7 +591,7 @@ fn fix_matures_too_fresh_versions_to_their_targets_and_is_idempotent() {
     assert_eq!(
         again.summary_applied(),
         0,
-        "the second fix must be a no-op\n{again:#?}"
+        "the second fix must be a no-op: {again:#?}"
     );
     assert_eq!(
         fixture.read_bytes("pom.xml"),
@@ -666,7 +669,7 @@ fn an_exclusive_property_is_read_and_edited_where_it_is_defined() {
     assert_eq!(
         outdated.item_field_str(TEXT, "current"),
         jar(&resolved, TEXT),
-        "outdated must report commons-text at the version Maven resolves\n{outdated:#?}"
+        "outdated must report commons-text at the version Maven resolves: {outdated:#?}"
     );
     assert!(upgrade.ok(), "{upgrade:#?}");
     let landed = upgrade.applied_change_for(TEXT).expect("applied");
@@ -695,7 +698,7 @@ fn a_shared_property_is_held_and_left_alone() {
 
     assert!(
         upgrade.ok(),
-        "a held dependency is no failure\n{upgrade:#?}"
+        "a held dependency is no failure: {upgrade:#?}"
     );
     assert!(upgrade.applied_names().is_empty(), "{upgrade:#?}");
     assert_eq!(
@@ -723,7 +726,7 @@ fn a_command_line_property_is_read_and_never_edited() {
     assert_eq!(
         outdated.item_field_str(TEXT, "current"),
         jar(&maven_resolved(&fixture), TEXT),
-        "outdated must read the version the command line sets\n{outdated:#?}"
+        "outdated must read the version the command line sets: {outdated:#?}"
     );
     assert_eq!(
         upgrade.skipped_reasons_for(TEXT),
@@ -752,7 +755,7 @@ fn a_version_range_floats_and_is_not_planned() {
             .warning_messages()
             .iter()
             .any(|message| message.contains(TEXT) && message.contains("[1.10.0,2.0)")),
-        "outdated must say the range floats\n{outdated:#?}"
+        "outdated must say the range floats: {outdated:#?}"
     );
     assert!(rows(&upgrade).is_empty(), "{upgrade:#?}");
     assert_eq!(project_files(fixture.root()), before);
@@ -836,7 +839,7 @@ fn a_remote_bom_and_parent_stay_visible_and_unedited() {
     // The BOM and the parent are reported, the BOM-managed API is not, and says why.
     let reported = outdated.item_names();
     for name in ["org.junit:junit-bom", "org.sonatype.oss:oss-parent", TEXT] {
-        assert!(reported.contains(name), "{name}\n{outdated:#?}");
+        assert!(reported.contains(name), "{name}: {outdated:#?}");
     }
     assert!(!reported.contains("org.junit.jupiter:junit-jupiter-api"));
     assert!(
@@ -958,7 +961,7 @@ fn a_reactor_module_dry_run_agrees_with_real_upgrade() {
     assert_eq!(
         dispositions(&dry),
         dispositions(&real),
-        "the dry run must dispose of every row as the real run does\ndry={dry:#?}\nreal={real:#?}"
+        "the dry run must dispose of every row as the real run does: dry={dry:#?}, real={real:#?}"
     );
 }
 
@@ -1035,7 +1038,7 @@ fn root_and_module_pins_of_one_coordinate_move_apart() {
             .map(|(name, _, _)| name.as_str())
             .collect::<Vec<_>>(),
         [LANG],
-        "the root's matured commons-lang3 lands for the root alone\n{upgrade:#?}"
+        "the root's matured commons-lang3 lands for the root alone: {upgrade:#?}"
     );
     assert_eq!(
         module_rows
@@ -1043,7 +1046,7 @@ fn root_and_module_pins_of_one_coordinate_move_apart() {
             .map(|(name, _, _)| name.as_str())
             .collect::<Vec<_>>(),
         [TEXT],
-        "the module's commons-text lands, and its newer commons-lang3 stays\n{upgrade:#?}"
+        "the module's commons-text lands, and its newer commons-lang3 stays: {upgrade:#?}"
     );
     // Each pom moves exactly its own member's rows.
     let root_after = fixture.read_bytes("pom.xml");
@@ -1061,7 +1064,7 @@ fn root_and_module_pins_of_one_coordinate_move_apart() {
             .map(|(name, _, _)| name.as_str())
             .collect::<Vec<_>>(),
         [LANG],
-        "fix matures the module's too-fresh commons-lang3\n{fixed:#?}"
+        "fix matures the module's too-fresh commons-lang3: {fixed:#?}"
     );
     assert_eq!(
         fixture.read_bytes("pom.xml"),
@@ -1084,15 +1087,13 @@ fn root_and_module_pins_of_one_coordinate_move_apart() {
 #[test]
 fn a_test_jar_beside_its_jar_moves_on_its_own() {
     skip_if_missing!("mvn");
-    let declared = format!(
-        "<dependencies>\n{}{}</dependencies>\n",
+    let declared = formatdoc! {"
+        <dependencies>
+        {}{}</dependencies>
+        ",
         dependency(LANG, "3.12.0"),
-        dependency_with(
-            LANG,
-            "3.17.0",
-            "\n  <type>test-jar</type>\n  <scope>test</scope>"
-        )
-    );
+        dependency_with(LANG, "3.17.0", "<type>test-jar</type><scope>test</scope>"),
+    };
     let fixture = fixture_with_pom(&pom(&declared));
     let test_jar = artifact_key(LANG, "test-jar", "");
     let jar_key = artifact_key(LANG, "jar", "");
@@ -1301,7 +1302,11 @@ fn a_dependency_a_profile_declares_is_not_planned() {
     profiled = dependencies(&[(TEXT, "1.11.0")])}));
     fixture.write(
         "src/main/java/demo/Demo.java",
-        "package demo;\n\npublic class Demo {}\n",
+        indoc! {"
+            package demo;
+
+            public class Demo {}
+        "},
     );
     let before = project_files(fixture.root());
     // The file activates the profile, so Maven resolves the profile's version, not the base one.
@@ -1353,7 +1358,9 @@ fn a_move_in_a_module_only_a_profile_lists_is_refused() {
     // `app` is the parent of `extra`, which inherits its commons-text.
     let app = reactor_module_pom("app", &dependency(TEXT, "1.10.0")).replace(
         "<artifactId>app</artifactId>",
-        "<artifactId>app</artifactId>\n  <packaging>pom</packaging>",
+        indoc! {"
+            <artifactId>app</artifactId>
+              <packaging>pom</packaging>"},
     );
     fixture.write("app/pom.xml", &app);
     let extra = reactor_module_pom("extra", "")
@@ -1363,7 +1370,7 @@ fn a_move_in_a_module_only_a_profile_lists_is_refused() {
         )
         .replace(
             "</parent>",
-            "  <relativePath>../app/pom.xml</relativePath>\n  </parent>",
+            "<relativePath>../app/pom.xml</relativePath></parent>",
         );
     fixture.write("extra/pom.xml", &extra);
     fixture.write("extra.enabled", "");
@@ -1375,13 +1382,13 @@ fn a_move_in_a_module_only_a_profile_lists_is_refused() {
             .and_then(|module| module.get(&artifact_key(TEXT, "jar", "")))
             .map(String::as_str),
         Some("1.10.0"),
-        "the file activates the profile, so Maven builds the module\n{collected:?}"
+        "the file activates the profile, so Maven builds the module: {collected:?}"
     );
 
     for dir in [None, Some("app")] {
         let upgrade = fixture.cooldown_json_in(dir, &["upgrade", "--freeze", FREEZE]);
 
-        assert!(upgrade.applied_names().is_empty(), "{dir:?}\n{upgrade:#?}");
+        assert!(upgrade.applied_names().is_empty(), "{dir:?}: {upgrade:#?}");
         // The reactor holds the move as a conflict that names the module it would also move.
         // Unscoped, the module is also a project of its own, which no reactor lists.
         let held: Vec<(&str, &str)> = upgrade
@@ -1400,7 +1407,7 @@ fn a_move_in_a_module_only_a_profile_lists_is_refused() {
         assert!(
             matches!(held.as_slice(), [("resolver_conflict", detail)]
                 if detail.contains("extra/pom.xml") && detail.contains("did not plan")),
-            "{dir:?}\n{upgrade:#?}"
+            "{dir:?}: {upgrade:#?}"
         );
         assert_eq!(project_files(fixture.root()), before, "{dir:?}");
     }
@@ -1444,7 +1451,7 @@ fn comments_and_plugin_dependencies_are_not_read() {
     assert_eq!(
         upgrade.item_names(),
         BTreeSet::from([TEXT.to_owned()]),
-        "only the project's own dependency is planned, and nothing is held\n{upgrade:#?}"
+        "only the project's own dependency is planned, and nothing is held: {upgrade:#?}"
     );
     assert_only_versions_rewritten(
         &applied_rows(&upgrade),
@@ -1476,8 +1483,16 @@ fn build_reports_a_compile_error_validate_misses() {
         fixture.write("src/main/java/demo/Demo.java", source);
         fixture
     };
-    let compiles = project("package demo;\n\npublic class Demo {}\n");
-    let broken = project("package demo;\n\npublic class Demo { int }\n");
+    let compiles = project(indoc! {"
+        package demo;
+
+        public class Demo {}
+    "});
+    let broken = project(indoc! {"
+        package demo;
+
+        public class Demo { int }
+    "});
     broken
         .run_tool("mvn", &["-B", "-ntp", "-q", "validate"], &[])
         .expect_success();

@@ -419,11 +419,11 @@ async fn a_refused_repin_restores_the_lock_the_overshoot_replaced() -> eyre::Res
 fn graph_lock(locals: &[(&str, &str, &[&str])], packages: &[(&str, &str, &[&str])]) -> String {
     let block = |name: &str, version: &str, dependencies: &[&str], source: Option<&str>| {
         let source = source
-            .map(|source| format!("source = \"{source}\""))
+            .map(|source| format!(r#"source = "{source}""#))
             .unwrap_or_default();
         let entries: Vec<String> = dependencies
             .iter()
-            .map(|entry| format!("\"{entry}\""))
+            .map(|entry| format!(r#""{entry}""#))
             .collect();
         let entries = entries.join(", ");
         formatdoc! {r#"

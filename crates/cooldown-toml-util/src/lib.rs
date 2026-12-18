@@ -212,6 +212,7 @@ fn plain_value(value: &toml_edit::Value) -> Result<toml::Value, toml::de::Error>
 mod tests {
     use super::*;
     use camino::Utf8PathBuf;
+    use indoc::indoc;
 
     #[derive(Debug, serde::Deserialize, PartialEq, Eq)]
     struct Doc {
@@ -240,7 +241,7 @@ mod tests {
     fn valid_toml_parses() {
         let dir = tempfile::tempdir().expect("tempdir");
         let path = Utf8PathBuf::from_path_buf(dir.path().join("doc.toml")).expect("utf8 path");
-        std::fs::write(&path, "value = \"ok\"").expect("write");
+        std::fs::write(&path, r#"value = "ok""#).expect("write");
 
         let parsed = read_toml_file::<Doc>(&path, "doc.toml").expect("parse");
         assert_eq!(parsed.expect("document"), Doc { value: "ok".into() });
@@ -253,7 +254,14 @@ mod tests {
             Utf8PathBuf::from_path_buf(dir.path().join("pyproject.toml")).expect("utf8 path");
         std::fs::write(
             &path,
-            "[project]\nname = \"demo\"\n\n[tool.uv]\n# managed: edit the policy source instead\nexclude-newer = \"7 days\"\n",
+            indoc! {r#"
+                [project]
+                name = "demo"
+
+                [tool.uv]
+                # managed: edit the policy source instead
+                exclude-newer = "7 days"
+            "#},
         )
         .expect("write");
 
@@ -261,12 +269,12 @@ mod tests {
             .expect("set");
         assert!(changed);
         let after = std::fs::read_to_string(&path).expect("read");
-        assert!(after.contains("exclude-newer = \"14 days\""));
+        assert!(after.contains(r#"exclude-newer = "14 days""#));
         assert!(
             after.contains("# managed: edit the policy source instead"),
             "the key's leading comment must be preserved"
         );
-        assert!(after.contains("name = \"demo\""), "other tables untouched");
+        assert!(after.contains(r#"name = "demo""#), "other tables untouched");
 
         // Idempotent: setting the same value again reports no change and rewrites nothing.
         let again = set_toml_string(&path, &["tool", "uv", "exclude-newer"], "14 days", false)
@@ -294,16 +302,22 @@ mod tests {
 
     #[test]
     fn replace_value_keeps_the_old_values_decor() {
-        let mut doc = "a = \"1\"         # must match b\nb = { version = \"1\" }\n"
-            .parse::<toml_edit::DocumentMut>()
-            .expect("parse");
+        let mut doc = indoc! {r#"
+            a = "1"         # must match b
+            b = { version = "1" }
+        "#}
+        .parse::<toml_edit::DocumentMut>()
+        .expect("parse");
 
         replace_value(&mut doc["a"], "2");
         replace_value(&mut doc["b"]["version"], "2");
 
         assert_eq!(
             doc.to_string(),
-            "a = \"2\"         # must match b\nb = { version = \"2\" }\n"
+            indoc! {r#"
+                a = "2"         # must match b
+                b = { version = "2" }
+            "#}
         );
     }
 
@@ -312,7 +326,10 @@ mod tests {
         let dir = tempfile::tempdir().expect("tempdir");
         let path =
             Utf8PathBuf::from_path_buf(dir.path().join("pyproject.toml")).expect("utf8 path");
-        let before = "[tool.uv]\nexclude-newer = \"7 days\"\n";
+        let before = indoc! {r#"
+            [tool.uv]
+            exclude-newer = "7 days"
+        "#};
         std::fs::write(&path, before).expect("write");
 
         // Dry run reports it *would* change but leaves the file byte-for-byte identical.
@@ -332,7 +349,14 @@ mod tests {
         let dir = tempfile::tempdir().expect("tempdir");
         let path =
             Utf8PathBuf::from_path_buf(dir.path().join("pyproject.toml")).expect("utf8 path");
-        std::fs::write(&path, "[project]\nname = \"demo\"\n").expect("write");
+        std::fs::write(
+            &path,
+            indoc! {r#"
+            [project]
+            name = "demo"
+        "#},
+        )
+        .expect("write");
 
         let changed = set_toml_string(&path, &["tool", "uv", "exclude-newer"], "14 days", false)
             .expect("set");
@@ -365,7 +389,14 @@ mod tests {
     fn set_toml_value_inserts_rewrites_and_removes_a_table() {
         let dir = tempfile::tempdir().expect("tempdir");
         let path = Utf8PathBuf::from_path_buf(dir.path().join("uv.toml")).expect("utf8 path");
-        std::fs::write(&path, "# repo window\nexclude-newer = \"14 days\"\n").expect("write");
+        std::fs::write(
+            &path,
+            indoc! {r#"
+            # repo window
+            exclude-newer = "14 days"
+        "#},
+        )
+        .expect("write");
         let key = ["exclude-newer-package"];
 
         // Insert
@@ -373,7 +404,11 @@ mod tests {
         assert!(set_toml_value(&path, &key, Some(exempt.clone()), false).expect("insert"));
         assert_eq!(
             std::fs::read_to_string(&path).expect("read"),
-            "# repo window\nexclude-newer = \"14 days\"\nexclude-newer-package = { onnxruntime = false }\n"
+            indoc! {r#"
+                # repo window
+                exclude-newer = "14 days"
+                exclude-newer-package = { onnxruntime = false }
+            "#}
         );
         assert!(!set_toml_value(&path, &key, Some(exempt), false).expect("idempotent"));
 
@@ -383,14 +418,17 @@ mod tests {
         assert!(
             std::fs::read_to_string(&path)
                 .expect("read")
-                .contains("exclude-newer-package = { numpy = \"30 days\", onnxruntime = false }")
+                .contains(r#"exclude-newer-package = { numpy = "30 days", onnxruntime = false }"#)
         );
 
         // Remove
         assert!(set_toml_value(&path, &key, None, false).expect("remove"));
         assert_eq!(
             std::fs::read_to_string(&path).expect("read"),
-            "# repo window\nexclude-newer = \"14 days\"\n"
+            indoc! {r#"
+                # repo window
+                exclude-newer = "14 days"
+            "#}
         );
         assert!(!set_toml_value(&path, &key, None, false).expect("already absent"));
     }
@@ -401,7 +439,11 @@ mod tests {
     fn set_toml_value_compares_data_not_spelling() {
         let dir = tempfile::tempdir().expect("tempdir");
         let path = Utf8PathBuf::from_path_buf(dir.path().join("uv.toml")).expect("utf8 path");
-        let before = "[exclude-newer-package]\nonnxruntime = false\nnumpy = \"30 days\"\n";
+        let before = indoc! {r#"
+            [exclude-newer-package]
+            onnxruntime = false
+            numpy = "30 days"
+        "#};
         std::fs::write(&path, before).expect("write");
 
         let same = inline_table(&[("numpy", "30 days".into()), ("onnxruntime", false.into())]);

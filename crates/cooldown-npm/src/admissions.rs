@@ -772,7 +772,10 @@ mod tests {
             refused_at_start: &HashSet::new(),
             locked: &locked_lines,
             proven: &proven,
-            native: "packages: []\nminimumReleaseAge: 20160\n",
+            native: indoc! {"
+                packages: []
+                minimumReleaseAge: 20160
+            "},
         })?;
         assert_eq!(assessment.grants, [locked("@sentry/utils", "5.30.0")]);
         assert_eq!(
@@ -797,7 +800,10 @@ mod tests {
             refused_at_start: &HashSet::new(),
             locked: &locked_lines,
             proven: &locked_lines,
-            native: "minimumReleaseAgeExclude:\n  - \"granted@1.0.0\"\n",
+            native: indoc! {r#"
+                minimumReleaseAgeExclude:
+                  - "granted@1.0.0"
+            "#},
         })?;
         assert_eq!(assessment.edit, None);
         Ok(())
@@ -879,12 +885,19 @@ mod tests {
             refused_at_start: &HashSet::new(),
             locked: &locked_lines,
             proven: &locked_lines,
-            native: "minimumReleaseAgeExclude:\n  - \"legacy@3.0.0\"\n",
+            native: indoc! {r#"
+                minimumReleaseAgeExclude:
+                  - "legacy@3.0.0"
+            "#},
         })?;
         assert_eq!(assessment.grants, [locked("granted", "1.0.0")]);
         assert_eq!(
             edited(&assessment).as_deref(),
-            Some("minimumReleaseAgeExclude:\n  - \"legacy@3.0.0\"\n  - \"granted@1.0.0\"\n")
+            Some(indoc! {r#"
+                minimumReleaseAgeExclude:
+                  - "legacy@3.0.0"
+                  - "granted@1.0.0"
+            "#})
         );
         Ok(())
     }

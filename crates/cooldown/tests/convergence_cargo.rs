@@ -63,33 +63,36 @@ const FREEZE_LATER: &str = "2025-06-01T00:00:00Z";
 /// so the shared `serde_derive` node is capped and raising `serde` would regress it — the
 /// mutual-exclusion path. `log` is a loose-floor direct dep that gives `fix` an older matured target
 /// to roll back to.
-const ROOT_MANIFEST: &str = r#"[workspace]
-members = ["crates/app", "crates/cd-pin"]
-resolver = "2"
-"#;
+const ROOT_MANIFEST: &str = indoc! {r#"
+    [workspace]
+    members = ["crates/app", "crates/cd-pin"]
+    resolver = "2"
+"#};
 
-const APP_MANIFEST: &str = r#"[package]
-name = "app"
-version = "0.1.0"
-edition = "2021"
+const APP_MANIFEST: &str = indoc! {r#"
+    [package]
+    name = "app"
+    version = "0.1.0"
+    edition = "2021"
 
-[dependencies]
-serde = { version = "1", features = ["derive"] }
-log = "0.4"
-cd-pin = { path = "../cd-pin" }
-"#;
+    [dependencies]
+    serde = { version = "1", features = ["derive"] }
+    log = "0.4"
+    cd-pin = { path = "../cd-pin" }
+"#};
 
 /// A tiny in-workspace crate that imposes an exact `=` pin on `serde_derive`, the shared transitive
 /// that both it and `serde`'s `derive` feature pull in. The pin caps the shared single-major node so
 /// the resolver cannot freely raise it — reproducing the ping-pong the lock-diff report guards.
-const PIN_MANIFEST: &str = r#"[package]
-name = "cd-pin"
-version = "0.1.0"
-edition = "2021"
+const PIN_MANIFEST: &str = indoc! {r#"
+    [package]
+    name = "cd-pin"
+    version = "0.1.0"
+    edition = "2021"
 
-[dependencies]
-serde_derive = "=1.0.180"
-"#;
+    [dependencies]
+    serde_derive = "=1.0.180"
+"#};
 
 /// The horizon of the conflict fixture: the instant its scenario was written, so the seed is the
 /// "newest" lock of that day, far fresher than [`FREEZE`].
@@ -131,14 +134,15 @@ const FLOATED_TRANSITIVE_AS_OF: CargoAsOf = CargoAsOf {
     run: "2026-06-27T15:38:46Z",
 };
 
-const FLOATED_TRANSITIVE_MANIFEST: &str = r#"[package]
-name = "cargo-floated-transitive"
-version = "0.1.0"
-edition = "2021"
+const FLOATED_TRANSITIVE_MANIFEST: &str = indoc! {r#"
+    [package]
+    name = "cargo-floated-transitive"
+    version = "0.1.0"
+    edition = "2021"
 
-[dependencies]
-clap = { version = "4", features = ["derive"] }
-"#;
+    [dependencies]
+    clap = { version = "4", features = ["derive"] }
+"#};
 
 fn floated_transitive_fixture() -> Fixture {
     let fixture = Fixture::cargo(FLOATED_TRANSITIVE_AS_OF);
@@ -506,7 +510,7 @@ fn upgrade_reports_every_moved_version_no_silent_change() {
     let reported = report.applied_names();
     assert_eq!(
         reported, moved_in_lock,
-        "report set must equal the lock-diff set (no silent change)\nreported={reported:?}\nlock-diff={moved_in_lock:?}"
+        "report set must equal the lock-diff set (no silent change): reported={reported:?}, lock-diff={moved_in_lock:?}"
     );
 }
 
@@ -522,14 +526,15 @@ const TRANSITIVE_ADVANCE_AS_OF: CargoAsOf = CargoAsOf {
     run: "2026-08-10T15:19:20Z",
 };
 
-const TRANSITIVE_ADVANCE_MANIFEST: &str = r#"[package]
-name = "cargo-transitive-advance"
-version = "0.1.0"
-edition = "2021"
+const TRANSITIVE_ADVANCE_MANIFEST: &str = indoc! {r#"
+    [package]
+    name = "cargo-transitive-advance"
+    version = "0.1.0"
+    edition = "2021"
 
-[dependencies]
-rand = "=0.8.5"
-"#;
+    [dependencies]
+    rand = "=0.8.5"
+"#};
 
 fn transitive_advance_fixture() -> Fixture {
     let fixture = Fixture::cargo(TRANSITIVE_ADVANCE_AS_OF);
@@ -752,11 +757,11 @@ fn outdated_agrees_with_upgrade() {
     // superset, not a strict equal.
     assert!(
         held.is_subset(&blocked),
-        "every held candidate must be blocked by outdated\nheld={held:?}\nblocked={blocked:?}"
+        "every held candidate must be blocked by outdated: held={held:?}, blocked={blocked:?}"
     );
     assert!(
         adoptable.is_disjoint(&held),
-        "nothing outdated calls adoptable may be held by upgrade\nadoptable={adoptable:?}\nheld={held:?}"
+        "nothing outdated calls adoptable may be held by upgrade: adoptable={adoptable:?}, held={held:?}"
     );
 }
 
@@ -960,7 +965,7 @@ fn upgrade_dry_run_agrees_with_real_upgrade() {
 
     assert_eq!(
         real_held, dry_held,
-        "dry-run held set must equal the real upgrade held set\nreal={real_held:?}\ndry={dry_held:?}"
+        "dry-run held set must equal the real upgrade held set: real={real_held:?}, dry={dry_held:?}"
     );
     assert_eq!(
         lock_before, lock_after,
@@ -1030,7 +1035,7 @@ fn upgrade_skip_only_batch_rolls_back_manifest_and_lock() {
     );
     assert!(
         upgrade.held_conflict_names().contains("serde"),
-        "serde must be reported as held by the resolver\nheld={:?}",
+        "serde must be reported as held by the resolver: held={:?}",
         upgrade.held_conflict_names()
     );
     assert_eq!(
@@ -2099,9 +2104,9 @@ fn a_dev_dependency_ring_between_plain_packages_does_not_abort_discovery() {
         )
         .write("src/lib.rs", "");
     for (name, registry, next) in [
-        ("a", "ryu = \"1\"", "b"),
-        ("b", "cfg-if = \"1\"", "c"),
-        ("c", "log = \"0.4\"", "a"),
+        ("a", r#"ryu = "1""#, "b"),
+        ("b", r#"cfg-if = "1""#, "c"),
+        ("c", r#"log = "0.4""#, "a"),
     ] {
         fixture
             .write(
@@ -2756,7 +2761,10 @@ fn lock_flag_refreshes_a_stale_cargo_lock_before_reading_it() {
     // `--dry-run` never mutates, so `--lock` is inert and the stale lock fails closed as usual.
     fixture.write(
         "crates/app/Cargo.toml",
-        &format!("{APP_MANIFEST}regex = \"1\"\nbytes = \"1\"\n"),
+        &formatdoc! {r#"
+            {APP_MANIFEST}regex = "1"
+            bytes = "1"
+        "#},
     );
     let stale_again = fixture.read_bytes("Cargo.lock");
     let dry = fixture.cooldown_json(&["check", "--latest", "--lock", "--dry-run"]);
@@ -3404,28 +3412,31 @@ fn upgrade_reconciles_a_floated_crate_by_moving_its_requirer() {
 /// <crate>@<from> --precise <to>`, so it moves one line without collapsing the other — this test locks
 /// that property in alongside the pnpm multi-version test. (The existing fixtures already exercise
 /// member-declared deps: `serde`/`log` live in `crates/app`, never the bare `[workspace]` root.)
-const MULTI_VERSION_ROOT_MANIFEST: &str = r#"[workspace]
-members = ["crates/old", "crates/new"]
-resolver = "2"
-"#;
+const MULTI_VERSION_ROOT_MANIFEST: &str = indoc! {r#"
+    [workspace]
+    members = ["crates/old", "crates/new"]
+    resolver = "2"
+"#};
 
-const MULTI_VERSION_OLD_MANIFEST: &str = r#"[package]
-name = "old"
-version = "0.1.0"
-edition = "2021"
+const MULTI_VERSION_OLD_MANIFEST: &str = indoc! {r#"
+    [package]
+    name = "old"
+    version = "0.1.0"
+    edition = "2021"
 
-[dependencies]
-bitflags = "1"
-"#;
+    [dependencies]
+    bitflags = "1"
+"#};
 
-const MULTI_VERSION_NEW_MANIFEST: &str = r#"[package]
-name = "new"
-version = "0.1.0"
-edition = "2021"
+const MULTI_VERSION_NEW_MANIFEST: &str = indoc! {r#"
+    [package]
+    name = "new"
+    version = "0.1.0"
+    edition = "2021"
 
-[dependencies]
-bitflags = "2"
-"#;
+    [dependencies]
+    bitflags = "2"
+"#};
 
 /// The instant the multi-version scenario was written.
 const MULTI_VERSION_AS_OF: CargoAsOf = CargoAsOf {
@@ -4279,7 +4290,10 @@ fn cargo_min_publish_age_is_native_policy() {
     // in favor of the built-in seven days.
     fixture.write(
         ".cargo/config.toml",
-        "[registries.crates-io]\nmin-publish-age = \"0\"\n",
+        indoc! {r#"
+            [registries.crates-io]
+            min-publish-age = "0"
+        "#},
     );
     let opted_out = fixture.cooldown_json(&["outdated"]);
     assert!(opted_out.ok(), "{:?}", opted_out.error_messages());
@@ -4369,7 +4383,13 @@ fn sync_writes_a_publish_age_bare_cargo_honors() {
             .write("src/lib.rs", "")
             .write("cooldown.toml", "min-age = \"3000d\"\n");
         if let Some(existing) = existing {
-            fixture.write(existing, "[net]\nretry = 2\n");
+            fixture.write(
+                existing,
+                indoc! {"
+                [net]
+                retry = 2
+            "},
+            );
         }
         fixture
             .run_tool("cargo", &["generate-lockfile"], &[])
@@ -4381,7 +4401,7 @@ fn sync_writes_a_publish_age_bare_cargo_honors() {
         let config = String::from_utf8_lossy(&fixture.read_bytes(written)).into_owned();
         assert!(
             config.contains(r#"min-publish-age = "3000 days""#),
-            "unexpected {written} after sync:\n{config}\n{}",
+            "unexpected {written} after sync: {config}, {}",
             synced.stderr_str()
         );
         if existing.is_some() {
@@ -4434,7 +4454,10 @@ fn sync_warns_when_cargo_ignores_publish_ages() {
         .write("src/lib.rs", "")
         .write(
             ".cargo/config.toml",
-            "[resolver]\nincompatible-publish-age = \"allow\"\n",
+            indoc! {r#"
+                [resolver]
+                incompatible-publish-age = "allow"
+            "#},
         );
     fixture
         .run_unbounded(

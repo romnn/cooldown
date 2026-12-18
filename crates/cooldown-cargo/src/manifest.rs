@@ -637,6 +637,7 @@ fn bump_req(old: &str, target: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use indoc::indoc;
 
     fn member(name: &str, path: &str) -> MemberRef {
         MemberRef {
@@ -679,7 +680,14 @@ mod tests {
         std::fs::create_dir_all(root.join("crates/app")).expect("mkdir");
         std::fs::write(
             root.join("crates/app/Cargo.toml"),
-            "[package]\nname = \"app\"\n\n[dependencies]\n# pinned for a reason\nserde = \"1\"\n",
+            indoc! {r#"
+                [package]
+                name = "app"
+
+                [dependencies]
+                # pinned for a reason
+                serde = "1"
+            "#},
         )
         .expect("write");
 
@@ -697,7 +705,7 @@ mod tests {
             vec![Utf8PathBuf::from("crates/app/Cargo.toml")]
         );
         let after = std::fs::read_to_string(root.join("crates/app/Cargo.toml")).expect("read");
-        assert!(after.contains("serde = \"2.3.0\""), "{after}");
+        assert!(after.contains(r#"serde = "2.3.0""#), "{after}");
         assert!(
             after.contains("# pinned for a reason"),
             "comment kept: {after}"
@@ -772,7 +780,13 @@ mod tests {
         std::fs::create_dir_all(root.join("crates/app")).expect("mkdir");
         std::fs::write(
             root.join("crates/app/Cargo.toml"),
-            "[package]\nname = \"app\"\n\n[dependencies]\nserde = { version = \"1\", features = [\"derive\"] }\n",
+            indoc! {r#"
+                [package]
+                name = "app"
+
+                [dependencies]
+                serde = { version = "1", features = ["derive"] }
+            "#},
         )
         .expect("write");
 
@@ -908,7 +922,16 @@ mod tests {
         std::fs::create_dir_all(root.join("crates/app")).expect("mkdir");
         std::fs::write(
             root.join("crates/app/Cargo.toml"),
-            "[package]\nname = \"app\"\n\n[dependencies]\ntoml = \"1\"\n\n[build-dependencies]\ntoml = \"0.5\"\n",
+            indoc! {r#"
+                [package]
+                name = "app"
+
+                [dependencies]
+                toml = "1"
+
+                [build-dependencies]
+                toml = "0.5"
+            "#},
         )
         .expect("write");
 
@@ -927,11 +950,11 @@ mod tests {
         );
         let after = std::fs::read_to_string(root.join("crates/app/Cargo.toml")).expect("read");
         assert!(
-            !after.contains("\"0.5\""),
+            !after.contains(r#""0.5""#),
             "build-dependencies entry must be widened too: {after}"
         );
         assert_eq!(
-            after.matches("toml = \"1.1.2\"").count(),
+            after.matches(r#"toml = "1.1.2""#).count(),
             2,
             "both entries land on the target: {after}"
         );
@@ -943,7 +966,10 @@ mod tests {
         let root = Utf8Path::from_path(dir.path()).expect("utf8");
         std::fs::write(
             root.join("Cargo.toml"),
-            "[dependencies]\nserde = { version = \"^1.0\", features = [\"derive\"] }\n",
+            indoc! {r#"
+                [dependencies]
+                serde = { version = "^1.0", features = ["derive"] }
+            "#},
         )
         .expect("write");
 
@@ -958,9 +984,9 @@ mod tests {
 
         assert_eq!(rewrite.modified, vec![Utf8PathBuf::from("Cargo.toml")]);
         let after = std::fs::read_to_string(root.join("Cargo.toml")).expect("read");
-        assert!(after.contains("version = \"^2.3.0\""), "{after}");
+        assert!(after.contains(r#"version = "^2.3.0""#), "{after}");
         assert!(
-            after.contains("features = [\"derive\"]"),
+            after.contains(r#"features = ["derive"]"#),
             "features kept: {after}"
         );
         let repeated = widen_constraint(
@@ -981,10 +1007,22 @@ mod tests {
         std::fs::create_dir_all(root.join("crates/app")).expect("mkdir");
         std::fs::write(
             root.join("Cargo.toml"),
-            "[workspace]\nmembers = [\"crates/app\"]\n\n[workspace.dependencies]\nserde = \"1\"\n",
+            indoc! {r#"
+                [workspace]
+                members = ["crates/app"]
+
+                [workspace.dependencies]
+                serde = "1"
+            "#},
         )
         .expect("write root");
-        let member_manifest = "[package]\nname = \"app\"\n\n[dependencies]\nserde = { workspace = true, features = [\"derive\"] }\n";
+        let member_manifest = indoc! {r#"
+            [package]
+            name = "app"
+
+            [dependencies]
+            serde = { workspace = true, features = ["derive"] }
+        "#};
         std::fs::write(root.join("crates/app/Cargo.toml"), member_manifest).expect("write member");
 
         let rewrite = widen_constraint(
@@ -998,7 +1036,7 @@ mod tests {
 
         assert_eq!(rewrite.modified, vec![Utf8PathBuf::from("Cargo.toml")]);
         let root_after = std::fs::read_to_string(root.join("Cargo.toml")).expect("read root");
-        assert!(root_after.contains("serde = \"2.3.0\""), "{root_after}");
+        assert!(root_after.contains(r#"serde = "2.3.0""#), "{root_after}");
         let member_after =
             std::fs::read_to_string(root.join("crates/app/Cargo.toml")).expect("read member");
         assert_eq!(
@@ -1049,7 +1087,14 @@ mod tests {
     fn transitive_only_dependency_is_not_editable() {
         let dir = tempfile::tempdir().expect("tempdir");
         let root = Utf8Path::from_path(dir.path()).expect("utf8");
-        std::fs::write(root.join("Cargo.toml"), "[dependencies]\nserde = \"1\"\n").expect("write");
+        std::fs::write(
+            root.join("Cargo.toml"),
+            indoc! {r#"
+            [dependencies]
+            serde = "1"
+        "#},
+        )
+        .expect("write");
 
         // `tokio` is declared nowhere — a transitive-only crate cannot be widened.
         let rewrite = widen_constraint(
@@ -1147,7 +1192,7 @@ mod tests {
             ),
             "the sibling projecting the target line is untouched: {after}"
         );
-        assert!(after.contains("itertools = { version = \"0.13\", features = [\"use_std\"] }"));
+        assert!(after.contains(r#"itertools = { version = "0.13", features = ["use_std"] }"#));
     }
 
     /// A sibling that projects the target line in *another* section does not take over that

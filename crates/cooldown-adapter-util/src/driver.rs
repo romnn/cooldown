@@ -250,7 +250,6 @@ async fn supervised_output_inner(
     if let Some(registration) = &mut registration {
         registration.completed = waited.is_ok();
     }
-    drop(registration);
     let output = waited.map_err(|error| CoreError::ToolSpawn {
         tool: tool.to_string(),
         detail: format!("waiting for `{tool}`: {error}"),
@@ -265,22 +264,22 @@ fn find_exact(program: &OsStr, search_path: &OsStr) -> Option<PathBuf> {
     })
 }
 
-/// Whether `candidate` is a file the platform's spawn would accept — an *executable* one here:
-/// `execvp` skips a non-executable name and keeps searching `PATH`, so pre-resolution must not
-/// let such a shadow eclipse the real binary further down.
-#[cfg(unix)]
+/// Whether `candidate` is a file the platform's spawn would accept.
+///
+/// On Unix that is an *executable* one: `execvp` skips a non-executable name and keeps searching
+/// `PATH`, so pre-resolution must not let such a shadow eclipse the real binary further down. On
+/// Windows it is any file, since launchability comes from the extension the caller already
+/// selected.
 fn is_launchable(candidate: &Path) -> bool {
-    use std::os::unix::fs::PermissionsExt;
-    candidate
-        .metadata()
-        .is_ok_and(|metadata| metadata.is_file() && metadata.permissions().mode() & 0o111 != 0)
-}
-
-/// Whether `candidate` is a file the platform's spawn would accept — any file on Windows, where
-/// launchability comes from the extension the caller already selected.
-#[cfg(not(unix))]
-fn is_launchable(candidate: &Path) -> bool {
-    candidate.is_file()
+    std::cfg_select! {
+        unix => {
+            use std::os::unix::fs::PermissionsExt;
+            candidate.metadata().is_ok_and(|metadata| {
+                metadata.is_file() && metadata.permissions().mode() & 0o111 != 0
+            })
+        }
+        _ => candidate.is_file(),
+    }
 }
 
 #[cfg(any(test, windows))]
@@ -315,28 +314,26 @@ fn supported_windows_extensions(path_extensions: &OsStr) -> Vec<OsString> {
         .collect()
 }
 
-#[cfg(not(windows))]
 fn spawn_version_query(
     command: &mut Command,
 ) -> std::io::Result<Box<dyn process_wrap::tokio::ChildWrapper>> {
-    command
-        .spawn()
-        .map(|child| Box::new(child) as Box<dyn process_wrap::tokio::ChildWrapper>)
-}
-
-#[cfg(windows)]
-fn spawn_version_query(
-    command: &mut Command,
-) -> std::io::Result<Box<dyn process_wrap::tokio::ChildWrapper>> {
-    use process_wrap::tokio::{CommandWrap, JobObject, KillOnDrop};
-    let program = command.as_std().get_program().to_owned();
-    let original = std::mem::replace(command, Command::new(program));
-    let mut wrapped = CommandWrap::from(original);
-    let spawned = wrapped.wrap(KillOnDrop).wrap(JobObject).spawn();
-    *command = wrapped.into_command();
-    // Job assignment temporarily suspends creation; a reused builder must not inherit suspension.
-    command.creation_flags(0);
-    spawned
+    std::cfg_select! {
+        windows => {
+            use process_wrap::tokio::{CommandWrap, JobObject, KillOnDrop};
+            let program = command.as_std().get_program().to_owned();
+            let original = std::mem::replace(command, Command::new(program));
+            let mut wrapped = CommandWrap::from(original);
+            let spawned = wrapped.wrap(KillOnDrop).wrap(JobObject).spawn();
+            *command = wrapped.into_command();
+            // Job assignment temporarily suspends creation; a reused builder must not inherit
+            // suspension.
+            command.creation_flags(0);
+            spawned
+        }
+        _ => command
+            .spawn()
+            .map(|child| Box::new(child) as Box<dyn process_wrap::tokio::ChildWrapper>),
+    }
 }
 
 /// One native output stream, retained for the driver and recorded in the trace's detail.
@@ -742,7 +739,8 @@ mod tests {
 
     mod output_capture {
         use cooldown_core::trace::{ArtifactSource, Detail, TARGET};
-        use std::sync::{Arc, Mutex, PoisonError};
+        use parking_lot::Mutex;
+        use std::sync::Arc;
         use tokio::io::AsyncWriteExt as _;
         use tracing_subscriber::prelude::*;
 
@@ -752,10 +750,7 @@ mod tests {
 
         impl Observed {
             fn events(&self) -> Vec<serde_json::Value> {
-                self.0
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner)
-                    .clone()
+                self.0.lock().clone()
             }
 
             fn kinds(&self) -> Vec<String> {
@@ -805,10 +800,7 @@ mod tests {
                 let mut payload = Payload(None);
                 event.record(&mut payload);
                 if let Some(payload) = payload.0 {
-                    self.0
-                        .lock()
-                        .unwrap_or_else(PoisonError::into_inner)
-                        .push(payload);
+                    self.0.lock().push(payload);
                 }
             }
         }
@@ -832,6 +824,8 @@ mod tests {
                 tokio::time::sleep(std::time::Duration::from_millis(50)).await;
                 let while_running = observed.kinds();
                 native.write_all(b"second line\n").await?;
+                // Closing the writer ends the stream, so the read can finish.
+                // ast-grep-ignore: no-explicit-drop
                 drop(native);
                 let output = reading
                     .await
@@ -919,11 +913,14 @@ mod tests {
             for detail in [Detail::Compact, Detail::Full] {
                 let observed = Observed::default();
                 let _subscriber = observed.install(detail);
-                let (mut native, stream) = tokio::io::duplex(1024);
-                native
-                    .write_all(b"\"https://user:token@registry.example\"\n")
-                    .await?;
-                drop(native);
+                // The writer closes with this block, so the read sees the whole stream.
+                let stream = {
+                    let (mut native, stream) = tokio::io::duplex(1024);
+                    native
+                        .write_all(b"\"https://user:token@registry.example\"\n")
+                        .await?;
+                    stream
+                };
                 let output = super::super::read_output(Some(stream), Some(STDOUT), true).await?;
                 assert_eq!(output, b"\"https://user:token@registry.example\"\n");
                 assert_eq!(observed.kinds(), ["artifact_summary"]);
@@ -962,7 +959,6 @@ mod tests {
                     .iter()
                     .any(|event| event["outcome"]["kind"] == "failed" && event["bytes"] == 7)
             );
-            drop(native);
             Ok(())
         }
 
@@ -988,13 +984,14 @@ mod tests {
 
             // Cancel it while another run's subscriber is the current one.
             let _other = other.install(Detail::Compact);
+            // Dropping the pending read is the cancellation under test.
+            // ast-grep-ignore: no-explicit-drop
             drop(reading);
             assert_eq!(
                 run.kinds(),
                 ["artifact_started", "artifact_chunk", "artifact_finished"]
             );
             assert_eq!(other.kinds(), Vec::<String>::new());
-            drop(native);
             Ok(())
         }
     }

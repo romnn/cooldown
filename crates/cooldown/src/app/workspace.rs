@@ -186,6 +186,7 @@ impl Exit {
 /// How `check`/`fix`/`upgrade` handle too-fresh *transitive* dependencies (`--transitive <mode>`).
 /// The full graph is in scope by default; the modes relax that consistently across the three.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[cfg_attr(test, derive(strum::EnumIter))]
 pub enum TransitiveGate {
     /// Act on transitive deps (the default, full graph): `check` fails on too-fresh ones, `fix`
     /// downgrades them, `upgrade` advances matured in-range ones (where the tool's engine can pin
@@ -1970,6 +1971,7 @@ pub(crate) mod tests {
             ws.build_project(writer, project, &project.root).await,
             Err(cooldown_core::CoreError::LockConflict(_))
         );
+        // ast-grep-ignore: no-explicit-drop
         drop(held);
         ws.build_project(writer, project, &project.root).await?;
         Ok(())
@@ -2011,6 +2013,7 @@ pub(crate) mod tests {
             ProjectAccessReadGuard::acquire(&root, &project.root, &family, CARGO, false),
             Err(cooldown_core::CoreError::LockConflict(_))
         );
+        // ast-grep-ignore: no-explicit-drop
         drop(refresh);
         ProjectAccessReadGuard::acquire(&root, &project.root, &family, CARGO, false)?;
         Ok(())

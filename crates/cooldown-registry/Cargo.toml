@@ -24,6 +24,8 @@ camino.workspace = true
 async-trait.workspace = true
 cvss.workspace = true
 tracing.workspace = true
+indoc.workspace = true
+parking_lot.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true

@@ -3,6 +3,7 @@
 use crate::model::SCHEMA_VERSION;
 use cooldown_core::{AdvisoryMode, AdvisorySeverity, AdvisorySourceKind, DiagnosticKind};
 use serde_json::{Map, Value, json};
+use strum::VariantArray as _;
 
 /// A JSON Schema (draft 2020-12) describing the command-specific envelopes.
 #[allow(
@@ -15,7 +16,7 @@ pub fn json_schema() -> Value {
         .iter()
         .map(|kind| Value::String(kind.wire_value().to_string()))
         .collect::<Vec<_>>();
-    let advisory_severities = AdvisorySeverity::ALL
+    let advisory_severities = AdvisorySeverity::VARIANTS
         .iter()
         .map(|severity| Value::String(severity.as_str().to_string()))
         .collect::<Vec<_>>();
@@ -23,11 +24,11 @@ pub fn json_schema() -> Value {
         .iter()
         .map(|severity| Value::String(severity.as_str().to_string()))
         .collect::<Vec<_>>();
-    let advisory_sources = AdvisorySourceKind::ALL
+    let advisory_sources = AdvisorySourceKind::VARIANTS
         .iter()
         .map(|source| Value::String(source.as_str().to_string()))
         .collect::<Vec<_>>();
-    let advisory_modes = AdvisoryMode::ALL
+    let advisory_modes = AdvisoryMode::VARIANTS
         .iter()
         .map(|mode| Value::String(mode.as_str().to_string()))
         .collect::<Vec<_>>();
@@ -725,6 +726,7 @@ mod tests {
     use serde::Serialize;
     use serde_json::{Value, json};
     use std::collections::BTreeSet;
+    use strum::VariantArray as _;
 
     #[test]
     fn schema_properties_match_serialized_models() {
@@ -738,7 +740,7 @@ mod tests {
         let schema = json_schema();
         assert_eq!(
             schema["$defs"]["securityInfo"]["properties"]["severity"]["enum"],
-            serde_json::to_value(AdvisorySeverity::ALL).expect("severities serialize")
+            serde_json::to_value(AdvisorySeverity::VARIANTS).expect("severities serialize")
         );
         assert_eq!(
             schema["$defs"]["advisoryConfigInfo"]["properties"]["severity"]["enum"],
@@ -746,11 +748,11 @@ mod tests {
         );
         assert_eq!(
             schema["$defs"]["advisoryConfigInfo"]["properties"]["source"]["enum"],
-            serde_json::to_value(AdvisorySourceKind::ALL).expect("sources serialize")
+            serde_json::to_value(AdvisorySourceKind::VARIANTS).expect("sources serialize")
         );
         assert_eq!(
             schema["$defs"]["advisoryConfigInfo"]["properties"]["mode"]["enum"],
-            serde_json::to_value(AdvisoryMode::ALL).expect("modes serialize")
+            serde_json::to_value(AdvisoryMode::VARIANTS).expect("modes serialize")
         );
     }
 
@@ -911,12 +913,13 @@ mod tests {
 
     #[test]
     fn ceiling_skips_rank_beside_needs_major() {
-        for reason in [
+        let ceiling_reasons = [
             SkipReason::NeedsMajor,
             SkipReason::DeclaredBoundHeld,
             SkipReason::MaxMajorHeld,
             SkipReason::DistTagHeld,
-        ] {
+        ];
+        for reason in ceiling_reasons {
             let mut item = upgrade_version_item();
             item.skipped = Some(SkippedInfo {
                 reason,

@@ -104,6 +104,7 @@ fn quoted_literals(src: &str) -> Vec<&str> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use indoc::indoc;
 
     fn pin(name: &str, version: &str) -> ResolvedPin {
         ResolvedPin {
@@ -115,7 +116,12 @@ mod tests {
 
     #[test]
     fn gradle_lock_and_direct() {
-        let lock = "# This is a Gradle generated file...\ncom.google.code.gson:gson:2.8.0=compileClasspath\norg.slf4j:slf4j-api:1.7.30=compileClasspath\nempty=\n";
+        let lock = indoc! {"
+            # This is a Gradle generated file...
+            com.google.code.gson:gson:2.8.0=compileClasspath
+            org.slf4j:slf4j-api:1.7.30=compileClasspath
+            empty=
+        "};
         let mut got = parse_gradle_lock(lock);
         got.sort_by(|a, b| a.name.cmp(&b.name));
         assert_eq!(
@@ -126,7 +132,10 @@ mod tests {
             ]
         );
 
-        let build = "dependencies {\n  implementation 'com.google.code.gson:gson:2.8.0'\n}";
+        let build = indoc! {"
+            dependencies {
+              implementation 'com.google.code.gson:gson:2.8.0'
+            }"};
         let direct = parse_gradle_direct(build);
         assert!(direct.contains("com.google.code.gson:gson"));
         assert!(!direct.contains("org.slf4j:slf4j-api"));

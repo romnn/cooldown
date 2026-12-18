@@ -294,10 +294,11 @@ fn ambiguous_descriptors_bind_no_copy() -> eyre::Result<()> {
         root_resolution(manifest, aliased, "chalk")?,
         Resolution::Unknown
     );
-    let bare = format!(
-        "{}\nchalk:\n  version \"4.1.0\"\n",
-        chalk_lock("chalk@^4.1.0", "4.1.2")
-    );
+    let bare = formatdoc! {r#"
+        {}
+        chalk:
+          version "4.1.0"
+    "#, chalk_lock("chalk@^4.1.0", "4.1.2")};
     assert_eq!(
         root_resolution(manifest, &bare, "chalk")?,
         Resolution::Unknown
@@ -345,67 +346,79 @@ fn registry_identity_needs_a_registry_tarball() -> eyre::Result<()> {
     for (fields, expected) in [
         // Registry tarballs, a mirror's included, and no URL at all
         (
-            r#"version "4.1.2"
-  resolved "https://registry.yarnpkg.com/chalk/-/chalk-4.1.2.tgz#abc""#,
+            indoc! {r#"
+                version "4.1.2"
+                  resolved "https://registry.yarnpkg.com/chalk/-/chalk-4.1.2.tgz#abc""#},
             proven.clone(),
         ),
         (
-            r#"version "4.1.2"
-  resolved "https://npm.example.com/api/npm/remote/chalk/-/chalk-4.1.2.tgz""#,
+            indoc! {r#"
+                version "4.1.2"
+                  resolved "https://npm.example.com/api/npm/remote/chalk/-/chalk-4.1.2.tgz""#},
             proven.clone(),
         ),
         (r#"version "4.1.2""#, proven.clone()),
         (
-            r#"version "4.1.2"
-  resolved "https://mirror.example/npm/chalk/-/chalk-4.1.2.tgz?token=abc""#,
+            indoc! {r#"
+                version "4.1.2"
+                  resolved "https://mirror.example/npm/chalk/-/chalk-4.1.2.tgz?token=abc""#},
             proven.clone(),
         ),
         // Other URLs, one spelling the layout only in its query
         (
-            r#"version "4.1.2"
-  resolved "https://mirror.example/download?file=/chalk/-/chalk-4.1.2.tgz""#,
+            indoc! {r#"
+                version "4.1.2"
+                  resolved "https://mirror.example/download?file=/chalk/-/chalk-4.1.2.tgz""#},
             unproven.clone(),
         ),
         (
-            r#"version "4.1.2"
-  resolved "https://example.com/chalk-4.1.2.tgz""#,
+            indoc! {r#"
+                version "4.1.2"
+                  resolved "https://example.com/chalk-4.1.2.tgz""#},
             unproven.clone(),
         ),
         (
-            r#"version "4.1.2"
-  resolved "https://registry.yarnpkg.com/chalk/-/chalk-4.1.1.tgz""#,
+            indoc! {r#"
+                version "4.1.2"
+                  resolved "https://registry.yarnpkg.com/chalk/-/chalk-4.1.1.tgz""#},
             unproven.clone(),
         ),
         (
-            r#"version "4.1.2"
-  resolved "https://example.com/notchalk/-/chalk-4.1.2.tgz""#,
+            indoc! {r#"
+                version "4.1.2"
+                  resolved "https://example.com/notchalk/-/chalk-4.1.2.tgz""#},
             unproven.clone(),
         ),
         // Another package, and fields holding no string
         (
-            r#"name "other"
-  version "4.1.2""#,
+            indoc! {r#"
+                name "other"
+                  version "4.1.2""#},
             unidentified.clone(),
         ),
         (
-            r#"name true
-  version "4.1.2""#,
+            indoc! {r#"
+                name true
+                  version "4.1.2""#},
             unidentified.clone(),
         ),
         (
-            r#"version "4.1.2"
-  resolved true"#,
+            indoc! {r#"
+                version "4.1.2"
+                  resolved true"#},
             unidentified.clone(),
         ),
         (
-            r#"version "4.1.2"
-  resolved 7"#,
+            indoc! {r#"
+                version "4.1.2"
+                  resolved 7"#},
             unidentified.clone(),
         ),
         (
-            r#"version "4.1.2"
-  resolved:
-    url "https://registry.yarnpkg.com/chalk/-/chalk-4.1.2.tgz""#,
+            indoc! {r#"
+                version "4.1.2"
+                  resolved:
+                    url "https://registry.yarnpkg.com/chalk/-/chalk-4.1.2.tgz""#},
             unidentified.clone(),
         ),
         ("version true", unidentified.clone()),
@@ -523,18 +536,23 @@ fn a_field_holding_no_string_identifies_no_copy_on_any_branch() -> eyre::Result<
     ])?;
     let well_formed = r#"version "VERSION""#;
     let malformed = [
-        r#"version "VERSION"
-  resolved true"#,
-        r#"version "VERSION"
-  resolved 7"#,
-        r#"version "VERSION"
-  resolved:
-    url "https://registry.yarnpkg.com/x/-/x-1.0.0.tgz""#,
-        r#"name true
-  version "VERSION""#,
-        r#"name:
-    value "x"
-  version "VERSION""#,
+        indoc! {r#"
+            version "VERSION"
+              resolved true"#},
+        indoc! {r#"
+            version "VERSION"
+              resolved 7"#},
+        indoc! {r#"
+            version "VERSION"
+              resolved:
+                url "https://registry.yarnpkg.com/x/-/x-1.0.0.tgz""#},
+        indoc! {r#"
+            name true
+              version "VERSION""#},
+        indoc! {r#"
+            name:
+                value "x"
+              version "VERSION""#},
         "version true",
     ];
     for (name, descriptor, version, reason) in [
@@ -623,12 +641,16 @@ fn locks_yarns_reader_refuses_are_unreadable() -> eyre::Result<()> {
         .to_string(),
         readable.replace(
             "chalk@^4.1.0:",
-            "<<<<<<< HEAD\nchalk@^4.1.0:\n=======\n>>>>>>> other",
+            indoc! {"
+                <<<<<<< HEAD
+                chalk@^4.1.0:
+                =======
+                >>>>>>> other"},
         ),
         readable.replace("yarn lockfile v1", "yarn lockfile v2"),
         readable.replace("  version", "   version"),
         readable.replace("  version", "\tversion"),
-        readable.replace("\"4.1.2\"", "\"4.1.2"),
+        readable.replace(r#""4.1.2""#, r#""4.1.2"#),
         (0..=MAX_DEPTH + 1)
             .flat_map(|level| ["  ".repeat(level), "a:\n".to_string()])
             .collect(),
@@ -996,7 +1018,11 @@ fn same_name_constraints_split_as_yarn_classic_reads_them() {
 /// lines each token starts on, and reads `true`, `false`, and digits as plain values.
 #[test]
 fn the_tokenizer_follows_yarns_cases() {
-    let lexed = tokenize("a:\n\n  b true\n");
+    let lexed = tokenize(indoc! {"
+        a:
+
+          b true
+    "});
     assert_eq!(
         lexed.as_ref().map(|lexed| &lexed.lines),
         Some(&vec![0, 0, 0, 2, 2, 2, 2, 3])
@@ -1017,7 +1043,7 @@ fn the_tokenizer_follows_yarns_cases() {
     assert_eq!(
         tokenize(r#""a\"b" 12"#).map(|lexed| lexed.tokens),
         Some(vec![
-            Token::Text("a\"b".to_string()),
+            Token::Text(r#"a"b"#.to_string()),
             Token::Number,
             Token::Eof
         ])

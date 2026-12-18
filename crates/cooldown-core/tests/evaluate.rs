@@ -430,7 +430,7 @@ fn per_kind_windows_decide_per_candidate() {
         ),
     ];
     let cfg = layer(
-        "min-age = { default = \"7d\", patch = \"3d\", major = \"30d\" }",
+        r#"min-age = { default = "7d", patch = "3d", major = "30d" }"#,
         Origin::Repo(camino::Utf8PathBuf::from("cooldown.toml")),
     );
     let layers = layers_from(vec![cfg]);
@@ -479,7 +479,7 @@ fn allow_exempts_candidate() {
         ),
     ];
     let cfg = layer(
-        "allow = [\"github.com/acme/*\"]",
+        r#"allow = ["github.com/acme/*"]"#,
         Origin::Repo(camino::Utf8PathBuf::from("cooldown.toml")),
     );
     let layers = layers_from(vec![cfg]);

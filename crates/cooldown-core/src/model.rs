@@ -803,7 +803,17 @@ pub enum RewriteMode {
 /// verification.
 /// This policy decides what the adapter does about it.
 /// Currently enforced by the cargo adapter; adapters without ambiguous edge bindings ignore it.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
+#[derive(
+    Debug,
+    Clone,
+    Copy,
+    PartialEq,
+    Eq,
+    Default,
+    serde::Serialize,
+    serde::Deserialize,
+    strum::EnumIter,
+)]
 #[serde(rename_all = "lowercase")]
 pub enum EdgePolicy {
     /// Restore an addressable, unambiguous crates.io edge the re-resolve rebound between two
@@ -1450,7 +1460,7 @@ impl FetchContext<'_> {
 /// Entries are keyed by a string the adapter chooses, such as a document URL.
 #[derive(Default)]
 pub struct FetchBatch {
-    entries: std::sync::Mutex<
+    entries: parking_lot::Mutex<
         std::collections::HashMap<String, std::sync::Arc<dyn std::any::Any + Send + Sync>>,
     >,
 }
@@ -1466,10 +1476,7 @@ impl FetchBatch {
         key: &str,
         init: impl FnOnce() -> T,
     ) -> Option<std::sync::Arc<T>> {
-        let mut entries = self
-            .entries
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut entries = self.entries.lock();
         entries
             .entry(key.to_string())
             .or_insert_with(|| std::sync::Arc::new(init()))

@@ -24,6 +24,7 @@ pub(crate) struct PreparedRun {
 
 /// The workspace-backed command properties setup needs before dispatch.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(test, derive(strum::EnumIter))]
 pub(crate) enum SetupCommand {
     Outdated,
     Upgrade,
@@ -489,7 +490,7 @@ mod tests {
         let config = std::fs::read_to_string(root.join(".cargo/config.toml"))?;
         assert!(
             config.contains(r#"min-publish-age = "30 days""#),
-            "unexpected cargo config after sync:\n{config}"
+            "unexpected cargo config after sync: {config}"
         );
         // The floor is written, so no notice calls it unrepresented.
         assert!(

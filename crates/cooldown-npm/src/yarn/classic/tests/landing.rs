@@ -4,7 +4,7 @@
 //! The fake runs confined as Yarn does, so it records into Yarn's default cache folder, the one
 //! place outside the copy a landing lets it write.
 
-use super::{Landing, complaints, entries, may_redirect, selectors, yarn_cache};
+use super::super::{Landing, complaints, entries, may_redirect, selectors, yarn_cache};
 use crate::apply::landing::CandidateRunner as _;
 use crate::lock::ExactLanding;
 use crate::lock::{NodeLock as _, WorkspaceDialect, WorkspaceManifests, Yarn};
@@ -273,7 +273,9 @@ async fn a_landing_seeds_the_selector_in_a_copy_and_writes_back_only_the_lock() 
     assert_eq!(world.read("seen2.json")?, MANIFEST);
     let seeded = world.read("seen2.lock")?;
     assert!(
-        seeded.contains("\"chalk@^4.0.0\":\n  version \"4.1.0\""),
+        seeded.contains(indoc! {r#"
+            "chalk@^4.0.0":
+              version "4.1.0""#}),
         "{seeded}"
     );
     let installs = world.installs();
@@ -328,6 +330,8 @@ async fn an_input_changed_meanwhile_keeps_the_lock() -> eyre::Result<()> {
             if holding.exists() {
                 break;
             }
+            // This polls on a thread of its own, not on the async runtime.
+            // ast-grep-ignore: no-thread-sleep-in-async
             std::thread::sleep(std::time::Duration::from_millis(50));
         }
         let edited = format!("{} ", std::fs::read_to_string(&manifest)?);
@@ -715,8 +719,21 @@ fn complaints_are_errors_and_stray_lines_never_warnings() {
 /// comments, indented ones included, and blank lines.
 #[test]
 fn entries_ignore_what_yarn_rewrites_on_its_own() {
-    let written = "# yarn lockfile v1\n\n\nms@^2.0.0:\n  version \"2.1.3\"\n";
-    let checked_out = "\u{feff}# yarn lockfile v1\r\n# yarn v1.22.0\r\n\r\nms@^2.0.0:\r\n  # pinned\r\n  version \"2.1.3\"\r\n";
+    let written = indoc! {r#"
+        # yarn lockfile v1
+
+
+        ms@^2.0.0:
+          version "2.1.3"
+    "#};
+    let checked_out = indoc! {"
+        \u{feff}# yarn lockfile v1\r
+        # yarn v1.22.0\r
+        \r
+        ms@^2.0.0:\r
+          # pinned\r
+          version \"2.1.3\"\r
+    "};
     assert_eq!(entries(written), entries(checked_out));
 }
 

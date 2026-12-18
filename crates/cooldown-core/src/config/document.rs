@@ -228,8 +228,14 @@ mod tests {
     fn misplaced_include_hidden_names_its_sections() {
         for src in [
             "include-hidden = [\".agents\"]\n",
-            "[tool.uv]\ninclude-hidden = [\".agents\"]\n",
-            "[project.\".\"]\ninclude-hidden = [\".agents\"]\n",
+            indoc! {r#"
+                [tool.uv]
+                include-hidden = [".agents"]
+            "#},
+            indoc! {r#"
+                [project."."]
+                include-hidden = [".agents"]
+            "#},
         ] {
             let err = ConfigDocument::parse(src, &Origin::Global)
                 .expect_err("include-hidden is only a [global]/[<command>] key");
@@ -246,8 +252,14 @@ mod tests {
     #[test]
     fn single_copy_rejects_a_glob_entry() {
         for src in [
-            "[tool.pnpm]\nsingle-copy = [\"react\", \"@scope/*\"]\n",
-            "[tool.pnpm]\nsingle-copy = { replace = [\"solid-?s\"] }\n",
+            indoc! {r#"
+                [tool.pnpm]
+                single-copy = ["react", "@scope/*"]
+            "#},
+            indoc! {r#"
+                [tool.pnpm]
+                single-copy = { replace = ["solid-?s"] }
+            "#},
         ] {
             let err = ConfigDocument::parse(src, &Origin::Global)
                 .expect_err("a glob cannot gate anything");
@@ -263,7 +275,10 @@ mod tests {
     #[test]
     fn single_copy_is_accepted_only_under_the_pnpm_tool_table() {
         let accepted = ConfigDocument::parse(
-            "[tool.pnpm]\nsingle-copy = [\"solid-js\"]\n",
+            indoc! {r#"
+                [tool.pnpm]
+                single-copy = ["solid-js"]
+            "#},
             &Origin::Global,
         )
         .expect("single-copy belongs under [tool.pnpm]");
@@ -275,9 +290,18 @@ mod tests {
             Some(["solid-js".to_string()].as_slice())
         );
         for src in [
-            "[tool.npm]\nsingle-copy = [\"react\"]\n",
-            "[registry.\"npmjs.com\"]\nsingle-copy = [\"react\"]\n",
-            "[project.\"apps/*\"]\nsingle-copy = [\"react\"]\n",
+            indoc! {r#"
+                [tool.npm]
+                single-copy = ["react"]
+            "#},
+            indoc! {r#"
+                [registry."npmjs.com"]
+                single-copy = ["react"]
+            "#},
+            indoc! {r#"
+                [project."apps/*"]
+                single-copy = ["react"]
+            "#},
         ] {
             let err = ConfigDocument::parse(src, &Origin::Global)
                 .expect_err("a misplaced single-copy must be rejected");
@@ -294,7 +318,10 @@ mod tests {
     #[test]
     fn generated_members_is_a_cargo_only_list_of_exact_names() {
         let declared = ConfigDocument::parse(
-            "[tool.cargo]\ngenerated-members = [\"workspace-hack\"]\n",
+            indoc! {r#"
+                [tool.cargo]
+                generated-members = ["workspace-hack"]
+            "#},
             &Origin::Global,
         )
         .expect("declared under [tool.cargo]");
@@ -302,27 +329,52 @@ mod tests {
             declared.cargo_generated_members(),
             Some(vec!["workspace-hack".to_string()])
         );
-        let empty =
-            ConfigDocument::parse("[tool.cargo]\ngenerated-members = []\n", &Origin::Global)
-                .expect("an explicit empty list is a declaration");
+        let empty = ConfigDocument::parse(
+            indoc! {"
+                [tool.cargo]
+                generated-members = []
+            "},
+            &Origin::Global,
+        )
+        .expect("an explicit empty list is a declaration");
         assert_eq!(empty.cargo_generated_members(), Some(Vec::new()));
-        let unset =
-            ConfigDocument::parse("[tool.cargo]\nedge-policy = \"none\"\n", &Origin::Global)
-                .expect("no declaration");
+        let unset = ConfigDocument::parse(
+            indoc! {r#"
+                [tool.cargo]
+                edge-policy = "none"
+            "#},
+            &Origin::Global,
+        )
+        .expect("no declaration");
         assert_eq!(unset.cargo_generated_members(), None);
 
         for (src, expected) in [
             (
-                "[tool.cargo]\ngenerated-members = [\"*-hack\"]\n",
+                indoc! {r#"
+                    [tool.cargo]
+                    generated-members = ["*-hack"]
+                "#},
                 "is a glob",
             ),
-            ("[tool.cargo]\ngenerated-members = [\" \"]\n", "is blank"),
             (
-                "[tool.pnpm]\ngenerated-members = [\"workspace-hack\"]\n",
+                indoc! {r#"
+                [tool.cargo]
+                generated-members = [" "]
+            "#},
+                "is blank",
+            ),
+            (
+                indoc! {r#"
+                    [tool.pnpm]
+                    generated-members = ["workspace-hack"]
+                "#},
                 "[tool.cargo]",
             ),
             (
-                "[project.\"apps/*\"]\ngenerated-members = [\"workspace-hack\"]\n",
+                indoc! {r#"
+                    [project."apps/*"]
+                    generated-members = ["workspace-hack"]
+                "#},
                 "[tool.cargo]",
             ),
         ] {
@@ -340,8 +392,14 @@ mod tests {
     #[test]
     fn edge_policy_is_rejected_under_registry_and_project_selectors() {
         for src in [
-            "[registry.\"npmjs.com\"]\nedge-policy = \"preserve\"\n",
-            "[project.\"apps/*\"]\nedge-policy = \"preserve\"\n",
+            indoc! {r#"
+                [registry."npmjs.com"]
+                edge-policy = "preserve"
+            "#},
+            indoc! {r#"
+                [project."apps/*"]
+                edge-policy = "preserve"
+            "#},
         ] {
             let err = ConfigDocument::parse(src, &Origin::Global)
                 .expect_err("a misplaced edge-policy must be rejected");

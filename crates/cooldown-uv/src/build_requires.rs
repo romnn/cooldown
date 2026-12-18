@@ -311,7 +311,11 @@ mod tests {
         let TempManifest {
             directory: _directory,
             manifest,
-        } = write_manifest("[project]\nname = \"demo\"\ndependencies = [\"httpx>=0.27\"]\n");
+        } = write_manifest(indoc! {r#"
+            [project]
+            name = "demo"
+            dependencies = ["httpx>=0.27"]
+        "#});
         assert_eq!(
             build_requires(&manifest).expect("build requires"),
             [] as [BuildRequire; 0]
@@ -328,7 +332,9 @@ mod tests {
         let TempManifest {
             directory: _directory,
             manifest,
-        } = write_manifest("[build-system]\nrequires = [");
+        } = write_manifest(indoc! {"
+            [build-system]
+            requires = ["});
 
         assert!(build_requires(&manifest).is_err());
         assert!(build_require_names(&manifest).is_err());

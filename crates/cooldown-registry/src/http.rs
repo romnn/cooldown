@@ -10,10 +10,12 @@
 
 use crate::cache::{CacheEntry, PublishStore, read_entry, write_entry};
 use cooldown_core::CoreError;
+use indoc::formatdoc;
 use jiff::Timestamp;
+use parking_lot::Mutex;
 use std::collections::HashMap;
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::sync::Semaphore;
 use tracing::Instrument as _;
@@ -211,12 +213,6 @@ impl Host {
         }
     }
 
-    fn turns(&self) -> std::sync::MutexGuard<'_, Turns> {
-        self.turns
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-    }
-
     /// Decides whether a request that holds a permit may go now, and claims the host's next paced
     /// turn when it may.
     ///
@@ -225,7 +221,7 @@ impl Host {
     /// Once a request's budget runs, no wait of any kind starts it past the deadline.
     fn turn(&self, budget: &mut Budget) -> Turn {
         let now = Instant::now();
-        let mut turns = self.turns();
+        let mut turns = self.turns.lock();
         let wait = if turns.paused_until > now {
             // A pause starts the budget of a request it holds.
             budget.deadline();
@@ -278,6 +274,8 @@ impl Host {
                 Turn::Go => return Ok(Some(permit)),
                 Turn::GiveUp => return Ok(None),
                 Turn::Wait(until) => {
+                    // The wait holds no request slot, so other requests run meanwhile.
+                    // ast-grep-ignore: no-explicit-drop
                     drop(permit);
                     tokio::time::sleep_until(tokio::time::Instant::from_std(until)).await;
                 }
@@ -286,7 +284,7 @@ impl Host {
     }
 
     fn pause_until(&self, until: Instant) {
-        let mut turns = self.turns();
+        let mut turns = self.turns.lock();
         turns.paused_until = turns.paused_until.max(until);
     }
 }
@@ -348,11 +346,7 @@ impl SharedHttp {
     /// The state of `host`, built lazily and shared across clones.
     fn host(&self, host: &str) -> Arc<Host> {
         let opts = &self.inner.opts;
-        let mut hosts = self
-            .inner
-            .hosts
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut hosts = self.inner.hosts.lock();
         hosts
             .entry(host.to_string())
             .or_insert_with(|| {
@@ -474,7 +468,9 @@ impl SharedHttp {
     ) -> Result<HttpResponse, CoreError> {
         let cache_key = format!(
             "{url}#{:016x}",
-            cooldown_core::fs::fnv1a_64(&format!("{url}\n{body}"))
+            cooldown_core::fs::fnv1a_64(&formatdoc! {"
+                {url}
+                {body}"})
         );
         let (response, _) = self
             .request(url, &cache_key, ttl, RequestKind::PostJson { body }, false)
@@ -634,6 +630,7 @@ impl SharedHttp {
                     if status == 429 {
                         state.pause_until(resume);
                     }
+                    // ast-grep-ignore: no-explicit-drop
                     drop(permit);
                     if resume > budget.deadline() {
                         return Err(gave_up(shown, status, budget.retry_for));
@@ -650,6 +647,8 @@ impl SharedHttp {
                     if attempt == 1
                         && Instant::now() + TRANSPORT_RETRY_DELAY <= budget.deadline() =>
                 {
+                    // The retry delay holds no request slot, so other requests run meanwhile.
+                    // ast-grep-ignore: no-explicit-drop
                     drop(permit);
                     tracing::debug!(host, error = %error, "transient transport failure; retrying once");
                     transport_failure = Some(error);
@@ -1020,6 +1019,7 @@ fn cache_is_fresh(entry: &CacheEntry, ttl: Duration) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use indoc::{formatdoc, indoc};
 
     /// A recorded URL keeps everything but its user information, and one the client could not
     /// parse keeps none of what could be.
@@ -1031,7 +1031,7 @@ mod tests {
                 "https://proxy.corp/mod/@v/list",
             ),
             (
-                "https://user:to ken\"x@proxy.corp/mod/@v/list",
+                r#"https://user:to ken"x@proxy.corp/mod/@v/list"#,
                 "https://proxy.corp/mod/@v/list",
             ),
             ("https://token@[::1]:8080/x?q=a", "https://[::1]:8080/x?q=a"),
@@ -1107,8 +1107,7 @@ mod tests {
         tokio::spawn(async move {
             use tokio::io::{AsyncReadExt, AsyncWriteExt};
             // First connection: accepted and dropped without a response — the transport flicker.
-            let (first, _) = listener.accept().await.expect("first connection");
-            drop(first);
+            listener.accept().await.expect("first connection");
             // Second connection: a minimal 200.
             let (mut second, _) = listener.accept().await.expect("second connection");
             let mut buf = [0u8; 1024];
@@ -1218,7 +1217,7 @@ mod tests {
                 let (mut stream, _) = listener.accept().await.expect("connection");
                 let mut buf = [0u8; 1024];
                 let _ = stream.read(&mut buf).await;
-                recorded.lock().expect("arrivals").push(Instant::now());
+                recorded.lock().push(Instant::now());
                 tokio::spawn(async move {
                     tokio::time::sleep(delay).await;
                     let _ = stream.write_all(response.as_bytes()).await;
@@ -1228,8 +1227,19 @@ mod tests {
         (addr, arrivals)
     }
 
-    const THROTTLED: &str = "HTTP/1.1 429 Too Many Requests\r\nretry-after: 1\r\ncontent-length: 0\r\nconnection: close\r\n\r\n";
-    const OK: &str = "HTTP/1.1 200 OK\r\ncontent-length: 2\r\nconnection: close\r\n\r\nok";
+    const THROTTLED: &str = indoc! {"
+        HTTP/1.1 429 Too Many Requests\r
+        retry-after: 1\r
+        content-length: 0\r
+        connection: close\r
+        \r
+    "};
+    const OK: &str = indoc! {"
+        HTTP/1.1 200 OK\r
+        content-length: 2\r
+        connection: close\r
+        \r
+        ok"};
 
     /// A host that refuses one request makes every request to it wait out the pause, including
     /// one already queued for the host's only permit, so no request keeps the throttle in force.
@@ -1260,7 +1270,7 @@ mod tests {
         assert_eq!(first.expect("served").body, "ok");
         assert_eq!(second.expect("served").body, "ok");
         // Both later requests reached the host only after the pause, measured where they arrived.
-        let arrivals = arrivals.lock().expect("arrivals").clone();
+        let arrivals = arrivals.lock().clone();
         let [refused, later @ ..] = arrivals.as_slice() else {
             panic!("{arrivals:?}");
         };
@@ -1279,7 +1289,13 @@ mod tests {
     async fn a_retry_after_past_any_budget_fails_at_once() {
         let (addr, _) = scripted_server(vec![(
             Duration::ZERO,
-            "HTTP/1.1 429 Too Many Requests\r\nretry-after: 99999999999\r\ncontent-length: 0\r\nconnection: close\r\n\r\n",
+            indoc! {"
+                HTTP/1.1 429 Too Many Requests\r
+                retry-after: 99999999999\r
+                content-length: 0\r
+                connection: close\r
+                \r
+            "},
         )])
         .await;
         let dir = tempfile::tempdir().expect("tempdir");
@@ -1318,7 +1334,7 @@ mod tests {
                 .contains("HTTP 429, and the 0s retry budget does not reach the host's next turn"),
             "{error}"
         );
-        assert_eq!(arrivals.lock().expect("arrivals").len(), 1);
+        assert_eq!(arrivals.lock().len(), 1);
     }
 
     /// The POST cache never serves a response for a *different* request body, even when the
@@ -1331,7 +1347,9 @@ mod tests {
         let body = r#"{"queries":[{"package":{"name":"a"}}]}"#;
         let cache_key = format!(
             "{url}#{:016x}",
-            cooldown_core::fs::fnv1a_64(&format!("{url}\n{body}"))
+            cooldown_core::fs::fnv1a_64(&formatdoc! {"
+                {url}
+                {body}"})
         );
         // An entry filed under this request's key but recording a different request body — the
         // shape a 64-bit digest collision (or a tampered file) would produce.
@@ -1450,18 +1468,27 @@ mod tests {
     }
 
     fn ok(body: &str) -> String {
-        format!(
-            "HTTP/1.1 200 OK\r\netag: \"v1\"\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
-            body.len()
-        )
+        formatdoc! {"
+            HTTP/1.1 200 OK\r
+            etag: \"v1\"\r
+            content-length: {}\r
+            connection: close\r
+            \r
+            {body}", body.len()}
     }
 
     /// Answers `304` to a request revalidating the `"v1"` copy and `200` with `body` otherwise,
     /// like a registry whose document has not changed.
     fn unchanged_document(body: &'static str) -> impl Fn(usize, &str) -> String {
         move |_, head| {
-            if head.contains("if-none-match: \"v1\"") {
-                "HTTP/1.1 304 Not Modified\r\netag: \"v1\"\r\nconnection: close\r\n\r\n".to_string()
+            if head.contains(r#"if-none-match: "v1""#) {
+                indoc! {"
+                    HTTP/1.1 304 Not Modified\r
+                    etag: \"v1\"\r
+                    connection: close\r
+                    \r
+                "}
+                .to_string()
             } else {
                 ok(body)
             }
@@ -1497,13 +1524,23 @@ mod tests {
     async fn last_modified_is_carried_through_the_cache() {
         const STAMP: &str = "Fri, 27 Nov 2026 21:39:13 GMT";
         let (base, counter) = serve(Duration::ZERO, |_, head| {
-            if head.contains("if-none-match: \"v1\"") {
-                "HTTP/1.1 304 Not Modified\r\netag: \"v1\"\r\nconnection: close\r\n\r\n".to_string()
+            if head.contains(r#"if-none-match: "v1""#) {
+                indoc! {"
+                    HTTP/1.1 304 Not Modified\r
+                    etag: \"v1\"\r
+                    connection: close\r
+                    \r
+                "}
+                .to_string()
             } else {
-                format!(
-                    "HTTP/1.1 200 OK\r\netag: \"v1\"\r\nlast-modified: {STAMP}\r\n\
-                     content-length: 3\r\nconnection: close\r\n\r\npom"
-                )
+                formatdoc! {"
+                    HTTP/1.1 200 OK\r
+                    etag: \"v1\"\r
+                    last-modified: {STAMP}\r
+                    content-length: 3\r
+                    connection: close\r
+                    \r
+                    pom"}
             }
         })
         .await;
@@ -1539,14 +1576,24 @@ mod tests {
         const STAMP: &str = "Fri, 27 Nov 2026 21:39:13 GMT";
         let (base, counter) = serve(Duration::ZERO, |hit, head| {
             if head.contains("if-none-match") {
-                "HTTP/1.1 304 Not Modified\r\netag: \"v1\"\r\nconnection: close\r\n\r\n".to_string()
+                indoc! {"
+                    HTTP/1.1 304 Not Modified\r
+                    etag: \"v1\"\r
+                    connection: close\r
+                    \r
+                "}
+                .to_string()
             } else if hit == 0 {
                 ok("pom")
             } else {
-                format!(
-                    "HTTP/1.1 200 OK\r\netag: \"v1\"\r\nlast-modified: {STAMP}\r\n\
-                     content-length: 3\r\nconnection: close\r\n\r\npom"
-                )
+                formatdoc! {"
+                    HTTP/1.1 200 OK\r
+                    etag: \"v1\"\r
+                    last-modified: {STAMP}\r
+                    content-length: 3\r
+                    connection: close\r
+                    \r
+                    pom"}
             }
         })
         .await;
@@ -1663,7 +1710,6 @@ mod tests {
         fn http_sources(&self) -> Vec<serde_json::Value> {
             self.0
                 .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .iter()
                 .filter(|event| event["kind"] == "artifact_started")
                 .map(|event| event["source"].clone())
@@ -1690,10 +1736,7 @@ mod tests {
             let mut payload = Payload(None);
             event.record(&mut payload);
             if let Some(payload) = payload.0 {
-                self.0
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .push(payload);
+                self.0.lock().push(payload);
             }
         }
     }

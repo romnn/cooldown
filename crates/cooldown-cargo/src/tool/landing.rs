@@ -26,8 +26,8 @@ use crate::lockfile::CargoLock;
 use crate::rejection_memo::MemoKey;
 use camino::Utf8PathBuf;
 use cooldown_core::{Change, GeneratedMembers, ProjectMutationJournal, RewriteMode};
+use parking_lot::Mutex;
 use std::collections::{BTreeSet, VecDeque};
-use std::sync::Mutex;
 
 /// How many landings a run keeps; a fallback search alternates between few starting points.
 const CAPACITY: usize = 8;
@@ -78,10 +78,7 @@ impl LandingMemo {
         generated: &GeneratedMembers,
     ) -> Option<WarmStart> {
         let baseline = ResolveBaseline::capture(start_lock, generated);
-        let landings = self
-            .landings
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let landings = self.landings.lock();
         landings
             .iter()
             .filter(|landing| {
@@ -115,10 +112,7 @@ impl LandingMemo {
         if touched.is_empty() {
             return;
         }
-        let mut landings = self
-            .landings
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut landings = self.landings.lock();
         landings.retain(|landing| {
             !(landing.start == finished.start
                 && landing.rewrite == finished.rewrite

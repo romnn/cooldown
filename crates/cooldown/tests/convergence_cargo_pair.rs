@@ -1,10 +1,8 @@
 //! Real Cargo convergence tests for a library and its directly declared companion.
 
-#[expect(
-    clippy::expect_used,
-    clippy::panic,
-    reason = "the shared integration harness deliberately panics on invalid fixture setup or malformed command output"
-)]
+// Marks the shared harness as test code, so clippy.toml's `allow-*-in-tests` covers the panics
+// it raises on a broken fixture or malformed command output.
+#[cfg(test)]
 mod support;
 
 use color_eyre::eyre;

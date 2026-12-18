@@ -165,25 +165,26 @@ impl MavenCentral {
         {
             versions.push(pin.to_string());
         }
-        let mut pending: FuturesUnordered<_> = versions
-            .iter()
-            .enumerate()
-            .map(|(index, version)| async move {
-                let date = match self.pom_published_at(coordinate, version).await {
-                    Err(CoreError::OfflineMiss(_)) => Ok(None),
-                    read => read,
-                };
-                (index, date)
-            })
-            .collect();
         let mut dates = vec![None; versions.len()];
-        while let Some((index, date)) = pending.next().await {
-            if let Some(slot) = dates.get_mut(index) {
-                *slot = date?;
+        // The futures borrow `versions`, so they end with this block, before the releases take it.
+        {
+            let mut pending: FuturesUnordered<_> = versions
+                .iter()
+                .enumerate()
+                .map(|(index, version)| async move {
+                    let date = match self.pom_published_at(coordinate, version).await {
+                        Err(CoreError::OfflineMiss(_)) => Ok(None),
+                        read => read,
+                    };
+                    (index, date)
+                })
+                .collect();
+            while let Some((index, date)) = pending.next().await {
+                if let Some(slot) = dates.get_mut(index) {
+                    *slot = date?;
+                }
             }
         }
-        // The finished futures still borrow `versions`.
-        drop(pending);
         Ok(versions
             .into_iter()
             .zip(dates)
@@ -349,8 +350,9 @@ mod tests {
     use cooldown_registry::{HttpOptions, SharedHttp};
     use indoc::{formatdoc, indoc};
     use jiff::Timestamp;
+    use parking_lot::Mutex;
+    use std::sync::Arc;
     use std::sync::atomic::{AtomicBool, Ordering};
-    use std::sync::{Arc, Mutex};
 
     /// A loopback Central repository, served under `/maven2`.
     struct Central {
@@ -362,7 +364,7 @@ mod tests {
 
     impl Central {
         fn files(&self) -> Vec<String> {
-            self.files.lock().expect("log").clone()
+            self.files.lock().clone()
         }
 
         /// Every requested path, sorted.
@@ -405,7 +407,7 @@ mod tests {
                     let head = String::from_utf8_lossy(&head).into_owned();
                     let target = head.split_whitespace().nth(1).unwrap_or_default();
                     let path = target.strip_prefix("/maven2/").unwrap_or(target);
-                    log.lock().expect("log").push(path.to_string());
+                    log.lock().push(path.to_string());
                     let response = repository(path);
                     if response == STALL {
                         std::future::pending::<()>().await;
@@ -422,22 +424,34 @@ mod tests {
 
     /// A raw `200` response carrying `body`, with `headers` (each ending in `\r\n`) before it.
     fn ok(headers: &str, body: &str) -> String {
-        format!(
-            "HTTP/1.1 200 OK\r\n{headers}content-length: {}\r\nconnection: close\r\n\r\n{body}",
-            body.len()
-        )
+        formatdoc! {"
+            HTTP/1.1 200 OK\r
+            {headers}content-length: {}\r
+            connection: close\r
+            \r
+            {body}", body.len()}
     }
 
     fn not_found() -> String {
-        "HTTP/1.1 404 Not Found\r\ncontent-length: 0\r\nconnection: close\r\n\r\n".to_string()
+        indoc! {"
+            HTTP/1.1 404 Not Found\r
+            content-length: 0\r
+            connection: close\r
+            \r
+        "}
+        .to_string()
     }
 
     /// An empty response with `status`, such as `429 Too Many Requests`, that a client may retry
     /// at once.
     fn retry_now(status: &str) -> String {
-        format!(
-            "HTTP/1.1 {status}\r\nretry-after: 0\r\ncontent-length: 0\r\nconnection: close\r\n\r\n"
-        )
+        formatdoc! {"
+            HTTP/1.1 {status}\r
+            retry-after: 0\r
+            content-length: 0\r
+            connection: close\r
+            \r
+        "}
     }
 
     /// The artifact's `maven-metadata.xml` listing `versions`, in that order.
@@ -449,8 +463,8 @@ mod tests {
             .concat();
         ok(
             "",
-            &formatdoc! {"
-                <?xml version=\"1.0\" encoding=\"UTF-8\"?>
+            &formatdoc! {r#"
+                <?xml version="1.0" encoding="UTF-8"?>
                 <metadata>
                   <groupId>software.amazon.awssdk</groupId>
                   <artifactId>s3</artifactId>
@@ -460,15 +474,15 @@ mod tests {
                     <lastUpdated>20261127214000</lastUpdated>
                   </versioning>
                 </metadata>
-            "},
+            "#},
         )
     }
 
     /// The body of the POM of `software.amazon.awssdk:s3:<version>`, with `extra` inside its
     /// `<project>`, inheriting its group and version from its parent as the SDK's POMs do.
     fn pom_body(version: &str, extra: &str) -> String {
-        formatdoc! {"
-            <project xmlns=\"http://maven.apache.org/POM/4.0.0\">
+        formatdoc! {r#"
+            <project xmlns="http://maven.apache.org/POM/4.0.0">
               <modelVersion>4.0.0</modelVersion>
               <parent>
                 <groupId>software.amazon.awssdk</groupId>
@@ -478,7 +492,7 @@ mod tests {
               <artifactId>s3</artifactId>
               {extra}
             </project>
-        "}
+        "#}
     }
 
     /// The POM of `s3` at `version`, in a response that says it was last modified at
@@ -789,10 +803,13 @@ mod tests {
     #[tokio::test]
     async fn a_refused_pom_fails_the_pin_and_the_listing() {
         let central = serve(|path| match path {
-            "software/amazon/awssdk/s3/2.59.11/s3-2.59.11.pom" => {
-                "HTTP/1.1 403 Forbidden\r\ncontent-length: 0\r\nconnection: close\r\n\r\n"
-                    .to_string()
-            }
+            "software/amazon/awssdk/s3/2.59.11/s3-2.59.11.pom" => indoc! {"
+                    HTTP/1.1 403 Forbidden\r
+                    content-length: 0\r
+                    connection: close\r
+                    \r
+                "}
+            .to_string(),
             other => repository(other),
         })
         .await;

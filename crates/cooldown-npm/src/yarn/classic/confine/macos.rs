@@ -69,7 +69,7 @@ async fn the_sandbox_allows_scratch_and_cache_but_denies_other_writes() -> std::
     let root = dunce::canonicalize(world.path())?;
     let root = Utf8Path::from_path(&root)
         .ok_or_else(|| std::io::Error::other("temp path is not UTF-8"))?;
-    let scratch = root.join("scratch (with a quote\")");
+    let scratch = root.join(r#"scratch (with a quote")"#);
     let cache = root.join("cache");
     std::fs::create_dir(&scratch)?;
     std::fs::create_dir(&cache)?;

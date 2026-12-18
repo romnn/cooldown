@@ -15,6 +15,7 @@ use cooldown_core::{
     SkipReason, ToolId, ToolWrite, UpdateKind, VerifyReport, Version,
 };
 use indoc::{formatdoc, indoc};
+use strum::IntoEnumIterator as _;
 
 const CARGO: ToolId = ToolId("cargo");
 const LOCK: &str = "Cargo.lock";
@@ -465,13 +466,7 @@ fn a_preview_of_an_unpaired_lock_ends_where_its_copy_does() -> eyre::Result<()> 
 /// quote a lock and the credentials in its sources.
 #[test]
 fn an_uncompared_lock_warns_in_fixed_words() {
-    for reason in [
-        TrailBreak::Changed,
-        TrailBreak::Unnamed,
-        TrailBreak::Unreadable,
-        TrailBreak::Uncaptured,
-        TrailBreak::Unconfirmed,
-    ] {
+    for reason in TrailBreak::iter() {
         let warning = reason.diagnostic(LOCK);
         assert!(
             warning

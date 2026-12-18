@@ -192,9 +192,10 @@ fn every_schema_family_reads_alike() -> eyre::Result<()> {
     for schema in SCHEMAS {
         let context = format!("Yarn {} (schema {})", schema.yarn, schema.schema);
         assert!(
-            schema
-                .lock
-                .contains(&format!("__metadata:\n  version: {}\n", schema.schema)),
+            schema.lock.contains(&formatdoc! {"
+                    __metadata:
+                      version: {}
+                ", schema.schema}),
             "{context}: the fixture's schema"
         );
         let rows = YarnBerry::parse(schema.lock)?;
@@ -370,17 +371,41 @@ fn metadata_spellings_read_alike() -> eyre::Result<()> {
           linkType: hard
     "#};
     for metadata in [
-        "__metadata:\n  version: 10\n  cacheKey: 10c0\n",
-        "\"__metadata\":\n  version: \"10\"\n",
-        "'__metadata':\n  version: 10\n",
+        indoc! {"
+            __metadata:
+              version: 10
+              cacheKey: 10c0
+        "},
+        indoc! {r#"
+            "__metadata":
+              version: "10"
+        "#},
+        indoc! {"
+            '__metadata':
+              version: 10
+        "},
         "__metadata: { version: 10, cacheKey: 10c0 }\n",
-        "\u{feff}__metadata:\n  version: 10\n",
+        indoc! {"
+            \u{feff}__metadata:
+              version: 10
+        "},
         // Spellings that name the key only once YAML decodes it
-        "\"\\x5f_metadata\":\n  version: 10\n",
-        "\"\\u005F_metadata\":\n  version: 10\n",
-        "? __metadata\n: { version: 10 }\n",
+        indoc! {r#"
+            "\x5f_metadata":
+              version: 10
+        "#},
+        indoc! {r#"
+            "\u005F_metadata":
+              version: 10
+        "#},
+        indoc! {"
+            ? __metadata
+            : { version: 10 }
+        "},
     ] {
-        let lock = format!("{metadata}\n{entry}");
+        let lock = formatdoc! {"
+            {metadata}
+            {entry}"};
         assert_eq!(
             releases(&YarnBerry::parse(&lock)?),
             expected(&[("chalk", "4.1.2")]),
@@ -406,7 +431,10 @@ fn a_null_metadata_value_still_marks_berry() -> eyre::Result<()> {
         "__metadata: ~\n",
         "__metadata: 10\n",
         "{ \"__metadata\": null }\n",
-        "? __metadata\n: null\n",
+        indoc! {"
+            ? __metadata
+            : null
+        "},
         "\"\\x5f_metadata\": null\n",
     ] {
         assert!(is_yarn_berry_lock(lock), "{lock:?}");
@@ -425,11 +453,27 @@ fn a_null_metadata_value_still_marks_berry() -> eyre::Result<()> {
 #[test]
 fn inline_metadata_marks_an_otherwise_malformed_lock_berry() -> eyre::Result<()> {
     for lock in [
-        "__metadata: { version: 10 }\nbroken: [unclosed\n",
-        "__metadata: null\nbroken: [unclosed\n",
-        "\"__metadata\": { version: 10, cacheKey: 10c0 }\nbroken: [unclosed\n",
-        "'__metadata': ~ # pinned\nbroken: [unclosed\n",
-        "? __metadata\n: { version: 10 }\nbroken: [unclosed\n",
+        indoc! {"
+            __metadata: { version: 10 }
+            broken: [unclosed
+        "},
+        indoc! {"
+            __metadata: null
+            broken: [unclosed
+        "},
+        indoc! {r#"
+            "__metadata": { version: 10, cacheKey: 10c0 }
+            broken: [unclosed
+        "#},
+        indoc! {"
+            '__metadata': ~ # pinned
+            broken: [unclosed
+        "},
+        indoc! {"
+            ? __metadata
+            : { version: 10 }
+            broken: [unclosed
+        "},
     ] {
         assert!(is_yarn_berry_lock(lock), "{lock:?}");
         unreadable_message(lock)?;
@@ -446,7 +490,10 @@ fn inline_metadata_marks_an_otherwise_malformed_lock_berry() -> eyre::Result<()>
 #[test]
 fn unsupported_schemas_are_refused() -> eyre::Result<()> {
     for version in ["3", "7", "11", "x"] {
-        let lock = format!("__metadata:\n  version: {version}\n");
+        let lock = formatdoc! {"
+            __metadata:
+              version: {version}
+        "};
         let message = unreadable_message(&lock)?;
         assert!(
             message.contains(&format!(
@@ -455,9 +502,17 @@ fn unsupported_schemas_are_refused() -> eyre::Result<()> {
             "{message}"
         );
     }
-    let message = unreadable_message("__metadata:\n  cacheKey: 10c0\n")?;
+    let message = unreadable_message(indoc! {"
+        __metadata:
+          cacheKey: 10c0
+    "})?;
     assert!(message.contains("no `version`"), "{message}");
-    let message = unreadable_message("__metadata:\n  version: 10\n__metadata:\n  version: 10\n")?;
+    let message = unreadable_message(indoc! {"
+        __metadata:
+          version: 10
+        __metadata:
+          version: 10
+    "})?;
     assert!(message.contains("`__metadata` twice"), "{message}");
     Ok(())
 }
@@ -481,10 +536,16 @@ struct MalformedCase {
 }
 
 /// The entry fields Yarn records for the registry release `chalk@4.1.0`.
+// Every line keeps leading spaces the lock text needs, which indoc! would strip.
+// ast-grep-ignore: rust-multiline-string-needs-indoc
 const CHALK_FIELDS: &str = "  version: 4.1.0\n  resolution: \"chalk@npm:4.1.0\"\n";
 
 /// The fields that end `chalk@4.1.0`'s entry, before the next entry's key.
-const CHALK_TAIL: &str = "  languageName: node\n  linkType: hard\n\n\"chalk@npm:4.1.2";
+const CHALK_TAIL: &str = indoc! {r#"
+      languageName: node
+      linkType: hard
+
+    "chalk@npm:4.1.2"#};
 
 /// Each case changes one field of [`EVERY_SOURCE`]'s lock.
 const MALFORMED: &[MalformedCase] = &[
@@ -504,8 +565,8 @@ const MALFORMED: &[MalformedCase] = &[
     MalformedCase {
         case: "a resolution that is no locator",
         edit: Edit::Replace {
-            from: "resolution: \"chalk@npm:4.1.0\"",
-            to: "resolution: \"chalk\"",
+            from: r#"resolution: "chalk@npm:4.1.0""#,
+            to: r#"resolution: "chalk""#,
         },
         detail: "which is no locator",
     },
@@ -513,7 +574,10 @@ const MALFORMED: &[MalformedCase] = &[
         case: "a missing link type",
         edit: Edit::Replace {
             from: CHALK_TAIL,
-            to: "  languageName: node\n\n\"chalk@npm:4.1.2",
+            to: indoc! {r#"
+                  languageName: node
+
+                "chalk@npm:4.1.2"#},
         },
         detail: "records no `linkType`",
     },
@@ -521,6 +585,8 @@ const MALFORMED: &[MalformedCase] = &[
         case: "a version disagreeing with the locator",
         edit: Edit::Replace {
             from: CHALK_FIELDS,
+            // Every line keeps leading spaces the lock text needs, which indoc! would strip.
+            // ast-grep-ignore: rust-multiline-string-needs-indoc
             to: "  version: 4.1.1\n  resolution: \"chalk@npm:4.1.0\"\n",
         },
         detail: "records the version 4.1.1",
@@ -529,6 +595,8 @@ const MALFORMED: &[MalformedCase] = &[
         case: "a version that is no string",
         edit: Edit::Replace {
             from: CHALK_FIELDS,
+            // Every line keeps leading spaces the lock text needs, which indoc! would strip.
+            // ast-grep-ignore: rust-multiline-string-needs-indoc
             to: "  version: [4, 1, 0]\n  resolution: \"chalk@npm:4.1.0\"\n",
         },
         detail: "yarn.lock:",
@@ -537,7 +605,11 @@ const MALFORMED: &[MalformedCase] = &[
         case: "a soft-linked npm release",
         edit: Edit::Replace {
             from: CHALK_TAIL,
-            to: "  languageName: node\n  linkType: soft\n\n\"chalk@npm:4.1.2",
+            to: indoc! {r#"
+                  languageName: node
+                  linkType: soft
+
+                "chalk@npm:4.1.2"#},
         },
         detail: "links it softly",
     },
@@ -545,7 +617,11 @@ const MALFORMED: &[MalformedCase] = &[
         case: "an npm release of another language",
         edit: Edit::Replace {
             from: CHALK_TAIL,
-            to: "  languageName: python\n  linkType: hard\n\n\"chalk@npm:4.1.2",
+            to: indoc! {r#"
+                  languageName: python
+                  linkType: hard
+
+                "chalk@npm:4.1.2"#},
         },
         detail: "records the language `python`",
     },
@@ -604,7 +680,9 @@ fn malformed_berry_locks_are_refused() -> eyre::Result<()> {
     for MalformedCase { case, edit, detail } in MALFORMED {
         let lock = match edit {
             Edit::Replace { from, to } => real.replacen(from, to, 1),
-            Edit::Append(entry) => format!("{real}\n{entry}"),
+            Edit::Append(entry) => formatdoc! {"
+                {real}
+                {entry}"},
         };
         assert_ne!(lock, real, "{case}: the edit applies to the fixture");
         let message = unreadable_message(&lock)?;
@@ -643,7 +721,9 @@ fn conflicting_descriptor_bindings_are_refused() -> eyre::Result<()> {
           languageName: node
           linkType: hard
     "#};
-    let message = unreadable_message(&format!("{real}\n{chalk}"))?;
+    let message = unreadable_message(&formatdoc! {"
+        {real}
+        {chalk}"})?;
     assert!(
         message.contains("chalk@npm:4.1.0 is recorded twice"),
         "{message}"
@@ -661,7 +741,10 @@ fn conflicting_descriptor_bindings_are_refused() -> eyre::Result<()> {
     let entry = real
         .get(start..end)
         .ok_or_else(|| eyre::eyre!("no chalk 4.1.0 entry"))?;
-    let duplicated = format!("{real}\n{entry}\n");
+    let duplicated = formatdoc! {"
+        {real}
+        {entry}
+    "};
     assert_eq!(
         releases(&YarnBerry::parse(&duplicated)?),
         releases(&YarnBerry::parse(real)?)
@@ -936,7 +1019,7 @@ fn workspace_paths_stay_inside_the_project() {
         "/abs",
         "packages//a",
         "./a",
-        "packages\\a",
+        r"packages\a",
         "C:/a",
         "c:a",
     ] {

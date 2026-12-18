@@ -1,4 +1,4 @@
-use super::adapter_set;
+use super::super::adapter_set;
 use crate::cli::Cli;
 use camino::Utf8PathBuf;
 use clap::Parser as _;
@@ -77,10 +77,14 @@ async fn cli_memo_opt_out_repeats_native_cargo_attempts() -> eyre::Result<()> {
             "#},
         )?;
         std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755))?;
+        // The test's own path, as the harness names it: the module path without the crate.
+        let module = module_path!()
+            .split_once("::")
+            .map_or(module_path!(), |(_, module)| module);
         let output = std::process::Command::new(std::env::current_exe()?)
             .args([
                 "--exact",
-                "cli::setup::detect::rejection_memo_tests::cli_memo_opt_out_repeats_native_cargo_attempts",
+                &format!("{module}::cli_memo_opt_out_repeats_native_cargo_attempts"),
                 "--nocapture",
             ])
             .env("COOLDOWN_CARGO", &script)
@@ -116,7 +120,7 @@ async fn attempt_twice(flag: &str) -> eyre::Result<()> {
     )?;
     let writer = adapters
         .writer(CARGO_ID)
-        .ok_or_else(|| eyre::eyre!("Cargo writer was not registered"))?;
+        .ok_or_else(|| eyre::eyre!("the Cargo writer is not registered"))?;
     let fixture_root = Utf8PathBuf::from(std::env::var("COOLDOWN_TEST_MEMO_ROOT")?);
     let root = fixture_root.join("project");
     let project = Project {
@@ -131,7 +135,7 @@ async fn attempt_twice(flag: &str) -> eyre::Result<()> {
     let lock_before = std::fs::read(root.join("Cargo.lock"))?;
     let lease = ProjectWriteLease::acquire(&root, &ManifestFamily::named("Cargo.toml"))?;
     let MutationExecution::Isolated(strategy) = writer.mutation_execution() else {
-        eyre::bail!("Cargo writer does not isolate mutations");
+        eyre::bail!("the Cargo writer does not isolate mutations");
     };
     let stage = strategy.prepare(&project, lease.coordination()).await?;
     let crate::cli::Command::Upgrade { rewrite, .. } = cli.command else {

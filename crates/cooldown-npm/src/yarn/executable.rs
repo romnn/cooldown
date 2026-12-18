@@ -58,7 +58,7 @@ pub(super) fn ensure_classic_declared(root: &Utf8Path) -> Result<()> {
     match declared_manager(root)? {
         Some(DeclaredManager::Yarn { spelled, major }) if major >= FIRST_BERRY_MAJOR => {
             Err(classic_lock_refused(&format!(
-                "package.json declares \"packageManager\": \"{spelled}\", a Yarn Berry (v2+) release"
+                r#"package.json declares "packageManager": "{spelled}", a Yarn Berry (v2+) release"#
             )))
         }
         Some(DeclaredManager::Other { spelled }) => Err(CoreError::System(format!(
@@ -90,7 +90,7 @@ pub(super) async fn ensure_berry_executable(
     match declared_manager(root)? {
         Some(DeclaredManager::Yarn { spelled, major }) if major < FIRST_BERRY_MAJOR => {
             return Err(berry_lock_refused(&format!(
-                "package.json declares \"packageManager\": \"{spelled}\", a Yarn Classic (v1) release"
+                r#"package.json declares "packageManager": "{spelled}", a Yarn Classic (v1) release"#
             )));
         }
         Some(DeclaredManager::Other { spelled }) => {

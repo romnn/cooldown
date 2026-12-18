@@ -161,7 +161,7 @@ fn gradle(fixture: &Fixture, args: &[&str]) -> CapturedOutput {
         }
         assert!(
             attempt < ATTEMPTS,
-            "gradle {} could not resolve every dependency in {ATTEMPTS} attempts:\n{stdout}\n{}",
+            "gradle {} could not resolve every dependency in {ATTEMPTS} attempts: {stdout}, {}",
             args.join(" "),
             output.stderr_str()
         );
@@ -381,7 +381,7 @@ fn assert_lock_moved_exactly(rows: &BTreeSet<Row>, before: &[u8], after: &[u8]) 
         assert_eq!(
             locked.get(name),
             Some(&expected),
-            "the lock must move {name} exactly onto its row's target\n{}",
+            "the lock must move {name} exactly onto its row's target: {}",
             String::from_utf8_lossy(after)
         );
     }
@@ -398,7 +398,7 @@ fn assert_gradle_selects(
         assert_eq!(
             resolved.get(path).and_then(|project| project.get(name)),
             Some(to),
-            "Gradle must resolve {name} at its target, not {from}, in {path}\nresolved={resolved:?}"
+            "Gradle must resolve {name} at its target, not {from}, in {path}: resolved={resolved:?}"
         );
     }
 }
@@ -447,11 +447,11 @@ fn outdated_agrees_with_upgrade_on_the_matured_target() {
     let held = upgrade.held_conflict_names();
     assert!(
         held.is_subset(&blocked),
-        "every held candidate must be blocked by outdated\nheld={held:?}\nblocked={blocked:?}"
+        "every held candidate must be blocked by outdated: held={held:?}, blocked={blocked:?}"
     );
     assert!(
         adoptable.is_disjoint(&held),
-        "nothing outdated calls adoptable may be held by upgrade\nadoptable={adoptable:?}\nheld={held:?}"
+        "nothing outdated calls adoptable may be held by upgrade: adoptable={adoptable:?}, held={held:?}"
     );
 
     let resolved = gradle_resolved(&fixture);
@@ -463,7 +463,7 @@ fn outdated_agrees_with_upgrade_on_the_matured_target() {
         );
         assert!(
             adoptable.contains(name) && !blocked.contains(name),
-            "{name} must be adoptable\n{outdated:#?}"
+            "{name} must be adoptable: {outdated:#?}"
         );
         let target = outdated
             .item_field_str(name, "adoptableTarget")
@@ -502,12 +502,12 @@ fn upgrade_lands_each_planned_change_on_its_target_and_converges() {
     );
     assert!(
         upgrade.held_conflict_names().is_empty(),
-        "nothing in this graph caps a dependency, so nothing may be held\n{upgrade:#?}"
+        "nothing in this graph caps a dependency, so nothing may be held: {upgrade:#?}"
     );
     assert_eq!(
         upgrade.applied_names(),
         BTreeSet::from([TEXT.to_owned(), LANG.to_owned()]),
-        "both matured upgrades must apply\n{upgrade:#?}"
+        "both matured upgrades must apply: {upgrade:#?}"
     );
     let lock_after = fixture.read_bytes("gradle.lockfile");
     assert_lock_moved_exactly(&applied_rows(&upgrade), &lock_before, &lock_after);
@@ -524,11 +524,11 @@ fn upgrade_lands_each_planned_change_on_its_target_and_converges() {
     assert_eq!(
         second.summary_applied(),
         0,
-        "the second upgrade must be a no-op\n{second:#?}"
+        "the second upgrade must be a no-op: {second:#?}"
     );
     assert!(
         rows(&second).is_empty(),
-        "a converged lock leaves nothing to plan\n{second:#?}"
+        "a converged lock leaves nothing to plan: {second:#?}"
     );
     assert_eq!(
         fixture.read_bytes("gradle.lockfile"),
@@ -565,7 +565,7 @@ fn upgrade_dry_run_agrees_with_real_upgrade() {
     assert!(real.ok(), "{real:#?}");
     assert!(
         !real.applied_names().is_empty(),
-        "the real run must land the matured upgrades\n{real:#?}"
+        "the real run must land the matured upgrades: {real:#?}"
     );
     assert_lock_moved_exactly(
         &applied_rows(&real),
@@ -576,7 +576,7 @@ fn upgrade_dry_run_agrees_with_real_upgrade() {
     assert_eq!(
         dispositions(&dry),
         dispositions(&real),
-        "the dry run must dispose of every row as the real run does\ndry={dry:#?}\nreal={real:#?}"
+        "the dry run must dispose of every row as the real run does: dry={dry:#?}, real={real:#?}"
     );
 }
 
@@ -632,7 +632,7 @@ fn fix_matures_a_lock_down_to_a_target_its_declaration_admits() {
     assert_eq!(fixed.summary_errors(), 0, "{fixed:#?}");
     assert!(
         fixed.downgraded_names().contains(TEXT),
-        "fix must mature commons-text\n{fixed:#?}"
+        "fix must mature commons-text: {fixed:#?}"
     );
     let lock_after = fixture.read_bytes("gradle.lockfile");
     assert_lock_moved_exactly(&applied_rows(&fixed), &lock_before, &lock_after);
@@ -643,7 +643,7 @@ fn fix_matures_a_lock_down_to_a_target_its_declaration_admits() {
     assert_eq!(
         again.summary_applied(),
         0,
-        "the second fix must be a no-op\n{again:#?}"
+        "the second fix must be a no-op: {again:#?}"
     );
     assert_eq!(
         fixture.read_bytes("gradle.lockfile"),
@@ -682,7 +682,7 @@ fn a_transitive_dependency_never_moves_unreported() {
     let landed = applied_rows(&upgrade);
     assert!(
         names(&landed).contains(&TEXT),
-        "commons-text must land\n{upgrade:#?}"
+        "commons-text must land: {upgrade:#?}"
     );
     let lock_after = fixture.read_bytes("gradle.lockfile");
     assert_lock_moved_exactly(&landed, &lock_before, &lock_after);
@@ -883,7 +883,7 @@ fn a_target_moves_only_the_configurations_that_locked_its_old_version() {
         landed
             .iter()
             .any(|(name, from, _)| name == TEXT && from == "1.10.0"),
-        "the main copy must land\n{upgrade:#?}"
+        "the main copy must land: {upgrade:#?}"
     );
     let lock_after = fixture.read_bytes("gradle.lockfile");
     assert_lock_moved_exactly(&landed, &lock_before, &lock_after);

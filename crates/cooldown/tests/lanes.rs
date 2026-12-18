@@ -627,7 +627,7 @@ async fn a_dry_run_apply_takes_the_source_roots_environment() -> eyre::Result<()
         true,
     )?;
     // The holder is in this process, so the conflict is immediate instead of a wait.
-    let held = cooldown_core::fs::ProjectWriteLease::acquire_environment(
+    let _held = cooldown_core::fs::ProjectWriteLease::acquire_environment(
         cooldown_core::fs::ProjectCoordination::resolve(
             camino::Utf8Path::from_path(dir.path())
                 .ok_or_else(|| eyre::eyre!("temporary path is not UTF-8"))?,
@@ -651,7 +651,6 @@ async fn a_dry_run_apply_takes_the_source_roots_environment() -> eyre::Result<()
         .map(|item| item.tool.as_str())
         .collect();
     assert_eq!(failed, ["alpha"], "{:?}", out.items);
-    drop(held);
     Ok(())
 }
 

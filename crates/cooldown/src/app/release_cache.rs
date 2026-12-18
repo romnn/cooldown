@@ -42,11 +42,12 @@ use cooldown_core::{
     ArtifactId, CandidateScope, Dependency, FetchContext, PackageId, Release, ReleaseFetcher,
     Result, Version,
 };
+use parking_lot::Mutex;
 use std::collections::HashMap;
 use std::future::Future;
 use std::hash::Hash;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, PoisonError};
 use tokio::sync::OnceCell;
 
 /// A run-scoped, single-flight async memo keyed by `K`, caching a `V` per key.
@@ -85,7 +86,7 @@ where
     {
         self.lookups.fetch_add(1, Ordering::Relaxed);
         let cell = {
-            let mut cells = self.cells.lock().unwrap_or_else(PoisonError::into_inner);
+            let mut cells = self.cells.lock();
             Arc::clone(
                 cells
                     .entry(key)
@@ -111,7 +112,7 @@ where
     /// Seed a value discovered through an equivalent operation without counting a cache lookup.
     fn seed(&self, key: K, value: V) {
         let cell = {
-            let mut cells = self.cells.lock().unwrap_or_else(PoisonError::into_inner);
+            let mut cells = self.cells.lock();
             Arc::clone(
                 cells
                     .entry(key)

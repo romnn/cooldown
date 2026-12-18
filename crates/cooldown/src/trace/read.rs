@@ -142,6 +142,7 @@ mod tests {
     use super::*;
     use crate::trace::{Recorder, TraceCommand};
     use color_eyre::eyre;
+    use indoc::indoc;
     use serde_json::Value;
 
     fn recorder(directory: &Path) -> eyre::Result<std::sync::Arc<Recorder>> {
@@ -269,7 +270,13 @@ mod tests {
     fn an_uncompressed_trace_stays_readable() -> eyre::Result<()> {
         let directory = tempfile::tempdir()?;
         let path = directory.path().join("upgrade-old.jsonl");
-        std::fs::write(&path, "{\"sequence\":0}\n{\"sequence\":1}\n{\"seq")?;
+        std::fs::write(
+            &path,
+            indoc! {r#"
+            {"sequence":0}
+            {"sequence":1}
+            {"seq"#},
+        )?;
         let mut records = records(&path)?;
         let read = records.by_ref().collect::<Result<Vec<_>, _>>()?;
         assert_eq!(sequences(&read), [0, 1]);

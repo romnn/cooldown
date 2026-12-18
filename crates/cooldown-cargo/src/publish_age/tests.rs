@@ -5,6 +5,7 @@ use super::{
 use camino::{Utf8Path, Utf8PathBuf};
 use color_eyre::eyre;
 use cooldown_core::CoreError;
+use indoc::indoc;
 use jiff::SignedDuration;
 
 const DAY: i64 = 24 * 60 * 60;
@@ -145,11 +146,17 @@ fn nearest_file_wins_per_key() -> eyre::Result<()> {
     let tree = Tree::new()?;
     tree.write(
         ".cargo/config.toml",
-        "[registries.crates-io]\nmin-publish-age = \"30 days\"\n",
+        indoc! {r#"
+            [registries.crates-io]
+            min-publish-age = "30 days"
+        "#},
     )?;
     let near = tree.write(
         "member/.cargo/config.toml",
-        "[registries.crates-io]\nmin-publish-age = \"3 days\"\n",
+        indoc! {r#"
+            [registries.crates-io]
+            min-publish-age = "3 days"
+        "#},
     )?;
     let member = tree.dir("member")?;
 
@@ -174,11 +181,17 @@ fn crates_io_key_beats_a_nearer_global_key() -> eyre::Result<()> {
     let tree = Tree::new()?;
     tree.write(
         ".cargo/config.toml",
-        "[registries.crates-io]\nmin-publish-age = \"30 days\"\n",
+        indoc! {r#"
+            [registries.crates-io]
+            min-publish-age = "30 days"
+        "#},
     )?;
     tree.write(
         "member/.cargo/config.toml",
-        "[registry]\nglobal-min-publish-age = \"3 days\"\n",
+        indoc! {r#"
+            [registry]
+            global-min-publish-age = "3 days"
+        "#},
     )?;
     let member = tree.dir("member")?;
 
@@ -195,7 +208,10 @@ fn global_key_applies_without_a_crates_io_key() -> eyre::Result<()> {
     let tree = Tree::new()?;
     tree.write(
         ".cargo/config.toml",
-        "[registry]\nglobal-min-publish-age = \"2 weeks\"\n",
+        indoc! {r#"
+            [registry]
+            global-min-publish-age = "2 weeks"
+        "#},
     )?;
     assert_eq!(
         effective(&tree.root, &bare_env())?.map(|found| found.age),
@@ -209,11 +225,17 @@ fn extensionless_config_wins_over_config_toml() -> eyre::Result<()> {
     let tree = Tree::new()?;
     let legacy = tree.write(
         ".cargo/config",
-        "[registries.crates-io]\nmin-publish-age = \"5 days\"\n",
+        indoc! {r#"
+            [registries.crates-io]
+            min-publish-age = "5 days"
+        "#},
     )?;
     tree.write(
         ".cargo/config.toml",
-        "[registries.crates-io]\nmin-publish-age = \"30 days\"\n",
+        indoc! {r#"
+            [registries.crates-io]
+            min-publish-age = "30 days"
+        "#},
     )?;
 
     // Cargo reads only `config` when both exist, so `sync` must write there too.
@@ -242,11 +264,17 @@ fn cargo_home_ranks_below_every_project_file() -> eyre::Result<()> {
     // The home sits below the project, so it is also one of the project's ancestors.
     tree.write(
         "project/home/config.toml",
-        "[registries.crates-io]\nmin-publish-age = \"30 days\"\n",
+        indoc! {r#"
+            [registries.crates-io]
+            min-publish-age = "30 days"
+        "#},
     )?;
     tree.write(
         ".cargo/config.toml",
-        "[registries.crates-io]\nmin-publish-age = \"3 days\"\n",
+        indoc! {r#"
+            [registries.crates-io]
+            min-publish-age = "3 days"
+        "#},
     )?;
     let project = tree.dir("project")?;
     let env = CargoEnvironment {
@@ -268,7 +296,10 @@ fn cargo_home_supplies_an_age_on_its_own() -> eyre::Result<()> {
     let home = tree.dir("home")?;
     tree.write(
         "home/config.toml",
-        "[registry]\nglobal-min-publish-age = \"1 week\"\n",
+        indoc! {r#"
+            [registry]
+            global-min-publish-age = "1 week"
+        "#},
     )?;
     let project = tree.dir("project")?;
     let env = CargoEnvironment {
@@ -287,7 +318,10 @@ fn env_global_age_overrides_the_file_global_age_only() -> eyre::Result<()> {
     let tree = Tree::new()?;
     tree.write(
         ".cargo/config.toml",
-        "[registry]\nglobal-min-publish-age = \"30 days\"\n",
+        indoc! {r#"
+            [registry]
+            global-min-publish-age = "30 days"
+        "#},
     )?;
     let env = CargoEnvironment {
         global_age: Some("2 days".to_owned()),
@@ -306,7 +340,10 @@ fn env_global_age_overrides_the_file_global_age_only() -> eyre::Result<()> {
     // A crates.io key still beats the variable, since it is the more specific key.
     tree.write(
         ".cargo/config.toml",
-        "[registries.crates-io]\nmin-publish-age = \"30 days\"\n",
+        indoc! {r#"
+            [registries.crates-io]
+            min-publish-age = "30 days"
+        "#},
     )?;
     assert_eq!(
         effective(&tree.root, &env)?.map(|found| found.age),
@@ -397,11 +434,17 @@ fn zero_age_is_kept_as_an_opt_out() -> eyre::Result<()> {
     let tree = Tree::new()?;
     tree.write(
         ".cargo/config.toml",
-        "[registry]\nglobal-min-publish-age = \"30 days\"\n",
+        indoc! {r#"
+            [registry]
+            global-min-publish-age = "30 days"
+        "#},
     )?;
     tree.write(
         "member/.cargo/config.toml",
-        "[registries.crates-io]\nmin-publish-age = \"0\"\n",
+        indoc! {r#"
+            [registries.crates-io]
+            min-publish-age = "0"
+        "#},
     )?;
     let member = tree.dir("member")?;
     assert_eq!(
@@ -416,7 +459,10 @@ fn invalid_settings_are_config_errors() -> eyre::Result<()> {
     let tree = Tree::new()?;
     tree.write(
         ".cargo/config.toml",
-        "[registries.crates-io]\nmin-publish-age = \"14d\"\n",
+        indoc! {r#"
+            [registries.crates-io]
+            min-publish-age = "14d"
+        "#},
     )?;
     std::assert_matches!(
         effective(&tree.root, &bare_env()),
@@ -425,7 +471,10 @@ fn invalid_settings_are_config_errors() -> eyre::Result<()> {
 
     tree.write(
         ".cargo/config.toml",
-        "[registries.crates-io]\nmin-publish-age = 14\n",
+        indoc! {"
+            [registries.crates-io]
+            min-publish-age = 14
+        "},
     )?;
     std::assert_matches!(
         effective(&tree.root, &bare_env()),

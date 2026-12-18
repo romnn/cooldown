@@ -709,7 +709,10 @@ mod tests {
         let root = Utf8Path::from_path(dir.path()).ok_or_else(|| eyre::eyre!("non-UTF-8 path"))?;
         let requirements = root.join("requirements.txt");
         std::fs::write(&requirements, "httpx==0.27.0\n")?;
-        let edited = "httpx==0.27.0\nidna==3.7\n";
+        let edited = indoc! {"
+            httpx==0.27.0
+            idna==3.7
+        "};
         let cache = tempfile::tempdir()?;
         let tool = PyTool::<Pip>::from_http(SharedHttp::new(
             cache.path(),
@@ -892,7 +895,11 @@ mod tests {
 
         std::fs::write(
             root.join("requirements.txt"),
-            "Django==5.0.0\njupyter_server==2.0.0\nruamel.yaml.clib==0.2.0\n",
+            indoc! {"
+                Django==5.0.0
+                jupyter_server==2.0.0
+                ruamel.yaml.clib==0.2.0
+            "},
         )
         .expect("write");
         let deps = tool
@@ -914,7 +921,10 @@ mod tests {
 
         std::fs::write(
             root.join("requirements.txt"),
-            "--extra-index-url https://pypi.corp.example/simple\nDjango==5.0.0\n",
+            indoc! {"
+                --extra-index-url https://pypi.corp.example/simple
+                Django==5.0.0
+            "},
         )
         .expect("write");
         let deps = tool
@@ -928,12 +938,18 @@ mod tests {
         // of the including file just as surely as one written inline.
         std::fs::write(
             root.join("requirements.txt"),
-            "Django==5.0.0\n-r extra.txt\n",
+            indoc! {"
+                Django==5.0.0
+                -r extra.txt
+            "},
         )
         .expect("write");
         std::fs::write(
             root.join("extra.txt"),
-            "--index-url https://pypi.corp.example/simple\nms==1.0.0\n",
+            indoc! {"
+                --index-url https://pypi.corp.example/simple
+                ms==1.0.0
+            "},
         )
         .expect("write");
         let deps = tool
@@ -969,7 +985,14 @@ mod tests {
     fn pip_config_script(root: &Utf8Path, body: &str) -> Utf8PathBuf {
         use std::os::unix::fs::PermissionsExt as _;
         let script = root.join("fake-pip.sh");
-        std::fs::write(&script, format!("#!/bin/sh\n{body}\n")).expect("write script");
+        std::fs::write(
+            &script,
+            indoc::formatdoc! {"
+            #!/bin/sh
+            {body}
+        "},
+        )
+        .expect("write script");
         std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755))
             .expect("chmod script");
         script
@@ -996,7 +1019,7 @@ mod tests {
             generated_members: cooldown_core::GeneratedMembers::undeclared(),
         };
 
-        let script = pip_config_script(&root, "echo \"global.timeout='60'\"");
+        let script = pip_config_script(&root, r#"echo "global.timeout='60'""#);
         let mut clean: PyTool<Pip> = PyTool::from_http(http.clone());
         clean.driver = Driver::from_program(script.as_str());
         let mut deps = vec![granted_pin(Pip::ID, "django")];
@@ -1009,7 +1032,7 @@ mod tests {
 
         let script = pip_config_script(
             &root,
-            "echo \"global.index-url='https://pypi.corp.example/simple'\"",
+            r#"echo "global.index-url='https://pypi.corp.example/simple'""#,
         );
         let mut routed: PyTool<Pip> = PyTool::from_http(http.clone());
         routed.driver = Driver::from_program(script.as_str());
@@ -1155,7 +1178,7 @@ mod tests {
         };
         // A Poetry stand-in that records every invocation outside the project
         let log = outside.join("invocations.log");
-        let script = pip_config_script(&outside, &format!("echo \"$@\" >> '{log}'"));
+        let script = pip_config_script(&outside, &format!(r#"echo "$@" >> '{log}'"#));
         let cache = tempfile::tempdir()?;
         let mut tool = PyTool::<Poetry>::from_http(SharedHttp::new(
             cache.path(),
@@ -1266,12 +1289,24 @@ mod tests {
         let root = Utf8PathBuf::from_path_buf(dir.path().to_path_buf()).expect("utf8");
         std::fs::write(
             root.join("poetry.lock"),
-            "[[package]]\nname = \"requests\"\nversion = \"2.28.0\"\n\n[[package]]\nname = \"urllib3\"\nversion = \"1.26.0\"\n",
+            indoc! {r#"
+                [[package]]
+                name = "requests"
+                version = "2.28.0"
+
+                [[package]]
+                name = "urllib3"
+                version = "1.26.0"
+            "#},
         )
         .expect("lock");
         std::fs::write(
             root.join("pyproject.toml"),
-            "[tool.poetry.dependencies]\npython = \"^3.10\"\nrequests = \"^2.28\"\n",
+            indoc! {r#"
+                [tool.poetry.dependencies]
+                python = "^3.10"
+                requests = "^2.28"
+            "#},
         )
         .expect("manifest");
         let project = Project {
