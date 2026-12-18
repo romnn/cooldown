@@ -442,8 +442,15 @@ mod tests {
     use cooldown_core::{CoreError, ToolId};
     use indoc::indoc;
 
-    const MANIFEST: &str = "[package]\nname = \"app\"\n";
-    const EDITED_MANIFEST: &str = "[package]\nname = \"app\"\n# edited\n";
+    const MANIFEST: &str = indoc! {r#"
+        [package]
+        name = "app"
+    "#};
+    const EDITED_MANIFEST: &str = indoc! {r#"
+        [package]
+        name = "app"
+        # edited
+    "#};
 
     fn transaction_fixture() -> eyre::Result<(
         tempfile::TempDir,

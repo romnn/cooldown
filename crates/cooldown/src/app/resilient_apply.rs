@@ -597,13 +597,15 @@ fn without_tree_glyphs(line: &str) -> &str {
 
 #[cfg(test)]
 mod tests {
+    use indoc::{formatdoc, indoc};
+
     /// uv's verdict sentence is followed by the derivation that names the conflicting
     /// requirement and who declares it; the row must carry that derivation, folded onto one
     /// line, rather than stop at the colon the sentence ends with.
     #[test]
     fn rejection_detail_keeps_the_resolvers_derivation() {
         // A `uv lock` rejection as uv prints it, wrapped at its own width with the tree glyphs.
-        let stderr = indoc::indoc! {"
+        let stderr = indoc! {"
             Using CPython 3.12.13
               × No solution found when resolving dependencies for split (markers:
               │ python_full_version == '3.12.*' and sys_platform == 'darwin'):
@@ -633,7 +635,9 @@ mod tests {
         let runaway = CoreError::Tool {
             tool: "uv".into(),
             termination: ToolTermination::ExitCode(1),
-            stderr: format!("error: too long\n{}", "x ".repeat(2000)),
+            stderr: formatdoc! {"
+                error: too long
+                {}", "x ".repeat(2000)},
         };
         let detail = super::rejection_detail(&runaway).expect("stderr yields a detail");
         assert!(detail.ends_with('…'), "{detail}");
@@ -646,7 +650,7 @@ mod tests {
         let unused = CoreError::Tool {
             tool: "pnpm".into(),
             termination: ToolTermination::ExitCode(1),
-            stderr: indoc::indoc! {r#"
+            stderr: indoc! {r#"
                 Progress: resolved 4, reused 0, downloaded 0, added 0
                 [ERR_PNPM_UNUSED_PATCH] The following patches were not used: is-odd@2.0.0
 
@@ -671,8 +675,11 @@ mod tests {
         let conflict = CoreError::Tool {
             tool: "uv".into(),
             termination: ToolTermination::ExitCode(1),
-            stderr: "Using CPython 3.12.13\n  × No solution found when resolving dependencies:\n"
-                .into(),
+            stderr: indoc! {"
+                Using CPython 3.12.13
+                  × No solution found when resolving dependencies:
+            "}
+            .into(),
         };
         let detail = super::rejection_detail(&conflict).expect("tool stderr yields a detail");
         assert!(
@@ -686,7 +693,11 @@ mod tests {
         let odd = CoreError::Tool {
             tool: "uv".into(),
             termination: ToolTermination::ExitCode(2),
-            stderr: "Using CPython 3.12.13\nfailed to fetch metadata\n".into(),
+            stderr: indoc! {"
+                Using CPython 3.12.13
+                failed to fetch metadata
+            "}
+            .into(),
         };
         let detail = super::rejection_detail(&odd).expect("substantive line yields a detail");
         assert!(detail.contains("failed to fetch metadata"), "{detail}");
@@ -806,7 +817,7 @@ mod tests {
         /// The package a failed apply's error names as its cause, rightly or not.
         named: Option<&'static str>,
         /// The package names of every apply, in order.
-        trials: std::sync::Mutex<Vec<Vec<String>>>,
+        trials: parking_lot::Mutex<Vec<Vec<String>>>,
     }
 
     impl MockWriter {
@@ -820,7 +831,7 @@ mod tests {
                 installs: false,
                 lands_withheld: false,
                 named: None,
-                trials: std::sync::Mutex::default(),
+                trials: parking_lot::Mutex::default(),
             }
         }
 
@@ -831,7 +842,7 @@ mod tests {
         }
 
         fn trials(&self) -> Vec<Vec<String>> {
-            self.trials.lock().expect("trial log").clone()
+            self.trials.lock().clone()
         }
 
         fn stale_lock(resolves: impl Fn(&[String]) -> bool + Send + Sync + 'static) -> Self {
@@ -917,7 +928,7 @@ mod tests {
                 .iter()
                 .map(|change| change.package.name.clone())
                 .collect();
-            self.trials.lock().expect("trial log").push(names.clone());
+            self.trials.lock().push(names.clone());
             if (self.resolves)(&names) {
                 let collateral = mutation
                     .withheld()
@@ -1098,7 +1109,7 @@ mod tests {
         let plan = plan(&["a"]);
         let mutation = PreparedMutation::prepare(&writer, &project, &plan).await?;
         // The holder is in this process, so the conflict is immediate instead of a wait.
-        let held = cooldown_core::fs::ProjectWriteLease::acquire_environment(
+        let _held = cooldown_core::fs::ProjectWriteLease::acquire_environment(
             cooldown_core::fs::ProjectCoordination::resolve(&project.root)?,
         )?;
 
@@ -1109,7 +1120,6 @@ mod tests {
             Err(ApplyFailure::Failed(CoreError::LockConflict(_)))
         );
         assert_eq!(writer.apply_calls(), 0);
-        drop(held);
         Ok(())
     }
 

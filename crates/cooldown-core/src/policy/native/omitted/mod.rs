@@ -105,15 +105,15 @@ impl GatingField {
             GatingField::Window {
                 kind: WindowField::Default,
                 spec: WindowSpec::Freeze(instant),
-            } => format!("`freeze = \"{instant}\"`"),
+            } => format!(r#"`freeze = "{instant}"`"#),
             GatingField::Window {
                 kind: WindowField::Default,
                 spec,
-            } => format!("`min-age = \"{}\"`", spec_text(spec)),
+            } => format!(r#"`min-age = "{}"`"#, spec_text(spec)),
             GatingField::Window { kind, spec } => {
-                format!("`{} = \"{}\"`", kind.name(), spec_text(spec))
+                format!(r#"`{} = "{}"`"#, kind.name(), spec_text(spec))
             }
-            GatingField::Floor(floor) => format!("`floor = \"{}\"`", duration_text(*floor)),
+            GatingField::Floor(floor) => format!(r#"`floor = "{}"`"#, duration_text(*floor)),
             GatingField::Exemption => "the cooldown exemption".to_string(),
         }
     }

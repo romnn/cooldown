@@ -1293,7 +1293,7 @@ mod tests {
         let after = pin(&root, manifest, NPM, "debug", "4.3.6");
         assert!(
             after.contains(r#""npm:debug@^4.0.0": "npm:debug@4.3.6""#),
-            "the key must stay and only the value pin to the target, got:\n{after}"
+            "the key must stay and only the value pin to the target, got: {after}"
         );
     }
 
@@ -1320,7 +1320,7 @@ mod tests {
         );
         assert!(
             after.contains(r#""debug": "npm:debug@^4.0.0""#),
-            "the scoped copy must be left untouched, got:\n{after}"
+            "the scoped copy must be left untouched, got: {after}"
         );
     }
 }

@@ -5,10 +5,11 @@
 //! disk or a busy compressor delays the run only once the bounded queue is full.
 
 use cooldown_core::trace::Detail;
+use parking_lot::{Condvar, Mutex};
 use std::fs::File;
 use std::io::Write as _;
+use std::sync::Arc;
 use std::sync::mpsc::{self, RecvTimeoutError, TryRecvError};
-use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 use zstd::zstd_safe::CParameter;
@@ -186,13 +187,10 @@ struct BudgetState {
 
 impl Budget {
     fn acquire(&self, bytes: usize) -> Result<(), &'static str> {
-        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut state = self.state.lock();
         // A record larger than the whole budget still goes through once the queue is empty.
         while !state.closed && state.queued > 0 && state.queued + bytes > QUEUE_BUDGET {
-            state = self
-                .released
-                .wait(state)
-                .unwrap_or_else(PoisonError::into_inner);
+            self.released.wait(&mut state);
         }
         if state.closed {
             return Err(STOPPED);
@@ -202,18 +200,16 @@ impl Budget {
     }
 
     fn release(&self, bytes: usize) {
-        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-        state.queued = state.queued.saturating_sub(bytes);
-        drop(state);
+        {
+            let mut state = self.state.lock();
+            state.queued = state.queued.saturating_sub(bytes);
+        }
         self.released.notify_all();
     }
 
     /// Wakes every waiting sender once the writer has stopped, so none waits for it forever.
     fn close(&self) {
-        self.state
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .closed = true;
+        self.state.lock().closed = true;
         self.released.notify_all();
     }
 }

@@ -77,6 +77,7 @@ struct PnpmManifestSettings {
 mod tests {
     use super::*;
     use color_eyre::eyre;
+    use indoc::indoc;
 
     fn project() -> eyre::Result<(tempfile::TempDir, Utf8PathBuf)> {
         let dir = tempfile::tempdir()?;
@@ -124,8 +125,9 @@ mod tests {
         write(
             &root,
             "package.json",
-            r#"{"patchedDependencies": {"left-pad@1.3.0": "patches/bun.patch"},
-                "pnpm": {"patchedDependencies": {"is-odd@3.0.1": "patches/pnpm.patch"}}}"#,
+            indoc! {r#"
+                {"patchedDependencies": {"left-pad@1.3.0": "patches/bun.patch"},
+                    "pnpm": {"patchedDependencies": {"is-odd@3.0.1": "patches/pnpm.patch"}}}"#},
         )?;
         write(&root, "patches/bun.patch", "diff\n")?;
         write(&root, "patches/pnpm.patch", "diff\n")?;
@@ -153,7 +155,10 @@ mod tests {
         write(
             &root,
             "pnpm-workspace.yaml",
-            "patchedDependencies:\n  \"a@1.0.0\": patches/missing.patch\n",
+            indoc! {r#"
+                patchedDependencies:
+                  "a@1.0.0": patches/missing.patch
+            "#},
         )?;
         assert_eq!(declared_patch_files(&root), [] as [Utf8PathBuf; 0]);
         Ok(())

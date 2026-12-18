@@ -46,7 +46,7 @@ pub fn parse(content: &str) -> BTreeMap<String, Option<HexPin>> {
 
 /// The app name and the tuple elements of one lock line `"app": {…},`.
 fn entry(line: &str) -> Option<(&str, Vec<&str>)> {
-    let (app, rest) = line.trim().strip_prefix('"')?.split_once("\":")?;
+    let (app, rest) = line.trim().strip_prefix('"')?.split_once(r#"":"#)?;
     Some((app, tuple_elements(rest.trim_start())?))
 }
 
@@ -335,7 +335,20 @@ mod tests {
     use super::*;
     use indoc::indoc;
 
-    const MIX_EXS: &str = "defmodule Demo.MixProject do\n  use Mix.Project\n  def project do\n    [app: :demo, deps: deps()]\n  end\n  defp deps do\n    [\n      {:jason, \"~> 1.4\"},\n      {:plug, \"~> 1.14\"}\n    ]\n  end\nend\n";
+    const MIX_EXS: &str = indoc! {r#"
+        defmodule Demo.MixProject do
+          use Mix.Project
+          def project do
+            [app: :demo, deps: deps()]
+          end
+          defp deps do
+            [
+              {:jason, "~> 1.4"},
+              {:plug, "~> 1.14"}
+            ]
+          end
+        end
+    "#};
 
     fn hex(package: &str, version: &str, repo: Option<&str>) -> HexPin {
         HexPin {
@@ -463,7 +476,12 @@ mod tests {
     /// requirement as recorded.
     #[test]
     fn lock_edges_name_their_requirer() {
-        let lock = "%{\n  \"app\": {:hex, :app, \"1.0.0\", \"h1\", [:mix], [{:protobuf, \"== 6.33.5\", [hex: :protobuf]}, {:makeup, \"1.1.2\", [hex: :makeup, repo: \"hexpm\", optional: false]}], \"hexpm\", \"h2\"},\n  \"leaf\": {:hex, :leaf, \"0.1.0\", \"g\", [:mix], [], \"hexpm\", \"j\"},\n}\n";
+        let lock = indoc! {r#"
+            %{
+              "app": {:hex, :app, "1.0.0", "h1", [:mix], [{:protobuf, "== 6.33.5", [hex: :protobuf]}, {:makeup, "1.1.2", [hex: :makeup, repo: "hexpm", optional: false]}], "hexpm", "h2"},
+              "leaf": {:hex, :leaf, "0.1.0", "g", [:mix], [], "hexpm", "j"},
+            }
+        "#};
         let edges = lock_edges(lock);
         assert_eq!(
             edges,

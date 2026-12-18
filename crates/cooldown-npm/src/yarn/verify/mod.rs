@@ -37,6 +37,7 @@ use crate::nodecmd::{EnvOverride, NodeCmd};
 use crate::yarn::LockFormat;
 use camino::{Utf8Path, Utf8PathBuf};
 use cooldown_core::{CoreError, LockStatus, LockVerifyReport, Project, Result};
+use indoc::formatdoc;
 use profile::Profile;
 use report::Verdict;
 use stage::{Materialized, Planned, Staged, WorkspaceProbe};
@@ -128,11 +129,12 @@ pub(super) async fn lock_current(
             report: LockVerifyReport {
                 status: LockStatus::Stale,
                 detail: relabel(
-                    &format!(
-                        "{LOCKFILE} is stale in {root}: Yarn {version} would rewrite it \
-                         (`yarn install --immutable` fails with YN0028):\n{}",
+                    &formatdoc! {"
+                        {LOCKFILE} is stale in {root}: Yarn {version} would rewrite it \
+                        (`yarn install --immutable` fails with YN0028):
+                        {}",
                         quoted(&diff, QUOTED_DIFF)
-                    ),
+                    },
                     copy_root,
                 ),
             },
@@ -155,7 +157,12 @@ pub(super) async fn lock_current(
             &relabel(
                 &format!(
                     "Yarn {version} printed no install report: {}",
-                    first_lines(&format!("{stdout}\n{stderr}"), QUOTED_ERRORS)
+                    first_lines(
+                        &formatdoc! {"
+                        {stdout}
+                        {stderr}"},
+                        QUOTED_ERRORS
+                    )
                 ),
                 copy_root,
             ),
@@ -362,10 +369,9 @@ pub(super) async fn copy_current(
     let stdout = String::from_utf8_lossy(&output.stdout);
     let detail = match report::classify(&stdout) {
         Verdict::Current => return Ok(Ok(())),
-        Verdict::Stale { diff } => format!(
-            "Yarn would still rewrite it:\n{}",
-            quoted(&diff, QUOTED_DIFF)
-        ),
+        Verdict::Stale { diff } => formatdoc! {"
+            Yarn would still rewrite it:
+            {}", quoted(&diff, QUOTED_DIFF)},
         Verdict::Undecided { errors } => format!(
             "Yarn reached no verdict on it: {}",
             quoted(&errors, QUOTED_ERRORS)
@@ -373,7 +379,9 @@ pub(super) async fn copy_current(
         Verdict::NoReport => format!(
             "Yarn printed no install report: {}",
             first_lines(
-                &format!("{stdout}\n{}", String::from_utf8_lossy(&output.stderr)),
+                &formatdoc! {"
+                    {stdout}
+                    {}", String::from_utf8_lossy(&output.stderr)},
                 QUOTED_ERRORS
             )
         ),
@@ -463,7 +471,12 @@ async fn probe(
     let stderr = String::from_utf8_lossy(&output.stderr);
     Ok(Err(format!(
         "`yarn --version` failed in the verification copy, which keeps Corepack offline: {}",
-        first_lines(&format!("{stdout}\n{stderr}"), QUOTED_ERRORS)
+        first_lines(
+            &formatdoc! {"
+            {stdout}
+            {stderr}"},
+            QUOTED_ERRORS
+        )
     )))
 }
 
@@ -486,7 +499,7 @@ fn unknown(root: &Utf8Path, reason: &str) -> Verification {
 pub(super) fn relabel(text: &str, copy_root: &Utf8Path) -> String {
     let root = copy_root.as_str();
     text.replace(&format!("{root}/"), "")
-        .replace(&format!("{root}\\"), "")
+        .replace(&format!(r"{root}\"), "")
         .replace(root, ".")
 }
 

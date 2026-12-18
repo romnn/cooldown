@@ -28,11 +28,9 @@
 //! (2021-04-21), so 4.1.0 is the matured target of `^4.0.0` from the older 4.0.0 and from the
 //! too-fresh 4.1.2 alike.
 
-#[expect(
-    clippy::expect_used,
-    clippy::panic,
-    reason = "the shared integration harness deliberately panics on invalid fixture setup or malformed command output"
-)]
+// Marks the shared harness as test code, so clippy.toml's `allow-*-in-tests` covers the panics
+// it raises on a broken fixture or malformed command output.
+#[cfg(test)]
 mod support;
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -141,10 +139,10 @@ fn chalk_project(range: &str) -> String {
 fn locked(manifests: &[(&str, &str)]) -> eyre::Result<Fixture> {
     let fixture = Fixture::new().tag_independent();
     let version = yarn(&fixture, &["--version"])?;
-    eyre::ensure!(
-        version.stdout_str().trim() == YARN,
-        "`{YARN_CLASSIC}` runs Yarn {}, not the pinned Yarn {YARN}",
-        version.stdout_str().trim()
+    assert_eq!(
+        version.stdout_str().trim(),
+        YARN,
+        "`{YARN_CLASSIC}` must run the pinned Yarn"
     );
     write_manifests(&fixture, manifests);
     yarn(&fixture, &["install"])?;
@@ -374,7 +372,7 @@ fn assert_bindings_moved_exactly(report: &Envelope, before: &[u8], after: &[u8])
             assert_eq!(
                 moves.get(&format!("{}@{version}", package_of(&selector))),
                 Some(now),
-                "{selector} moved from {version} to {now}, which no applied row reports\n{}",
+                "{selector} moved from {version} to {now}, which no applied row reports: {}",
                 String::from_utf8_lossy(after)
             );
         }
@@ -725,11 +723,11 @@ fn outdated_reads_yarns_lock_and_agrees_with_upgrade() -> eyre::Result<()> {
     let held = upgrade.held_conflict_names();
     assert!(
         held.is_subset(&blocked),
-        "every held candidate must be blocked by outdated\nheld={held:?}\nblocked={blocked:?}"
+        "every held candidate must be blocked by outdated: held={held:?}, blocked={blocked:?}"
     );
     assert!(
         adoptable.is_disjoint(&held),
-        "nothing outdated calls adoptable may be held by upgrade\nadoptable={adoptable:?}\nheld={held:?}"
+        "nothing outdated calls adoptable may be held by upgrade: adoptable={adoptable:?}, held={held:?}"
     );
 
     if !cfg!(any(target_os = "linux", target_os = "macos")) {
@@ -740,7 +738,7 @@ fn outdated_reads_yarns_lock_and_agrees_with_upgrade() -> eyre::Result<()> {
     // The one plan
     assert!(
         adoptable.contains("chalk"),
-        "nothing caps chalk, so it must be adoptable\n{outdated:#?}"
+        "nothing caps chalk, so it must be adoptable: {outdated:#?}"
     );
     assert_eq!(
         outdated
@@ -760,7 +758,7 @@ fn outdated_reads_yarns_lock_and_agrees_with_upgrade() -> eyre::Result<()> {
             .map(|planned| planned.to)
             .as_deref(),
         Some(CHALK_TARGET),
-        "upgrade must plan outdated's target\n{upgrade:#?}"
+        "upgrade must plan outdated's target: {upgrade:#?}"
     );
     Ok(())
 }
@@ -785,7 +783,7 @@ fn upgrade_lands_the_exact_target_in_the_lock_alone_and_converges() -> eyre::Res
     assert_eq!(
         changed(&beside, &beside_the_lock(&fixture)),
         Vec::<String>::new(),
-        "the upgrade must write nothing beside the lock\n{upgrade:#?}"
+        "the upgrade must write nothing beside the lock: {upgrade:#?}"
     );
     assert_eq!(
         upgrade.applied_names(),
@@ -804,7 +802,7 @@ fn upgrade_lands_the_exact_target_in_the_lock_alone_and_converges() -> eyre::Res
     assert_eq!(
         again.summary_applied(),
         0,
-        "the second upgrade must be a no-op\n{again:#?}"
+        "the second upgrade must be a no-op: {again:#?}"
     );
     assert_eq!(fixture.read_bytes("yarn.lock"), lock_after);
     Ok(())
@@ -835,7 +833,7 @@ fn fix_matures_a_too_fresh_version_down_to_its_target_and_converges() -> eyre::R
     assert_eq!(
         changed(&beside, &beside_the_lock(&fixture)),
         Vec::<String>::new(),
-        "the fix must write nothing beside the lock\n{fixed:#?}"
+        "the fix must write nothing beside the lock: {fixed:#?}"
     );
     assert_eq!(
         fixed.applied_change_for("chalk"),
@@ -851,7 +849,7 @@ fn fix_matures_a_too_fresh_version_down_to_its_target_and_converges() -> eyre::R
     assert_eq!(
         again.summary_applied(),
         0,
-        "the second fix must be a no-op\n{again:#?}"
+        "the second fix must be a no-op: {again:#?}"
     );
     assert_eq!(fixture.read_bytes("yarn.lock"), lock_after);
     Ok(())
@@ -890,12 +888,12 @@ fn upgrade_dry_run_agrees_with_real_upgrade() -> eyre::Result<()> {
     assert_eq!(
         real.applied_names(),
         BTreeSet::from(["chalk".to_owned()]),
-        "the real run must land chalk\n{real:#?}"
+        "the real run must land chalk: {real:#?}"
     );
     assert_eq!(
         dispositions(&dry),
         dispositions(&real),
-        "the dry run must dispose of every row as the real run does\ndry={dry:#?}\nreal={real:#?}"
+        "the dry run must dispose of every row as the real run does: dry={dry:#?}, real={real:#?}"
     );
     Ok(())
 }
@@ -919,7 +917,7 @@ fn a_dry_run_never_caches_inside_the_project() -> eyre::Result<()> {
 
     assert!(
         !fixture.root().join(".cache").join("yarn").exists(),
-        "the dry run cached inside the project\n{dry:#?}"
+        "the dry run cached inside the project: {dry:#?}"
     );
     if cfg!(any(target_os = "linux", target_os = "macos")) {
         assert_eq!(
@@ -1026,7 +1024,7 @@ fn a_transitive_dependency_never_moves_unreported() -> eyre::Result<()> {
     assert_eq!(
         fixed.change_for("ansi-styles"),
         Some(ChangeVersions::new("4.3.0", "4.2.1")),
-        "fix must plan to mature the too-fresh transitive\n{fixed:#?}"
+        "fix must plan to mature the too-fresh transitive: {fixed:#?}"
     );
     assert_eq!(
         fixed.applied_change_for("chalk"),
@@ -1082,7 +1080,7 @@ fn a_target_that_brings_in_a_too_fresh_package_is_held() -> eyre::Result<()> {
         .collect();
     assert!(
         fresh.iter().all(|release| !locked.contains(*release)),
-        "the lock must not gain a too-fresh release: {locked:?}\n{upgrade:#?}"
+        "the lock must not gain a too-fresh release: {locked:?}: {upgrade:#?}"
     );
     assert_eq!(
         upgrade.skipped_reasons_for("string-width"),
@@ -1150,7 +1148,7 @@ fn workspace_members_land_through_their_own_declarations() -> eyre::Result<()> {
     assert_eq!(
         changed(&beside, &beside_the_lock(&fixture)),
         Vec::<String>::new(),
-        "the upgrade must write nothing beside the lock\n{upgrade:#?}"
+        "the upgrade must write nothing beside the lock: {upgrade:#?}"
     );
     assert_eq!(
         upgrade.applied_change_for("chalk"),
@@ -1194,7 +1192,7 @@ fn a_grouped_selector_moves_alone() -> eyre::Result<()> {
             started.get("supports-color@^7.1.0")
         ],
         [Some(&"7.1.0".to_owned()); 2],
-        "both selectors share 7.1.0\n{}",
+        "both selectors share 7.1.0: {}",
         String::from_utf8_lossy(&lock_before)
     );
 
@@ -1216,7 +1214,7 @@ fn a_grouped_selector_moves_alone() -> eyre::Result<()> {
             settled.get("supports-color@^7.1.0").map(String::as_str)
         ],
         [Some("7.2.0"), Some("7.1.0")],
-        "only the root's selector moves\n{}",
+        "only the root's selector moves: {}",
         String::from_utf8_lossy(&lock_after)
     );
     assert_bindings_moved_exactly(&upgrade, &lock_before, &lock_after);

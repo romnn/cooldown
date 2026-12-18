@@ -343,12 +343,13 @@ impl Go {
         // of the lock via `-modfile` (its checksum file is the sibling `.sum`); the real go.mod and
         // go.sum are never touched. The copy lives in `dir` so relative `replace` paths still
         // resolve, and a Drop guard removes it on every exit path.
-        let temp = TempModfile::create(dir)?;
-        let modfile_arg = format!("-modfile={}", temp.modfile_name);
-        let mut args = vec!["list", "-m", "-versions", "-json", "-mod=mod", &modfile_arg];
-        args.extend(paths.iter().map(String::as_str));
-        let stdout = self.run(dir, &args).await?;
-        drop(temp);
+        let stdout = {
+            let temp = TempModfile::create(dir)?;
+            let modfile_arg = format!("-modfile={}", temp.modfile_name);
+            let mut args = vec!["list", "-m", "-versions", "-json", "-mod=mod", &modfile_arg];
+            args.extend(paths.iter().map(String::as_str));
+            self.run(dir, &args).await?
+        };
 
         let mut out = HashMap::new();
         let de = serde_json::Deserializer::from_str(&stdout);

@@ -361,7 +361,10 @@ mod tests {
     /// A key Yarn would read twice is refused rather than edited.
     #[test]
     fn a_duplicated_key_is_refused() {
-        let mut text = RcText::new("npmMinimalAgeGate: 1\nnpmMinimalAgeGate: 2\n");
+        let mut text = RcText::new(indoc! {"
+            npmMinimalAgeGate: 1
+            npmMinimalAgeGate: 2
+        "});
         assert_eq!(
             text.set_top_level("npmMinimalAgeGate", gate(60)),
             Err(EditError::Duplicate)
@@ -371,9 +374,18 @@ mod tests {
     /// CRLF line endings and a missing trailing newline survive an in-place edit.
     #[test]
     fn line_endings_are_preserved() -> Result<(), EditError> {
-        let mut text = RcText::new("a: 1\r\nnpmMinimalAgeGate: 5\r\nb: 2");
+        let mut text = RcText::new(indoc! {"
+            a: 1\r
+            npmMinimalAgeGate: 5\r
+            b: 2"});
         text.set_top_level("npmMinimalAgeGate", gate(60))?;
-        assert_eq!(text.render(), "a: 1\r\nnpmMinimalAgeGate: 60\r\nb: 2");
+        assert_eq!(
+            text.render(),
+            indoc! {"
+            a: 1\r
+            npmMinimalAgeGate: 60\r
+            b: 2"}
+        );
 
         // An empty file gains the key and a newline.
         let mut text = RcText::new("");
@@ -427,15 +439,51 @@ mod tests {
     #[test]
     fn an_entry_yarn_reads_otherwise_is_left_alone() {
         for document in [
-            "npmScopes:\n  corp:\nenableTelemetry: false\n",
-            "npmScopes:\n  corp:\n    # only a comment\n",
-            "npmScopes:\n  corp: {npmRegistryServer: x}\n",
-            "npmScopes:\n  corp:\n    onConflict: reset\n    value:\n      npmAlwaysAuth: true\n",
-            "npmScopes:\n  onConflict: reset\n  corp:\n    npmAlwaysAuth: true\n",
-            "npmScopes:\n  other:\n    npmAlwaysAuth: true\n",
+            indoc! {"
+                npmScopes:
+                  corp:
+                enableTelemetry: false
+            "},
+            indoc! {"
+                npmScopes:
+                  corp:
+                    # only a comment
+            "},
+            indoc! {"
+                npmScopes:
+                  corp: {npmRegistryServer: x}
+            "},
+            indoc! {"
+                npmScopes:
+                  corp:
+                    onConflict: reset
+                    value:
+                      npmAlwaysAuth: true
+            "},
+            indoc! {"
+                npmScopes:
+                  onConflict: reset
+                  corp:
+                    npmAlwaysAuth: true
+            "},
+            indoc! {"
+                npmScopes:
+                  other:
+                    npmAlwaysAuth: true
+            "},
             "npmScopes: {corp: {npmAlwaysAuth: true}}\n",
-            "npmScopes:\n\tcorp:\n\t\tnpmAlwaysAuth: true\n",
-            "npmScopes:\n  corp:\n    npmAlwaysAuth: true\n  corp:\n    npmAlwaysAuth: false\n",
+            indoc! {"
+                npmScopes:
+                \tcorp:
+                \t\tnpmAlwaysAuth: true
+            "},
+            indoc! {"
+                npmScopes:
+                  corp:
+                    npmAlwaysAuth: true
+                  corp:
+                    npmAlwaysAuth: false
+            "},
         ] {
             let mut text = RcText::new(document);
             assert!(!text.set_scope_gate("corp", 10080), "{document}");
@@ -450,7 +498,7 @@ mod tests {
             Some(("npmScopes".to_string(), ""))
         );
         assert_eq!(
-            mapping_key("\"corp\": # note"),
+            mapping_key(r#""corp": # note"#),
             Some(("corp".to_string(), " # note"))
         );
         assert_eq!(mapping_key("'corp':"), Some(("corp".to_string(), "")));
@@ -458,13 +506,7 @@ mod tests {
             mapping_key("url: https://x"),
             Some(("url".to_string(), " https://x"))
         );
-        for line in [
-            "- item",
-            "# comment",
-            "key:value",
-            "{a: 1}",
-            "\"a\\\"b\": 1",
-        ] {
+        for line in ["- item", "# comment", "key:value", "{a: 1}", r#""a\"b": 1"#] {
             assert_eq!(mapping_key(line), None, "{line}");
         }
     }

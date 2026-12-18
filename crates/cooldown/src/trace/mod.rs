@@ -11,11 +11,12 @@ pub(crate) use layer::TraceLayer;
 pub use read::{Records, records};
 
 use cooldown_core::CoreError;
+use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, value::RawValue};
 use std::io::{BufRead as _, Read as _};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::Arc;
 use std::time::Instant;
 
 /// Version 2 records repeated identical artifact content as a `duplicate_of` reference.
@@ -206,7 +207,7 @@ impl Recorder {
     }
 
     pub(crate) fn record(&self, event: &RawValue, spans: &[Value]) {
-        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut state = self.state.lock();
         if state.error.is_some() {
             return;
         }
@@ -247,32 +248,28 @@ impl Recorder {
     /// Returns once every record so far is in the file.
     #[cfg(test)]
     fn flush(&self) {
-        let state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-        if let Some(writer) = &state.writer
-            && let Err(err) = writer.flush()
-        {
-            drop(state);
+        let flushed = self.state.lock().writer.as_ref().map(writer::Writer::flush);
+        if let Some(Err(err)) = flushed {
             self.fail(err.to_string());
         }
     }
 
     pub(crate) fn fail(&self, error: String) {
-        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut state = self.state.lock();
         if state.error.is_none() {
             state.error = Some(error);
         }
     }
 
     pub(crate) fn finish(&self) {
-        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-        let Some(writer) = state.writer.take() else {
-            return;
-        };
         // Records that raced with the end of the run see no writer and are dropped, so the
         // terminal record stays last.
-        drop(state);
+        let writer = self.state.lock().writer.take();
+        let Some(writer) = writer else {
+            return;
+        };
         let finished = writer.finish();
-        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut state = self.state.lock();
         if let Err(err) = finished
             && state
                 .error
@@ -296,7 +293,7 @@ impl Drop for Recorder {
     /// Ends a recording that was never finished, so its frame is complete and its file unlocked
     /// once the recorder is gone.
     fn drop(&mut self) {
-        let state = self.state.get_mut().unwrap_or_else(PoisonError::into_inner);
+        let state = self.state.get_mut();
         if let Some(writer) = state.writer.take()
             && let Err(err) = writer.finish()
         {
@@ -327,7 +324,7 @@ mod tests {
     fn read(path: &Path) -> eyre::Result<Vec<Value>> {
         let mut records = records(path)?;
         let read = records.by_ref().collect::<Result<Vec<_>, _>>()?;
-        eyre::ensure!(
+        assert!(
             !records.truncated(),
             "trace {} is truncated",
             path.display()

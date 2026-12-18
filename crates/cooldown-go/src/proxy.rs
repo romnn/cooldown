@@ -16,8 +16,8 @@ pub struct GoProxy {
     bases: Vec<ProxyBase>,
 }
 
-#[derive(Clone)]
 /// One parsed GOPROXY base entry, including whether errors should fall through to the next entry.
+#[derive(Clone)]
 pub struct ProxyBase {
     /// The HTTP(S) base URL of this proxy entry.
     pub url: String,

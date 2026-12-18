@@ -454,6 +454,7 @@ mod tests {
     use super::*;
     use crate::cargocmd::Cargo;
     use indoc::{formatdoc, indoc};
+    use strum::IntoEnumIterator as _;
 
     fn generated_row(
         dependent: &str,
@@ -561,6 +562,18 @@ mod tests {
         source = "registry+https://github.com/rust-lang/crates.io-index"
     "#};
 
+    /// The end of `app`'s dependency list in [`AMBIGUOUS_LOCK`], one edge to each `dep`.
+    const BOTH_DEPS: &str = indoc! {r#"
+         "dep 1.0.0",
+         "dep 2.0.0",
+        ]"#};
+
+    /// [`BOTH_DEPS`] after a churn that rebinds the second edge to `dep 1.0.0`.
+    const CHURNED_DEPS: &str = indoc! {r#"
+         "dep 1.0.0",
+         "dep 1.0.0",
+        ]"#};
+
     const SIMPLE_LOCK: &str = indoc! {r#"
         version = 4
 
@@ -628,10 +641,7 @@ mod tests {
 
     #[test]
     fn corrective_policy_reports_ambiguous_churn_as_unaddressable() {
-        let after_text = AMBIGUOUS_LOCK.replace(
-            " \"dep 1.0.0\",\n \"dep 2.0.0\",",
-            " \"dep 1.0.0\",\n \"dep 1.0.0\",",
-        );
+        let after_text = AMBIGUOUS_LOCK.replace(BOTH_DEPS, CHURNED_DEPS);
         let outcomes = residual_outcomes(
             EdgePolicy::Canonicalize,
             observe_bindings(&view(AMBIGUOUS_LOCK), &view(&after_text)).changes,
@@ -699,11 +709,7 @@ mod tests {
             )
         };
 
-        for policy in [
-            EdgePolicy::Preserve,
-            EdgePolicy::Canonicalize,
-            EdgePolicy::None,
-        ] {
+        for policy in EdgePolicy::iter() {
             assert!(outcomes(policy).is_empty(), "{policy:?}");
         }
         assert!(observe_bindings(&view(&before), &view(&after)).unverifiable);
@@ -907,11 +913,7 @@ mod tests {
         let before = view(&lock("foo 1.0.0", ""));
         let after = view(&lock(GIT_ENTRY, &newcomer));
 
-        for policy in [
-            EdgePolicy::Preserve,
-            EdgePolicy::Canonicalize,
-            EdgePolicy::None,
-        ] {
+        for policy in EdgePolicy::iter() {
             assert!(
                 residual_outcomes(
                     policy,
@@ -969,10 +971,7 @@ mod tests {
 
     #[test]
     fn observation_policy_allows_the_same_ambiguous_churn() {
-        let after_text = AMBIGUOUS_LOCK.replace(
-            " \"dep 1.0.0\",\n \"dep 2.0.0\",",
-            " \"dep 1.0.0\",\n \"dep 1.0.0\",",
-        );
+        let after_text = AMBIGUOUS_LOCK.replace(BOTH_DEPS, CHURNED_DEPS);
         let outcomes = residual_outcomes(
             EdgePolicy::None,
             observe_bindings(&view(AMBIGUOUS_LOCK), &view(&after_text)).changes,
@@ -1003,7 +1002,7 @@ mod tests {
 
     #[test]
     fn missing_requirement_join_is_unaddressable_under_a_corrective_policy() {
-        let after_text = SIMPLE_LOCK.replace("\"dep 1.0.0\",", "\"dep 2.0.0\",");
+        let after_text = SIMPLE_LOCK.replace(r#""dep 1.0.0","#, r#""dep 2.0.0","#);
         let graph = Cargo::build_graph_from_json(indoc! {r#"
             {
                 "packages": [],
@@ -1054,7 +1053,7 @@ mod tests {
         // edges through crates.io identities only — even when metadata names the requirement
         // fine. The Unaddressable row must blame policy scope, not a metadata gap, with or
         // without a requirement index at hand.
-        let after_text = GIT_LOCK.replace("\"dep 1.0.0\",", "\"dep 2.0.0\",");
+        let after_text = GIT_LOCK.replace(r#""dep 1.0.0","#, r#""dep 2.0.0","#);
         let graph = Cargo::build_graph_from_json(indoc! {r#"
             {
                 "packages": [],
@@ -1094,7 +1093,7 @@ mod tests {
         };
         let graph = graph_with_app_requirement();
         let requirements = RequirementIndex::new(&graph);
-        let after_text = SIMPLE_LOCK.replace("\"dep 1.0.0\",", "\"dep 2.0.0\",");
+        let after_text = SIMPLE_LOCK.replace(r#""dep 1.0.0","#, r#""dep 2.0.0","#);
         let covered = outcome_edge_key(&withheld).into_iter().collect();
 
         let observed = residual_outcomes(
@@ -1113,7 +1112,7 @@ mod tests {
 
     #[test]
     fn surviving_batch_correction_replaces_the_generic_final_observation() {
-        let final_text = SIMPLE_LOCK.replace("\"dep 1.0.0\",", "\"dep 2.0.0\",");
+        let final_text = SIMPLE_LOCK.replace(r#""dep 1.0.0","#, r#""dep 2.0.0","#);
         let correction = rebind(EdgeBindingAction::Canonicalized, "1.0.0", "2.0.0");
         let held = rebind(EdgeBindingAction::Held, "2.0.0", "1.0.0");
         let mut final_outcomes = vec![
@@ -1150,7 +1149,7 @@ mod tests {
                 source = "git+https://example.com/dep#abcdef"
             "#},
             )
-            .replace("\"dep 1.0.0\",", "\"dep 2.0.0\",");
+            .replace(r#""dep 1.0.0","#, r#""dep 2.0.0","#);
         assert!(final_text.contains("git+https://example.com/dep#abcdef"));
         let mut final_outcomes = Vec::new();
 
@@ -1193,7 +1192,7 @@ mod tests {
 
     #[test]
     fn a_later_committed_rebound_invalidates_an_earlier_correction() {
-        let final_text = SIMPLE_LOCK.replace("\"dep 1.0.0\",", "\"dep 2.0.0\",");
+        let final_text = SIMPLE_LOCK.replace(r#""dep 1.0.0","#, r#""dep 2.0.0","#);
         let correction = rebind(EdgeBindingAction::Canonicalized, "1.0.0", "2.0.0");
         let rebound = rebind(EdgeBindingAction::Rebound, "1.0.0", "2.0.0");
         let mut final_outcomes = vec![rebound.clone()];

@@ -715,6 +715,7 @@ mod tests {
         BaselineViolation, Diagnostic, DiagnosticKind, PackageId, ToolId, Version,
     };
     use std::collections::{HashMap, HashSet};
+    use strum::IntoEnumIterator as _;
 
     const CARGO: ToolId = ToolId("cargo");
     const GO: ToolId = ToolId("go");
@@ -733,11 +734,7 @@ mod tests {
     /// alone; a `fix` needs no extra pass, since it gates the whole graph itself.
     #[test]
     fn a_refresh_is_gated_by_a_fix_pass_unless_the_run_is_a_fix() {
-        for transitive in [
-            TransitiveGate::Enforce,
-            TransitiveGate::Allow,
-            TransitiveGate::Hide,
-        ] {
+        for transitive in TransitiveGate::iter() {
             let gate = refresh_gate(PlanMode::Upgrade { transitive });
             assert!(
                 matches!(

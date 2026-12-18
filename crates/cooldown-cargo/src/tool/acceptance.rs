@@ -407,14 +407,15 @@ mod tests {
     use crate::index::CRATES_IO;
     use crate::lockfile::{CargoLock, LockPackageId, PackageKey};
     use cooldown_core::{Change, GeneratedMembers, PackageId, UpdateKind, Version};
-    use indoc::formatdoc;
+    use indoc::{formatdoc, writedoc};
+    use std::fmt::Write as _;
 
     /// A lock of the authored `app` with `app_dependencies` as its entries, beside the crates.io
     /// `packages` given as `(name, version)`.
     fn lock(app_dependencies: &[&str], packages: &[(&str, &str)]) -> CargoLock {
         let entries = app_dependencies
             .iter()
-            .map(|entry| format!("\"{entry}\""))
+            .map(|entry| format!(r#""{entry}""#))
             .collect::<Vec<_>>()
             .join(", ");
         let mut content = formatdoc! {r#"
@@ -426,13 +427,13 @@ mod tests {
             dependencies = [{entries}]
         "#};
         for (name, version) in packages {
-            content.push_str(&formatdoc! {r#"
+            let _ = writedoc! {content, r#"
 
                 [[package]]
                 name = "{name}"
                 version = "{version}"
                 source = "registry+https://github.com/rust-lang/crates.io-index"
-            "#});
+            "#};
         }
         CargoLock::parse(&content).expect("lock parses")
     }
@@ -472,13 +473,13 @@ mod tests {
             dependencies = ["{holder_binds}"]
         "#};
         for version in versions {
-            content.push_str(&formatdoc! {r#"
+            let _ = writedoc! {content, r#"
 
                 [[package]]
                 name = "dep"
                 version = "{version}"
                 source = "registry+https://github.com/rust-lang/crates.io-index"
-            "#});
+            "#};
         }
         CargoLock::parse(&content).expect("lock parses")
     }

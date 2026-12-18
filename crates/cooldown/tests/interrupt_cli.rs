@@ -99,6 +99,8 @@ fn interrupted_command(command: &str, recording: Recording) -> eyre::Result<()> 
     {
         if started.elapsed() > Duration::from_mins(1) {
             let _ = cooldown.kill();
+            // The run is killed before the test fails, which an assertion could not do first.
+            // ast-grep-ignore: no-eyre-bail-assertion-in-test-files
             eyre::bail!("the fake package manager never started");
         }
         if let Some(status) = cooldown.try_wait()? {
@@ -120,6 +122,8 @@ fn interrupted_command(command: &str, recording: Recording) -> eyre::Result<()> 
         }
         if interrupted.elapsed() > Duration::from_secs(30) {
             let _ = cooldown.kill();
+            // The run is killed before the test fails, which an assertion could not do first.
+            // ast-grep-ignore: no-eyre-bail-assertion-in-test-files
             eyre::bail!("cooldown did not finish after the interruption");
         }
         std::thread::sleep(Duration::from_millis(20));
@@ -148,7 +152,7 @@ fn assert_interrupted_trace(root: &std::path::Path) -> eyre::Result<()> {
     let mut records = cooldown::trace::records(&trace.path())?;
     let records = {
         let read = records.by_ref().collect::<Result<Vec<_>, _>>()?;
-        eyre::ensure!(
+        assert!(
             !records.truncated(),
             "the interrupted run finished its trace"
         );

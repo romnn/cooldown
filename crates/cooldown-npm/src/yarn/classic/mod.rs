@@ -31,12 +31,10 @@
 //! only while neither the lock nor any other input of the copy changed in the project meanwhile.
 
 mod confine;
-#[cfg(all(test, target_os = "linux"))]
+#[cfg(test)]
 mod tests;
 
 pub(super) use confine::available as confinement;
-#[cfg(test)]
-mod unconfined_tests;
 
 use super::mutate::{Manifests, pin_in_copy, write};
 use super::verify::{self, Copied, ResolveCopy};
@@ -57,6 +55,7 @@ use cooldown_core::{
     Change, CoreError, LockStatus, LockVerifyReport, Plan, Project, ProjectMutationFile,
     ProjectMutationState, Result, SkipReason, Skipped, ToolTermination, failure_detail,
 };
+use indoc::formatdoc;
 
 /// The lockfile Yarn Classic reads and the landing writes back.
 const LOCKFILE: &str = "yarn.lock";
@@ -396,7 +395,13 @@ impl Landing<'_> {
             Some(body) => ("\u{feff}", body),
             None => ("", lock),
         };
-        write(&path, format!("{mark}{MARKER}\n{body}").as_bytes())?;
+        write(
+            &path,
+            formatdoc! {"
+            {mark}{MARKER}
+            {body}"}
+            .as_bytes(),
+        )?;
         let output = self.yarn(copy, &INSTALL).await?;
         // Yarn can report an error, such as a package it failed to fetch, and still exit 0 with
         // the entry it could not complete written back as it was.

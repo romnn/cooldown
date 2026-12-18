@@ -74,8 +74,11 @@ impl fmt::Display for AdvisorySourceId {
 /// A normalized advisory severity.
 ///
 /// `Unknown` orders *below* every real rating, so an advisory with no rating never meets a
-/// configured threshold — it annotates but never shortens.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, serde::Serialize)]
+/// configured threshold — it annotates but never shortens. The variants are declared in ascending
+/// order, which [`VARIANTS`](strum::VariantArray::VARIANTS) keeps.
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, serde::Serialize, strum::VariantArray,
+)]
 #[serde(rename_all = "snake_case")]
 pub enum AdvisorySeverity {
     /// The source reported no usable rating; never meets a threshold.
@@ -91,15 +94,6 @@ pub enum AdvisorySeverity {
 }
 
 impl AdvisorySeverity {
-    /// Every serialized severity value, in ascending order.
-    pub const ALL: &'static [Self] = &[
-        Self::Unknown,
-        Self::Low,
-        Self::Moderate,
-        Self::High,
-        Self::Critical,
-    ];
-
     /// The severities accepted as policy thresholds, in ascending order.
     pub const THRESHOLDS: &'static [Self] =
         &[Self::Low, Self::Moderate, Self::High, Self::Critical];
@@ -140,7 +134,7 @@ impl fmt::Display for AdvisorySeverity {
 }
 
 /// Which advisory feed the policy consults (`[advisories] source`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, strum::VariantArray)]
 #[serde(rename_all = "snake_case")]
 pub enum AdvisorySourceKind {
     /// The OSV database (<https://osv.dev>) — the default.
@@ -156,9 +150,6 @@ pub enum AdvisorySourceKind {
 }
 
 impl AdvisorySourceKind {
-    /// Every serialized source token.
-    pub const ALL: &'static [Self] = &[Self::Osv, Self::Github, Self::None];
-
     /// Parses a source token.
     #[must_use]
     pub fn parse(token: &str) -> Option<Self> {
@@ -188,7 +179,7 @@ impl fmt::Display for AdvisorySourceKind {
 }
 
 /// What an advisory match does to a row (`[advisories] mode`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, strum::VariantArray)]
 #[serde(rename_all = "snake_case")]
 pub enum AdvisoryMode {
     /// Annotate only: verdicts unchanged, rows labeled (the safe default).
@@ -199,9 +190,6 @@ pub enum AdvisoryMode {
 }
 
 impl AdvisoryMode {
-    /// Every serialized advisory mode.
-    pub const ALL: &'static [Self] = &[Self::Flag, Self::Shorten];
-
     /// Parses a mode token.
     #[must_use]
     pub fn parse(token: &str) -> Option<Self> {

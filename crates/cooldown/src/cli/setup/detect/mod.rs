@@ -407,7 +407,7 @@ mod tests {
 
         std::assert_matches!(error, CoreError::System(_));
     }
-}
 
-#[cfg(all(test, unix))]
-mod rejection_memo_tests;
+    #[cfg(unix)]
+    mod rejection_memo;
+}

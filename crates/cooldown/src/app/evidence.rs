@@ -199,8 +199,9 @@ impl super::Workspace {
 mod tests {
     use super::*;
     use color_eyre::eyre;
+    use parking_lot::Mutex;
     use std::io::Write as _;
-    use std::sync::{Arc, Mutex, PoisonError};
+    use std::sync::Arc;
     use tracing_subscriber::prelude::*;
 
     #[derive(Default)]
@@ -241,7 +242,7 @@ mod tests {
             let Some(json) = payload.json else {
                 return;
             };
-            let mut captures = self.captures.lock().unwrap_or_else(PoisonError::into_inner);
+            let mut captures = self.captures.lock();
             let record = match serde_json::from_str::<serde_json::Value>(&json) {
                 Ok(record) => record,
                 Err(err) => {
@@ -280,7 +281,7 @@ mod tests {
         tracing::dispatcher::with_default(&dispatch, || {
             capture_file(1, utf8, cooldown_core::trace::InputRole::ResolverInput);
         });
-        let captures = captures.lock().unwrap_or_else(PoisonError::into_inner);
+        let captures = captures.lock();
         assert_eq!(captures.error, None);
         assert_eq!(captures.chunks, 1);
         assert_eq!(std::fs::read(&path)?, b"originalx");

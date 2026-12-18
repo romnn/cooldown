@@ -226,7 +226,7 @@ pub fn verify_current_unknown(lockfile: &str) -> LockVerifyReport {
 }
 
 #[cfg(test)]
-mod reaching_tests {
+mod tests {
     use super::{reaching_roots, skipped_on_apply_error};
     use cooldown_core::{
         Change, CoreError, PackageId, ToolId, ToolTermination, UpdateKind, Version,

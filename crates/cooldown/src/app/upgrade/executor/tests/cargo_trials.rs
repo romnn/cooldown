@@ -423,9 +423,10 @@ impl FakeCargo {
             Failure::Crash => CoreError::Tool {
                 tool: "cargo".to_string(),
                 termination: ToolTermination::Signal(6),
-                stderr: "error: failed to select a version for `child`.\n\
-                         corrupted double-linked list"
-                    .to_string(),
+                stderr: indoc! {"
+                    error: failed to select a version for `child`.
+                    corrupted double-linked list"}
+                .to_string(),
             },
             Failure::PendingRecovery => {
                 CoreError::PendingRecovery("cargo left recovery evidence".to_string())

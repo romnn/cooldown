@@ -1154,7 +1154,11 @@ fn yarn_lock(entries: &[(&str, &str)]) -> String {
         })
         .collect::<Vec<_>>()
         .join("\n");
-    format!("# yarn lockfile v1\n\n\n{entries}")
+    formatdoc! {"
+        # yarn lockfile v1
+
+
+        {entries}"}
 }
 
 /// Yarn judges each member at the entry its own selector names: a sibling's resolve moving the
@@ -1334,9 +1338,9 @@ fn protected_berry(fixture: &BerryProject) -> eyre::Result<ProtectedPins> {
 }
 
 /// `lock` with `from` replaced by `to` once, failing when `lock` holds no `from`.
-fn relocked(lock: &str, from: &str, to: &str) -> eyre::Result<String> {
-    eyre::ensure!(lock.contains(from), "the lock holds no {from:?}");
-    Ok(lock.replacen(from, to, 1))
+fn relocked(lock: &str, from: &str, to: &str) -> String {
+    assert!(lock.contains(from), "the lock holds no {from:?}");
+    lock.replacen(from, to, 1)
 }
 
 /// A required Berry pin the baseline lock proves bound but the settled lock no longer proves has
@@ -1358,14 +1362,14 @@ fn berry_pins_whose_evidence_is_lost_are_violated() -> eyre::Result<()> {
     );
 
     // `packages/b`'s entry records another `ms` descriptor than its manifest's pin.
-    let stale = relocked(baseline, "    ms: \"npm:2.0.0\"", "    ms: \"npm:2.1.3\"")?;
+    let stale = relocked(baseline, r#"    ms: "npm:2.0.0""#, r#"    ms: "npm:2.1.3""#);
     assert_eq!(
         violated::<YarnBerry>(&members, Some(baseline), &stale, &unauthorized),
         ["packages/b dependencies ms"]
     );
 
     // No entry is keyed by `packages/b`'s `ms@npm:2.0.0` any longer.
-    let unjoined = relocked(baseline, "\"ms@npm:2.0.0\":", "\"ms@npm:2.0.1\":")?;
+    let unjoined = relocked(baseline, r#""ms@npm:2.0.0":"#, r#""ms@npm:2.0.1":"#);
     assert_eq!(
         violated::<YarnBerry>(&members, Some(baseline), &unjoined, &unauthorized),
         ["packages/b dependencies ms"]
@@ -1386,7 +1390,7 @@ fn berry_pins_whose_evidence_is_lost_are_violated() -> eyre::Result<()> {
           linkType: soft
 
     "#};
-    let unlocked = relocked(baseline, entry, "")?;
+    let unlocked = relocked(baseline, entry, "");
     assert_eq!(
         violated::<YarnBerry>(&members, Some(baseline), &unlocked, &unauthorized),
         [
@@ -1399,9 +1403,9 @@ fn berry_pins_whose_evidence_is_lost_are_violated() -> eyre::Result<()> {
     // settled lock binds violates nothing.
     let moved = relocked(
         baseline,
-        "    semver: \"npm:7.5.4\"",
-        "    semver: \"npm:7.6.0\"",
-    )?;
+        r#"    semver: "npm:7.5.4""#,
+        r#"    semver: "npm:7.6.0""#,
+    );
     assert_eq!(
         violated::<YarnBerry>(&members, Some(baseline), &moved, &unauthorized),
         NO_VIOLATIONS
@@ -1412,18 +1416,18 @@ fn berry_pins_whose_evidence_is_lost_are_violated() -> eyre::Result<()> {
     let sources = protected_berry(&EVERY_SOURCE)?;
     let optional = relocked(
         EVERY_SOURCE.lock,
-        "    \"@esbuild/darwin-arm64\": \"npm:0.25.0\"",
-        "    \"@esbuild/darwin-arm64\": \"npm:0.25.1\"",
-    )?;
+        r#"    "@esbuild/darwin-arm64": "npm:0.25.0""#,
+        r#"    "@esbuild/darwin-arm64": "npm:0.25.1""#,
+    );
     assert_eq!(
         violated::<YarnBerry>(&sources, Some(EVERY_SOURCE.lock), &optional, &unauthorized),
         NO_VIOLATIONS
     );
     let required = relocked(
         EVERY_SOURCE.lock,
-        "    chalk: \"npm:4.1.0\"",
-        "    chalk: \"npm:4.1.1\"",
-    )?;
+        r#"    chalk: "npm:4.1.0""#,
+        r#"    chalk: "npm:4.1.1""#,
+    );
     assert_eq!(
         violated::<YarnBerry>(&sources, Some(EVERY_SOURCE.lock), &required, &unauthorized),
         ["packages/b dependencies chalk"]
@@ -1440,25 +1444,25 @@ fn berry_npm_protocol_pins_are_protected() -> eyre::Result<()> {
     let baseline = NPM_PINS.lock;
     let moved = [
         (
-            "resolution: \"ms@npm:2.1.3\"",
-            "resolution: \"ms@npm:2.1.2\"",
+            r#"resolution: "ms@npm:2.1.3""#,
+            r#"resolution: "ms@npm:2.1.2""#,
         ),
         ("version: 2.1.3", "version: 2.1.2"),
         (
-            "resolution: \"is-number@npm:7.0.0\"",
-            "resolution: \"is-number@npm:7.0.1\"",
+            r#"resolution: "is-number@npm:7.0.0""#,
+            r#"resolution: "is-number@npm:7.0.1""#,
         ),
         ("version: 7.0.0", "version: 7.0.1"),
         (
-            "resolution: \"has-flag@npm:4.0.0\"",
-            "resolution: \"has-flag@npm:4.0.1\"",
+            r#"resolution: "has-flag@npm:4.0.0""#,
+            r#"resolution: "has-flag@npm:4.0.1""#,
         ),
         ("version: 4.0.0", "version: 4.0.1"),
     ]
     .into_iter()
-    .try_fold(baseline.to_string(), |lock, (from, to)| {
+    .fold(baseline.to_string(), |lock, (from, to)| {
         relocked(&lock, from, to)
-    })?;
+    });
 
     assert_eq!(
         violated::<YarnBerry>(&pins, Some(baseline), &moved, &unauthorized),

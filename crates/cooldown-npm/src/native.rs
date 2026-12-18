@@ -609,8 +609,8 @@ mod tests {
 
     #[test]
     fn configured_string_list_accepts_pnpm_singletons_and_arrays() -> eyre::Result<()> {
-        let one = serde_json::from_str::<ConfigStringList>("\"nanoid\"")?;
-        let many = serde_json::from_str::<ConfigStringList>("[\"nanoid\", \"eslint\"]")?;
+        let one = serde_json::from_str::<ConfigStringList>(r#""nanoid""#)?;
+        let many = serde_json::from_str::<ConfigStringList>(r#"["nanoid", "eslint"]"#)?;
 
         assert_eq!(one.into_vec(), vec!["nanoid".to_string()]);
         assert_eq!(
@@ -623,7 +623,11 @@ mod tests {
     #[test]
     fn render_yaml_scalar_adds_updates_and_is_idempotent() -> eyre::Result<()> {
         let path = Utf8Path::new("pnpm-workspace.yaml");
-        let original = "packages:\n  - \"a\"\n# keep me\n";
+        let original = indoc! {r#"
+            packages:
+              - "a"
+            # keep me
+        "#};
 
         // Absent key → prepended, comments and existing content preserved.
         let added = render_yaml_scalar(original, path, "minimumReleaseAge", "20160")?
@@ -659,7 +663,12 @@ mod tests {
             .map_err(|path| eyre::eyre!("temporary path is not UTF-8: {}", path.display()))?;
         std::fs::write(
             &path,
-            "minimumReleaseAge: 20160\npackages:\n  - \"a\"\n# keep me\n",
+            indoc! {r#"
+                minimumReleaseAge: 20160
+                packages:
+                  - "a"
+                # keep me
+            "#},
         )?;
 
         // Absent key → block appended, the rest of the document (scalar, packages, comment) preserved.
@@ -675,9 +684,10 @@ mod tests {
             false
         )?);
         let after = std::fs::read_to_string(&path)?;
-        assert!(after.contains(
-            "minimumReleaseAgeExclude:\n  - \"@typescript/native-preview\"\n  - \"@scope/*\""
-        ));
+        assert!(after.contains(indoc! {r#"
+                minimumReleaseAgeExclude:
+                  - "@typescript/native-preview"
+                  - "@scope/*""#}));
         assert!(
             after.contains("minimumReleaseAge: 20160"),
             "scalar preserved"
@@ -704,9 +714,10 @@ mod tests {
             false
         )?);
         let updated = std::fs::read_to_string(&path)?;
-        assert!(
-            updated.contains("minimumReleaseAgeExclude:\n  - \"@typescript/native-preview\"\n")
-        );
+        assert!(updated.contains(indoc! {r#"
+                minimumReleaseAgeExclude:
+                  - "@typescript/native-preview"
+            "#}));
         assert!(!updated.contains("@scope/*"), "dropped item is gone");
         assert!(updated.contains("# keep me"), "comment still preserved");
 
@@ -772,7 +783,10 @@ mod tests {
         )?);
         assert_eq!(
             std::fs::read_to_string(&path)?,
-            "minimumReleaseAge: 20160\nminimumReleaseAgeExclude: []\n"
+            indoc! {"
+                minimumReleaseAge: 20160
+                minimumReleaseAgeExclude: []
+            "}
         );
         assert_eq!(
             NativeAge::read(&path)?
@@ -808,7 +822,10 @@ mod tests {
         )?);
         assert_eq!(
             std::fs::read_to_string(&path)?,
-            "minimumReleaseAge: 20160\nminimumReleaseAgeExclude: []\n"
+            indoc! {"
+                minimumReleaseAge: 20160
+                minimumReleaseAgeExclude: []
+            "}
         );
 
         // An existing explicit empty sequence is never removed.
@@ -872,9 +889,14 @@ mod tests {
             !after.contains("# our own packages"),
             "interior comment replaced with the block"
         );
-        assert!(after.contains("minimumReleaseAgeExclude:\n  - \"a\"\npackages:"));
+        assert!(after.contains(indoc! {r#"
+            minimumReleaseAgeExclude:
+              - "a"
+            packages:"#}));
         assert!(
-            after.contains("packages:\n  - \"x\""),
+            after.contains(indoc! {r#"
+                packages:
+                  - "x""#}),
             "next section intact"
         );
         Ok(())
@@ -906,10 +928,15 @@ mod tests {
             false
         )?);
         let after = std::fs::read_to_string(&path)?;
-        assert!(!after.contains("- \"b\""), "entry past the comment removed");
+        assert!(
+            !after.contains(r#"- "b""#),
+            "entry past the comment removed"
+        );
         assert!(!after.contains("# interior note"));
         assert!(
-            after.contains("packages:\n  - \"x\""),
+            after.contains(indoc! {r#"
+                packages:
+                  - "x""#}),
             "next section intact"
         );
         Ok(())
@@ -987,7 +1014,11 @@ mod tests {
             )
         };
         for content in [
-            "minimumReleaseAgeExclude:\n  - legacy # kept by hand\n  - 'a@1.0.0'\n",
+            indoc! {"
+                minimumReleaseAgeExclude:
+                  - legacy # kept by hand
+                  - 'a@1.0.0'
+            "},
             "minimumReleaseAgeExclude: [legacy, \"a@1.0.0\"]\n",
             "\"minimumReleaseAgeExclude\": [\"legacy\", \"a@1.0.0\"]\n",
         ] {
@@ -998,7 +1029,11 @@ mod tests {
         assert_eq!(render("# settings follow\n", &[])?, None);
         assert_eq!(
             render("# settings follow\n", &["a@1.0.0"])?.as_deref(),
-            Some("# settings follow\nminimumReleaseAgeExclude:\n  - \"a@1.0.0\"\n")
+            Some(indoc! {r#"
+                # settings follow
+                minimumReleaseAgeExclude:
+                  - "a@1.0.0"
+            "#})
         );
         assert_eq!(render("minimumReleaseAgeExclude: []\n", &[])?, None);
         Ok(())
@@ -1022,8 +1057,16 @@ mod tests {
         };
 
         for content in [
-            "packages: []\n\"minimumReleaseAgeExclude\": [\"legacy\"]\n",
-            "minimumReleaseAgeExclude: [\n  \"legacy\"\n]\npackages: []\n",
+            indoc! {r#"
+                packages: []
+                "minimumReleaseAgeExclude": ["legacy"]
+            "#},
+            indoc! {r#"
+                minimumReleaseAgeExclude: [
+                  "legacy"
+                ]
+                packages: []
+            "#},
         ] {
             let refused = render(content);
             std::assert_matches!(
@@ -1035,8 +1078,11 @@ mod tests {
             );
         }
 
-        let flow = render("minimumReleaseAgeExclude: [\"legacy\"]\npackages: []\n")?
-            .ok_or_else(|| eyre::eyre!("the list changes"))?;
+        let flow = render(indoc! {r#"
+            minimumReleaseAgeExclude: ["legacy"]
+            packages: []
+        "#})?
+        .ok_or_else(|| eyre::eyre!("the list changes"))?;
         assert_eq!(
             flow,
             indoc! {r#"
@@ -1065,7 +1111,10 @@ mod tests {
         );
         std::assert_matches!(
             render_yaml_scalar(
-                "\"minimumReleaseAge\": 1440\npackages: []\n",
+                indoc! {r#"
+                    "minimumReleaseAge": 1440
+                    packages: []
+                "#},
                 path,
                 "minimumReleaseAge",
                 "20160"
@@ -1079,9 +1128,9 @@ mod tests {
     #[test]
     fn a_document_marker_bounds_a_block() {
         assert!(!continues_block("---"));
-        assert!(continues_block("- \"a\""));
+        assert!(continues_block(r#"- "a""#));
         assert!(continues_block("-"));
-        assert!(continues_block("  - \"a\""));
+        assert!(continues_block(r#"  - "a""#));
         assert!(!continues_block("minimumReleaseAge: 1"));
     }
 
@@ -1124,9 +1173,12 @@ mod tests {
         )?);
         let after = std::fs::read_to_string(&path)?;
         assert!(
-            after.contains(
-                "minimumReleaseAgeExclude:\n  - \"b\"\n\n# the workspace members\npackages:"
-            ),
+            after.contains(indoc! {r#"
+                    minimumReleaseAgeExclude:
+                      - "b"
+
+                    # the workspace members
+                    packages:"#}),
             "trailing comment stays with the next section: {after}"
         );
         Ok(())
@@ -1175,7 +1227,14 @@ mod tests {
     #[test]
     fn render_yaml_string_map_replaces_only_the_requested_block() -> eyre::Result<()> {
         let path = Utf8Path::new("pnpm-workspace.yaml");
-        let content = "minimumReleaseAge: 20160\noverrides:\n  existing: \"1.0.0\"\npackages:\n  - \"a\"\n# keep me\n";
+        let content = indoc! {r#"
+            minimumReleaseAge: 20160
+            overrides:
+              existing: "1.0.0"
+            packages:
+              - "a"
+            # keep me
+        "#};
         let items = BTreeMap::from([
             ("@scope/pkg".to_string(), "2.0.0".to_string()),
             ("existing".to_string(), "1.1.0".to_string()),
@@ -1183,12 +1242,15 @@ mod tests {
 
         let written = render_yaml_string_map(content, path, "overrides", &items)?
             .ok_or_else(|| eyre::eyre!("the overrides change"))?;
-        assert!(
-            written
-                .contains("overrides:\n  \"@scope/pkg\": \"2.0.0\"\n  \"existing\": \"1.1.0\"\n")
-        );
+        assert!(written.contains(indoc! {r#"
+                    overrides:
+                      "@scope/pkg": "2.0.0"
+                      "existing": "1.1.0"
+                "#}));
         assert!(written.contains("minimumReleaseAge: 20160"));
-        assert!(written.contains("packages:\n  - \"a\""));
+        assert!(written.contains(indoc! {r#"
+            packages:
+              - "a""#}));
         assert!(written.contains("# keep me"));
         assert_eq!(
             render_yaml_string_map(&written, path, "overrides", &items)?,
@@ -1220,7 +1282,10 @@ mod tests {
         )?
         .ok_or_else(|| eyre::eyre!("the overrides change"))?;
         assert!(
-            written.contains("overrides:\n  \"@scope/pkg\": \"2.0.0\"\npackages:"),
+            written.contains(indoc! {r#"
+                overrides:
+                  "@scope/pkg": "2.0.0"
+                packages:"#}),
             "the whole user block is replaced: {written}"
         );
         assert!(
@@ -1232,7 +1297,9 @@ mod tests {
             "no duplicate overrides content"
         );
         assert!(
-            written.contains("packages:\n  - \"a\""),
+            written.contains(indoc! {r#"
+                packages:
+                  - "a""#}),
             "next section intact"
         );
         Ok(())

@@ -5,6 +5,7 @@ mod common;
 use camino::{Utf8Path, Utf8PathBuf};
 use common::*;
 use cooldown_core::*;
+use indoc::indoc;
 
 fn trace_for(layers: &[PolicyLayer], pkg: &str, kind: ResolveKind) -> Resolution {
     let proj = Utf8PathBuf::from(".");
@@ -23,9 +24,11 @@ fn trace_for(layers: &[PolicyLayer], pkg: &str, kind: ResolveKind) -> Resolution
 fn explain_floor_clamp_derivation() {
     let layers = vec![
         config::builtin_default_layer(),
-        layer("floor = \"7d\"", Origin::Global),
+        layer(r#"floor = "7d""#, Origin::Global),
         layer(
-            "[package.\"some-tool\"]\nmin-age = \"0d\"",
+            indoc! {r#"
+                [package."some-tool"]
+                min-age = "0d""#},
             Origin::Repo(Utf8PathBuf::from("cooldown.toml")),
         ),
     ];
@@ -68,11 +71,13 @@ fn explain_per_kind_selection() {
     let layers = vec![
         config::builtin_default_layer(),
         layer(
-            "[package.\"ex\"]\nmin-age = { major = \"30d\" }",
+            indoc! {r#"
+                [package."ex"]
+                min-age = { major = "30d" }"#},
             Origin::Global,
         ),
         layer(
-            "min-age = \"14d\"",
+            r#"min-age = "14d""#,
             Origin::Repo(Utf8PathBuf::from("cooldown.toml")),
         ),
     ];

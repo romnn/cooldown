@@ -6,7 +6,7 @@ use super::{
 use camino::{Utf8Path, Utf8PathBuf};
 use color_eyre::eyre;
 use cooldown_core::ToolTermination;
-use indoc::indoc;
+use indoc::{formatdoc, indoc};
 use serde_json::{Value, json};
 
 /// A project root holding files at their project-relative paths.
@@ -74,16 +74,17 @@ fn only_a_lone_frozen_refusal_is_stale() {
     assert_eq!(verdict(exit(1), &colored), Verdict::Stale);
 
     // Another error beside the refusal, such as an offline cache miss
-    let offline = format!(
-        "error: --offline: no cached manifest for \"ms\"\nerror: ms@2.1.2 failed to resolve\n{STALE}"
-    );
+    let offline = formatdoc! {r#"
+        error: --offline: no cached manifest for "ms"
+        error: ms@2.1.2 failed to resolve
+        {STALE}"#};
     assert_eq!(verdict(exit(1), &offline), Verdict::Failed);
 
     // A lock Bun could not load and ignored
     assert_eq!(verdict(exit(1), IGNORED), Verdict::Failed);
 
     // The refusal quoted inside another line, or extended
-    let quoted = format!("error: Workspace not found \"{FROZEN}\"");
+    let quoted = format!(r#"error: Workspace not found "{FROZEN}""#);
     assert_eq!(verdict(exit(1), &quoted), Verdict::Failed);
     assert_eq!(verdict(exit(1), &format!("{FROZEN}!")), Verdict::Failed);
 
@@ -154,15 +155,27 @@ fn a_bunfig_can_disable_the_cache() -> eyre::Result<()> {
 
     // No configuration, or a cache directory
     assert_eq!(disabled(&[], false)?, None);
-    let directory = "[install.cache]\ndir = \"./.bun-cache\"\n";
+    let directory = indoc! {r#"
+        [install.cache]
+        dir = "./.bun-cache"
+    "#};
     assert_eq!(disabled(&[("bunfig.toml", directory)], false)?, None);
-    let directory = "[install]\ncache = \"./.bun-cache\"\n";
+    let directory = indoc! {r#"
+        [install]
+        cache = "./.bun-cache"
+    "#};
     assert_eq!(disabled(&[("bunfig.toml", directory)], false)?, None);
-    let enabled = "[install.cache]\ndisable = false\n";
+    let enabled = indoc! {"
+        [install.cache]
+        disable = false
+    "};
     assert_eq!(disabled(&[("bunfig.toml", enabled)], false)?, None);
 
     // Either switch, in the project's bunfig
-    let table = "[install.cache]\ndisable = true\n";
+    let table = indoc! {"
+        [install.cache]
+        disable = true
+    "};
     let reason = disabled(&[("bunfig.toml", table)], false)?;
     assert!(
         reason
@@ -170,13 +183,22 @@ fn a_bunfig_can_disable_the_cache() -> eyre::Result<()> {
             .is_some_and(|reason| reason.contains("install.cache.disable = true")),
         "{reason:?}"
     );
-    let switch = "[install]\ncache = false\n";
+    let switch = indoc! {"
+        [install]
+        cache = false
+    "};
     assert!(disabled(&[("bunfig.toml", switch)], false)?.is_some());
 
     // A cache setting or a file that cannot be interpreted
-    let number = "[install]\ncache = 3\n";
+    let number = indoc! {"
+        [install]
+        cache = 3
+    "};
     assert!(disabled(&[("bunfig.toml", number)], false)?.is_some());
-    let string = "[install.cache]\ndisable = \"yes\"\n";
+    let string = indoc! {r#"
+        [install.cache]
+        disable = "yes"
+    "#};
     assert!(disabled(&[("bunfig.toml", string)], false)?.is_some());
     assert!(disabled(&[("bunfig.toml", "[install")], false)?.is_some());
 
@@ -207,16 +229,16 @@ fn an_npmrc_can_disable_the_cache() -> eyre::Result<()> {
         "CACHE=false",
         "cache=false # keep it off",
         "cache=false;off",
-        "cache=\"false\"",
+        r#"cache="false""#,
         "cache='false'",
         "cache = ' false '",
-        "\"cache\"=false",
-        "'\"cache\"' = false",
+        r#""cache"=false"#,
+        r#"'"cache"' = false"#,
         "cache[]=false",
         "cache=${INSTALL_CACHE}",
-        "cache=\\u0066alse",
+        r"cache=\u0066alse",
         "${CACHE_KEY}=false",
-        "\\u0063ache=false",
+        r"\u0063ache=false",
         "cache=",
         "cache=null",
         "cache=./cache # moved",
@@ -276,7 +298,7 @@ fn a_dotenv_file_can_move_the_configuration() -> eyre::Result<()> {
         (".env.production", "NPM_CONFIG_USERCONFIG: ./user.npmrc"),
         (
             ".env.test.local",
-            "NPM_CONFIG_USERCONFIG = \"./user.npmrc\"",
+            r#"NPM_CONFIG_USERCONFIG = "./user.npmrc""#,
         ),
     ] {
         let reason = disabled(&[(file, line)])?;
@@ -288,7 +310,10 @@ fn a_dotenv_file_can_move_the_configuration() -> eyre::Result<()> {
         );
     }
     // Variables the process environment governs, and files Bun does not load
-    let unrelated = "BUN_OPTIONS=--config=other.toml\nHOME=/elsewhere\nXDG_CONFIG_HOME=/x";
+    let unrelated = indoc! {"
+        BUN_OPTIONS=--config=other.toml
+        HOME=/elsewhere
+        XDG_CONFIG_HOME=/x"};
     assert_eq!(disabled(&[(".env", unrelated)])?, None);
     let example = "NPM_CONFIG_USERCONFIG=./user.npmrc";
     assert_eq!(
@@ -686,8 +711,13 @@ async fn the_verdict_needs_every_qualification() -> eyre::Result<()> {
 
     // A disabled cache, which never runs Bun at all
     let bun = FakeBun::new(&manifest, &lock, "1.4.5", PASS)?;
-    bun.project
-        .write("bunfig.toml", "[install.cache]\ndisable = true\n")?;
+    bun.project.write(
+        "bunfig.toml",
+        indoc! {"
+            [install.cache]
+            disable = true
+        "},
+    )?;
     assert_eq!(bun.verify(false).await?.status, LockStatus::Unknown);
     assert_eq!(bun.calls()?, Vec::<String>::new());
 
@@ -736,7 +766,10 @@ async fn the_verdict_needs_every_qualification() -> eyre::Result<()> {
 /// The fake's `install` printing `report` to standard error and exiting with `code`.
 #[cfg(unix)]
 fn failing(report: &str, code: u8) -> String {
-    format!("cat >&2 <<'EOF'\n{report}EOF\nexit {code}")
+    formatdoc! {"
+        cat >&2 <<'EOF'
+        {report}EOF
+        exit {code}"}
 }
 
 /// Bun's lone frozen refusal is stale, a diagnosed success is unknown, and every other failure is

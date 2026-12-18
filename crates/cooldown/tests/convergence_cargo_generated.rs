@@ -204,7 +204,7 @@ fn undeclared_hack_is_reported_and_blocks_as_today() {
         outdated
             .warning_messages()
             .iter()
-            .any(|message| message.contains("generated-members = [\"workspace-hack\"]")),
+            .any(|message| message.contains(r#"generated-members = ["workspace-hack"]"#)),
         "the hint spells the declaration: {:?}",
         outdated.warning_messages()
     );
@@ -288,11 +288,11 @@ fn assert_companion_lines_follow(fixture: &Fixture) {
     let toml_edit = lock_versions_of("toml_edit", &after).remove(0);
     assert!(
         hack.contains(&format!(
-            "toml_edit = {{ version = \"{toml_edit}\", features = [\"serde\"] }}"
+            r#"toml_edit = {{ version = "{toml_edit}", features = ["serde"] }}"#
         )),
         "the companion's projection followed to the authored line, features kept: {hack}"
     );
-    assert!(!hack.contains("version = \"0.19\""), "{hack}");
+    assert!(!hack.contains(r#"version = "0.19""#), "{hack}");
     assert!(
         upgrade
             .warning_paths()
@@ -415,7 +415,7 @@ fn assert_declared_upgrade_follows(fixture: &Fixture) {
     );
     let app = String::from_utf8(fixture.read_bytes("crates/app/Cargo.toml")).unwrap();
     assert!(
-        app.contains(&format!("bitflags = \"{BITFLAGS_UNDER_FREEZE}\"")),
+        app.contains(&format!(r#"bitflags = "{BITFLAGS_UNDER_FREEZE}""#)),
         "{app}"
     );
     let hack = String::from_utf8(fixture.read_bytes("crates/workspace-hack/Cargo.toml")).unwrap();
@@ -428,11 +428,11 @@ fn assert_declared_upgrade_follows(fixture: &Fixture) {
         "the entry projecting the moved line is merged away: {hack}"
     );
     assert!(
-        hack.contains("bitflags-9cd2438375a6c43c = { package = \"bitflags\", version = \"2\" }"),
+        hack.contains(r#"bitflags-9cd2438375a6c43c = { package = "bitflags", version = "2" }"#),
         "the entry projecting the line that stayed is untouched: {hack}"
     );
     assert!(
-        hack.contains("### BEGIN HAKARI SECTION") && hack.contains("hex = \"0.4\""),
+        hack.contains("### BEGIN HAKARI SECTION") && hack.contains(r#"hex = "0.4""#),
         "everything else in the generated section is as written: {hack}"
     );
     assert!(
@@ -527,7 +527,13 @@ fn empty_declaration_and_config_report() {
         "nothing declares the key: {item}"
     );
 
-    fixture.write("cooldown.toml", "[tool.cargo]\ngenerated-members = []\n");
+    fixture.write(
+        "cooldown.toml",
+        indoc! {"
+        [tool.cargo]
+        generated-members = []
+    "},
+    );
     let outdated = fixture.cooldown_json(&["outdated", "--freeze", FREEZE, "--major", "--all"]);
     assert!(outdated.ok(), "{:?}", outdated.error_messages());
     assert!(

@@ -1462,7 +1462,7 @@ impl Cargo {
         let crates_io_age = self.crates_io_age_override(dir)?;
         let age_config = crates_io_age
             .as_ref()
-            .map(|age| format!("{}=\"{age}\"", CRATES_IO_AGE_KEY.join(".")));
+            .map(|age| format!(r#"{}="{age}""#, CRATES_IO_AGE_KEY.join(".")));
         let args = age_config
             .into_iter()
             .flat_map(|config| ["--config".to_owned(), config])
@@ -2215,7 +2215,10 @@ mod tests {
         std::fs::create_dir_all(dir.join(".cargo"))?;
         std::fs::write(
             dir.join(".cargo/config.toml"),
-            "[registry]\nglobal-min-publish-age = \"0\"\n",
+            indoc! {r#"
+                [registry]
+                global-min-publish-age = "0"
+            "#},
         )?;
         assert_eq!(plain.crates_io_age_override_in(dir, &env)?, None);
 
@@ -2223,7 +2226,10 @@ mod tests {
         std::fs::create_dir_all(dir.join(".cargo"))?;
         std::fs::write(
             dir.join(".cargo/config.toml"),
-            "[registry]\nglobal-min-publish-age = \"14 days\"\n",
+            indoc! {r#"
+                [registry]
+                global-min-publish-age = "14 days"
+            "#},
         )?;
         assert_eq!(
             plain.crates_io_age_override_in(dir, &env)?.as_deref(),
@@ -2496,7 +2502,7 @@ mod tests {
             root,
             "error: failed to select a version for `psm`.",
             1,
-            "echo '# rewritten' >> \"$dir/Cargo.lock\"",
+            r#"echo '# rewritten' >> "$dir/Cargo.lock""#,
         )?;
         let lock = root.join("Cargo.lock");
         let journal = lock_journal(root)?;
@@ -2512,7 +2518,10 @@ mod tests {
         assert_eq!(runs(root)?, 1);
         assert_eq!(
             std::fs::read_to_string(&lock)?,
-            "version = 4\n# rewritten\n"
+            indoc! {"
+                version = 4
+                # rewritten
+            "}
         );
         Ok(())
     }
@@ -2530,7 +2539,7 @@ mod tests {
             root,
             "error: failed to select a version for `psm`.",
             1,
-            "cp \"$dir/Cargo.lock\" \"$dir/source.lock\"; ln -sf source.lock \"$dir/Cargo.lock\"",
+            r#"cp "$dir/Cargo.lock" "$dir/source.lock"; ln -sf source.lock "$dir/Cargo.lock""#,
         )?;
         let journal = lock_journal(root)?;
 
@@ -2770,7 +2779,7 @@ mod tests {
     #[test]
     fn member_path_is_slash_separated_on_windows() {
         assert_eq!(
-            member_path("C:\\repo\\crates\\app\\Cargo.toml", "C:\\repo"),
+            member_path(r"C:\repo\crates\app\Cargo.toml", r"C:\repo"),
             "crates/app"
         );
     }
@@ -2815,20 +2824,21 @@ mod tests {
     fn build_graph_collects_msrv_data_for_the_edge_policy() {
         // The workspace MSRV is the lowest member declaration; per-package `rust-version`s are
         // keyed by full lock identity for the canonicalize candidate filter.
-        let json = r#"{
-            "packages": [
-                {"id": "root-a", "name": "app-a", "version": "0.1.0", "rust_version": "1.75",
-                 "dependencies": []},
-                {"id": "root-b", "name": "app-b", "version": "0.1.0", "rust_version": "1.70.1",
-                 "dependencies": []},
-                {"id": "uuid", "name": "uuid", "version": "1.24.0", "rust_version": "1.63",
-                 "dependencies": []},
-                {"id": "old", "name": "uuid", "version": "0.8.2", "dependencies": []}
-            ],
-            "workspace_members": ["root-a", "root-b"],
-            "workspace_root": "",
-            "resolve": {"nodes": []}
-        }"#;
+        let json = indoc! {r#"
+            {
+                "packages": [
+                    {"id": "root-a", "name": "app-a", "version": "0.1.0", "rust_version": "1.75",
+                     "dependencies": []},
+                    {"id": "root-b", "name": "app-b", "version": "0.1.0", "rust_version": "1.70.1",
+                     "dependencies": []},
+                    {"id": "uuid", "name": "uuid", "version": "1.24.0", "rust_version": "1.63",
+                     "dependencies": []},
+                    {"id": "old", "name": "uuid", "version": "0.8.2", "dependencies": []}
+                ],
+                "workspace_members": ["root-a", "root-b"],
+                "workspace_root": "",
+                "resolve": {"nodes": []}
+            }"#};
         let graph = Cargo::build_graph_from_json(json);
         assert_eq!(
             graph.workspace_rust_version,
@@ -3299,24 +3309,25 @@ mod tests {
         // A member's dev-dependency bound is as deliberate as a normal one (and dev deps are
         // resolved and upgradeable), so `criterion = ">=0.5, <0.6"` must hold like the normal
         // `serde` bound — the same treatment `exact_pins` gives a dev `=` pin.
-        let json = r#"{
-            "packages": [
-                {"id": "root", "name": "root", "version": "0.1.0",
-                 "dependencies": [
-                    {"name": "serde", "req": ">=1, <2"},
-                    {"name": "criterion", "req": ">=0.5, <0.6", "kind": "dev"}
-                 ]},
-                {"id": "serde", "name": "serde", "version": "1.0.228", "dependencies": []},
-                {"id": "criterion", "name": "criterion", "version": "0.5.1", "dependencies": []}
-            ],
-            "workspace_members": ["root"],
-            "workspace_root": "",
-            "resolve": {"nodes": [
-                {"id": "root", "deps": [{"pkg": "serde"}, {"pkg": "criterion"}]},
-                {"id": "serde", "deps": []},
-                {"id": "criterion", "deps": []}
-            ]}
-        }"#;
+        let json = indoc! {r#"
+            {
+                "packages": [
+                    {"id": "root", "name": "root", "version": "0.1.0",
+                     "dependencies": [
+                        {"name": "serde", "req": ">=1, <2"},
+                        {"name": "criterion", "req": ">=0.5, <0.6", "kind": "dev"}
+                     ]},
+                    {"id": "serde", "name": "serde", "version": "1.0.228", "dependencies": []},
+                    {"id": "criterion", "name": "criterion", "version": "0.5.1", "dependencies": []}
+                ],
+                "workspace_members": ["root"],
+                "workspace_root": "",
+                "resolve": {"nodes": [
+                    {"id": "root", "deps": [{"pkg": "serde"}, {"pkg": "criterion"}]},
+                    {"id": "serde", "deps": []},
+                    {"id": "criterion", "deps": []}
+                ]}
+            }"#};
         let graph = Cargo::build_graph_from_json(json);
         assert_eq!(graph.declared_bound("serde", "1.0.228"), Some(">=1, <2"));
         assert_eq!(
@@ -3353,22 +3364,23 @@ mod tests {
     fn graph_floor_records_the_demanded_minimum_below_the_resolved_version() {
         // `quote` resolves to the latest 1.0.46, but every requirer only asks `^1.0` — so the floor is
         // 1.0.0 and the node is freely reducible down to any matured 1.0.x.
-        let json = r#"{
-            "packages": [
-                {"id": "root", "name": "root", "version": "0.1.0",
-                 "dependencies": [{"name": "syn", "req": "^2.0"}]},
-                {"id": "syn", "name": "syn", "version": "2.0.50",
-                 "dependencies": [{"name": "quote", "req": "^1.0"}]},
-                {"id": "quote", "name": "quote", "version": "1.0.46", "dependencies": []}
-            ],
-            "workspace_members": ["root"],
-            "workspace_root": "",
-            "resolve": {"nodes": [
-                {"id": "root", "deps": [{"pkg": "syn"}]},
-                {"id": "syn", "deps": [{"pkg": "quote"}]},
-                {"id": "quote", "deps": []}
-            ]}
-        }"#;
+        let json = indoc! {r#"
+            {
+                "packages": [
+                    {"id": "root", "name": "root", "version": "0.1.0",
+                     "dependencies": [{"name": "syn", "req": "^2.0"}]},
+                    {"id": "syn", "name": "syn", "version": "2.0.50",
+                     "dependencies": [{"name": "quote", "req": "^1.0"}]},
+                    {"id": "quote", "name": "quote", "version": "1.0.46", "dependencies": []}
+                ],
+                "workspace_members": ["root"],
+                "workspace_root": "",
+                "resolve": {"nodes": [
+                    {"id": "root", "deps": [{"pkg": "syn"}]},
+                    {"id": "syn", "deps": [{"pkg": "quote"}]},
+                    {"id": "quote", "deps": []}
+                ]}
+            }"#};
         let graph = Cargo::build_graph_from_json(json);
         assert_eq!(graph.graph_floor("quote", "1.0.46"), Some("1.0.0"));
         // The workspace root's own `syn` requirement is project-owned and editable, not a structural
@@ -3384,26 +3396,27 @@ mod tests {
         // ceiling edge); the workspace root pins itoa exactly, which surfaces as `pinned`, not as
         // an attributed ceiling — attribution must mirror what the collapsed view exposes, or
         // effective-hold recomputation could resurrect a cap the adapter deliberately masks.
-        let json = r#"{
-            "packages": [
-                {"id": "root", "name": "root", "version": "0.1.0",
-                 "dependencies": [{"name": "syn", "req": "^2.0"}, {"name": "itoa", "req": "=1.0.11"}]},
-                {"id": "syn", "name": "syn", "version": "2.0.50",
-                 "dependencies": [{"name": "quote", "req": "^1.0"}, {"name": "serde", "req": "=1.0.200"}]},
-                {"id": "quote", "name": "quote", "version": "1.0.46", "dependencies": []},
-                {"id": "serde", "name": "serde", "version": "1.0.200", "dependencies": []},
-                {"id": "itoa", "name": "itoa", "version": "1.0.11", "dependencies": []}
-            ],
-            "workspace_members": ["root"],
-            "workspace_root": "",
-            "resolve": {"nodes": [
-                {"id": "root", "deps": [{"pkg": "syn"}, {"pkg": "itoa"}]},
-                {"id": "syn", "deps": [{"pkg": "quote"}, {"pkg": "serde"}]},
-                {"id": "quote", "deps": []},
-                {"id": "serde", "deps": []},
-                {"id": "itoa", "deps": []}
-            ]}
-        }"#;
+        let json = indoc! {r#"
+            {
+                "packages": [
+                    {"id": "root", "name": "root", "version": "0.1.0",
+                     "dependencies": [{"name": "syn", "req": "^2.0"}, {"name": "itoa", "req": "=1.0.11"}]},
+                    {"id": "syn", "name": "syn", "version": "2.0.50",
+                     "dependencies": [{"name": "quote", "req": "^1.0"}, {"name": "serde", "req": "=1.0.200"}]},
+                    {"id": "quote", "name": "quote", "version": "1.0.46", "dependencies": []},
+                    {"id": "serde", "name": "serde", "version": "1.0.200", "dependencies": []},
+                    {"id": "itoa", "name": "itoa", "version": "1.0.11", "dependencies": []}
+                ],
+                "workspace_members": ["root"],
+                "workspace_root": "",
+                "resolve": {"nodes": [
+                    {"id": "root", "deps": [{"pkg": "syn"}, {"pkg": "itoa"}]},
+                    {"id": "syn", "deps": [{"pkg": "quote"}, {"pkg": "serde"}]},
+                    {"id": "quote", "deps": []},
+                    {"id": "serde", "deps": []},
+                    {"id": "itoa", "deps": []}
+                ]}
+            }"#};
         let graph = Cargo::build_graph_from_json(json);
 
         let quote_edges = graph.node_hold_edges("quote", "1.0.46");
@@ -3444,24 +3457,25 @@ mod tests {
         // Root lower bounds and exact pins are project-owned constraints: direct deps can be
         // rewritten by cooldown, so they must not become immutable graph floors that make
         // `fix --downgrade-pinned` impossible.
-        let json = r#"{
-            "packages": [
-                {"id": "root", "name": "root", "version": "0.1.0",
-                 "dependencies": [
-                    {"name": "serde", "req": "=1.0.228"},
-                    {"name": "syn", "req": "^2.0"}
-                 ]},
-                {"id": "serde", "name": "serde", "version": "1.0.228", "dependencies": []},
-                {"id": "syn", "name": "syn", "version": "2.0.50", "dependencies": []}
-            ],
-            "workspace_members": ["root"],
-            "workspace_root": "",
-            "resolve": {"nodes": [
-                {"id": "root", "deps": [{"pkg": "serde"}, {"pkg": "syn"}]},
-                {"id": "serde", "deps": []},
-                {"id": "syn", "deps": []}
-            ]}
-        }"#;
+        let json = indoc! {r#"
+            {
+                "packages": [
+                    {"id": "root", "name": "root", "version": "0.1.0",
+                     "dependencies": [
+                        {"name": "serde", "req": "=1.0.228"},
+                        {"name": "syn", "req": "^2.0"}
+                     ]},
+                    {"id": "serde", "name": "serde", "version": "1.0.228", "dependencies": []},
+                    {"id": "syn", "name": "syn", "version": "2.0.50", "dependencies": []}
+                ],
+                "workspace_members": ["root"],
+                "workspace_root": "",
+                "resolve": {"nodes": [
+                    {"id": "root", "deps": [{"pkg": "serde"}, {"pkg": "syn"}]},
+                    {"id": "serde", "deps": []},
+                    {"id": "syn", "deps": []}
+                ]}
+            }"#};
         let graph = Cargo::build_graph_from_json(json);
         assert_eq!(graph.graph_floor("serde", "1.0.228"), None);
         assert_eq!(graph.graph_floor("syn", "2.0.50"), None);
@@ -3471,25 +3485,26 @@ mod tests {
     #[test]
     fn graph_floor_takes_the_tightest_requirer() {
         // Two requirers floor `quote`: `^1.0` and `^1.0.40`. The graph must hold the highest (1.0.40).
-        let json = r#"{
-            "packages": [
-                {"id": "root", "name": "root", "version": "0.1.0",
-                 "dependencies": [{"name": "syn", "req": "^2.0"}, {"name": "newer", "req": "^1.0"}]},
-                {"id": "syn", "name": "syn", "version": "2.0.50",
-                 "dependencies": [{"name": "quote", "req": "^1.0"}]},
-                {"id": "newer", "name": "newer", "version": "1.0.0",
-                 "dependencies": [{"name": "quote", "req": "^1.0.40"}]},
-                {"id": "quote", "name": "quote", "version": "1.0.46", "dependencies": []}
-            ],
-            "workspace_members": ["root"],
-            "workspace_root": "",
-            "resolve": {"nodes": [
-                {"id": "root", "deps": [{"pkg": "syn"}, {"pkg": "newer"}]},
-                {"id": "syn", "deps": [{"pkg": "quote"}]},
-                {"id": "newer", "deps": [{"pkg": "quote"}]},
-                {"id": "quote", "deps": []}
-            ]}
-        }"#;
+        let json = indoc! {r#"
+            {
+                "packages": [
+                    {"id": "root", "name": "root", "version": "0.1.0",
+                     "dependencies": [{"name": "syn", "req": "^2.0"}, {"name": "newer", "req": "^1.0"}]},
+                    {"id": "syn", "name": "syn", "version": "2.0.50",
+                     "dependencies": [{"name": "quote", "req": "^1.0"}]},
+                    {"id": "newer", "name": "newer", "version": "1.0.0",
+                     "dependencies": [{"name": "quote", "req": "^1.0.40"}]},
+                    {"id": "quote", "name": "quote", "version": "1.0.46", "dependencies": []}
+                ],
+                "workspace_members": ["root"],
+                "workspace_root": "",
+                "resolve": {"nodes": [
+                    {"id": "root", "deps": [{"pkg": "syn"}, {"pkg": "newer"}]},
+                    {"id": "syn", "deps": [{"pkg": "quote"}]},
+                    {"id": "newer", "deps": [{"pkg": "quote"}]},
+                    {"id": "quote", "deps": []}
+                ]}
+            }"#};
         let graph = Cargo::build_graph_from_json(json);
         assert_eq!(graph.graph_floor("quote", "1.0.46"), Some("1.0.40"));
     }
@@ -3500,27 +3515,28 @@ mod tests {
         // same-name `syn` nodes. The `^2` floor (2.0.0) must not attach to the 1.x node — that
         // would be a floor above the node's own version and would misclassify the 1.x line as
         // irreducible; each requirement floors only the node it admits.
-        let json = r#"{
-            "packages": [
-                {"id": "root", "name": "root", "version": "0.1.0",
-                 "dependencies": [{"name": "renamer", "req": "^1.0"}]},
-                {"id": "renamer", "name": "renamer", "version": "1.0.0",
-                 "dependencies": [
-                    {"name": "syn", "req": "^1"},
-                    {"name": "syn", "rename": "syn2", "req": "^2"}
-                 ]},
-                {"id": "syn-1", "name": "syn", "version": "1.0.100", "dependencies": []},
-                {"id": "syn-2", "name": "syn", "version": "2.0.50", "dependencies": []}
-            ],
-            "workspace_members": ["root"],
-            "workspace_root": "",
-            "resolve": {"nodes": [
-                {"id": "root", "deps": [{"pkg": "renamer"}]},
-                {"id": "renamer", "deps": [{"pkg": "syn-1"}, {"pkg": "syn-2"}]},
-                {"id": "syn-1", "deps": []},
-                {"id": "syn-2", "deps": []}
-            ]}
-        }"#;
+        let json = indoc! {r#"
+            {
+                "packages": [
+                    {"id": "root", "name": "root", "version": "0.1.0",
+                     "dependencies": [{"name": "renamer", "req": "^1.0"}]},
+                    {"id": "renamer", "name": "renamer", "version": "1.0.0",
+                     "dependencies": [
+                        {"name": "syn", "req": "^1"},
+                        {"name": "syn", "rename": "syn2", "req": "^2"}
+                     ]},
+                    {"id": "syn-1", "name": "syn", "version": "1.0.100", "dependencies": []},
+                    {"id": "syn-2", "name": "syn", "version": "2.0.50", "dependencies": []}
+                ],
+                "workspace_members": ["root"],
+                "workspace_root": "",
+                "resolve": {"nodes": [
+                    {"id": "root", "deps": [{"pkg": "renamer"}]},
+                    {"id": "renamer", "deps": [{"pkg": "syn-1"}, {"pkg": "syn-2"}]},
+                    {"id": "syn-1", "deps": []},
+                    {"id": "syn-2", "deps": []}
+                ]}
+            }"#};
         let graph = Cargo::build_graph_from_json(json);
         assert_eq!(graph.graph_floor("syn", "1.0.100"), Some("1.0.0"));
         assert_eq!(graph.graph_floor("syn", "2.0.50"), Some("2.0.0"));
@@ -3530,25 +3546,26 @@ mod tests {
     fn graph_floor_ignores_inactive_requirer_edges() {
         // `ghost` declares `quote ^1.5` but resolves no edge to it (an inactive optional/target dep),
         // so it must not raise the floor; only the active `^1.0` from `syn` counts.
-        let json = r#"{
-            "packages": [
-                {"id": "root", "name": "root", "version": "0.1.0",
-                 "dependencies": [{"name": "syn", "req": "^2.0"}, {"name": "ghost", "req": "^1.0"}]},
-                {"id": "syn", "name": "syn", "version": "2.0.50",
-                 "dependencies": [{"name": "quote", "req": "^1.0"}]},
-                {"id": "ghost", "name": "ghost", "version": "0.1.0",
-                 "dependencies": [{"name": "quote", "req": "^1.5"}]},
-                {"id": "quote", "name": "quote", "version": "1.0.46", "dependencies": []}
-            ],
-            "workspace_members": ["root"],
-            "workspace_root": "",
-            "resolve": {"nodes": [
-                {"id": "root", "deps": [{"pkg": "syn"}, {"pkg": "ghost"}]},
-                {"id": "syn", "deps": [{"pkg": "quote"}]},
-                {"id": "ghost", "deps": []},
-                {"id": "quote", "deps": []}
-            ]}
-        }"#;
+        let json = indoc! {r#"
+            {
+                "packages": [
+                    {"id": "root", "name": "root", "version": "0.1.0",
+                     "dependencies": [{"name": "syn", "req": "^2.0"}, {"name": "ghost", "req": "^1.0"}]},
+                    {"id": "syn", "name": "syn", "version": "2.0.50",
+                     "dependencies": [{"name": "quote", "req": "^1.0"}]},
+                    {"id": "ghost", "name": "ghost", "version": "0.1.0",
+                     "dependencies": [{"name": "quote", "req": "^1.5"}]},
+                    {"id": "quote", "name": "quote", "version": "1.0.46", "dependencies": []}
+                ],
+                "workspace_members": ["root"],
+                "workspace_root": "",
+                "resolve": {"nodes": [
+                    {"id": "root", "deps": [{"pkg": "syn"}, {"pkg": "ghost"}]},
+                    {"id": "syn", "deps": [{"pkg": "quote"}]},
+                    {"id": "ghost", "deps": []},
+                    {"id": "quote", "deps": []}
+                ]}
+            }"#};
         let graph = Cargo::build_graph_from_json(json);
         assert_eq!(graph.graph_floor("quote", "1.0.46"), Some("1.0.0"));
     }
@@ -3605,27 +3622,28 @@ mod tests {
         // `live` pins `dep =1.0.0` and resolves an edge to it → a real ceiling. `ghost` declares
         // `other =2.0.0` but its edge is absent from `resolve.nodes` (an inactive optional/target
         // dep); `other` resolves to 2.0.0 only via `open`'s caret range, so it is NOT capped.
-        let json = r#"{
-            "packages": [
-                {"id": "live", "name": "live", "version": "1.0.0",
-                 "dependencies": [{"name": "dep", "req": "=1.0.0"}]},
-                {"id": "ghost", "name": "ghost", "version": "0.1.0",
-                 "dependencies": [{"name": "other", "req": "=2.0.0", "kind": null}]},
-                {"id": "open", "name": "open", "version": "1.0.0",
-                 "dependencies": [{"name": "other", "req": "^2.0"}]},
-                {"id": "dep", "name": "dep", "version": "1.0.0"},
-                {"id": "other", "name": "other", "version": "2.0.0"}
-            ],
-            "workspace_members": ["root"],
-            "workspace_root": "",
-            "resolve": {"nodes": [
-                {"id": "live", "deps": [{"pkg": "dep"}]},
-                {"id": "open", "deps": [{"pkg": "other"}]},
-                {"id": "ghost", "deps": []},
-                {"id": "dep", "deps": []},
-                {"id": "other", "deps": []}
-            ]}
-        }"#;
+        let json = indoc! {r#"
+            {
+                "packages": [
+                    {"id": "live", "name": "live", "version": "1.0.0",
+                     "dependencies": [{"name": "dep", "req": "=1.0.0"}]},
+                    {"id": "ghost", "name": "ghost", "version": "0.1.0",
+                     "dependencies": [{"name": "other", "req": "=2.0.0", "kind": null}]},
+                    {"id": "open", "name": "open", "version": "1.0.0",
+                     "dependencies": [{"name": "other", "req": "^2.0"}]},
+                    {"id": "dep", "name": "dep", "version": "1.0.0"},
+                    {"id": "other", "name": "other", "version": "2.0.0"}
+                ],
+                "workspace_members": ["root"],
+                "workspace_root": "",
+                "resolve": {"nodes": [
+                    {"id": "live", "deps": [{"pkg": "dep"}]},
+                    {"id": "open", "deps": [{"pkg": "other"}]},
+                    {"id": "ghost", "deps": []},
+                    {"id": "dep", "deps": []},
+                    {"id": "other", "deps": []}
+                ]}
+            }"#};
         let raw: RawMeta = serde_json::from_str(json).expect("parse metadata");
         let graph = Cargo::build_graph(raw, &GeneratedMembers::undeclared()).expect("graph");
         assert!(graph.is_graph_capped("dep", "1.0.0")); // active `=` edge → real ceiling
@@ -3695,28 +3713,27 @@ mod tests {
 
     #[test]
     fn direct_members_reach_checks_the_declaring_member_not_any_matching_crate() {
-        let graph = Cargo::build_graph_from_json(
-            r#"{
-                "packages": [
-                    {"id": "root-a", "name": "app-a", "version": "0.1.0",
-                     "manifest_path": "/repo/apps/a/Cargo.toml"},
-                    {"id": "root-b", "name": "app-b", "version": "0.1.0",
-                     "manifest_path": "/repo/apps/b/Cargo.toml"},
-                    {"id": "nix-old", "name": "nix", "version": "0.28.0",
-                     "source": "registry+https://github.com/rust-lang/crates.io-index"},
-                    {"id": "nix-new", "name": "nix", "version": "0.31.3",
-                     "source": "registry+https://github.com/rust-lang/crates.io-index"}
-                ],
-                "workspace_members": ["root-a", "root-b"],
-                "workspace_root": "/repo",
-                "resolve": {"nodes": [
-                    {"id": "root-a", "deps": [{"pkg": "nix-old"}]},
-                    {"id": "root-b", "deps": [{"pkg": "nix-new"}]},
-                    {"id": "nix-old", "deps": []},
-                    {"id": "nix-new", "deps": []}
-                ]}
-            }"#,
-        );
+        let graph = Cargo::build_graph_from_json(indoc! {r#"
+                {
+                    "packages": [
+                        {"id": "root-a", "name": "app-a", "version": "0.1.0",
+                         "manifest_path": "/repo/apps/a/Cargo.toml"},
+                        {"id": "root-b", "name": "app-b", "version": "0.1.0",
+                         "manifest_path": "/repo/apps/b/Cargo.toml"},
+                        {"id": "nix-old", "name": "nix", "version": "0.28.0",
+                         "source": "registry+https://github.com/rust-lang/crates.io-index"},
+                        {"id": "nix-new", "name": "nix", "version": "0.31.3",
+                         "source": "registry+https://github.com/rust-lang/crates.io-index"}
+                    ],
+                    "workspace_members": ["root-a", "root-b"],
+                    "workspace_root": "/repo",
+                    "resolve": {"nodes": [
+                        {"id": "root-a", "deps": [{"pkg": "nix-old"}]},
+                        {"id": "root-b", "deps": [{"pkg": "nix-new"}]},
+                        {"id": "nix-old", "deps": []},
+                        {"id": "nix-new", "deps": []}
+                    ]}
+                }"#});
 
         assert!(!graph.direct_members_reach(
             &[MemberRef {
@@ -3755,25 +3772,24 @@ mod tests {
         // `app` resolves two majors of `foo` at once (e.g. a normal `foo = "1"` beside a
         // target-gated `foo = "2"`). A bump of the 1.x slot to 1.5.0 has not landed; `app` still
         // holds foo 1.4.0, so the coexisting 2.1.0 edge must not be read as "reached".
-        let graph = Cargo::build_graph_from_json(
-            r#"{
-                "packages": [
-                    {"id": "root", "name": "app", "version": "0.1.0",
-                     "manifest_path": "/repo/apps/app/Cargo.toml"},
-                    {"id": "foo-1", "name": "foo", "version": "1.4.0",
-                     "source": "registry+https://github.com/rust-lang/crates.io-index"},
-                    {"id": "foo-2", "name": "foo", "version": "2.1.0",
-                     "source": "registry+https://github.com/rust-lang/crates.io-index"}
-                ],
-                "workspace_members": ["root"],
-                "workspace_root": "/repo",
-                "resolve": {"nodes": [
-                    {"id": "root", "deps": [{"pkg": "foo-1"}, {"pkg": "foo-2"}]},
-                    {"id": "foo-1", "deps": []},
-                    {"id": "foo-2", "deps": []}
-                ]}
-            }"#,
-        );
+        let graph = Cargo::build_graph_from_json(indoc! {r#"
+                {
+                    "packages": [
+                        {"id": "root", "name": "app", "version": "0.1.0",
+                         "manifest_path": "/repo/apps/app/Cargo.toml"},
+                        {"id": "foo-1", "name": "foo", "version": "1.4.0",
+                         "source": "registry+https://github.com/rust-lang/crates.io-index"},
+                        {"id": "foo-2", "name": "foo", "version": "2.1.0",
+                         "source": "registry+https://github.com/rust-lang/crates.io-index"}
+                    ],
+                    "workspace_members": ["root"],
+                    "workspace_root": "/repo",
+                    "resolve": {"nodes": [
+                        {"id": "root", "deps": [{"pkg": "foo-1"}, {"pkg": "foo-2"}]},
+                        {"id": "foo-1", "deps": []},
+                        {"id": "foo-2", "deps": []}
+                    ]}
+                }"#});
 
         assert!(!graph.direct_members_reach(
             &[MemberRef {
@@ -3792,25 +3808,24 @@ mod tests {
         // foo = "0.4"`), so an edge into the target major exists before the planned 0.4.8 -> 1.0.11
         // move is attempted. As long as the member still edges the 0.4 line, the move has not
         // happened — the pre-existing 1.x edge must not read as "reached".
-        let graph = Cargo::build_graph_from_json(
-            r#"{
-                "packages": [
-                    {"id": "root", "name": "app", "version": "0.1.0",
-                     "manifest_path": "/repo/apps/app/Cargo.toml"},
-                    {"id": "foo-old", "name": "foo", "version": "0.4.8",
-                     "source": "registry+https://github.com/rust-lang/crates.io-index"},
-                    {"id": "foo-new", "name": "foo", "version": "1.0.11",
-                     "source": "registry+https://github.com/rust-lang/crates.io-index"}
-                ],
-                "workspace_members": ["root"],
-                "workspace_root": "/repo",
-                "resolve": {"nodes": [
-                    {"id": "root", "deps": [{"pkg": "foo-old"}, {"pkg": "foo-new"}]},
-                    {"id": "foo-old", "deps": []},
-                    {"id": "foo-new", "deps": []}
-                ]}
-            }"#,
-        );
+        let graph = Cargo::build_graph_from_json(indoc! {r#"
+                {
+                    "packages": [
+                        {"id": "root", "name": "app", "version": "0.1.0",
+                         "manifest_path": "/repo/apps/app/Cargo.toml"},
+                        {"id": "foo-old", "name": "foo", "version": "0.4.8",
+                         "source": "registry+https://github.com/rust-lang/crates.io-index"},
+                        {"id": "foo-new", "name": "foo", "version": "1.0.11",
+                         "source": "registry+https://github.com/rust-lang/crates.io-index"}
+                    ],
+                    "workspace_members": ["root"],
+                    "workspace_root": "/repo",
+                    "resolve": {"nodes": [
+                        {"id": "root", "deps": [{"pkg": "foo-old"}, {"pkg": "foo-new"}]},
+                        {"id": "foo-old", "deps": []},
+                        {"id": "foo-new", "deps": []}
+                    ]}
+                }"#});
         let member = [MemberRef {
             name: "app".to_string(),
             path: "apps/app".to_string(),
@@ -3822,45 +3837,43 @@ mod tests {
         );
 
         // Once the old slot is vacated (both entries resolve in the target major), it is reached.
-        let moved = Cargo::build_graph_from_json(
-            r#"{
-                "packages": [
-                    {"id": "root", "name": "app", "version": "0.1.0",
-                     "manifest_path": "/repo/apps/app/Cargo.toml"},
-                    {"id": "foo-new", "name": "foo", "version": "1.0.11",
-                     "source": "registry+https://github.com/rust-lang/crates.io-index"}
-                ],
-                "workspace_members": ["root"],
-                "workspace_root": "/repo",
-                "resolve": {"nodes": [
-                    {"id": "root", "deps": [{"pkg": "foo-new"}]},
-                    {"id": "foo-new", "deps": []}
-                ]}
-            }"#,
-        );
+        let moved = Cargo::build_graph_from_json(indoc! {r#"
+                {
+                    "packages": [
+                        {"id": "root", "name": "app", "version": "0.1.0",
+                         "manifest_path": "/repo/apps/app/Cargo.toml"},
+                        {"id": "foo-new", "name": "foo", "version": "1.0.11",
+                         "source": "registry+https://github.com/rust-lang/crates.io-index"}
+                    ],
+                    "workspace_members": ["root"],
+                    "workspace_root": "/repo",
+                    "resolve": {"nodes": [
+                        {"id": "root", "deps": [{"pkg": "foo-new"}]},
+                        {"id": "foo-new", "deps": []}
+                    ]}
+                }"#});
         assert!(moved.direct_members_reach(&member, "foo", "0.4.8", "1.0.11"));
     }
 
     #[test]
     fn direct_members_reach_ignores_non_registry_same_name() {
-        let graph = Cargo::build_graph_from_json(
-            r#"{
-                "packages": [
-                    {"id": "root", "name": "app", "version": "0.1.0",
-                     "manifest_path": "/repo/apps/app/Cargo.toml",
-                     "dependencies": [{"name": "foo", "req": "^1.0"}]},
-                    {"id": "foo-path", "name": "foo", "version": "1.5.0",
-                     "manifest_path": "/repo/vendor/foo/Cargo.toml",
-                     "dependencies": []}
-                ],
-                "workspace_members": ["root"],
-                "workspace_root": "/repo",
-                "resolve": {"nodes": [
-                    {"id": "root", "deps": [{"pkg": "foo-path"}]},
-                    {"id": "foo-path", "deps": []}
-                ]}
-            }"#,
-        );
+        let graph = Cargo::build_graph_from_json(indoc! {r#"
+                {
+                    "packages": [
+                        {"id": "root", "name": "app", "version": "0.1.0",
+                         "manifest_path": "/repo/apps/app/Cargo.toml",
+                         "dependencies": [{"name": "foo", "req": "^1.0"}]},
+                        {"id": "foo-path", "name": "foo", "version": "1.5.0",
+                         "manifest_path": "/repo/vendor/foo/Cargo.toml",
+                         "dependencies": []}
+                    ],
+                    "workspace_members": ["root"],
+                    "workspace_root": "/repo",
+                    "resolve": {"nodes": [
+                        {"id": "root", "deps": [{"pkg": "foo-path"}]},
+                        {"id": "foo-path", "deps": []}
+                    ]}
+                }"#});
 
         assert!(!graph.direct_members_reach(
             &[MemberRef {
@@ -3925,48 +3938,49 @@ mod tests {
     /// `mid` needs `itertools 0.14`, and the generated `hack` — which every member depends on —
     /// mirrors both itertools lines under hash-aliased renames, pins `pinned` exactly, and still
     /// declares `orphan`, which nothing authored reaches any more.
-    const HAKARI_META: &str = r#"{
-        "packages": [
-            {"id": "app", "name": "app", "version": "0.1.0",
-             "manifest_path": "/ws/crates/app/Cargo.toml",
-             "dependencies": [
-                {"name": "itertools", "req": "^0.13"},
-                {"name": "mid", "req": "^1"},
-                {"name": "pinned", "req": "^1"},
-                {"name": "hack", "req": "^0.1"}
-             ]},
-            {"id": "hack", "name": "hack", "version": "0.1.0",
-             "manifest_path": "/ws/crates/hack/Cargo.toml",
-             "dependencies": [
-                {"name": "itertools", "rename": "itertools-aaaa", "req": "^0.13"},
-                {"name": "itertools", "rename": "itertools-bbbb", "req": "^0.14"},
-                {"name": "pinned", "req": "=1.0.0"},
-                {"name": "orphan", "req": "^2"}
-             ]},
-            {"id": "mid", "name": "mid", "version": "1.0.0",
-             "source": "registry+https://github.com/rust-lang/crates.io-index",
-             "dependencies": [{"name": "itertools", "req": "^0.14"}]},
-            {"id": "it13", "name": "itertools", "version": "0.13.0",
-             "source": "registry+https://github.com/rust-lang/crates.io-index"},
-            {"id": "it14", "name": "itertools", "version": "0.14.0",
-             "source": "registry+https://github.com/rust-lang/crates.io-index"},
-            {"id": "pinned", "name": "pinned", "version": "1.0.0",
-             "source": "registry+https://github.com/rust-lang/crates.io-index"},
-            {"id": "orphan", "name": "orphan", "version": "2.0.0",
-             "source": "registry+https://github.com/rust-lang/crates.io-index"}
-        ],
-        "workspace_members": ["app", "hack"],
-        "workspace_root": "/ws",
-        "resolve": {"nodes": [
-            {"id": "app", "deps": [{"name": "itertools", "pkg": "it13"}, {"name": "mid", "pkg": "mid"}, {"name": "pinned", "pkg": "pinned"}, {"name": "hack", "pkg": "hack"}]},
-            {"id": "hack", "deps": [{"name": "itertools_aaaa", "pkg": "it13"}, {"name": "itertools_bbbb", "pkg": "it14"}, {"name": "pinned", "pkg": "pinned"}, {"name": "orphan", "pkg": "orphan"}]},
-            {"id": "mid", "deps": [{"name": "itertools", "pkg": "it14"}]},
-            {"id": "it13", "deps": []},
-            {"id": "it14", "deps": []},
-            {"id": "pinned", "deps": []},
-            {"id": "orphan", "deps": []}
-        ]}
-    }"#;
+    const HAKARI_META: &str = indoc! {r#"
+        {
+            "packages": [
+                {"id": "app", "name": "app", "version": "0.1.0",
+                 "manifest_path": "/ws/crates/app/Cargo.toml",
+                 "dependencies": [
+                    {"name": "itertools", "req": "^0.13"},
+                    {"name": "mid", "req": "^1"},
+                    {"name": "pinned", "req": "^1"},
+                    {"name": "hack", "req": "^0.1"}
+                 ]},
+                {"id": "hack", "name": "hack", "version": "0.1.0",
+                 "manifest_path": "/ws/crates/hack/Cargo.toml",
+                 "dependencies": [
+                    {"name": "itertools", "rename": "itertools-aaaa", "req": "^0.13"},
+                    {"name": "itertools", "rename": "itertools-bbbb", "req": "^0.14"},
+                    {"name": "pinned", "req": "=1.0.0"},
+                    {"name": "orphan", "req": "^2"}
+                 ]},
+                {"id": "mid", "name": "mid", "version": "1.0.0",
+                 "source": "registry+https://github.com/rust-lang/crates.io-index",
+                 "dependencies": [{"name": "itertools", "req": "^0.14"}]},
+                {"id": "it13", "name": "itertools", "version": "0.13.0",
+                 "source": "registry+https://github.com/rust-lang/crates.io-index"},
+                {"id": "it14", "name": "itertools", "version": "0.14.0",
+                 "source": "registry+https://github.com/rust-lang/crates.io-index"},
+                {"id": "pinned", "name": "pinned", "version": "1.0.0",
+                 "source": "registry+https://github.com/rust-lang/crates.io-index"},
+                {"id": "orphan", "name": "orphan", "version": "2.0.0",
+                 "source": "registry+https://github.com/rust-lang/crates.io-index"}
+            ],
+            "workspace_members": ["app", "hack"],
+            "workspace_root": "/ws",
+            "resolve": {"nodes": [
+                {"id": "app", "deps": [{"name": "itertools", "pkg": "it13"}, {"name": "mid", "pkg": "mid"}, {"name": "pinned", "pkg": "pinned"}, {"name": "hack", "pkg": "hack"}]},
+                {"id": "hack", "deps": [{"name": "itertools_aaaa", "pkg": "it13"}, {"name": "itertools_bbbb", "pkg": "it14"}, {"name": "pinned", "pkg": "pinned"}, {"name": "orphan", "pkg": "orphan"}]},
+                {"id": "mid", "deps": [{"name": "itertools", "pkg": "it14"}]},
+                {"id": "it13", "deps": []},
+                {"id": "it14", "deps": []},
+                {"id": "pinned", "deps": []},
+                {"id": "orphan", "deps": []}
+            ]}
+        }"#};
 
     fn member_names(members: Vec<MemberRef>) -> Vec<String> {
         members.into_iter().map(|member| member.name).collect()

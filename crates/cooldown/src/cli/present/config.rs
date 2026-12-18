@@ -1,12 +1,19 @@
 use crate::app;
+use indoc::writedoc;
 use std::fmt::Write as _;
 
 pub(in crate::cli) fn render_config_text(items: &[app::ConfigItem]) -> String {
     let mut text = String::new();
     for item in items {
-        let _ = writeln!(
+        let _ = writedoc!(
             text,
-            "{} [{}]\n  effective default window: {}d (decided by {})\n  strict-native: {}\n  layers: {}\n  advisories: {}",
+            "
+            {} [{}]
+              effective default window: {}d (decided by {})
+              strict-native: {}
+              layers: {}
+              advisories: {}
+            ",
             item.project,
             item.tool,
             item.effective_default_min_age_days,

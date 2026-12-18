@@ -190,10 +190,10 @@ pub(super) fn publish_exclusive_bytes(
     path: &Utf8Path,
     contents: &[u8],
 ) -> Result<PublicationOutcome, PublicationError> {
-    #[cfg(unix)]
-    let sync_parent = sync_parent_directory;
-    #[cfg(not(unix))]
-    let sync_parent = |_path: &Utf8Path| Ok(());
+    let sync_parent = std::cfg_select! {
+        unix => sync_parent_directory,
+        _ => |_path: &Utf8Path| Ok(()),
+    };
     publish_exclusive_bytes_with(path, contents, sync_parent, remove_file)
 }
 
@@ -435,18 +435,18 @@ pub(super) fn validate_record_size(size: usize, path: &Utf8Path) -> Result<()> {
 }
 
 pub(super) fn remove_file(path: &Utf8Path) -> Result<()> {
-    #[cfg(unix)]
-    let sync_parent = sync_parent_directory;
-    #[cfg(not(unix))]
-    let sync_parent = |_path: &Utf8Path| Ok(());
+    let sync_parent = std::cfg_select! {
+        unix => sync_parent_directory,
+        _ => |_path: &Utf8Path| Ok(()),
+    };
     remove_file_with(path, sync_parent).map_err(|error| error.into_core_error(path))
 }
 
 pub(super) fn remove_transaction_marker(path: &Utf8Path) -> Result<CommitOutcome> {
-    #[cfg(unix)]
-    let sync_parent = sync_parent_directory;
-    #[cfg(not(unix))]
-    let sync_parent = |_path: &Utf8Path| Ok(());
+    let sync_parent = std::cfg_select! {
+        unix => sync_parent_directory,
+        _ => |_path: &Utf8Path| Ok(()),
+    };
     remove_transaction_marker_with(path, sync_parent)
 }
 

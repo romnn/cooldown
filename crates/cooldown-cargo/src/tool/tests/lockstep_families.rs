@@ -109,13 +109,13 @@ fn lock(futures: &str, web_sys: &str, js_sys: &str) -> String {
         ("js-sys", js_sys),
         ("web-sys", web_sys),
     ] {
-        lock.push_str(&formatdoc! {r#"
+        let _ = writedoc! {lock, r#"
 
             [[package]]
             name = "{name}"
             version = "{version}"
             source = "registry+https://github.com/rust-lang/crates.io-index"
-        "#});
+        "#};
     }
     lock
 }

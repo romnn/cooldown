@@ -37,6 +37,7 @@
 
 mod support;
 
+use indoc::indoc;
 use support::{ChangeVersions, Fixture, changed_packages, deno_lock_pins, project_files};
 
 /// The absolute resolution cutoff. The npm registry's release history before this instant is
@@ -57,12 +58,13 @@ const FREEZE_LATER: &str = "2025-09-01T00:00:00Z";
 /// free to float it within the major (an exact pin would be `held`, which a plan-respecting apply
 /// would never touch). `debug` pulls exactly one transitive (`ms`), keeping the resolve fast and the
 /// collateral diff small but non-empty.
-const DENO_JSON: &str = r#"{
-  "imports": {
-    "debug": "npm:debug@^4.0.0"
-  }
-}
-"#;
+const DENO_JSON: &str = indoc! {r#"
+    {
+      "imports": {
+        "debug": "npm:debug@^4.0.0"
+      }
+    }
+"#};
 
 /// Seed a `deno.lock` by resolving the fixture under `cutoff`'s native publish-date floor, so the
 /// starting state itself reproduces from the npm registry history as of `cutoff` and every seeded
@@ -124,7 +126,10 @@ fn check_reports_a_code_import_the_lock_lacks_as_stale() {
     let fixture = fixture(SEED_EARLY);
     fixture.write(
         "main.ts",
-        "import isNumber from \"npm:is-number@7.0.0\";\nconsole.log(isNumber(1));\n",
+        indoc! {r#"
+            import isNumber from "npm:is-number@7.0.0";
+            console.log(isNumber(1));
+        "#},
     );
 
     let check = fixture.cooldown_json(&["check", "--freeze", FREEZE]);
@@ -217,7 +222,7 @@ fn upgrade_reports_every_moved_version_no_silent_change() {
     let reported = report.applied_names();
     assert_eq!(
         reported, moved_in_lock,
-        "report set must equal the lock-diff set (no silent change)\nreported={reported:?}\nlock-diff={moved_in_lock:?}"
+        "report set must equal the lock-diff set (no silent change): reported={reported:?}, lock-diff={moved_in_lock:?}"
     );
 }
 
@@ -243,11 +248,11 @@ fn outdated_agrees_with_upgrade() {
     // path never fabricates a spurious hold.
     assert!(
         held.is_subset(&blocked),
-        "every held candidate must be blocked by outdated\nheld={held:?}\nblocked={blocked:?}"
+        "every held candidate must be blocked by outdated: held={held:?}, blocked={blocked:?}"
     );
     assert!(
         adoptable.is_disjoint(&held),
-        "nothing outdated calls adoptable may be held by upgrade\nadoptable={adoptable:?}\nheld={held:?}"
+        "nothing outdated calls adoptable may be held by upgrade: adoptable={adoptable:?}, held={held:?}"
     );
 }
 
@@ -275,7 +280,7 @@ fn upgrade_dry_run_agrees_with_real_upgrade() {
 
     assert_eq!(
         real_held, dry_held,
-        "dry-run held set must equal the real upgrade held set\nreal={real_held:?}\ndry={dry_held:?}"
+        "dry-run held set must equal the real upgrade held set: real={real_held:?}, dry={dry_held:?}"
     );
     assert_eq!(
         lock_before, lock_after,
@@ -330,20 +335,22 @@ fn fix_matures_too_fresh_deps_and_is_idempotent() {
 /// A deno workspace whose dependency is declared in a MEMBER (`member/deno.json`), never the root.
 /// deno resolves the whole workspace into one shared `deno.lock`, so the upgrade must reach the
 /// member's import. The monorepo-conformance analog of the pnpm member-dep regression.
-const WORKSPACE_ROOT_DENO_JSON: &str = r#"{
-  "workspace": ["./member"]
-}
-"#;
+const WORKSPACE_ROOT_DENO_JSON: &str = indoc! {r#"
+    {
+      "workspace": ["./member"]
+    }
+"#};
 
-const WORKSPACE_MEMBER_DENO_JSON: &str = r#"{
-  "name": "@cooldown/member",
-  "version": "0.1.0",
-  "exports": "./mod.ts",
-  "imports": {
-    "debug": "npm:debug@^4.0.0"
-  }
-}
-"#;
+const WORKSPACE_MEMBER_DENO_JSON: &str = indoc! {r#"
+    {
+      "name": "@cooldown/member",
+      "version": "0.1.0",
+      "exports": "./mod.ts",
+      "imports": {
+        "debug": "npm:debug@^4.0.0"
+      }
+    }
+"#};
 
 fn workspace_member_fixture(seed_cutoff: &str) -> Fixture {
     let fixture = Fixture::new();
@@ -372,7 +379,7 @@ fn upgrade_moves_a_member_declared_dependency() {
     // MUST reach the member and move it forward within its major.
     assert!(
         upgrade.applied_names().contains("debug"),
-        "member-declared debug must be upgraded\napplied={:?}\nheld={:?}",
+        "member-declared debug must be upgraded: applied={:?}, held={:?}",
         upgrade.applied_names(),
         upgrade.held_conflict_names()
     );
@@ -407,10 +414,10 @@ fn outdated_does_not_falsely_block_a_member_declared_dependency() {
 
     assert!(
         adoptable.contains("debug"),
-        "member-declared debug must be adoptable\nadoptable={adoptable:?}\nblocked={blocked:?}"
+        "member-declared debug must be adoptable: adoptable={adoptable:?}, blocked={blocked:?}"
     );
     assert!(
         !blocked.contains("debug"),
-        "member-declared debug must NOT be falsely blocked\nblocked={blocked:?}"
+        "member-declared debug must NOT be falsely blocked: blocked={blocked:?}"
     );
 }

@@ -217,7 +217,25 @@ mod tests {
     use super::*;
     use indoc::indoc;
 
-    const LOCK: &str = "GEM\n  remote: https://rubygems.org/\n  specs:\n    nokogiri (1.13.0)\n      racc (~> 1.4)\n    racc (1.6.0)\n    rake (13.0.6)\n\nPLATFORMS\n  ruby\n\nDEPENDENCIES\n  nokogiri\n  rake (~> 13.0)\n\nBUNDLED WITH\n   2.3.0\n";
+    const LOCK: &str = indoc! {"
+        GEM
+          remote: https://rubygems.org/
+          specs:
+            nokogiri (1.13.0)
+              racc (~> 1.4)
+            racc (1.6.0)
+            rake (13.0.6)
+
+        PLATFORMS
+          ruby
+
+        DEPENDENCIES
+          nokogiri
+          rake (~> 13.0)
+
+        BUNDLED WITH
+           2.3.0
+    "};
 
     fn pin(name: &str, version: &str) -> ResolvedPin {
         ResolvedPin {
@@ -306,7 +324,20 @@ mod tests {
     fn graph_ceilings_records_only_exact_nested_pins() {
         // `rails` pins `actioncable (= 7.0.0)` exactly (a ceiling) and `rake (~> 13.0)` as a range;
         // `racc` pins `nokogiri (>= 1.13, < 2.0)` as a compound range — neither names a ceiling.
-        let lock = "GEM\n  remote: https://rubygems.org/\n  specs:\n    rails (7.0.0)\n      actioncable (= 7.0.0)\n      rake (~> 13.0)\n    actioncable (7.0.0)\n    racc (1.6.0)\n      nokogiri (>= 1.13, < 2.0)\n\nDEPENDENCIES\n  rails\n";
+        let lock = indoc! {"
+            GEM
+              remote: https://rubygems.org/
+              specs:
+                rails (7.0.0)
+                  actioncable (= 7.0.0)
+                  rake (~> 13.0)
+                actioncable (7.0.0)
+                racc (1.6.0)
+                  nokogiri (>= 1.13, < 2.0)
+
+            DEPENDENCIES
+              rails
+        "};
         let ceilings = graph_ceilings(lock);
         assert_eq!(
             ceilings.get("actioncable").map(String::as_str),

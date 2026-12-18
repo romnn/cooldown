@@ -246,7 +246,7 @@ fn rewrite_keys(
         let position = descriptors
             .first()
             .and_then(|descriptor| lock.index.get(descriptor).copied())
-            .ok_or_else(|| unreadable(&format!("the entry \"{}\" binds nothing", key.text)))?;
+            .ok_or_else(|| unreadable(&format!(r#"the entry "{}" binds nothing"#, key.text)))?;
         let mut kept: Vec<String> = spelled
             .iter()
             .zip(&descriptors)

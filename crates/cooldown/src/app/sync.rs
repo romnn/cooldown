@@ -240,6 +240,8 @@ impl Workspace {
                         )
                         .await,
                     );
+                    // The live block finishes before the tool's other projects count as synced.
+                    // ast-grep-ignore: no-explicit-drop
                     drop(live);
                     for project in scoped_projects {
                         opts.progress
@@ -781,7 +783,7 @@ mod tests {
         /// Whether every locked release is yanked.
         yanked: bool,
         /// The packages whose locked release was fetched, in fetch order.
-        fetched: Arc<std::sync::Mutex<Vec<String>>>,
+        fetched: Arc<parking_lot::Mutex<Vec<String>>>,
     }
 
     #[async_trait::async_trait]
@@ -853,10 +855,7 @@ mod tests {
             dep: &cooldown_core::Dependency,
             _fetch: &cooldown_core::FetchContext<'_>,
         ) -> cooldown_core::Result<cooldown_core::Release> {
-            self.fetched
-                .lock()
-                .expect("fetch log")
-                .push(dep.package.name.clone());
+            self.fetched.lock().push(dep.package.name.clone());
             if self.fail_fetch || self.failing.contains(&dep.package.name.as_str()) {
                 return Err(cooldown_core::CoreError::NotFound(dep.package.name.clone()));
             }
@@ -1140,7 +1139,7 @@ mod tests {
         );
         let notice = cooldown_core::Diagnostic::new(
             cooldown_core::DiagnosticKind::Config,
-            "`major = \"30d\"` is not represented",
+            r#"`major = "30d"` is not represented"#,
         );
         let expected = [
             warning.clone().with_tool("uv").with_project("."),
@@ -1938,7 +1937,7 @@ mod tests {
             .map_err(|path| eyre::eyre!("temporary path is not UTF-8: {}", path.display()))?;
         let path = root.join("native-exclusions");
         std::fs::write(&path, fixture.existing)?;
-        let fetched = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let fetched = Arc::new(parking_lot::Mutex::new(Vec::new()));
         let adapter = AdmissionAdapter {
             deps: fixture.deps.clone(),
             published_at: Some("2026-06-15T00:00:00Z".parse()?),
@@ -1962,7 +1961,7 @@ mod tests {
         warnings.sort_by(|left, right| {
             (&left.package, &left.message).cmp(&(&right.package, &right.message))
         });
-        let mut fetched = fetched.lock().expect("fetch log").clone();
+        let mut fetched = fetched.lock().clone();
         fetched.sort();
         Ok(ScopedSync {
             written: std::fs::read_to_string(path)?,

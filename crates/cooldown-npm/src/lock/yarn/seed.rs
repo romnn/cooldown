@@ -179,6 +179,8 @@ mod tests {
         let body = entry(lock, "chalk@^4.0.0").expect("the entry");
         assert_eq!(
             body,
+            // Every line keeps leading spaces the lock text needs, which indoc! would strip.
+            // ast-grep-ignore: rust-multiline-string-needs-indoc
             "  version \"4.0.0\"\n\n  resolved \"https://registry.yarnpkg.com/chalk/-/chalk-4.0.0.tgz\"\n"
         );
 

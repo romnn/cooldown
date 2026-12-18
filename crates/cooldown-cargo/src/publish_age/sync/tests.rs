@@ -66,7 +66,10 @@ fn an_equal_age_spelled_differently_is_unchanged() -> eyre::Result<()> {
     let (_directory, root) = repo()?;
     let config = root.join(".cargo/config.toml");
     std::fs::create_dir_all(root.join(".cargo"))?;
-    let original = "[registries.crates-io]\nmin-publish-age = \"7days\"\n";
+    let original = indoc! {r#"
+        [registries.crates-io]
+        min-publish-age = "7days"
+    "#};
     std::fs::write(&config, original)?;
 
     let report = write_repo_native(&root, &policy(days(7)), &CargoEnvironment::default(), false)?;
@@ -82,7 +85,13 @@ fn writes_into_the_legacy_config_cargo_actually_reads() -> eyre::Result<()> {
     let (_directory, root) = repo()?;
     let legacy = root.join(".cargo/config");
     std::fs::create_dir_all(root.join(".cargo"))?;
-    std::fs::write(&legacy, "[net]\nretry = 5\n")?;
+    std::fs::write(
+        &legacy,
+        indoc! {"
+        [net]
+        retry = 5
+    "},
+    )?;
 
     let report = write_repo_native(
         &root,
@@ -122,7 +131,10 @@ fn a_freeze_leaves_the_age_alone_with_a_warning() -> eyre::Result<()> {
     let (_directory, root) = repo()?;
     let config = root.join(".cargo/config.toml");
     std::fs::create_dir_all(root.join(".cargo"))?;
-    let original = "[registries.crates-io]\nmin-publish-age = \"30 days\"\n";
+    let original = indoc! {r#"
+        [registries.crates-io]
+        min-publish-age = "30 days"
+    "#};
     std::fs::write(&config, original)?;
     let freeze = WindowSpec::Freeze("2026-01-01T00:00:00Z".parse()?);
 
@@ -151,7 +163,10 @@ fn an_exempt_default_leaves_the_age_alone() -> eyre::Result<()> {
         let (_directory, root) = repo()?;
         let config = root.join(".cargo/config.toml");
         std::fs::create_dir_all(root.join(".cargo"))?;
-        let original = "[registries.crates-io]\nmin-publish-age = \"2 weeks\"\n";
+        let original = indoc! {r#"
+            [registries.crates-io]
+            min-publish-age = "2 weeks"
+        "#};
         std::fs::write(&config, original)?;
 
         let report = write_repo_native(
@@ -174,7 +189,10 @@ fn reports_policy_cargo_cannot_carry() -> eyre::Result<()> {
     std::fs::create_dir_all(root.join(".cargo"))?;
     std::fs::write(
         root.join(".cargo/config.toml"),
-        "[resolver]\nincompatible-publish-age = \"allow\"\n",
+        indoc! {r#"
+            [resolver]
+            incompatible-publish-age = "allow"
+        "#},
     )?;
     let mut with_package = policy(days(7));
     with_package

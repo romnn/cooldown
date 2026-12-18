@@ -85,6 +85,7 @@ pub(super) fn read_image(root: &Utf8Path, path: &Utf8Path) -> std::io::Result<Lo
 
 /// Why a trail's two ends cannot be compared.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(test, derive(strum::EnumIter))]
 pub(super) enum TrailBreak {
     /// A step, or the read that closed the trail, found the lock other than the run left it.
     Changed,

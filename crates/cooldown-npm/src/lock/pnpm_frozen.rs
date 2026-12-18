@@ -267,7 +267,7 @@ mod tests {
         MinimumAgeRefusal, frozen_refusal_is_stale, minimum_age_refusals, unused_patch_releases,
     };
     use cooldown_core::{LockedVersion, Version};
-    use indoc::indoc;
+    use indoc::{formatdoc, indoc};
 
     /// pnpm 11.8.0's refusal of a lock holding an entry younger than `minimumReleaseAge`, as it
     /// prints it with `--reporter=append-only --loglevel=error`.
@@ -320,10 +320,10 @@ mod tests {
         };
         let listed: Vec<String> = (0..20).map(entry).collect();
         let report = |counted: usize, tails: &str| {
-            format!(
-                "[ERR_PNPM_MINIMUM_RELEASE_AGE_VIOLATION] {counted} lockfile entries failed verification:\n{}\n{tails}",
-                listed.join("\n")
-            )
+            formatdoc! {"
+                [ERR_PNPM_MINIMUM_RELEASE_AGE_VIOLATION] {counted} lockfile entries failed verification:
+                {}
+                {tails}", listed.join("\n")}
         };
 
         let truncated = minimum_age_refusals(&report(22, "  \u{2026}and 2 more\n"));
@@ -339,6 +339,8 @@ mod tests {
         for inconclusive in [
             report(22, ""),
             report(23, "  \u{2026}and 2 more\n"),
+            // Every line keeps the leading spaces pnpm prints, which indoc! would strip.
+            // ast-grep-ignore: rust-multiline-string-needs-indoc
             report(24, "  \u{2026}and 2 more\n  \u{2026}and 2 more\n"),
         ] {
             assert_eq!(minimum_age_refusals(&inconclusive), None, "{inconclusive}");
@@ -374,7 +376,7 @@ mod tests {
                 [ERR_PNPM_META_FETCH_FAIL] GET https://registry.npmjs.org/left-pad failed
             "},
             // A stale lock
-            "[ERR_PNPM_OUTDATED_LOCKFILE] Cannot install with \"frozen-lockfile\"",
+            r#"[ERR_PNPM_OUTDATED_LOCKFILE] Cannot install with "frozen-lockfile""#,
             // The header without any entry
             "[ERR_PNPM_MINIMUM_RELEASE_AGE_VIOLATION] 0 lockfile entries failed verification:",
             "",
@@ -416,11 +418,11 @@ mod tests {
     /// which `failure_detail` puts ahead of stdout.
     #[test]
     fn a_stale_refusal_survives_surrounding_output() {
-        let output = indoc! {"
+        let output = indoc! {r#"
             (node:461123) [DEP0169] DeprecationWarning: `url.parse()` behavior is not standardized
             ✓ Lockfile passes supply-chain policies (verified 447ms ago)
-            [ERR_PNPM_LOCKFILE_CONFIG_MISMATCH] Cannot proceed with the frozen installation. The current \"overrides\" configuration doesn't match the value found in the lockfile
-        "};
+            [ERR_PNPM_LOCKFILE_CONFIG_MISMATCH] Cannot proceed with the frozen installation. The current "overrides" configuration doesn't match the value found in the lockfile
+        "#};
         assert!(frozen_refusal_is_stale(output));
     }
 
@@ -456,13 +458,13 @@ mod tests {
             // Unsupported flag
             "\u{2009}ERROR\u{2009} Unknown option: 'frozen-lockfile'",
             // Corrupted store
-            "[ERR_PNPM_TARBALL_INTEGRITY] Got unexpected checksum for \"https://registry.npmjs.org/is-number/-/is-number-7.0.0.tgz\"",
+            r#"[ERR_PNPM_TARBALL_INTEGRITY] Got unexpected checksum for "https://registry.npmjs.org/is-number/-/is-number-7.0.0.tgz""#,
             // A lock this pnpm cannot read
             "[ERR_PNPM_LOCKFILE_BREAKING_CHANGE] Lockfile pnpm-lock.yaml not compatible with current pnpm",
             // A lock entry rejected by pnpm 11's supply-chain policies
             "[ERR_PNPM_LOCKFILE_RESOLUTION_VERIFICATION] 2 lockfile entries failed verification:",
             // pnpm 11's changed configDependency, reported without its code
-            "Cannot resolve configDependencies with \"frozen-lockfile\" because the lockfile is not up to date",
+            r#"Cannot resolve configDependencies with "frozen-lockfile" because the lockfile is not up to date"#,
             // JSON output, which the pinned flags prevent, carries no header
             indoc! {r#"
                 {

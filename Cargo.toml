@@ -1,5 +1,5 @@
 [workspace]
-resolver = "2"
+resolver = "3"
 members = ["crates/*"]
 # Standalone example projects used only to generate README screenshots; not part of the build.
 exclude = ["examples"]
@@ -8,6 +8,7 @@ exclude = ["examples"]
 version = "0.1.5"
 edition = "2024"
 license = "MIT"
+readme = "README.md"
 repository = "https://github.com/romnn/cooldown"
 homepage = "https://romnn.github.io/cooldown/"
 authors = ["romnn <roman@airtype.de>"]
@@ -120,6 +121,8 @@ comfy-table = "8.0.0"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
 indoc = "2"
+parking_lot = "0.12"
+strum = { version = "0.28", features = ["derive"] }
 indicatif = "0.18"
 console = "0.16"
 zstd = { version = "0.14.3", default-features = false, features = ["zstdmt"] }

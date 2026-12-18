@@ -38,6 +38,7 @@
 
 mod support;
 
+use indoc::{formatdoc, indoc};
 use support::{Fixture, changed_packages, go_mod_pins};
 
 /// The absolute resolution cutoff for the upgrade tests. The module proxy's release history before
@@ -52,27 +53,35 @@ const FREEZE_FIX: &str = "2024-05-01T00:00:00Z";
 
 /// The `main.go` that imports the seeded modules so `go mod tidy` keeps them in the require graph
 /// (an unused require is pruned). It touches `k8s.io/api` and `k8s.io/apimachinery` types directly.
-const MAIN_GO: &str = r#"package main
+const MAIN_GO: &str = indoc! {r#"
+    package main
 
-import (
-	corev1 "k8s.io/api/core/v1"
-	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
-)
+    import (
+    	corev1 "k8s.io/api/core/v1"
+    	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+    )
 
-func main() {
-	_ = corev1.Pod{}
-	_ = metav1.ObjectMeta{}
-}
-"#;
+    func main() {
+    	_ = corev1.Pod{}
+    	_ = metav1.ObjectMeta{}
+    }
+"#};
 
 /// The upgrade fixture: the `k8s.io/api` + `k8s.io/apimachinery` lockstep seeded at an older line
 /// (v0.29.0). Under `FREEZE` the whole-graph re-resolve raises them and floor-raises several shared
 /// indirects (`k8s.io/klog`, `golang.org/x/net`, …) — the collateral the before/after `go.mod` diff
 /// must surface.
 fn go_mod(api: &str) -> String {
-    format!(
-        "module example.com/cooldown-go-fixture\n\ngo 1.23\n\nrequire (\n\tk8s.io/api {api}\n\tk8s.io/apimachinery {api}\n)\n"
-    )
+    formatdoc! {"
+        module example.com/cooldown-go-fixture
+
+        go 1.23
+
+        require (
+        \tk8s.io/api {api}
+        \tk8s.io/apimachinery {api}
+        )
+    "}
 }
 
 /// Seed a `go.mod`/`go.sum` by resolving the fixture with the real `go mod tidy`. `GOFLAGS` is
@@ -161,7 +170,7 @@ fn upgrade_reports_every_moved_version_no_silent_change() {
     let reported = report.applied_names();
     assert!(
         reported.is_subset(&moved_in_mod),
-        "every reported module moved\nreported={reported:?}\ngo.mod-diff={moved_in_mod:?}"
+        "every reported module moved: reported={reported:?}, go.mod-diff={moved_in_mod:?}"
     );
     // The one batch that changed go.mod spans the run, so its verified planned row stands.
     assert!(
@@ -176,12 +185,13 @@ fn upgrade_reports_every_moved_version_no_silent_change() {
 /// The `main.go` for the transitive-advance fixture: it imports only `k8s.io/api`, so the module
 /// graph is exactly that require's closure — the transitive under test enters the graph solely
 /// through the direct require's MVS floors, never through a declaration of its own.
-const TRANSITIVE_ADVANCE_MAIN: &str = r#"package main
+const TRANSITIVE_ADVANCE_MAIN: &str = indoc! {r#"
+    package main
 
-import corev1 "k8s.io/api/core/v1"
+    import corev1 "k8s.io/api/core/v1"
 
-func main() { _ = corev1.Pod{} }
-"#;
+    func main() { _ = corev1.Pod{} }
+"#};
 
 /// The transitive-advance fixture, Go's analogue of the cargo `rand_core` shape: the single direct
 /// require is seeded at the newest release matured under `FREEZE` (`k8s.io/api` v0.30.3,
@@ -194,7 +204,13 @@ fn transitive_advance_fixture() -> Fixture {
     let fixture = Fixture::new();
     fixture.write(
         "go.mod",
-        "module example.com/cooldown-go-transitive\n\ngo 1.23\n\nrequire k8s.io/api v0.30.3\n",
+        indoc! {"
+            module example.com/cooldown-go-transitive
+
+            go 1.23
+
+            require k8s.io/api v0.30.3
+        "},
     );
     fixture.write("main.go", TRANSITIVE_ADVANCE_MAIN);
     fixture
@@ -274,12 +290,12 @@ fn outdated_agrees_with_upgrade() {
     // transitive advance — never plans, so `blocked` is a superset, not a strict equal.)
     assert!(
         held.is_subset(&blocked),
-        "every held candidate must be blocked by outdated\nheld={held:?}\nblocked={blocked:?}"
+        "every held candidate must be blocked by outdated: held={held:?}, blocked={blocked:?}"
     );
     // Nothing `outdated` calls adoptable may be one `upgrade` holds.
     assert!(
         adoptable.is_disjoint(&held),
-        "nothing outdated calls adoptable may be held by upgrade\nadoptable={adoptable:?}\nheld={held:?}"
+        "nothing outdated calls adoptable may be held by upgrade: adoptable={adoptable:?}, held={held:?}"
     );
 }
 
@@ -307,7 +323,7 @@ fn upgrade_dry_run_agrees_with_real_upgrade() {
 
     assert_eq!(
         real_held, dry_held,
-        "dry-run held set must equal the real upgrade held set\nreal={real_held:?}\ndry={dry_held:?}"
+        "dry-run held set must equal the real upgrade held set: real={real_held:?}, dry={dry_held:?}"
     );
     assert_eq!(
         mod_before, mod_after,
@@ -370,14 +386,15 @@ fn fix_is_idempotent_and_does_not_error() {
 /// `structured-merge-diff/v4` while apimachinery v0.34 moved to `/v6`), so `go build ./...` fails on
 /// the joint resolve. A real git repo is initialized so `go build` does not fail on VCS stamping for
 /// an unrelated reason — isolating the failure to the genuine API break.
-const CLIENT_GO_MAIN: &str = r#"package main
+const CLIENT_GO_MAIN: &str = indoc! {r#"
+    package main
 
-import "k8s.io/client-go/kubernetes"
+    import "k8s.io/client-go/kubernetes"
 
-func main() {
-	var _ *kubernetes.Clientset
-}
-"#;
+    func main() {
+    	var _ *kubernetes.Clientset
+    }
+"#};
 
 #[test]
 fn build_gate_rejects_an_api_incompatible_joint_resolve() {
@@ -387,7 +404,16 @@ fn build_gate_rejects_an_api_incompatible_joint_resolve() {
     let fixture = Fixture::new();
     fixture.write(
         "go.mod",
-        "module example.com/cooldown-go-buildgate\n\ngo 1.23\n\nrequire (\n\tk8s.io/apimachinery v0.34.0\n\tk8s.io/client-go v0.29.0\n)\n",
+        indoc! {"
+            module example.com/cooldown-go-buildgate
+
+            go 1.23
+
+            require (
+            \tk8s.io/apimachinery v0.34.0
+            \tk8s.io/client-go v0.29.0
+            )
+        "},
     );
     fixture.write("main.go", CLIENT_GO_MAIN);
     fixture
@@ -421,25 +447,37 @@ fn build_gate_rejects_an_api_incompatible_joint_resolve() {
 /// lock — every module resolves on its own (`workspace_root` is false), so cooldown discovers each
 /// `go.mod` as a separate project. This is Go's monorepo-conformance analog: a single `cooldown` run
 /// at the repo root must upgrade EVERY module it discovers, not just the first.
-const MULTI_MODULE_A_GO_MOD: &str =
-    "module example.com/a\n\ngo 1.23\n\nrequire k8s.io/api v0.29.0\n";
+const MULTI_MODULE_A_GO_MOD: &str = indoc! {"
+        module example.com/a
 
-const MULTI_MODULE_A_MAIN: &str = r#"package main
+        go 1.23
 
-import corev1 "k8s.io/api/core/v1"
+        require k8s.io/api v0.29.0
+    "};
 
-func main() { _ = corev1.Pod{} }
-"#;
+const MULTI_MODULE_A_MAIN: &str = indoc! {r#"
+    package main
 
-const MULTI_MODULE_B_GO_MOD: &str =
-    "module example.com/b\n\ngo 1.23\n\nrequire k8s.io/apimachinery v0.29.0\n";
+    import corev1 "k8s.io/api/core/v1"
 
-const MULTI_MODULE_B_MAIN: &str = r#"package main
+    func main() { _ = corev1.Pod{} }
+"#};
 
-import metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+const MULTI_MODULE_B_GO_MOD: &str = indoc! {"
+        module example.com/b
 
-func main() { _ = metav1.ObjectMeta{} }
-"#;
+        go 1.23
+
+        require k8s.io/apimachinery v0.29.0
+    "};
+
+const MULTI_MODULE_B_MAIN: &str = indoc! {r#"
+    package main
+
+    import metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+
+    func main() { _ = metav1.ObjectMeta{} }
+"#};
 
 fn multi_module_fixture() -> Fixture {
     let fixture = Fixture::new();
@@ -482,11 +520,11 @@ fn upgrade_moves_every_module_in_a_multi_module_repo() {
     let applied = upgrade.applied_names();
     assert!(
         applied.contains("k8s.io/api"),
-        "mod-a's k8s.io/api must be upgraded\napplied={applied:?}"
+        "mod-a's k8s.io/api must be upgraded: applied={applied:?}"
     );
     assert!(
         applied.contains("k8s.io/apimachinery"),
-        "mod-b's k8s.io/apimachinery must be upgraded\napplied={applied:?}"
+        "mod-b's k8s.io/apimachinery must be upgraded: applied={applied:?}"
     );
 
     // Both modules' go.mod actually changed.
@@ -552,7 +590,11 @@ fn write_commit_pin_module(fixture: &Fixture, dir: &str) {
 }
 
 /// The workspace file of the workspace commit-pin fixture, on the Go its module declares.
-const COMMIT_PIN_GO_WORK: &str = "go 1.24.0\n\nuse ./app\n";
+const COMMIT_PIN_GO_WORK: &str = indoc! {"
+    go 1.24.0
+
+    use ./app
+"};
 
 /// The commit-pin module as the one module of a Go workspace, whose root `go.work` declares the
 /// module's own `go 1.24.0`.

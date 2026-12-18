@@ -552,10 +552,10 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let root = Utf8Path::from_path(tmp.path()).unwrap();
         std::fs::create_dir_all(root.join(".git")).unwrap();
-        std::fs::write(root.join(CONFIG_FILE), "min-age = \"14d\"").unwrap();
+        std::fs::write(root.join(CONFIG_FILE), r#"min-age = "14d""#).unwrap();
         let proj = root.join("services/api");
         std::fs::create_dir_all(&proj).unwrap();
-        std::fs::write(proj.join(CONFIG_FILE), "min-age = \"21d\"").unwrap();
+        std::fs::write(proj.join(CONFIG_FILE), r#"min-age = "21d""#).unwrap();
 
         let configs = ConfigSources::load(root, None, true).unwrap();
         let config = configs.project_config(&proj).unwrap();

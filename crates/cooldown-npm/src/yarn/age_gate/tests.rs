@@ -357,7 +357,11 @@ fn an_unwritable_window_masks_inherited_entries_only_for_a_gated_selector() -> e
     assert!(outcome(&report)?.0);
     assert_eq!(
         scratch.read_rc()?,
-        "npmPreapprovedPackages:\n  onConflict: reset\n  value: []\n"
+        indoc! {"
+            npmPreapprovedPackages:
+              onConflict: reset
+              value: []
+        "}
     );
     Ok(())
 }
@@ -369,12 +373,30 @@ fn an_unwritable_window_masks_inherited_entries_only_for_a_gated_selector() -> e
 fn a_file_sync_cannot_edit_faithfully_is_refused() -> eyre::Result<()> {
     let scratch = Scratch::new()?;
     for content in [
-        "onConflict: reset\nvalue:\n  enableTelemetry: false\n",
-        "onConflict: true\nenableTelemetry: false\n",
-        "npmMinimalAgeGate: 60\nnpmMinimalAgeGate: 120\n",
+        indoc! {"
+            onConflict: reset
+            value:
+              enableTelemetry: false
+        "},
+        indoc! {"
+            onConflict: true
+            enableTelemetry: false
+        "},
+        indoc! {"
+            npmMinimalAgeGate: 60
+            npmMinimalAgeGate: 120
+        "},
         "- a list\n",
-        "npmPreapprovedPackages: &shared\n  - \"a\"\nunsafeHttpWhitelist: *shared\n",
-        "npmPreapprovedPackages: [\n  \"a\"\n]\n",
+        indoc! {r#"
+            npmPreapprovedPackages: &shared
+              - "a"
+            unsafeHttpWhitelist: *shared
+        "#},
+        indoc! {r#"
+            npmPreapprovedPackages: [
+              "a"
+            ]
+        "#},
         "npmMinimalAgeGate: [\n",
     ] {
         scratch.write_rc(content)?;
@@ -457,18 +479,25 @@ fn scope_gates_are_set_in_the_project_file_and_reported_elsewhere() -> eyre::Res
 #[test]
 fn an_empty_scope_entry_is_never_filled() -> eyre::Result<()> {
     let scratch = Scratch::new()?;
-    scratch.write_rc("npmScopes:\n  corp:\n")?;
+    scratch.write_rc(indoc! {"
+        npmScopes:
+          corp:
+    "})?;
     std::fs::write(
         scratch.home.join(".yarnrc.yml"),
-        "npmScopes:\n  corp:\n    npmRegistryServer: \"https://npm.corp.example\"\n",
+        indoc! {r#"
+            npmScopes:
+              corp:
+                npmRegistryServer: "https://npm.corp.example"
+        "#},
     )?;
     let report = sync(&scratch, &policy(days(7), &[], Some(&[])), CURRENT, false)?;
     let (_, warnings) = outcome(&report)?;
-    assert!(
-        scratch
-            .read_rc()?
-            .starts_with("npmScopes:\n  corp:\nnpmMinimalAgeGate: 10080\n")
-    );
+    assert!(scratch.read_rc()?.starts_with(indoc! {"
+                npmScopes:
+                  corp:
+                npmMinimalAgeGate: 10080
+            "}));
     assert!(
         messages(warnings, DiagnosticKind::Config)
             .iter()
@@ -486,7 +515,11 @@ fn an_empty_scope_entry_is_never_filled() -> eyre::Result<()> {
 #[test]
 fn scope_gates_follow_what_the_yarn_reading_the_file_knows() -> eyre::Result<()> {
     let scratch = Scratch::new()?;
-    let scopes = "npmScopes:\n  corp:\n    npmAlwaysAuth: true\n";
+    let scopes = indoc! {"
+        npmScopes:
+          corp:
+            npmAlwaysAuth: true
+    "};
     scratch.write_rc(scopes)?;
 
     // A Yarn older than 4.17 would refuse the entry's gate, so the looser default is reported.
@@ -574,9 +607,14 @@ mod routing {
     use color_eyre::eyre;
     use cooldown_core::{CoreError, Project, SyncReport, ToolWrite as _};
     use cooldown_registry::{HttpOptions, SharedHttp};
+    use indoc::indoc;
 
     /// A minimal Berry lock, enough for its format to be read.
-    const BERRY_LOCK: &str = "__metadata:\n  version: 8\n  cacheKey: 10c0\n";
+    const BERRY_LOCK: &str = indoc! {"
+        __metadata:
+          version: 8
+          cacheKey: 10c0
+    "};
 
     /// Writes an executable fake `yarn` at `root` answering `--version` with `version`, and
     /// returns its path.
@@ -683,7 +721,11 @@ mod routing {
         // A declared Yarn without the scope gates keeps a newer executable from writing one.
         std::fs::write(
             scratch.root.join(".yarnrc.yml"),
-            "npmScopes:\n  corp:\n    npmAlwaysAuth: true\n",
+            indoc! {"
+                npmScopes:
+                  corp:
+                    npmAlwaysAuth: true
+            "},
         )?;
         let berry = project(&scratch, Some("yarn@4.16.0"), BERRY_LOCK)?;
         let yarn = fake_yarn(&scratch.home, "4.18.1")?;

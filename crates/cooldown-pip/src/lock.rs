@@ -472,7 +472,15 @@ mod tests {
 
     #[test]
     fn requirements_take_exact_pins_only() {
-        let reqs = "# comment\nrequests==2.28.0\nignored===1.0.0\nflask == 2.2.0  # web\nclick>=8.0\n-e .\nrich[jupyter] == 12.0.0 ; python_version >= '3.7'\n";
+        let reqs = indoc! {"
+            # comment
+            requests==2.28.0
+            ignored===1.0.0
+            flask == 2.2.0  # web
+            click>=8.0
+            -e .
+            rich[jupyter] == 12.0.0 ; python_version >= '3.7'
+        "};
         let mut got = parse_requirements(reqs);
         got.sort_by(|a, b| a.name.cmp(&b.name));
         assert_eq!(
@@ -522,8 +530,8 @@ mod tests {
         "};
         assert!(rewrite_requirement_pin(inline, "requests", "2.31.0").is_none());
 
-        let continuation = indoc! {"
-            requests==2.28.0 \\
+        let continuation = indoc! {r"
+            requests==2.28.0 \
                 --hash=sha256:old
         "};
         assert!(rewrite_requirement_pin(continuation, "requests", "2.31.0").is_none());
@@ -537,7 +545,15 @@ mod tests {
 
     #[test]
     fn poetry_lock_and_direct() {
-        let lock = "[[package]]\nname = \"requests\"\nversion = \"2.28.0\"\n\n[[package]]\nname = \"urllib3\"\nversion = \"1.26.0\"\n";
+        let lock = indoc! {r#"
+            [[package]]
+            name = "requests"
+            version = "2.28.0"
+
+            [[package]]
+            name = "urllib3"
+            version = "1.26.0"
+        "#};
         let mut got = parse_poetry_lock(lock).expect("lock");
         got.sort_by(|a, b| a.name.cmp(&b.name));
         assert_eq!(
@@ -545,7 +561,11 @@ mod tests {
             vec![pin("requests", "2.28.0"), pin("urllib3", "1.26.0")]
         );
 
-        let manifest = "[tool.poetry.dependencies]\npython = \"^3.10\"\nRequests = \"^2.28\"\n";
+        let manifest = indoc! {r#"
+            [tool.poetry.dependencies]
+            python = "^3.10"
+            Requests = "^2.28"
+        "#};
         let direct = parse_poetry_direct(manifest);
         assert!(is_direct(&direct, "requests")); // normalised match
         assert!(!is_direct(&direct, "urllib3"));

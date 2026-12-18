@@ -673,7 +673,7 @@ mod tests {
     {
         use std::os::unix::fs::symlink;
 
-        let (directory, project, _lock_path) = setup();
+        let (_directory, project, _lock_path) = setup();
         let relative_spelling = project.root.join(".");
         let symlink_spelling = project.root.join("linked-project");
         symlink(&project.root, &symlink_spelling)?;
@@ -683,7 +683,6 @@ mod tests {
 
         std::assert_matches!(relative.disposition, RecoveryDisposition::Unchanged);
         std::assert_matches!(linked.disposition, RecoveryDisposition::Unchanged);
-        drop(directory);
         Ok(())
     }
 

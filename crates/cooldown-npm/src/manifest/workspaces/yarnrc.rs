@@ -281,6 +281,7 @@ mod tests {
     use super::{YarnConfiguration, YarnEnvironment, home_directory};
     use camino::Utf8PathBuf;
     use color_eyre::eyre;
+    use indoc::indoc;
     use std::ffi::OsString;
     use std::path::PathBuf;
 
@@ -325,8 +326,15 @@ mod tests {
 
         // An official plugin's spec exempts nothing, since Yarn 2 and 3 load its file.
         for plugins in [
-            "plugins:\n  - path: .yarn/plugins/x.cjs\n    spec: \"@yarnpkg/plugin-workspace-tools\"\n",
-            "plugins:\n  - .yarn/plugins/x.cjs\n",
+            indoc! {r#"
+                plugins:
+                  - path: .yarn/plugins/x.cjs
+                    spec: "@yarnpkg/plugin-workspace-tools"
+            "#},
+            indoc! {"
+                plugins:
+                  - .yarn/plugins/x.cjs
+            "},
             "plugins: .yarn/plugins/x.cjs\n",
         ] {
             std::fs::write(root.join(".yarnrc.yml"), plugins)?;
@@ -343,7 +351,13 @@ mod tests {
         // Above the project, and in the home directory
         for directory in [top.join("work"), home.clone()] {
             let rc_file = directory.join(".yarnrc.yml");
-            std::fs::write(&rc_file, "plugins:\n  - .yarn/plugins/x.cjs\n")?;
+            std::fs::write(
+                &rc_file,
+                indoc! {"
+                plugins:
+                  - .yarn/plugins/x.cjs
+            "},
+            )?;
             let reason = YarnConfiguration::read(&root, &isolated)
                 .err()
                 .ok_or_else(|| eyre::eyre!("{rc_file} configures a plugin"))?;
@@ -379,7 +393,13 @@ mod tests {
         };
         for home_filename in [".yarnrc.yml", ".custom.yml"] {
             let rc_file = home.join(home_filename);
-            std::fs::write(&rc_file, "plugins:\n  - .yarn/plugins/x.cjs\n")?;
+            std::fs::write(
+                &rc_file,
+                indoc! {"
+                plugins:
+                  - .yarn/plugins/x.cjs
+            "},
+            )?;
             let reason = YarnConfiguration::read(&root, &renamed)
                 .err()
                 .ok_or_else(|| eyre::eyre!("{rc_file} configures a plugin"))?;
@@ -390,7 +410,10 @@ mod tests {
         // The project's own `.yarnrc.yml` is the one the rename replaces.
         std::fs::write(
             root.join(".yarnrc.yml"),
-            "plugins:\n  - .yarn/plugins/x.cjs\n",
+            indoc! {"
+                plugins:
+                  - .yarn/plugins/x.cjs
+            "},
         )?;
         assert!(YarnConfiguration::read(&root, &renamed).is_ok());
         Ok(())

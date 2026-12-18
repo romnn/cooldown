@@ -143,6 +143,7 @@ fn entry_word(n: usize) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use indoc::indoc;
 
     #[test]
     fn baseline_text_uses_dry_run_verbs() {
@@ -158,7 +159,10 @@ mod tests {
                 true,
                 true
             ),
-            "would write cooldown.baseline.toml: 2 acknowledged entries\nwould prune 1 stale entry\n"
+            indoc! {"
+                would write cooldown.baseline.toml: 2 acknowledged entries
+                would prune 1 stale entry
+            "}
         );
     }
 

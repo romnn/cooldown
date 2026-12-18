@@ -3,13 +3,14 @@
 //! no member, and the warning, the landing check, and the candidate decision all read the same
 //! bindings.
 
-use super::*;
+use super::super::*;
 use crate::lock::YarnBerry;
 use crate::lock::yarn_berry_fixtures::{
     BerryProject, EVERY_SOURCE, MEMBERS, ProjectFile, RESOLUTIONS, REWRITES,
 };
 use crate::manifest::workspaces::YarnEnvironment;
 use color_eyre::eyre;
+use indoc::{formatdoc, indoc};
 
 fn tool() -> eyre::Result<(tempfile::TempDir, NpmTool<YarnBerry>)> {
     let cache = tempfile::tempdir()?;
@@ -56,7 +57,11 @@ fn berry_project(fixture: &BerryProject, extra: &[(&str, &str)]) -> eyre::Result
 /// An rc file configuring a plugin, which makes the bindings unreadable.
 const PLUGIN_RC: (&str, &str) = (
     ".yarnrc.yml",
-    "plugins:\n  - path: .yarn/plugins/noop.cjs\n    spec: noop\n",
+    indoc! {"
+        plugins:
+          - path: .yarn/plugins/noop.cjs
+            spec: noop
+    "},
 );
 
 /// One direct row as these tests compare it: `name@version [members]`, with ` pinned` when every
@@ -227,8 +232,16 @@ async fn a_release_its_own_name_binds_under_any_locator_stays_direct() -> eyre::
     assert!(!YarnBerry::alias_only_versions(ARCHIVE_TWINS.lock).contains("is-number", "7.0.0"));
     // Without the root's own locator, only the alias binds the release.
     let alias_only = ARCHIVE_TWINS.lock.replace(
-        "\"is-number@npm:7.0.0\":\n  version: 7.0.0\n  resolution: \"is-number@npm:7.0.0\"\n",
-        "\"other@npm:1.0.0\":\n  version: 1.0.0\n  resolution: \"other@npm:1.0.0\"\n",
+        indoc! {r#"
+            "is-number@npm:7.0.0":
+              version: 7.0.0
+              resolution: "is-number@npm:7.0.0"
+        "#},
+        indoc! {r#"
+            "other@npm:1.0.0":
+              version: 1.0.0
+              resolution: "other@npm:1.0.0"
+        "#},
     );
     assert_ne!(alias_only, ARCHIVE_TWINS.lock);
     assert!(YarnBerry::alias_only_versions(&alias_only).contains("is-number", "7.0.0"));
@@ -243,16 +256,13 @@ async fn a_release_its_own_name_binds_under_any_locator_stays_direct() -> eyre::
 /// `ARCHIVE_TWINS` with its two `is-number` locators in the other order, the plain one first.
 fn archive_twins_reversed() -> String {
     let lock = ARCHIVE_TWINS.lock;
-    let alias = lock.find("\"flag@npm:").expect("the alias entry");
+    let alias = lock.find(r#""flag@npm:"#).expect("the alias entry");
     let plain = lock
-        .find("\"is-number@npm:7.0.0\":")
+        .find(r#""is-number@npm:7.0.0":"#)
         .expect("the plain entry");
-    let reversed = format!(
-        "{}{}\n{}",
-        &lock[..alias],
-        lock[plain..].trim_end(),
-        lock[alias..plain].trim_end()
-    );
+    let reversed = formatdoc! {"
+        {}{}
+        {}", &lock[..alias], lock[plain..].trim_end(), lock[alias..plain].trim_end()};
     assert_ne!(reversed, lock);
     reversed + "\n"
 }
@@ -550,7 +560,11 @@ async fn berry_baseline_records_its_configuration() -> eyre::Result<()> {
 
     std::fs::write(
         project.root.join(".yarnrc.yml"),
-        "defaultProtocol: \"file:\"\nplugins:\n  - .yarn/plugins/noop.cjs\n",
+        indoc! {r#"
+            defaultProtocol: "file:"
+            plugins:
+              - .yarn/plugins/noop.cjs
+        "#},
     )?;
     let captured = WorkspaceManifests::from_baseline(&baseline, WorkspaceDialect::Berry);
     assert!(

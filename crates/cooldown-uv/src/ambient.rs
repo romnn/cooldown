@@ -157,6 +157,7 @@ fn pyproject_declares_index(path: &Utf8Path) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use indoc::indoc;
 
     fn toml_value(content: &str) -> toml::Value {
         toml::from_str(content).expect("toml")
@@ -164,9 +165,10 @@ mod tests {
 
     #[test]
     fn index_keys_are_recognized_in_every_spelling() {
-        assert!(declares_index_keys(&toml_value(
-            "[[index]]\nurl = \"https://pypi.corp.example/simple\"\n"
-        )));
+        assert!(declares_index_keys(&toml_value(indoc! {r#"
+                [[index]]
+                url = "https://pypi.corp.example/simple"
+            "#})));
         assert!(declares_index_keys(&toml_value(
             "index-url = \"https://pypi.corp.example/simple\"\n"
         )));
@@ -211,14 +213,23 @@ mod tests {
 
         std::fs::write(
             &manifest,
-            "[tool.uv]\nindex-url = \"https://pypi.corp.example/simple\"\n",
+            indoc! {r#"
+                [tool.uv]
+                index-url = "https://pypi.corp.example/simple"
+            "#},
         )
         .expect("write");
         assert!(pyproject_declares_index(&manifest));
 
         std::fs::write(
             &manifest,
-            "[tool.uv]\nexclude-newer = \"7 days\"\n\n[tool.ruff]\nline-length = 100\n",
+            indoc! {r#"
+                [tool.uv]
+                exclude-newer = "7 days"
+
+                [tool.ruff]
+                line-length = 100
+            "#},
         )
         .expect("write");
         assert!(!pyproject_declares_index(&manifest));

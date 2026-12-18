@@ -83,7 +83,7 @@ fn files_of<'a>(
         let Some((_, contents)) = edited.iter_mut().find(|(file, _)| file == path) else {
             eyre::bail!("no file {path}");
         };
-        eyre::ensure!(contents.contains(from), "{path} holds no {from:?}");
+        assert!(contents.contains(from), "{path} holds no {from:?}");
         *contents = contents.replacen(from, to, 1);
     }
     Ok(edited)
@@ -422,8 +422,8 @@ fn stale_and_unreadable_declarations_are_unproven() -> eyre::Result<()> {
         &MEMBERS,
         &[(
             "packages/b/package.json",
-            "\"chalk\": \"^5.3.0\"",
-            "\"chalk\": \"^5.4.0\"",
+            r#""chalk": "^5.3.0""#,
+            r#""chalk": "^5.4.0""#,
         )],
     )?;
     let bindings = widened.bindings()?;
@@ -441,7 +441,13 @@ fn stale_and_unreadable_declarations_are_unproven() -> eyre::Result<()> {
     // `packages/b` dropped `ms`, which the lock still binds for it.
     let dropped = fixture_project(
         &MEMBERS,
-        &[("packages/b/package.json", ",\n    \"ms\": \"2.0.0\"", "")],
+        &[(
+            "packages/b/package.json",
+            indoc! {r#"
+            ,
+                "ms": "2.0.0""#},
+            "",
+        )],
     )?;
     assert!(unattributed(&dropped.bindings()?).contains(&"ms: packages/b (Stale)".to_string()));
 
@@ -450,8 +456,16 @@ fn stale_and_unreadable_declarations_are_unproven() -> eyre::Result<()> {
         &MEMBERS,
         &[(
             "packages/b/package.json",
-            "\"ms\": \"2.0.0\"\n  },\n  \"devDependencies\": {\n    \"debug\": \"4.3.4\"\n  }",
-            "\"ms\": \"2.0.0\",\n    \"debug\": \"4.3.4\"\n  }",
+            indoc! {r#"
+                "ms": "2.0.0"
+                  },
+                  "devDependencies": {
+                    "debug": "4.3.4"
+                  }"#},
+            indoc! {r#"
+                "ms": "2.0.0",
+                    "debug": "4.3.4"
+                  }"#},
         )],
     )?;
     assert_eq!(
@@ -462,7 +476,7 @@ fn stale_and_unreadable_declarations_are_unproven() -> eyre::Result<()> {
     // A specifier that is no string, and a `patch:` reference
     let malformed = fixture_project(
         &MEMBERS,
-        &[("packages/b/package.json", "\"ms\": \"2.0.0\"", "\"ms\": 2")],
+        &[("packages/b/package.json", r#""ms": "2.0.0""#, r#""ms": 2"#)],
     )?;
     assert!(
         unattributed(&malformed.bindings()?).contains(&"ms: packages/b (Malformed)".to_string())
@@ -471,8 +485,8 @@ fn stale_and_unreadable_declarations_are_unproven() -> eyre::Result<()> {
         &MEMBERS,
         &[(
             "packages/b/package.json",
-            "\"ms\": \"2.0.0\"",
-            "\"ms\": \"patch:ms@npm%3A2.0.0#./ms.patch\"",
+            r#""ms": "2.0.0""#,
+            r#""ms": "patch:ms@npm%3A2.0.0#./ms.patch""#,
         )],
     )?;
     assert!(unattributed(&patched.bindings()?).contains(&"ms: packages/b (Patch)".to_string()));
@@ -480,11 +494,14 @@ fn stale_and_unreadable_declarations_are_unproven() -> eyre::Result<()> {
     // A lock recording the root's range under another protocol, as a non-default
     // `defaultProtocol` writes it
     let lock = MEMBERS.lock.replacen(
+        // Every line keeps leading spaces the lock text needs, which indoc! would strip.
+        // ast-grep-ignore: rust-multiline-string-needs-indoc
         "    chalk: \"npm:^4.1.0\"\n    semver",
+        // ast-grep-ignore: rust-multiline-string-needs-indoc
         "    chalk: \"custom:^4.1.0\"\n    semver",
         1,
     );
-    eyre::ensure!(lock != MEMBERS.lock, "the root records chalk");
+    assert_ne!(lock, MEMBERS.lock, "the root records chalk");
     let files = files_of(MEMBERS.files, &[])?;
     let files: Vec<(&str, &str)> = files
         .iter()
@@ -498,8 +515,10 @@ fn stale_and_unreadable_declarations_are_unproven() -> eyre::Result<()> {
         &MEMBERS,
         &[(
             "package.json",
-            "\"private\": true,",
-            "\"private\": true,\n  \"resolutions\": { \"**/debug\": \"4.3.4\" },",
+            r#""private": true,"#,
+            indoc! {r#"
+                "private": true,
+                  "resolutions": { "**/debug": "4.3.4" },"#},
         )],
     )?;
     let bindings = opaque.bindings()?;
@@ -534,8 +553,8 @@ fn a_member_the_lock_or_the_snapshot_lacks_is_unproven() -> eyre::Result<()> {
 
     "#};
     let without = MEMBERS.lock.replacen(entry, "", 1);
-    eyre::ensure!(
-        without != MEMBERS.lock,
+    assert_ne!(
+        without, MEMBERS.lock,
         "the lock records the nested workspace"
     );
     let unlocked = bindings(&BerryLock::read(&without)?, &workspace)

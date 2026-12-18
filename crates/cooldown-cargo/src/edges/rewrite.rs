@@ -86,9 +86,12 @@ pub(crate) fn rewrite_lock_text(lock_text: &str, rewrites: &[EdgeRewrite]) -> Op
             (
                 (
                     rewrite.dependent.clone(),
-                    format!("\"{} {}\",", rewrite.dependency, rewrite.from),
+                    format!(r#""{} {}","#, rewrite.dependency, rewrite.from),
                 ),
-                (format!("\"{} {}\",", rewrite.dependency, rewrite.to), false),
+                (
+                    format!(r#""{} {}","#, rewrite.dependency, rewrite.to),
+                    false,
+                ),
             )
         })
         .collect();
@@ -398,11 +401,11 @@ mod tests {
         .expect("the entry line exists");
         // Only diesel's entry moved; app's own `"uuid 0.8.2"` entry is untouched.
         assert_eq!(
-            rewritten.matches("\"uuid 0.8.2\",").count(),
+            rewritten.matches(r#""uuid 0.8.2","#).count(),
             1,
             "app's entry must survive"
         );
-        assert_eq!(rewritten.matches("\"uuid 1.24.0\",").count(), 2);
+        assert_eq!(rewritten.matches(r#""uuid 1.24.0","#).count(), 2);
         assert!(
             rewritten.ends_with('\n'),
             "the trailing newline is preserved"
@@ -413,7 +416,7 @@ mod tests {
             .zip(rewritten.lines())
             .filter(|(before, after)| before != after)
             .collect();
-        assert_eq!(differing, vec![(" \"uuid 0.8.2\",", " \"uuid 1.24.0\",")]);
+        assert_eq!(differing, vec![(r#" "uuid 0.8.2","#, r#" "uuid 1.24.0","#)]);
         assert_eq!(CHURNED_LOCK.lines().count(), rewritten.lines().count());
     }
 
@@ -454,8 +457,16 @@ mod tests {
         assert!(!rewritten.replace("\r\n", "").contains('\n'));
 
         let trailing = CHURNED_LOCK.replacen(
-            "checksum = \"aa\"\ndependencies = [\n \"itoa\",\n \"uuid 0.8.2\",",
-            "checksum = \"aa\"\ndependencies = [\n \"itoa\",\n \"uuid 0.8.2\",   ",
+            indoc! {r#"
+                checksum = "aa"
+                dependencies = [
+                 "itoa",
+                 "uuid 0.8.2","#},
+            indoc! {r#"
+                checksum = "aa"
+                dependencies = [
+                 "itoa",
+                 "uuid 0.8.2",   "#},
             1,
         );
         let rewritten = rewrite_lock_text(

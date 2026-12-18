@@ -17,8 +17,8 @@
 use crate::cargocmd::ResolvedGraph;
 use crate::lockfile::{CargoLock, PackageKey};
 use cooldown_core::GraphHoldKind;
+use parking_lot::Mutex;
 use std::collections::{BTreeSet, HashMap};
-use std::sync::{Mutex, PoisonError};
 
 /// What an attempt does with one node of a lockstep family.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -90,7 +90,7 @@ impl LockstepEdges {
     /// A workspace member's own exact pin is not an edge here: the graph attributes holds to
     /// non-member requirers only, and a declared crate never moves outside the plan anyway.
     pub(crate) fn record(&self, graph: &ResolvedGraph) {
-        let mut edges = self.edges.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut edges = self.edges.lock();
         for ((name, version), holds) in &graph.hold_edges {
             let pinned = PackageKey::new(name.clone(), version.clone());
             for hold in holds
@@ -116,10 +116,7 @@ impl LockstepEdges {
 
     /// How many distinct edges the run has recorded, which only grows.
     pub(crate) fn len(&self) -> usize {
-        self.edges
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .len
+        self.edges.lock().len
     }
 
     /// The nodes to release beside an attempt Cargo refused over `refused`, the locked nodes its
@@ -145,7 +142,7 @@ impl LockstepEdges {
         refused: &[PackageKey],
         role: impl Fn(&PackageKey) -> Role,
     ) -> Vec<PackageKey> {
-        let edges = self.edges.lock().unwrap_or_else(PoisonError::into_inner);
+        let edges = self.edges.lock();
         let held = |node: &PackageKey| role(node) == Role::Held;
         let mut climbed = BTreeSet::new();
         for node in refused.iter().filter(|node| !held(node)) {

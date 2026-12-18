@@ -185,6 +185,7 @@ mod tests {
     use crate::manifest::workspaces::YarnEnvironment;
     use camino::Utf8PathBuf;
     use color_eyre::eyre;
+    use indoc::indoc;
     use serde_json::{Value, json};
 
     /// A gate reads as Yarn's duration parser reads it: a bare number counts minutes, and a
@@ -225,11 +226,22 @@ mod tests {
         std::fs::create_dir_all(&home)?;
         std::fs::write(
             home.join(".yarnrc.yml"),
-            "npmScopes:\n  corp:\n    npmMinimalAgeGate: 3d\n  home-only:\n    npmAlwaysAuth: true\n",
+            indoc! {"
+                npmScopes:
+                  corp:
+                    npmMinimalAgeGate: 3d
+                  home-only:
+                    npmAlwaysAuth: true
+            "},
         )?;
         std::fs::write(
             top.join(".yarnrc.yml"),
-            "npmScopes:\n  wrapped:\n    onConflict: reset\n    value: {}\n",
+            indoc! {"
+                npmScopes:
+                  wrapped:
+                    onConflict: reset
+                    value: {}
+            "},
         )?;
         let project_rc = root.join(".yarnrc.yml");
         let project = json!({

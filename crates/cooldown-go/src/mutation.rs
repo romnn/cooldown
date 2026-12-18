@@ -211,7 +211,7 @@ fn utf8_path(path: std::path::PathBuf) -> Result<Utf8PathBuf> {
 }
 
 fn contains_import_target(source: &str, old: &str) -> bool {
-    source.contains(&format!("\"{old}\"")) || source.contains(&format!("\"{old}/"))
+    source.contains(&format!(r#""{old}""#)) || source.contains(&format!(r#""{old}/"#))
 }
 
 /// Rewrites each import-path string at or below the `old` module path onto `new`, token by token,
@@ -421,6 +421,7 @@ fn rewrite_token(token: &str, old: &str, new: &str) -> Option<String> {
 mod tests {
     use super::*;
     use cooldown_core::{PackageId, ToolId, UpdateKind, Version};
+    use indoc::{formatdoc, indoc};
 
     fn change(name: &str, from: &str, to: &str) -> Change {
         Change {
@@ -448,11 +449,22 @@ mod tests {
         std::fs::create_dir_all(&project)?;
         std::fs::write(
             project.join("go.mod"),
-            "module example.com/app\n\ngo 1.24.0\n",
+            indoc! {"
+                module example.com/app
+
+                go 1.24.0
+            "},
         )?;
         let work = workspace.join("go.work");
         let work_sum = workspace.join("go.work.sum");
-        std::fs::write(&work, "go 1.24.0\n\nuse ./app\n")?;
+        std::fs::write(
+            &work,
+            indoc! {"
+            go 1.24.0
+
+            use ./app
+        "},
+        )?;
         std::fs::write(&work_sum, "")?;
 
         let journal = mutation_journal(&project, &Plan::default(), Some(&work))?;
@@ -470,17 +482,39 @@ mod tests {
         // A trial raises the module and its workspace, and records checksums, then is rejected.
         std::fs::write(
             project.join("go.mod"),
-            "module example.com/app\n\ngo 1.26.0\n",
+            indoc! {"
+                module example.com/app
+
+                go 1.26.0
+            "},
         )?;
-        std::fs::write(&work, "go 1.26.0\n\nuse ./app\n")?;
+        std::fs::write(
+            &work,
+            indoc! {"
+            go 1.26.0
+
+            use ./app
+        "},
+        )?;
         std::fs::write(&work_sum, "example.com/dep v1.0.0/go.mod h1:checksum\n")?;
         let expected = journal.capture_state()?;
         journal.restore_if_unchanged(&expected)?;
 
-        assert_eq!(std::fs::read_to_string(&work)?, "go 1.24.0\n\nuse ./app\n");
+        assert_eq!(
+            std::fs::read_to_string(&work)?,
+            indoc! {"
+            go 1.24.0
+
+            use ./app
+        "}
+        );
         assert_eq!(
             std::fs::read_to_string(project.join("go.mod"))?,
-            "module example.com/app\n\ngo 1.24.0\n"
+            indoc! {"
+                module example.com/app
+
+                go 1.24.0
+            "}
         );
         assert_eq!(
             std::fs::read_to_string(&work_sum)?,
@@ -539,7 +573,10 @@ mod tests {
     fn import_scan_prunes_nested_module_directories() {
         let dir = tempfile::tempdir().expect("tempdir");
         let root = Utf8Path::from_path(dir.path()).expect("utf8 root");
-        let src = "package x\nimport \"example.com/foo/v2\"\n";
+        let src = indoc! {r#"
+            package x
+            import "example.com/foo/v2"
+        "#};
         // The scan root carries the parent module's own `go.mod`; only *sub*directories with a
         // `go.mod` are module boundaries to prune.
         std::fs::write(root.join("go.mod"), "module example.com/parent\n").expect("write go.mod");
@@ -578,7 +615,10 @@ mod tests {
     fn import_scan_skips_dot_underscore_vendor_and_testdata_dirs() {
         let dir = tempfile::tempdir().expect("tempdir");
         let root = Utf8Path::from_path(dir.path()).expect("utf8 root");
-        let src = "package x\nimport \"example.com/foo/v2\"\n";
+        let src = indoc! {r#"
+            package x
+            import "example.com/foo/v2"
+        "#};
         std::fs::write(root.join("main.go"), src).expect("write main.go");
         // Each of these directories would match the import too, but `go` (and so cooldown) ignores
         // them — `_data` stands in for an unreadable Docker volume that must not break the scan.
@@ -609,7 +649,10 @@ mod tests {
         // paths — a scan that followed either symlink here would hard-fail the whole upgrade.
         let target = tempfile::tempdir().expect("target tempdir");
         let target_root = Utf8Path::from_path(target.path()).expect("utf8 target");
-        let src = "package x\nimport \"example.com/foo\"\n";
+        let src = indoc! {r#"
+            package x
+            import "example.com/foo"
+        "#};
         std::fs::create_dir(target_root.join("pkg")).expect("mkdir pkg");
         std::fs::write(target_root.join("pkg").join("dep.go"), src).expect("write dep.go");
         std::fs::write(target_root.join("linked.go"), src).expect("write linked.go");
@@ -642,11 +685,21 @@ mod tests {
             "github.com/Azure/azure-sdk-for-go/sdk/resourcemanager/resources/armsubscriptions";
         let new =
             "github.com/Azure/azure-sdk-for-go/sdk/resourcemanager/resources/armsubscriptions/v2";
-        let source = format!("import (\n\t\"{old}\"\n\t\"{old}/fake\"\n)\n");
+        let source = formatdoc! {"
+            import (
+            \t\"{old}\"
+            \t\"{old}/fake\"
+            )
+        "};
         let rewritten = rewrite_import_path(&source, old, new);
         assert_eq!(
             rewritten,
-            format!("import (\n\t\"{new}\"\n\t\"{new}/fake\"\n)\n"),
+            formatdoc! {"
+                import (
+                \t\"{new}\"
+                \t\"{new}/fake\"
+                )
+            "},
         );
         // Idempotent: a second pass over already-rewritten source changes nothing.
         assert_eq!(rewrite_import_path(&rewritten, old, new), rewritten);
@@ -656,11 +709,21 @@ mod tests {
     fn v2_to_base_downgrade_still_rewrites_the_versioned_path() {
         // The `fix` direction: `old` extends `new`, so the specificity rule must not mistake the
         // still-versioned token for one already at the (shorter) target.
-        let source = "import (\n\t\"example.com/foo/v2\"\n\t\"example.com/foo/v2/sub\"\n)\n";
+        let source = indoc! {"
+            import (
+            \t\"example.com/foo/v2\"
+            \t\"example.com/foo/v2/sub\"
+            )
+        "};
         let rewritten = rewrite_import_path(source, "example.com/foo/v2", "example.com/foo");
         assert_eq!(
             rewritten,
-            "import (\n\t\"example.com/foo\"\n\t\"example.com/foo/sub\"\n)\n",
+            indoc! {"
+                import (
+                \t\"example.com/foo\"
+                \t\"example.com/foo/sub\"
+                )
+            "},
         );
         assert_eq!(
             rewrite_import_path(&rewritten, "example.com/foo/v2", "example.com/foo"),
@@ -763,7 +826,12 @@ mod tests {
     fn unrelated_and_prefix_named_imports_are_untouched() {
         // `example.com/foobar` shares the textual prefix but is a different module; only a `/`
         // boundary continues the module path.
-        let source = "import (\n\t\"example.com/foobar\"\n\t\"other.dev/x\"\n)\n";
+        let source = indoc! {"
+            import (
+            \t\"example.com/foobar\"
+            \t\"other.dev/x\"
+            )
+        "};
         assert_eq!(
             rewrite_import_path(source, "example.com/foo", "example.com/foo/v2"),
             source,
@@ -813,12 +881,23 @@ mod tests {
         // `.v3`.
         let change = change("gopkg.in/yaml.v3", "v1.2.7", "v3.0.1");
         let old = old_import_path(&change).expect("cross-major move has an old path");
-        let source =
-            "import (\n\t\"gopkg.in/yaml.v1\"\n\t\"gopkg.in/yaml.v1/sub\"\n\t\"other.dev/x\"\n)\n";
+        let source = indoc! {"
+                import (
+                \t\"gopkg.in/yaml.v1\"
+                \t\"gopkg.in/yaml.v1/sub\"
+                \t\"other.dev/x\"
+                )
+            "};
         let rewritten = rewrite_import_path(source, &old, &change.package.name);
         assert_eq!(
             rewritten,
-            "import (\n\t\"gopkg.in/yaml.v3\"\n\t\"gopkg.in/yaml.v3/sub\"\n\t\"other.dev/x\"\n)\n",
+            indoc! {"
+                import (
+                \t\"gopkg.in/yaml.v3\"
+                \t\"gopkg.in/yaml.v3/sub\"
+                \t\"other.dev/x\"
+                )
+            "},
         );
     }
 }

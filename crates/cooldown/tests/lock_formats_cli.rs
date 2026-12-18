@@ -441,7 +441,10 @@ mod check {
         // Unknown: a configured plugin declines the copy, and the waiver does not apply.
         std::fs::write(
             project.path().join(".yarnrc.yml"),
-            "plugins:\n  - .yarn/plugins/x.cjs\n",
+            indoc! {"
+                plugins:
+                  - .yarn/plugins/x.cjs
+            "},
         )?;
         let (code, unknown) = check(&project, CURRENT_REPORT, ":", &["--allow-stale-lock"])?;
         assert_eq!(

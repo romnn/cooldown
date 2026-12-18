@@ -209,7 +209,10 @@ impl<'a> OutdatedRunner<'a> {
             deps.retain(|dep| dep.package.name == package);
         }
         self.acc.evaluated += deps.len();
+        // The leases cover the project reads above; what follows reads no project file.
+        // ast-grep-ignore: no-explicit-drop
         drop(read_guard);
+        // ast-grep-ignore: no-explicit-drop
         drop(refresh_guard);
         if self.only.is_none() {
             self.note_empty_project(pctx, deps.len());

@@ -5,7 +5,7 @@ use super::{
 use camino::Utf8Path;
 use color_eyre::eyre;
 use cooldown_core::{CoreError, ToolTermination};
-use indoc::indoc;
+use indoc::{formatdoc, indoc};
 use toml::Table;
 
 /// The lock Poetry 2.5.1 wrote for a project pinning `six==1.16.0`, hashes elided.
@@ -42,7 +42,11 @@ const MANIFEST: &str = indoc! {r#"
 fn emptied_lock() -> String {
     let (generated, _) = LOCK.split_once('\n').expect("generator comment");
     let metadata = LOCK.find("[metadata]").expect("metadata table");
-    format!("{generated}\npackage = []\n\n{}", &LOCK[metadata..])
+    formatdoc! {"
+        {generated}
+        package = []
+
+        {}", &LOCK[metadata..]}
 }
 
 fn table(document: &str) -> Table {
@@ -64,9 +68,9 @@ fn only_a_stable_poetry_2_3_or_newer_qualifies() {
     assert!(!supports_check("Poetry (version 2.3.0.dev0)"));
     assert!(!supports_check("Poetry version 1.1.15"));
     assert!(!supports_check("Poetry (version banana)"));
-    assert!(!supports_check(
-        "Poetry (version 2.5.1)\nPoetry (version 2.5.1)"
-    ));
+    assert!(!supports_check(indoc! {"
+            Poetry (version 2.5.1)
+            Poetry (version 2.5.1)"}));
     assert!(!supports_check(""));
 }
 
@@ -79,11 +83,13 @@ fn only_a_sole_refusal_beside_warnings_reads_as_stale() {
     let changed = format!("Error: {CHANGED}\n");
     let name_warning = "Warning: [project.name] and [tool.poetry.name] are both set. The latter will be ignored.\n";
     // The version warning continues on a line of its own.
-    let version_warning = format!(
-        "Warning: [project.version] and [tool.poetry.version] are both set. The latter will be \
-         ignored.\n{}\n",
+    let version_warning = formatdoc! {"
+        Warning: [project.version] and [tool.poetry.version] are both set. The latter will be \
+        ignored.
+        {}
+        ",
         WARNING_CONTINUATIONS[0]
-    );
+    };
     // Poetry logs a warning it finds while loading the project ahead of its own `Warning:` line.
     let dev_warning = "The \"poetry.dev-dependencies\" section is deprecated and will be removed in \
                        a future version. Use \"poetry.group.dev.dependencies\" instead.";
@@ -119,13 +125,18 @@ fn only_a_sole_refusal_beside_warnings_reads_as_stale() {
         verdict(
             exit(1),
             "",
-            &format!("{dev_warning}\n{changed}Warning: {dev_warning}\n")
+            &formatdoc! {"
+                {dev_warning}
+                {changed}Warning: {dev_warning}
+            "}
         ),
         Verdict::Changed
     );
 
     // A refusal beside another error, such as a missing README or an invalid configuration
-    let readme = format!("Error: Declared README file does not exist: README.md\n{changed}");
+    let readme = formatdoc! {"
+        Error: Declared README file does not exist: README.md
+        {changed}"};
     assert_eq!(verdict(exit(1), "", &readme), Verdict::Failed);
     let invalid = indoc! {"
 
@@ -301,7 +312,11 @@ fn direct_origins_are_found_wherever_they_are_declared() {
     // A dependency edge in the lock
     let edge = table(&LOCK.replace(
         "files = []",
-        "files = []\n\n[package.dependencies]\nlocal = { path = \"../local\", develop = true }",
+        indoc! {r#"
+            files = []
+
+            [package.dependencies]
+            local = { path = "../local", develop = true }"#},
     ));
     let reason = direct_origin(&table(MANIFEST), &edge).expect("a direct edge");
     assert!(reason.contains("`local`"), "{reason}");
@@ -356,7 +371,13 @@ fn an_emptied_lock_is_unproven_while_packages_are_declared() -> eyre::Result<()>
 fn unproven_by_poetry_reads_the_lock_and_the_manifest() -> eyre::Result<()> {
     assert_eq!(unproven_by_poetry(LOCK, MANIFEST)?, None);
 
-    let dynamic = MANIFEST.replace("[tool.poetry]", "dynamic = [\"version\"]\n\n[tool.poetry]");
+    let dynamic = MANIFEST.replace(
+        "[tool.poetry]",
+        indoc! {r#"
+        dynamic = ["version"]
+
+        [tool.poetry]"#},
+    );
     let reason = unproven_by_poetry(LOCK, &dynamic)?;
     assert!(
         reason
@@ -365,7 +386,11 @@ fn unproven_by_poetry_reads_the_lock_and_the_manifest() -> eyre::Result<()> {
         "{reason:?}"
     );
 
-    let grouped = format!("{MANIFEST}\n[dependency-groups]\ndev = []\n");
+    let grouped = formatdoc! {"
+        {MANIFEST}
+        [dependency-groups]
+        dev = []
+    "};
     let older = LOCK.replace("Poetry 2.5.1", "Poetry 2.1.4");
     let reason = unproven_by_poetry(&older, &grouped)?;
     assert!(
@@ -396,7 +421,12 @@ fn a_package_source_other_than_pypi_is_unproven() -> eyre::Result<()> {
     for kind in ["legacy", "url", "git", "directory", "file"] {
         let lock = LOCK.replace(
             "files = []",
-            &format!("files = []\n\n[package.source]\ntype = \"{kind}\"\nurl = \"x\""),
+            &formatdoc! {r#"
+                files = []
+
+                [package.source]
+                type = "{kind}"
+                url = "x""#},
         );
         let reason = unproven_by_poetry(&lock, MANIFEST)?;
         assert!(
@@ -407,9 +437,13 @@ fn a_package_source_other_than_pypi_is_unproven() -> eyre::Result<()> {
         );
     }
 
-    let sourced = format!(
-        "{MANIFEST}\n[[tool.poetry.source]]\nname = \"corp\"\nurl = \"https://pypi.corp.example/simple\"\npriority = \"supplemental\"\n"
-    );
+    let sourced = formatdoc! {r#"
+        {MANIFEST}
+        [[tool.poetry.source]]
+        name = "corp"
+        url = "https://pypi.corp.example/simple"
+        priority = "supplemental"
+    "#};
     let reason = unproven_by_poetry(LOCK, &sourced)?;
     assert!(
         reason
@@ -425,7 +459,11 @@ fn a_package_source_other_than_pypi_is_unproven() -> eyre::Result<()> {
 fn a_required_plugin_is_unproven() -> eyre::Result<()> {
     let plugged = MANIFEST.replace(
         "package-mode = false",
-        "package-mode = false\n\n[tool.poetry.requires-plugins]\npoetry-plugin-export = \">=1.8\"",
+        indoc! {r#"
+            package-mode = false
+
+            [tool.poetry.requires-plugins]
+            poetry-plugin-export = ">=1.8""#},
     );
     let reason = unproven_by_poetry(LOCK, &plugged)?;
     assert!(
@@ -454,8 +492,8 @@ fn only_a_lock_version_the_installer_reads_is_proven() -> eyre::Result<()> {
     // A lock whose format is missing or unsupported
     for lock in [
         LOCK.replace("lock-version = \"2.1\"\n", ""),
-        LOCK.replace("lock-version = \"2.1\"", "lock-version = \"3.0\""),
-        LOCK.replace("lock-version = \"2.1\"", "lock-version = 2.1"),
+        LOCK.replace(r#"lock-version = "2.1""#, r#"lock-version = "3.0""#),
+        LOCK.replace(r#"lock-version = "2.1""#, "lock-version = 2.1"),
     ] {
         let reason = unproven_by_poetry(&lock, MANIFEST)?;
         assert!(
@@ -497,9 +535,13 @@ impl FakePoetry {
         let script = utf8(outside.path())?.join("poetry");
         std::fs::write(
             &script,
-            format!(
-                "#!/bin/sh\ncase \"$1\" in\n--version) echo 'Poetry (version 2.5.1)' ;;\ncheck) {on_check} ;;\nesac\n"
-            ),
+            formatdoc! {r#"
+                #!/bin/sh
+                case "$1" in
+                --version) echo 'Poetry (version 2.5.1)' ;;
+                check) {on_check} ;;
+                esac
+            "#},
         )?;
         std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755))?;
         Ok(FakePoetry {
@@ -528,8 +570,8 @@ async fn files_changed_while_poetry_ran_are_unproven() -> eyre::Result<()> {
     assert_eq!(status, LockStatus::Current, "{detail}");
 
     for rewrite in [
-        "printf '\\n' >> poetry.lock",
-        "printf '\\n' >> pyproject.toml",
+        r"printf '\n' >> poetry.lock",
+        r"printf '\n' >> pyproject.toml",
         "rm poetry.lock",
     ] {
         let (status, detail) = FakePoetry::new(&format!("{rewrite}; echo 'All set!'"))?

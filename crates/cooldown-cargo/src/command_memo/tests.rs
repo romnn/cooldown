@@ -88,8 +88,20 @@ impl CommandFixture {
         std::fs::write(root.join("src/lib.rs"), "")?;
         std::fs::write(root.join("Cargo.toml"), MANIFEST)?;
         std::fs::write(root.join("Cargo.lock"), LOCK)?;
-        std::fs::write(fixture.join("updated.lock"), "version = 4\n# updated\n")?;
-        std::fs::write(fixture.join("resolved.lock"), "version = 4\n# resolved\n")?;
+        std::fs::write(
+            fixture.join("updated.lock"),
+            indoc! {"
+            version = 4
+            # updated
+        "},
+        )?;
+        std::fs::write(
+            fixture.join("resolved.lock"),
+            indoc! {"
+            version = 4
+            # resolved
+        "},
+        )?;
         let journal = ProjectMutationJournal::capture(&root, ["Cargo.toml", "Cargo.lock"])?;
         let fake = fixture.join("fake-cargo");
         std::fs::write(&fake, SCRIPT)?;
@@ -231,7 +243,13 @@ async fn a_repeated_update_replays_its_result_and_lock() -> eyre::Result<()> {
     fixture.pin("2.0.0").await?;
 
     // The replay rewrote the lock Cargo wrote, and Cargo ran once.
-    assert_eq!(written, "version = 4\n# updated\n");
+    assert_eq!(
+        written,
+        indoc! {"
+        version = 4
+        # updated
+    "}
+    );
     assert_eq!(fixture.lock()?, written);
     assert_eq!(fixture.invocations()?, 1);
     Ok(())
@@ -386,21 +404,27 @@ async fn only_packages_inside_the_staged_copy_replay() -> eyre::Result<()> {
     let inside = fixture.fixture.join("dep");
     dependency(&inside)?;
     let path = toml::Value::String(inside.to_string());
-    manifest(&format!("[dependencies]\ndep = {{ path = {path} }}"))?;
+    manifest(&formatdoc! {"
+        [dependencies]
+        dep = {{ path = {path} }}"})?;
     pin_twice().await?;
     assert_eq!(fixture.invocations()?, 1);
 
     // A path dependency outside the staged copy
     dependency(&outside.join("dep"))?;
     let path = toml::Value::String(outside.join("dep").to_string());
-    manifest(&format!("[dependencies]\ndep = {{ path = {path} }}"))?;
+    manifest(&formatdoc! {"
+        [dependencies]
+        dep = {{ path = {path} }}"})?;
     pin_twice().await?;
     assert_eq!(fixture.invocations()?, 3);
 
     // A target source outside the staged copy
     std::fs::write(outside.join("lib.rs"), "")?;
     let path = toml::Value::String(outside.join("lib.rs").to_string());
-    manifest(&format!("[lib]\npath = {path}"))?;
+    manifest(&formatdoc! {"
+        [lib]
+        path = {path}"})?;
     pin_twice().await?;
     assert_eq!(fixture.invocations()?, 5);
 
@@ -409,7 +433,9 @@ async fn only_packages_inside_the_staged_copy_replay() -> eyre::Result<()> {
         outside.join("lib.rs"),
         fixture.project.root.join("linked.rs"),
     )?;
-    manifest("[lib]\npath = \"linked.rs\"")?;
+    manifest(indoc! {r#"
+        [lib]
+        path = "linked.rs""#})?;
     pin_twice().await?;
     assert_eq!(fixture.invocations()?, 7);
 
@@ -431,24 +457,32 @@ async fn only_packages_inside_the_staged_copy_replay() -> eyre::Result<()> {
             path = "src/bin/missing/../tool.rs"
         "#},
     )?;
-    manifest("[workspace.dependencies]\ntopology = { path = \"topology\" }")?;
+    manifest(indoc! {r#"
+        [workspace.dependencies]
+        topology = { path = "topology" }"#})?;
     pin_twice().await?;
     assert_eq!(fixture.invocations()?, 8);
 
     // A missing target source that would lie outside the staged copy
     let path = toml::Value::String(outside.join("missing/lib.rs").to_string());
-    manifest(&format!("[lib]\npath = {path}"))?;
+    manifest(&formatdoc! {"
+        [lib]
+        path = {path}"})?;
     pin_twice().await?;
     assert_eq!(fixture.invocations()?, 10);
 
     // A missing target source that climbs out of the staged copy
-    manifest("[lib]\npath = \"missing/../../../../../../../../../../outside.rs\"")?;
+    manifest(indoc! {r#"
+        [lib]
+        path = "missing/../../../../../../../../../../outside.rs""#})?;
     pin_twice().await?;
     assert_eq!(fixture.invocations()?, 12);
 
     // A `..` past a missing directory onto a symbolic link out of the staged copy
     std::os::unix::fs::symlink(&outside, fixture.project.root.join("away"))?;
-    manifest("[lib]\npath = \"missing/../away/absent.rs\"")?;
+    manifest(indoc! {r#"
+        [lib]
+        path = "missing/../away/absent.rs""#})?;
     pin_twice().await?;
     assert_eq!(fixture.invocations()?, 14);
 
@@ -457,7 +491,9 @@ async fn only_packages_inside_the_staged_copy_replay() -> eyre::Result<()> {
         outside.join("later.rs"),
         fixture.project.root.join("dangling.rs"),
     )?;
-    manifest("[lib]\npath = \"dangling.rs\"")?;
+    manifest(indoc! {r#"
+        [lib]
+        path = "dangling.rs""#})?;
     pin_twice().await?;
     assert_eq!(fixture.invocations()?, 16);
     Ok(())
@@ -542,7 +578,13 @@ async fn a_resolve_kept_without_output_does_not_serve_a_graph() -> eyre::Result<
         assert_eq!(replayed.roots, graph.roots);
     }
     assert_eq!(fixture.invocations()?, 2);
-    assert_eq!(fixture.lock()?, "version = 4\n# resolved\n");
+    assert_eq!(
+        fixture.lock()?,
+        indoc! {"
+        version = 4
+        # resolved
+    "}
+    );
     Ok(())
 }
 
@@ -622,13 +664,25 @@ fn time_and_download_dependent_resolution_is_not_stable() -> eyre::Result<()> {
     assert!(stable_resolution(&project, &crates_io_env("0"), Some("0")));
 
     // A configured crates.io age the command line overrides, beside other registries' ages
-    config("[registries.crates-io]\nmin-publish-age = \"7 days\"\n")?;
+    config(indoc! {r#"
+        [registries.crates-io]
+        min-publish-age = "7 days"
+    "#})?;
     assert!(stable_resolution(&project, &bare, Some("0")));
-    config("[registries.private]\nmin-publish-age = \"7 days\"\n")?;
+    config(indoc! {r#"
+        [registries.private]
+        min-publish-age = "7 days"
+    "#})?;
     assert!(!stable_resolution(&project, &bare, Some("0")));
-    config("[registry]\nglobal-min-publish-age = \"7 days\"\n")?;
+    config(indoc! {r#"
+        [registry]
+        global-min-publish-age = "7 days"
+    "#})?;
     assert!(!stable_resolution(&project, &bare, Some("0")));
-    config("[registry]\nglobal-min-publish-age = \"0\"\n")?;
+    config(indoc! {r#"
+        [registry]
+        global-min-publish-age = "0"
+    "#})?;
     assert!(stable_resolution(&project, &bare, Some("0")));
     let global = CargoEnvironment {
         global_age: Some("1 day".to_owned()),
@@ -647,11 +701,17 @@ fn time_and_download_dependent_resolution_is_not_stable() -> eyre::Result<()> {
         ..bare.clone()
     };
     assert!(stable_resolution(&project, &online, Some("0")));
-    config("[net]\noffline = true\n")?;
+    config(indoc! {"
+        [net]
+        offline = true
+    "})?;
     assert!(!stable_resolution(&project, &bare, None));
 
     // A setting that cannot be read
-    config("[registry]\nglobal-min-publish-age = \"soon\"\n")?;
+    config(indoc! {r#"
+        [registry]
+        global-min-publish-age = "soon"
+    "#})?;
     assert!(!stable_resolution(&project, &bare, None));
     config("not toml")?;
     assert!(!stable_resolution(&project, &bare, None));

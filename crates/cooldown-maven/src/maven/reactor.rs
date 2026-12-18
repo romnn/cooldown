@@ -1084,11 +1084,10 @@ mod tests {
     /// its brackets.
     #[test]
     fn ranges_float_and_a_hard_requirement_pins() -> Result<()> {
-        let body = format!(
-            "<dependencies>\n{}{}</dependencies>\n",
-            dependency("org.apache.commons:commons-text", "[1.10.0,2.0)", ""),
-            dependency("org.apache.commons:commons-lang3", "[ 3.12.0 ]", ""),
-        );
+        let body = formatdoc! {"
+            <dependencies>
+            {}{}</dependencies>
+        ", dependency("org.apache.commons:commons-text", "[1.10.0,2.0)", ""), dependency("org.apache.commons:commons-lang3", "[ 3.12.0 ]", "")};
         let (_dir, root) = tree(&[("pom.xml", &pom("demo", &body))])?;
 
         let reactor = read(&root)?;
@@ -1105,14 +1104,21 @@ mod tests {
     /// overriding value and stays fixed.
     #[test]
     fn a_command_line_property_outranks_the_pom() -> Result<()> {
-        let body = format!(
-            "<properties><text.version>1.10.0</text.version></properties>\n\
-             <dependencies>{}</dependencies>\n",
+        let body = formatdoc! {"
+            <properties><text.version>1.10.0</text.version></properties>
+            <dependencies>{}</dependencies>
+            ",
             dependency("org.apache.commons:commons-text", "${text.version}", "")
-        );
+        };
         let (_dir, root) = tree(&[
             ("pom.xml", &pom("demo", &body)),
-            (".mvn/maven.config", "-B\n-Dtext.version=1.11.0\n"),
+            (
+                ".mvn/maven.config",
+                indoc! {"
+                -B
+                -Dtext.version=1.11.0
+            "},
+            ),
         ])?;
 
         let reactor = read(&root)?;
@@ -1188,11 +1194,12 @@ mod tests {
     #[test]
     fn a_foreign_repository_leaves_a_member_unread() -> Result<()> {
         let repository = |id: &str, url: &str| {
-            format!(
-                "<repositories><repository><id>{id}</id><url>{url}</url></repository></repositories>\n\
-                 <dependencies>{}</dependencies>\n",
+            formatdoc! {"
+                <repositories><repository><id>{id}</id><url>{url}</url></repository></repositories>
+                <dependencies>{}</dependencies>
+                ",
                 dependency("org.apache.commons:commons-text", "1.10.0", "")
-            )
+            }
         };
         let (_central, central) = tree(&[(
             "pom.xml",
@@ -1334,8 +1341,10 @@ mod tests {
     fn a_module_listed_by_its_file_claims_no_directory() -> Result<()> {
         let root = pom(
             "parent",
-            "<packaging>pom</packaging>\n\
-             <modules><module>app</module><module>nested/extra.xml</module></modules>\n",
+            indoc! {"
+                <packaging>pom</packaging>
+                <modules><module>app</module><module>nested/extra.xml</module></modules>
+            "},
         );
         let (_dir, root_dir) = tree(&[
             ("pom.xml", &root),
@@ -1355,16 +1364,17 @@ mod tests {
     /// Maven Central release, so it is no entry.
     #[test]
     fn a_managed_system_scope_is_no_dependency() -> Result<()> {
-        let body = format!(
-            "<dependencyManagement><dependencies>{}</dependencies></dependencyManagement>\n\
-             <dependencies><dependency><groupId>com.sun</groupId><artifactId>tools</artifactId>\
-             </dependency></dependencies>\n",
+        let body = formatdoc! {"
+            <dependencyManagement><dependencies>{}</dependencies></dependencyManagement>
+            <dependencies><dependency><groupId>com.sun</groupId><artifactId>tools</artifactId>\
+            </dependency></dependencies>
+            ",
             dependency(
                 "com.sun:tools",
                 "1.8",
                 "<scope>system</scope><systemPath>/opt/tools.jar</systemPath>"
             )
-        );
+        };
         let (_dir, root) = tree(&[("pom.xml", &pom("demo", &body))])?;
 
         assert!(read(&root)?.entries().is_empty());
@@ -1402,19 +1412,27 @@ mod tests {
     /// one line defines the property the next line names.
     #[test]
     fn maven_config_is_one_stream_without_its_comments() -> Result<()> {
-        let body = format!(
-            "<properties><text.version>1.10.0</text.version></properties>\n\
-             <dependencies>{}</dependencies>\n",
+        let body = formatdoc! {"
+            <properties><text.version>1.10.0</text.version></properties>
+            <dependencies>{}</dependencies>
+            ",
             dependency("org.apache.commons:commons-text", "${text.version}", "")
-        );
+        };
         let pom = pom("demo", &body);
         let read_with = |config: &str| -> Result<Vec<(String, Resolution)>> {
             let (_dir, root) = tree(&[("pom.xml", &pom), (".mvn/maven.config", config)])?;
             Ok(entries_of(&read(&root)?, "org.apache.commons:commons-text"))
         };
 
-        let commented = read_with("# -Dtext.version=1.11.0\n-B\n")?;
-        let split = read_with("-B\n-D\ntext.version=1.11.0\n")?;
+        let commented = read_with(indoc! {"
+            # -Dtext.version=1.11.0
+            -B
+        "})?;
+        let split = read_with(indoc! {"
+            -B
+            -D
+            text.version=1.11.0
+        "})?;
 
         assert!(
             matches!(&commented[0].1, Resolution::Known { current, .. } if current == "1.10.0"),
@@ -1444,17 +1462,39 @@ mod tests {
             ("-plapp", "-pl"),
             ("--projects=app", "--projects"),
             ("-rf :app", "-rf"),
-            ("--resume-from\n:app", "--resume-from"),
+            (
+                indoc! {"
+                --resume-from
+                :app"},
+                "--resume-from",
+            ),
             ("-f other.xml", "-f"),
             ("-fother.xml", "-f"),
             ("--file=other.xml", "--file"),
-            ("# a comment\n-B\n-pl\napp", "-pl"),
+            (
+                indoc! {"
+                # a comment
+                -B
+                -pl
+                app"},
+                "-pl",
+            ),
         ] {
             assert_eq!(narrowing(config)?.as_deref(), Some(option), "{config}");
         }
         for config in [
-            "-B\n-fae\n-ff\n-fn\n-Pextra\n-am\n-amd\n-Dpl=app",
-            "# -N\n-o",
+            indoc! {"
+                -B
+                -fae
+                -ff
+                -fn
+                -Pextra
+                -am
+                -amd
+                -Dpl=app"},
+            indoc! {"
+                # -N
+                -o"},
             "-Ddescription=build with -pl app",
         ] {
             assert_eq!(narrowing(config)?, None, "{config}");

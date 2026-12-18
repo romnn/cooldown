@@ -120,12 +120,12 @@ fn seeding_binds_each_declared_range_to_the_pinned_release() -> eyre::Result<()>
     // Only the two keys change: the old copy loses the moved range, the release gains both.
     let expected = PINNED
         .replace(
-            "\"chalk@npm:4.1.0, chalk@npm:~4.1.0\":",
-            "\"chalk@npm:4.1.0\":",
+            r#""chalk@npm:4.1.0, chalk@npm:~4.1.0":"#,
+            r#""chalk@npm:4.1.0":"#,
         )
         .replace(
-            "\"chalk@npm:4.1.1\":",
-            "\"chalk@npm:4.1.1, chalk@npm:^4.0.0, chalk@npm:~4.1.0\":",
+            r#""chalk@npm:4.1.1":"#,
+            r#""chalk@npm:4.1.1, chalk@npm:^4.0.0, chalk@npm:~4.1.0":"#,
         );
     assert_eq!(edited, expected);
     Ok(())
@@ -145,7 +145,7 @@ fn an_entry_left_without_a_descriptor_is_dropped() -> eyre::Result<()> {
     let edited = seed(PINNED, &seeding)?;
 
     assert!(
-        !edited.contains("resolution: \"chalk@npm:4.1.0\""),
+        !edited.contains(r#"resolution: "chalk@npm:4.1.0""#),
         "{edited}"
     );
     assert!(!edited.contains("\n\n\n"), "{edited}");
@@ -154,7 +154,7 @@ fn an_entry_left_without_a_descriptor_is_dropped() -> eyre::Result<()> {
         bound(&lock, &chalk("npm:4.1.0")?).as_deref(),
         Some("chalk@npm:4.1.1")
     );
-    assert!(edited.contains("\"c@workspace:packages/c\":"), "{edited}");
+    assert!(edited.contains(r#""c@workspace:packages/c":"#), "{edited}");
     Ok(())
 }
 
@@ -222,8 +222,8 @@ fn a_pin_without_its_release_is_refused() {
     );
 
     let aliased = PINNED.replace(
-        "resolution: \"chalk@npm:4.1.1\"",
-        "resolution: \"has-flag@npm:4.1.1\"",
+        r#"resolution: "chalk@npm:4.1.1""#,
+        r#"resolution: "has-flag@npm:4.1.1""#,
     );
     let foreign = seed(
         &aliased,
@@ -243,7 +243,7 @@ fn a_pin_without_its_release_is_refused() {
 #[test]
 fn an_unexpected_top_level_line_is_refused() {
     let seeds = ranges(&["npm:^4.0.0"]);
-    let malformed = PINNED.replace("\"chalk@npm:4.1.1\":", "\"chalk@npm:4.1.1\": # pinned");
+    let malformed = PINNED.replace(r#""chalk@npm:4.1.1":"#, r#""chalk@npm:4.1.1": # pinned"#);
     let result = seed(
         &malformed,
         &Seeding {

@@ -32,11 +32,9 @@
 //! `libzlib` 1.3.1 and the `zlib` that pins it exactly were first built on 2024-02-29 and rebuilt
 //! on 2024-05-28, so the locked build can be younger than its version.
 
-#[expect(
-    clippy::expect_used,
-    clippy::panic,
-    reason = "the shared integration harness deliberately panics on invalid fixture setup or malformed command output"
-)]
+// Marks the shared harness as test code, so clippy.toml's `allow-*-in-tests` covers the panics
+// it raises on a broken fixture or malformed command output.
+#[cfg(test)]
 mod support;
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -100,7 +98,7 @@ fn manifest(platforms: &[&str], tables: &str, cutoff: Option<&str>) -> eyre::Res
     // A TOML array of strings reads like a JSON one.
     let platforms = serde_json::to_string(platforms)?;
     let cutoff = cutoff
-        .map(|cutoff| format!("exclude-newer = \"{cutoff}\""))
+        .map(|cutoff| format!(r#"exclude-newer = "{cutoff}""#))
         .unwrap_or_default();
     Ok(formatdoc! {r#"
         [workspace]
@@ -123,10 +121,10 @@ fn pixi(fixture: &Fixture, args: &[&str]) -> eyre::Result<CapturedOutput> {
 fn locked(platforms: &[&str], tables: &str, seed: &str) -> eyre::Result<Fixture> {
     let fixture = Fixture::new();
     let version = pixi(&fixture, &["--version"])?;
-    eyre::ensure!(
-        version.stdout_str().trim() == format!("pixi {PIXI_VERSION}"),
-        "`{PIXI}` runs {}, not the pinned pixi {PIXI_VERSION}",
-        version.stdout_str().trim()
+    assert_eq!(
+        version.stdout_str().trim(),
+        format!("pixi {PIXI_VERSION}"),
+        "`{PIXI}` must run the pinned pixi"
     );
     fixture.write("pixi.toml", &manifest(platforms, tables, Some(seed))?);
     pixi(&fixture, &["lock"])?;
@@ -338,7 +336,7 @@ fn assert_moved_exactly(report: &Envelope, before: &[Record], after: &[Record]) 
         assert_eq!(
             after.get(package),
             Some(&change.to),
-            "{package} was applied {} -> {} but pixi reads {:?} from the lock\n{report:#?}",
+            "{package} was applied {} -> {} but pixi reads {:?} from the lock: {report:#?}",
             change.from,
             change.to,
             after.get(package)
@@ -355,7 +353,7 @@ fn assert_moved_exactly(report: &Envelope, before: &[Record], after: &[Record]) 
             assert_eq!(
                 moves.get(package),
                 Some(&ChangeVersions::new(was, now)),
-                "{package} moved from {was} to {now}, which no applied row reports\n{report:#?}"
+                "{package} moved from {was} to {now}, which no applied row reports: {report:#?}"
             );
         }
     }
@@ -445,7 +443,7 @@ fn outdated_reads_pixis_lock_and_agrees_with_upgrade() -> eyre::Result<()> {
         assert_eq!(
             is_direct(&outdated, &record.name),
             Some(record.is_explicit),
-            "{} must be direct exactly when the manifest declares it\n{outdated:#?}",
+            "{} must be direct exactly when the manifest declares it: {outdated:#?}",
             record.name
         );
     }
@@ -456,17 +454,17 @@ fn outdated_reads_pixis_lock_and_agrees_with_upgrade() -> eyre::Result<()> {
     let held = upgrade.held_conflict_names();
     assert!(
         held.is_subset(&blocked),
-        "every held candidate must be blocked by outdated\nheld={held:?}\nblocked={blocked:?}"
+        "every held candidate must be blocked by outdated: held={held:?}, blocked={blocked:?}"
     );
     assert!(
         adoptable.is_disjoint(&held),
-        "nothing outdated calls adoptable may be held by upgrade\nadoptable={adoptable:?}\nheld={held:?}"
+        "nothing outdated calls adoptable may be held by upgrade: adoptable={adoptable:?}, held={held:?}"
     );
 
     // The one plan
     assert!(
         adoptable.contains("pcre2"),
-        "nothing caps pcre2, so it must be adoptable\n{outdated:#?}"
+        "nothing caps pcre2, so it must be adoptable: {outdated:#?}"
     );
     assert_eq!(
         outdated
@@ -486,7 +484,7 @@ fn outdated_reads_pixis_lock_and_agrees_with_upgrade() -> eyre::Result<()> {
             .map(|planned| planned.to)
             .as_deref(),
         Some(PCRE2_TARGET),
-        "upgrade must plan outdated's target\n{upgrade:#?}"
+        "upgrade must plan outdated's target: {upgrade:#?}"
     );
     Ok(())
 }
@@ -519,7 +517,7 @@ fn upgrade_lands_the_exact_target_in_the_lock_alone_and_converges() -> eyre::Res
     assert_eq!(
         again.summary_applied(),
         0,
-        "the second upgrade must be a no-op\n{again:#?}"
+        "the second upgrade must be a no-op: {again:#?}"
     );
     assert_eq!(fixture.read_bytes("pixi.lock"), lock_after);
     Ok(())
@@ -579,7 +577,7 @@ fn fix_matures_a_too_fresh_version_down_to_its_target_and_converges() -> eyre::R
     assert_eq!(
         again.summary_applied(),
         0,
-        "the second fix must be a no-op\n{again:#?}"
+        "the second fix must be a no-op: {again:#?}"
     );
     assert_eq!(fixture.read_bytes("pixi.lock"), lock_after);
     Ok(())
@@ -637,12 +635,12 @@ fn upgrade_dry_run_agrees_with_real_upgrade() -> eyre::Result<()> {
     assert_eq!(
         real.applied_names(),
         BTreeSet::from(["pcre2".to_owned()]),
-        "the real run must land pcre2\n{real:#?}"
+        "the real run must land pcre2: {real:#?}"
     );
     assert_eq!(
         dispositions(&dry),
         dispositions(&real),
-        "the dry run must dispose of every row as the real run does\ndry={dry:#?}\nreal={real:#?}"
+        "the dry run must dispose of every row as the real run does: dry={dry:#?}, real={real:#?}"
     );
     Ok(())
 }
@@ -665,7 +663,7 @@ fn a_too_fresh_transitive_matures_without_being_declared() -> eyre::Result<()> {
     assert_eq!(
         fixed.applied_change_for("libzlib"),
         Some(ChangeVersions::new("1.3.1", "1.3")),
-        "fix must mature the too-fresh transitive\n{fixed:#?}"
+        "fix must mature the too-fresh transitive: {fixed:#?}"
     );
     assert_only_the_lock_written(&fixture, &beside);
     let after = default_records(&fixture)?;

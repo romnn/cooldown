@@ -7,7 +7,7 @@ use crate::config::{builtin_default_layer, parse_config};
 use crate::model::ToolId;
 use crate::{ByKind, Origin, PatternGlob, PolicyLayer, ResolveQuery, Rule, Selector, WindowSpec};
 use camino::Utf8Path;
-use indoc::indoc;
+use indoc::{formatdoc, indoc};
 use jiff::{SignedDuration, Timestamp};
 use std::collections::BTreeMap;
 
@@ -192,7 +192,9 @@ fn a_parsed_per_kind_window_withholds_a_latest_glob() {
         latest = true
     "#};
     let together = parse_config(
-        &format!("{per_kind}\n{package_latest}"),
+        &formatdoc! {"
+            {per_kind}
+            {package_latest}"},
         Origin::Repo("cooldown.toml".into()),
     )
     .expect("config");

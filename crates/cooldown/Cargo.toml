@@ -4,6 +4,7 @@ description = "A unified, language-agnostic dependency-cooldown CLI: refuse to a
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+readme.workspace = true
 repository.workspace = true
 homepage.workspace = true
 authors.workspace = true
@@ -60,6 +61,7 @@ tempfile.workspace = true
 same-file.workspace = true
 libc.workspace = true
 zstd.workspace = true
+parking_lot.workspace = true
 
 [dev-dependencies]
 cooldown-core.workspace = true
@@ -69,6 +71,7 @@ jiff.workspace = true
 camino.workspace = true
 futures.workspace = true
 tokio = { workspace = true, features = ["rt", "macros"] }
+strum.workspace = true
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { workspace = true, features = ["Win32_Foundation", "Win32_Storage_FileSystem", "Win32_System_IO"] }

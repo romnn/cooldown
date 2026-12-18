@@ -90,7 +90,7 @@ fn edge_binding(lock: &[u8], dependent: &str, dep: &str) -> Option<String> {
         } else if in_dependent
             && let Some(entry) = trimmed
                 .strip_prefix('"')
-                .and_then(|rest| rest.strip_suffix("\","))
+                .and_then(|rest| rest.strip_suffix(r#"","#))
             && let Some(version) = entry.strip_prefix(&format!("{dep} "))
         {
             return Some(version.to_string());
@@ -113,7 +113,7 @@ fn seed_edge_binding(fixture: &Fixture, dependent: &str, dep: &str, to: &str) {
         if let Some(rest) = trimmed.strip_prefix("name = ") {
             in_dependent = rest.trim_matches('"') == dependent;
         }
-        if in_dependent && trimmed == format!("\"{dep} {from}\",") {
+        if in_dependent && trimmed == format!(r#""{dep} {from}","#) {
             rewritten.push(line.replace(&format!("{dep} {from}"), &format!("{dep} {to}")));
             continue;
         }

@@ -4,6 +4,7 @@ description = "Java tool adapters for cooldown: Maven (pom.xml) and Gradle (grad
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+readme.workspace = true
 repository.workspace = true
 homepage.workspace = true
 authors.workspace = true
@@ -29,3 +30,4 @@ indoc.workspace = true
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["rt", "macros"] }
+parking_lot.workspace = true

@@ -240,7 +240,7 @@ fn unsupported_or_refused_workspaces_are_unavailable() -> eyre::Result<()> {
         "node_modules/*",
         "**",
         "",
-        "packages\\\\a",
+        r"packages\\a",
     ] {
         let TempRoot { _guard, root } = project(&[
             (

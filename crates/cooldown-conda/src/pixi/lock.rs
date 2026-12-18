@@ -396,7 +396,14 @@ mod tests {
             lock.bindings[&slot("default", "linux-64", Kind::Conda, "zlib")].version,
             "1.3.1"
         );
-        for blank in ["version: 7\nenvironments:\npackages:\n", "version: 7\n"] {
+        for blank in [
+            indoc! {"
+            version: 7
+            environments:
+            packages:
+        "},
+            "version: 7\n",
+        ] {
             assert!(read(blank)?.bindings.is_empty(), "{blank:?}");
         }
         Ok(())
@@ -456,17 +463,26 @@ mod tests {
 
         let source = unsupported(
             "conda_source: demo[abcd1234] @ .",
-            "- conda_source: demo[abcd1234] @ .\n  name: demo\n  version: '1.0'",
+            indoc! {"
+                - conda_source: demo[abcd1234] @ .
+                  name: demo
+                  version: '1.0'"},
         )?;
         assert!(source.is_some_and(|detail| detail.contains("demo[abcd1234] @ .")));
         let local = unsupported(
             "pypi: ./local",
-            "- pypi: ./local\n  name: local\n  version: '0.1'",
+            indoc! {"
+                - pypi: ./local
+                  name: local
+                  version: '0.1'"},
         )?;
         assert!(local.is_some_and(|detail| detail.contains("./local")));
         let elsewhere = "- conda: https://conda.anaconda.org/conda-forge/linux-64/b-1-h_0.conda";
         assert!(unsupported(&format!("conda: {archive}"), elsewhere)?.is_some());
-        let twice = format!("- conda: {archive}\n- conda: {archive}\n  md5: 9a1c");
+        let twice = formatdoc! {"
+            - conda: {archive}
+            - conda: {archive}
+              md5: 9a1c"};
         assert!(unsupported(&format!("conda: {archive}"), &twice)?.is_some());
         assert!(
             unsupported(&format!("conda: {archive}"), &format!("- conda: {archive}"))?.is_none()

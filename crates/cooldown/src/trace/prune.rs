@@ -123,6 +123,8 @@ mod tests {
         prune_traces(directory.path(), cutoff, false, &mut result)?;
         assert_eq!(result.active_traces, 1);
         assert_eq!(result.traces, 0);
+        // Ending the recording releases its trace, so the prunes below may take it.
+        // ast-grep-ignore: no-explicit-drop
         drop(recorder);
         // A trace written before traces were compressed is still this producer's to prune.
         let uncompressed = directory.path().join("upgrade-before-compression.jsonl");

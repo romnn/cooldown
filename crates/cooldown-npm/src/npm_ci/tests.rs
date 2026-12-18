@@ -554,7 +554,7 @@ async fn the_verdict_needs_every_qualification() -> eyre::Result<()> {
     assert!(!npm.project.root.join("calls.log").exists());
 
     // An enclosing project npm would run instead
-    let npm = FakeNpm::new(&in_sync(), "11.16.0", "dirname \"$(pwd -P)\"", PASS)?;
+    let npm = FakeNpm::new(&in_sync(), "11.16.0", r#"dirname "$(pwd -P)""#, PASS)?;
     assert_eq!(npm.verify().await?.status, LockStatus::Unknown);
     assert_eq!(npm.commands()?, ["--version", "prefix"]);
 
@@ -583,7 +583,10 @@ async fn the_verdict_needs_every_qualification() -> eyre::Result<()> {
 /// The fake's `ci` printing `report` to standard error and failing.
 #[cfg(unix)]
 fn refusing(report: &str) -> String {
-    format!("cat >&2 <<'EOF'\n{report}EOF\nexit 1")
+    formatdoc! {"
+        cat >&2 <<'EOF'
+        {report}EOF
+        exit 1"}
 }
 
 /// npm's out-of-sync refusal is stale, while its missing-lock refusal is stale only when no lock
@@ -638,7 +641,7 @@ async fn only_npm_refusals_are_stale() -> eyre::Result<()> {
     assert!(matches!(error, CoreError::Filesystem(_)), "{error}");
 
     // Another npm failure, such as an offline run with a cold cache
-    let not_cached = "printf 'npm error code ENOTCACHED\\n' >&2; exit 1";
+    let not_cached = r"printf 'npm error code ENOTCACHED\n' >&2; exit 1";
     let npm = FakeNpm::new(&in_sync(), "11.16.0", PWD, not_cached)?;
     let error = npm.verify().await.expect_err("a cold cache is no verdict");
     assert!(matches!(error, CoreError::Tool { .. }), "{error}");

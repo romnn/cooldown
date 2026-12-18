@@ -223,6 +223,8 @@ impl crate::app::Workspace {
             .await?;
         diagnostics.extend(scoped.notices);
         let mut deps = scoped.deps;
+        // The lease covers the project read above; what follows reads no project file.
+        // ast-grep-ignore: no-explicit-drop
         drop(read_guard);
         // Identities must be adapter-confirmed before they are queried, matched, or
         // counted (see `ToolRead::confirm_advisory_identities`) — only when the feed runs.

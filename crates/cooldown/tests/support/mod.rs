@@ -32,6 +32,7 @@
     reason = "the harness is shared across per-ecosystem integration test files; not every helper is used by every file, and not every ecosystem is covered yet"
 )]
 
+use indoc::formatdoc;
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
@@ -653,9 +654,10 @@ impl Fixture {
         let value: serde_json::Value =
             serde_json::from_slice(&captured.stdout).unwrap_or_else(|err| {
                 panic!(
-                    "cooldown {args:?} (in {dir:?}) did not emit JSON: {err}\n--- stdout ---\n{}\n--- stderr ---\n{}",
-                    captured.stdout_str(),
-                    captured.stderr_str(),
+                    "{}",
+                    captured.failure(&format!(
+                        "cooldown {args:?} (in {dir:?}) did not emit JSON: {err}"
+                    ))
                 )
             });
         Envelope { value }
@@ -666,13 +668,12 @@ impl Fixture {
         let mut full: Vec<&str> = args.to_vec();
         full.push("--json");
         let captured = self.cooldown_traced(phase, &full)?;
-        let value: serde_json::Value = serde_json::from_slice(&captured.stdout).map_err(|error| {
-            eyre::eyre!(
-                "cooldown {args:?} did not emit JSON: {error}\n--- stdout ---\n{}\n--- stderr ---\n{}",
-                captured.stdout_str(),
-                captured.stderr_str(),
-            )
-        })?;
+        let value: serde_json::Value =
+            serde_json::from_slice(&captured.stdout).map_err(|error| {
+                eyre::eyre!(
+                    captured.failure(&format!("cooldown {args:?} did not emit JSON: {error}"))
+                )
+            })?;
         Ok(Envelope { value })
     }
 
@@ -778,11 +779,35 @@ impl CapturedOutput {
         String::from_utf8_lossy(&self.stderr).into_owned()
     }
 
+    /// A failure message: the headline, then both captured streams under their own headers.
+    fn failure(&self, headline: &str) -> String {
+        formatdoc! {"
+            {headline}
+            --- stdout ---
+            {}
+            --- stderr ---
+            {}",
+            self.stdout_str(),
+            self.stderr_str(),
+        }
+    }
+
+    /// The failure message of a command that exited unsuccessfully.
+    fn failed(&self) -> String {
+        self.failure(&format!(
+            "command failed ({}): status={:?}",
+            self.label,
+            self.status.code()
+        ))
+    }
+
     fn is_transient_tool_failure(&self) -> bool {
         if self.status.success() {
             return false;
         }
-        let haystack = format!("{}\n{}", self.stdout_str(), self.stderr_str()).to_ascii_lowercase();
+        let haystack = [self.stdout_str(), self.stderr_str()]
+            .join("\n")
+            .to_ascii_lowercase();
         [
             "connection reset",
             "ssl connect error",
@@ -811,14 +836,7 @@ impl CapturedOutput {
 
     /// Assert the command exited successfully, surfacing stderr on failure.
     pub fn expect_success(self) -> Self {
-        assert!(
-            self.status.success(),
-            "command failed ({}): status={:?}\n--- stdout ---\n{}\n--- stderr ---\n{}",
-            self.label,
-            self.status.code(),
-            self.stdout_str(),
-            self.stderr_str(),
-        );
+        assert!(self.status.success(), "{}", self.failed());
         self
     }
 
@@ -827,13 +845,7 @@ impl CapturedOutput {
         if self.status.success() {
             return Ok(self);
         }
-        Err(eyre::eyre!(
-            "command failed ({}): status={:?}\n--- stdout ---\n{}\n--- stderr ---\n{}",
-            self.label,
-            self.status.code(),
-            self.stdout_str(),
-            self.stderr_str(),
-        ))
+        Err(eyre::eyre!(self.failed()))
     }
 }
 

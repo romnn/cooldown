@@ -571,45 +571,48 @@ pub(crate) mod tests {
         let leaves = leaves
             .into_iter()
             .map(|version| {
+                // The entry's YAML indentation is part of its text, which indoc! would strip.
+                // ast-grep-ignore: rust-multiline-string-needs-indoc
                 format!("\n  leaf@{version}:\n    resolution: {{integrity: sha512-{version}}}\n")
             })
             .collect::<Vec<_>>()
             .concat();
-        format!(
-            indoc! {"
-                lockfileVersion: '9.0'
+        formatdoc! {"
+            lockfileVersion: '9.0'
 
-                importers:
+            importers:
 
-                  .:
-                    dependencies:
-                      p:
-                        specifier: ^1.0.0
-                        version: 1.0.0
-                      q:
-                        specifier: ^1.0.0
-                        version: 1.0.0
+              .:
+                dependencies:
+                  p:
+                    specifier: ^1.0.0
+                    version: 1.0.0
+                  q:
+                    specifier: ^1.0.0
+                    version: 1.0.0
 
-                packages:
+            packages:
 
-                  p@1.0.0:
-                    resolution: {{integrity: sha512-p}}
+              p@1.0.0:
+                resolution: {{integrity: sha512-p}}
 
-                  q@1.0.0:
-                    resolution: {{integrity: sha512-q}}
-                {}
-                snapshots:
+              q@1.0.0:
+                resolution: {{integrity: sha512-q}}
+            {}
+            snapshots:
 
-                  p@1.0.0:
-                    dependencies:
-                      leaf: {}
+              p@1.0.0:
+                dependencies:
+                  leaf: {}
 
-                  q@1.0.0:
-                    dependencies:
-                      leaf: {}
-            "},
-            leaves, p_binds, q_binds
-        )
+              q@1.0.0:
+                dependencies:
+                  leaf: {}
+            ",
+            leaves,
+            p_binds,
+            q_binds,
+        }
     }
 
     /// A copy replaced for every dependent lands; one advanced for only some dependents does not,
@@ -781,45 +784,41 @@ pub(crate) mod tests {
     #[test]
     fn rewritten_peer_contexts_leave_requirements_unpaired() -> eyre::Result<()> {
         let lock = |old: &str, new: &str| {
-            format!(
-                indoc! {"
-                    lockfileVersion: '9.0'
+            formatdoc! {"
+                lockfileVersion: '9.0'
 
-                    importers:
+                importers:
 
-                      .:
-                        dependencies:
-                          host:
-                            specifier: ^1.0.0
-                            version: 1.0.0
+                  .:
+                    dependencies:
+                      host:
+                        specifier: ^1.0.0
+                        version: 1.0.0
 
-                    packages:
+                packages:
 
-                      plugin@7.1.0:
-                        resolution: {{integrity: sha512-p}}
+                  plugin@7.1.0:
+                    resolution: {{integrity: sha512-p}}
 
-                      plugin@7.2.0:
-                        resolution: {{integrity: sha512-q}}
+                  plugin@7.2.0:
+                    resolution: {{integrity: sha512-q}}
 
-                      core@{old}:
-                        resolution: {{integrity: sha512-old}}
+                  core@{old}:
+                    resolution: {{integrity: sha512-old}}
 
-                      core@{new}:
-                        resolution: {{integrity: sha512-new}}
+                  core@{new}:
+                    resolution: {{integrity: sha512-new}}
 
-                    snapshots:
+                snapshots:
 
-                      plugin@7.1.0(core@{new}):
-                        dependencies:
-                          core: {new}
+                  plugin@7.1.0(core@{new}):
+                    dependencies:
+                      core: {new}
 
-                      plugin@7.2.0(core@{old}):
-                        dependencies:
-                          core: {old}
-                "},
-                old = old,
-                new = new
-            )
+                  plugin@7.2.0(core@{old}):
+                    dependencies:
+                      core: {old}
+            "}
         };
         let ledger = ledger(&lock("7.29.7", "8.0.9"), &lock("7.29.8", "8.0.10"))?;
 

@@ -1117,12 +1117,19 @@ mod tests {
         std::fs::create_dir_all(repo.join("incubator")).expect("mkdir");
         std::fs::write(
             repo.join("Cargo.toml"),
-            "[workspace]\nmembers = [\"packages/dep\"]\n",
+            indoc! {r#"
+                [workspace]
+                members = ["packages/dep"]
+            "#},
         )
         .expect("write");
         std::fs::write(
             repo.join("packages/dep/Cargo.toml"),
-            "[package]\nname = \"dep\"\nedition.workspace = true\n",
+            indoc! {r#"
+                [package]
+                name = "dep"
+                edition.workspace = true
+            "#},
         )
         .expect("write");
         std::fs::write(repo.join("incubator/Cargo.toml"), "[workspace]\n").expect("write");
@@ -1145,13 +1152,20 @@ mod tests {
         std::fs::create_dir_all(repo.join("ws/member")).expect("mkdir");
         std::fs::write(
             repo.join("standalone/Cargo.toml"),
-            "[workspace]\n[package]\nname = \"standalone\"\n",
+            indoc! {r#"
+                [workspace]
+                [package]
+                name = "standalone"
+            "#},
         )
         .expect("write");
         std::fs::write(repo.join("ws/Cargo.toml"), "[workspace]\n").expect("write");
         std::fs::write(
             repo.join("ws/member/Cargo.toml"),
-            "[package]\nname = \"member\"\n",
+            indoc! {r#"
+                [package]
+                name = "member"
+            "#},
         )
         .expect("write");
 
@@ -1388,8 +1402,8 @@ mod tests {
     fn unsupported_cargo_configuration_inputs_fail_explicitly() -> eyre::Result<()> {
         let config = Utf8Path::new("/project/.cargo/config.toml");
         for (contents, expected) in [
-            ("include = [\"shared.toml\"]", "uses `include`"),
-            ("paths = [\"../override\"]", "uses local `paths`"),
+            (r#"include = ["shared.toml"]"#, "uses `include`"),
+            (r#"paths = ["../override"]"#, "uses local `paths`"),
             (
                 indoc! {r#"
                     [resolver]

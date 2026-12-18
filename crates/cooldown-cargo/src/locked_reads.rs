@@ -9,8 +9,9 @@
 //! Two reads of the same staged root with the same inputs therefore return the same graph or the
 //! same stale-lock refusal, and an upgrade's trials reread identical files many times over.
 
+use parking_lot::Mutex;
 use std::collections::VecDeque;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
 use camino::{Utf8Path, Utf8PathBuf};
 use cooldown_core::{CoreError, Project};
@@ -49,7 +50,6 @@ impl LockedReads {
     fn get(&self, root: &Utf8Path, inputs: &StagedInputs) -> Option<ReadOutcome> {
         self.reads
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .iter()
             .rev()
             .find(|read| read.root == root && &read.inputs == inputs)
@@ -59,17 +59,11 @@ impl LockedReads {
     /// Forgets every read.
     #[cfg(all(test, unix))]
     pub(crate) fn clear(&self) {
-        self.reads
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clear();
+        self.reads.lock().clear();
     }
 
     fn insert(&self, read: LockedRead) {
-        let mut reads = self
-            .reads
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut reads = self.reads.lock();
         reads.retain(|kept| kept.root != read.root || kept.inputs != read.inputs);
         if reads.len() == Self::CAPACITY {
             reads.pop_front();
@@ -309,7 +303,14 @@ mod tests {
         assert_eq!(fixture.count()?, 1);
 
         // A changed lock that Cargo refuses as stale, twice
-        std::fs::write(&lock, "version = 4\n\n# changed\n")?;
+        std::fs::write(
+            &lock,
+            indoc! {"
+            version = 4
+
+            # changed
+        "},
+        )?;
         fixture.mark("stale")?;
         for _ in 0..2 {
             let read = fixture.read().await.err();

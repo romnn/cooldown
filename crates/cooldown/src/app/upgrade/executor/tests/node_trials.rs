@@ -21,8 +21,10 @@ use cooldown_core::{
     ResolveInputs, SkipReason, Skipped, TargetFallback, ToolId, ToolRead, ToolTermination,
     ToolWrite, UpdateKind, VerifyReport, Version,
 };
+use indoc::indoc;
+use parking_lot::Mutex;
 use std::collections::BTreeMap;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
 const NODE: ToolId = ToolId("fakenode");
 const LOCKFILE: &str = "package-lock.json";
@@ -304,15 +306,15 @@ impl FakeNode {
     }
 
     fn apply_saw_lock(&self) -> Vec<Vec<u8>> {
-        self.apply_saw_lock.lock().expect("apply log").clone()
+        self.apply_saw_lock.lock().clone()
     }
 
     fn check_saw_lock(&self) -> Vec<Vec<u8>> {
-        self.check_saw_lock.lock().expect("lock check log").clone()
+        self.check_saw_lock.lock().clone()
     }
 
     fn backstop_saw(&self) -> Option<BackstopView> {
-        self.backstop_saw.lock().expect("backstop view").clone()
+        self.backstop_saw.lock().clone()
     }
 
     fn with_native(mut self, native: NativeList) -> Self {
@@ -321,11 +323,11 @@ impl FakeNode {
     }
 
     fn events(&self) -> Vec<&'static str> {
-        self.events.lock().expect("event log").clone()
+        self.events.lock().clone()
     }
 
     fn record(&self, event: &'static str) {
-        self.events.lock().expect("event log").push(event);
+        self.events.lock().push(event);
     }
 
     fn with_transitive_advance(mut self) -> Self {
@@ -350,7 +352,7 @@ impl FakeNode {
     }
 
     fn trials(&self) -> Vec<Vec<String>> {
-        self.trials.lock().expect("trial log").clone()
+        self.trials.lock().clone()
     }
 
     /// The skip the resolver reports for `change` instead of landing it, if any; `earlier` counts
@@ -415,7 +417,10 @@ impl FakeNode {
             Some(Failure::Crash) => Err(CoreError::Tool {
                 tool: "fakenode".to_string(),
                 termination: ToolTermination::Signal(6),
-                stderr: "conflicting peer requirements\ncorrupted double-linked list".to_string(),
+                stderr: indoc! {"
+                    conflicting peer requirements
+                    corrupted double-linked list"}
+                .to_string(),
             }),
             Some(Failure::PendingRecovery) => Err(CoreError::PendingRecovery(
                 "the resolver left recovery evidence".to_string(),
@@ -574,7 +579,6 @@ impl ToolRead for FakeNode {
     ) -> cooldown_core::Result<LockVerifyReport> {
         self.check_saw_lock
             .lock()
-            .expect("lock check log")
             .push(std::fs::read(project.root.join(LOCKFILE)).unwrap_or_default());
         if self.probe_fails_after_apply && self.events().contains(&"apply") {
             return Err(CoreError::Tool {
@@ -746,7 +750,7 @@ impl ToolWrite for FakeNode {
         // apply, and only that one rewrites or edits anything.
         let after_apply = self.events().contains(&"apply");
         self.record("backstop");
-        *self.backstop_saw.lock().expect("backstop view") = Some(BackstopView {
+        *self.backstop_saw.lock() = Some(BackstopView {
             root: project.root.clone(),
             list: std::fs::read_to_string(project.root.join(NATIVE)).ok(),
         });
@@ -841,7 +845,6 @@ impl ToolWrite for FakeNode {
         let (project, plan, _) = mutation.parts_for(self)?;
         self.apply_saw_lock
             .lock()
-            .expect("apply log")
             .push(std::fs::read(project.root.join(LOCKFILE)).unwrap_or_default());
         let mut versions = lock(project)?;
         let targets: Vec<String> = plan
@@ -853,7 +856,7 @@ impl ToolWrite for FakeNode {
             std::fs::write(&shared.path, targets.join(","))?;
         }
         let earlier = {
-            let mut trials = self.trials.lock().expect("trial log");
+            let mut trials = self.trials.lock();
             let earlier = self.script.refused_after_first.map_or(0, |refused| {
                 trials
                     .iter()
@@ -891,7 +894,7 @@ impl ToolWrite for FakeNode {
                     .any(|planned| planned.package.name == float.floated && !self.holds(planned))
             {
                 versions.insert(float.floated.to_string(), float.to.to_string());
-                if let Some(trial) = self.trials.lock().expect("trial log").last_mut() {
+                if let Some(trial) = self.trials.lock().last_mut() {
                     trial.push(format!("float:{}@{}", float.floated, float.to));
                 }
                 if let Some(straggler) = &self.script.straggler

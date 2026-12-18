@@ -29,7 +29,7 @@ impl WidenFixture {
             [dependencies]
         "#});
         for planned in &changes {
-            writeln!(&mut manifest, "{} = \"1\"", planned.package.name)?;
+            writeln!(&mut manifest, r#"{} = "1""#, planned.package.name)?;
         }
         std::fs::write(root.join("Cargo.toml"), manifest)?;
         std::fs::write(root.join("Cargo.lock"), Self::lock(&changes, 0))?;
@@ -149,13 +149,13 @@ impl WidenFixture {
         for (index, planned) in changes.iter().enumerate() {
             let name = &planned.package.name;
             let version = if index < landed { "2.0.0" } else { "1.0.0" };
-            lock.push_str(&formatdoc! {r#"
+            let _ = writedoc! {lock, r#"
                 [[package]]
                 name = "{name}"
                 version = "{version}"
                 source = "registry+https://github.com/rust-lang/crates.io-index"
 
-            "#});
+            "#};
         }
         lock
     }
@@ -304,9 +304,9 @@ async fn a_joint_probe_retries_without_the_candidate_cargo_refused() -> eyre::Re
 
     // The refused candidate keeps its original requirement for its own per-change attempt.
     let manifest = std::fs::read_to_string(&fixture.project.manifest)?;
-    assert!(manifest.contains("pkg000 = \"2"), "{manifest}");
-    assert!(manifest.contains("pkg001 = \"1\""), "{manifest}");
-    assert!(manifest.contains("pkg002 = \"2"), "{manifest}");
+    assert!(manifest.contains(r#"pkg000 = "2"#), "{manifest}");
+    assert!(manifest.contains(r#"pkg001 = "1""#), "{manifest}");
+    assert!(manifest.contains(r#"pkg002 = "2"#), "{manifest}");
     Ok(())
 }
 
@@ -342,7 +342,7 @@ async fn a_joint_probe_retries_without_the_candidate_its_refusal_chain_cites() -
     assert_eq!(fixture.invocations()?.len(), 2);
     assert_eq!(stats.joint_retries, 1);
     let manifest = std::fs::read_to_string(&fixture.project.manifest)?;
-    assert!(manifest.contains("pkg001 = \"1\""), "{manifest}");
+    assert!(manifest.contains(r#"pkg001 = "1""#), "{manifest}");
     Ok(())
 }
 
@@ -419,9 +419,9 @@ fn splitting_lock(widened: [bool; 3]) -> String {
     let [pkg000, pkg001, pkg002] = widened.map(|moved| if moved { "2.0.0" } else { "1.0.0" });
     let shared = |name: &str, moved: bool| {
         if moved {
-            (format!("\"{name} 1.0.0\""), format!("\"{name} 2.0.0\""))
+            (format!(r#""{name} 1.0.0""#), format!(r#""{name} 2.0.0""#))
         } else {
-            (format!("\"{name}\""), format!("\"{name}\""))
+            (format!(r#""{name}""#), format!(r#""{name}""#))
         }
     };
     let [moved0, moved1, _] = widened;
@@ -459,13 +459,13 @@ fn splitting_lock(widened: [bool; 3]) -> String {
             &["1.0.0"]
         };
         for version in versions {
-            content.push_str(&formatdoc! {r#"
+            let _ = writedoc! {content, r#"
 
                 [[package]]
                 name = "{name}"
                 version = "{version}"
                 source = "registry+https://github.com/rust-lang/crates.io-index"
-            "#});
+            "#};
         }
     }
     content
@@ -520,9 +520,9 @@ async fn a_fast_joint_probe_drops_every_culprit_of_one_resolve() -> eyre::Result
 
         // The splitting candidates keep their original requirements for their own attempts.
         let manifest = std::fs::read_to_string(&fixture.project.manifest)?;
-        assert!(manifest.contains("pkg000 = \"1\""), "{manifest}");
-        assert!(manifest.contains("pkg001 = \"1\""), "{manifest}");
-        assert!(manifest.contains("pkg002 = \"2"), "{manifest}");
+        assert!(manifest.contains(r#"pkg000 = "1""#), "{manifest}");
+        assert!(manifest.contains(r#"pkg001 = "1""#), "{manifest}");
+        assert!(manifest.contains(r#"pkg002 = "2"#), "{manifest}");
 
         // Each splitting candidate is blamed with its own split as an acceptance-rule violation,
         // and the candidate that landed records nothing.
@@ -557,8 +557,8 @@ async fn partial_replay_keeps_only_the_independently_reached_widen() -> eyre::Re
     assert_eq!(fixture.invocations()?.len(), 2);
     assert_eq!(stats.partial_replays_kept, 1);
     let manifest = std::fs::read_to_string(&fixture.project.manifest)?;
-    assert!(manifest.contains("pkg000 = \"2"), "{manifest}");
-    assert!(manifest.contains("pkg001 = \"1\""), "{manifest}");
+    assert!(manifest.contains(r#"pkg000 = "2"#), "{manifest}");
+    assert!(manifest.contains(r#"pkg001 = "1""#), "{manifest}");
     Ok(())
 }
 
@@ -616,7 +616,7 @@ async fn fifty_candidate_partial_probe_uses_two_resolves() -> eyre::Result<()> {
 
 #[tokio::test]
 async fn interrupted_joint_resolve_propagates_without_replay() -> eyre::Result<()> {
-    let fixture = WidenFixture::new(2, "kill -TERM \"$$\"")?;
+    let fixture = WidenFixture::new(2, r#"kill -TERM "$$""#)?;
     let original_manifest = std::fs::read(&fixture.project.manifest)?;
     let original_lock = std::fs::read(fixture.project.root.join("Cargo.lock"))?;
     let journal = fixture.journal().await?;
@@ -714,7 +714,7 @@ async fn a_no_op_widen_companion_still_participates_in_the_joint_seed() -> eyre:
     let original = std::fs::read_to_string(&fixture.project.manifest)?;
     std::fs::write(
         &fixture.project.manifest,
-        original.replace("pkg001 = \"1\"", "pkg001 = \"2.0.0\""),
+        original.replace(r#"pkg001 = "1""#, r#"pkg001 = "2.0.0""#),
     )?;
     let journal = fixture.journal().await?;
     let mut stats = WholeGraphStats::default();
@@ -830,8 +830,8 @@ async fn inherited_workspace_constraints_widen_at_the_shared_owner() -> eyre::Re
             .is_some()
     );
     let root = std::fs::read_to_string(&fixture.project.manifest)?;
-    assert!(root.contains("pkg000 = \"2"), "{root}");
-    assert!(root.contains("pkg001 = \"2"), "{root}");
+    assert!(root.contains(r#"pkg000 = "2"#), "{root}");
+    assert!(root.contains(r#"pkg001 = "2"#), "{root}");
     assert_eq!(std::fs::read_to_string(member_manifest)?, member_original);
     Ok(())
 }
@@ -841,14 +841,14 @@ async fn rejected_metadata_restores_removed_and_renamed_follower_entries_and_loc
 -> eyre::Result<()> {
     let mut fixture = WidenFixture::new(
         2,
-        indoc! {"
-        ! grep -q 'pkg000-old =' hack/Cargo.toml
-        ! grep -q 'pkg001-old =' hack/Cargo.toml
-        grep -q 'pkg001-new =' hack/Cargo.toml
-        printf '\n# metadata touched the lock\n' >> Cargo.lock
-        echo 'error: joint resolve failed' >&2
-        exit 101
-    "},
+        indoc! {r"
+            ! grep -q 'pkg000-old =' hack/Cargo.toml
+            ! grep -q 'pkg001-old =' hack/Cargo.toml
+            grep -q 'pkg001-new =' hack/Cargo.toml
+            printf '\n# metadata touched the lock\n' >> Cargo.lock
+            echo 'error: joint resolve failed' >&2
+            exit 101
+        "},
     )?;
     std::fs::write(
         &fixture.project.manifest,
@@ -924,14 +924,7 @@ async fn rejected_metadata_restores_removed_and_renamed_follower_entries_and_loc
             file.contents().expect("captured file")
         );
     }
-    assert!(
-        fixture
-            .tool
-            .refused_alone
-            .lock()
-            .expect("refusal memory lock")
-            .is_empty()
-    );
+    assert!(fixture.tool.refused_alone.lock().is_empty());
     assert_eq!(fixture.invocations()?.len(), 1);
     Ok(())
 }
@@ -1144,7 +1137,10 @@ async fn a_manifest_created_while_cargo_runs_stops_the_probe_and_is_kept() -> ey
     );
     assert_eq!(
         std::fs::read_to_string(fixture.project.root.join("missing/Cargo.toml"))?,
-        "[package]\nname = \"created\"\n"
+        indoc! {r#"
+            [package]
+            name = "created"
+        "#}
     );
     assert_eq!(fixture.invocations()?.len(), 1);
     Ok(())
@@ -1248,7 +1244,7 @@ async fn duplicate_lock_moves_keep_each_members_independent_reach_obligation() -
     );
     assert!(
         std::fs::read_to_string(fixture.project.root.join("app-a/Cargo.toml"))?
-            .contains("pkg000 = \"2")
+            .contains(r#"pkg000 = "2"#)
     );
     Ok(())
 }
@@ -1297,13 +1293,13 @@ fn lock_with_selected_targets(changes: &[Change], targets: &[&str]) -> String {
         } else {
             "1.0.0"
         };
-        lock.push_str(&formatdoc! {r#"
+        let _ = writedoc! {lock, r#"
             [[package]]
             name = "{name}"
             version = "{version}"
             source = "registry+https://github.com/rust-lang/crates.io-index"
 
-        "#});
+        "#};
     }
     lock
 }
@@ -1362,8 +1358,8 @@ async fn singleton_after_partial_replay_cannot_displace_retained_or_earlier_targ
     assert!(lock.has_crates_io_package("pkg002", "2.0.0"));
     assert!(lock.has_crates_io_package("pkg001", "1.0.0"));
     let manifest = std::fs::read_to_string(&fixture.project.manifest)?;
-    assert!(manifest.contains("pkg000 = \"2"), "{manifest}");
-    assert!(manifest.contains("pkg001 = \"1\""), "{manifest}");
+    assert!(manifest.contains(r#"pkg000 = "2"#), "{manifest}");
+    assert!(manifest.contains(r#"pkg001 = "1""#), "{manifest}");
     assert_eq!(fixture.report(&rejections)?.applied.len(), 2);
     Ok(())
 }
@@ -1398,7 +1394,7 @@ async fn no_op_end_round_pin_cannot_displace_retained_or_earlier_targets() -> ey
     fixture.tool = fixture.tool.with_rejection_memo(false);
     // pkg002 already admits its target, so its singleton widening is a no-op.
     let manifest = std::fs::read_to_string(&fixture.project.manifest)?
-        .replace("pkg002 = \"1\"", "pkg002 = \"2\"");
+        .replace(r#"pkg002 = "1""#, r#"pkg002 = "2""#);
     std::fs::write(&fixture.project.manifest, manifest)?;
     std::fs::write(
         fixture.project.root.join("Cargo.lock"),
@@ -1429,9 +1425,9 @@ async fn no_op_end_round_pin_cannot_displace_retained_or_earlier_targets() -> ey
     assert!(lock.has_crates_io_package("pkg001", "1.0.0"));
     assert!(lock.has_crates_io_package("pkg002", "1.0.0"));
     let manifest = std::fs::read_to_string(&fixture.project.manifest)?;
-    assert!(manifest.contains("pkg000 = \"2"), "{manifest}");
-    assert!(manifest.contains("pkg001 = \"1\""), "{manifest}");
-    assert!(manifest.contains("pkg002 = \"2\""), "{manifest}");
+    assert!(manifest.contains(r#"pkg000 = "2"#), "{manifest}");
+    assert!(manifest.contains(r#"pkg001 = "1""#), "{manifest}");
+    assert!(manifest.contains(r#"pkg002 = "2""#), "{manifest}");
     assert_eq!(fixture.report(&rejections)?.applied.len(), 2);
     Ok(())
 }
@@ -1521,7 +1517,7 @@ fn singleton_displacement_fixture() -> eyre::Result<WidenFixture> {
         }];
     }
     let original_manifest = std::fs::read_to_string(&fixture.project.manifest)?
-        .replace("pkg000 = \"1\"", "pkg000 = \"2\"");
+        .replace(r#"pkg000 = "1""#, r#"pkg000 = "2""#);
     std::fs::write(&fixture.project.manifest, &original_manifest)?;
     let original_lock = lock_with_selected_targets(&fixture.changes, &["pkg000"]);
     std::fs::write(fixture.project.root.join("Cargo.lock"), &original_lock)?;
@@ -1824,8 +1820,8 @@ async fn composite_widen_transport_failures_disqualify_the_outer_rejection() -> 
 #[tokio::test]
 async fn a_refused_in_range_pin_raises_its_requirement_only_under_rewrite() -> eyre::Result<()> {
     for (rewrite, requirement, landed) in [
-        (RewriteMode::Auto, "pkg000 = \"1\"", false),
-        (RewriteMode::Always, "pkg000 = \"1.5.0\"", true),
+        (RewriteMode::Auto, r#"pkg000 = "1""#, false),
+        (RewriteMode::Always, r#"pkg000 = "1.5.0""#, true),
     ] {
         // Only a raised floor lets Cargo re-resolve the target; every pin and seed is refused.
         let mut fixture = WidenFixture::new(
@@ -1949,7 +1945,7 @@ impl OvershootCase {
             }];
         }
         let manifest = std::fs::read_to_string(&fixture.project.manifest)?
-            .replace("pkg000 = \"1\"", &format!("pkg000 = \"{requirement}\""));
+            .replace(r#"pkg000 = "1""#, &format!(r#"pkg000 = "{requirement}""#));
         std::fs::write(&fixture.project.manifest, manifest)?;
         let root = fixture.project.root.clone();
         for (state, app, holder) in [
@@ -1998,13 +1994,13 @@ fn overshoot_lock(app: &str, holder: &str) -> String {
         dependencies = ["pkg000 {holder}"]
     "#};
     for version in versions {
-        lock.push_str(&formatdoc! {r#"
+        let _ = writedoc! {lock, r#"
 
             [[package]]
             name = "pkg000"
             version = "{version}"
             source = "{crates_io}"
-        "#});
+        "#};
     }
     lock
 }
@@ -2093,7 +2089,7 @@ async fn a_widen_overshooting_its_target_lands_once_pinned_back() -> eyre::Resul
         std::fs::read_to_string(fixture.project.root.join("Cargo.lock"))?,
         overshoot_lock(case.target, case.holder)
     );
-    assert!(!std::fs::read_to_string(&fixture.project.manifest)?.contains("pkg000 = \"~1.0\""));
+    assert!(!std::fs::read_to_string(&fixture.project.manifest)?.contains(r#"pkg000 = "~1.0""#));
     // The copy `app` binds is pinned, and the member graph is read again from the pinned lock.
     let invocations = fixture.invocations()?;
     let pin_back = invocations
@@ -2120,8 +2116,12 @@ async fn a_pinned_back_split_is_judged_again_under_another_plan() -> eyre::Resul
     let fixture = OvershootCase::NEW_LINE.fixture()?;
     let landed = fixture.project.root.join("landed.lock");
     let moved_helper = std::fs::read_to_string(&landed)?.replace(
-        "name = \"helper\"\nversion = \"1.0.0\"",
-        "name = \"helper\"\nversion = \"1.1.0\"",
+        indoc! {r#"
+            name = "helper"
+            version = "1.0.0""#},
+        indoc! {r#"
+            name = "helper"
+            version = "1.1.0""#},
     );
     std::fs::write(&landed, moved_helper)?;
     let helper = Change {
@@ -2212,7 +2212,7 @@ async fn a_refused_pin_back_is_held_with_its_refusal_and_not_replayed() -> eyre:
             .get(&key)
             .ok_or_else(|| eyre::eyre!("attempt {attempt}: {rejections:?}"))?;
         assert_eq!(detail.origin, DiagnosticOrigin::Resolver, "{detail:?}");
-        assert!(detail.text.contains("pkg000 = \"^1.2\""), "{detail:?}");
+        assert!(detail.text.contains(r#"pkg000 = "^1.2""#), "{detail:?}");
         // Each attempt tried the pin back itself.
         let pins_back = fixture
             .invocations()?
@@ -2306,7 +2306,7 @@ fn pair_fixture() -> eyre::Result<WidenFixture> {
         }];
     }
     let manifest =
-        std::fs::read_to_string(&fixture.project.manifest)?.replace(" = \"1\"", " = \"~1.0\"");
+        std::fs::read_to_string(&fixture.project.manifest)?.replace(r#" = "1""#, r#" = "~1.0""#);
     std::fs::write(&fixture.project.manifest, manifest)?;
     let root = fixture.project.root.clone();
     for (state, first, second) in [
@@ -2440,7 +2440,7 @@ async fn a_refused_joint_pin_back_holds_its_candidate_with_the_refusal() -> eyre
         .get(&rejection_key(&fixture.changes[1]))
         .ok_or_else(|| eyre::eyre!("the short candidate keeps a reason: {rejections:?}"))?;
     assert_eq!(detail.origin, DiagnosticOrigin::Resolver, "{detail:?}");
-    assert!(detail.text.contains("pkg001 = \"^1.2\""), "{detail:?}");
+    assert!(detail.text.contains(r#"pkg001 = "^1.2""#), "{detail:?}");
     Ok(())
 }
 
@@ -2547,7 +2547,7 @@ async fn a_subset_replay_refused_a_pin_back_keeps_the_reason() -> eyre::Result<(
         .get(&key)
         .ok_or_else(|| eyre::eyre!("the replayed candidate keeps a reason: {runs:?}"))?;
     assert_eq!(detail.origin, DiagnosticOrigin::Resolver, "{detail:?}");
-    assert!(detail.text.contains("pkg000 = \"^1.2\""), "{detail:?}");
+    assert!(detail.text.contains(r#"pkg000 = "^1.2""#), "{detail:?}");
     assert_eq!(runs[0], runs[1]);
     Ok(())
 }
@@ -2573,13 +2573,13 @@ fn excluded_lock(member: &str, excluded: &str) -> String {
         dependencies = ["pkg000 {excluded}"]
     "#};
     for version in versions {
-        lock.push_str(&formatdoc! {r#"
+        let _ = writedoc! {lock, r#"
 
             [[package]]
             name = "pkg000"
             version = "{version}"
             source = "{crates_io}"
-        "#});
+        "#};
     }
     lock
 }

@@ -79,7 +79,13 @@ fn check_gates_a_bun_lock_bun_proves_current() {
     skip_if_missing!("bun");
     let fixture = lock_probe_fixture();
     // A project bunfig pointing Bun's cache into the checkout, which the probe must override
-    fixture.write("bunfig.toml", "[install.cache]\ndir = \"./.bun-cache\"\n");
+    fixture.write(
+        "bunfig.toml",
+        indoc! {r#"
+        [install.cache]
+        dir = "./.bun-cache"
+    "#},
+    );
     // An install tree a real install would replace, with a file no package owns
     fixture.write("node_modules/sentinel.txt", "left alone\n");
     fixture.write(
@@ -136,7 +142,13 @@ fn check_reports_a_bun_lock_bun_refuses_as_stale() {
 fn check_refuses_a_disabled_cache_without_touching_the_project() {
     skip_if_missing!("bun");
     for (file, content) in [
-        ("bunfig.toml", "[install.cache]\ndisable = true\n"),
+        (
+            "bunfig.toml",
+            indoc! {"
+            [install.cache]
+            disable = true
+        "},
+        ),
         (".npmrc", "cache=false\n"),
         (".npmrc", "cache=false # keep Bun's cache off\n"),
     ] {

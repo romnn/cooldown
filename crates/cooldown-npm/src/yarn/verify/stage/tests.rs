@@ -3,6 +3,7 @@ use crate::lock::yarn_berry_fixtures::{EVERY_SOURCE, ProjectFile, SCHEMA_FILES, 
 use crate::manifest::workspaces::YarnEnvironment;
 use camino::{Utf8Path, Utf8PathBuf};
 use color_eyre::eyre;
+use indoc::indoc;
 use std::collections::BTreeSet;
 
 /// A temporary directory standing in for the filesystem around a project: a home directory, the
@@ -845,7 +846,13 @@ fn an_unreadable_or_refused_rc_file_declines() -> eyre::Result<()> {
 
     let world = new_world()?;
     let root = world.project("project")?;
-    write(&world.home.join(".yarnrc.yml"), "plugins:\n  - x.cjs\n")?;
+    write(
+        &world.home.join(".yarnrc.yml"),
+        indoc! {"
+        plugins:
+          - x.cjs
+    "},
+    )?;
     assert_mentions(&world.declined(&root)?, "configures Yarn plugins");
     Ok(())
 }
@@ -1064,7 +1071,13 @@ fn the_copy_and_its_digest_cover_every_input() -> eyre::Result<()> {
         || -> eyre::Result<Option<super::InputDigest>> { Ok(world.ready(&root)?.digest()?) };
     assert_eq!(replan()?, planned);
     let changes = [
-        (root.join("local/bin.sh"), "#!/bin/sh\nexit 1\n"),
+        (
+            root.join("local/bin.sh"),
+            indoc! {"
+            #!/bin/sh
+            exit 1
+        "},
+        ),
         (root.join("packages/new/package.json"), "{}"),
         (world.home.join(".yarnrc.yml"), "enableTelemetry: false\n"),
     ];
@@ -1079,6 +1092,7 @@ fn the_copy_and_its_digest_cover_every_input() -> eyre::Result<()> {
 
     // Dropping the copy deletes it.
     let scratch = staged.scratch.root().to_path_buf();
+    // ast-grep-ignore: no-explicit-drop
     drop(staged);
     assert!(!scratch.exists());
     Ok(())
@@ -1208,10 +1222,11 @@ fn a_folder_keeps_its_permissions_and_they_are_digested() -> eyre::Result<()> {
         0o500
     );
     let scratch = read_only.scratch.root().to_path_buf();
+    // Dropping the copy deletes it, read-only directories included.
+    // ast-grep-ignore: no-explicit-drop
     drop(read_only);
     assert!(!scratch.exists());
     set(&root.join("local/lib"), 0o755)?;
-    drop(staged);
     Ok(())
 }
 
@@ -1231,7 +1246,11 @@ struct Swap {
 /// traversal reaches it first.
 #[test]
 fn a_screened_input_changed_after_planning_declines_the_copy() -> eyre::Result<()> {
-    let networked = "networkSettings:\n  registry.yarnpkg.com:\n    enableNetwork: true\n";
+    let networked = indoc! {"
+        networkSettings:
+          registry.yarnpkg.com:
+            enableNetwork: true
+    "};
     let exec = r#"{"name":"pkg-a","dependencies":{"x":"exec:./x.js"}}"#;
     // The workspace `packages/a` is also the `file:` folder of a root dependency.
     let wrapping = r#"{"name":"berry-root","private":true,"workspaces":["packages/*"],"dependencies":{"wrapped-a":"file:./packages/a"}}"#;

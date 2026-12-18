@@ -10,7 +10,7 @@
 
 mod support;
 
-use indoc::indoc;
+use indoc::{formatdoc, indoc};
 use support::{Envelope, Fixture, project_files};
 
 /// An instant after `six` 1.16.0 was published and before 1.17.0 was.
@@ -65,7 +65,13 @@ fn assert_only_error(check: &Envelope, kind: &str) {
 fn check_gates_a_poetry_lock_poetry_proves_current() {
     skip_if_missing!("poetry");
     let fixture = locked_fixture(PYPROJECT);
-    fixture.write("poetry.toml", "[virtualenvs]\nin-project = true\n");
+    fixture.write(
+        "poetry.toml",
+        indoc! {"
+        [virtualenvs]
+        in-project = true
+    "},
+    );
     let before = project_files(fixture.root());
 
     let check = fixture.cooldown_json(&["check", "--freeze", FREEZE]);
@@ -109,7 +115,9 @@ fn check_reports_a_same_version_source_edit_as_stale() {
 fn warned(pyproject: &str) -> String {
     pyproject.replace(
         "package-mode = false",
-        "package-mode = false\nname = \"cooldown-poetry-lock-probe\"",
+        indoc! {r#"
+            package-mode = false
+            name = "cooldown-poetry-lock-probe""#},
     )
 }
 
@@ -138,10 +146,17 @@ fn check_reads_poetry_warnings_as_no_failure() {
 #[test]
 fn check_reports_other_poetry_failures_as_tool_errors() {
     skip_if_missing!("poetry");
-    let invalid = PYPROJECT.replace("package-mode = false", "package-mode = false\nfoo = 1");
+    let invalid = PYPROJECT.replace(
+        "package-mode = false",
+        indoc! {"
+        package-mode = false
+        foo = 1"},
+    );
     let unreadable_readme = PYPROJECT.replace("six==1.16.0", "six==1.15.0").replace(
-        "requires-python = \">=3.9\"",
-        "requires-python = \">=3.9\"\nreadme = \"README.md\"",
+        r#"requires-python = ">=3.9""#,
+        indoc! {r#"
+            requires-python = ">=3.9"
+            readme = "README.md""#},
     );
     for pyproject in [invalid, unreadable_readme] {
         let fixture = locked_fixture(PYPROJECT);
@@ -162,7 +177,7 @@ fn check_accepts_a_hand_edited_registry_version() {
     let lock = String::from_utf8(fixture.read_bytes("poetry.lock")).expect("UTF-8 lock");
     fixture.write(
         "poetry.lock",
-        &lock.replace("version = \"1.16.0\"", "version = \"1.15.0\""),
+        &lock.replace(r#"version = "1.16.0""#, r#"version = "1.15.0""#),
     );
 
     let check = fixture.cooldown_json(&["check", "--freeze", FREEZE]);
@@ -182,7 +197,11 @@ fn check_refuses_an_emptied_lock() {
     let metadata = lock.find("[metadata]").expect("metadata table");
     fixture.write(
         "poetry.lock",
-        &format!("{generated}\npackage = []\n\n{}", &lock[metadata..]),
+        &formatdoc! {"
+            {generated}
+            package = []
+
+            {}", &lock[metadata..]},
     );
 
     let check = fixture.cooldown_json(&["check", "--freeze", FREEZE, "--allow-stale-lock"]);
@@ -208,8 +227,11 @@ fn check_refuses_a_direct_url_dependency() {
 fn a_group_only_package_is_direct_but_never_added_to_the_main_dependencies() {
     skip_if_missing!("poetry");
     // `pytest` 7.4.4 matured within the major line before the freeze.
-    let pyproject =
-        format!("{PYPROJECT}\n[tool.poetry.group.test.dependencies]\npytest = \"7.4.0\"\n");
+    let pyproject = formatdoc! {r#"
+            {PYPROJECT}
+            [tool.poetry.group.test.dependencies]
+            pytest = "7.4.0"
+        "#};
     let fixture = locked_fixture(&pyproject);
 
     // Direct-only evaluation covers the main and the group dependency alike

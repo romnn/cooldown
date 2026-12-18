@@ -8,8 +8,8 @@
 //! Nothing is reused in any other directory: a project's source root is the user's, and anything
 //! may change the target files there between two runs of Cargo.
 
+use parking_lot::Mutex;
 use std::collections::HashMap;
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use camino::{Utf8Component, Utf8Path, Utf8PathBuf};
@@ -63,17 +63,14 @@ impl StagedTrees {
     /// `tree`, which only cooldown writes, with outcome reuse in it on when `reusable`.
     pub(crate) fn register(&self, staged: &Utf8Path, tree: &Utf8Path, reusable: bool) {
         let registration = self.registrations.fetch_add(1, Ordering::Relaxed);
-        self.trees
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .insert(
-                staged.to_owned(),
-                StagedTree {
-                    tree: tree.to_owned(),
-                    registration,
-                    reusable,
-                },
-            );
+        self.trees.lock().insert(
+            staged.to_owned(),
+            StagedTree {
+                tree: tree.to_owned(),
+                registration,
+                reusable,
+            },
+        );
     }
 
     /// Whether `root` is a registered staged copy, which only cooldown writes.
@@ -82,11 +79,7 @@ impl StagedTrees {
     }
 
     fn get(&self, root: &Utf8Path) -> Option<StagedTree> {
-        self.trees
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .get(root)
-            .cloned()
+        self.trees.lock().get(root).cloned()
     }
 
     /// The inputs of the Cargo command `command` run in `project`, with the lock taken from

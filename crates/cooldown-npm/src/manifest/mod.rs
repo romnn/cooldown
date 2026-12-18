@@ -974,16 +974,18 @@ fn skip_ws(bytes: &[u8], mut index: usize) -> usize {
 mod tests {
     use super::*;
     use camino::Utf8PathBuf;
+    use indoc::indoc;
 
     /// Every declaration of the name is pinned, a JSON-escaped range among them, while a protocol
     /// specifier and other names stay as they are.
     #[test]
     fn pin_declarations_pins_every_range_of_the_name() -> Result<()> {
-        let manifest = r#"{
-            "dependencies": { "semver": "^7.6.0", "ms": "^2.1.0" },
-            "devDependencies": { "semver": "npm:semver@7.6.0" },
-            "peerDependencies": { "semver": "\u003e=7.0.0" }
-        }"#;
+        let manifest = indoc! {r#"
+            {
+                "dependencies": { "semver": "^7.6.0", "ms": "^2.1.0" },
+                "devDependencies": { "semver": "npm:semver@7.6.0" },
+                "peerDependencies": { "semver": "\u003e=7.0.0" }
+            }"#};
 
         let pinned = pin_declarations(manifest, Utf8Path::new("package.json"), "semver", "7.8.5")?
             .ok_or_else(|| CoreError::System("nothing was pinned".into()))?;
@@ -1531,16 +1533,36 @@ mod tests {
         let root = Utf8PathBuf::from_path_buf(dir.path().to_path_buf()).expect("utf8 root");
         std::fs::create_dir_all(root.join("apps/a")).expect("mkdir a");
         std::fs::create_dir_all(root.join("apps/b")).expect("mkdir b");
-        std::fs::write(root.join("package.json"), "{\n  \"name\": \"root\"\n}\n")
-            .expect("root manifest");
+        std::fs::write(
+            root.join("package.json"),
+            indoc! {r#"
+            {
+              "name": "root"
+            }
+        "#},
+        )
+        .expect("root manifest");
         std::fs::write(
             root.join("apps/a/package.json"),
-            "{\n  \"name\": \"a\",\n  \"scripts\": { \"show\": \"nanoid@^3.0.0\" },\n  \"dependencies\": { \"nanoid\": \"^3.0.0\", \"left-pad\": \"~1.0.0\" }\n}\n",
+            indoc! {r#"
+                {
+                  "name": "a",
+                  "scripts": { "show": "nanoid@^3.0.0" },
+                  "dependencies": { "nanoid": "^3.0.0", "left-pad": "~1.0.0" }
+                }
+            "#},
         )
         .expect("manifest a");
         std::fs::write(
             root.join("apps/b/package.json"),
-            "{\n  \"name\": \"b\",\n  \"devDependencies\": {\n    \"nanoid\" : \"<4.0.0\"\n  }\n}\n",
+            indoc! {r#"
+                {
+                  "name": "b",
+                  "devDependencies": {
+                    "nanoid" : "<4.0.0"
+                  }
+                }
+            "#},
         )
         .expect("manifest b");
 
@@ -1561,12 +1583,19 @@ mod tests {
             ]
         );
         let a = std::fs::read_to_string(root.join("apps/a/package.json")).expect("read a");
-        assert!(a.contains("\"nanoid\": \"^5.0.0\""), "{a}");
-        assert!(a.contains("\"show\": \"nanoid@^3.0.0\""), "{a}");
-        assert!(a.contains("\"left-pad\": \"~1.0.0\""), "{a}");
+        assert!(a.contains(r#""nanoid": "^5.0.0""#), "{a}");
+        assert!(a.contains(r#""show": "nanoid@^3.0.0""#), "{a}");
+        assert!(a.contains(r#""left-pad": "~1.0.0""#), "{a}");
         let b = std::fs::read_to_string(root.join("apps/b/package.json")).expect("read b");
-        assert!(b.contains("\"nanoid\" : \"^5.0.0\""), "{b}");
+        assert!(b.contains(r#""nanoid" : "^5.0.0""#), "{b}");
         let root_after = std::fs::read_to_string(root.join("package.json")).expect("read root");
-        assert_eq!(root_after, "{\n  \"name\": \"root\"\n}\n");
+        assert_eq!(
+            root_after,
+            indoc! {r#"
+            {
+              "name": "root"
+            }
+        "#}
+        );
     }
 }

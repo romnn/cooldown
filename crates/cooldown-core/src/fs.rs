@@ -783,7 +783,7 @@ struct HeldLockState {
 /// lease guards' [`Drop`].
 #[derive(Debug, Default)]
 struct HeldLockRegistry {
-    held: std::sync::Mutex<std::collections::HashMap<PathBuf, HeldLockState>>,
+    held: parking_lot::Mutex<std::collections::HashMap<PathBuf, HeldLockState>>,
 }
 
 impl HeldLockRegistry {
@@ -792,23 +792,16 @@ impl HeldLockRegistry {
         REGISTRY.get_or_init(HeldLockRegistry::default)
     }
 
-    fn lock(&self) -> std::sync::MutexGuard<'_, std::collections::HashMap<PathBuf, HeldLockState>> {
-        // Lease bookkeeping must survive a panicking sibling thread; the map itself stays
-        // consistent because every mutation below is a single insert/remove.
-        self.held
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-    }
-
     /// Whether a `shared`-mode acquisition of `path` would wait on a lock this process holds.
     fn self_conflicts(&self, path: &Path, shared: bool) -> bool {
-        self.lock()
+        self.held
+            .lock()
             .get(path)
             .is_some_and(|state| state.exclusive || (!shared && state.shared > 0))
     }
 
     fn record(&self, path: &Path, shared: bool) {
-        let mut held = self.lock();
+        let mut held = self.held.lock();
         let state = held.entry(path.to_owned()).or_default();
         if shared {
             state.shared += 1;
@@ -818,7 +811,7 @@ impl HeldLockRegistry {
     }
 
     fn release(&self, path: &Path, shared: bool) {
-        let mut held = self.lock();
+        let mut held = self.held.lock();
         let Some(state) = held.get_mut(path) else {
             return;
         };
@@ -969,21 +962,21 @@ fn record_lock_owner(file: &std::fs::File, path: &Path, identity: &str) -> Resul
 /// Returns [`CoreError::Filesystem`] on Unix when the file belongs to another user or grants any
 /// group or other permission.
 pub fn validate_owner_private_file(file: &std::fs::File, path: &Path) -> Result<(), CoreError> {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt as _;
-        let metadata = file.metadata()?;
-        let current_user = rustix::process::geteuid().as_raw();
-        if metadata.uid() != current_user || metadata.mode() & 0o077 != 0 {
-            return Err(CoreError::Filesystem(format!(
-                "authority file is not private to the current user: {}",
-                path.display()
-            )));
+    std::cfg_select! {
+        unix => {
+            use std::os::unix::fs::MetadataExt as _;
+            let metadata = file.metadata()?;
+            let current_user = rustix::process::geteuid().as_raw();
+            if metadata.uid() != current_user || metadata.mode() & 0o077 != 0 {
+                return Err(CoreError::Filesystem(format!(
+                    "authority file is not private to the current user: {}",
+                    path.display()
+                )));
+            }
         }
-    }
-    #[cfg(not(unix))]
-    {
-        let _ = (file, path);
+        _ => {
+            let _ = (file, path);
+        }
     }
     Ok(())
 }
@@ -1252,16 +1245,14 @@ fn validate_coordination_directory(
 }
 
 fn create_coordination_directory(path: &Path) -> std::io::Result<()> {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::DirBuilderExt as _;
-        let mut builder = std::fs::DirBuilder::new();
-        builder.mode(0o700);
-        builder.create(path)
-    }
-    #[cfg(not(unix))]
-    {
-        std::fs::DirBuilder::new().create(path)
+    std::cfg_select! {
+        unix => {
+            use std::os::unix::fs::DirBuilderExt as _;
+            let mut builder = std::fs::DirBuilder::new();
+            builder.mode(0o700);
+            builder.create(path)
+        }
+        _ => std::fs::DirBuilder::new().create(path),
     }
 }
 
@@ -1394,17 +1385,13 @@ pub fn remove_file_durable(path: &Path) -> Result<(), DurableWriteError> {
 /// could not be synced.
 pub fn atomic_write_durable(path: &Path, bytes: &[u8]) -> Result<(), DurableWriteError> {
     let permissions = existing_permissions(path).map_err(DurableWriteError::NotCommitted)?;
-    #[cfg(unix)]
-    {
-        atomic_write_durable_with(path, bytes, permissions.as_ref(), |parent| {
+    std::cfg_select! {
+        unix => atomic_write_durable_with(path, bytes, permissions.as_ref(), |parent| {
             std::fs::File::open(parent)?.sync_all()?;
             Ok(())
-        })
-    }
-    #[cfg(not(unix))]
-    {
-        write_replacement(path, bytes, permissions.as_ref())
-            .map_err(DurableWriteError::NotCommitted)
+        }),
+        _ => write_replacement(path, bytes, permissions.as_ref())
+            .map_err(DurableWriteError::NotCommitted),
     }
 }
 
@@ -1416,18 +1403,18 @@ pub fn atomic_write_durable(path: &Path, bytes: &[u8]) -> Result<(), DurableWrit
     )
 )]
 fn sync_parent_after_commit(path: &Path) -> Result<(), DurableWriteError> {
-    #[cfg(unix)]
-    {
-        let parent = path.parent().unwrap_or_else(|| Path::new("."));
-        std::fs::File::open(parent)
-            .and_then(|directory| directory.sync_all())
-            .map_err(CoreError::from)
-            .map_err(DurableWriteError::DurabilityUncertain)
-    }
-    #[cfg(not(unix))]
-    {
-        let _ = path;
-        Ok(())
+    std::cfg_select! {
+        unix => {
+            let parent = path.parent().unwrap_or_else(|| Path::new("."));
+            std::fs::File::open(parent)
+                .and_then(|directory| directory.sync_all())
+                .map_err(CoreError::from)
+                .map_err(DurableWriteError::DurabilityUncertain)
+        }
+        _ => {
+            let _ = path;
+            Ok(())
+        }
     }
 }
 
@@ -1688,24 +1675,24 @@ mod tests {
         let directory = tempfile::tempdir()?;
         let root = Utf8Path::from_path(directory.path())
             .ok_or_else(|| eyre::eyre!("temporary path is not UTF-8"))?;
-        let first_reader = ProjectReadLease::acquire(root, &family())?;
-        let second_reader = ProjectReadLease::acquire(root, &family())?;
+        // Both readers are released at the end of this block.
+        {
+            let _first_reader = ProjectReadLease::acquire(root, &family())?;
+            let _second_reader = ProjectReadLease::acquire(root, &family())?;
 
-        std::assert_matches!(
-            ProjectWriteLease::acquire(root, &family()),
-            Err(CoreError::LockConflict(_))
-        );
-        drop(first_reader);
-        drop(second_reader);
+            std::assert_matches!(
+                ProjectWriteLease::acquire(root, &family()),
+                Err(CoreError::LockConflict(_))
+            );
+        }
 
-        let writer = ProjectWriteLease::acquire(root, &family())?;
+        let _writer = ProjectWriteLease::acquire(root, &family())?;
         let conflict = ProjectReadLease::acquire(root, &family())
             .err()
             .ok_or_else(|| eyre::eyre!("reader acquired a write-locked project"))?;
         #[cfg(unix)]
         assert!(conflict.to_string().contains("locked by cooldown pid"));
         std::assert_matches!(conflict, CoreError::LockConflict(_));
-        drop(writer);
         Ok(())
     }
 
@@ -1749,6 +1736,8 @@ mod tests {
             Err(CoreError::LockConflict(_))
         );
         let _source = ProjectWriteLease::acquire(root, &family())?;
+        // Releasing the environment lease is what lets it be taken again.
+        // ast-grep-ignore: no-explicit-drop
         drop(environment);
         ProjectWriteLease::acquire_environment(coordination()?)?;
         Ok(())
@@ -1794,6 +1783,7 @@ mod tests {
         // Hold the lock long enough that the waiter provably blocks through several retry
         // intervals before the release lets it through.
         std::thread::sleep(std::time::Duration::from_millis(600));
+        // ast-grep-ignore: no-explicit-drop
         drop(holder);
 
         let lease = waiter
@@ -1932,7 +1922,7 @@ mod tests {
         Ok(())
     }
 
-    #[cfg(not(unix))]
+    #[cfg(windows)]
     #[test]
     fn platforms_without_owner_validation_do_not_grant_recovery_authority() -> eyre::Result<()> {
         let directory = tempfile::tempdir()?;

@@ -3,7 +3,7 @@
 //! error that `--allow-stale-lock` never waives.
 //! Unix-only because the fake manager binary is a shell script that needs unix permission bits.
 
-use super::*;
+use super::super::*;
 use crate::lock::Pnpm;
 use color_eyre::eyre;
 use cooldown_core::LockStatus;

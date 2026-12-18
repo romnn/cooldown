@@ -54,6 +54,7 @@ use cooldown_core::{
     ToolRead, ToolWrite, UpdateKind, VerifyReport,
 };
 use cooldown_registry::SharedHttp;
+use indoc::formatdoc;
 use std::collections::HashMap;
 
 /// The format a `yarn.lock` is written in, which picks the backend that reads it.
@@ -451,10 +452,9 @@ impl YarnTool {
         let remedy = "cooldown changes a Yarn Berry lock only once Yarn proves it current";
         match (report.status, digest) {
             (LockStatus::Current, Some(digest)) => Ok(digest),
-            (LockStatus::Stale, _) => Err(CoreError::StaleLock(format!(
-                "{detail}\n{remedy}: run `yarn install` and re-run",
-                detail = report.detail
-            ))),
+            (LockStatus::Stale, _) => Err(CoreError::StaleLock(formatdoc! {"
+                {detail}
+                {remedy}: run `yarn install` and re-run", detail = report.detail})),
             (LockStatus::Current | LockStatus::Unknown, _) => Err(CoreError::System(format!(
                 "{detail}; {remedy}",
                 detail = report.detail

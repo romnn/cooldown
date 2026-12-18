@@ -23,11 +23,12 @@ use cooldown::app::{
 };
 use cooldown_core::config::builtin_default_layer;
 use cooldown_core::*;
+use indoc::indoc;
+use parking_lot::Mutex;
 use std::collections::{BTreeMap, HashMap};
 use std::fmt::Write as _;
 use std::io::Write as _;
 use std::sync::Arc;
-use std::sync::Mutex;
 
 const GO: ToolId = ToolId("go");
 
@@ -211,13 +212,13 @@ impl FakeEco {
             minimumReleaseAgeExclude:
         "});
         for change in &plan.changes {
-            writeln!(native, "  - \"{}@{}\"", change.package.name, change.to)
+            writeln!(native, r#"  - "{}@{}""#, change.package.name, change.to)
                 .map_err(|err| CoreError::System(err.to_string()))?;
         }
         if let Some(fresh) = self.fresh_transitive.as_ref()
             && self.inject_fresh_on_apply
         {
-            writeln!(native, "  - \"{}@{}\"", fresh.package.name, fresh.current)
+            writeln!(native, r#"  - "{}@{}""#, fresh.package.name, fresh.current)
                 .map_err(|err| CoreError::System(err.to_string()))?;
         }
         std::fs::write(project.root.join("pnpm-workspace.yaml"), native)?;
@@ -469,7 +470,7 @@ impl ToolRead for FakeEco {
         }
     }
     async fn dependencies(&self, p: &Project, scope: DepScope) -> Result<Vec<Dependency>> {
-        let state = self.state.lock().unwrap();
+        let state = self.state.lock();
         if state.require_recovery_before_read && !state.recovery_completed {
             return Err(CoreError::System(
                 "dependency discovery ran before mutation recovery".to_string(),
@@ -505,10 +506,7 @@ impl ToolRead for FakeEco {
         Ok(out)
     }
     async fn manifest_constraints(&self, _p: &Project) -> Result<Vec<Dependency>> {
-        let state = self
-            .state
-            .lock()
-            .map_err(|_| CoreError::System("fake state mutex poisoned".to_string()))?;
+        let state = self.state.lock();
         Ok(apply_versions(
             state.manifest_constraints.clone(),
             &state.applied_versions,
@@ -529,7 +527,6 @@ impl ToolRead for FakeEco {
             let native = std::fs::read_to_string(p.root.join("pnpm-workspace.yaml"))?;
             self.state
                 .lock()
-                .unwrap()
                 .applied_versions
                 .iter()
                 .any(|(name, version)| !native.contains(&format!("{name}@{version}")))
@@ -538,7 +535,7 @@ impl ToolRead for FakeEco {
         };
         let stale = self.stale_lock
             || missing_native_exclusion
-            || (self.stale_lock_after_apply && self.state.lock().unwrap().apply_attempted);
+            || (self.stale_lock_after_apply && self.state.lock().apply_attempted);
         Ok(LockVerifyReport {
             status: if stale {
                 LockStatus::Stale
@@ -564,7 +561,7 @@ impl ReleaseFetcher for FakeEco {
         _candidates: cooldown_core::CandidateScope,
     ) -> Result<Vec<Release>> {
         let fail_after_apply = {
-            let state = self.state.lock().unwrap();
+            let state = self.state.lock();
             state.apply_attempted
                 && state
                     .fail_releases_after_apply_for
@@ -573,7 +570,7 @@ impl ReleaseFetcher for FakeEco {
         };
         if fail_after_apply {
             #[cfg(unix)]
-            if self.state.lock().unwrap().force_partial_restore_failure {
+            if self.state.lock().force_partial_restore_failure {
                 use std::os::unix::fs::PermissionsExt as _;
 
                 std::fs::set_permissions(
@@ -597,7 +594,7 @@ impl ReleaseFetcher for FakeEco {
         _fetch: &cooldown_core::FetchContext<'_>,
     ) -> Result<Release> {
         let applied = {
-            let state = self.state.lock().unwrap();
+            let state = self.state.lock();
             if state.apply_attempted
                 && self
                     .fail_locked_release_after_apply_for
@@ -675,7 +672,7 @@ impl ToolWrite for FakeEco {
     }
 
     async fn ensure_no_pending_mutation(&self, _p: &Project) -> Result<()> {
-        let state = self.state.lock().unwrap();
+        let state = self.state.lock();
         if state.require_recovery_before_read && !state.recovery_completed {
             return Err(CoreError::StaleLock(
                 "pending fake mutation; run `cooldown recover`".to_string(),
@@ -689,7 +686,7 @@ impl ToolWrite for FakeEco {
         _p: &Project,
         _coordination: &cooldown_core::fs::ProjectCoordination,
     ) -> Result<MutationRecovery> {
-        let mut state = self.state.lock().unwrap();
+        let mut state = self.state.lock();
         let disposition = if state.require_recovery_before_read && !state.recovery_completed {
             RecoveryDisposition::Restored
         } else {
@@ -853,7 +850,7 @@ impl ToolWrite for FakeEco {
             );
         }
         #[cfg(unix)]
-        if self.state.lock().unwrap().force_partial_restore_failure {
+        if self.state.lock().force_partial_restore_failure {
             return ProjectMutationJournal::capture(
                 &p.root,
                 [
@@ -862,7 +859,7 @@ impl ToolWrite for FakeEco {
                 ],
             );
         }
-        if self.state.lock().unwrap().write_lock_on_apply
+        if self.state.lock().write_lock_on_apply
             || self.pairs_its_lock()
             || self.root.join("unpaired-lock").exists()
         {
@@ -873,7 +870,7 @@ impl ToolWrite for FakeEco {
 
     async fn apply(&self, mutation: &PreparedMutation) -> Result<ApplyReport> {
         let (p, plan, _) = self.mutation_parts(mutation)?;
-        let mut state = self.state.lock().unwrap();
+        let mut state = self.state.lock();
         state.apply_attempted = true;
         state.apply_attempts += 1;
         if self.root.join("use-isolated-mutation").exists() {
@@ -995,8 +992,8 @@ impl ToolWrite for FakeEco {
             std::fs::write(p.root.join("fake.lock"), lock)?;
         }
         Ok(VerifyReport {
-            ok: !(self.build_fails_after_apply && self.state.lock().unwrap().apply_attempted),
-            detail: if self.build_fails_after_apply && self.state.lock().unwrap().apply_attempted {
+            ok: !(self.build_fails_after_apply && self.state.lock().apply_attempted),
+            detail: if self.build_fails_after_apply && self.state.lock().apply_attempted {
                 "build failed".into()
             } else {
                 "ok".into()
@@ -1266,11 +1263,7 @@ async fn mutation_recovery_precedes_dependency_discovery() {
         HashMap::new(),
         HashMap::new(),
     );
-    adapter
-        .state
-        .get_mut()
-        .expect("exclusive fake state")
-        .require_recovery_before_read = true;
+    adapter.state.get_mut().require_recovery_before_read = true;
 
     let outcome = workspace(adapter, Baseline::default())
         .upgrade(&opts())
@@ -1296,11 +1289,7 @@ async fn dry_run_refuses_pending_source_state_without_recovering_it() {
         HashMap::new(),
         HashMap::new(),
     );
-    adapter
-        .state
-        .get_mut()
-        .expect("exclusive fake state")
-        .require_recovery_before_read = true;
+    adapter.state.get_mut().require_recovery_before_read = true;
 
     let outcome = workspace(adapter, Baseline::default())
         .upgrade(&RunOpts {
@@ -1411,11 +1400,7 @@ async fn isolated_staging_failure_preserves_completed_recovery_notice() -> eyre:
     std::fs::write(root.join("use-isolated-mutation"), "")?;
     std::fs::write(root.join("fail-isolated-staging"), "")?;
     let mut adapter = fake(root, Vec::new(), Vec::new(), HashMap::new(), HashMap::new());
-    adapter
-        .state
-        .get_mut()
-        .map_err(|_| eyre::eyre!("fake state mutex poisoned"))?
-        .require_recovery_before_read = true;
+    adapter.state.get_mut().require_recovery_before_read = true;
 
     let outcome = workspace(adapter, Baseline::default())
         .upgrade(&opts())
@@ -1487,10 +1472,7 @@ async fn restore_conflict_stops_before_a_later_lock_batch() -> eyre::Result<()> 
     adapter.fail_graph_after_apply = true;
     // The manifest-only batch mutates first, then a simulated editor changes its lock before the
     // failing graph probe asks cooldown to roll the batch back.
-    let state = adapter
-        .state
-        .get_mut()
-        .map_err(|_| eyre::eyre!("fake state mutex poisoned"))?;
+    let state = adapter.state.get_mut();
     state.manifest_constraints = vec![build_tool];
     state.drift_lock_before_graph_failure = true;
     state.write_lock_on_apply = true;
@@ -1627,11 +1609,7 @@ async fn pending_adapter_recovery_prevents_outer_rollback_and_build() -> eyre::R
             rel("v1.0.0", 1, Some("2025-01-01T00:00:00Z"), None),
         )]),
     );
-    adapter
-        .state
-        .get_mut()
-        .map_err(|_| eyre::eyre!("fake state mutex poisoned"))?
-        .write_lock_on_apply = true;
+    adapter.state.get_mut().write_lock_on_apply = true;
     let mut options = opts();
     options.build = true;
 
@@ -6926,11 +6904,7 @@ async fn explain_refuses_pending_mutation_state() -> eyre::Result<()> {
         HashMap::new(),
         HashMap::new(),
     );
-    adapter
-        .state
-        .get_mut()
-        .map_err(|_| eyre::eyre!("fake state mutex poisoned"))?
-        .require_recovery_before_read = true;
+    adapter.state.get_mut().require_recovery_before_read = true;
 
     let result = workspace(adapter, Baseline::default())
         .explain("a", &opts())
@@ -7107,7 +7081,7 @@ impl ToolWrite for RepoScopedFake {
         project: &Project,
         _coordination: &cooldown_core::fs::ProjectCoordination,
     ) -> Result<MutationRecovery> {
-        self.recoveries.lock().unwrap().push(project.root.clone());
+        self.recoveries.lock().push(project.root.clone());
         let marker = project.root.join("restore-on-recovery");
         let disposition = match std::fs::remove_file(marker) {
             Ok(()) => RecoveryDisposition::Restored,
@@ -7151,9 +7125,9 @@ impl ToolWrite for RepoScopedFake {
         _policy: &ResolvedPolicy,
         _dry_run: bool,
     ) -> Result<SyncReport> {
-        *self.repo_writes.lock().unwrap() += 1;
+        *self.repo_writes.lock() += 1;
         let path = repo_root.join("uv.toml");
-        let mut written = self.already_written.lock().unwrap();
+        let mut written = self.already_written.lock();
         if *written {
             Ok(SyncReport::Unchanged {
                 path,
@@ -7219,15 +7193,12 @@ async fn sync_repo_scope_writes_once_for_many_projects_and_is_idempotent() -> ey
         })
         .await;
     // Exactly one repo write and one item (labelled "." for the repo root), not one per project.
-    assert_eq!(*repo_writes.lock().unwrap(), 1);
+    assert_eq!(*repo_writes.lock(), 1);
     assert_eq!(out.items.len(), 1);
     assert_eq!(out.items[0].project, ".");
     assert_eq!(out.items[0].status, cooldown::app::SyncStatus::Written);
     assert_eq!(out.summary.written, 1);
-    assert_eq!(
-        *recoveries.lock().unwrap(),
-        vec![root.join("a"), root.join("b")]
-    );
+    assert_eq!(*recoveries.lock(), vec![root.join("a"), root.join("b")]);
     // The default 7d window renders as the relative span uv re-evaluates each run.
     assert_eq!(out.items[0].window.as_deref(), Some("7d"));
 
@@ -7284,8 +7255,8 @@ async fn repo_sync_preserves_earlier_recovery_notice_when_later_access_fails() -
 
     let outcome = workspace.sync(&opts()).await;
 
-    assert_eq!(*repo_writes.lock().unwrap(), 0);
-    assert_eq!(*recoveries.lock().unwrap(), vec![root.join("a")]);
+    assert_eq!(*repo_writes.lock(), 0);
+    assert_eq!(*recoveries.lock(), vec![root.join("a")]);
     assert!(
         outcome
             .warnings
@@ -7412,7 +7383,7 @@ impl ToolWrite for ProjectScopedFake {
         _dry_run: bool,
     ) -> Result<SyncReport> {
         let path = project.root.join("project.toml");
-        self.native_writes.lock().unwrap().push(path.to_string());
+        self.native_writes.lock().push(path.to_string());
         Ok(SyncReport::Written {
             path,
             warnings: Vec::new(),
@@ -7463,7 +7434,7 @@ async fn sync_project_scope_writes_native_per_project() -> eyre::Result<()> {
 
     let out = ws.sync(&opts()).await;
     // One `write_native` per project (two), and one written item per project.
-    assert_eq!(native_writes.lock().unwrap().len(), 2);
+    assert_eq!(native_writes.lock().len(), 2);
     assert_eq!(out.items.len(), 2);
     assert!(
         out.items
@@ -7772,10 +7743,23 @@ async fn dry_run_leaves_the_real_lock_and_manifest_byte_identical() {
     let lock = root.join("uv.lock");
     std::fs::write(
         &manifest,
-        "[project]\nname = \"snap\"\nversion = \"0.1.0\"\ndependencies = [\"typer==0.25.1\"]\n",
+        indoc! {r#"
+            [project]
+            name = "snap"
+            version = "0.1.0"
+            dependencies = ["typer==0.25.1"]
+        "#},
     )
     .unwrap();
-    std::fs::write(&lock, "version = 1\nrevision = 3\n# typer 0.25.1\n").unwrap();
+    std::fs::write(
+        &lock,
+        indoc! {"
+        version = 1
+        revision = 3
+        # typer 0.25.1
+    "},
+    )
+    .unwrap();
 
     let digest = |path: &camino::Utf8Path| -> Vec<u8> {
         use std::hash::{Hash, Hasher};
@@ -8066,7 +8050,7 @@ struct FlakyAdvisories {
 
 impl FlakyAdvisories {
     fn queries(&self) -> usize {
-        *self.queries.lock().expect("query count")
+        *self.queries.lock()
     }
 }
 
@@ -8077,7 +8061,7 @@ impl AdvisorySource for FlakyAdvisories {
     }
 
     async fn advisories(&self, _ecosystem: &str, packages: &[String]) -> Result<AdvisoryFetch> {
-        let mut queries = self.queries.lock().expect("query count");
+        let mut queries = self.queries.lock();
         *queries += 1;
         if *queries > 1 {
             return Err(CoreError::transient("advisory feed down".to_string()));
@@ -8316,11 +8300,7 @@ async fn advisory_shortened_direct_and_transitive_trials_keep_native_exclusions(
             dependency.direct = false;
             adapter.transitive.push(dependency);
         }
-        adapter
-            .state
-            .get_mut()
-            .map_err(|_| eyre::eyre!("fake state mutex poisoned"))?
-            .write_lock_on_apply = true;
+        adapter.state.get_mut().write_lock_on_apply = true;
         let mut options = opts();
         options.transitive = !direct;
         let outcome = workspace_with_layers(
@@ -8383,11 +8363,7 @@ async fn rejected_advisory_trial_restores_native_workspace_bytes() -> eyre::Resu
     std::fs::write(root.join("pnpm-workspace.yaml"), native_before)?;
     std::fs::write(root.join("fake.lock"), "original lock")?;
     let mut adapter = relock_introduces_fresh_transitive(root.clone());
-    adapter
-        .state
-        .get_mut()
-        .map_err(|_| eyre::eyre!("fake state mutex poisoned"))?
-        .write_lock_on_apply = true;
+    adapter.state.get_mut().write_lock_on_apply = true;
     let outcome = workspace_with_layers(adapter, Baseline::default(), advisory_layers(None))
         .with_advisory_source(Arc::new(StaticAdvisories {
             advisories: vec![("t".to_string(), ghsa_fixed_by("GHSA-T", "v0.5.0"))],

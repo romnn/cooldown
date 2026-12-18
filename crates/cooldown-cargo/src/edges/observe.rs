@@ -137,7 +137,7 @@ mod tests {
         CHURNED_LOCK, GIT_ENTRY, GIT_SECOND_COMMIT, REGISTRY_ENTRY, git_rebind_lock, key, view,
     };
     use super::*;
-    use indoc::formatdoc;
+    use indoc::{formatdoc, indoc};
 
     fn target(version: &str, source: &str) -> super::super::LockPackageId {
         super::super::LockPackageId::new("uuid", version, Some(source))
@@ -151,8 +151,16 @@ mod tests {
     fn binding_changes_report_moves_and_skip_changed_dependents() {
         let before = view(CHURNED_LOCK);
         let after_text = CHURNED_LOCK.replace(
-            "checksum = \"aa\"\ndependencies = [\n \"itoa\",\n \"uuid 0.8.2\",",
-            "checksum = \"aa\"\ndependencies = [\n \"itoa\",\n \"uuid 1.24.0\",",
+            indoc! {r#"
+                checksum = "aa"
+                dependencies = [
+                 "itoa",
+                 "uuid 0.8.2","#},
+            indoc! {r#"
+                checksum = "aa"
+                dependencies = [
+                 "itoa",
+                 "uuid 1.24.0","#},
         );
         assert_ne!(after_text, CHURNED_LOCK, "the fixture edit must apply");
         let after = view(&after_text);
@@ -169,8 +177,12 @@ mod tests {
 
         // A dependent whose own version changed is not compared: its list was re-resolved.
         let moved_dependent = after_text.replace(
-            "name = \"diesel\"\nversion = \"2.3.11\"",
-            "name = \"diesel\"\nversion = \"2.3.12\"",
+            indoc! {r#"
+                name = "diesel"
+                version = "2.3.11""#},
+            indoc! {r#"
+                name = "diesel"
+                version = "2.3.12""#},
         );
         let after_moved = view(&moved_dependent);
         assert_eq!(observe_bindings(&before, &after_moved).changes, []);
@@ -183,8 +195,14 @@ mod tests {
     fn binding_changes_observe_an_ambiguous_multi_entry_move() {
         let before = view(CHURNED_LOCK);
         let after_text = CHURNED_LOCK.replace(
-            " \"uuid 0.8.2\",\n \"uuid 1.24.0\",\n]",
-            " \"uuid 0.8.2\",\n \"uuid 0.8.2\",\n]",
+            indoc! {r#"
+                 "uuid 0.8.2",
+                 "uuid 1.24.0",
+                ]"#},
+            indoc! {r#"
+                 "uuid 0.8.2",
+                 "uuid 0.8.2",
+                ]"#},
         );
         assert_ne!(after_text, CHURNED_LOCK, "the fixture edit must apply");
         let after = view(&after_text);
@@ -286,12 +304,24 @@ mod tests {
         "#};
         let twins_after = twins_before
             .replace(
-                "source = \"registry+https://github.com/rust-lang/crates.io-index\"\ndependencies = [\n \"dep 1.0.0\",",
-                "source = \"registry+https://github.com/rust-lang/crates.io-index\"\ndependencies = [\n \"dep 2.0.0\",",
+                indoc! {r#"
+                    source = "registry+https://github.com/rust-lang/crates.io-index"
+                    dependencies = [
+                     "dep 1.0.0","#},
+                indoc! {r#"
+                    source = "registry+https://github.com/rust-lang/crates.io-index"
+                    dependencies = [
+                     "dep 2.0.0","#},
             )
             .replace(
-                "source = \"git+https://example.com/twin#abcdef\"\ndependencies = [\n \"dep 2.0.0\",",
-                "source = \"git+https://example.com/twin#abcdef\"\ndependencies = [\n \"dep 1.0.0\",",
+                indoc! {r#"
+                    source = "git+https://example.com/twin#abcdef"
+                    dependencies = [
+                     "dep 2.0.0","#},
+                indoc! {r#"
+                    source = "git+https://example.com/twin#abcdef"
+                    dependencies = [
+                     "dep 1.0.0","#},
             );
         assert_ne!(twins_after, twins_before, "the fixture edit must apply");
 
@@ -355,7 +385,7 @@ mod tests {
              "dep 1.0.0",
             ]
         "#};
-        let twins_after = twins_before.replace("\"dep 1.0.0\",", "\"dep 2.0.0\",");
+        let twins_after = twins_before.replace(r#""dep 1.0.0","#, r#""dep 2.0.0","#);
 
         let changes = observe_bindings(&view(twins_before), &view(&twins_after)).changes;
         assert_eq!(changes.len(), 2);
@@ -402,8 +432,8 @@ mod tests {
             source = "git+https://example.com/foo#abcdef"
         "#};
         let after_text = before_text.replace(
-            " \"foo 1.0.0 (registry+https://github.com/rust-lang/crates.io-index)\",",
-            " \"foo 1.0.0 (git+https://example.com/foo#abcdef)\",",
+            r#" "foo 1.0.0 (registry+https://github.com/rust-lang/crates.io-index)","#,
+            r#" "foo 1.0.0 (git+https://example.com/foo#abcdef)","#,
         );
         assert_ne!(after_text, before_text, "the fixture edit must apply");
 

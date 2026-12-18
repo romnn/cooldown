@@ -411,6 +411,7 @@ mod tests {
     use color_eyre::eyre;
     use cooldown_core::CoreError;
     use cooldown_core::config::CommandConfig;
+    use strum::IntoEnumIterator as _;
 
     /// The `fast` run option `args` resolve to over the config layer `cfg`.
     fn resolved_fast(
@@ -536,15 +537,7 @@ mod tests {
             advisory_failure_mode(SetupCommand::Check, Some(true)),
             AdvisoryFailureMode::Error
         );
-        for command in [
-            SetupCommand::Outdated,
-            SetupCommand::Upgrade,
-            SetupCommand::Fix,
-            SetupCommand::Baseline,
-            SetupCommand::Sync,
-            SetupCommand::Explain,
-            SetupCommand::Config,
-        ] {
+        for command in SetupCommand::iter().filter(|command| *command != SetupCommand::Check) {
             assert_eq!(
                 advisory_failure_mode(command, Some(true)),
                 AdvisoryFailureMode::Warn

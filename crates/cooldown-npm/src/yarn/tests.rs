@@ -232,6 +232,7 @@ mod mutation {
     use cooldown_core::{
         Change, CoreError, MemberRef, PackageId, Plan, PreparedMutation, ToolWrite, Version,
     };
+    use indoc::indoc;
 
     /// A plan moving one `chalk` copy, whatever the backend does with it.
     fn chalk_plan() -> Plan {
@@ -342,8 +343,10 @@ mod mutation {
         let fixture = &yarn_fixtures::PINNED_MEMBERS;
         let TempProject { _guard, project } = classic_project(fixture)?;
         let manifest = std::fs::read_to_string(&project.manifest)?.replacen(
-            "\"private\": true,",
-            "\"private\": true,\n  \"packageManager\": \"yarn@4.18.1\",",
+            r#""private": true,"#,
+            indoc! {r#"
+                "private": true,
+                  "packageManager": "yarn@4.18.1","#},
             1,
         );
         std::fs::write(&project.manifest, manifest)?;
@@ -356,7 +359,7 @@ mod mutation {
 
         assert!(
             message.contains("Yarn Classic (v1) lockfile")
-                && message.contains("\"packageManager\": \"yarn@4.18.1\"")
+                && message.contains(r#""packageManager": "yarn@4.18.1""#)
                 && message.contains("does not migrate a lock"),
             "{message}"
         );
@@ -375,8 +378,10 @@ mod mutation {
     {
         let TempProject { _guard, project } = classic_project(&yarn_fixtures::PINNED_MEMBERS)?;
         let manifest = std::fs::read_to_string(&project.manifest)?.replacen(
-            "\"private\": true,",
-            "\"private\": true,\n  \"packageManager\": \"pnpm@9.0.0\",",
+            r#""private": true,"#,
+            indoc! {r#"
+                "private": true,
+                  "packageManager": "pnpm@9.0.0","#},
             1,
         );
         std::fs::write(&project.manifest, manifest)?;
@@ -454,7 +459,7 @@ mod mutation {
         let script = fake_yarn_running(
             &project.root,
             "1.22.22",
-            &format!("cp \"{replacement}\" \"{lock}\""),
+            &format!(r#"cp "{replacement}" "{lock}""#),
         )?;
         let manifest = std::fs::read(&project.manifest)?;
         let (_cache, tool) = tool()?;
@@ -500,7 +505,7 @@ mod mutation {
             let script = fake_yarn_running(
                 &project.root,
                 version,
-                &format!("cp \"{replacement}\" \"{lock}\"; {then}"),
+                &format!(r#"cp "{replacement}" "{lock}"; {then}"#),
             )?;
             let (_cache, tool) = tool()?;
             let tool = tool.with_driver(script.as_str());
@@ -548,9 +553,18 @@ mod mutation {
     async fn an_unusual_metadata_spelling_is_never_built_as_classic() -> eyre::Result<()> {
         for lock in [
             "__metadata: null\n",
-            "\"\\x5f_metadata\":\n  version: 10\n",
-            "__metadata: { version: 10 }\nbroken: [unclosed\n",
-            "__metadata: null\nbroken: [unclosed\n",
+            indoc! {r#"
+                "\x5f_metadata":
+                  version: 10
+            "#},
+            indoc! {"
+                __metadata: { version: 10 }
+                broken: [unclosed
+            "},
+            indoc! {"
+                __metadata: null
+                broken: [unclosed
+            "},
         ] {
             let TempProject { _guard, project } = yarn_project(
                 yarn_fixtures::PINNED_MEMBERS.manifests.iter().copied(),
@@ -588,6 +602,7 @@ mod verification {
     use camino::{Utf8Path, Utf8PathBuf};
     use color_eyre::eyre;
     use cooldown_core::{CoreError, DepScope, LockStatus, Project, ToolRead};
+    use indoc::indoc;
 
     /// A Berry project, a home directory, a scratch base, and a fake `yarn` whose answers live in
     /// files beside it, so a test can change them between runs.
@@ -820,7 +835,13 @@ mod verification {
             .tool
             .dependencies(&world.project, DepScope::Graph)
             .await?;
-        world.write(".yarnrc.yml", "plugins:\n  - .yarn/plugins/x.cjs\n")?;
+        world.write(
+            ".yarnrc.yml",
+            indoc! {"
+            plugins:
+              - .yarn/plugins/x.cjs
+        "},
+        )?;
         world
             .tool
             .confirm_advisory_identities(&world.project, &mut deps)

@@ -4,7 +4,7 @@ use super::captures::{
     STALE_REMOVED_RESOLUTION, STALE_SCHEMA, YARN2_CURRENT, YARN2_STALE, YARN3_CURRENT, YARN3_STALE,
 };
 use super::{Verdict, classify};
-use indoc::indoc;
+use indoc::{formatdoc, indoc};
 
 fn diff(stdout: &str) -> Vec<String> {
     match classify(stdout) {
@@ -57,7 +57,7 @@ fn every_lockfile_change_yarn_reports_makes_the_lock_stale() {
     assert!(
         diff(STALE_FILE_FOLDER)
             .iter()
-            .any(|line| line.starts_with("+  resolution: \"local@file:./local#./local::hash="))
+            .any(|line| line.starts_with(r#"+  resolution: "local@file:./local#./local::hash="#))
     );
 
     // Yarn 2 and 3 report the same diff in their own lock spelling.
@@ -135,7 +135,9 @@ fn a_lockfile_change_outweighs_a_fetch_header() {
 /// ones, so a plugin's own output or a CRLF pipe changes no verdict.
 #[test]
 fn stray_output_and_crlf_line_endings_change_no_verdict() {
-    let stray = format!("plugin says hello\n{}", CURRENT.replace('\n', "\r\n"));
+    let stray = formatdoc! {"
+        plugin says hello
+        {}", CURRENT.replace('\n', "\r\n")};
 
     assert_eq!(classify(&stray), Verdict::Current);
 }

@@ -1549,6 +1549,7 @@ mod tests {
         UpgradeSummary, Window,
     };
     use cooldown_core::{Diagnostic, DiagnosticKind, MemberRef, SkipReason, UpdateKind};
+    use indoc::indoc;
 
     /// `items` as the version-change rows of a report.
     fn changes(items: &[UpgradeItem]) -> Vec<UpgradeRow> {
@@ -1883,7 +1884,10 @@ mod tests {
     fn members_cell_lists_all_sorted_on_separate_lines() {
         assert_eq!(
             members_cell(&members(&["b", "a", "c"]), true, false, true),
-            "a\nb\nc"
+            indoc! {"
+                a
+                b
+                c"}
         );
     }
 
@@ -2054,7 +2058,7 @@ mod tests {
         let out = render_outdated(&summary, &[item], &[], &[], &RenderOptions::default());
         assert!(
             out.contains("4d/7d (0.15.17)"),
-            "cooldown cell should label the soonest version:\n{out}"
+            "cooldown cell should label the soonest version: {out}"
         );
     }
 
@@ -2124,9 +2128,11 @@ mod tests {
             "{out}"
         );
         assert!(
-            out.contains(
-                "declared by:\n  @x/pdf-view (packages/pdf-view): ^5.0.14 → 5.0.14 [dependencies]\n  @x/legacy (packages/legacy): ^5.0.0 [peerDependencies] (excluded)\n"
-            ),
+            out.contains(indoc! {"
+                    declared by:
+                      @x/pdf-view (packages/pdf-view): ^5.0.14 → 5.0.14 [dependencies]
+                      @x/legacy (packages/legacy): ^5.0.0 [peerDependencies] (excluded)
+                "}),
             "{out}"
         );
         // The verdict precedes the window, which is what the reader came for second.
@@ -2169,11 +2175,11 @@ mod tests {
         let plain = render_outdated(&summary, &items, &[], &[], &RenderOptions::default());
         assert!(
             !plain.contains("why blocked:") && !plain.contains("rolled back"),
-            "the reasons stay opt-in:\n{plain}"
+            "the reasons stay opt-in: {plain}"
         );
         assert!(
             plain.contains("blocked by eslint-config-next"),
-            "the status cell keeps naming the blocker:\n{plain}"
+            "the status cell keeps naming the blocker: {plain}"
         );
 
         let why = render_outdated(
@@ -2253,7 +2259,7 @@ mod tests {
         let out = render_outdated(&summary, &[item], &[], &[], &RenderOptions::default());
         assert!(
             out.contains("102d/7d"),
-            "up-to-date cooldown should read age/window, not a bare window:\n{out}"
+            "up-to-date cooldown should read age/window, not a bare window: {out}"
         );
     }
 
@@ -2515,11 +2521,11 @@ mod tests {
         let terminated = render(false);
         assert!(
             terminated.contains("adopted on the security window"),
-            "the committed row must not turn conditional:\n{terminated}"
+            "the committed row must not turn conditional: {terminated}"
         );
         assert!(
             terminated.contains("lock not verified"),
-            "a real run's absent lock status is unverified, not untouched:\n{terminated}"
+            "a real run's absent lock status is unverified, not untouched: {terminated}"
         );
 
         let dry = render(true);
@@ -2560,14 +2566,14 @@ mod tests {
 
         assert!(
             out.contains("Project"),
-            "Project column should distinguish identical rows:\n{out}"
+            "Project column should distinguish identical rows: {out}"
         );
         assert!(out.contains("maintenance/rag"));
         assert!(out.contains("packages/api"));
         assert_eq!(
             out.matches("ruff").count(),
             2,
-            "both rows must remain:\n{out}"
+            "both rows must remain: {out}"
         );
     }
 
@@ -2615,7 +2621,7 @@ mod tests {
         let hidden = render_outdated(&summary, &items, &[], &[], &RenderOptions::default());
         assert!(
             !hidden.contains("Project"),
-            "Project column should be hidden by default:\n{hidden}"
+            "Project column should be hidden by default: {hidden}"
         );
         assert!(!hidden.contains("maintenance/rag"));
 
@@ -2633,7 +2639,7 @@ mod tests {
         );
         assert!(
             shown.contains("Project"),
-            "Project column should appear under --show-projects:\n{shown}"
+            "Project column should appear under --show-projects: {shown}"
         );
         assert!(shown.contains("maintenance/rag"));
     }
@@ -2838,11 +2844,11 @@ mod tests {
         let out = render_upgrade_of(&items);
         assert!(
             out.contains("upgraded"),
-            "forward move says upgraded:\n{out}"
+            "forward move says upgraded: {out}"
         );
         assert!(
             out.contains("downgraded"),
-            "rollback says downgraded:\n{out}"
+            "rollback says downgraded: {out}"
         );
     }
 
@@ -2864,17 +2870,17 @@ mod tests {
         let out = render_upgrade_of(&items);
         assert!(
             out.contains("needs --major"),
-            "Result detail missing:\n{out}"
+            "Result detail missing: {out}"
         );
         assert!(
             out.contains("2 need --major"),
-            "summary breakout missing:\n{out}"
+            "summary breakout missing: {out}"
         );
         assert!(out.contains("fs4") && out.contains("1.1.0"), "{out}");
         // The card offers the plain `--major` command, which adopts both held-back majors at once.
         assert!(
             out.contains("cooldown upgrade --major"),
-            "suggestion command missing:\n{out}"
+            "suggestion command missing: {out}"
         );
     }
 
@@ -2922,11 +2928,11 @@ mod tests {
         assert!(out.contains("1 need --major"), "{out}");
         assert!(
             !out.contains("cooldown upgrade --major"),
-            "the suggestion card must be hidden under --no-suggestions:\n{out}"
+            "the suggestion card must be hidden under --no-suggestions: {out}"
         );
         assert!(
             !out.contains("major update available"),
-            "the card text must be hidden too:\n{out}"
+            "the card text must be hidden too: {out}"
         );
     }
 
@@ -2940,7 +2946,7 @@ mod tests {
 
         assert!(
             out.contains("Project"),
-            "Project column should distinguish identical mutation rows:\n{out}"
+            "Project column should distinguish identical mutation rows: {out}"
         );
         assert!(out.contains("apps/a"));
         assert!(out.contains("apps/b"));
@@ -2959,7 +2965,7 @@ mod tests {
         assert!(out.contains("cooldown upgrade --major"), "{out}");
         assert!(
             out.contains("1 package has a major update available"),
-            "the card subject must dedup the package name:\n{out}"
+            "the card subject must dedup the package name: {out}"
         );
     }
 
@@ -3005,15 +3011,15 @@ mod tests {
         // The border and the title are separated by color escapes, so check them independently.
         assert!(
             out.contains('╭') && out.contains("Tip"),
-            "titled rounded box missing:\n{out}"
+            "titled rounded box missing: {out}"
         );
         assert!(
             out.contains("cooldown upgrade --major"),
-            "command missing:\n{out}"
+            "command missing: {out}"
         );
         assert!(
             out.contains('\u{1b}'),
-            "the card should carry color when use_color is on:\n{out}"
+            "the card should carry color when use_color is on: {out}"
         );
     }
 

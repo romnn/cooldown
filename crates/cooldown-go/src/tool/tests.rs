@@ -8,6 +8,7 @@ use cooldown_core::{
     UpdateKind, Version,
 };
 use cooldown_registry::{HttpOptions, SharedHttp};
+use indoc::{formatdoc, indoc, writedoc};
 use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Write};
 use std::net::TcpListener;
@@ -80,11 +81,12 @@ impl TestServer {
                             500 => "Internal Server Error",
                             _ => "Not Found",
                         };
-                        let _ = write!(
-                            stream,
-                            "HTTP/1.1 {status} {reason}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-                            body.len()
-                        );
+                        let _ = writedoc! {stream, "
+                            HTTP/1.1 {status} {reason}\r
+                            Content-Length: {}\r
+                            Connection: close\r
+                            \r
+                            {body}", body.len()};
                         let _ = stream.flush();
                     }
                     Err(_) => break,
@@ -350,8 +352,22 @@ fn mutation_journal_restore_reverts_import_rewrites_and_removes_created_go_sum()
         .map_err(|path| eyre::eyre!("temporary path is not UTF-8: {}", path.display()))?;
     let manifest = root.join("go.mod");
     let source = root.join("main.go");
-    std::fs::write(&manifest, "module example.com/demo\n\ngo 1.24\n")?;
-    std::fs::write(&source, "package main\n\nimport \"example.com/foo\"\n")?;
+    std::fs::write(
+        &manifest,
+        indoc! {"
+        module example.com/demo
+
+        go 1.24
+    "},
+    )?;
+    std::fs::write(
+        &source,
+        indoc! {r#"
+        package main
+
+        import "example.com/foo"
+    "#},
+    )?;
     // The journal is captured without a workspace: `GoTool::mutation_journal` would ask a real
     // `go` for one.
     let journal = mutation::mutation_journal(
@@ -371,13 +387,24 @@ fn mutation_journal_restore_reverts_import_rewrites_and_removes_created_go_sum()
         },
         None,
     )?;
-    std::fs::write(&source, "package main\n\nimport \"example.com/foo/v2\"\n")?;
+    std::fs::write(
+        &source,
+        indoc! {r#"
+        package main
+
+        import "example.com/foo/v2"
+    "#},
+    )?;
     std::fs::write(root.join("go.sum"), "generated")?;
 
     journal.restore()?;
     assert_eq!(
         std::fs::read_to_string(&source)?,
-        "package main\n\nimport \"example.com/foo\"\n"
+        indoc! {r#"
+            package main
+
+            import "example.com/foo"
+        "#}
     );
     assert!(!root.join("go.sum").exists());
     Ok(())
@@ -397,7 +424,14 @@ async fn the_reported_workspace_is_leased_and_journaled() -> eyre::Result<()> {
     std::fs::create_dir_all(&root)?;
     std::fs::write(root.join("go.mod"), "module example.com/app\n")?;
     let work = workspace.join("go.work");
-    std::fs::write(&work, "go 1.24.0\n\nuse ./app\n")?;
+    std::fs::write(
+        &work,
+        indoc! {"
+        go 1.24.0
+
+        use ./app
+    "},
+    )?;
     let script = workspace.join("go");
     std::fs::write(
         &script,
@@ -520,7 +554,14 @@ async fn releases_do_not_fetch_info_for_versions_older_than_the_current_pin() {
     let routes = HashMap::from([
         (
             "/example.com/mod/@v/list".to_string(),
-            (200, "v1.0.0\nv1.2.0\nv1.3.0\n"),
+            (
+                200,
+                indoc! {"
+                v1.0.0
+                v1.2.0
+                v1.3.0
+            "},
+            ),
         ),
         (
             "/example.com/mod/@v/v1.0.0.info".to_string(),
@@ -678,7 +719,14 @@ fn declaring_routes(
         if let Some(declared) = declared {
             routes.insert(
                 format!("/{module}/@v/{version}.mod"),
-                (200, leak(format!("module {declared}\n\ngo 1.22\n"))),
+                (
+                    200,
+                    leak(formatdoc! {"
+                    module {declared}
+
+                    go 1.22
+                "}),
+                ),
             );
         }
     }

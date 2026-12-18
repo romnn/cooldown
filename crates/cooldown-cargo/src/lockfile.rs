@@ -2,11 +2,11 @@
 
 use crate::version;
 use cooldown_core::{CoreError, GeneratedMembers, Result};
+use parking_lot::Mutex;
 use sha2::{Digest as _, Sha256};
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::hash::{Hash, Hasher};
-use std::sync::Mutex;
 
 /// The `source` string Cargo records for crates.io packages.
 pub(crate) const CRATES_IO_SOURCE: &str = "registry+https://github.com/rust-lang/crates.io-index";
@@ -466,10 +466,7 @@ impl ParsedLocks {
     fn parse(&self, content: &str) -> Result<CargoLock> {
         let digest: [u8; 32] = Sha256::digest(content.as_bytes()).into();
         {
-            let mut entries = self
-                .entries
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let mut entries = self.entries.lock();
             if let Some(position) = entries.iter().position(|entry| entry.digest == digest)
                 && let Some(entry) = entries.remove(position)
             {
@@ -483,10 +480,7 @@ impl ParsedLocks {
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let lock: CargoLock = toml::from_str(content)
             .map_err(|err| CoreError::LockUnreadable(format!("Cargo.lock: {err}")))?;
-        let mut entries = self
-            .entries
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut entries = self.entries.lock();
         if !entries.iter().any(|entry| entry.digest == digest) {
             if entries.len() == Self::CAPACITY {
                 entries.pop_front();
@@ -770,7 +764,7 @@ pub(crate) fn rewrite_planned_nodes(lock_text: &str, moves: &[PlannedNodeMove]) 
         let field = |key: &str| {
             block.iter().find_map(|entry| {
                 entry
-                    .strip_prefix(&format!("{key} = \""))
+                    .strip_prefix(&format!(r#"{key} = ""#))
                     .and_then(|rest| rest.strip_suffix('"'))
             })
         };
@@ -808,8 +802,8 @@ pub(crate) fn rewrite_planned_nodes(lock_text: &str, moves: &[PlannedNodeMove]) 
                 in_dependencies = true;
                 continue;
             }
-            if entry.starts_with("version = \"") {
-                output.push_str("version = \"");
+            if entry.starts_with(r#"version = ""#) {
+                output.push_str(r#"version = ""#);
                 output.push_str(&planned.to);
                 output.push_str("\"\n");
                 continue;

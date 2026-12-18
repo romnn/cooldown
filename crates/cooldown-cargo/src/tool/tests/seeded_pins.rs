@@ -178,13 +178,13 @@ impl SeedFixture {
         let mut content = String::from("version = 4\n\n");
         for planned in &changes {
             let name = &planned.package.name;
-            content.push_str(&formatdoc! {r#"
+            let _ = writedoc! {content, r#"
                 [[package]]
                 name = "{name}"
                 version = "1.0.0"
                 source = "registry+https://github.com/rust-lang/crates.io-index"
 
-            "#});
+            "#};
         }
         std::fs::write(root.join("Cargo.lock"), &content)?;
         std::fs::write(root.join("original.lock"), content)?;
@@ -517,7 +517,7 @@ async fn a_seed_uses_only_the_still_unlanded_source_nodes() -> eyre::Result<()> 
         )
         .await?;
     assert!(fixture.invocations()?.len() <= 3);
-    let callbacks = observer.changes.lock().expect("callback recorder lock");
+    let callbacks = observer.changes.lock();
     assert_eq!(callbacks.len(), fixture.invocations()?.len());
     assert!(
         callbacks
@@ -541,7 +541,7 @@ async fn an_unseeded_dependency_move_is_kept_and_reported() -> eyre::Result<()> 
     let fixture = SeedFixture::new(8)?;
     let path = fixture.project.root.join("Cargo.lock");
     let mut original = std::fs::read_to_string(&path)?;
-    original.push_str(&formatdoc! {r#"
+    let _ = writedoc! {original, r#"
         [[package]]
         name = "holder"
         version = "1.0.0"
@@ -552,7 +552,7 @@ async fn an_unseeded_dependency_move_is_kept_and_reported() -> eyre::Result<()> 
         name = "rogue"
         version = "1.0.0"
         source = "registry+https://github.com/rust-lang/crates.io-index"
-    "#});
+    "#};
     std::fs::write(&path, &original)?;
     std::fs::write(fixture.project.root.join("driveby-name"), "rogue")?;
     std::fs::write(
@@ -741,7 +741,7 @@ async fn a_partial_seed_pins_only_its_leftover_from_node() -> eyre::Result<()> {
         .await?;
     let invocations = fixture.invocations()?;
     assert_eq!(invocations.len(), 2, "{invocations:?}");
-    let callbacks = observer.changes.lock().expect("callback recorder lock");
+    let callbacks = observer.changes.lock();
     assert_eq!(callbacks.len(), invocations.len());
     assert_eq!(
         callbacks.last().map(|change| change.package.name.as_str()),
@@ -776,7 +776,7 @@ async fn a_partial_seed_pins_only_its_leftover_from_node() -> eyre::Result<()> {
 #[derive(Default)]
 struct CallbackRecorder {
     operations: std::sync::atomic::AtomicUsize,
-    changes: std::sync::Mutex<Vec<Change>>,
+    changes: parking_lot::Mutex<Vec<Change>>,
 }
 
 impl ApplyObserver for CallbackRecorder {
@@ -789,10 +789,7 @@ impl ApplyObserver for CallbackRecorder {
     }
 
     fn candidate_started(&self, change: &Change) {
-        self.changes
-            .lock()
-            .expect("callback recorder lock")
-            .push(change.clone());
+        self.changes.lock().push(change.clone());
     }
 }
 
@@ -822,7 +819,7 @@ async fn seeded_batch_notifies_once_per_native_invocation() -> eyre::Result<()> 
             &mut rejections,
         )
         .await?;
-    let callbacks = observer.changes.lock().expect("callback recorder lock");
+    let callbacks = observer.changes.lock();
     assert_eq!(callbacks.len(), fixture.invocations()?.len());
     assert_eq!(callbacks.len(), 1);
     assert!(fixture.invocations()?.len() <= 3);
@@ -863,12 +860,12 @@ async fn seed_filesystem_failure_propagates_without_bisection() -> eyre::Result<
 async fn an_existing_from_and_target_converge_through_one_precise_pin() -> eyre::Result<()> {
     let fixture = SeedFixture::new(1)?;
     let mut original = std::fs::read_to_string(fixture.project.root.join("Cargo.lock"))?;
-    original.push_str(&formatdoc! {r#"
+    let _ = writedoc! {original, r#"
         [[package]]
         name = "pkg000"
         version = "1.1.0"
         source = "registry+https://github.com/rust-lang/crates.io-index"
-    "#});
+    "#};
     std::fs::write(fixture.project.root.join("Cargo.lock"), original)?;
     let journal = fixture.journal().await?;
     let mut rejections = PinRejections::new();
@@ -1026,7 +1023,7 @@ async fn held_child_projection_stays_original_beside_an_independent_landing() ->
         "if [ -f leave-name ]; then echo pkg001 > bad-name; rewrite",
     );
     let metadata = serde_json::json!({"packages": [{"id": "hack", "name": "hack", "version": "0.1.0", "manifest_path": root.join("crates/hack/Cargo.toml")}], "workspace_members": ["hack"], "workspace_root": root, "resolve": null});
-    let script = script.replace("echo '{\"packages\": [], \"workspace_members\": [], \"workspace_root\": \"\", \"resolve\": null}'", &format!("echo '{metadata}'"));
+    let script = script.replace(r#"echo '{"packages": [], "workspace_members": [], "workspace_root": "", "resolve": null}'"#, &format!("echo '{metadata}'"));
     std::fs::write(root.join("fake-cargo"), script)?;
     let mut rejections = PinRejections::new();
     fixture
@@ -1040,8 +1037,8 @@ async fn held_child_projection_stays_original_beside_an_independent_landing() ->
         )
         .await?;
     let manifest = std::fs::read_to_string(follower)?;
-    assert!(manifest.contains("pkg000 = \"=1.1.0\""), "{manifest}");
-    assert!(manifest.contains("pkg001 = \"=1.0.0\""), "{manifest}");
+    assert!(manifest.contains(r#"pkg000 = "=1.1.0""#), "{manifest}");
+    assert!(manifest.contains(r#"pkg001 = "=1.0.0""#), "{manifest}");
     assert_eq!(fixture.report(&rejections)?.applied.len(), 1);
     Ok(())
 }
@@ -1088,11 +1085,7 @@ async fn full_apply_counts_unattributed_resolves_without_naming_landed_targets()
         observer
             .operations
             .load(std::sync::atomic::Ordering::Relaxed)
-            > observer
-                .changes
-                .lock()
-                .expect("callback recorder lock")
-                .len()
+            > observer.changes.lock().len()
     );
     Ok(())
 }
@@ -1118,8 +1111,18 @@ async fn previously_refused_candidates_land_in_one_joint_widen_seed() -> eyre::R
         fi
     "};
     let script = SCRIPT
-        .replace("metadata)", &format!("metadata)\n{reject_unwidened}"))
-        .replace("update)", &format!("update)\n{reject_unwidened}"));
+        .replace(
+            "metadata)",
+            &formatdoc! {"
+            metadata)
+            {reject_unwidened}"},
+        )
+        .replace(
+            "update)",
+            &formatdoc! {"
+            update)
+            {reject_unwidened}"},
+        );
     std::fs::write(root.join("fake-cargo"), script)?;
     let journal = fixture.journal().await?;
     let mut rejections = PinRejections::new();

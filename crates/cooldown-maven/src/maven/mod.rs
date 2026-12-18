@@ -577,337 +577,339 @@ mod tests {
         assert_eq!(roots, BTreeSet::from(expected));
         Ok(())
     }
-}
 
-/// Applies driven by a stand-in `mvn` script, which needs a Unix shell.
-#[cfg(all(test, unix))]
-mod stand_in_tests {
-    use super::*;
-    use indoc::{formatdoc, indoc};
+    /// Applies driven by a stand-in `mvn` script, which needs a Unix shell.
+    #[cfg(unix)]
+    mod stand_in {
+        use super::super::*;
+        use indoc::{formatdoc, indoc};
 
-    const TEXT: &str = "org.apache.commons:commons-text";
+        const TEXT: &str = "org.apache.commons:commons-text";
 
-    /// A project whose `commons-text` version is the property `text.version`, used once.
-    const POM: &str = indoc! {r#"
-        <?xml version="1.0" encoding="UTF-8"?>
-        <project xmlns="http://maven.apache.org/POM/4.0.0">
-          <modelVersion>4.0.0</modelVersion>
-          <groupId>demo</groupId>
-          <artifactId>demo</artifactId>
-          <version>0.1.0</version>
-          <properties>
-            <!-- the text release -->
-            <text.version>1.10.0</text.version>
-          </properties>
-          <dependencies>
-            <dependency>
-              <groupId>org.apache.commons</groupId>
-              <artifactId>commons-text</artifactId>
-              <version>${text.version}</version>
-            </dependency>
-          </dependencies>
-        </project>
-    "#};
+        /// A project whose `commons-text` version is the property `text.version`, used once.
+        const POM: &str = indoc! {r#"
+            <?xml version="1.0" encoding="UTF-8"?>
+            <project xmlns="http://maven.apache.org/POM/4.0.0">
+              <modelVersion>4.0.0</modelVersion>
+              <groupId>demo</groupId>
+              <artifactId>demo</artifactId>
+              <version>0.1.0</version>
+              <properties>
+                <!-- the text release -->
+                <text.version>1.10.0</text.version>
+              </properties>
+              <dependencies>
+                <dependency>
+                  <groupId>org.apache.commons</groupId>
+                  <artifactId>commons-text</artifactId>
+                  <version>${text.version}</version>
+                </dependency>
+              </dependencies>
+            </project>
+        "#};
 
-    /// The effective POM of [`POM`], reading only from Maven Central.
-    const EFFECTIVE_POM: &str = indoc! {r#"
-        <project xmlns="http://maven.apache.org/POM/4.0.0">
-          <groupId>demo</groupId>
-          <artifactId>demo</artifactId>
-          <version>0.1.0</version>
-          <repositories>
-            <repository><id>central</id><url>https://repo.maven.apache.org/maven2</url></repository>
-          </repositories>
-        </project>
-    "#};
+        /// The effective POM of [`POM`], reading only from Maven Central.
+        const EFFECTIVE_POM: &str = indoc! {r#"
+            <project xmlns="http://maven.apache.org/POM/4.0.0">
+              <groupId>demo</groupId>
+              <artifactId>demo</artifactId>
+              <version>0.1.0</version>
+              <repositories>
+                <repository><id>central</id><url>https://repo.maven.apache.org/maven2</url></repository>
+              </repositories>
+            </project>
+        "#};
 
-    /// Effective settings without a mirror.
-    const SETTINGS: &str = "<settings/>";
+        /// Effective settings without a mirror.
+        const SETTINGS: &str = "<settings/>";
 
-    /// The dependency tree of `demo:demo` selecting each `(coordinate, version)` of `selected`.
-    fn tree(selected: &[(&str, &str)]) -> String {
-        let children: Vec<String> = selected
-            .iter()
-            .map(|(coordinate, version)| {
-                let (group, artifact) = coordinate.split_once(':').unwrap_or_default();
-                format!(
-                    r#"{{"groupId":"{group}","artifactId":"{artifact}","version":"{version}","type":"jar","classifier":""}}"#
-                )
-            })
-            .collect();
-        format!(
-            r#"{{"groupId":"demo","artifactId":"demo","version":"0.1.0","type":"jar","children":[{}]}}"#,
-            children.join(",")
-        )
-    }
+        /// The dependency tree of `demo:demo` selecting each `(coordinate, version)` of `selected`.
+        fn tree(selected: &[(&str, &str)]) -> String {
+            let children: Vec<String> = selected
+                .iter()
+                .map(|(coordinate, version)| {
+                    let (group, artifact) = coordinate.split_once(':').unwrap_or_default();
+                    format!(
+                        r#"{{"groupId":"{group}","artifactId":"{artifact}","version":"{version}","type":"jar","classifier":""}}"#
+                    )
+                })
+                .collect();
+            format!(
+                r#"{{"groupId":"demo","artifactId":"demo","version":"0.1.0","type":"jar","children":[{}]}}"#,
+                children.join(",")
+            )
+        }
 
-    /// A stand-in `mvn` that writes each run's reports where the goals ask: the effective POM
-    /// and the `before` tree for the run before the edit, and the effective POM, `settings` and
-    /// the `after` tree for the run after it, but only once the copy's POM carries the planned
-    /// edit.
-    /// An empty tree is one the run leaves unwritten.
-    fn stand_in(before: &str, settings: &str, after: &str) -> String {
-        formatdoc! {r#"
-            #!/bin/sh
-            for arg in "$@"; do
-              case "$arg" in
-                -Doutput=*) output="${{arg#-Doutput=}}" ;;
-                -DoutputFile=*) tree="${{arg#-DoutputFile=}}" ;;
-              esac
-            done
-            report() {{
-              printf '%s' "$2" > "$(printf '%s' "$output" | sed "s/[$]{{mojoExecution.goal}}/$1/")"
-            }}
-            tree="$PWD/pom.xml${{tree#'${{project.file}}'}}"
-            report effective-pom '{EFFECTIVE_POM}'
-            case "$tree" in
-              *-before.json) contents='{before}' ;;
-              *)
-                grep -q '<text.version>1.12.0</text.version>' pom.xml || exit 1
-                report effective-settings '{settings}'
-                contents='{after}'
-                ;;
-            esac
-            [ -z "$contents" ] || printf '%s' "$contents" > "$tree"
-        "#}
-    }
+        /// A stand-in `mvn` that writes each run's reports where the goals ask: the effective POM
+        /// and the `before` tree for the run before the edit, and the effective POM, `settings` and
+        /// the `after` tree for the run after it, but only once the copy's POM carries the planned
+        /// edit.
+        /// An empty tree is one the run leaves unwritten.
+        fn stand_in(before: &str, settings: &str, after: &str) -> String {
+            formatdoc! {r#"
+                #!/bin/sh
+                for arg in "$@"; do
+                  case "$arg" in
+                    -Doutput=*) output="${{arg#-Doutput=}}" ;;
+                    -DoutputFile=*) tree="${{arg#-DoutputFile=}}" ;;
+                  esac
+                done
+                report() {{
+                  printf '%s' "$2" > "$(printf '%s' "$output" | sed "s/[$]{{mojoExecution.goal}}/$1/")"
+                }}
+                tree="$PWD/pom.xml${{tree#'${{project.file}}'}}"
+                report effective-pom '{EFFECTIVE_POM}'
+                case "$tree" in
+                  *-before.json) contents='{before}' ;;
+                  *)
+                    grep -q '<text.version>1.12.0</text.version>' pom.xml || exit 1
+                    report effective-settings '{settings}'
+                    contents='{after}'
+                    ;;
+                esac
+                [ -z "$contents" ] || printf '%s' "$contents" > "$tree"
+            "#}
+        }
 
-    /// A Maven project running a stand-in `mvn`, planned to move `commons-text` from 1.10.0 to
-    /// 1.12.0.
-    struct StandIn {
-        _dirs: [tempfile::TempDir; 2],
-        root: Utf8PathBuf,
-        tool: MavenTool,
-        plan: Plan,
-    }
+        /// A Maven project running a stand-in `mvn`, planned to move `commons-text` from 1.10.0 to
+        /// 1.12.0.
+        struct StandIn {
+            _dirs: [tempfile::TempDir; 2],
+            root: Utf8PathBuf,
+            tool: MavenTool,
+            plan: Plan,
+        }
 
-    impl StandIn {
-        fn new(script: &str) -> Result<Self> {
-            use std::os::unix::fs::PermissionsExt as _;
+        impl StandIn {
+            fn new(script: &str) -> Result<Self> {
+                use std::os::unix::fs::PermissionsExt as _;
 
-            let dir = tempfile::tempdir()?;
-            let root = Utf8PathBuf::from_path_buf(std::fs::canonicalize(dir.path())?)
-                .map_err(|path| CoreError::PathEncoding(path.display().to_string()))?;
-            std::fs::create_dir(root.join("project"))?;
-            std::fs::write(root.join("project/pom.xml"), POM)?;
-            let mvn = root.join("mvn");
-            std::fs::write(&mvn, script)?;
-            std::fs::set_permissions(&mvn, std::fs::Permissions::from_mode(0o755))?;
-            let cache = tempfile::tempdir()?;
-            let http = SharedHttp::new(cache.path(), cooldown_registry::HttpOptions::default())?;
-            let tool = MavenTool {
-                mvn: Driver::from_program(mvn.as_str()),
-                ..MavenTool::from_http(http)
-            };
-            let plan = Plan {
-                changes: vec![Change {
-                    package: PackageId::new(MAVEN_ID, TEXT, Some(MAVEN_CENTRAL.to_string())),
-                    from: Version::new("1.10.0"),
-                    to: Version::new("1.12.0"),
-                    kind: UpdateKind::Minor,
-                    downgrade: false,
-                    direct: true,
-                    members: vec![MemberRef {
-                        name: "demo".into(),
-                        path: ".".into(),
+                let dir = tempfile::tempdir()?;
+                let root = Utf8PathBuf::from_path_buf(std::fs::canonicalize(dir.path())?)
+                    .map_err(|path| CoreError::PathEncoding(path.display().to_string()))?;
+                std::fs::create_dir(root.join("project"))?;
+                std::fs::write(root.join("project/pom.xml"), POM)?;
+                let mvn = root.join("mvn");
+                std::fs::write(&mvn, script)?;
+                std::fs::set_permissions(&mvn, std::fs::Permissions::from_mode(0o755))?;
+                let cache = tempfile::tempdir()?;
+                let http =
+                    SharedHttp::new(cache.path(), cooldown_registry::HttpOptions::default())?;
+                let tool = MavenTool {
+                    mvn: Driver::from_program(mvn.as_str()),
+                    ..MavenTool::from_http(http)
+                };
+                let plan = Plan {
+                    changes: vec![Change {
+                        package: PackageId::new(MAVEN_ID, TEXT, Some(MAVEN_CENTRAL.to_string())),
+                        from: Version::new("1.10.0"),
+                        to: Version::new("1.12.0"),
+                        kind: UpdateKind::Minor,
+                        downgrade: false,
+                        direct: true,
+                        members: vec![MemberRef {
+                            name: "demo".into(),
+                            path: ".".into(),
+                        }],
                     }],
-                }],
-                ..Plan::default()
+                    ..Plan::default()
+                };
+                Ok(Self {
+                    _dirs: [dir, cache],
+                    root: root.join("project"),
+                    tool,
+                    plan,
+                })
+            }
+
+            fn project(&self) -> Project {
+                Project {
+                    root: self.root.clone(),
+                    kind: MAVEN_ID,
+                    manifest: self.root.join("pom.xml"),
+                    exclude_newer: None,
+                    exclude_newer_package: BTreeMap::new(),
+                    generated_members: cooldown_core::GeneratedMembers::undeclared(),
+                }
+            }
+
+            async fn prepare(&self) -> Result<PreparedMutation> {
+                PreparedMutation::prepare(&self.tool, &self.project(), &self.plan).await
+            }
+
+            fn pom(&self) -> Result<String> {
+                Ok(std::fs::read_to_string(self.root.join("pom.xml"))?)
+            }
+        }
+
+        /// A landing Maven confirms rewrites the property's text and nothing else of the POM, and
+        /// writes no file of its own into the project.
+        #[tokio::test]
+        async fn a_verified_landing_rewrites_only_the_version_text() -> Result<()> {
+            let stand_in = StandIn::new(&stand_in(
+                &tree(&[(TEXT, "1.10.0")]),
+                SETTINGS,
+                &tree(&[(TEXT, "1.12.0")]),
+            ))?;
+            let mutation = stand_in.prepare().await?;
+
+            let report = stand_in.tool.apply(&mutation).await?;
+
+            assert_eq!(report.applied, stand_in.plan.changes);
+            assert!(report.skipped.is_empty(), "{:?}", report.skipped);
+            assert_eq!(
+                stand_in.pom()?,
+                POM.replace("<text.version>1.10.0<", "<text.version>1.12.0<")
+            );
+            let files: Vec<_> = stand_in
+                .root
+                .read_dir_utf8()?
+                .collect::<std::io::Result<_>>()?;
+            assert_eq!(files.len(), 1, "{files:?}");
+            Ok(())
+        }
+
+        /// An edit made between preparing the mutation and applying it is neither published over by a
+        /// landing Maven confirms nor taken for cooldown's own.
+        #[tokio::test]
+        async fn an_edit_made_after_preparing_is_never_overwritten() -> Result<()> {
+            let stand_in = StandIn::new(&stand_in(
+                &tree(&[(TEXT, "1.10.0")]),
+                SETTINGS,
+                &tree(&[(TEXT, "1.12.0")]),
+            ))?;
+            let mutation = stand_in.prepare().await?;
+            let edited = format!("{POM}<!-- edited meanwhile -->\n");
+            std::fs::write(stand_in.root.join("pom.xml"), &edited)?;
+
+            let attempt = stand_in.tool.apply_with_observer(&mutation, &()).await?;
+
+            let Ok(cooldown_core::ApplyAttemptOutcome::Finished { report, postimage }) =
+                attempt.into_outcome_for(&mutation)
+            else {
+                panic!("the apply must finish");
             };
-            Ok(Self {
-                _dirs: [dir, cache],
-                root: root.join("project"),
-                tool,
-                plan,
-            })
+            assert!(
+                matches!(report, Err(CoreError::LockConflict(_))),
+                "{report:?}"
+            );
+            // The postimage is the prepared POM, so the rollback refuses to write over the edit.
+            let prepared = postimage
+                .files()
+                .iter()
+                .find(|file| file.path() == Utf8Path::new("pom.xml"))
+                .and_then(cooldown_core::ProjectMutationFile::contents);
+            assert_eq!(prepared, Some(POM.as_bytes()));
+            assert!(matches!(
+                mutation.journal().restore_if_unchanged(&postimage),
+                Err(CoreError::LockConflict(_))
+            ));
+            assert_eq!(stand_in.pom()?, edited);
+            Ok(())
         }
 
-        fn project(&self) -> Project {
-            Project {
-                root: self.root.clone(),
-                kind: MAVEN_ID,
-                manifest: self.root.join("pom.xml"),
-                exclude_newer: None,
-                exclude_newer_package: BTreeMap::new(),
-                generated_members: cooldown_core::GeneratedMembers::undeclared(),
-            }
-        }
-
-        async fn prepare(&self) -> Result<PreparedMutation> {
-            PreparedMutation::prepare(&self.tool, &self.project(), &self.plan).await
-        }
-
-        fn pom(&self) -> Result<String> {
-            Ok(std::fs::read_to_string(self.root.join("pom.xml"))?)
-        }
-    }
-
-    /// A landing Maven confirms rewrites the property's text and nothing else of the POM, and
-    /// writes no file of its own into the project.
-    #[tokio::test]
-    async fn a_verified_landing_rewrites_only_the_version_text() -> Result<()> {
-        let stand_in = StandIn::new(&stand_in(
-            &tree(&[(TEXT, "1.10.0")]),
-            SETTINGS,
-            &tree(&[(TEXT, "1.12.0")]),
-        ))?;
-        let mutation = stand_in.prepare().await?;
-
-        let report = stand_in.tool.apply(&mutation).await?;
-
-        assert_eq!(report.applied, stand_in.plan.changes);
-        assert!(report.skipped.is_empty(), "{:?}", report.skipped);
-        assert_eq!(
-            stand_in.pom()?,
-            POM.replace("<text.version>1.10.0<", "<text.version>1.12.0<")
-        );
-        let files: Vec<_> = stand_in
-            .root
-            .read_dir_utf8()?
-            .collect::<std::io::Result<_>>()?;
-        assert_eq!(files.len(), 1, "{files:?}");
-        Ok(())
-    }
-
-    /// An edit made between preparing the mutation and applying it is neither published over by a
-    /// landing Maven confirms nor taken for cooldown's own.
-    #[tokio::test]
-    async fn an_edit_made_after_preparing_is_never_overwritten() -> Result<()> {
-        let stand_in = StandIn::new(&stand_in(
-            &tree(&[(TEXT, "1.10.0")]),
-            SETTINGS,
-            &tree(&[(TEXT, "1.12.0")]),
-        ))?;
-        let mutation = stand_in.prepare().await?;
-        let edited = format!("{POM}<!-- edited meanwhile -->\n");
-        std::fs::write(stand_in.root.join("pom.xml"), &edited)?;
-
-        let attempt = stand_in.tool.apply_with_observer(&mutation, &()).await?;
-
-        let Ok(cooldown_core::ApplyAttemptOutcome::Finished { report, postimage }) =
-            attempt.into_outcome_for(&mutation)
-        else {
-            panic!("the apply must finish");
-        };
-        assert!(
-            matches!(report, Err(CoreError::LockConflict(_))),
-            "{report:?}"
-        );
-        // The postimage is the prepared POM, so the rollback refuses to write over the edit.
-        let prepared = postimage
-            .files()
-            .iter()
-            .find(|file| file.path() == Utf8Path::new("pom.xml"))
-            .and_then(cooldown_core::ProjectMutationFile::contents);
-        assert_eq!(prepared, Some(POM.as_bytes()));
-        assert!(matches!(
-            mutation.journal().restore_if_unchanged(&postimage),
-            Err(CoreError::LockConflict(_))
-        ));
-        assert_eq!(stand_in.pom()?, edited);
-        Ok(())
-    }
-
-    /// A mirror standing in for Maven Central fails the run, a broken environment rather than a
-    /// conflict to isolate, and names no address.
-    #[tokio::test]
-    async fn a_central_mirror_fails_the_run() -> Result<()> {
-        let mirrored = "<settings><mirrors><mirror><mirrorOf>*</mirrorOf>\
+        /// A mirror standing in for Maven Central fails the run, a broken environment rather than a
+        /// conflict to isolate, and names no address.
+        #[tokio::test]
+        async fn a_central_mirror_fails_the_run() -> Result<()> {
+            let mirrored = "<settings><mirrors><mirror><mirrorOf>*</mirrorOf>\
                         <url>https://corp.example.com/maven2</url></mirror></mirrors></settings>";
-        let stand_in = StandIn::new(&stand_in(
-            &tree(&[(TEXT, "1.10.0")]),
-            mirrored,
-            &tree(&[(TEXT, "1.12.0")]),
-        ))?;
-        let mutation = stand_in.prepare().await?;
+            let stand_in = StandIn::new(&stand_in(
+                &tree(&[(TEXT, "1.10.0")]),
+                mirrored,
+                &tree(&[(TEXT, "1.12.0")]),
+            ))?;
+            let mutation = stand_in.prepare().await?;
 
-        let report = stand_in.tool.apply(&mutation).await;
+            let report = stand_in.tool.apply(&mutation).await;
 
-        match &report {
-            Err(CoreError::System(detail)) => {
-                assert!(detail.contains("mirror"), "{detail}");
-                assert!(!detail.contains("example.com"), "{detail}");
+            match &report {
+                Err(CoreError::System(detail)) => {
+                    assert!(detail.contains("mirror"), "{detail}");
+                    assert!(!detail.contains("example.com"), "{detail}");
+                }
+                other => panic!("the mirror must fail the run, got {other:?}"),
             }
-            other => panic!("the mirror must fail the run, got {other:?}"),
+            assert_eq!(stand_in.pom()?, POM);
+            Ok(())
         }
-        assert_eq!(stand_in.pom()?, POM);
-        Ok(())
-    }
 
-    /// Maven moving a dependency the plan does not name refuses the batch, so isolation can hold
-    /// the change that caused it, and publishes nothing.
-    #[tokio::test]
-    async fn an_unplanned_move_publishes_nothing() -> Result<()> {
-        let lang = "org.apache.commons:commons-lang3";
-        let stand_in = StandIn::new(&stand_in(
-            &tree(&[(TEXT, "1.10.0"), (lang, "3.12.0")]),
-            SETTINGS,
-            &tree(&[(TEXT, "1.12.0"), (lang, "3.14.0")]),
-        ))?;
-        let mutation = stand_in.prepare().await?;
+        /// Maven moving a dependency the plan does not name refuses the batch, so isolation can hold
+        /// the change that caused it, and publishes nothing.
+        #[tokio::test]
+        async fn an_unplanned_move_publishes_nothing() -> Result<()> {
+            let lang = "org.apache.commons:commons-lang3";
+            let stand_in = StandIn::new(&stand_in(
+                &tree(&[(TEXT, "1.10.0"), (lang, "3.12.0")]),
+                SETTINGS,
+                &tree(&[(TEXT, "1.12.0"), (lang, "3.14.0")]),
+            ))?;
+            let mutation = stand_in.prepare().await?;
 
-        let report = stand_in.tool.apply(&mutation).await;
+            let report = stand_in.tool.apply(&mutation).await;
 
-        assert!(
-            matches!(&report, Err(CoreError::UnacceptableResolve(detail)) if detail.contains("commons-lang3")),
-            "{report:?}"
-        );
-        assert_eq!(stand_in.pom()?, POM);
-        Ok(())
-    }
+            assert!(
+                matches!(&report, Err(CoreError::UnacceptableResolve(detail)) if detail.contains("commons-lang3")),
+                "{report:?}"
+            );
+            assert_eq!(stand_in.pom()?, POM);
+            Ok(())
+        }
 
-    /// A project Maven builds without a report fails closed: before the edit as a broken
-    /// environment, after it as a resolve isolation can blame on the change, and either way
-    /// nothing is published.
-    #[tokio::test]
-    async fn a_project_without_a_report_publishes_nothing() -> Result<()> {
-        let landed = tree(&[(TEXT, "1.12.0")]);
-        let unreported_before = StandIn::new(&stand_in("", SETTINGS, &landed))?;
-        let unreported_after = StandIn::new(&stand_in(&tree(&[(TEXT, "1.10.0")]), SETTINGS, ""))?;
+        /// A project Maven builds without a report fails closed: before the edit as a broken
+        /// environment, after it as a resolve isolation can blame on the change, and either way
+        /// nothing is published.
+        #[tokio::test]
+        async fn a_project_without_a_report_publishes_nothing() -> Result<()> {
+            let landed = tree(&[(TEXT, "1.12.0")]);
+            let unreported_before = StandIn::new(&stand_in("", SETTINGS, &landed))?;
+            let unreported_after =
+                StandIn::new(&stand_in(&tree(&[(TEXT, "1.10.0")]), SETTINGS, ""))?;
 
-        let before = unreported_before
-            .tool
-            .apply(&unreported_before.prepare().await?)
-            .await;
-        let after = unreported_after
-            .tool
-            .apply(&unreported_after.prepare().await?)
-            .await;
+            let before = unreported_before
+                .tool
+                .apply(&unreported_before.prepare().await?)
+                .await;
+            let after = unreported_after
+                .tool
+                .apply(&unreported_after.prepare().await?)
+                .await;
 
-        assert!(matches!(&before, Err(CoreError::System(_))), "{before:?}");
-        assert!(
-            matches!(&after, Err(CoreError::UnacceptableResolve(_))),
-            "{after:?}"
-        );
-        assert_eq!(unreported_before.pom()?, POM);
-        assert_eq!(unreported_after.pom()?, POM);
-        Ok(())
-    }
+            assert!(matches!(&before, Err(CoreError::System(_))), "{before:?}");
+            assert!(
+                matches!(&after, Err(CoreError::UnacceptableResolve(_))),
+                "{after:?}"
+            );
+            assert_eq!(unreported_before.pom()?, POM);
+            assert_eq!(unreported_after.pom()?, POM);
+            Ok(())
+        }
 
-    /// Maven selecting another version than cooldown read, as a profile or a setting can make it,
-    /// holds the change before anything is edited.
-    #[tokio::test]
-    async fn a_version_maven_does_not_select_is_held() -> Result<()> {
-        let stand_in = StandIn::new(&stand_in(
-            &tree(&[(TEXT, "1.11.0")]),
-            SETTINGS,
-            &tree(&[(TEXT, "1.11.0")]),
-        ))?;
-        let mutation = stand_in.prepare().await?;
+        /// Maven selecting another version than cooldown read, as a profile or a setting can make it,
+        /// holds the change before anything is edited.
+        #[tokio::test]
+        async fn a_version_maven_does_not_select_is_held() -> Result<()> {
+            let stand_in = StandIn::new(&stand_in(
+                &tree(&[(TEXT, "1.11.0")]),
+                SETTINGS,
+                &tree(&[(TEXT, "1.11.0")]),
+            ))?;
+            let mutation = stand_in.prepare().await?;
 
-        let report = stand_in.tool.apply(&mutation).await?;
+            let report = stand_in.tool.apply(&mutation).await?;
 
-        assert_eq!(report.applied, []);
-        let skipped: Vec<_> = report
-            .skipped
-            .iter()
-            .map(|skip| (skip.reason, skip.detail.clone().unwrap_or_default()))
-            .collect();
-        assert!(
-            matches!(skipped.as_slice(), [(SkipReason::NotEligible, detail)] if detail.contains("1.11.0")),
-            "{skipped:?}"
-        );
-        assert_eq!(stand_in.pom()?, POM);
-        Ok(())
+            assert_eq!(report.applied, []);
+            let skipped: Vec<_> = report
+                .skipped
+                .iter()
+                .map(|skip| (skip.reason, skip.detail.clone().unwrap_or_default()))
+                .collect();
+            assert!(
+                matches!(skipped.as_slice(), [(SkipReason::NotEligible, detail)] if detail.contains("1.11.0")),
+                "{skipped:?}"
+            );
+            assert_eq!(stand_in.pom()?, POM);
+            Ok(())
+        }
     }
 }

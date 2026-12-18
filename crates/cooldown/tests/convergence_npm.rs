@@ -1985,7 +1985,10 @@ fn check_gates_an_npm_lock_npm_proves_current() {
     // `check` runs must override
     fixture.write(
         ".npmrc",
-        &format!("{NPMRC}cache=.npm-cache\nlogs-dir=.npm-logs\n"),
+        &formatdoc! {"
+            {NPMRC}cache=.npm-cache
+            logs-dir=.npm-logs
+        "},
     );
     // An install tree npm would replace on a real `npm ci`, with a file no package owns
     fixture.write("node_modules/sentinel.txt", "left alone\n");

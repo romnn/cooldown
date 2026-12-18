@@ -71,8 +71,8 @@ mod tests {
     fn a_relative_path_is_slash_separated_on_windows() {
         assert_eq!(
             relative_report_path(
-                Utf8Path::new("C:\\repo\\tools\\x\\Cargo.toml"),
-                Utf8Path::new("C:\\repo")
+                Utf8Path::new(r"C:\repo\tools\x\Cargo.toml"),
+                Utf8Path::new(r"C:\repo")
             ),
             Some(Utf8PathBuf::from("tools/x/Cargo.toml"))
         );

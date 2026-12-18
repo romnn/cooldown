@@ -450,24 +450,30 @@ fn open_coordinated_lock_file(path: &Path) -> Result<(File, File), CoreError> {
     Ok((file, coordination))
 }
 
-#[cfg(unix)]
-fn collect_stale_locks_once(directory: &Path) {
-    static COLLECTED: OnceLock<Mutex<HashSet<PathBuf>>> = OnceLock::new();
-    let collected = COLLECTED.get_or_init(|| Mutex::new(HashSet::new()));
-    {
-        let Ok(mut collected) = collected.lock() else {
-            return;
-        };
-        if !collected.insert(directory.to_owned()) {
-            return;
+fn collect_stale_locks_once(directory: &std::path::Path) {
+    std::cfg_select! {
+        unix => {
+            static COLLECTED: OnceLock<Mutex<HashSet<PathBuf>>> = OnceLock::new();
+            let collected = COLLECTED.get_or_init(|| Mutex::new(HashSet::new()));
+            {
+                let Ok(mut collected) = collected.lock() else {
+                    return;
+                };
+                if !collected.insert(directory.to_owned()) {
+                    return;
+                }
+            }
+            if !matches!(
+                collect_stale_lock_files(directory, STALE_LOCK_AGE),
+                Ok(true)
+            ) && let Ok(mut collected) = collected.lock()
+            {
+                collected.remove(directory);
+            }
         }
-    }
-    if !matches!(
-        collect_stale_lock_files(directory, STALE_LOCK_AGE),
-        Ok(true)
-    ) && let Ok(mut collected) = collected.lock()
-    {
-        collected.remove(directory);
+        _ => {
+            let _ = directory;
+        }
     }
 }
 
@@ -506,18 +512,20 @@ fn collect_stale_lock_files(directory: &Path, minimum_age: Duration) -> Result<b
         if !old_enough {
             continue;
         }
-        let Ok(file) = open_lock_file(&path) else {
-            continue;
-        };
-        match file.try_lock() {
-            Ok(()) => {}
-            Err(TryLockError::WouldBlock) => continue,
-            Err(TryLockError::Error(error)) => {
-                tracing::debug!(path = %path.display(), %error, "could not inspect stale access lock");
+        // The probe's handle closes with this block, before the file is removed.
+        {
+            let Ok(file) = open_lock_file(&path) else {
                 continue;
+            };
+            match file.try_lock() {
+                Ok(()) => {}
+                Err(TryLockError::WouldBlock) => continue,
+                Err(TryLockError::Error(error)) => {
+                    tracing::debug!(path = %path.display(), %error, "could not inspect stale access lock");
+                    continue;
+                }
             }
         }
-        drop(file);
         if let Err(error) = std::fs::remove_file(&path)
             && error.kind() != std::io::ErrorKind::NotFound
         {
@@ -527,9 +535,6 @@ fn collect_stale_lock_files(directory: &Path, minimum_age: Duration) -> Result<b
     record_maintenance(&mut coordination, now)?;
     Ok(true)
 }
-
-#[cfg(not(unix))]
-fn collect_stale_locks_once(_directory: &std::path::Path) {}
 
 #[cfg(unix)]
 fn maintenance_is_recent(
@@ -585,6 +590,7 @@ mod tests {
     use super::*;
     use crate::test_support::canonical_path;
     use color_eyre::eyre;
+    use indoc::indoc;
 
     /// Handing the environment turn from one lane to the next never meets the first lane's
     /// lease: the lease drops before the turn, so on the multi-thread runtime, where the next
@@ -651,6 +657,8 @@ mod tests {
             Err(CoreError::LockConflict(_))
         );
 
+        // Releasing the first lease frees the shared file for the sibling.
+        // ast-grep-ignore: no-explicit-drop
         drop(first);
         drop(acquire("b", std::slice::from_ref(&work))?);
         Ok(())
@@ -665,7 +673,13 @@ mod tests {
         let root = camino::Utf8Path::from_path(directory.path())
             .ok_or_else(|| eyre::eyre!("temporary path is not UTF-8"))?;
         let manifest = root.join("Cargo.toml");
-        std::fs::write(&manifest, "[package]\nname = \"safe\"\n")?;
+        std::fs::write(
+            &manifest,
+            indoc! {r#"
+            [package]
+            name = "safe"
+        "#},
+        )?;
         let (coordination, canonical) = CoordinationRoot::resolve(root)?;
         symlink("../../Cargo.toml", coordination.0.join(".maintenance.lock"))?;
 
@@ -674,7 +688,10 @@ mod tests {
         std::assert_matches!(result, Err(CoreError::Filesystem(_)));
         assert_eq!(
             std::fs::read_to_string(&manifest)?,
-            "[package]\nname = \"safe\"\n"
+            indoc! {r#"
+                [package]
+                name = "safe"
+            "#}
         );
         Ok(())
     }
@@ -688,7 +705,13 @@ mod tests {
         let root = camino::Utf8Path::from_path(directory.path())
             .ok_or_else(|| eyre::eyre!("temporary path is not UTF-8"))?;
         let manifest = root.join("Cargo.toml");
-        std::fs::write(&manifest, "[package]\nname = \"safe\"\n")?;
+        std::fs::write(
+            &manifest,
+            indoc! {r#"
+            [package]
+            name = "safe"
+        "#},
+        )?;
         let (coordination, canonical) = CoordinationRoot::resolve(root)?;
         symlink("../../Cargo.toml", coordination.project_lock(&canonical))?;
 
@@ -699,7 +722,10 @@ mod tests {
         std::assert_matches!(error, CoreError::Filesystem(_), "{error:?}");
         assert_eq!(
             std::fs::read_to_string(&manifest)?,
-            "[package]\nname = \"safe\"\n"
+            indoc! {r#"
+                [package]
+                name = "safe"
+            "#}
         );
         Ok(())
     }
@@ -728,18 +754,27 @@ mod tests {
         let root = camino::Utf8Path::from_path(directory.path())
             .ok_or_else(|| eyre::eyre!("temporary path is not UTF-8"))?;
         let manifest = root.join("Cargo.toml");
-        std::fs::write(&manifest, "[package]\nname = \"safe\"\n")?;
+        std::fs::write(
+            &manifest,
+            indoc! {r#"
+            [package]
+            name = "safe"
+        "#},
+        )?;
         let (coordination, canonical) = CoordinationRoot::resolve(root)?;
         std::fs::hard_link(&manifest, coordination.0.join(".maintenance.lock"))?;
 
         let result = open_coordinated_lock_file(&coordination.project_lock(&canonical));
-        #[cfg(unix)]
-        std::assert_matches!(result, Err(CoreError::Filesystem(_)));
-        #[cfg(not(unix))]
-        drop(result?);
+        std::cfg_select! {
+            unix => std::assert_matches!(result, Err(CoreError::Filesystem(_))),
+            _ => drop(result?),
+        }
         assert_eq!(
             std::fs::read_to_string(&manifest)?,
-            "[package]\nname = \"safe\"\n"
+            indoc! {r#"
+                [package]
+                name = "safe"
+            "#}
         );
         Ok(())
     }

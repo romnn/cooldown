@@ -125,7 +125,7 @@ fn allow_stale_lock_never_waives_other_pnpm_failures() -> eyre::Result<()> {
         // Authentication
         "echo '[ERR_PNPM_FETCH_401] GET https://registry.npmjs.org/dep: Unauthorized - 401'; exit 1",
         // Unsupported flag
-        "echo \"[ERROR] Unknown option: 'reporter'\" >&2; exit 1",
+        r#"echo "[ERROR] Unknown option: 'reporter'" >&2; exit 1"#,
     ];
     for failure in failures {
         let project = pnpm_project(failure)?;

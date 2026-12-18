@@ -1,7 +1,7 @@
 //! Transitive advance of a name resolved at several copies: each copy is addressed through the
 //! parent selectors of its own dependents, and held only when no selector reaches it alone.
 
-use super::*;
+use super::super::*;
 use crate::lock::Pnpm;
 use color_eyre::eyre;
 use indoc::indoc;

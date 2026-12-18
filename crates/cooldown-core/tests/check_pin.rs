@@ -71,7 +71,7 @@ fn allow_matched_pin_is_exempt() {
         ReleaseQuality::Stable,
     );
     let cfg = layer(
-        "allow = [\"github.com/acme/*\"]",
+        r#"allow = ["github.com/acme/*"]"#,
         Origin::Repo(camino::Utf8PathBuf::from("cooldown.toml")),
     );
     let layers = layers_from(vec![cfg]);
@@ -109,7 +109,7 @@ fn check_uses_bare_min_age_ignoring_per_kind() {
         ReleaseQuality::Stable,
     );
     let cfg = layer(
-        "min-age = { default = \"14d\", patch = \"3d\" }",
+        r#"min-age = { default = "14d", patch = "3d" }"#,
         Origin::Repo(camino::Utf8PathBuf::from("cooldown.toml")),
     );
     let layers = layers_from(vec![cfg]);
@@ -123,7 +123,7 @@ fn check_uses_bare_min_age_ignoring_per_kind() {
 fn freeze_cutoff_gates_pin() {
     let d = dep("ex", "v1.0.0", ReleaseQuality::Stable);
     let cfg = layer(
-        "freeze = \"2026-06-10\"",
+        r#"freeze = "2026-06-10""#,
         Origin::Repo(camino::Utf8PathBuf::from("cooldown.toml")),
     );
     let layers = layers_from(vec![cfg]);

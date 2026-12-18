@@ -334,28 +334,28 @@ impl PackageRegistry for NpmRegistry {
 #[cfg(test)]
 mod tests {
     use super::Doc;
+    use indoc::{formatdoc, indoc};
 
     /// A version unpublished from the registry is removed from `versions` but its timestamp lingers in
     /// `time`. The release list must come from `versions` so cooldown never proposes the unpublished
     /// version — the `colors` 1.4.1/1.4.2 case that otherwise fails the whole joint resolve.
     #[test]
     fn unpublished_versions_lingering_in_time_are_excluded() {
-        let doc: Doc = serde_json::from_str(
-            r#"{
-                "versions": {
-                    "1.3.0": { "name": "colors", "version": "1.3.0" },
-                    "1.4.0": { "name": "colors", "version": "1.4.0" }
-                },
-                "time": {
-                    "created": "2014-01-01T00:00:00.000Z",
-                    "modified": "2022-01-09T00:00:00.000Z",
-                    "1.3.0": "2018-01-01T00:00:00.000Z",
-                    "1.4.0": "2020-04-30T00:00:00.000Z",
-                    "1.4.1": "2022-01-08T00:00:00.000Z",
-                    "1.4.2": "2022-01-09T00:00:00.000Z"
-                }
-            }"#,
-        )
+        let doc: Doc = serde_json::from_str(indoc! {r#"
+                {
+                    "versions": {
+                        "1.3.0": { "name": "colors", "version": "1.3.0" },
+                        "1.4.0": { "name": "colors", "version": "1.4.0" }
+                    },
+                    "time": {
+                        "created": "2014-01-01T00:00:00.000Z",
+                        "modified": "2022-01-09T00:00:00.000Z",
+                        "1.3.0": "2018-01-01T00:00:00.000Z",
+                        "1.4.0": "2020-04-30T00:00:00.000Z",
+                        "1.4.1": "2022-01-08T00:00:00.000Z",
+                        "1.4.2": "2022-01-09T00:00:00.000Z"
+                    }
+                }"#})
         .expect("parse doc");
 
         let mut versions: Vec<&str> = super::installable_releases(&doc)
@@ -418,10 +418,13 @@ mod tests {
                 } else {
                     doc("16.0.0")
                 };
-                let response = format!(
-                    "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
-                    body.len()
-                );
+                let response = formatdoc! {"
+                    HTTP/1.1 200 OK\r
+                    content-type: application/json\r
+                    content-length: {}\r
+                    connection: close\r
+                    \r
+                    {body}", body.len()};
                 let _ = stream.write_all(response.as_bytes());
             }
         });
@@ -488,10 +491,13 @@ mod tests {
                 let mut buf = [0u8; 4096];
                 let _ = stream.read(&mut buf);
                 if let Some(body) = reply(hit) {
-                    let response = format!(
-                        "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
-                        body.len()
-                    );
+                    let response = formatdoc! {"
+                        HTTP/1.1 200 OK\r
+                        content-type: application/json\r
+                        content-length: {}\r
+                        connection: close\r
+                        \r
+                        {body}", body.len()};
                     let _ = stream.write_all(response.as_bytes());
                 }
             }

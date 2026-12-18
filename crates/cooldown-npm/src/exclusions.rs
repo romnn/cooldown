@@ -940,7 +940,7 @@ mod tests {
             "**/foo",
             "foo{,bar}",
             "{safe,!internal-*}",
-            "\\!x",
+            r"\!x",
             "!internal-*",
             "react-?om",
             "[!a-c]*",

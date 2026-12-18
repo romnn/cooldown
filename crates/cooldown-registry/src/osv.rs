@@ -618,6 +618,7 @@ fn qualitative(severity: cvss::Severity) -> AdvisorySeverity {
 mod tests {
     use super::*;
     use crate::http::HttpOptions;
+    use indoc::{formatdoc, indoc};
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     fn vuln_from(json: serde_json::Value) -> OsvVuln {
@@ -650,10 +651,13 @@ mod tests {
                 })
                 .map(|(_, body)| body.clone())
                 .unwrap_or_else(|| "{}".to_string());
-            let response = format!(
-                "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
-                body.len()
-            );
+            let response = formatdoc! {"
+                HTTP/1.1 200 OK\r
+                content-type: application/json\r
+                content-length: {}\r
+                connection: close\r
+                \r
+                {body}", body.len()};
             let _ = socket.write_all(response.as_bytes()).await;
         }
     }
@@ -774,10 +778,13 @@ mod tests {
                         .map(|(_, body)| body.clone())
                         .unwrap_or_else(|| "{}".to_string())
                 };
-                let response = format!(
-                    "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
-                    body.len()
-                );
+                let response = formatdoc! {"
+                    HTTP/1.1 200 OK\r
+                    content-type: application/json\r
+                    content-length: {}\r
+                    connection: close\r
+                    \r
+                    {body}", body.len()};
                 let _ = socket.write_all(response.as_bytes()).await;
             }
         });
@@ -1159,7 +1166,9 @@ mod tests {
     fn raw_advisory_handles_last_affected_and_summary_fallback() {
         let vuln = vuln_from(serde_json::json!({
             "id": "RUSTSEC-2026-0001",
-            "details": "first line\nsecond line",
+            "details": indoc! {"
+                first line
+                second line"},
             "affected": [{
                 "package": { "ecosystem": "crates.io", "name": "widget" },
                 "ranges": [{

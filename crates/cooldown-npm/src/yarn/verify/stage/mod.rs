@@ -568,18 +568,20 @@ fn make_writable(directory: &std::path::Path) {
     }
 }
 
-/// Grants the owner write access, and for a directory also read and search access.
-#[cfg(unix)]
+/// Grants the owner write access, and for a directory also read and search access; on Windows,
+/// which keeps no other permission, clears the read-only attribute.
 fn writable(permissions: &mut std::fs::Permissions, directory: bool) {
-    use std::os::unix::fs::PermissionsExt as _;
-    let owner = if directory { 0o700 } else { 0o200 };
-    permissions.set_mode(permissions.mode() | owner);
-}
-
-/// Clears the read-only attribute, the only permission Windows keeps.
-#[cfg(not(unix))]
-fn writable(permissions: &mut std::fs::Permissions, _directory: bool) {
-    permissions.set_readonly(false);
+    std::cfg_select! {
+        unix => {
+            use std::os::unix::fs::PermissionsExt as _;
+            let owner = if directory { 0o700 } else { 0o200 };
+            permissions.set_mode(permissions.mode() | owner);
+        }
+        _ => {
+            let _ = directory;
+            permissions.set_readonly(false);
+        }
+    }
 }
 
 fn permissions(path: &Utf8Path) -> Result<std::fs::Permissions> {
@@ -627,15 +629,14 @@ fn write_file(path: &Utf8Path, bytes: &[u8], permissions: std::fs::Permissions) 
 /// modes masked to `0o777` and every time set to one fixed instant (`copyPromise.ts`), so
 /// ownership and timestamps reach no locator.
 /// Windows keeps only the read-only attribute, from which Node derives the whole mode.
-#[cfg(unix)]
 fn mode(permissions: &std::fs::Permissions) -> u32 {
-    use std::os::unix::fs::PermissionsExt as _;
-    permissions.mode() & 0o777
-}
-
-#[cfg(not(unix))]
-fn mode(permissions: &std::fs::Permissions) -> u32 {
-    u32::from(permissions.readonly())
+    std::cfg_select! {
+        unix => {
+            use std::os::unix::fs::PermissionsExt as _;
+            permissions.mode() & 0o777
+        }
+        _ => u32::from(permissions.readonly()),
+    }
 }
 
 #[cfg(unix)]

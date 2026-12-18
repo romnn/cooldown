@@ -17,7 +17,7 @@ fn block(name: &str, version: &str, source: Option<&str>, dependencies: &[&str])
     let source = source.map_or(String::new(), |source| format!("source = \"{source}\"\n"));
     let dependencies: Vec<String> = dependencies
         .iter()
-        .map(|entry| format!("\"{entry}\""))
+        .map(|entry| format!(r#""{entry}""#))
         .collect();
     formatdoc! {r#"
 
@@ -44,10 +44,9 @@ fn member(name: &str, dependencies: &[&str]) -> String {
 }
 
 fn lock(blocks: &[String]) -> eyre::Result<CargoLock> {
-    Ok(CargoLock::parse(&format!(
-        "version = 4\n{}",
-        blocks.concat()
-    ))?)
+    Ok(CargoLock::parse(&formatdoc! {"
+        version = 4
+        {}", blocks.concat()})?)
 }
 
 /// The root manifest `text`, as the only manifest an image captured.

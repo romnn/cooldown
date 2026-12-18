@@ -260,13 +260,13 @@ impl ProjectRecoveryFile {
 
 impl RecoveryPermissions {
     pub(super) fn new(permissions: Option<&std::fs::Permissions>) -> Self {
-        #[cfg(unix)]
-        let unix_mode = permissions.map(|permissions| {
-            use std::os::unix::fs::PermissionsExt as _;
-            permissions.mode()
-        });
-        #[cfg(not(unix))]
-        let unix_mode = None;
+        let unix_mode = std::cfg_select! {
+            unix => permissions.map(|permissions| {
+                use std::os::unix::fs::PermissionsExt as _;
+                permissions.mode()
+            }),
+            _ => None,
+        };
         RecoveryPermissions {
             present: permissions.is_some(),
             readonly: permissions.is_some_and(std::fs::Permissions::readonly),
@@ -282,13 +282,9 @@ impl RecoveryPermissions {
         if !self.present {
             return !self.readonly && self.unix_mode.is_none();
         }
-        #[cfg(unix)]
-        {
-            self.unix_mode.is_some()
-        }
-        #[cfg(not(unix))]
-        {
-            self.unix_mode.is_none()
+        std::cfg_select! {
+            unix => self.unix_mode.is_some(),
+            _ => self.unix_mode.is_none(),
         }
     }
 
@@ -304,20 +300,20 @@ impl RecoveryPermissions {
         )
     )]
     pub(super) fn to_permissions(self, root: &Utf8Path) -> Result<Option<std::fs::Permissions>> {
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt as _;
-            let _ = root;
-            Ok(self.unix_mode.map(std::fs::Permissions::from_mode))
-        }
-        #[cfg(not(unix))]
-        {
-            if !self.present {
-                return Ok(None);
+        std::cfg_select! {
+            unix => {
+                use std::os::unix::fs::PermissionsExt as _;
+                let _ = root;
+                Ok(self.unix_mode.map(std::fs::Permissions::from_mode))
             }
-            let mut permissions = std::fs::metadata(root)?.permissions();
-            permissions.set_readonly(self.readonly);
-            Ok(Some(permissions))
+            _ => {
+                if !self.present {
+                    return Ok(None);
+                }
+                let mut permissions = std::fs::metadata(root)?.permissions();
+                permissions.set_readonly(self.readonly);
+                Ok(Some(permissions))
+            }
         }
     }
 }

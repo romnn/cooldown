@@ -4,6 +4,7 @@
 mod common;
 use common::*;
 use cooldown_core::*;
+use indoc::{formatdoc, indoc};
 
 use camino::{Utf8Path, Utf8PathBuf};
 use jiff::SignedDuration;
@@ -65,8 +66,10 @@ fn effective_default(layers: &[PolicyLayer]) -> ResolvedWindow {
 fn authority_first_layer_dominates_selector() {
     let layers = vec![
         config::builtin_default_layer(),
-        global("[package.\"left-pad\"]\nmin-age = \"30d\""),
-        repo("min-age = \"14d\""),
+        global(indoc! {r#"
+            [package."left-pad"]
+            min-age = "30d""#}),
+        repo(r#"min-age = "14d""#),
     ];
     let w = win(&layers, "left-pad", ResolveKind::CurrentPin);
     assert_eq!(w.spec, WindowSpec::MinAge(days(14)));
@@ -81,7 +84,10 @@ fn authority_first_layer_dominates_selector() {
 fn within_layer_specificity_breaks_tie() {
     let layers = vec![
         config::builtin_default_layer(),
-        repo("min-age = \"14d\"\n[package.\"left-pad\"]\nmin-age = \"30d\""),
+        repo(indoc! {r#"
+            min-age = "14d"
+            [package."left-pad"]
+            min-age = "30d""#}),
     ];
     assert_eq!(
         win(&layers, "left-pad", ResolveKind::CurrentPin).spec,
@@ -95,15 +101,13 @@ fn within_layer_specificity_breaks_tie() {
 
 #[test]
 fn tool_scoped_package_rules_resolve_independently() {
-    let layer = repo(
-        r#"
+    let layer = repo(indoc! {r#"
         [tool.go.package."shared"]
         max-major = 2
 
         [tool.cargo.package."shared"]
         max-major = 5
-        "#,
-    );
+    "#});
     let project = Utf8Path::new(".");
     let go = ResolveQuery {
         tool: GO,
@@ -193,9 +197,15 @@ fn max_major_trace_marks_exactly_one_duplicate_selector_as_applied() {
 fn max_major_and_nested_packages_are_rejected_outside_package_rules() {
     for config in [
         "max-major = 5",
-        "[tool.go]\nmax-major = 5",
-        "[registry.crates.package.foo]\nmax-major = 5",
-        "[project.\".\".package.foo]\nmax-major = 5",
+        indoc! {"
+            [tool.go]
+            max-major = 5"},
+        indoc! {"
+            [registry.crates.package.foo]
+            max-major = 5"},
+        indoc! {r#"
+            [project.".".package.foo]
+            max-major = 5"#},
     ] {
         let error = config::parse_config(config, Origin::Global).expect_err("invalid config");
         let message = error.to_string();
@@ -209,9 +219,11 @@ fn max_major_and_nested_packages_are_rejected_outside_package_rules() {
 
 #[test]
 fn non_tool_selectors_reject_misplaced_exclude_lists_with_a_location_hint() {
-    for table in ["package.foo", "registry.example", "project.\".\""] {
+    for table in ["package.foo", "registry.example", r#"project.".""#] {
         for key in ["exclude-folders", "exclude-packages"] {
-            let config = format!("[{table}]\n{key} = [\"ignored\"]");
+            let config = formatdoc! {r#"
+                [{table}]
+                {key} = ["ignored"]"#};
             let error = config::ConfigDocument::parse(&config, &Origin::Global)
                 .expect_err("invalid config");
             let message = error.to_string();
@@ -227,21 +239,24 @@ fn non_tool_selectors_reject_misplaced_exclude_lists_with_a_location_hint() {
 /// `repo > native > global > default` for `min-age`.
 #[test]
 fn layer_authority_order() {
-    let base = vec![config::builtin_default_layer(), global("min-age = \"10d\"")];
+    let base = vec![
+        config::builtin_default_layer(),
+        global(r#"min-age = "10d""#),
+    ];
     assert_eq!(
         win(&base, "x", ResolveKind::CurrentPin).spec,
         WindowSpec::MinAge(days(10))
     );
 
     let mut with_native = base.clone();
-    with_native.push(native("min-age = \"20d\""));
+    with_native.push(native(r#"min-age = "20d""#));
     assert_eq!(
         win(&with_native, "x", ResolveKind::CurrentPin).spec,
         WindowSpec::MinAge(days(20))
     );
 
     let mut with_repo = with_native.clone();
-    with_repo.push(repo("min-age = \"14d\""));
+    with_repo.push(repo(r#"min-age = "14d""#));
     assert_eq!(
         win(&with_repo, "x", ResolveKind::CurrentPin).spec,
         WindowSpec::MinAge(days(14))
@@ -253,8 +268,10 @@ fn layer_authority_order() {
 fn floor_max_clamps_window() {
     let layers = vec![
         config::builtin_default_layer(),
-        global("floor = \"7d\""),
-        repo("[package.\"some-tool\"]\nmin-age = \"0d\""),
+        global(r#"floor = "7d""#),
+        repo(indoc! {r#"
+            [package."some-tool"]
+            min-age = "0d""#}),
     ];
     let w = win(&layers, "some-tool", ResolveKind::CurrentPin);
     assert_eq!(w.spec, WindowSpec::MinAge(days(0)), "selected window is 0d");
@@ -273,8 +290,8 @@ fn floor_max_clamps_window() {
 fn allow_union_exempts_against_window() {
     let layers = vec![
         config::builtin_default_layer(),
-        global("allow = [\"left-pad\"]"),
-        repo("min-age = \"14d\""),
+        global(r#"allow = ["left-pad"]"#),
+        repo(r#"min-age = "14d""#),
     ];
     let w = win(&layers, "left-pad", ResolveKind::CurrentPin);
     assert!(w.exempt);
@@ -290,8 +307,10 @@ fn allow_union_exempts_against_window() {
 fn allow_vs_floor_security_rule() {
     let layers = vec![
         config::builtin_default_layer(),
-        global("floor = \"7d\"\nallow = [\"github.com/acme/*\"]"),
-        repo("allow = [\"some-tool\"]"),
+        global(indoc! {r#"
+            floor = "7d"
+            allow = ["github.com/acme/*"]"#}),
+        repo(r#"allow = ["some-tool"]"#),
     ];
 
     // Repo allow for some-tool is a different layer than the global floor → cannot bypass.
@@ -309,8 +328,8 @@ fn allow_vs_floor_security_rule() {
     // CLI allow always bypasses (audited human override).
     let with_cli = vec![
         config::builtin_default_layer(),
-        global("floor = \"7d\""),
-        cli("allow = [\"some-tool\"]"),
+        global(r#"floor = "7d""#),
+        cli(r#"allow = ["some-tool"]"#),
     ];
     let st2 = win(&with_cli, "some-tool", ResolveKind::CurrentPin);
     assert!(st2.exempt, "CLI allow must always bypass a floor");
@@ -321,7 +340,7 @@ fn allow_vs_floor_security_rule() {
 /// The glob still names the packages the literal does not cover.
 #[test]
 fn allow_source_prefers_the_literal_in_either_list_order() {
-    let toml = "allow = [\"@corp/ui\", \"@corp/*\"]";
+    let toml = r#"allow = ["@corp/ui", "@corp/*"]"#;
     for layers in rule_orders(toml) {
         let window = win(&layers, "@corp/ui", ResolveKind::CurrentPin);
         assert!(window.exempt);
@@ -351,8 +370,8 @@ fn allow_source_prefers_the_literal_in_either_list_order() {
 fn a_higher_layer_glob_allow_outranks_a_lower_layer_literal() {
     let layers = vec![
         config::builtin_default_layer(),
-        global("allow = [\"@corp/ui\"]"),
-        repo("allow = [\"@corp/*\"]"),
+        global(r#"allow = ["@corp/ui"]"#),
+        repo(r#"allow = ["@corp/*"]"#),
     ];
     let window = win(&layers, "@corp/ui", ResolveKind::CurrentPin);
     assert!(window.exempt);
@@ -367,7 +386,7 @@ fn a_higher_layer_glob_allow_outranks_a_lower_layer_literal() {
 /// `@corp/ui*` is reported for `@corp/ui-kit`, while `@corp/*` still covers the other packages.
 #[test]
 fn allow_source_takes_the_longer_literal_prefix() {
-    let toml = "allow = [\"@corp/*\", \"@corp/ui*\"]";
+    let toml = r#"allow = ["@corp/*", "@corp/ui*"]"#;
     for layers in rule_orders(toml) {
         let window = win(&layers, "@corp/ui-kit", ResolveKind::CurrentPin);
         assert!(window.exempt);
@@ -384,7 +403,7 @@ fn allow_source_takes_the_longer_literal_prefix() {
 /// That comparison reads only the patterns, so the list order does not matter.
 #[test]
 fn allow_source_falls_back_to_the_smaller_raw_pattern() {
-    let toml = "allow = [\"@corp/*kit\", \"@corp/*-kit\"]";
+    let toml = r#"allow = ["@corp/*kit", "@corp/*-kit"]"#;
     for layers in rule_orders(toml) {
         let window = win(&layers, "@corp/ui-kit", ResolveKind::CurrentPin);
         assert!(window.exempt);
@@ -397,10 +416,10 @@ fn allow_source_falls_back_to_the_smaller_raw_pattern() {
 /// matching `allow` is traced as applied.
 #[test]
 fn a_residual_floor_still_binds_under_a_higher_layer_allow() {
-    let toml = "allow = [\"@corp/ui\", \"@corp/*\"]";
+    let toml = r#"allow = ["@corp/ui", "@corp/*"]"#;
     for mut layers in rule_orders(toml) {
         // The org floor sits between the built-in default and the repo layer.
-        layers.insert(1, global("floor = \"10d\""));
+        layers.insert(1, global(r#"floor = "10d""#));
 
         let window = win(&layers, "@corp/ui", ResolveKind::CurrentPin);
         assert!(!window.exempt, "the lower-layer floor is not bypassed");
@@ -434,8 +453,10 @@ fn a_residual_floor_still_binds_under_a_higher_layer_allow() {
 fn per_kind_fallthrough() {
     let layers = vec![
         config::builtin_default_layer(),
-        global("[package.\"ex\"]\nmin-age = { major = \"30d\" }"),
-        repo("min-age = \"14d\""),
+        global(indoc! {r#"
+            [package."ex"]
+            min-age = { major = "30d" }"#}),
+        repo(r#"min-age = "14d""#),
     ];
     // Major: only the global per-kind sets `major` → 30d (per-kind wins for its kind).
     assert_eq!(
@@ -459,7 +480,9 @@ fn per_kind_fallthrough() {
 fn min_age_source_string() {
     let layers = vec![
         config::builtin_default_layer(),
-        repo("[package.\"left-pad\"]\nmin-age = \"30d\""),
+        repo(indoc! {r#"
+            [package."left-pad"]
+            min-age = "30d""#}),
     ];
     let w = win(&layers, "left-pad", ResolveKind::CurrentPin);
     assert_eq!(w.source(), "repo:cooldown.toml:package=left-pad");
@@ -470,7 +493,10 @@ fn min_age_source_string() {
 fn effective_default_ignores_package_selectors() {
     let layers = vec![
         config::builtin_default_layer(),
-        repo("min-age = \"14d\"\n[package.\"*\"]\nmin-age = \"30d\""),
+        repo(indoc! {r#"
+            min-age = "14d"
+            [package."*"]
+            min-age = "30d""#}),
     ];
     let window = effective_default(&layers);
     assert_eq!(window.spec, WindowSpec::MinAge(days(14)));
@@ -482,7 +508,11 @@ fn effective_default_ignores_package_selectors() {
 fn tool_selector_scopes_by_tool() {
     let layers = vec![
         config::builtin_default_layer(),
-        repo("[tool.go]\nmin-age = \"21d\"\n[tool.uv]\nmin-age = \"30d\""),
+        repo(indoc! {r#"
+            [tool.go]
+            min-age = "21d"
+            [tool.uv]
+            min-age = "30d""#}),
     ];
     // GO query picks the go tool rule (21d), not uv's.
     let w = win(&layers, "x", ResolveKind::CurrentPin);
@@ -495,8 +525,10 @@ fn tool_selector_scopes_by_tool() {
 fn codeclared_allow_cannot_escape_a_separate_global_floor() {
     let layers = vec![
         config::builtin_default_layer(),
-        global("floor = \"10d\""),
-        repo("floor = \"30d\"\nallow = [\"evil-pkg\"]"),
+        global(r#"floor = "10d""#),
+        repo(indoc! {r#"
+            floor = "30d"
+            allow = ["evil-pkg"]"#}),
     ];
     let w = win(&layers, "evil-pkg", ResolveKind::CurrentPin);
     // The repo allow bypasses the repo 30d floor (same layer) but NOT the global 10d floor.
@@ -736,7 +768,7 @@ fn advisory_bypass_floor_traces_what_it_actually_lifted() {
     // nothing.
     let no_floor = vec![
         config::builtin_default_layer(),
-        global("floor = \"10d\""),
+        global(r#"floor = "10d""#),
         repo(indoc! {r#"
             [advisories]
             enabled = true
@@ -758,7 +790,7 @@ fn advisory_bypass_lifts_only_the_declaring_layers_floor() {
     use indoc::indoc;
     let layers = vec![
         config::builtin_default_layer(),
-        global("floor = \"10d\""),
+        global(r#"floor = "10d""#),
         repo(indoc! {r#"
             floor = "30d"
 
@@ -787,7 +819,7 @@ fn advisory_bypass_does_not_cross_repo_cascade_files() {
     use indoc::indoc;
     let layers = vec![
         config::builtin_default_layer(),
-        repo("floor = \"30d\""),
+        repo(r#"floor = "30d""#),
         repo_at(
             "nested/cooldown.toml",
             indoc! {r#"

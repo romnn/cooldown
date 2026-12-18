@@ -83,6 +83,8 @@ mod tests {
         let client =
             cooldown_registry::SharedHttp::new(cache, cooldown_registry::HttpOptions::default())?;
         assert!(prune_cache(cache, cutoff, false)?.busy);
+        // A live client keeps the cache busy; dropping it lets the prunes below run.
+        // ast-grep-ignore: no-explicit-drop
         drop(client);
         assert_eq!(prune_cache(cache, cutoff, true)?.files, 1);
         assert!(scratch.exists());

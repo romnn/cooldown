@@ -1278,7 +1278,13 @@ mod tests {
         )?;
         std::fs::write(
             root.join("mix.exs"),
-            "defp deps do\n  [\n    {:jason, \"~> 1.4\"}\n  ]\nend\n",
+            indoc! {r#"
+                defp deps do
+                  [
+                    {:jason, "~> 1.4"}
+                  ]
+                end
+            "#},
         )?;
         let (_cache, tool) = tool()?;
 
@@ -1384,11 +1390,22 @@ mod tests {
             root.join("mix.lock"),
             mix_lock(&[entry("jason", "jason", "1.4.0", "hexpm")]),
         )?;
-        std::fs::write(root.join("mix.exs"), "defp deps do\n  []\nend\n")?;
+        std::fs::write(
+            root.join("mix.exs"),
+            indoc! {"
+            defp deps do
+              []
+            end
+        "},
+        )?;
         std::fs::create_dir_all(root.join("apps/tool"))?;
         std::fs::write(
             root.join("apps/tool/mix.exs"),
-            "defp deps do\n  [{:jason, \"~> 1.4\"}]\nend\n",
+            indoc! {r#"
+                defp deps do
+                  [{:jason, "~> 1.4"}]
+                end
+            "#},
         )?;
         let (_cache, tool) = tool()?;
 
@@ -1621,7 +1638,14 @@ mod tests {
             let dir = tempfile::tempdir()?;
             let root = Utf8PathBuf::from_path_buf(std::fs::canonicalize(dir.path())?)
                 .map_err(|path| CoreError::PathEncoding(path.display().to_string()))?;
-            let manifest = "def project, do: [apps_path: \"apps\"]\ndefp deps do\n  [\n    {:makeup, \"~> 1.0\"}\n  ]\nend\n";
+            let manifest = indoc! {r#"
+                def project, do: [apps_path: "apps"]
+                defp deps do
+                  [
+                    {:makeup, "~> 1.0"}
+                  ]
+                end
+            "#};
             let lock = mix_lock(&[entry("makeup", "makeup", "1.1.0", "hexpm")]);
             std::fs::write(root.join("mix.exs"), manifest)?;
             std::fs::write(root.join("mix.lock"), &lock)?;

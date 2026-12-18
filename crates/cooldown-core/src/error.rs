@@ -1,6 +1,7 @@
 //! The core error type. Adapter-internal errors (`reqwest`, `io`, `serde`) convert into
 //! [`CoreError`] at the port boundary via `From`; non-fatal apply skips are `Ok` data, never `Err`.
 
+use indoc::formatdoc;
 use std::fmt;
 use std::process::{ExitStatus, Output};
 
@@ -84,7 +85,9 @@ pub fn failure_detail(out: &Output) -> String {
     let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
     let stdout = String::from_utf8_lossy(&out.stdout).trim().to_string();
     match (stderr.is_empty(), stdout.is_empty()) {
-        (false, false) => format!("{stderr}\n{stdout}"),
+        (false, false) => formatdoc! {"
+            {stderr}
+            {stdout}"},
         (false, true) => stderr,
         (true, false) => stdout,
         (true, true) => silent_exit_note(ToolTermination::from_exit_status(out.status)),

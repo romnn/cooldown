@@ -1303,104 +1303,104 @@ mod tests {
         );
         assert!(outcome.meta.applied);
     }
-}
 
-#[cfg(test)]
-mod relabel_tests {
-    use super::{UpgradeAccum, relabel_copy_paths, replace_path_prefix};
-    use camino::Utf8Path;
-    use cooldown_core::{Diagnostic, DiagnosticKind};
+    mod relabel {
+        use super::super::{UpgradeAccum, relabel_copy_paths, replace_path_prefix};
+        use camino::Utf8Path;
+        use cooldown_core::{Diagnostic, DiagnosticKind};
 
-    /// The copy root is replaced wherever it ends a path component, and a sibling temp directory
-    /// that merely shares it as a prefix is left alone.
-    #[test]
-    fn a_copy_root_is_replaced_only_at_a_path_boundary() {
-        let text = "Cargo.lock is stale in /tmp/copy; see /tmp/copy/Cargo.toml (not /tmp/copy-2/x)";
-        assert_eq!(
-            replace_path_prefix(text, "/tmp/copy", "/repo/svc"),
-            "Cargo.lock is stale in /repo/svc; see /repo/svc/Cargo.toml (not /tmp/copy-2/x)"
-        );
-        // A sentence-ending period is a boundary, before whitespace, the end, or punctuation; a
-        // dotted suffix is another file name.
-        assert_eq!(
-            replace_path_prefix(
-                "resolved in /tmp/copy. kept /tmp/copy.bak (see /tmp/copy.) and /tmp/copy...",
-                "/tmp/copy",
-                "/repo"
-            ),
-            "resolved in /repo. kept /tmp/copy.bak (see /repo.) and /repo..."
-        );
-    }
+        /// The copy root is replaced wherever it ends a path component, and a sibling temp directory
+        /// that merely shares it as a prefix is left alone.
+        #[test]
+        fn a_copy_root_is_replaced_only_at_a_path_boundary() {
+            let text =
+                "Cargo.lock is stale in /tmp/copy; see /tmp/copy/Cargo.toml (not /tmp/copy-2/x)";
+            assert_eq!(
+                replace_path_prefix(text, "/tmp/copy", "/repo/svc"),
+                "Cargo.lock is stale in /repo/svc; see /repo/svc/Cargo.toml (not /tmp/copy-2/x)"
+            );
+            // A sentence-ending period is a boundary, before whitespace, the end, or punctuation; a
+            // dotted suffix is another file name.
+            assert_eq!(
+                replace_path_prefix(
+                    "resolved in /tmp/copy. kept /tmp/copy.bak (see /tmp/copy.) and /tmp/copy...",
+                    "/tmp/copy",
+                    "/repo"
+                ),
+                "resolved in /repo. kept /tmp/copy.bak (see /repo.) and /repo..."
+            );
+        }
 
-    /// A staging ancestor that is a filesystem root spells the copy root as nothing, so the
-    /// separator that follows is not doubled — `/` is a root on Windows as well as here, and a
-    /// drive root behaves the same.
-    #[test]
-    fn a_filesystem_root_source_does_not_double_the_separator() {
-        let mut acc = UpgradeAccum::default();
-        acc.errors.push(Diagnostic::new(
-            DiagnosticKind::StaleLock,
-            "uv.lock is stale in /tmp/copy/app",
-        ));
-        acc.errors.push(Diagnostic::new(
-            DiagnosticKind::StaleLock,
-            "resolver failed in /tmp/copy (exit 1)",
-        ));
-        relabel_copy_paths(&mut acc, Utf8Path::new("/tmp/copy"), Utf8Path::new("/"));
-        assert_eq!(acc.errors[0].message, "uv.lock is stale in /app");
-        // The bare copy root keeps the root separator rather than vanishing.
-        assert_eq!(acc.errors[1].message, "resolver failed in / (exit 1)");
-        // A drive root is the shape this takes on Windows, the one platform where a backslash
-        // separates; here it is an ordinary character and the rewrite would keep it.
-        #[cfg(windows)]
-        assert_eq!(
-            replace_path_prefix("stale in C:\\scratch\\app", "C:\\scratch", "D:\\"),
-            "stale in D:\\app"
-        );
-    }
+        /// A staging ancestor that is a filesystem root spells the copy root as nothing, so the
+        /// separator that follows is not doubled — `/` is a root on Windows as well as here, and a
+        /// drive root behaves the same.
+        #[test]
+        fn a_filesystem_root_source_does_not_double_the_separator() {
+            let mut acc = UpgradeAccum::default();
+            acc.errors.push(Diagnostic::new(
+                DiagnosticKind::StaleLock,
+                "uv.lock is stale in /tmp/copy/app",
+            ));
+            acc.errors.push(Diagnostic::new(
+                DiagnosticKind::StaleLock,
+                "resolver failed in /tmp/copy (exit 1)",
+            ));
+            relabel_copy_paths(&mut acc, Utf8Path::new("/tmp/copy"), Utf8Path::new("/"));
+            assert_eq!(acc.errors[0].message, "uv.lock is stale in /app");
+            // The bare copy root keeps the root separator rather than vanishing.
+            assert_eq!(acc.errors[1].message, "resolver failed in / (exit 1)");
+            // A drive root is the shape this takes on Windows, the one platform where a backslash
+            // separates; here it is an ordinary character and the rewrite would keep it.
+            #[cfg(windows)]
+            assert_eq!(
+                replace_path_prefix(r"stale in C:\scratch\app", r"C:\scratch", r"D:\"),
+                r"stale in D:\app"
+            );
+        }
 
-    /// Every field a copy run can publish a path into is relabeled: a diagnostic's message and
-    /// path, and a row's skip reason and error.
-    #[test]
-    fn every_published_field_is_relabeled() {
-        let mut acc = UpgradeAccum::default();
-        acc.errors.push(
-            Diagnostic::new(DiagnosticKind::StaleLock, "stale in /tmp/copy")
-                .with_path("/tmp/copy/Cargo.toml"),
-        );
-        acc.items.push(crate::app::UpgradeItem {
-            name: "left-pad".into(),
-            tool: "pnpm".into(),
-            project: ".".into(),
-            direct: true,
-            downgrade: false,
-            members: Vec::new(),
-            registry: None,
-            from: "1.0.0".into(),
-            to: "1.1.0".into(),
-            kind: cooldown_core::UpdateKind::Minor,
-            applied: false,
-            skipped: Some(crate::app::SkippedInfo {
-                reason: cooldown_core::SkipReason::ResolverConflict,
-                message: "resolver failed in /tmp/copy".into(),
-                offending: Some("/tmp/copy/lib".into()),
-            }),
-            error: None,
-            edge: None,
-            security: None,
-            made_room_for: None,
-        });
+        /// Every field a copy run can publish a path into is relabeled: a diagnostic's message and
+        /// path, and a row's skip reason and error.
+        #[test]
+        fn every_published_field_is_relabeled() {
+            let mut acc = UpgradeAccum::default();
+            acc.errors.push(
+                Diagnostic::new(DiagnosticKind::StaleLock, "stale in /tmp/copy")
+                    .with_path("/tmp/copy/Cargo.toml"),
+            );
+            acc.items.push(crate::app::UpgradeItem {
+                name: "left-pad".into(),
+                tool: "pnpm".into(),
+                project: ".".into(),
+                direct: true,
+                downgrade: false,
+                members: Vec::new(),
+                registry: None,
+                from: "1.0.0".into(),
+                to: "1.1.0".into(),
+                kind: cooldown_core::UpdateKind::Minor,
+                applied: false,
+                skipped: Some(crate::app::SkippedInfo {
+                    reason: cooldown_core::SkipReason::ResolverConflict,
+                    message: "resolver failed in /tmp/copy".into(),
+                    offending: Some("/tmp/copy/lib".into()),
+                }),
+                error: None,
+                edge: None,
+                security: None,
+                made_room_for: None,
+            });
 
-        relabel_copy_paths(
-            &mut acc,
-            Utf8Path::new("/tmp/copy"),
-            Utf8Path::new("/repo/svc"),
-        );
+            relabel_copy_paths(
+                &mut acc,
+                Utf8Path::new("/tmp/copy"),
+                Utf8Path::new("/repo/svc"),
+            );
 
-        assert_eq!(acc.errors[0].message, "stale in /repo/svc");
-        assert_eq!(acc.errors[0].path.as_deref(), Some("/repo/svc/Cargo.toml"));
-        let skipped = acc.items[0].skipped.as_ref().expect("skipped");
-        assert_eq!(skipped.message, "resolver failed in /repo/svc");
-        assert_eq!(skipped.offending.as_deref(), Some("/repo/svc/lib"));
+            assert_eq!(acc.errors[0].message, "stale in /repo/svc");
+            assert_eq!(acc.errors[0].path.as_deref(), Some("/repo/svc/Cargo.toml"));
+            let skipped = acc.items[0].skipped.as_ref().expect("skipped");
+            assert_eq!(skipped.message, "resolver failed in /repo/svc");
+            assert_eq!(skipped.offending.as_deref(), Some("/repo/svc/lib"));
+        }
     }
 }
