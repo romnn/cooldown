@@ -229,13 +229,9 @@ mod tests {
         }
     }
 
-    /// The luup regression shape: diesel's wide `uuid >=0.7,<2.0` edge was bound to 1.24.0 before
-    /// the apply; the re-resolve collapsed it onto the coexisting 0.8.2.
-    /// Preserve restores it.
-    #[test]
-    fn a_churned_wide_range_binding_is_restored() {
-        let after = view(CHURNED_LOCK);
-        let before_text = CHURNED_LOCK.replace(
+    /// [`CHURNED_LOCK`] with diesel's uuid edge bound to 1.24.0 instead of 0.8.2.
+    fn diesel_on_uuid_1() -> String {
+        let lock = CHURNED_LOCK.replace(
             indoc! {r#"
                 checksum = "aa"
                 dependencies = [
@@ -247,7 +243,20 @@ mod tests {
                  "itoa",
                  "uuid 1.24.0","#},
         );
-        assert_ne!(before_text, CHURNED_LOCK);
+        assert_ne!(
+            lock, CHURNED_LOCK,
+            "the fixture no longer binds diesel to uuid 0.8.2"
+        );
+        lock
+    }
+
+    /// The luup regression shape: diesel's wide `uuid >=0.7,<2.0` edge was bound to 1.24.0 before
+    /// the apply; the re-resolve collapsed it onto the coexisting 0.8.2.
+    /// Preserve restores it.
+    #[test]
+    fn a_churned_wide_range_binding_is_restored() {
+        let after = view(CHURNED_LOCK);
+        let before_text = diesel_on_uuid_1();
         let before = view(&before_text);
         let graph = graph_with(&[("diesel", "2.3.11", "uuid", ">=0.7.0, <2.0.0")]);
 
@@ -281,34 +290,10 @@ mod tests {
     #[test]
     fn a_planned_slot_move_is_not_restored() {
         // Before: diesel bound to the 1.x line at 1.20.0 (and the 1.x package is 1.20.0).
-        let before_text = CHURNED_LOCK
-            .replace(
-                indoc! {r#"
-                    checksum = "aa"
-                    dependencies = [
-                     "itoa",
-                     "uuid 0.8.2","#},
-                indoc! {r#"
-                    checksum = "aa"
-                    dependencies = [
-                     "itoa",
-                     "uuid 1.24.0","#},
-            )
-            .replace("1.24.0", "1.20.0");
+        let before_text = diesel_on_uuid_1().replace("1.24.0", "1.20.0");
         let before = view(&before_text);
         // After: the planned move replaced 1.20.0 with 1.24.0 and diesel's edge followed.
-        let after_text = CHURNED_LOCK.replace(
-            indoc! {r#"
-                checksum = "aa"
-                dependencies = [
-                 "itoa",
-                 "uuid 0.8.2","#},
-            indoc! {r#"
-                checksum = "aa"
-                dependencies = [
-                 "itoa",
-                 "uuid 1.24.0","#},
-        );
+        let after_text = diesel_on_uuid_1();
         let after = view(&after_text);
         let graph = graph_with(&[("diesel", "2.3.11", "uuid", ">=0.7.0, <2.0.0")]);
 
@@ -326,20 +311,7 @@ mod tests {
     #[test]
     fn a_vanished_downgrade_target_rebinds_to_its_line_successor() {
         // Before: diesel bound to the 1.x line at 1.25.0 (the 1.x node then in the lock).
-        let before_text = CHURNED_LOCK
-            .replace(
-                indoc! {r#"
-                    checksum = "aa"
-                    dependencies = [
-                     "itoa",
-                     "uuid 0.8.2","#},
-                indoc! {r#"
-                    checksum = "aa"
-                    dependencies = [
-                     "itoa",
-                     "uuid 1.24.0","#},
-            )
-            .replace("1.24.0", "1.25.0");
+        let before_text = diesel_on_uuid_1().replace("1.24.0", "1.25.0");
         let before = view(&before_text);
         // After: the downgrade landed 1.24.0 in the slot and the edge collapsed onto 0.8.2.
         let after = view(CHURNED_LOCK);
@@ -363,20 +335,7 @@ mod tests {
     /// entirely): the edge legitimately collapsed onto the only remaining version.
     #[test]
     fn a_vanished_line_without_a_successor_is_left_alone() {
-        let before_text = CHURNED_LOCK
-            .replace(
-                indoc! {r#"
-                    checksum = "aa"
-                    dependencies = [
-                     "itoa",
-                     "uuid 0.8.2","#},
-                indoc! {r#"
-                    checksum = "aa"
-                    dependencies = [
-                     "itoa",
-                     "uuid 1.24.0","#},
-            )
-            .replace("1.24.0", "1.25.0");
+        let before_text = diesel_on_uuid_1().replace("1.24.0", "1.25.0");
         let before = view(&before_text);
         let after_text = CHURNED_LOCK.replace(" \"uuid 1.24.0\",\n", "").replace(
             indoc! {r#"
@@ -587,20 +546,7 @@ mod tests {
     /// admits the old line): the collapse is the resolver's only valid answer.
     #[test]
     fn a_successor_outside_the_requirement_is_not_forced() {
-        let before_text = CHURNED_LOCK
-            .replace(
-                indoc! {r#"
-                    checksum = "aa"
-                    dependencies = [
-                     "itoa",
-                     "uuid 0.8.2","#},
-                indoc! {r#"
-                    checksum = "aa"
-                    dependencies = [
-                     "itoa",
-                     "uuid 1.24.0","#},
-            )
-            .replace("1.24.0", "1.25.0");
+        let before_text = diesel_on_uuid_1().replace("1.24.0", "1.25.0");
         let before = view(&before_text);
         let after = view(CHURNED_LOCK);
         let graph = graph_with(&[("diesel", "2.3.11", "uuid", "^0.8")]);
@@ -615,18 +561,7 @@ mod tests {
     /// (another consumer keeps it) but no longer satisfies the requirement — not churn either.
     #[test]
     fn a_widened_requirement_blocks_restoration() {
-        let before_text = CHURNED_LOCK.replace(
-            indoc! {r#"
-                checksum = "aa"
-                dependencies = [
-                 "itoa",
-                 "uuid 0.8.2","#},
-            indoc! {r#"
-                checksum = "aa"
-                dependencies = [
-                 "itoa",
-                 "uuid 1.24.0","#},
-        );
+        let before_text = diesel_on_uuid_1();
         // Before: diesel bound 0.8.2; after: bound 1.24.0; requirement now demands ^1.
         let before = view(CHURNED_LOCK);
         let after = view(&before_text);
@@ -642,18 +577,7 @@ mod tests {
     #[test]
     fn an_unknown_requirement_blocks_restoration() {
         let after = view(CHURNED_LOCK);
-        let before_text = CHURNED_LOCK.replace(
-            indoc! {r#"
-                checksum = "aa"
-                dependencies = [
-                 "itoa",
-                 "uuid 0.8.2","#},
-            indoc! {r#"
-                checksum = "aa"
-                dependencies = [
-                 "itoa",
-                 "uuid 1.24.0","#},
-        );
+        let before_text = diesel_on_uuid_1();
         let before = view(&before_text);
         let graph = graph_with(&[]);
 
