@@ -252,7 +252,12 @@ pub(crate) fn parse_settings(
     if content.trim().is_empty() {
         return Ok(Map::new());
     }
-    match serde_saphyr::from_str::<Value>(content) {
+    // Yarn reads a plain `0XFF` as text, such as a folder name, so an uppercase radix prefix must
+    // not make it a number.
+    let options = serde_saphyr::options! {
+        lowercase_radix_prefixes_only: true,
+    };
+    match serde_saphyr::from_str_with_options::<Value>(content, options) {
         Ok(Value::Object(settings)) => Ok(settings),
         Ok(Value::Null) => Ok(Map::new()),
         Ok(_) => Err(format!("{} is no YAML mapping", shown(root, path))),
@@ -278,8 +283,8 @@ fn shown(root: &Utf8Path, path: &Utf8Path) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{YarnConfiguration, YarnEnvironment, home_directory};
-    use camino::Utf8PathBuf;
+    use super::{YarnConfiguration, YarnEnvironment, home_directory, parse_settings};
+    use camino::{Utf8Path, Utf8PathBuf};
     use color_eyre::eyre;
     use indoc::indoc;
     use std::ffi::OsString;
@@ -531,6 +536,16 @@ mod tests {
         assert!(YarnConfiguration::read(&root, &isolated).is_err());
         std::fs::write(root.join(".yarnrc.yml"), "")?;
         assert!(YarnConfiguration::read(&root, &isolated).is_ok());
+        Ok(())
+    }
+
+    /// A value with an uppercase radix prefix stays the text Yarn reads, such as a folder name.
+    #[test]
+    fn an_uppercase_radix_prefix_stays_text() -> eyre::Result<()> {
+        let root = Utf8Path::new("/project");
+        let settings = parse_settings(root, &root.join(".yarnrc.yml"), b"pnpmStoreFolder: 0XFF\n")
+            .map_err(|err| eyre::eyre!(err))?;
+        assert_eq!(settings.get("pnpmStoreFolder"), Some(&"0XFF".into()));
         Ok(())
     }
 }

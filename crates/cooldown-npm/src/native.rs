@@ -91,7 +91,11 @@ impl Default for ConfigStringList {
 /// it to pnpm's other configuration.
 #[derive(serde::Deserialize, Default)]
 pub(crate) struct NativeAge {
-    #[serde(rename = "minimumReleaseAge")]
+    #[serde(
+        rename = "minimumReleaseAge",
+        default,
+        deserialize_with = "optional_minutes"
+    )]
     pub(crate) minutes: Option<i64>,
     #[serde(rename = "minimumReleaseAgeExclude")]
     pub(crate) exclusions: Option<ConfigStringList>,
@@ -114,6 +118,38 @@ impl NativeAge {
             .map(Option::unwrap_or_default)
             .map_err(|err| CoreError::Parse(format!("{path}: {err}")))
     }
+}
+
+/// A `minimumReleaseAge` value as pnpm reads it: an integer, or text holding one.
+///
+/// pnpm accepts a quoted `minimumReleaseAge: "10080"` and lists it as that text.
+#[derive(serde::Deserialize)]
+#[serde(untagged)]
+enum SpelledMinutes {
+    Number(i64),
+    Text(String),
+}
+
+/// Reads a `minimumReleaseAge` minute count, spelled as an integer or as integer text, `null`
+/// reading as unset.
+///
+/// # Errors
+///
+/// Returns the deserializer's error for any other value, such as a fractional minute count.
+pub(crate) fn optional_minutes<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> std::result::Result<Option<i64>, D::Error> {
+    use serde::Deserialize as _;
+    use serde::de::Error as _;
+
+    Option::<SpelledMinutes>::deserialize(deserializer)?
+        .map(|minutes| match minutes {
+            SpelledMinutes::Number(minutes) => Ok(minutes),
+            SpelledMinutes::Text(text) => text
+                .parse()
+                .map_err(|_| D::Error::custom(format!("`{text}` is no whole number of minutes"))),
+        })
+        .transpose()
 }
 
 /// Converts a cooldown window into pnpm's rolling whole-minute representation, or `None` when the
@@ -579,6 +615,32 @@ mod tests {
                 (None, true),
                 "{empty:?}"
             );
+        }
+        Ok(())
+    }
+
+    /// pnpm reads a quoted `minimumReleaseAge` as the minute count it holds, so cooldown does
+    /// too, while text that holds no whole number of minutes is refused.
+    #[test]
+    fn the_window_reads_as_an_integer_or_integer_text() -> eyre::Result<()> {
+        let path = Utf8Path::new("pnpm-workspace.yaml");
+        for spelled in [
+            "minimumReleaseAge: 10080\n",
+            "minimumReleaseAge: \"10080\"\n",
+            "minimumReleaseAge: '10080'\n",
+        ] {
+            assert_eq!(
+                NativeAge::parse(spelled, path)?.minutes,
+                Some(10080),
+                "{spelled}"
+            );
+        }
+        assert_eq!(
+            NativeAge::parse("minimumReleaseAge: null\n", path)?.minutes,
+            None
+        );
+        for unreadable in ["minimumReleaseAge: \"7d\"\n", "minimumReleaseAge: 1.5\n"] {
+            assert!(NativeAge::parse(unreadable, path).is_err(), "{unreadable}");
         }
         Ok(())
     }

@@ -1,17 +1,20 @@
 use super::{RcFile, is_exec, screen};
-use crate::manifest::workspaces::{YarnEnvironment, YarnVariable};
+use crate::manifest::workspaces::{YarnEnvironment, YarnVariable, parse_settings};
 use camino::{Utf8Path, Utf8PathBuf};
 use indoc::indoc;
 use serde_json::{Map, Value};
 
-/// An rc file at `/project/.yarnrc.yml` holding the YAML `settings`, copied or read in place.
+/// An rc file at `/project/.yarnrc.yml` holding the YAML `settings`, copied or read in place,
+/// read as the verifier reads it.
 fn rc_file(settings: &str, staged: bool) -> RcFile {
-    let settings: Map<String, Value> = match serde_saphyr::from_str::<Value>(settings) {
-        Ok(Value::Object(settings)) => settings,
-        other => panic!("test settings are no mapping: {other:?}"),
-    };
+    let path = Utf8PathBuf::from("/project/.yarnrc.yml");
+    let settings: Map<String, Value> =
+        match parse_settings(Utf8Path::new("/project"), &path, settings.as_bytes()) {
+            Ok(settings) => settings,
+            Err(err) => panic!("test settings are unreadable: {err}"),
+        };
     RcFile {
-        path: Utf8PathBuf::from("/project/.yarnrc.yml"),
+        path,
         staged,
         settings,
     }
@@ -262,6 +265,13 @@ fn an_unredirected_output_folder_outside_the_copy_declines() {
             .is_some_and(|reason| reason.starts_with("YARN_PNPM_STORE_FOLDER")),
         "{reason:?}"
     );
+}
+
+/// Yarn reads `pnpmStoreFolder: 0XFF` as a folder named `0XFF` beside the copied rc file, not as
+/// the number 255, so it stays inside the copy.
+#[test]
+fn a_radix_looking_output_folder_stays_a_path() {
+    assert_eq!(declined_rc("pnpmStoreFolder: 0XFF\n"), None);
 }
 
 /// An rc file using Yarn's conflict-marker form around what screening reads declines, since Yarn

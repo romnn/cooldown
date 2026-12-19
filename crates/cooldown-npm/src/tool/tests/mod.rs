@@ -2727,6 +2727,40 @@ async fn write_native_never_removes_an_existing_list() -> eyre::Result<()> {
     Ok(())
 }
 
+/// A window pnpm reads from quoted text is synchronized like an integer one: sync rewrites it as
+/// the policy's minute count and still empties the exclusions the policy no longer grants.
+#[tokio::test]
+async fn write_native_syncs_a_quoted_window() -> eyre::Result<()> {
+    let directory = tempfile::tempdir()?;
+    let root = Utf8PathBuf::from_path_buf(directory.path().to_owned())
+        .map_err(|path| eyre::eyre!("temporary path is not UTF-8: {}", path.display()))?;
+    let path = root.join("pnpm-workspace.yaml");
+    let project = pnpm_sync_project(&root);
+    let (_cache, tool) = pnpm_sync_tool()?;
+    std::fs::write(
+        &path,
+        indoc! {r#"
+            packages: []
+            minimumReleaseAge: "10080"
+            minimumReleaseAgeExclude:
+              - "foo"
+        "#},
+    )?;
+
+    let report = tool
+        .write_native(&project, &pnpm_sync_policy(&[], Some(&[])), false)
+        .await?;
+
+    std::assert_matches!(report, SyncReport::Written { .. });
+    let synced = indoc! {"
+        packages: []
+        minimumReleaseAge: 20160
+        minimumReleaseAgeExclude: []
+    "};
+    assert_eq!(std::fs::read_to_string(&path)?, synced);
+    Ok(())
+}
+
 /// pnpm's minute count rounds a partial minute up, so the native gate never undercuts the
 /// window: 90 seconds is written as 2 minutes and 30 seconds as 1, without a warning.
 #[tokio::test]
