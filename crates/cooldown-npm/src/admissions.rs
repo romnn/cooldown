@@ -13,7 +13,9 @@ use crate::exclusions::{
     set_exact_permission, version_identity,
 };
 use crate::lock::{LockOrigin, NameVersion};
-use crate::native::{ConfigStringList, EmptyList, NativeAge, render_yaml_block_list};
+use crate::native::{
+    ConfigStringList, EmptyList, NativeAge, optional_minutes, render_yaml_block_list,
+};
 use crate::npmrc::{RegistryOverrides, advisory_identity};
 use camino::Utf8Path;
 use cooldown_core::{
@@ -537,7 +539,7 @@ impl EffectiveGate {
         };
         for (key, value) in config {
             match key.replace('-', "").to_ascii_lowercase().as_str() {
-                "minimumreleaseage" => gate.minutes = Listed::decode(serde_json::from_value(value)),
+                "minimumreleaseage" => gate.minutes = Listed::decode(optional_minutes(value)),
                 "minimumreleaseageexclude" => {
                     gate.rules = Listed::decode(
                         serde_json::from_value::<Option<ConfigStringList>>(value)
@@ -1206,6 +1208,18 @@ mod tests {
             assert_eq!(gate.minutes, Listed::Set(60), "{listing}");
             assert_eq!(gate.rules, Listed::Set(vec!["a".to_string()]), "{listing}");
             assert!(gate.relaxed, "{listing}");
+        }
+    }
+
+    /// pnpm lists a quoted `minimumReleaseAge` as text, which reads as the minutes it holds.
+    #[test]
+    fn effective_gate_reads_a_window_listed_as_text() {
+        for listing in [
+            r#"{"minimumReleaseAge":"10080"}"#,
+            r#"{"minimumReleaseAge":" 10080 "}"#,
+        ] {
+            let gate = EffectiveGate::from_listing(listing).expect("a readable listing");
+            assert_eq!(gate.minutes, Listed::Set(10080), "{listing}");
         }
     }
 }

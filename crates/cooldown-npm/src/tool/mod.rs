@@ -20,7 +20,7 @@ use crate::lock::{
 };
 use crate::manifest;
 use crate::native::{
-    ConfigStringList, EmptyList, NativeAge, NativeSelectors, prune_exclusions,
+    ConfigStringList, EmptyList, Minutes, NativeAge, NativeSelectors, prune_exclusions,
     render_yaml_block_list, render_yaml_scalar, render_yaml_string_map, window_minutes,
 };
 use crate::nodecmd::NodeCmd;
@@ -3452,10 +3452,10 @@ impl<L: NodeLock> NpmTool<L> {
         project: &Project,
     ) -> Result<Option<crate::admissions::NativeFloor>> {
         let minutes = match self
-            .configured_value::<Option<i64>>(project, "minimumReleaseAge")
+            .configured_value::<Option<Minutes>>(project, "minimumReleaseAge")
             .await?
         {
-            Some(minutes) => minutes,
+            Some(Minutes(minutes)) => minutes,
             None => crate::admissions::builtin_minimum_release_age(
                 &self.manager_version(&project.root).await?,
             ),

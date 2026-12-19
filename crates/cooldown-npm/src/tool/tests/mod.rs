@@ -2338,6 +2338,47 @@ async fn write_native_writes_nothing_when_one_edit_is_refused() -> eyre::Result<
     Ok(())
 }
 
+/// pnpm reports a quoted window through `config get` as text, which sync reads as the minutes
+/// it holds: a young admitted version of proven origin still earns its exact entry.
+#[cfg(unix)]
+#[tokio::test]
+async fn write_native_grants_under_a_window_pnpm_reports_as_text() -> eyre::Result<()> {
+    let directory = tempfile::tempdir()?;
+    let root = Utf8PathBuf::from_path_buf(directory.path().to_owned())
+        .map_err(|path| eyre::eyre!("temporary path is not UTF-8: {}", path.display()))?;
+    let path = root.join("pnpm-workspace.yaml");
+    std::fs::write(
+        &path,
+        indoc! {r#"
+            packages: []
+            minimumReleaseAge: "10080"
+        "#},
+    )?;
+    // The admitted version is a day old, so young under both the file's 7 days and the 14 days
+    // sync writes.
+    let policy = pnpm_sync_policy(&[], Some(&[("young", "1.0.0")]));
+    let (_cache, tool) = pnpm_sync_tool_routed(
+        &root,
+        &[("young", "1.0.0")],
+        indoc! {r#"
+            echo '{"registry":"https://registry.npmjs.org/"}'; exit 0 ;;
+            *"config get minimumReleaseAge "*) echo '"10080"'; exit 0"#},
+    )?;
+
+    let report = tool
+        .write_native(&pnpm_sync_project(&root), &policy, false)
+        .await?;
+
+    let written = NativeAge::read(&path)?;
+    assert_eq!(written.minutes, Some(20160));
+    assert_eq!(
+        written.exclusions.unwrap_or_default().into_vec(),
+        ["young@1.0.0"],
+        "{report:?}"
+    );
+    Ok(())
+}
+
 /// A failed query for pnpm's effective window is incomplete evidence too: sync keeps every
 /// existing exact entry verbatim, adds none, and says why.
 #[cfg(unix)]
@@ -2724,6 +2765,40 @@ async fn write_native_never_removes_an_existing_list() -> eyre::Result<()> {
         !written.contains("minimumReleaseAgeExclude"),
         "an absent key stays absent: {written}"
     );
+    Ok(())
+}
+
+/// A window pnpm reads from quoted text is synchronized like an integer one: sync rewrites it as
+/// the policy's minute count and still empties the exclusions the policy no longer grants.
+#[tokio::test]
+async fn write_native_syncs_a_quoted_window() -> eyre::Result<()> {
+    let directory = tempfile::tempdir()?;
+    let root = Utf8PathBuf::from_path_buf(directory.path().to_owned())
+        .map_err(|path| eyre::eyre!("temporary path is not UTF-8: {}", path.display()))?;
+    let path = root.join("pnpm-workspace.yaml");
+    let project = pnpm_sync_project(&root);
+    let (_cache, tool) = pnpm_sync_tool()?;
+    std::fs::write(
+        &path,
+        indoc! {r#"
+            packages: []
+            minimumReleaseAge: "10080"
+            minimumReleaseAgeExclude:
+              - "foo"
+        "#},
+    )?;
+
+    let report = tool
+        .write_native(&project, &pnpm_sync_policy(&[], Some(&[])), false)
+        .await?;
+
+    std::assert_matches!(report, SyncReport::Written { .. });
+    let synced = indoc! {"
+        packages: []
+        minimumReleaseAge: 20160
+        minimumReleaseAgeExclude: []
+    "};
+    assert_eq!(std::fs::read_to_string(&path)?, synced);
     Ok(())
 }
 
