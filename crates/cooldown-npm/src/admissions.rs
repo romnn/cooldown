@@ -1214,8 +1214,12 @@ mod tests {
     /// pnpm lists a quoted `minimumReleaseAge` as text, which reads as the minutes it holds.
     #[test]
     fn effective_gate_reads_a_window_listed_as_text() {
-        let gate = EffectiveGate::from_listing(r#"{"minimumReleaseAge":"10080"}"#)
-            .expect("a readable listing");
-        assert_eq!(gate.minutes, Listed::Set(10080));
+        for listing in [
+            r#"{"minimumReleaseAge":"10080"}"#,
+            r#"{"minimumReleaseAge":" 10080 "}"#,
+        ] {
+            let gate = EffectiveGate::from_listing(listing).expect("a readable listing");
+            assert_eq!(gate.minutes, Listed::Set(10080), "{listing}");
+        }
     }
 }
