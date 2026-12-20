@@ -393,7 +393,7 @@ checksum = "be95d4a884358a21a199689323c29e9256b4a1b315e22f183d155422041d3a9a"
 
 [[package]]
 name = "cooldown"
-version = "0.1.5"
+version = "0.1.6"
 dependencies = [
  "async-trait",
  "camino",
@@ -439,7 +439,7 @@ dependencies = [
 
 [[package]]
 name = "cooldown-adapter-util"
-version = "0.1.5"
+version = "0.1.6"
 dependencies = [
  "camino",
  "cooldown-core",
@@ -456,7 +456,7 @@ dependencies = [
 
 [[package]]
 name = "cooldown-cargo"
-version = "0.1.5"
+version = "0.1.6"
 dependencies = [
  "async-trait",
  "camino",
@@ -486,7 +486,7 @@ dependencies = [
 
 [[package]]
 name = "cooldown-conda"
-version = "0.1.5"
+version = "0.1.6"
 dependencies = [
  "async-trait",
  "camino",
@@ -508,7 +508,7 @@ dependencies = [
 
 [[package]]
 name = "cooldown-core"
-version = "0.1.5"
+version = "0.1.6"
 dependencies = [
  "async-trait",
  "camino",
@@ -535,7 +535,7 @@ dependencies = [
 
 [[package]]
 name = "cooldown-go"
-version = "0.1.5"
+version = "0.1.6"
 dependencies = [
  "async-trait",
  "camino",
@@ -556,7 +556,7 @@ dependencies = [
 
 [[package]]
 name = "cooldown-hex"
-version = "0.1.5"
+version = "0.1.6"
 dependencies = [
  "async-trait",
  "camino",
@@ -574,7 +574,7 @@ dependencies = [
 
 [[package]]
 name = "cooldown-maven"
-version = "0.1.5"
+version = "0.1.6"
 dependencies = [
  "async-trait",
  "camino",
@@ -595,7 +595,7 @@ dependencies = [
 
 [[package]]
 name = "cooldown-npm"
-version = "0.1.5"
+version = "0.1.6"
 dependencies = [
  "async-trait",
  "camino",
@@ -623,7 +623,7 @@ dependencies = [
 
 [[package]]
 name = "cooldown-pip"
-version = "0.1.5"
+version = "0.1.6"
 dependencies = [
  "async-trait",
  "camino",
@@ -640,7 +640,7 @@ dependencies = [
 
 [[package]]
 name = "cooldown-registry"
-version = "0.1.5"
+version = "0.1.6"
 dependencies = [
  "async-trait",
  "camino",
@@ -661,7 +661,7 @@ dependencies = [
 
 [[package]]
 name = "cooldown-render"
-version = "0.1.5"
+version = "0.1.6"
 dependencies = [
  "color-eyre",
  "comfy-table",
@@ -675,7 +675,7 @@ dependencies = [
 
 [[package]]
 name = "cooldown-rubygems"
-version = "0.1.5"
+version = "0.1.6"
 dependencies = [
  "async-trait",
  "camino",
@@ -692,7 +692,7 @@ dependencies = [
 
 [[package]]
 name = "cooldown-swift"
-version = "0.1.5"
+version = "0.1.6"
 dependencies = [
  "async-trait",
  "camino",
@@ -710,7 +710,7 @@ dependencies = [
 
 [[package]]
 name = "cooldown-toml-util"
-version = "0.1.5"
+version = "0.1.6"
 dependencies = [
  "camino",
  "cooldown-core",
@@ -723,7 +723,7 @@ dependencies = [
 
 [[package]]
 name = "cooldown-uv"
-version = "0.1.5"
+version = "0.1.6"
 dependencies = [
  "async-trait",
  "camino",
