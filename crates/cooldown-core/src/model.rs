@@ -1332,6 +1332,12 @@ pub struct ApplyReport {
     pub applied: Vec<Change>,
     /// The changes that were skipped, with reasons.
     pub skipped: Vec<Skipped>,
+    /// Planned changes of undeclared packages that another move carried off their compatibility
+    /// line, or out of the lock, so their targets have nothing left to move.
+    ///
+    /// They are neither applied nor skipped: the lock comparison reports where each copy went,
+    /// and the cooldown gate judges it there.
+    pub superseded: Vec<Change>,
     /// Lock edges whose binding moved between coexisting versions, with what the
     /// [`EdgePolicy`] did about each.
     /// Empty for adapters without ambiguous edge bindings.

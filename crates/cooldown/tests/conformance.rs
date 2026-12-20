@@ -950,6 +950,7 @@ impl ToolWrite for FakeEco {
         Ok(ApplyReport {
             applied,
             skipped,
+            superseded: Vec::new(),
             edge_rebinds: self.edge_rebinds_on_apply.clone(),
             followed_manifests: Vec::new(),
             independent_holds: Vec::new(),

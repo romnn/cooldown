@@ -11,6 +11,9 @@
 //!    change to its target.
 //! 2. Every planned target already reached stays reached.
 //! 3. Every planned crate not yet reached stays at its original version or reaches its target.
+//!    An undeclared crate's planned upgrade the step carries off its lines, or out of the lock,
+//!    counts as reached: another move settled the crate elsewhere, and the cooldown gate judges
+//!    where it went.
 //! 4. No crate an authored package declares gains a split it did not have, where requirers that
 //!    shared a compatibility line no longer share one.
 //!
@@ -19,7 +22,7 @@
 //! A local package the step dropped from the lock, such as a path-patched crate the upgraded
 //! graph no longer reaches, takes its declarations with it; workspace members always stay.
 
-use super::{compatibility_line, new_direct_lines, reached};
+use super::{compatibility_line, landed, new_direct_lines, reached};
 use crate::index::CRATES_IO;
 use crate::lockfile::{
     CRATES_IO_SOURCE, CargoLock, DeclaredEndpoint, DeclaredEndpoints, LockPackage, LockPackageId,
@@ -242,7 +245,7 @@ impl ResolveBaseline {
         plan.iter().filter_map(move |planned| {
             let name = &planned.package.name;
             let (from, target) = (planned.from.as_str(), planned.to.as_str());
-            if reached(&self.versions, planned) {
+            if landed(&self.versions, planned) {
                 (!reached(&versions, planned)).then(|| Violation::TargetDisplaced {
                     name: name.clone(),
                     target: target.to_string(),
@@ -563,6 +566,54 @@ mod tests {
         );
         let kept = lock(&[], &[("alpha", "1.1.0"), ("beta", "1.1.0")]);
         assert_eq!(violation(&before, &kept, &plan), None);
+    }
+
+    /// A step that carries an undeclared planned crate off its line, or out of the lock, settled
+    /// it elsewhere whether or not an earlier step had reached its target: `clap` 4.6 needs
+    /// `clap_lex` 1, and `hyper` 1.13 drops `pin-utils`.
+    #[test]
+    fn a_step_carrying_an_undeclared_crate_off_its_line_is_kept() {
+        let plan = [
+            planned("clap", "4.5.53", "4.6.10"),
+            planned("clap_lex", "0.7.6", "0.7.7"),
+            planned("pin-utils", "0.1.0", "0.1.1"),
+        ];
+        let after = lock(&[], &[("clap", "4.6.10"), ("clap_lex", "1.1.2")]);
+        for before in [
+            lock(
+                &[],
+                &[
+                    ("clap", "4.5.53"),
+                    ("clap_lex", "0.7.7"),
+                    ("pin-utils", "0.1.1"),
+                ],
+            ),
+            lock(
+                &[],
+                &[
+                    ("clap", "4.5.53"),
+                    ("clap_lex", "0.7.6"),
+                    ("pin-utils", "0.1.0"),
+                ],
+            ),
+        ] {
+            assert_eq!(violation(&before, &after, &plan), None);
+        }
+
+        // A line that left the lock and returns is no target the earlier step reached.
+        let returned = lock(&[], &[("clap", "4.6.10"), ("clap_lex", "0.7.6")]);
+        assert_eq!(violation(&after, &returned, &plan), None);
+
+        // A downgrade stays bound to its target wherever another move carries the crate.
+        let fixing = [Change {
+            downgrade: true,
+            ..planned("clap_lex", "0.7.8", "0.7.7")
+        }];
+        let fresh = lock(&[], &[("clap", "4.5.53"), ("clap_lex", "0.7.8")]);
+        assert!(matches!(
+            violation(&fresh, &after, &fixing),
+            Some(Violation::PlannedDrifted { .. })
+        ));
     }
 
     /// A planned crate still at its original version either stays there or reaches its target:

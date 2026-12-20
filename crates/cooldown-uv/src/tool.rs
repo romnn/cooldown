@@ -1535,7 +1535,7 @@ mod tests {
         Ok(Finished {
             mutation,
             report,
-            postimage,
+            postimage: *postimage,
         })
     }
 

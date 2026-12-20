@@ -638,7 +638,7 @@ pub enum ApplyAttemptOutcome {
         /// The adapter's apply result.
         report: Result<ApplyReport>,
         /// The write set captured immediately after the adapter finished mutating it.
-        postimage: ProjectMutationState,
+        postimage: Box<ProjectMutationState>,
     },
     /// Adapter-owned recovery evidence still controls the project state.
     PendingRecovery {
@@ -863,7 +863,7 @@ impl PreparedMutation {
         report: Result<ApplyReport>,
         postimage: &ProjectMutationState,
     ) -> Result<ApplyAttempt> {
-        let postimage = postimage.state_for(self.journal())?;
+        let postimage = Box::new(postimage.state_for(self.journal())?);
         Ok(ApplyAttempt {
             outcome: ApplyAttemptOutcome::Finished { report, postimage },
         })
@@ -944,7 +944,7 @@ impl ApplyAttempt {
     pub fn into_outcome_for(self, mutation: &PreparedMutation) -> Result<ApplyAttemptOutcome> {
         match self.outcome {
             ApplyAttemptOutcome::Finished { report, postimage } => {
-                let postimage = postimage.state_for(mutation.journal())?;
+                let postimage = Box::new(postimage.state_for(mutation.journal())?);
                 Ok(ApplyAttemptOutcome::Finished { report, postimage })
             }
             ApplyAttemptOutcome::PendingRecovery { detail } => {

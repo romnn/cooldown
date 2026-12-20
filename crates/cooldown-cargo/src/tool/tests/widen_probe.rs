@@ -1087,7 +1087,11 @@ async fn a_dependent_partial_replay_returns_to_the_per_change_loop() -> eyre::Re
 
 #[tokio::test]
 async fn a_seeded_third_version_is_discarded_and_restored() -> eyre::Result<()> {
-    let fixture = WidenFixture::new(2, "cp third.lock Cargo.lock")?;
+    let mut fixture = WidenFixture::new(2, "cp third.lock Cargo.lock")?;
+    // The manifest declares both crates; an undeclared crate on a third line was superseded.
+    for planned in &mut fixture.changes {
+        planned.direct = true;
+    }
     std::fs::write(
         fixture.project.root.join("third.lock"),
         WidenFixture::lock(&fixture.changes, 2).replace("2.0.0", "3.0.0"),
@@ -1097,7 +1101,9 @@ async fn a_seeded_third_version_is_discarded_and_restored() -> eyre::Result<()> 
     let journal = fixture.journal().await?;
     let mut stats = WholeGraphStats::default();
     assert!(fixture.probe(&journal, &mut stats).await?.is_none());
-    assert_eq!(fixture.invocations()?.len(), 1);
+    // The acceptance rule names the first drifted candidate, and the other resolves once more
+    // without it.
+    assert_eq!(fixture.invocations()?.len(), 2);
     assert_eq!(std::fs::read(&fixture.project.manifest)?, original_manifest);
     assert_eq!(
         std::fs::read(fixture.project.root.join("Cargo.lock"))?,

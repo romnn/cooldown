@@ -17,7 +17,7 @@ pub(super) struct BatchReport {
     pub(super) errors: Vec<Diagnostic>,
     pub(super) strict_incomplete: bool,
     pub(super) lock_refreshed: bool,
-    /// What the writer's apply attested about its skipped changes, when an apply ran.
+    /// What the writer's apply attested about its planned changes, when an apply ran.
     ///
     /// Boxed because most outcomes travel without one through enums sized by their largest
     /// variant.
@@ -44,6 +44,8 @@ pub(super) struct HoldAttestation {
     /// The planned changes the apply reported applied, before any verification of the graph.
     pub(super) applied: HashSet<ChangeKey>,
     pub(super) holds: HashSet<ChangeKey>,
+    /// The planned changes another move superseded (see [`ApplyReport::superseded`]).
+    pub(super) superseded: HashSet<ChangeKey>,
 }
 
 impl HoldAttestation {
@@ -57,6 +59,7 @@ impl HoldAttestation {
                 .filter(|key| planned.contains(key))
                 .collect(),
             holds: report.independent_holds.iter().map(ChangeKey::of).collect(),
+            superseded: report.superseded.iter().map(ChangeKey::of).collect(),
         }
     }
 }
