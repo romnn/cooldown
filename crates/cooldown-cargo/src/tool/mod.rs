@@ -1328,7 +1328,13 @@ impl WidenEvidence {
         reached_after(&self.versions, self.graph.as_ref(), change)
     }
 
-    /// The `changes` this evidence shows at their exact targets.
+    /// Whether this evidence shows `change` at its exact target, which later resolves must keep;
+    /// a change another move superseded is not, and its line may return.
+    fn landed(&self, change: &Change) -> bool {
+        self.reached(change) && !superseded(&self.versions, change)
+    }
+
+    /// The `changes` this evidence leaves nothing to move.
     fn reached_of<'c>(&self, changes: &[&'c Change]) -> Vec<&'c Change> {
         changes
             .iter()
@@ -1351,7 +1357,7 @@ impl<'a> WidenRound<'a> {
         };
         let protected = changes
             .iter()
-            .filter(|change| evidence.reached(change))
+            .filter(|change| evidence.landed(change))
             .collect();
         Ok(Self {
             evidence,
@@ -1362,7 +1368,7 @@ impl<'a> WidenRound<'a> {
     fn accept(&mut self, evidence: WidenEvidence, changes: &'a [Change]) {
         self.protected = changes
             .iter()
-            .filter(|change| evidence.reached(change))
+            .filter(|change| evidence.landed(change))
             .collect();
         self.evidence = evidence;
     }
@@ -1619,10 +1625,14 @@ fn journaled_digests(
     Ok(JournaledDigests { manifests, lock })
 }
 
-/// Rejects seeded slots that resolve to neither their original nor requested version.
+/// Rejects seeded slots that resolve to a new version on their lines other than their original or
+/// requested one.
+///
+/// A seeded crate that left its lines is the [acceptance rule](acceptance)'s to judge, which
+/// every seeded resolve keeps.
 fn seed_has_drive_by(before: &CargoLock, after: &CargoLock, moves: &[PlannedNodeMove]) -> bool {
     moves.iter().any(|planned| {
-        let unexpected_slot = after.package.iter().any(|package| {
+        after.package.iter().any(|package| {
             package.name == planned.name
                 && package.source.as_deref() == Some(crate::lockfile::CRATES_IO_SOURCE)
                 && package.version.as_ref().is_some_and(|resolved| {
@@ -1632,10 +1642,7 @@ fn seed_has_drive_by(before: &CargoLock, after: &CargoLock, moves: &[PlannedNode
                         && (compatibility_line(resolved) == compatibility_line(&planned.from)
                             || compatibility_line(resolved) == compatibility_line(&planned.to))
                 })
-        });
-        unexpected_slot
-            || (!after.has_crates_io_package(&planned.name, &planned.from)
-                && !after.has_crates_io_package(&planned.name, &planned.to))
+        })
     })
 }
 
@@ -1734,6 +1741,10 @@ fn classify_planned_changes(
     report: &mut ApplyReport,
 ) {
     for change in &plan.changes {
+        if superseded(crates_io_after, change) {
+            report.superseded.push(change.clone());
+            continue;
+        }
         if reached_after(crates_io_after, graph, change) {
             report.applied.push(change.clone());
         } else {
@@ -3471,12 +3482,9 @@ impl CargoTool {
         // Keeping a partial landing would trade the group's progress for a silent drive-by
         // upgrade; restoring keeps the spec's "verify every planned target landed" contract, and
         // each member then still holds the per-pin rejection cargo explained.
-        let all_landed = moves.iter().all(|planned| {
-            seeded
-                .after
-                .has_crates_io_package(&planned.name, &planned.to)
-        });
-        if all_landed {
+        // A member another move superseded left no slot to fill.
+        let versions = seeded.after.crates_io_locked_versions();
+        if obligations.iter().all(|change| reached(&versions, change)) {
             for key in &keys {
                 rejections.remove(key);
             }
@@ -5141,19 +5149,49 @@ fn followed_manifests(
     Ok(followed)
 }
 
+/// Whether `after` leaves a planned candidate nothing to move: it [landed](landed) at its target,
+/// or another move [superseded](superseded) it.
+fn reached(after: &BTreeMap<SlotKey, String>, change: &Change) -> bool {
+    landed(after, change) || superseded(after, change)
+}
+
 /// Whether a planned candidate landed at its exact target in `after`.
 ///
 /// Cargo receives a concrete `--precise` target, so an overshoot is not success: it may be inside
 /// the manifest range but still younger than cooldown permits. Keyed per `(name, major)` slot; a
 /// cross-major move is checked against the target's own major slot.
-fn reached(after: &BTreeMap<SlotKey, String>, change: &Change) -> bool {
-    let key = (
-        change.package.name.clone(),
-        version::major_key(change.to.as_str()).0,
-    );
+fn landed(after: &BTreeMap<SlotKey, String>, change: &Change) -> bool {
     after
-        .get(&key)
+        .get(&slot(change, &change.to))
         .is_some_and(|landed| landed == change.to.as_str())
+}
+
+/// Whether another move carried an undeclared crate's planned upgrade off its lines in `after`:
+/// no crates.io copy of the crate is left on its source or target compatibility line.
+///
+/// An undeclared crate is planned within its line against the starting graph, which its
+/// requirers' own moves can replace: `clap` 4.6 needs `clap_lex` 1, leaving a planned
+/// `clap_lex` 0.7 target behind.
+/// Such a change lands no row of its own; the lock comparison reports where the copy went, and
+/// the cooldown gate judges it there.
+/// A declared crate never leaves this way, since the [acceptance rule](acceptance) keeps its
+/// declarations bound.
+/// A downgrade stays bound to its target: `fix` commits a batch without the upgrade's gate, which
+/// is what judges a too-young copy arriving on another line.
+fn superseded(after: &BTreeMap<SlotKey, String>, change: &Change) -> bool {
+    !change.direct
+        && !change.downgrade
+        && [&change.from, &change.to]
+            .into_iter()
+            .all(|version| !after.contains_key(&slot(change, version)))
+}
+
+/// The `(name, major)` slot of `version` of a planned candidate's crate.
+fn slot(change: &Change, version: &Version) -> SlotKey {
+    (
+        change.package.name.clone(),
+        version::major_key(version.as_str()).0,
+    )
 }
 
 fn needs_member_graph(change: &Change) -> bool {
@@ -6965,7 +7003,7 @@ mod tests {
                 Ok(FinishedApply {
                     mutation,
                     report,
-                    postimage,
+                    postimage: *postimage,
                 })
             }
             cooldown_core::ApplyAttemptOutcome::PendingRecovery { detail } => {
@@ -7104,6 +7142,48 @@ mod tests {
             ),
             "an alternate-registry target does not satisfy a crates.io plan"
         );
+    }
+
+    /// The issue #347 shape: `clap` 4.6 needs `clap_lex` 1, and the planned `clap_lex` 0.7
+    /// target is left behind. An undeclared upgrade with no copy left on its line was superseded:
+    /// it has nothing left to reach, but it never landed, and its report lists it as superseded
+    /// rather than applied or skipped.
+    #[test]
+    fn an_undeclared_upgrade_off_its_line_is_superseded() {
+        let undeclared = |name, from, to, downgrade| Change {
+            direct: false,
+            ..change(name, from, to, downgrade)
+        };
+        let after = lock_with(&[("clap_lex", "1.1.2"), ("redox_syscall", "0.5.18")])
+            .crates_io_locked_versions();
+        let carried = undeclared("clap_lex", "0.7.6", "0.7.7", false);
+        let dropped = undeclared("pin-utils", "0.1.0", "0.1.1", false);
+        // A copy on another line, kept by another requirer, does not hold the planned line.
+        let other_line = undeclared("redox_syscall", "0.7.0", "0.7.5", false);
+        for change in [&carried, &dropped, &other_line] {
+            assert!(reached(&after, change), "{}", change.package.name);
+            assert!(!landed(&after, change), "{}", change.package.name);
+        }
+        // A copy still on its line has to sit at the target, and neither a declared crate nor a
+        // downgrade is superseded by leaving the lock.
+        for held in [
+            undeclared("redox_syscall", "0.5.17", "0.5.20", false),
+            change("clap_lex", "0.7.6", "0.7.7", false),
+            undeclared("clap_lex", "0.7.8", "0.7.7", true),
+        ] {
+            assert!(!reached(&after, &held), "{held:?}");
+        }
+
+        let superseded = vec![carried, dropped, other_line];
+        let plan = Plan {
+            changes: superseded.clone(),
+            ..Plan::default()
+        };
+        let mut report = ApplyReport::default();
+        classify_planned_changes(&plan, &after, None, &PinRejections::new(), &mut report);
+        assert_eq!(report.superseded, superseded);
+        assert_eq!(report.applied, Vec::<Change>::new());
+        assert!(report.skipped.is_empty());
     }
 
     #[test]

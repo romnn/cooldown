@@ -10,7 +10,7 @@ use super::{
     followed_manifest_warning, graph_hold_warning, indeterminate_trial, insert_graph_violation,
     is_downgrade, landed_as_collateral, landed_upgrade_changes, newly_introduced_violations,
     package_label, planned_changes_landed, preserve_rollback_entries, sort_planned_changes,
-    unauthorized_crossings, verify_applied_targets, violation_identity,
+    superseded_upgrade, unauthorized_crossings, verify_applied_targets, violation_identity,
 };
 use crate::app::change_key::ChangeKey;
 use crate::app::{TransitiveGate, UpgradeItem};
@@ -1622,6 +1622,54 @@ fn restored_applied_rows_are_not_landed_evidence() {
     );
 }
 
+/// A change only a committed batch attests another move superseded is superseded: `clap` 4.5.60
+/// carried the planned `clap_lex` 0.7.6 off its line (#347).
+/// It never counts as landed, and a restored batch's attestation attests nothing.
+#[test]
+fn only_a_committed_attestation_supersedes_a_change() {
+    let carried = Change {
+        direct: false,
+        ..change("clap_lex", "0.7.6", "0.7.7")
+    };
+    let attesting = || {
+        let mut outcome = BatchOutcome::default();
+        outcome.attestation = Some(Box::new(HoldAttestation {
+            applied: HashSet::new(),
+            holds: HashSet::new(),
+            superseded: HashSet::from([ChangeKey::of(&carried)]),
+        }));
+        outcome
+    };
+    let committed = |mut outcome: BatchOutcome| {
+        outcome.mark_committed(CommittedBatch {
+            violations_after: HashSet::new(),
+            crossings_after: HashSet::new(),
+            admitted_crossings: HashSet::new(),
+            reconcile_needed: false,
+            native_edit: None,
+            verified: None,
+        });
+        outcome
+    };
+    let mut restored = attesting();
+    restored.mark_restored();
+
+    let superseding = [committed(attesting())];
+    assert!(superseded_upgrade(&carried, &superseding));
+    assert_eq!(
+        landed_upgrade_changes(
+            std::slice::from_ref(&carried),
+            &superseding,
+            &[dep("clap_lex", "1.1.2")]
+        ),
+        []
+    );
+    assert!(!superseded_upgrade(
+        &carried,
+        &[restored, committed(BatchOutcome::default())]
+    ));
+}
+
 /// An attested hold covers only the exact change it was made for.
 ///
 /// Another change to the same target from another source version, such as a member's second
@@ -1634,6 +1682,7 @@ fn an_attested_hold_does_not_cover_a_change_from_another_version() {
     outcome.attestation = Some(Box::new(HoldAttestation {
         applied: HashSet::new(),
         holds: HashSet::from([ChangeKey::of(&held)]),
+        superseded: HashSet::new(),
     }));
     let required = HashSet::new();
     let mut attested = AttestedHolds::default();

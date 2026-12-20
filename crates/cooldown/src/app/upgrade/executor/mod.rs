@@ -608,6 +608,44 @@ struct UpgradeFallback {
     alternatives: Vec<Change>,
 }
 
+/// The best trial of a lower-line fallback pass so far: what it landed, how many of those
+/// landings lie beyond the pass's required set, and the changes it superseded, which settle their
+/// candidates as its landings do.
+struct FallbackPick {
+    landed: Vec<Change>,
+    new: usize,
+    superseded: Vec<Change>,
+}
+
+impl FallbackPick {
+    /// Takes a trial of `retry` that `landed` its changes, as its committed `outcomes` report,
+    /// when it keeps every `required` change and lands more beyond them than the best so far.
+    ///
+    /// Only landings beyond `required` score, so an accepted target is never exchanged for a
+    /// lower candidate, even when the resolver reports a safe subset.
+    fn consider(
+        &mut self,
+        required: &[Change],
+        retry: &[Change],
+        landed: Vec<Change>,
+        outcomes: &[BatchOutcome],
+    ) {
+        let new = landed
+            .iter()
+            .filter(|change| !contains_upgrade(required, change))
+            .count();
+        if keeps_accepted(required, &landed, outcomes) && new > self.new {
+            self.superseded = retry
+                .iter()
+                .filter(|change| superseded_upgrade(change, outcomes))
+                .cloned()
+                .collect();
+            self.landed = landed;
+            self.new = new;
+        }
+    }
+}
+
 /// The outcome of isolating a policy-blocked batch into safe and unsafe candidates.
 enum UpgradeSelectionResult {
     Selected {
@@ -1773,6 +1811,7 @@ impl<'a, 'b> ProjectUpgradeExecutor<'a, 'b> {
                 !accepted
                     .iter()
                     .any(|item| ChangeKey::of(item) == ChangeKey::of(change))
+                    && !superseded_upgrade(change, &outcomes)
             })
             .cloned()
             .collect();
@@ -1915,9 +1954,7 @@ impl<'a, 'b> ProjectUpgradeExecutor<'a, 'b> {
             match result {
                 UpgradeTrialResult::Settled(outcomes) => {
                     let landed = landed_upgrade_changes(&trial, &outcomes, &self.last_gate_graph);
-                    let preserves_accepted = accepted
-                        .iter()
-                        .all(|change| contains_upgrade(&landed, change));
+                    let preserves_accepted = keeps_accepted(&accepted, &landed, &outcomes);
                     let mut outcome = BatchOutcome::default();
                     if !self.restore_upgrade_trial(rollback, baseline, state, &mut outcome) {
                         return UpgradeSelectionResult::Aborted { outcome, rejected };
@@ -1926,20 +1963,26 @@ impl<'a, 'b> ProjectUpgradeExecutor<'a, 'b> {
                         push_upgrade_halves(&mut work, group);
                         continue;
                     }
-                    if preserves_accepted && landed.len() > accepted.len() {
+                    if preserves_accepted
+                        && group.iter().any(|change| contains_upgrade(&landed, change))
+                    {
                         // Only the holds from earlier trials missed these newly verified targets.
                         stale_holds = rejected.len();
                     }
                     for change in group {
-                        if preserves_accepted && contains_upgrade(&landed, &change) {
-                            accepted.push(change);
-                        } else {
+                        let settled = preserves_accepted
+                            && (contains_upgrade(&landed, &change)
+                                || superseded_upgrade(&change, &outcomes));
+                        if !settled {
                             rejected.push(RejectedUpgrade {
                                 skipped: held_upgrade_info(&change, &outcomes),
                                 change,
                                 residual: PolicyResidual::default(),
                             });
                         }
+                    }
+                    if preserves_accepted {
+                        accepted = landed;
                     }
                 }
                 UpgradeTrialResult::PolicyBlocked(violations) => {
@@ -2006,7 +2049,7 @@ impl<'a, 'b> ProjectUpgradeExecutor<'a, 'b> {
         {
             UpgradeTrialResult::Settled(outcomes) => {
                 let landed = landed_upgrade_changes(&accepted, &outcomes, &self.last_gate_graph);
-                if landed.len() != accepted.len() {
+                if !keeps_accepted(&accepted, &landed, &outcomes) {
                     let mut outcome = BatchOutcome::default();
                     if !self.restore_upgrade_trial(rollback, baseline, state, &mut outcome) {
                         return self.merge_batch_outcome(outcome);
@@ -2081,8 +2124,7 @@ impl<'a, 'b> ProjectUpgradeExecutor<'a, 'b> {
     }
 
     /// The lower-line trial `attempt` of a fallback pass: `required` plus, for every candidate the
-    /// pass covers that `required` has not placed, its `attempt`-th alternative or else its
-    /// original.
+    /// pass covers that is still `rejected`, its `attempt`-th alternative or else its original.
     ///
     /// The pass covers every candidate, or only the `individual` one.
     /// Returns `None` when no covered candidate has that alternative, so the trial would add
@@ -2092,15 +2134,16 @@ impl<'a, 'b> ProjectUpgradeExecutor<'a, 'b> {
         candidates: &[UpgradeFallback],
         individual: Option<usize>,
         required: &[Change],
+        rejected: &[RejectedUpgrade],
         attempt: usize,
     ) -> Option<Vec<Change>> {
         let mut retry = required.to_vec();
         let mut has_alternative = false;
         for (index, candidate) in candidates.iter().enumerate() {
             if individual.is_some_and(|selected| selected != index)
-                || required
+                || !rejected
                     .iter()
-                    .any(|change| same_upgrade_candidate(change, &candidate.original))
+                    .any(|item| same_upgrade_candidate(&item.change, &candidate.original))
             {
                 continue;
             }
@@ -2189,7 +2232,11 @@ impl<'a, 'b> ProjectUpgradeExecutor<'a, 'b> {
         ) {
             let required = accepted.clone();
             let required_keys: HashSet<ChangeKey> = required.iter().map(ChangeKey::of).collect();
-            let mut best = accepted.clone();
+            let mut best = FallbackPick {
+                landed: accepted.clone(),
+                new: 0,
+                superseded: Vec::new(),
+            };
             for attempt in 0..3 {
                 if individual
                     .and_then(|selected| candidates.get(selected))
@@ -2200,7 +2247,8 @@ impl<'a, 'b> ProjectUpgradeExecutor<'a, 'b> {
                 {
                     continue;
                 }
-                let Some(retry) = self.fallback_retry(&candidates, individual, &required, attempt)
+                let Some(retry) =
+                    self.fallback_retry(&candidates, individual, &required, &rejected, attempt)
                 else {
                     continue;
                 };
@@ -2214,16 +2262,7 @@ impl<'a, 'b> ProjectUpgradeExecutor<'a, 'b> {
                         if individual.is_none() {
                             attested.record(attempt, &required_keys, &landed, &outcomes);
                         }
-                        // Score the entire landed batch and never exchange an accepted target
-                        // for a lower candidate, even when the resolver reports a safe subset.
-                        if required.iter().all(|change| {
-                            landed
-                                .iter()
-                                .any(|item| ChangeKey::of(item) == ChangeKey::of(change))
-                        }) && landed.len() > best.len()
-                        {
-                            best = landed;
-                        }
+                        best.consider(&required, &retry, landed, &outcomes);
                     }
                     UpgradeTrialResult::PolicyBlocked(_) => {}
                     UpgradeTrialResult::Aborted(outcomes) => {
@@ -2239,21 +2278,21 @@ impl<'a, 'b> ProjectUpgradeExecutor<'a, 'b> {
                 if !self.restore_upgrade_trial(rollback, baseline, state, &mut outcome) {
                     return UpgradeSelectionResult::Aborted { outcome, rejected };
                 }
-                if best.len()
-                    == required.len()
-                        + if individual.is_some() {
-                            1
-                        } else {
-                            candidates.len()
-                        }
+                if best.new
+                    == if individual.is_some() {
+                        1
+                    } else {
+                        candidates.len()
+                    }
                 {
                     break;
                 }
             }
-            accepted = best;
+            accepted = best.landed;
             rejected.retain(|item| {
                 !accepted
                     .iter()
+                    .chain(&best.superseded)
                     .any(|change| same_upgrade_candidate(change, &item.change))
             });
             if rejected.is_empty() {
@@ -5670,6 +5709,33 @@ fn landed_upgrade_changes(
         .collect()
 }
 
+/// Whether a trial that `landed` its changes, as its committed `outcomes` report, keeps every
+/// `accepted` change: each landed again, or another move [superseded](superseded_upgrade) it and
+/// left it nothing to keep.
+fn keeps_accepted(accepted: &[Change], landed: &[Change], outcomes: &[BatchOutcome]) -> bool {
+    accepted
+        .iter()
+        .all(|change| contains_upgrade(landed, change) || superseded_upgrade(change, outcomes))
+}
+
+/// Whether a committed batch of `outcomes` attests that another move superseded `change`
+/// ([`ApplyReport::superseded`](cooldown_core::ApplyReport::superseded)).
+///
+/// Such a change neither landed nor is held: selection drops it from what it keeps and scores, and
+/// no fallback, retry or held row pursues it in this run, wherever a later batch leaves its crate.
+fn superseded_upgrade(change: &Change, outcomes: &[BatchOutcome]) -> bool {
+    let key = ChangeKey::of(change);
+    outcomes
+        .iter()
+        .filter(|outcome| outcome.is_committed())
+        .any(|outcome| {
+            outcome
+                .attestation
+                .as_ref()
+                .is_some_and(|attestation| attestation.superseded.contains(&key))
+        })
+}
+
 /// Whether committed `outcomes` moved `change`'s package from its source version onto its target
 /// and the final `graph` holds that target for every member `change` declares.
 ///
@@ -5763,6 +5829,7 @@ fn verify_applied_targets(
     let mut verified = ApplyReport {
         applied: Vec::new(),
         skipped: report.skipped,
+        superseded: report.superseded,
         edge_rebinds: report.edge_rebinds,
         warnings: report.warnings,
         followed_manifests: report.followed_manifests,

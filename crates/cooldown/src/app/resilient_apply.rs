@@ -186,7 +186,7 @@ pub(crate) async fn apply_resilient_with_observer(
     let journal = mutation.journal();
     let first = apply_checked(writer, mutation, observer, environment).await?;
     let (first_report, first_state) = match first {
-        cooldown_core::ApplyAttemptOutcome::Finished { report, postimage } => (report, postimage),
+        cooldown_core::ApplyAttemptOutcome::Finished { report, postimage } => (report, *postimage),
         cooldown_core::ApplyAttemptOutcome::PendingRecovery { detail } => {
             return Err(ApplyFailure::RestoreConflict(
                 cooldown_core::CoreError::PendingRecovery(detail),
@@ -260,7 +260,7 @@ pub(crate) async fn apply_resilient_with_observer(
         let result = apply_checked(writer, &committed, observer, environment).await?;
         let (report, expected) = match result {
             cooldown_core::ApplyAttemptOutcome::Finished { report, postimage } => {
-                (report, postimage)
+                (report, *postimage)
             }
             cooldown_core::ApplyAttemptOutcome::PendingRecovery { detail } => {
                 return Err(ApplyFailure::RestoreConflict(
@@ -381,7 +381,7 @@ async fn without_named_culprit(
         cooldown_core::ApplyAttemptOutcome::Finished {
             report: Ok(_),
             postimage,
-        } => Ok(Ok((rest, vec![(culprit, error)], postimage))),
+        } => Ok(Ok((rest, vec![(culprit, error)], *postimage))),
         cooldown_core::ApplyAttemptOutcome::Finished {
             report: Err(error), ..
         } if is_mutation_state_conflict(&error) => Err(ApplyFailure::RestoreConflict(error)),
@@ -394,7 +394,7 @@ async fn without_named_culprit(
                 .map_err(ApplyFailure::RestoreConflict)?;
             Err(ApplyFailure::Failed(error))
         }
-        cooldown_core::ApplyAttemptOutcome::Finished { postimage, .. } => Ok(Err(postimage)),
+        cooldown_core::ApplyAttemptOutcome::Finished { postimage, .. } => Ok(Err(*postimage)),
         cooldown_core::ApplyAttemptOutcome::PendingRecovery { detail } => Err(
             ApplyFailure::RestoreConflict(cooldown_core::CoreError::PendingRecovery(detail)),
         ),
@@ -435,7 +435,7 @@ async fn verified_satisfiable_subset(
         let result = apply_checked(writer, &trial, observer, environment).await?;
         let report = match result {
             cooldown_core::ApplyAttemptOutcome::Finished { report, postimage } => {
-                current_state = postimage;
+                current_state = *postimage;
                 report
             }
             cooldown_core::ApplyAttemptOutcome::PendingRecovery { detail } => {

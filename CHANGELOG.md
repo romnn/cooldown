@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- **Cargo upgrades no longer hold a dependency upgrade that moves a transitive crate the same run
+  also planned to advance,** such as `clap` 4.6 needing `clap_lex` 1 while `clap_lex` 0.7 was
+  advancing; one run now lands what used to take a second.
+
 ## v0.1.5
 
 - **npm, Yarn and Bun upgrades no longer keep a change as landed after a later change in the same

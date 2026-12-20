@@ -595,6 +595,86 @@ fn upgrade_advances_a_matured_transitive_no_direct_pin_drags() {
     );
 }
 
+/// The cutoff admits `clap` 4.5.60 (2026-02-19), whose `clap_builder` moved to `clap_lex` 1
+/// with 4.5.58 (2026-02-11), and `clap_lex` 0.7.7 (2026-01-12), the newest release on the
+/// seeded transitive's own line.
+const SUPERSEDED_TRANSITIVE_FREEZE: &str = "2026-03-01T00:00:00Z";
+
+/// The seed is the newest graph after `clap` 4.5.53 (2025-11-19), which binds `clap_lex` 0.7.6;
+/// the run horizon is the freeze, before `clap_lex` 1.0.1 (2026-03-12), so Cargo has no younger
+/// `clap_lex` 1 release to float to.
+const SUPERSEDED_TRANSITIVE_AS_OF: CargoAsOf = CargoAsOf {
+    seed: "2025-11-20T00:00:00Z",
+    run: SUPERSEDED_TRANSITIVE_FREEZE,
+};
+
+const SUPERSEDED_TRANSITIVE_MANIFEST: &str = indoc! {r#"
+    [package]
+    name = "cargo-superseded-transitive"
+    version = "0.1.0"
+    edition = "2021"
+
+    [dependencies]
+    clap = { version = "4", default-features = false, features = ["std"] }
+"#};
+
+/// The issue #347 shape: the plan advances the transitive `clap_lex` 0.7.6 to 0.7.7 beside the
+/// in-line `clap` upgrade whose new release needs `clap_lex` 1.
+/// One run lands `clap` and leaves the planned `clap_lex` line behind, with no held row, so a
+/// second run has nothing left to apply.
+#[test]
+fn upgrade_lands_a_direct_move_that_carries_a_planned_transitive_off_its_line() {
+    skip_if_missing!("cargo");
+    let fixture = Fixture::cargo(SUPERSEDED_TRANSITIVE_AS_OF);
+    fixture
+        .write("Cargo.toml", SUPERSEDED_TRANSITIVE_MANIFEST)
+        .write("src/lib.rs", "");
+    fixture
+        .run_tool("cargo", &["generate-lockfile"], &[])
+        .expect_success();
+    let lock_before = fixture.read_bytes("Cargo.lock");
+    for (name, version) in [("clap", "4.5.53"), ("clap_lex", "0.7.6")] {
+        assert_eq!(
+            cargo_lock_versions_of(name, &lock_before),
+            vec![version.to_owned()],
+            "the seed horizon must hold {name} {version}; {REGISTRY_HISTORY}"
+        );
+    }
+
+    let upgrade = fixture.cooldown_json(&[
+        "upgrade",
+        "--strict",
+        "--freeze",
+        SUPERSEDED_TRANSITIVE_FREEZE,
+    ]);
+    assert!(upgrade.ok(), "a strict upgrade should succeed");
+    assert_eq!(
+        upgrade.summary_skipped(),
+        0,
+        "nothing is held: {:?}",
+        upgrade.skipped_reasons()
+    );
+    let lock_after = fixture.read_bytes("Cargo.lock");
+    for (name, version) in [
+        ("clap", "4.5.60"),
+        ("clap_builder", "4.5.60"),
+        ("clap_lex", "1.0.0"),
+    ] {
+        assert_eq!(
+            cargo_lock_versions_of(name, &lock_after),
+            vec![version.to_owned()],
+            "{name} lands at {version}; {REGISTRY_HISTORY}"
+        );
+    }
+    let check = fixture.cooldown_json(&["check", "--freeze", SUPERSEDED_TRANSITIVE_FREEZE]);
+    assert!(check.ok(), "the upgraded graph should pass check");
+
+    let second = fixture.cooldown_json(&["upgrade", "--freeze", SUPERSEDED_TRANSITIVE_FREEZE]);
+    assert!(second.ok(), "converged re-run should succeed");
+    assert_eq!(second.summary_applied(), 0);
+    assert_eq!(fixture.read_bytes("Cargo.lock"), lock_after);
+}
+
 #[test]
 fn upgrade_holds_back_a_cargo_floated_transitive_instead_of_skipping() {
     skip_if_missing!("cargo");

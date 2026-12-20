@@ -355,8 +355,14 @@ impl FakeCargo {
             .collect()
     }
 
-    /// Drops the package [`drops`](Self::drops) names once its trigger is among `applied`.
-    fn drop_as_scripted(&self, versions: &mut BTreeMap<String, String>, applied: &[Change]) {
+    /// Drops the package [`drops`](Self::drops) names once its trigger is among `applied`, and
+    /// splits `applied` into what landed and the undeclared changes a drop superseded, as Cargo's
+    /// adapter reports them.
+    fn drop_as_scripted(
+        &self,
+        versions: &mut BTreeMap<String, String>,
+        applied: Vec<Change>,
+    ) -> (Vec<Change>, Vec<Change>) {
         let landed = |trigger: &str| {
             applied
                 .iter()
@@ -372,6 +378,9 @@ impl FakeCargo {
                 versions.insert((*package).to_string(), (*version).to_string());
             }
         }
+        applied
+            .into_iter()
+            .partition(|change| change.direct || versions.contains_key(&change.package.name))
     }
 
     /// The `child` the resolve settles on beside the locked `parent`.
@@ -720,13 +729,7 @@ impl ToolWrite for FakeCargo {
             assert!(plan.initial_lock_snapshot.is_some());
         }
         let mut versions = lock(project)?;
-        let baseline = versions.get("parent").cloned().unwrap_or_default();
-        log_batch(&project.root.join("trials"), &baseline, plan)?;
-        // Which search each batch asked for, apart from `trials` so their expectations stay put.
-        let search = if plan.fast { "fast" } else { "exhaustive" };
-        log_batch(&project.root.join("searches"), search, plan)?;
-        // The cutoff each target was admitted under, apart for the same reason.
-        log_batch(&project.root.join("cutoffs"), &admitted(plan), plan)?;
+        log_trial(&project.root, plan, &versions)?;
         self.fail_as_scripted(project, plan, &versions)?;
         let mut skipped = Vec::new();
         let mut applied = Vec::new();
@@ -796,7 +799,7 @@ impl ToolWrite for FakeCargo {
                 }
             }
         }
-        self.drop_as_scripted(&mut versions, &applied);
+        let (applied, superseded) = self.drop_as_scripted(&mut versions, applied);
         // Cargo moves an undeclared parent along with the sibling that pins it exactly.
         if let Resolver::SnapshotFamily {
             undeclared_parent: true,
@@ -813,6 +816,7 @@ impl ToolWrite for FakeCargo {
         )?;
         Ok(ApplyReport {
             applied,
+            superseded,
             independent_holds: self.independent_holds(&skipped),
             skipped,
             edge_rebinds: self.edge_rebinds_on_apply.clone(),
@@ -846,6 +850,21 @@ impl ToolWrite for FakeCargo {
             detail: String::new(),
         })
     }
+}
+
+/// Logs the trial of `plan` from `versions`: the `parent` it started from, the search it asked
+/// for, and the cutoff each target was admitted under, each in its own log so their expectations
+/// stay apart.
+fn log_trial(
+    root: &Utf8Path,
+    plan: &Plan,
+    versions: &BTreeMap<String, String>,
+) -> cooldown_core::Result<()> {
+    let baseline = versions.get("parent").cloned().unwrap_or_default();
+    log_batch(&root.join("trials"), &baseline, plan)?;
+    let search = if plan.fast { "fast" } else { "exhaustive" };
+    log_batch(&root.join("searches"), search, plan)?;
+    log_batch(&root.join("cutoffs"), &admitted(plan), plan)
 }
 
 /// The cutoff each target of `plan` was admitted under, as `name@to<=cutoff`.
@@ -3639,6 +3658,128 @@ async fn outdated_reports_a_followers_refusal() -> eyre::Result<()> {
             Some("child is held by holder"),
             None
         )
+    );
+    Ok(())
+}
+
+/// The issue #347 shape: the `parent` upgrade drops the undeclared `child` whose matured advance
+/// the same plan carries.
+/// The superseded `child` is neither applied nor held, so no fallback retries it, no row reports
+/// it, and `--strict` stays satisfied.
+#[tokio::test]
+async fn a_transitive_another_move_supersedes_is_neither_applied_nor_held() -> eyre::Result<()> {
+    let CargoFixture {
+        directory: _directory,
+        workspace,
+        project,
+    } = fixture_with(
+        Resolver::Scripted { held: &[] },
+        1,
+        false,
+        Vec::new(),
+        Overrides {
+            drops: Some(("parent@1.1.0", "child")),
+            releases: BTreeMap::from([(
+                "child".to_string(),
+                vec![release("1.0.0", false), release("1.1.0", false)],
+            )]),
+            ..Overrides::default()
+        },
+    )?;
+
+    let outcome = workspace
+        .upgrade(&RunOpts {
+            strict: true,
+            ..RunOpts::default()
+        })
+        .await;
+    assert_eq!(outcome.exit, Exit::Ok, "{:?}", outcome.errors);
+    assert_eq!(rows(&outcome), [row("parent", "1.0.0", "1.1.0", None)]);
+    let trials = std::fs::read_to_string(project.root.join("trials"))?;
+    assert_eq!(trials_with(&trials, "child@1.1.0"), 1, "{trials}");
+    assert_eq!(
+        lock(&project)?,
+        BTreeMap::from([("parent".to_string(), "1.1.0".to_string())])
+    );
+    Ok(())
+}
+
+/// A transitive an earlier trial landed does not veto the fallback that supersedes it: the
+/// newest `parent` is held, its older fallback drops the undeclared `child`, and the fallback
+/// keeps everything the first trial accepted, since `child` has nothing left to keep.
+#[tokio::test]
+async fn a_fallback_superseding_an_accepted_transitive_lands() -> eyre::Result<()> {
+    let CargoFixture {
+        directory: _directory,
+        workspace,
+        project,
+    } = fixture_with(
+        Resolver::Scripted {
+            held: &["parent@1.2.0"],
+        },
+        2,
+        false,
+        Vec::new(),
+        Overrides {
+            drops: Some(("parent@1.1.0", "child")),
+            releases: BTreeMap::from([(
+                "child".to_string(),
+                vec![release("1.0.0", false), release("1.1.0", false)],
+            )]),
+            ..Overrides::default()
+        },
+    )?;
+
+    let outcome = workspace.upgrade(&RunOpts::default()).await;
+    assert_eq!(outcome.exit, Exit::Ok, "{:?}", outcome.errors);
+    assert_eq!(rows(&outcome), [row("parent", "1.0.0", "1.1.0", None)]);
+    assert_eq!(
+        lock(&project)?,
+        BTreeMap::from([("parent".to_string(), "1.1.0".to_string())])
+    );
+    Ok(())
+}
+
+/// A held transitive whose fallback the winning joint fallback superseded is settled with it:
+/// `parent` 1.2.0 drops `child`, so `child` keeps no held row, and `--strict` stays satisfied.
+#[tokio::test]
+async fn a_winning_fallback_settles_the_rejection_it_superseded() -> eyre::Result<()> {
+    let CargoFixture {
+        directory: _directory,
+        workspace,
+        project,
+    } = fixture_with(
+        Resolver::Scripted {
+            held: &["parent@1.3.0", "child@1.2.0"],
+        },
+        3,
+        false,
+        Vec::new(),
+        Overrides {
+            drops: Some(("parent@1.2.0", "child")),
+            releases: BTreeMap::from([(
+                "child".to_string(),
+                vec![
+                    release("1.0.0", false),
+                    release("1.1.0", false),
+                    release("1.2.0", false),
+                ],
+            )]),
+            ..Overrides::default()
+        },
+    )?;
+
+    let outcome = workspace
+        .upgrade(&RunOpts {
+            strict: true,
+            ..RunOpts::default()
+        })
+        .await;
+    assert_eq!(outcome.exit, Exit::Ok, "{:?}", rows(&outcome));
+    assert_eq!(rows(&outcome), [row("parent", "1.0.0", "1.2.0", None)]);
+    assert_eq!(
+        lock(&project)?,
+        BTreeMap::from([("parent".to_string(), "1.2.0".to_string())])
     );
     Ok(())
 }
