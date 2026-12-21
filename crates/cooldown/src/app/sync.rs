@@ -301,6 +301,7 @@ impl Workspace {
             default_layers: &pctx.policy.layers,
             default_project: &pctx.rel_path,
             registry: writer.policy_registry(),
+            package_name_char: writer.package_name_char(),
             package_windows: writer.native_package_windows(),
             // The exemptions reach the writer below, which writes or reports each one.
             writer_exemptions: true,
@@ -416,6 +417,7 @@ impl Workspace {
             default_layers: self.repo_layers(tool),
             default_project: Utf8Path::new("."),
             registry: writer.policy_registry(),
+            package_name_char: writer.package_name_char(),
             package_windows: writer.native_package_windows(),
             // A repo-level file carries no package-wide exemption (see `ResolvedPolicy`).
             writer_exemptions: false,

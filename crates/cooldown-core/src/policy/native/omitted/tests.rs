@@ -41,6 +41,17 @@ fn registry_of(target: ToolId) -> Option<&'static str> {
     }
 }
 
+/// Whether a package name of each tool can hold a character, mirroring the Cargo and uv writers.
+fn name_char_of(target: ToolId) -> fn(char) -> bool {
+    match target.as_str() {
+        "uv" => |character| {
+            character.is_ascii_lowercase() || character.is_ascii_digit() || character == '-'
+        },
+        "cargo" => |character| character.is_ascii_alphanumeric() || matches!(character, '-' | '_'),
+        _ => |_| true,
+    }
+}
+
 /// The fields a project-scoped tool's native config leaves out for the project at `project`.
 fn project_scope(
     layers: &[PolicyLayer],
@@ -53,6 +64,7 @@ fn project_scope(
         default_layers: layers,
         default_project: project,
         registry: registry_of(target),
+        package_name_char: name_char_of(target),
         package_windows,
         writer_exemptions: true,
     };
@@ -78,6 +90,7 @@ fn repo_scope(repo: &[PolicyLayer], consumers: &[PolicyContext<'_>]) -> Vec<Omit
         default_layers: repo,
         default_project: Utf8Path::new("."),
         registry: registry_of(UV),
+        package_name_char: name_char_of(UV),
         package_windows: true,
         writer_exemptions: false,
     };
@@ -238,6 +251,40 @@ fn rules_that_cannot_gate_the_project_are_skipped() {
     );
 }
 
+/// A package pattern starting with a character no name of the tool holds, such as an npm scope,
+/// gates none of its packages, so only the tools whose names it can match report it.
+#[test]
+fn package_rules_no_name_of_the_tool_can_match_are_skipped() {
+    let layers = repo_layers(indoc! {r#"
+        [package."@scope/*"]
+        min-age = "2d"
+
+        [package."@scope/{core,cli}"]
+        min-age = "2d"
+
+        [package."serde*"]
+        min-age = "2d"
+    "#});
+    let root = [consumer(".", &layers)];
+
+    assert_eq!(
+        keys(&cargo_repo_scope(&layers, &root)),
+        ["repo:cooldown.toml:package=serde* default"]
+    );
+    assert_eq!(
+        keys(&repo_scope(&layers, &root)),
+        ["repo:cooldown.toml:package=serde* default"]
+    );
+    assert_eq!(
+        keys(&project_scope(&layers, ".", PNPM, false)),
+        [
+            "repo:cooldown.toml:package=@scope/* default",
+            "repo:cooldown.toml:package=@scope/{core,cli} default",
+            "repo:cooldown.toml:package=serde* default",
+        ]
+    );
+}
+
 /// A repo-level file is written from the root's default, so a project rule that matches a
 /// consumer but not `.` is reported, while one matching `.` is encoded.
 #[test]
@@ -378,6 +425,21 @@ fn a_package_window_freeze_under_a_binding_floor_is_reported() {
     );
 }
 
+/// A literal package no name of the tool can be gets no package window, so its freeze cannot drift.
+#[test]
+fn a_package_window_the_tool_cannot_name_never_drifts() {
+    let layers = repo_layers(indoc! {r#"
+        [package."@scope/pkg"]
+        freeze = "2026-01-10T00:00:00Z"
+        floor = "30d"
+    "#});
+
+    assert_eq!(
+        keys(&project_scope(&layers, ".", UV, true)),
+        Vec::<String>::new()
+    );
+}
+
 /// A freeze already reported for its selector keeps one entry, which gains the floor's end.
 #[test]
 fn a_freeze_reason_joins_an_existing_entry() {
@@ -441,6 +503,7 @@ fn cargo_repo_scope_in(
         default_layers: repo,
         default_project: Utf8Path::new("."),
         registry,
+        package_name_char: name_char_of(CARGO),
         package_windows: false,
         writer_exemptions: false,
     };

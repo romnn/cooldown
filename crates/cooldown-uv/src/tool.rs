@@ -1176,6 +1176,11 @@ impl ToolWrite for UvTool {
         Some(PYPI)
     }
 
+    /// `uv.lock` names a package in PEP 503 normal form: lowercase ASCII letters, digits and `-`.
+    fn package_name_char(&self) -> fn(char) -> bool {
+        |character| character.is_ascii_lowercase() || character.is_ascii_digit() || character == '-'
+    }
+
     async fn write_repo_native(
         &self,
         repo_root: &Utf8Path,

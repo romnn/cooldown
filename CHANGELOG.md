@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- **`sync` no longer warns that a package rule is missing from a tool's native config when the
+  rule's pattern cannot name a package of that tool,** such as `[package."@scope/*"]` for Cargo
+  and uv.
+
 ## v0.1.6
 
 - **Cargo upgrades no longer hold a dependency upgrade that moves a transitive crate the same run
