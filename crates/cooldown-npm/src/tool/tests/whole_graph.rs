@@ -5605,7 +5605,7 @@ async fn a_transitive_second_copy_the_resolve_adds_is_reported() -> eyre::Result
     assert!(
         warning
             .message
-            .ends_with("a copy no importer declares, required at 1.8.0 by bar@1.1.0"),
+            .ends_with("1.8.0 required by bar@1.1.0; 1.9.14 in app"),
         "{}",
         warning.message
     );
@@ -5689,7 +5689,7 @@ async fn a_gated_name_gaining_a_second_copy_is_refused() -> eyre::Result<()> {
             "{detail}"
         );
         assert!(
-            detail.ends_with("required at 1.8.0 by bar@1.1.0"),
+            detail.ends_with("1.8.0 required by bar@1.1.0; 1.9.14 in app"),
             "the requirer is named on the refusal too: {detail}"
         );
     }
@@ -5784,7 +5784,7 @@ async fn a_name_absent_before_the_run_and_at_two_copies_after_is_a_duplicate() -
             "gated={gated}: {described}"
         );
         assert!(
-            described.ends_with("required at 1.8.0 by bar@1.1.0; required at 2.0.0 by qux@1.0.0"),
+            described.ends_with("1.8.0 required by bar@1.1.0; 2.0.0 required by qux@1.0.0"),
             "every copy is attributed: {described}"
         );
     }
@@ -5944,7 +5944,7 @@ async fn a_name_arriving_at_two_importer_held_copies_is_a_duplicate() -> eyre::R
         // The copies are named with their holders rather than a requirer no edge binds.
         assert!(
             described.ends_with(
-                "stateful was absent from the graph before the run and is at several versions after it (1.0.0, 2.0.0): held by an importer: 1.0.0 in app, 2.0.0 in lib"
+                "stateful was absent from the graph before the run and is at several versions after it (1.0.0, 2.0.0): 1.0.0 in app; 2.0.0 in lib"
             ),
             "gated={gated}: {described}"
         );
@@ -5954,7 +5954,8 @@ async fn a_name_arriving_at_two_importer_held_copies_is_a_duplicate() -> eyre::R
 
 /// A name already at several copies before the run gets its standing split reported, not
 /// refused; a copy the run adds beside that split is its doing all the same, so it is refused
-/// under either gate and reported with its requirer without one.
+/// under either gate and reported without one, with the complete version sets and the requirer
+/// of every copy, the retained ones included.
 #[tokio::test]
 async fn a_copy_added_beside_a_standing_split_is_a_duplicate() -> eyre::Result<()> {
     for gate in [
@@ -5983,6 +5984,8 @@ async fn a_copy_added_beside_a_standing_split_is_a_duplicate() -> eyre::Result<(
             ("^1.0.0", "1.1.0"),
         );
         settled.push_str(&package_entry("stateful", "3.0.0"));
+        settled.push_str(&package_entry("legacy", "1.0.0"));
+        // `legacy@1.0.0` keeps the transitive 1.0.0, which the report names beside the new copy.
         settled.push_str(indoc! {"
 
             snapshots:
@@ -5990,6 +5993,10 @@ async fn a_copy_added_beside_a_standing_split_is_a_duplicate() -> eyre::Result<(
               bar@1.1.0:
                 dependencies:
                   stateful: 3.0.0
+
+              legacy@1.0.0:
+                dependencies:
+                  stateful: 1.0.0
         "});
         std::fs::write(root.join("settled.yaml"), settled)?;
         let script = fake_pnpm(
@@ -6039,7 +6046,7 @@ async fn a_copy_added_beside_a_standing_split_is_a_duplicate() -> eyre::Result<(
         };
         assert!(
             described.ends_with(
-                "stateful was already at several versions before the run (1.0.0, 2.0.0) and gained another after it (3.0.0): a copy no importer declares, required at 3.0.0 by bar@1.1.0"
+                "stateful was already at several versions before the run (1.0.0, 2.0.0) and at more after it (1.0.0, 2.0.0, 3.0.0): 1.0.0 required by legacy@1.0.0; 2.0.0 in app; 3.0.0 required by bar@1.1.0"
             ),
             "gate={gate:?}: {described}"
         );
@@ -6117,9 +6124,9 @@ async fn an_importer_moving_onto_a_third_copy_beside_a_standing_split_is_a_dupli
             warning.message.clone()
         };
         assert!(
-            described.ends_with(
-                "stateful was already at several versions before the run (1.0.0, 2.0.0) and gained another after it (2.5.0): held by an importer: 2.5.0 in app"
-            ),
+            described.contains(
+                "stateful was already at several versions before the run (1.0.0, 2.0.0) and at more after it (1.0.0, 2.0.0, 2.5.0): "
+            ) && described.ends_with("; 2.5.0 in app"),
             "gated={gated}: {described}"
         );
     }
@@ -6320,9 +6327,9 @@ async fn a_third_copy_beside_a_deliberate_excluded_split_is_still_reported() -> 
     );
     assert_eq!(third.kind, DiagnosticKind::DuplicateCopy);
     assert!(
-        third
-            .message
-            .ends_with("a copy no importer declares, required at 9.7.0 by legacy-tool@1.0.0"),
+        third.message.ends_with(
+            "9.7.0 required by legacy-tool@1.0.0; 9.8.0 in legacy (excluded); 9.9.3 in app"
+        ),
         "the third copy is attributed, not hidden behind the split: {}",
         third.message
     );
@@ -6437,7 +6444,7 @@ impl Case {
             ),
             Case::ListedButRequired => (
                 "the resolve added a second copy of mongoose, which `[tool.pnpm] single-copy` keeps single-copy: ",
-                "; 9.8.0 in legacy is also required by legacy-tool@1.0.0",
+                "9.8.0 in legacy (excluded), required by legacy-tool@1.0.0; 9.9.3 in app",
             ),
         }
     }
@@ -6525,7 +6532,7 @@ async fn a_left_behind_copy_beside_a_standing_split_promises_nothing() -> eyre::
         // The required copy and the left-behind one are both named; nothing is promised.
         assert!(
             detail.ends_with(
-                "; 2.0.0 in legacy-b is also required by bar@1.0.0; 1.0.0 in legacy-a left behind by its exclusion"
+                "1.0.0 in legacy-a (excluded); 2.0.0 in legacy-b (excluded), required by bar@1.0.0; 2.5.0 in app"
             ) && !detail.contains("lift its exclusion"),
             "{detail}"
         );
@@ -6606,9 +6613,8 @@ async fn two_included_importers_on_different_new_copies_promise_nothing() -> eyr
         "{detail}"
     );
     assert!(
-        detail.ends_with(
-            "held by an importer: 2.5.0 in app, 2.7.0 in web; 1.0.0 in legacy left behind by its exclusion"
-        ) && !detail.contains("lift its exclusion"),
+        detail.ends_with("1.0.0 in legacy (excluded); 2.5.0 in app; 2.7.0 in web")
+            && !detail.contains("lift its exclusion"),
         "{detail}"
     );
     Ok(())
@@ -6693,9 +6699,8 @@ async fn an_excluded_importer_on_the_new_copy_is_not_left_behind() -> eyre::Resu
             "{detail}"
         );
         assert!(
-            detail.ends_with(
-                "held by an importer: 1.1.0 in legacy; a copy no importer declares, required at 1.0.0 by bar@1.1.0"
-            ) && !detail.contains("left behind"),
+            detail.ends_with("1.0.0 required by bar@1.1.0; 1.1.0 in legacy (excluded)")
+                && !detail.contains("lift its exclusion"),
             "{detail}"
         );
     }

@@ -1899,9 +1899,10 @@ fn report_importer_splits(
 /// graph than it had before — counted as distinct versions, whoever holds them, since a runtime
 /// with instance-level state breaks on the second copy whether an importer declares it or a
 /// dependent's requirement pulls it in.
-/// The new copies are attributed ([`NewCopies`]): an importer's own by the importers holding it,
-/// one no importer declares by the packages whose own requirement binds it, named from the settled
-/// lock's edges so the reader need not grep the `snapshots:` section for the culprit.
+/// Every copy after the run is attributed ([`NewCopies`]): an importer's own by the importers
+/// holding it, one no importer declares by the packages whose own requirement binds it, named
+/// from the settled lock's edges so the reader need not grep the `snapshots:` section for the
+/// culprit.
 /// Such a copy is the resolver's legitimate answer to a range, so it is committed, but a lock that
 /// gained a copy must never pass silently — the run's own report names the versions, whatever the
 /// newest-copy diff shows; a deliberate excluded-importer split the importer-level guard already
@@ -1960,7 +1961,7 @@ fn report_graph_duplicates<L: NodeLock>(
                 &described,
             )));
         }
-        if copies.undeclared.is_empty() && split_reported.contains(name) {
+        if !copies.adds_unheld() && split_reported.contains(name) {
             continue;
         }
         report.warnings.push(
@@ -1970,32 +1971,60 @@ fn report_graph_duplicates<L: NodeLock>(
     Ok(())
 }
 
-/// The copies a settled resolve gave a name beyond what the graph had, attributed for the report
-/// (see [`report_graph_duplicates`]).
+/// The copies of a name a settled resolve left at more versions than the graph had, attributed
+/// for the report (see [`report_graph_duplicates`]).
 struct NewCopies<'a> {
     /// The distinct versions before the run, sorted.
     was: Vec<&'a str>,
     /// The distinct versions after the run, sorted.
     now: Vec<&'a str>,
-    /// The versions new to the graph that an importer holds, with the importers holding each.
-    held: Vec<(&'a str, Vec<String>)>,
-    /// The versions no importer declares that the report explains — the new ones, and where the
-    /// graph had at most one version before, the one the importers left behind — with the
-    /// packages whose own requirement binds each.
-    undeclared: Vec<(&'a str, Vec<String>)>,
-    /// The versions held only by importers the run excludes and required by no other package,
-    /// with those importers: an exclusion asked for them to stay, so a refusal names the way out.
-    left_behind: Vec<(&'a str, Vec<String>)>,
-    /// The versions held only by excluded importers that a package's own requirement also binds,
-    /// with the importers and the requirers: lifting the exclusion alone would not converge them,
-    /// so the refusal names the requirer instead of promising that it would.
-    also_required: Vec<(&'a str, Vec<String>, Vec<String>)>,
-    /// Whether lifting the exclusion on `left_behind`'s importers would leave the name at one
-    /// copy: every other version after the run is the one new version the included importers
-    /// moved onto. A stray a dependent retains, a version an excluded importer re-resolved onto,
-    /// a standing split's other copies, or two included importers on two new versions would all
-    /// survive, so the refusal must not promise it.
+    /// Every version after the run with what binds it, so the report names what keeps an old copy
+    /// as well as what took a new one.
+    copies: Vec<Copy<'a>>,
+    /// The importers the run excludes that hold a version no included importer or package binds:
+    /// an exclusion asked for that copy to stay, so a refusal names the way out.
+    left_behind: BTreeSet<String>,
+    /// Whether lifting the exclusion on `left_behind` would leave the name at one copy: every
+    /// other version after the run is the one new version the included importers moved onto.
+    /// A stray a dependent retains, a version an excluded importer re-resolved onto, a standing
+    /// split's other copies, or two included importers on two new versions would all survive, so
+    /// the refusal must not promise it.
     converges_by_inclusion: bool,
+}
+
+/// One resolved version of a name after the run, with everything in the settled lock that binds it.
+struct Copy<'a> {
+    version: &'a str,
+    /// Whether the graph lacked this version before the run.
+    new: bool,
+    /// The importers holding it, each marked when the run excludes it.
+    holders: Vec<String>,
+    /// The packages whose own requirement binds it.
+    requirers: Vec<String>,
+}
+
+impl Copy<'_> {
+    /// `1.0.0 in app, required by bar@1.1.0`, naming every binding of the copy.
+    fn describe(&self) -> String {
+        match (self.holders.is_empty(), self.requirers.is_empty()) {
+            (true, true) => format!(
+                "{} pulled in by another package's requirement",
+                self.version
+            ),
+            (false, true) => format!("{} in {}", self.version, list_members(&self.holders)),
+            (true, false) => format!(
+                "{} required by {}",
+                self.version,
+                list_members(&self.requirers)
+            ),
+            (false, false) => format!(
+                "{} in {}, required by {}",
+                self.version,
+                list_members(&self.holders),
+                list_members(&self.requirers)
+            ),
+        }
+    }
 }
 
 impl<'a> NewCopies<'a> {
@@ -2007,17 +2036,14 @@ impl<'a> NewCopies<'a> {
         excluded: &HashSet<String>,
         dependents: &HashMap<(String, String), Vec<String>>,
     ) -> Self {
-        let was_count = was.map_or(0, BTreeSet::len);
         let importer_held = after_members.resolved_versions_of(name);
         let mut copies = NewCopies {
             was: was
                 .map(|was| was.iter().map(String::as_str).collect())
                 .unwrap_or_default(),
             now: now.iter().map(String::as_str).collect(),
-            held: Vec::new(),
-            undeclared: Vec::new(),
-            left_behind: Vec::new(),
-            also_required: Vec::new(),
+            copies: Vec::new(),
+            left_behind: BTreeSet::new(),
             converges_by_inclusion: true,
         };
         let mut included_new = 0;
@@ -2027,34 +2053,48 @@ impl<'a> NewCopies<'a> {
                 .get(&(name.to_string(), version.clone()))
                 .cloned()
                 .unwrap_or_default();
-            if importer_held.contains(&version.as_str()) {
-                let holders = after_members.members_for(name, version);
-                let only_excluded =
-                    !holders.is_empty() && holders.iter().all(|member| excluded.contains(member));
-                let left_behind = only_excluded && !new && requirers.is_empty();
-                // The copy the included importers moved onto is the one everything would
-                // converge on; any other version would survive lifting the exclusion.
-                copies.converges_by_inclusion &= left_behind || (new && !only_excluded);
-                included_new += usize::from(new && !only_excluded);
-                if left_behind {
-                    copies.left_behind.push((version.as_str(), holders.clone()));
-                } else if only_excluded && !requirers.is_empty() {
-                    copies
-                        .also_required
-                        .push((version.as_str(), holders.clone(), requirers));
-                }
-                if new {
-                    copies.held.push((version.as_str(), holders));
-                }
+            let holders = if importer_held.contains(&version.as_str()) {
+                after_members.members_for(name, version)
             } else {
-                copies.converges_by_inclusion = false;
-                if new || was_count <= 1 {
-                    copies.undeclared.push((version.as_str(), requirers));
-                }
+                Vec::new()
+            };
+            let only_excluded =
+                !holders.is_empty() && holders.iter().all(|member| excluded.contains(member));
+            let left_behind = only_excluded && !new && requirers.is_empty();
+            // The copy the included importers moved onto is the one everything would converge
+            // on; any other version would survive lifting the exclusion.
+            copies.converges_by_inclusion &=
+                !holders.is_empty() && (left_behind || (new && !only_excluded));
+            included_new += usize::from(new && !holders.is_empty() && !only_excluded);
+            if left_behind {
+                copies.left_behind.extend(holders.iter().cloned());
             }
+            copies.copies.push(Copy {
+                version: version.as_str(),
+                new,
+                holders: holders
+                    .into_iter()
+                    .map(|member| {
+                        if excluded.contains(&member) {
+                            format!("{member} (excluded)")
+                        } else {
+                            member
+                        }
+                    })
+                    .collect(),
+                requirers,
+            });
         }
         copies.converges_by_inclusion &= included_new == 1;
         copies
+    }
+
+    /// Whether the run added a version no importer holds, which no importer-level split report
+    /// describes.
+    fn adds_unheld(&self) -> bool {
+        self.copies
+            .iter()
+            .any(|copy| copy.new && copy.holders.is_empty())
     }
 
     /// How the name's versions changed across the run, the way the report tells it.
@@ -2068,65 +2108,21 @@ impl<'a> NewCopies<'a> {
                 "resolved at one version ({single}) across the graph before the run and at several after it ({})",
                 self.now.join(", ")
             ),
-            was => {
-                let added: Vec<&str> = self
-                    .now
-                    .iter()
-                    .copied()
-                    .filter(|version| !was.contains(version))
-                    .collect();
-                format!(
-                    "was already at several versions before the run ({}) and gained another after it ({})",
-                    was.join(", "),
-                    added.join(", ")
-                )
-            }
+            was => format!(
+                "was already at several versions before the run ({}) and at more after it ({})",
+                was.join(", "),
+                self.now.join(", ")
+            ),
         }
     }
 
-    /// Who holds or requires each copy the report explains.
+    /// Who holds or requires each copy after the run.
     fn attribution(&self) -> String {
-        let held = self
-            .held
+        self.copies
             .iter()
-            .map(|(version, members)| format!("{version} in {}", list_members(members)))
+            .map(Copy::describe)
             .collect::<Vec<_>>()
-            .join(", ");
-        let undeclared = self
-            .undeclared
-            .iter()
-            .map(|(version, requirers)| {
-                if requirers.is_empty() {
-                    format!("{version} pulled in by another package's requirement")
-                } else {
-                    format!("required at {version} by {}", list_members(requirers))
-                }
-            })
-            .collect::<Vec<_>>()
-            .join("; ");
-        let copies = match (held.is_empty(), undeclared.is_empty()) {
-            (false, true) => format!("held by an importer: {held}"),
-            (true, _) => format!("a copy no importer declares, {undeclared}"),
-            (false, false) => {
-                format!("held by an importer: {held}; a copy no importer declares, {undeclared}")
-            }
-        };
-        let also_required = self
-            .also_required
-            .iter()
-            .map(|(version, holders, requirers)| {
-                format!(
-                    "{version} in {} is also required by {}",
-                    list_members(holders),
-                    list_members(requirers)
-                )
-            })
-            .collect::<Vec<_>>();
-        if also_required.is_empty() {
-            copies
-        } else {
-            format!("{copies}; {}", also_required.join("; "))
-        }
+            .join("; ")
     }
 
     /// The refusal a gated name gets: a copy left only in an excluded importer, where lifting the
@@ -2141,19 +2137,7 @@ impl<'a> NewCopies<'a> {
         described: &str,
     ) -> String {
         if !self.left_behind.is_empty() && self.converges_by_inclusion {
-            let left = self
-                .left_behind
-                .iter()
-                .map(|(version, members)| format!("{version} in {}", list_members(members)))
-                .collect::<Vec<_>>()
-                .join(", ");
-            let importers: Vec<String> = self
-                .left_behind
-                .iter()
-                .flat_map(|(_, members)| members.iter().cloned())
-                .collect::<BTreeSet<_>>()
-                .into_iter()
-                .collect();
+            let importers: Vec<String> = self.left_behind.iter().cloned().collect();
             let drop_gate = match (single_copy.names.contains(name), single_copy.every_name) {
                 (true, true) => {
                     format!(
@@ -2164,7 +2148,7 @@ impl<'a> NewCopies<'a> {
                 (false, _) => "run without `--fail-on-new-duplicate`".to_string(),
             };
             return format!(
-                "the resolve left an excluded importer on a second copy of {name}, which {gate} keeps single-copy: {described}, with {left} left behind; {drop_gate}, or bring {} into the run (lift its exclusion) so the copies converge",
+                "the resolve left an excluded importer on a second copy of {name}, which {gate} keeps single-copy: {described}; {drop_gate}, or bring {} into the run (lift its exclusion) so the copies converge",
                 list_members(&importers)
             );
         }
@@ -2173,21 +2157,8 @@ impl<'a> NewCopies<'a> {
         } else {
             "a second"
         };
-        // Without the promise, the copy an exclusion left in place is still named: the importer
-        // guard's warning that would have named it is discarded with the refused settlement.
-        let left = self
-            .left_behind
-            .iter()
-            .map(|(version, members)| {
-                format!(
-                    "; {version} in {} left behind by its exclusion",
-                    list_members(members)
-                )
-            })
-            .collect::<Vec<_>>()
-            .concat();
         format!(
-            "the resolve added {which} copy of {name}, which {gate} keeps single-copy: {described}{left}"
+            "the resolve added {which} copy of {name}, which {gate} keeps single-copy: {described}"
         )
     }
 }
