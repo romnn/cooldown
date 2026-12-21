@@ -1808,35 +1808,94 @@ fn reported_rejection(rejection: &RejectionDetail, graph: Option<&ResolvedGraph>
     }
 }
 
-/// Compresses a rejected `cargo update --precise` stderr into one report-friendly line: cargo's
-/// `error:` sentence plus the first `required by package` attribution — the two facts that say
-/// which requirement blocked the pin and whose manifest declares it. `None` when the error carries
-/// no stderr (nothing better than the generic reason exists). The summary reaches the TTY and
-/// JSON reports verbatim, so embedded URLs are stripped of credentials here, at construction.
+/// Compresses a rejected `cargo update --precise` stderr into one report-friendly line, read from
+/// its first error alone: the explanation Cargo gives for a refusal no version choice resolves, or
+/// else cargo's `error:` sentence and the first `required by package` attribution — the facts
+/// that say what blocked the pin and where to change it. `None` when the error carries no stderr
+/// (nothing better than the generic reason exists). The summary reaches the TTY and JSON reports
+/// verbatim, so embedded URLs are stripped of credentials here, at construction.
 fn summarize_pin_rejection(error: &CoreError) -> Option<String> {
     use std::fmt::Write as _;
     let CoreError::Tool { stderr, .. } = error else {
         return None;
     };
-    let sentence = stderr.lines().map(str::trim).find_map(|line| {
+    let mut lines = stderr
+        .lines()
+        .map(str::trim)
+        .skip_while(|line| !line.starts_with("error: ") && !line.starts_with("error["));
+    let sentence = lines.next().map(|line| {
         line.strip_prefix("error: ")
             .or_else(|| line.strip_prefix("error["))
-            .map(|rest| rest.trim_end_matches('.'))
+            .unwrap_or(line)
+            .trim_end_matches('.')
     })?;
+    let lines: Vec<&str> = lines
+        .take_while(|line| !line.starts_with("error: "))
+        .collect();
+    // Cargo's explanation names the package it could not select, so it stands alone, leaving the
+    // row's room to the feature or library it names.
+    if let Some(explanation) = refusal_explanation(&lines) {
+        return Some(report_line(&explanation));
+    }
     let mut summary = sentence.to_string();
-    // Cargo prints the first attribution either bare (`required by package …`) or as a chain
-    // continuation (`... required by package …`); accept both.
-    if let Some(requirer) = stderr.lines().map(str::trim).find_map(|line| {
+    if let Some(requirer) = lines.iter().find_map(|line| {
+        // Cargo prints the first attribution either bare (`required by package …`) or as a chain
+        // continuation (`... required by package …`); accept both.
         line.trim_start_matches('.')
             .trim_start()
             .strip_prefix("required by package `")
             .and_then(|rest| rest.split('`').next())
     }) {
-        // The path/hash suffix cargo prints for workspace members is noise at report width.
-        let requirer = requirer.split(" (").next().unwrap_or(requirer);
-        let _ = write!(summary, " (required by {requirer})");
+        let _ = write!(summary, " (required by {})", workspace_free(requirer));
     }
     Some(report_line(&summary))
+}
+
+/// Cargo's explanation of a refusal no version choice resolves, from the `lines` of one error: a
+/// feature the selected package lacks, or a second package linking the same native library.
+fn refusal_explanation(lines: &[&str]) -> Option<String> {
+    lines.iter().enumerate().find_map(|(index, line)| {
+        // `package `app` depends on `c` with feature `x` but `c` does not have that feature.`,
+        // or the plural form older Cargo prints.
+        if line.contains("` does not have that feature")
+            || line.contains("` does not have these features")
+        {
+            return Some(line.trim_end_matches('.').to_string());
+        }
+        // `package `b-sys` links to the native library `native`, but it conflicts with a previous
+        // package which links to `native` as well:`, followed by that previous package.
+        let rest = line
+            .strip_prefix("package `")
+            .or_else(|| line.strip_prefix("the package `"))?;
+        let (linker, rest) = rest.split_once("` links to the native library `")?;
+        let (library, _) = rest.split_once('`')?;
+        // Cargo lists the candidate versions it tried; a single one is the linker's version.
+        let tried = lines.iter().find_map(|line| {
+            // Cargo can put `(locked to …)` between the requirement and its versions.
+            line.strip_prefix("versions that meet the requirements `")?
+                .split_once(" are: ")
+                .map(|(_, versions)| versions)
+        });
+        let linker = match tried {
+            Some(version) if !version.contains(',') => format!("{linker} v{version}"),
+            _ => linker.to_string(),
+        };
+        let previous = lines
+            .get(index + 1)?
+            .strip_prefix("package `")?
+            .split('`')
+            .next()?;
+        Some(format!(
+            "{linker} and {} both link the native library `{library}`, which only one package may",
+            workspace_free(previous)
+        ))
+    })
+}
+
+/// A package as Cargo spells it, without the path or source suffix it prints for a workspace
+/// member, which is noise at report width.
+fn workspace_free(package: &str) -> &str {
+    package.split(" (").next().unwrap_or(package)
 }
 
 /// `text` made fit for a held row, which the TTY and JSON reports show verbatim.
@@ -7689,6 +7748,83 @@ mod tests {
         assert_eq!(
             summarize_pin_rejection(&error).as_deref(),
             Some("failed to select a version for `bincode` (required by y-airtype-core v0.0.20)"),
+        );
+    }
+
+    /// A target that lacks a feature the workspace enables is summarized with Cargo's own sentence
+    /// naming the feature and who enables it, in either form Cargo prints.
+    #[test]
+    fn summarize_pin_rejection_names_a_missing_feature() {
+        let stderr = indoc! {"
+            error: failed to select a version for `async-openai`.
+                ... required by package `member-a v0.1.0 (/repo/member-a)`
+            versions that meet the requirements `^0.43.0` are: 0.43.0
+
+            package `member-a` depends on `async-openai` with feature `assistant` but `async-openai` does not have that feature.
+            help: available features: _api, administration
+
+
+            failed to select a version for `async-openai` which could resolve this conflict
+        "};
+        assert_eq!(
+            summarize_pin_rejection(&tool_error(stderr.to_string())).as_deref(),
+            Some(
+                "package `member-a` depends on `async-openai` with feature `assistant` but \
+                 `async-openai` does not have that feature"
+            )
+        );
+        let plural = stderr.replace(
+            "package `member-a` depends on `async-openai` with feature `assistant` but `async-openai` does not have that feature.",
+            "the package `member-a` depends on `async-openai`, with features: `assistant` but `async-openai` does not have these features.",
+        );
+        assert!(
+            summarize_pin_rejection(&tool_error(plural))
+                .is_some_and(|summary| summary.ends_with("does not have these features")),
+        );
+    }
+
+    /// A target that brings a second package linking a native library is summarized with both
+    /// packages and the library, without the workspace path noise.
+    #[test]
+    fn summarize_pin_rejection_names_two_native_library_providers() {
+        let stderr = indoc! {r#"
+            error: failed to select a version for `gtk-sys`.
+                ... required by package `gtk v0.19.0`
+            versions that meet the requirements `^0.19` (locked to 0.19.0) are: 0.19.0
+
+            package `gtk-sys` links to the native library `gtk-3`, but it conflicts with a previous package which links to `gtk-3` as well:
+            package `gtk-sys v0.18.2`
+                ... which satisfies dependency `gtk-sys = "^0.18"` of package `gtk v0.18.2`
+            note: only one package in the dependency graph may specify the same links value to ensure that only one copy of a native library is linked in the final binary
+            help: try to adjust your dependencies so that only one package uses the `links = "gtk-3"` value
+
+            failed to select a version for `gtk-sys` which could resolve this conflict
+        "#};
+        assert_eq!(
+            summarize_pin_rejection(&tool_error(stderr.to_string())).as_deref(),
+            Some(
+                "gtk-sys v0.19.0 and gtk-sys v0.18.2 both link the native library `gtk-3`, which \
+                 only one package may"
+            )
+        );
+    }
+
+    /// Only the first error is summarized: an explanation belonging to a later error is not
+    /// attributed to the first one.
+    #[test]
+    fn summarize_pin_rejection_reads_only_the_first_error() {
+        let stderr = indoc! {r#"
+            error: failed to select a version for the requirement `serde = "^9"`
+            candidate versions found which didn't match: 1.0.0
+            required by package `app v0.1.0 (/repo/app)`
+            error: failed to select a version for `c`.
+            package `app` depends on `c` with feature `x` but `c` does not have that feature.
+        "#};
+        assert_eq!(
+            summarize_pin_rejection(&tool_error(stderr.to_string())).as_deref(),
+            Some(
+                r#"failed to select a version for the requirement `serde = "^9"` (required by app v0.1.0)"#
+            )
         );
     }
 
