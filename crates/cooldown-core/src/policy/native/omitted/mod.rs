@@ -7,7 +7,8 @@
 //! is looser than the written default.
 
 use super::super::model::{
-    Origin, PolicyLayer, ResolveKind, ResolveQuery, ResolvedWindow, Rule, Selector, WindowSpec,
+    Origin, PatternGlob, PolicyLayer, ResolveKind, ResolveQuery, ResolvedWindow, Rule, Selector,
+    WindowSpec,
 };
 use super::super::resolve::resolve;
 use super::{PolicyContext, native_default_resolution};
@@ -33,6 +34,12 @@ pub struct NativeEncoding<'a> {
     /// registry gates none.
     /// `None` declares no single registry, so a registry rule may gate any of them.
     pub registry: Option<&'a str>,
+    /// Whether a package name of [`NativeEncoding::registry`] can hold a character
+    /// ([`ToolWrite::package_name_char`](crate::ToolWrite::package_name_char)).
+    ///
+    /// A package rule whose pattern's literal prefix holds any other character gates none of the
+    /// tool's packages.
+    pub package_name_char: fn(char) -> bool,
     /// Whether the native config carries the window of each package a literal package selector
     /// names, as uv's `exclude-newer-package` does.
     pub package_windows: bool,
@@ -210,7 +217,8 @@ impl OmittedField {
 /// (even one matching the empty name), and every field of a layer only a consumer has, such as a
 /// nested `cooldown.toml`.
 /// A rule that cannot apply in a context, qualified for another tool or for another project, is
-/// skipped there.
+/// skipped there, and so is a package rule whose pattern starts with a character no package name of
+/// the tool holds ([`NativeEncoding::package_name_char`]), such as `@scope/*` for Cargo.
 /// So is a registry rule for a registry other than [`NativeEncoding::registry`], which gates none
 /// of the tool's packages; without a declared registry, every registry rule is reported.
 /// Nor is a [`Origin::Native`] layer, the tool's own config read back: the tool applies it by
@@ -243,6 +251,7 @@ impl OmittedField {
 ///     default_layers: &layers,
 ///     default_project: project,
 ///     registry: Some("npm"),
+///     package_name_char: |_| true,
 ///     package_windows: false,
 ///     writer_exemptions: true,
 /// };
@@ -284,7 +293,7 @@ pub fn omitted_native_fields(
                 .iter()
                 .any(|default| default.origin == layer.origin);
             for rule in &layer.rules {
-                if !applies(&rule.selector, target, encoding.registry, context.project) {
+                if !applies(&rule.selector, target, encoding, context.project) {
                     continue;
                 }
                 for field in gating_fields(rule, encoding) {
@@ -328,23 +337,31 @@ pub fn omitted_native_fields(
     omitted
 }
 
-/// Whether a rule with `selector` can gate a package of `target` in the project at `project`,
-/// when every such package carries `registry`, or may carry any registry for `None`.
+/// Whether a rule with `selector` can gate a package of `target`, as `encoding` names its packages,
+/// in the project at `project`.
 fn applies(
     selector: &Selector,
     target: ToolId,
-    registry: Option<&str>,
+    encoding: &NativeEncoding<'_>,
     project: &Utf8Path,
 ) -> bool {
     match selector {
         Selector::Default => true,
         Selector::Tool(tool) => *tool == target,
-        Selector::Registry(rule_registry) => {
-            registry.is_none_or(|registry| registry == rule_registry)
-        }
+        Selector::Registry(rule_registry) => encoding
+            .registry
+            .is_none_or(|registry| registry == rule_registry),
         Selector::Project(glob) => glob.is_match(project.as_str()),
-        Selector::Package { tool, .. } => tool.is_none_or(|tool| tool == target),
+        Selector::Package { tool, glob } => {
+            tool.is_none_or(|tool| tool == target) && can_name(glob, encoding.package_name_char)
+        }
     }
+}
+
+/// Whether `glob` can match a name made of characters `name_char` admits: the pattern's literal
+/// prefix starts every string it matches.
+fn can_name(glob: &PatternGlob, name_char: fn(char) -> bool) -> bool {
+    glob.literal_prefix().chars().all(name_char)
 }
 
 /// Whether the written default, or the native package table, takes a `default` or `floor` of a
@@ -454,6 +471,7 @@ fn freeze_drifts(
             if let Selector::Package { glob, tool } = &rule.selector
                 && tool.is_none_or(|tool| tool == target)
                 && glob.is_literal()
+                && can_name(glob, encoding.package_name_char)
                 && !names.contains(&glob.raw())
             {
                 names.push(glob.raw());

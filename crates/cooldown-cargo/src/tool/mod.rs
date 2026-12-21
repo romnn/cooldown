@@ -5524,6 +5524,11 @@ impl ToolWrite for CargoTool {
         Some(CRATES_IO)
     }
 
+    /// A crate name holds ASCII letters, digits, `-` and `_`.
+    fn package_name_char(&self) -> fn(char) -> bool {
+        |character| character.is_ascii_alphanumeric() || matches!(character, '-' | '_')
+    }
+
     async fn write_repo_native(
         &self,
         repo_root: &Utf8Path,

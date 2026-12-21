@@ -164,7 +164,7 @@ For pnpm and Yarn, a package rule's `latest` and `allow`, and a `*` rule's `min-
 - **uv:** `pypi`
 - **pnpm and Yarn:** `npm`
 
-A `[registry."…"]` rule for that registry therefore gates every package the native config governs, so `sync` writes its window and `floor` like the bare ones: with `min-age = "14d"` and `[registry."crates.io"] floor = "30d"`, Cargo gets `min-publish-age = "30 days"`, and a `[registry.pypi]` floor reaches each of uv's package windows too. Its `major`, `minor` and `patch` windows and its exemption are reported like any other rule's. A rule for any other registry, such as an alternate Cargo registry whose crates `cooldown` never age-checks, gates none of the tool's packages and is not reported.
+A `[registry."…"]` rule for that registry therefore gates every package the native config governs, so `sync` writes its window and `floor` like the bare ones: with `min-age = "14d"` and `[registry."crates.io"] floor = "30d"`, Cargo gets `min-publish-age = "30 days"`, and a `[registry.pypi]` floor reaches each of uv's package windows too. Its `major`, `minor` and `patch` windows and its exemption are reported like any other rule's. A rule for any other registry, such as an alternate Cargo registry whose crates `cooldown` never age-checks, gates none of the tool's packages and is not reported. Nor is a package rule whose pattern starts with a character no package name of the tool holds: an npm scope such as `@scope/*` can never name a crate or a Python distribution, whose name uv records in its normalized lowercase form, so only pnpm and Yarn report it.
 
 Two boundaries stay outside the report:
 

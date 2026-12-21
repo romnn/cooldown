@@ -1614,6 +1614,15 @@ pub trait ToolWrite: Send + Sync {
         None
     }
 
+    /// Whether a package name of the adapter's registry can hold a character.
+    ///
+    /// A package rule whose pattern starts with any other character before its first glob syntax
+    /// names no package of the adapter, so `sync` does not report it (see [`omitted_native_fields`](crate::omitted_native_fields)).
+    /// The default admits every character.
+    fn package_name_char(&self) -> fn(char) -> bool {
+        |_| true
+    }
+
     /// Writes the resolved repo-wide policy into a single repo-level native config file (the `sync`
     /// operation for [`SyncScope::Repo`] adapters, e.g. uv's root `uv.toml`).
     ///

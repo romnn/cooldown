@@ -142,15 +142,16 @@ impl PatternGlob {
         &self.raw
     }
 
+    /// The text before the pattern's first glob syntax, which starts every string it matches.
+    pub(crate) fn literal_prefix(&self) -> &str {
+        self.raw.split(GLOB_SYNTAX).next().unwrap_or_default()
+    }
+
     /// The pattern's precedence over other patterns of an equally specific selector.
     pub(crate) fn rank(&self) -> PatternRank<'_> {
         PatternRank {
             literal: self.is_literal(),
-            literal_prefix: self
-                .raw
-                .chars()
-                .take_while(|character| !GLOB_SYNTAX.contains(character))
-                .count(),
+            literal_prefix: self.literal_prefix().chars().count(),
             raw: Reverse(&self.raw),
         }
     }
