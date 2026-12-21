@@ -2690,6 +2690,10 @@ impl<'a, 'b> ProjectUpgradeExecutor<'a, 'b> {
                 lock.break_off(TrailBreak::Unnamed);
             }
             ControlFlow::Break(MutationTerminated)
+        } else if cooldown_core::interrupt::requested() {
+            // A signal ends the run: nothing after this batch starts, and the project keeps only
+            // what it committed before.
+            ControlFlow::Break(MutationTerminated)
         } else {
             ControlFlow::Continue(())
         }
@@ -2850,7 +2854,8 @@ impl<'a, 'b> ProjectUpgradeExecutor<'a, 'b> {
     /// commits.
     /// A restore conflict, from the outer rollback or one the trial's own apply reported while
     /// that rollback still succeeded, leaves no known state to search or replay from, so its
-    /// outcome breaks the selection instead.
+    /// outcome breaks the selection instead, and so does an interruption, which ends the run once
+    /// the trial is restored.
     fn settle_failed_trial(
         &mut self,
         snapshot: &mut TrialRollback,
@@ -2859,7 +2864,7 @@ impl<'a, 'b> ProjectUpgradeExecutor<'a, 'b> {
         outcomes: Vec<BatchOutcome>,
     ) -> ControlFlow<BatchOutcome> {
         let outcome = self.settle_aborted_trial(snapshot, baseline, state, outcomes);
-        if outcome.has_restore_conflict() {
+        if outcome.has_restore_conflict() || cooldown_core::interrupt::requested() {
             return ControlFlow::Break(outcome);
         }
         let diagnostics: Vec<Diagnostic> = outcome
@@ -5554,6 +5559,11 @@ impl<'a, 'b> ProjectUpgradeExecutor<'a, 'b> {
         error: &cooldown_core::CoreError,
         changes: impl IntoIterator<Item = &'c Change>,
     ) {
+        // An interruption is the run's, not any change's, so it is reported once.
+        if matches!(error, cooldown_core::CoreError::Interrupted(_)) {
+            outcome.errors.push(self.project_diag(error, None));
+            return;
+        }
         for change in changes {
             let diag = self.project_diag(error, Some(&change.package.name));
             outcome.items.push(self.change_error_item(change, diag));

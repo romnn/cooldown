@@ -129,7 +129,8 @@ impl CargoMutationStage {
                 // filesystem is wrong, the resolve simply does not exist yet, and the remedy is
                 // the lock. Passing it through keeps the `stale_lock` kind (and its
                 // `--allow-stale-lock` contract) the same in `upgrade`/`fix` as in `check`.
-                error @ CoreError::StaleLock(_) => error,
+                // An interruption stays one, so the run reports it once.
+                error @ (CoreError::StaleLock(_) | CoreError::Interrupted(_)) => error,
                 error => isolation_error(format!(
                     "Cargo could not describe the locked source topology: {error}"
                 )),
@@ -213,10 +214,12 @@ impl CargoMutationStage {
             .cargo
             .staging_metadata(&self.source.root)
             .await
-            .map_err(|error| {
-                CoreError::LockConflict(format!(
+            .map_err(|error| match error {
+                // An interruption stays one, so the run reports it once.
+                error @ CoreError::Interrupted(_) => error,
+                error => CoreError::LockConflict(format!(
                     "could not revalidate Cargo's workspace topology: {error}; left source project files untouched"
-                ))
+                )),
             })?;
         if current != self.source_topology {
             return Err(CoreError::LockConflict(

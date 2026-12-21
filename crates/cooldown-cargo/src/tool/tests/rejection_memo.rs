@@ -608,7 +608,7 @@ async fn interruption_child() -> eyre::Result<()> {
         .await
         .err()
         .ok_or_else(|| eyre::eyre!("interruption must precede a cache hit"))?;
-    assert!(matches!(err, CoreError::System(_)));
+    assert!(matches!(err, CoreError::Interrupted(_)));
     assert_eq!(fixture.calls()?, 1);
     assert_eq!(std::fs::read(&fixture.project.manifest)?, original);
     Ok(())

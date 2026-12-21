@@ -10,7 +10,7 @@
 //! The resulting [`interrupted`] error then travels through the same rollback paths as any other
 //! local fault.
 
-use crate::CoreError;
+use crate::{CoreError, Diagnostic, DiagnosticKind};
 use parking_lot::Mutex;
 use std::collections::BTreeSet;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -47,11 +47,33 @@ pub fn requested() -> bool {
 /// The error reported for `activity` (such as "accepting the batch") once the run has been
 /// interrupted.
 ///
-/// It is a [`CoreError::System`], a local-environment failure, so resilient apply propagates it
-/// instead of isolating a candidate, and the run restores its baseline.
+/// It is a local-environment failure, so resilient apply propagates it instead of isolating a
+/// candidate, and the run restores its baseline and stops.
 #[must_use]
 pub fn interrupted(activity: &str) -> CoreError {
-    CoreError::System(format!("interrupted by a signal while {activity}"))
+    CoreError::Interrupted(activity.to_string())
+}
+
+/// Replaces every diagnostic an [`interrupted`] error became in `errors` with one report of the
+/// interruption, once one has been requested.
+///
+/// A signal stops every active step at once, each with its own [`interrupted`] error, but it is
+/// one event of the run, which the run reports once.
+/// A diagnostic that only quotes the interruption, such as a failed rollback after it, stays and
+/// tells what the rollback left.
+pub fn report_once(errors: &mut Vec<Diagnostic>) {
+    if !requested() {
+        return;
+    }
+    // Every interruption error spells this lead, whatever the activity.
+    let lead = interrupted("").to_string();
+    errors.retain(|error| {
+        error.kind != DiagnosticKind::System || !error.message.starts_with(lead.trim_end())
+    });
+    errors.push(Diagnostic::new(
+        DiagnosticKind::System,
+        "interrupted by a signal; the run stopped before finishing",
+    ));
 }
 
 /// Refuses to begin `activity` once an interruption has been requested.

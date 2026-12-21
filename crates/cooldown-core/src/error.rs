@@ -212,6 +212,14 @@ pub enum CoreError {
     #[error("system error: {0}")]
     System(String),
 
+    /// A termination signal stopped the run before the named activity (see
+    /// [`interrupt`](crate::interrupt)).
+    ///
+    /// It ends the whole run rather than one candidate or project, so nothing retries or
+    /// recovers from it, and it is reported once.
+    #[error("interrupted by a signal while {0}")]
+    Interrupted(String),
+
     /// The cache or registry was consulted in `--offline` mode and missed.
     #[error("offline cache miss: {0}")]
     OfflineMiss(String),
@@ -257,6 +265,7 @@ impl CoreError {
             | CoreError::PathEncoding(_)
             | CoreError::Serialization(_)
             | CoreError::System(_)
+            | CoreError::Interrupted(_)
             | CoreError::LockConflict(_)
             | CoreError::DurabilityUncertain(_)
             | CoreError::PendingRecovery(_) => true,
@@ -296,7 +305,8 @@ impl CoreError {
             CoreError::LockConflict(_) => DiagnosticKind::LockConflict,
             CoreError::DurabilityUncertain(_) => DiagnosticKind::DurabilityUncertain,
             CoreError::PendingRecovery(_) => DiagnosticKind::PendingRecovery,
-            CoreError::System(_) => DiagnosticKind::System,
+            // The closed kind set is a JSON contract; an interruption is a local fault.
+            CoreError::System(_) | CoreError::Interrupted(_) => DiagnosticKind::System,
         }
     }
 }
