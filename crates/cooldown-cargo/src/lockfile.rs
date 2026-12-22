@@ -586,9 +586,9 @@ impl CargoLock {
         self.matching_slots(LockPackage::is_crates_io)
     }
 
-    /// Returns the highest crates.io version in each Cargo compatibility slot.
-    pub(crate) fn crates_io_locked_versions(&self) -> BTreeMap<SlotKey, String> {
-        highest_versions(self.crates_io_locked_slots())
+    /// Returns every crates.io version in each compatibility slot ([`LockedVersions`]).
+    pub(crate) fn crates_io_locked_versions(&self) -> LockedVersions {
+        LockedVersions(self.crates_io_locked_slots())
     }
 
     /// The `(name, version)` crates.io packages only the `generated` workspace members reach
@@ -707,16 +707,35 @@ impl CargoLock {
     }
 }
 
-fn highest_versions(slots: LockedSlots) -> BTreeMap<SlotKey, String> {
-    slots
-        .into_iter()
-        .filter_map(|(key, versions)| {
-            versions
-                .into_iter()
-                .max_by(|left, right| version::compare(left, right))
-                .map(|version| (key, version))
-        })
-        .collect()
+/// The crates.io versions a lock holds, by `(name, major_key)` slot.
+///
+/// A slot can hold several copies: `major_key` puts every `0.0.x` release in one slot although
+/// Cargo treats each as its own compatibility line, so a move to one of them is judged by the
+/// copies present, not by the slot's highest alone.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct LockedVersions(LockedSlots);
+
+impl LockedVersions {
+    /// The highest version in `slot`.
+    pub(crate) fn highest(&self, slot: &SlotKey) -> Option<&str> {
+        self.0
+            .get(slot)?
+            .iter()
+            .max_by(|left, right| version::compare(left, right))
+            .map(String::as_str)
+    }
+
+    /// Whether `slot` holds `version`.
+    pub(crate) fn holds(&self, slot: &SlotKey, version: &str) -> bool {
+        self.0
+            .get(slot)
+            .is_some_and(|versions| versions.contains(version))
+    }
+
+    /// Whether `slot` holds any version.
+    pub(crate) fn has_slot(&self, slot: &SlotKey) -> bool {
+        self.0.contains_key(slot)
+    }
 }
 
 /// One planned node move for [`rewrite_planned_nodes`]: the crates.io package `name` currently
