@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- **pnpm upgrades no longer claim a dependent's range caps a target the trial did not reach;** the
+  row is a `resolver_conflict` that blames no package and says where the copy settled and which
+  dependent still binds it.
+
 - **Cargo upgrades no longer report a transitive move as landed when Cargo refused it but another
   consumer already bound the target,** such as a `0.0.8` copy kept beside an existing `0.0.9`; the
   move is held instead.

@@ -1101,7 +1101,7 @@ fn upgrade_reverts_a_transitive_advance_a_dependents_exact_pin_excludes() {
     );
     let detail = report.skip_detail_for("debug").unwrap_or_default();
     assert!(
-        detail.contains("holds it at 4.3.6"),
+        detail.contains("settled at 4.3.6"),
         "the hold names where the settlement actually left the copy: {detail}"
     );
     let lock = String::from_utf8(fixture.read_bytes("pnpm-lock.yaml")).expect("lock is utf-8");

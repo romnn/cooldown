@@ -718,11 +718,8 @@ async fn a_target_copy_added_elsewhere_holds_the_transitive_advance() -> eyre::R
         panic!("the advance is held: {report:?}");
     };
     assert_eq!(hold.change, planned);
-    assert_eq!(hold.reason, SkipReason::GraphCeilingHeld);
-    assert_eq!(
-        hold.offending.as_ref().map(|package| package.name.as_str()),
-        Some("style-to-object")
-    );
+    assert_eq!(hold.reason, SkipReason::ResolverConflict);
+    assert_eq!(hold.offending, None);
     assert_eq!(
         hold.detail.as_deref(),
         Some(
@@ -764,7 +761,7 @@ async fn a_partly_advanced_copy_is_held_and_names_its_moves() -> eyre::Result<()
         panic!("the advance is held: {report:?}");
     };
     assert_eq!(hold.change, planned);
-    assert_eq!(hold.reason, SkipReason::GraphCeilingHeld);
+    assert_eq!(hold.reason, SkipReason::ResolverConflict);
     assert_eq!(
         hold.detail.as_deref(),
         Some(

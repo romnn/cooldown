@@ -2854,7 +2854,7 @@ impl<L: NodeLock> NpmTool<L> {
             if rejected(change) {
                 continue;
             }
-            match settled_verdict::<L>(change, &advance, &ledger, &members) {
+            match settled_verdict(change, &advance, &ledger, &members) {
                 Settled::Applied => report.applied.push(change.clone()),
                 Settled::Held(row) => report.skipped.push(*row),
                 // Judged with the holds `apply_with_runner` split off before the resolve.
@@ -2869,11 +2869,7 @@ impl<L: NodeLock> NpmTool<L> {
                     ));
                 }
                 Settled::Short(shortfall) => {
-                    report.skipped.push(graph_ceiling_hold::<L>(
-                        change,
-                        &after_content,
-                        &shortfall,
-                    )?);
+                    report.skipped.push(shortfall_hold(change, &shortfall));
                 }
             }
         }
@@ -4171,7 +4167,7 @@ enum Settled {
     Short(Shortfall),
 }
 
-/// A change that fell short of its target, as its hold row explains it ([`graph_ceiling_hold`]).
+/// A change that fell short of its target, as its hold row explains it ([`shortfall_hold`]).
 #[derive(Debug, Default)]
 struct Shortfall {
     /// Whether the change rode a transitive advance ([`TransitiveAdvance::Pin`]).
@@ -4192,7 +4188,7 @@ struct Shortfall {
 /// Without members, only the copy's own edges prove a landing ([`CopyLedger::landing`]): the
 /// name's newest copy or version set would credit another copy's move, or a copy added for other
 /// dependents.
-fn settled_verdict<L: NodeLock>(
+fn settled_verdict(
     change: &Change,
     advance: &HashMap<AdvanceKey, TransitiveAdvance>,
     ledger: &CopyLedger,
@@ -4208,7 +4204,7 @@ fn settled_verdict<L: NodeLock>(
         if landing.replaced() {
             Settled::Applied
         } else if landing.explains_hold() {
-            Settled::Held(Box::new(copy_hold::<L>(change, &landing)))
+            Settled::Held(Box::new(copy_hold(change, &landing)))
         } else {
             Settled::Short(Shortfall {
                 advanced,
@@ -4305,16 +4301,13 @@ fn take_own_move(applied: &mut Vec<Change>, change: &Change) {
 /// when its edges say why ([`CopyLanding::explains_hold`]): the copy advanced for only some
 /// dependents, the lock does not pair one of its edges, or a copy at the target was added for other
 /// dependents.
-/// The row blames the first dependent package left behind, whose range kept the copy.
-fn copy_hold<L: NodeLock>(change: &Change, landing: &CopyLanding) -> Skipped {
-    let holder = landing
-        .holder()
-        .unwrap_or(change.package.name.as_str())
-        .to_string();
+/// The row says what the edges show; like [`shortfall_hold`] it names no requirement as the cause,
+/// since the lock records none.
+fn copy_hold(change: &Change, landing: &CopyLanding) -> Skipped {
     Skipped {
         change: change.clone(),
-        reason: SkipReason::GraphCeilingHeld,
-        offending: Some(PackageId::new(L::ID, holder, Some(NPM.to_string()))),
+        reason: SkipReason::ResolverConflict,
+        offending: None,
         detail: Some(landing.hold_detail(change)),
     }
 }
@@ -4568,62 +4561,32 @@ fn multi_version_hold(
     }
 }
 
-/// The held verdict for a candidate the joint resolve left short of its target: a
-/// mutually-exclusive peer won, so the row names the sibling whose peer choice excluded it (the
-/// candidate itself absent a unique blocker).
-/// The resolve succeeded, so this is a graph ceiling, never a rejection.
-/// For an attempted transitive advance ([`Shortfall::advanced`]) the unattributed message hides
-/// the real cause — whether the qualified override never matched (an exact or sub-line dependent
-/// range, or a dependent that moved past its parent selector) or the override-free settlement
-/// reverted the pin, the target sits outside some dependent's declared range — so the detail says
-/// that instead.
-/// A copy's own edges name where it settled and who kept it there; the name-level reading is the
-/// fallback for a change no edge records.
-fn graph_ceiling_hold<L: NodeLock>(
-    change: &Change,
-    after_content: &str,
-    shortfall: &Shortfall,
-) -> Result<Skipped> {
-    let name = change.package.name.as_str();
-    // The dependent the copy's own edges left behind is the blocker when they name one; another
-    // copy of the name can have other dependents.
-    let offender = shortfall
-        .holder
-        .clone()
-        .or_else(|| peer_conflict_blocker(after_content, name))
-        .unwrap_or_else(|| name.to_string());
-    let detail = if shortfall.advanced {
-        // The settlement may have re-resolved the copy to a different in-range version than
-        // the pre-apply one; the row names where the graph actually settled, since a stale
-        // `from` would contradict the collateral row that shows the real landing.
-        // The copy's own edges say where it settled; the name's versions on the copy's major line
-        // are the fallback, which another copy on that line could answer instead.
-        // An unparsable settlement lock fails the verdict instead of silently naming the
-        // pre-apply version; only a name genuinely absent from a parsable lock falls back.
-        let settled = match &shortfall.settled {
-            Some(settled) => settled.clone(),
-            None => resolved_version_lines::<L>(after_content)?
-                .remove(name)
-                .and_then(|versions| {
-                    let line = version::major_key(change.from.as_str()).0;
-                    versions
-                        .into_iter()
-                        .find(|version| version::major_key(version).0 == line)
-                })
-                .unwrap_or_else(|| change.from.as_str().to_string()),
-        };
-        Some(format!(
-            "the transitive advance did not land: a dependent's declared range holds it at {settled}"
-        ))
-    } else {
-        None
+/// The held verdict for a candidate the joint resolve left short of its target.
+///
+/// The lock records no dependent's requirement range, so nothing shows that a requirement capped
+/// the copy: the row is a resolver conflict that names no package as the cause and says only what
+/// the copy's own edges show, where it settled and the dependent still binding it there.
+/// An attempted transitive advance ([`Shortfall::advanced`]) says so, since its override either
+/// never matched or the override-free settlement reverted it.
+fn shortfall_hold(change: &Change, shortfall: &Shortfall) -> Skipped {
+    let observed = match (&shortfall.settled, &shortfall.holder) {
+        (Some(settled), Some(holder)) => {
+            format!("the trial settled at {settled}, where {holder} still binds it")
+        }
+        (Some(settled), None) => format!("the trial settled at {settled}"),
+        (None, _) => format!("the trial did not land {}", change.to),
     };
-    Ok(Skipped {
+    let detail = if shortfall.advanced {
+        format!("the transitive advance did not land: {observed}")
+    } else {
+        observed
+    };
+    Skipped {
         change: change.clone(),
-        reason: SkipReason::GraphCeilingHeld,
-        offending: Some(PackageId::new(L::ID, offender, Some(NPM.to_string()))),
-        detail,
-    })
+        reason: SkipReason::ResolverConflict,
+        offending: None,
+        detail: Some(detail),
+    }
 }
 
 /// Every registry-resolved version line per name in the lock — the multiset the per-candidate
