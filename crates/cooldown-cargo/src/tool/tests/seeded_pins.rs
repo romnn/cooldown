@@ -54,6 +54,23 @@ const SCRIPT: &str = indoc! {r#"
       return 1
     }
 
+    if [ -f breaks-graph ] && awk -v name="$(cat breaks-graph)" '
+      /^\[\[package\]\]/ { selected = 0 }
+      $0 == "name = \"" name "\"" { selected = 1 }
+      selected && $0 == "version = \"1.1.0\"" { found = 1 }
+      END { exit !found }
+    ' Cargo.lock; then
+      echo 'broken' >> invocations
+      echo 'error: failed to select a version for `core`.' >&2
+      echo '    ... required by package `extension v1.1.0`' >&2
+      echo 'versions that meet the requirements `^1.0` are: 1.1.0' >&2
+      echo 'all possible versions conflict with previously selected packages' >&2
+      echo '  previously selected package `core v1.0.0`' >&2
+      echo '    ... which satisfies dependency `core = "^1.0"` of package `holder v1.0.0`' >&2
+      echo 'failed to select a version for `core` which could resolve this conflict' >&2
+      exit 101
+    fi
+
     case "$1" in
       metadata)
         if [ -f interrupt ]; then kill -TERM "$$"; fi
@@ -77,6 +94,13 @@ const SCRIPT: &str = indoc! {r#"
             exit 101
           fi
         fi
+        # A locked read never writes the lock.
+        case "$*" in
+          *--locked*)
+            echo '{"packages": [], "workspace_members": [], "workspace_root": "", "resolve": null}'
+            exit 0
+            ;;
+        esac
         if [ -f drift-name ]; then
           drift=$(cat drift-name)
           if awk -v drift="$drift" '
@@ -776,6 +800,56 @@ async fn a_partial_seed_pins_only_its_leftover_from_node() -> eyre::Result<()> {
     Ok(())
 }
 
+/// A pin whose lock no longer resolves is held for the conflict it caused, and every other target
+/// lands, whether a refused pin, a refused seed or the end of the batch exposes it.
+#[tokio::test]
+async fn a_pin_that_breaks_the_graph_is_held_instead_of_later_targets() -> eyre::Result<()> {
+    for (exposed_by, count, breaking) in [
+        ("the next pin", 2, "pkg000"),
+        ("the next seed", 3, "pkg000"),
+        ("the end of the batch", 2, "pkg001"),
+    ] {
+        let fixture = SeedFixture::new(count)?;
+        std::fs::write(fixture.project.root.join("breaks-graph"), breaking)?;
+        let journal = fixture.journal().await?;
+        let plan = Plan {
+            changes: fixture.changes.clone(),
+            ..Default::default()
+        };
+        let rejections = fixture
+            .tool
+            .whole_graph_resolve(&fixture.project, &plan, &journal, None)
+            .await?;
+
+        let held: Vec<_> = rejections.iter().map(|((name, ..), _)| name).collect();
+        assert_eq!(held, [breaking], "exposed by {exposed_by}");
+        let detail = rejections.values().next().map(|detail| &detail.text);
+        assert!(
+            detail.is_some_and(|text| text.contains("core")),
+            "exposed by {exposed_by}: {detail:?}"
+        );
+        let versions = read_lock(&fixture.project)?.crates_io_locked_slots();
+        for planned in &fixture.changes {
+            let name = &planned.package.name;
+            let expected = if name == breaking { "1.0.0" } else { "1.1.0" };
+            assert_eq!(
+                versions.get(&(name.clone(), "1".to_string())),
+                Some(&BTreeSet::from([expected.to_string()])),
+                "{name}, exposed by {exposed_by}"
+            );
+        }
+        // The seed that carries the breaking target, then at most one refusal and one probe of
+        // the lock the breaking pin wrote.
+        let broken = fixture
+            .invocations()?
+            .iter()
+            .filter(|line| line.first().is_some_and(|word| word == "broken"))
+            .count();
+        assert!(broken <= 3, "{broken} refusals, exposed by {exposed_by}");
+    }
+    Ok(())
+}
+
 #[derive(Default)]
 struct CallbackRecorder {
     operations: std::sync::atomic::AtomicUsize,
@@ -1244,8 +1318,10 @@ async fn a_fallback_apply_warm_starts_from_the_earlier_landing() -> eyre::Result
         )
         .await?;
     assert!(rejections.is_empty(), "{rejections:?}");
-    // Only the alternative is pinned; the nineteen earlier landings are not resolved again.
-    let invocations = fixture.invocations()?;
+    // Only the alternative is pinned, and its lock read once; the nineteen earlier landings are
+    // not resolved again.
+    let mut invocations = fixture.invocations()?;
+    invocations.retain(|arguments| !arguments.iter().any(|argument| argument == "--locked"));
     assert_eq!(invocations.len(), 1, "{invocations:?}");
     assert!(
         invocations

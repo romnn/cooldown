@@ -63,7 +63,7 @@ use cooldown_core::{
 };
 use cooldown_registry::SharedHttp;
 use sha2::{Digest as _, Sha256};
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -797,9 +797,44 @@ struct PinBatchStats {
     rejection_effects: Vec<RejectionEffect>,
     /// The splits the batch's refusals stand on (see [`MemoRejection::heals`]).
     heals: Vec<SplitHeal>,
+    /// The batch's latest precise pin, while no later resolve proved the lock it wrote.
+    unproven: Option<UnprovenPin>,
+    /// The [`rejection_key`]s of the pins whose lock did not resolve, which the batch does not
+    /// try again.
+    graph_breaking: BTreeSet<(String, String, String)>,
+}
+
+/// A precise pin that Cargo accepted and whose written lock no later resolve has read yet.
+///
+/// `cargo update --precise` can write a lock its own next resolve refuses, such as one that adds
+/// a registry copy beside a patched one.
+/// Only the latest pin can have done so, because Cargo resolved every earlier pin's lock to run
+/// the next one.
+struct UnprovenPin {
+    change: Change,
+    /// The lock the pin started from.
+    before: String,
 }
 
 impl PinBatchStats {
+    /// The [`current_selector`] of `change`, unless the batch found that its pin breaks the graph.
+    fn pin_selector(&self, lock: &CargoLock, change: &Change) -> Option<String> {
+        current_selector(lock, change)
+            .filter(|_| !self.graph_breaking.contains(&rejection_key(change)))
+    }
+
+    /// Records that a precise pin of `change` was accepted on the lock `before`, unless it left
+    /// that lock as it was.
+    fn accept_pin(&mut self, project: &Project, change: &Change, before: String) -> Result<()> {
+        if std::fs::read_to_string(project.root.join("Cargo.lock"))? != before {
+            self.unproven = Some(UnprovenPin {
+                change: change.clone(),
+                before,
+            });
+        }
+        Ok(())
+    }
+
     fn record_rejection(&mut self, resolver_rejection: bool) {
         self.resolver_rejected |= resolver_rejection;
         self.memo_disqualified |= !resolver_rejection;
@@ -1460,6 +1495,8 @@ struct RefusedPin<'a> {
     change: &'a Change,
     /// The locked version the pin addresses.
     current: &'a str,
+    /// The lock the pin started from.
+    before: &'a str,
     detail: Option<RejectionDetail>,
     resolver_rejection: bool,
     parties: Vec<ConflictParty>,
@@ -1704,6 +1741,16 @@ fn seed_moves(lock: &CargoLock, changes: &[&Change]) -> Vec<PlannedNodeMove> {
             to: change.to.to_string(),
         })
         .collect()
+}
+
+/// How the log names one precise pin's end, given whether the project still `validated` after it.
+fn pin_outcome_label(validated: &Result<()>, updated: &Result<PrecisePinOutcome>) -> &'static str {
+    match (validated, updated) {
+        (Err(_), _) => "topology-error",
+        (Ok(()), Ok(PrecisePinOutcome::Rejected { .. })) => "rejected",
+        (Ok(()), Ok(PrecisePinOutcome::Completed)) => "completed",
+        (Ok(()), Err(_)) => "error",
+    }
 }
 
 /// Logs one per-change pin attempt with the inputs it was judged against.
@@ -2405,14 +2452,15 @@ impl CargoTool {
             journal,
             observer,
         };
-        self.pin_batch_with_memo_stats(
-            scope,
-            &plan.changes,
-            &mut rejections,
-            &mut stats.memo,
-            owned,
-        )
-        .await?;
+        let mut pins = PinBatchStats::default();
+        let pinned = self
+            .pin_batch_recorded(scope, &plan.changes, &mut rejections, &mut pins, owned)
+            .await;
+        stats.memo.include(&pins.memo);
+        pinned?;
+        // The last pin has no later refusal to expose it, and the steps below start from its lock.
+        self.undo_graph_breaking_pin(scope, &mut rejections, &mut pins, owned)
+            .await?;
 
         if matches!(plan.rewrite, RewriteMode::Auto) {
             self.widen_in_rounds(scope, plan, &mut rejections, stats, owned)
@@ -3863,7 +3911,7 @@ impl CargoTool {
             let (refused, mut unlanded): (Vec<&Change>, Vec<&Change>) = group
                 .iter()
                 .copied()
-                .filter(|change| current_selector(&lock, change).is_some())
+                .filter(|change| stats.pin_selector(&lock, change).is_some())
                 .partition(|change| self.was_refused_alone(change));
             if !refused.is_empty() {
                 self.pin_individually(pass, &refused, rejections, stats, owned)
@@ -3917,13 +3965,23 @@ impl CargoTool {
                     }
                     None
                 }
-                SeedOutcome::Refused => None,
+                SeedOutcome::Refused => {
+                    if self
+                        .undo_graph_breaking_pin(scope, rejections, stats, owned)
+                        .await?
+                    {
+                        groups.push(unlanded);
+                        continue;
+                    }
+                    None
+                }
             };
             if let Some(seeded) = seeded {
                 if seed_has_drive_by(&seeded.before, &seeded.after, &moves) {
                     tracing::debug!(group = moves.len(), "restoring cargo seed after a drive-by");
                     restore_checkpoint(project, journal, owned, &seeded.snapshot)?;
                 } else {
+                    stats.unproven = None;
                     let leftovers: Vec<&Change> = unlanded
                         .iter()
                         .copied()
@@ -3935,14 +3993,10 @@ impl CargoTool {
                     continue;
                 }
             }
-            if let [lone] = unlanded.as_slice() {
-                self.pin_alone(pass, lone, rejections, stats, owned).await?;
-            } else {
-                stats.bisected += 1;
-                let right = unlanded.split_off(unlanded.len() / 2);
-                groups.push(right);
-                groups.push(unlanded);
-            }
+            stats.bisected += 1;
+            let right = unlanded.split_off(unlanded.len() / 2);
+            groups.push(right);
+            groups.push(unlanded);
         }
         Ok(())
     }
@@ -3996,15 +4050,17 @@ impl CargoTool {
                 break;
             }
             let mut attempted = false;
-            for change in worklist {
-                let lock = read_lock(project)?;
-                let Some(current) = current_selector(&lock, change) else {
+            let mut remaining: VecDeque<&Change> = worklist.iter().copied().collect();
+            while let Some(change) = remaining.pop_front() {
+                let before = std::fs::read_to_string(project.root.join("Cargo.lock"))?;
+                let lock = CargoLock::parse(&before)?;
+                let Some(current) = stats.pin_selector(&lock, change) else {
                     continue;
                 };
                 attempted = true;
                 journal.validate_project(&project.root)?;
                 let followers = self.pin_followers(project).await?;
-                let changes = [*change];
+                let changes = [change];
                 let memo_attempt = MemoAttempt {
                     project,
                     plan: pass.scope.plan,
@@ -4034,34 +4090,42 @@ impl CargoTool {
                     .await;
                 let validated = journal.validate_project(&project.root);
                 stats.memo_disqualified |= updated.is_err() || validated.is_err();
-                let outcome = match (&validated, &updated) {
-                    (Err(_), _) => "topology-error",
-                    (Ok(()), Ok(PrecisePinOutcome::Rejected { .. })) => "rejected",
-                    (Ok(()), Ok(PrecisePinOutcome::Completed)) => "completed",
-                    (Ok(()), Err(_)) => "error",
-                };
+                let outcome = pin_outcome_label(&validated, &updated);
                 log_pin_attempt(change, fingerprint.as_ref(), false, outcome);
                 validated?;
-                if let PrecisePinOutcome::Rejected {
-                    detail,
-                    resolver_rejection,
-                    parties,
-                    split,
-                } = updated?
-                {
-                    let refused = RefusedPin {
-                        change,
-                        current: &current,
+                match updated? {
+                    PrecisePinOutcome::Completed => stats.accept_pin(project, change, before)?,
+                    PrecisePinOutcome::Rejected {
                         detail,
                         resolver_rejection,
                         parties,
                         split,
-                    };
-                    if let Some(rejection) = self
-                        .settle_refused_pin(pass, refused, rejections, stats, owned)
-                        .await?
-                    {
-                        self.remember_rejection(&memo_attempt, key, rejection)?;
+                    } => {
+                        // A refusal counts against the candidate only in a graph that resolves
+                        // without it.
+                        if resolver_rejection
+                            && self
+                                .undo_graph_breaking_pin(pass.scope, rejections, stats, owned)
+                                .await?
+                        {
+                            remaining.push_front(change);
+                            continue;
+                        }
+                        let refused = RefusedPin {
+                            change,
+                            current: &current,
+                            before: &before,
+                            detail,
+                            resolver_rejection,
+                            parties,
+                            split,
+                        };
+                        if let Some(rejection) = self
+                            .settle_refused_pin(pass, refused, rejections, stats, owned)
+                            .await?
+                        {
+                            self.remember_rejection(&memo_attempt, key, rejection)?;
+                        }
                     }
                 }
             }
@@ -4071,6 +4135,47 @@ impl CargoTool {
             }
         }
         Ok(())
+    }
+
+    /// Undoes the batch's latest pin when the lock it wrote does not resolve, holding that pin for
+    /// the resolver's refusal, and returns whether it did.
+    ///
+    /// Afterwards the lock is known to resolve, unless its locked read failed for another reason
+    /// than a resolver refusal, which attributes nothing.
+    async fn undo_graph_breaking_pin(
+        &self,
+        scope: PinScope<'_>,
+        rejections: &mut PinRejections,
+        stats: &mut PinBatchStats,
+        owned: &mut ProjectMutationState,
+    ) -> Result<bool> {
+        let PinScope {
+            project,
+            journal,
+            observer,
+            ..
+        } = scope;
+        let Some(UnprovenPin { change, before }) = stats.unproven.take() else {
+            return Ok(false);
+        };
+        journal.validate_project(&project.root)?;
+        if let Some(observer) = observer {
+            observer.resolver_started(None);
+        }
+        let refusal = match self.locked_reader().graph(project).await {
+            Err(err) if err.is_local_environment_failure() => return Err(err),
+            Err(err) if memoizable_resolver_rejection(&err) => err,
+            Ok(_) | Err(_) => return Ok(false),
+        };
+        tracing::debug!(
+            change = ?rejection_key(&change),
+            "undoing a cargo pin whose lock does not resolve"
+        );
+        journal.validate_project(&project.root)?;
+        owned.write_owned(Utf8Path::new("Cargo.lock"), before.as_bytes())?;
+        stats.record_refusal(&change, &refusal, rejections);
+        stats.graph_breaking.insert(rejection_key(&change));
+        Ok(true)
     }
 
     /// Lands a refused pin by releasing its blockers, or records Cargo's refusal for the candidate's
@@ -4087,7 +4192,11 @@ impl CargoTool {
             .pin_unlocking_blockers(pass, &refused, stats, owned)
             .await?;
         let (split, violation) = match unlocking {
-            Unlocking::Landed => return Ok(None),
+            Unlocking::Landed => {
+                let RefusedPin { change, before, .. } = refused;
+                stats.accept_pin(pass.scope.project, change, before.to_string())?;
+                return Ok(None);
+            }
             Unlocking::Refused {
                 split: Some(split),
                 violation,
@@ -4123,7 +4232,10 @@ impl CargoTool {
                 .complete_split(&probe, refused.change, heal.clone(), &released, owned)
                 .await?
             {
-                SplitCompletion::Landed(_) => return Ok(None),
+                SplitCompletion::Landed(_) => {
+                    stats.unproven = None;
+                    return Ok(None);
+                }
                 SplitCompletion::Unhealable if released.is_empty() => unhealable = Some(heal),
                 // A coalition member's refusal depends on the plan, which the memo key omits,
                 // and a replay of this pin would not report it again.
