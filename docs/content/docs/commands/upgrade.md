@@ -210,8 +210,10 @@ Either of the last two refusals leaves the lock as it was and names what the res
 A second copy a *dependent's own requirement* pulls in below the importers' view
 (`vite-plugin-solid@2.11` requiring `solid-js@^1.9.15` beside the apps' `1.9.14`) is the
 resolver's legitimate answer to that range, so it is committed — and reported as a
-`duplicate_copy` warning naming the copy and its requirer (`required at 1.9.15 by
-vite-plugin-solid@2.11.14`). For a package that must never run twice — a reactive runtime, a
+`duplicate_copy` warning naming the copy and its requirer (`1.9.15 required by
+vite-plugin-solid@2.11.14`). The warning lists the package's versions before and after the run
+and names the importer or requirer of every copy, the ones that stayed included, so you can see
+whether the copies can converge. For a package that must never run twice — a reactive runtime, a
 type checker — list it under [`[tool.pnpm] single-copy`]({{< ref
 "../configuration/selectors.md" >}}#toolpnpm-single-copy) and the warning becomes a refusal: the
 settlement is rejected, the lock restored, and the candidate whose landing added the copy is held

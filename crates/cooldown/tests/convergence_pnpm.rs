@@ -1900,7 +1900,7 @@ fn single_copy_refuses_a_second_copy_and_restores_the_lock() {
             "the copy and the option responsible are named: {detail}"
         );
         assert!(
-            detail.contains("required at 5.") && detail.contains("by log-symbols@6."),
+            detail.contains("; 5.") && detail.contains(" required by log-symbols@6."),
             "the requirer is named: {detail}"
         );
         assert!(
@@ -1977,8 +1977,8 @@ fn a_second_copy_is_committed_with_a_warning_naming_its_requirer() {
     assert!(
         upgrade.warning_messages().iter().any(|message| {
             message.starts_with("chalk resolved at one version (4.1.2)")
-                && message.contains("required at 5.")
-                && message.contains("by log-symbols@6.")
+                && message.contains("; 5.")
+                && message.contains(" required by log-symbols@6.")
         }),
         "the warning names the copy and its requirer: {:?}",
         upgrade.warning_messages()
