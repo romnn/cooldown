@@ -36,7 +36,7 @@ use crate::edges;
 use crate::index::{CRATES_IO, CratesIoIndex};
 use crate::locked_reads::{LockedReader, LockedReads};
 use crate::lockfile::{
-    CargoLock, EntryIndex, LockPackageId, LockedSlots, LockedVersions, PlannedNodeMove, SlotKey,
+    CargoLock, EntryIndex, LockPackageId, LockedVersions, PlannedNodeMove, SlotKey,
     rewrite_planned_nodes,
 };
 use crate::manifest;
@@ -799,9 +799,9 @@ struct PinBatchStats {
     heals: Vec<SplitHeal>,
     /// The batch's latest precise pin, while no later resolve proved the lock it wrote.
     unproven: Option<UnprovenPin>,
-    /// The [`rejection_key`]s of the pins whose lock did not resolve, each with the locked slots
-    /// it started from: a pin is tried again only once another move changed them.
-    graph_breaking: BTreeMap<(String, String, String), LockedSlots>,
+    /// The [`rejection_key`]s of the pins whose lock did not resolve, each with the lock it
+    /// started from: a pin is tried again only once another move changed that lock.
+    graph_breaking: BTreeMap<(String, String, String), String>,
 }
 
 /// A precise pin that Cargo accepted and whose written lock no later resolve has read yet.
@@ -815,13 +815,13 @@ struct UnprovenPin {
 }
 
 impl PinBatchStats {
-    /// The [`current_selector`] of `change`, unless the batch found that its pin breaks the graph
-    /// from this very `lock`.
-    fn pin_selector(&self, lock: &CargoLock, change: &Change) -> Option<String> {
+    /// The [`current_selector`] of `change` in `lock`, unless the batch found that its pin breaks
+    /// the graph from this very lock, whose text is `text`.
+    fn pin_selector(&self, lock: &CargoLock, text: &str, change: &Change) -> Option<String> {
         current_selector(lock, change).filter(|_| {
             self.graph_breaking
                 .get(&rejection_key(change))
-                .is_none_or(|slots| *slots != lock.locked_slots())
+                .is_none_or(|before| before != text)
         })
     }
 
@@ -3915,11 +3915,12 @@ impl CargoTool {
         };
         let mut groups = vec![worklist.to_vec()];
         while let Some(group) = groups.pop() {
-            let lock = read_lock(project)?;
+            let text = std::fs::read_to_string(project.root.join("Cargo.lock"))?;
+            let lock = CargoLock::parse(&text)?;
             let (refused, mut unlanded): (Vec<&Change>, Vec<&Change>) = group
                 .iter()
                 .copied()
-                .filter(|change| stats.pin_selector(&lock, change).is_some())
+                .filter(|change| stats.pin_selector(&lock, &text, change).is_some())
                 .partition(|change| self.was_refused_alone(change));
             if !refused.is_empty() {
                 self.pin_individually(pass, &refused, rejections, stats, owned)
@@ -3928,8 +3929,7 @@ impl CargoTool {
             if unlanded.is_empty() {
                 continue;
             }
-            let lock = read_lock(project)?;
-            let moves = seed_moves(&lock, &unlanded);
+            let moves = seed_moves(&read_lock(project)?, &unlanded);
             // Seeding an already present target would create duplicate lock blocks, and a precise
             // pin can still converge the original source copy into that target.
             // A lone change gains nothing from a seed either: the precise pin is one resolve too,
@@ -4062,7 +4062,7 @@ impl CargoTool {
             while let Some(change) = remaining.pop_front() {
                 let before = std::fs::read_to_string(project.root.join("Cargo.lock"))?;
                 let lock = CargoLock::parse(&before)?;
-                let Some(current) = stats.pin_selector(&lock, change) else {
+                let Some(current) = stats.pin_selector(&lock, &before, change) else {
                     continue;
                 };
                 attempted = true;
@@ -4144,10 +4144,10 @@ impl CargoTool {
         Ok(())
     }
 
-    /// Undoes the batch's latest pin when the lock it wrote does not resolve and the lock it
-    /// started from does, holding that pin for the resolver's refusal, and returns whether it did.
+    /// Undoes the batch's latest pin when the resolver refuses the lock it wrote and accepts the
+    /// lock it started from, holding that pin for the refusal, and returns whether it did.
     ///
-    /// When neither lock resolves, the pin is not the cause, and its lock stays.
+    /// Without both answers nothing shows that the pin is the cause, and its lock stays.
     async fn undo_graph_breaking_pin(
         &self,
         scope: PinScope<'_>,
@@ -4161,15 +4161,17 @@ impl CargoTool {
         let Some(UnprovenPin { change, before }) = stats.unproven.take() else {
             return Ok(false);
         };
-        let Some(refusal) = self.locked_refusal(scope, stats).await? else {
+        let Err(refusal) = self.read_locked(scope, stats).await? else {
             return Ok(false);
         };
-        let written = std::fs::read_to_string(project.root.join("Cargo.lock"))?;
+        if !memoizable_resolver_rejection(&refusal) {
+            return Ok(false);
+        }
+        let written = checkpoint(project, owned, [Utf8PathBuf::from("Cargo.lock")])?;
         journal.validate_project(&project.root)?;
         owned.write_owned(Utf8Path::new("Cargo.lock"), before.as_bytes())?;
-        if self.locked_refusal(scope, stats).await?.is_some() {
-            journal.validate_project(&project.root)?;
-            owned.write_owned(Utf8Path::new("Cargo.lock"), written.as_bytes())?;
+        if self.read_locked(scope, stats).await?.is_err() {
+            restore_checkpoint(project, journal, owned, &written)?;
             return Ok(false);
         }
         tracing::debug!(
@@ -4177,20 +4179,21 @@ impl CargoTool {
             "undid a cargo pin whose lock does not resolve"
         );
         stats.record_refusal(&change, &refusal, rejections);
-        stats.graph_breaking.insert(
-            rejection_key(&change),
-            CargoLock::parse(&before)?.locked_slots(),
-        );
+        stats.graph_breaking.insert(rejection_key(&change), before);
         Ok(true)
     }
 
-    /// The resolver's refusal of the lock as it stands, or `None` when it resolves or its locked
-    /// read failed for another reason, such as a lock that is out of date.
-    async fn locked_refusal(
+    /// Reads the graph of the lock as it stands and returns whether Cargo accepted the lock, with
+    /// its refusal otherwise.
+    ///
+    /// # Errors
+    ///
+    /// Returns the failure of a read that a broken local environment stopped.
+    async fn read_locked(
         &self,
         scope: PinScope<'_>,
         stats: &mut PinBatchStats,
-    ) -> Result<Option<CoreError>> {
+    ) -> Result<Result<()>> {
         let PinScope {
             project,
             journal,
@@ -4204,8 +4207,7 @@ impl CargoTool {
         stats.resolves += 1;
         match self.locked_reader().graph(project).await {
             Err(err) if err.is_local_environment_failure() => Err(err),
-            Err(err) if memoizable_resolver_rejection(&err) => Ok(Some(err)),
-            Ok(_) | Err(_) => Ok(None),
+            read => Ok(read.map(|_| ())),
         }
     }
 

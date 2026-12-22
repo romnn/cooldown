@@ -91,6 +91,10 @@ const SCRIPT: &str = indoc! {r#"
         # A locked read never writes the lock.
         case "$*" in
           *--locked*)
+            if [ -f stale-before ]; then
+              echo 'error: cannot update the lock file Cargo.lock because --locked was passed to prevent this' >&2
+              exit 101
+            fi
             echo '{"packages": [], "workspace_members": [], "workspace_root": "", "resolve": null}'
             exit 0
             ;;
@@ -954,40 +958,52 @@ async fn a_pin_that_breaks_the_graph_is_held_instead_of_later_targets() -> eyre:
     Ok(())
 }
 
-/// A pin is not blamed for a conflict the lock it started from already has.
+/// A pin is undone only when Cargo accepts the lock it started from, so a lock that has the
+/// conflict already, or one that is out of date, leaves the pin in place.
 #[tokio::test]
-async fn a_pin_is_not_undone_for_a_conflict_it_did_not_cause() -> eyre::Result<()> {
-    let fixture = SeedFixture::new(1)?;
-    let journal = fixture.journal().await?;
-    let mut owned = journal.state_for(&journal)?;
-    let scope = PinScope {
-        project: &fixture.project,
-        plan: &fixture.changes,
-        journal: &journal,
-        observer: None,
-    };
-    let mut rejections = PinRejections::new();
-    let mut stats = PinBatchStats::default();
-    fixture
-        .tool
-        .pin_batch_recorded(
-            scope,
-            &fixture.changes,
-            &mut rejections,
-            &mut stats,
-            &mut owned,
-        )
-        .await?;
-    std::fs::write(fixture.project.root.join("always-broken"), "")?;
+async fn a_pin_is_not_undone_for_a_conflict_it_may_not_have_caused() -> eyre::Result<()> {
+    for switch in ["always-broken", "stale-before"] {
+        let fixture = SeedFixture::new(1)?;
+        let journal = fixture.journal().await?;
+        let mut owned = journal.state_for(&journal)?;
+        let scope = PinScope {
+            project: &fixture.project,
+            plan: &fixture.changes,
+            journal: &journal,
+            observer: None,
+        };
+        let mut rejections = PinRejections::new();
+        let mut stats = PinBatchStats::default();
+        fixture
+            .tool
+            .pin_batch_recorded(
+                scope,
+                &fixture.changes,
+                &mut rejections,
+                &mut stats,
+                &mut owned,
+            )
+            .await?;
+        std::fs::write(fixture.project.root.join("breaks-graph"), "pkg000")?;
+        std::fs::write(fixture.project.root.join(switch), "")?;
 
-    let undone = fixture
-        .tool
-        .undo_graph_breaking_pin(scope, &mut rejections, &mut stats, &mut owned)
-        .await?;
+        let undone = fixture
+            .tool
+            .undo_graph_breaking_pin(scope, &mut rejections, &mut stats, &mut owned)
+            .await?;
 
-    assert!(!undone);
-    assert!(rejections.is_empty(), "{rejections:?}");
-    assert!(read_lock(&fixture.project)?.has_crates_io_package("pkg000", "1.1.0"));
+        assert!(!undone, "{switch}");
+        assert!(rejections.is_empty(), "{switch}: {rejections:?}");
+        assert!(
+            read_lock(&fixture.project)?.has_crates_io_package("pkg000", "1.1.0"),
+            "{switch}"
+        );
+        assert_eq!(
+            steps(&fixture.invocations()?),
+            ["pin pkg000", "read", "read"],
+            "{switch}"
+        );
+    }
     Ok(())
 }
 
