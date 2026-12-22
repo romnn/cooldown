@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- **Compact traces of long runs are far smaller:** a file cooldown re-reads to validate it is
+  recorded once per state instead of on every read, and per-lookup TRACE diagnostics stay in
+  `--full-trace`.
 - **A batch the resolver rejects recovers faster:** the subset whose recovery trial just succeeded
   is kept as that trial applied it instead of being applied a second time.
 - **Cargo upgrades release a locked blocker whichever side of a version conflict Cargo prints

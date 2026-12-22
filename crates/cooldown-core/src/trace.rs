@@ -58,6 +58,12 @@ impl Detail {
 
 /// Emits one typed observation when a recorder is present.
 pub fn emit(event: &Event<'_>) {
+    emit_with(event, false);
+}
+
+/// Emits `event`, marking an artifact start as a repeated state read ([`state_artifact`]) when
+/// `state_read` holds.
+fn emit_with(event: &Event<'_>, state_read: bool) {
     if !enabled() {
         return;
     }
@@ -95,7 +101,7 @@ pub fn emit(event: &Event<'_>) {
                 }
             );
             let once = once_key(event, &payload);
-            tracing::debug!(target: TARGET, trace_event = payload.as_str(), trace_artifact = artifact, trace_input_path = input_path, trace_artifact_sha256 = sha256, trace_artifact_finished = matches!(event, Event::ArtifactFinished { .. }), trace_artifact_complete = complete, trace_once = once.as_deref());
+            tracing::debug!(target: TARGET, trace_event = payload.as_str(), trace_artifact = artifact, trace_input_path = input_path, trace_artifact_sha256 = sha256, trace_state_read = state_read, trace_artifact_finished = matches!(event, Event::ArtifactFinished { .. }), trace_artifact_complete = complete, trace_once = once.as_deref());
         }
         Err(err) => {
             tracing::error!(target: TARGET, error = %err, "trace event serialization failed");
@@ -829,24 +835,44 @@ pub fn summarized_artifact(source: ArtifactSource<'_>, bytes: &[u8]) {
     .emit();
 }
 
+/// Emits the bytes of a file a run reads again and again to validate its state, such as a
+/// mutation journal's capture, as bounded artifact records.
+///
+/// A compact recorder records such a read only when the path's content changed since its last
+/// recording, so the trace grows with the file's states rather than with its reads.
+pub fn state_artifact(source: ArtifactSource<'_>, bytes: &[u8]) {
+    artifact_records(source, bytes, ArtifactOutcome::Complete, true);
+}
+
 /// Emits bytes captured before `outcome` as bounded artifact records.
 ///
 /// The records state the content's hash up front, so a recorder can refer identical content to
 /// an earlier copy.
 pub fn captured_artifact(source: ArtifactSource<'_>, bytes: &[u8], outcome: ArtifactOutcome<'_>) {
+    artifact_records(source, bytes, outcome, false);
+}
+
+fn artifact_records(
+    source: ArtifactSource<'_>,
+    bytes: &[u8],
+    outcome: ArtifactOutcome<'_>,
+    state_read: bool,
+) {
     if !enabled() {
         return;
     }
     let artifact = operation_id();
     let sha256 = hex_sha256(bytes);
-    Event::ArtifactStarted {
-        artifact,
-        snapshot: None,
-        source,
-        size: Some(bytes.len() as u64),
-        sha256: Some(&sha256),
-    }
-    .emit();
+    emit_with(
+        &Event::ArtifactStarted {
+            artifact,
+            snapshot: None,
+            source,
+            size: Some(bytes.len() as u64),
+            sha256: Some(&sha256),
+        },
+        state_read,
+    );
     let mut offset = 0;
     for chunk in bytes.chunks(64 * 1024) {
         Event::ArtifactChunk {

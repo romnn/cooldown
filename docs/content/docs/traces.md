@@ -177,6 +177,12 @@ default, `cooldown` records a compact trace with the same decisions and evidence
   interrupted, times out, or fails, so identical output, such as repeated `cargo metadata` graphs,
   is a `duplicate_of` reference. Output of a command that is still running at an abrupt termination
   is not in a compact trace.
+- Since schema version 10, a file `cooldown` reads again and again to validate it, such as a
+  staged manifest its mutation journal checks, is recorded when its content changes: a later read
+  of the same path with the same content has no records, unless another capture of the path came
+  between, and a read that returns to earlier content is a `duplicate_of` reference. A file the
+  journal finds missing has no record. A compact trace keeps no TRACE diagnostic, such as a
+  per-lookup cache message; the run's totals stay.
 - An npm package document that `cooldown` decoded is an `artifact_summary` with its `http` `source`,
   length (`bytes`) and `sha256`, not its body; its releases are in the `release_set`. A 404, error
   or malformed body is recorded in full. Use `--full-trace` to see the document itself, such as the
@@ -188,6 +194,7 @@ default, `cooldown` records a compact trace with the same decisions and evidence
 - every `policy_resolved` event
 - one `release_filtered` event per rejected release, with the full dependency
 - native output chunks as they arrive
+- every read of a validated file, and TRACE diagnostics
 
 Use it to reproduce a problem whose cause the compact trace does not show; it is larger and takes
 more time to compress.
@@ -219,9 +226,11 @@ It leaves these alone:
 
 Cargo's resolver-rejection memo is in memory and has no persisted files to prune.
 
-Two architecture decision records explain the design:
+Three architecture decision records explain the design:
 
 - **[The original decision](https://github.com/romnn/cooldown/blob/main/adr/0001-default-run-traces.md):**
   ownership, graph fidelity, and incremental recording.
 - **[Its amendment](https://github.com/romnn/cooldown/blob/main/adr/0002-compressed-compact-traces.md):**
   compression and compact traces.
+- **[Compact file states](https://github.com/romnn/cooldown/blob/main/adr/0008-compact-traces-record-file-states.md):**
+  validated files recorded by state, without TRACE diagnostics.
