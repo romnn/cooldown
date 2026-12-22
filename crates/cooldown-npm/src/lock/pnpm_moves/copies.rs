@@ -1,11 +1,12 @@
 //! Per-copy accounting of a pnpm resolve from the exact bindings both locks prove.
 //!
 //! A name can resolve to several copies, each bound by its own incoming edges.
-//! Each copy is judged by the continuations of the requirements that bound it.
+//! Each copy is judged by the continuations of the requirements that bound it, the same ones the
+//! lock comparison reports as moves.
 
+use super::continuations::{Continuations, Outcome};
 use super::{
-    AfterBinding, Holder, Image, ParsedLock, Record, Requirement, split_snapshot_key,
-    strip_pnpm_peer_suffixes,
+    Holder, Image, ParsedLock, Record, Requirement, split_snapshot_key, strip_pnpm_peer_suffixes,
 };
 use cooldown_core::{Change, Result};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
@@ -31,8 +32,8 @@ fn label(holder: &Holder) -> String {
     }
 }
 
-/// A package name and declared dependency key that could account for a missing requirement.
-/// The presence of an unmatched slot can explain uncertainty but cannot prove a continuation.
+/// A package name and declared dependency key under which a requirement whose holder no record
+/// provably continues may have gone on. It explains uncertainty and proves no continuation.
 #[derive(PartialEq, Eq, Hash)]
 struct PackageSlot<'image> {
     holder: &'image str,
@@ -103,35 +104,39 @@ impl CopyLedger {
                     .insert(label(&requirement.holder));
             }
         }
-        let mut accounted_for = BTreeSet::new();
-        let mut missing = Vec::new();
-        for (requirement, target) in &before.bindings {
-            let after_binding = before.binding_after(after, requirement);
-            if matches!(&after_binding, AfterBinding::SameHolder(_)) {
-                accounted_for.insert(requirement);
-            }
-            let Some(target) = target else {
-                continue;
-            };
+        for target in before.bindings.values().flatten() {
             ledger
                 .bound_before
                 .insert((target.name.clone(), target.version.clone()));
-            let fate = match after_binding {
-                AfterBinding::SameHolder(Some(to)) if target.same_package(to) => {
-                    Fate::Bound(to.version.clone())
-                }
-                AfterBinding::SameHolder(Some(to)) if target.name != to.name => Fate::Dropped,
-                AfterBinding::SameHolder(_) | AfterBinding::ChangedHolder => Fate::Unpaired,
-                AfterBinding::Missing => {
-                    missing.push((requirement, target));
-                    continue;
-                }
-            };
-            ledger.record(requirement, target, fate);
         }
 
-        // A continuing holder accounts for its own declaration even when the target is unknown.
-        // Only the declarations left over can leave a missing requirement unpaired.
+        let Continuations { proven, unproven } = Continuations::of(before, after);
+        let mut accounted_for = BTreeSet::new();
+        for continuation in &proven {
+            if let Outcome::Listed(requirement, _) = continuation.outcome {
+                accounted_for.insert(requirement);
+            }
+            let Some(target) = continuation.from else {
+                continue;
+            };
+            let fate = match continuation.outcome {
+                Outcome::Listed(_, Some(to)) if target.same_package(to) => {
+                    Fate::Bound(to.version.clone())
+                }
+                Outcome::Listed(_, Some(to)) if target.name != to.name => Fate::Dropped,
+                Outcome::Dropped => Fate::Dropped,
+                Outcome::Listed(..) | Outcome::Ambiguous => Fate::Unpaired,
+            };
+            // A bound edge is named by the record that holds it now, an unpaired one by the record
+            // whose requirement the lock does not pair.
+            let holder = match &fate {
+                Fate::Bound(_) => continuation.successor,
+                Fate::Dropped | Fate::Unpaired => &continuation.requirement.holder,
+            };
+            ledger.record(holder, target, fate);
+        }
+
+        // Only a requirement no proven one went on as can be where an unproven one went.
         let mut unmatched: HashMap<_, BTreeSet<_>> = HashMap::new();
         for (requirement, target) in &after.bindings {
             if !accounted_for.contains(requirement)
@@ -143,7 +148,10 @@ impl CopyLedger {
                     .insert(target.as_ref().map(|target| target.name.as_str()));
             }
         }
-        for (requirement, target) in missing {
+        for (requirement, target) in unproven {
+            let Some(target) = target else {
+                continue;
+            };
             let fate = if PackageSlot::of(requirement)
                 .and_then(|slot| unmatched.get(&slot))
                 .is_some_and(|names| {
@@ -153,15 +161,15 @@ impl CopyLedger {
             } else {
                 Fate::Dropped
             };
-            ledger.record(requirement, target, fate);
+            ledger.record(&requirement.holder, target, fate);
         }
         ledger
     }
 
-    fn record(&mut self, requirement: &Requirement, target: &Record, fate: Fate) {
+    fn record(&mut self, holder: &Holder, target: &Record, fate: Fate) {
         self.fates.push(EdgeFate {
-            dependent: snapshot_package(&requirement.holder).map(|(name, _)| name.to_owned()),
-            holder: label(&requirement.holder),
+            dependent: snapshot_package(holder).map(|(name, _)| name.to_owned()),
+            holder: label(holder),
             name: target.name.clone(),
             from: target.version.clone(),
             fate,
@@ -447,19 +455,35 @@ pub(crate) mod tests {
               seroval-plugins: 1.6.12(seroval@1.6.12)
     "};
 
-    /// Both holders of the 1.6.11 copy changed identity, so neither target is a proven landing.
+    /// Both holders of the 1.6.11 copy changed their key: `solid-js` its version, which the
+    /// importer's own move proves, and `seroval-plugins` 1.6.12 its peer context, which the moved
+    /// `solid-js` proves in turn. Each keeps its requirement at 1.6.12, so that copy replaced
+    /// 1.6.11 and 1.7.5 did not.
     #[test]
-    fn changed_holders_credit_neither_seroval_target() -> eyre::Result<()> {
+    fn changed_holders_keep_their_requirements() -> eyre::Result<()> {
         let ledger = ledger(SEROVAL_BEFORE, SEROVAL_AFTER)?;
-        for target in ["1.6.12", "1.7.5"] {
-            let landing = ledger.landing(&transitive("seroval", "1.6.11", target));
-            assert!(!landing.replaced(), "{landing:?}");
-            assert!(landing.explains_hold(), "{landing:?}");
-            assert_eq!(
-                landing.unpaired,
-                BTreeSet::from(["seroval-plugins@1.6.12".into(), "solid-js@1.9.17".into()])
-            );
-        }
+        let landed = ledger.landing(&transitive("seroval", "1.6.11", "1.6.12"));
+        assert!(landed.replaced(), "{landed:?}");
+        assert_eq!(
+            landed.reached,
+            BTreeSet::from(["seroval-plugins@1.6.12".into(), "solid-js@1.9.18".into()])
+        );
+
+        let missed = ledger.landing(&transitive("seroval", "1.6.11", "1.7.5"));
+        assert!(!missed.replaced(), "{missed:?}");
+        assert_eq!(missed.settled(), Some("1.6.12"));
+        Ok(())
+    }
+
+    /// A holder that changed its key keeps no requirement without a proof of the record it became:
+    /// the importer still binds `p` 1.0.0, so nothing shows that `p` 1.1.0 took its place.
+    #[test]
+    fn a_holder_nothing_proves_to_have_moved_leaves_its_requirement_unpaired() -> eyre::Result<()> {
+        let before = shared_copy("1.0.0", "1.0.0");
+        let after = shared_copy("1.2.0", "1.2.0").replace("p@1.0.0", "p@1.1.0");
+        let landing = ledger(&before, &after)?.landing(&transitive("leaf", "1.0.0", "1.2.0"));
+        assert!(!landing.replaced(), "{landing:?}");
+        assert_eq!(landing.unpaired, BTreeSet::from(["p@1.0.0".into()]));
         Ok(())
     }
 
@@ -656,10 +680,6 @@ pub(crate) mod tests {
         let before = shared_copy("1.0.0", "1.0.0");
         let after = shared_copy("1.2.0", "1.2.0");
         let planned = transitive("leaf", "1.0.0", "1.2.0");
-        let (header, snapshots) = after
-            .split_once("snapshots:")
-            .expect("fixture has snapshots");
-        let regrouped = snapshots.replacen("dependencies:", "optionalDependencies:", 1);
         for unproven in [
             after.replace("sha512-p", "sha512-other"),
             after.replacen("leaf: 1.2.0", "leaf: 1.2.0(missing@1.0.0)", 1),
@@ -668,7 +688,6 @@ pub(crate) mod tests {
                 .replacen("leaf: 1.2.0", "leaf: link:../leaf", 1)
                 .replace("p@1.0.0", "p@1.1.0")
                 .replacen("version: 1.0.0", "version: 1.1.0", 1),
-            format!("{header}snapshots:{regrouped}"),
         ] {
             let landing = ledger(&before, &unproven)?.landing(&planned);
             assert!(!landing.replaced(), "{landing:?}");

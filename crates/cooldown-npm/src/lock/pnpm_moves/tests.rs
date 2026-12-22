@@ -1,10 +1,10 @@
-use super::compare_lock;
+use super::{CopyLedger, compare_lock};
 use crate::lock::{NodeLock as _, Pnpm};
 use camino::Utf8PathBuf;
 use color_eyre::eyre;
 use cooldown_core::{
-    CoreError, FileImages, LockComparison, LockMove, LockRelease, MemberRef, PackageId, UpdateKind,
-    Version,
+    Change, CoreError, FileImages, LockComparison, LockMove, LockRelease, MemberRef, PackageId,
+    UpdateKind, Version,
 };
 use indoc::{formatdoc, indoc};
 
@@ -252,12 +252,12 @@ fn a_copy_added_for_another_dependent_is_no_move() -> eyre::Result<()> {
     Ok(())
 }
 
-/// A requirement of a holder whose key changed, by its peer context or its version, has no
-/// continuation, so no move ends at the release it bound or the one it binds.
+/// A holder whose key changed, by its peer context or its version, keeps its requirements where the
+/// importer's own requirement proves which record it became.
 /// A peer context is no part of a release, so `p` moving to another context at one version
 /// neither left nor entered the lock.
 #[test]
-fn a_changed_holder_continues_no_requirement() -> eyre::Result<()> {
+fn a_holder_that_moved_keeps_its_requirements() -> eyre::Result<()> {
     let holder = |key: &str, leaf: &str| {
         formatdoc! {"
             {key}:
@@ -278,14 +278,15 @@ fn a_changed_holder_continues_no_requirement() -> eyre::Result<()> {
         &holder("p@1.0.0(peer@2.0.0)", "1.1.0"),
     );
     // `p` itself kept its version and changed only its peer context, which is no move either.
+    let leaf = || moved("leaf", "1.0.0", "1.1.0", UpdateKind::Minor, vec![]);
     let compared = compare(&before, &after)?;
-    assert_eq!(compared.moves, []);
+    assert_eq!(compared.moves, [leaf()]);
     assert_eq!(
         inventory(&compared),
         [
-            "-leaf 1.0.0 npm",
+            "-leaf 1.0.0 npm by #0",
             "-peer 1.0.0 npm",
-            "+leaf 1.1.0 npm",
+            "+leaf 1.1.0 npm by #0",
             "+peer 2.0.0 npm"
         ]
     );
@@ -301,27 +302,308 @@ fn a_changed_holder_continues_no_requirement() -> eyre::Result<()> {
         &["p@1.1.0", "leaf@1.1.0"],
         &holder("p@1.1.0", "1.1.0"),
     );
-    // The importer's `p` moves, while `leaf`, held by `p@1.0.0` and then by `p@1.1.0`, does not.
+    // The importer's `p` moves, and `leaf`, held by `p@1.0.0` and then by `p@1.1.0`, with it.
     let compared = compare(&before, &after)?;
     assert_eq!(
         compared.moves,
-        [moved(
-            "p",
-            "1.0.0",
-            "1.1.0",
-            UpdateKind::Minor,
-            vec![importer(".", ".")],
-        )]
+        [
+            leaf(),
+            moved(
+                "p",
+                "1.0.0",
+                "1.1.0",
+                UpdateKind::Minor,
+                vec![importer(".", ".")],
+            )
+        ]
     );
     assert_eq!(
         inventory(&compared),
         [
-            "-leaf 1.0.0 npm",
-            "-p 1.0.0 npm by #0",
-            "+leaf 1.1.0 npm",
-            "+p 1.1.0 npm by #0"
+            "-leaf 1.0.0 npm by #0",
+            "-p 1.0.0 npm by #1",
+            "+leaf 1.1.0 npm by #0",
+            "+p 1.1.0 npm by #1"
         ]
     );
+    Ok(())
+}
+
+/// A lock whose importers and snapshots each list their `(key, version)` requirements under
+/// `dependencies`, with a release for every snapshot and every version one binds.
+fn graph(importers: &[Listing<'_>], snapshots: &[Listing<'_>]) -> String {
+    let importers: String = importers
+        .iter()
+        .map(|(path, requirements)| root(requirements).replacen('.', path, 1))
+        .collect();
+    let mut releases = std::collections::BTreeSet::new();
+    for (key, requirements) in snapshots {
+        releases.insert((*key).to_owned());
+        releases.extend(
+            requirements
+                .iter()
+                .map(|(name, version)| format!("{name}@{version}")),
+        );
+    }
+    let snapshots: String = snapshots
+        .iter()
+        .map(|(key, requirements)| {
+            let requirements = requirements
+                .iter()
+                .map(|(name, version)| format!("{name}: {version}"))
+                .collect::<Vec<_>>()
+                .join("\n");
+            formatdoc! {"
+                {key}:
+                  dependencies:
+                {requirements}", requirements = indented(&requirements, 4)}
+        })
+        .collect();
+    let releases: Vec<&str> = releases.iter().map(String::as_str).collect();
+    lock(&importers, &releases, &snapshots)
+}
+
+/// An importer or snapshot and the `(key, version)` requirements it lists.
+type Listing<'a> = (&'a str, &'a [(&'a str, &'a str)]);
+
+/// Whether the settlement of an advance credits `x` 1.0.0 → 2.0.0, and every move of `x` the lock
+/// comparison reports.
+fn judged(before: &str, after: &str) -> eyre::Result<(bool, Vec<String>)> {
+    let planned = Change {
+        package: PackageId::new(Pnpm::ID, "x", None),
+        from: Version::new("1.0.0"),
+        to: Version::new("2.0.0"),
+        kind: UpdateKind::Major,
+        downgrade: false,
+        direct: false,
+        members: Vec::new(),
+    };
+    let landing = CopyLedger::read(Some(before), after)?.landing(&planned);
+    let moves = compare(before, after)?
+        .moves
+        .iter()
+        .filter(|moved| moved.package.name == "x")
+        .map(|moved| format!("{} -> {}", moved.from, moved.to))
+        .collect();
+    Ok((landing.replaced(), moves))
+}
+
+/// Two locks of `x`'s dependents, with what the settlement of an advance and the comparison the
+/// final report reads make of `x`.
+struct Case<'a> {
+    name: &'a str,
+    before: String,
+    after: String,
+    /// Whether the settlement credits `x` 1.0.0 → 2.0.0.
+    replaced: bool,
+    moves: &'a [&'a str],
+}
+
+fn assert_judged(cases: &[Case<'_>]) -> eyre::Result<()> {
+    for Case {
+        name,
+        before,
+        after,
+        replaced,
+        moves,
+    } in cases
+    {
+        let (settled, reported) = judged(before, after)?;
+        assert_eq!(settled, *replaced, "{name}");
+        assert_eq!(reported, *moves, "{name}");
+    }
+    Ok(())
+}
+
+/// A holder that went on as several records takes its requirement along to each, the record it
+/// already was included, and the copy landed only where all of them bind the target.
+#[test]
+fn a_split_holder_keeps_its_requirement_in_every_record() -> eyre::Result<()> {
+    let shared = |x: &str| {
+        graph(
+            &[("app", &[("p", "1.0.0")]), ("web", &[("p", "1.0.0")])],
+            &[("p@1.0.0", &[("x", x)])],
+        )
+    };
+    let split = |kept: &str, moved: &str| {
+        graph(
+            &[("app", &[("p", "1.0.0")]), ("web", &[("p", "2.0.0")])],
+            &[("p@1.0.0", &[("x", kept)]), ("p@2.0.0", &[("x", moved)])],
+        )
+    };
+    assert_judged(&[
+        Case {
+            name: "a holder that stays for one importer and moves for another must land on both",
+            before: shared("1.0.0"),
+            after: split("2.0.0", "3.0.0"),
+            replaced: false,
+            moves: &["1.0.0 -> 2.0.0", "1.0.0 -> 3.0.0"],
+        },
+        Case {
+            name: "and lands once it did",
+            before: shared("1.0.0"),
+            after: split("2.0.0", "2.0.0"),
+            replaced: true,
+            moves: &["1.0.0 -> 2.0.0"],
+        },
+    ])
+}
+
+/// A holder that moved keeps its requirements, whether it dropped one, became one record with
+/// another, or requires its own dependent.
+#[test]
+fn a_moved_holder_takes_its_requirements_along() -> eyre::Result<()> {
+    assert_judged(&[
+        Case {
+            name: "a moved holder that dropped the requirement holds nothing back, whatever \
+                   another copy of it binds",
+            before: graph(
+                &[
+                    ("a", &[("p", "1.0.0")]),
+                    ("b", &[("p", "2.0.0")]),
+                    ("c", &[("q", "1.0.0")]),
+                ],
+                &[
+                    ("p@1.0.0", &[("x", "1.0.0")]),
+                    ("p@2.0.0", &[("x", "3.0.0")]),
+                    ("q@1.0.0", &[("x", "1.0.0")]),
+                ],
+            ),
+            after: graph(
+                &[
+                    ("a", &[("p", "1.1.0")]),
+                    ("b", &[("p", "2.1.0")]),
+                    ("c", &[("q", "1.0.0")]),
+                ],
+                &[
+                    ("p@1.1.0", &[("y", "1.0.0")]),
+                    ("p@2.1.0", &[("x", "3.0.0")]),
+                    ("q@1.0.0", &[("x", "2.0.0")]),
+                ],
+            ),
+            replaced: true,
+            moves: &["1.0.0 -> 2.0.0"],
+        },
+        Case {
+            name: "two holders that became one both go on in it",
+            before: graph(
+                &[("app", &[("p", "1.0.0")]), ("web", &[("p", "2.0.0")])],
+                &[
+                    ("p@1.0.0", &[("x", "1.0.0")]),
+                    ("p@2.0.0", &[("x", "1.0.0")]),
+                ],
+            ),
+            after: graph(
+                &[("app", &[("p", "3.0.0")]), ("web", &[("p", "3.0.0")])],
+                &[("p@3.0.0", &[("x", "2.0.0")])],
+            ),
+            replaced: true,
+            moves: &["1.0.0 -> 2.0.0"],
+        },
+        Case {
+            name: "holders that require each other are followed once",
+            before: graph(
+                &[("app", &[("p", "1.0.0")])],
+                &[
+                    ("p@1.0.0", &[("q", "1.0.0")]),
+                    ("q@1.0.0", &[("p", "1.0.0"), ("x", "1.0.0")]),
+                ],
+            ),
+            after: graph(
+                &[("app", &[("p", "2.0.0")])],
+                &[
+                    ("p@2.0.0", &[("q", "2.0.0")]),
+                    ("q@2.0.0", &[("p", "2.0.0"), ("x", "2.0.0")]),
+                ],
+            ),
+            replaced: true,
+            moves: &["1.0.0 -> 2.0.0"],
+        },
+    ])
+}
+
+/// An artifact replaced under the same key may require anything, so no requirement of it, and none
+/// below it, goes on.
+#[test]
+fn a_republished_holder_takes_no_requirement_along() -> eyre::Result<()> {
+    assert_judged(&[Case {
+        name: "a holder republished under its key proves nothing below it",
+        before: graph(
+            &[("app", &[("h", "1.0.0")])],
+            &[
+                ("h@1.0.0", &[("p", "1.0.0")]),
+                ("p@1.0.0", &[("x", "1.0.0")]),
+            ],
+        ),
+        after: graph(
+            &[("app", &[("h", "1.0.0")])],
+            &[
+                ("h@1.0.0", &[("p", "2.0.0")]),
+                ("p@2.0.0", &[("x", "2.0.0")]),
+            ],
+        )
+        .replacen(
+            "'h@1.0.0':\n    resolution: {integrity: sha512-x}",
+            "'h@1.0.0':\n    resolution: {integrity: sha512-y}",
+            1,
+        ),
+        replaced: false,
+        moves: &[],
+    }])
+}
+
+/// A requirement goes on in its own dependency group, and changes groups only where one is left on
+/// either side.
+#[test]
+fn a_requirement_changes_its_group_only_one_for_one() -> eyre::Result<()> {
+    // The root importer listing `x` once per `(group, version)`.
+    let listing = |groups: &[(&str, &str)]| {
+        let entries: String = groups
+            .iter()
+            .map(|(group, version)| {
+                formatdoc! {"
+                    {group}:
+                      x:
+                        specifier: '*'
+                        version: {version}
+                "}
+            })
+            .collect();
+        let releases: std::collections::BTreeSet<String> = groups
+            .iter()
+            .map(|(_, version)| format!("x@{version}"))
+            .collect();
+        let releases: Vec<&str> = releases.iter().map(String::as_str).collect();
+        lock(&format!(".:\n{}", indented(&entries, 2)), &releases, "")
+    };
+    let (prod, dev, optional) = ("dependencies", "devDependencies", "optionalDependencies");
+    for (name, before, after, replaced, moves) in [
+        (
+            "the only one changed its group",
+            listing(&[(prod, "1.0.0")]),
+            listing(&[(dev, "2.0.0")]),
+            true,
+            &["1.0.0 -> 2.0.0"][..],
+        ),
+        (
+            "the one whose group stayed goes on there, and the other was dropped",
+            listing(&[(prod, "3.0.0"), (optional, "1.0.0")]),
+            listing(&[(prod, "2.0.0")]),
+            false,
+            &["3.0.0 -> 2.0.0"],
+        ),
+        (
+            "two groups could each hold it now",
+            listing(&[(prod, "1.0.0")]),
+            listing(&[(dev, "2.0.0"), (optional, "2.0.0")]),
+            false,
+            &[],
+        ),
+    ] {
+        let (settled, reported) = judged(&before, &after)?;
+        assert_eq!(settled, replaced, "{name}");
+        assert_eq!(reported, moves, "{name}");
+    }
     Ok(())
 }
 
@@ -761,8 +1043,8 @@ fn a_lock_with_an_unreadable_importer_is_not_compared() {
     );
 }
 
-/// A resolved package holds the same requirement in both locks only when its `resolution` is
-/// equal in both: `p@1.0.0` served from another tarball host may require anything, so its new
+/// A resolved package keeps its requirements under one key only when its `resolution` is equal in
+/// both locks: `p@1.0.0` served from another tarball host may require anything, so its new
 /// `leaf` proves no move, and the two `p@1.0.0` records are a release that left and one that
 /// arrived.
 #[test]

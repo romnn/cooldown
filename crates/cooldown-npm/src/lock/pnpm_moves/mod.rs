@@ -1,13 +1,14 @@
 //! The comparison of two images of a `pnpm-lock.yaml`: the moves each proven by a requirement
-//! both images hold, and the releases one image holds and the other does not.
+//! both images prove to be one, and the releases one image holds and the other does not.
 //!
 //! A requirement is the record that holds it, a workspace importer or one peer context of a
 //! resolved package, with the dependency group it is listed under and its declared key.
 //! A move is claimed only where one requirement binds one release record of a package in the
 //! earlier lock and another release record of that package, from the same origin, in the later
 //! one.
-//! A resolved package holds the same requirement in both locks only when its `resolution` is
-//! equal in both, since a package replaced under the same key may require anything.
+//! Which requirement of the later lock an earlier one went on as is proven from the importers down
+//! ([`continuations`]), so a holder that took another version or peer context keeps its
+//! requirements.
 //! Pairing departing copies with arriving ones by name, newest version, or count would invent
 //! moves between unrelated copies.
 //!
@@ -16,6 +17,7 @@
 //! Its peer contexts are no part of it, so a package that only changed which peers it binds
 //! neither left nor entered the lock.
 
+mod continuations;
 mod copies;
 
 pub(crate) use copies::CopyLanding;
@@ -23,6 +25,7 @@ pub use copies::CopyLedger;
 #[cfg(all(test, unix))]
 pub(crate) use copies::tests as copy_tests;
 
+use self::continuations::{Continuations, Outcome};
 use super::bindings::split_snapshot_key;
 use super::yarn::tarball_registry;
 use super::{
@@ -117,16 +120,10 @@ impl Record {
     }
 }
 
-/// What the later lock records under an earlier requirement's exact key.
-enum AfterBinding<'image> {
-    Missing,
-    ChangedHolder,
-    /// The same holder still lists this requirement. Its target may be unreadable.
-    SameHolder(Option<&'image Record>),
-}
-
 /// The requirements and package resolutions of one pnpm lock.
 struct Image {
+    /// Every importer and snapshot, those that list no requirement included.
+    holders: BTreeSet<Holder>,
     /// Each listed requirement, with its registry target where its value names one.
     bindings: BTreeMap<Requirement, Option<Record>>,
     /// The `resolution` of each `packages:` entry that has one, by the entry's key.
@@ -247,7 +244,19 @@ impl Image {
             bindings.insert(requirement, record);
         }
 
+        let holders = document
+            .importers
+            .keys()
+            .filter(|path| is_workspace_relative(path))
+            .map(|path| Holder::Importer(path.to_owned()))
+            .chain(
+                snapshot_keys
+                    .into_iter()
+                    .map(|key| Holder::Snapshot(key.to_owned())),
+            )
+            .collect();
         Self {
+            holders,
             bindings,
             resolutions,
         }
@@ -256,28 +265,6 @@ impl Image {
     /// The `resolution` of the package whose snapshot `key` is, peer suffix stripped.
     fn holder_resolution(&self, key: &str) -> Option<&PnpmResolution> {
         self.resolutions.get(strip_pnpm_peer_suffixes(key))
-    }
-
-    /// Whether `after` lists the requirement and both locks identify its holder.
-    fn binding_after<'after>(
-        &self,
-        after: &'after Self,
-        requirement: &Requirement,
-    ) -> AfterBinding<'after> {
-        let Some(target) = after.bindings.get(requirement) else {
-            return AfterBinding::Missing;
-        };
-        let same_holder = match &requirement.holder {
-            Holder::Importer(_) => true,
-            Holder::Snapshot(key) => self
-                .holder_resolution(key)
-                .is_some_and(|resolution| after.holder_resolution(key) == Some(resolution)),
-        };
-        if same_holder {
-            AfterBinding::SameHolder(target.as_ref())
-        } else {
-            AfterBinding::ChangedHolder
-        }
     }
 }
 
@@ -593,15 +580,13 @@ pub(crate) fn compare_lock(
 /// The moves from the image `before` to the image `after`, sorted by package, origin, versions
 /// and peer context.
 ///
-/// One move gathers every requirement both locks hold, under the same record, group and key, that
-/// bound one record before and another record after, of the same real package from the same
-/// origin, at versions npm semver orders apart.
-/// A record whose key changed, such as a package whose peer context or version moved, holds no
-/// requirement of the other lock; an alias retargeted onto another package, a move between two
-/// explicit registries, and a change of peer context or build metadata alone move nothing.
-/// Neither does a requirement the locks do not prove the same requirement of the same origin:
-/// its holder's `resolution` differs or is missing, or one side names its registry and the other
-/// does not.
+/// One move gathers every requirement that provably went on ([`Continuations`]) and bound one
+/// record before and another record after, of the same real package from the same origin, at
+/// versions npm semver orders apart.
+/// An alias retargeted onto another package, a move between two explicit registries, and a change
+/// of peer context or build metadata alone move nothing.
+/// Neither does a requirement whose holder no record provably continues, or one whose origin the
+/// locks do not prove the same, such as when one side names its registry and the other does not.
 /// Each peer context of a release is its own record, so the moves of two contexts stay apart.
 /// A move names the importers among its requirements by the `package.json` that `manifests`
 /// captured for each.
@@ -612,11 +597,9 @@ fn prove<'image>(
 ) -> Vec<Proven<'image>> {
     // Group the continuing requirements by the records they moved between
     let mut grouped: BTreeMap<Endpoints<'_>, BTreeSet<MemberRef>> = BTreeMap::new();
-    for (requirement, from) in &before.bindings {
-        let Some(from) = from else {
-            continue;
-        };
-        let AfterBinding::SameHolder(Some(to)) = before.binding_after(after, requirement) else {
+    for continuation in Continuations::of(before, after).proven {
+        let (Some(from), Outcome::Listed(_, Some(to))) = (continuation.from, continuation.outcome)
+        else {
             continue;
         };
         if !from.same_package(to) || step(&from.version, &to.version).is_none() {
@@ -625,7 +608,7 @@ fn prove<'image>(
         grouped
             .entry(Endpoints { from, to })
             .or_default()
-            .extend(requirement.member(manifests));
+            .extend(continuation.requirement.member(manifests));
     }
 
     // Report rows label every origin `npm`, so a package served from two origins shares a label

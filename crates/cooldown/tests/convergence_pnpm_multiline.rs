@@ -705,8 +705,8 @@ const MOVING_DEPENDENT_PACKAGE_JSON: &str = indoc::indoc! {r#"
 
 const MOVING_DEPENDENT_FREEZE: &str = "2024-12-01T00:00:00Z";
 
-/// A duplicated package can follow its holder to a new release, while both commands withhold
-/// credit for the candidate whose original requirement the lock cannot trace.
+/// A duplicated package follows its holder to a new release, and both commands credit the move:
+/// `wrap-ansi`'s requirement proves which `strip-ansi` its holder became.
 #[test]
 fn one_copy_advances_beside_another_while_its_dependent_moves() {
     skip_if_missing!("pnpm");
@@ -738,7 +738,8 @@ fn one_copy_advances_beside_another_while_its_dependent_moves() {
         .iter()
         .find(|row| row["name"] == "ansi-regex" && row["current"] == "6.0.1")
         .expect("outdated reports the transitive 6.0.1 copy");
-    assert_eq!(ansi_regex["status"], "blocked", "{ansi_regex}");
+    assert_eq!(ansi_regex["status"], "adoptable", "{ansi_regex}");
+    assert_eq!(ansi_regex["adoptableTarget"], "6.1.0", "{ansi_regex}");
     assert_eq!(fixture.read_bytes("pnpm-lock.yaml"), seeded);
 
     let upgrade = fixture.cooldown_json(&["upgrade", "--freeze", MOVING_DEPENDENT_FREEZE]);
@@ -765,13 +766,12 @@ fn one_copy_advances_beside_another_while_its_dependent_moves() {
         "report: {:?}",
         upgrade.items()
     );
-    // `wrap-ansi` kept its version, so its requirement proves the `strip-ansi` move; the
-    // `ansi-regex` copy's only holder, that `strip-ansi`, moved too, so nothing proves which
-    // version replaced which: no move row claims it, and the version the lock lost and the one
-    // it gained are rows of their own.
+    // `wrap-ansi` kept its version, so its requirement proves the `strip-ansi` move, and that
+    // `strip-ansi`'s own requirement the `ansi-regex` one: each is a move row, and neither
+    // version is a release row of its own.
     assert_eq!(
         applied_moves(&upgrade, "ansi-regex"),
-        Vec::<String>::new(),
+        ["6.0.1 -> 6.1.0"],
         "report: {:?}",
         upgrade.items()
     );
@@ -784,7 +784,7 @@ fn one_copy_advances_beside_another_while_its_dependent_moves() {
     let releases = upgrade.lock_releases(".");
     for ansi_regex in ["-ansi-regex 6.0.1", "+ansi-regex 6.1.0"] {
         assert!(
-            releases.iter().any(|release| release == ansi_regex),
+            !releases.iter().any(|release| release == ansi_regex),
             "report: {:?}",
             upgrade.items()
         );
@@ -792,7 +792,7 @@ fn one_copy_advances_beside_another_while_its_dependent_moves() {
     assert!(upgrade.warnings_of_kind("unpaired_move").is_empty());
     assert_eq!(
         held_moves(&upgrade, "ansi-regex"),
-        ["6.0.1 -> 6.1.0"],
+        Vec::<String>::new(),
         "report: {:?}",
         upgrade.items()
     );
@@ -886,25 +886,20 @@ fn a_held_copy_does_not_hold_back_its_sibling_on_the_same_target() {
         "report: {:?}",
         upgrade.items()
     );
-    // The plugin's own move stays proven. Its changed snapshot leaves a requirement into
-    // `seroval` unpaired, so the final report records that release replacement separately.
+    // The plugin's move proves which peer context its requirement into `seroval` went on in, so
+    // that copy's move is a row of its own too, and only the tilde dependent's copies are held.
     assert_eq!(
         applied_moves(&upgrade, "seroval-plugins"),
         ["1.7.1 -> 1.7.2"]
     );
     assert_eq!(held_moves(&upgrade, "seroval-plugins"), ["1.6.12 -> 1.7.2"]);
-    assert_eq!(applied_moves(&upgrade, "seroval"), Vec::<String>::new());
-    assert_eq!(
-        held_moves(&upgrade, "seroval"),
-        ["1.6.12 -> 1.7.2", "1.7.1 -> 1.7.2"]
-    );
+    assert_eq!(applied_moves(&upgrade, "seroval"), ["1.7.1 -> 1.7.2"]);
+    assert_eq!(held_moves(&upgrade, "seroval"), ["1.6.12 -> 1.7.2"]);
     let releases = upgrade.lock_releases(".");
-    for release in ["-seroval 1.7.1", "+seroval 1.7.2"] {
-        assert!(
-            releases.iter().any(|entry| entry == release),
-            "{releases:?}"
-        );
-    }
+    assert!(
+        !releases.iter().any(|entry| entry.contains("seroval ")),
+        "{releases:?}"
+    );
 
     // Converged: a second run moves nothing.
     let second = fixture.cooldown_json(&["upgrade", "--freeze", SHARED_COPY_FREEZE]);

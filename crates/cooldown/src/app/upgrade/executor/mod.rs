@@ -1975,7 +1975,9 @@ impl<'a, 'b> ProjectUpgradeExecutor<'a, 'b> {
                                 || superseded_upgrade(&change, &outcomes));
                         if !settled {
                             rejected.push(RejectedUpgrade {
-                                skipped: held_upgrade_info(&change, &outcomes),
+                                skipped: held_upgrade_info(&change, &outcomes).or_else(|| {
+                                    displacement(&change, &accepted, &landed, &outcomes)
+                                }),
                                 change,
                                 residual: PolicyResidual::default(),
                             });
@@ -5728,6 +5730,31 @@ fn keeps_accepted(accepted: &[Change], landed: &[Change], outcomes: &[BatchOutco
     accepted
         .iter()
         .all(|change| contains_upgrade(landed, change) || superseded_upgrade(change, outcomes))
+}
+
+/// The hold of a `change` that landed in a trial which did not keep a move accepted earlier,
+/// naming that move; `None` when `change` did not land or every `accepted` move survived
+/// ([`keeps_accepted`]).
+fn displacement(
+    change: &Change,
+    accepted: &[Change],
+    landed: &[Change],
+    outcomes: &[BatchOutcome],
+) -> Option<SkippedInfo> {
+    if !contains_upgrade(landed, change) {
+        return None;
+    }
+    let lost = accepted.iter().find(|accepted| {
+        !contains_upgrade(landed, accepted) && !superseded_upgrade(accepted, outcomes)
+    })?;
+    Some(SkippedInfo {
+        reason: SkipReason::ResolverConflict,
+        message: format!(
+            "its trial did not keep the accepted move of {} {} → {}",
+            lost.package.name, lost.from, lost.to
+        ),
+        offending: Some(lost.package.name.clone()),
+    })
 }
 
 /// Whether a committed batch of `outcomes` attests that another move superseded `change`

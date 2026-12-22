@@ -904,12 +904,59 @@ fn snapshot_requirements(lock: &[u8]) -> std::collections::BTreeMap<(String, Str
     requirements
 }
 
+/// Asserts that each row of a package outside `declared` has a dependent, itself moved from one
+/// release to another by a row, that required the row's old version in `before` and requires its
+/// new one in `after`.
+///
+/// A row without one would be a pair invented between unrelated holders.
+fn assert_transitives_follow_a_dependent(
+    report: &support::Envelope,
+    declared: &std::collections::BTreeSet<String>,
+    before: &std::collections::BTreeMap<(String, String), String>,
+    after: &std::collections::BTreeMap<(String, String), String>,
+) {
+    let rows: Vec<(String, ChangeVersions)> = report
+        .applied_names()
+        .into_iter()
+        .flat_map(|name| {
+            let changes = report.changes_for(&name);
+            changes
+                .into_iter()
+                .map(move |change| (name.clone(), change))
+        })
+        .collect();
+    let requires = |held: &std::collections::BTreeMap<(String, String), String>,
+                    dependent: &str,
+                    name: &str,
+                    version: &str| {
+        held.iter().any(|((holder, required), bound)| {
+            holder.split('(').next() == Some(dependent) && required == name && bound == version
+        })
+    };
+    let transitive: Vec<_> = rows
+        .iter()
+        .filter(|(name, _)| !declared.contains(name))
+        .collect();
+    assert!(!transitive.is_empty(), "eslint's own dependencies moved");
+    for (name, row) in transitive {
+        assert!(
+            rows.iter().any(|(holder, moved)| {
+                requires(before, &format!("{holder}@{}", moved.from), name, &row.from)
+                    && requires(after, &format!("{holder}@{}", moved.to), name, &row.to)
+            }),
+            "no dependent took {name} {} → {} along",
+            row.from,
+            row.to
+        );
+    }
+}
+
 /// Every row of an upgrade is a move between two releases the lock recorded, and every package the
 /// importer declares that moved has exactly its own move's row.
 ///
 /// The joint resolve also moves transitives whose every holder moved with them, such as eslint's
-/// own dependencies: no surviving requirement proves where such a package went, so it has no
-/// move row, and the versions the lock lost and gained are rows of their own instead.
+/// own dependencies: each has a move row exactly where a dependent of it, in the release that
+/// dependent moved to, went from the one version to the other.
 #[test]
 fn upgrade_reports_only_moves_the_lock_proves() {
     skip_if_missing!("pnpm");
@@ -966,9 +1013,7 @@ fn upgrade_reports_only_moves_the_lock_proves() {
         "the upgrade should move a declared package"
     );
     // No package both locks hold binds another version of a requirement: every transitive the
-    // joint resolve moved went with a holder that changed version too, so no surviving
-    // requirement proves its move, and the declared moves are the only rows. A row of any other
-    // package would be a pair invented between unrelated holders.
+    // joint resolve moved went with a holder that changed version too.
     let (held_before, held_after) = (
         snapshot_requirements(&lock_before),
         snapshot_requirements(&lock_after),
@@ -992,7 +1037,7 @@ fn upgrade_reports_only_moves_the_lock_proves() {
         }
     }
     assert_eq!(surviving_moves, []);
-    assert_eq!(report.applied_names(), declared_moves);
+    assert_transitives_follow_a_dependent(&report, &declared_moves, &held_before, &held_after);
     // Each release row names a `packages:` entry the lock lost or gained, so a package that kept
     // its version and only binds other peers, as `@eslint-community/eslint-utils` does after the
     // eslint major, is no row.

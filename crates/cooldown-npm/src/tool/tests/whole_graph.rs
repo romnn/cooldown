@@ -535,9 +535,9 @@ fn transitive(name: &str, from: &str, to: &str) -> Change {
 
 /// The issue's `seroval` run: the root's declared copy moves 1.7.4 → 1.7.5 while the undeclared
 /// 1.6.11 copy `solid-js` binds only moves to 1.6.12.
-/// The 1.6.11 copy's planned 1.7.5 is never credited, and its move to 1.6.12 is no row: both
-/// of its holders, `solid-js` and the `seroval-plugins` peer context, changed their own lock
-/// records, so no requirement continues across the two locks to prove it.
+/// The 1.6.11 copy's planned 1.7.5 is never credited, and its move to 1.6.12 is a row of its own:
+/// the importer proves which `solid-js` its holder became, and that one which `seroval-plugins`
+/// peer context the other became.
 #[tokio::test]
 async fn the_old_copy_move_is_reported_beside_the_declared_upgrade() -> eyre::Result<()> {
     use crate::lock::copy_tests::{SEROVAL_AFTER, SEROVAL_BEFORE};
@@ -564,7 +564,7 @@ async fn the_old_copy_move_is_reported_beside_the_declared_upgrade() -> eyre::Re
 
     let report = apply(&tool, &project(&root), plan).await?;
 
-    // The declared moves land.
+    // The declared moves land, with the move the undeclared copy did make.
     let rows: Vec<(&str, &str, &str, bool)> = report
         .applied
         .iter()
@@ -583,6 +583,7 @@ async fn the_old_copy_move_is_reported_beside_the_declared_upgrade() -> eyre::Re
             ("seroval", "1.7.4", "1.7.5", true),
             ("seroval-plugins", "1.7.4", "1.7.6", true),
             ("solid-js", "1.9.17", "1.9.18", true),
+            ("seroval", "1.6.11", "1.6.12", false),
         ],
         "{report:?}"
     );
@@ -593,6 +594,74 @@ async fn the_old_copy_move_is_reported_beside_the_declared_upgrade() -> eyre::Re
     assert_eq!(hold.change, undeclared);
     assert_eq!(hold.reason, SkipReason::MultiVersionHeld);
     assert!(report.warnings.is_empty(), "{:?}", report.warnings);
+    Ok(())
+}
+
+/// A planned transitive move lands although its holder changed its key: the declared `bundler`
+/// move gives `plugin` a new peer context, whose requirement continues the old one, so the copy's
+/// move is still proven and the trial keeps both rows.
+#[tokio::test]
+async fn a_move_whose_holder_changed_its_peer_context_lands() -> eyre::Result<()> {
+    let lock = |bundler: &str, leaf: &str| {
+        formatdoc! {"
+            lockfileVersion: '9.0'
+
+            importers:
+
+              .:
+                dependencies:
+                  bundler:
+                    specifier: ^8.4.0
+                    version: {bundler}
+                  plugin:
+                    specifier: ^1.0.0
+                    version: 1.0.0(bundler@{bundler})
+
+            packages:
+
+              bundler@{bundler}:
+                resolution: {{integrity: sha512-b{bundler}}}
+
+              leaf@{leaf}:
+                resolution: {{integrity: sha512-l{leaf}}}
+
+              plugin@1.0.0:
+                resolution: {{integrity: sha512-p}}
+                peerDependencies:
+                  bundler: ^8.0.0
+
+            snapshots:
+
+              bundler@{bundler}: {{}}
+
+              leaf@{leaf}: {{}}
+
+              plugin@1.0.0(bundler@{bundler}):
+                dependencies:
+                  bundler: {bundler}
+                  leaf: {leaf}
+        "}
+    };
+    let (_directory, root, tool) = settling_project(
+        &serde_json::json!({ "bundler": "^8.4.0", "plugin": "^1.0.0" }),
+        &lock("8.4.0", "7.1.0"),
+        &lock("8.4.1", "7.1.2"),
+    )?;
+    let declared = change("bundler", "8.4.0", "8.4.1", &[("app", ".")]);
+    let accepted = transitive("leaf", "7.1.0", "7.1.2");
+    let plan = Plan {
+        changes: vec![declared.clone(), accepted.clone()],
+        ..Plan::default()
+    };
+
+    let report = apply(&tool, &project(&root), plan).await?;
+
+    assert_eq!(
+        applied_names(&report),
+        vec!["bundler", "leaf"],
+        "{report:?}"
+    );
+    assert!(report.skipped.is_empty(), "{report:?}");
     Ok(())
 }
 
