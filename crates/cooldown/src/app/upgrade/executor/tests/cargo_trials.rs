@@ -98,6 +98,8 @@ enum Failure {
     Crash,
     /// The apply reports recovery evidence it still owns, leaving the lock as it found it.
     PendingRecovery,
+    /// A termination signal arrives while Cargo resolves.
+    Interrupt,
     /// The apply rewrites the lock and then reports that the project changed under it.
     Drift,
 }
@@ -439,6 +441,10 @@ impl FakeCargo {
             },
             Failure::PendingRecovery => {
                 CoreError::PendingRecovery("cargo left recovery evidence".to_string())
+            }
+            Failure::Interrupt => {
+                cooldown_core::interrupt::request();
+                cooldown_core::interrupt::interrupted("checking cargo rejection memo")
             }
             Failure::Drift => {
                 let mut drifted = versions.clone();
@@ -2503,6 +2509,50 @@ async fn failed_fallback_trials_are_reported_and_keep_the_verified_set() -> eyre
         Some("1.0.0:sibling@1.4.0"),
         "{trials}"
     );
+    Ok(())
+}
+
+/// A signal during the first joint trial ends the run: the interruption is reported once, not
+/// on every change of the batch, no recovery or fallback trial follows, and the lock is restored.
+///
+/// The interruption flag is process-global; nextest runs every test in its own process, so it
+/// stays confined to this test.
+#[tokio::test]
+async fn an_interrupted_trial_ends_the_run_with_one_report() -> eyre::Result<()> {
+    let CargoFixture {
+        directory: _directory,
+        workspace,
+        project,
+    } = fixture_with(
+        Resolver::Scripted { held: &[] },
+        4,
+        true,
+        Vec::new(),
+        vec![("sibling@1.4.0", Failure::Interrupt)].into(),
+    )?;
+    let before = lock(&project)?;
+    let outcome = workspace.upgrade(&RunOpts::default()).await;
+    let [interrupted] = outcome.errors.as_slice() else {
+        panic!("one report of the interruption: {:?}", outcome.errors);
+    };
+    assert!(
+        interrupted.message.starts_with("interrupted by a signal;")
+            && interrupted.project.is_none(),
+        "{interrupted:?}"
+    );
+    assert!(
+        outcome
+            .items
+            .iter()
+            .filter_map(UpgradeRow::change)
+            .all(|item| item.error.is_none()),
+        "{:?}",
+        outcome.items
+    );
+    assert_ne!(outcome.exit, Exit::Ok);
+    assert_eq!(lock(&project)?, before);
+    let trials = std::fs::read_to_string(project.root.join("trials"))?;
+    assert_eq!(trials.lines().count(), 1, "{trials}");
     Ok(())
 }
 

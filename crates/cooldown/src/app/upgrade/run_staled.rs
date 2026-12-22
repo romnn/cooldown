@@ -550,6 +550,10 @@ impl Workspace {
     ) {
         let rounds = tracked.len();
         for round in 0..=rounds {
+            // A signal ends the run, so no further lock is probed or refreshed.
+            if cooldown_core::interrupt::requested() {
+                return;
+            }
             let staled = self.staled_tracked_projects(opts, &tracked).await;
             if staled.is_empty() {
                 return;

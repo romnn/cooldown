@@ -284,6 +284,10 @@ impl Workspace {
             locks: earlier.into_iter().collect(),
             ..UpgradeAccum::default()
         };
+        // A project not yet started when a signal arrived stays untouched.
+        if cooldown_core::interrupt::requested() {
+            return acc;
+        }
         let progress = opts.progress.project(pctx.tool, pctx.rel_path.as_str());
         if self.adapter(pctx.tool).is_none() {
             return acc;
@@ -1053,6 +1057,7 @@ fn finalize_outcome(
     mut acc: UpgradeAccum,
     releases: Vec<UpgradeRow>,
 ) -> UpgradeOutcome {
+    cooldown_core::interrupt::report_once(&mut acc.errors);
     let applied = acc
         .items
         .iter()
