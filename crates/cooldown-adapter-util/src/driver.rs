@@ -100,7 +100,7 @@ async fn observed_output(
     invocation: impl FnOnce() -> String,
     kind: InvocationKind,
 ) -> Result<std::process::Output> {
-    let observation = cooldown_core::trace::enabled().then(|| {
+    let mut observation = cooldown_core::trace::enabled().then(|| {
         let operation = cooldown_core::trace::operation_id();
         let native = command.as_std();
         let arguments: Vec<String> = native
@@ -127,14 +127,11 @@ async fn observed_output(
             completed: false,
             operation,
             started: std::time::Instant::now(),
+            exited: None,
         }
     });
-    let operation = observation
-        .as_ref()
-        .map(|observation| observation.operation);
-    let mut exited = None;
     let result =
-        supervised_output_inner(command, tool, invocation, operation, kind, &mut exited).await;
+        supervised_output_inner(command, tool, invocation, observation.as_mut(), kind).await;
     if let Some(mut observation) = observation {
         let termination = result
             .as_ref()
@@ -148,11 +145,7 @@ async fn observed_output(
         observation.completed = true;
         cooldown_core::trace::Event::CommandFinished {
             operation: observation.operation,
-            duration_us: cooldown_core::trace::duration_us(
-                exited
-                    .unwrap_or_else(std::time::Instant::now)
-                    .duration_since(observation.started),
-            ),
+            duration_us: observation.duration_us(),
             exit_code: result.as_ref().ok().and_then(|output| output.status.code()),
             termination,
             error: error.as_deref(),
@@ -171,6 +164,17 @@ struct CommandObservation {
     completed: bool,
     operation: u64,
     started: std::time::Instant,
+    /// When the process was observed to exit, which its output can outlast while a descendant
+    /// holds a pipe open.
+    exited: Option<std::time::Instant>,
+}
+
+impl CommandObservation {
+    /// The time from the start to the observed exit, or to now when none was observed.
+    fn duration_us(&self) -> u64 {
+        let end = self.exited.unwrap_or_else(std::time::Instant::now);
+        cooldown_core::trace::duration_us(end.duration_since(self.started))
+    }
 }
 
 impl Drop for CommandObservation {
@@ -178,7 +182,7 @@ impl Drop for CommandObservation {
         if !self.completed {
             cooldown_core::trace::Event::CommandFinished {
                 operation: self.operation,
-                duration_us: cooldown_core::trace::duration_us(self.started.elapsed()),
+                duration_us: self.duration_us(),
                 exit_code: None,
                 termination: None,
                 error: Some("command future was cancelled before output collection completed"),
@@ -201,15 +205,12 @@ impl Drop for RunningChild {
     }
 }
 
-/// Runs `command` to its end and collects its output, noting in `exited` when its process ended,
-/// which a descendant holding an output pipe open can precede by any time.
 async fn supervised_output_inner(
     command: &mut Command,
     tool: &str,
     invocation: impl FnOnce() -> String,
-    operation: Option<u64>,
+    observation: Option<&mut CommandObservation>,
     kind: InvocationKind,
-    exited: &mut Option<std::time::Instant>,
 ) -> Result<std::process::Output> {
     let activity = || format!("running `{tool}`");
     cooldown_core::interrupt::ensure_not_requested(&activity())?;
@@ -238,10 +239,15 @@ async fn supervised_output_inner(
     let stdout = child.stdout().take();
     let stderr = child.stderr().take();
     let summarized = matches!(kind, InvocationKind::Confidential);
+    let operation = observation
+        .as_ref()
+        .map(|observation| observation.operation);
     let waited = tokio::try_join!(
         async {
             let status = child.wait().await?;
-            *exited = Some(std::time::Instant::now());
+            if let Some(observation) = observation {
+                observation.exited = Some(std::time::Instant::now());
+            }
             Ok(status)
         },
         read_output(
