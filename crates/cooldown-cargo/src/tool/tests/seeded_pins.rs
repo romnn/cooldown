@@ -54,6 +54,23 @@ const SCRIPT: &str = indoc! {r#"
       return 1
     }
 
+    at_target() {
+      awk -v name="$1" '
+        /^\[\[package\]\]/ { selected = 0 }
+        $0 == "name = \"" name "\"" { selected = 1 }
+        selected && $0 == "version = \"1.1.0\"" { found = 1 }
+        END { exit !found }
+      ' Cargo.lock
+    }
+
+    # Every command refuses a lock that holds `breaks-graph` at its target, unless `heals-graph` is
+    # at its own.
+    if [ -f always-broken ] || { [ -f breaks-graph ] && at_target "$(cat breaks-graph)" &&
+      ! { [ -f heals-graph ] && at_target "$(cat heals-graph)"; }; }; then
+      echo 'error: failed to select a version for `core`.' >&2
+      exit 101
+    fi
+
     case "$1" in
       metadata)
         if [ -f interrupt ]; then kill -TERM "$$"; fi
@@ -66,25 +83,25 @@ const SCRIPT: &str = indoc! {r#"
           exit 101
         fi
         if [ -f bad-name ]; then
-          bad=$(cat bad-name)
-          if awk -v bad="$bad" '
-            /^\[\[package\]\]/ { selected = 0 }
-            $0 == "name = \"" bad "\"" { selected = 1 }
-            selected && $0 == "version = \"1.1.0\"" { found = 1 }
-            END { exit !found }
-          ' Cargo.lock; then
+          if at_target "$(cat bad-name)"; then
             echo 'error: joint seed cannot resolve' >&2
             exit 101
           fi
         fi
+        # A locked read never writes the lock.
+        case "$*" in
+          *--locked*)
+            if [ -f stale-before ]; then
+              echo 'error: cannot update the lock file Cargo.lock because --locked was passed to prevent this' >&2
+              exit 101
+            fi
+            echo '{"packages": [], "workspace_members": [], "workspace_root": "", "resolve": null}'
+            exit 0
+            ;;
+        esac
         if [ -f drift-name ]; then
           drift=$(cat drift-name)
-          if awk -v drift="$drift" '
-            /^\[\[package\]\]/ { selected = 0 }
-            $0 == "name = \"" drift "\"" { selected = 1 }
-            selected && $0 == "version = \"1.1.0\"" { found = 1 }
-            END { exit !found }
-          ' Cargo.lock; then
+          if at_target "$drift"; then
             rewrite "$drift" "$crates_io" '1.0.5'
           fi
         fi
@@ -146,6 +163,9 @@ const SCRIPT: &str = indoc! {r#"
           exit 101
         fi
         rewrite "$name" "$crates_io" "$target"
+        if [ -f carried ] && [ "$(cat breaks-graph)" = "$name" ]; then
+          rewrite "$(cat carried)" "$crates_io" "$target"
+        fi
         if [ -f displace-trigger ] && [ "$(cat displace-trigger)" = "$name" ]; then
           rewrite 'pkg000' "$crates_io" '1.2.0'
           rm displace-trigger
@@ -776,6 +796,217 @@ async fn a_partial_seed_pins_only_its_leftover_from_node() -> eyre::Result<()> {
     Ok(())
 }
 
+/// The commands of `invocations` in short: `seed` for an unlocked resolve, `read` for a locked one,
+/// and `pin <crate>` for a precise update.
+fn steps(invocations: &[Vec<String>]) -> Vec<String> {
+    invocations
+        .iter()
+        .map(|arguments| {
+            let pinned = arguments.iter().find_map(|argument| {
+                let (_, spec) = argument.split_once('#')?;
+                spec.split_once('@').map(|(name, _)| format!("pin {name}"))
+            });
+            pinned.unwrap_or_else(|| {
+                let locked = arguments.iter().any(|argument| argument == "--locked");
+                if locked { "read" } else { "seed" }.to_owned()
+            })
+        })
+        .collect()
+}
+
+/// A batch in which one package's pin writes a lock Cargo cannot resolve.
+struct BrokenGraph {
+    name: &'static str,
+    count: usize,
+    /// The fake's switches, each a file and its contents.
+    switches: &'static [(&'static str, &'static str)],
+    held: &'static [&'static str],
+    steps: &'static [&'static str],
+}
+
+const BROKEN_GRAPHS: &[BrokenGraph] = &[
+    BrokenGraph {
+        name: "the next pin exposes it",
+        count: 2,
+        switches: &[("breaks-graph", "pkg000")],
+        held: &["pkg000"],
+        steps: &[
+            "seed",
+            "pin pkg000",
+            "pin pkg001",
+            "read",
+            "read",
+            "pin pkg001",
+            "pin pkg000",
+            "read",
+            "read",
+        ],
+    },
+    BrokenGraph {
+        name: "the next seed exposes it",
+        count: 3,
+        switches: &[("breaks-graph", "pkg000")],
+        held: &["pkg000"],
+        steps: &[
+            "seed",
+            "pin pkg000",
+            "seed",
+            "read",
+            "read",
+            "seed",
+            "pin pkg000",
+            "read",
+            "read",
+        ],
+    },
+    BrokenGraph {
+        name: "the end of the batch exposes it",
+        count: 2,
+        switches: &[("breaks-graph", "pkg001")],
+        held: &["pkg001"],
+        steps: &["seed", "pin pkg000", "pin pkg001", "read", "read"],
+    },
+    BrokenGraph {
+        name: "undoing it puts back a target it had carried along",
+        count: 2,
+        switches: &[("breaks-graph", "pkg000"), ("carried", "pkg001")],
+        held: &["pkg000"],
+        steps: &[
+            "seed",
+            "pin pkg000",
+            "read",
+            "read",
+            "pin pkg001",
+            "pin pkg000",
+            "read",
+            "read",
+        ],
+    },
+    BrokenGraph {
+        name: "a companion that lands later makes it viable",
+        count: 3,
+        switches: &[
+            ("breaks-graph", "pkg000"),
+            ("heals-graph", "pkg001"),
+            ("bad-name", "pkg002"),
+        ],
+        held: &["pkg002"],
+        steps: &[
+            "seed",
+            "pin pkg000",
+            "seed",
+            "read",
+            "read",
+            "seed",
+            "pin pkg001",
+            "pin pkg002",
+            "read",
+            "pin pkg002",
+            "pin pkg000",
+            "pin pkg002",
+            "read",
+        ],
+    },
+];
+
+/// A pin whose lock no longer resolves is undone and held for the conflict it caused, and every
+/// other target lands, whichever later step exposes it.
+#[tokio::test]
+async fn a_pin_that_breaks_the_graph_is_held_instead_of_later_targets() -> eyre::Result<()> {
+    for BrokenGraph {
+        name,
+        count,
+        switches,
+        held,
+        steps: expected,
+    } in BROKEN_GRAPHS
+    {
+        let fixture = SeedFixture::new(*count)?;
+        for (switch, contents) in *switches {
+            std::fs::write(fixture.project.root.join(switch), contents)?;
+        }
+        let journal = fixture.journal().await?;
+        let plan = Plan {
+            changes: fixture.changes.clone(),
+            ..Default::default()
+        };
+        let rejections = fixture
+            .tool
+            .whole_graph_resolve(&fixture.project, &plan, &journal, None)
+            .await?;
+
+        let versions = read_lock(&fixture.project)?.crates_io_locked_versions();
+        let unlanded: Vec<_> = fixture
+            .changes
+            .iter()
+            .filter(|change| !reached(&versions, change))
+            .collect();
+        let names: Vec<_> = unlanded
+            .iter()
+            .map(|change| change.package.name.as_str())
+            .collect();
+        let ran = steps(&fixture.invocations()?);
+        assert_eq!(names, *held, "{name}: {ran:?}");
+        for change in unlanded {
+            assert!(
+                rejections.contains_key(&rejection_key(change)),
+                "{name}: {rejections:?}"
+            );
+        }
+        assert_eq!(ran, *expected, "{name}");
+    }
+    Ok(())
+}
+
+/// A pin is undone only when Cargo accepts the lock it started from, so a lock that has the
+/// conflict already, or one that is out of date, leaves the pin in place.
+#[tokio::test]
+async fn a_pin_is_not_undone_for_a_conflict_it_may_not_have_caused() -> eyre::Result<()> {
+    for switch in ["always-broken", "stale-before"] {
+        let fixture = SeedFixture::new(1)?;
+        let journal = fixture.journal().await?;
+        let mut owned = journal.state_for(&journal)?;
+        let scope = PinScope {
+            project: &fixture.project,
+            plan: &fixture.changes,
+            journal: &journal,
+            observer: None,
+        };
+        let mut rejections = PinRejections::new();
+        let mut stats = PinBatchStats::default();
+        fixture
+            .tool
+            .pin_batch_recorded(
+                scope,
+                &fixture.changes,
+                &mut rejections,
+                &mut stats,
+                &mut owned,
+            )
+            .await?;
+        std::fs::write(fixture.project.root.join("breaks-graph"), "pkg000")?;
+        std::fs::write(fixture.project.root.join(switch), "")?;
+
+        let undone = fixture
+            .tool
+            .undo_graph_breaking_pin(scope, &mut rejections, &mut stats, &mut owned)
+            .await?;
+
+        assert!(!undone, "{switch}");
+        assert!(rejections.is_empty(), "{switch}: {rejections:?}");
+        assert!(
+            read_lock(&fixture.project)?.has_crates_io_package("pkg000", "1.1.0"),
+            "{switch}"
+        );
+        assert_eq!(
+            steps(&fixture.invocations()?),
+            ["pin pkg000", "read", "read"],
+            "{switch}"
+        );
+    }
+    Ok(())
+}
+
 #[derive(Default)]
 struct CallbackRecorder {
     operations: std::sync::atomic::AtomicUsize,
@@ -1244,9 +1475,10 @@ async fn a_fallback_apply_warm_starts_from_the_earlier_landing() -> eyre::Result
         )
         .await?;
     assert!(rejections.is_empty(), "{rejections:?}");
-    // Only the alternative is pinned; the nineteen earlier landings are not resolved again.
+    // Only the alternative is pinned, and the lock it wrote read once; the nineteen earlier
+    // landings are not resolved again.
     let invocations = fixture.invocations()?;
-    assert_eq!(invocations.len(), 1, "{invocations:?}");
+    assert_eq!(steps(&invocations), ["pin pkg013", "read"]);
     assert!(
         invocations
             .iter()

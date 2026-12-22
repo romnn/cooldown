@@ -19,7 +19,7 @@ const BLOCKED_PIN: &str = indoc! {r#"
 "#};
 
 /// The fake `cargo`: a precise pin of `pkg` lands only beside a released `blocker`, every other
-/// pin and every seeded resolve is refused, and `displace` makes the landing drag `sibling` off
+/// pin and every unlocked resolve is refused, and `displace` makes the landing drag `sibling` off
 /// its version too.
 const SCRIPT: &str = indoc! {r#"
     #!/bin/sh
@@ -27,6 +27,12 @@ const SCRIPT: &str = indoc! {r#"
     printf '%s\n' "$*" >> invocations
     case "$1" in
       metadata)
+        case "$*" in
+          *--locked*)
+            echo '{"packages": [], "workspace_members": [], "workspace_root": "", "resolve": null}'
+            exit 0
+            ;;
+        esac
         echo 'error: failed to select a version for `pkg`.' >&2
         exit 101
         ;;

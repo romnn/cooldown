@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- **A Cargo `upgrade` holds the one change whose lock Cargo can no longer resolve, instead of
+  blaming its conflict on every change tried after it.** The other changes land, without a refused
+  retry for each of them.
 - **Compact traces of long runs are far smaller:** a file cooldown re-reads to validate it is
   recorded once per state instead of on every read, and per-lookup TRACE diagnostics stay in
   `--full-trace`.
