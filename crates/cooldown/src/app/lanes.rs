@@ -41,7 +41,7 @@ use futures::future::BoxFuture;
 use std::future::Future;
 use std::num::NonZeroUsize;
 use std::sync::Arc;
-use tokio::task::{JoinError, JoinSet};
+use tokio::task::JoinSet;
 use tracing::Instrument as _;
 use tracing::instrument::WithSubscriber as _;
 
@@ -215,15 +215,29 @@ impl<'a> Lanes<'a> {
         {
             live.spawn(run_lane(lane).in_current_span().with_current_subscriber());
         }
-        let mut finished = Vec::new();
-        while let Some(lane) = live.join_next().await {
-            finished.push(lane);
-            if let Some(lane) = planned.next() {
+        let mut outputs = Vec::new();
+        let mut failure = None;
+        while let Some(finished) = live.join_next().await {
+            match finished {
+                Ok(lane) => outputs.extend(lane),
+                Err(error) => failure = failure.or(Some(error)),
+            }
+            if failure.is_none()
+                && let Some(lane) = planned.next()
+            {
                 live.spawn(run_lane(lane).in_current_span().with_current_subscriber());
             }
         }
-        // A lane's panic waits until every other lane has published or rolled back its projects.
-        let mut outputs: Vec<(usize, T)> = finished.into_iter().flat_map(lane_outputs).collect();
+        // A failed lane starts no further one, and waits until every live lane has published or
+        // rolled back its projects. A lane that a runtime shutting down cancelled fails the run
+        // too, since its projects must never read as projects without findings.
+        if let Some(error) = failure {
+            std::panic::resume_unwind(
+                error
+                    .try_into_panic()
+                    .unwrap_or_else(|cancelled| Box::new(cancelled.to_string())),
+            );
+        }
         outputs.sort_by_key(|(index, _)| *index);
         outputs.into_iter().map(|(_, output)| output).collect()
     }
@@ -236,20 +250,6 @@ async fn run_lane<T>(projects: Vec<(usize, BoxFuture<'static, T>)>) -> Vec<(usiz
         outputs.push((index, project.await));
     }
     outputs
-}
-
-/// The outputs of a finished lane, whose panic continues on the caller's task.
-///
-/// So does the cancellation of a lane by a runtime that shuts down, since its projects must never
-/// read as projects without findings.
-fn lane_outputs<T>(finished: Result<Vec<(usize, T)>, JoinError>) -> Vec<(usize, T)> {
-    finished.unwrap_or_else(|error| {
-        std::panic::resume_unwind(
-            error
-                .try_into_panic()
-                .unwrap_or_else(|cancelled| Box::new(cancelled.to_string())),
-        )
-    })
 }
 
 /// The workspace and options of a run, owned so that a lane's task can hold them.
@@ -592,18 +592,19 @@ mod tests {
         assert_eq!(outputs, ["/repo", "/repo/svc", "/repo/tools"]);
     }
 
-    /// A lane makes progress while another blocks its thread: the first announces that it blocks
-    /// and then waits, without yielding, for the second, which answers only that announcement.
+    /// A lane makes progress while another blocks its thread: neither yields, and the second
+    /// answers only once the first announced that it blocks.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_lane_progresses_while_another_blocks_its_thread() {
         let projects = [project(CARGO, "/repo"), project(GO, "/repo/svc")];
         let lanes = Lanes::plan(planned(&projects), LaneAccess::Shared, None);
-        let (blocking, mut blocked) = tokio::sync::mpsc::unbounded_channel();
+        let (blocking, blocked) = std::sync::mpsc::channel();
         let (answer, answered) = std::sync::mpsc::channel();
-        let mut cargo = Some(async move {
-            blocking.send(()).is_ok() && answered.recv_timeout(Duration::from_secs(5)).is_ok()
-        });
-        let mut go = Some(async move { blocked.recv().await.is_some() && answer.send(()).is_ok() });
+        let patience = Duration::from_secs(5);
+        let mut cargo =
+            Some(move || blocking.send(()).is_ok() && answered.recv_timeout(patience).is_ok());
+        let mut go =
+            Some(move || blocked.recv_timeout(patience).is_ok() && answer.send(()).is_ok());
 
         let progressed = lanes
             .run(|pctx| {
@@ -614,8 +615,8 @@ mod tests {
                 };
                 async move {
                     match (cargo, go) {
-                        (Some(work), _) => work.await,
-                        (None, Some(work)) => work.await,
+                        (Some(work), _) => work(),
+                        (None, Some(work)) => work(),
                         (None, None) => false,
                     }
                 }
@@ -625,28 +626,33 @@ mod tests {
         assert_eq!(progressed, [true, true]);
     }
 
-    /// A panic in one lane reaches the caller, once the other lanes ran to their end.
+    /// A panic in one lane reaches the caller once the live lanes ran to their end, and no lane
+    /// still waiting for its turn starts.
     #[tokio::test]
-    async fn a_lane_panic_reaches_the_caller_after_the_other_lanes_finish() {
-        let projects = [project(CARGO, "/repo"), project(GO, "/repo/svc")];
-        let finished = Arc::new(AtomicUsize::new(0));
-        let sibling = Arc::clone(&finished);
+    async fn a_lane_panic_reaches_the_caller_after_the_live_lanes_finish() {
+        let projects = [
+            project(CARGO, "/repo"),
+            project(GO, "/repo/svc"),
+            project(UV, "/repo/py"),
+        ];
+        let finished = Arc::new(parking_lot::Mutex::new(Vec::new()));
+        let record = Arc::clone(&finished);
 
         let run = tokio::spawn(async move {
-            Lanes::plan(planned(&projects), LaneAccess::Shared, None)
+            Lanes::plan(planned(&projects), LaneAccess::Shared, NonZeroUsize::new(2))
                 .run(|pctx| {
-                    let (panics, sibling) = (pctx.tool == CARGO, Arc::clone(&sibling));
+                    let (tool, record) = (pctx.tool, Arc::clone(&record));
                     async move {
-                        assert!(!panics, "the lane's own panic");
+                        assert!(tool != CARGO, "the lane's own panic");
                         tokio::time::sleep(Duration::from_millis(20)).await;
-                        sibling.fetch_add(1, Ordering::SeqCst);
+                        record.lock().push(tool);
                     }
                 })
                 .await
         });
 
         assert!(run.await.is_err_and(|error| error.is_panic()));
-        assert_eq!(finished.load(Ordering::SeqCst), 1);
+        assert_eq!(*finished.lock(), [GO]);
     }
 
     /// A merged lane runs its projects strictly one after another.

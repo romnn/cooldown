@@ -47,15 +47,14 @@ fn main() -> std::process::ExitCode {
 /// code.
 fn work() -> std::process::ExitCode {
     let (cli, overrides) = Cli::parse_with_overrides();
+    let mut builder = tokio::runtime::Builder::new_multi_thread();
+    builder.enable_all().thread_stack_size(WORKER_STACK);
     // Each lane of a run computes on a worker, so a lone worker could keep a termination signal
     // waiting until the lane yields.
-    let workers = std::thread::available_parallelism().map_or(2, |cores| cores.get().max(2));
-    let runtime = match tokio::runtime::Builder::new_multi_thread()
-        .worker_threads(workers)
-        .enable_all()
-        .thread_stack_size(WORKER_STACK)
-        .build()
-    {
+    if std::thread::available_parallelism().is_ok_and(|cores| cores.get() == 1) {
+        builder.worker_threads(2);
+    }
+    let runtime = match builder.build() {
         Ok(rt) => rt,
         Err(e) => {
             eprintln!("error: failed to start runtime: {e}");
