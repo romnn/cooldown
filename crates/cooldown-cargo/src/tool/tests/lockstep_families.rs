@@ -29,17 +29,19 @@ const HELD_SUBJECT: &str = indoc! {r"
 
 /// The fake `cargo`: a precise pin of `futures` lands only beside a released `web-sys`, and one
 /// of `js-sys` only beside both its released requirers; either moves the whole family to its next
-/// snapshot, and every other update and every resolve of another lock is refused.
+/// snapshot, and every other update and every unlocked resolve is refused.
 const SCRIPT: &str = indoc! {r#"
     #!/bin/sh
     set -eu
     printf '%s\n' "$*" >> invocations
     case "$1" in
       metadata)
-        if cmp -s Cargo.lock landed.lock; then
-          echo '{"packages": [], "workspace_members": [], "workspace_root": "", "resolve": null}'
-          exit 0
-        fi
+        case "$*" in
+          *--locked*)
+            echo '{"packages": [], "workspace_members": [], "workspace_root": "", "resolve": null}'
+            exit 0
+            ;;
+        esac
         echo 'error: failed to select a version for `js-sys`.' >&2
         exit 101
         ;;

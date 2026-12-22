@@ -54,20 +54,20 @@ const SCRIPT: &str = indoc! {r#"
       return 1
     }
 
-    if [ -f breaks-graph ] && awk -v name="$(cat breaks-graph)" '
-      /^\[\[package\]\]/ { selected = 0 }
-      $0 == "name = \"" name "\"" { selected = 1 }
-      selected && $0 == "version = \"1.1.0\"" { found = 1 }
-      END { exit !found }
-    ' Cargo.lock; then
-      echo 'broken' >> invocations
+    at_target() {
+      awk -v name="$1" '
+        /^\[\[package\]\]/ { selected = 0 }
+        $0 == "name = \"" name "\"" { selected = 1 }
+        selected && $0 == "version = \"1.1.0\"" { found = 1 }
+        END { exit !found }
+      ' Cargo.lock
+    }
+
+    # Every command refuses a lock that holds `breaks-graph` at its target, unless `heals-graph` is
+    # at its own.
+    if [ -f always-broken ] || { [ -f breaks-graph ] && at_target "$(cat breaks-graph)" &&
+      ! { [ -f heals-graph ] && at_target "$(cat heals-graph)"; }; }; then
       echo 'error: failed to select a version for `core`.' >&2
-      echo '    ... required by package `extension v1.1.0`' >&2
-      echo 'versions that meet the requirements `^1.0` are: 1.1.0' >&2
-      echo 'all possible versions conflict with previously selected packages' >&2
-      echo '  previously selected package `core v1.0.0`' >&2
-      echo '    ... which satisfies dependency `core = "^1.0"` of package `holder v1.0.0`' >&2
-      echo 'failed to select a version for `core` which could resolve this conflict' >&2
       exit 101
     fi
 
@@ -83,13 +83,7 @@ const SCRIPT: &str = indoc! {r#"
           exit 101
         fi
         if [ -f bad-name ]; then
-          bad=$(cat bad-name)
-          if awk -v bad="$bad" '
-            /^\[\[package\]\]/ { selected = 0 }
-            $0 == "name = \"" bad "\"" { selected = 1 }
-            selected && $0 == "version = \"1.1.0\"" { found = 1 }
-            END { exit !found }
-          ' Cargo.lock; then
+          if at_target "$(cat bad-name)"; then
             echo 'error: joint seed cannot resolve' >&2
             exit 101
           fi
@@ -103,12 +97,7 @@ const SCRIPT: &str = indoc! {r#"
         esac
         if [ -f drift-name ]; then
           drift=$(cat drift-name)
-          if awk -v drift="$drift" '
-            /^\[\[package\]\]/ { selected = 0 }
-            $0 == "name = \"" drift "\"" { selected = 1 }
-            selected && $0 == "version = \"1.1.0\"" { found = 1 }
-            END { exit !found }
-          ' Cargo.lock; then
+          if at_target "$drift"; then
             rewrite "$drift" "$crates_io" '1.0.5'
           fi
         fi
@@ -170,6 +159,9 @@ const SCRIPT: &str = indoc! {r#"
           exit 101
         fi
         rewrite "$name" "$crates_io" "$target"
+        if [ -f carried ] && [ "$(cat breaks-graph)" = "$name" ]; then
+          rewrite "$(cat carried)" "$crates_io" "$target"
+        fi
         if [ -f displace-trigger ] && [ "$(cat displace-trigger)" = "$name" ]; then
           rewrite 'pkg000' "$crates_io" '1.2.0'
           rm displace-trigger
@@ -800,17 +792,135 @@ async fn a_partial_seed_pins_only_its_leftover_from_node() -> eyre::Result<()> {
     Ok(())
 }
 
-/// A pin whose lock no longer resolves is held for the conflict it caused, and every other target
-/// lands, whether a refused pin, a refused seed or the end of the batch exposes it.
+/// The commands of `invocations` in short: `seed` for an unlocked resolve, `read` for a locked one,
+/// and `pin <crate>` for a precise update.
+fn steps(invocations: &[Vec<String>]) -> Vec<String> {
+    invocations
+        .iter()
+        .map(|arguments| {
+            let pinned = arguments.iter().find_map(|argument| {
+                let (_, spec) = argument.split_once('#')?;
+                spec.split_once('@').map(|(name, _)| format!("pin {name}"))
+            });
+            pinned.unwrap_or_else(|| {
+                let locked = arguments.iter().any(|argument| argument == "--locked");
+                if locked { "read" } else { "seed" }.to_owned()
+            })
+        })
+        .collect()
+}
+
+/// A batch in which one package's pin writes a lock Cargo cannot resolve.
+struct BrokenGraph {
+    name: &'static str,
+    count: usize,
+    /// The fake's switches, each a file and its contents.
+    switches: &'static [(&'static str, &'static str)],
+    held: &'static [&'static str],
+    steps: &'static [&'static str],
+}
+
+const BROKEN_GRAPHS: &[BrokenGraph] = &[
+    BrokenGraph {
+        name: "the next pin exposes it",
+        count: 2,
+        switches: &[("breaks-graph", "pkg000")],
+        held: &["pkg000"],
+        steps: &[
+            "seed",
+            "pin pkg000",
+            "pin pkg001",
+            "read",
+            "read",
+            "pin pkg001",
+            "pin pkg000",
+            "read",
+            "read",
+        ],
+    },
+    BrokenGraph {
+        name: "the next seed exposes it",
+        count: 3,
+        switches: &[("breaks-graph", "pkg000")],
+        held: &["pkg000"],
+        steps: &[
+            "seed",
+            "pin pkg000",
+            "seed",
+            "read",
+            "read",
+            "seed",
+            "pin pkg000",
+            "read",
+            "read",
+        ],
+    },
+    BrokenGraph {
+        name: "the end of the batch exposes it",
+        count: 2,
+        switches: &[("breaks-graph", "pkg001")],
+        held: &["pkg001"],
+        steps: &["seed", "pin pkg000", "pin pkg001", "read", "read"],
+    },
+    BrokenGraph {
+        name: "undoing it puts back a target it had carried along",
+        count: 2,
+        switches: &[("breaks-graph", "pkg000"), ("carried", "pkg001")],
+        held: &["pkg000"],
+        steps: &[
+            "seed",
+            "pin pkg000",
+            "read",
+            "read",
+            "pin pkg001",
+            "pin pkg000",
+            "read",
+            "read",
+        ],
+    },
+    BrokenGraph {
+        name: "a companion that lands later makes it viable",
+        count: 3,
+        switches: &[
+            ("breaks-graph", "pkg000"),
+            ("heals-graph", "pkg001"),
+            ("bad-name", "pkg002"),
+        ],
+        held: &["pkg002"],
+        steps: &[
+            "seed",
+            "pin pkg000",
+            "seed",
+            "read",
+            "read",
+            "seed",
+            "pin pkg001",
+            "pin pkg002",
+            "read",
+            "pin pkg002",
+            "pin pkg000",
+            "pin pkg002",
+            "read",
+        ],
+    },
+];
+
+/// A pin whose lock no longer resolves is undone and held for the conflict it caused, and every
+/// other target lands, whichever later step exposes it.
 #[tokio::test]
 async fn a_pin_that_breaks_the_graph_is_held_instead_of_later_targets() -> eyre::Result<()> {
-    for (exposed_by, count, breaking) in [
-        ("the next pin", 2, "pkg000"),
-        ("the next seed", 3, "pkg000"),
-        ("the end of the batch", 2, "pkg001"),
-    ] {
-        let fixture = SeedFixture::new(count)?;
-        std::fs::write(fixture.project.root.join("breaks-graph"), breaking)?;
+    for BrokenGraph {
+        name,
+        count,
+        switches,
+        held,
+        steps: expected,
+    } in BROKEN_GRAPHS
+    {
+        let fixture = SeedFixture::new(*count)?;
+        for (switch, contents) in *switches {
+            std::fs::write(fixture.project.root.join(switch), contents)?;
+        }
         let journal = fixture.journal().await?;
         let plan = Plan {
             changes: fixture.changes.clone(),
@@ -821,32 +931,63 @@ async fn a_pin_that_breaks_the_graph_is_held_instead_of_later_targets() -> eyre:
             .whole_graph_resolve(&fixture.project, &plan, &journal, None)
             .await?;
 
-        let held: Vec<_> = rejections.iter().map(|((name, ..), _)| name).collect();
-        assert_eq!(held, [breaking], "exposed by {exposed_by}");
-        let detail = rejections.values().next().map(|detail| &detail.text);
-        assert!(
-            detail.is_some_and(|text| text.contains("core")),
-            "exposed by {exposed_by}: {detail:?}"
-        );
-        let versions = read_lock(&fixture.project)?.crates_io_locked_slots();
-        for planned in &fixture.changes {
-            let name = &planned.package.name;
-            let expected = if name == breaking { "1.0.0" } else { "1.1.0" };
-            assert_eq!(
-                versions.get(&(name.clone(), "1".to_string())),
-                Some(&BTreeSet::from([expected.to_string()])),
-                "{name}, exposed by {exposed_by}"
+        let versions = read_lock(&fixture.project)?.crates_io_locked_versions();
+        let unlanded: Vec<_> = fixture
+            .changes
+            .iter()
+            .filter(|change| !reached(&versions, change))
+            .collect();
+        let names: Vec<_> = unlanded
+            .iter()
+            .map(|change| change.package.name.as_str())
+            .collect();
+        let ran = steps(&fixture.invocations()?);
+        assert_eq!(names, *held, "{name}: {ran:?}");
+        for change in unlanded {
+            assert!(
+                rejections.contains_key(&rejection_key(change)),
+                "{name}: {rejections:?}"
             );
         }
-        // The seed that carries the breaking target, then at most one refusal and one probe of
-        // the lock the breaking pin wrote.
-        let broken = fixture
-            .invocations()?
-            .iter()
-            .filter(|line| line.first().is_some_and(|word| word == "broken"))
-            .count();
-        assert!(broken <= 3, "{broken} refusals, exposed by {exposed_by}");
+        assert_eq!(ran, *expected, "{name}");
     }
+    Ok(())
+}
+
+/// A pin is not blamed for a conflict the lock it started from already has.
+#[tokio::test]
+async fn a_pin_is_not_undone_for_a_conflict_it_did_not_cause() -> eyre::Result<()> {
+    let fixture = SeedFixture::new(1)?;
+    let journal = fixture.journal().await?;
+    let mut owned = journal.state_for(&journal)?;
+    let scope = PinScope {
+        project: &fixture.project,
+        plan: &fixture.changes,
+        journal: &journal,
+        observer: None,
+    };
+    let mut rejections = PinRejections::new();
+    let mut stats = PinBatchStats::default();
+    fixture
+        .tool
+        .pin_batch_recorded(
+            scope,
+            &fixture.changes,
+            &mut rejections,
+            &mut stats,
+            &mut owned,
+        )
+        .await?;
+    std::fs::write(fixture.project.root.join("always-broken"), "")?;
+
+    let undone = fixture
+        .tool
+        .undo_graph_breaking_pin(scope, &mut rejections, &mut stats, &mut owned)
+        .await?;
+
+    assert!(!undone);
+    assert!(rejections.is_empty(), "{rejections:?}");
+    assert!(read_lock(&fixture.project)?.has_crates_io_package("pkg000", "1.1.0"));
     Ok(())
 }
 
@@ -1318,11 +1459,10 @@ async fn a_fallback_apply_warm_starts_from_the_earlier_landing() -> eyre::Result
         )
         .await?;
     assert!(rejections.is_empty(), "{rejections:?}");
-    // Only the alternative is pinned, and its lock read once; the nineteen earlier landings are
-    // not resolved again.
-    let mut invocations = fixture.invocations()?;
-    invocations.retain(|arguments| !arguments.iter().any(|argument| argument == "--locked"));
-    assert_eq!(invocations.len(), 1, "{invocations:?}");
+    // Only the alternative is pinned, and the lock it wrote read once; the nineteen earlier
+    // landings are not resolved again.
+    let invocations = fixture.invocations()?;
+    assert_eq!(steps(&invocations), ["pin pkg013", "read"]);
     assert!(
         invocations
             .iter()
