@@ -1356,7 +1356,7 @@ impl ProjectMutationFile {
             )));
         }
         require_single_link(&file, &final_opened, &path)?;
-        crate::trace::artifact(
+        crate::trace::state_artifact(
             crate::trace::ArtifactSource::File {
                 path: path.as_str(),
                 role: crate::trace::InputRole::ResolverInput,
