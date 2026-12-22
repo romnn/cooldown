@@ -565,7 +565,10 @@ pub enum Event<'a> {
     CommandFinished {
         /// The matching start identity.
         operation: u64,
-        /// Elapsed monotonic microseconds.
+        /// Monotonic microseconds from the start until the process exited, or until the command
+        /// failed or was cancelled when no exit was observed.
+        ///
+        /// The record's own time says when its output was collected as well.
         duration_us: u64,
         /// The process exit code, absent on a signal or spawn failure.
         exit_code: Option<i32>,

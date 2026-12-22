@@ -19,6 +19,12 @@ const CHILD_GRACE: std::time::Duration = std::time::Duration::from_secs(10);
 /// those budgets, so no platform default decides whether it overflows.
 const WORK_STACK: usize = 16 * 1024 * 1024;
 
+/// The stack of each runtime worker, where the lanes of a run do their work.
+///
+/// It is twice the largest budget the stack-budget tests hold a run under, because tokio's default
+/// is exactly that budget; it stays well below [`WORK_STACK`] because every worker reserves it.
+const WORKER_STACK: usize = 4 * 1024 * 1024;
+
 fn main() -> std::process::ExitCode {
     let _ = color_eyre::install();
     let thread = std::thread::Builder::new()
@@ -43,6 +49,7 @@ fn work() -> std::process::ExitCode {
     let (cli, overrides) = Cli::parse_with_overrides();
     let runtime = match tokio::runtime::Builder::new_multi_thread()
         .enable_all()
+        .thread_stack_size(WORKER_STACK)
         .build()
     {
         Ok(rt) => rt,

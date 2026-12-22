@@ -19,7 +19,7 @@ mod run_staled;
 pub(super) use self::executor::{CopyOutcome, Judged, PlannedCopy, upgrade_verdict};
 use self::executor::{PlanMode, ProjectRunStatus, ProjectUpgradeExecutor};
 use self::lock_report::{EdgeBaseline, LockTrail, ProjectLock, fix_loss_warnings};
-use self::run_staled::{CurrentAtStart, ProjectPass, TurnLock, refresh_gate};
+use self::run_staled::{CurrentAtStart, ProjectPass, TurnLock, refresh_gate, run_pass};
 use super::lanes::LaneAccess;
 use super::{
     BuildInfo, Exit, ProjectProgress, RunOpts, SkippedInfo, UpgradeItem, UpgradeMeta, UpgradeRow,
@@ -30,8 +30,9 @@ use cooldown_core::{
     FileImages, IsolatedMutation, IsolatedMutationStrategy, LockStatus, MutationExecution,
     ToolRead, ToolWrite,
 };
-use futures::future::LocalBoxFuture;
+use futures::future::BoxFuture;
 use std::collections::{BTreeMap, HashSet};
+use std::sync::Arc;
 
 /// The result of `upgrade`: the plan that was applied (or, with `--dry-run`, the plan that would
 /// be), plus the re-lock/build status and the exit it implies.
@@ -241,25 +242,20 @@ impl Workspace {
         // One project can stale another's lock by rewriting a manifest it resolves against;
         // knowing which locks were current before anything moved tells the run which staleness
         // it caused (see `run_staled`).
-        let mut current_at_start = self.locks_current_at_start(opts).await;
+        let mut current_at_start = Arc::new(self.locks_current_at_start(opts).await);
         // A source mutation holds an exclusive lease, which decides how far the tools' lanes may
         // overlap (see `LaneAccess`); a dry run mutates a copy under a shared one.
         let lanes = self.lanes(opts, LaneAccess::for_mutation(opts));
-        let tracked = &current_at_start;
+        let run = self.owned_run(opts);
         let projects = lanes
-            .run(|pctx| async move {
-                ProjectPass {
-                    pctx,
-                    acc: self.run_plan_project(pctx, opts, mode, tracked, None).await,
-                }
-            })
+            .run(|pctx| run_pass(&run, pctx, mode, &current_at_start, None))
             .await;
         let mut acc = UpgradeAccum {
             build_requested: opts.build,
             ..UpgradeAccum::default()
         };
         for ProjectPass { pctx, acc: project } in projects {
-            current_at_start.settle(pctx, &project);
+            Arc::make_mut(&mut current_at_start).settle(&pctx, &project);
             merge_upgrade_accum(&mut acc, project);
         }
         self.rerun_staled_projects(opts, mode, current_at_start, &mut acc)
@@ -323,7 +319,7 @@ impl Workspace {
         progress: &'a ProjectProgress,
         current_at_start: &'a CurrentAtStart,
         acc: &'a mut UpgradeAccum,
-    ) -> LocalBoxFuture<'a, ()> {
+    ) -> BoxFuture<'a, ()> {
         Box::pin(async move {
             let Some(writer) = self.mutator(pctx.tool) else {
                 return;

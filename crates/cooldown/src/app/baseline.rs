@@ -10,6 +10,7 @@ use cooldown_core::CoreError;
 use cooldown_toml_util::read_toml_file;
 use jiff::Timestamp;
 use jiff::civil::Date;
+use std::sync::Arc;
 
 /// The committed baseline file name (`.cooldown-baseline.toml`), resolved against the repo root.
 pub const BASELINE_FILE: &str = ".cooldown-baseline.toml";
@@ -178,7 +179,13 @@ impl crate::app::Workspace {
     pub async fn baseline_entries(&self, opts: &super::RunOpts) -> Result<BaselineScan, CoreError> {
         // Every project is read under a shared lease, so the tools' lanes overlap freely.
         let lanes = self.lanes(opts, super::lanes::LaneAccess::Shared);
-        let projects = lanes.run(|pctx| self.baseline_project(pctx, opts)).await;
+        let run = self.owned_run(opts);
+        let projects = lanes
+            .run(|pctx| {
+                let (run, pctx) = (Arc::clone(&run), pctx.clone());
+                async move { run.workspace.baseline_project(&pctx, &run.opts).await }
+            })
+            .await;
         let mut entries = Vec::new();
         let mut diagnostics = Vec::new();
         // Every lane runs to completion; the first failing project in scoped order then decides

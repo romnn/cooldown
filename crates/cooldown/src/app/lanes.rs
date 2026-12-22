@@ -28,16 +28,22 @@
 //! `--build` installs into environments shared at a root, which the family leases leave open,
 //! so builds take turns; see [`Workspace::build_project`].
 //!
+//! Every lane is a task of its own, so synchronous work in one lane, such as judging a resolved
+//! graph, never keeps another lane's finished subprocess waiting for a poll.
+//!
 //! `--jobs` caps how many lanes run at once; without it every tool's lane starts immediately.
 
 use super::{ProjectCtx, RunOpts, Workspace};
 use camino::Utf8Path;
 use cooldown_core::ToolId;
 use cooldown_core::fs::ManifestFamily;
-use futures::future::join_all;
+use futures::future::BoxFuture;
 use std::future::Future;
 use std::num::NonZeroUsize;
-use tokio::sync::Semaphore;
+use std::sync::Arc;
+use tokio::task::{JoinError, JoinSet};
+use tracing::Instrument as _;
+use tracing::instrument::WithSubscriber as _;
 
 /// The strongest project lease a command takes on any of its projects.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -179,39 +185,83 @@ impl<'a> Lanes<'a> {
     /// and returns the outputs in the run's scoped order, so merged diagnostics read exactly as
     /// a sequential run's would.
     ///
-    /// The lanes are polled on the calling task rather than spawned: the work is bound on
-    /// subprocesses and registries, which are already asynchronous, so overlapping their waits
-    /// is the whole gain, and borrowing the workspace stays possible.
-    pub(crate) async fn run<T, F, Fut>(self, work: F) -> Vec<T>
+    /// `work` prepares every project's future here, in lane order, and each lane then drives its
+    /// futures on its own task, which is why they own what they use (see [`OwnedRun`]).
+    /// Dropping the returned future aborts the lanes, each at its next await.
+    pub(crate) async fn run<T, F, Fut>(self, mut work: F) -> Vec<T>
     where
-        F: Fn(&'a ProjectCtx) -> Fut,
-        Fut: Future<Output = T>,
+        T: Send + 'static,
+        F: FnMut(&'a ProjectCtx) -> Fut,
+        Fut: Future<Output = T> + Send + 'static,
     {
-        let work = &work;
-        // Every lane gets a permit at once unless `--jobs` caps them; the cap is clamped to the
-        // lane count, which keeps it below the semaphore's permit limit, and the semaphore is
-        // never closed, so a permit is always granted eventually.
-        // The floor of one only matters for an empty plan, which never acquires.
-        let lanes = self.lanes.len();
-        let permits = Semaphore::new(self.jobs.map_or(lanes, |jobs| jobs.get().min(lanes)).max(1));
-        let permits = &permits;
-        let lanes = join_all(self.lanes.into_iter().map(|lane| async move {
-            let _permit = permits.acquire().await.ok();
-            let mut outputs = Vec::with_capacity(lane.projects.len());
-            for LaneProject { index, project, .. } in lane.projects {
-                // Project futures can be large; keep lane/join polling frames independent of them.
-                outputs.push((index, Box::pin(work(project)).await));
+        let mut planned = self
+            .lanes
+            .into_iter()
+            .map(|lane| {
+                lane.projects
+                    .into_iter()
+                    // Project futures can be large; keep them off the lane task's polling frames.
+                    .map(|LaneProject { index, project, .. }| {
+                        (index, Box::pin(work(project)) as BoxFuture<'static, T>)
+                    })
+                    .collect::<Vec<_>>()
+            })
+            .collect::<Vec<_>>()
+            .into_iter();
+        let mut live = JoinSet::new();
+        for lane in planned
+            .by_ref()
+            .take(self.jobs.map_or(usize::MAX, NonZeroUsize::get))
+        {
+            live.spawn(run_lane(lane).in_current_span().with_current_subscriber());
+        }
+        let mut outputs = Vec::new();
+        while let Some(finished) = live.join_next().await {
+            outputs.extend(lane_outputs(finished));
+            if let Some(lane) = planned.next() {
+                live.spawn(run_lane(lane).in_current_span().with_current_subscriber());
             }
-            outputs
-        }))
-        .await;
-        let mut outputs: Vec<(usize, T)> = lanes.into_iter().flatten().collect();
+        }
         outputs.sort_by_key(|(index, _)| *index);
         outputs.into_iter().map(|(_, output)| output).collect()
     }
 }
 
+/// Runs one lane's projects in order, each output paired with its project's scoped position.
+async fn run_lane<T>(projects: Vec<(usize, BoxFuture<'static, T>)>) -> Vec<(usize, T)> {
+    let mut outputs = Vec::with_capacity(projects.len());
+    for (index, project) in projects {
+        outputs.push((index, project.await));
+    }
+    outputs
+}
+
+/// The outputs of a finished lane, whose panic continues on the caller's task.
+fn lane_outputs<T>(finished: Result<Vec<(usize, T)>, JoinError>) -> Vec<(usize, T)> {
+    match finished.map_err(JoinError::try_into_panic) {
+        Ok(outputs) => outputs,
+        Err(Ok(panic)) => std::panic::resume_unwind(panic),
+        // Only a runtime that shuts down cancels a lane the caller still waits for, and it ends
+        // the caller too.
+        Err(Err(_)) => Vec::new(),
+    }
+}
+
+/// The workspace and options of a run, owned so that a lane's task can hold them.
+pub(crate) struct OwnedRun {
+    pub(crate) workspace: Workspace,
+    pub(crate) opts: RunOpts,
+}
+
 impl Workspace {
+    /// This run's workspace and `opts` for the futures of its lanes.
+    pub(crate) fn owned_run(&self, opts: &RunOpts) -> Arc<OwnedRun> {
+        Arc::new(OwnedRun {
+            workspace: self.clone(),
+            opts: opts.clone(),
+        })
+    }
+
     /// The run's lanes over its in-scope projects (see [`Lanes`]).
     pub(crate) fn lanes<'a>(&'a self, opts: &'a RunOpts, access: LaneAccess) -> Lanes<'a> {
         self.lanes_over(self.scoped_projects(opts), opts, access)
@@ -241,6 +291,7 @@ mod tests {
     use cooldown_core::fs::ManifestFamily;
     use cooldown_core::{PolicyStack, Project, ToolId};
     use std::num::NonZeroUsize;
+    use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::time::Duration;
 
@@ -435,6 +486,27 @@ mod tests {
         assert_eq!(lane_tools(&lanes), [vec!["uv"], vec!["poetry"]]);
     }
 
+    /// Runs `lanes` with every project's work holding its place across a few yields, so another
+    /// lane could enter meanwhile, and returns the most projects that were live at once.
+    async fn peak_live(lanes: Lanes<'_>) -> usize {
+        let live = Arc::new(AtomicUsize::new(0));
+        let peak = Arc::new(AtomicUsize::new(0));
+        lanes
+            .run(|_| {
+                let (live, peak) = (Arc::clone(&live), Arc::clone(&peak));
+                async move {
+                    let now = live.fetch_add(1, Ordering::SeqCst) + 1;
+                    peak.fetch_max(now, Ordering::SeqCst);
+                    for _ in 0..4 {
+                        tokio::task::yield_now().await;
+                    }
+                    live.fetch_sub(1, Ordering::SeqCst);
+                }
+            })
+            .await;
+        peak.load(Ordering::SeqCst)
+    }
+
     /// `--jobs` caps how many lanes are live at once.
     #[tokio::test]
     async fn a_jobs_cap_bounds_the_live_lanes() {
@@ -443,28 +515,14 @@ mod tests {
             project(GO, "/repo"),
             project(UV, "/repo"),
         ];
-        // A cap above the lane count is clamped to it, so the permit count stays valid.
         for (jobs, expected_peak) in [(1, 1), (2, 2), (usize::MAX, 3)] {
             let lanes = Lanes::plan(
                 planned(&projects),
                 LaneAccess::Shared,
                 NonZeroUsize::new(jobs),
             );
-            let live = AtomicUsize::new(0);
-            let peak = AtomicUsize::new(0);
 
-            lanes
-                .run(|_| async {
-                    let now = live.fetch_add(1, Ordering::SeqCst) + 1;
-                    peak.fetch_max(now, Ordering::SeqCst);
-                    for _ in 0..4 {
-                        tokio::task::yield_now().await;
-                    }
-                    live.fetch_sub(1, Ordering::SeqCst);
-                })
-                .await;
-
-            assert_eq!(peak.load(Ordering::SeqCst), expected_peak, "jobs = {jobs}");
+            assert_eq!(peak_live(lanes).await, expected_peak, "jobs = {jobs}");
         }
     }
 
@@ -514,34 +572,55 @@ mod tests {
         let lanes = Lanes::plan(planned(&projects), LaneAccess::Shared, None);
 
         let outputs = lanes
-            .run(|pctx| async move {
-                // The cargo lane is the slow one, so go finishes first.
-                if pctx.tool == CARGO {
-                    tokio::time::sleep(Duration::from_millis(20)).await;
+            .run(|pctx| {
+                let pctx = pctx.clone();
+                async move {
+                    // The cargo lane is the slow one, so go finishes first.
+                    if pctx.tool == CARGO {
+                        tokio::time::sleep(Duration::from_millis(20)).await;
+                    }
+                    pctx.project.root
                 }
-                pctx.project.root.clone()
             })
             .await;
 
         assert_eq!(outputs, ["/repo", "/repo/svc", "/repo/tools"]);
     }
 
-    /// Two lanes really overlap: each waits at a barrier only the other can release.
-    #[tokio::test]
-    async fn lanes_run_concurrently() {
+    /// A lane makes progress while another blocks its thread: the first waits, without yielding,
+    /// for a signal only the second can send.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_lane_progresses_while_another_blocks_its_thread() {
         let projects = [project(CARGO, "/repo"), project(GO, "/repo/svc")];
         let lanes = Lanes::plan(planned(&projects), LaneAccess::Shared, None);
-        let barrier = tokio::sync::Barrier::new(2);
+        let (sender, receiver) = std::sync::mpsc::channel();
+        let mut receiver = Some(receiver);
 
-        let overlapped = tokio::time::timeout(
-            Duration::from_secs(5),
-            lanes.run(|_| async {
-                barrier.wait().await;
-            }),
-        )
-        .await;
+        let progressed = lanes
+            .run(|pctx| {
+                let sender = sender.clone();
+                let blocks = (pctx.tool == CARGO).then(|| receiver.take()).flatten();
+                async move {
+                    match blocks {
+                        Some(signal) => signal.recv_timeout(Duration::from_secs(5)).is_ok(),
+                        None => sender.send(()).is_ok(),
+                    }
+                }
+            })
+            .await;
 
-        assert!(overlapped.is_ok(), "the lanes ran one after the other");
+        assert_eq!(progressed, [true, true]);
+    }
+
+    /// A panic in one lane's work reaches the caller instead of dropping the lane's projects.
+    #[tokio::test]
+    #[should_panic(expected = "the lane's own panic")]
+    async fn a_lane_panic_reaches_the_caller() {
+        let projects = [project(CARGO, "/repo")];
+        let lanes = Lanes::plan(planned(&projects), LaneAccess::Shared, None);
+        let _: Vec<()> = lanes
+            .run(|_| async { panic!("the lane's own panic") })
+            .await;
     }
 
     /// A merged lane runs its projects strictly one after another.
@@ -549,21 +628,7 @@ mod tests {
     async fn a_merged_lane_never_overlaps_its_projects() {
         let projects = [project(UV, "/repo"), project(POETRY, "/repo")];
         let lanes = Lanes::plan(planned(&projects), LaneAccess::Exclusive, None);
-        let live = AtomicUsize::new(0);
-        let peak = AtomicUsize::new(0);
 
-        lanes
-            .run(|_| async {
-                let now = live.fetch_add(1, Ordering::SeqCst) + 1;
-                peak.fetch_max(now, Ordering::SeqCst);
-                // Yield so a sibling lane, if there were one, could enter meanwhile.
-                for _ in 0..4 {
-                    tokio::task::yield_now().await;
-                }
-                live.fetch_sub(1, Ordering::SeqCst);
-            })
-            .await;
-
-        assert_eq!(peak.load(Ordering::SeqCst), 1);
+        assert_eq!(peak_live(lanes).await, 1);
     }
 }

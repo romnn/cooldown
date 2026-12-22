@@ -132,7 +132,9 @@ async fn observed_output(
     let operation = observation
         .as_ref()
         .map(|observation| observation.operation);
-    let result = supervised_output_inner(command, tool, invocation, operation, kind).await;
+    let mut exited = None;
+    let result =
+        supervised_output_inner(command, tool, invocation, operation, kind, &mut exited).await;
     if let Some(mut observation) = observation {
         let termination = result
             .as_ref()
@@ -146,7 +148,11 @@ async fn observed_output(
         observation.completed = true;
         cooldown_core::trace::Event::CommandFinished {
             operation: observation.operation,
-            duration_us: cooldown_core::trace::duration_us(observation.started.elapsed()),
+            duration_us: cooldown_core::trace::duration_us(
+                exited
+                    .unwrap_or_else(std::time::Instant::now)
+                    .duration_since(observation.started),
+            ),
             exit_code: result.as_ref().ok().and_then(|output| output.status.code()),
             termination,
             error: error.as_deref(),
@@ -195,12 +201,15 @@ impl Drop for RunningChild {
     }
 }
 
+/// Runs `command` to its end and collects its output, noting in `exited` when its process ended,
+/// which a descendant holding an output pipe open can precede by any time.
 async fn supervised_output_inner(
     command: &mut Command,
     tool: &str,
     invocation: impl FnOnce() -> String,
     operation: Option<u64>,
     kind: InvocationKind,
+    exited: &mut Option<std::time::Instant>,
 ) -> Result<std::process::Output> {
     let activity = || format!("running `{tool}`");
     cooldown_core::interrupt::ensure_not_requested(&activity())?;
@@ -230,7 +239,11 @@ async fn supervised_output_inner(
     let stderr = child.stderr().take();
     let summarized = matches!(kind, InvocationKind::Confidential);
     let waited = tokio::try_join!(
-        child.wait(),
+        async {
+            let status = child.wait().await?;
+            *exited = Some(std::time::Instant::now());
+            Ok(status)
+        },
         read_output(
             stdout,
             operation.map(|operation| cooldown_core::trace::ArtifactSource::Stdout { operation }),
@@ -904,6 +917,36 @@ mod tests {
                 observed.events()
             );
             assert!(observed.kinds().contains(&"artifact_summary".to_string()));
+            Ok(())
+        }
+
+        /// A command's duration ends with its process, not with the output a descendant holds
+        /// open after it.
+        #[cfg(unix)]
+        #[tokio::test]
+        async fn a_command_duration_ends_with_its_process() -> cooldown_core::Result<()> {
+            let observed = Observed::default();
+            let _subscriber = observed.install(Detail::Compact);
+            let started = std::time::Instant::now();
+            let mut command = tokio::process::Command::new("sh");
+            command.args(["-c", "sleep 1 & echo done"]);
+
+            let output =
+                super::super::supervised_output(&mut command, "sh", || "sh".to_string()).await?;
+
+            assert_eq!(output.stdout, b"done\n");
+            assert!(started.elapsed() >= std::time::Duration::from_secs(1));
+            let events = observed.events();
+            let finished = events
+                .iter()
+                .find(|event| event["kind"] == "command_finished")
+                .ok_or_else(|| cooldown_core::CoreError::System("no finish".into()))?;
+            assert!(
+                finished["durationUs"]
+                    .as_u64()
+                    .is_some_and(|duration| duration < 900_000),
+                "{finished}"
+            );
             Ok(())
         }
 
