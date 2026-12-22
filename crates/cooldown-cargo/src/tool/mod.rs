@@ -28,7 +28,7 @@
 
 use crate::CARGO_ID;
 use crate::cargocmd::{
-    Cargo, ConflictParty, PackageKey, ResolvedGraph, conflict_parties,
+    Cargo, ConflictParty, PackageKey, RequiredBy, ResolvedGraph, conflict_parties,
     memoizable_resolver_rejection, seed_resolver_rejection,
 };
 use crate::command_memo::{CommandOutcomes, MemoizedCargo, StagedTrees};
@@ -36,7 +36,8 @@ use crate::edges;
 use crate::index::{CRATES_IO, CratesIoIndex};
 use crate::locked_reads::{LockedReader, LockedReads};
 use crate::lockfile::{
-    CargoLock, LockPackageId, LockedVersions, PlannedNodeMove, SlotKey, rewrite_planned_nodes,
+    CargoLock, EntryIndex, LockPackageId, LockedVersions, PlannedNodeMove, SlotKey,
+    rewrite_planned_nodes,
 };
 use crate::manifest;
 use crate::native::native_policy_layer;
@@ -2052,17 +2053,30 @@ fn rejection_parties(error: &CoreError) -> Vec<ConflictParty> {
     }
 }
 
-/// The crates.io nodes of `lock` that `parties` name: each party at its stated version, or at the
-/// only version the lock carries of it when the diagnostic stated none.
+/// The crates.io nodes of `lock` that `parties` name: each party at its stated version, or, when
+/// the diagnostic stated none, at the version its requirer's lock entry binds, else the only
+/// version the lock carries of it.
+///
+/// Cargo states a version for the side it could not select only when its requirement is locked,
+/// so which side it prints first must not decide whether the locked copy is found: the requirer
+/// names it even beside other copies of the crate.
 fn locked_parties(lock: &CargoLock, parties: &[ConflictParty]) -> Vec<PackageKey> {
+    let entries = EntryIndex::new(lock);
     let mut nodes: Vec<PackageKey> = Vec::new();
     for party in parties {
         let version = match &party.version {
             Some(version) if lock.has_crates_io_package(&party.name, version) => version.clone(),
             Some(_) => continue,
-            None => match lock.crates_io_versions(&party.name).as_slice() {
-                [only] => (*only).to_string(),
-                _ => continue,
+            None => match party
+                .requirer
+                .as_ref()
+                .and_then(|requirer| required_version(lock, &entries, requirer, &party.name))
+            {
+                Some(version) => version,
+                None => match lock.crates_io_versions(&party.name).as_slice() {
+                    [only] => (*only).to_string(),
+                    _ => continue,
+                },
             },
         };
         let node = PackageKey::new(party.name.clone(), version);
@@ -2071,6 +2085,30 @@ fn locked_parties(lock: &CargoLock, parties: &[ConflictParty]) -> Vec<PackageKey
         }
     }
     nodes
+}
+
+/// The crates.io version of `name` that the crates.io `requirer`'s lock entry binds, when it binds
+/// exactly one crates.io copy, one that meets the requirement Cargo reported.
+fn required_version(
+    lock: &CargoLock,
+    entries: &EntryIndex<'_>,
+    requirer: &RequiredBy,
+    name: &str,
+) -> Option<String> {
+    let row = lock.package.iter().find(|package| {
+        package.name == requirer.name
+            && package.version.as_deref() == Some(&requirer.version)
+            && package.is_crates_io()
+    })?;
+    match entries.entry_targets(row).get(name)?.as_slice() {
+        [only]
+            if only.source() == Some(crate::lockfile::CRATES_IO_SOURCE)
+                && version::version_in_range(&requirer.requirement, &only.version) =>
+        {
+            Some(only.version.clone())
+        }
+        _ => None,
+    }
 }
 
 /// The locked nodes of a refused pin's conflict other than the candidate itself.
@@ -7284,6 +7322,107 @@ mod tests {
         assert_eq!(report.applied, [transitive]);
     }
 
+    /// Either order Cargo prints a conflict in names the same locked copy: the side it could not
+    /// select carries no version unless its requirement is locked, so its requirer's lock entry
+    /// names the copy, which another copy of the crate on another line does not obscure.
+    #[test]
+    fn both_orders_of_a_conflict_name_the_locked_copy() -> eyre::Result<()> {
+        let lock = CargoLock::parse(indoc! {r#"
+            version = 4
+
+            [[package]]
+            name = "app"
+            version = "0.1.0"
+            dependencies = ["format", "macro-crate", "other"]
+
+            [[package]]
+            name = "datetime"
+            version = "0.6.3"
+            source = "registry+https://github.com/rust-lang/crates.io-index"
+
+            [[package]]
+            name = "datetime"
+            version = "1.1.3"
+            source = "registry+https://github.com/rust-lang/crates.io-index"
+
+            [[package]]
+            name = "format"
+            version = "0.8.2"
+            source = "registry+https://github.com/rust-lang/crates.io-index"
+            dependencies = ["datetime 0.6.3"]
+
+            [[package]]
+            name = "macro-crate"
+            version = "2.0.2"
+            source = "registry+https://github.com/rust-lang/crates.io-index"
+            dependencies = ["datetime 0.6.3"]
+
+            [[package]]
+            name = "other"
+            version = "1.0.0"
+            source = "registry+https://github.com/rust-lang/crates.io-index"
+            dependencies = ["datetime 1.1.3"]
+        "#})?;
+        let locked_first = indoc! {r#"
+            error: failed to select a version for `datetime`.
+                ... required by package `macro-crate v2.0.2`
+                ... which satisfies dependency `macro-crate = "^2.0"` (locked to 2.0.2) of package `app v0.1.0 (/repo/app)`
+            versions that meet the requirements `=0.6.3` are: 0.6.3
+
+            all possible versions conflict with previously selected packages
+
+              previously selected package `datetime v0.6.11`
+                ... which satisfies dependency `datetime = "^0.6.11"` of package `format v0.8.23`
+
+            failed to select a version for `datetime` which could resolve this conflict
+        "#};
+        let locked_last = indoc! {r#"
+            error: failed to select a version for `datetime`.
+                ... required by package `format v0.8.22`
+            versions that meet the requirements `^0.6.9` are: 0.6.11, 0.6.10, 0.6.9
+
+            all possible versions conflict with previously selected packages
+
+              previously selected package `datetime v0.6.3`
+                ... which satisfies dependency `datetime = "=0.6.3"` of package `macro-crate v2.0.2`
+
+            failed to select a version for `datetime` which could resolve this conflict
+        "#};
+
+        for stderr in [locked_first, locked_last] {
+            assert_eq!(
+                locked_parties(&lock, &conflict_parties(stderr)),
+                [PackageKey::new("datetime".to_string(), "0.6.3".to_string())],
+                "{stderr}"
+            );
+        }
+
+        // The requirer's locked edge names the copy only when it meets the reported requirement,
+        // and a bare requirer is the crates.io package, not a path namesake.
+        let unmet = locked_first.replace("`=0.6.3` are", "`=0.6.4` are");
+        assert_eq!(locked_parties(&lock, &conflict_parties(&unmet)), []);
+        let mut namesake = lock.clone();
+        let mut path_row = namesake
+            .package
+            .iter()
+            .find(|package| package.name == "macro-crate")
+            .cloned()
+            .ok_or_else(|| eyre::eyre!("fixture holds macro-crate"))?;
+        path_row.source = None;
+        path_row.dependencies = vec!["datetime 1.1.3".to_string()];
+        namesake.package.push(path_row);
+        assert_eq!(
+            locked_parties(&namesake, &conflict_parties(locked_first)),
+            [PackageKey::new("datetime".to_string(), "0.6.3".to_string())]
+        );
+        let qualified = locked_first.replace(
+            "required by package `macro-crate v2.0.2`",
+            "required by package `macro-crate v2.0.2 (/repo/macro-crate)`",
+        );
+        assert_eq!(locked_parties(&namesake, &conflict_parties(&qualified)), []);
+        Ok(())
+    }
+
     #[test]
     fn apply_graph_is_loaded_to_attribute_a_held_transitive_candidate() {
         let landed = lock_with(&[("shared", "1.1.0")]).crates_io_locked_versions();
@@ -7576,6 +7715,7 @@ mod tests {
             vec![ConflictParty {
                 name: "gpui-pre".to_string(),
                 version: Some("0.3.8".to_string()),
+                requirer: None,
             }],
         );
         assert_eq!(reported_rejection(&elsewhere, Some(&pinned)), summary);

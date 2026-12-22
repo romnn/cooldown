@@ -2111,6 +2111,18 @@ pub(crate) struct ConflictParty {
     pub(crate) name: String,
     /// The version the diagnostic attributes to it, if any.
     pub(crate) version: Option<String>,
+    /// The package whose requirement Cargo could not select it for, when the diagnostic names
+    /// one: its locked dependency on the party is the copy in conflict.
+    pub(crate) requirer: Option<RequiredBy>,
+}
+
+/// The crates.io package holding the requirement a [`ConflictParty`] could not be selected for.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct RequiredBy {
+    pub(crate) name: String,
+    pub(crate) version: String,
+    /// The requirement, as Cargo printed it (`=0.6.3`).
+    pub(crate) requirement: String,
 }
 
 /// Every package name a resolver diagnostic cites, from its backticked requirements
@@ -2137,8 +2149,8 @@ pub(crate) fn diagnostic_packages(stderr: &str) -> BTreeSet<String> {
 }
 
 /// The packages a `failed to select a version for` diagnostic sets against each other: the one
-/// Cargo could not select, at the version its requirement is `(locked to …)`, and every
-/// `previously selected package`.
+/// Cargo could not select, at the version its requirement is `(locked to …)` and with the package
+/// that requires it, and every `previously selected package`.
 ///
 /// Either side can be the locked node that keeps the rest of the resolve from moving, depending on
 /// the order Cargo visited them in, so the caller decides which of them the lock actually carries.
@@ -2154,26 +2166,48 @@ pub(crate) fn conflict_parties(stderr: &str) -> Vec<ConflictParty> {
     };
     for (index, line) in lines.iter().enumerate() {
         let line = line.strip_prefix("error: ").unwrap_or(line);
+        // The header ends its sentence; the closing `… which could resolve this conflict` names
+        // no party.
         if let Some(name) = line
             .strip_prefix("failed to select a version for `")
-            .and_then(|rest| rest.split_once('`'))
+            .and_then(|rest| rest.split_once("`."))
             .map(|(name, _)| name)
             .filter(|name| !name.contains(char::is_whitespace))
         {
-            let version = lines
-                .iter()
-                .skip(index + 1)
-                .take_while(|line| {
-                    !line.contains("failed to select a version for")
-                        && !line.starts_with("previously selected package")
-                })
-                .find(|line| line.starts_with("versions that meet the requirements"))
-                .and_then(|line| line.split_once("(locked to "))
+            let mut block = lines.iter().skip(index + 1).take_while(|line| {
+                !line.contains("failed to select a version for")
+                    && !line.starts_with("previously selected package")
+            });
+            let required_by = block
+                .clone()
+                .next()
+                .and_then(|line| line.strip_prefix("... required by package `"))
+                .and_then(|rest| rest.split_once('`'))
+                .map(|(package, _)| package);
+            let meeting = block
+                .find(|line| line.starts_with("versions that meet the requirements `"))
+                .and_then(|line| line.strip_prefix("versions that meet the requirements `"));
+            let version = meeting
+                .and_then(|rest| rest.split_once("(locked to "))
                 .and_then(|(_, rest)| rest.split_once(')'))
                 .map(|(version, _)| version.to_string());
+            // Cargo spells a crates.io package bare and any other source with a `(…)` suffix, which
+            // names no lock row this reading can match, so only a bare requirer is kept.
+            let requirer = required_by.zip(meeting).and_then(|(package, meeting)| {
+                let (name, version) = package.split_once(" v")?;
+                if version.contains(' ') {
+                    return None;
+                }
+                Some(RequiredBy {
+                    name: name.to_string(),
+                    version: version.to_string(),
+                    requirement: meeting.split_once('`')?.0.to_string(),
+                })
+            });
             add(ConflictParty {
                 name: name.to_string(),
                 version,
+                requirer,
             });
         } else if let Some((name, version)) = line
             .strip_prefix("previously selected package `")
@@ -2183,6 +2217,7 @@ pub(crate) fn conflict_parties(stderr: &str) -> Vec<ConflictParty> {
             add(ConflictParty {
                 name: name.to_string(),
                 version: Some(version.to_string()),
+                requirer: None,
             });
         }
     }
@@ -2288,6 +2323,20 @@ mod tests {
         ConflictParty {
             name: name.to_owned(),
             version: version.map(str::to_owned),
+            requirer: None,
+        }
+    }
+
+    /// The refused side of a conflict, held by `requirer`'s `(name, version, requirement)`.
+    fn required(name: &str, version: Option<&str>, requirer: (&str, &str, &str)) -> ConflictParty {
+        let (requirer, requirer_version, requirement) = requirer;
+        ConflictParty {
+            requirer: Some(RequiredBy {
+                name: requirer.to_owned(),
+                version: requirer_version.to_owned(),
+                requirement: requirement.to_owned(),
+            }),
+            ..party(name, version)
         }
     }
 
@@ -2315,9 +2364,8 @@ mod tests {
         assert_eq!(
             conflict_parties(stderr),
             [
-                party("psm", Some("0.1.32")),
+                required("psm", Some("0.1.32"), ("stacker", "0.1.25", "^0.1.7")),
                 party("psm", Some("0.1.24")),
-                party("psm", None),
             ]
         );
     }
@@ -2342,7 +2390,7 @@ mod tests {
 
         assert_eq!(
             conflict_parties(stderr),
-            [party("pest", None), party("pest", Some("2.9.2"))]
+            [party("pest", None), party("pest", Some("2.9.2")),]
         );
     }
 
