@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- **A batch the resolver rejects recovers faster:** the subset whose recovery trial just succeeded
+  is kept as that trial applied it instead of being applied a second time.
 - **Cargo upgrades release a locked blocker whichever side of a version conflict Cargo prints
   first,** so the preferred target is unlocked before the run settles for an older release.
 - **pnpm upgrades no longer claim a dependent's range caps a target the trial did not reach;** the
