@@ -634,7 +634,7 @@ impl FallbackPick {
             .iter()
             .filter(|change| !contains_upgrade(required, change))
             .count();
-        if keeps_accepted(required, &landed, outcomes) && new > self.new {
+        if lost_move(required, &landed, outcomes).is_none() && new > self.new {
             self.superseded = retry
                 .iter()
                 .filter(|change| superseded_upgrade(change, outcomes))
@@ -1954,7 +1954,8 @@ impl<'a, 'b> ProjectUpgradeExecutor<'a, 'b> {
             match result {
                 UpgradeTrialResult::Settled(outcomes) => {
                     let landed = landed_upgrade_changes(&trial, &outcomes, &self.last_gate_graph);
-                    let preserves_accepted = keeps_accepted(&accepted, &landed, &outcomes);
+                    let lost = lost_move(&accepted, &landed, &outcomes);
+                    let preserves_accepted = lost.is_none();
                     let mut outcome = BatchOutcome::default();
                     if !self.restore_upgrade_trial(rollback, baseline, state, &mut outcome) {
                         return UpgradeSelectionResult::Aborted { outcome, rejected };
@@ -1975,9 +1976,7 @@ impl<'a, 'b> ProjectUpgradeExecutor<'a, 'b> {
                                 || superseded_upgrade(&change, &outcomes));
                         if !settled {
                             rejected.push(RejectedUpgrade {
-                                skipped: held_upgrade_info(&change, &outcomes).or_else(|| {
-                                    displacement(&change, &accepted, &landed, &outcomes)
-                                }),
+                                skipped: held_or_displacing(&change, &landed, lost, &outcomes),
                                 change,
                                 residual: PolicyResidual::default(),
                             });
@@ -2051,7 +2050,7 @@ impl<'a, 'b> ProjectUpgradeExecutor<'a, 'b> {
         {
             UpgradeTrialResult::Settled(outcomes) => {
                 let landed = landed_upgrade_changes(&accepted, &outcomes, &self.last_gate_graph);
-                if !keeps_accepted(&accepted, &landed, &outcomes) {
+                if lost_move(&accepted, &landed, &outcomes).is_some() {
                     let mut outcome = BatchOutcome::default();
                     if !self.restore_upgrade_trial(rollback, baseline, state, &mut outcome) {
                         return self.merge_batch_outcome(outcome);
@@ -5723,38 +5722,39 @@ fn landed_upgrade_changes(
         .collect()
 }
 
-/// Whether a trial that `landed` its changes, as its committed `outcomes` report, keeps every
-/// `accepted` change: each landed again, or another move [superseded](superseded_upgrade) it and
-/// left it nothing to keep.
-fn keeps_accepted(accepted: &[Change], landed: &[Change], outcomes: &[BatchOutcome]) -> bool {
-    accepted
-        .iter()
-        .all(|change| contains_upgrade(landed, change) || superseded_upgrade(change, outcomes))
-}
-
-/// The hold of a `change` that landed in a trial which did not keep a move accepted earlier,
-/// naming that move; `None` when `change` did not land or every `accepted` move survived
-/// ([`keeps_accepted`]).
-fn displacement(
-    change: &Change,
-    accepted: &[Change],
+/// The first `accepted` change that a trial which `landed` its changes, as its committed `outcomes`
+/// report, did not keep: it did not land again, and no other move
+/// [superseded](superseded_upgrade) it and left it nothing to keep.
+fn lost_move<'a>(
+    accepted: &'a [Change],
     landed: &[Change],
     outcomes: &[BatchOutcome],
+) -> Option<&'a Change> {
+    accepted
+        .iter()
+        .find(|change| !contains_upgrade(landed, change) && !superseded_upgrade(change, outcomes))
+}
+
+/// Why a trial that `landed` its changes did not settle `change`: the hold its `outcomes` report,
+/// or, for a change that landed, the accepted move the trial `lost`.
+fn held_or_displacing(
+    change: &Change,
+    landed: &[Change],
+    lost: Option<&Change>,
+    outcomes: &[BatchOutcome],
 ) -> Option<SkippedInfo> {
-    if !contains_upgrade(landed, change) {
-        return None;
-    }
-    let lost = accepted.iter().find(|accepted| {
-        !contains_upgrade(landed, accepted) && !superseded_upgrade(accepted, outcomes)
-    })?;
-    Some(SkippedInfo {
-        reason: SkipReason::ResolverConflict,
-        message: format!(
-            "its trial did not keep the accepted move of {} {} → {}",
-            lost.package.name, lost.from, lost.to
-        ),
-        offending: Some(lost.package.name.clone()),
-    })
+    let displacing = || {
+        let lost = lost.filter(|_| contains_upgrade(landed, change))?;
+        Some(SkippedInfo {
+            reason: SkipReason::ResolverConflict,
+            message: format!(
+                "its trial did not keep the accepted move of {} {} → {}",
+                lost.package.name, lost.from, lost.to
+            ),
+            offending: Some(lost.package.name.clone()),
+        })
+    };
+    held_upgrade_info(change, outcomes).or_else(displacing)
 }
 
 /// Whether a committed batch of `outcomes` attests that another move superseded `change`

@@ -665,6 +665,55 @@ async fn a_move_whose_holder_changed_its_peer_context_lands() -> eyre::Result<()
     Ok(())
 }
 
+/// A declared move whose new release no longer requires the planned transitive takes it out of the
+/// lock: the transitive's move has nothing left to reach, so it neither landed nor is held.
+#[tokio::test]
+async fn a_transitive_its_parent_dropped_is_superseded() -> eyre::Result<()> {
+    let lock = |plugin: &str, dependencies: &str, leaf: &str| {
+        formatdoc! {"
+            lockfileVersion: '9.0'
+
+            importers:
+
+              .:
+                dependencies:
+                  plugin:
+                    specifier: ^1.0.0
+                    version: {plugin}
+
+            packages:
+
+              plugin@{plugin}:
+                resolution: {{integrity: sha512-p{plugin}}}
+            {leaf}
+            snapshots:
+
+              plugin@{plugin}: {dependencies}
+        "}
+    };
+    let leaf = "\n  leaf@7.1.0:\n    resolution: {integrity: sha512-l}\n";
+    let (_directory, root, tool) = settling_project(
+        &serde_json::json!({ "plugin": "^1.0.0" }),
+        &lock("1.0.0", "{dependencies: {leaf: 7.1.0}}", leaf),
+        &lock("1.1.0", "{}", ""),
+    )?;
+    let dropped = transitive("leaf", "7.1.0", "7.1.2");
+    let plan = Plan {
+        changes: vec![
+            change("plugin", "1.0.0", "1.1.0", &[("app", ".")]),
+            dropped.clone(),
+        ],
+        ..Plan::default()
+    };
+
+    let report = apply(&tool, &project(&root), plan).await?;
+
+    assert_eq!(applied_names(&report), vec!["plugin"], "{report:?}");
+    assert_eq!(report.superseded, vec![dropped], "{report:?}");
+    assert!(report.skipped.is_empty(), "{report:?}");
+    Ok(())
+}
+
 /// The issue's `inline-style-parser` run: the advance's copy stays at 0.2.7 for
 /// `style-to-object` 1.0.14, and only a new `style-to-object` 2.0.2 binds a new 0.2.9 copy.
 /// A copy added elsewhere is no landing of the planned one, so it is held, naming both.

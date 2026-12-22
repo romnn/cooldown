@@ -1,4 +1,4 @@
-use super::{CopyLedger, compare_lock};
+use super::{CopyLanding, CopyLedger, compare_lock};
 use crate::lock::{NodeLock as _, Pnpm};
 use camino::Utf8PathBuf;
 use color_eyre::eyre;
@@ -366,9 +366,8 @@ fn graph(importers: &[Listing<'_>], snapshots: &[Listing<'_>]) -> String {
 /// An importer or snapshot and the `(key, version)` requirements it lists.
 type Listing<'a> = (&'a str, &'a [(&'a str, &'a str)]);
 
-/// Whether the settlement of an advance credits `x` 1.0.0 → 2.0.0, and every move of `x` the lock
-/// comparison reports.
-fn judged(before: &str, after: &str) -> eyre::Result<(bool, Vec<String>)> {
+/// What a resolve from `before` to `after` did to the `x` 1.0.0 copy planned onto 2.0.0.
+fn landing_of_x(before: &str, after: &str) -> eyre::Result<CopyLanding> {
     let planned = Change {
         package: PackageId::new(Pnpm::ID, "x", None),
         from: Version::new("1.0.0"),
@@ -378,232 +377,212 @@ fn judged(before: &str, after: &str) -> eyre::Result<(bool, Vec<String>)> {
         direct: false,
         members: Vec::new(),
     };
-    let landing = CopyLedger::read(Some(before), after)?.landing(&planned);
-    let moves = compare(before, after)?
+    Ok(CopyLedger::read(Some(before), after)?.landing(&planned))
+}
+
+/// Asserts whether the settlement credits `x` 1.0.0 → 2.0.0, and every move of `x` the comparison
+/// behind the final report finds.
+#[track_caller]
+fn assert_judged(before: &str, after: &str, replaced: bool, moves: &[&str]) -> eyre::Result<()> {
+    let landing = landing_of_x(before, after)?;
+    assert_eq!(landing.replaced(), replaced, "{landing:?}");
+    let reported: Vec<String> = compare(before, after)?
         .moves
         .iter()
         .filter(|moved| moved.package.name == "x")
         .map(|moved| format!("{} -> {}", moved.from, moved.to))
         .collect();
-    Ok((landing.replaced(), moves))
-}
-
-/// Two locks of `x`'s dependents, with what the settlement of an advance and the comparison the
-/// final report reads make of `x`.
-struct Case<'a> {
-    name: &'a str,
-    before: String,
-    after: String,
-    /// Whether the settlement credits `x` 1.0.0 → 2.0.0.
-    replaced: bool,
-    moves: &'a [&'a str],
-}
-
-fn assert_judged(cases: &[Case<'_>]) -> eyre::Result<()> {
-    for Case {
-        name,
-        before,
-        after,
-        replaced,
-        moves,
-    } in cases
-    {
-        let (settled, reported) = judged(before, after)?;
-        assert_eq!(settled, *replaced, "{name}");
-        assert_eq!(reported, *moves, "{name}");
-    }
+    assert_eq!(reported, moves);
     Ok(())
 }
 
-/// A holder that went on as several records takes its requirement along to each, the record it
-/// already was included, and the copy landed only where all of them bind the target.
-#[test]
-fn a_split_holder_keeps_its_requirement_in_every_record() -> eyre::Result<()> {
-    let shared = |x: &str| {
-        graph(
-            &[("app", &[("p", "1.0.0")]), ("web", &[("p", "1.0.0")])],
-            &[("p@1.0.0", &[("x", x)])],
-        )
-    };
-    let split = |kept: &str, moved: &str| {
-        graph(
-            &[("app", &[("p", "1.0.0")]), ("web", &[("p", "2.0.0")])],
-            &[("p@1.0.0", &[("x", kept)]), ("p@2.0.0", &[("x", moved)])],
-        )
-    };
-    assert_judged(&[
-        Case {
-            name: "a holder that stays for one importer and moves for another must land on both",
-            before: shared("1.0.0"),
-            after: split("2.0.0", "3.0.0"),
-            replaced: false,
-            moves: &["1.0.0 -> 2.0.0", "1.0.0 -> 3.0.0"],
-        },
-        Case {
-            name: "and lands once it did",
-            before: shared("1.0.0"),
-            after: split("2.0.0", "2.0.0"),
-            replaced: true,
-            moves: &["1.0.0 -> 2.0.0"],
-        },
-    ])
+/// `lock` with the `packages:` entry `release` recording `resolution`.
+fn resolved_as(lock: &str, release: &str, resolution: &str) -> String {
+    let entry = |resolution: &str| format!("'{release}':\n    resolution: {{{resolution}}}");
+    lock.replacen(&entry("integrity: sha512-x"), &entry(resolution), 1)
 }
 
-/// A holder that moved keeps its requirements, whether it dropped one, became one record with
-/// another, or requires its own dependent.
+/// A holder that stays for one importer and moves for another takes its requirement along to both
+/// records, and the copy landed only where both bind the target.
 #[test]
-fn a_moved_holder_takes_its_requirements_along() -> eyre::Result<()> {
-    assert_judged(&[
-        Case {
-            name: "a moved holder that dropped the requirement holds nothing back, whatever \
-                   another copy of it binds",
-            before: graph(
-                &[
-                    ("a", &[("p", "1.0.0")]),
-                    ("b", &[("p", "2.0.0")]),
-                    ("c", &[("q", "1.0.0")]),
-                ],
-                &[
-                    ("p@1.0.0", &[("x", "1.0.0")]),
-                    ("p@2.0.0", &[("x", "3.0.0")]),
-                    ("q@1.0.0", &[("x", "1.0.0")]),
-                ],
-            ),
-            after: graph(
-                &[
-                    ("a", &[("p", "1.1.0")]),
-                    ("b", &[("p", "2.1.0")]),
-                    ("c", &[("q", "1.0.0")]),
-                ],
-                &[
-                    ("p@1.1.0", &[("y", "1.0.0")]),
-                    ("p@2.1.0", &[("x", "3.0.0")]),
-                    ("q@1.0.0", &[("x", "2.0.0")]),
-                ],
-            ),
-            replaced: true,
-            moves: &["1.0.0 -> 2.0.0"],
-        },
-        Case {
-            name: "two holders that became one both go on in it",
-            before: graph(
-                &[("app", &[("p", "1.0.0")]), ("web", &[("p", "2.0.0")])],
-                &[
-                    ("p@1.0.0", &[("x", "1.0.0")]),
-                    ("p@2.0.0", &[("x", "1.0.0")]),
-                ],
-            ),
-            after: graph(
-                &[("app", &[("p", "3.0.0")]), ("web", &[("p", "3.0.0")])],
-                &[("p@3.0.0", &[("x", "2.0.0")])],
-            ),
-            replaced: true,
-            moves: &["1.0.0 -> 2.0.0"],
-        },
-        Case {
-            name: "holders that require each other are followed once",
-            before: graph(
-                &[("app", &[("p", "1.0.0")])],
-                &[
-                    ("p@1.0.0", &[("q", "1.0.0")]),
-                    ("q@1.0.0", &[("p", "1.0.0"), ("x", "1.0.0")]),
-                ],
-            ),
-            after: graph(
-                &[("app", &[("p", "2.0.0")])],
-                &[
-                    ("p@2.0.0", &[("q", "2.0.0")]),
-                    ("q@2.0.0", &[("p", "2.0.0"), ("x", "2.0.0")]),
-                ],
-            ),
-            replaced: true,
-            moves: &["1.0.0 -> 2.0.0"],
-        },
-    ])
+fn a_split_holder_keeps_its_requirement_in_every_record() -> eyre::Result<()> {
+    let before = graph(
+        &[("app", &[("p", "1.0.0")]), ("web", &[("p", "1.0.0")])],
+        &[("p@1.0.0", &[("x", "1.0.0")])],
+    );
+    let split = |moved: &str| {
+        graph(
+            &[("app", &[("p", "1.0.0")]), ("web", &[("p", "2.0.0")])],
+            &[("p@1.0.0", &[("x", "2.0.0")]), ("p@2.0.0", &[("x", moved)])],
+        )
+    };
+    let apart = &["1.0.0 -> 2.0.0", "1.0.0 -> 3.0.0"];
+    assert_judged(&before, &split("3.0.0"), false, apart)?;
+    assert_judged(&before, &split("2.0.0"), true, &["1.0.0 -> 2.0.0"])
+}
+
+/// A moved holder that dropped the requirement holds nothing back, whatever another copy of it
+/// binds.
+#[test]
+fn a_moved_holder_can_drop_its_requirement() -> eyre::Result<()> {
+    let before = graph(
+        &[
+            ("a", &[("p", "1.0.0")]),
+            ("b", &[("p", "2.0.0")]),
+            ("c", &[("q", "1.0.0")]),
+        ],
+        &[
+            ("p@1.0.0", &[("x", "1.0.0")]),
+            ("p@2.0.0", &[("x", "3.0.0")]),
+            ("q@1.0.0", &[("x", "1.0.0")]),
+        ],
+    );
+    let after = graph(
+        &[
+            ("a", &[("p", "1.1.0")]),
+            ("b", &[("p", "2.1.0")]),
+            ("c", &[("q", "1.0.0")]),
+        ],
+        &[
+            ("p@1.1.0", &[("y", "1.0.0")]),
+            ("p@2.1.0", &[("x", "3.0.0")]),
+            ("q@1.0.0", &[("x", "2.0.0")]),
+        ],
+    );
+    assert_judged(&before, &after, true, &["1.0.0 -> 2.0.0"])
+}
+
+#[test]
+fn two_holders_that_became_one_both_go_on_in_it() -> eyre::Result<()> {
+    let before = graph(
+        &[("app", &[("p", "1.0.0")]), ("web", &[("p", "2.0.0")])],
+        &[
+            ("p@1.0.0", &[("x", "1.0.0")]),
+            ("p@2.0.0", &[("x", "1.0.0")]),
+        ],
+    );
+    let after = graph(
+        &[("app", &[("p", "3.0.0")]), ("web", &[("p", "3.0.0")])],
+        &[("p@3.0.0", &[("x", "2.0.0")])],
+    );
+    assert_judged(&before, &after, true, &["1.0.0 -> 2.0.0"])
+}
+
+#[test]
+fn holders_that_require_each_other_are_followed_once() -> eyre::Result<()> {
+    let cycle = |version: &str| {
+        graph(
+            &[("app", &[("p", version)])],
+            &[
+                (&format!("p@{version}"), &[("q", version)]),
+                (&format!("q@{version}"), &[("p", version), ("x", version)]),
+            ],
+        )
+    };
+    let moved = &["1.0.0 -> 2.0.0"];
+    assert_judged(&cycle("1.0.0"), &cycle("2.0.0"), true, moved)
 }
 
 /// An artifact replaced under the same key may require anything, so no requirement of it, and none
-/// below it, goes on.
+/// below it, provably goes on.
 #[test]
 fn a_republished_holder_takes_no_requirement_along() -> eyre::Result<()> {
-    assert_judged(&[Case {
-        name: "a holder republished under its key proves nothing below it",
-        before: graph(
+    let chain = |version: &str| {
+        graph(
             &[("app", &[("h", "1.0.0")])],
             &[
-                ("h@1.0.0", &[("p", "1.0.0")]),
-                ("p@1.0.0", &[("x", "1.0.0")]),
-            ],
-        ),
-        after: graph(
-            &[("app", &[("h", "1.0.0")])],
-            &[
-                ("h@1.0.0", &[("p", "2.0.0")]),
-                ("p@2.0.0", &[("x", "2.0.0")]),
+                ("h@1.0.0", &[("p", version)]),
+                (&format!("p@{version}"), &[("x", version)]),
             ],
         )
-        .replacen(
-            "'h@1.0.0':\n    resolution: {integrity: sha512-x}",
-            "'h@1.0.0':\n    resolution: {integrity: sha512-y}",
-            1,
-        ),
-        replaced: false,
-        moves: &[],
-    }])
+    };
+    let after = resolved_as(&chain("2.0.0"), "h@1.0.0", "integrity: sha512-y");
+    assert_judged(&chain("1.0.0"), &after, false, &[])
 }
 
-/// A requirement goes on in its own dependency group, and changes groups only where one is left on
-/// either side.
+/// The resolution of an `h` 2.0.0 that names its registry. `h` 1.0.0 names none, so nothing follows
+/// a path through `h`.
+const H_FROM_A_NAMED_REGISTRY: &str =
+    "integrity: sha512-x, tarball: https://registry.example.com/h/-/h-2.0.0.tgz";
+
+/// `app` proves that `p` 1.0.0 became `p` 2.0.0, but `web` reached the same `p` through `h`, and
+/// may have gone on to `p` 3.0.0.
 #[test]
-fn a_requirement_changes_its_group_only_one_for_one() -> eyre::Result<()> {
-    // The root importer listing `x` once per `(group, version)`.
-    let listing = |groups: &[(&str, &str)]| {
-        let entries: String = groups
-            .iter()
-            .map(|(group, version)| {
-                formatdoc! {"
-                    {group}:
-                      x:
-                        specifier: '*'
-                        version: {version}
-                "}
-            })
-            .collect();
-        let releases: std::collections::BTreeSet<String> = groups
-            .iter()
-            .map(|(_, version)| format!("x@{version}"))
-            .collect();
-        let releases: Vec<&str> = releases.iter().map(String::as_str).collect();
-        lock(&format!(".:\n{}", indented(&entries, 2)), &releases, "")
-    };
-    let (prod, dev, optional) = ("dependencies", "devDependencies", "optionalDependencies");
-    for (name, before, after, replaced, moves) in [
-        (
-            "the only one changed its group",
-            listing(&[(prod, "1.0.0")]),
-            listing(&[(dev, "2.0.0")]),
-            true,
-            &["1.0.0 -> 2.0.0"][..],
-        ),
-        (
-            "the one whose group stayed goes on there, and the other was dropped",
-            listing(&[(prod, "3.0.0"), (optional, "1.0.0")]),
-            listing(&[(prod, "2.0.0")]),
-            false,
-            &["3.0.0 -> 2.0.0"],
-        ),
-        (
-            "two groups could each hold it now",
-            listing(&[(prod, "1.0.0")]),
-            listing(&[(dev, "2.0.0"), (optional, "2.0.0")]),
-            false,
-            &[],
-        ),
-    ] {
-        let (settled, reported) = judged(&before, &after)?;
-        assert_eq!(settled, replaced, "{name}");
-        assert_eq!(reported, moves, "{name}");
-    }
+fn a_shared_holder_is_not_settled_by_one_of_its_paths() -> eyre::Result<()> {
+    let before = graph(
+        &[("app", &[("p", "1.0.0")]), ("web", &[("h", "1.0.0")])],
+        &[
+            ("h@1.0.0", &[("p", "1.0.0")]),
+            ("p@1.0.0", &[("x", "1.0.0")]),
+        ],
+    );
+    let after = graph(
+        &[("app", &[("p", "2.0.0")]), ("web", &[("h", "2.0.0")])],
+        &[
+            ("h@2.0.0", &[("p", "3.0.0")]),
+            ("p@2.0.0", &[("x", "2.0.0")]),
+            ("p@3.0.0", &[("x", "3.0.0")]),
+        ],
+    );
+    let after = resolved_as(&after, "h@2.0.0", H_FROM_A_NAMED_REGISTRY);
+    assert_judged(&before, &after, false, &["1.0.0 -> 2.0.0"])
+}
+
+/// `web` reached `p` 4.0.0 through `h`, and may have gone on to `p` 3.0.0 although `api` proves
+/// that another `p` became that record.
+#[test]
+fn a_record_another_holder_became_can_still_continue_an_unfollowed_one() -> eyre::Result<()> {
+    let before = graph(
+        &[
+            ("api", &[("p", "5.0.0")]),
+            ("app", &[("p", "1.0.0")]),
+            ("web", &[("h", "1.0.0")]),
+        ],
+        &[
+            ("h@1.0.0", &[("p", "4.0.0")]),
+            ("p@1.0.0", &[("x", "1.0.0")]),
+            ("p@4.0.0", &[("x", "1.0.0")]),
+            ("p@5.0.0", &[("x", "3.0.0")]),
+        ],
+    );
+    let after = graph(
+        &[
+            ("api", &[("p", "3.0.0")]),
+            ("app", &[("p", "2.0.0")]),
+            ("web", &[("h", "2.0.0")]),
+        ],
+        &[
+            ("h@2.0.0", &[("p", "3.0.0")]),
+            ("p@2.0.0", &[("x", "2.0.0")]),
+            ("p@3.0.0", &[("x", "3.0.0")]),
+        ],
+    );
+    let after = resolved_as(&after, "h@2.0.0", H_FROM_A_NAMED_REGISTRY);
+    assert_judged(&before, &after, false, &["1.0.0 -> 2.0.0"])
+}
+
+/// A copy whose every requirement went away left the lock, unless another record binds its
+/// version now or a requirement of it may have gone on.
+#[test]
+fn a_copy_left_the_lock_with_its_requirements() -> eyre::Result<()> {
+    let before = graph(
+        &[("app", &[("p", "1.0.0"), ("q", "1.0.0")])],
+        &[("p@1.0.0", &[("x", "1.0.0")])],
+    );
+    let after =
+        |snapshots: &[Listing<'_>]| graph(&[("app", &[("p", "2.0.0"), ("q", "2.0.0")])], snapshots);
+    let dropped = after(&[]);
+    assert!(landing_of_x(&before, &dropped)?.left_the_lock());
+
+    let required_anew = after(&[("q@2.0.0", &[("x", "1.0.0")])]);
+    assert!(!landing_of_x(&before, &required_anew)?.left_the_lock());
+
+    let unfollowed = resolved_as(
+        &after(&[("p@2.0.0", &[("x", "2.0.0")])]),
+        "p@2.0.0",
+        "integrity: sha512-x, tarball: https://registry.example.com/p/-/p-2.0.0.tgz",
+    );
+    assert!(!landing_of_x(&before, &unfollowed)?.left_the_lock());
     Ok(())
 }
 

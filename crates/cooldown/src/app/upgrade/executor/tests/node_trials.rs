@@ -159,6 +159,8 @@ struct Coupled {
 struct Script {
     holds: Vec<Hold>,
     held_copies: Vec<HeldCopy>,
+    /// A copy's move the resolver leaves out wherever it lands the named package.
+    displaced: Option<(&'static str, HeldCopy)>,
     partial_float: Option<PartialFloat>,
     coupled: Option<Coupled>,
     float: Option<Float>,
@@ -873,6 +875,15 @@ impl ToolWrite for FakeNode {
         for change in &plan.changes {
             if let Some(refusal) = self.refusal(change, earlier) {
                 report.skipped.push(refusal);
+                continue;
+            }
+            if let Some((displacing, copy)) = &self.script.displaced
+                && copy.matches(change)
+                && plan
+                    .changes
+                    .iter()
+                    .any(|planned| planned.package.name == *displacing)
+            {
                 continue;
             }
             versions.insert(copy_slot(&starting, change), change.to.to_string());
@@ -2551,6 +2562,62 @@ async fn a_held_copy_falls_back_beside_its_landed_sibling() -> eyre::Result<()> 
             applied("child", "1.3.0", "1.4.0"),
         ])
     );
+    Ok(())
+}
+
+/// A candidate whose trial does not keep a move accepted before it is held naming that move, and
+/// the accepted move lands.
+#[tokio::test]
+async fn a_candidate_that_displaces_an_accepted_move_is_held_naming_it() -> eyre::Result<()> {
+    // `dom` 2.0.0 brings a fresh `child`, so the joint trial is blocked and each change is tried.
+    let fake = FakeNode::new(
+        TargetFallback::None,
+        Script {
+            fresh_child_on_major: true,
+            displaced: Some((
+                "bundler",
+                HeldCopy {
+                    name: "accepted",
+                    from: "1.0.0",
+                    to: "1.1.0",
+                },
+            )),
+            ..Script::default()
+        },
+    )
+    .with_releases("accepted", &[("1.0.0", false), ("1.1.0", false)])
+    .with_releases("bundler", &[("1.0.0", false), ("1.1.0", false)])
+    .with_releases("child", &[("1.0.0", false), ("1.1.0", true)])
+    .with_releases("dom", &[("1.0.0", false), ("2.0.0", false)]);
+    let fixture = fixture(
+        fake,
+        &[
+            ("accepted", "1.0.0"),
+            ("bundler", "1.0.0"),
+            ("child", "1.0.0"),
+            ("dom", "1.0.0"),
+        ],
+    )?;
+
+    let outcome = fixture.workspace.upgrade(&major()).await;
+
+    let rows = rows(&outcome.items);
+    assert!(
+        rows.contains(&applied("accepted", "1.0.0", "1.1.0")),
+        "{rows:?}"
+    );
+    assert!(
+        rows.contains(&skipped(
+            "bundler",
+            "1.0.0",
+            "1.1.0",
+            SkipReason::ResolverConflict,
+            "its trial did not keep the accepted move of accepted 1.0.0 → 1.1.0"
+        )),
+        "{rows:?}"
+    );
+    assert_eq!(locked(&fixture, "accepted")?.as_deref(), Some("1.1.0"));
+    assert_eq!(locked(&fixture, "bundler")?.as_deref(), Some("1.0.0"));
     Ok(())
 }
 

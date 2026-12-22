@@ -6,7 +6,7 @@ use super::planning::{
 use super::{
     AttestedHolds, BatchOutcome, CommittedBatch, FixAuthority, FixStep, PlanMode, TrialRollback,
     admitted_crossings, candidate_scope, collateral_rows, compact_duration, conflict_skip_message,
-    conservative_hold, displacement, fix_step, floor_at_trial_start, followed_manifest_warning,
+    conservative_hold, fix_step, floor_at_trial_start, followed_manifest_warning,
     graph_hold_warning, indeterminate_trial, insert_graph_violation, is_downgrade,
     landed_as_collateral, landed_upgrade_changes, newly_introduced_violations, package_label,
     planned_changes_landed, preserve_rollback_entries, sort_planned_changes, superseded_upgrade,
@@ -1658,41 +1658,6 @@ fn only_a_committed_attestation_supersedes_a_change() {
         &carried,
         &[restored, committed(BatchOutcome::default())]
     ));
-}
-
-/// A candidate that landed in a trial which did not keep an accepted move is held naming it, and
-/// one that did not land, or whose trial kept every accepted move, gets no such hold.
-#[test]
-fn a_landing_that_loses_an_accepted_move_names_it() {
-    let accepted = change("leaf", "7.1.0", "7.1.2");
-    let candidate = change("bundler", "8.4.0", "8.4.1");
-    let accepted_moves = std::slice::from_ref(&accepted);
-
-    let held = displacement(
-        &candidate,
-        accepted_moves,
-        std::slice::from_ref(&candidate),
-        &[],
-    )
-    .map(|skip| (skip.reason, skip.message, skip.offending));
-    assert_eq!(
-        held,
-        Some((
-            SkipReason::ResolverConflict,
-            "its trial did not keep the accepted move of leaf 7.1.0 → 7.1.2".to_string(),
-            Some("leaf".to_string()),
-        ))
-    );
-    assert!(displacement(&candidate, accepted_moves, &[], &[]).is_none());
-    assert!(
-        displacement(
-            &candidate,
-            accepted_moves,
-            &[accepted.clone(), candidate.clone()],
-            &[]
-        )
-        .is_none()
-    );
 }
 
 /// An attested hold covers only the exact change it was made for.

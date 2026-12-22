@@ -25,7 +25,7 @@ pub use copies::CopyLedger;
 #[cfg(all(test, unix))]
 pub(crate) use copies::tests as copy_tests;
 
-use self::continuations::{Continuations, Outcome};
+use self::continuations::{Continuation, Outcome, continuations};
 use super::bindings::split_snapshot_key;
 use super::yarn::tarball_registry;
 use super::{
@@ -262,6 +262,11 @@ impl Image {
         }
     }
 
+    /// The snapshot `record` is, if this lock holds it.
+    fn snapshot(&self, record: &Record) -> Option<&Holder> {
+        self.holders.get(&Holder::Snapshot(record.locator.clone()))
+    }
+
     /// The `resolution` of the package whose snapshot `key` is, peer suffix stripped.
     fn holder_resolution(&self, key: &str) -> Option<&PnpmResolution> {
         self.resolutions.get(strip_pnpm_peer_suffixes(key))
@@ -462,6 +467,14 @@ fn origin(key: &str, resolution: &PnpmResolution) -> Option<Origin> {
     tarball_registry(name, version, resolution.tarball()?).map(Origin::Registry)
 }
 
+/// The package name and version or source reference a snapshot's key spells, peer context stripped.
+fn snapshot_package(holder: &Holder) -> Option<(&str, &str)> {
+    let Holder::Snapshot(key) = holder else {
+        return None;
+    };
+    split_snapshot_key(strip_pnpm_peer_suffixes(key))
+}
+
 /// The registry release a requirement value names.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Target {
@@ -580,7 +593,7 @@ pub(crate) fn compare_lock(
 /// The moves from the image `before` to the image `after`, sorted by package, origin, versions
 /// and peer context.
 ///
-/// One move gathers every requirement that provably went on ([`Continuations`]) and bound one
+/// One move gathers every requirement that provably went on ([`continuations`]) and bound one
 /// record before and another record after, of the same real package from the same origin, at
 /// versions npm semver orders apart.
 /// An alias retargeted onto another package, a move between two explicit registries, and a change
@@ -597,9 +610,13 @@ fn prove<'image>(
 ) -> Vec<Proven<'image>> {
     // Group the continuing requirements by the records they moved between
     let mut grouped: BTreeMap<Endpoints<'_>, BTreeSet<MemberRef>> = BTreeMap::new();
-    for continuation in Continuations::of(before, after).proven {
-        let (Some(from), Outcome::Listed(_, Some(to))) = (continuation.from, continuation.outcome)
-        else {
+    for Continuation {
+        requirement,
+        from,
+        outcome,
+    } in continuations(before, after)
+    {
+        let Outcome::Listed(_, Some(to)) = outcome else {
             continue;
         };
         if !from.same_package(to) || step(&from.version, &to.version).is_none() {
@@ -608,7 +625,7 @@ fn prove<'image>(
         grouped
             .entry(Endpoints { from, to })
             .or_default()
-            .extend(continuation.requirement.member(manifests));
+            .extend(requirement.member(manifests));
     }
 
     // Report rows label every origin `npm`, so a package served from two origins shares a label
