@@ -414,8 +414,14 @@ impl ToolWrite for StalingFake {
     }
 
     /// A project whose root holds a `build-relocks` marker gets its lock rewritten by the build,
-    /// as a build that re-resolves the project does.
+    /// as a build that re-resolves the project does; one with a `build-fails` marker fails it.
     async fn build(&self, project: &Project) -> cooldown_core::Result<cooldown_core::VerifyReport> {
+        if project.root.join("build-fails").exists() {
+            return Ok(cooldown_core::VerifyReport {
+                ok: false,
+                detail: "build failed".to_owned(),
+            });
+        }
         if project.root.join("build-relocks").exists() {
             write_pins(
                 &project.root,
@@ -578,11 +584,20 @@ impl ToolWrite for StalingFake {
         )
     }
 
+    /// A project whose root holds an `unrepairable` marker keeps its conflict, as a lock no
+    /// refresh can resolve does.
     async fn refresh_conflicted_lock(
         &self,
         project: &Project,
         _state: Option<&mut ProjectMutationState>,
     ) -> cooldown_core::Result<Option<LockVerifyReport>> {
+        if project.root.join("unrepairable").exists() {
+            return Err(CoreError::Tool {
+                tool: "fake".to_owned(),
+                termination: cooldown_core::ToolTermination::ExitCode(101),
+                stderr: "error: failed to select a version for `dep`".to_owned(),
+            });
+        }
         self.conflicted
             .lock()
             .map_err(|_| poisoned())?
@@ -1057,6 +1072,27 @@ async fn a_lock_a_later_project_staled_is_refreshed_after_the_lanes() -> eyre::R
     Ok(())
 }
 
+/// A project whose pass failed is not run again, but a later project staling its lock still
+/// decides the run's lock status, which no longer says the lock is current.
+#[tokio::test]
+async fn a_failed_projects_lock_a_later_project_staled_reports_the_run_stale() -> eyre::Result<()> {
+    let repo = repo(["aa-fuzz", "ws"], |root| Staling::OnApply {
+        applied_in: root.join("ws"),
+        stales: root.join("aa-fuzz"),
+    })?;
+    std::fs::write(repo.root.join("aa-fuzz").join("build-fails"), "")?;
+    let opts = RunOpts {
+        build: true,
+        ..RunOpts::default()
+    };
+
+    let out = repo.ws.upgrade(&opts).await;
+
+    assert_eq!(out.meta.lock_status, Some(LockStatus::Stale));
+    assert_eq!(refreshes(&repo)?, [] as [Utf8PathBuf; 0]);
+    Ok(())
+}
+
 /// A project run again after the lanes reports one row per move from the lock it started the run
 /// with, since the rerun continues from the lock the first pass left.
 /// The first pass moves `moved` 3.0.0 → 3.1.0, the rerun's refresh takes it to the too-fresh
@@ -1129,6 +1165,7 @@ async fn projects_that_keep_staling_each_other_stop_at_the_bound() -> eyre::Resu
     .map_err(|_| eyre::eyre!("the run did not finish"))?;
 
     assert_eq!(out.exit, Exit::Environment);
+    assert_eq!(out.meta.lock_status, Some(LockStatus::Stale));
     assert_eq!(stale_lock_projects(&out.errors), ["aa"]);
     assert!(
         out.errors.iter().any(|error| error
@@ -1186,6 +1223,39 @@ async fn a_lock_an_earlier_projects_edit_left_unresolvable_is_refreshed() -> eyr
     assert_eq!(conflict_refreshes(&repo)?, [repo.root.join("zz-nested")]);
     assert_eq!(refreshes(&repo)?, [] as [Utf8PathBuf; 0]);
     assert_eq!(out.summary.applied, 2, "{:?}", out.items);
+    Ok(())
+}
+
+/// A lock an earlier project's edit left unresolvable that no refresh repairs fails its project:
+/// the run's lock status says stale rather than re-verified, and the error names the lock and the
+/// input that changed under it.
+#[tokio::test]
+async fn a_lock_no_refresh_repairs_reports_the_run_stale() -> eyre::Result<()> {
+    let repo = repo(["ws", "zz-nested"], |root| Staling::ConflictOnApply {
+        applied_in: root.join("ws"),
+        conflicts: root.join("zz-nested"),
+        input: root.join("shared.toml"),
+        writes_input: true,
+    })?;
+    std::fs::write(repo.root.join("shared.toml"), "dep = \"1\"\n")?;
+    std::fs::write(repo.root.join("zz-nested").join("unrepairable"), "")?;
+
+    let out = repo.ws.upgrade(&RunOpts::default()).await;
+
+    assert_eq!(out.meta.lock_status, Some(LockStatus::Stale));
+    let [error] = out.errors.as_slice() else {
+        panic!(
+            "the unrepaired lock fails its project once: {:?}",
+            out.errors
+        );
+    };
+    assert_eq!(error.project.as_deref(), Some("zz-nested"));
+    assert!(
+        error.message.starts_with(
+            "zz-nested/lock could not be refreshed after shared.toml changed during the run: "
+        ),
+        "{error:?}"
+    );
     Ok(())
 }
 

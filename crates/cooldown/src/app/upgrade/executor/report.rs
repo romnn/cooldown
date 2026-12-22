@@ -1,16 +1,5 @@
 use crate::app::{SkippedInfo, UpgradeItem};
-use cooldown_core::{Change, LockStatus, SkipReason};
-
-pub(super) const fn combine_lock_status(
-    current: Option<LockStatus>,
-    next: LockStatus,
-) -> LockStatus {
-    match (current, next) {
-        (Some(LockStatus::Stale), _) | (_, LockStatus::Stale) => LockStatus::Stale,
-        (Some(LockStatus::Unknown), _) | (_, LockStatus::Unknown) => LockStatus::Unknown,
-        _ => LockStatus::Current,
-    }
-}
+use cooldown_core::{Change, SkipReason};
 
 /// Builds the user-facing message for a skipped version change.
 ///

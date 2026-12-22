@@ -5,21 +5,20 @@ use super::planning::{
 };
 use super::{
     AttestedHolds, BatchOutcome, CommittedBatch, FixAuthority, FixStep, PlanMode, TrialRollback,
-    admitted_crossings, candidate_scope, collateral_rows, combine_lock_status, compact_duration,
-    conflict_skip_message, conservative_hold, fix_step, floor_at_trial_start,
-    followed_manifest_warning, graph_hold_warning, indeterminate_trial, insert_graph_violation,
-    is_downgrade, landed_as_collateral, landed_upgrade_changes, newly_introduced_violations,
-    package_label, planned_changes_landed, preserve_rollback_entries, sort_planned_changes,
-    superseded_upgrade, unauthorized_crossings, verify_applied_targets, violation_identity,
+    admitted_crossings, candidate_scope, collateral_rows, compact_duration, conflict_skip_message,
+    conservative_hold, fix_step, floor_at_trial_start, followed_manifest_warning,
+    graph_hold_warning, indeterminate_trial, insert_graph_violation, is_downgrade,
+    landed_as_collateral, landed_upgrade_changes, newly_introduced_violations, package_label,
+    planned_changes_landed, preserve_rollback_entries, sort_planned_changes, superseded_upgrade,
+    unauthorized_crossings, verify_applied_targets, violation_identity,
 };
 use crate::app::change_key::ChangeKey;
 use crate::app::{TransitiveGate, UpgradeItem};
 use color_eyre::eyre;
 use cooldown_core::{
     ApplyReport, BaselineViolation, Change, DepScope, Dependency, Diagnostic, DiagnosticKind,
-    GraphHoldEdge, GraphHoldKind, LockStatus, MajorKey, MemberRef, PackageId,
-    ProjectMutationJournal, Release, ReleaseOrder, ReleaseQuality, SkipReason, ToolId, UpdateKind,
-    Version,
+    GraphHoldEdge, GraphHoldKind, MajorKey, MemberRef, PackageId, ProjectMutationJournal, Release,
+    ReleaseOrder, ReleaseQuality, SkipReason, ToolId, UpdateKind, Version,
 };
 use std::collections::HashSet;
 
@@ -1479,15 +1478,6 @@ fn package_labels_omit_default_registry_noise() {
         Some("registry.example".to_string()),
     );
     assert_eq!(package_label(&alternate), "package from registry.example");
-}
-
-#[test]
-fn lock_status_aggregation_keeps_unknown_distinct_from_verified_current() {
-    let current_then_unknown = combine_lock_status(Some(LockStatus::Current), LockStatus::Unknown);
-    assert_eq!(current_then_unknown, LockStatus::Unknown);
-
-    let unknown_then_stale = combine_lock_status(Some(LockStatus::Unknown), LockStatus::Stale);
-    assert_eq!(unknown_then_stale, LockStatus::Stale);
 }
 
 #[test]

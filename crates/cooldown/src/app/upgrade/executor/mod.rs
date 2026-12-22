@@ -22,8 +22,8 @@ use self::planning::{
     upgrade_view,
 };
 pub(crate) use self::planning::{Judged, target_package_for, upgrade_verdict};
+use self::report::conflict_skip_message;
 pub(super) use self::report::plan_item;
-use self::report::{combine_lock_status, conflict_skip_message};
 use self::transitive_gate::{
     TransitiveGateVerdict, admitted_crossings, insert_graph_violation, newly_introduced_violations,
     package_label,
@@ -5290,7 +5290,9 @@ impl<'a, 'b> ProjectUpgradeExecutor<'a, 'b> {
     }
 
     fn record_lock_status(&mut self, status: LockStatus) {
-        self.acc.lock_status = Some(combine_lock_status(self.acc.lock_status, status));
+        self.acc
+            .lock_statuses
+            .insert(super::lock_key(self.ctx.pctx), status);
     }
 
     /// The residual gate's pass over the locked graph, with the writer's native assessment of the

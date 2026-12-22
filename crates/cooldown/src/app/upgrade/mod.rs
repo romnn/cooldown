@@ -31,7 +31,7 @@ use cooldown_core::{
     ToolRead, ToolWrite,
 };
 use futures::future::LocalBoxFuture;
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 
 /// The result of `upgrade`: the plan that was applied (or, with `--dry-run`, the plan that would
 /// be), plus the re-lock/build status and the exit it implies.
@@ -66,9 +66,11 @@ pub(super) struct UpgradeAccum {
     /// `None` until a build is attempted; `Some(false)` once any project's build fails.
     pub(super) build_ok: Option<bool>,
     pub(super) build_requested: bool,
-    /// `None` until lock currency is probed; tracks the strongest non-current outcome across
-    /// projects.
-    pub(super) lock_status: Option<LockStatus>,
+    /// The last verified status of each project's lock, by [`lock_key`]: a later step's verdict
+    /// on a project, such as a failed refresh of a lock an earlier pass left current, replaces an
+    /// earlier one, and the run reports the worst of them.
+    /// A project its run never verified has no entry.
+    pub(super) lock_statuses: BTreeMap<(&'static str, String), LockStatus>,
     /// The versions outside a configured `max-major` this project's passes authorized, which a
     /// later refresh of its lock may keep (see [`run_staled`]).
     pub(super) allowed_crossings: HashSet<BaselineViolation>,
@@ -757,7 +759,8 @@ fn merge_upgrade_accum(target: &mut UpgradeAccum, mut source: UpgradeAccum) {
     target.strict_incomplete |= source.strict_incomplete;
     target.build_requested |= source.build_requested;
     target.build_ok = combine_build_ok(target.build_ok, source.build_ok);
-    target.lock_status = combine_lock_status(target.lock_status, source.lock_status);
+    // A project's passes fold in the order they ran, so its last verdict stands.
+    target.lock_statuses.extend(source.lock_statuses);
     target.allowed_crossings.extend(source.allowed_crossings);
     target.facts = target.facts.take().or(source.facts);
     target.lock_written |= source.lock_written;
@@ -892,6 +895,11 @@ async fn publish_isolated_trial(
         return false;
     }
     true
+}
+
+/// The key [`UpgradeAccum::lock_statuses`] holds a project's lock status under: its tool and path.
+pub(super) fn lock_key(pctx: &super::ProjectCtx) -> (&'static str, String) {
+    (pctx.tool.as_str(), pctx.rel_path.to_string())
 }
 
 const fn combine_lock_status(
@@ -1151,7 +1159,13 @@ fn upgrade_meta(opts: &RunOpts, acc: &UpgradeAccum, mutations: usize) -> Upgrade
     UpgradeMeta {
         applied: mutations > 0 || acc.lock_written,
         dry_run: opts.dry_run,
-        lock_status: if opts.dry_run { None } else { acc.lock_status },
+        lock_status: if opts.dry_run {
+            None
+        } else {
+            acc.lock_statuses.values().fold(None, |worst, status| {
+                combine_lock_status(worst, Some(*status))
+            })
+        },
         build: BuildInfo {
             requested: acc.build_requested,
             ok: acc.build_ok,

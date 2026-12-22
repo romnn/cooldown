@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- **`upgrade` no longer reports `lock re-verified` when a project's lock could not be refreshed
+  after the run changed a manifest it resolves against, or when a later project staled the lock of
+  a project whose pass failed.** A failed refresh names the lock and the files that changed under
+  it, and an error that stopped a whole project now names that project in the terminal.
+
 - **Interrupting `upgrade` or `fix` now ends the run promptly with one interruption error,**
   instead of trying the remaining candidates and reporting the interruption once per candidate.
 - **A Cargo upgrade held because the target no longer has an enabled feature, or would add a

@@ -669,6 +669,21 @@ impl ProjectInputSnapshot {
         Ok(false)
     }
 
+    /// The inputs that lost the captured identity, bytes, or permissions since the capture.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`CoreError`] when an input can no longer be inspected.
+    pub fn changed_paths(&self) -> Result<Vec<&Utf8Path>> {
+        let mut changed = Vec::new();
+        for expected in &self.files {
+            if !expected.matches_live()? {
+                changed.push(expected.path.as_path());
+            }
+        }
+        Ok(changed)
+    }
+
     /// Checks that every source input still has the captured identity, bytes, and permissions.
     ///
     /// # Errors
