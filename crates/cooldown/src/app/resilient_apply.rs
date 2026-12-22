@@ -167,8 +167,9 @@ async fn apply_checked(
 /// candidate never blocks the rest.
 /// A local environment failure such as a missing binary, read-only tree, or full disk is not a
 /// candidate conflict and propagates unchanged.
-/// The prepared operation's journal is restored before each recovery trial and the final commit,
-/// so no partial widen or lock leaks.
+/// The prepared operation's journal is restored before each recovery trial and before the final
+/// commit unless the last trial applied exactly the committed subset, so no partial widen or lock
+/// leaks.
 /// Its project identity and writable topology are revalidated before every adapter attempt.
 /// Native candidate work is forwarded to `observer` across the first attempt and recovery trials.
 /// `environment` is the source project's root, whose environment an installing apply writes
@@ -217,7 +218,12 @@ pub(crate) async fn apply_resilient_with_observer(
         Err(error) => error,
     };
 
-    let (accepted, dropped, trial_state) = match without_named_culprit(
+    let Recovery {
+        accepted,
+        dropped,
+        state: trial_state,
+        applied,
+    } = match without_named_culprit(
         writer,
         mutation,
         first_error,
@@ -227,7 +233,7 @@ pub(crate) async fn apply_resilient_with_observer(
     )
     .await?
     {
-        Ok(subset) => subset,
+        Ok(recovery) => recovery,
         Err(state) => {
             verified_satisfiable_subset(writer, mutation, state, observer, environment).await?
         }
@@ -239,48 +245,16 @@ pub(crate) async fn apply_resilient_with_observer(
     // one.
     let accepted_keys: HashSet<ChangeKey> = accepted.iter().map(ChangeKey::of).collect();
 
-    // Commit exactly the accepted subset (restore first so the failed full-set attempt leaves nothing).
-    journal
-        .restore_if_unchanged(&trial_state)
-        .map_err(ApplyFailure::RestoreConflict)?;
-    let (mut report, expected) = if accepted.is_empty() {
-        // The checked restore left the preimage, so that is the state cooldown owns; a capture
-        // here would adopt an edit made since as cooldown's own and let a later restore
-        // overwrite it.
-        (
-            ApplyReport::default(),
-            journal
-                .state_for(journal)
-                .map_err(ApplyFailure::RestoreConflict)?,
-        )
-    } else {
-        let committed = mutation
-            .subset(accepted)
-            .map_err(ApplyFailure::RestoreConflict)?;
-        let result = apply_checked(writer, &committed, observer, environment).await?;
-        let (report, expected) = match result {
-            cooldown_core::ApplyAttemptOutcome::Finished { report, postimage } => {
-                (report, *postimage)
-            }
-            cooldown_core::ApplyAttemptOutcome::PendingRecovery { detail } => {
-                return Err(ApplyFailure::RestoreConflict(
-                    cooldown_core::CoreError::PendingRecovery(detail),
-                ));
-            }
-        };
-        match report {
-            Ok(report) => (report, expected),
-            Err(error) if is_mutation_state_conflict(&error) => {
-                return Err(ApplyFailure::RestoreConflict(error));
-            }
-            Err(error) => {
-                journal
-                    .restore_if_unchanged(&expected)
-                    .map_err(ApplyFailure::RestoreConflict)?;
-                return Err(ApplyFailure::Failed(error));
-            }
-        }
-    };
+    let (mut report, expected) = commit_recovery(
+        writer,
+        mutation,
+        accepted,
+        trial_state,
+        applied,
+        observer,
+        environment,
+    )
+    .await?;
 
     let rejected = account_for_excluded(&plan.changes, &accepted_keys, dropped, &mut report);
     Ok(AppliedMutation {
@@ -288,6 +262,61 @@ pub(crate) async fn apply_resilient_with_observer(
         expected,
         rejected,
     })
+}
+
+/// The report and owned state of a recovery's commit of `accepted`.
+///
+/// The last trial's report (`applied`) is the commit when that trial applied exactly `accepted`,
+/// since `state` is the checked state it left. Otherwise the journal is restored from `state`,
+/// so a failed trial leaves nothing, and `accepted` is applied.
+async fn commit_recovery(
+    writer: &dyn ToolWrite,
+    mutation: &PreparedMutation,
+    accepted: Vec<Change>,
+    state: ProjectMutationState,
+    applied: Option<ApplyReport>,
+    observer: &dyn ApplyObserver,
+    environment: &Utf8Path,
+) -> ApplyResult<(ApplyReport, ProjectMutationState)> {
+    if let Some(report) = applied {
+        return Ok((report, state));
+    }
+    let journal = mutation.journal();
+    journal
+        .restore_if_unchanged(&state)
+        .map_err(ApplyFailure::RestoreConflict)?;
+    if accepted.is_empty() {
+        // The checked restore left the preimage, so that is the state cooldown owns; a capture
+        // here would adopt an edit made since as cooldown's own and let a later restore
+        // overwrite it.
+        let preimage = journal
+            .state_for(journal)
+            .map_err(ApplyFailure::RestoreConflict)?;
+        return Ok((ApplyReport::default(), preimage));
+    }
+    let committed = mutation
+        .subset(accepted)
+        .map_err(ApplyFailure::RestoreConflict)?;
+    let (report, expected) = match apply_checked(writer, &committed, observer, environment).await? {
+        cooldown_core::ApplyAttemptOutcome::Finished { report, postimage } => (report, *postimage),
+        cooldown_core::ApplyAttemptOutcome::PendingRecovery { detail } => {
+            return Err(ApplyFailure::RestoreConflict(
+                cooldown_core::CoreError::PendingRecovery(detail),
+            ));
+        }
+    };
+    match report {
+        Ok(report) => Ok((report, expected)),
+        Err(error) if is_mutation_state_conflict(&error) => {
+            Err(ApplyFailure::RestoreConflict(error))
+        }
+        Err(error) => {
+            journal
+                .restore_if_unchanged(&expected)
+                .map_err(ApplyFailure::RestoreConflict)?;
+            Err(ApplyFailure::Failed(error))
+        }
+    }
 }
 
 /// Accounts for every planned change the committed subset (`accepted_keys`) excluded: a held row in
@@ -337,13 +366,16 @@ fn account_for_excluded(
     rejected
 }
 
-/// The changes a recovery commits, the changes it drops with the error that rejected each, and the
-/// project state its last trial left.
-type Subset = (
-    Vec<Change>,
-    Vec<(Change, cooldown_core::CoreError)>,
-    ProjectMutationState,
-);
+/// What a recovery found: the changes it commits, the changes it drops with the error that
+/// rejected each, and the project state its last trial left.
+struct Recovery {
+    accepted: Vec<Change>,
+    dropped: Vec<(Change, cooldown_core::CoreError)>,
+    state: ProjectMutationState,
+    /// The report of the last trial when that trial applied exactly `accepted` and left `state`,
+    /// so committing needs no second apply.
+    applied: Option<ApplyReport>,
+}
 
 /// Tries the batch without the one planned change its first failure names, when the tool's error
 /// names exactly one.
@@ -360,7 +392,7 @@ async fn without_named_culprit(
     state: ProjectMutationState,
     observer: &dyn ApplyObserver,
     environment: &Utf8Path,
-) -> ApplyResult<Result<Subset, ProjectMutationState>> {
+) -> ApplyResult<Result<Recovery, ProjectMutationState>> {
     let plan = mutation.plan();
     let Some(position) = writer.named_culprit(&error, &plan.changes) else {
         return Ok(Err(state));
@@ -379,9 +411,14 @@ async fn without_named_culprit(
         .map_err(ApplyFailure::RestoreConflict)?;
     match apply_checked(writer, &trial, observer, environment).await? {
         cooldown_core::ApplyAttemptOutcome::Finished {
-            report: Ok(_),
+            report: Ok(report),
             postimage,
-        } => Ok(Ok((rest, vec![(culprit, error)], *postimage))),
+        } => Ok(Ok(Recovery {
+            accepted: rest,
+            dropped: vec![(culprit, error)],
+            state: *postimage,
+            applied: Some(report),
+        })),
         cooldown_core::ApplyAttemptOutcome::Finished {
             report: Err(error), ..
         } if is_mutation_state_conflict(&error) => Err(ApplyFailure::RestoreConflict(error)),
@@ -417,11 +454,12 @@ async fn verified_satisfiable_subset(
     mut current_state: ProjectMutationState,
     observer: &dyn ApplyObserver,
     environment: &Utf8Path,
-) -> ApplyResult<Subset> {
+) -> ApplyResult<Recovery> {
     let plan = mutation.plan();
     let journal = mutation.journal();
     let mut accepted: Vec<Change> = Vec::new();
     let mut dropped: Vec<(Change, cooldown_core::CoreError)> = Vec::new();
+    let mut applied = None;
     let mut work: Vec<Vec<Change>> = Vec::new();
     push_halves(&mut work, plan.changes.clone());
 
@@ -444,8 +482,13 @@ async fn verified_satisfiable_subset(
                 ));
             }
         };
+        // Only the last trial's report describes the project as it now stands.
+        applied = None;
         match report {
-            Ok(_) => accepted.extend(group),
+            Ok(report) => {
+                accepted.extend(group);
+                applied = Some(report);
+            }
             Err(error) if is_mutation_state_conflict(&error) => {
                 return Err(ApplyFailure::RestoreConflict(error));
             }
@@ -467,7 +510,12 @@ async fn verified_satisfiable_subset(
             }
         }
     }
-    Ok((accepted, dropped, current_state))
+    Ok(Recovery {
+        accepted,
+        dropped,
+        state: current_state,
+        applied,
+    })
 }
 
 fn is_mutation_state_conflict(error: &cooldown_core::CoreError) -> bool {
@@ -983,7 +1031,7 @@ mod tests {
     }
 
     /// A change the failure names alone is held after one trial without it, and the rest commits
-    /// without any partition search.
+    /// as that trial applied it, without a partition search or a second apply.
     #[tokio::test]
     async fn a_culprit_the_failure_names_is_held_without_a_search() -> eyre::Result<()> {
         let temp = temp_project();
@@ -998,7 +1046,7 @@ mod tests {
 
         let rest = ["a", "b", "c", "d"].map(str::to_owned).to_vec();
         let full = ["a", "b", "kobalte", "c", "d"].map(str::to_owned).to_vec();
-        assert_eq!(writer.trials(), [full, rest.clone(), rest]);
+        assert_eq!(writer.trials(), [full, rest]);
         assert_eq!(
             names(&report.applied),
             BTreeSet::from(["a", "b", "c", "d"].map(str::to_owned))
@@ -1009,6 +1057,37 @@ mod tests {
             .map(|skip| skip.change.package.name.as_str())
             .collect();
         assert_eq!(held, ["kobalte"]);
+        Ok(())
+    }
+
+    /// A partition search whose last trial applied exactly the subset it accepts commits that
+    /// trial instead of applying the subset again.
+    #[tokio::test]
+    async fn the_search_commits_its_last_verified_trial() -> eyre::Result<()> {
+        let temp = temp_project();
+        let writer = MockWriter::new(|names| !names.iter().any(|name| name == "a"));
+        let report = apply_resilient(&writer, &temp.project, &plan(&["a", "b", "c", "d"])).await?;
+
+        let logged = writer.trials();
+        let trials: Vec<Vec<&str>> = logged
+            .iter()
+            .map(|trial| trial.iter().map(String::as_str).collect())
+            .collect();
+        assert_eq!(
+            trials,
+            [
+                vec!["a", "b", "c", "d"],
+                vec!["a", "b"],
+                vec!["a"],
+                vec!["b"],
+                vec!["b", "c", "d"],
+            ]
+        );
+        assert_eq!(
+            names(&report.applied),
+            BTreeSet::from(["b", "c", "d"].map(str::to_owned))
+        );
+        assert_eq!(skipped_names(&report), BTreeSet::from(["a".to_owned()]));
         Ok(())
     }
 
@@ -1040,9 +1119,9 @@ mod tests {
                 vec!["patched", "parent", "other"],
                 vec!["patched", "parent"],
                 vec!["patched", "other"],
-                vec!["patched", "other"],
             ],
-            "one probe, then the search over the original batch"
+            "one probe, then the search over the original batch, which commits its last verified \
+             trial"
         );
         assert_eq!(
             names(&report.applied),
