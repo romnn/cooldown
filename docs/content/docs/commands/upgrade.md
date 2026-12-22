@@ -293,6 +293,14 @@ sentence naming the pin, as `--package wasm-bindgen-shared` alone shows (`failed
 version for the requirement wasm-bindgen-shared = "=0.2.104" (required by wasm-bindgen
 v0.2.104)`), and it fails `--strict` like any other.
 
+When Cargo explains a refusal that no choice of versions resolves, the row carries that
+explanation instead of the requirer: a feature the target no longer has (``package `member-a`
+depends on `async-openai` with feature `assistant` but `async-openai` does not have that
+feature``), or a second package linking a native library
+already in the graph (``gtk-sys v0.19.0 and gtk-sys v0.18.2 both link the native library
+`gtk-3`, which only one package may``). Such a move needs a change to the feature selection or to the package
+that links the library before it can land.
+
 A direct dependency its own exact pin holds below a matured target is never moved, but it is
 listed as `pin_held`, naming the pin and the members declaring it (`pinned to exactly 0.3.9 in
 app; loosen the requirement to adopt 0.3.11`). Like every forward move a pin holds, it never fails

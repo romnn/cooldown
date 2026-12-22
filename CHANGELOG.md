@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- **A Cargo upgrade held because the target no longer has an enabled feature, or would add a
+  second package linking the same native library, now says so on its row,** naming the feature
+  and who enables it, or the library and both packages, instead of only `failed to select a
+  version`.
 - **pnpm `duplicate_copy` warnings for a package that already had several versions now list every
   version before and after the run,** and name what holds or requires each copy, the ones that
   stayed included.
