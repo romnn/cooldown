@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- **Cargo upgrades release a locked blocker whichever side of a version conflict Cargo prints
+  first,** so the preferred target is unlocked before the run settles for an older release.
 - **pnpm upgrades no longer claim a dependent's range caps a target the trial did not reach;** the
   row is a `resolver_conflict` that blames no package and says where the copy settled and which
   dependent still binds it.
