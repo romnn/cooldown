@@ -35,7 +35,9 @@ use crate::command_memo::{CommandOutcomes, MemoizedCargo, StagedTrees};
 use crate::edges;
 use crate::index::{CRATES_IO, CratesIoIndex};
 use crate::locked_reads::{LockedReader, LockedReads};
-use crate::lockfile::{CargoLock, LockPackageId, PlannedNodeMove, SlotKey, rewrite_planned_nodes};
+use crate::lockfile::{
+    CargoLock, LockPackageId, LockedVersions, PlannedNodeMove, SlotKey, rewrite_planned_nodes,
+};
 use crate::manifest;
 use crate::native::native_policy_layer;
 use crate::publish_age::CargoEnvironment;
@@ -1104,7 +1106,7 @@ impl<'a> WidenProbe<'a> {
 }
 
 struct WidenEvidence {
-    versions: BTreeMap<SlotKey, String>,
+    versions: LockedVersions,
     graph: Option<ResolvedGraph>,
 }
 
@@ -1735,7 +1737,7 @@ fn rejection_key(change: &Change) -> (String, String, String) {
 /// won — reported held, naming the blocker.
 fn classify_planned_changes(
     plan: &Plan,
-    crates_io_after: &BTreeMap<SlotKey, String>,
+    crates_io_after: &LockedVersions,
     graph: Option<&crate::cargocmd::ResolvedGraph>,
     pin_rejections: &PinRejections,
     report: &mut ApplyReport,
@@ -5210,7 +5212,7 @@ fn followed_manifests(
 
 /// Whether `after` leaves a planned candidate nothing to move: it [landed](landed) at its target,
 /// or another move [superseded](superseded) it.
-fn reached(after: &BTreeMap<SlotKey, String>, change: &Change) -> bool {
+fn reached(after: &LockedVersions, change: &Change) -> bool {
     landed(after, change) || superseded(after, change)
 }
 
@@ -5219,10 +5221,14 @@ fn reached(after: &BTreeMap<SlotKey, String>, change: &Change) -> bool {
 /// Cargo receives a concrete `--precise` target, so an overshoot is not success: it may be inside
 /// the manifest range but still younger than cooldown permits. Keyed per `(name, major)` slot; a
 /// cross-major move is checked against the target's own major slot.
-fn landed(after: &BTreeMap<SlotKey, String>, change: &Change) -> bool {
-    after
-        .get(&slot(change, &change.to))
-        .is_some_and(|landed| landed == change.to.as_str())
+/// A transitive move lands only when the copy it moves is gone: a target another consumer already
+/// binds is no landing while the source copy's requirer still holds it, as a `0.0.x` copy beside
+/// its successor shows (each its own Cargo compatibility line, one `major_key` slot).
+/// A direct move with declaring members is judged on their bindings instead
+/// ([`reached_after`]); one without may leave its source copy to other consumers.
+fn landed(after: &LockedVersions, change: &Change) -> bool {
+    after.highest(&slot(change, &change.to)) == Some(change.to.as_str())
+        && (change.direct || !after.holds(&slot(change, &change.from), change.from.as_str()))
 }
 
 /// Whether another move carried an undeclared crate's planned upgrade off its lines in `after`:
@@ -5237,12 +5243,12 @@ fn landed(after: &BTreeMap<SlotKey, String>, change: &Change) -> bool {
 /// declarations bound.
 /// A downgrade stays bound to its target: `fix` commits a batch without the upgrade's gate, which
 /// is what judges a too-young copy arriving on another line.
-fn superseded(after: &BTreeMap<SlotKey, String>, change: &Change) -> bool {
+fn superseded(after: &LockedVersions, change: &Change) -> bool {
     !change.direct
         && !change.downgrade
         && [&change.from, &change.to]
             .into_iter()
-            .all(|version| !after.contains_key(&slot(change, version)))
+            .all(|version| !after.has_slot(&slot(change, version)))
 }
 
 /// The `(name, major)` slot of `version` of a planned candidate's crate.
@@ -5257,7 +5263,7 @@ fn needs_member_graph(change: &Change) -> bool {
     change.direct && !change.members.is_empty()
 }
 
-fn needs_apply_graph(changes: &[Change], after: &BTreeMap<SlotKey, String>) -> bool {
+fn needs_apply_graph(changes: &[Change], after: &LockedVersions) -> bool {
     changes
         .iter()
         .any(|change| needs_member_graph(change) || !reached(after, change))
@@ -5535,11 +5541,7 @@ fn versions_for_name(
         .collect()
 }
 
-fn reached_after(
-    after: &BTreeMap<SlotKey, String>,
-    graph: Option<&ResolvedGraph>,
-    change: &Change,
-) -> bool {
+fn reached_after(after: &LockedVersions, graph: Option<&ResolvedGraph>, change: &Change) -> bool {
     if needs_member_graph(change) {
         return graph.is_some_and(|graph| {
             graph.direct_members_reach(
@@ -7248,6 +7250,38 @@ mod tests {
         assert_eq!(report.superseded, superseded);
         assert_eq!(report.applied, Vec::<Change>::new());
         assert!(report.skipped.is_empty());
+    }
+
+    /// A transitive move whose source copy survives is held, even when another consumer already
+    /// binds its target: Cargo keeps each `0.0.x` release on its own line, so both copies share
+    /// one slot, and only the source copy's disappearance shows that the move landed.
+    #[test]
+    fn a_target_another_consumer_binds_credits_no_move_while_the_source_survives() {
+        let mut transitive = change("vello-common", "0.0.8", "0.0.9", false);
+        transitive.direct = false;
+        let plan = Plan {
+            changes: vec![transitive.clone()],
+            ..Plan::default()
+        };
+
+        let both = lock_with(&[("vello-common", "0.0.8"), ("vello-common", "0.0.9")])
+            .crates_io_locked_versions();
+        let mut report = ApplyReport::default();
+        classify_planned_changes(&plan, &both, None, &PinRejections::new(), &mut report);
+        assert_eq!(report.applied, Vec::<Change>::new());
+        assert_eq!(
+            report
+                .skipped
+                .iter()
+                .map(|skipped| &skipped.change)
+                .collect::<Vec<_>>(),
+            [&transitive]
+        );
+
+        let moved = lock_with(&[("vello-common", "0.0.9")]).crates_io_locked_versions();
+        let mut report = ApplyReport::default();
+        classify_planned_changes(&plan, &moved, None, &PinRejections::new(), &mut report);
+        assert_eq!(report.applied, [transitive]);
     }
 
     #[test]
@@ -9110,16 +9144,12 @@ mod tests {
 
         let landed = read_lock(&project)?.crates_io_locked_versions();
         assert_eq!(
-            landed
-                .get(&("lock-a".into(), "2".into()))
-                .map(String::as_str),
+            landed.highest(&("lock-a".into(), "2".into())),
             Some("2.0.0"),
             "the widened sibling landed at its cross-major target"
         );
         assert_eq!(
-            landed
-                .get(&("lock-b".into(), "1".into()))
-                .map(String::as_str),
+            landed.highest(&("lock-b".into(), "1".into())),
             Some("1.2.0"),
             "the no-op-widen candidate is re-pinned once the sibling's widen removed the blocker"
         );

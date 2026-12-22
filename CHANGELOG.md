@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- **Cargo upgrades no longer report a transitive move as landed when Cargo refused it but another
+  consumer already bound the target,** such as a `0.0.8` copy kept beside an existing `0.0.9`; the
+  move is held instead.
+
 - **`upgrade` no longer reports `lock re-verified` when a project's lock could not be refreshed
   after the run changed a manifest it resolves against, or when a later project staled the lock of
   a project whose pass failed.** A failed refresh names the lock and the files that changed under

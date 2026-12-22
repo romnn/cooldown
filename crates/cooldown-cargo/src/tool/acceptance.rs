@@ -26,30 +26,27 @@ use super::{compatibility_line, landed, new_direct_lines, reached};
 use crate::index::CRATES_IO;
 use crate::lockfile::{
     CRATES_IO_SOURCE, CargoLock, DeclaredEndpoint, DeclaredEndpoints, LockPackage, LockPackageId,
-    LockedSlots, PackageKey, SlotKey,
+    LockedVersions, PackageKey,
 };
 use crate::version;
 use cooldown_core::{Change, GeneratedMembers};
-use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::collections::{BTreeSet, HashSet};
 use std::fmt;
 
 /// The lock one resolve step starts from, captured before the step edits any lock or manifest.
 pub(super) struct ResolveBaseline {
     lock: CargoLock,
     declared: DeclaredEndpoints,
-    slots: LockedSlots,
-    versions: BTreeMap<SlotKey, String>,
+    versions: LockedVersions,
 }
 
 impl ResolveBaseline {
     /// Captures the baseline of a step about to change `lock`.
     pub(super) fn capture(lock: &CargoLock, generated: &GeneratedMembers) -> Self {
-        let slots = lock.crates_io_locked_slots();
         ResolveBaseline {
             lock: lock.clone(),
             declared: lock.declared_endpoints(generated),
             versions: lock.crates_io_locked_versions(),
-            slots,
         }
     }
 
@@ -267,9 +264,8 @@ impl ResolveBaseline {
     }
 
     fn has_crates_io(&self, name: &str, version: &str) -> bool {
-        self.slots
-            .get(&(name.to_string(), version::major_key(version).0))
-            .is_some_and(|versions| versions.contains(version))
+        self.versions
+            .holds(&(name.to_string(), version::major_key(version).0), version)
     }
 }
 

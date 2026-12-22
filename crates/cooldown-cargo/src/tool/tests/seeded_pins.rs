@@ -275,9 +275,14 @@ async fn two_hundred_independent_targets_use_at_most_three_resolves() -> eyre::R
             .first()
             .is_some_and(|command| command == "metadata")
     }));
-    let seeded_versions = read_lock(&fixture.project)?.crates_io_locked_versions();
+    let seeded_versions = read_lock(&fixture.project)?.crates_io_locked_slots();
     assert_eq!(seeded_versions.len(), 200);
-    assert!(seeded_versions.values().all(|version| version == "1.1.0"));
+    assert!(
+        seeded_versions
+            .values()
+            .flatten()
+            .all(|version| version == "1.1.0")
+    );
     let seeded_report = fixture.report(&rejections)?;
 
     // The precise-pin path is the reporting oracle, with the same original lock and targets.
@@ -304,7 +309,7 @@ async fn two_hundred_independent_targets_use_at_most_three_resolves() -> eyre::R
         .await?;
     let precise_report = fixture.report(&rejections)?;
     assert_eq!(
-        read_lock(&fixture.project)?.crates_io_locked_versions(),
+        read_lock(&fixture.project)?.crates_io_locked_slots(),
         seeded_versions
     );
     assert_eq!(seeded_report.applied, precise_report.applied);
@@ -362,9 +367,7 @@ async fn one_incompatible_target_bisects_without_linear_precise_pins() -> eyre::
     let versions = read_lock(&fixture.project)?.crates_io_locked_versions();
     for planned in &fixture.changes {
         assert_eq!(
-            versions
-                .get(&(planned.package.name.clone(), "1".to_string()))
-                .map(String::as_str),
+            versions.highest(&(planned.package.name.clone(), "1".to_string())),
             Some(if planned.package.name == "pkg137" {
                 "1.0.0"
             } else {
@@ -423,9 +426,7 @@ async fn a_drifting_seed_target_is_split_out_without_bisection() -> eyre::Result
     assert_eq!(report.skipped.len(), 1);
     let versions = read_lock(&fixture.project)?.crates_io_locked_versions();
     assert_eq!(
-        versions
-            .get(&("pkg137".to_string(), "1".to_string()))
-            .map(String::as_str),
+        versions.highest(&("pkg137".to_string(), "1".to_string())),
         Some("1.0.0")
     );
     Ok(())
@@ -527,8 +528,9 @@ async fn a_seed_uses_only_the_still_unlanded_source_nodes() -> eyre::Result<()> 
     assert_eq!(fixture.report(&rejections)?.applied.len(), 200);
     assert!(
         read_lock(&fixture.project)?
-            .crates_io_locked_versions()
+            .crates_io_locked_slots()
             .values()
+            .flatten()
             .all(|version| version == "1.1.0")
     );
     Ok(())
@@ -766,8 +768,9 @@ async fn a_partial_seed_pins_only_its_leftover_from_node() -> eyre::Result<()> {
     assert_eq!(fixture.report(&rejections)?.applied.len(), 200);
     assert!(
         read_lock(&fixture.project)?
-            .crates_io_locked_versions()
+            .crates_io_locked_slots()
             .values()
+            .flatten()
             .all(|version| version == "1.1.0")
     );
     Ok(())
@@ -1259,9 +1262,7 @@ async fn a_fallback_apply_warm_starts_from_the_earlier_landing() -> eyre::Result
             "1.1.0"
         };
         assert_eq!(
-            versions
-                .get(&(planned.package.name.clone(), "1".to_string()))
-                .map(String::as_str),
+            versions.highest(&(planned.package.name.clone(), "1".to_string())),
             Some(expected),
             "{}",
             planned.package.name
@@ -1301,15 +1302,11 @@ async fn a_plan_dropping_a_landed_change_does_not_warm_start() -> eyre::Result<(
         .await?;
     let versions = read_lock(&fixture.project)?.crates_io_locked_versions();
     assert_eq!(
-        versions
-            .get(&("pkg007".to_string(), "1".to_string()))
-            .map(String::as_str),
+        versions.highest(&("pkg007".to_string(), "1".to_string())),
         Some("1.0.0")
     );
     assert_eq!(
-        versions
-            .get(&("pkg008".to_string(), "1".to_string()))
-            .map(String::as_str),
+        versions.highest(&("pkg008".to_string(), "1".to_string())),
         Some("1.1.0")
     );
     Ok(())
