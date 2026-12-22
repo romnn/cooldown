@@ -551,7 +551,7 @@ fn a_reverted_advance_names_where_its_own_copy_settled() -> eyre::Result<()> {
     let ledger = CopyLedger::read(Some(SAME_LINE_REVERTED), SAME_LINE_REVERTED)?;
     let members = crate::lock::MemberIndex::default();
 
-    let verdict = settled_verdict::<Pnpm>(
+    let verdict = settled_verdict(
         &higher,
         &verdicts,
         &ledger,
@@ -564,13 +564,13 @@ fn a_reverted_advance_names_where_its_own_copy_settled() -> eyre::Result<()> {
     let Settled::Short(shortfall) = verdict else {
         eyre::bail!("a reverted advance falls short of its target");
     };
-    let hold = graph_ceiling_hold::<Pnpm>(&higher, SAME_LINE_REVERTED, &shortfall)?;
-    assert_eq!(
-        hold.offending.map(|package| package.name).as_deref(),
-        Some("b")
-    );
+    let hold = shortfall_hold(&higher, &shortfall);
+    assert_eq!(hold.offending, None);
     let detail = hold.detail.unwrap_or_default();
-    assert!(detail.contains("holds it at 7.5.4"), "{detail}");
+    assert_eq!(
+        detail,
+        "the transitive advance did not land: the trial settled at 7.5.4, where b still binds it"
+    );
     Ok(())
 }
 
@@ -696,7 +696,7 @@ fn a_hold_explains_the_binding_of_each_original_dependent() -> eyre::Result<()> 
     let ledger = CopyLedger::read(Some(SPLIT_BEFORE), SPLIT_AFTER)?;
     let members = crate::lock::MemberIndex::default();
 
-    let verdict = settled_verdict::<Pnpm>(
+    let verdict = settled_verdict(
         &shared,
         &verdicts,
         &ledger,

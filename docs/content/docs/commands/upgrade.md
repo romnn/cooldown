@@ -276,6 +276,10 @@ which of two things happened, because the way forward differs:
   A resolve that succeeds without landing the requested target, when `cooldown` finds the miss only
   by reading the resolved graph back, is a `resolver_conflict` too, since a mismatch alone does
   not show why: the row says what the resolve left instead (`requested 4.1.0, resolved 4.1.2`).
+  On pnpm, whose lock records no dependent's range, a resolve that leaves a transitive below its
+  target is this kind of row too, saying where the copy settled and which dependent still binds
+  it (`the transitive advance did not land: the trial settled at 4.3.6, where consumer@1.0.0 still
+  binds it`).
   On Cargo, a refusal over a node a workspace member pins exactly names that pin first (`held by
   the exact pin of gpui-pre = 0.3.9 in a workspace member; failed to select a version for
   gpui-pre …`). A move Cargo resolved but `cooldown` restored for breaking one of its own rules,

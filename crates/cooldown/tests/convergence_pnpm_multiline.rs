@@ -584,7 +584,7 @@ fn a_partly_advanced_shared_copy_is_held_not_credited() {
     );
     assert_eq!(
         upgrade.skipped_reasons_for("seroval"),
-        ["graph_ceiling_held".to_string()].into(),
+        ["resolver_conflict".to_string()].into(),
         "report: {:?}",
         upgrade.items()
     );

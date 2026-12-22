@@ -4057,71 +4057,39 @@ fn catalog_managed_candidates_are_held_not_eligible_with_catalog_detail() {
     assert!(detail.contains("pnpm-workspace.yaml"), "{detail}");
 }
 
-/// The shortfall of an attempted transitive advance whose copy's edges name no settled version.
-fn advanced() -> Shortfall {
-    Shortfall {
+/// A shortfall names no requirement as its cause, since the lock records none: it is a resolver
+/// conflict that blames no package and says what the copy's own edges show, or only that the
+/// target did not land when they show nothing.
+#[test]
+fn a_shortfall_reports_what_its_edges_show_and_blames_no_package() {
+    let advance = transitive("debug", "3.4.8", "3.5.0");
+    let settled = Shortfall {
         advanced: true,
-        ..Shortfall::default()
-    }
-}
+        settled: Some("3.4.9".to_string()),
+        holder: Some("consumer".to_string()),
+    };
 
-/// The advanced-hold detail names where the settlement actually left the copy — it may have
-/// re-resolved to a different in-range version than the pre-apply one, and a stale `from`
-/// would contradict the collateral row that shows the real landing.
-#[test]
-fn advanced_hold_detail_names_the_settled_version_not_the_stale_from() {
-    let advance = transitive("debug", "3.4.8", "3.5.0");
-    let after = indoc! {"
-        importers:
-
-          .:
-            dependencies:
-              consumer:
-                specifier: ^1.0.0
-                version: 1.0.0
-
-        packages:
-
-          debug@3.4.9:
-            resolution: {integrity: sha512-a}
-    "};
-
-    let hold = graph_ceiling_hold::<Pnpm>(&advance, after, &advanced())
-        .expect("a parsable settlement lock yields the hold");
-    let detail = hold.detail.expect("advanced holds carry a detail");
-    assert!(
-        detail.contains("holds it at 3.4.9"),
-        "the settled copy, not the stale pre-apply version, is named: {detail}"
+    let hold = shortfall_hold(&advance, &settled);
+    assert_eq!(hold.reason, SkipReason::ResolverConflict);
+    assert_eq!(hold.offending, None);
+    assert_eq!(
+        hold.detail.as_deref(),
+        Some(
+            "the transitive advance did not land: the trial settled at 3.4.9, where consumer \
+             still binds it"
+        )
     );
 
-    // An empty document is a legitimately empty lock, not a parse failure: the name is simply
-    // absent, so the pre-apply version is the honest fallback.
-    let unresolvable =
-        graph_ceiling_hold::<Pnpm>(&advance, "", &advanced()).expect("an empty lock is parsable");
-    let detail = unresolvable.detail.expect("advanced holds carry a detail");
-    assert!(
-        detail.contains("holds it at 3.4.8"),
-        "with no settled copy to read, the pre-apply version is the honest fallback: {detail}"
+    let unseen = shortfall_hold(
+        &advance,
+        &Shortfall {
+            advanced: true,
+            ..Shortfall::default()
+        },
     );
-}
-
-/// A present but unparsable settlement lock fails the advanced-hold verdict instead of
-/// silently falling back to the single-line/pre-apply reading — the same fail-closed contract
-/// as the resolved-package parse.
-#[test]
-fn advanced_hold_verdict_fails_closed_on_an_unparsable_lock() {
-    let advance = transitive("debug", "3.4.8", "3.5.0");
-    let malformed = indoc! {"
-        lockfileVersion: '9.0'
-        packages:
-          debug@3.4.9: [unclosed
-    "};
-
-    let error = graph_ceiling_hold::<Pnpm>(&advance, malformed, &advanced())
-        .expect_err("an unparsable lock is an error, not a stale-from fallback");
-    assert!(
-        matches!(error, CoreError::LockUnreadable(_)),
-        "typed lock error, got: {error:?}"
+    assert_eq!(
+        unseen.detail.as_deref(),
+        Some("the transitive advance did not land: the trial did not land 3.5.0")
     );
 }
 
