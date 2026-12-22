@@ -40,7 +40,7 @@ use crate::app::{
     FetchedRelease, ProjectCtx, ProjectProgress, RunOpts, Workspace, diag_from_error,
     stale_evaluation_skipped,
 };
-use camino::Utf8PathBuf;
+use camino::{Utf8Path, Utf8PathBuf};
 use cooldown_core::{
     BaselineViolation, CoreError, DepScope, Diagnostic, DiagnosticKind, LockReporting, LockStatus,
     LockVerifyReport, ProjectInputSnapshot, ProjectMutationJournal, ProjectMutationState, ToolId,
@@ -89,6 +89,9 @@ struct TrackedLock {
     /// The project's own member manifests among the inputs, relative to the project root.
     members: Vec<Utf8PathBuf>,
     ceilings: CeilingEvidence,
+    /// Whether a pass of the project failed: the run has already reported it, and running it
+    /// again would only repeat the failure, so its lock is only probed for the run's lock status.
+    failed: bool,
 }
 
 /// The projects whose lock was current when the run began and whose staleness the run therefore
@@ -117,6 +120,25 @@ impl CurrentAtStart {
             })
     }
 
+    /// The inputs inside `repo_root` that `pctx`'s lock resolved against when the run began and
+    /// that have changed since, relative to `repo_root`.
+    fn changed_inputs(&self, pctx: &ProjectCtx, repo_root: &Utf8Path) -> Vec<String> {
+        let Some(tracked) = self.projects.get(&ProjectKey::of(pctx)) else {
+            return Vec::new();
+        };
+        match tracked.inputs.changed_paths() {
+            Ok(paths) => paths
+                .into_iter()
+                .filter_map(|path| crate::report_path::relative_report_path(path, repo_root))
+                .map(Utf8PathBuf::into_string)
+                .collect(),
+            Err(err) => {
+                tracing::debug!(%err, project = %pctx.rel_path, "lock inputs unreadable");
+                Vec::new()
+            }
+        }
+    }
+
     /// The manifests of `pctx`'s own members among the inputs its lock resolved against when the
     /// run began, relative to the project root.
     fn own_inputs(&self, pctx: &ProjectCtx) -> Vec<Utf8PathBuf> {
@@ -126,30 +148,38 @@ impl CurrentAtStart {
             .unwrap_or_default()
     }
 
-    pub(super) fn len(&self) -> usize {
-        self.projects.len()
+    /// How many tracked projects may run again: those whose pass has not failed.
+    pub(super) fn runnable(&self) -> usize {
+        self.projects
+            .values()
+            .filter(|tracked| !tracked.failed)
+            .count()
     }
 
     pub(super) fn is_empty(&self) -> bool {
         self.projects.is_empty()
     }
 
-    /// Stops tracking a project whose pass failed: the run has already reported it, and running
-    /// it again would only repeat the failure.
+    /// Marks a project whose pass failed as [`TrackedLock::failed`].
     ///
     /// A pass that succeeded may have authorized versions outside a configured `max-major`, so a
     /// later refresh of the project's lock may keep those too.
     pub(super) fn settle(&mut self, pctx: &ProjectCtx, acc: &UpgradeAccum) {
-        let key = ProjectKey::of(pctx);
+        let Some(tracked) = self.projects.get_mut(&ProjectKey::of(pctx)) else {
+            return;
+        };
         if !acc.errors.is_empty() {
-            self.projects.remove(&key);
-        } else if let Some(TrackedLock {
-            ceilings: CeilingEvidence::Captured(allowed),
-            ..
-        }) = self.projects.get_mut(&key)
-        {
+            tracked.failed = true;
+        } else if let CeilingEvidence::Captured(allowed) = &mut tracked.ceilings {
             allowed.extend(acc.allowed_crossings.iter().cloned());
         }
+    }
+
+    /// Whether a pass of `pctx` failed ([`TrackedLock::failed`]).
+    fn failed(&self, pctx: &ProjectCtx) -> bool {
+        self.projects
+            .get(&ProjectKey::of(pctx))
+            .is_some_and(|tracked| tracked.failed)
     }
 }
 
@@ -161,6 +191,20 @@ enum LockProbe {
     Refused,
     /// The probe could not run, so nothing is known.
     Unknown,
+}
+
+/// The lock `writer` keeps for `pctx`, as the report spells a path, or the project's lock in
+/// words for a writer that keeps none.
+fn lock_report_path(pctx: &ProjectCtx, writer: &dyn ToolWrite) -> String {
+    let lock = match writer.lock_reporting() {
+        LockReporting::Paired { lock } | LockReporting::Unpaired { lock } => lock,
+        LockReporting::NoLock => return format!("the lock in {}", pctx.rel_path),
+    };
+    if pctx.rel_path.as_str() == "." {
+        lock.to_string()
+    } else {
+        format!("{}/{lock}", pctx.rel_path)
+    }
 }
 
 /// How a tracked project's lock went bad during the run, and so which refresh it needs.
@@ -278,6 +322,7 @@ impl Workspace {
                     inputs,
                     members,
                     ceilings: self.ceiling_evidence(pctx, opts).await,
+                    failed: false,
                 };
                 Some((ProjectKey::of(pctx), tracked))
             })
@@ -477,13 +522,32 @@ impl Workspace {
                 .with_project(pctx.rel_path.as_str())
                 .with_path(pctx.manifest_report_path())
         };
+        // A refresh that fails names the lock and the inputs that changed under it; a refresh
+        // writes only the lock, which is no such input.
+        let failed_refresh = |mut diagnostic: Diagnostic| {
+            let lock = lock_report_path(pctx, writer);
+            let changed = tracked.changed_inputs(pctx, self.repo_root());
+            let inputs = if changed.is_empty() {
+                String::new()
+            } else {
+                format!(" after {} changed during the run", changed.join(", "))
+            };
+            diagnostic.message = format!(
+                "{lock} could not be refreshed{inputs}: {}",
+                diagnostic.message
+            );
+            diagnostic
+        };
         let lease = match self.refresh_lease(pctx, writer, progress).await {
             Ok(lease) => lease,
             Err(err) => {
-                acc.errors.push(
+                // The lock was not refreshed, and what it holds now is not known.
+                acc.lock_statuses
+                    .insert(super::lock_key(pctx), LockStatus::Unknown);
+                acc.errors.push(failed_refresh(
                     diag_from_error(&err, pctx.tool, pctx.rel_path.as_str(), None)
                         .with_path(pctx.manifest_report_path()),
-                );
+                ));
                 return TurnLock::Failed;
             }
         };
@@ -509,10 +573,12 @@ impl Workspace {
                 TurnLock::Refreshed
             }
             Ok(Some(report)) => {
-                let diagnostic = project_diag(Diagnostic::new(
+                acc.lock_statuses
+                    .insert(super::lock_key(pctx), report.status);
+                let diagnostic = failed_refresh(project_diag(Diagnostic::new(
                     DiagnosticKind::StaleLock,
                     cooldown_core::redact::url_secrets(&report.detail),
-                ));
+                )));
                 if opts.allow_stale_lock {
                     acc.warnings.push(stale_evaluation_skipped(diagnostic));
                 } else {
@@ -522,10 +588,13 @@ impl Workspace {
             }
             Ok(None) => TurnLock::Unchanged,
             Err(err) => {
-                acc.errors.push(
+                // The probe found the lock stale or unresolvable, and the refresh left it so.
+                acc.lock_statuses
+                    .insert(super::lock_key(pctx), LockStatus::Stale);
+                acc.errors.push(failed_refresh(
                     diag_from_error(&err, pctx.tool, pctx.rel_path.as_str(), None)
                         .with_path(pctx.manifest_report_path()),
-                );
+                ));
                 TurnLock::Failed
             }
         }
@@ -548,18 +617,21 @@ impl Workspace {
         mut tracked: CurrentAtStart,
         acc: &mut UpgradeAccum,
     ) {
-        let rounds = tracked.len();
+        let rounds = tracked.runnable();
         for round in 0..=rounds {
             // A signal ends the run, so no further lock is probed or refreshed.
             if cooldown_core::interrupt::requested() {
                 return;
             }
+            self.observe_failed_locks(opts, &tracked, acc).await;
             let staled = self.staled_tracked_projects(opts, &tracked).await;
             if staled.is_empty() {
                 return;
             }
             if round == rounds {
                 for StaledProject { pctx, detail } in staled {
+                    acc.lock_statuses
+                        .insert(super::lock_key(pctx), LockStatus::Stale);
                     let diagnostic = Diagnostic::new(
                         DiagnosticKind::StaleLock,
                         format!(
@@ -612,7 +684,36 @@ impl Workspace {
         }
     }
 
-    /// The tracked projects whose lock is stale now, in scoped order.
+    /// Records what the lock of each tracked project whose pass failed holds now: such a project
+    /// is not run again, but a later project's edit can change what its lock resolves to, and the
+    /// last probe of it decides its lock status.
+    async fn observe_failed_locks(
+        &self,
+        opts: &RunOpts,
+        tracked: &CurrentAtStart,
+        acc: &mut UpgradeAccum,
+    ) {
+        let observed = self
+            .lanes_over(
+                self.scoped_projects(opts)
+                    .filter(|pctx| tracked.failed(pctx)),
+                opts,
+                LaneAccess::Shared,
+            )
+            .run(|pctx| async move {
+                let status = match self.probe_lock(pctx).await {
+                    LockProbe::Report(report) => report.status,
+                    LockProbe::Refused => LockStatus::Stale,
+                    LockProbe::Unknown => LockStatus::Unknown,
+                };
+                (super::lock_key(pctx), status)
+            })
+            .await;
+        acc.lock_statuses.extend(observed);
+    }
+
+    /// The tracked projects whose pass has not failed and whose lock is stale now, in scoped
+    /// order.
     async fn staled_tracked_projects<'a>(
         &'a self,
         opts: &'a RunOpts,
@@ -624,7 +725,7 @@ impl Workspace {
         let probed = self
             .lanes_over(
                 self.scoped_projects(opts)
-                    .filter(|pctx| tracked.contains(pctx)),
+                    .filter(|pctx| tracked.contains(pctx) && !tracked.failed(pctx)),
                 opts,
                 LaneAccess::Shared,
             )
@@ -715,8 +816,10 @@ mod tests {
     use crate::app::upgrade::UpgradeAccum;
     use crate::app::workspace::tests::project_ctx;
     use camino::Utf8PathBuf;
+    use color_eyre::eyre;
     use cooldown_core::{
-        BaselineViolation, Diagnostic, DiagnosticKind, PackageId, ToolId, Version,
+        BaselineViolation, Diagnostic, DiagnosticKind, PackageId, ProjectInputSnapshot, ToolId,
+        Version,
     };
     use std::collections::{HashMap, HashSet};
     use strum::IntoEnumIterator as _;
@@ -760,9 +863,10 @@ mod tests {
         );
     }
 
-    /// A project whose pass failed is no longer re-run; one that passed stays tracked.
+    /// A project whose pass failed is only observed from then on; one that passed stays tracked
+    /// to run again.
     #[test]
-    fn a_failed_pass_stops_tracking_its_project() {
+    fn a_failed_pass_leaves_its_project_only_observed() {
         let project = project_ctx(CARGO, "/repo/fuzz");
         let mut tracked = CurrentAtStart {
             projects: HashMap::from([(ProjectKey::of(&project), TrackedLock::default())]),
@@ -775,9 +879,10 @@ mod tests {
             errors: vec![Diagnostic::new(DiagnosticKind::StaleLock, "stale")],
             ..UpgradeAccum::default()
         };
+        assert!(!tracked.failed(&project));
         tracked.settle(&project, &failed);
-        assert!(!tracked.contains(&project));
-        assert_eq!(tracked.len(), 0);
+        assert!(tracked.contains(&project));
+        assert!(tracked.failed(&project));
     }
 
     /// A pass that succeeded hands the versions it authorized outside a `max-major` to the
@@ -819,6 +924,42 @@ mod tests {
             panic!("the project stays tracked with its captured ceilings");
         };
         assert_eq!(*allowed, HashSet::from([grandfathered, continued]));
+    }
+
+    /// A lock that stopped resolving names the inputs the run changed, relative to the repository
+    /// with `/` separators, and none it left alone.
+    #[test]
+    fn changed_inputs_name_the_edits_relative_to_the_repository() -> eyre::Result<()> {
+        let directory = tempfile::tempdir()?;
+        let repo = Utf8PathBuf::from_path_buf(directory.path().canonicalize()?)
+            .map_err(|path| eyre::eyre!("non-UTF-8 temp path {}", path.display()))?;
+        let shared = repo.join("member").join("Cargo.toml");
+        let own = repo.join("fuzz").join("Cargo.toml");
+        for manifest in [&shared, &own] {
+            std::fs::create_dir_all(manifest.parent().unwrap_or(&repo))?;
+            std::fs::write(manifest, "[package]\n")?;
+        }
+        let project = project_ctx(CARGO, repo.join("fuzz").as_str());
+        let tracked = CurrentAtStart {
+            projects: HashMap::from([(
+                ProjectKey::of(&project),
+                TrackedLock {
+                    inputs: ProjectInputSnapshot::capture(&[shared.clone(), own])?,
+                    ..TrackedLock::default()
+                },
+            )]),
+        };
+        assert_eq!(
+            tracked.changed_inputs(&project, &repo),
+            Vec::<String>::new()
+        );
+
+        std::fs::write(&shared, "[package]\nversion = \"2.0.0\"\n")?;
+        assert_eq!(
+            tracked.changed_inputs(&project, &repo),
+            ["member/Cargo.toml"]
+        );
+        Ok(())
     }
 
     /// Projects are told apart by tool and root.

@@ -1510,8 +1510,19 @@ fn push_diagnostics(
         let _ = writeln!(out, "warning [{}] {} {}", w.kind, pkg, w.message);
     }
     for e in errors {
-        let pkg = e.package.as_deref().unwrap_or("");
-        let _ = writeln!(out, "error [{}] {} {}", e.kind, pkg, e.message);
+        let _ = writeln!(out, "error [{}] {} {}", e.kind, error_subject(e), e.message);
+    }
+}
+
+/// What an error is about: its package, or else the project and file it names, so an error that
+/// stopped a whole project says which one.
+fn error_subject(error: &Diagnostic) -> String {
+    match (&error.package, &error.project, &error.path) {
+        (Some(package), ..) => package.clone(),
+        (None, Some(project), Some(path)) => format!("{project} ({path})"),
+        (None, Some(project), None) => project.clone(),
+        (None, None, Some(path)) => path.clone(),
+        (None, None, None) => String::new(),
     }
 }
 
@@ -1539,8 +1550,8 @@ pub fn check_status_of(status: Status, acknowledged: bool) -> Option<CheckStatus
 mod tests {
     use super::{
         RenderOptions, check_cooldown_cell, check_notes_cell, has_distinct_project, members_cell,
-        mutation_status, outdated_status_cell, path_label, render_check, render_explain,
-        render_fix, render_outdated, render_upgrade, stale_project_word,
+        mutation_status, outdated_status_cell, path_label, push_diagnostics, render_check,
+        render_explain, render_fix, render_outdated, render_upgrade, stale_project_word,
     };
     use crate::{
         BuildInfo, CheckItem, CheckMeta, CheckStatus, CheckSummary, EffectiveInfo,
@@ -1557,6 +1568,25 @@ mod tests {
             .iter()
             .map(|item| UpgradeRow::Change(Box::new(item.clone())))
             .collect()
+    }
+
+    /// An error about a package names it; one that stopped a whole project names the project and
+    /// the file it concerns instead of leaving the slot empty.
+    #[test]
+    fn an_error_line_names_its_package_or_else_its_project_and_file() {
+        let project = Diagnostic::new(DiagnosticKind::ToolFailed, "tool `cargo` failed")
+            .with_project("nested")
+            .with_path("Cargo.toml");
+        let package = project.clone().with_package("regex");
+        let mut out = String::new();
+        push_diagnostics(&mut out, &[], &[project, package], false);
+        assert_eq!(
+            out,
+            indoc! {"
+                error [tool_failed] nested (Cargo.toml) tool `cargo` failed
+                error [tool_failed] regex tool `cargo` failed
+            "}
+        );
     }
 
     /// The report hands edge rows source labels, which the reason shows as they are.
