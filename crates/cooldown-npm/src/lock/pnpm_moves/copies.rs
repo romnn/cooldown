@@ -759,9 +759,11 @@ pub(crate) mod tests {
         Ok(())
     }
 
-    /// A snapshot whose peer context changes holds a different requirement in the next lock.
+    /// A snapshot whose peer context changed keeps its requirement where a requirement both locks
+    /// hold leads to it: the importer's own for `plugin` 7.1.0, and that of `host`, which stayed,
+    /// for `plugin` 7.2.0.
     #[test]
-    fn rewritten_peer_contexts_leave_requirements_unpaired() -> eyre::Result<()> {
+    fn rewritten_peer_contexts_keep_their_requirements() -> eyre::Result<()> {
         let lock = |old: &str, new: &str| {
             formatdoc! {"
                 lockfileVersion: '9.0'
@@ -773,8 +775,14 @@ pub(crate) mod tests {
                       host:
                         specifier: ^1.0.0
                         version: 1.0.0
+                      plugin:
+                        specifier: ^7.1.0
+                        version: 7.1.0(core@{new})
 
                 packages:
+
+                  host@1.0.0:
+                    resolution: {{integrity: sha512-h}}
 
                   plugin@7.1.0:
                     resolution: {{integrity: sha512-p}}
@@ -790,6 +798,14 @@ pub(crate) mod tests {
 
                 snapshots:
 
+                  core@{old}: {{}}
+
+                  core@{new}: {{}}
+
+                  host@1.0.0:
+                    dependencies:
+                      plugin: 7.2.0(core@{old})
+
                   plugin@7.1.0(core@{new}):
                     dependencies:
                       core: {new}
@@ -801,10 +817,13 @@ pub(crate) mod tests {
         };
         let ledger = ledger(&lock("7.29.7", "8.0.9"), &lock("7.29.8", "8.0.10"))?;
 
-        for (from, to) in [("7.29.7", "7.29.8"), ("8.0.9", "8.0.10")] {
+        for (from, to, plugin) in [
+            ("7.29.7", "7.29.8", "plugin@7.2.0"),
+            ("8.0.9", "8.0.10", "plugin@7.1.0"),
+        ] {
             let landing = ledger.landing(&transitive("core", from, to));
-            assert!(!landing.replaced(), "{landing:?}");
-            assert!(landing.explains_hold(), "{landing:?}");
+            assert!(landing.replaced(), "{landing:?}");
+            assert_eq!(landing.reached, BTreeSet::from([plugin.into()]));
         }
         Ok(())
     }

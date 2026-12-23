@@ -30,8 +30,8 @@ use super::bindings::split_snapshot_key;
 use super::yarn::tarball_registry;
 use super::{
     DIRECT_GROUPS, NodeLock as _, Pnpm, PnpmImporter, PnpmLockDocument, PnpmResolution,
-    PnpmSnapshotsDocument, Tolerant, is_workspace_relative, parse_pnpm_document_strict,
-    parse_pnpm_yaml, snapshot_edge_target, strip_pnpm_peer_suffixes, trailing_group_start,
+    PnpmSnapshotsDocument, Tolerant, is_url_resolution, is_workspace_relative,
+    parse_pnpm_document_strict, parse_pnpm_yaml, strip_pnpm_peer_suffixes, trailing_group_start,
 };
 use crate::registry::NPM;
 use crate::version;
@@ -51,6 +51,67 @@ enum Holder {
     /// A resolved package's `snapshots:` entry, by its full key, peer suffix included, so each
     /// peer context of one package version stays its own record.
     Snapshot(String),
+}
+
+impl Holder {
+    /// The record the value `reference` names where `self` lists it under `key`, whether or not
+    /// the lock holds that record.
+    ///
+    /// pnpm writes one of two forms as an importer's `version:` and as a snapshot's dependency
+    /// alike, and reads them back as this does (`refToRelative` in its `deps/path` package):
+    ///
+    /// - `link:<path>` names the importer at `<path>`, which is relative to the importer that
+    ///   lists it, and to the lock's directory where a snapshot does.
+    /// - Any other value names a snapshot.
+    ///   Under an aliased key it spells the snapshot's whole key (`real@1.2.3`), and otherwise
+    ///   the part after `key@`: a registry version, a `file:` path, a git or tarball URL or a
+    ///   `runtime:` version, with the patch, peer and hashed peer groups the key ends in.
+    fn named(&self, key: &str, reference: &str) -> Self {
+        if let Some(path) = reference.strip_prefix("link:") {
+            let base = match self {
+                Self::Importer(importer) => importer.as_str(),
+                Self::Snapshot(_) => ".",
+            };
+            return Self::Importer(importer_path(base, path));
+        }
+        // An aliased value spells its package before the first `:` of a source and the first `(`
+        // of a peer group, either of which can hold an `@` of its own.
+        let aliased = reference.starts_with('@')
+            || reference.find('@').is_some_and(|at| {
+                reference
+                    .find([':', '('])
+                    .is_none_or(|source_or_group| at < source_or_group)
+            });
+        Self::Snapshot(if aliased {
+            reference.to_owned()
+        } else {
+            format!("{key}@{reference}")
+        })
+    }
+}
+
+/// The path of the importer that `target` names from the importer at `base`, with `.` and `..`
+/// folded the way pnpm writes an importer's path.
+///
+/// A target that climbs out of the lock's directory keeps the `..` it climbs by, so it never reads
+/// as a path inside it.
+fn importer_path(base: &str, target: &str) -> String {
+    // A lock separates path segments with `/` on every platform.
+    let mut segments: Vec<&str> = Vec::new();
+    for segment in base.split('/').chain(target.split('/')) {
+        match segment {
+            "" | "." => {}
+            ".." if segments.last().is_some_and(|last| *last != "..") => {
+                segments.pop();
+            }
+            segment => segments.push(segment),
+        }
+    }
+    if segments.is_empty() {
+        ".".to_owned()
+    } else {
+        segments.join("/")
+    }
 }
 
 /// One requirement of a pnpm lock: the record that holds it, the dependency group it is listed
@@ -126,11 +187,11 @@ impl Record {
 
 /// What a requirement's value names.
 struct Bound {
-    /// The registry release, if it names one.
+    /// The record ([`Holder::named`]), which the lock need not hold, and `None` for a value that
+    /// could not be read.
+    holder: Option<Holder>,
+    /// The registry release, if the record is a snapshot of one.
     release: Option<Record>,
-    /// The snapshot, if the lock holds one: a git or `file:` package has its own, a workspace link
-    /// has none.
-    snapshot: Option<Holder>,
 }
 
 /// The requirements and package resolutions of one pnpm lock.
@@ -231,47 +292,32 @@ impl Image {
         let entries: BTreeSet<String> = document.packages.keys().map(str::to_owned).collect();
         let snapshot_keys: BTreeSet<&str> = snapshots.snapshots.keys().collect();
 
-        // The record each requirement binds
+        // What each requirement's value names
         let mut bindings = BTreeMap::new();
         for (requirement, value) in listed(document, snapshots) {
-            let record = value.and_then(|value| target(&requirement.key, value)).map(
-                |Target {
-                     name,
-                     version,
-                     locator,
-                 }| {
-                    // The value's version still carries a hashed peer context, the release's not
-                    let release = member_of(&locator, &entries).entry;
-                    let version = split_snapshot_key(&release)
-                        .map_or(version, |(_, version)| version.to_owned());
-                    // A peer-suffixed locator needs its own snapshot in addition to the release.
-                    let origin = if locator == release || snapshot_keys.contains(locator.as_str()) {
-                        resolutions
-                            .get(&release)
-                            .and_then(|resolution| origin(&release, resolution))
-                    } else {
-                        None
-                    };
-                    Record {
-                        name,
-                        origin,
-                        version,
-                        locator,
-                    }
-                },
-            );
-            // An alias spells its whole snapshot key, any other value the part after the name
-            let snapshot = value.and_then(|value| {
-                [format!("{}@{value}", requirement.key), value.to_owned()]
-                    .into_iter()
-                    .find(|key| snapshot_keys.contains(key.as_str()))
-                    .map(Holder::Snapshot)
-            });
-            let bound = Bound {
-                release: record,
-                snapshot,
+            let holder = value.map(|value| requirement.holder.named(&requirement.key, value));
+            let release = match &holder {
+                Some(Holder::Snapshot(locator)) => {
+                    // The key carries its peer context, which is no part of the release.
+                    let release = member_of(locator, &entries).entry;
+                    // A peer context needs its own snapshot in addition to the release.
+                    let recorded = *locator == release || snapshot_keys.contains(locator.as_str());
+                    // A key that spells a source in place of a version names no registry release.
+                    split_snapshot_key(&release)
+                        .filter(|(_, version)| !is_url_resolution(version))
+                        .map(|(name, version)| Record {
+                            name: name.to_owned(),
+                            origin: resolutions
+                                .get(&release)
+                                .filter(|_| recorded)
+                                .and_then(|resolution| origin(&release, resolution)),
+                            version: version.to_owned(),
+                            locator: locator.clone(),
+                        })
+                }
+                _ => None,
             };
-            bindings.insert(requirement, bound);
+            bindings.insert(requirement, Bound { holder, release });
         }
 
         let holders = document
@@ -495,35 +541,6 @@ fn snapshot_package(holder: &Holder) -> Option<(&str, &str)> {
         return None;
     };
     split_snapshot_key(strip_pnpm_peer_suffixes(key))
-}
-
-/// The registry release a requirement value names.
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct Target {
-    /// The real package, the alias target for an aliased key.
-    name: String,
-    /// The bound version, peer suffix stripped.
-    version: String,
-    /// The bound record as the `snapshots:` section keys it, peer suffix included.
-    locator: String,
-}
-
-/// The registry release the requirement `key: value` names, or `None` for a value that is no
-/// registry version.
-fn target(key: &str, value: &str) -> Option<Target> {
-    let (name, version) = snapshot_edge_target(key, value)?;
-    // An aliased value spells the real package itself (`real@1.2.3`); any other value is the
-    // version of the key's own package.
-    let locator = if strip_pnpm_peer_suffixes(value) == version {
-        format!("{key}@{value}")
-    } else {
-        value.to_string()
-    };
-    Some(Target {
-        name,
-        version,
-        locator,
-    })
 }
 
 /// The two records a group of requirements moved between.

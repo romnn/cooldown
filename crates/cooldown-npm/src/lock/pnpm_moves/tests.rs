@@ -1,4 +1,4 @@
-use super::{CopyLanding, CopyLedger, compare_lock};
+use super::{CopyLanding, CopyLedger, Holder, compare_lock};
 use crate::lock::{NodeLock as _, Pnpm};
 use camino::Utf8PathBuf;
 use color_eyre::eyre;
@@ -329,8 +329,9 @@ fn a_holder_that_moved_keeps_its_requirements() -> eyre::Result<()> {
     Ok(())
 }
 
-/// A lock whose importers and snapshots each list their `(key, version)` requirements under
+/// A lock whose importers and snapshots each list their `(key, value)` requirements under
 /// `dependencies`, with a release for every snapshot and every version one binds.
+/// A value that is no version, such as a link, a path, a URL or an alias, adds no release.
 fn graph(importers_bind: &[Listing<'_>], snapshots: &[Listing<'_>]) -> String {
     let importers: String = importers_bind
         .iter()
@@ -343,6 +344,7 @@ fn graph(importers_bind: &[Listing<'_>], snapshots: &[Listing<'_>]) -> String {
             .iter()
             .chain(snapshots)
             .flat_map(|(_, requirements)| *requirements)
+            .filter(|(_, value)| value.starts_with(|first: char| first.is_ascii_digit()))
             .map(|(name, version)| format!("{name}@{version}")),
     );
     let snapshots: String = snapshots
@@ -667,6 +669,211 @@ fn a_git_dependency_can_split() -> eyre::Result<()> {
     assert_judged(&before, &after, false, &["1.0.0 -> 2.0.0"])
 }
 
+/// `web` proves that `x` 1.0.0 became 2.0.0, but `app` reached that copy through `adapter`, which
+/// `driver` now links from the workspace, and the `parser` of that workspace package binds `x`
+/// 3.0.0.
+#[test]
+fn a_release_a_workspace_package_replaced_is_followed_into_its_importer() -> eyre::Result<()> {
+    let of_the_workspace: Listing<'_> = ("parser@3.0.0", &[("x", "3.0.0")]);
+    let before = graph(
+        &[
+            ("app", &[("driver", "1.0.0")]),
+            ("packages/adapter", &[("parser", "3.0.0")]),
+            ("web", &[("parser", "1.0.0")]),
+        ],
+        &[
+            ("adapter@1.0.0", &[("parser", "1.0.0")]),
+            ("driver@1.0.0", &[("adapter", "1.0.0")]),
+            ("parser@1.0.0", &[("x", "1.0.0")]),
+            of_the_workspace,
+        ],
+    );
+    let after = graph(
+        &[
+            ("app", &[("driver", "1.1.0")]),
+            ("packages/adapter", &[("parser", "3.0.0")]),
+            ("web", &[("parser", "1.1.0")]),
+        ],
+        &[
+            ("driver@1.1.0", &[("adapter", "link:packages/adapter")]),
+            ("parser@1.1.0", &[("x", "2.0.0")]),
+            of_the_workspace,
+        ],
+    );
+    assert_judged(&before, &after, false, &["1.0.0 -> 2.0.0"])
+}
+
+/// Every form of value pnpm writes names one record: a link the importer at its path, which is
+/// relative to the importer that lists it and to the lock where a snapshot does, and any other
+/// value a snapshot, by its own key under an alias and by the key of the requirement otherwise.
+#[test]
+fn every_value_names_one_record() {
+    let importer = Holder::Importer("apps/web".to_owned());
+    let snapshot = Holder::Snapshot("p@1.0.0".to_owned());
+
+    let of_the_key = [
+        "1.0.0",
+        "1.0.0(peer@2.0.0)",
+        "1.0.0(@scope/peer@2.0.0)",
+        "1.0.0(4yqcytc6x3u4ky4rfqutcbsqty)",
+        "1.0.0(patch_hash=abc)(peer@2.0.0)",
+        "file:packages/x",
+        "file:packages/@scope/x(peer@2.0.0)",
+        "file:vendor/x-1.0.0.tgz",
+        "https://codeload.github.com/org/x/tar.gz/abc",
+        "git+https://git@example.com/org/x.git#abc",
+        "runtime:22.0.0",
+    ];
+    let aliased = [
+        "real@1.0.0",
+        "real@1.0.0(peer@2.0.0)",
+        "@scope/real@1.0.0",
+        "@jsr/scope__real@1.0.0",
+        "real@https://codeload.github.com/org/real/tar.gz/abc",
+    ];
+    for lists in [&importer, &snapshot] {
+        for value in of_the_key {
+            let named = Holder::Snapshot(format!("x@{value}"));
+            assert_eq!(lists.named("x", value), named);
+        }
+        for value in aliased {
+            let named = Holder::Snapshot(value.to_owned());
+            assert_eq!(lists.named("x", value), named);
+        }
+    }
+
+    let links = [
+        (&importer, "link:../../packages/x", "packages/x"),
+        (&importer, "link:tools/x", "apps/web/tools/x"),
+        (&importer, "link:../..", "."),
+        (&importer, "link:../../../shared", "../shared"),
+        (&snapshot, "link:packages/x", "packages/x"),
+        (&snapshot, "link:", "."),
+        (&snapshot, "link:../shared", "../shared"),
+    ];
+    for (lists, value, path) in links {
+        let named = Holder::Importer(path.to_owned());
+        assert_eq!(lists.named("x", value), named, "{value}");
+    }
+}
+
+/// How `app` binds `h`: the value it lists, and the key of the importer or snapshot that value
+/// names, empty where the lock holds none.
+#[derive(Clone, Copy)]
+struct Through {
+    value: &'static str,
+    record: &'static str,
+}
+
+const fn through(value: &'static str, record: &'static str) -> Through {
+    Through { value, record }
+}
+
+/// `web` proves that `x` 1.0.0 became 2.0.0 through `q`, while `app` reached the same copy
+/// through `h` and the `c` it requires, with `h` bound by each kind of value pnpm writes.
+/// That path holds the move back wherever it may lead to another version, and agrees with it
+/// only where the lock shows what `h` requires afterwards.
+#[test]
+fn a_path_through_any_kind_of_value_is_accounted_for() -> eyre::Result<()> {
+    let release = through("1.0.0", "h@1.0.0");
+    let directory = through("file:packages/h", "h@file:packages/h");
+    let workspace = through("link:../packages/h", "packages/h");
+    let cases = [
+        (
+            "alias",
+            through("g@1.0.0", "g@1.0.0"),
+            through("g@1.1.0", "g@1.1.0"),
+            true,
+        ),
+        ("injected directory", directory, directory, true),
+        (
+            "local tarball",
+            through("file:vendor/h-1.0.0.tgz", "h@file:vendor/h-1.0.0.tgz"),
+            through("file:vendor/h-1.1.0.tgz", "h@file:vendor/h-1.1.0.tgz"),
+            true,
+        ),
+        (
+            "tarball URL",
+            through(
+                "https://example.com/h-1.0.0.tgz",
+                "h@https://example.com/h-1.0.0.tgz",
+            ),
+            through(
+                "https://example.com/h-1.1.0.tgz",
+                "h@https://example.com/h-1.1.0.tgz",
+            ),
+            true,
+        ),
+        (
+            "git repository",
+            through(
+                "git+https://git@example.com/org/h.git#a",
+                "h@git+https://git@example.com/org/h.git#a",
+            ),
+            through(
+                "git+https://git@example.com/org/h.git#b",
+                "h@git+https://git@example.com/org/h.git#b",
+            ),
+            true,
+        ),
+        (
+            "workspace link in place of a release",
+            release,
+            workspace,
+            true,
+        ),
+        (
+            "release in place of a workspace link",
+            workspace,
+            release,
+            true,
+        ),
+        (
+            "link out of the lock",
+            release,
+            through("link:../../outside", ""),
+            false,
+        ),
+        (
+            "record the lock does not hold",
+            release,
+            through("https://example.com/h-1.1.0.tgz", ""),
+            false,
+        ),
+        ("unreadable value", release, through("[1.1.0]", ""), false),
+    ];
+    // The lock holds `c` only where it holds the record that requires it.
+    let lock = |h: Through, c: &str, c_binds: &str, q_binds: &str| {
+        let c_key = format!("c@{c}");
+        let (h_bound, of_h) = ([("h", h.value)], [("c", c)]);
+        let (of_c, of_q) = ([("x", c_binds)], [("x", q_binds)]);
+        let mut importers: Vec<Listing<'_>> = vec![("app", &h_bound), ("web", &[("q", "1.0.0")])];
+        let mut snapshots: Vec<Listing<'_>> = vec![("q@1.0.0", &of_q)];
+        if !h.record.is_empty() {
+            snapshots.push((&c_key, &of_c));
+        }
+        if h.record.contains('@') {
+            snapshots.push((h.record, &of_h));
+        } else if !h.record.is_empty() {
+            importers.push((h.record, &of_h));
+        }
+        graph(&importers, &snapshots)
+    };
+    let mut misjudged = Vec::new();
+    for (kind, before, after, shown) in cases {
+        let landed = |c_binds: &str| -> eyre::Result<bool> {
+            let before = lock(before, "1.0.0", "1.0.0", "1.0.0");
+            let after = lock(after, "1.1.0", c_binds, "2.0.0");
+            Ok(landing_of_x(&before, &after)?.replaced())
+        };
+        if landed("3.0.0")? || landed("2.0.0")? != shown {
+            misjudged.push(kind);
+        }
+    }
+    assert_eq!(misjudged, Vec::<&str>::new());
+    Ok(())
+}
+
 /// The requirements of an importer outside the workspace count like any other's, and no member
 /// declares them.
 #[test]
@@ -696,30 +903,32 @@ fn an_importer_outside_the_workspace_binds_its_copies() -> eyre::Result<()> {
 /// is followed, and such a binding still binds the release.
 #[test]
 fn a_hashed_peer_context_is_followed_as_its_release() -> eyre::Result<()> {
-    let lock = |context: &str, p_binds: &str, q_binds: &str| {
-        let releases = ["p@1.0.0", "q@1.0.0", "x@1.0.0", "x@2.0.0"];
+    let lock = |context: &str, p_lists: &str, q_binds: &str| {
+        let releases = ["p@1.0.0", "q@1.0.0", "x@1.0.0", "x@2.0.0", "y@1.0.0"];
         lock(
             &root(&[("p", &format!("1.0.0({context})")), ("q", "1.0.0")]),
             &releases,
             &formatdoc! {"
                 p@1.0.0({context}):
                   dependencies:
-                    x: {p_binds}
+                    {p_lists}
 
                 q@1.0.0:
                   dependencies:
                     x: {q_binds}
+
+                x@{q_binds}: {{}}
             "},
         )
     };
-    let before = lock("4yqcytc6x3u4ky4rfqutcbsqty", "1.0.0", "2.0.0");
-    let after = lock("7mzvmtcjlkd5qyl3kzgxgxz6ca", "2.0.0", "2.0.0");
+    let before = lock("4yqcytc6x3u4ky4rfqutcbsqty", "x: 1.0.0", "2.0.0");
+    let after = lock("7mzvmtcjlkd5qyl3kzgxgxz6ca", "x: 2.0.0", "2.0.0");
     assert_judged(&before, &after, true, &["1.0.0 -> 2.0.0"])?;
 
+    // `p` no longer requires `x`, and `q` binds 1.0.0 under a hashed context of its own.
     let hashed = "1.0.0(9mzvmtcjlkd5qyl3kzgxgxz6cb)";
-    let dropped = lock("7mzvmtcjlkd5qyl3kzgxgxz6ca", "2.0.0", hashed);
-    let dropped = dropped.replacen("    x: 2.0.0", "    y: 1.0.0", 1);
-    assert!(!landing_of_x(&before, &dropped)?.left_the_lock());
+    let rebound = lock("7mzvmtcjlkd5qyl3kzgxgxz6ca", "y: 1.0.0", hashed);
+    assert!(!landing_of_x(&before, &rebound)?.left_the_lock());
     Ok(())
 }
 

@@ -4257,7 +4257,9 @@ fn settle_copies<L: NodeLock>(
     // Holding a transitive candidate keeps it out of the resolve but does not freeze its copy:
     // pnpm updating the declared copy of the same name re-resolves an undeclared copy within its
     // own range too.
-    // A hold whose copy the edges prove replaced is applied; every other hold keeps its row.
+    // A hold without declaring members is applied where the edges prove its copy replaced, and
+    // superseded where the copy left the lock.
+    // Every other hold keeps its row.
     for hold in advance_held {
         let landing = ledger.landing(&hold.change);
         let undeclared = hold.change.members.is_empty();

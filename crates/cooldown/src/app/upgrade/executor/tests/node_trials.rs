@@ -148,21 +148,38 @@ struct PartialFloat {
     copy: HeldCopy,
 }
 
-/// A copy whose planned move does not land wherever the batch plans the `name@target` in `by`.
+/// A copy whose own move does not land in any batch that lands the `name@target` in `by`.
 struct Displacement {
     by: &'static str,
     copy: HeldCopy,
-    /// Whether the copy leaves the lock, which supersedes its move.
+    /// Whether landing `by` takes the copy out of the lock, which supersedes its move.
     leaves: bool,
 }
 
 impl Displacement {
-    fn applies(&self, plan: &Plan, change: &Change) -> bool {
-        self.copy.matches(change)
-            && plan
-                .changes
-                .iter()
-                .any(|planned| format!("{}@{}", planned.package.name, planned.to) == self.by)
+    /// Applies what landing `by` does to the copy, once a batch resolved `versions` from the
+    /// `starting` lock and `report` lists what it applied.
+    fn settle(
+        &self,
+        starting: &BTreeMap<String, String>,
+        versions: &mut BTreeMap<String, String>,
+        report: &mut ApplyReport,
+    ) {
+        let landed = |row: &Change| format!("{}@{}", row.package.name, row.to) == self.by;
+        if !report.applied.iter().any(landed) {
+            return;
+        }
+        let own = report
+            .applied
+            .iter()
+            .position(|row| self.copy.matches(row))
+            .map(|index| report.applied.remove(index));
+        if self.leaves {
+            versions.remove(self.copy.name);
+            report.superseded.extend(own);
+        } else if let Some(own) = own {
+            versions.insert(copy_slot(starting, &own), own.from.to_string());
+        }
     }
 }
 
@@ -894,15 +911,6 @@ impl ToolWrite for FakeNode {
                 report.skipped.push(refusal);
                 continue;
             }
-            if let Some(displacement) = &self.script.displacement
-                && displacement.applies(plan, change)
-            {
-                if displacement.leaves {
-                    versions.remove(displacement.copy.name);
-                    report.superseded.push(change.clone());
-                }
-                continue;
-            }
             versions.insert(copy_slot(&starting, change), change.to.to_string());
             report.applied.push(change.clone());
             if self.script.fresh_child_on_major && change.package.name == "dom" {
@@ -944,6 +952,9 @@ impl ToolWrite for FakeNode {
                     members: Vec::new(),
                 });
             }
+        }
+        if let Some(displacement) = &self.script.displacement {
+            displacement.settle(&starting, &mut versions, &mut report);
         }
         if let Some(row) = self.partial_float_row(mutation, &report.applied) {
             report.applied.push(row);
@@ -2609,6 +2620,8 @@ async fn a_current_line_target_lands_past_a_move_it_superseded() -> eyre::Result
 
     assert_eq!(outcome.exit, Exit::Ok, "{:?}", outcome.errors);
     assert_eq!(locked(&fixture, "dom")?.as_deref(), Some("1.1.0"));
+    // The final replay lands the target without the superseded move, and the copy is gone again.
+    assert_eq!(locked(&fixture, "safe")?, None);
     // The superseded move has no row beside the target's and the held major's.
     assert_eq!(
         rows(&outcome.items),

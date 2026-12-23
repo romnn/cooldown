@@ -11,12 +11,22 @@
 //! that record is only a possible successor, and so is every record below it.
 //! A requirement found through a possible successor may have gone on there.
 //! One that is not found is gone, and nothing below it is in doubt.
+//!
+//! Every value names one record ([`Holder::named`]), a workspace link an importer and any other
+//! value a snapshot, so no kind of value ends a path.
+//! Where the later lock does not hold the record a value names, or the value cannot be read,
+//! nothing shows what the earlier record went on as, and every requirement below it may have gone
+//! on to any version.
 
 use super::{Bound, Holder, Image, Record, Requirement, snapshot_package};
 use std::collections::{BTreeMap, BTreeSet};
 
 /// A requirement as a lock lists it, with what its value names.
 type Listed<'image> = (&'image Requirement, &'image Bound);
+
+/// A record of the earlier lock with the record of the later lock it goes on as, `None` where the
+/// later lock holds none.
+type Pair<'image> = (&'image Holder, Option<&'image Holder>);
 
 /// One requirement of the earlier lock that bound a registry release, with one place it went on.
 ///
@@ -33,7 +43,7 @@ pub(super) enum Outcome<'image> {
     /// A record that continues the holder lists it, as this requirement.
     Proven(&'image Requirement, Option<&'image Record>),
     /// A record that may continue the holder lists it, or one that does lists it under another
-    /// dependency group.
+    /// dependency group, or the later lock does not hold the record the holder went on as.
     Possible(Option<&'image Record>),
 }
 
@@ -44,9 +54,9 @@ pub(super) fn continuations<'image>(
 ) -> Vec<Continuation<'image>> {
     let (earlier, later) = (by_holder(before), by_holder(after));
     let holders = before.holders.iter();
-    let mut proven: Vec<(&Holder, &Holder)> = holders
+    let mut proven: Vec<Pair<'_>> = holders
         .filter(|holder| survives(before, after, holder))
-        .map(|holder| (holder, holder))
+        .map(|holder| (holder, Some(holder)))
         .collect();
     let mut possible = Vec::new();
     let mut visited = BTreeSet::new();
@@ -61,8 +71,21 @@ pub(super) fn continuations<'image>(
         if !visited.insert((holder, successor)) {
             continue;
         }
+        let held = earlier.get(holder).into_iter().flatten();
+        let Some(successor) = successor else {
+            // No record shows where these requirements went on, nor those of the records below.
+            for &(requirement, from) in held.flat_map(|(_, requirements)| requirements) {
+                continuations.extend(from.release.as_ref().map(|from| Continuation {
+                    requirement,
+                    from,
+                    outcome: Outcome::Possible(None),
+                }));
+                possible.extend(from.holder.as_ref().map(|below| (below, None)));
+            }
+            continue;
+        };
         let now = later.get(successor);
-        for (key, requirements) in earlier.get(holder).into_iter().flatten() {
+        for (key, requirements) in held {
             let listed = now
                 .and_then(|keys| keys.get(key))
                 .map_or(&[][..], Vec::as_slice);
@@ -85,12 +108,17 @@ pub(super) fn continuations<'image>(
                             outcome,
                         });
                     }
-                    if let (Some(holder), Some(successor)) = (&from.snapshot, &to.snapshot) {
-                        if follows && one_package(before, after, from, to) {
-                            proven.push((holder, successor));
-                        } else if package_name(holder) == package_name(successor) {
-                            possible.push((holder, successor));
+                    let Some(below) = &from.holder else {
+                        continue;
+                    };
+                    let named = to.holder.as_ref();
+                    match named.and_then(|named| after.holders.get(named)) {
+                        Some(next) if follows && one_package(before, after, from, to) => {
+                            proven.push((below, Some(next)));
                         }
+                        // The key binds another package now, which continues nothing.
+                        Some(next) if !may_be_one_package(below, next) => {}
+                        next => possible.push((below, next)),
                     }
                 }
             }
@@ -111,6 +139,14 @@ fn by_holder(image: &Image) -> BTreeMap<&Holder, BTreeMap<&str, Vec<Listed<'_>>>
             .push((requirement, bound));
     }
     listed
+}
+
+/// Whether the locks leave open that two records are one package: two snapshots of one name, or
+/// any pair with an importer, whose package a lock does not name.
+fn may_be_one_package(holder: &Holder, successor: &Holder) -> bool {
+    package_name(holder)
+        .zip(package_name(successor))
+        .is_none_or(|(earlier, later)| earlier == later)
 }
 
 fn package_name(holder: &Holder) -> Option<&str> {

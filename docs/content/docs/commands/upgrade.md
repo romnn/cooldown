@@ -231,7 +231,8 @@ Every copy's own move the lock proves is a row, even when the copy is not the pa
 as an old copy a dependent's range kept on a newer patch. A dependent whose version or peer context
 changed keeps its requirements, as long as the requirements that lead to it, from the importers
 down, bind the same package from the same registry in both locks. Where one of them cannot be
-followed, such as below a package whose registry only one lock names, the requirement remains
+followed, such as below a package whose registry only one lock names, below a release that a link
+to a workspace package replaced, or below a link that leads out of the lock, the requirement remains
 unpaired. The planned move then stays held unless that requirement binds the target too, and the
 versions the lock lost and gained appear as `removed` and `added` rows. A copy that left the lock
 because its dependents no longer require it is neither applied nor held: only its `removed` row
