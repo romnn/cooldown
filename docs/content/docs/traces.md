@@ -101,6 +101,8 @@ Each line is an independent JSON record with these fields:
 The event types are tagged by `kind` and defined in `crates/cooldown-core/src/trace.rs`.
 Diagnostic log fields supplement these events. Operation records and span references carry stable
 IDs and parent IDs; command start/end pairs also have their own operation ID and duration.
+Since schema version 11, a command's `durationUs` ends when `cooldown` observes its process exit; the
+end record's own `elapsedUs` says when its output was collected as well.
 
 Three events describe the run itself:
 

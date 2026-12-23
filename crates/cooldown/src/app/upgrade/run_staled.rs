@@ -34,7 +34,7 @@
 use super::UpgradeAccum;
 use super::executor::{PlanMode, unauthorized_crossings, violation_identity};
 use super::lock_report::{LockTrail, ProjectLock, TrailBreak};
-use crate::app::lanes::LaneAccess;
+use crate::app::lanes::{LaneAccess, OwnedRun};
 use crate::app::workspace::LockRefreshKind;
 use crate::app::{
     FetchedRelease, ProjectCtx, ProjectProgress, RunOpts, Workspace, diag_from_error,
@@ -47,6 +47,7 @@ use cooldown_core::{
     ToolWrite, exceeds_max_major,
 };
 use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
 
 /// A project's identity across the run: one tool never detects two projects at one root.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -66,7 +67,7 @@ impl ProjectKey {
 
 /// What a tracked project's lock held outside its configured `max-major` ceilings when the run
 /// began.
-#[derive(Debug, Default)]
+#[derive(Debug, Clone, Default)]
 enum CeilingEvidence {
     /// No policy layer of the project configures a `max-major`.
     #[default]
@@ -82,7 +83,7 @@ enum CeilingEvidence {
 }
 
 /// A lock that was current when the run began.
-#[derive(Debug, Default)]
+#[derive(Debug, Clone, Default)]
 struct TrackedLock {
     /// The inputs the lock resolved against.
     inputs: ProjectInputSnapshot,
@@ -96,7 +97,7 @@ struct TrackedLock {
 
 /// The projects whose lock was current when the run began and whose staleness the run therefore
 /// owns, each with the inputs its lock resolved against then.
-#[derive(Debug, Default)]
+#[derive(Debug, Clone, Default)]
 pub(super) struct CurrentAtStart {
     projects: HashMap<ProjectKey, TrackedLock>,
 }
@@ -234,14 +235,33 @@ pub(super) enum TurnLock {
 }
 
 /// A project's accumulator, labeled with the project, as a lane hands it back.
-pub(super) struct ProjectPass<'a> {
-    pub(super) pctx: &'a ProjectCtx,
+pub(super) struct ProjectPass {
+    pub(super) pctx: ProjectCtx,
     pub(super) acc: UpgradeAccum,
 }
 
+/// One pass of `pctx` as a lane's task drives it, starting from the `earlier` evidence of its
+/// lock.
+pub(super) fn run_pass(
+    run: &Arc<OwnedRun>,
+    pctx: &ProjectCtx,
+    mode: PlanMode,
+    tracked: &Arc<CurrentAtStart>,
+    earlier: Option<ProjectLock>,
+) -> impl Future<Output = ProjectPass> + Send + use<> {
+    let (run, pctx, tracked) = (Arc::clone(run), pctx.clone(), Arc::clone(tracked));
+    async move {
+        let OwnedRun { workspace, opts } = &*run;
+        let acc = workspace
+            .run_plan_project(&pctx, opts, mode, &tracked, earlier)
+            .await;
+        ProjectPass { pctx, acc }
+    }
+}
+
 /// A tracked project the re-probe found stale, with the probe's detail.
-struct StaledProject<'a> {
-    pctx: &'a ProjectCtx,
+struct StaledProject {
+    pctx: ProjectCtx,
     detail: String,
 }
 
@@ -304,27 +324,32 @@ impl Workspace {
         }
         opts.progress.phase("checking which locks are current");
         let eligible = &eligible;
+        let run = self.owned_run(opts);
         let current = self
             .lanes_over(
                 self.scoped_projects(opts).filter(|pctx| eligible(pctx)),
                 opts,
                 LaneAccess::Shared,
             )
-            .run(|pctx| async move {
-                let LockProbe::Report(report) = self.probe_lock(pctx).await else {
-                    return None;
-                };
-                if report.status != LockStatus::Current {
-                    return None;
+            .run(|pctx| {
+                let (run, pctx) = (Arc::clone(&run), pctx.clone());
+                async move {
+                    let OwnedRun { workspace, opts } = &*run;
+                    let LockProbe::Report(report) = workspace.probe_lock(&pctx).await else {
+                        return None;
+                    };
+                    if report.status != LockStatus::Current {
+                        return None;
+                    }
+                    let (inputs, members) = workspace.lock_input_snapshot(&pctx).await;
+                    let tracked = TrackedLock {
+                        inputs,
+                        members,
+                        ceilings: workspace.ceiling_evidence(&pctx, opts).await,
+                        failed: false,
+                    };
+                    Some((ProjectKey::of(&pctx), tracked))
                 }
-                let (inputs, members) = self.lock_input_snapshot(pctx).await;
-                let tracked = TrackedLock {
-                    inputs,
-                    members,
-                    ceilings: self.ceiling_evidence(pctx, opts).await,
-                    failed: false,
-                };
-                Some((ProjectKey::of(pctx), tracked))
             })
             .await;
         CurrentAtStart {
@@ -614,9 +639,10 @@ impl Workspace {
         &self,
         opts: &RunOpts,
         mode: PlanMode,
-        mut tracked: CurrentAtStart,
+        mut tracked: Arc<CurrentAtStart>,
         acc: &mut UpgradeAccum,
     ) {
+        let run = self.owned_run(opts);
         let rounds = tracked.runnable();
         for round in 0..=rounds {
             // A signal ends the run, so no further lock is probed or refreshed.
@@ -631,7 +657,7 @@ impl Workspace {
             if round == rounds {
                 for StaledProject { pctx, detail } in staled {
                     acc.lock_statuses
-                        .insert(super::lock_key(pctx), LockStatus::Stale);
+                        .insert(super::lock_key(&pctx), LockStatus::Stale);
                     let diagnostic = Diagnostic::new(
                         DiagnosticKind::StaleLock,
                         format!(
@@ -650,35 +676,22 @@ impl Workspace {
                 }
                 return;
             }
-            let tracked_ref = &tracked;
             // Each rerun carries its project's whole lock evidence on from where the run left it.
-            // The lanes start on one task, and each takes its evidence before its pass awaits.
-            let locks = std::cell::RefCell::new(&mut acc.locks);
-            let locks = &locks;
+            let locks = &mut acc.locks;
             let passes = self
                 .lanes_over(
-                    staled.iter().map(|project| project.pctx),
+                    staled.iter().map(|project| &project.pctx),
                     opts,
                     LaneAccess::for_mutation(opts),
                 )
                 .run(|pctx| {
-                    let earlier = {
-                        let mut locks = locks.borrow_mut();
-                        let index = locks.iter().position(|lock| lock.is_of(pctx));
-                        index.map(|index| locks.swap_remove(index))
-                    };
-                    async move {
-                        ProjectPass {
-                            pctx,
-                            acc: self
-                                .run_plan_project(pctx, opts, mode, tracked_ref, earlier)
-                                .await,
-                        }
-                    }
+                    let index = locks.iter().position(|lock| lock.is_of(pctx));
+                    let earlier = index.map(|index| locks.swap_remove(index));
+                    run_pass(&run, pctx, mode, &tracked, earlier)
                 })
                 .await;
             for ProjectPass { pctx, acc: pass } in passes {
-                tracked.settle(pctx, &pass);
+                Arc::make_mut(&mut tracked).settle(&pctx, &pass);
                 super::merge_upgrade_accum(acc, pass);
             }
         }
@@ -693,6 +706,7 @@ impl Workspace {
         tracked: &CurrentAtStart,
         acc: &mut UpgradeAccum,
     ) {
+        let run = self.owned_run(opts);
         let observed = self
             .lanes_over(
                 self.scoped_projects(opts)
@@ -700,13 +714,16 @@ impl Workspace {
                 opts,
                 LaneAccess::Shared,
             )
-            .run(|pctx| async move {
-                let status = match self.probe_lock(pctx).await {
-                    LockProbe::Report(report) => report.status,
-                    LockProbe::Refused => LockStatus::Stale,
-                    LockProbe::Unknown => LockStatus::Unknown,
-                };
-                (super::lock_key(pctx), status)
+            .run(|pctx| {
+                let (run, pctx) = (Arc::clone(&run), pctx.clone());
+                async move {
+                    let status = match run.workspace.probe_lock(&pctx).await {
+                        LockProbe::Report(report) => report.status,
+                        LockProbe::Refused => LockStatus::Stale,
+                        LockProbe::Unknown => LockStatus::Unknown,
+                    };
+                    (super::lock_key(&pctx), status)
+                }
             })
             .await;
         acc.lock_statuses.extend(observed);
@@ -714,14 +731,15 @@ impl Workspace {
 
     /// The tracked projects whose pass has not failed and whose lock is stale now, in scoped
     /// order.
-    async fn staled_tracked_projects<'a>(
-        &'a self,
-        opts: &'a RunOpts,
-        tracked: &CurrentAtStart,
-    ) -> Vec<StaledProject<'a>> {
+    async fn staled_tracked_projects(
+        &self,
+        opts: &RunOpts,
+        tracked: &Arc<CurrentAtStart>,
+    ) -> Vec<StaledProject> {
         if tracked.is_empty() {
             return Vec::new();
         }
+        let run = self.owned_run(opts);
         let probed = self
             .lanes_over(
                 self.scoped_projects(opts)
@@ -729,17 +747,21 @@ impl Workspace {
                 opts,
                 LaneAccess::Shared,
             )
-            .run(|pctx| async move {
-                let probe = self.probe_lock(pctx).await;
-                run_staling(&probe, tracked, pctx)?;
-                let detail = match probe {
-                    LockProbe::Report(report) => report.detail,
-                    LockProbe::Refused | LockProbe::Unknown => format!(
-                        "the lock in {} no longer resolves against the manifests this run changed",
-                        pctx.project.root
-                    ),
-                };
-                Some(StaledProject { pctx, detail })
+            .run(|pctx| {
+                let (run, pctx) = (Arc::clone(&run), pctx.clone());
+                let tracked = Arc::clone(tracked);
+                async move {
+                    let probe = run.workspace.probe_lock(&pctx).await;
+                    run_staling(&probe, &tracked, &pctx)?;
+                    let detail = match probe {
+                        LockProbe::Report(report) => report.detail,
+                        LockProbe::Refused | LockProbe::Unknown => format!(
+                            "the lock in {} no longer resolves against the manifests this run changed",
+                            pctx.project.root
+                        ),
+                    };
+                    Some(StaledProject { pctx, detail })
+                }
             })
             .await;
         probed.into_iter().flatten().collect()

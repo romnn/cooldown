@@ -19,6 +19,7 @@ use std::sync::Arc;
 
 /// Per-project context: which tool, the detected project, its path relative to the repo root
 /// (for `project` selectors), and its fully-assembled policy stack.
+#[derive(Clone)]
 pub struct ProjectCtx {
     /// The tool the project belongs to.
     pub tool: ToolId,
@@ -767,6 +768,10 @@ pub struct CoveredDir {
 }
 
 /// The detected adapters, per-project policy, and the run's single `now`.
+///
+/// A clone shares the adapters and the release cache, so a lane working on its own copy reuses
+/// every fetch of the run.
+#[derive(Clone)]
 pub struct Workspace {
     adapters: AdapterSet,
     projects: Vec<ProjectCtx>,
@@ -785,7 +790,7 @@ pub struct Workspace {
     /// workspace members or re-resolved across `upgrade` fixpoint rounds hits the registry once.
     /// Held as the [`ReleaseResolver`] port (not the concrete cache) so it is swappable and
     /// mockable. See [`release_cache`](super::release_cache).
-    release_cache: Box<dyn ReleaseResolver>,
+    release_cache: Arc<dyn ReleaseResolver>,
     /// The advisory feed, when one is wired (see [`Workspace::with_advisory_source`]).
     ///
     /// `None` keeps the feature inert — tests and embedded callers need not care.
@@ -796,6 +801,7 @@ pub struct Workspace {
     covered: Vec<CoveredDir>,
 }
 
+#[derive(Clone)]
 struct RegisteredAdapter {
     reader: Arc<dyn ToolRead>,
     fetcher: Arc<dyn ReleaseFetcher>,
@@ -803,7 +809,7 @@ struct RegisteredAdapter {
 }
 
 /// The registered tool adapters, with one coherent port family per tool identifier.
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub struct AdapterSet {
     order: Vec<ToolId>,
     adapters: HashMap<ToolId, RegisteredAdapter>,
@@ -951,7 +957,7 @@ impl Workspace {
             repo_layers,
             repo_tool_layers: HashMap::new(),
             baseline,
-            release_cache: Box::new(ReleaseCache::new()),
+            release_cache: Arc::new(ReleaseCache::new()),
             advisory_source: None,
             covered: Vec::new(),
         }

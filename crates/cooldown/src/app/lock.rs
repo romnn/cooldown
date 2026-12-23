@@ -179,7 +179,7 @@ impl RepoToolWriteGuard {
 }
 
 /// Runs a lease acquisition in the blocking pool, so a wait for a foreign holder (a sleeping
-/// retry loop, up to `COOLDOWN_LOCK_WAIT`) never stalls the lanes that share the caller's task.
+/// retry loop, up to `COOLDOWN_LOCK_WAIT`) never holds a runtime worker the lanes run on.
 async fn acquired<T>(
     acquire: impl FnOnce() -> Result<T, CoreError> + Send + 'static,
 ) -> Result<T, CoreError>

@@ -2,7 +2,7 @@
 //! candidate set; informational, so per-dep failures never change the exit code.
 
 use super::advisories::AdvisoryPackages;
-use super::lanes::LaneAccess;
+use super::lanes::{LaneAccess, OwnedRun};
 use super::lock::ProjectAccessWriteGuard;
 use super::read::ReadProjectCtx;
 use super::upgrade::{CopyOutcome, Judged, PlannedCopy, UpgradeAccum, upgrade_verdict};
@@ -16,6 +16,7 @@ use cooldown_core::{
     Release, ResolveKind, ResolveQuery, Status, Verdict, Version, newest_eligible, resolve,
 };
 use std::collections::HashMap;
+use std::sync::Arc;
 
 /// Why a row with a matured target is blocked when `upgrade` decided no move of its copy: it
 /// plans no move for it, as for an indirect dependency its tool cannot advance on its own or one
@@ -98,12 +99,17 @@ impl Workspace {
         // `--lock` refreshes each project under an exclusive lease, which decides how far the
         // tools' lanes may overlap (see `LaneAccess`).
         let lanes = self.lanes(opts, LaneAccess::for_lock_refresh(opts));
+        let run = self.owned_run(opts);
         let projects = lanes
-            .run(|pctx| async move {
-                let progress = opts.progress.project(pctx.tool, pctx.rel_path.as_str());
-                let mut runner = OutdatedRunner::new(self, opts);
-                runner.run_project(pctx, progress).await;
-                runner.acc
+            .run(|pctx| {
+                let (run, pctx) = (Arc::clone(&run), pctx.clone());
+                async move {
+                    let OwnedRun { workspace, opts } = &*run;
+                    let progress = opts.progress.project(pctx.tool, pctx.rel_path.as_str());
+                    let mut runner = OutdatedRunner::new(workspace, opts);
+                    runner.run_project(&pctx, progress).await;
+                    runner.acc
+                }
             })
             .await;
         let mut acc = OutdatedAccum::default();

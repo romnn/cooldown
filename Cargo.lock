@@ -424,6 +424,7 @@ dependencies = [
  "jiff",
  "libc",
  "parking_lot",
+ "rustix",
  "same-file",
  "serde",
  "serde_json",

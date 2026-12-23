@@ -3,7 +3,7 @@
 //! resolved graph (direct + transitive) by default.
 
 use super::advisories::{ClassifiedAdvisories, ProjectAdvisories};
-use super::lanes::LaneAccess;
+use super::lanes::{LaneAccess, OwnedRun};
 use super::lock::ProjectAccessWriteGuard;
 use super::read::ReadProjectCtx;
 use super::{
@@ -16,6 +16,7 @@ use cooldown_core::{
     ResolveKind, ResolveQuery, Status, SyncAdmissionScope, check_pin_advised, resolve,
 };
 use std::collections::BTreeSet;
+use std::sync::Arc;
 
 /// If a `Native`-origin layer declared a STRICTER (larger) bare window than the one that won, the
 /// repo/global policy has weakened the project's stated intent. Returns the native window's days.
@@ -163,12 +164,17 @@ impl Workspace {
         // `--lock` refreshes each project under an exclusive lease, which decides how far the
         // tools' lanes may overlap (see `LaneAccess`).
         let lanes = self.lanes(opts, LaneAccess::for_lock_refresh(opts));
+        let run = self.owned_run(opts);
         let projects = lanes
-            .run(|pctx| async move {
-                let progress = opts.progress.project(pctx.tool, pctx.rel_path.as_str());
-                let mut runner = CheckRunner::new(self, opts);
-                runner.run_project(pctx, progress).await;
-                runner.acc
+            .run(|pctx| {
+                let (run, pctx) = (Arc::clone(&run), pctx.clone());
+                async move {
+                    let OwnedRun { workspace, opts } = &*run;
+                    let progress = opts.progress.project(pctx.tool, pctx.rel_path.as_str());
+                    let mut runner = CheckRunner::new(workspace, opts);
+                    runner.run_project(&pctx, progress).await;
+                    runner.acc
+                }
             })
             .await;
         let mut acc = CheckAccum::default();

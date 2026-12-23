@@ -33,7 +33,7 @@ use std::time::Instant;
 /// occurrence.
 /// Version 10 records a compact trace's state read of a file only when the path's content changed
 /// since, and keeps no TRACE event in a compact trace.
-const SCHEMA_VERSION: u32 = 10;
+const SCHEMA_VERSION: u32 = 11;
 /// The oldest schema whose files this producer still recognizes as its own, so pruning keeps
 /// removing traces written before the current version.
 const OLDEST_OWNED_SCHEMA_VERSION: u32 = 1;

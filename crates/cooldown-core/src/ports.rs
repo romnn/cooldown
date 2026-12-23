@@ -569,7 +569,7 @@ impl MutationRecovery {
 
 /// A prepared isolated resolver trial tied to its accepted-state publisher.
 #[async_trait]
-pub trait IsolatedMutation: Send {
+pub trait IsolatedMutation: Send + Sync {
     /// The staged project that receives resolver mutations.
     fn project(&self) -> &Project;
 
