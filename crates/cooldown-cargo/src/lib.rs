@@ -13,6 +13,7 @@ mod lockfile;
 mod lockstep;
 mod manifest;
 mod native;
+mod observed_lock;
 mod ownership;
 mod publication;
 mod publish_age;

@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- **A Cargo `upgrade` holds a change that would leave another workspace's lock
+  unresolvable,** such as a nested workspace that path-depends on a member, instead of publishing
+  the edit and failing at that workspace. The held row names the lock and the conflict.
 - **`upgrade` and `fix` no longer fail on a Cargo project with an unused local `[patch]`, or with a
   path dependency that inherits from a workspace** nested inside the project or named by the
   dependency's `package.workspace`.

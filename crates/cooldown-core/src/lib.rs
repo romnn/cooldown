@@ -49,8 +49,8 @@ pub use ports::{
     Capabilities, Clock, IsolatedMutation, IsolatedMutationProject, IsolatedMutationStrategy,
     JudgedPin, LockedVersion, MutationExecution, MutationRecovery, NativeAdmissionQuery,
     NativeAssessment, NativeEdit, NativeGateQuery, NativeGateRefusal, NativePolicyLayer,
-    NativeRule, PackageRegistry, PreparedMutation, RawArtifact, RawRelease, RawWindow,
-    RecoveryDisposition, ReleaseFetcher, ResolveInputs, ResolvedPolicy, SyncAdmissionScope,
-    SyncReport, SyncScope, TargetFallback, Tool, ToolRead, ToolWrite, debug_assert_sorted,
-    normalize_native,
+    NativeRule, ObservedLock, PackageRegistry, PreparedMutation, RawArtifact, RawRelease,
+    RawWindow, RecoveryDisposition, ReleaseFetcher, ResolveInputs, ResolvedPolicy,
+    SyncAdmissionScope, SyncReport, SyncScope, TargetFallback, Tool, ToolRead, ToolWrite,
+    debug_assert_sorted, normalize_native,
 };

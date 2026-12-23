@@ -2631,6 +2631,171 @@ fn upgrade_rerun_fails_a_project_whose_refresh_crosses_its_max_major() {
     assert_refresh_crossing_fails_its_project(&fixture, "b", "a");
 }
 
+/// jsonschema 0.61.2 (2026-11-12) is the newest at the seed and requires `regex ^1.11.1`; every
+/// release from 0.62.0 (2026-11-21) requires `^1.13.2`.
+const DEPENDENT_LOCK_AS_OF: CargoAsOf = CargoAsOf {
+    seed: "2026-11-15T00:00:00Z",
+    run: "2026-12-03T00:00:00Z",
+};
+
+/// A workspace at `workspace` whose member `shared` inherits `jsonschema` and `itoa`, and a
+/// workspace at `dependent` that reaches `shared` through the member `bridge`, by path.
+/// The dependent's `serde-saphyr` 0.0.16 requires `regex >=1.0, <1.13`, so its lock resolves only
+/// while `shared`'s jsonschema stays below 0.62.
+fn dependent_lock_fixture(workspace: &str, dependent: &str, bridge: &str) -> Fixture {
+    let member = |name: &str, dependencies: &str| {
+        formatdoc! {r#"
+            [package]
+            name = "{name}"
+            version = "0.1.0"
+            edition = "2021"
+
+            [dependencies]
+            {dependencies}
+        "#}
+    };
+    let fixture = Fixture::cargo(DEPENDENT_LOCK_AS_OF);
+    fixture
+        .write(
+            &under(workspace, "Cargo.toml"),
+            indoc! {r#"
+                [workspace]
+                members = ["bridge", "shared"]
+                exclude = ["nested"]
+                resolver = "2"
+
+                [workspace.dependencies]
+                itoa = "0.4"
+                jsonschema = { version = "0.61.0", default-features = false }
+            "#},
+        )
+        .write(
+            &under(workspace, "shared/Cargo.toml"),
+            &member(
+                "shared",
+                "itoa.workspace = true\njsonschema.workspace = true",
+            ),
+        )
+        .write(&under(workspace, "shared/src/lib.rs"), "")
+        .write(
+            &under(workspace, "bridge/Cargo.toml"),
+            &member("bridge", r#"shared = { path = "../shared" }"#),
+        )
+        .write(&under(workspace, "bridge/src/lib.rs"), "")
+        .write(
+            &under(dependent, "Cargo.toml"),
+            indoc! {r#"
+                [workspace]
+                members = ["tool"]
+                resolver = "2"
+            "#},
+        )
+        .write(
+            &under(dependent, "tool/Cargo.toml"),
+            &member(
+                "tool",
+                &format!("bridge = {{ path = \"{bridge}\" }}\nserde-saphyr = \"=0.0.16\""),
+            ),
+        )
+        .write(&under(dependent, "tool/src/lib.rs"), "");
+    for dir in [workspace, dependent] {
+        let manifest = under(dir, "Cargo.toml");
+        fixture
+            .run_tool(
+                "cargo",
+                &["generate-lockfile", "--manifest-path", &manifest],
+                &[],
+            )
+            .expect_success();
+    }
+    fixture
+}
+
+/// Asserts that `upgrade --major` holds the one change that would leave the dependent's lock
+/// unresolvable, naming that lock and the conflict, and lands the other.
+fn assert_culprit_held(fixture: &Fixture, report: &Envelope, dependent: &str) {
+    assert!(report.ok(), "{:?}", report.error_messages());
+    let detail = report
+        .skip_detail_for("jsonschema")
+        .expect("the jsonschema move is held");
+    let lock = format!("it leaves {} unresolvable", under(dependent, "Cargo.lock"));
+    assert!(
+        detail.contains(&lock) && detail.contains("select a version for `regex`"),
+        "the hold names the lock and the conflict: {detail}"
+    );
+    let tool = fixture.root().join(dependent).join("tool");
+    assert!(
+        detail.contains(&tool.display().to_string()),
+        "the hold names the project's own path, not the copy's: {detail}"
+    );
+    assert!(
+        report.applied_names().contains("itoa"),
+        "{:?}",
+        report.applied_names()
+    );
+}
+
+/// Runs that upgrade for real, and asserts that it leaves both locks resolving.
+fn assert_upgrade_keeps_both_locks(fixture: &Fixture, workspace: &str, dependent: &str) {
+    let args = ["upgrade", "--major", "--freeze", DEPENDENT_LOCK_AS_OF.run];
+    assert_culprit_held(fixture, &fixture.cooldown_json(&args), dependent);
+    let manifest = under(workspace, "Cargo.toml");
+    let edited = String::from_utf8_lossy(&fixture.read_bytes(&manifest)).into_owned();
+    assert!(edited.contains(r#"version = "0.61.0""#), "{edited}");
+    for dir in [workspace, dependent] {
+        fixture
+            .run_tool(
+                "cargo",
+                &[
+                    "metadata",
+                    "--locked",
+                    "--format-version=1",
+                    "--manifest-path",
+                    &under(dir, "Cargo.toml"),
+                ],
+                &[],
+            )
+            .expect_success();
+    }
+}
+
+#[test]
+fn upgrade_holds_a_change_a_later_projects_lock_cannot_resolve() {
+    skip_if_missing!("cargo");
+    let fixture = dependent_lock_fixture("", "nested", "../../bridge");
+    assert_upgrade_keeps_both_locks(&fixture, "", "nested");
+}
+
+/// A dry run of a project with a path dependency outside it needs the staged topology, which
+/// Windows does not have.
+#[cfg(unix)]
+#[test]
+fn upgrade_dry_run_holds_a_change_another_projects_lock_cannot_resolve() {
+    skip_if_missing!("cargo");
+    let fixture = dependent_lock_fixture("", "nested", "../../bridge");
+    let files = ["Cargo.toml", "Cargo.lock", "nested/Cargo.lock"];
+    let bytes = || files.map(|file| fixture.read_bytes(file));
+
+    let before = bytes();
+    let args = [
+        "upgrade",
+        "--major",
+        "--freeze",
+        DEPENDENT_LOCK_AS_OF.run,
+        "--dry-run",
+    ];
+    assert_culprit_held(&fixture, &fixture.cooldown_json(&args), "nested");
+    assert_eq!(bytes(), before, "a dry run writes nothing");
+}
+
+/// The dependent runs first, so its lock is the one its own pass published.
+#[test]
+fn upgrade_holds_a_change_an_earlier_projects_lock_cannot_resolve() {
+    skip_if_missing!("cargo");
+    let fixture = dependent_lock_fixture("b", "a", "../../b/bridge");
+    assert_upgrade_keeps_both_locks(&fixture, "b", "a");
+}
+
 /// The instant the excluded-subtree scenarios were written.
 const EXCLUDED_SUBTREES_AS_OF: CargoAsOf = CargoAsOf {
     seed: "2026-09-03T00:17:22Z",

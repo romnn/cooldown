@@ -50,6 +50,28 @@ enum Staling {
         input: Utf8PathBuf,
         writes_input: bool,
     },
+    /// Nothing stales a lock, and the `observed` project's lock answers `verdict` for the lock
+    /// another project would commit.
+    Observed {
+        observed: Utf8PathBuf,
+        verdict: Verdict,
+    },
+}
+
+/// What an observed lock answers for the pins another project would lock.
+type Verdict = fn(&BTreeMap<String, String>) -> cooldown_core::Result<Option<CoreError>>;
+
+struct ObservedFake(Verdict);
+
+#[async_trait]
+impl cooldown_core::ObservedLock for ObservedFake {
+    async fn refusal(
+        &self,
+        _root: &Utf8Path,
+        tree: &Utf8Path,
+    ) -> cooldown_core::Result<Option<CoreError>> {
+        self.0(&lock_of(tree)?)
+    }
 }
 
 /// One locked package version.
@@ -276,6 +298,22 @@ impl ToolRead for StalingFake {
                 status: LockStatus::Current,
                 detail: "lock is current".to_owned(),
             }
+        })
+    }
+
+    fn locks_read_other_projects(&self) -> bool {
+        true
+    }
+
+    async fn observe_lock(
+        &self,
+        project: &Project,
+    ) -> cooldown_core::Result<Option<Box<dyn cooldown_core::ObservedLock>>> {
+        Ok(match &self.staling {
+            Staling::Observed { observed, verdict } if *observed == project.root => {
+                Some(Box::new(ObservedFake(*verdict)))
+            }
+            _ => None,
         })
     }
 
@@ -1223,6 +1261,99 @@ async fn a_lock_an_earlier_projects_edit_left_unresolvable_is_refreshed() -> eyr
     assert_eq!(conflict_refreshes(&repo)?, [repo.root.join("zz-nested")]);
     assert_eq!(refreshes(&repo)?, [] as [Utf8PathBuf; 0]);
     assert_eq!(out.summary.applied, 2, "{:?}", out.items);
+    Ok(())
+}
+
+/// Two projects, `ws` and `zz-nested`, both locking `dep` and `pin`, where `zz-nested`'s lock
+/// answers `verdict` for what `ws` would lock.
+fn observed_repo(pin: &'static [Pin], verdict: Verdict) -> eyre::Result<Repo> {
+    let script = LockScript {
+        start: pin,
+        ..LockScript::default()
+    };
+    let staling = |root: &Utf8PathBuf| Staling::Observed {
+        observed: root.join("zz-nested"),
+        verdict,
+    };
+    scripted_repo(["ws", "zz-nested"], staling, script)
+}
+
+fn unresolvable(package: &str) -> CoreError {
+    CoreError::Tool {
+        tool: "fake".to_owned(),
+        termination: cooldown_core::ToolTermination::ExitCode(101),
+        stderr: format!("error: failed to select a version for `{package}`"),
+    }
+}
+
+/// `project`'s held changes, each with its reason and message.
+fn holds<'a>(
+    items: &'a [UpgradeRow],
+    project: &str,
+) -> Vec<(&'a str, cooldown_core::SkipReason, &'a str)> {
+    items
+        .iter()
+        .filter_map(UpgradeRow::change)
+        .filter(|item| item.project == project)
+        .filter_map(|item| {
+            let skipped = item.skipped.as_ref()?;
+            Some((item.name.as_str(), skipped.reason, skipped.message.as_str()))
+        })
+        .collect()
+}
+
+/// A change that leaves another project's lock unresolvable is held, naming that lock, and the
+/// change planned beside it lands.
+#[tokio::test]
+async fn an_upgrade_another_lock_cannot_resolve_is_held() -> eyre::Result<()> {
+    let foo = &[Pin {
+        name: "foo",
+        version: "1.0.0",
+    }];
+    let repo = observed_repo(foo, |lock| {
+        let broken = lock.get("dep").is_some_and(|dep| dep == "1.1.0");
+        Ok(broken.then(|| unresolvable("dep")))
+    })?;
+
+    let out = repo.ws.upgrade(&RunOpts::default()).await;
+
+    assert!(out.errors.is_empty(), "{:?}", out.errors);
+    let ws = lock_of(&repo.root.join("ws"))?;
+    assert_eq!(ws.get("dep").map(String::as_str), Some("1.0.0"));
+    assert_eq!(ws.get("foo").map(String::as_str), Some("1.2.0"));
+    assert_eq!(
+        holds(&out.items, "ws"),
+        [(
+            "dep",
+            cooldown_core::SkipReason::ResolverConflict,
+            "it leaves zz-nested/lock unresolvable: error: failed to select a version for `dep`"
+        )]
+    );
+    Ok(())
+}
+
+/// A check of another project's lock that cannot run says nothing about the change, so it is an
+/// error and never a hold, and the project keeps its lock.
+#[tokio::test]
+async fn a_check_of_another_lock_that_cannot_run_is_an_error() -> eyre::Result<()> {
+    let repo = observed_repo(&[], |_| {
+        Err(CoreError::Filesystem("no space left on device".to_owned()))
+    })?;
+
+    let out = repo.ws.upgrade(&RunOpts::default()).await;
+
+    let errors: Vec<_> = out
+        .errors
+        .iter()
+        .map(|error| (error.project.as_deref(), error.message.as_str()))
+        .collect();
+    assert_eq!(
+        errors,
+        [(Some("ws"), "filesystem error: no space left on device")]
+    );
+    assert_eq!(holds(&out.items, "ws"), []);
+    let ws = lock_of(&repo.root.join("ws"))?;
+    assert_eq!(ws.get("dep").map(String::as_str), Some("1.0.0"));
     Ok(())
 }
 

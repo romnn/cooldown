@@ -578,6 +578,12 @@ fn rejection_detail(error: &cooldown_core::CoreError) -> Option<String> {
     if let cooldown_core::CoreError::UnacceptableResolve(detail) = error {
         return Some(detail.clone());
     }
+    let explanation = rejection_explanation(error)?;
+    Some(format!("the resolver rejected this change: {explanation}"))
+}
+
+/// The tool's own words in a rejection, as [`rejection_detail`] quotes them.
+pub(crate) fn rejection_explanation(error: &cooldown_core::CoreError) -> Option<String> {
     let cooldown_core::CoreError::Tool { stderr, .. } = error else {
         return None;
     };
@@ -634,7 +640,7 @@ fn rejection_detail(error: &cooldown_core::CoreError) -> Option<String> {
         explanation.truncate(cut);
         explanation.push('…');
     }
-    Some(format!("the resolver rejected this change: {explanation}"))
+    Some(explanation)
 }
 
 /// A stderr line without the box-drawing prefix uv's error tree gives it (`×`, `│`, `╰─▶`), which

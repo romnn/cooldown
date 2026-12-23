@@ -656,6 +656,19 @@ impl ToolRead for CargoTool {
         edges::enforce::ensure_no_pending(project)?;
         crate::staging::lock_input_manifests(&self.cargo, project).await
     }
+
+    fn locks_read_other_projects(&self) -> bool {
+        true
+    }
+
+    async fn observe_lock(
+        &self,
+        project: &Project,
+    ) -> Result<Option<Box<dyn cooldown_core::ObservedLock>>> {
+        let observed =
+            crate::observed_lock::ObservedCargoLock::observe(&self.cargo, project).await?;
+        Ok(observed.map(|lock| Box::new(lock) as Box<dyn cooldown_core::ObservedLock>))
+    }
 }
 
 #[async_trait]
@@ -2078,6 +2091,54 @@ fn blocking_requirer(
     // crate that declares that exact requirement (its edge resolves to a `held` node).
     let blocker = graph.exact_requirer_of(held, target);
     blocker.filter(|name| name != held)
+}
+
+/// Re-resolves a lock its inputs left unresolvable, releasing only the locked crates.io packages
+/// Cargo's conflict names, or returns `None` when it resolves as it is.
+pub(crate) async fn resolve_conflicted_lock(
+    cargo: &Cargo,
+    project: &Project,
+    mut state: Option<&mut ProjectMutationState>,
+) -> Result<Option<LockVerifyReport>> {
+    let Err(mut error) = cargo
+        .verify_locked(&project.root, &project.generated_members)
+        .await
+    else {
+        return Ok(None);
+    };
+    let mut released: Vec<PackageKey> = Vec::new();
+    for _ in 0..LOCK_CONFLICT_ROUNDS {
+        let mut blockers = locked_parties(&read_lock(project)?, &rejection_parties(&error));
+        blockers.retain(|node| !released.contains(node));
+        if blockers.is_empty() {
+            break;
+        }
+        released.append(&mut blockers);
+        let update = cargo.update_unlocking(&project.root, &released);
+        let updated = ProjectMutationState::run_tracked(
+            state.as_deref_mut(),
+            &[Utf8Path::new("Cargo.lock")],
+            update,
+        )
+        .await;
+        match updated {
+            Ok(()) => {
+                let nodes: Vec<String> = released
+                    .iter()
+                    .map(|node| format!("{}@{}", node.name, node.version))
+                    .collect();
+                return Ok(Some(LockVerifyReport {
+                    status: LockStatus::Current,
+                    detail: format!("Cargo.lock re-resolved with {} unlocked", nodes.join(", ")),
+                }));
+            }
+            Err(err) if err.is_local_environment_failure() || err.is_tool_spawn_failure() => {
+                return Err(err);
+            }
+            Err(err) => error = err,
+        }
+    }
+    Err(error)
 }
 
 /// Every package a resolver refusal's explanation cites, or none for any other failure.
@@ -5973,53 +6034,11 @@ impl ToolWrite for CargoTool {
     async fn refresh_conflicted_lock(
         &self,
         project: &Project,
-        mut state: Option<&mut ProjectMutationState>,
+        state: Option<&mut ProjectMutationState>,
     ) -> Result<Option<LockVerifyReport>> {
         crate::staging::reject_custom_lockfile(&project.root)?;
         edges::enforce::ensure_no_pending(project)?;
-        let Err(mut error) = self
-            .cargo
-            .verify_locked(&project.root, &project.generated_members)
-            .await
-        else {
-            return Ok(None);
-        };
-        let mut released: Vec<PackageKey> = Vec::new();
-        for _ in 0..LOCK_CONFLICT_ROUNDS {
-            let mut blockers = locked_parties(&read_lock(project)?, &rejection_parties(&error));
-            blockers.retain(|node| !released.contains(node));
-            if blockers.is_empty() {
-                break;
-            }
-            released.append(&mut blockers);
-            let update = self.cargo.update_unlocking(&project.root, &released);
-            let updated = ProjectMutationState::run_tracked(
-                state.as_deref_mut(),
-                &[Utf8Path::new("Cargo.lock")],
-                update,
-            )
-            .await;
-            match updated {
-                Ok(()) => {
-                    let nodes: Vec<String> = released
-                        .iter()
-                        .map(|node| format!("{}@{}", node.name, node.version))
-                        .collect();
-                    return Ok(Some(LockVerifyReport {
-                        status: LockStatus::Current,
-                        detail: format!(
-                            "Cargo.lock re-resolved with {} unlocked",
-                            nodes.join(", ")
-                        ),
-                    }));
-                }
-                Err(err) if err.is_local_environment_failure() || err.is_tool_spawn_failure() => {
-                    return Err(err);
-                }
-                Err(err) => error = err,
-            }
-        }
-        Err(error)
+        resolve_conflicted_lock(&self.cargo, project, state).await
     }
 
     async fn recover_pending_mutation(
