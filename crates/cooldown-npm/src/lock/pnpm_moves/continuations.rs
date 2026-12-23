@@ -112,13 +112,15 @@ pub(super) fn continuations<'image>(
                         continue;
                     };
                     let named = to.holder.as_ref();
-                    match named.and_then(|named| after.holders.get(named)) {
-                        Some(next) if follows && one_package(before, after, from, to) => {
-                            proven.push((below, Some(next)));
-                        }
+                    if named.is_some_and(|named| !may_be_one_package(below, named)) {
                         // The key binds another package now, which continues nothing.
-                        Some(next) if !may_be_one_package(below, next) => {}
-                        next => possible.push((below, next)),
+                        continue;
+                    }
+                    let next = named.and_then(|named| after.holders.get(named));
+                    if next.is_some() && follows && one_package(before, after, from, to) {
+                        proven.push((below, next));
+                    } else {
+                        possible.push((below, next));
                     }
                 }
             }

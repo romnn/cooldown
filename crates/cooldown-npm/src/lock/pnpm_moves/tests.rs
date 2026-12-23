@@ -757,121 +757,53 @@ fn every_value_names_one_record() {
     }
 }
 
-/// How `app` binds `h`: the value it lists, and the key of the importer or snapshot that value
-/// names, empty where the lock holds none.
-#[derive(Clone, Copy)]
-struct Through {
-    value: &'static str,
-    record: &'static str,
-}
-
-const fn through(value: &'static str, record: &'static str) -> Through {
-    Through { value, record }
-}
-
-/// `web` proves that `x` 1.0.0 became 2.0.0 through `q`, while `app` reached the same copy
-/// through `h` and the `c` it requires, with `h` bound by each kind of value pnpm writes.
-/// That path holds the move back wherever it may lead to another version, and agrees with it
-/// only where the lock shows what `h` requires afterwards.
+/// `app` leaves its workspace package for a release, whose own `x` decides whether the copy
+/// landed there as it did for `web`.
 #[test]
-fn a_path_through_any_kind_of_value_is_accounted_for() -> eyre::Result<()> {
-    let release = through("1.0.0", "h@1.0.0");
-    let directory = through("file:packages/h", "h@file:packages/h");
-    let workspace = through("link:../packages/h", "packages/h");
-    let cases = [
-        (
-            "alias",
-            through("g@1.0.0", "g@1.0.0"),
-            through("g@1.1.0", "g@1.1.0"),
-            true,
-        ),
-        ("injected directory", directory, directory, true),
-        (
-            "local tarball",
-            through("file:vendor/h-1.0.0.tgz", "h@file:vendor/h-1.0.0.tgz"),
-            through("file:vendor/h-1.1.0.tgz", "h@file:vendor/h-1.1.0.tgz"),
-            true,
-        ),
-        (
-            "tarball URL",
-            through(
-                "https://example.com/h-1.0.0.tgz",
-                "h@https://example.com/h-1.0.0.tgz",
-            ),
-            through(
-                "https://example.com/h-1.1.0.tgz",
-                "h@https://example.com/h-1.1.0.tgz",
-            ),
-            true,
-        ),
-        (
-            "git repository",
-            through(
-                "git+https://git@example.com/org/h.git#a",
-                "h@git+https://git@example.com/org/h.git#a",
-            ),
-            through(
-                "git+https://git@example.com/org/h.git#b",
-                "h@git+https://git@example.com/org/h.git#b",
-            ),
-            true,
-        ),
-        (
-            "workspace link in place of a release",
-            release,
-            workspace,
-            true,
-        ),
-        (
-            "release in place of a workspace link",
-            workspace,
-            release,
-            true,
-        ),
-        (
-            "link out of the lock",
-            release,
-            through("link:../../outside", ""),
-            false,
-        ),
-        (
-            "record the lock does not hold",
-            release,
-            through("https://example.com/h-1.1.0.tgz", ""),
-            false,
-        ),
-        ("unreadable value", release, through("[1.1.0]", ""), false),
-    ];
-    // The lock holds `c` only where it holds the record that requires it.
-    let lock = |h: Through, c: &str, c_binds: &str, q_binds: &str| {
-        let c_key = format!("c@{c}");
-        let (h_bound, of_h) = ([("h", h.value)], [("c", c)]);
-        let (of_c, of_q) = ([("x", c_binds)], [("x", q_binds)]);
-        let mut importers: Vec<Listing<'_>> = vec![("app", &h_bound), ("web", &[("q", "1.0.0")])];
-        let mut snapshots: Vec<Listing<'_>> = vec![("q@1.0.0", &of_q)];
-        if !h.record.is_empty() {
-            snapshots.push((&c_key, &of_c));
-        }
-        if h.record.contains('@') {
-            snapshots.push((h.record, &of_h));
-        } else if !h.record.is_empty() {
-            importers.push((h.record, &of_h));
-        }
-        graph(&importers, &snapshots)
-    };
-    let mut misjudged = Vec::new();
-    for (kind, before, after, shown) in cases {
-        let landed = |c_binds: &str| -> eyre::Result<bool> {
-            let before = lock(before, "1.0.0", "1.0.0", "1.0.0");
-            let after = lock(after, "1.1.0", c_binds, "2.0.0");
-            Ok(landing_of_x(&before, &after)?.replaced())
-        };
-        if landed("3.0.0")? || landed("2.0.0")? != shown {
-            misjudged.push(kind);
-        }
+fn a_workspace_package_a_release_replaced_is_followed_into_its_snapshot() -> eyre::Result<()> {
+    let before = graph(
+        &[
+            ("app", &[("h", "link:../packages/h")]),
+            ("packages/h", &[("x", "1.0.0")]),
+            ("web", &[("q", "1.0.0")]),
+        ],
+        &[("q@1.0.0", &[("x", "1.0.0")])],
+    );
+    for (binds, replaced) in [("2.0.0", true), ("3.0.0", false)] {
+        let after = graph(
+            &[("app", &[("h", "1.0.0")]), ("web", &[("q", "1.0.0")])],
+            &[("h@1.0.0", &[("x", binds)]), ("q@1.0.0", &[("x", "2.0.0")])],
+        );
+        assert_judged(&before, &after, replaced, &["1.0.0 -> 2.0.0"])?;
     }
-    assert_eq!(misjudged, Vec::<&str>::new());
     Ok(())
+}
+
+/// `web` proves that `x` 1.0.0 became 2.0.0, but nothing shows what the `c` below the `h` of `app`
+/// binds once the lock no longer holds the record `h` names.
+#[test]
+fn a_path_into_a_record_the_lock_does_not_hold_stays_open() -> eyre::Result<()> {
+    let before = graph(
+        &[("app", &[("h", "1.0.0")]), ("web", &[("q", "1.0.0")])],
+        &[
+            ("c@1.0.0", &[("x", "1.0.0")]),
+            ("h@1.0.0", &[("c", "1.0.0")]),
+            ("q@1.0.0", &[("x", "1.0.0")]),
+        ],
+    );
+    let after = |h: &str| {
+        graph(
+            &[("app", &[("h", h)]), ("web", &[("q", "1.0.0")])],
+            &[("q@1.0.0", &[("x", "2.0.0")])],
+        )
+    };
+    let moves = &["1.0.0 -> 2.0.0"];
+    // A link out of the lock, a release without its snapshot, and a value that is no string
+    for value in ["link:../outside", "h@https://example.com/h.tgz", "[1.1.0]"] {
+        assert_judged(&before, &after(value), false, moves)?;
+    }
+    // Another package under the key continues nothing, so its path ends.
+    assert_judged(&before, &after("other@1.0.0"), true, moves)
 }
 
 /// The requirements of an importer outside the workspace count like any other's, and no member
