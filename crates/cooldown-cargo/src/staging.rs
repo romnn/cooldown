@@ -33,7 +33,7 @@ struct CargoMutationStage {
 }
 
 /// The manifests a locked resolve of `project` reads: every local package's, and the root of each
-/// foreign workspace such a package inherits from; its members' are the root manifest and each
+/// other workspace such a package inherits from; its members' are the root manifest and each
 /// workspace member's, as Cargo selects them.
 ///
 /// # Errors
@@ -264,6 +264,7 @@ impl StagingLayout {
             Utf8PathBuf::from("Cargo.toml"),
         ];
         package_roots.insert(canonical_source.clone());
+        let mut members = BTreeSet::new();
         for package in metadata.packages {
             let manifest_parent = package.manifest_path.parent().ok_or_else(|| {
                 isolation_error(format!(
@@ -291,6 +292,7 @@ impl StagingLayout {
                     })?
                     .to_owned();
                 output_paths.push(relative);
+                members.insert(manifest_parent.to_owned());
             }
         }
 
@@ -310,9 +312,16 @@ impl StagingLayout {
         // "failed to find a workspace root". Seeding the closure walk with those roots also
         // stages the `[workspace.dependencies]` path targets that member manifests name only as
         // `dep.workspace = true`.
-        let foreign_roots = foreign_workspace_roots(&package_roots, &canonical_source);
-        package_roots.extend(foreign_roots);
-        package_roots.extend(path_dependency_roots(&package_roots)?);
+        let mut searched = foreign_workspace_roots(&package_roots, &canonical_source);
+        searched.extend(package_roots.iter().cloned());
+        // Cargo lists the targets of the packages the resolve uses alone, yet refuses a manifest
+        // without a target wherever it reads one: an unused `[patch]`, or a dependency that only
+        // the versions of a trial activate.
+        for root in manifest_directories(searched, &members) {
+            if package_roots.insert(root.clone()) {
+                target_paths.extend(inferred_targets(&root));
+            }
+        }
         let mut topology_paths = vec![canonical_source.clone()];
         topology_paths.extend(package_roots.iter().cloned());
         topology_paths.extend(vendor_roots.iter().cloned());
@@ -972,24 +981,107 @@ fn foreign_workspace_roots(
     roots
 }
 
-fn path_dependency_roots(initial: &BTreeSet<Utf8PathBuf>) -> Result<BTreeSet<Utf8PathBuf>> {
-    let mut discovered = initial.clone();
-    let mut pending: VecDeque<_> = initial.iter().cloned().collect();
-    while let Some(root) = pending.pop_front() {
-        let manifest = root.join("Cargo.toml");
-        let value: toml::Value =
-            toml::from_str(&std::fs::read_to_string(&manifest)?).map_err(|error| {
-                isolation_error(format!("cannot parse Cargo manifest {manifest}: {error}"))
-            })?;
-        let paths = manifest_dependency_paths(&value);
-        for path in paths {
-            let resolved = canonical_utf8(&root.join(path))?;
-            if discovered.insert(resolved.clone()) {
-                pending.push_back(resolved);
+/// The files Cargo infers the targets and the build script of the package at `root` from.
+///
+/// Like Cargo, this skips hidden entries, and directories that are symbolic links.
+/// Cargo only checks that the files exist, so one that cannot be read is left out as well.
+fn inferred_targets(root: &Utf8Path) -> Vec<Utf8PathBuf> {
+    let source = root.join("src");
+    let mut files = vec![
+        root.join("build.rs"),
+        source.join("lib.rs"),
+        source.join("main.rs"),
+    ];
+    for directory in [
+        source.join("bin"),
+        root.join("examples"),
+        root.join("tests"),
+        root.join("benches"),
+    ] {
+        // Cargo infers nothing from a directory it cannot list.
+        let Ok(entries) = directory.read_dir_utf8() else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            if entry.file_name().starts_with('.') {
+                continue;
+            }
+            if entry.file_type().is_ok_and(|kind| kind.is_dir()) {
+                files.push(entry.path().join("main.rs"));
+            } else if entry.path().extension() == Some("rs") {
+                files.push(entry.into_path());
             }
         }
     }
-    Ok(discovered)
+    files.retain(|file| file.is_file() && std::fs::File::open(file).is_ok());
+    files
+}
+
+/// The directories of the manifests a resolve may read, starting from those of `packages`: each
+/// package's path dependencies, whether active or not, and the workspace that a package inherits
+/// from.
+///
+/// The selected workspace's own `members` inherit from the root the copy is made of.
+/// Cargo may never look at some of these manifests, so one that is missing or cannot be read is
+/// left out instead of failing the run; Cargo reports it if it does look.
+fn manifest_directories(
+    packages: BTreeSet<Utf8PathBuf>,
+    members: &BTreeSet<Utf8PathBuf>,
+) -> BTreeSet<Utf8PathBuf> {
+    let mut directories = BTreeSet::new();
+    let mut pending: VecDeque<_> = packages.into_iter().collect();
+    while let Some(root) = pending.pop_front() {
+        if directories.contains(&root) {
+            continue;
+        }
+        let Some(manifest) = std::fs::read_to_string(root.join("Cargo.toml"))
+            .ok()
+            .and_then(|text| toml::from_str(&text).ok())
+        else {
+            continue;
+        };
+        pending.extend(
+            manifest_dependency_paths(&manifest)
+                .into_iter()
+                .map(|path| crate::ownership::normalize(&root.join(path))),
+        );
+        if !members.contains(&root) {
+            pending.extend(inherited_workspace(&root, &manifest));
+        }
+        directories.insert(root);
+    }
+    directories
+}
+
+/// The root of the workspace that the package at `root` inherits from, if it inherits a key: the
+/// one its `package.workspace` names, else the nearest above it.
+///
+/// Cargo also passes a workspace that excludes the package, and follows the `package.workspace`
+/// of a manifest above it, neither of which this replays.
+fn inherited_workspace(root: &Utf8Path, manifest: &toml::Value) -> Option<Utf8PathBuf> {
+    if manifest.get("workspace").is_some() || !inherits(manifest) {
+        return None;
+    }
+    let pointer = manifest
+        .get("package")
+        .and_then(|package| package.get("workspace"))
+        .and_then(toml::Value::as_str);
+    if let Some(pointer) = pointer {
+        return Some(crate::ownership::normalize(&root.join(pointer)));
+    }
+    root.ancestors()
+        .skip(1)
+        .find(|ancestor| crate::ownership::declares_workspace(&ancestor.join("Cargo.toml")))
+        .map(Utf8Path::to_owned)
+}
+
+/// Whether any table of a manifest inherits a key from its workspace.
+fn inherits(value: &toml::Value) -> bool {
+    value.as_table().is_some_and(|table| {
+        table.iter().any(|(key, value)| {
+            (key == "workspace" && value.as_bool() == Some(true)) || inherits(value)
+        })
+    })
 }
 
 fn manifest_dependency_paths(value: &toml::Value) -> Vec<String> {
@@ -1216,19 +1308,52 @@ mod tests {
 
     #[cfg(unix)]
     fn generate_lock(root: &Utf8Path) -> eyre::Result<()> {
-        let cargo = std::env::var_os("COOLDOWN_CARGO").unwrap_or_else(|| "cargo".into());
-        let output = std::process::Command::new(cargo)
-            .args(["generate-lockfile", "--offline"])
+        cargo(root, &["generate-lockfile"])
+    }
+
+    /// Runs the real Cargo in `root`, offline.
+    #[cfg(unix)]
+    fn cargo(root: &Utf8Path, arguments: &[&str]) -> eyre::Result<()> {
+        let program = std::env::var_os("COOLDOWN_CARGO").unwrap_or_else(|| "cargo".into());
+        let output = std::process::Command::new(program)
+            .args(arguments)
+            .arg("--offline")
             .current_dir(root)
             .output()?;
         if output.status.success() {
             return Ok(());
         }
         Err(eyre::eyre!(
-            "cargo generate-lockfile failed: {}",
+            "cargo {arguments:?} failed: {}",
             String::from_utf8_lossy(&output.stderr)
         ))
     }
+
+    /// Writes each of `files`, a path below `base` with its contents.
+    #[cfg(unix)]
+    fn write_all(base: &Utf8Path, files: &[(&str, &str)]) -> eyre::Result<()> {
+        for (path, contents) in files {
+            write(&base.join(path), contents)?;
+        }
+        Ok(())
+    }
+
+    /// Stages a copy of the locked project at `root`, which Cargo has to resolve as well.
+    #[cfg(unix)]
+    async fn staged(root: &Utf8Path) -> eyre::Result<CargoMutationStage> {
+        let stage = CargoMutationStage::prepare(&Cargo::new(), &project(root), None).await?;
+        Cargo::new().staging_metadata(&stage.staged.root).await?;
+        Ok(stage)
+    }
+
+    /// The manifest of a package that inherits its version from its workspace.
+    #[cfg(unix)]
+    const SHARED: &str = indoc! {r#"
+        [package]
+        name = "shared"
+        version.workspace = true
+        edition = "2024"
+    "#};
 
     #[cfg(unix)]
     fn project(root: &Utf8Path) -> Project {
@@ -1595,6 +1720,408 @@ mod tests {
                 Utf8Path::new("crates").join("a").join("Cargo.toml"),
             ]
         );
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_dependency_inherits_from_a_workspace_nested_in_the_project() -> eyre::Result<()> {
+        let directory = tempfile::tempdir()?;
+        let base = canonical_root(&directory)?;
+        let app = indoc! {r#"
+            [workspace]
+            exclude = ["nested"]
+
+            [package]
+            name = "app"
+            version = "0.1.0"
+            edition = "2024"
+
+            [dependencies]
+            shared = { path = "nested/shared" }
+        "#};
+        let nested = indoc! {r#"
+            [workspace]
+            members = ["shared"]
+
+            [workspace.package]
+            version = "0.1.0"
+        "#};
+        let files = [
+            ("app/Cargo.toml", app),
+            ("app/src/lib.rs", ""),
+            ("app/nested/Cargo.toml", nested),
+            ("app/nested/shared/Cargo.toml", SHARED),
+            ("app/nested/shared/src/lib.rs", ""),
+        ];
+        write_all(&base, &files)?;
+        let root = base.join("app");
+        generate_lock(&root)?;
+
+        staged(&root).await?;
+
+        // The lock resolves against the version the nested workspace gives `shared`.
+        let inputs = lock_input_manifests(&Cargo::new(), &project(&root)).await?;
+        let nested = root.join("nested").join("Cargo.toml");
+        assert!(inputs.paths.contains(&nested), "{inputs:?}");
+        Ok(())
+    }
+
+    /// The dependency names its workspace, which Cargo then takes without a look at the nearer
+    /// one that excludes the dependency, and without the paths no dependency uses.
+    /// It joins the pointer to the path it was given, links included.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_dependency_names_a_workspace_past_a_nearer_one() -> eyre::Result<()> {
+        let up = indoc! {r#"
+            [workspace]
+            members = ["group/shared"]
+
+            [workspace.package]
+            version = "0.1.0"
+
+            [workspace.dependencies]
+            absent = { path = "absent" }
+            parked = { path = "parked" }
+        "#};
+        let group = indoc! {r#"
+            [workspace]
+            exclude = ["shared"]
+        "#};
+        let shared = indoc! {r#"
+            [package]
+            name = "shared"
+            version.workspace = true
+            edition = "2024"
+            workspace = "../.."
+        "#};
+        for directory in ["up", "linked"] {
+            let temporary = tempfile::tempdir()?;
+            let base = canonical_root(&temporary)?;
+            let app = formatdoc! {r#"
+                [package]
+                name = "app"
+                version = "0.1.0"
+                edition = "2024"
+
+                [dependencies]
+                shared = {{ path = "../{directory}/group/shared" }}
+            "#};
+            let files = [
+                ("app/Cargo.toml", app.as_str()),
+                ("app/src/lib.rs", ""),
+                ("up/Cargo.toml", up),
+                ("up/parked/Cargo.toml", "<<<<<<< ours\n"),
+                ("up/group/Cargo.toml", group),
+                ("up/group/shared/Cargo.toml", shared),
+                ("up/group/shared/src/lib.rs", ""),
+            ];
+            write_all(&base, &files)?;
+            std::os::unix::fs::symlink("up", base.join("linked"))?;
+            let root = base.join("app");
+            generate_lock(&root)?;
+
+            staged(&root).await?;
+        }
+        Ok(())
+    }
+
+    /// Cargo loads a local patch that the resolve does not use, with what it inherits, and refuses
+    /// one without a target.
+    /// It resolves the `..` of a path without looking at the directory before it.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn an_unused_patch_is_staged_with_its_target_and_workspace() -> eyre::Result<()> {
+        let directory = tempfile::tempdir()?;
+        let base = canonical_root(&directory)?;
+        let app = indoc! {r#"
+            [package]
+            name = "app"
+            version = "0.1.0"
+            edition = "2024"
+
+            [patch.crates-io]
+            codec = { path = "../absent/../kit/codec" }
+        "#};
+        let kit = indoc! {r#"
+            [workspace]
+            members = ["codec"]
+
+            [workspace.package]
+            version = "9.0.0"
+        "#};
+        let codec = indoc! {r#"
+            [package]
+            name = "codec"
+            version.workspace = true
+            edition = "2024"
+        "#};
+        let files = [
+            ("app/Cargo.toml", app),
+            ("app/src/lib.rs", ""),
+            ("kit/Cargo.toml", kit),
+            ("kit/codec/Cargo.toml", codec),
+            ("kit/codec/src/lib.rs", ""),
+        ];
+        write_all(&base, &files)?;
+        let root = base.join("app");
+        generate_lock(&root)?;
+
+        staged(&root).await?;
+        Ok(())
+    }
+
+    /// Cargo takes `src/bin/tool.rs` for a binary but not `src/bin/tool`, a link to a directory
+    /// with a `main.rs`, and would refuse two binaries of one name.
+    /// It skips hidden files, and opens none.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn an_unused_patch_is_staged_without_what_cargo_skips() -> eyre::Result<()> {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let directory = tempfile::tempdir()?;
+        let base = canonical_root(&directory)?;
+        let app = indoc! {r#"
+            [package]
+            name = "app"
+            version = "0.1.0"
+            edition = "2024"
+
+            [patch.crates-io]
+            codec = { path = "../codec" }
+        "#};
+        let codec = indoc! {r#"
+            [package]
+            name = "codec"
+            version = "9.0.0"
+            edition = "2024"
+        "#};
+        let files = [
+            ("app/Cargo.toml", app),
+            ("app/src/lib.rs", ""),
+            ("codec/Cargo.toml", codec),
+            ("codec/src/bin/tool.rs", "fn main() {}\n"),
+            ("codec/examples/.scratch.rs", ""),
+            ("codec/examples/private.rs", ""),
+            ("codec/elsewhere/main.rs", "fn main() {}\n"),
+        ];
+        write_all(&base, &files)?;
+        std::os::unix::fs::symlink("../../elsewhere", base.join("codec/src/bin/tool"))?;
+        let root = base.join("app");
+        generate_lock(&root)?;
+
+        std::fs::set_permissions(
+            base.join("codec/examples/private.rs"),
+            std::fs::Permissions::from_mode(0o000),
+        )?;
+
+        let stage = staged(&root).await?;
+        let copy = stage.staged.root.join("../codec");
+        assert!(copy.join("src/bin/tool.rs").is_file());
+        assert!(!copy.join("examples/.scratch.rs").exists());
+        Ok(())
+    }
+
+    /// `engine` 1.1.0 turns on the `simd` feature of `codec`, an optional dependency that the lock,
+    /// written before that release, does not hold.
+    /// It inherits its version, whether or not `codec` inherits anything.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_trial_activates_an_inherited_optional_path_dependency() -> eyre::Result<()> {
+        let app = indoc! {r#"
+            [package]
+            name = "app"
+            version = "0.1.0"
+            edition = "2024"
+
+            [dependencies]
+            codec = { path = "../kit/codec" }
+            engine = "1"
+
+            [patch.crates-io]
+            codec = { path = "../kit/codec" }
+        "#};
+        let config = indoc! {r#"
+            [source.crates-io]
+            replace-with = "vendored"
+
+            [source.vendored]
+            directory = "vendor"
+        "#};
+        let kit = indoc! {r#"
+            [workspace]
+            members = ["codec", "simd"]
+
+            [workspace.package]
+            version = "0.1.0"
+
+            [workspace.dependencies]
+            simd = { path = "simd" }
+        "#};
+        let simd = indoc! {r#"
+            [package]
+            name = "simd"
+            version.workspace = true
+            edition = "2024"
+        "#};
+        let engine = indoc! {r#"
+            [package]
+            name = "engine"
+            version = "1.0.0"
+            edition = "2024"
+        "#};
+        let newer_engine = indoc! {r#"
+            [package]
+            name = "engine"
+            version = "1.1.0"
+            edition = "2024"
+
+            [dependencies]
+            codec = { version = "1", features = ["simd"] }
+        "#};
+        let checksum = r#"{"files":{},"package":null}"#;
+        for simd_source in ["workspace = true", r#"path = "../simd""#] {
+            let directory = tempfile::tempdir()?;
+            let base = canonical_root(&directory)?;
+            let codec = formatdoc! {r#"
+            [package]
+            name = "codec"
+            version = "1.0.0"
+            edition = "2024"
+
+            [dependencies]
+            simd = {{ {simd_source}, optional = true }}
+        "#};
+            let files = [
+                ("app/Cargo.toml", app),
+                ("app/src/lib.rs", ""),
+                ("app/.cargo/config.toml", config),
+                ("app/vendor/engine-1.0.0/Cargo.toml", engine),
+                ("app/vendor/engine-1.0.0/src/lib.rs", ""),
+                ("app/vendor/engine-1.0.0/.cargo-checksum.json", checksum),
+                ("kit/Cargo.toml", kit),
+                ("kit/codec/Cargo.toml", codec.as_str()),
+                ("kit/codec/src/lib.rs", ""),
+                ("kit/simd/Cargo.toml", simd),
+                ("kit/simd/src/lib.rs", ""),
+            ];
+            write_all(&base, &files)?;
+            let root = base.join("app");
+            generate_lock(&root)?;
+            // `engine` 1.1.0 is released after the lock was written.
+            let release = [
+                ("app/vendor/engine-1.1.0/Cargo.toml", newer_engine),
+                ("app/vendor/engine-1.1.0/src/lib.rs", ""),
+                ("app/vendor/engine-1.1.0/.cargo-checksum.json", checksum),
+            ];
+            write_all(&base, &release)?;
+            let stage = staged(&root).await?;
+            let lock = stage.staged.root.join("Cargo.lock");
+            assert!(!std::fs::read_to_string(&lock)?.contains("simd"));
+
+            cargo(&stage.staged.root, &["update", "engine"])?;
+
+            // The copy resolves with `simd`, which no package of the lock it was staged from used.
+            Cargo::new().staging_metadata(&stage.staged.root).await?;
+            assert!(std::fs::read_to_string(&lock)?.contains("simd"));
+        }
+        Ok(())
+    }
+
+    /// Cargo parses `mid` on its way from `shared` to the workspace above both, where `mid` has
+    /// an example for its only target and needs its build script for `links`.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_package_below_the_workspace_root_keeps_its_build_script() -> eyre::Result<()> {
+        let directory = tempfile::tempdir()?;
+        let base = canonical_root(&directory)?;
+        let app = indoc! {r#"
+            [package]
+            name = "app"
+            version = "0.1.0"
+            edition = "2024"
+
+            [dependencies]
+            shared = { path = "../up/mid/shared" }
+        "#};
+        let up = indoc! {r#"
+            [package]
+            name = "up"
+            version = "0.1.0"
+            edition = "2024"
+
+            [workspace]
+            members = ["mid", "mid/shared"]
+
+            [workspace.package]
+            version = "0.1.0"
+
+            [workspace.dependencies]
+            mid = { path = "mid" }
+        "#};
+        let mid = indoc! {r#"
+            [package]
+            name = "mid"
+            version = "0.1.0"
+            edition = "2024"
+            links = "mid"
+        "#};
+        let files = [
+            ("app/Cargo.toml", app),
+            ("app/src/lib.rs", ""),
+            ("up/Cargo.toml", up),
+            ("up/src/lib.rs", ""),
+            ("up/mid/Cargo.toml", mid),
+            ("up/mid/build.rs", "fn main() {}\n"),
+            ("up/mid/examples/demo.rs", "fn main() {}\n"),
+            ("up/mid/shared/Cargo.toml", SHARED),
+            ("up/mid/shared/src/lib.rs", ""),
+        ];
+        write_all(&base, &files)?;
+        let root = base.join("app");
+        generate_lock(&root)?;
+
+        staged(&root).await?;
+        Ok(())
+    }
+
+    /// The project is a workspace itself, and its dependency inherits nothing.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn an_unrelated_workspace_above_the_project_is_not_staged() -> eyre::Result<()> {
+        let directory = tempfile::tempdir()?;
+        let base = canonical_root(&directory)?;
+        let app = indoc! {r#"
+            [workspace]
+            exclude = ["plain"]
+
+            [package]
+            name = "app"
+            version = "0.1.0"
+            edition = "2024"
+
+            [dependencies]
+            plain = { path = "plain" }
+        "#};
+        let plain = indoc! {r#"
+            [package]
+            name = "plain"
+            version = "0.1.0"
+            edition = "2024"
+        "#};
+        let files = [
+            ("Cargo.toml", "[workspace]\n"),
+            ("app/Cargo.toml", app),
+            ("app/src/lib.rs", ""),
+            ("app/plain/Cargo.toml", plain),
+            ("app/plain/src/lib.rs", ""),
+        ];
+        write_all(&base, &files)?;
+        let root = base.join("app");
+        generate_lock(&root)?;
+
+        let stage = staged(&root).await?;
+        assert!(!stage.staged.root.join("../Cargo.toml").exists());
         Ok(())
     }
 
