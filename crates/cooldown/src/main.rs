@@ -47,14 +47,11 @@ fn main() -> std::process::ExitCode {
 /// code.
 fn work() -> std::process::ExitCode {
     let (cli, overrides) = Cli::parse_with_overrides();
-    let mut builder = tokio::runtime::Builder::new_multi_thread();
-    builder.enable_all().thread_stack_size(WORKER_STACK);
-    // Each lane of a run computes on a worker, so a lone worker could keep a termination signal
-    // waiting until the lane yields.
-    if std::thread::available_parallelism().is_ok_and(|cores| cores.get() == 1) {
-        builder.worker_threads(2);
-    }
-    let runtime = match builder.build() {
+    let runtime = match tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .thread_stack_size(WORKER_STACK)
+        .build()
+    {
         Ok(rt) => rt,
         Err(e) => {
             eprintln!("error: failed to start runtime: {e}");
@@ -62,22 +59,41 @@ fn work() -> std::process::ExitCode {
         }
     };
 
-    let exit = runtime.block_on(async {
-        // Installed before any work starts, so no signal can arrive before cooldown handles it.
-        match Signals::install() {
-            Some(signals) => drop(tokio::spawn(listen_for_interrupts(signals))),
-            None => eprintln!(
-                "cooldown: warning: cannot handle termination signals; an interrupted run may \
-                 leave its in-progress changes behind"
-            ),
-        }
-        run(cli, overrides).await
-    });
+    // Installed before any work starts, so no signal can arrive before cooldown handles it.
+    if spawn_interrupt_listener().is_err() {
+        eprintln!(
+            "cooldown: warning: cannot handle termination signals; an interrupted run may leave \
+             its in-progress changes behind"
+        );
+    }
+    let exit = runtime.block_on(run(cli, overrides));
     if interrupt::requested() {
         return std::process::ExitCode::from(INTERRUPTED_EXIT);
     }
     // Exit codes are the fixed 0..=4 taxonomy, so the conversion never saturates.
     std::process::ExitCode::from(u8::try_from(exit.code()).unwrap_or(1))
+}
+
+/// Starts [`listen_for_interrupts`] on a thread and a runtime of its own, with the handlers
+/// installed before it returns.
+///
+/// The run's workers compute for seconds at a time without yielding, and a listener on their
+/// runtime would wait for one of them twice: to read the signal from the driver, and to be polled.
+/// Sharing nothing with the run, it records a signal however many workers the run has and
+/// whatever they are doing.
+fn spawn_interrupt_listener() -> std::io::Result<()> {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?;
+    let signals = {
+        // Installing takes the context of the runtime whose driver reads the signals.
+        let _entered = runtime.enter();
+        Signals::install()?
+    };
+    std::thread::Builder::new()
+        .name("signals".to_string())
+        .spawn(move || runtime.block_on(listen_for_interrupts(signals)))?;
+    Ok(())
 }
 
 /// Turns the first termination signal into a cooperative [`interrupt::request`] and a second one
@@ -116,13 +132,13 @@ struct Signals {
 
 #[cfg(unix)]
 impl Signals {
-    /// Installs the handlers, or `None` when the platform refuses one.
-    fn install() -> Option<Self> {
+    /// Installs the handlers, which the platform may refuse.
+    fn install() -> std::io::Result<Self> {
         use tokio::signal::unix::{SignalKind, signal};
-        Some(Signals {
-            interrupt: signal(SignalKind::interrupt()).ok()?,
-            terminate: signal(SignalKind::terminate()).ok()?,
-            hangup: signal(SignalKind::hangup()).ok()?,
+        Ok(Signals {
+            interrupt: signal(SignalKind::interrupt())?,
+            terminate: signal(SignalKind::terminate())?,
+            hangup: signal(SignalKind::hangup())?,
         })
     }
 
@@ -144,15 +160,56 @@ struct Signals {
 
 #[cfg(windows)]
 impl Signals {
-    /// Installs the handler, or `None` when the platform refuses it.
-    fn install() -> Option<Self> {
-        Some(Signals {
-            ctrl_c: tokio::signal::windows::ctrl_c().ok()?,
+    /// Installs the handler, which the platform may refuse.
+    fn install() -> std::io::Result<Self> {
+        Ok(Signals {
+            ctrl_c: tokio::signal::windows::ctrl_c()?,
         })
     }
 
     /// Waits for the next console interrupt; `false` once no more can arrive.
     async fn recv(&mut self) -> bool {
         self.ctrl_c.recv().await.is_some()
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use color_eyre::eyre;
+    use cooldown_core::interrupt;
+    use std::time::{Duration, Instant};
+
+    /// Occupies its thread, as a lane does between two commands, until the interruption is
+    /// recorded or `patience` runs out, and returns whether it was recorded.
+    fn compute_until_interrupted(patience: Duration) -> bool {
+        let deadline = Instant::now() + patience;
+        while !interrupt::requested() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        interrupt::requested()
+    }
+
+    /// A signal is recorded while every worker of the run's runtime computes without yielding.
+    #[test]
+    fn a_signal_is_recorded_while_every_worker_computes() -> eyre::Result<()> {
+        // One worker is every worker, so the task below leaves this runtime no thread to handle
+        // a signal on.
+        let run = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()?;
+        super::spawn_interrupt_listener()?;
+
+        // The task holds the worker from before it sends the signal until it has seen the
+        // interruption, so nothing on this runtime can have recorded it.
+        // The patience only bounds a failing run: load can delay the listener's thread, but
+        // never makes the worker yield.
+        let recorded = run.block_on(run.spawn(async {
+            rustix::process::kill_process(rustix::process::getpid(), rustix::process::Signal::INT)?;
+            eyre::Ok(compute_until_interrupted(Duration::from_secs(30)))
+        }))??;
+
+        assert!(recorded, "the signal is recorded while the worker computes");
+        Ok(())
     }
 }
