@@ -2766,9 +2766,7 @@ fn upgrade_holds_a_change_a_later_projects_lock_cannot_resolve() {
     assert_upgrade_keeps_both_locks(&fixture, "", "nested");
 }
 
-/// A dry run of a project with a path dependency outside it needs the staged topology, which
-/// Windows does not have.
-#[cfg(unix)]
+/// `nested` path-depends on a package outside it, which its preview has to hold on every platform.
 #[test]
 fn upgrade_dry_run_holds_a_change_another_projects_lock_cannot_resolve() {
     skip_if_missing!("cargo");

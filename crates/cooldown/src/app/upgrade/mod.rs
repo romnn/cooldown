@@ -400,7 +400,7 @@ impl Workspace {
         })
     }
 
-    /// Runs one pass over a project, through its adapter's mutation execution, into `acc`.
+    /// Runs one pass over a project, wherever its adapter runs such a pass, into `acc`.
     async fn run_plan_pass(&self, pass: PlanPass<'_>, acc: &mut UpgradeAccum) {
         let PlanPass {
             pctx,
@@ -417,7 +417,12 @@ impl Workspace {
         // writer receives agree on what `--rewrite` and `--downgrade-pinned` may change.
         let opts = &opts_for_writer(opts, Some(writer));
         let mode = mode.for_writer(writer);
-        if let MutationExecution::Isolated(strategy) = writer.mutation_execution() {
+        let execution = if opts.mutates_source() {
+            writer.mutation_execution()
+        } else {
+            writer.preview_execution()
+        };
+        if let MutationExecution::Isolated(strategy) = execution {
             let pass = PlanPass { opts, mode, ..pass };
             self.run_isolated_source_project(pass, strategy, acc).await;
             return;
