@@ -2838,6 +2838,7 @@ async fn original_candidates_are_decided_after_landing_fallback_or_hold() -> eyr
             .dry_run_upgrade(
                 workspace.projects().first().expect("fixture project"),
                 &RunOpts::default(),
+                &crate::app::dependent_locks::ObservedLocks::default(),
                 &progress,
             )
             .await;

@@ -2,6 +2,7 @@
 //! candidate set; informational, so per-dep failures never change the exit code.
 
 use super::advisories::AdvisoryPackages;
+use super::dependent_locks::ObservedLocks;
 use super::lanes::{LaneAccess, OwnedRun};
 use super::lock::ProjectAccessWriteGuard;
 use super::read::ReadProjectCtx;
@@ -45,6 +46,8 @@ pub struct OutdatedOutcome {
 struct OutdatedRunner<'a> {
     ws: &'a Workspace,
     opts: &'a RunOpts,
+    /// The locks the `upgrade` dry run behind the rows has to keep resolvable.
+    observed: &'a ObservedLocks,
     scope: DepScope,
     /// The one package `explain` reports, whose rows are the only ones built; `None` reports
     /// every dependency in scope.
@@ -91,6 +94,16 @@ pub(crate) struct PackageVerdict {
 }
 
 impl Workspace {
+    /// Observes the locks the `upgrade` dry runs have to keep resolvable; none offline, where no
+    /// dry run runs.
+    async fn observe_locks_for_dry_run(&self, opts: &RunOpts) -> (ObservedLocks, Vec<Diagnostic>) {
+        if opts.offline {
+            Default::default()
+        } else {
+            self.observe_locks(opts).await
+        }
+    }
+
     /// Report what could update, split into "adoptable now" vs "in cooldown".
     ///
     /// Scopes to direct deps unless `--transitive` is set, and to packages matching `--package`.
@@ -99,20 +112,24 @@ impl Workspace {
         // `--lock` refreshes each project under an exclusive lease, which decides how far the
         // tools' lanes may overlap (see `LaneAccess`).
         let lanes = self.lanes(opts, LaneAccess::for_lock_refresh(opts));
+        let (observed, warnings) = self.observe_locks_for_dry_run(opts).await;
         let run = self.owned_run(opts);
         let projects = lanes
             .run(|pctx| {
-                let (run, pctx) = (Arc::clone(&run), pctx.clone());
+                let (run, pctx, observed) = (Arc::clone(&run), pctx.clone(), observed.clone());
                 async move {
                     let OwnedRun { workspace, opts } = &*run;
                     let progress = opts.progress.project(pctx.tool, pctx.rel_path.as_str());
-                    let mut runner = OutdatedRunner::new(workspace, opts);
+                    let mut runner = OutdatedRunner::new(workspace, opts, &observed);
                     runner.run_project(&pctx, progress).await;
                     runner.acc
                 }
             })
             .await;
-        let mut acc = OutdatedAccum::default();
+        let mut acc = OutdatedAccum {
+            warnings,
+            ..OutdatedAccum::default()
+        };
         for project in projects {
             acc.merge(project);
         }
@@ -136,7 +153,9 @@ impl Workspace {
             transitive: true,
             ..opts.clone()
         };
-        let mut runner = OutdatedRunner::new(self, &opts);
+        let (observed, unobserved) = self.observe_locks_for_dry_run(&opts).await;
+        let mut runner = OutdatedRunner::new(self, &opts, &observed);
+        runner.acc.warnings = unobserved;
         runner.only = Some(package);
         runner.run_project(pctx, progress.clone()).await;
         let OutdatedAccum {
@@ -155,7 +174,7 @@ impl Workspace {
 }
 
 impl<'a> OutdatedRunner<'a> {
-    fn new(ws: &'a Workspace, opts: &'a RunOpts) -> Self {
+    fn new(ws: &'a Workspace, opts: &'a RunOpts, observed: &'a ObservedLocks) -> Self {
         let scope = if opts.transitive {
             DepScope::Graph
         } else {
@@ -164,6 +183,7 @@ impl<'a> OutdatedRunner<'a> {
         OutdatedRunner {
             ws,
             opts,
+            observed,
             scope,
             only: None,
             acc: OutdatedAccum::default(),
@@ -233,7 +253,7 @@ impl<'a> OutdatedRunner<'a> {
         let mut dry_run = if self.ws.mutator(pctx.tool).is_some() && !self.opts.offline {
             Some(
                 self.ws
-                    .dry_run_upgrade(pctx, self.opts, &read.progress)
+                    .dry_run_upgrade(pctx, self.opts, self.observed, &read.progress)
                     .await,
             )
         } else {

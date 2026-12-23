@@ -9,7 +9,7 @@ use cooldown_core::{
     IsolatedMutationStrategy, LockInputs, Project, ProjectInputSnapshot, ProjectMutationJournal,
     ProjectMutationState, Result, fs::ProjectCoordination, fs::RecoveryAuthority,
 };
-use std::collections::{BTreeSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::ffi::{OsStr, OsString};
 
 /// A Cargo trial paired with every source input and output that authorized it.
@@ -58,7 +58,7 @@ pub(crate) async fn lock_input_manifests(cargo: &Cargo, project: &Project) -> Re
 }
 
 #[derive(Clone)]
-struct StagingLayout {
+pub(crate) struct StagingLayout {
     common_root: Utf8PathBuf,
     source_root: Utf8PathBuf,
     package_roots: BTreeSet<Utf8PathBuf>,
@@ -138,53 +138,17 @@ impl CargoMutationStage {
         let layout = StagingLayout::new(source, metadata.clone())?;
         let source_files = layout.source_files()?;
         let preimage = capture_outputs(&source.root, &layout.output_paths)?;
-        let scratch = tempfile::tempdir()?;
-        let scratch_path = utf8_path(scratch.path().to_owned())?;
-        reject_staging_ancestor_overrides(&scratch_path)?;
-        let topology = scratch_path.join("tree");
-        std::fs::create_dir_all(&topology)?;
+        let (scratch, topology) = staging_tree()?;
         let input_paths = source_files
             .iter()
             .filter(|path| !layout.is_output(path))
             .cloned()
             .collect::<Vec<_>>();
-        let inputs = ProjectInputSnapshot::capture_with_contents(
-            &input_paths,
-            |source, contents, permissions| {
-                if layout.is_ambient(source) {
-                    return Ok(());
-                }
-                let destination = layout.staged_path(&topology, source)?;
-                let parent = destination.parent().ok_or_else(|| {
-                    isolation_error(format!("staged Cargo input has no parent: {destination}"))
-                })?;
-                std::fs::create_dir_all(parent)?;
-                std::fs::write(&destination, contents).map_err(|error| {
-                    isolation_error(format!(
-                        "cannot faithfully isolate Cargo input {source}: {error}"
-                    ))
-                })?;
-                std::fs::set_permissions(&destination, permissions.clone())?;
-                Ok(())
-            },
-        )?;
+        let inputs = layout.stage_inputs(&topology, &input_paths, &BTreeMap::new())?;
         layout.copy_outputs_to(&topology, &source_files)?;
-        inputs.validate().map_err(|error| {
-            isolation_error(format!(
-                "Cargo's resolution inputs changed while cooldown staged them: {error}"
-            ))
-        })?;
+        validate_staged_inputs(&inputs)?;
 
-        let staged_root = layout.staged_path(&topology, &source.root)?;
-        let staged_manifest = layout.staged_path(&topology, &source.manifest)?;
-        let staged = Project {
-            root: canonical_utf8(&staged_root)?,
-            manifest: canonical_utf8(&staged_manifest)?,
-            kind: source.kind,
-            exclude_newer: source.exclude_newer.clone(),
-            exclude_newer_package: source.exclude_newer_package.clone(),
-            generated_members: source.generated_members.clone(),
-        };
+        let staged = layout.staged_project(&topology, source)?;
         let initial = ProjectMutationState::capture(&staged.root, &preimage)?;
         let initial =
             AcceptedProjectState::new(preimage.clone(), initial, ProjectInputSnapshot::default())?;
@@ -246,8 +210,59 @@ impl CargoMutationStage {
     }
 }
 
+/// A throwaway copy of a Cargo project with everything its resolve reads.
+pub(crate) struct StagedCopy {
+    #[expect(
+        dead_code,
+        reason = "the field keeps the staged project directory alive"
+    )]
+    scratch: tempfile::TempDir,
+    pub(crate) project: Project,
+    /// The directory of the copy, and the source directory it reproduces.
+    tree: Utf8PathBuf,
+    source: Utf8PathBuf,
+}
+
+impl StagedCopy {
+    /// `error` with the copy's paths as the source spells them.
+    pub(crate) fn at_source(&self, error: CoreError) -> CoreError {
+        let relabel = |text: String| text.replace(self.tree.as_str(), self.source.as_str());
+        match error {
+            CoreError::Tool {
+                tool,
+                termination,
+                stderr,
+            } => CoreError::Tool {
+                tool,
+                termination,
+                stderr: relabel(stderr),
+            },
+            CoreError::Config(detail) => CoreError::Config(relabel(detail)),
+            error => error,
+        }
+    }
+}
+
+/// Creates an empty directory for a staged topology that no Cargo configuration above it reaches.
+fn staging_tree() -> Result<(tempfile::TempDir, Utf8PathBuf)> {
+    let scratch = tempfile::tempdir()?;
+    let scratch_path = utf8_path(scratch.path().to_owned())?;
+    reject_staging_ancestor_overrides(&scratch_path)?;
+    let topology = scratch_path.join("tree");
+    std::fs::create_dir_all(&topology)?;
+    Ok((scratch, topology))
+}
+
+fn validate_staged_inputs(inputs: &ProjectInputSnapshot) -> Result<()> {
+    inputs.validate().map_err(|error| {
+        isolation_error(format!(
+            "Cargo's resolution inputs changed while cooldown staged them: {error}"
+        ))
+    })
+}
+
 impl StagingLayout {
-    fn new(source: &Project, metadata: StagingMetadata) -> Result<Self> {
+    pub(crate) fn new(source: &Project, metadata: StagingMetadata) -> Result<Self> {
         let canonical_source = canonical_utf8(&source.root)?;
         let canonical_workspace = canonical_utf8(&metadata.workspace_root)?;
         if canonical_source != canonical_workspace {
@@ -349,6 +364,79 @@ impl StagingLayout {
             vendor_roots,
             ambient_vendor_roots,
             output_paths,
+        })
+    }
+
+    /// The manifests the resolve reads, by the path it reads them at, with the contents of the
+    /// files `locate` maps their real paths to; one it maps to nothing is left out.
+    pub(crate) fn manifests(
+        &self,
+        locate: impl Fn(&Utf8Path) -> Option<Utf8PathBuf>,
+    ) -> Result<BTreeMap<Utf8PathBuf, Vec<u8>>> {
+        let mut manifests = BTreeMap::new();
+        for root in &self.package_roots {
+            let manifest = root.join("Cargo.toml");
+            if let Some(file) = locate(&canonical_utf8(&manifest)?) {
+                manifests.insert(manifest, std::fs::read(file)?);
+            }
+        }
+        Ok(manifests)
+    }
+
+    /// Copies `source` as it is now, except that the manifests in `edited` get their contents
+    /// there.
+    pub(crate) fn copy(
+        &self,
+        source: &Project,
+        edited: &BTreeMap<Utf8PathBuf, Vec<u8>>,
+    ) -> Result<StagedCopy> {
+        reject_unsupported_config_environment(std::env::vars_os())?;
+        let (scratch, topology) = staging_tree()?;
+        let files: Vec<_> = self.source_files()?.into_iter().collect();
+        validate_staged_inputs(&self.stage_inputs(&topology, &files, edited)?)?;
+        Ok(StagedCopy {
+            scratch,
+            project: self.staged_project(&topology, source)?,
+            tree: canonical_utf8(&topology)?,
+            source: self.common_root.clone(),
+        })
+    }
+
+    /// Writes each of `inputs` that Cargo does not read from its home into `topology`, one in
+    /// `edited` with its contents there, and returns the state the inputs were in.
+    fn stage_inputs(
+        &self,
+        topology: &Utf8Path,
+        inputs: &[Utf8PathBuf],
+        edited: &BTreeMap<Utf8PathBuf, Vec<u8>>,
+    ) -> Result<ProjectInputSnapshot> {
+        ProjectInputSnapshot::capture_with_contents(inputs, |source, contents, permissions| {
+            if self.is_ambient(source) {
+                return Ok(());
+            }
+            let destination = self.staged_path(topology, source)?;
+            let parent = destination.parent().ok_or_else(|| {
+                isolation_error(format!("staged Cargo input has no parent: {destination}"))
+            })?;
+            std::fs::create_dir_all(parent)?;
+            let contents = edited.get(source).map_or(contents, Vec::as_slice);
+            std::fs::write(&destination, contents).map_err(|error| {
+                isolation_error(format!(
+                    "cannot faithfully isolate Cargo input {source}: {error}"
+                ))
+            })?;
+            std::fs::set_permissions(&destination, permissions.clone())?;
+            Ok(())
+        })
+    }
+
+    /// `source` as `topology` holds it.
+    fn staged_project(&self, topology: &Utf8Path, source: &Project) -> Result<Project> {
+        let root = canonical_utf8(&self.staged_path(topology, &self.source_root)?)?;
+        Ok(Project {
+            manifest: root.join("Cargo.toml"),
+            root,
+            ..source.clone()
         })
     }
 
@@ -1182,7 +1270,7 @@ fn common_ancestor(paths: &[Utf8PathBuf]) -> Result<Utf8PathBuf> {
 /// On Windows, [`std::fs::canonicalize`] returns a verbatim `\\?\C:\…` path while `cargo metadata`
 /// reports `C:\…`, and the two never compare equal or strip as prefixes of each other.
 /// [`dunce::canonicalize`] keeps the plain form wherever it means the same file.
-fn canonical_utf8(path: &Utf8Path) -> Result<Utf8PathBuf> {
+pub(crate) fn canonical_utf8(path: &Utf8Path) -> Result<Utf8PathBuf> {
     utf8_path(dunce::canonicalize(path)?)
 }
 

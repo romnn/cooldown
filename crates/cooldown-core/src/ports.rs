@@ -343,6 +343,26 @@ pub trait ToolRead: Send + Sync {
         Ok(LockInputs::default())
     }
 
+    /// Whether one project's lock can resolve against another project's manifests, so an edit
+    /// there can break it.
+    ///
+    /// The application [observes](ToolRead::observe_lock) the locks of such a tool alone.
+    fn locks_read_other_projects(&self) -> bool {
+        false
+    }
+
+    /// Observes `project`'s lock, so that an edit of another project's files can later be checked
+    /// against it.
+    ///
+    /// Returns `None` for a lock that does not resolve as it is, since no edit breaks it.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`CoreError`] when the lock cannot be read.
+    async fn observe_lock(&self, _project: &Project) -> Result<Option<Box<dyn ObservedLock>>> {
+        Ok(None)
+    }
+
     /// Confirms that the inputs the last [`verify_lock_current`](ToolRead::verify_lock_current)
     /// of `project` proved current still match the files on disk, once the caller has read the
     /// graph that verdict covers.
@@ -586,6 +606,21 @@ pub trait IsolatedMutation: Send + Sync {
     ///
     /// Returns a [`CoreError`] if the source changed or publication cannot complete safely.
     async fn publish(&self, accepted: &AcceptedProjectState) -> Result<AcceptedPublication>;
+}
+
+/// A lock that resolved when it was observed, which other projects' edits have to keep resolvable.
+#[async_trait]
+pub trait ObservedLock: Send + Sync {
+    /// The tool's refusal to resolve the lock once the project at `root` has the files of `tree`,
+    /// or `None` when a refresh resolves it or it reads none of the files that changed.
+    ///
+    /// `tree` is the project itself or a copy of it.
+    /// Every other file is read as it is now, and only a throwaway copy is written.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`CoreError`] when the check cannot run, which says nothing about the files.
+    async fn refusal(&self, root: &Utf8Path, tree: &Utf8Path) -> Result<Option<CoreError>>;
 }
 
 /// A project produced by an isolated mutation stage.

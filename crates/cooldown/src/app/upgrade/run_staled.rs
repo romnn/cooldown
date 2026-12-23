@@ -34,6 +34,7 @@
 use super::UpgradeAccum;
 use super::executor::{PlanMode, unauthorized_crossings, violation_identity};
 use super::lock_report::{LockTrail, ProjectLock, TrailBreak};
+use crate::app::dependent_locks::ObservedLocks;
 use crate::app::lanes::{LaneAccess, OwnedRun};
 use crate::app::workspace::LockRefreshKind;
 use crate::app::{
@@ -97,9 +98,11 @@ struct TrackedLock {
 
 /// The projects whose lock was current when the run began and whose staleness the run therefore
 /// owns, each with the inputs its lock resolved against then.
-#[derive(Debug, Clone, Default)]
+#[derive(Clone, Default)]
 pub(super) struct CurrentAtStart {
     projects: HashMap<ProjectKey, TrackedLock>,
+    /// The locks no edit of the run may break, which a dry run judges its trials by too.
+    pub(super) observed: ObservedLocks,
 }
 
 impl CurrentAtStart {
@@ -196,7 +199,7 @@ enum LockProbe {
 
 /// The lock `writer` keeps for `pctx`, as the report spells a path, or the project's lock in
 /// words for a writer that keeps none.
-fn lock_report_path(pctx: &ProjectCtx, writer: &dyn ToolWrite) -> String {
+pub(in crate::app) fn lock_report_path(pctx: &ProjectCtx, writer: &dyn ToolWrite) -> String {
     let lock = match writer.lock_reporting() {
         LockReporting::Paired { lock } | LockReporting::Unpaired { lock } => lock,
         LockReporting::NoLock => return format!("the lock in {}", pctx.rel_path),
@@ -275,7 +278,9 @@ fn resolver_refusal(err: &CoreError) -> bool {
 
 /// The tools with at least two projects among `tools`: a lone project cannot be staled by
 /// another one.
-fn tools_with_several_projects(tools: impl Iterator<Item = ToolId>) -> HashSet<ToolId> {
+pub(in crate::app) fn tools_with_several_projects(
+    tools: impl Iterator<Item = ToolId>,
+) -> HashSet<ToolId> {
     let mut counts: HashMap<ToolId, usize> = HashMap::new();
     for tool in tools {
         *counts.entry(tool).or_default() += 1;
@@ -354,6 +359,7 @@ impl Workspace {
             .await;
         CurrentAtStart {
             projects: current.into_iter().flatten().collect(),
+            ..CurrentAtStart::default()
         }
     }
 
@@ -835,6 +841,7 @@ mod tests {
         tools_with_several_projects,
     };
     use crate::app::TransitiveGate;
+    use crate::app::dependent_locks::ObservedLocks;
     use crate::app::upgrade::UpgradeAccum;
     use crate::app::workspace::tests::project_ctx;
     use camino::Utf8PathBuf;
@@ -891,6 +898,7 @@ mod tests {
     fn a_failed_pass_leaves_its_project_only_observed() {
         let project = project_ctx(CARGO, "/repo/fuzz");
         let mut tracked = CurrentAtStart {
+            observed: ObservedLocks::default(),
             projects: HashMap::from([(ProjectKey::of(&project), TrackedLock::default())]),
         };
 
@@ -921,6 +929,7 @@ mod tests {
             ..grandfathered.clone()
         };
         let mut tracked = CurrentAtStart {
+            observed: ObservedLocks::default(),
             projects: HashMap::from([(
                 ProjectKey::of(&project),
                 TrackedLock {
@@ -963,6 +972,7 @@ mod tests {
         }
         let project = project_ctx(CARGO, repo.join("fuzz").as_str());
         let tracked = CurrentAtStart {
+            observed: ObservedLocks::default(),
             projects: HashMap::from([(
                 ProjectKey::of(&project),
                 TrackedLock {
@@ -989,6 +999,7 @@ mod tests {
     fn tracking_keys_on_tool_and_root() {
         let cargo = project_ctx(CARGO, "/repo");
         let tracked = CurrentAtStart {
+            observed: ObservedLocks::default(),
             projects: HashMap::from([(
                 ProjectKey {
                     tool: CARGO,

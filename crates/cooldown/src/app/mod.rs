@@ -11,6 +11,7 @@ pub mod baseline;
 mod change_key;
 mod check;
 mod clock;
+mod dependent_locks;
 mod evidence;
 mod explain;
 mod lanes;

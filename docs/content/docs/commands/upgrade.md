@@ -539,9 +539,17 @@ has run, and runs again the same way. Projects that keep staling each other are 
 round per recorded project; a lock still stale after that is a `stale_lock` error that names the
 cause, or a warning under `--allow-stale-lock`.
 
+On cargo, a change that would leave the other project's lock unresolvable is never written. Before
+the run accepts edited manifests, it refreshes the lock of every other project that reads them in a
+throwaway copy, a project outside the run's selection included. A change that refresh cannot resolve
+is held as a `resolver_conflict` that names the lock and the conflict, and the other changes land.
+`--dry-run` and [`outdated`]({{< ref "outdated.md" >}}) make the same check against the other
+projects as they are on disk, so they can hold a change that a real run lands because it upgraded
+the other project first.
+
 A lock that was already stale when the run began is not the run's doing: it keeps the ordinary
-`stale_lock` error (a warning and a skipped project under `--allow-stale-lock`). A `--dry-run`
-mutates only a throwaway copy, so it never stales, probes, or refreshes a lock.
+`stale_lock` error (a warning and a skipped project under `--allow-stale-lock`), and it holds no
+change back. A `--dry-run` mutates only throwaway copies, so it never stales or refreshes a lock.
 
 ## Flags
 

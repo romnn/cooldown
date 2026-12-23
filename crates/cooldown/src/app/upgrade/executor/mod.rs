@@ -572,12 +572,36 @@ enum GraphRead {
     Replan,
 }
 
-/// One policy trial's verdict over a candidate group: committed outcomes to keep, the residual
-/// policy violations that reject the group, or an error that aborts recovery entirely.
+/// One trial's verdict over a candidate group: committed outcomes to keep, what rejects the group,
+/// or an error that aborts recovery entirely.
 enum UpgradeTrialResult {
     Settled(Vec<BatchOutcome>),
-    PolicyBlocked(PolicyResidual),
+    Blocked(TrialBlock),
     Aborted(Vec<BatchOutcome>),
+}
+
+/// What rejects a trial whose changes all landed.
+#[derive(Clone)]
+enum TrialBlock {
+    /// Its graph violates the policy.
+    Policy(PolicyResidual),
+    /// It leaves another project's lock unresolvable, as the skip says.
+    OtherLock(SkippedInfo),
+}
+
+impl TrialBlock {
+    /// `change` as held by this block.
+    fn reject(self, change: Change) -> RejectedUpgrade {
+        let (residual, skipped) = match self {
+            TrialBlock::Policy(residual) => (residual, None),
+            TrialBlock::OtherLock(skipped) => (PolicyResidual::default(), Some(skipped)),
+        };
+        RejectedUpgrade {
+            change,
+            residual,
+            skipped,
+        }
+    }
 }
 
 /// The policy violations a trial's graph introduces beyond its fixed baseline.
@@ -1747,7 +1771,7 @@ impl<'a, 'b> ProjectUpgradeExecutor<'a, 'b> {
                 );
                 return self.merge_batch_outcome(outcome);
             }
-            UpgradeTrialResult::PolicyBlocked(violations) => {
+            UpgradeTrialResult::Blocked(block) => {
                 let mut outcome = BatchOutcome::default();
                 if !self.restore_upgrade_trial(
                     &mut rollback,
@@ -1760,11 +1784,7 @@ impl<'a, 'b> ProjectUpgradeExecutor<'a, 'b> {
                 if lock_changes.len() == 1 {
                     let rejected = lock_changes
                         .into_iter()
-                        .map(|change| RejectedUpgrade {
-                            change,
-                            residual: violations.clone(),
-                            skipped: None,
-                        })
+                        .map(|change| block.clone().reject(change))
                         .collect();
                     let selection = self
                         .select_upgrade_fallbacks(
@@ -1986,7 +2006,7 @@ impl<'a, 'b> ProjectUpgradeExecutor<'a, 'b> {
                         accepted = landed;
                     }
                 }
-                UpgradeTrialResult::PolicyBlocked(violations) => {
+                UpgradeTrialResult::Blocked(block) => {
                     let mut outcome = BatchOutcome::default();
                     if !self.restore_upgrade_trial(rollback, baseline, state, &mut outcome) {
                         return UpgradeSelectionResult::Aborted { outcome, rejected };
@@ -1995,11 +2015,8 @@ impl<'a, 'b> ProjectUpgradeExecutor<'a, 'b> {
                         push_upgrade_halves(&mut work, group);
                     } else {
                         self.ctx.progress.candidates_decided(&group);
-                        rejected.extend(group.into_iter().map(|change| RejectedUpgrade {
-                            change,
-                            residual: violations.clone(),
-                            skipped: None,
-                        }));
+                        rejected
+                            .extend(group.into_iter().map(|change| block.clone().reject(change)));
                     }
                 }
                 UpgradeTrialResult::Aborted(outcomes) => {
@@ -2081,14 +2098,16 @@ impl<'a, 'b> ProjectUpgradeExecutor<'a, 'b> {
                 self.record_rejected_upgrade_changes(rejected);
                 ControlFlow::Continue(())
             }
-            UpgradeTrialResult::PolicyBlocked(violations) => {
+            UpgradeTrialResult::Blocked(block) => {
                 let mut outcome = BatchOutcome::default();
                 if !self.restore_upgrade_trial(rollback, baseline, state, &mut outcome) {
                     return self.merge_batch_outcome(outcome);
                 }
                 self.ctx.progress.candidates_decided(&accepted);
-                self.record_unreconciled_skips(&accepted, &violations);
-                self.record_rejected_upgrade_changes(rejected);
+                let held = accepted
+                    .into_iter()
+                    .map(|change| block.clone().reject(change));
+                self.record_rejected_upgrade_changes(held.chain(rejected).collect());
                 ControlFlow::Continue(())
             }
             UpgradeTrialResult::Aborted(outcomes) => {
@@ -2265,7 +2284,7 @@ impl<'a, 'b> ProjectUpgradeExecutor<'a, 'b> {
                         }
                         best.consider(&required, &retry, landed, &outcomes);
                     }
-                    UpgradeTrialResult::PolicyBlocked(_) => {}
+                    UpgradeTrialResult::Blocked(_) => {}
                     UpgradeTrialResult::Aborted(outcomes) => {
                         match self.settle_failed_trial(rollback, baseline, state, outcomes) {
                             ControlFlow::Continue(()) => continue,
@@ -2365,7 +2384,7 @@ impl<'a, 'b> ProjectUpgradeExecutor<'a, 'b> {
                         improved = Some(landed);
                     }
                 }
-                UpgradeTrialResult::PolicyBlocked(_) => {}
+                UpgradeTrialResult::Blocked(_) => {}
                 UpgradeTrialResult::Aborted(outcomes) => {
                     match self.settle_failed_trial(rollback, baseline, state, outcomes) {
                         ControlFlow::Continue(()) => continue,
@@ -2504,17 +2523,11 @@ impl<'a, 'b> ProjectUpgradeExecutor<'a, 'b> {
             max_major: unauthorized_crossings(&state.ceiling_crossings, &state.allowed_crossings),
         };
         if !residual.is_empty() {
-            return UpgradeTrialResult::PolicyBlocked(residual);
+            return UpgradeTrialResult::Blocked(TrialBlock::Policy(residual));
         }
-        // The writer's native gate judges the trial's settled bytes as part of its verdict, so a
-        // version it refuses holds candidates exactly as a cooldown violation does, and isolation
-        // and fallback can still land the others.
-        match self.native_trial_verdict(rollback).await {
+        match self.settled_trial_block(rollback).await {
             Ok(None) => UpgradeTrialResult::Settled(pending),
-            Ok(Some(refused)) => UpgradeTrialResult::PolicyBlocked(PolicyResidual {
-                cooldown: refused,
-                max_major: Vec::new(),
-            }),
+            Ok(Some(block)) => UpgradeTrialResult::Blocked(block),
             Err(error) => {
                 let mut outcome = BatchOutcome::default();
                 outcome.errors.push(self.project_diag(&error, None));
@@ -2523,6 +2536,33 @@ impl<'a, 'b> ProjectUpgradeExecutor<'a, 'b> {
                 UpgradeTrialResult::Aborted(pending)
             }
         }
+    }
+
+    /// What rejects a trial that would commit, judged on its settled bytes: a version the writer's
+    /// native gate refuses, or another project's lock it leaves unresolvable.
+    ///
+    /// Either holds candidates exactly as a cooldown violation does, so isolation and fallback can
+    /// still land the others.
+    async fn settled_trial_block(
+        &mut self,
+        rollback: &mut TrialRollback,
+    ) -> cooldown_core::Result<Option<TrialBlock>> {
+        if let Some(refused) = self.native_trial_verdict(rollback).await? {
+            return Ok(Some(TrialBlock::Policy(PolicyResidual {
+                cooldown: refused,
+                max_major: Vec::new(),
+            })));
+        }
+        let UpgradeCtx {
+            observed,
+            pctx,
+            source_root,
+            ..
+        } = &self.ctx;
+        let refusal = observed
+            .refusal(pctx.tool, source_root, &pctx.project.root)
+            .await?;
+        Ok(refusal.map(TrialBlock::OtherLock))
     }
 
     /// The writer's native gate's own verdict on a trial that would commit, reached on its

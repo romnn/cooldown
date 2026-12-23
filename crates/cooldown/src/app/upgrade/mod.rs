@@ -16,10 +16,13 @@ mod executor;
 mod lock_report;
 mod run_staled;
 
+pub(super) use self::run_staled::{lock_report_path, tools_with_several_projects};
+
 pub(super) use self::executor::{CopyOutcome, Judged, PlannedCopy, upgrade_verdict};
 use self::executor::{PlanMode, ProjectRunStatus, ProjectUpgradeExecutor};
 use self::lock_report::{EdgeBaseline, LockTrail, ProjectLock, fix_loss_warnings};
 use self::run_staled::{CurrentAtStart, ProjectPass, TurnLock, refresh_gate, run_pass};
+use super::dependent_locks::ObservedLocks;
 use super::lanes::LaneAccess;
 use super::{
     BuildInfo, Exit, ProjectProgress, RunOpts, SkippedInfo, UpgradeItem, UpgradeMeta, UpgradeRow,
@@ -106,6 +109,8 @@ pub(super) struct UpgradeCtx<'a> {
     /// The source project's root, whose environment an install or build writes even when
     /// `pctx` is a copy of the project.
     pub(super) source_root: &'a camino::Utf8Path,
+    /// The other projects' locks the pass has to keep resolvable.
+    observed: &'a ObservedLocks,
     access: ProjectExecution,
     defer_build: bool,
     /// What the pass's final edge normalization measures from, when an earlier step of the run
@@ -202,6 +207,17 @@ impl UpgradeCtx<'_> {
     }
 }
 
+/// One pass over a project.
+#[derive(Clone, Copy)]
+struct PlanPass<'a> {
+    pctx: &'a super::ProjectCtx,
+    opts: &'a RunOpts,
+    mode: PlanMode,
+    /// The other projects' locks the pass has to keep resolvable.
+    observed: &'a ObservedLocks,
+    progress: &'a ProjectProgress,
+}
+
 impl Workspace {
     /// Move every dependency to the newest version that has matured past the cooldown, applying
     /// changes one at a time and re-locking after each.
@@ -242,7 +258,13 @@ impl Workspace {
         // One project can stale another's lock by rewriting a manifest it resolves against;
         // knowing which locks were current before anything moved tells the run which staleness
         // it caused (see `run_staled`).
-        let mut current_at_start = Arc::new(self.locks_current_at_start(opts).await);
+        let mut current_at_start = self.locks_current_at_start(opts).await;
+        let (observed, warnings) = match mode {
+            PlanMode::Upgrade { .. } => self.observe_locks(opts).await,
+            PlanMode::Fix { .. } => Default::default(),
+        };
+        current_at_start.observed = observed;
+        let mut current_at_start = Arc::new(current_at_start);
         // A source mutation holds an exclusive lease, which decides how far the tools' lanes may
         // overlap (see `LaneAccess`); a dry run mutates a copy under a shared one.
         let lanes = self.lanes(opts, LaneAccess::for_mutation(opts));
@@ -252,6 +274,7 @@ impl Workspace {
             .await;
         let mut acc = UpgradeAccum {
             build_requested: opts.build,
+            warnings,
             ..UpgradeAccum::default()
         };
         for ProjectPass { pctx, acc: project } in projects {
@@ -298,8 +321,14 @@ impl Workspace {
             self.run_tracked_project(pctx, opts, mode, &progress, current_at_start, &mut acc)
                 .await;
         } else {
-            self.run_plan_pass(pctx, opts, mode, &progress, &mut acc)
-                .await;
+            let pass = PlanPass {
+                pctx,
+                opts,
+                mode,
+                observed: &current_at_start.observed,
+                progress: &progress,
+            };
+            self.run_plan_pass(pass, &mut acc).await;
         }
         acc
     }
@@ -340,6 +369,13 @@ impl Workspace {
                 }
                 TurnLock::Failed => return,
             };
+            let pass = PlanPass {
+                pctx,
+                opts,
+                mode,
+                observed: &current_at_start.observed,
+                progress,
+            };
             if refreshed && let Some(gate) = refresh_gate(mode) {
                 // Only the requested pass builds, so the project is built once, from the state
                 // the run leaves it in.
@@ -348,27 +384,31 @@ impl Workspace {
                     ..opts.clone()
                 };
                 let errors = acc.errors.len();
-                self.run_plan_pass(pctx, &gate_opts, gate, progress, acc)
-                    .await;
+                let gate_pass = PlanPass {
+                    opts: &gate_opts,
+                    mode: gate,
+                    ..pass
+                };
+                self.run_plan_pass(gate_pass, acc).await;
                 // A project the gate pass could not settle is reported already, and the
                 // requested pass would start from a state the gate never accepted.
                 if acc.errors.len() > errors {
                     return;
                 }
             }
-            self.run_plan_pass(pctx, opts, mode, progress, acc).await;
+            self.run_plan_pass(pass, acc).await;
         })
     }
 
-    /// Runs one `mode` pass over a project, through its adapter's mutation execution, into `acc`.
-    async fn run_plan_pass(
-        &self,
-        pctx: &super::ProjectCtx,
-        opts: &RunOpts,
-        mode: PlanMode,
-        progress: &ProjectProgress,
-        acc: &mut UpgradeAccum,
-    ) {
+    /// Runs one pass over a project, through its adapter's mutation execution, into `acc`.
+    async fn run_plan_pass(&self, pass: PlanPass<'_>, acc: &mut UpgradeAccum) {
+        let PlanPass {
+            pctx,
+            opts,
+            mode,
+            observed,
+            progress,
+        } = pass;
         let (Some(reader), Some(writer)) = (self.adapter(pctx.tool), self.mutator(pctx.tool))
         else {
             return;
@@ -378,8 +418,8 @@ impl Workspace {
         let opts = &opts_for_writer(opts, Some(writer));
         let mode = mode.for_writer(writer);
         if let MutationExecution::Isolated(strategy) = writer.mutation_execution() {
-            self.run_isolated_source_project(pctx, opts, mode, strategy, acc, progress)
-                .await;
+            let pass = PlanPass { opts, mode, ..pass };
+            self.run_isolated_source_project(pass, strategy, acc).await;
             return;
         }
 
@@ -442,6 +482,7 @@ impl Workspace {
                 progress,
                 repo_root: self.repo_root(),
                 source_root: &pctx.project.root,
+                observed,
                 access,
                 defer_build: false,
                 edge_baseline,
@@ -471,6 +512,7 @@ impl Workspace {
         &self,
         pctx: &super::ProjectCtx,
         opts: &RunOpts,
+        observed: &ObservedLocks,
         progress: &ProjectProgress,
     ) -> UpgradeAccum {
         let opts = RunOpts {
@@ -485,8 +527,14 @@ impl Workspace {
             facts: Some(PlanFacts::default()),
             ..UpgradeAccum::default()
         };
-        self.run_plan_pass(pctx, &opts, mode, progress, &mut acc)
-            .await;
+        let pass = PlanPass {
+            pctx,
+            opts: &opts,
+            mode,
+            observed,
+            progress,
+        };
+        self.run_plan_pass(pass, &mut acc).await;
         let evidence = acc.locks.iter().find(|lock| lock.is_of(pctx));
         if let (Some(writer), Some(evidence)) = (self.mutator(pctx.tool), evidence) {
             let warnings = fix_loss_warnings(evidence, evidence.last_lock(), writer, opts.dry_run);
@@ -497,13 +545,17 @@ impl Workspace {
 
     async fn run_isolated_source_project(
         &self,
-        pctx: &super::ProjectCtx,
-        opts: &RunOpts,
-        mode: PlanMode,
+        pass: PlanPass<'_>,
         strategy: &dyn IsolatedMutationStrategy,
         acc: &mut UpgradeAccum,
-        progress: &ProjectProgress,
     ) {
+        let PlanPass {
+            pctx,
+            opts,
+            mode,
+            observed,
+            progress,
+        } = pass;
         let Some(reader) = self.adapter(pctx.tool) else {
             return;
         };
@@ -563,6 +615,7 @@ impl Workspace {
                 progress,
                 repo_root: self.repo_root(),
                 source_root: &pctx.project.root,
+                observed,
                 access: execution,
                 defer_build: true,
                 edge_baseline,
