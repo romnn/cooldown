@@ -331,20 +331,20 @@ fn a_holder_that_moved_keeps_its_requirements() -> eyre::Result<()> {
 
 /// A lock whose importers and snapshots each list their `(key, version)` requirements under
 /// `dependencies`, with a release for every snapshot and every version one binds.
-fn graph(importers: &[Listing<'_>], snapshots: &[Listing<'_>]) -> String {
-    let importers: String = importers
+fn graph(importers_bind: &[Listing<'_>], snapshots: &[Listing<'_>]) -> String {
+    let importers: String = importers_bind
         .iter()
         .map(|(path, requirements)| root(requirements).replacen('.', path, 1))
         .collect();
-    let mut releases = std::collections::BTreeSet::new();
-    for (key, requirements) in snapshots {
-        releases.insert((*key).to_owned());
-        releases.extend(
-            requirements
-                .iter()
-                .map(|(name, version)| format!("{name}@{version}")),
-        );
-    }
+    let mut releases: std::collections::BTreeSet<String> =
+        snapshots.iter().map(|(key, _)| (*key).to_owned()).collect();
+    releases.extend(
+        importers_bind
+            .iter()
+            .chain(snapshots)
+            .flat_map(|(_, requirements)| *requirements)
+            .map(|(name, version)| format!("{name}@{version}")),
+    );
     let snapshots: String = snapshots
         .iter()
         .map(|(key, requirements)| {
@@ -559,6 +559,168 @@ fn a_record_another_holder_became_can_still_continue_an_unfollowed_one() -> eyre
     );
     let after = resolved_as(&after, "h@2.0.0", H_FROM_A_NAMED_REGISTRY);
     assert_judged(&before, &after, false, &["1.0.0 -> 2.0.0"])
+}
+
+/// `p` 1.0.0 stays for `app`, but `web` reached it through `h` too, and may have gone on to `p`
+/// 3.0.0.
+#[test]
+fn a_surviving_holder_is_not_settled_by_one_of_its_paths() -> eyre::Result<()> {
+    let before = graph(
+        &[("app", &[("p", "1.0.0")]), ("web", &[("h", "1.0.0")])],
+        &[
+            ("h@1.0.0", &[("p", "1.0.0")]),
+            ("p@1.0.0", &[("x", "1.0.0")]),
+        ],
+    );
+    let after = graph(
+        &[("app", &[("p", "1.0.0")]), ("web", &[("h", "2.0.0")])],
+        &[
+            ("h@2.0.0", &[("p", "3.0.0")]),
+            ("p@1.0.0", &[("x", "2.0.0")]),
+            ("p@3.0.0", &[("x", "3.0.0")]),
+        ],
+    );
+    let after = resolved_as(&after, "h@2.0.0", H_FROM_A_NAMED_REGISTRY);
+    assert_judged(&before, &after, false, &["1.0.0 -> 2.0.0"])
+}
+
+const HELPER_A: &str = "helper@https://codeload.github.com/org/helper/tar.gz/a";
+const HELPER_B: &str = "helper@https://codeload.github.com/org/helper/tar.gz/b";
+
+/// A lock like [`graph`]'s, whose importers list `helper` at the commits [`HELPER_A`] and
+/// [`HELPER_B`] key.
+fn graph_with_helper(importers: &[Listing<'_>], snapshots: &[Listing<'_>]) -> String {
+    let mut lock = graph(importers, snapshots);
+    for key in [HELPER_A, HELPER_B] {
+        let entry = |resolution: &str| format!("'{key}':\n    resolution: {{{resolution}}}\n");
+        let tarball = key.replacen("helper@", "tarball: ", 1);
+        let recorded = format!("{}    version: 1.0.0\n", entry(&tarball));
+        lock = lock.replacen(&entry("integrity: sha512-x"), &recorded, 1);
+    }
+    lock
+}
+
+/// The version part of a `helper` key, as an importer's value spells it.
+fn commit(key: &str) -> &str {
+    key.trim_start_matches("helper@")
+}
+
+/// `web` reaches `p` through a git dependency, and `api` has a line of `p` of its own, which binds
+/// another `x`.
+/// The git dependency may have gone on to that line only where the lock shows it.
+#[test]
+fn a_git_dependency_is_followed_by_what_it_binds() -> eyre::Result<()> {
+    let judge = |web: &[(&str, &str)], helper: &[Listing<'_>], replaced: bool| {
+        let before = graph_with_helper(
+            &[
+                ("api", &[("p", "9.0.0")]),
+                ("app", &[("p", "1.0.0")]),
+                ("web", &[("helper", commit(HELPER_A))]),
+            ],
+            &[
+                (HELPER_A, &[("p", "1.0.0")]),
+                ("p@1.0.0", &[("x", "1.0.0")]),
+                ("p@9.0.0", &[("x", "9.0.0")]),
+            ],
+        );
+        let mut snapshots: Vec<Listing<'_>> = vec![
+            ("p@2.0.0", &[("x", "2.0.0")]),
+            ("p@9.0.0", &[("x", "9.0.0")]),
+        ];
+        snapshots.extend_from_slice(helper);
+        let after = graph_with_helper(
+            &[
+                ("api", &[("p", "9.0.0")]),
+                ("app", &[("p", "2.0.0")]),
+                ("web", web),
+            ],
+            &snapshots,
+        );
+        assert_judged(&before, &after, replaced, &["1.0.0 -> 2.0.0"])
+    };
+    let on_b = [("helper", commit(HELPER_B))];
+    // Gone
+    judge(&[("y", "1.0.0")], &[], true)?;
+    // Another commit, on the record `p` provably became, and on the other line
+    judge(&on_b, &[(HELPER_B, &[("p", "2.0.0")])], true)?;
+    judge(&on_b, &[(HELPER_B, &[("p", "9.0.0")])], false)
+}
+
+/// `docs` keeps the commit that `web` leaves, so the record survives although one path through it
+/// went on to another.
+#[test]
+fn a_git_dependency_can_split() -> eyre::Result<()> {
+    let before = graph_with_helper(
+        &[
+            ("docs", &[("helper", commit(HELPER_A))]),
+            ("web", &[("helper", commit(HELPER_A))]),
+        ],
+        &[(HELPER_A, &[("x", "1.0.0")])],
+    );
+    let after = graph_with_helper(
+        &[
+            ("docs", &[("helper", commit(HELPER_A))]),
+            ("web", &[("helper", commit(HELPER_B))]),
+        ],
+        &[(HELPER_A, &[("x", "2.0.0")]), (HELPER_B, &[("x", "3.0.0")])],
+    );
+    assert_judged(&before, &after, false, &["1.0.0 -> 2.0.0"])
+}
+
+/// The requirements of an importer outside the workspace count like any other's, and no member
+/// declares them.
+#[test]
+fn an_importer_outside_the_workspace_binds_its_copies() -> eyre::Result<()> {
+    let workspace = |inside: &str, outside: &str| {
+        graph(
+            &[("app", &[("x", inside)]), ("../shared", &[("x", outside)])],
+            &[],
+        )
+    };
+    let before = workspace("1.0.0", "1.0.0");
+    let left_behind = workspace("2.0.0", "1.0.0");
+    assert_judged(&before, &left_behind, false, &["1.0.0 -> 2.0.0"])?;
+
+    let compared = compare(&before, &workspace("2.0.0", "2.0.0"))?;
+    let members: Vec<&str> = compared
+        .moves
+        .iter()
+        .flat_map(|moved| &moved.members)
+        .map(|member| member.path.as_str())
+        .collect();
+    assert_eq!(members, ["app"]);
+    Ok(())
+}
+
+/// pnpm hashes a long peer context, which is no part of the version its value binds: such a holder
+/// is followed, and such a binding still binds the release.
+#[test]
+fn a_hashed_peer_context_is_followed_as_its_release() -> eyre::Result<()> {
+    let lock = |context: &str, p_binds: &str, q_binds: &str| {
+        let releases = ["p@1.0.0", "q@1.0.0", "x@1.0.0", "x@2.0.0"];
+        lock(
+            &root(&[("p", &format!("1.0.0({context})")), ("q", "1.0.0")]),
+            &releases,
+            &formatdoc! {"
+                p@1.0.0({context}):
+                  dependencies:
+                    x: {p_binds}
+
+                q@1.0.0:
+                  dependencies:
+                    x: {q_binds}
+            "},
+        )
+    };
+    let before = lock("4yqcytc6x3u4ky4rfqutcbsqty", "1.0.0", "2.0.0");
+    let after = lock("7mzvmtcjlkd5qyl3kzgxgxz6ca", "2.0.0", "2.0.0");
+    assert_judged(&before, &after, true, &["1.0.0 -> 2.0.0"])?;
+
+    let hashed = "1.0.0(9mzvmtcjlkd5qyl3kzgxgxz6cb)";
+    let dropped = lock("7mzvmtcjlkd5qyl3kzgxgxz6ca", "2.0.0", hashed);
+    let dropped = dropped.replacen("    x: 2.0.0", "    y: 1.0.0", 1);
+    assert!(!landing_of_x(&before, &dropped)?.left_the_lock());
+    Ok(())
 }
 
 /// A copy whose every requirement went away left the lock, unless another record binds its

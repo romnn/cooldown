@@ -65,10 +65,14 @@ struct Requirement {
 impl Requirement {
     /// The importer whose declaration this is, named by its `package.json` in `manifests` and by
     /// its path where that manifest was not captured or names nothing.
+    /// An importer outside the workspace is no member of it.
     fn member(&self, manifests: &FileImages) -> Option<MemberRef> {
         let Holder::Importer(path) = &self.holder else {
             return None;
         };
+        if !is_workspace_relative(path) {
+            return None;
+        }
         Some(MemberRef {
             name: manifest_name(manifests, path).unwrap_or_else(|| path.clone()),
             path: path.clone(),
@@ -120,12 +124,23 @@ impl Record {
     }
 }
 
+/// What a requirement's value names.
+struct Bound {
+    /// The registry release, if it names one.
+    release: Option<Record>,
+    /// The snapshot, if the lock holds one: a git or `file:` package has its own, a workspace link
+    /// has none.
+    snapshot: Option<Holder>,
+}
+
 /// The requirements and package resolutions of one pnpm lock.
 struct Image {
     /// Every importer and snapshot, those that list no requirement included.
     holders: BTreeSet<Holder>,
-    /// Each listed requirement, with its registry target where its value names one.
-    bindings: BTreeMap<Requirement, Option<Record>>,
+    /// Each listed requirement, with what its value names.
+    bindings: BTreeMap<Requirement, Bound>,
+    /// The key of every `packages:` entry.
+    entries: BTreeSet<String>,
     /// The `resolution` of each `packages:` entry that has one, by the entry's key.
     resolutions: BTreeMap<String, PnpmResolution>,
 }
@@ -213,6 +228,7 @@ impl Image {
                 Some((key.to_owned(), resolution))
             })
             .collect();
+        let entries: BTreeSet<String> = document.packages.keys().map(str::to_owned).collect();
         let snapshot_keys: BTreeSet<&str> = snapshots.snapshots.keys().collect();
 
         // The record each requirement binds
@@ -224,12 +240,15 @@ impl Image {
                      version,
                      locator,
                  }| {
+                    // The value's version still carries a hashed peer context, the release's not
+                    let release = member_of(&locator, &entries).entry;
+                    let version = split_snapshot_key(&release)
+                        .map_or(version, |(_, version)| version.to_owned());
                     // A peer-suffixed locator needs its own snapshot in addition to the release.
-                    let base = format!("{name}@{version}");
-                    let origin = if locator == base || snapshot_keys.contains(locator.as_str()) {
+                    let origin = if locator == release || snapshot_keys.contains(locator.as_str()) {
                         resolutions
-                            .get(&base)
-                            .and_then(|resolution| origin(&base, resolution))
+                            .get(&release)
+                            .and_then(|resolution| origin(&release, resolution))
                     } else {
                         None
                     };
@@ -241,13 +260,23 @@ impl Image {
                     }
                 },
             );
-            bindings.insert(requirement, record);
+            // An alias spells its whole snapshot key, any other value the part after the name
+            let snapshot = value.and_then(|value| {
+                [format!("{}@{value}", requirement.key), value.to_owned()]
+                    .into_iter()
+                    .find(|key| snapshot_keys.contains(key.as_str()))
+                    .map(Holder::Snapshot)
+            });
+            let bound = Bound {
+                release: record,
+                snapshot,
+            };
+            bindings.insert(requirement, bound);
         }
 
         let holders = document
             .importers
             .keys()
-            .filter(|path| is_workspace_relative(path))
             .map(|path| Holder::Importer(path.to_owned()))
             .chain(
                 snapshot_keys
@@ -258,18 +287,14 @@ impl Image {
         Self {
             holders,
             bindings,
+            entries,
             resolutions,
         }
     }
 
-    /// The snapshot `record` is, if this lock holds it.
-    fn snapshot(&self, record: &Record) -> Option<&Holder> {
-        self.holders.get(&Holder::Snapshot(record.locator.clone()))
-    }
-
-    /// The `resolution` of the package whose snapshot `key` is, peer suffix stripped.
+    /// The `resolution` of the package whose snapshot `key` is.
     fn holder_resolution(&self, key: &str) -> Option<&PnpmResolution> {
-        self.resolutions.get(strip_pnpm_peer_suffixes(key))
+        self.resolutions.get(&member_of(key, &self.entries).entry)
     }
 }
 
@@ -418,9 +443,6 @@ fn listed<'a>(
         let Some(importer) = importer.known() else {
             continue;
         };
-        if !is_workspace_relative(path) {
-            continue;
-        }
         for (group, entries) in DIRECT_GROUPS.into_iter().zip(importer.groups()) {
             for (key, entry) in entries.entries() {
                 let value = entry.known().and_then(|entry| entry.version.as_deref());
@@ -616,7 +638,7 @@ fn prove<'image>(
         outcome,
     } in continuations(before, after)
     {
-        let Outcome::Listed(_, Some(to)) = outcome else {
+        let Outcome::Proven(_, Some(to)) = outcome else {
             continue;
         };
         if !from.same_package(to) || step(&from.version, &to.version).is_none() {

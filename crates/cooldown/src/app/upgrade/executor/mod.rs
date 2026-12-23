@@ -2357,10 +2357,10 @@ impl<'a, 'b> ProjectUpgradeExecutor<'a, 'b> {
             match result {
                 UpgradeTrialResult::Settled(outcomes) => {
                     let landed = landed_upgrade_changes(&retry, &outcomes, &self.last_gate_graph);
-                    if accepted
-                        .iter()
-                        .all(|change| contains_upgrade(&landed, change))
-                        && landed.len() > accepted.len()
+                    if lost_move(&accepted, &landed, &outcomes).is_none()
+                        && landed
+                            .iter()
+                            .any(|change| !contains_upgrade(&accepted, change))
                     {
                         improved = Some(landed);
                     }

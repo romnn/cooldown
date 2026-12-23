@@ -223,21 +223,22 @@ gates every package for one run without naming any. A gated name is refused even
 copy is the one an exclusion asked for (an excluded importer left on the old version): the lock
 the workspace installs would still hold two copies.
 
-The report reads each move per copy, from the lock's edges into it. A transitive copy's planned
-move needs a requirement that continues from the old copy to the target. Every other original
-requirement must either show the same move or have gone. A copy that
-advanced for only some dependents, or whose target copy was added for other dependents, is held,
-and the row names who moved and who stayed. Every copy's own move the lock proves is a row, even
-when the copy is not the package's newest, such as an old copy a dependent's range kept on a newer
-patch. A dependent whose version or peer context changed keeps its requirements, as long as the
-requirements that lead to it, from the importers down, bind the same package from the same registry
-in both locks. Where one of them cannot be followed, such as below a package whose registry only
-one lock names, the requirement remains unpaired, the planned move stays held, and the versions the
-lock lost and gained appear as `removed` and `added` rows. A copy that left the lock because its
-dependents no longer require it is neither applied nor held: only its `removed` row remains. Two
-copies planned onto the same version are two moves: one can land while the other is held. When a retry leaves a copy's planned move out and the other
-moves advance that copy for only some dependents, that move gets no row either: its target is an
-`added` row, and the copy stays held.
+The report reads each move per copy, from the lock's edges into it. A transitive copy's planned move
+needs a requirement that continues from the old copy to the target. Every other original requirement
+must either show the same move or have gone. A copy that advanced for only some dependents, or whose
+target copy was added for other dependents, is held, and the row names who moved and who stayed.
+Every copy's own move the lock proves is a row, even when the copy is not the package's newest, such
+as an old copy a dependent's range kept on a newer patch. A dependent whose version or peer context
+changed keeps its requirements, as long as the requirements that lead to it, from the importers
+down, bind the same package from the same registry in both locks. Where one of them cannot be
+followed, such as below a package whose registry only one lock names, the requirement remains
+unpaired. The planned move then stays held unless that requirement binds the target too, and the
+versions the lock lost and gained appear as `removed` and `added` rows. A copy that left the lock
+because its dependents no longer require it is neither applied nor held: only its `removed` row
+remains. Two copies planned onto the same version are two moves: one can land while the other is
+held. When a retry leaves a copy's planned move out and the other moves advance that copy for only
+some dependents, that move gets no row either: its target is an `added` row, and the copy stays
+held.
 
 ## Transitive dependencies
 

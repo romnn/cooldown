@@ -7,185 +7,114 @@
 //! A record can continue as several, one per requirement that took it elsewhere, and several can
 //! continue as one.
 //!
-//! A record that left the lock went wherever the requirements that bound it went.
-//! When one of them cannot be followed, the record may also continue as any other record of its
-//! package, even one that another record provably continues as.
-//!
-//! No record continues as one of its own release whose `resolution` differs or is missing, since an
-//! artifact replaced under the same key may require anything.
+//! Where the lock shows what a requirement binds now without proving that it is the same package,
+//! that record is only a possible successor, and so is every record below it.
+//! A requirement found through a possible successor may have gone on there.
+//! One that is not found is gone, and nothing below it is in doubt.
 
-use super::{Holder, Image, Record, Requirement, snapshot_package, strip_pnpm_peer_suffixes};
+use super::{Bound, Holder, Image, Record, Requirement, snapshot_package};
 use std::collections::{BTreeMap, BTreeSet};
 
-/// A requirement as a lock lists it, with the registry target its value names, if any.
-type Listed<'image> = (&'image Requirement, Option<&'image Record>);
+/// A requirement as a lock lists it, with what its value names.
+type Listed<'image> = (&'image Requirement, &'image Bound);
 
-/// One requirement of the earlier lock that bound a registry release, with one outcome of it.
+/// One requirement of the earlier lock that bound a registry release, with one place it went on.
 ///
-/// A requirement whose holder continues as several records has an outcome in each.
+/// A requirement that is gone has none, and one whose holder continues as several records can have
+/// one in each.
 pub(super) struct Continuation<'image> {
     pub(super) requirement: &'image Requirement,
     pub(super) from: &'image Record,
     pub(super) outcome: Outcome<'image>,
 }
 
-/// What became of a requirement.
+/// Where a requirement went on, with the release it binds there, if its value names one.
 pub(super) enum Outcome<'image> {
-    /// A record that continues the holder lists it, binding this target where its value names one.
-    Listed(&'image Requirement, Option<&'image Record>),
-    /// It left the lock.
-    Dropped,
-    /// Another record or dependency group lists its key, and the locks do not prove whether the
-    /// requirement went there.
-    Unpaired,
+    /// A record that continues the holder lists it, as this requirement.
+    Proven(&'image Requirement, Option<&'image Record>),
+    /// A record that may continue the holder lists it, or one that does lists it under another
+    /// dependency group.
+    Possible(Option<&'image Record>),
 }
 
-/// Every outcome of every requirement of `before` in `after`.
+/// Every place the requirements of `before` went on in `after`.
 pub(super) fn continuations<'image>(
     before: &'image Image,
     after: &'image Image,
 ) -> Vec<Continuation<'image>> {
-    let mut earlier = Held::new();
-    for (requirement, target) in &before.bindings {
-        if let Some(target) = target {
-            let held = earlier.entry(&requirement.holder).or_default();
-            held.push((requirement, target));
+    let (earlier, later) = (by_holder(before), by_holder(after));
+    let holders = before.holders.iter();
+    let mut proven: Vec<(&Holder, &Holder)> = holders
+        .filter(|holder| survives(before, after, holder))
+        .map(|holder| (holder, holder))
+        .collect();
+    let mut possible = Vec::new();
+    let mut visited = BTreeSet::new();
+    let mut continuations = Vec::new();
+    // Every proven pair comes before the first possible one, so no pair is taken for less than
+    // the locks prove
+    while let Some(((holder, successor), is_proven)) = proven
+        .pop()
+        .map(|pair| (pair, true))
+        .or_else(|| possible.pop().map(|pair| (pair, false)))
+    {
+        if !visited.insert((holder, successor)) {
+            continue;
         }
-    }
-    let Followed {
-        mut continuations,
-        successors,
-        lost,
-    } = follow(before, after, &earlier);
-    let unsettled = unsettled(before, after, &earlier, lost);
-
-    let mut by_package: BTreeMap<(&str, &str), Vec<Listed<'_>>> = BTreeMap::new();
-    for (requirement, target) in &after.bindings {
-        if let Some((package, _)) = snapshot_package(&requirement.holder) {
-            let slot = (package, requirement.key.as_str());
-            let listed = by_package.entry(slot).or_default();
-            listed.push((requirement, target.as_ref()));
-        }
-    }
-    for (&holder, held) in &earlier {
-        let successors = successors.get(holder);
-        for &(requirement, from) in held {
-            let elsewhere = unsettled.contains(holder)
-                && snapshot_package(holder)
-                    .and_then(|(package, _)| by_package.get(&(package, requirement.key.as_str())))
-                    .into_iter()
-                    .flatten()
-                    .any(|&(listed, to)| {
-                        may_bind(from, to)
-                            && successors.is_none_or(|known| !known.contains(&listed.holder))
-                    });
-            let outcome = match (elsewhere, successors) {
-                (true, _) => Outcome::Unpaired,
-                (false, None) => Outcome::Dropped,
-                (false, Some(_)) => continue,
-            };
-            continuations.push(Continuation {
-                requirement,
-                from,
-                outcome,
-            });
+        let now = later.get(successor);
+        for (key, requirements) in earlier.get(holder).into_iter().flatten() {
+            let listed = now
+                .and_then(|keys| keys.get(key))
+                .map_or(&[][..], Vec::as_slice);
+            for &(requirement, from) in requirements {
+                let in_its_group = listed
+                    .iter()
+                    .find(|(candidate, _)| candidate.group == requirement.group);
+                let follows = is_proven && in_its_group.is_some();
+                for &(candidate, to) in in_its_group.map_or(listed, std::slice::from_ref) {
+                    if let Some(from) = &from.release {
+                        let to = to.release.as_ref();
+                        let outcome = if follows {
+                            Outcome::Proven(candidate, to)
+                        } else {
+                            Outcome::Possible(to)
+                        };
+                        continuations.push(Continuation {
+                            requirement,
+                            from,
+                            outcome,
+                        });
+                    }
+                    if let (Some(holder), Some(successor)) = (&from.snapshot, &to.snapshot) {
+                        if follows && one_package(before, after, from, to) {
+                            proven.push((holder, successor));
+                        } else if package_name(holder) == package_name(successor) {
+                            possible.push((holder, successor));
+                        }
+                    }
+                }
+            }
         }
     }
     continuations
 }
 
-/// The requirements of the earlier lock that bind a registry release, by their holder.
-type Held<'image> = BTreeMap<&'image Holder, Vec<(&'image Requirement, &'image Record)>>;
-
-/// The requirements followed from the records both locks hold.
-struct Followed<'image> {
-    continuations: Vec<Continuation<'image>>,
-    /// The records that provably continue each holder.
-    successors: BTreeMap<&'image Holder, BTreeSet<&'image Holder>>,
-    /// The records of the earlier lock a followed requirement bound and cannot be followed from.
-    lost: Vec<&'image Holder>,
+/// The requirements of `image` by their holder and declared key, one per dependency group.
+fn by_holder(image: &Image) -> BTreeMap<&Holder, BTreeMap<&str, Vec<Listed<'_>>>> {
+    let mut listed: BTreeMap<_, BTreeMap<_, Vec<_>>> = BTreeMap::new();
+    for (requirement, bound) in &image.bindings {
+        listed
+            .entry(&requirement.holder)
+            .or_default()
+            .entry(requirement.key.as_str())
+            .or_default()
+            .push((requirement, bound));
+    }
+    listed
 }
 
-fn follow<'image>(
-    before: &'image Image,
-    after: &'image Image,
-    earlier: &Held<'image>,
-) -> Followed<'image> {
-    let mut later: BTreeMap<&Holder, Vec<Listed<'_>>> = BTreeMap::new();
-    for (requirement, target) in &after.bindings {
-        let listed = later.entry(&requirement.holder).or_default();
-        listed.push((requirement, target.as_ref()));
-    }
-    let mut followed = Followed {
-        continuations: Vec::new(),
-        successors: BTreeMap::new(),
-        lost: Vec::new(),
-    };
-    let mut work: Vec<(&Holder, &Holder)> = before
-        .holders
-        .iter()
-        .filter(|holder| survives(before, after, holder))
-        .map(|holder| (holder, holder))
-        .collect();
-    while let Some((holder, successor)) = work.pop() {
-        let known = followed.successors.entry(holder).or_default();
-        if !known.insert(successor) {
-            continue;
-        }
-        let listed = later.get(successor).map_or(&[][..], Vec::as_slice);
-        for &(requirement, from) in earlier.get(holder).into_iter().flatten() {
-            let outcome = outcome(requirement, from, listed);
-            let gone = match outcome {
-                Outcome::Dropped => true,
-                Outcome::Listed(_, Some(to)) => from.name != to.name,
-                Outcome::Listed(_, None) | Outcome::Unpaired => false,
-            };
-            let pair = match outcome {
-                Outcome::Listed(_, Some(to)) => continued(before, after, from, to),
-                _ => None,
-            };
-            if let Some(pair) = pair {
-                work.push(pair);
-            } else if !gone {
-                followed.lost.extend(before.snapshot(from));
-            }
-            followed.continuations.push(Continuation {
-                requirement,
-                from,
-                outcome,
-            });
-        }
-    }
-    followed
-}
-
-/// The records that left the lock on a path nothing follows: the `lost` ones, those no recorded
-/// requirement bound, and every record below them that left too.
-fn unsettled<'image>(
-    before: &'image Image,
-    after: &Image,
-    earlier: &Held<'image>,
-    mut lost: Vec<&'image Holder>,
-) -> BTreeSet<&'image Holder> {
-    let bound: BTreeSet<&Holder> = earlier
-        .values()
-        .flatten()
-        .filter_map(|(_, target)| before.snapshot(target))
-        .collect();
-    lost.extend(
-        before
-            .holders
-            .iter()
-            .filter(|holder| matches!(holder, Holder::Snapshot(_)) && !bound.contains(holder)),
-    );
-    let mut unsettled = BTreeSet::new();
-    while let Some(holder) = lost.pop() {
-        if !survives(before, after, holder) && unsettled.insert(holder) {
-            let below = earlier.get(holder).into_iter().flatten();
-            lost.extend(below.filter_map(|(_, target)| before.snapshot(target)));
-        }
-    }
-    unsettled
+fn package_name(holder: &Holder) -> Option<&str> {
+    snapshot_package(holder).map(|(name, _)| name)
 }
 
 /// Whether both locks hold `holder` as the same record.
@@ -197,52 +126,17 @@ fn survives(before: &Image, after: &Image, holder: &Holder) -> bool {
         }
 }
 
-/// What became of `requirement`, which bound `from`, in a record that continues its holder and
-/// lists `listed`.
-fn outcome<'image>(
-    requirement: &Requirement,
-    from: &Record,
-    listed: &[Listed<'image>],
-) -> Outcome<'image> {
-    let mut regrouped = false;
-    for &(candidate, target) in listed {
-        if candidate.key == requirement.key {
-            if candidate.group == requirement.group {
-                return Outcome::Listed(candidate, target);
-            }
-            regrouped |= may_bind(from, target);
-        }
-    }
-    if regrouped {
-        Outcome::Unpaired
-    } else {
-        Outcome::Dropped
-    }
-}
-
-/// Whether a requirement that bound `from` can be one that binds `to`, `None` where its value
-/// names no registry release.
-fn may_bind(from: &Record, to: Option<&Record>) -> bool {
-    to.is_none_or(|to| to.name == from.name)
-}
-
-/// The records `from` and `to` as a holder and its successor, when a requirement that moved between
-/// them proves that one continues the other.
-fn continued<'image>(
-    before: &'image Image,
-    after: &'image Image,
-    from: &Record,
-    to: &Record,
-) -> Option<(&'image Holder, &'image Holder)> {
-    let same_release =
-        strip_pnpm_peer_suffixes(&from.locator) == strip_pnpm_peer_suffixes(&to.locator);
-    if !from.same_package(to) || (same_release && !same_resolution(before, after, &from.locator)) {
-        return None;
-    }
-    Some((before.snapshot(from)?, after.snapshot(to)?))
+/// Whether a requirement that bound `from` and binds `to` proves that the two are one package.
+fn one_package(before: &Image, after: &Image, from: &Bound, to: &Bound) -> bool {
+    let (Some(from), Some(to)) = (&from.release, &to.release) else {
+        return false;
+    };
+    from.same_package(to)
+        && (from.version != to.version || same_resolution(before, after, &from.locator))
 }
 
 /// Whether both locks record one `resolution` for the release the snapshot `key` is a context of.
+/// An artifact replaced under its key may require anything.
 fn same_resolution(before: &Image, after: &Image, key: &str) -> bool {
     before
         .holder_resolution(key)

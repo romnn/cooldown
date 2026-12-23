@@ -4259,8 +4259,12 @@ fn settle_copies<L: NodeLock>(
     // own range too.
     // A hold whose copy the edges prove replaced is applied; every other hold keeps its row.
     for hold in advance_held {
-        if hold.change.members.is_empty() && ledger.landing(&hold.change).replaced() {
+        let landing = ledger.landing(&hold.change);
+        let undeclared = hold.change.members.is_empty();
+        if undeclared && landing.replaced() {
             report.applied.push(hold.change);
+        } else if undeclared && landing.left_the_lock() {
+            report.superseded.push(hold.change);
         } else {
             report.skipped.push(hold);
         }

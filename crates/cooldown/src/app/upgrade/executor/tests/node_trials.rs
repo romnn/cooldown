@@ -148,6 +148,24 @@ struct PartialFloat {
     copy: HeldCopy,
 }
 
+/// A copy whose planned move does not land wherever the batch plans the `name@target` in `by`.
+struct Displacement {
+    by: &'static str,
+    copy: HeldCopy,
+    /// Whether the copy leaves the lock, which supersedes its move.
+    leaves: bool,
+}
+
+impl Displacement {
+    fn applies(&self, plan: &Plan, change: &Change) -> bool {
+        self.copy.matches(change)
+            && plan
+                .changes
+                .iter()
+                .any(|planned| format!("{}@{}", planned.package.name, planned.to) == self.by)
+    }
+}
+
 /// Two packages that only resolve at one shared version.
 struct Coupled {
     left: &'static str,
@@ -159,8 +177,7 @@ struct Coupled {
 struct Script {
     holds: Vec<Hold>,
     held_copies: Vec<HeldCopy>,
-    /// A copy's move the resolver leaves out wherever it lands the named package.
-    displaced: Option<(&'static str, HeldCopy)>,
+    displacement: Option<Displacement>,
     partial_float: Option<PartialFloat>,
     coupled: Option<Coupled>,
     float: Option<Float>,
@@ -877,13 +894,13 @@ impl ToolWrite for FakeNode {
                 report.skipped.push(refusal);
                 continue;
             }
-            if let Some((displacing, copy)) = &self.script.displaced
-                && copy.matches(change)
-                && plan
-                    .changes
-                    .iter()
-                    .any(|planned| planned.package.name == *displacing)
+            if let Some(displacement) = &self.script.displacement
+                && displacement.applies(plan, change)
             {
+                if displacement.leaves {
+                    versions.remove(displacement.copy.name);
+                    report.superseded.push(change.clone());
+                }
                 continue;
             }
             versions.insert(copy_slot(&starting, change), change.to.to_string());
@@ -2565,6 +2582,50 @@ async fn a_held_copy_falls_back_beside_its_landed_sibling() -> eyre::Result<()> 
     Ok(())
 }
 
+/// The in-line target of a held major lands although it takes a copy accepted before it out of the
+/// lock: a superseded move is nothing the retry has to keep.
+#[tokio::test]
+async fn a_current_line_target_lands_past_a_move_it_superseded() -> eyre::Result<()> {
+    let fake = dom_and_safe(
+        TargetFallback::CurrentLine,
+        Script {
+            holds: vec![peer_held_dom()],
+            displacement: Some(Displacement {
+                by: "dom@1.1.0",
+                copy: HeldCopy {
+                    name: "safe",
+                    from: "1.0.0",
+                    to: "1.1.0",
+                },
+                leaves: true,
+            }),
+            ..Script::default()
+        },
+        true,
+    );
+    let fixture = fixture(fake, &[("dom", "1.0.0"), ("safe", "1.0.0")])?;
+
+    let outcome = fixture.workspace.upgrade(&major()).await;
+
+    assert_eq!(outcome.exit, Exit::Ok, "{:?}", outcome.errors);
+    assert_eq!(locked(&fixture, "dom")?.as_deref(), Some("1.1.0"));
+    // The superseded move has no row beside the target's and the held major's.
+    assert_eq!(
+        rows(&outcome.items),
+        sorted(vec![
+            applied("dom", "1.0.0", "1.1.0"),
+            skipped(
+                "dom",
+                "1.0.0",
+                "2.0.0",
+                SkipReason::PeerHeld,
+                "plugin@1.0.0 peer-requires dom@^1.0.0"
+            ),
+        ])
+    );
+    Ok(())
+}
+
 /// A candidate whose trial does not keep a move accepted before it is held naming that move, and
 /// the accepted move lands.
 #[tokio::test]
@@ -2574,14 +2635,15 @@ async fn a_candidate_that_displaces_an_accepted_move_is_held_naming_it() -> eyre
         TargetFallback::None,
         Script {
             fresh_child_on_major: true,
-            displaced: Some((
-                "bundler",
-                HeldCopy {
+            displacement: Some(Displacement {
+                by: "bundler@1.1.0",
+                copy: HeldCopy {
                     name: "accepted",
                     from: "1.0.0",
                     to: "1.1.0",
                 },
-            )),
+                leaves: false,
+            }),
             ..Script::default()
         },
     )

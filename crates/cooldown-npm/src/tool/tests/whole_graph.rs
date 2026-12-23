@@ -714,6 +714,40 @@ async fn a_transitive_its_parent_dropped_is_superseded() -> eyre::Result<()> {
     Ok(())
 }
 
+/// The same holds for a transitive the resolve was never handed, held because the root declares
+/// another copy of it: once its copy is gone, no hold can keep it anywhere.
+#[tokio::test]
+async fn a_held_undeclared_copy_that_left_the_lock_is_superseded() -> eyre::Result<()> {
+    let fixture = undeclared_copy(&issue_layout("16.5.0"))?;
+    let settled = read(&fixture.root, "settled.yaml")?;
+    let (header, _) = settled
+        .split_once("snapshots:")
+        .expect("fixture has snapshots");
+    let header = header
+        .replace("parent@1.0.0", "parent@1.1.0")
+        .replace("version: 1.0.0", "version: 1.1.0");
+    std::fs::write(
+        fixture.root.join("settled.yaml"),
+        format!("{header}snapshots:\n  parent@1.1.0: {{}}\n"),
+    )?;
+
+    let report = apply(&fixture.tool, &project(&fixture.root), fixture.plan()).await?;
+
+    assert_eq!(
+        report.superseded,
+        vec![fixture.undeclared.clone()],
+        "{report:?}"
+    );
+    assert!(
+        report
+            .skipped
+            .iter()
+            .all(|skip| skip.change != fixture.undeclared),
+        "{report:?}"
+    );
+    Ok(())
+}
+
 /// The issue's `inline-style-parser` run: the advance's copy stays at 0.2.7 for
 /// `style-to-object` 1.0.14, and only a new `style-to-object` 2.0.2 binds a new 0.2.9 copy.
 /// A copy added elsewhere is no landing of the planned one, so it is held, naming both.
@@ -1082,16 +1116,44 @@ async fn a_dropped_release_no_row_can_name_does_not_reject_the_resolve() -> eyre
     Ok(())
 }
 
-/// A dependent whose rewritten records leave no single pairing of old and new versions credits
-/// no planned move of its copies and reports none as a row or a warning: only the run's
-/// comparison of its first and last lock may report it.
+/// A requirement that changed its dependency group with its dependent's release credits no planned
+/// move of its copy and reports none as a row or a warning: only the run's comparison of its first
+/// and last lock may report it.
 #[tokio::test]
 async fn an_unpaired_requirement_is_neither_a_move_nor_a_warning() -> eyre::Result<()> {
-    use crate::lock::copy_tests::{UNPAIRED_AFTER, UNPAIRED_BEFORE};
+    let lock = |a: &str, group: &str, leaf: &str| {
+        formatdoc! {"
+            lockfileVersion: '9.0'
+
+            importers:
+
+              .:
+                dependencies:
+                  a:
+                    specifier: ^1.0.0
+                    version: {a}
+
+            packages:
+
+              a@{a}:
+                resolution: {{integrity: sha512-a{a}}}
+
+              leaf@{leaf}:
+                resolution: {{integrity: sha512-l{leaf}}}
+
+            snapshots:
+
+              a@{a}:
+                {group}:
+                  leaf: {leaf}
+
+              leaf@{leaf}: {{}}
+        "}
+    };
     let (_directory, root, tool) = settling_project(
         &serde_json::json!({ "a": "^1.0.0" }),
-        UNPAIRED_BEFORE,
-        UNPAIRED_AFTER,
+        &lock("1.0.0", "dependencies", "1.0.0"),
+        &lock("1.1.0", "optionalDependencies", "1.0.1"),
     )?;
     let planned = transitive("leaf", "1.0.0", "1.0.1");
     let plan = Plan {
@@ -1109,7 +1171,7 @@ async fn an_unpaired_requirement_is_neither_a_move_nor_a_warning() -> eyre::Resu
     assert_eq!(hold.change, planned);
     assert!(
         hold.detail.as_deref().is_some_and(|detail| detail
-            .contains("the lock does not pair the leaf 1.0.0 requirement of p@1.0.0")),
+            .contains("the lock does not pair the leaf 1.0.0 requirement of a@1.0.0")),
         "{hold:?}"
     );
     assert!(
