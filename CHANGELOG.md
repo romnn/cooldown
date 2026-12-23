@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- **`upgrade` and `fix` no longer fail on a Cargo project with an unused local `[patch]`, or with a
+  path dependency that inherits from a workspace** nested inside the project or named by the
+  dependency's `package.workspace`.
 - **pnpm upgrades no longer drop a resolved upgrade because a parent of an earlier move changed
   its version or peers.** `outdated`, `upgrade` and `fix` now follow a transitive copy through the
   dependents that moved with it, so such a move is a row of its own instead of a removed and an

@@ -779,7 +779,7 @@ pub(crate) fn relativize(base: &Utf8Path, target: &Utf8Path) -> String {
 /// touching the filesystem, so a `path` dependency compares against a scanned directory the same
 /// way cargo compares it — and a symlinked checkout is not silently rewritten by a canonicalize
 /// cargo never performs.
-fn normalize(path: &Utf8Path) -> Utf8PathBuf {
+pub(crate) fn normalize(path: &Utf8Path) -> Utf8PathBuf {
     let mut normalized = Utf8PathBuf::new();
     for component in path.components() {
         match component {
