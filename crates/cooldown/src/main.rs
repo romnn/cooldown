@@ -59,8 +59,8 @@ fn work() -> std::process::ExitCode {
         }
     };
 
-    // Installed before any work starts, so no signal can arrive before cooldown handles it.
-    if spawn_interrupt_listener().is_err() {
+    // The handlers are installed before the command starts.
+    if !spawn_interrupt_listener() {
         eprintln!(
             "cooldown: warning: cannot handle termination signals; an interrupted run may leave \
              its in-progress changes behind"
@@ -74,26 +74,31 @@ fn work() -> std::process::ExitCode {
     std::process::ExitCode::from(u8::try_from(exit.code()).unwrap_or(1))
 }
 
-/// Starts [`listen_for_interrupts`] on a thread and a runtime of its own, with the handlers
-/// installed before it returns.
+/// Starts [`listen_for_interrupts`] on a thread and a runtime of its own, and returns whether the
+/// handlers are installed.
 ///
 /// The run's workers compute for seconds at a time without yielding, and a listener on their
 /// runtime would wait for one of them twice: to read the signal from the driver, and to be polled.
-/// Sharing nothing with the run, it records a signal however many workers the run has and
+/// This one needs none of them, so it records a signal however many workers the run has and
 /// whatever they are doing.
-fn spawn_interrupt_listener() -> std::io::Result<()> {
-    let runtime = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()?;
-    let signals = {
-        // Installing takes the context of the runtime whose driver reads the signals.
-        let _entered = runtime.enter();
-        Signals::install()?
+fn spawn_interrupt_listener() -> bool {
+    let (report, installed) = std::sync::mpsc::channel();
+    // The thread installs the handlers itself: they stay installed for good, so without a thread
+    // to listen they would swallow every signal.
+    let listener = move || -> std::io::Result<()> {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()?;
+        runtime.block_on(async {
+            let signals = Signals::install()?;
+            let _ = report.send(());
+            listen_for_interrupts(signals).await;
+            Ok(())
+        })
     };
-    std::thread::Builder::new()
-        .name("signals".to_string())
-        .spawn(move || runtime.block_on(listen_for_interrupts(signals)))?;
-    Ok(())
+    let thread = std::thread::Builder::new().name("signals".to_string());
+    // A thread that does not start, or fails before it reports, drops its end of the channel.
+    thread.spawn(listener).is_ok() && installed.recv().is_ok()
 }
 
 /// Turns the first termination signal into a cooperative [`interrupt::request`] and a second one
@@ -198,7 +203,7 @@ mod tests {
             .worker_threads(1)
             .enable_all()
             .build()?;
-        super::spawn_interrupt_listener()?;
+        assert!(super::spawn_interrupt_listener());
 
         // The task holds the worker from before it sends the signal until it has seen the
         // interruption, so nothing on this runtime can have recorded it.
