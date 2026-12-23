@@ -56,10 +56,9 @@ use cooldown_core::{
     FetchContext, FileImages, GeneratedMembers, LockComparison, LockMove, LockReporting,
     LockStatus, LockVerifyReport, MemberRef, MutationExecution, NativePolicyLayer, PackageId,
     PackageRegistry, Plan, PreparedMutation, Project, ProjectMutationFile, ProjectMutationJournal,
-    ProjectMutationState, Release, ReleaseFetcher, ReleaseOrder, ReleaseQuality, ResolveInputs,
-    ResolvedPolicy, Result, RewriteMode, SkipReason, Skipped, SyncReport, SyncScope,
-    TargetFallback, ToolId, ToolRead, ToolWrite, UpdateKind, VerifyReport, Version,
-    fs::RecoveryAuthority,
+    ProjectMutationState, Release, ReleaseFetcher, ReleaseOrder, ReleaseQuality, ResolvedPolicy,
+    Result, RewriteMode, SkipReason, Skipped, SyncReport, SyncScope, TargetFallback, ToolId,
+    ToolRead, ToolWrite, UpdateKind, VerifyReport, Version, fs::RecoveryAuthority,
 };
 use cooldown_registry::SharedHttp;
 use sha2::{Digest as _, Sha256};
@@ -2409,20 +2408,6 @@ impl CargoTool {
     fn inputs_restored(&self, attempt: &MemoAttempt<'_>, before: &MemoKey) -> Result<bool> {
         attempt.validate()?;
         Ok(self.rejection_memo_key(attempt)?.as_ref() == Some(before))
-    }
-
-    /// Revalidates `mutation` through whichever execution mode this platform selected.
-    ///
-    /// The two accessors carry the same parts but enforce different capabilities, so the choice
-    /// has to track [`ToolWrite::mutation_execution`] exactly or every dispatch fails closed.
-    fn mutation_parts<'a>(
-        &self,
-        mutation: &'a PreparedMutation,
-    ) -> Result<(&'a Project, &'a Plan, &'a ProjectMutationJournal)> {
-        match self.mutation_execution() {
-            MutationExecution::Isolated(_) => mutation.isolated_parts_for(self),
-            MutationExecution::InPlace => mutation.parts_for(self),
-        }
     }
 
     /// Re-resolves the **whole** graph under cooldown's window.
@@ -5879,19 +5864,6 @@ impl ToolWrite for CargoTool {
         TargetFallback::LowerOnSelectedLine
     }
 
-    fn resolve_inputs(&self) -> ResolveInputs {
-        // Only the in-place path reads this — the isolated strategy stages its own authoritative
-        // read set — so this is what a non-Unix preview copy is assembled from.
-        // `cargo update`/`generate-lockfile` validates every workspace member's declared targets,
-        // so the throwaway copy must include `.rs` source: a member with an empty `src/` errors
-        // with "no targets specified".
-        // Source is small (the bulk of a repo is build `target/`, which is pruned).
-        ResolveInputs {
-            source_extensions: &["rs"],
-            ..ResolveInputs::DEFAULT
-        }
-    }
-
     fn mutation_execution(&self) -> MutationExecution<'_> {
         // Publishing an isolated trial needs recovery authority, which coordination only grants
         // where the platform can prove its namespace is private to the current user.
@@ -5905,6 +5877,11 @@ impl ToolWrite for CargoTool {
         } else {
             MutationExecution::InPlace
         }
+    }
+
+    fn preview_execution(&self) -> MutationExecution<'_> {
+        // A preview publishes nothing, so it runs in the staged copy on every platform.
+        MutationExecution::Isolated(self)
     }
 
     async fn ensure_no_pending_mutation(&self, project: &Project) -> Result<()> {
@@ -5939,7 +5916,7 @@ impl ToolWrite for CargoTool {
     }
 
     async fn apply(&self, mutation: &PreparedMutation) -> Result<ApplyReport> {
-        let (project, plan, journal) = self.mutation_parts(mutation)?;
+        let (project, plan, journal) = mutation.parts_for(self)?;
         let mut owned = journal.state_for(journal)?;
         self.apply_plan(project, plan, journal, &mut owned, None)
             .await
@@ -5950,7 +5927,7 @@ impl ToolWrite for CargoTool {
         mutation: &PreparedMutation,
         observer: &dyn ApplyObserver,
     ) -> Result<ApplyAttempt> {
-        let (project, plan, journal) = self.mutation_parts(mutation)?;
+        let (project, plan, journal) = mutation.parts_for(self)?;
         // The apply starts from the prepared state and hands back that state, advanced only by its
         // own writes and restores and by the lock each Cargo command wrote, never a capture of the
         // disk, on the in-place path as on a staged copy.
@@ -6080,7 +6057,7 @@ impl ToolWrite for CargoTool {
         before: Option<&[u8]>,
         committed: &[EdgeRebind],
     ) -> Result<EdgeNormalizationReport> {
-        let (project, _, journal) = self.mutation_parts(mutation)?;
+        let (project, _, journal) = mutation.parts_for(self)?;
         let before_lock = before
             .map(|contents| {
                 std::str::from_utf8(contents)

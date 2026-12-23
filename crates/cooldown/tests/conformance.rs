@@ -235,17 +235,6 @@ impl FakeEco {
             generated_members: cooldown_core::GeneratedMembers::undeclared(),
         }
     }
-
-    fn mutation_parts<'a>(
-        &self,
-        mutation: &'a PreparedMutation,
-    ) -> Result<(&'a Project, &'a Plan, &'a ProjectMutationJournal)> {
-        if matches!(self.mutation_execution(), MutationExecution::Isolated(_)) {
-            mutation.isolated_parts_for(self)
-        } else {
-            mutation.parts_for(self)
-        }
-    }
 }
 
 struct FakeMutationStage {
@@ -869,7 +858,7 @@ impl ToolWrite for FakeEco {
     }
 
     async fn apply(&self, mutation: &PreparedMutation) -> Result<ApplyReport> {
-        let (p, plan, _) = self.mutation_parts(mutation)?;
+        let (p, plan, _) = mutation.parts_for(self)?;
         let mut state = self.state.lock();
         state.apply_attempted = true;
         state.apply_attempts += 1;
@@ -974,7 +963,7 @@ impl ToolWrite for FakeEco {
         mutation: &PreparedMutation,
         _observer: &dyn ApplyObserver,
     ) -> Result<ApplyAttempt> {
-        let (p, _, journal) = self.mutation_parts(mutation)?;
+        let (p, _, journal) = mutation.parts_for(self)?;
         let report = self.apply(mutation).await;
         if p.root.join("pending-recovery-on-apply").exists() {
             return Ok(mutation.pending_recovery_attempt(
@@ -1012,7 +1001,7 @@ impl ToolWrite for FakeEco {
         before: Option<&[u8]>,
         committed: &[EdgeRebind],
     ) -> Result<cooldown_core::EdgeNormalizationReport> {
-        let (project, _, _) = self.mutation_parts(mutation)?;
+        let (project, _, _) = mutation.parts_for(self)?;
         if before.is_none() {
             return Ok(cooldown_core::EdgeNormalizationReport::default());
         }

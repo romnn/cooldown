@@ -512,12 +512,13 @@ pub trait ApplyObserver: Send + Sync {
 
 impl ApplyObserver for () {}
 
-/// How the application executes an adapter's resolver mutations.
+/// Who provides the project that an adapter's resolver trials run in.
 #[derive(Clone, Copy)]
 pub enum MutationExecution<'a> {
-    /// Resolver trials run against the source project under the cooperative project lease.
+    /// The application: the source project under the cooperative project lease, or the generic copy
+    /// for a preview.
     InPlace,
-    /// The adapter prepares and publishes a faithful isolated project trial.
+    /// The adapter: a faithful copy it stages itself, and publishes unless the run is a preview.
     Isolated(&'a dyn IsolatedMutationStrategy),
 }
 
@@ -738,7 +739,7 @@ impl PreparedMutation {
         project: &IsolatedMutationProject,
         plan: &Plan,
     ) -> Result<Self> {
-        if !matches!(writer.mutation_execution(), MutationExecution::Isolated(_)) {
+        if !matches!(writer.preview_execution(), MutationExecution::Isolated(_)) {
             return Err(CoreError::LockConflict(
                 "isolated project capability does not belong to an isolated mutation adapter"
                     .to_string(),
@@ -802,27 +803,14 @@ impl PreparedMutation {
         self.source_root.as_deref()
     }
 
-    /// Revalidates an in-place tool-family operation and its write set for one dispatch.
+    /// Revalidates the operation and its write set for one dispatch by `writer`.
     ///
     /// # Errors
     ///
-    /// Returns [`CoreError::LockConflict`] when the writer's tool family or execution mode differs,
-    /// or when the project identity or writable topology changed after preparation.
+    /// Returns [`CoreError::LockConflict`] when the writer's tool family differs or it does not
+    /// execute operations prepared this way, or when the project identity or writable topology
+    /// changed after preparation.
     pub fn parts_for(
-        &self,
-        writer: &(impl ToolWrite + ?Sized),
-    ) -> Result<(&Project, &Plan, &ProjectMutationJournal)> {
-        if self.execution != PreparedMutationExecution::InPlace
-            || !matches!(writer.mutation_execution(), MutationExecution::InPlace)
-        {
-            return Err(CoreError::LockConflict(
-                "operation requires in-place mutation execution".to_string(),
-            ));
-        }
-        self.validated_parts_for(writer)
-    }
-
-    fn validated_parts_for(
         &self,
         writer: &(impl ToolWrite + ?Sized),
     ) -> Result<(&Project, &Plan, &ProjectMutationJournal)> {
@@ -832,6 +820,22 @@ impl PreparedMutation {
                 "{} tool family cannot dispatch an operation prepared for {}",
                 tool.as_str(),
                 self.tool.as_str()
+            )));
+        }
+        let (accepted, prepared_for) = match self.execution {
+            PreparedMutationExecution::InPlace => (
+                matches!(writer.mutation_execution(), MutationExecution::InPlace),
+                "in-place execution",
+            ),
+            PreparedMutationExecution::Isolated => (
+                matches!(writer.preview_execution(), MutationExecution::Isolated(_)),
+                "a copy its adapter staged",
+            ),
+        };
+        if !accepted {
+            return Err(CoreError::LockConflict(format!(
+                "{} refuses an operation prepared for {prepared_for}",
+                tool.as_str()
             )));
         }
         self.journal.validate_project(&self.project.root)?;
@@ -910,26 +914,6 @@ impl PreparedMutation {
         ApplyAttempt {
             outcome: ApplyAttemptOutcome::PendingRecovery { detail },
         }
-    }
-
-    /// Revalidates and exposes an operation whose adapter requires isolated mutation execution.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`CoreError::LockConflict`] when the writer's tool family or execution mode differs,
-    /// or when the prepared project's mutation authority is no longer valid.
-    pub fn isolated_parts_for(
-        &self,
-        writer: &(impl ToolWrite + ?Sized),
-    ) -> Result<(&Project, &Plan, &ProjectMutationJournal)> {
-        if self.execution != PreparedMutationExecution::Isolated
-            || !matches!(writer.mutation_execution(), MutationExecution::Isolated(_))
-        {
-            return Err(CoreError::LockConflict(
-                "operation requires an adapter-prepared isolated mutation project".to_string(),
-            ));
-        }
-        self.validated_parts_for(writer)
     }
 
     /// Derives a retry operation containing only changes authorized by this operation.
@@ -1032,9 +1016,17 @@ pub trait ToolWrite: Send + Sync {
     /// Returns the stable tool-family identifier authorized to consume prepared mutations.
     fn mutation_tool(&self) -> ToolId;
 
-    /// Selects whether resolver trials mutate the source project or a disposable copy.
+    /// Selects where the resolver trials of a run that changes the source project run.
     fn mutation_execution(&self) -> MutationExecution<'_> {
         MutationExecution::InPlace
+    }
+
+    /// Selects where the resolver trials of a preview run, which never publishes.
+    ///
+    /// For [`MutationExecution::InPlace`] the application makes the generic copy that
+    /// [`Self::resolve_inputs`] and [`Self::external_resolve_roots`] describe.
+    fn preview_execution(&self) -> MutationExecution<'_> {
+        self.mutation_execution()
     }
 
     /// Whether this tool's apply engine judges the settled lock for a package left at several
@@ -1450,8 +1442,8 @@ pub trait ToolWrite: Send + Sync {
     /// A healing policy such as
     /// [`EdgePolicy::Canonicalize`](crate::EdgePolicy) still runs when no version change landed.
     /// Adapters without ambiguous edge bindings keep the default no-op.
-    /// A mutating implementation must require [`PreparedMutation::isolated_parts_for`] before
-    /// touching the staged project.
+    /// A mutating implementation must require [`PreparedMutation::parts_for`] before touching the
+    /// project.
     ///
     /// # Errors
     ///
@@ -1701,13 +1693,13 @@ pub trait ToolWrite: Send + Sync {
 
     /// The files this adapter's resolver preview reads from a heuristic throwaway project copy.
     ///
-    /// Only in-place adapters use this generic preview path.
+    /// Only adapters whose [`Self::preview_execution`] is in place use this generic path.
     /// It excludes bulk source and data that can make monorepo copies prohibitively expensive.
     /// The default [`ResolveInputs::DEFAULT`] is the union of dependency metadata across supported
     /// managers, with no source files.
     /// Adapters may add source extensions needed by their preview resolver.
-    /// An adapter that publishes isolated mutations instead supplies an
-    /// [`IsolatedMutationStrategy`] with its own authoritative read set and topology.
+    /// Any other adapter's [`IsolatedMutationStrategy`] stages its own authoritative read set and
+    /// topology.
     fn resolve_inputs(&self) -> ResolveInputs {
         ResolveInputs::DEFAULT
     }
