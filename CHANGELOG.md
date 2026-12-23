@@ -23,8 +23,9 @@
 - **Compact traces of long runs are far smaller:** a file cooldown re-reads to validate it is
   recorded once per state instead of on every read, and per-lookup TRACE diagnostics stay in
   `--full-trace`.
-- **A batch the resolver rejects recovers faster:** the subset whose recovery trial just succeeded
-  is kept as that trial applied it instead of being applied a second time.
+- **A rejected batch recovers faster:** the subset whose recovery trial just succeeded is kept as
+  that trial applied it instead of being applied a second time, and a set that just failed is split
+  instead of being tried again.
 - **Cargo upgrades release a locked blocker whichever side of a version conflict Cargo prints
   first,** so the preferred target is unlocked before the run settles for an older release.
 - **pnpm upgrades no longer claim a dependent's range caps a target the trial did not reach;** the

@@ -34,6 +34,7 @@ use crate::app::advisories::{
 };
 use crate::app::change_key::ChangeKey;
 use crate::app::check::admits_exactly;
+use crate::app::partition::PartitionSearch;
 use crate::app::{
     FetchedRelease, SkippedInfo, TransitiveGate, UpgradeItem, Workspace, diag_from_error,
     recovery_diagnostics, stale_evaluation_skipped,
@@ -1938,16 +1939,11 @@ impl<'a, 'b> ProjectUpgradeExecutor<'a, 'b> {
         // earlier target; only the final joint replay contributes rows to the report.
         let mut accepted = Vec::new();
         let mut rejected: Vec<RejectedUpgrade> = Vec::new();
-        let mut work = Vec::new();
+        let mut search = PartitionSearch::new(lock_changes);
         let retry_held_targets = !self.ctx.opts.fast
             && self.ctx.writer.target_fallback() == TargetFallback::LowerOnSelectedLine;
         let mut stale_holds = 0;
-        if lock_changes.len() == 1 {
-            work.push(lock_changes);
-        } else {
-            push_upgrade_halves(&mut work, lock_changes);
-        }
-        while let Some(group) = work.pop().or_else(|| {
+        while let Some(trial) = search.next_trial(&accepted).or_else(|| {
             if !retry_held_targets || stale_holds == 0 {
                 return None;
             }
@@ -1964,33 +1960,36 @@ impl<'a, 'b> ProjectUpgradeExecutor<'a, 'b> {
                 })
                 .map(|hold| hold.change)
                 .collect();
-            (!retry.is_empty()).then_some(retry)
+            search.push(retry);
+            search.next_trial(&accepted)
         }) {
-            let mut trial = accepted.clone();
-            trial.extend(group.iter().cloned());
             let result = self
-                .try_upgrade_group(trial.clone(), &[], baseline, state, rollback)
+                .try_upgrade_group(trial.changes.clone(), &[], baseline, state, rollback)
                 .await;
             match result {
                 UpgradeTrialResult::Settled(outcomes) => {
-                    let landed = landed_upgrade_changes(&trial, &outcomes, &self.last_gate_graph);
+                    let landed =
+                        landed_upgrade_changes(&trial.changes, &outcomes, &self.last_gate_graph);
                     let lost = lost_move(&accepted, &landed, &outcomes);
                     let preserves_accepted = lost.is_none();
                     let mut outcome = BatchOutcome::default();
                     if !self.restore_upgrade_trial(rollback, baseline, state, &mut outcome) {
                         return UpgradeSelectionResult::Aborted { outcome, rejected };
                     }
-                    if !preserves_accepted && group.len() > 1 {
-                        push_upgrade_halves(&mut work, group);
+                    if !preserves_accepted && trial.group.len() > 1 {
+                        search.split(trial);
                         continue;
                     }
                     if preserves_accepted
-                        && group.iter().any(|change| contains_upgrade(&landed, change))
+                        && trial
+                            .group
+                            .iter()
+                            .any(|change| contains_upgrade(&landed, change))
                     {
                         // Only the holds from earlier trials missed these newly verified targets.
                         stale_holds = rejected.len();
                     }
-                    for change in group {
+                    for change in trial.group {
                         let settled = preserves_accepted
                             && (contains_upgrade(&landed, &change)
                                 || superseded_upgrade(&change, &outcomes));
@@ -2011,12 +2010,12 @@ impl<'a, 'b> ProjectUpgradeExecutor<'a, 'b> {
                     if !self.restore_upgrade_trial(rollback, baseline, state, &mut outcome) {
                         return UpgradeSelectionResult::Aborted { outcome, rejected };
                     }
-                    if group.len() > 1 {
-                        push_upgrade_halves(&mut work, group);
+                    if trial.group.len() > 1 {
+                        search.split(trial);
                     } else {
-                        self.ctx.progress.candidates_decided(&group);
-                        rejected
-                            .extend(group.into_iter().map(|change| block.clone().reject(change)));
+                        self.ctx.progress.candidates_decided(&trial.group);
+                        let held = trial.group.into_iter();
+                        rejected.extend(held.map(|change| block.clone().reject(change)));
                     }
                 }
                 UpgradeTrialResult::Aborted(outcomes) => {
@@ -2027,7 +2026,7 @@ impl<'a, 'b> ProjectUpgradeExecutor<'a, 'b> {
                     {
                         return UpgradeSelectionResult::Aborted { outcome, rejected };
                     }
-                    self.ctx.progress.candidates_decided(&group);
+                    self.ctx.progress.candidates_decided(&trial.group);
                 }
             }
         }
@@ -5843,17 +5842,6 @@ fn landed_as_collateral(change: &Change, outcomes: &[BatchOutcome], graph: &[Dep
                     && item.edge.is_none()
                     && ChangeKey::of_item(item).member_blind() == key
             })
-}
-
-/// Splits `changes` in two and pushes the halves so the left half is processed first (LIFO).
-fn push_upgrade_halves(work: &mut Vec<Vec<Change>>, mut changes: Vec<Change>) {
-    let right = changes.split_off(changes.len() / 2);
-    if !right.is_empty() {
-        work.push(right);
-    }
-    if !changes.is_empty() {
-        work.push(changes);
-    }
 }
 
 /// The note that a generated manifest's projected requirements followed the batch's moves, so it

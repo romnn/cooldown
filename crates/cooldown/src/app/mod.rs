@@ -17,6 +17,7 @@ mod explain;
 mod lanes;
 pub(crate) mod lock;
 mod outdated;
+mod partition;
 mod progress;
 mod project_copy;
 mod read;
