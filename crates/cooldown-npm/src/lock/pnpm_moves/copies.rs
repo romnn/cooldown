@@ -1,24 +1,16 @@
 //! Per-copy accounting of a pnpm resolve from the exact bindings both locks prove.
 //!
 //! A name can resolve to several copies, each bound by its own incoming edges.
-//! Each copy is judged by the continuations of the requirements that bound it.
+//! Each copy is judged by the continuations of the requirements that bound it, the same ones the
+//! lock comparison reports as moves.
 
-use super::{
-    AfterBinding, Holder, Image, ParsedLock, Record, Requirement, split_snapshot_key,
-    strip_pnpm_peer_suffixes,
-};
+use super::continuations::{Continuation, Outcome, continuations};
+use super::{Holder, Image, ParsedLock, snapshot_package};
 use cooldown_core::{Change, Result};
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 
 /// The most dependents a report detail names before it summarizes the rest.
 const NAMED_DEPENDENTS: usize = 3;
-
-fn snapshot_package(holder: &Holder) -> Option<(&str, &str)> {
-    let Holder::Snapshot(key) = holder else {
-        return None;
-    };
-    split_snapshot_key(strip_pnpm_peer_suffixes(key))
-}
 
 /// How reports name the holder of a requirement, with peer context stripped.
 fn label(holder: &Holder) -> String {
@@ -31,33 +23,14 @@ fn label(holder: &Holder) -> String {
     }
 }
 
-/// A package name and declared dependency key that could account for a missing requirement.
-/// The presence of an unmatched slot can explain uncertainty but cannot prove a continuation.
-#[derive(PartialEq, Eq, Hash)]
-struct PackageSlot<'image> {
-    holder: &'image str,
-    key: &'image str,
-}
-
-impl<'image> PackageSlot<'image> {
-    fn of(requirement: &'image Requirement) -> Option<Self> {
-        let (holder, _) = snapshot_package(&requirement.holder)?;
-        Some(Self {
-            holder,
-            key: &requirement.key,
-        })
-    }
-}
-
 /// Where one edge that bound a copy before the resolve went.
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Fate {
     /// The edge binds this version after the resolve, the copy's own version when it stayed.
     Bound(String),
-    /// The dependent no longer requires the name.
-    Dropped,
-    /// Neither lock proves where the requirement continued.
-    Unpaired,
+    /// The locks do not prove where the requirement went on. It may bind this version, or one
+    /// they do not name.
+    Unpaired(Option<String>),
 }
 
 /// One edge into a copy, judged across the resolve.
@@ -94,8 +67,8 @@ impl CopyLedger {
 
     fn from_images(before: &Image, after: &Image) -> Self {
         let mut ledger = Self::default();
-        for (requirement, target) in &after.bindings {
-            if let Some(target) = target {
+        for (requirement, bound) in &after.bindings {
+            if let Some(target) = &bound.release {
                 ledger
                     .binders_after
                     .entry((target.name.clone(), target.version.clone()))
@@ -103,82 +76,68 @@ impl CopyLedger {
                     .insert(label(&requirement.holder));
             }
         }
-        let mut accounted_for = BTreeSet::new();
-        let mut missing = Vec::new();
-        for (requirement, target) in &before.bindings {
-            let after_binding = before.binding_after(after, requirement);
-            if matches!(&after_binding, AfterBinding::SameHolder(_)) {
-                accounted_for.insert(requirement);
-            }
-            let Some(target) = target else {
-                continue;
-            };
+        for target in before
+            .bindings
+            .values()
+            .filter_map(|bound| bound.release.as_ref())
+        {
             ledger
                 .bound_before
                 .insert((target.name.clone(), target.version.clone()));
-            let fate = match after_binding {
-                AfterBinding::SameHolder(Some(to)) if target.same_package(to) => {
-                    Fate::Bound(to.version.clone())
+        }
+
+        for Continuation {
+            requirement,
+            from,
+            outcome,
+        } in continuations(before, after)
+        {
+            // A bound edge is named by the record that holds it now
+            let (holder, fate) = match outcome {
+                Outcome::Proven(now, Some(to)) if from.same_package(to) => {
+                    (&now.holder, Fate::Bound(to.version.clone()))
                 }
-                AfterBinding::SameHolder(Some(to)) if target.name != to.name => Fate::Dropped,
-                AfterBinding::SameHolder(_) | AfterBinding::ChangedHolder => Fate::Unpaired,
-                AfterBinding::Missing => {
-                    missing.push((requirement, target));
+                Outcome::Possible(Some(to)) if from.same_package(to) => {
+                    let version = Some(to.version.clone());
+                    (&requirement.holder, Fate::Unpaired(version))
+                }
+                // The key binds another package now, so the requirement is gone
+                Outcome::Proven(_, Some(to)) | Outcome::Possible(Some(to))
+                    if from.name != to.name =>
+                {
                     continue;
                 }
+                Outcome::Proven(..) | Outcome::Possible(_) => {
+                    (&requirement.holder, Fate::Unpaired(None))
+                }
             };
-            ledger.record(requirement, target, fate);
-        }
-
-        // A continuing holder accounts for its own declaration even when the target is unknown.
-        // Only the declarations left over can leave a missing requirement unpaired.
-        let mut unmatched: HashMap<_, BTreeSet<_>> = HashMap::new();
-        for (requirement, target) in &after.bindings {
-            if !accounted_for.contains(requirement)
-                && let Some(slot) = PackageSlot::of(requirement)
-            {
-                unmatched
-                    .entry(slot)
-                    .or_default()
-                    .insert(target.as_ref().map(|target| target.name.as_str()));
-            }
-        }
-        for (requirement, target) in missing {
-            let fate = if PackageSlot::of(requirement)
-                .and_then(|slot| unmatched.get(&slot))
-                .is_some_and(|names| {
-                    names.contains(&None) || names.contains(&Some(target.name.as_str()))
-                }) {
-                Fate::Unpaired
-            } else {
-                Fate::Dropped
-            };
-            ledger.record(requirement, target, fate);
+            ledger.fates.push(EdgeFate {
+                dependent: snapshot_package(holder).map(|(name, _)| name.to_owned()),
+                holder: label(holder),
+                name: from.name.clone(),
+                from: from.version.clone(),
+                fate,
+            });
         }
         ledger
-    }
-
-    fn record(&mut self, requirement: &Requirement, target: &Record, fate: Fate) {
-        self.fates.push(EdgeFate {
-            dependent: snapshot_package(&requirement.holder).map(|(name, _)| name.to_owned()),
-            holder: label(&requirement.holder),
-            name: target.name.clone(),
-            from: target.version.clone(),
-            fate,
-        });
     }
 
     /// What the resolve did to the copy `change` moves, judged by every edge that bound it.
     pub(crate) fn landing(&self, change: &Change) -> CopyLanding {
         let name = change.package.name.as_str();
         let (from, to) = (change.from.as_str(), change.to.as_str());
-        let mut landing = CopyLanding::default();
+        let release = |version: &str| (name.to_string(), version.to_string());
+        let mut landing = CopyLanding {
+            recorded: self.bound_before.contains(&release(from)),
+            remains: self.binders_after.contains_key(&release(from)),
+            ..CopyLanding::default()
+        };
+        let mut agreeing = BTreeSet::new();
         for edge in self
             .fates
             .iter()
             .filter(|edge| edge.name == name && edge.from == from)
         {
-            landing.recorded = true;
             match &edge.fate {
                 Fate::Bound(version) if version == to => {
                     landing.reached.insert(edge.holder.clone());
@@ -193,19 +152,25 @@ impl CopyLedger {
                         landing.holders.insert(name.clone());
                     }
                 }
-                Fate::Dropped => {}
-                Fate::Unpaired => {
-                    landing.unpaired.insert(edge.holder.clone());
+                Fate::Unpaired(version) => {
+                    let unpaired = if version.as_deref() == Some(to) {
+                        &mut agreeing
+                    } else {
+                        &mut landing.unpaired
+                    };
+                    unpaired.insert(edge.holder.clone());
                 }
             }
         }
-        if !self
-            .bound_before
-            .contains(&(name.to_string(), to.to_string()))
-        {
+        // A requirement that can only bind the target too takes nothing from a proven move, and
+        // proves none
+        if landing.reached.is_empty() {
+            landing.unpaired.append(&mut agreeing);
+        }
+        if !self.bound_before.contains(&release(to)) {
             landing.added_by = self
                 .binders_after
-                .get(&(name.to_string(), to.to_string()))
+                .get(&release(to))
                 .cloned()
                 .unwrap_or_default();
         }
@@ -230,9 +195,21 @@ pub(crate) struct CopyLanding {
     /// The records binding a copy at the target the lock did not hold before: a copy added
     /// elsewhere when no edge of the planned copy moved there.
     added_by: BTreeSet<String>,
+    /// Whether a record still binds the copy's own version.
+    remains: bool,
 }
 
 impl CopyLanding {
+    /// Whether the copy left the lock with every requirement that bound it, so its planned move has
+    /// nothing left to move.
+    pub(crate) fn left_the_lock(&self) -> bool {
+        self.recorded
+            && !self.remains
+            && self.reached.is_empty()
+            && self.behind.is_empty()
+            && self.unpaired.is_empty()
+    }
+
     /// Whether the copy was replaced: some edge moved to exactly the target, and every other edge
     /// either did too or no longer requires the name.
     pub(crate) fn replaced(&self) -> bool {
@@ -447,19 +424,23 @@ pub(crate) mod tests {
               seroval-plugins: 1.6.12(seroval@1.6.12)
     "};
 
-    /// Both holders of the 1.6.11 copy changed identity, so neither target is a proven landing.
+    /// Both holders of the 1.6.11 copy changed their key: `solid-js` its version, which the
+    /// importer's own move proves, and `seroval-plugins` 1.6.12 its peer context, which the moved
+    /// `solid-js` proves in turn. Each keeps its requirement at 1.6.12, so that copy replaced
+    /// 1.6.11 and 1.7.5 did not.
     #[test]
-    fn changed_holders_credit_neither_seroval_target() -> eyre::Result<()> {
+    fn changed_holders_keep_their_requirements() -> eyre::Result<()> {
         let ledger = ledger(SEROVAL_BEFORE, SEROVAL_AFTER)?;
-        for target in ["1.6.12", "1.7.5"] {
-            let landing = ledger.landing(&transitive("seroval", "1.6.11", target));
-            assert!(!landing.replaced(), "{landing:?}");
-            assert!(landing.explains_hold(), "{landing:?}");
-            assert_eq!(
-                landing.unpaired,
-                BTreeSet::from(["seroval-plugins@1.6.12".into(), "solid-js@1.9.17".into()])
-            );
-        }
+        let landed = ledger.landing(&transitive("seroval", "1.6.11", "1.6.12"));
+        assert!(landed.replaced(), "{landed:?}");
+        assert_eq!(
+            landed.reached,
+            BTreeSet::from(["seroval-plugins@1.6.12".into(), "solid-js@1.9.18".into()])
+        );
+
+        let missed = ledger.landing(&transitive("seroval", "1.6.11", "1.7.5"));
+        assert!(!missed.replaced(), "{missed:?}");
+        assert_eq!(missed.settled(), Some("1.6.12"));
         Ok(())
     }
 
@@ -656,24 +637,50 @@ pub(crate) mod tests {
         let before = shared_copy("1.0.0", "1.0.0");
         let after = shared_copy("1.2.0", "1.2.0");
         let planned = transitive("leaf", "1.0.0", "1.2.0");
-        let (header, snapshots) = after
-            .split_once("snapshots:")
-            .expect("fixture has snapshots");
-        let regrouped = snapshots.replacen("dependencies:", "optionalDependencies:", 1);
         for unproven in [
-            after.replace("sha512-p", "sha512-other"),
             after.replacen("leaf: 1.2.0", "leaf: 1.2.0(missing@1.0.0)", 1),
             after.replacen("leaf: 1.2.0", "leaf: link:../leaf", 1),
             after
                 .replacen("leaf: 1.2.0", "leaf: link:../leaf", 1)
                 .replace("p@1.0.0", "p@1.1.0")
                 .replacen("version: 1.0.0", "version: 1.1.0", 1),
-            format!("{header}snapshots:{regrouped}"),
         ] {
             let landing = ledger(&before, &unproven)?.landing(&planned);
             assert!(!landing.replaced(), "{landing:?}");
             assert_eq!(landing.unpaired, BTreeSet::from(["p@1.0.0".into()]));
             assert_eq!(landing.reached, BTreeSet::from(["q@1.0.0".into()]));
+        }
+        Ok(())
+    }
+
+    /// `p` was replaced under its key, or moved `leaf` to another group, so the lock does not prove
+    /// where its requirement went on, only that it may bind what `p` binds now.
+    /// That takes nothing from the move `q` proves where it is the same target, and proves none.
+    #[test]
+    fn an_unproven_requirement_counts_only_where_it_may_bind_another_version() -> eyre::Result<()> {
+        let planned = transitive("leaf", "1.0.0", "1.2.0");
+        let judge = |p_binds: &str, q_binds: &str| -> eyre::Result<[CopyLanding; 2]> {
+            let before = shared_copy("1.0.0", "1.0.0");
+            let after = shared_copy(p_binds, q_binds);
+            let (header, snapshots) = after
+                .split_once("snapshots:")
+                .expect("fixture has snapshots");
+            let regrouped = snapshots.replacen("dependencies:", "optionalDependencies:", 1);
+            let replaced = ledger(&before, &after.replace("sha512-p", "sha512-other"))?;
+            let regrouped = ledger(&before, &format!("{header}snapshots:{regrouped}"))?;
+            Ok([replaced.landing(&planned), regrouped.landing(&planned)])
+        };
+        for landing in judge("1.2.0", "1.2.0")? {
+            assert!(landing.replaced(), "{landing:?}");
+            assert_eq!(landing.reached, BTreeSet::from(["q@1.0.0".into()]));
+        }
+        for landing in judge("1.3.0", "1.2.0")? {
+            assert!(!landing.replaced(), "{landing:?}");
+            assert_eq!(landing.unpaired, BTreeSet::from(["p@1.0.0".into()]));
+        }
+        for landing in judge("1.2.0", "1.0.0")? {
+            assert!(!landing.replaced(), "{landing:?}");
+            assert_eq!(landing.unpaired, BTreeSet::from(["p@1.0.0".into()]));
         }
         Ok(())
     }
@@ -687,34 +694,6 @@ pub(crate) mod tests {
 
         assert!(landing.replaced(), "{landing:?}");
         assert_eq!(landing.reached, BTreeSet::from(["q@1.0.0".into()]));
-        Ok(())
-    }
-
-    /// The surviving snapshot owns its declaration even while verification of its target fails.
-    #[test]
-    fn an_unknown_target_cannot_take_a_deleted_peer_contexts_edge() -> eyre::Result<()> {
-        let before = shared_copy("1.2.0", "1.0.0");
-        let before = formatdoc! {"
-            {before}
-              p@1.0.0(peer@1.0.0):
-                dependencies:
-                  leaf: 1.0.0
-        "};
-        let after =
-            shared_copy("1.2.0", "1.1.0").replacen("leaf: 1.2.0", "leaf: 1.2.0(missing@1.0.0)", 1);
-        let ledger = ledger(&before, &after)?;
-
-        assert!(
-            ledger
-                .landing(&transitive("leaf", "1.0.0", "1.1.0"))
-                .replaced()
-        );
-        assert_eq!(
-            ledger
-                .landing(&transitive("leaf", "1.2.0", "1.1.0"))
-                .unpaired,
-            BTreeSet::from(["p@1.0.0".into()])
-        );
         Ok(())
     }
 
@@ -780,9 +759,11 @@ pub(crate) mod tests {
         Ok(())
     }
 
-    /// A snapshot whose peer context changes holds a different requirement in the next lock.
+    /// A snapshot whose peer context changed keeps its requirement where a requirement both locks
+    /// hold leads to it: the importer's own for `plugin` 7.1.0, and that of `host`, which stayed,
+    /// for `plugin` 7.2.0.
     #[test]
-    fn rewritten_peer_contexts_leave_requirements_unpaired() -> eyre::Result<()> {
+    fn rewritten_peer_contexts_keep_their_requirements() -> eyre::Result<()> {
         let lock = |old: &str, new: &str| {
             formatdoc! {"
                 lockfileVersion: '9.0'
@@ -794,8 +775,14 @@ pub(crate) mod tests {
                       host:
                         specifier: ^1.0.0
                         version: 1.0.0
+                      plugin:
+                        specifier: ^7.1.0
+                        version: 7.1.0(core@{new})
 
                 packages:
+
+                  host@1.0.0:
+                    resolution: {{integrity: sha512-h}}
 
                   plugin@7.1.0:
                     resolution: {{integrity: sha512-p}}
@@ -811,6 +798,14 @@ pub(crate) mod tests {
 
                 snapshots:
 
+                  core@{old}: {{}}
+
+                  core@{new}: {{}}
+
+                  host@1.0.0:
+                    dependencies:
+                      plugin: 7.2.0(core@{old})
+
                   plugin@7.1.0(core@{new}):
                     dependencies:
                       core: {new}
@@ -822,89 +817,14 @@ pub(crate) mod tests {
         };
         let ledger = ledger(&lock("7.29.7", "8.0.9"), &lock("7.29.8", "8.0.10"))?;
 
-        for (from, to) in [("7.29.7", "7.29.8"), ("8.0.9", "8.0.10")] {
+        for (from, to, plugin) in [
+            ("7.29.7", "7.29.8", "plugin@7.2.0"),
+            ("8.0.9", "8.0.10", "plugin@7.1.0"),
+        ] {
             let landing = ledger.landing(&transitive("core", from, to));
-            assert!(!landing.replaced(), "{landing:?}");
-            assert!(landing.explains_hold(), "{landing:?}");
+            assert!(landing.replaced(), "{landing:?}");
+            assert_eq!(landing.reached, BTreeSet::from([plugin.into()]));
         }
-        Ok(())
-    }
-
-    /// `a` stops requiring `leaf`, and the two peer contexts of `p`, binding `leaf` 1.0.0 and
-    /// 1.1.0, are both rewritten to bind 1.0.1 and 1.1.1.
-    pub(crate) const UNPAIRED_BEFORE: &str = indoc! {"
-        lockfileVersion: '9.0'
-
-        importers:
-
-          .:
-            dependencies:
-              a:
-                specifier: ^1.0.0
-                version: 1.0.0
-
-        packages:
-
-          a@1.0.0:
-            resolution: {integrity: sha512-a}
-
-        snapshots:
-
-          a@1.0.0:
-            dependencies:
-              leaf: 1.3.0
-
-          p@1.0.0(peer@1.0.0):
-            dependencies:
-              leaf: 1.0.0
-
-          p@1.0.0(peer@2.0.0):
-            dependencies:
-              leaf: 1.1.0
-    "};
-
-    pub(crate) const UNPAIRED_AFTER: &str = indoc! {"
-        lockfileVersion: '9.0'
-
-        importers:
-
-          .:
-            dependencies:
-              a:
-                specifier: ^1.0.0
-                version: 1.1.0
-
-        packages:
-
-          a@1.1.0:
-            resolution: {integrity: sha512-f}
-
-        snapshots:
-
-          a@1.1.0: {}
-
-          p@1.0.0(peer@1.0.1):
-            dependencies:
-              leaf: 1.0.1
-
-          p@1.0.0(peer@2.0.1):
-            dependencies:
-              leaf: 1.1.1
-    "};
-
-    /// A dependent whose rewritten records bind several versions on each side pairs no old version
-    /// with a new one, so it credits nothing.
-    /// An edge whose dependent stopped requiring the name is dropped, not moved.
-    #[test]
-    fn rewritten_records_with_several_versions_pair_nothing() -> eyre::Result<()> {
-        let ledger = ledger(UNPAIRED_BEFORE, UNPAIRED_AFTER)?;
-
-        let unpaired = ledger.landing(&transitive("leaf", "1.0.0", "1.0.1"));
-        assert!(!unpaired.replaced(), "{unpaired:?}");
-        assert!(unpaired.explains_hold(), "{unpaired:?}");
-        let dropped = ledger.landing(&transitive("leaf", "1.3.0", "1.4.0"));
-        assert!(!dropped.replaced(), "{dropped:?}");
-        assert!(!dropped.explains_hold(), "{dropped:?}");
         Ok(())
     }
 

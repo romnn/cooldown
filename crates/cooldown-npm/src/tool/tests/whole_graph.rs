@@ -535,9 +535,9 @@ fn transitive(name: &str, from: &str, to: &str) -> Change {
 
 /// The issue's `seroval` run: the root's declared copy moves 1.7.4 → 1.7.5 while the undeclared
 /// 1.6.11 copy `solid-js` binds only moves to 1.6.12.
-/// The 1.6.11 copy's planned 1.7.5 is never credited, and its move to 1.6.12 is no row: both
-/// of its holders, `solid-js` and the `seroval-plugins` peer context, changed their own lock
-/// records, so no requirement continues across the two locks to prove it.
+/// The 1.6.11 copy's planned 1.7.5 is never credited, and its move to 1.6.12 is a row of its own:
+/// the importer proves which `solid-js` its holder became, and that one which `seroval-plugins`
+/// peer context the other became.
 #[tokio::test]
 async fn the_old_copy_move_is_reported_beside_the_declared_upgrade() -> eyre::Result<()> {
     use crate::lock::copy_tests::{SEROVAL_AFTER, SEROVAL_BEFORE};
@@ -564,7 +564,7 @@ async fn the_old_copy_move_is_reported_beside_the_declared_upgrade() -> eyre::Re
 
     let report = apply(&tool, &project(&root), plan).await?;
 
-    // The declared moves land.
+    // The declared moves land, with the move the undeclared copy did make.
     let rows: Vec<(&str, &str, &str, bool)> = report
         .applied
         .iter()
@@ -583,6 +583,7 @@ async fn the_old_copy_move_is_reported_beside_the_declared_upgrade() -> eyre::Re
             ("seroval", "1.7.4", "1.7.5", true),
             ("seroval-plugins", "1.7.4", "1.7.6", true),
             ("solid-js", "1.9.17", "1.9.18", true),
+            ("seroval", "1.6.11", "1.6.12", false),
         ],
         "{report:?}"
     );
@@ -593,6 +594,157 @@ async fn the_old_copy_move_is_reported_beside_the_declared_upgrade() -> eyre::Re
     assert_eq!(hold.change, undeclared);
     assert_eq!(hold.reason, SkipReason::MultiVersionHeld);
     assert!(report.warnings.is_empty(), "{:?}", report.warnings);
+    Ok(())
+}
+
+/// A planned transitive move lands although its holder changed its key: the declared `bundler`
+/// move gives `plugin` a new peer context, whose requirement continues the old one, so the copy's
+/// move is still proven and the trial keeps both rows.
+#[tokio::test]
+async fn a_move_whose_holder_changed_its_peer_context_lands() -> eyre::Result<()> {
+    let lock = |bundler: &str, leaf: &str| {
+        formatdoc! {"
+            lockfileVersion: '9.0'
+
+            importers:
+
+              .:
+                dependencies:
+                  bundler:
+                    specifier: ^8.4.0
+                    version: {bundler}
+                  plugin:
+                    specifier: ^1.0.0
+                    version: 1.0.0(bundler@{bundler})
+
+            packages:
+
+              bundler@{bundler}:
+                resolution: {{integrity: sha512-b{bundler}}}
+
+              leaf@{leaf}:
+                resolution: {{integrity: sha512-l{leaf}}}
+
+              plugin@1.0.0:
+                resolution: {{integrity: sha512-p}}
+                peerDependencies:
+                  bundler: ^8.0.0
+
+            snapshots:
+
+              bundler@{bundler}: {{}}
+
+              leaf@{leaf}: {{}}
+
+              plugin@1.0.0(bundler@{bundler}):
+                dependencies:
+                  bundler: {bundler}
+                  leaf: {leaf}
+        "}
+    };
+    let (_directory, root, tool) = settling_project(
+        &serde_json::json!({ "bundler": "^8.4.0", "plugin": "^1.0.0" }),
+        &lock("8.4.0", "7.1.0"),
+        &lock("8.4.1", "7.1.2"),
+    )?;
+    let declared = change("bundler", "8.4.0", "8.4.1", &[("app", ".")]);
+    let accepted = transitive("leaf", "7.1.0", "7.1.2");
+    let plan = Plan {
+        changes: vec![declared.clone(), accepted.clone()],
+        ..Plan::default()
+    };
+
+    let report = apply(&tool, &project(&root), plan).await?;
+
+    assert_eq!(
+        applied_names(&report),
+        vec!["bundler", "leaf"],
+        "{report:?}"
+    );
+    assert!(report.skipped.is_empty(), "{report:?}");
+    Ok(())
+}
+
+/// A declared move whose new release no longer requires the planned transitive takes it out of the
+/// lock: the transitive's move has nothing left to reach, so it neither landed nor is held.
+#[tokio::test]
+async fn a_transitive_its_parent_dropped_is_superseded() -> eyre::Result<()> {
+    let lock = |plugin: &str, dependencies: &str, leaf: &str| {
+        formatdoc! {"
+            lockfileVersion: '9.0'
+
+            importers:
+
+              .:
+                dependencies:
+                  plugin:
+                    specifier: ^1.0.0
+                    version: {plugin}
+
+            packages:
+
+              plugin@{plugin}:
+                resolution: {{integrity: sha512-p{plugin}}}
+            {leaf}
+            snapshots:
+
+              plugin@{plugin}: {dependencies}
+        "}
+    };
+    let leaf = "\n  leaf@7.1.0:\n    resolution: {integrity: sha512-l}\n";
+    let (_directory, root, tool) = settling_project(
+        &serde_json::json!({ "plugin": "^1.0.0" }),
+        &lock("1.0.0", "{dependencies: {leaf: 7.1.0}}", leaf),
+        &lock("1.1.0", "{}", ""),
+    )?;
+    let dropped = transitive("leaf", "7.1.0", "7.1.2");
+    let plan = Plan {
+        changes: vec![
+            change("plugin", "1.0.0", "1.1.0", &[("app", ".")]),
+            dropped.clone(),
+        ],
+        ..Plan::default()
+    };
+
+    let report = apply(&tool, &project(&root), plan).await?;
+
+    assert_eq!(applied_names(&report), vec!["plugin"], "{report:?}");
+    assert_eq!(report.superseded, vec![dropped], "{report:?}");
+    assert!(report.skipped.is_empty(), "{report:?}");
+    Ok(())
+}
+
+/// The same holds for a transitive the resolve was never handed, held because the root declares
+/// another copy of it: once its copy is gone, no hold can keep it anywhere.
+#[tokio::test]
+async fn a_held_undeclared_copy_that_left_the_lock_is_superseded() -> eyre::Result<()> {
+    let fixture = undeclared_copy(&issue_layout("16.5.0"))?;
+    let settled = read(&fixture.root, "settled.yaml")?;
+    let (header, _) = settled
+        .split_once("snapshots:")
+        .expect("fixture has snapshots");
+    let header = header
+        .replace("parent@1.0.0", "parent@1.1.0")
+        .replace("version: 1.0.0", "version: 1.1.0");
+    std::fs::write(
+        fixture.root.join("settled.yaml"),
+        format!("{header}snapshots:\n  parent@1.1.0: {{}}\n"),
+    )?;
+
+    let report = apply(&fixture.tool, &project(&fixture.root), fixture.plan()).await?;
+
+    assert_eq!(
+        report.superseded,
+        vec![fixture.undeclared.clone()],
+        "{report:?}"
+    );
+    assert!(
+        report
+            .skipped
+            .iter()
+            .all(|skip| skip.change != fixture.undeclared),
+        "{report:?}"
+    );
     Ok(())
 }
 
@@ -964,16 +1116,44 @@ async fn a_dropped_release_no_row_can_name_does_not_reject_the_resolve() -> eyre
     Ok(())
 }
 
-/// A dependent whose rewritten records leave no single pairing of old and new versions credits
-/// no planned move of its copies and reports none as a row or a warning: only the run's
-/// comparison of its first and last lock may report it.
+/// A requirement that changed its dependency group with its dependent's release credits no planned
+/// move of its copy and reports none as a row or a warning: only the run's comparison of its first
+/// and last lock may report it.
 #[tokio::test]
 async fn an_unpaired_requirement_is_neither_a_move_nor_a_warning() -> eyre::Result<()> {
-    use crate::lock::copy_tests::{UNPAIRED_AFTER, UNPAIRED_BEFORE};
+    let lock = |a: &str, group: &str, leaf: &str| {
+        formatdoc! {"
+            lockfileVersion: '9.0'
+
+            importers:
+
+              .:
+                dependencies:
+                  a:
+                    specifier: ^1.0.0
+                    version: {a}
+
+            packages:
+
+              a@{a}:
+                resolution: {{integrity: sha512-a{a}}}
+
+              leaf@{leaf}:
+                resolution: {{integrity: sha512-l{leaf}}}
+
+            snapshots:
+
+              a@{a}:
+                {group}:
+                  leaf: {leaf}
+
+              leaf@{leaf}: {{}}
+        "}
+    };
     let (_directory, root, tool) = settling_project(
         &serde_json::json!({ "a": "^1.0.0" }),
-        UNPAIRED_BEFORE,
-        UNPAIRED_AFTER,
+        &lock("1.0.0", "dependencies", "1.0.0"),
+        &lock("1.1.0", "optionalDependencies", "1.0.1"),
     )?;
     let planned = transitive("leaf", "1.0.0", "1.0.1");
     let plan = Plan {
@@ -991,7 +1171,7 @@ async fn an_unpaired_requirement_is_neither_a_move_nor_a_warning() -> eyre::Resu
     assert_eq!(hold.change, planned);
     assert!(
         hold.detail.as_deref().is_some_and(|detail| detail
-            .contains("the lock does not pair the leaf 1.0.0 requirement of p@1.0.0")),
+            .contains("the lock does not pair the leaf 1.0.0 requirement of a@1.0.0")),
         "{hold:?}"
     );
     assert!(

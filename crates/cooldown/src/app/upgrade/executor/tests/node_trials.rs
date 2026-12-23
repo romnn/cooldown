@@ -148,6 +148,41 @@ struct PartialFloat {
     copy: HeldCopy,
 }
 
+/// A copy whose own move does not land in any batch that lands the `name@target` in `by`.
+struct Displacement {
+    by: &'static str,
+    copy: HeldCopy,
+    /// Whether landing `by` takes the copy out of the lock, which supersedes its move.
+    leaves: bool,
+}
+
+impl Displacement {
+    /// Applies what landing `by` does to the copy, once a batch resolved `versions` from the
+    /// `starting` lock and `report` lists what it applied.
+    fn settle(
+        &self,
+        starting: &BTreeMap<String, String>,
+        versions: &mut BTreeMap<String, String>,
+        report: &mut ApplyReport,
+    ) {
+        let landed = |row: &Change| format!("{}@{}", row.package.name, row.to) == self.by;
+        if !report.applied.iter().any(landed) {
+            return;
+        }
+        let own = report
+            .applied
+            .iter()
+            .position(|row| self.copy.matches(row))
+            .map(|index| report.applied.remove(index));
+        if self.leaves {
+            versions.remove(self.copy.name);
+            report.superseded.extend(own);
+        } else if let Some(own) = own {
+            versions.insert(copy_slot(starting, &own), own.from.to_string());
+        }
+    }
+}
+
 /// Two packages that only resolve at one shared version.
 struct Coupled {
     left: &'static str,
@@ -159,6 +194,7 @@ struct Coupled {
 struct Script {
     holds: Vec<Hold>,
     held_copies: Vec<HeldCopy>,
+    displacement: Option<Displacement>,
     partial_float: Option<PartialFloat>,
     coupled: Option<Coupled>,
     float: Option<Float>,
@@ -916,6 +952,9 @@ impl ToolWrite for FakeNode {
                     members: Vec::new(),
                 });
             }
+        }
+        if let Some(displacement) = &self.script.displacement {
+            displacement.settle(&starting, &mut versions, &mut report);
         }
         if let Some(row) = self.partial_float_row(mutation, &report.applied) {
             report.applied.push(row);
@@ -2551,6 +2590,109 @@ async fn a_held_copy_falls_back_beside_its_landed_sibling() -> eyre::Result<()> 
             applied("child", "1.3.0", "1.4.0"),
         ])
     );
+    Ok(())
+}
+
+/// The in-line target of a held major lands although it takes a copy accepted before it out of the
+/// lock: a superseded move is nothing the retry has to keep.
+#[tokio::test]
+async fn a_current_line_target_lands_past_a_move_it_superseded() -> eyre::Result<()> {
+    let fake = dom_and_safe(
+        TargetFallback::CurrentLine,
+        Script {
+            holds: vec![peer_held_dom()],
+            displacement: Some(Displacement {
+                by: "dom@1.1.0",
+                copy: HeldCopy {
+                    name: "safe",
+                    from: "1.0.0",
+                    to: "1.1.0",
+                },
+                leaves: true,
+            }),
+            ..Script::default()
+        },
+        true,
+    );
+    let fixture = fixture(fake, &[("dom", "1.0.0"), ("safe", "1.0.0")])?;
+
+    let outcome = fixture.workspace.upgrade(&major()).await;
+
+    assert_eq!(outcome.exit, Exit::Ok, "{:?}", outcome.errors);
+    assert_eq!(locked(&fixture, "dom")?.as_deref(), Some("1.1.0"));
+    // The final replay lands the target without the superseded move, and the copy is gone again.
+    assert_eq!(locked(&fixture, "safe")?, None);
+    // The superseded move has no row beside the target's and the held major's.
+    assert_eq!(
+        rows(&outcome.items),
+        sorted(vec![
+            applied("dom", "1.0.0", "1.1.0"),
+            skipped(
+                "dom",
+                "1.0.0",
+                "2.0.0",
+                SkipReason::PeerHeld,
+                "plugin@1.0.0 peer-requires dom@^1.0.0"
+            ),
+        ])
+    );
+    Ok(())
+}
+
+/// A candidate whose trial does not keep a move accepted before it is held naming that move, and
+/// the accepted move lands.
+#[tokio::test]
+async fn a_candidate_that_displaces_an_accepted_move_is_held_naming_it() -> eyre::Result<()> {
+    // `dom` 2.0.0 brings a fresh `child`, so the joint trial is blocked and each change is tried.
+    let fake = FakeNode::new(
+        TargetFallback::None,
+        Script {
+            fresh_child_on_major: true,
+            displacement: Some(Displacement {
+                by: "bundler@1.1.0",
+                copy: HeldCopy {
+                    name: "accepted",
+                    from: "1.0.0",
+                    to: "1.1.0",
+                },
+                leaves: false,
+            }),
+            ..Script::default()
+        },
+    )
+    .with_releases("accepted", &[("1.0.0", false), ("1.1.0", false)])
+    .with_releases("bundler", &[("1.0.0", false), ("1.1.0", false)])
+    .with_releases("child", &[("1.0.0", false), ("1.1.0", true)])
+    .with_releases("dom", &[("1.0.0", false), ("2.0.0", false)]);
+    let fixture = fixture(
+        fake,
+        &[
+            ("accepted", "1.0.0"),
+            ("bundler", "1.0.0"),
+            ("child", "1.0.0"),
+            ("dom", "1.0.0"),
+        ],
+    )?;
+
+    let outcome = fixture.workspace.upgrade(&major()).await;
+
+    let rows = rows(&outcome.items);
+    assert!(
+        rows.contains(&applied("accepted", "1.0.0", "1.1.0")),
+        "{rows:?}"
+    );
+    assert!(
+        rows.contains(&skipped(
+            "bundler",
+            "1.0.0",
+            "1.1.0",
+            SkipReason::ResolverConflict,
+            "its trial did not keep the accepted move of accepted 1.0.0 → 1.1.0"
+        )),
+        "{rows:?}"
+    );
+    assert_eq!(locked(&fixture, "accepted")?.as_deref(), Some("1.1.0"));
+    assert_eq!(locked(&fixture, "bundler")?.as_deref(), Some("1.0.0"));
     Ok(())
 }
 

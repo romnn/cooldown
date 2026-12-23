@@ -2860,6 +2860,7 @@ impl<L: NodeLock> NpmTool<L> {
                 // Judged with the holds `apply_with_runner` split off before the resolve.
                 Settled::AdvanceHeld(row) => unresolved.held.push(*row),
                 Settled::Unmoved => {}
+                Settled::Superseded => report.superseded.push(change.clone()),
                 Settled::Short(_) if multi_version.contains(name) => {
                     report.skipped.push(multi_version_hold(
                         change,
@@ -4158,6 +4159,9 @@ enum Settled {
     Applied,
     /// Every declaring member already bound the target, a no-op, neither applied nor held.
     Unmoved,
+    /// The copy of a change without declaring members left the lock
+    /// ([`CopyLanding::left_the_lock`]).
+    Superseded,
     /// The change is held for the reason the row gives.
     Held(Box<Skipped>),
     /// A transitive candidate the advance pass held, which the resolver was never handed; the row
@@ -4203,6 +4207,8 @@ fn settled_verdict(
         let landing = ledger.landing(change);
         if landing.replaced() {
             Settled::Applied
+        } else if landing.left_the_lock() {
+            Settled::Superseded
         } else if landing.explains_hold() {
             Settled::Held(Box::new(copy_hold(change, &landing)))
         } else {
@@ -4251,10 +4257,16 @@ fn settle_copies<L: NodeLock>(
     // Holding a transitive candidate keeps it out of the resolve but does not freeze its copy:
     // pnpm updating the declared copy of the same name re-resolves an undeclared copy within its
     // own range too.
-    // A hold whose copy the edges prove replaced is applied; every other hold keeps its row.
+    // A hold without declaring members is applied where the edges prove its copy replaced, and
+    // superseded where the copy left the lock.
+    // Every other hold keeps its row.
     for hold in advance_held {
-        if hold.change.members.is_empty() && ledger.landing(&hold.change).replaced() {
+        let landing = ledger.landing(&hold.change);
+        let undeclared = hold.change.members.is_empty();
+        if undeclared && landing.replaced() {
             report.applied.push(hold.change);
+        } else if undeclared && landing.left_the_lock() {
+            report.superseded.push(hold.change);
         } else {
             report.skipped.push(hold);
         }

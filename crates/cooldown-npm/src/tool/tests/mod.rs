@@ -3725,10 +3725,9 @@ const PNPM_BINDINGS_AFTER: &str = indoc! {"
           ms@2.1.4: {}
 "};
 
-/// The comparison of two images of a pnpm lock pairs each requirement both images hold: the
-/// importer's `a` and the surviving `b@1.0.0`'s `ms` move, while the `ms` binding of `a@1.0.0`
-/// has no continuation, since its holder became `a@1.1.0`, and `debug` joined the lock and is
-/// no move of anything.
+/// The comparison of two images of a pnpm lock pairs each requirement that went on: the
+/// importer's `a`, the surviving `b@1.0.0`'s `ms`, and the `ms` binding of `a@1.0.0`, which
+/// became `a@1.1.0`, all move, while `debug` joined the lock and is no move of anything.
 /// Every record that left or arrived is a release, each move's ends among them.
 #[test]
 fn pnpm_compare_lock_pairs_each_continuing_requirement() -> color_eyre::eyre::Result<()> {
@@ -3760,8 +3759,8 @@ fn pnpm_compare_lock_pairs_each_continuing_requirement() -> color_eyre::eyre::Re
         &image(PNPM_BINDINGS_AFTER, Some(r#"{ "name": "root" }"#)),
     )?;
 
-    // The importer's move names its member from the later image's root manifest, and
-    // `ms@2.1.2`, which left with its holder, and the new `debug` are releases no move ends at.
+    // The importer's move names its member from the later image's root manifest, and the new
+    // `debug` is a release no move ends at.
     let release = |name: &str, version: &str, moves: Vec<usize>| cooldown_core::LockRelease {
         package: npm(name),
         version: Version::new(version),
@@ -3785,6 +3784,15 @@ fn pnpm_compare_lock_pairs_each_continuing_requirement() -> color_eyre::eyre::Re
                 },
                 cooldown_core::LockMove {
                     package: npm("ms"),
+                    from: Version::new("2.1.2"),
+                    to: Version::new("2.1.4"),
+                    kind: UpdateKind::Patch,
+                    downgrade: false,
+                    label_shared: false,
+                    members: vec![],
+                },
+                cooldown_core::LockMove {
+                    package: npm("ms"),
                     from: Version::new("2.1.3"),
                     to: Version::new("2.1.4"),
                     kind: UpdateKind::Patch,
@@ -3795,13 +3803,13 @@ fn pnpm_compare_lock_pairs_each_continuing_requirement() -> color_eyre::eyre::Re
             ],
             departed: vec![
                 release("a", "1.0.0", vec![0]),
-                release("ms", "2.1.2", vec![]),
-                release("ms", "2.1.3", vec![1]),
+                release("ms", "2.1.2", vec![1]),
+                release("ms", "2.1.3", vec![2]),
             ],
             arrived: vec![
                 release("a", "1.1.0", vec![0]),
                 release("debug", "4.0.0", vec![]),
-                release("ms", "2.1.4", vec![1]),
+                release("ms", "2.1.4", vec![1, 2]),
             ],
         }
     );

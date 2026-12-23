@@ -687,7 +687,7 @@ const SPLIT_AFTER: &str = indoc! {"
       semver@7.5.4: {}
 "};
 
-/// A hold names the surviving binding and the earlier holder whose binding cannot be paired.
+/// A hold names each binding left behind, a moved dependent's by the release it moved to.
 #[test]
 fn a_hold_explains_the_binding_of_each_original_dependent() -> eyre::Result<()> {
     let shared = transitive("semver", "7.3.8", "7.6.2");
@@ -707,12 +707,12 @@ fn a_hold_explains_the_binding_of_each_original_dependent() -> eyre::Result<()> 
     );
 
     let Settled::Held(hold) = verdict else {
-        eyre::bail!("a copy with an unpaired edge is held with its edges' detail");
+        eyre::bail!("a copy that missed its target is held with its edges' detail");
     };
     let detail = hold.detail.unwrap_or_default();
     assert!(
         detail.contains("a@1.0.0 still resolves semver 7.3.8")
-            && detail.contains("the lock does not pair the semver 7.3.8 requirement of b@1.0.0")
+            && detail.contains("b@1.1.0 still resolves semver 7.5.4")
             && !detail.contains("7.0.0"),
         "{detail}"
     );

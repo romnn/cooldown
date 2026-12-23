@@ -1,13 +1,14 @@
 //! The comparison of two images of a `pnpm-lock.yaml`: the moves each proven by a requirement
-//! both images hold, and the releases one image holds and the other does not.
+//! both images prove to be one, and the releases one image holds and the other does not.
 //!
 //! A requirement is the record that holds it, a workspace importer or one peer context of a
 //! resolved package, with the dependency group it is listed under and its declared key.
 //! A move is claimed only where one requirement binds one release record of a package in the
 //! earlier lock and another release record of that package, from the same origin, in the later
 //! one.
-//! A resolved package holds the same requirement in both locks only when its `resolution` is
-//! equal in both, since a package replaced under the same key may require anything.
+//! Which requirement of the later lock an earlier one went on as is proven from the importers down
+//! ([`continuations`]), so a holder that took another version or peer context keeps its
+//! requirements.
 //! Pairing departing copies with arriving ones by name, newest version, or count would invent
 //! moves between unrelated copies.
 //!
@@ -16,6 +17,7 @@
 //! Its peer contexts are no part of it, so a package that only changed which peers it binds
 //! neither left nor entered the lock.
 
+mod continuations;
 mod copies;
 
 pub(crate) use copies::CopyLanding;
@@ -23,12 +25,13 @@ pub use copies::CopyLedger;
 #[cfg(all(test, unix))]
 pub(crate) use copies::tests as copy_tests;
 
+use self::continuations::{Continuation, Outcome, continuations};
 use super::bindings::split_snapshot_key;
 use super::yarn::tarball_registry;
 use super::{
     DIRECT_GROUPS, NodeLock as _, Pnpm, PnpmImporter, PnpmLockDocument, PnpmResolution,
-    PnpmSnapshotsDocument, Tolerant, is_workspace_relative, parse_pnpm_document_strict,
-    parse_pnpm_yaml, snapshot_edge_target, strip_pnpm_peer_suffixes, trailing_group_start,
+    PnpmSnapshotsDocument, Tolerant, is_url_resolution, is_workspace_relative,
+    parse_pnpm_document_strict, parse_pnpm_yaml, strip_pnpm_peer_suffixes, trailing_group_start,
 };
 use crate::registry::NPM;
 use crate::version;
@@ -50,6 +53,67 @@ enum Holder {
     Snapshot(String),
 }
 
+impl Holder {
+    /// The record the value `reference` names where `self` lists it under `key`, whether or not
+    /// the lock holds that record.
+    ///
+    /// pnpm writes one of two forms as an importer's `version:` and as a snapshot's dependency
+    /// alike, and reads them back as this does (`refToRelative` in its `deps/path` package):
+    ///
+    /// - `link:<path>` names the importer at `<path>`, which is relative to the importer that
+    ///   lists it, and to the lock's directory where a snapshot does.
+    /// - Any other value names a snapshot.
+    ///   Under an aliased key it spells the snapshot's whole key (`real@1.2.3`), and otherwise
+    ///   the part after `key@`: a registry version, a `file:` path, a git or tarball URL or a
+    ///   `runtime:` version, with the patch, peer and hashed peer groups the key ends in.
+    fn named(&self, key: &str, reference: &str) -> Self {
+        if let Some(path) = reference.strip_prefix("link:") {
+            let base = match self {
+                Self::Importer(importer) => importer.as_str(),
+                Self::Snapshot(_) => ".",
+            };
+            return Self::Importer(importer_path(base, path));
+        }
+        // An aliased value spells its package before the first `:` of a source and the first `(`
+        // of a peer group, either of which can hold an `@` of its own.
+        let aliased = reference.starts_with('@')
+            || reference.find('@').is_some_and(|at| {
+                reference
+                    .find([':', '('])
+                    .is_none_or(|source_or_group| at < source_or_group)
+            });
+        Self::Snapshot(if aliased {
+            reference.to_owned()
+        } else {
+            format!("{key}@{reference}")
+        })
+    }
+}
+
+/// The path of the importer that `target` names from the importer at `base`, with `.` and `..`
+/// folded the way pnpm writes an importer's path.
+///
+/// A target that climbs out of the lock's directory keeps the `..` it climbs by, so it never reads
+/// as a path inside it.
+fn importer_path(base: &str, target: &str) -> String {
+    // A lock separates path segments with `/` on every platform.
+    let mut segments: Vec<&str> = Vec::new();
+    for segment in base.split('/').chain(target.split('/')) {
+        match segment {
+            "" | "." => {}
+            ".." if segments.last().is_some_and(|last| *last != "..") => {
+                segments.pop();
+            }
+            segment => segments.push(segment),
+        }
+    }
+    if segments.is_empty() {
+        ".".to_owned()
+    } else {
+        segments.join("/")
+    }
+}
+
 /// One requirement of a pnpm lock: the record that holds it, the dependency group it is listed
 /// under, and its declared key, an npm alias's own key included.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
@@ -62,10 +126,14 @@ struct Requirement {
 impl Requirement {
     /// The importer whose declaration this is, named by its `package.json` in `manifests` and by
     /// its path where that manifest was not captured or names nothing.
+    /// An importer outside the workspace is no member of it.
     fn member(&self, manifests: &FileImages) -> Option<MemberRef> {
         let Holder::Importer(path) = &self.holder else {
             return None;
         };
+        if !is_workspace_relative(path) {
+            return None;
+        }
         Some(MemberRef {
             name: manifest_name(manifests, path).unwrap_or_else(|| path.clone()),
             path: path.clone(),
@@ -117,18 +185,23 @@ impl Record {
     }
 }
 
-/// What the later lock records under an earlier requirement's exact key.
-enum AfterBinding<'image> {
-    Missing,
-    ChangedHolder,
-    /// The same holder still lists this requirement. Its target may be unreadable.
-    SameHolder(Option<&'image Record>),
+/// What a requirement's value names.
+struct Bound {
+    /// The record ([`Holder::named`]), which the lock need not hold, and `None` for a value that
+    /// could not be read.
+    holder: Option<Holder>,
+    /// The registry release, if the record is a snapshot of one.
+    release: Option<Record>,
 }
 
 /// The requirements and package resolutions of one pnpm lock.
 struct Image {
-    /// Each listed requirement, with its registry target where its value names one.
-    bindings: BTreeMap<Requirement, Option<Record>>,
+    /// Every importer and snapshot, those that list no requirement included.
+    holders: BTreeSet<Holder>,
+    /// Each listed requirement, with what its value names.
+    bindings: BTreeMap<Requirement, Bound>,
+    /// The key of every `packages:` entry.
+    entries: BTreeSet<String>,
     /// The `resolution` of each `packages:` entry that has one, by the entry's key.
     resolutions: BTreeMap<String, PnpmResolution>,
 }
@@ -216,68 +289,58 @@ impl Image {
                 Some((key.to_owned(), resolution))
             })
             .collect();
+        let entries: BTreeSet<String> = document.packages.keys().map(str::to_owned).collect();
         let snapshot_keys: BTreeSet<&str> = snapshots.snapshots.keys().collect();
 
-        // The record each requirement binds
+        // What each requirement's value names
         let mut bindings = BTreeMap::new();
         for (requirement, value) in listed(document, snapshots) {
-            let record = value.and_then(|value| target(&requirement.key, value)).map(
-                |Target {
-                     name,
-                     version,
-                     locator,
-                 }| {
-                    // A peer-suffixed locator needs its own snapshot in addition to the release.
-                    let base = format!("{name}@{version}");
-                    let origin = if locator == base || snapshot_keys.contains(locator.as_str()) {
-                        resolutions
-                            .get(&base)
-                            .and_then(|resolution| origin(&base, resolution))
-                    } else {
-                        None
-                    };
-                    Record {
-                        name,
-                        origin,
-                        version,
-                        locator,
-                    }
-                },
-            );
-            bindings.insert(requirement, record);
+            let holder = value.map(|value| requirement.holder.named(&requirement.key, value));
+            let release = match &holder {
+                Some(Holder::Snapshot(locator)) => {
+                    // The key carries its peer context, which is no part of the release.
+                    let release = member_of(locator, &entries).entry;
+                    // A peer context needs its own snapshot in addition to the release.
+                    let recorded = *locator == release || snapshot_keys.contains(locator.as_str());
+                    // A key that spells a source in place of a version names no registry release.
+                    split_snapshot_key(&release)
+                        .filter(|(_, version)| !is_url_resolution(version))
+                        .map(|(name, version)| Record {
+                            name: name.to_owned(),
+                            origin: resolutions
+                                .get(&release)
+                                .filter(|_| recorded)
+                                .and_then(|resolution| origin(&release, resolution)),
+                            version: version.to_owned(),
+                            locator: locator.clone(),
+                        })
+                }
+                _ => None,
+            };
+            bindings.insert(requirement, Bound { holder, release });
         }
 
+        let holders = document
+            .importers
+            .keys()
+            .map(|path| Holder::Importer(path.to_owned()))
+            .chain(
+                snapshot_keys
+                    .into_iter()
+                    .map(|key| Holder::Snapshot(key.to_owned())),
+            )
+            .collect();
         Self {
+            holders,
             bindings,
+            entries,
             resolutions,
         }
     }
 
-    /// The `resolution` of the package whose snapshot `key` is, peer suffix stripped.
+    /// The `resolution` of the package whose snapshot `key` is.
     fn holder_resolution(&self, key: &str) -> Option<&PnpmResolution> {
-        self.resolutions.get(strip_pnpm_peer_suffixes(key))
-    }
-
-    /// Whether `after` lists the requirement and both locks identify its holder.
-    fn binding_after<'after>(
-        &self,
-        after: &'after Self,
-        requirement: &Requirement,
-    ) -> AfterBinding<'after> {
-        let Some(target) = after.bindings.get(requirement) else {
-            return AfterBinding::Missing;
-        };
-        let same_holder = match &requirement.holder {
-            Holder::Importer(_) => true,
-            Holder::Snapshot(key) => self
-                .holder_resolution(key)
-                .is_some_and(|resolution| after.holder_resolution(key) == Some(resolution)),
-        };
-        if same_holder {
-            AfterBinding::SameHolder(target.as_ref())
-        } else {
-            AfterBinding::ChangedHolder
-        }
+        self.resolutions.get(&member_of(key, &self.entries).entry)
     }
 }
 
@@ -426,9 +489,6 @@ fn listed<'a>(
         let Some(importer) = importer.known() else {
             continue;
         };
-        if !is_workspace_relative(path) {
-            continue;
-        }
         for (group, entries) in DIRECT_GROUPS.into_iter().zip(importer.groups()) {
             for (key, entry) in entries.entries() {
                 let value = entry.known().and_then(|entry| entry.version.as_deref());
@@ -475,33 +535,12 @@ fn origin(key: &str, resolution: &PnpmResolution) -> Option<Origin> {
     tarball_registry(name, version, resolution.tarball()?).map(Origin::Registry)
 }
 
-/// The registry release a requirement value names.
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct Target {
-    /// The real package, the alias target for an aliased key.
-    name: String,
-    /// The bound version, peer suffix stripped.
-    version: String,
-    /// The bound record as the `snapshots:` section keys it, peer suffix included.
-    locator: String,
-}
-
-/// The registry release the requirement `key: value` names, or `None` for a value that is no
-/// registry version.
-fn target(key: &str, value: &str) -> Option<Target> {
-    let (name, version) = snapshot_edge_target(key, value)?;
-    // An aliased value spells the real package itself (`real@1.2.3`); any other value is the
-    // version of the key's own package.
-    let locator = if strip_pnpm_peer_suffixes(value) == version {
-        format!("{key}@{value}")
-    } else {
-        value.to_string()
+/// The package name and version or source reference a snapshot's key spells, peer context stripped.
+fn snapshot_package(holder: &Holder) -> Option<(&str, &str)> {
+    let Holder::Snapshot(key) = holder else {
+        return None;
     };
-    Some(Target {
-        name,
-        version,
-        locator,
-    })
+    split_snapshot_key(strip_pnpm_peer_suffixes(key))
 }
 
 /// The two records a group of requirements moved between.
@@ -593,15 +632,13 @@ pub(crate) fn compare_lock(
 /// The moves from the image `before` to the image `after`, sorted by package, origin, versions
 /// and peer context.
 ///
-/// One move gathers every requirement both locks hold, under the same record, group and key, that
-/// bound one record before and another record after, of the same real package from the same
-/// origin, at versions npm semver orders apart.
-/// A record whose key changed, such as a package whose peer context or version moved, holds no
-/// requirement of the other lock; an alias retargeted onto another package, a move between two
-/// explicit registries, and a change of peer context or build metadata alone move nothing.
-/// Neither does a requirement the locks do not prove the same requirement of the same origin:
-/// its holder's `resolution` differs or is missing, or one side names its registry and the other
-/// does not.
+/// One move gathers every requirement that provably went on ([`continuations`]) and bound one
+/// record before and another record after, of the same real package from the same origin, at
+/// versions npm semver orders apart.
+/// An alias retargeted onto another package, a move between two explicit registries, and a change
+/// of peer context or build metadata alone move nothing.
+/// Neither does a requirement whose holder no record provably continues, or one whose origin the
+/// locks do not prove the same, such as when one side names its registry and the other does not.
 /// Each peer context of a release is its own record, so the moves of two contexts stay apart.
 /// A move names the importers among its requirements by the `package.json` that `manifests`
 /// captured for each.
@@ -612,11 +649,13 @@ fn prove<'image>(
 ) -> Vec<Proven<'image>> {
     // Group the continuing requirements by the records they moved between
     let mut grouped: BTreeMap<Endpoints<'_>, BTreeSet<MemberRef>> = BTreeMap::new();
-    for (requirement, from) in &before.bindings {
-        let Some(from) = from else {
-            continue;
-        };
-        let AfterBinding::SameHolder(Some(to)) = before.binding_after(after, requirement) else {
+    for Continuation {
+        requirement,
+        from,
+        outcome,
+    } in continuations(before, after)
+    {
+        let Outcome::Proven(_, Some(to)) = outcome else {
             continue;
         };
         if !from.same_package(to) || step(&from.version, &to.version).is_none() {
