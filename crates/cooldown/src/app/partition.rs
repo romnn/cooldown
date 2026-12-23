@@ -1,6 +1,6 @@
-//! The work list of a partition search, the ddmin idea: it finds a deterministic subset of a failed
-//! batch by trying one group after another on top of the changes already accepted, and splitting
-//! each group that fails.
+//! The work list of a partition search, which finds a subset of a failed batch that works: it tries
+//! one group of changes after another on top of those already accepted, and splits a group that
+//! fails.
 
 use cooldown_core::Change;
 
@@ -8,8 +8,10 @@ use cooldown_core::Change;
 pub(crate) struct PartitionSearch {
     /// Taken from the end, so a group's left half comes before its right one.
     groups: Vec<Vec<Change>>,
-    /// The whole set of the last trial that failed with more than one new change.
+    /// The changes of the last trial that failed with a group to split.
     failed: Vec<Change>,
+    /// Whether those changes failed twice in a row, so the failure was no passing one.
+    confirmed: bool,
 }
 
 /// One trial of a partition search.
@@ -26,6 +28,7 @@ impl PartitionSearch {
         let mut search = PartitionSearch {
             groups: Vec::new(),
             failed: batch.clone(),
+            confirmed: false,
         };
         search.push_halves(batch);
         search
@@ -33,15 +36,17 @@ impl PartitionSearch {
 
     /// The next trial on top of `accepted`, or `None` when every group is decided.
     ///
-    /// Once everything before a group in the last failed set was accepted, the two make up that
-    /// set again, so the group is split without a trial.
-    /// A single change is always tried: its verdict must not rest on an earlier failure, which
-    /// may have been a passing one.
+    /// Once every change before a group was accepted, the accepted changes and the group are the
+    /// set that failed before.
+    /// It is tried a second time, since the failure may have been a passing one, such as a
+    /// registry error, and the group may only work as a whole.
+    /// After that the group is split without a trial, down to single changes, which are always
+    /// tried.
     pub(crate) fn next_trial(&mut self, accepted: &[Change]) -> Option<PartitionTrial> {
         loop {
             let group = self.groups.pop()?;
             let changes: Vec<Change> = accepted.iter().chain(&group).cloned().collect();
-            if group.len() == 1 || changes != self.failed {
+            if group.len() == 1 || !self.confirmed || changes != self.failed {
                 return Some(PartitionTrial { group, changes });
             }
             self.push_halves(group);
@@ -50,11 +55,12 @@ impl PartitionSearch {
 
     /// Splits the group of `trial`, which failed with more than one change in it.
     pub(crate) fn split(&mut self, trial: PartitionTrial) {
+        self.confirmed = trial.changes == self.failed;
         self.failed = trial.changes;
         self.push_halves(trial.group);
     }
 
-    /// Queues `group` to be tried next, as a whole.
+    /// Queues `group` to be tried next.
     pub(crate) fn push(&mut self, group: Vec<Change>) {
         if !group.is_empty() {
             self.groups.push(group);

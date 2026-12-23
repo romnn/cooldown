@@ -1080,43 +1080,40 @@ mod tests {
         Ok(())
     }
 
-    /// Once everything before a group was accepted, the group makes up the batch that failed, so it
-    /// is split without another trial. The culprit still gets its own.
+    /// With the culprit last, every group on the way to it makes up the failed batch again. The
+    /// batch is tried a second time, then only once more for the culprit itself.
     #[tokio::test]
-    async fn the_search_does_not_retry_a_group_that_makes_up_the_failed_batch() -> eyre::Result<()>
-    {
+    async fn the_search_tries_the_failed_batch_no_more_than_it_needs() -> eyre::Result<()> {
         let temp = temp_project();
-        let writer = MockWriter::new(|names| !names.iter().any(|name| name == "d"));
-        let report = apply_resilient(&writer, &temp.project, &plan(&["a", "b", "c", "d"])).await?;
+        let batch: Vec<String> = (0..16).map(|index| format!("c{index:02}")).collect();
+        let batch: Vec<&str> = batch.iter().map(String::as_str).collect();
+        let writer = MockWriter::new(|names| !names.iter().any(|name| name == "c15"));
+        let report = apply_resilient(&writer, &temp.project, &plan(&batch)).await?;
 
-        assert_eq!(
-            writer.trials(),
-            [
-                vec!["a", "b", "c", "d"],
-                vec!["a", "b"],
-                vec!["a", "b", "c"],
-                vec!["a", "b", "c", "d"],
-                vec!["a", "b", "c"],
-            ]
-        );
-        assert_eq!(skipped_names(&report), BTreeSet::from(["d".to_owned()]));
+        let whole = writer.trials();
+        let whole = whole.iter().filter(|trial| trial.len() == batch.len());
+        assert_eq!(whole.count(), 3);
+        assert_eq!(report.applied.len(), 15);
+        assert_eq!(skipped_names(&report), BTreeSet::from(["c15".to_owned()]));
         Ok(())
     }
 
-    /// A batch that failed once, for example on a registry error, holds nothing: each change is
-    /// judged by a trial of its own, never by the failure remembered for the batch.
+    /// A batch that failed once in passing, for example on a registry error, holds nothing, not
+    /// even the changes that only work together.
     #[tokio::test]
     async fn a_batch_that_failed_in_passing_lands_whole() -> eyre::Result<()> {
         let temp = temp_project();
         let failures = AtomicUsize::new(1);
-        let writer = MockWriter::new(move |_| {
-            failures
+        let writer = MockWriter::new(move |names| {
+            let has = |name: &str| names.iter().any(|other| other == name);
+            let passed = failures
                 .try_update(Ordering::SeqCst, Ordering::SeqCst, |left| {
                     left.checked_sub(1)
                 })
-                .is_err()
+                .is_err();
+            passed && has("package") == has("its-peer")
         });
-        let batch = plan(&["a", "b", "c", "d"]);
+        let batch = plan(&["a", "b", "package", "its-peer"]);
         let report = apply_resilient(&writer, &temp.project, &batch).await?;
 
         assert_eq!(names(&report.applied), names(&batch.changes));
@@ -1149,6 +1146,7 @@ mod tests {
                 vec!["patched", "parent", "other"],
                 vec!["parent", "other"],
                 vec!["patched"],
+                vec!["patched", "parent", "other"],
                 vec!["patched", "parent"],
                 vec!["patched", "other"],
             ],
