@@ -2552,16 +2552,21 @@ impl<'a, 'b> ProjectUpgradeExecutor<'a, 'b> {
                 max_major: Vec::new(),
             })));
         }
+        Ok(self.other_lock_refusal().await?.map(TrialBlock::OtherLock))
+    }
+
+    /// How the project's files, as the pass has them now, leave another project's lock
+    /// unresolvable, or `None` when they leave every one resolvable.
+    async fn other_lock_refusal(&self) -> cooldown_core::Result<Option<SkippedInfo>> {
         let UpgradeCtx {
             observed,
             pctx,
             source_root,
             ..
         } = &self.ctx;
-        let refusal = observed
+        observed
             .refusal(pctx.tool, source_root, &pctx.project.root)
-            .await?;
-        Ok(refusal.map(TrialBlock::OtherLock))
+            .await
     }
 
     /// The writer's native gate's own verdict on a trial that would commit, reached on its
@@ -3840,29 +3845,22 @@ impl<'a, 'b> ProjectUpgradeExecutor<'a, 'b> {
             self.acc.errors.extend(errors);
             let mut applied = 0;
             let mut failed = false;
+            let mut stalled = None;
             if !changes.is_empty() {
                 self.ctx
                     .progress
                     .candidates(&changes, "checking cooldown fixes");
                 let decided = changes.clone();
-                let outcome = self
-                    .apply_batch_with_rollback(
-                        changes,
-                        &[],
-                        state,
-                        None,
-                        BatchProvenance {
-                            notes: notes.into_iter().collect(),
-                            made_room_for: None,
-                        },
-                        TargetSearch::Exhaustive,
-                    )
-                    .await;
+                let notes = notes.into_iter().collect();
+                let outcome = Box::pin(self.apply_fix_round(changes, notes, state)).await;
                 self.ctx.progress.candidates_decided(&decided);
                 applied = outcome.applied_count();
                 failed = outcome.errored_count() > 0;
                 Self::advance_trial_state(&outcome, state);
-                if let ControlFlow::Break(conflict) = self.merge_batch_outcome(outcome) {
+                if applied == 0 && !outcome.has_restore_conflict() {
+                    // A room that lands gives what this batch held another round.
+                    stalled = Some(outcome);
+                } else if let ControlFlow::Break(conflict) = self.merge_batch_outcome(outcome) {
                     return ControlFlow::Break(conflict);
                 }
             }
@@ -3873,7 +3871,7 @@ impl<'a, 'b> ProjectUpgradeExecutor<'a, 'b> {
                 if failed {
                     warnings.extend(held.unsearched());
                     self.emit_fix_warnings(warnings);
-                    return ControlFlow::Continue(());
+                    return self.merge_batch_outcomes(stalled);
                 }
                 let authority = self.fix_authority(transitive, downgrade_pinned);
                 let round = Box::pin(self.plan_rooms(held, authority, limits)).await;
@@ -3888,7 +3886,7 @@ impl<'a, 'b> ProjectUpgradeExecutor<'a, 'b> {
                 }
                 if !landed {
                     self.emit_fix_warnings(warnings);
-                    return ControlFlow::Continue(());
+                    return self.merge_batch_outcomes(stalled);
                 }
             }
             let Some(next) = self.scoped_deps(GraphRead::Replan).await else {
@@ -3930,6 +3928,71 @@ impl<'a, 'b> ProjectUpgradeExecutor<'a, 'b> {
         }
         self.emit_fix_warnings(warnings);
         ControlFlow::Continue(())
+    }
+
+    /// Applies one round's downgrades as one batch or, when that would leave another project's lock
+    /// unresolvable, as the first smaller batch that does not.
+    ///
+    /// A refused batch leaves the project as it was, so each attempt starts from the graph the
+    /// round was planned on, and the one that lands is the round's result.
+    /// What it left out is planned again on the graph it leaves, if that still needs it, so only a
+    /// round that lands nothing holds its changes.
+    async fn apply_fix_round(
+        &mut self,
+        changes: Vec<Change>,
+        notes: HashMap<ChangeKey, String>,
+        state: &TrialState,
+    ) -> BatchOutcome {
+        let mut round = self.apply_fix_batch(changes.clone(), &notes, state).await;
+        if round.other_lock.is_none() || round.has_restore_conflict() {
+            return round;
+        }
+        let mut reasons = HashMap::new();
+        for attempt in smaller_fix_rounds(&changes) {
+            let lone_suspect = match suspects(&attempt)[..] {
+                [suspect] => Some(ChangeKey::of(suspect)),
+                _ => None,
+            };
+            let mut outcome = self.apply_fix_batch(attempt, &notes, state).await;
+            if outcome.has_restore_conflict() {
+                return outcome;
+            }
+            match outcome.other_lock.take() {
+                Some(refusal) => reasons.extend(lone_suspect.map(|suspect| (suspect, refusal))),
+                None if outcome.applied_count() > 0 || outcome.errored_count() > 0 => {
+                    return outcome;
+                }
+                None => reasons.extend(outcome.into_holds()),
+            }
+        }
+        // The whole round's refusal names one conflict, which need not be every change's.
+        for item in round.items.iter_mut().filter(|item| item.error.is_none()) {
+            if let Some(own) = reasons.remove(&ChangeKey::of_item(item)) {
+                item.skipped = Some(own);
+            }
+        }
+        round
+    }
+
+    async fn apply_fix_batch(
+        &mut self,
+        changes: Vec<Change>,
+        notes: &HashMap<ChangeKey, String>,
+        state: &TrialState,
+    ) -> BatchOutcome {
+        let provenance = BatchProvenance {
+            notes: notes.clone(),
+            made_room_for: None,
+        };
+        self.apply_batch_with_rollback(
+            changes,
+            &[],
+            state,
+            None,
+            provenance,
+            TargetSearch::Exhaustive,
+        )
+        .await
     }
 
     /// Downgrade any too-fresh transitive a forward `upgrade` move floated up, to a fixpoint — the
@@ -4067,7 +4130,7 @@ impl<'a, 'b> ProjectUpgradeExecutor<'a, 'b> {
     ) -> (Vec<BatchOutcome>, bool) {
         let mut outcomes = Vec::new();
         let mut rooms = rooms.into_iter();
-        while let Some(room) = rooms.next() {
+        while let Some(mut room) = rooms.next() {
             for proposal in room.proposals {
                 self.ctx
                     .progress
@@ -4094,6 +4157,9 @@ impl<'a, 'b> ProjectUpgradeExecutor<'a, 'b> {
                     // A room that did not land whole is told by its held warning: what the
                     // attempt decided about its parts describes a lock the run did not keep.
                     outcome.discard_verdicts();
+                }
+                if let Some(refusal) = &outcome.other_lock {
+                    room.refused.message = format!("{}; {}", room.refused.message, refusal.message);
                 }
                 outcomes.push(outcome);
                 if landed {
@@ -4325,10 +4391,10 @@ impl<'a, 'b> ProjectUpgradeExecutor<'a, 'b> {
     ///
     /// The assessed `edit` is written exactly as assessed and only into `expected`, the state the
     /// journal expects, so a restore takes it back with the lock.
-    /// A trial's verdict includes the writer's native gate once all its batches settle (see
-    /// [`native_trial_verdict`](Self::native_trial_verdict)); a `standalone` batch, such as a
-    /// `fix` round, commits on its own with no isolation to fall back on, so the native gate
-    /// judges it here and a refusal holds every change it applied.
+    /// A trial's verdict includes both once all its batches settle (see
+    /// [`settled_trial_block`](Self::settled_trial_block)); a `standalone` batch, such as a `fix`
+    /// round, commits on its own, so the native gate and the other projects' locks judge it here,
+    /// and a refusal holds every change it applied.
     async fn settle_native_batch(
         &mut self,
         outcome: &mut BatchOutcome,
@@ -4353,6 +4419,9 @@ impl<'a, 'b> ProjectUpgradeExecutor<'a, 'b> {
         }
         self.native_batch_backstop(outcome, settlement, expected)
             .await
+            && self
+                .other_lock_backstop(outcome, settlement, expected)
+                .await
     }
 
     /// Runs the writer's native backstop on a verified batch that commits on its own, and
@@ -4407,6 +4476,45 @@ impl<'a, 'b> ProjectUpgradeExecutor<'a, 'b> {
                         self.change_skip_item(change, Some(native_refusal_skip(change, &refusal))),
                     );
                 }
+                false
+            }
+            Err(error) => {
+                self.restore_failed_batch(outcome, journal, expected, &error, changes, report);
+                false
+            }
+        }
+    }
+
+    /// Checks that a verified batch that commits on its own leaves every other project's lock
+    /// resolvable, and returns whether it may commit.
+    ///
+    /// A refusal restores the batch, holds each change it applied and sets
+    /// [`BatchReport::other_lock`](batch::BatchReport::other_lock); any other failure restores it
+    /// and reports the error, never a hold.
+    async fn other_lock_backstop(
+        &mut self,
+        outcome: &mut BatchOutcome,
+        settlement: &BatchSettlement<'_>,
+        expected: &ProjectMutationState,
+    ) -> bool {
+        let BatchSettlement {
+            journal,
+            changes,
+            report,
+        } = *settlement;
+        match self.other_lock_refusal().await {
+            Ok(None) => true,
+            Ok(Some(refusal)) => {
+                self.restore_journal_into_outcome(journal, expected, outcome);
+                outcome.strict_incomplete |= !conservative_hold(refusal.reason, self.mode);
+                for change in changes
+                    .iter()
+                    .filter(|change| report.applied.contains(&ChangeKey::of(change)))
+                {
+                    let item = self.change_skip_item(change, Some(refusal.clone()));
+                    outcome.items.push(item);
+                }
+                outcome.other_lock = Some(refusal);
                 false
             }
             Err(error) => {
@@ -5842,6 +5950,51 @@ fn landed_as_collateral(change: &Change, outcomes: &[BatchOutcome], graph: &[Dep
                     && item.edge.is_none()
                     && ChangeKey::of_item(item).member_blind() == key
             })
+}
+
+/// The changes of a `fix` round that can leave another project's lock unresolvable: only a declared
+/// requirement is rewritten, except where a generated manifest follows another change.
+fn suspects(changes: &[Change]) -> Vec<&Change> {
+    changes.iter().filter(|change| change.direct).collect()
+}
+
+/// The smaller batches to try, in order, for a `fix` round of `changes` that would leave another
+/// project's lock unresolvable: every other change with fewer and fewer of the suspects.
+///
+/// The halves of the suspects, their halves and so on land the most beside any number of culprits.
+/// All suspects but one then keep downgrades together that only resolve together.
+fn smaller_fix_rounds(changes: &[Change]) -> Vec<Vec<Change>> {
+    let suspects = suspects(changes);
+    let mut kept: Vec<Vec<&Change>> = vec![suspects.clone()];
+    let mut next = 0;
+    while let Some(group) = kept.get(next) {
+        if group.len() > 1 {
+            let (left, right) = group.split_at(group.len() / 2);
+            let halves = [left.to_vec(), right.to_vec()];
+            kept.extend(halves);
+        }
+        next += 1;
+    }
+    // The first is the whole round. Of two suspects, leaving out one tried the other already.
+    kept.remove(0);
+    if suspects.len() > 2 {
+        kept.extend(suspects.iter().map(|left_out| {
+            let others = suspects.iter().filter(|suspect| suspect != &left_out);
+            others.copied().collect()
+        }));
+    }
+    if !suspects.is_empty() {
+        kept.push(Vec::new());
+    }
+    kept.into_iter()
+        .map(|kept| {
+            let round = changes
+                .iter()
+                .filter(|change| !change.direct || kept.contains(change));
+            round.cloned().collect::<Vec<_>>()
+        })
+        .filter(|round| !round.is_empty())
+        .collect()
 }
 
 /// The note that a generated manifest's projected requirements followed the batch's moves, so it

@@ -2794,6 +2794,101 @@ fn upgrade_holds_a_change_an_earlier_projects_lock_cannot_resolve() {
     assert_upgrade_keeps_both_locks(&fixture, "b", "a");
 }
 
+/// itoa 1.0.19 (2026-11-09) and unicode-ident 1.0.27 (2026-10-12) are the newest at the seed.
+const DEPENDENT_FIX_AS_OF: CargoAsOf = CargoAsOf {
+    seed: "2026-11-15T00:00:00Z",
+    run: "2026-11-15T00:00:00Z",
+};
+
+/// Before both, so `fix` moves them to 1.0.18 and 1.0.26.
+const DEPENDENT_FIX_FREEZE: &str = "2026-10-01T00:00:00Z";
+
+/// A `fix` holds the downgrade of a pin that another workspace's lock cannot resolve beside its own
+/// requirement, and lands the one planned with it.
+#[test]
+fn fix_holds_a_downgrade_another_projects_lock_cannot_resolve() {
+    skip_if_missing!("cargo");
+    let fixture = Fixture::cargo(DEPENDENT_FIX_AS_OF);
+    let package = |name: &str, dependencies: &str| {
+        formatdoc! {r#"
+            [workspace]
+            exclude = ["nested"]
+
+            [package]
+            name = "{name}"
+            version = "0.1.0"
+            edition = "2021"
+
+            [dependencies]
+            {dependencies}
+        "#}
+    };
+    let pins = "itoa = \"=1.0.19\"\nunicode-ident = \"=1.0.27\"";
+    let dependent = "shared = { path = \"..\" }\nitoa = \"1.0.19\"";
+    fixture
+        .write("Cargo.toml", &package("shared", pins))
+        .write("src/lib.rs", "")
+        .write("nested/Cargo.toml", &package("tool", dependent))
+        .write("nested/src/lib.rs", "");
+    for manifest in ["Cargo.toml", "nested/Cargo.toml"] {
+        fixture
+            .run_tool(
+                "cargo",
+                &["generate-lockfile", "--manifest-path", manifest],
+                &[],
+            )
+            .expect_success();
+    }
+    let files = ["Cargo.toml", "Cargo.lock", "nested/Cargo.lock"];
+    let bytes = || files.map(|file| fixture.read_bytes(file));
+    let before = bytes();
+
+    let args = [
+        "fix",
+        "--downgrade-pinned",
+        "--freeze",
+        DEPENDENT_FIX_FREEZE,
+    ];
+    for dry_run in [true, false] {
+        let mut args = args.to_vec();
+        if dry_run {
+            args.push("--dry-run");
+        }
+        let report = fixture.cooldown_json(&args);
+        let detail = report
+            .skip_detail_for("itoa")
+            .expect("the itoa downgrade is held");
+        assert!(
+            detail.contains("it leaves nested/Cargo.lock unresolvable")
+                && detail.contains("select a version for `itoa`"),
+            "the hold names the lock and the conflict: {detail}"
+        );
+        assert!(
+            report.applied_names().contains("unicode-ident"),
+            "{report:?}"
+        );
+        if dry_run {
+            assert_eq!(bytes(), before, "a dry run writes nothing");
+        }
+    }
+    let manifest = String::from_utf8_lossy(&fixture.read_bytes("Cargo.toml")).into_owned();
+    assert!(manifest.contains(r#"itoa = "=1.0.19""#), "{manifest}");
+    assert!(
+        manifest.contains(r#"unicode-ident = "=1.0.26""#),
+        "{manifest}"
+    );
+    for manifest in ["Cargo.toml", "nested/Cargo.toml"] {
+        let metadata = [
+            "metadata",
+            "--locked",
+            "--format-version=1",
+            "--manifest-path",
+            manifest,
+        ];
+        fixture.run_tool("cargo", &metadata, &[]).expect_success();
+    }
+}
+
 /// The instant the excluded-subtree scenarios were written.
 const EXCLUDED_SUBTREES_AS_OF: CargoAsOf = CargoAsOf {
     seed: "2026-09-03T00:17:22Z",

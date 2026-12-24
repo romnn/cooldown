@@ -367,6 +367,10 @@ fn release_table(name: &str) -> &'static [(&'static str, &'static str)] {
             ("4.2.0", "2026-06-16T00:00:00Z"),
             ("4.3.0", "2026-02-15T00:00:00Z"),
         ],
+        name if name.starts_with("fresh-") => &[
+            ("4.1.0", "2025-06-01T00:00:00Z"),
+            ("4.2.0", "2026-06-16T00:00:00Z"),
+        ],
         _ => &[
             ("1.0.0", "2026-01-01T00:00:00Z"),
             ("1.1.0", "2026-01-15T00:00:00Z"),
@@ -1329,6 +1333,86 @@ async fn an_upgrade_another_lock_cannot_resolve_is_held() -> eyre::Result<()> {
             "it leaves zz-nested/lock unresolvable: error: failed to select a version for `dep`"
         )]
     );
+    Ok(())
+}
+
+/// Five packages at a too fresh 4.2.0, which a `fix` moves to 4.1.0.
+const FRESH_PINS: &[Pin] = {
+    const fn fresh(name: &'static str) -> Pin {
+        let version = "4.2.0";
+        Pin { name, version }
+    }
+    &[
+        fresh("fresh-a"),
+        fresh("fresh-b"),
+        fresh("fresh-c"),
+        fresh("fresh-d"),
+        fresh("fresh-e"),
+    ]
+};
+
+/// The packages of [`FRESH_PINS`] that `lock` has at the release a `fix` moves them to.
+fn fixed(lock: &BTreeMap<String, String>) -> BTreeSet<&str> {
+    let moved = lock.iter().filter(|(_, version)| *version == "4.1.0");
+    moved.map(|(name, _)| name.as_str()).collect()
+}
+
+/// A `fix` that another project's lock cannot resolve lands every downgrade but the ones at fault,
+/// however many there are, and each of those is held once with its own reason.
+#[tokio::test]
+async fn a_fix_another_lock_cannot_resolve_holds_the_downgrades_at_fault() -> eyre::Result<()> {
+    let repo = observed_repo(FRESH_PINS, |lock| {
+        let culprit = ["fresh-b", "fresh-e"]
+            .into_iter()
+            .find(|name| fixed(lock).contains(name));
+        Ok(culprit.map(unresolvable))
+    })?;
+
+    let out = repo.ws.fix(&RunOpts::default()).await;
+
+    assert!(out.errors.is_empty(), "{:?}", out.errors);
+    let ws = lock_of(&repo.root.join("ws"))?;
+    assert_eq!(
+        fixed(&ws),
+        BTreeSet::from(["fresh-a", "fresh-c", "fresh-d"])
+    );
+    let why = |name| {
+        format!(
+            "it leaves zz-nested/lock unresolvable: error: failed to select a version for `{name}`"
+        )
+    };
+    let conflict = cooldown_core::SkipReason::ResolverConflict;
+    assert_eq!(
+        holds(&out.items, "ws"),
+        [
+            ("fresh-b", conflict, why("fresh-b").as_str()),
+            ("fresh-e", conflict, why("fresh-e").as_str()),
+        ]
+    );
+    Ok(())
+}
+
+/// Two downgrades that the other lock only resolves together land together, although a third one
+/// has to stay.
+#[tokio::test]
+async fn a_fix_keeps_downgrades_together_that_only_resolve_together() -> eyre::Result<()> {
+    let repo = observed_repo(FRESH_PINS, |lock| {
+        let fixed = fixed(lock);
+        let alone = fixed.contains("fresh-a") != fixed.contains("fresh-d");
+        let broken = fixed.contains("fresh-c") || alone;
+        Ok(broken.then(|| unresolvable("fresh-c")))
+    })?;
+
+    let out = repo.ws.fix(&RunOpts::default()).await;
+
+    assert!(out.errors.is_empty(), "{:?}", out.errors);
+    let ws = lock_of(&repo.root.join("ws"))?;
+    assert_eq!(
+        fixed(&ws),
+        BTreeSet::from(["fresh-a", "fresh-b", "fresh-d", "fresh-e"])
+    );
+    let held: Vec<&str> = holds(&out.items, "ws").iter().map(|hold| hold.0).collect();
+    assert_eq!(held, ["fresh-c"]);
     Ok(())
 }
 

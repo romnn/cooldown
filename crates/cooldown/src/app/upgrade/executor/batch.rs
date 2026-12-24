@@ -2,8 +2,8 @@
 
 use super::super::UpgradeAccum;
 use super::super::lock_report::{AbandonedFix, VerifiedBatch};
-use crate::app::UpgradeItem;
 use crate::app::change_key::ChangeKey;
+use crate::app::{SkippedInfo, UpgradeItem};
 use cooldown_core::{ApplyReport, BaselineViolation, Change, Diagnostic, EdgeRebind, NativeEdit};
 use std::collections::HashSet;
 
@@ -22,6 +22,9 @@ pub(super) struct BatchReport {
     /// Boxed because most outcomes travel without one through enums sized by their largest
     /// variant.
     pub(super) attestation: Option<Box<HoldAttestation>>,
+    /// How the batch would have left another project's lock unresolvable, for which it was
+    /// restored.
+    pub(super) other_lock: Option<SkippedInfo>,
 }
 
 impl BatchReport {
@@ -189,6 +192,12 @@ impl BatchOutcome {
         acc.warnings.extend(report.warnings);
         acc.errors.extend(report.errors);
         acc.strict_incomplete |= report.strict_incomplete;
+    }
+
+    /// What each change it did not apply was held for.
+    pub(super) fn into_holds(self) -> impl Iterator<Item = (ChangeKey, SkippedInfo)> {
+        let items = self.into_report().items.into_iter();
+        items.filter_map(|item| Some((ChangeKey::of_item(&item), item.skipped?)))
     }
 
     fn into_report(self) -> BatchReport {

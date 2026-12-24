@@ -63,12 +63,17 @@ impl ObservedLock for ObservedCargoLock {
     async fn refusal(&self, root: &Utf8Path, tree: &Utf8Path) -> Result<Option<CoreError>> {
         let root = crate::staging::canonical_utf8(root)?;
         // A copy holds the manifests its own project reads, which need not be all of these
-        let edited = self.layout.manifests(|path| {
+        let in_tree = |path: &Utf8Path| {
             let file = tree.join(path.strip_prefix(&root).ok()?);
             file.is_file().then_some(file)
-        })?;
-        let unchanged = |(path, contents)| self.manifests.get(path) == Some(contents);
-        if edited.iter().all(unchanged) {
+        };
+        let edited = self.layout.manifests(in_tree)?;
+        if edited.is_empty() {
+            return Ok(None);
+        }
+        // Another project's edit since can make even the manifests this one started with clash
+        let read = |path: &Utf8Path| Some(in_tree(path).unwrap_or_else(|| path.to_owned()));
+        if self.layout.manifests(read)? == self.manifests {
             return Ok(None);
         }
         let copy = self.layout.copy(&self.project, &edited)?;
@@ -262,6 +267,25 @@ mod tests {
         std::assert_matches!(fixture.judge("1").await?, Ok(None));
 
         assert_eq!(fixture.invocations()?.len(), 1, "only the observation ran");
+        Ok(())
+    }
+
+    /// Manifests that are back to what they were resolved then, but not necessarily beside the edit
+    /// another project has published since.
+    #[tokio::test]
+    async fn an_edit_of_another_manifest_since_needs_a_check() -> eyre::Result<()> {
+        let fixture = Fixture::new()?;
+        let lock = fixture.observe().await?;
+        let lock = lock.ok_or_else(|| eyre::eyre!("the lock resolves as it is"))?;
+        let down = fixture.root.join("down/Cargo.toml");
+        let manifest = std::fs::read_to_string(&down)?;
+        std::fs::write(&down, format!("{manifest}other = \"1\"\n"))?;
+        fixture.require("trial", "1")?;
+
+        let (up, trial) = (fixture.root.join("up"), fixture.root.join("trial"));
+        std::assert_matches!(lock.refusal(&up, &trial).await, Ok(None));
+
+        assert_eq!(fixture.invocations()?.len(), 2, "Cargo is asked again");
         Ok(())
     }
 
