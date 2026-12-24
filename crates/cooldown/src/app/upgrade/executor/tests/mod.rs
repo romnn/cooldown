@@ -10,9 +10,10 @@ use super::{
     graph_hold_warning, indeterminate_trial, insert_graph_violation, is_downgrade,
     landed_as_collateral, landed_upgrade_changes, newly_introduced_violations, package_label,
     planned_changes_landed, preserve_rollback_entries, sort_planned_changes, superseded_upgrade,
-    unauthorized_crossings, verify_applied_targets, violation_identity,
+    unauthorized_crossings, upgrade_answered, verify_applied_targets, violation_identity,
 };
 use crate::app::change_key::ChangeKey;
+use crate::app::upgrade::LockedRelease;
 use crate::app::{TransitiveGate, UpgradeItem};
 use color_eyre::eyre;
 use cooldown_core::{
@@ -1191,6 +1192,71 @@ fn applied_item(name: &str, from: &str, to: &str, downgrade: bool) -> UpgradeIte
     }
 }
 
+/// A held upgrade of a transitive is answered once its version is gone and no copy that arrived is
+/// still below the target, whichever line the copy went to.
+#[test]
+fn a_held_upgrade_is_answered_once_no_arrived_copy_is_below_its_target() {
+    let releases = [
+        rel("1.0.0", 0),
+        rel("1.0.1", 1),
+        rel("1.0.3", 2),
+        rel("1.2.0", 3),
+        rel("2.0.0", 4),
+    ];
+    let held = LockedRelease::of(&dep("leaf", "1.0.0"));
+    let another_copy = LockedRelease::of(&dep("leaf", "1.0.3"));
+    let item = applied_item("leaf", "1.0.0", "1.2.0", false);
+    for (left, answered) in [
+        // The package left the graph
+        (&[][..], true),
+        // It reached the target, or went past it
+        (&["1.2.0"], true),
+        (&["2.0.0"], true),
+        // Only the copy that was there before is left
+        (&["1.0.3"], true),
+        // The version is still there beside the target
+        (&["1.0.0", "1.2.0"], false),
+        // One dependent took the target, and another one a version below it
+        (&["1.0.1", "1.2.0"], false),
+        // Nothing orders the version that arrived
+        (&["7.7.7"], false),
+    ] {
+        let graph: Vec<Dependency> = left.iter().map(|version| dep("leaf", version)).collect();
+        let read = HashSet::from([held.clone(), another_copy.clone()]);
+        assert_eq!(
+            upgrade_answered(&item, &held, &read, &graph, &releases),
+            answered,
+            "{left:?}"
+        );
+        // A release the pass did not read in the graph, such as a build-backend requirement
+        let unread = HashSet::new();
+        assert!(!upgrade_answered(&item, &held, &unread, &graph, &releases));
+    }
+}
+
+/// A held upgrade of a declared package is answered only once every member that declares it binds
+/// the target.
+#[test]
+fn a_held_declared_upgrade_is_answered_by_each_member() {
+    let held = LockedRelease::of(&dep("leaf", "1.0.0"));
+    let (app, tool) = (member("app", "app"), member("tool", "tool"));
+    let mut item = applied_item("leaf", "1.0.0", "1.2.0", false);
+    item.direct = true;
+    item.members = vec![app.clone(), tool.clone()];
+    let bound = |version: &str, by: &MemberRef| Dependency {
+        members: vec![by.clone()],
+        ..dep("leaf", version)
+    };
+    for (tool_binds, answered) in [("1.2.0", true), ("1.1.0", false)] {
+        let graph = [bound("1.2.0", &app), bound(tool_binds, &tool)];
+        let starting = HashSet::from([held.clone()]);
+        assert_eq!(
+            upgrade_answered(&item, &held, &starting, &graph, &[]),
+            answered
+        );
+    }
+}
+
 fn violations(items: &[(&str, &str)]) -> HashSet<BaselineViolation> {
     items
         .iter()
@@ -1230,6 +1296,7 @@ fn a_memberless_candidate_lands_as_collateral_only_once_its_source_is_gone() {
         crossings_after: HashSet::new(),
         admitted_crossings: HashSet::new(),
         reconcile_needed: false,
+        allowed: Vec::new(),
         native_edit: None,
         verified: None,
     });
@@ -1252,6 +1319,7 @@ fn restore_conflict_does_not_claim_rows_from_an_earlier_committed_batch() {
         crossings_after: HashSet::new(),
         admitted_crossings: HashSet::new(),
         reconcile_needed: false,
+        allowed: Vec::new(),
         native_edit: None,
         verified: None,
     });
@@ -1576,6 +1644,7 @@ fn landed_targets_require_committed_evidence_for_each_original_copy() {
         crossings_after: HashSet::new(),
         admitted_crossings: HashSet::new(),
         reconcile_needed: false,
+        allowed: Vec::new(),
         native_edit: None,
         verified: None,
     });
@@ -1602,6 +1671,7 @@ fn restored_applied_rows_are_not_landed_evidence() {
         crossings_after: HashSet::new(),
         admitted_crossings: HashSet::new(),
         reconcile_needed: false,
+        allowed: Vec::new(),
         native_edit: None,
         verified: None,
     });
@@ -1639,6 +1709,7 @@ fn only_a_committed_attestation_supersedes_a_change() {
             crossings_after: HashSet::new(),
             admitted_crossings: HashSet::new(),
             reconcile_needed: false,
+            allowed: Vec::new(),
             native_edit: None,
             verified: None,
         });

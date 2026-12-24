@@ -528,15 +528,6 @@ impl ToolRead for FakeCargo {
         CARGO
     }
 
-    fn classify_update_kind(&self, from: &str, to: &str) -> Option<UpdateKind> {
-        let major = |version: &str| version.split('.').next().map(str::to_owned);
-        Some(if major(from) == major(to) {
-            UpdateKind::Minor
-        } else {
-            UpdateKind::Major
-        })
-    }
-
     fn capabilities(&self) -> Capabilities {
         Capabilities::default()
     }

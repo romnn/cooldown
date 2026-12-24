@@ -113,19 +113,17 @@ impl UpgradeAccum {
 #[derive(Default)]
 pub(super) struct Held {
     pub(super) holds: Vec<Hold>,
-    /// The releases of the graph the last of the passes left, when it read one.
-    pub(super) left: Option<HashSet<LockedRelease>>,
+    /// The releases that left the project's graph during the last of the passes.
+    pub(super) departed: HashSet<LockedRelease>,
 }
 
 impl Held {
     /// Adds what a `later` pass of the same turn held, and drops the earlier holds of a release
     /// that pass moved away.
     pub(super) fn then(&mut self, later: Held) {
-        if let Some(left) = &later.left {
-            self.holds.retain(|hold| hold.stands(left));
-        }
+        self.holds.retain(|hold| !hold.is_of(&later.departed));
         self.holds.extend(later.holds);
-        self.left = later.left;
+        self.departed = later.departed;
     }
 }
 
@@ -140,11 +138,11 @@ pub(super) struct Hold {
 }
 
 impl Hold {
-    /// Whether the hold still says something about a graph that has the releases in `left`.
-    pub(super) fn stands(&self, left: &HashSet<LockedRelease>) -> bool {
+    /// Whether the hold is about one of `releases`.
+    pub(super) fn is_of(&self, releases: &HashSet<LockedRelease>) -> bool {
         self.release
             .as_ref()
-            .is_none_or(|release| left.contains(release))
+            .is_some_and(|release| releases.contains(release))
     }
 }
 
@@ -1339,7 +1337,7 @@ mod tests {
         Diagnostic, DiagnosticKind, EdgeBindingAction, LockStatus, PackageId, SkipReason, ToolId,
         UpdateKind, Version,
     };
-    use std::collections::BTreeMap;
+    use std::collections::{BTreeMap, HashSet};
 
     fn edge_item(registry: &str) -> UpgradeItem {
         UpgradeItem {
@@ -1444,7 +1442,7 @@ mod tests {
         });
         let pass = Held {
             holds: holds.into(),
-            left: None,
+            departed: HashSet::new(),
         };
         UpgradeAccum {
             held: BTreeMap::from([(("cargo", project.to_owned()), pass)]),

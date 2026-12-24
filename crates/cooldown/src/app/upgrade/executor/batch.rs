@@ -14,9 +14,6 @@ pub(super) struct BatchReport {
     /// Per-batch edge evidence retained only until the final adapter audit.
     pub(super) edge_rebinds: Vec<EdgeRebind>,
     pub(super) warnings: Vec<Diagnostic>,
-    /// The warnings about a release the batch left in place, which the pass settles with the rest
-    /// of its holds.
-    pub(super) held_warnings: Vec<Hold>,
     pub(super) errors: Vec<Diagnostic>,
     /// Whether the batch leaves a `--strict` run incomplete for more than what it held, which counts
     /// once the pass settles it.
@@ -45,7 +42,6 @@ impl BatchReport {
     pub(super) fn discard_verdicts(&mut self) {
         self.items.retain(|item| item.error.is_some());
         self.warnings.clear();
-        self.held_warnings.clear();
         self.strict_incomplete = false;
     }
 }
@@ -106,6 +102,8 @@ pub(super) struct CommittedBatch {
     pub(super) admitted_crossings: HashSet<BaselineViolation>,
     /// Whether the batch floated up violations the reconcile pass should mature down.
     pub(super) reconcile_needed: bool,
+    /// The warnings about the violations `--transitive allow` leaves in place.
+    pub(super) allowed: Vec<Hold>,
     /// The writer's native settings with this batch's exact exemptions written, applied unchanged
     /// when the batch commits (see [`NativeAssessment::edit`]).
     ///
@@ -173,9 +171,7 @@ impl BatchOutcome {
     }
 
     pub(super) fn mark_restored(&mut self) {
-        let mut report = self.take_report();
-        // The gate's warnings describe the lock the batch would have settled on.
-        report.held_warnings.clear();
+        let report = self.take_report();
         *self = BatchOutcome::Restored(report);
     }
 

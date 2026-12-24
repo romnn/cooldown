@@ -46,9 +46,9 @@ use cooldown_core::{
     DiagnosticKind, EdgePolicy, FixHold, FixVerdict, JudgedPin, LockReporting, LockStatus,
     LockedVersion, MemberRef, NativeAdmissionQuery, NativeAssessment, NativeGateQuery,
     NativeGateRefusal, PackageId, Plan, ProjectMutationJournal, ProjectMutationState, Release,
-    ResolveContext, SkipReason, Skipped, Status, TargetFallback, ToolId, ToolRead, UpdateKind,
-    Version, check_pin_advised, downgrade_candidates, evaluate_advised,
-    evaluate_ceiling_hold_advised, evaluate_fix_advised, exceeds_max_major,
+    ResolveContext, SkipReason, Skipped, Status, TargetFallback, ToolId, UpdateKind, Version,
+    check_pin_advised, downgrade_candidates, evaluate_advised, evaluate_ceiling_hold_advised,
+    evaluate_fix_advised, exceeds_max_major,
 };
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::ops::ControlFlow;
@@ -881,10 +881,12 @@ pub(super) struct ProjectUpgradeExecutor<'a, 'b> {
     last_gate_graph: Vec<Dependency>,
     /// The releases of the graph the pass began with.
     starting_releases: HashSet<LockedRelease>,
+    /// The graph the pass left, once it ran to its end.
+    left_graph: Option<Vec<Dependency>>,
     /// The warnings that say what the pass held.
     held_warnings: Vec<Hold>,
     /// The candidates whose search for a target came to an end.
-    searched: Vec<Change>,
+    searched: HashSet<ChangeKey>,
     /// Advisory-package identities a top-up tried and could not cover.
     ///
     /// A feed that just failed will fail the same way next round, so retrying would re-query it
@@ -1003,8 +1005,9 @@ impl<'a, 'b> ProjectUpgradeExecutor<'a, 'b> {
             pin_affected: HashMap::new(),
             last_gate_graph: Vec::new(),
             starting_releases: HashSet::new(),
+            left_graph: None,
             held_warnings: Vec::new(),
-            searched: Vec::new(),
+            searched: HashSet::new(),
             top_up_declined: HashSet::new(),
             unproven_reported: HashSet::new(),
             advisories: None,
@@ -1062,40 +1065,92 @@ impl<'a, 'b> ProjectUpgradeExecutor<'a, 'b> {
     /// Settles what the pass held against the graph it left, since a move of the pass can have
     /// answered a hold after it was decided.
     ///
-    /// A pass that applied nothing, or whose graph cannot be read, keeps all of its holds.
+    /// A pass that applied nothing, did not run to its end, or could not read that graph keeps all
+    /// of its holds.
     async fn settle_holds(&mut self) {
-        let left = if self.acc.items.iter().any(|item| item.applied) {
-            let project = &self.ctx.pctx.project;
-            let graph = self.ctx.reader.dependencies(project, DepScope::Graph).await;
-            graph.ok()
-        } else {
-            None
-        };
+        let left = self.left_graph.take();
         if let Some(graph) = &left {
-            let (reader, starting) = (self.ctx.reader, &self.starting_releases);
-            self.acc.items.retain(|item| {
-                item.skipped.is_none() || !hold_is_over(item, starting, graph, reader)
-            });
+            self.drop_answered_upgrades(graph).await;
         }
         self.note_fast_holds();
         let mut holds = std::mem::take(&mut self.held_warnings);
+        let departed = left.map_or_else(HashSet::new, |graph| {
+            let left: HashSet<LockedRelease> = graph.iter().map(LockedRelease::of).collect();
+            // The pass can also have brought in the release a warning is about.
+            let warned = holds.iter().filter_map(|hold| hold.release.as_ref());
+            let seen = self.starting_releases.iter().chain(warned);
+            seen.filter(|release| !left.contains(release))
+                .cloned()
+                .collect()
+        });
+        let tool = self.ctx.pctx.tool;
         for item in self.acc.items.extract_if(.., |item| item.skipped.is_some()) {
             let reason = item.skipped.as_ref().map(|skipped| skipped.reason);
             holds.push(Hold {
-                release: item
-                    .downgrade
-                    .then(|| held_release(self.ctx.pctx.tool, &item)),
+                release: item.downgrade.then(|| held_release(tool, &item)),
                 incomplete: reason.is_some_and(|reason| !conservative_hold(reason, self.mode)),
                 report: HoldReport::Row(Box::new(item)),
             });
         }
-        let left: Option<HashSet<_>> =
-            left.map(|graph| graph.iter().map(LockedRelease::of).collect());
-        if let Some(left) = &left {
-            holds.retain(|hold| hold.stands(left));
-        }
+        holds.retain(|hold| !hold.is_of(&departed));
         let held = self.acc.held.entry(lock_key(self.ctx.pctx)).or_default();
-        held.then(Held { holds, left });
+        held.then(Held { holds, departed });
+    }
+
+    /// Drops the rows of the held upgrades that the `graph` the pass left answers (see
+    /// [`upgrade_answered`]).
+    async fn drop_answered_upgrades(&mut self, graph: &[Dependency]) {
+        let tool = self.ctx.pctx.tool;
+        let is_held = |item: &UpgradeItem| item.skipped.is_some() && !item.downgrade;
+        let held: HashSet<PackageId> = self
+            .acc
+            .items
+            .iter()
+            .filter(|item| is_held(item) && !item.direct)
+            .map(|item| held_release(tool, item).package)
+            .collect();
+        // The order of its releases tells how far a copy that arrived came.
+        let arrived: HashMap<&PackageId, &Dependency> = graph
+            .iter()
+            .filter(|dep| {
+                held.contains(&dep.package)
+                    && !self.starting_releases.contains(&LockedRelease::of(dep))
+            })
+            .map(|dep| (&dep.package, dep))
+            .collect();
+        let fctx = Workspace::fetch_context(self.ctx.pctx, self.ctx.opts);
+        let releases: HashMap<PackageId, Vec<Release>> = self
+            .ws
+            .fetch_candidate_releases(
+                self.ctx.reader,
+                arrived.into_values().cloned().collect(),
+                &fctx,
+                self.ctx.opts.candidate_scope(),
+                self.ctx.progress,
+                self.ctx.opts.fanout(),
+            )
+            .await
+            .into_iter()
+            .filter_map(|fetched| Some((fetched.dependency.package, fetched.result.ok()?)))
+            .collect();
+        let starting = &self.starting_releases;
+        self.acc.items.retain(|item| {
+            let release = held_release(tool, item);
+            let releases = releases
+                .get(&release.package)
+                .map_or(&[][..], Vec::as_slice);
+            !is_held(item) || !upgrade_answered(item, &release, starting, graph, releases)
+        });
+    }
+
+    /// Reads the graph the pass leaves, while it still holds the project, when it applied anything.
+    async fn read_left_graph(&self) -> Option<Vec<Dependency>> {
+        if !self.acc.items.iter().any(|item| item.applied) {
+            return None;
+        }
+        let project = &self.ctx.pctx.project;
+        let graph = self.ctx.reader.dependencies(project, DepScope::Graph).await;
+        graph.ok()
     }
 
     /// The whole graph the pass left, with its build-backend requirements, or `None` after
@@ -1293,10 +1348,10 @@ impl<'a, 'b> ProjectUpgradeExecutor<'a, 'b> {
         }
 
         if self.finalize().await.is_break() {
-            ProjectRunStatus::Terminated
-        } else {
-            ProjectRunStatus::Complete
+            return ProjectRunStatus::Terminated;
         }
+        self.left_graph = self.read_left_graph().await;
+        ProjectRunStatus::Complete
     }
 
     /// Reads the writer's edge snapshot, which the duplicate guards share and the final edge
@@ -1729,7 +1784,7 @@ impl<'a, 'b> ProjectUpgradeExecutor<'a, 'b> {
         self.ctx.progress.candidates_decided(&planned);
         // A restore conflict leaves no final outcome to describe.
         if flow.is_continue() {
-            self.searched.extend(planned);
+            self.searched.extend(planned.iter().map(ChangeKey::of));
         }
         flow
     }
@@ -1748,22 +1803,13 @@ impl<'a, 'b> ProjectUpgradeExecutor<'a, 'b> {
         {
             return;
         }
-        let tool = self.ctx.tool_name();
         let mut held: Vec<String> = Vec::new();
-        for change in &self.searched {
-            let key = ChangeKey::of(change);
-            let is_held = self.acc.items.iter().any(|item| {
-                item.project == self.project_label
-                    && item.tool == tool
-                    && !item.applied
-                    && item.edge.is_none()
-                    && item.skipped.is_some()
-                    && ChangeKey::of_item(item) == key
-            });
-            if !is_held {
+        for item in &self.acc.items {
+            let key = ChangeKey::of_item(item);
+            if item.skipped.is_none() || !self.searched.contains(&key) {
                 continue;
             }
-            let move_label = format!("{} {} → {}", change.package.name, change.from, change.to);
+            let move_label = format!("{} {} → {}", item.name, item.from, item.to);
             let older: Vec<&str> = self
                 .fallback_changes
                 .get(&key)
@@ -1792,7 +1838,7 @@ impl<'a, 'b> ProjectUpgradeExecutor<'a, 'b> {
         );
         // A usage note rather than a new diagnostic kind, which would be a JSON schema bump.
         let note = Diagnostic::new(DiagnosticKind::Config, message)
-            .with_tool(tool)
+            .with_tool(self.ctx.tool_name())
             .with_project(self.project_label.clone());
         self.held_warnings.push(Hold {
             release: None,
@@ -2757,6 +2803,9 @@ impl<'a, 'b> ProjectUpgradeExecutor<'a, 'b> {
     fn merge_batch_outcome(&mut self, mut outcome: BatchOutcome) -> MutationFlow {
         let restore_conflict = outcome.has_restore_conflict();
         self.lock_refreshed_by_apply |= outcome.lock_refreshed;
+        if let BatchOutcome::Committed { state, .. } = &mut outcome {
+            self.held_warnings.append(&mut state.allowed);
+        }
         if let BatchOutcome::Committed { state, .. } = &mut outcome
             && let Some(evidence) = state.verified.take()
         {
@@ -2795,7 +2844,6 @@ impl<'a, 'b> ProjectUpgradeExecutor<'a, 'b> {
         }
         self.committed_edge_rebinds
             .extend(outcome.edge_rebinds.iter().cloned());
-        self.held_warnings.append(&mut outcome.held_warnings);
         outcome.merge_into(self.acc);
         if restore_conflict {
             if let Some(lock) = &mut self.lock {
@@ -4775,11 +4823,15 @@ impl<'a, 'b> ProjectUpgradeExecutor<'a, 'b> {
             &baseline.baseline_violations,
         ) {
             TransitiveGateVerdict::RollBack => None,
-            TransitiveGateVerdict::Keep { reconcile_needed } => Some(CommittedBatch {
+            TransitiveGateVerdict::Keep {
+                reconcile_needed,
+                allowed,
+            } => Some(CommittedBatch {
                 violations_after: after_keys,
                 crossings_after: ceiling_crossings,
                 admitted_crossings: admitted,
                 reconcile_needed,
+                allowed,
                 native_edit,
                 verified: None,
             }),
@@ -5230,8 +5282,9 @@ impl<'a, 'b> ProjectUpgradeExecutor<'a, 'b> {
     /// transitive into the graph; how we react follows the transitive mode: `Hide` ignores
     /// transitives; `Allow` keeps the lock and reports them; `Enforce` reconciles forward `upgrade`
     /// batches optimistically, while backward `fix` batches still roll back immediately when a new
-    /// violation has no lower graph floor to try. `outcome` receives only report rows (warnings and
-    /// skip items); the state consequences travel in the returned [`TransitiveGateVerdict`].
+    /// violation has no lower graph floor to try. `outcome` receives only skip rows; the warnings of
+    /// a batch it keeps and the state consequences travel in the returned
+    /// [`TransitiveGateVerdict`].
     fn gate_batch_transitives(
         &self,
         outcome: &mut BatchOutcome,
@@ -5241,7 +5294,10 @@ impl<'a, 'b> ProjectUpgradeExecutor<'a, 'b> {
         applied: &HashSet<ChangeKey>,
         baseline_violations: &HashSet<BaselineViolation>,
     ) -> TransitiveGateVerdict {
-        let keep = |reconcile_needed| TransitiveGateVerdict::Keep { reconcile_needed };
+        let keep = |reconcile_needed| TransitiveGateVerdict::Keep {
+            reconcile_needed,
+            allowed: Vec::new(),
+        };
         let new_violations: Vec<&BaselineViolation> =
             after_keys.difference(baseline_violations).collect();
         if new_violations.is_empty() {
@@ -5250,21 +5306,24 @@ impl<'a, 'b> ProjectUpgradeExecutor<'a, 'b> {
         match self.transitive_mode() {
             TransitiveGate::Hide => keep(false),
             TransitiveGate::Allow => {
-                for violation in &new_violations {
+                let allowed = new_violations.iter().map(|violation| {
                     let identity = violation_identity(violation);
                     let release = LockedRelease {
                         package: violation.package.clone(),
                         version: violation.version.clone(),
                     };
-                    outcome.held_warnings.push(self.warning_hold(
+                    self.warning_hold(
                         release,
                         &package_label(&violation.package),
                         format!(
                             "{identity} is younger than its cooldown; left in place by --transitive allow"
                         ),
-                    ));
+                    )
+                });
+                TransitiveGateVerdict::Keep {
+                    reconcile_needed: false,
+                    allowed: allowed.collect(),
                 }
-                keep(false)
             }
             TransitiveGate::Enforce => {
                 // `upgrade` is optimistic: a forward move that floats a too-fresh transitive up is
@@ -6142,44 +6201,44 @@ fn held_release(tool: ToolId, item: &UpgradeItem) -> LockedRelease {
     }
 }
 
-/// Whether the `graph` a pass left answers the upgrade a held row reports, which the pass read
-/// among its `starting` releases.
+/// Whether the `graph` a pass left answers the upgrade that `item` holds for `release`.
 ///
-/// It does once the release is gone and the target is there, in each member that declares the
-/// package: an upgrade that moved part of the way is still held.
-/// For a package no member declares, it also does once no copy is left on the release's own line or
-/// the target's, as when the package left the graph or its requirers moved to another major.
-/// A row about anything the pass did not read in the graph, such as a build-backend requirement,
-/// always stands.
-fn hold_is_over(
+/// The release has to be gone.
+/// Then each member that declares the package has to bind the target, and for a package no member
+/// declares, no copy may have arrived that is still below the target in the order of its
+/// `releases`: the package is there, went past it, or left the graph.
+/// A copy that was there before is another upgrade's to report.
+///
+/// Nothing answers an upgrade of what is not among the `starting` releases the pass read, such as a
+/// build-backend requirement.
+fn upgrade_answered(
     item: &UpgradeItem,
+    release: &LockedRelease,
     starting: &HashSet<LockedRelease>,
     graph: &[Dependency],
-    reader: &dyn ToolRead,
+    releases: &[Release],
 ) -> bool {
-    let release = held_release(reader.id(), item);
-    let is_left =
-        |dep: &Dependency| dep.package == release.package && dep.current == release.version;
-    if item.downgrade || !starting.contains(&release) || graph.iter().any(is_left) {
+    let LockedRelease { package, version } = release;
+    let is_left = |dep: &Dependency| dep.package == *package && dep.current == *version;
+    if !starting.contains(release) || graph.iter().any(is_left) {
         return false;
     }
-    let declared = item.direct && !item.members.is_empty();
     let target = Version::new(item.to.clone());
-    let reached = line_reached(
-        graph,
-        (&release.package, &release.version),
-        (&release.package, &target),
-        declared.then_some(item.members.as_slice()),
-    );
-    let on_a_line_of_it = |dep: &Dependency| {
-        let copy = dep.current.as_str();
-        dep.package == release.package
-            && [&item.from, &item.to].into_iter().any(|version| {
-                copy == version
-                    || reader.classify_update_kind(version, copy) != Some(UpdateKind::Major)
-            })
+    if item.direct {
+        let members = (!item.members.is_empty()).then_some(item.members.as_slice());
+        return line_reached(graph, (package, version), (package, &target), members);
+    }
+    let order = |version: &Version| {
+        let release = releases.iter().find(|release| release.version == *version);
+        release.map(|release| &release.order)
     };
-    reached || !item.direct && !graph.iter().any(on_a_line_of_it)
+    let arrived = graph
+        .iter()
+        .filter(|dep| dep.package == *package && !starting.contains(&LockedRelease::of(dep)));
+    arrived.map(|dep| &dep.current).all(|copy| {
+        *copy == target
+            || matches!((order(copy), order(&target)), (Some(copy), Some(target)) if copy > target)
+    })
 }
 
 fn target_reached(deps: &[Dependency], change: &Change) -> bool {

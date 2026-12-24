@@ -86,6 +86,9 @@ struct LockScript {
     staling_apply: &'static [Pin],
     /// The packages an apply drops from the lock when it lands another one on a version.
     removals: &'static [Removal],
+    /// The pins an apply writes too when it lands another package on a version, each after the
+    /// landing that carries it.
+    carries: &'static [(Pin, Pin)],
     /// Two packages of which an apply holds one that it is not given the other for.
     pair: Option<[&'static str; 2]>,
     /// The project whose lock is observed, and what it answers for the lock another one would
@@ -157,6 +160,11 @@ impl StalingFake {
                 if change.package.name == landing.name && change.to.as_str() == landing.version {
                     lock.remove(*dropped);
                 }
+            }
+        }
+        for (landing, carried) in self.script.carries {
+            if lock.get(landing.name).map(String::as_str) == Some(landing.version) {
+                lock.insert(carried.name.to_owned(), carried.version.to_owned());
             }
         }
         state.write_owned(Utf8Path::new(LOCK), &lock_bytes(&lock)?)?;
@@ -1281,6 +1289,49 @@ async fn a_rerun_that_cannot_refresh_keeps_the_holds() -> eyre::Result<()> {
         .map(|hold| hold.0)
         .collect();
     assert_eq!(held, ["fresh-a"]);
+    Ok(())
+}
+
+/// A package that another one's move carried to the target its own upgrade was held for is reported
+/// as moved, not as held.
+#[tokio::test]
+async fn a_held_package_another_move_carried_is_reported_as_moved() -> eyre::Result<()> {
+    let script = LockScript {
+        start: &[Pin {
+            name: "foo",
+            version: "1.0.0",
+        }],
+        pair: Some(["foo", "absent"]),
+        carries: &[(
+            Pin {
+                name: "dep",
+                version: "1.1.0",
+            },
+            Pin {
+                name: "foo",
+                version: "1.2.0",
+            },
+        )],
+        ..LockScript::default()
+    };
+    let repo = scripted_repo(["ws", "other"], |_| Staling::Never, script)?;
+    let opts = RunOpts {
+        strict: true,
+        ..RunOpts::default()
+    };
+
+    let out = repo.ws.upgrade(&opts).await;
+
+    assert!(out.errors.is_empty(), "{:?}", out.errors);
+    assert_eq!(out.exit, Exit::Ok, "{:?}", out.items);
+    let rows: Vec<_> = out
+        .items
+        .iter()
+        .filter_map(cooldown::app::UpgradeRow::change)
+        .filter(|item| item.project == "ws")
+        .map(|item| (item.name.as_str(), item.to.as_str(), item.applied))
+        .collect();
+    assert_eq!(rows, [("dep", "1.1.0", true), ("foo", "1.2.0", true)]);
     Ok(())
 }
 

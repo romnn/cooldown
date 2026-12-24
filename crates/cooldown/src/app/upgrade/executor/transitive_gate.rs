@@ -1,6 +1,7 @@
 //! Defines graph policy-violation identities and residual comparisons.
 
 use crate::app::change_key::ChangeKey;
+use crate::app::upgrade::Hold;
 use cooldown_core::{BaselineViolation, Change, Dependency, PackageId};
 use std::collections::{HashMap, HashSet};
 
@@ -8,8 +9,12 @@ use std::collections::{HashMap, HashSet};
 pub(super) enum TransitiveGateVerdict {
     /// Restore the journal; the batch must not be kept.
     RollBack,
-    /// Keep the batch and optionally reconcile floated-up violations.
-    Keep { reconcile_needed: bool },
+    /// Keep the batch, and either reconcile the violations it floated up or warn of those that
+    /// `--transitive allow` leaves in place.
+    Keep {
+        reconcile_needed: bool,
+        allowed: Vec<Hold>,
+    },
 }
 
 pub(super) fn newly_introduced_violations(
