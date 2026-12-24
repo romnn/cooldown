@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- **A project that runs twice in one `upgrade` or `fix` reports what it holds once,** as its last
+  pass decided it. A change that only the second pass lands is no longer reported as held, and no
+  longer fails `--strict`.
 - **On Windows, `outdated` and `upgrade --dry-run` no longer fail for a Cargo project with a path
   dependency outside its root,** since previews now run in the same staged copy as on Linux and
   macOS.
