@@ -182,6 +182,16 @@ struct FixWarning {
     message: String,
 }
 
+/// What trying a round's rooms came to.
+#[derive(Default)]
+struct RoomSearch {
+    outcomes: Vec<BatchOutcome>,
+    /// Whether one of the rooms landed, which ends the search.
+    landed: bool,
+    /// The pins the rooms that did not land leave held.
+    warnings: Vec<FixWarning>,
+}
+
 /// One round of `fix` planning: downgrades, unfixable violations, and metadata failures.
 struct FixPlan {
     changes: Vec<Change>,
@@ -3695,7 +3705,6 @@ impl<'a, 'b> ProjectUpgradeExecutor<'a, 'b> {
                 .rooms_for
                 .is_some_and(|rooms_for| !rooms_for.contains(&violation))
             {
-                round.warnings.push(warning(None));
                 continue;
             }
             let key: room::NodeKey = (dep.package.name.clone(), dep.current.clone());
@@ -3890,14 +3899,14 @@ impl<'a, 'b> ProjectUpgradeExecutor<'a, 'b> {
                 let round = Box::pin(self.plan_rooms(held, authority, limits)).await;
                 self.acc.errors.extend(round.errors);
                 warnings.extend(round.warnings);
-                let (outcomes, landed) =
-                    Box::pin(self.make_room(round.rooms, &[], state, None, &mut warnings)).await;
-                for outcome in outcomes {
+                let search = Box::pin(self.make_room(round.rooms, &[], state, None)).await;
+                warnings.extend(search.warnings);
+                for outcome in search.outcomes {
                     if let ControlFlow::Break(conflict) = self.merge_batch_outcome(outcome) {
                         return ControlFlow::Break(conflict);
                     }
                 }
-                if !landed {
+                if !search.landed {
                     self.emit_fix_warnings(warnings);
                     return self.merge_batch_outcomes(stalled);
                 }
@@ -4060,7 +4069,8 @@ impl<'a, 'b> ProjectUpgradeExecutor<'a, 'b> {
             };
             let FixPlan {
                 changes,
-                mut warnings,
+                // The gate over the trial's final graph decides what the upgrade answers for.
+                warnings: _,
                 notes,
                 held,
                 errors,
@@ -4094,8 +4104,6 @@ impl<'a, 'b> ProjectUpgradeExecutor<'a, 'b> {
                 Self::advance_trial_state(&outcome, state);
                 outcomes.push(outcome);
                 if failed && applied == 0 {
-                    warnings.extend(held.unsearched());
-                    outcomes.push(self.fix_warnings_outcome(warnings));
                     return outcomes;
                 }
             }
@@ -4112,24 +4120,16 @@ impl<'a, 'b> ProjectUpgradeExecutor<'a, 'b> {
                 };
                 let authority = self.fix_authority(TransitiveGate::Enforce, false);
                 let round = Box::pin(self.plan_rooms(held, authority, limits)).await;
-                warnings.extend(round.warnings);
                 if !round.errors.is_empty() {
-                    let mut outcome = self.fix_warnings_outcome(warnings);
+                    let mut outcome = BatchOutcome::default();
                     outcome.errors = round.errors;
                     outcomes.push(outcome);
                     return outcomes;
                 }
-                let (room_outcomes, landed) = Box::pin(self.make_room(
-                    round.rooms,
-                    withheld,
-                    state,
-                    Some(&mut *rollback),
-                    &mut warnings,
-                ))
-                .await;
-                outcomes.extend(room_outcomes);
-                if !landed {
-                    outcomes.push(self.fix_warnings_outcome(warnings));
+                let search = self.make_room(round.rooms, withheld, state, Some(&mut *rollback));
+                let search = Box::pin(search).await;
+                outcomes.extend(search.outcomes);
+                if !search.landed {
                     return outcomes;
                 }
             }
@@ -4139,19 +4139,18 @@ impl<'a, 'b> ProjectUpgradeExecutor<'a, 'b> {
 
     /// Tries each room in turn, every proposal as a batch that lands whole, until one lands.
     ///
-    /// Returns the attempts' outcomes and whether one landed. An attempt that does not land keeps
-    /// only its errors ([`BatchReport::discard_verdicts`]). A room none of whose proposals lands
-    /// adds its warning to `warnings`; an attempt that errs or cannot restore ends the search,
-    /// since a later one would meet the same state, and every room left warns of its pin.
+    /// An attempt that does not land keeps only its errors ([`BatchReport::discard_verdicts`]).
+    /// A room none of whose proposals lands warns of its pin.
+    /// An attempt that errs or cannot restore ends the search, since a later one would meet the
+    /// same state, and every room left warns of its pin.
     async fn make_room(
         &mut self,
         rooms: Vec<RoomPlan>,
         withheld: &[Change],
         state: &mut TrialState,
         mut rollback: Option<&mut TrialRollback>,
-        warnings: &mut Vec<FixWarning>,
-    ) -> (Vec<BatchOutcome>, bool) {
-        let mut outcomes = Vec::new();
+    ) -> RoomSearch {
+        let mut search = RoomSearch::default();
         let mut rooms = rooms.into_iter();
         while let Some(mut room) = rooms.next() {
             for (index, proposal) in room.proposals.into_iter().enumerate() {
@@ -4177,8 +4176,8 @@ impl<'a, 'b> ProjectUpgradeExecutor<'a, 'b> {
                 let landed = outcome.applied_count() > 0;
                 let failed = outcome.errored_count() > 0 || outcome.has_restore_conflict();
                 if !landed {
-                    // A room that did not land whole is told by its held warning: what the
-                    // attempt decided about its parts describes a lock the run did not keep.
+                    // What the attempt decided about its parts describes a lock the run did not
+                    // keep.
                     outcome.discard_verdicts();
                 }
                 // The warning names the first proposal's moves.
@@ -4187,19 +4186,20 @@ impl<'a, 'b> ProjectUpgradeExecutor<'a, 'b> {
                 {
                     room.refused.message = format!("{}; {}", room.refused.message, refusal.message);
                 }
-                outcomes.push(outcome);
+                search.outcomes.push(outcome);
                 if landed {
-                    return (outcomes, true);
+                    search.landed = true;
+                    return search;
                 }
                 if failed {
-                    warnings.push(room.untried);
-                    warnings.extend(rooms.map(|room| room.untried));
-                    return (outcomes, false);
+                    search.warnings.push(room.untried);
+                    search.warnings.extend(rooms.map(|room| room.untried));
+                    return search;
                 }
             }
-            warnings.push(room.refused);
+            search.warnings.push(room.refused);
         }
-        (outcomes, false)
+        search
     }
 
     fn emit_fix_warnings(&mut self, warnings: Vec<FixWarning>) {
@@ -4215,14 +4215,6 @@ impl<'a, 'b> ProjectUpgradeExecutor<'a, 'b> {
     fn held(&mut self) -> &mut Held {
         let project = lock_key(self.ctx.pctx);
         self.acc.held.entry(project).or_default()
-    }
-
-    fn fix_warnings_outcome(&self, warnings: Vec<FixWarning>) -> BatchOutcome {
-        let mut outcome = BatchOutcome::default();
-        for warning in warnings {
-            self.add_fix_warning_to_outcome(&mut outcome, &warning.message, &warning.package);
-        }
-        outcome
     }
 
     fn add_fix_warning_to_outcome(&self, outcome: &mut BatchOutcome, message: &str, package: &str) {
