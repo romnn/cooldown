@@ -1,7 +1,7 @@
 use super::lock_report::{
     AbandonedFix, ProjectLock, TrailBreak, VerifiedBatch, fix_loss_warning, kept_lock,
 };
-use super::{ProjectExecution, UpgradeAccum, UpgradeCtx};
+use super::{Held, ProjectExecution, UpgradeAccum, UpgradeCtx, lock_key};
 mod batch;
 mod outcome;
 mod planning;
@@ -1220,6 +1220,7 @@ impl<'a, 'b> ProjectUpgradeExecutor<'a, 'b> {
         if mutation.is_break() {
             return ProjectRunStatus::Terminated;
         }
+        self.acc.planned = true;
 
         // The final pass reconciles run-level observation with committed correction evidence, so
         // temporary batch limitations and overwritten corrections cannot survive in the report.
@@ -1728,11 +1729,10 @@ impl<'a, 'b> ProjectUpgradeExecutor<'a, 'b> {
             held.join("; ")
         );
         // A usage note rather than a new diagnostic kind, which would be a JSON schema bump.
-        self.acc.warnings.push(
-            Diagnostic::new(DiagnosticKind::Config, message)
-                .with_tool(tool)
-                .with_project(self.project_label.clone()),
-        );
+        let note = Diagnostic::new(DiagnosticKind::Config, message)
+            .with_tool(tool)
+            .with_project(self.project_label.clone());
+        self.held().warnings.push(note);
     }
 
     async fn run_lock_upgrade_trials(
@@ -2733,7 +2733,8 @@ impl<'a, 'b> ProjectUpgradeExecutor<'a, 'b> {
             .items
             .iter()
             .filter_map(|item| item.skipped.as_ref());
-        self.acc.strict_incomplete |= holds.any(|held| !conservative_hold(held.reason, self.mode));
+        let incomplete = holds.any(|held| !conservative_hold(held.reason, self.mode));
+        self.held().incomplete |= incomplete;
         outcome.merge_into(self.acc);
         if restore_conflict {
             if let Some(lock) = &mut self.lock {
@@ -2789,7 +2790,7 @@ impl<'a, 'b> ProjectUpgradeExecutor<'a, 'b> {
         } else {
             (SkipReason::MaxMajorHeld, &residual.max_major)
         };
-        self.acc.strict_incomplete |= !conservative_hold(reason, self.mode);
+        self.held().incomplete |= !conservative_hold(reason, self.mode);
         // Name one offender (sorted for a stable report).
         let offender = violations
             .iter()
@@ -2832,7 +2833,7 @@ impl<'a, 'b> ProjectUpgradeExecutor<'a, 'b> {
                     message: SkipReason::ResolverConflict.message().to_string(),
                     offending: None,
                 });
-                self.acc.strict_incomplete |= !conservative_hold(skipped.reason, self.mode);
+                self.held().incomplete |= !conservative_hold(skipped.reason, self.mode);
                 self.record_change_skip(&rejected_upgrade.change, Some(skipped));
                 continue;
             }
@@ -3993,8 +3994,6 @@ impl<'a, 'b> ProjectUpgradeExecutor<'a, 'b> {
             let held = held.unwrap_or_else(|| refusal.clone());
             round.items.push(self.change_skip_item(change, Some(held)));
         }
-        // Whatever each of them is held for, the round left its violations.
-        round.strict_incomplete = true;
         round
     }
 
@@ -4204,7 +4203,18 @@ impl<'a, 'b> ProjectUpgradeExecutor<'a, 'b> {
     }
 
     fn emit_fix_warnings(&mut self, warnings: Vec<FixWarning>) {
-        self.fix_warnings_outcome(warnings).merge_into(self.acc);
+        for warning in warnings {
+            let warning = self.fix_warning_diag(&warning.message, &warning.package);
+            let held = self.held();
+            held.warnings.push(warning);
+            held.incomplete = true;
+        }
+    }
+
+    /// What this project's passes held beside their rows.
+    fn held(&mut self) -> &mut Held {
+        let project = lock_key(self.ctx.pctx);
+        self.acc.held.entry(project).or_default()
     }
 
     fn fix_warnings_outcome(&self, warnings: Vec<FixWarning>) -> BatchOutcome {
@@ -4712,7 +4722,6 @@ impl<'a, 'b> ProjectUpgradeExecutor<'a, 'b> {
                 .map(|crossing| package_label(&crossing.package))
                 .min()
             {
-                outcome.strict_incomplete = true;
                 self.hold_applied_changes(
                     outcome,
                     changes,
@@ -5242,7 +5251,6 @@ impl<'a, 'b> ProjectUpgradeExecutor<'a, 'b> {
                     return keep(true);
                 };
                 let forced = package_label(&forced.package);
-                outcome.strict_incomplete = true;
                 self.hold_applied_changes(
                     outcome,
                     changes,
@@ -5453,7 +5461,7 @@ impl<'a, 'b> ProjectUpgradeExecutor<'a, 'b> {
     fn record_lock_status(&mut self, status: LockStatus) {
         self.acc
             .lock_statuses
-            .insert(super::lock_key(self.ctx.pctx), status);
+            .insert(lock_key(self.ctx.pctx), status);
     }
 
     /// The residual gate's pass over the locked graph, with the writer's native assessment of the
@@ -5807,7 +5815,6 @@ fn conservative_hold(reason: SkipReason, mode: PlanMode) -> bool {
         reason,
         SkipReason::NeedsMajor
             | SkipReason::DeclaredBoundHeld
-            | SkipReason::MaxMajorHeld
             | SkipReason::DistTagHeld
             | SkipReason::MultiVersionHeld
     )
@@ -5819,10 +5826,11 @@ fn conservative_hold(reason: SkipReason, mode: PlanMode) -> bool {
     // live cooldown violation in the graph, so it still fails strict, consistent with fix's
     // other unfixable-hold paths (graph-held, no matured older release).
     || (reason == SkipReason::NotEligible && matches!(mode, PlanMode::Upgrade { .. }))
-    // An exact manifest pin holding a forward move is the author's own choice, so an `upgrade`
-    // leaves the matured older version in place; holding a `fix` downgrade leaves the violation,
-    // and the run is incomplete until the pin is rewritten or edited.
-    || (reason == SkipReason::PinHeld && matches!(mode, PlanMode::Upgrade { .. }))
+    // An exact manifest pin or a configured `max-major` holding a forward move is the author's own
+    // choice, so an `upgrade` leaves the matured older version in place; holding a `fix` downgrade
+    // leaves the violation, and the run is incomplete until the pin or the ceiling is edited.
+    || (matches!(reason, SkipReason::PinHeld | SkipReason::MaxMajorHeld)
+        && matches!(mode, PlanMode::Upgrade { .. }))
 }
 
 /// The skip message for a direct dependency an authored exact pin holds below `target`: the pin,

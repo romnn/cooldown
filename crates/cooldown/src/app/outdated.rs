@@ -315,7 +315,9 @@ impl<'a> OutdatedRunner<'a> {
             .iter()
             .chain(pass.items.iter().filter_map(|row| row.error.as_ref()))
             .filter(|error| !carried.contains(error));
-        let notes: Vec<Diagnostic> = pass.warnings.iter().chain(failures).cloned().collect();
+        let held = pass.held.values().flat_map(|held| &held.warnings);
+        let warnings = pass.warnings.iter().chain(held);
+        let notes: Vec<Diagnostic> = warnings.chain(failures).cloned().collect();
         for diagnostic in notes {
             push_new(&mut self.acc.warnings, diagnostic);
         }

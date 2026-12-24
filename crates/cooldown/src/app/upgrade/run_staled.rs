@@ -698,7 +698,7 @@ impl Workspace {
                 .await;
             for ProjectPass { pctx, acc: pass } in passes {
                 Arc::make_mut(&mut tracked).settle(&pctx, &pass);
-                super::merge_upgrade_accum(acc, pass);
+                super::merge_rerun(acc, &pctx, pass);
             }
         }
     }

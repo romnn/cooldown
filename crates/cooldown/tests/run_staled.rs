@@ -380,6 +380,7 @@ fn release_table(name: &str) -> &'static [(&'static str, &'static str)] {
             ("4.2.0", "2026-06-16T00:00:00Z"),
             ("4.3.0", "2026-02-15T00:00:00Z"),
         ],
+        "young" => &[("5.0.0", "2026-06-16T00:00:00Z")],
         name if name.starts_with("fresh-") => &[
             ("4.1.0", "2025-06-01T00:00:00Z"),
             ("4.2.0", "2026-06-16T00:00:00Z"),
@@ -1183,6 +1184,171 @@ async fn a_rerun_continues_the_first_pass_moves() -> eyre::Result<()> {
             "dep 1.0.0 → 1.1.0".to_owned(),
             "moved 3.0.0 → 3.1.0".to_owned(),
         ])
+    );
+    Ok(())
+}
+
+/// Two projects locking [`FRESH_PINS`], where the later one's `fix` stales the earlier one's lock,
+/// so the earlier one runs twice. It holds `fresh-a` as long as `partner` is not planned with it.
+fn rerun_with_a_hold(partner: &'static str, refresh: &'static [Pin]) -> eyre::Result<Repo> {
+    let staling = |root: &Utf8PathBuf| Staling::OnApply {
+        applied_in: root.join("ws"),
+        stales: root.join("aa-fuzz"),
+    };
+    let script = LockScript {
+        start: FRESH_PINS,
+        refresh,
+        pair: Some(["fresh-a", partner]),
+        ..LockScript::default()
+    };
+    scripted_repo(["aa-fuzz", "ws"], staling, script)
+}
+
+/// A hold that both passes of a project decide on is reported once.
+#[tokio::test]
+async fn a_rerun_repeats_no_hold() -> eyre::Result<()> {
+    let repo = rerun_with_a_hold("missing", &[])?;
+
+    let out = repo.ws.fix(&RunOpts::default()).await;
+
+    assert!(out.errors.is_empty(), "{:?}", out.errors);
+    assert_eq!(refreshes(&repo)?, [repo.root.join("aa-fuzz")]);
+    let held: Vec<&str> = holds(&out.items, "aa-fuzz")
+        .iter()
+        .map(|hold| hold.0)
+        .collect();
+    assert_eq!(held, ["fresh-a"]);
+    Ok(())
+}
+
+/// A downgrade that only the second pass can land is reported as landed: the first pass's hold
+/// neither stays beside it, nor hides its row, nor fails `--strict`.
+#[tokio::test]
+async fn a_rerun_that_lands_a_held_change_drops_the_hold() -> eyre::Result<()> {
+    let partner = &[Pin {
+        name: "fresh-z",
+        version: "4.2.0",
+    }];
+    let repo = rerun_with_a_hold("fresh-z", partner)?;
+    // The other project has the partner from the start, so it holds nothing.
+    write_pins(&repo.root.join("ws"), partner)?;
+    let opts = RunOpts {
+        strict: true,
+        ..RunOpts::default()
+    };
+
+    let out = repo.ws.fix(&opts).await;
+
+    assert!(out.errors.is_empty(), "{:?}", out.errors);
+    assert_eq!(holds(&out.items, "aa-fuzz"), []);
+    assert!(
+        rows_of(&out.items, "aa-fuzz").contains("fresh-a 4.2.0 → 4.1.0"),
+        "{:?}",
+        out.items
+    );
+    assert_eq!(out.exit, Exit::Ok);
+    Ok(())
+}
+
+/// A second pass whose refresh fails plans nothing, so what the first one held still stands.
+#[tokio::test]
+async fn a_rerun_that_cannot_refresh_keeps_the_holds() -> eyre::Result<()> {
+    let staling = |root: &Utf8PathBuf| Staling::ConflictOnApply {
+        applied_in: root.join("ws"),
+        conflicts: root.join("aa-nested"),
+        input: root.join("shared.toml"),
+        writes_input: true,
+    };
+    let script = LockScript {
+        start: FRESH_PINS,
+        pair: Some(["fresh-a", "missing"]),
+        ..LockScript::default()
+    };
+    let repo = scripted_repo(["aa-nested", "ws"], staling, script)?;
+    std::fs::write(repo.root.join("shared.toml"), "dep = \"1\"\n")?;
+    std::fs::write(repo.root.join("aa-nested").join("unrepairable"), "")?;
+
+    let out = repo.ws.fix(&RunOpts::default()).await;
+
+    let failed: Vec<_> = out
+        .errors
+        .iter()
+        .map(|error| error.project.as_deref())
+        .collect();
+    assert_eq!(failed, [Some("aa-nested")], "{:?}", out.errors);
+    let held: Vec<&str> = holds(&out.items, "aa-nested")
+        .iter()
+        .map(|hold| hold.0)
+        .collect();
+    assert_eq!(held, ["fresh-a"]);
+    Ok(())
+}
+
+/// A second pass that stops before it plans, here because the refresh locked a release nobody
+/// knows, leaves what the first one held.
+#[tokio::test]
+async fn a_rerun_that_cannot_plan_keeps_the_holds() -> eyre::Result<()> {
+    let unknown = &[Pin {
+        name: "unknown",
+        version: "9.9.9",
+    }];
+    let repo = rerun_with_a_hold("missing", unknown)?;
+
+    let out = repo.ws.fix(&RunOpts::default()).await;
+
+    assert_eq!(refreshes(&repo)?, [repo.root.join("aa-fuzz")]);
+    let failed: Vec<_> = out
+        .errors
+        .iter()
+        .map(|error| error.project.as_deref())
+        .collect();
+    assert_eq!(failed, [Some("aa-fuzz")], "{:?}", out.errors);
+    let held: Vec<&str> = holds(&out.items, "aa-fuzz")
+        .iter()
+        .map(|hold| hold.0)
+        .collect();
+    assert_eq!(held, ["fresh-a"]);
+    Ok(())
+}
+
+/// The warning that a package has no matured release to move to is a verdict of the plan like a
+/// hold, so only the last plan's is reported.
+#[tokio::test]
+async fn a_rerun_repeats_no_held_warning() -> eyre::Result<()> {
+    let staling = |root: &Utf8PathBuf| Staling::OnApply {
+        applied_in: root.join("ws"),
+        stales: root.join("aa-fuzz"),
+    };
+    let script = LockScript {
+        start: &[
+            Pin {
+                name: "fresh-a",
+                version: "4.2.0",
+            },
+            Pin {
+                name: "young",
+                version: "5.0.0",
+            },
+        ],
+        ..LockScript::default()
+    };
+    let repo = scripted_repo(["aa-fuzz", "ws"], staling, script)?;
+
+    let out = repo.ws.fix(&RunOpts::default()).await;
+
+    assert_eq!(refreshes(&repo)?, [repo.root.join("aa-fuzz")]);
+    let held: Vec<_> = out
+        .warnings
+        .iter()
+        .filter(|warning| warning.kind == cooldown_core::DiagnosticKind::Held)
+        .map(|warning| (warning.project.as_deref(), warning.package.as_deref()))
+        .collect();
+    assert_eq!(
+        held,
+        [
+            (Some("aa-fuzz"), Some("young")),
+            (Some("ws"), Some("young"))
+        ]
     );
     Ok(())
 }
