@@ -1242,10 +1242,12 @@ fn a_held_upgrade_onto_another_path_is_answered_there() {
         release: LockedRelease::of(&dep("leaf", "v1.0.0")),
         reaches: vec![Version::new("v2.3.0")],
     };
-    let starting = [dep("leaf", "v1.0.0")];
+    // Another module required the new major before
+    let starting = [dep("leaf", "v1.0.0"), dep("leaf/v2", "v2.1.0")];
     for (left, answered) in [
         (dep("leaf/v2", "v2.3.0"), true),
         (dep("leaf/v2", "v2.1.0"), false),
+        (dep("leaf/v2", "v2.2.0"), false),
         (dep("leaf", "v1.0.0"), false),
     ] {
         let graph = [left];

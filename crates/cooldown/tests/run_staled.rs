@@ -1293,7 +1293,7 @@ async fn a_rerun_that_cannot_refresh_keeps_the_holds() -> eyre::Result<()> {
 }
 
 /// A rerun does not take back the warning about a release the run itself brought in, whether or not
-/// `--package` keeps the rerun from judging it again, and the report has it once.
+/// `--package` keeps the rerun from judging it again.
 #[tokio::test]
 async fn a_rerun_keeps_the_warning_about_a_release_the_run_brought_in() -> eyre::Result<()> {
     let staling = |root: &Utf8PathBuf| Staling::OnApply {
@@ -1329,7 +1329,7 @@ async fn a_rerun_keeps_the_warning_about_a_release_the_run_brought_in() -> eyre:
         let warned: Vec<_> = out
             .warnings
             .iter()
-            .filter(|warning| warning.kind == cooldown_core::DiagnosticKind::Held)
+            .filter(|warning| warning.package.as_deref() == Some("young from registry.example"))
             .filter_map(|warning| warning.project.as_deref())
             .collect();
         assert_eq!(warned, ["aa-fuzz", "ws"], "{:?}", out.warnings);

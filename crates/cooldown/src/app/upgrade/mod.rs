@@ -114,9 +114,9 @@ impl UpgradeAccum {
 pub(super) struct Held {
     /// What the last passes that planned the project to the end decided (see [`merge_rerun`]).
     pub(super) holds: Vec<Hold>,
-    /// The releases the passes brought in that `--transitive allow` leaves in place, apart from
-    /// those in `holds`.
-    /// A rerun finds them in the lock, so it need not hold them again.
+    /// The releases the passes brought in that `--transitive allow` leaves in place.
+    /// A rerun finds them in the lock and need not hold them again, so its verdict does not
+    /// replace these.
     pub(super) brought_in: Vec<Hold>,
     /// The releases of the graph the last pass left, unless it broke off or could not read it.
     pub(super) left: Option<HashSet<LockedRelease>>,
@@ -132,10 +132,6 @@ impl Held {
             self.holds.retain(|hold| hold.stands(left));
             self.brought_in.retain(|hold| hold.stands(left));
         }
-        // A later pass that judged such a release again reports it itself.
-        let holds = &self.holds;
-        self.brought_in
-            .retain(|hold| !holds.iter().any(|held| held.release == hold.release));
     }
 }
 

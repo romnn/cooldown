@@ -6226,6 +6226,8 @@ fn verify_applied_targets(
 /// answers for a package no member declares.
 /// A copy that was in the `starting` graph already did not arrive, and has an upgrade of its own to
 /// report.
+/// That does not hold for a Go move onto another major, since a build has one version of the new
+/// module path, which the move then uses too.
 fn upgrade_answered(planned: &PlannedMove, starting: &[Dependency], graph: &[Dependency]) -> bool {
     let PlannedMove {
         change,
@@ -6243,8 +6245,8 @@ fn upgrade_answered(planned: &PlannedMove, starting: &[Dependency], graph: &[Dep
         };
         graph.iter().filter(is_its_copy).all(|dep| {
             let copy = &dep.current;
-            let is_the_release = dep.package == *package && copy == version;
-            !is_the_release && (reaches.contains(copy) || had(copy))
+            let is_another = dep.package == *package && copy != version && had(copy);
+            reaches.contains(copy) || is_another
         })
     };
     if change.direct && !change.members.is_empty() {
