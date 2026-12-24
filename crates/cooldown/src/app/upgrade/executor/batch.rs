@@ -2,10 +2,10 @@
 
 use super::super::UpgradeAccum;
 use super::super::lock_report::{AbandonedFix, VerifiedBatch};
-use crate::app::UpgradeItem;
 use crate::app::change_key::ChangeKey;
+use crate::app::{SkippedInfo, UpgradeItem};
 use cooldown_core::{ApplyReport, BaselineViolation, Change, Diagnostic, EdgeRebind, NativeEdit};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 /// The report produced by one native resolver batch.
 #[derive(Default)]
@@ -15,6 +15,8 @@ pub(super) struct BatchReport {
     pub(super) edge_rebinds: Vec<EdgeRebind>,
     pub(super) warnings: Vec<Diagnostic>,
     pub(super) errors: Vec<Diagnostic>,
+    /// Whether the batch leaves a `--strict` run incomplete for more than the holds in `items`,
+    /// which count once the report is merged.
     pub(super) strict_incomplete: bool,
     pub(super) lock_refreshed: bool,
     /// What the writer's apply attested about its planned changes, when an apply ran.
@@ -22,9 +24,19 @@ pub(super) struct BatchReport {
     /// Boxed because most outcomes travel without one through enums sized by their largest
     /// variant.
     pub(super) attestation: Option<Box<HoldAttestation>>,
+    /// How the batch would have left another project's lock unresolvable, for which it was
+    /// restored; whoever settles the batch's changes turns it into their holds.
+    pub(super) other_lock: Option<SkippedInfo>,
 }
 
 impl BatchReport {
+    /// Takes what each change was held for.
+    pub(super) fn take_holds(&mut self) -> HashMap<ChangeKey, SkippedInfo> {
+        let held = self.items.extract_if(.., |item| item.skipped.is_some());
+        held.filter_map(|item| Some((ChangeKey::of_item(&item), item.skipped?)))
+            .collect()
+    }
+
     /// Drops what an attempt the run discards decided about its changes, its skip rows, its
     /// warnings and the incompleteness they implied, and keeps the errors the report still owes.
     pub(super) fn discard_verdicts(&mut self) {

@@ -120,6 +120,31 @@ struct FakeCargo {
     /// The `(name@target, package, version)`s whose landing locks `package` at `version` too, the
     /// way Cargo floats a transitive the new target requires.
     floats: &'static [(&'static str, &'static str, &'static str)],
+    /// The `(name, version)` in the project's lock that the lock of a second project, `dependent`,
+    /// cannot resolve beside.
+    breaks_dependent: Option<(&'static str, &'static str)>,
+}
+
+struct ObservedDependent(&'static str, &'static str);
+
+#[async_trait]
+impl cooldown_core::ObservedLock for ObservedDependent {
+    async fn refusal(
+        &self,
+        _root: &Utf8Path,
+        tree: &Utf8Path,
+    ) -> cooldown_core::Result<Option<CoreError>> {
+        let ObservedDependent(name, version) = self;
+        let locked: BTreeMap<String, String> =
+            serde_json::from_slice(&std::fs::read(tree.join("Cargo.lock"))?)
+                .map_err(|error| CoreError::Parse(error.to_string()))?;
+        let broken = locked.get(*name).is_some_and(|locked| locked == version);
+        Ok(broken.then(|| CoreError::Tool {
+            tool: "cargo".to_string(),
+            termination: ToolTermination::ExitCode(101),
+            stderr: format!("error: failed to select a version for `{name}`"),
+        }))
+    }
 }
 
 fn timestamp(value: &str) -> jiff::Timestamp {
@@ -627,6 +652,21 @@ impl ToolRead for FakeCargo {
             detail: "consistent fake Cargo resolve".to_string(),
         })
     }
+
+    fn locks_read_other_projects(&self) -> bool {
+        self.breaks_dependent.is_some()
+    }
+
+    async fn observe_lock(
+        &self,
+        project: &Project,
+    ) -> cooldown_core::Result<Option<Box<dyn cooldown_core::ObservedLock>>> {
+        let dependent = project.root.ends_with("dependent");
+        Ok(self
+            .breaks_dependent
+            .filter(|_| dependent)
+            .map(|(name, version)| Box::new(ObservedDependent(name, version)) as _))
+    }
 }
 
 #[async_trait]
@@ -951,6 +991,7 @@ fn fixture_adapter(
         unreadable_with: None,
         drops: None,
         floats: &[],
+        breaks_dependent: None,
         releases: BTreeMap::from([
             ("parent".to_string(), parents),
             (
@@ -1094,6 +1135,8 @@ struct Overrides {
     drops: Option<(&'static str, &'static str)>,
     /// The `(name@target, package, version)`s whose landing floats `package` to `version`.
     floats: &'static [(&'static str, &'static str, &'static str)],
+    /// See [`FakeCargo::breaks_dependent`]; the workspace then holds the second project too.
+    breaks_dependent: Option<(&'static str, &'static str)>,
     /// Releases replacing the registry's for their packages.
     releases: BTreeMap<String, Vec<Release>>,
     /// Policy layers after the built-in default.
@@ -1165,6 +1208,7 @@ fn fixture_with(
         unreadable_with: overrides.unreadable_with,
         drops: overrides.drops,
         floats: overrides.floats,
+        breaks_dependent: overrides.breaks_dependent,
         ..fixture_adapter(resolver, newest, edge_rebinds_on_apply)
     };
     fake.releases.extend(overrides.releases);
@@ -1187,9 +1231,20 @@ fn fixture_with(
         single_copy: Vec::new(),
         generated_members: None,
     };
+    let mut projects = vec![context];
+    if overrides.breaks_dependent.is_some() {
+        let mut dependent = projects[0].clone();
+        dependent.rel_path = Utf8PathBuf::from("dependent");
+        dependent.project.root = root.join("dependent");
+        dependent.project.manifest = dependent.project.root.join("Cargo.toml");
+        std::fs::create_dir(&dependent.project.root)?;
+        std::fs::write(&dependent.project.manifest, "")?;
+        std::fs::write(dependent.project.root.join("Cargo.lock"), "{}")?;
+        projects.push(dependent);
+    }
     let workspace = Workspace::new(
         adapters,
-        vec![context],
+        projects,
         timestamp("2026-06-17T00:00:00Z"),
         Baseline::default(),
         root,
@@ -1408,11 +1463,13 @@ fn upgrade_reconciles_by_moving_the_holding_requirer_down() -> eyre::Result<()> 
         } = holder_fixture(
             &[],
             ("1.0.0", "1.0.0"),
-            &[
-                ("parent@1.4.0", "holder", "1.1.0"),
-                ("parent@1.4.0", "child", "1.2.0"),
-            ],
-            Vec::new(),
+            Overrides {
+                floats: &[
+                    ("parent@1.4.0", "holder", "1.1.0"),
+                    ("parent@1.4.0", "child", "1.2.0"),
+                ],
+                ..Overrides::default()
+            },
         )?;
         let outcome = runtime.block_on(workspace.upgrade(&RunOpts::default()));
         assert_eq!(outcome.exit, Exit::Ok, "{:?}", outcome.errors);
@@ -3358,22 +3415,20 @@ async fn fix_matures_a_version_already_above_its_ceiling() -> eyre::Result<()> {
 /// `child` 1.1.0 is yanked and the matured 1.0.0 sits below the floor, which `holder` 1.0.0 lowers.
 /// The resolver holds each `name@target` in `held`.
 fn held_by_holder(held: &'static [&'static str]) -> eyre::Result<CargoFixture> {
-    holder_fixture(held, ("1.2.0", "1.1.0"), &[], Vec::new())
+    holder_fixture(held, ("1.2.0", "1.1.0"), Overrides::default())
 }
 
-/// The [`held_by_holder`] registry, with `child` and `holder` locked at `locked`, the scripted
-/// `floats`, and the trials that fail as `failures` script.
+/// The [`held_by_holder`] registry, with `child` and `holder` locked at `locked`.
 fn holder_fixture(
     held: &'static [&'static str],
     locked: (&str, &str),
-    floats: &'static [(&'static str, &'static str, &'static str)],
-    failures: Vec<(&'static str, Failure)>,
+    overrides: Overrides,
 ) -> eyre::Result<CargoFixture> {
     let yanked = Release {
         yanked: true,
         ..release("1.1.0", false)
     };
-    let releases = BTreeMap::from([
+    let mut releases = BTreeMap::from([
         (
             "child".to_string(),
             vec![release("1.0.0", false), yanked, release("1.2.0", true)],
@@ -3383,16 +3438,15 @@ fn holder_fixture(
             vec![release("1.0.0", false), release("1.1.0", false)],
         ),
     ]);
+    releases.extend(overrides.releases);
     let fixture = fixture_with(
         Resolver::Scripted { held },
         4,
         false,
         Vec::new(),
         Overrides {
-            trials: failures,
-            floats,
             releases,
-            ..Overrides::default()
+            ..overrides
         },
     )?;
     let (child, holder) = locked;
@@ -3456,6 +3510,109 @@ async fn a_room_the_resolver_lands_partly_is_restored_whole() -> eyre::Result<()
     Ok(())
 }
 
+/// A room that another project's lock cannot resolve is restored like one the resolver refuses, and
+/// the held warning names that lock.
+#[tokio::test]
+async fn a_room_another_lock_cannot_resolve_is_restored_whole() -> eyre::Result<()> {
+    let overrides = Overrides {
+        breaks_dependent: Some(("holder", "1.0.0")),
+        ..Overrides::default()
+    };
+    let CargoFixture {
+        directory: _directory,
+        workspace,
+        project,
+    } = holder_fixture(&[], ("1.2.0", "1.1.0"), overrides)?;
+    let before = lock(&project)?;
+    let outcome = workspace.fix(&RunOpts::default()).await;
+    assert_eq!(outcome.exit, Exit::Ok, "{:?}", outcome.errors);
+    assert_eq!(lock(&project)?, before);
+    assert_eq!(rows(&outcome), []);
+    let messages: Vec<&str> = outcome
+        .warnings
+        .iter()
+        .map(|warning| warning.message.as_str())
+        .collect();
+    assert_eq!(
+        messages,
+        [
+            "child@1.2.0 is younger than its cooldown, but holder 1.1.0 requires `^1.1.0`, which \
+          excludes 1.0.0, the newest matured release fix could move to, and the resolver refused \
+          moving holder to 1.0.0; baseline it or relax that dependency; it leaves \
+          the lock in dependent unresolvable: error: failed to select a version for `holder`"
+        ]
+    );
+    Ok(())
+}
+
+/// A downgrade held for another project's lock is planned again once a room lands, and its row is
+/// reported by the round that settles, once.
+#[tokio::test]
+async fn a_hold_before_a_room_that_lands_is_reported_once() -> eyre::Result<()> {
+    let parents = vec![release("1.0.0", false), release("1.1.0", true)];
+    let overrides = Overrides {
+        breaks_dependent: Some(("parent", "1.0.0")),
+        releases: BTreeMap::from([("parent".to_string(), parents)]),
+        ..Overrides::default()
+    };
+    let CargoFixture {
+        directory: _directory,
+        workspace,
+        project,
+    } = holder_fixture(&[], ("1.2.0", "1.1.0"), overrides)?;
+    let locked = BTreeMap::from([("parent", "1.1.0"), ("child", "1.2.0"), ("holder", "1.1.0")]);
+    std::fs::write(
+        project.root.join("Cargo.lock"),
+        serde_json::to_vec(&locked)?,
+    )?;
+    let outcome = workspace.fix(&RunOpts::default()).await;
+    assert_eq!(outcome.exit, Exit::Ok, "{:?}", outcome.errors);
+    let settled = lock(&project)?;
+    let settled = ["parent", "child", "holder"].map(|name| settled[name].as_str());
+    assert_eq!(settled, ["1.1.0", "1.0.0", "1.0.0"]);
+    let held: Vec<Row> = rows(&outcome).into_iter().filter(|row| !row.3).collect();
+    let conflict = Some(SkipReason::ResolverConflict);
+    assert_eq!(held, [row("parent", "1.1.0", "1.0.0", conflict)]);
+    Ok(())
+}
+
+/// A downgrade that lands with a fresh transitive `--transitive allow` leaves in place still fails
+/// `--strict`, although no later round of a run scoped to the downgrade plans that transitive.
+#[tokio::test]
+async fn a_landed_downgrade_with_an_allowed_violation_fails_strict() -> eyre::Result<()> {
+    let parents = vec![release("1.0.0", false), release("1.1.0", true)];
+    let overrides = Overrides {
+        floats: &[("parent@1.0.0", "child", "1.2.0")],
+        releases: BTreeMap::from([("parent".to_string(), parents)]),
+        ..Overrides::default()
+    };
+    let CargoFixture {
+        directory: _directory,
+        workspace,
+        project,
+    } = holder_fixture(&[], ("1.0.0", "1.0.0"), overrides)?;
+    let locked = BTreeMap::from([("parent", "1.1.0"), ("child", "1.0.0"), ("holder", "1.0.0")]);
+    std::fs::write(
+        project.root.join("Cargo.lock"),
+        serde_json::to_vec(&locked)?,
+    )?;
+    let opts = RunOpts {
+        package: vec![PatternGlob::new("parent")?],
+        transitive_mode: crate::app::TransitiveGate::Allow,
+        strict: true,
+        ..RunOpts::default()
+    };
+    let outcome = workspace.fix(&opts).await;
+    let settled = lock(&project)?;
+    assert_eq!(
+        (settled["parent"].as_str(), settled["child"].as_str()),
+        ("1.0.0", "1.2.0")
+    );
+    assert!(outcome.errors.is_empty(), "{:?}", outcome.errors);
+    assert_eq!(outcome.exit, Exit::Policy, "{:?}", outcome.warnings);
+    Ok(())
+}
+
 /// A room whose apply fails keeps its errors, restores the lock, and still warns that the pin is
 /// held, rather than ending in silence.
 #[tokio::test]
@@ -3467,8 +3624,7 @@ async fn a_room_that_fails_keeps_its_error_and_warns() -> eyre::Result<()> {
     } = holder_fixture(
         &[],
         ("1.2.0", "1.1.0"),
-        &[],
-        vec![("holder@1.0.0", Failure::Crash)],
+        vec![("holder@1.0.0", Failure::Crash)].into(),
     )?;
     let before = lock(&project)?;
     let outcome = workspace.fix(&RunOpts::default()).await;

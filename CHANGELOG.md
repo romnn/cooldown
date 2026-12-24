@@ -5,7 +5,7 @@
 - **On Windows, `outdated` and `upgrade --dry-run` no longer fail for a Cargo project with a path
   dependency outside its root,** since previews now run in the same staged copy as on Linux and
   macOS.
-- **A Cargo `upgrade` holds a change that would leave another workspace's lock
+- **A Cargo `upgrade` or `fix` holds a change that would leave another workspace's lock
   unresolvable,** such as a nested workspace that path-depends on a member, instead of publishing
   the edit and failing at that workspace. The held row names the lock and the conflict.
 - **`upgrade` and `fix` no longer fail on a Cargo project with an unused local `[patch]`, or with a
