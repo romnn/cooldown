@@ -4093,6 +4093,61 @@ async fn a_hold_another_move_settled_is_not_reported() -> eyre::Result<()> {
     Ok(())
 }
 
+/// A downgrade that a reconcile round held is no hold any more once the same round dropped its
+/// package: `parent` brings in too fresh releases of `child` and `helper`, and the matured `helper`
+/// needs no `child`.
+#[tokio::test]
+async fn a_held_downgrade_of_a_release_the_upgrade_brought_and_dropped_is_not_reported()
+-> eyre::Result<()> {
+    let CargoFixture {
+        directory: _directory,
+        workspace,
+        project,
+    } = fixture_with(
+        Resolver::Scripted {
+            held: &["child@1.1.0"],
+        },
+        1,
+        false,
+        Vec::new(),
+        Overrides {
+            drops: Some(("helper@1.0.0", "child")),
+            floats: &[
+                ("parent@1.1.0", "child", "1.2.0"),
+                ("parent@1.1.0", "helper", "1.1.0"),
+            ],
+            releases: BTreeMap::from([
+                (
+                    "child".to_string(),
+                    vec![
+                        release("1.0.0", false),
+                        release("1.1.0", false),
+                        release("1.2.0", true),
+                    ],
+                ),
+                (
+                    "helper".to_string(),
+                    vec![release("1.0.0", false), release("1.1.0", true)],
+                ),
+            ]),
+            ..Overrides::default()
+        },
+    )?;
+    let opts = RunOpts {
+        strict: true,
+        ..RunOpts::default()
+    };
+
+    let outcome = workspace.upgrade(&opts).await;
+
+    let trials = std::fs::read_to_string(project.root.join("trials"))?;
+    assert!(trials.contains("child@1.1.0"), "{trials}");
+    assert!(!lock(&project)?.contains_key("child"));
+    let held: Vec<Row> = rows(&outcome).into_iter().filter(|row| !row.3).collect();
+    assert_eq!((held, outcome.exit), (Vec::new(), Exit::Ok));
+    Ok(())
+}
+
 /// A too fresh transitive that `--transitive allow` leaves in place is warned of only while the
 /// lock has it: here `parent` brings it in, and the move of `child` that follows drops it again.
 #[tokio::test]

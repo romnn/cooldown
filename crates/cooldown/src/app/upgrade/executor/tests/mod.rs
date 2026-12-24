@@ -4,13 +4,14 @@ use super::planning::{
     plan_baseline_violations, target_package, upgrade_view,
 };
 use super::{
-    AttestedHolds, BatchOutcome, CommittedBatch, FixAuthority, FixStep, PlanMode, TrialRollback,
-    admitted_crossings, candidate_scope, collateral_rows, compact_duration, conflict_skip_message,
-    conservative_hold, fix_step, floor_at_trial_start, followed_manifest_warning,
-    graph_hold_warning, indeterminate_trial, insert_graph_violation, is_downgrade,
-    landed_as_collateral, landed_upgrade_changes, newly_introduced_violations, package_label,
-    planned_changes_landed, preserve_rollback_entries, sort_planned_changes, superseded_upgrade,
-    unauthorized_crossings, upgrade_answered, verify_applied_targets, violation_identity,
+    AttestedHolds, BatchOutcome, CommittedBatch, FixAuthority, FixStep, PlanMode, PlannedMove,
+    TrialRollback, admitted_crossings, candidate_scope, collateral_rows, compact_duration,
+    conflict_skip_message, conservative_hold, fix_step, floor_at_trial_start,
+    followed_manifest_warning, graph_hold_warning, indeterminate_trial, insert_graph_violation,
+    is_downgrade, landed_as_collateral, landed_upgrade_changes, newly_introduced_violations,
+    package_label, planned_changes_landed, preserve_rollback_entries, sort_planned_changes,
+    superseded_upgrade, unauthorized_crossings, upgrade_answered, verify_applied_targets,
+    violation_identity,
 };
 use crate::app::change_key::ChangeKey;
 use crate::app::upgrade::LockedRelease;
@@ -1196,63 +1197,70 @@ fn applied_item(name: &str, from: &str, to: &str, downgrade: bool) -> UpgradeIte
 /// still below the target, whichever line the copy went to.
 #[test]
 fn a_held_upgrade_is_answered_once_no_arrived_copy_is_below_its_target() {
-    let releases = [
-        rel("1.0.0", 0),
-        rel("1.0.1", 1),
-        rel("1.0.3", 2),
-        rel("1.2.0", 3),
-        rel("2.0.0", 4),
-    ];
-    let held = LockedRelease::of(&dep("leaf", "1.0.0"));
-    let another_copy = LockedRelease::of(&dep("leaf", "1.0.3"));
-    let item = applied_item("leaf", "1.0.0", "1.2.0", false);
+    let planned = PlannedMove {
+        change: Change {
+            direct: false,
+            ..change("leaf", "1.0.0", "1.2.0")
+        },
+        release: LockedRelease::of(&dep("leaf", "1.0.0")),
+        reaches: vec![Version::new("1.2.0"), Version::new("2.0.0")],
+    };
+    let starting = ["1.0.0", "1.0.3"].map(|version| LockedRelease::of(&dep("leaf", version)));
+    let starting = HashSet::from(starting);
     for (left, answered) in [
         // The package left the graph
         (&[][..], true),
         // It reached the target, or went past it
         (&["1.2.0"], true),
         (&["2.0.0"], true),
-        // Only the copy that was there before is left
+        // Its dependents use the copy that was there before, which has an upgrade of its own
         (&["1.0.3"], true),
         // The version is still there beside the target
         (&["1.0.0", "1.2.0"], false),
         // One dependent took the target, and another one a version below it
         (&["1.0.1", "1.2.0"], false),
-        // Nothing orders the version that arrived
-        (&["7.7.7"], false),
     ] {
         let graph: Vec<Dependency> = left.iter().map(|version| dep("leaf", version)).collect();
-        let read = HashSet::from([held.clone(), another_copy.clone()]);
         assert_eq!(
-            upgrade_answered(&item, &held, &read, &graph, &releases),
+            upgrade_answered(&planned, &starting, &graph),
             answered,
             "{left:?}"
         );
-        // A release the pass did not read in the graph, such as a build-backend requirement
-        let unread = HashSet::new();
-        assert!(!upgrade_answered(&item, &held, &unread, &graph, &releases));
     }
 }
 
 /// A held upgrade of a declared package is answered only once every member that declares it binds
-/// the target.
+/// the target or a later version, for a Go module under the new major's path.
 #[test]
 fn a_held_declared_upgrade_is_answered_by_each_member() {
-    let held = LockedRelease::of(&dep("leaf", "1.0.0"));
     let (app, tool) = (member("app", "app"), member("tool", "tool"));
-    let mut item = applied_item("leaf", "1.0.0", "1.2.0", false);
-    item.direct = true;
-    item.members = vec![app.clone(), tool.clone()];
-    let bound = |version: &str, by: &MemberRef| Dependency {
-        members: vec![by.clone()],
-        ..dep("leaf", version)
+    let planned = PlannedMove {
+        change: Change {
+            members: vec![app.clone(), tool.clone()],
+            ..change("leaf/v2", "1.0.0", "2.0.0")
+        },
+        release: LockedRelease::of(&dep("leaf", "1.0.0")),
+        reaches: vec![Version::new("2.0.0"), Version::new("2.1.0")],
     };
-    for (tool_binds, answered) in [("1.2.0", true), ("1.1.0", false)] {
-        let graph = [bound("1.2.0", &app), bound(tool_binds, &tool)];
-        let starting = HashSet::from([held.clone()]);
+    let starting = HashSet::from([planned.release.clone()]);
+    let bound = |name: &str, version: &str, by: &MemberRef| Dependency {
+        members: vec![by.clone()],
+        ..dep(name, version)
+    };
+    for (version, tool_binds, answered) in [
+        ("2.0.0", ("leaf/v2", "2.0.0"), true),
+        ("2.1.0", ("leaf/v2", "2.1.0"), true),
+        ("2.0.0", ("leaf", "1.1.0"), false),
+    ] {
+        let (name, bound_version) = tool_binds;
+        let graph = [
+            bound("leaf/v2", version, &app),
+            bound(name, bound_version, &tool),
+        ];
         assert_eq!(
-            upgrade_answered(&item, &held, &starting, &graph, &[]),
-            answered
+            upgrade_answered(&planned, &starting, &graph),
+            answered,
+            "{tool_binds:?}"
         );
     }
 }
