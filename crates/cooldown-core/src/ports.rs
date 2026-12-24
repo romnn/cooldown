@@ -149,10 +149,12 @@ pub trait ToolRead: Send + Sync {
 
     /// Classifies a version-to-version movement using the adapter's native version semantics.
     ///
-    /// The core normally carries [`UpdateKind`] from registry release metadata. This hook is only for
-    /// net rows synthesized after several lock movements collapse into one report row; adapters that
-    /// cannot classify arbitrary version strings cheaply can return `None` and the caller will keep
-    /// the original leg's kind.
+    /// The core normally carries [`UpdateKind`] from registry release metadata.
+    /// This hook is for two versions the core meets without it: the ends of a net row synthesized
+    /// after several lock movements collapse into one, and a held version beside the one the lock
+    /// went to instead.
+    /// Adapters that cannot classify arbitrary version strings cheaply can return `None`, and the
+    /// caller keeps the original leg's kind, or the hold.
     fn classify_update_kind(&self, _from: &str, _to: &str) -> Option<UpdateKind> {
         None
     }

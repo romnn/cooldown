@@ -1284,6 +1284,65 @@ async fn a_rerun_that_cannot_refresh_keeps_the_holds() -> eyre::Result<()> {
     Ok(())
 }
 
+/// What the `fix` pass over a refreshed lock warns of is no hold any more once the upgrade after it
+/// dropped the package from the lock.
+#[tokio::test]
+async fn a_warning_about_a_release_the_upgrade_dropped_is_not_reported() -> eyre::Result<()> {
+    let staling = |root: &Utf8PathBuf| Staling::OnApply {
+        applied_in: root.join("aa-fuzz"),
+        stales: root.join("ws"),
+    };
+    for removals in [
+        &[Removal {
+            landing: Pin {
+                name: "added",
+                version: "2.2.0",
+            },
+            dropped: "young",
+        }][..],
+        &[][..],
+    ] {
+        let script = LockScript {
+            refresh: &[
+                Pin {
+                    name: "young",
+                    version: "5.0.0",
+                },
+                Pin {
+                    name: "added",
+                    version: "2.0.0",
+                },
+            ],
+            removals,
+            ..LockScript::default()
+        };
+        let repo = scripted_repo(["aa-fuzz", "ws"], staling, script)?;
+        let opts = RunOpts {
+            strict: true,
+            ..RunOpts::default()
+        };
+
+        let out = repo.ws.upgrade(&opts).await;
+
+        assert!(out.errors.is_empty(), "{:?}", out.errors);
+        let stays = lock_of(&repo.root.join("ws"))?.contains_key("young");
+        assert_eq!(stays, removals.is_empty());
+        let warned: Vec<_> = out
+            .warnings
+            .iter()
+            .filter(|warning| warning.kind == cooldown_core::DiagnosticKind::Held)
+            .map(|warning| warning.package.as_deref())
+            .collect();
+        let (expected, exit) = if stays {
+            (vec![Some("young")], Exit::Policy)
+        } else {
+            (Vec::new(), Exit::Ok)
+        };
+        assert_eq!((warned, out.exit), (expected, exit));
+    }
+    Ok(())
+}
+
 /// A second pass that stops before it plans, here because the refresh locked a release nobody
 /// knows, leaves what the first one held.
 #[tokio::test]

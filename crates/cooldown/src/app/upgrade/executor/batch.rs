@@ -1,7 +1,7 @@
 //! Defines native resolver batch outcomes and aborted-trial reduction.
 
-use super::super::UpgradeAccum;
 use super::super::lock_report::{AbandonedFix, VerifiedBatch};
+use super::super::{Hold, UpgradeAccum};
 use crate::app::change_key::ChangeKey;
 use crate::app::{SkippedInfo, UpgradeItem};
 use cooldown_core::{ApplyReport, BaselineViolation, Change, Diagnostic, EdgeRebind, NativeEdit};
@@ -14,9 +14,12 @@ pub(super) struct BatchReport {
     /// Per-batch edge evidence retained only until the final adapter audit.
     pub(super) edge_rebinds: Vec<EdgeRebind>,
     pub(super) warnings: Vec<Diagnostic>,
+    /// The warnings about a release the batch left in place, which the pass settles with the rest
+    /// of its holds.
+    pub(super) held_warnings: Vec<Hold>,
     pub(super) errors: Vec<Diagnostic>,
-    /// Whether the batch leaves a `--strict` run incomplete for more than the holds in `items`,
-    /// which count once the report is merged.
+    /// Whether the batch leaves a `--strict` run incomplete for more than what it held, which counts
+    /// once the pass settles it.
     pub(super) strict_incomplete: bool,
     pub(super) lock_refreshed: bool,
     /// What the writer's apply attested about its planned changes, when an apply ran.
@@ -42,6 +45,7 @@ impl BatchReport {
     pub(super) fn discard_verdicts(&mut self) {
         self.items.retain(|item| item.error.is_some());
         self.warnings.clear();
+        self.held_warnings.clear();
         self.strict_incomplete = false;
     }
 }
@@ -169,7 +173,9 @@ impl BatchOutcome {
     }
 
     pub(super) fn mark_restored(&mut self) {
-        let report = self.take_report();
+        let mut report = self.take_report();
+        // The gate's warnings describe the lock the batch would have settled on.
+        report.held_warnings.clear();
         *self = BatchOutcome::Restored(report);
     }
 

@@ -29,9 +29,9 @@ use super::{
     UpgradeSummary, Workspace, diag_from_error,
 };
 use cooldown_core::{
-    AcceptedPublication, BaselineViolation, Diagnostic, DiagnosticKind, EdgeBindingAction,
-    FileImages, IsolatedMutation, IsolatedMutationStrategy, LockStatus, MutationExecution,
-    ToolRead, ToolWrite,
+    AcceptedPublication, BaselineViolation, Dependency, Diagnostic, DiagnosticKind,
+    EdgeBindingAction, FileImages, IsolatedMutation, IsolatedMutationStrategy, LockStatus,
+    MutationExecution, PackageId, ToolRead, ToolWrite, Version,
 };
 use futures::future::BoxFuture;
 use std::collections::{BTreeMap, HashSet};
@@ -67,7 +67,8 @@ pub(super) struct UpgradeAccum {
     pub(super) warnings: Vec<Diagnostic>,
     /// Whether something other than a hold leaves a `--strict` run incomplete.
     pub(super) strict_incomplete: bool,
-    /// What the passes of each project held beside the held rows of `items`, by [`lock_key`].
+    /// What the passes of each project held, by [`lock_key`], until the run reports it (see
+    /// [`report_holds`](Self::report_holds)).
     pub(super) held: BTreeMap<(&'static str, String), Held>,
     /// Whether the pass the run asked for planned its project to the end, so it decides what the
     /// project holds (see [`merge_rerun`]).
@@ -94,14 +95,81 @@ pub(super) struct UpgradeAccum {
     lock_written: bool,
 }
 
-/// What a project's plan held, beside its held rows.
+impl UpgradeAccum {
+    /// Moves what the passes held among the rows and warnings the run reports.
+    fn report_holds(&mut self) {
+        let held = std::mem::take(&mut self.held).into_values();
+        for hold in held.flat_map(|held| held.holds) {
+            self.strict_incomplete |= hold.incomplete;
+            match hold.report {
+                HoldReport::Row(item) => self.items.push(*item),
+                HoldReport::Warning(warning) => self.warnings.push(warning),
+            }
+        }
+    }
+}
+
+/// What the passes over a project held.
 #[derive(Default)]
 pub(super) struct Held {
-    /// The warnings that say what the plan left in place, such as a too-fresh pin of a `fix` or a
-    /// violation with no matured older version to downgrade to.
-    pub(super) warnings: Vec<Diagnostic>,
-    /// Whether a held row or one of the warnings leaves a `--strict` run incomplete.
+    pub(super) holds: Vec<Hold>,
+    /// The releases of the graph the last of the passes left, when it read one.
+    pub(super) left: Option<HashSet<LockedRelease>>,
+}
+
+impl Held {
+    /// Adds what a `later` pass of the same turn held, and drops the earlier holds of a release
+    /// that pass moved away.
+    pub(super) fn then(&mut self, later: Held) {
+        if let Some(left) = &later.left {
+            self.holds.retain(|hold| hold.stands(left));
+        }
+        self.holds.extend(later.holds);
+        self.left = later.left;
+    }
+}
+
+/// One thing a pass held.
+pub(super) struct Hold {
+    /// The release that is in place because of the hold, for a downgrade or a violation; `None`
+    /// for an upgrade, which its own pass settles, and for a note about several.
+    pub(super) release: Option<LockedRelease>,
+    pub(super) report: HoldReport,
+    /// Whether it leaves a `--strict` run incomplete.
     pub(super) incomplete: bool,
+}
+
+impl Hold {
+    /// Whether the hold still says something about a graph that has the releases in `left`.
+    pub(super) fn stands(&self, left: &HashSet<LockedRelease>) -> bool {
+        self.release
+            .as_ref()
+            .is_none_or(|release| left.contains(release))
+    }
+}
+
+/// How the run reports a [`Hold`].
+pub(super) enum HoldReport {
+    /// A change a pass planned and did not make.
+    Row(Box<UpgradeItem>),
+    /// What a pass found no change for, such as a violation with no matured older version.
+    Warning(Diagnostic),
+}
+
+/// A release as a graph read names it.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub(super) struct LockedRelease {
+    pub(super) package: PackageId,
+    pub(super) version: Version,
+}
+
+impl LockedRelease {
+    pub(super) fn of(dep: &Dependency) -> Self {
+        LockedRelease {
+            package: dep.package.clone(),
+            version: dep.current.clone(),
+        }
+    }
 }
 
 /// What one project's upgrade pass read and settled, which `outdated` reports from.
@@ -295,6 +363,7 @@ impl Workspace {
         }
         self.rerun_staled_projects(opts, mode, current_at_start, &mut acc)
             .await;
+        acc.report_holds();
         let releases = self.report_lock_moves(opts, &mut acc);
         finalize_outcome(opts, acc, releases)
     }
@@ -559,6 +628,7 @@ impl Workspace {
             let warnings = fix_loss_warnings(evidence, evidence.last_lock(), writer, opts.dry_run);
             acc.warnings.extend(warnings);
         }
+        acc.report_holds();
         acc
     }
 
@@ -733,7 +803,6 @@ fn relabel_copy_paths(acc: &mut UpgradeAccum, copy: &camino::Utf8Path, source: &
     acc.errors
         .iter_mut()
         .chain(acc.warnings.iter_mut())
-        .chain(acc.held.values_mut().flat_map(|held| &mut held.warnings))
         .for_each(&relabel_diag);
     let relabel_skip = |skipped: &mut SkippedInfo| {
         relabel(&mut skipped.message);
@@ -742,11 +811,14 @@ fn relabel_copy_paths(acc: &mut UpgradeAccum, copy: &camino::Utf8Path, source: &
         }
     };
     for item in &mut acc.items {
-        if let Some(skipped) = &mut item.skipped {
-            relabel_skip(skipped);
-        }
         if let Some(error) = &mut item.error {
             relabel_diag(error);
+        }
+    }
+    for hold in acc.held.values_mut().flat_map(|held| &mut held.holds) {
+        match &mut hold.report {
+            HoldReport::Row(item) => item.skipped.iter_mut().for_each(&relabel_skip),
+            HoldReport::Warning(warning) => relabel_diag(warning),
         }
     }
     let outcomes = acc
@@ -826,10 +898,8 @@ fn merge_upgrade_accum(target: &mut UpgradeAccum, mut source: UpgradeAccum) {
     target.errors.append(&mut source.errors);
     target.warnings.append(&mut source.warnings);
     target.strict_incomplete |= source.strict_incomplete;
-    for (project, mut held) in source.held {
-        let earlier = target.held.entry(project).or_default();
-        earlier.warnings.append(&mut held.warnings);
-        earlier.incomplete |= held.incomplete;
+    for (project, held) in source.held {
+        target.held.entry(project).or_default().then(held);
     }
     target.planned |= source.planned;
     target.build_requested |= source.build_requested;
@@ -848,11 +918,7 @@ fn merge_upgrade_accum(target: &mut UpgradeAccum, mut source: UpgradeAccum) {
 /// planned it to the end held: the rerun's holds replace the earlier ones, or go themselves.
 fn merge_rerun(run: &mut UpgradeAccum, pctx: &super::ProjectCtx, mut rerun: UpgradeAccum) {
     let superseded = if rerun.planned { &mut *run } else { &mut rerun };
-    let project = lock_key(pctx);
-    superseded.items.retain(|item| {
-        item.skipped.is_none() || (item.tool.as_str(), &item.project) != (project.0, &project.1)
-    });
-    superseded.held.remove(&project);
+    superseded.held.remove(&lock_key(pctx));
     merge_upgrade_accum(run, rerun);
 }
 
@@ -1153,10 +1219,6 @@ fn finalize_outcome(
     releases: Vec<UpgradeRow>,
 ) -> UpgradeOutcome {
     cooldown_core::interrupt::report_once(&mut acc.errors);
-    for held in std::mem::take(&mut acc.held).into_values() {
-        acc.warnings.extend(held.warnings);
-        acc.strict_incomplete |= held.incomplete;
-    }
     let applied = acc
         .items
         .iter()
@@ -1267,13 +1329,15 @@ fn upgrade_meta(opts: &RunOpts, acc: &UpgradeAccum, mutations: usize) -> Upgrade
 #[cfg(test)]
 mod tests {
     use super::{
-        Held, UpgradeAccum, UpgradeItem, UpgradeRow, combine_lock_status, finalize_outcome,
-        merge_discarded_trial, merge_rerun, merge_upgrade_accum,
+        Held, Hold, HoldReport, LockedRelease, UpgradeAccum, UpgradeItem, UpgradeRow,
+        combine_lock_status, finalize_outcome, merge_discarded_trial, merge_rerun,
+        merge_upgrade_accum,
     };
     use crate::app::workspace::tests::project_ctx;
     use crate::app::{Exit, LockEntry, RunOpts, SkippedInfo, UpgradeEdgeInfo};
     use cooldown_core::{
-        Diagnostic, DiagnosticKind, EdgeBindingAction, LockStatus, SkipReason, ToolId, UpdateKind,
+        Diagnostic, DiagnosticKind, EdgeBindingAction, LockStatus, PackageId, SkipReason, ToolId,
+        UpdateKind, Version,
     };
     use std::collections::BTreeMap;
 
@@ -1364,13 +1428,26 @@ mod tests {
             message: "held".to_owned(),
             offending: None,
         });
-        let held = Held {
-            warnings: vec![Diagnostic::new(DiagnosticKind::Held, name)],
+        let release = LockedRelease {
+            package: PackageId::new(ToolId("cargo"), name, None),
+            version: Version::new("1.0.0"),
+        };
+        let warning = Diagnostic::new(DiagnosticKind::Held, name);
+        let reports = [
+            HoldReport::Row(Box::new(item)),
+            HoldReport::Warning(warning),
+        ];
+        let holds = reports.map(|report| Hold {
+            release: Some(release.clone()),
+            report,
             incomplete: true,
+        });
+        let pass = Held {
+            holds: holds.into(),
+            left: None,
         };
         UpgradeAccum {
-            items: vec![item],
-            held: BTreeMap::from([(("cargo", project.to_owned()), held)]),
+            held: BTreeMap::from([(("cargo", project.to_owned()), pass)]),
             ..UpgradeAccum::default()
         }
     }
@@ -1400,6 +1477,7 @@ mod tests {
 
             merge_rerun(&mut run, &project, rerun);
 
+            run.report_holds();
             let outcome = finalize_outcome(&RunOpts::default(), run, Vec::new());
             let mut rows: Vec<&str> = outcome.items.iter().map(UpgradeRow::name).collect();
             let mut warnings: Vec<&str> = outcome
@@ -1438,6 +1516,7 @@ mod tests {
 
             merge_rerun(&mut run, &project, rerun);
 
+            run.report_holds();
             assert_eq!(finalize_outcome(&opts, run, Vec::new()).exit, expected);
         }
     }
@@ -1509,7 +1588,9 @@ mod tests {
     }
 
     mod relabel {
-        use super::super::{UpgradeAccum, relabel_copy_paths, replace_path_prefix};
+        use super::super::{
+            Hold, HoldReport, UpgradeAccum, relabel_copy_paths, replace_path_prefix,
+        };
         use camino::Utf8Path;
         use cooldown_core::{Diagnostic, DiagnosticKind};
 
@@ -1571,7 +1652,7 @@ mod tests {
                 Diagnostic::new(DiagnosticKind::StaleLock, "stale in /tmp/copy")
                     .with_path("/tmp/copy/Cargo.toml"),
             );
-            acc.items.push(crate::app::UpgradeItem {
+            let item = crate::app::UpgradeItem {
                 name: "left-pad".into(),
                 tool: "pnpm".into(),
                 project: ".".into(),
@@ -1592,7 +1673,19 @@ mod tests {
                 edge: None,
                 security: None,
                 made_room_for: None,
+            };
+            let warning = Diagnostic::new(DiagnosticKind::Held, "held in /tmp/copy");
+            let reports = [
+                HoldReport::Row(Box::new(item)),
+                HoldReport::Warning(warning),
+            ];
+            let holds = reports.map(|report| Hold {
+                release: None,
+                report,
+                incomplete: true,
             });
+            let project = ("pnpm", ".".to_owned());
+            acc.held.entry(project).or_default().holds.extend(holds);
 
             relabel_copy_paths(
                 &mut acc,
@@ -1600,8 +1693,10 @@ mod tests {
                 Utf8Path::new("/repo/svc"),
             );
 
+            acc.report_holds();
             assert_eq!(acc.errors[0].message, "stale in /repo/svc");
             assert_eq!(acc.errors[0].path.as_deref(), Some("/repo/svc/Cargo.toml"));
+            assert_eq!(acc.warnings[0].message, "held in /repo/svc");
             let skipped = acc.items[0].skipped.as_ref().expect("skipped");
             assert_eq!(skipped.message, "resolver failed in /repo/svc");
             assert_eq!(skipped.offending.as_deref(), Some("/repo/svc/lib"));

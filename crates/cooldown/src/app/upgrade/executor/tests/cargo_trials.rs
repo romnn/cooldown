@@ -2,8 +2,8 @@
 
 use crate::app::upgrade::UpgradeOutcome;
 use crate::app::{
-    AdapterSet, Baseline, Exit, OutdatedStatus, Progress, ProjectCtx, RunOpts, UpgradeItem,
-    UpgradeRow, Workspace,
+    AdapterSet, Baseline, Exit, OutdatedStatus, Progress, ProjectCtx, RunOpts, TransitiveGate,
+    UpgradeItem, UpgradeRow, Workspace,
 };
 use async_trait::async_trait;
 use camino::{Utf8Path, Utf8PathBuf};
@@ -526,6 +526,15 @@ impl FakeCargo {
 impl ToolRead for FakeCargo {
     fn id(&self) -> ToolId {
         CARGO
+    }
+
+    fn classify_update_kind(&self, from: &str, to: &str) -> Option<UpdateKind> {
+        let major = |version: &str| version.split('.').next().map(str::to_owned);
+        Some(if major(from) == major(to) {
+            UpdateKind::Minor
+        } else {
+            UpdateKind::Major
+        })
     }
 
     fn capabilities(&self) -> Capabilities {
@@ -4035,6 +4044,116 @@ async fn a_winning_fallback_settles_the_rejection_it_superseded() -> eyre::Resul
         lock(&project)?,
         BTreeMap::from([("parent".to_string(), "1.2.0".to_string())])
     );
+    Ok(())
+}
+
+/// A change the resolver held is no hold any more once another move dropped its package from the
+/// lock, or carried it to its target or another major, so it has no row and `--strict` passes.
+/// One that was only carried part of the way still is.
+#[tokio::test]
+async fn a_hold_another_move_settled_is_not_reported() -> eyre::Result<()> {
+    let versions = ["1.0.0", "1.1.0", "1.2.0", "2.0.0"];
+    for (drops, floats, is_held) in [
+        (Some(("parent@1.1.0", "child")), &[][..], false),
+        (None, &[("parent@1.1.0", "child", "1.2.0")][..], false),
+        (None, &[("parent@1.1.0", "child", "2.0.0")][..], false),
+        (None, &[("parent@1.1.0", "child", "1.1.0")][..], true),
+        (None, &[][..], true),
+    ] {
+        let CargoFixture {
+            directory: _directory,
+            workspace,
+            project: _,
+        } = fixture_with(
+            Resolver::Scripted {
+                held: &["child@1.1.0", "child@1.2.0"],
+            },
+            1,
+            false,
+            Vec::new(),
+            Overrides {
+                drops,
+                floats,
+                releases: BTreeMap::from([(
+                    "child".to_string(),
+                    versions.map(|version| release(version, false)).to_vec(),
+                )]),
+                ..Overrides::default()
+            },
+        )?;
+
+        let outcome = workspace
+            .upgrade(&RunOpts {
+                strict: true,
+                ..RunOpts::default()
+            })
+            .await;
+
+        // The fake reports no lock moves, so `child` has a row only while it is held.
+        let mut expected = vec![row("parent", "1.0.0", "1.1.0", None)];
+        let mut exit = Exit::Ok;
+        if is_held {
+            let conflict = Some(SkipReason::ResolverConflict);
+            expected.insert(0, row("child", "1.0.0", "1.2.0", conflict));
+            exit = Exit::Policy;
+        }
+        assert_eq!((rows(&outcome), outcome.exit), (expected, exit));
+    }
+    Ok(())
+}
+
+/// A too fresh transitive that `--transitive allow` leaves in place is warned of only while the
+/// lock has it: here `parent` brings it in, and the move of `child` that follows drops it again.
+#[tokio::test]
+async fn an_allowed_release_a_later_batch_dropped_is_not_reported() -> eyre::Result<()> {
+    for drops in [None, Some(("child@1.1.0", "young"))] {
+        let CargoFixture {
+            directory: _directory,
+            workspace,
+            project,
+        } = fixture_with(
+            Resolver::MajorParent {
+                lands: true,
+                pinned: false,
+            },
+            1,
+            false,
+            Vec::new(),
+            Overrides {
+                drops,
+                floats: &[("parent@2.0.0", "young", "5.0.0")],
+                releases: BTreeMap::from([("young".to_string(), vec![release("5.0.0", true)])]),
+                ..Overrides::default()
+            },
+        )?;
+        let opts = RunOpts {
+            allow_major: true,
+            transitive: true,
+            transitive_mode: TransitiveGate::Allow,
+            strict: true,
+            ..RunOpts::default()
+        };
+
+        let outcome = workspace.upgrade(&opts).await;
+
+        assert_eq!(lock(&project)?.contains_key("young"), drops.is_none());
+        let warned: Vec<_> = outcome
+            .warnings
+            .iter()
+            .map(|warning| warning.package.as_deref())
+            .collect();
+        let (expected, exit) = if drops.is_none() {
+            (vec![Some("young")], Exit::Policy)
+        } else {
+            (Vec::new(), Exit::Ok)
+        };
+        assert_eq!(
+            (warned, outcome.exit),
+            (expected, exit),
+            "{:?}",
+            rows(&outcome)
+        );
+    }
     Ok(())
 }
 
