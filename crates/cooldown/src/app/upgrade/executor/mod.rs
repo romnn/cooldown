@@ -3695,7 +3695,6 @@ impl<'a, 'b> ProjectUpgradeExecutor<'a, 'b> {
                 .rooms_for
                 .is_some_and(|rooms_for| !rooms_for.contains(&violation))
             {
-                round.warnings.push(warning(None));
                 continue;
             }
             let key: room::NodeKey = (dep.package.name.clone(), dep.current.clone());
@@ -4060,7 +4059,9 @@ impl<'a, 'b> ProjectUpgradeExecutor<'a, 'b> {
             };
             let FixPlan {
                 changes,
-                mut warnings,
+                // A trial that leaves a violation it introduced is rejected, so what the plan
+                // warns of was in the lock before, which is for `check` and `fix` to report.
+                warnings: _,
                 notes,
                 held,
                 errors,
@@ -4094,8 +4095,6 @@ impl<'a, 'b> ProjectUpgradeExecutor<'a, 'b> {
                 Self::advance_trial_state(&outcome, state);
                 outcomes.push(outcome);
                 if failed && applied == 0 {
-                    warnings.extend(held.unsearched());
-                    outcomes.push(self.fix_warnings_outcome(warnings));
                     return outcomes;
                 }
             }
@@ -4112,9 +4111,8 @@ impl<'a, 'b> ProjectUpgradeExecutor<'a, 'b> {
                 };
                 let authority = self.fix_authority(TransitiveGate::Enforce, false);
                 let round = Box::pin(self.plan_rooms(held, authority, limits)).await;
-                warnings.extend(round.warnings);
                 if !round.errors.is_empty() {
-                    let mut outcome = self.fix_warnings_outcome(warnings);
+                    let mut outcome = BatchOutcome::default();
                     outcome.errors = round.errors;
                     outcomes.push(outcome);
                     return outcomes;
@@ -4124,12 +4122,11 @@ impl<'a, 'b> ProjectUpgradeExecutor<'a, 'b> {
                     withheld,
                     state,
                     Some(&mut *rollback),
-                    &mut warnings,
+                    &mut Vec::new(),
                 ))
                 .await;
                 outcomes.extend(room_outcomes);
                 if !landed {
-                    outcomes.push(self.fix_warnings_outcome(warnings));
                     return outcomes;
                 }
             }
@@ -4215,14 +4212,6 @@ impl<'a, 'b> ProjectUpgradeExecutor<'a, 'b> {
     fn held(&mut self) -> &mut Held {
         let project = lock_key(self.ctx.pctx);
         self.acc.held.entry(project).or_default()
-    }
-
-    fn fix_warnings_outcome(&self, warnings: Vec<FixWarning>) -> BatchOutcome {
-        let mut outcome = BatchOutcome::default();
-        for warning in warnings {
-            self.add_fix_warning_to_outcome(&mut outcome, &warning.message, &warning.package);
-        }
-        outcome
     }
 
     fn add_fix_warning_to_outcome(&self, outcome: &mut BatchOutcome, message: &str, package: &str) {

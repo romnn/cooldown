@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- **`upgrade` no longer warns of a too fresh release that was locked before, nor fails `--strict` for
+  it,** when it also had to move a transitive it pulled in back down. `check` and `fix` report it.
 - **A project that runs twice in one `upgrade` or `fix` reports what it holds once,** as its last
   pass decided it. A change that only the second pass lands is no longer reported as held, and no
   longer fails `--strict`.
