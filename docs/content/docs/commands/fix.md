@@ -95,7 +95,7 @@ A `fix` that rewrites a manifest another project in the run resolves against (a 
 such a lock instead of failing on it, reports a `stale_lock` warning naming the cause, and fixes
 the refreshed graph like any other; a lock that was stale before the run began keeps the ordinary
 `stale_lock` error. A downgrade that would leave such a lock unresolvable is held, naming the lock,
-and the others land.
+and `fix` retries the others without it.
 
 ## Flags
 

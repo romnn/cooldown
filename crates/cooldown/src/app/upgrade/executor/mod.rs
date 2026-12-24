@@ -48,7 +48,7 @@ use cooldown_core::{
     check_pin_advised, downgrade_candidates, evaluate_advised, evaluate_ceiling_hold_advised,
     evaluate_fix_advised, exceeds_max_major,
 };
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::ops::ControlFlow;
 
 /// The individual fallback retries the writer attested it would refuse, per attempt index.
@@ -3852,16 +3852,23 @@ impl<'a, 'b> ProjectUpgradeExecutor<'a, 'b> {
                     .candidates(&changes, "checking cooldown fixes");
                 let decided = changes.clone();
                 let notes = notes.into_iter().collect();
-                let outcome = Box::pin(self.apply_fix_round(changes, notes, state)).await;
+                let mut outcome = Box::pin(self.apply_fix_round(changes, notes, state)).await;
                 self.ctx.progress.candidates_decided(&decided);
                 applied = outcome.applied_count();
                 failed = outcome.errored_count() > 0;
                 Self::advance_trial_state(&outcome, state);
-                if applied == 0 && !outcome.has_restore_conflict() {
-                    // A room that lands gives what this batch held another round.
+                let ended = outcome.has_restore_conflict() || cooldown_core::interrupt::requested();
+                if applied > 0 {
+                    // The next round plans what this one held again.
+                    outcome.take_holds();
+                }
+                if applied > 0 || ended {
+                    if let ControlFlow::Break(conflict) = self.merge_batch_outcome(outcome) {
+                        return ControlFlow::Break(conflict);
+                    }
+                } else {
+                    // So does the round after a room that lands.
                     stalled = Some(outcome);
-                } else if let ControlFlow::Break(conflict) = self.merge_batch_outcome(outcome) {
-                    return ControlFlow::Break(conflict);
                 }
             }
             if applied == 0 {
@@ -3943,33 +3950,44 @@ impl<'a, 'b> ProjectUpgradeExecutor<'a, 'b> {
         notes: HashMap<ChangeKey, String>,
         state: &TrialState,
     ) -> BatchOutcome {
+        let ends_round = |outcome: &BatchOutcome| {
+            outcome.applied_count() > 0
+                || outcome.errored_count() > 0
+                || outcome.has_restore_conflict()
+        };
         let mut round = self.apply_fix_batch(changes.clone(), &notes, state).await;
-        if round.other_lock.is_none() || round.has_restore_conflict() {
+        if ends_round(&round) {
             return round;
         }
-        let mut reasons = HashMap::new();
+        let Some(refusal) = round.other_lock.take() else {
+            return round;
+        };
+        let mut holds = round.take_holds();
         for attempt in smaller_fix_rounds(&changes) {
-            let lone_suspect = match suspects(&attempt)[..] {
-                [suspect] => Some(ChangeKey::of(suspect)),
-                _ => None,
-            };
-            let mut outcome = self.apply_fix_batch(attempt, &notes, state).await;
-            if outcome.has_restore_conflict() {
+            let mut outcome = self.apply_fix_batch(attempt.clone(), &notes, state).await;
+            if ends_round(&outcome) {
                 return outcome;
             }
-            match outcome.other_lock.take() {
-                Some(refusal) => reasons.extend(lone_suspect.map(|suspect| (suspect, refusal))),
-                None if outcome.applied_count() > 0 || outcome.errored_count() > 0 => {
-                    return outcome;
+            // A refusal names one conflict, so an attempt speaks for its only suspect, or for the
+            // other changes when it has none.
+            let judged = match suspects(&attempt)[..] {
+                [] => attempt.iter().collect(),
+                [suspect] => vec![suspect],
+                _ => continue,
+            };
+            let mut own = outcome.take_holds();
+            for change in judged {
+                let key = ChangeKey::of(change);
+                if let Some(reason) = own.remove(&key).or_else(|| outcome.other_lock.clone()) {
+                    holds.insert(key, reason);
                 }
-                None => reasons.extend(outcome.into_holds()),
             }
         }
-        // The whole round's refusal names one conflict, which need not be every change's.
-        for item in round.items.iter_mut().filter(|item| item.error.is_none()) {
-            if let Some(own) = reasons.remove(&ChangeKey::of_item(item)) {
-                item.skipped = Some(own);
-            }
+        for change in &changes {
+            let held = holds.remove(&ChangeKey::of(change));
+            let held = held.unwrap_or_else(|| refusal.clone());
+            round.strict_incomplete |= !conservative_hold(held.reason, self.mode);
+            round.items.push(self.change_skip_item(change, Some(held)));
         }
         round
     }
@@ -4131,7 +4149,7 @@ impl<'a, 'b> ProjectUpgradeExecutor<'a, 'b> {
         let mut outcomes = Vec::new();
         let mut rooms = rooms.into_iter();
         while let Some(mut room) = rooms.next() {
-            for proposal in room.proposals {
+            for (index, proposal) in room.proposals.into_iter().enumerate() {
                 self.ctx
                     .progress
                     .candidates(&proposal.changes, format!("making room for {}", room.held));
@@ -4158,7 +4176,10 @@ impl<'a, 'b> ProjectUpgradeExecutor<'a, 'b> {
                     // attempt decided about its parts describes a lock the run did not keep.
                     outcome.discard_verdicts();
                 }
-                if let Some(refusal) = &outcome.other_lock {
+                // The warning names the first proposal's moves.
+                if index == 0
+                    && let Some(refusal) = &outcome.other_lock
+                {
                     room.refused.message = format!("{}; {}", room.refused.message, refusal.message);
                 }
                 outcomes.push(outcome);
@@ -4393,8 +4414,7 @@ impl<'a, 'b> ProjectUpgradeExecutor<'a, 'b> {
     /// journal expects, so a restore takes it back with the lock.
     /// A trial's verdict includes both once all its batches settle (see
     /// [`settled_trial_block`](Self::settled_trial_block)); a `standalone` batch, such as a `fix`
-    /// round, commits on its own, so the native gate and the other projects' locks judge it here,
-    /// and a refusal holds every change it applied.
+    /// round, commits on its own, so the native gate and the other projects' locks judge it here.
     async fn settle_native_batch(
         &mut self,
         outcome: &mut BatchOutcome,
@@ -4488,9 +4508,9 @@ impl<'a, 'b> ProjectUpgradeExecutor<'a, 'b> {
     /// Checks that a verified batch that commits on its own leaves every other project's lock
     /// resolvable, and returns whether it may commit.
     ///
-    /// A refusal restores the batch, holds each change it applied and sets
+    /// A refusal restores the batch and sets
     /// [`BatchReport::other_lock`](batch::BatchReport::other_lock); any other failure restores it
-    /// and reports the error, never a hold.
+    /// and reports the error, never a refusal.
     async fn other_lock_backstop(
         &mut self,
         outcome: &mut BatchOutcome,
@@ -4504,17 +4524,9 @@ impl<'a, 'b> ProjectUpgradeExecutor<'a, 'b> {
         } = *settlement;
         match self.other_lock_refusal().await {
             Ok(None) => true,
-            Ok(Some(refusal)) => {
+            Ok(refusal) => {
                 self.restore_journal_into_outcome(journal, expected, outcome);
-                outcome.strict_incomplete |= !conservative_hold(refusal.reason, self.mode);
-                for change in changes
-                    .iter()
-                    .filter(|change| report.applied.contains(&ChangeKey::of(change)))
-                {
-                    let item = self.change_skip_item(change, Some(refusal.clone()));
-                    outcome.items.push(item);
-                }
-                outcome.other_lock = Some(refusal);
+                outcome.other_lock = refusal;
                 false
             }
             Err(error) => {
@@ -5961,40 +5973,42 @@ fn suspects(changes: &[Change]) -> Vec<&Change> {
 /// The smaller batches to try, in order, for a `fix` round of `changes` that would leave another
 /// project's lock unresolvable: every other change with fewer and fewer of the suspects.
 ///
-/// The halves of the suspects, their halves and so on land the most beside any number of culprits.
+/// The halves of the suspects, their halves and so on find a large batch without a culprit soon.
 /// All suspects but one then keep downgrades together that only resolve together.
-fn smaller_fix_rounds(changes: &[Change]) -> Vec<Vec<Change>> {
+fn smaller_fix_rounds(changes: &[Change]) -> impl Iterator<Item = Vec<Change>> {
     let suspects = suspects(changes);
-    let mut kept: Vec<Vec<&Change>> = vec![suspects.clone()];
-    let mut next = 0;
-    while let Some(group) = kept.get(next) {
+    let mut queue = VecDeque::from([suspects.clone()]);
+    let halves = std::iter::from_fn(move || {
+        let group = queue.pop_front()?;
         if group.len() > 1 {
             let (left, right) = group.split_at(group.len() / 2);
-            let halves = [left.to_vec(), right.to_vec()];
-            kept.extend(halves);
+            queue.extend([left.to_vec(), right.to_vec()]);
         }
-        next += 1;
-    }
-    // The first is the whole round. Of two suspects, leaving out one tried the other already.
-    kept.remove(0);
-    if suspects.len() > 2 {
-        kept.extend(suspects.iter().map(|left_out| {
-            let others = suspects.iter().filter(|suspect| suspect != &left_out);
-            others.copied().collect()
-        }));
-    }
-    if !suspects.is_empty() {
-        kept.push(Vec::new());
-    }
-    kept.into_iter()
-        .map(|kept| {
+        Some(group)
+    });
+    let all_but_one = (0..suspects.len()).map(move |left_out| {
+        let mut others = suspects.clone();
+        others.remove(left_out);
+        others
+    });
+    let mut tried = Vec::new();
+    halves
+        .chain(all_but_one)
+        .chain([Vec::new()])
+        .filter(move |group| {
+            let new = !tried.contains(group);
+            tried.push(group.clone());
+            new
+        })
+        // The first group is the whole round.
+        .skip(1)
+        .map(|group| {
             let round = changes
                 .iter()
-                .filter(|change| !change.direct || kept.contains(change));
+                .filter(|change| !change.direct || group.contains(change));
             round.cloned().collect::<Vec<_>>()
         })
         .filter(|round| !round.is_empty())
-        .collect()
 }
 
 /// The note that a generated manifest's projected requirements followed the batch's moves, so it

@@ -1463,11 +1463,13 @@ fn upgrade_reconciles_by_moving_the_holding_requirer_down() -> eyre::Result<()> 
         } = holder_fixture(
             &[],
             ("1.0.0", "1.0.0"),
-            &[
-                ("parent@1.4.0", "holder", "1.1.0"),
-                ("parent@1.4.0", "child", "1.2.0"),
-            ],
-            Vec::new(),
+            Overrides {
+                floats: &[
+                    ("parent@1.4.0", "holder", "1.1.0"),
+                    ("parent@1.4.0", "child", "1.2.0"),
+                ],
+                ..Overrides::default()
+            },
         )?;
         let outcome = runtime.block_on(workspace.upgrade(&RunOpts::default()));
         assert_eq!(outcome.exit, Exit::Ok, "{:?}", outcome.errors);
@@ -3413,26 +3415,11 @@ async fn fix_matures_a_version_already_above_its_ceiling() -> eyre::Result<()> {
 /// `child` 1.1.0 is yanked and the matured 1.0.0 sits below the floor, which `holder` 1.0.0 lowers.
 /// The resolver holds each `name@target` in `held`.
 fn held_by_holder(held: &'static [&'static str]) -> eyre::Result<CargoFixture> {
-    holder_fixture(held, ("1.2.0", "1.1.0"), &[], Vec::new())
+    holder_fixture(held, ("1.2.0", "1.1.0"), Overrides::default())
 }
 
-/// The [`held_by_holder`] registry, with `child` and `holder` locked at `locked`, the scripted
-/// `floats`, and the trials that fail as `failures` script.
+/// The [`held_by_holder`] registry, with `child` and `holder` locked at `locked`.
 fn holder_fixture(
-    held: &'static [&'static str],
-    locked: (&str, &str),
-    floats: &'static [(&'static str, &'static str, &'static str)],
-    failures: Vec<(&'static str, Failure)>,
-) -> eyre::Result<CargoFixture> {
-    let overrides = Overrides {
-        trials: failures,
-        floats,
-        ..Overrides::default()
-    };
-    holder_fixture_with(held, locked, overrides)
-}
-
-fn holder_fixture_with(
     held: &'static [&'static str],
     locked: (&str, &str),
     overrides: Overrides,
@@ -3535,7 +3522,7 @@ async fn a_room_another_lock_cannot_resolve_is_restored_whole() -> eyre::Result<
         directory: _directory,
         workspace,
         project,
-    } = holder_fixture_with(&[], ("1.2.0", "1.1.0"), overrides)?;
+    } = holder_fixture(&[], ("1.2.0", "1.1.0"), overrides)?;
     let before = lock(&project)?;
     let outcome = workspace.fix(&RunOpts::default()).await;
     assert_eq!(outcome.exit, Exit::Ok, "{:?}", outcome.errors);
@@ -3572,7 +3559,7 @@ async fn a_hold_before_a_room_that_lands_is_reported_once() -> eyre::Result<()> 
         directory: _directory,
         workspace,
         project,
-    } = holder_fixture_with(&[], ("1.2.0", "1.1.0"), overrides)?;
+    } = holder_fixture(&[], ("1.2.0", "1.1.0"), overrides)?;
     let locked = BTreeMap::from([("parent", "1.1.0"), ("child", "1.2.0"), ("holder", "1.1.0")]);
     std::fs::write(
         project.root.join("Cargo.lock"),
@@ -3600,8 +3587,7 @@ async fn a_room_that_fails_keeps_its_error_and_warns() -> eyre::Result<()> {
     } = holder_fixture(
         &[],
         ("1.2.0", "1.1.0"),
-        &[],
-        vec![("holder@1.0.0", Failure::Crash)],
+        vec![("holder@1.0.0", Failure::Crash)].into(),
     )?;
     let before = lock(&project)?;
     let outcome = workspace.fix(&RunOpts::default()).await;

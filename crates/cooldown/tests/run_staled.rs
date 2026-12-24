@@ -50,12 +50,6 @@ enum Staling {
         input: Utf8PathBuf,
         writes_input: bool,
     },
-    /// Nothing stales a lock, and the `observed` project's lock answers `verdict` for the lock
-    /// another project would commit.
-    Observed {
-        observed: Utf8PathBuf,
-        verdict: Verdict,
-    },
 }
 
 /// What an observed lock answers for the pins another project would lock.
@@ -92,6 +86,11 @@ struct LockScript {
     staling_apply: &'static [Pin],
     /// The packages an apply drops from the lock when it lands another one on a version.
     removals: &'static [Removal],
+    /// Two packages of which an apply holds one that it is not given the other for.
+    pair: Option<[&'static str; 2]>,
+    /// The project whose lock is observed, and what it answers for the lock another one would
+    /// commit.
+    observed: Option<(&'static str, Verdict)>,
 }
 
 /// A package that leaves the lock once another lands on a version that no longer requires it.
@@ -135,6 +134,23 @@ impl StalingFake {
         let mut lock = lock_of(&project.root)?;
         let mut report = cooldown_core::ApplyReport::default();
         for change in &plan.changes {
+            let planned = |name: &&str| {
+                plan.changes
+                    .iter()
+                    .any(|other| other.package.name == **name)
+            };
+            if let Some(pair) = &self.script.pair
+                && pair.contains(&change.package.name.as_str())
+                && !pair.iter().all(planned)
+            {
+                report.skipped.push(cooldown_core::Skipped {
+                    change: change.clone(),
+                    reason: cooldown_core::SkipReason::ResolverConflict,
+                    offending: None,
+                    detail: None,
+                });
+                continue;
+            }
             lock.insert(change.package.name.clone(), change.to.as_str().to_owned());
             report.applied.push(change.clone());
             for Removal { landing, dropped } in self.script.removals {
@@ -309,12 +325,9 @@ impl ToolRead for StalingFake {
         &self,
         project: &Project,
     ) -> cooldown_core::Result<Option<Box<dyn cooldown_core::ObservedLock>>> {
-        Ok(match &self.staling {
-            Staling::Observed { observed, verdict } if *observed == project.root => {
-                Some(Box::new(ObservedFake(*verdict)))
-            }
-            _ => None,
-        })
+        let observed = self.script.observed;
+        let observed = observed.filter(|(name, _)| project.root.ends_with(name));
+        Ok(observed.map(|(_, verdict)| Box::new(ObservedFake(verdict)) as _))
     }
 
     async fn lock_inputs(
@@ -1268,18 +1281,18 @@ async fn a_lock_an_earlier_projects_edit_left_unresolvable_is_refreshed() -> eyr
     Ok(())
 }
 
-/// Two projects, `ws` and `zz-nested`, both locking `dep` and `pin`, where `zz-nested`'s lock
+/// Two projects, `ws` and `zz-nested`, both locking `dep` and `start`, where `zz-nested`'s lock
 /// answers `verdict` for what `ws` would lock.
-fn observed_repo(pin: &'static [Pin], verdict: Verdict) -> eyre::Result<Repo> {
-    let script = LockScript {
-        start: pin,
+fn observed_repo(start: &'static [Pin], verdict: Verdict) -> eyre::Result<Repo> {
+    observed_script(LockScript {
+        start,
+        observed: Some(("zz-nested", verdict)),
         ..LockScript::default()
-    };
-    let staling = |root: &Utf8PathBuf| Staling::Observed {
-        observed: root.join("zz-nested"),
-        verdict,
-    };
-    scripted_repo(["ws", "zz-nested"], staling, script)
+    })
+}
+
+fn observed_script(script: LockScript) -> eyre::Result<Repo> {
+    scripted_repo(["ws", "zz-nested"], |_| Staling::Never, script)
 }
 
 fn unresolvable(package: &str) -> CoreError {
@@ -1357,8 +1370,8 @@ fn fixed(lock: &BTreeMap<String, String>) -> BTreeSet<&str> {
     moved.map(|(name, _)| name.as_str()).collect()
 }
 
-/// A `fix` that another project's lock cannot resolve lands every downgrade but the ones at fault,
-/// however many there are, and each of those is held once with its own reason.
+/// A `fix` that another project's lock cannot resolve lands every downgrade but the two at fault,
+/// each of which is held once with its own reason.
 #[tokio::test]
 async fn a_fix_another_lock_cannot_resolve_holds_the_downgrades_at_fault() -> eyre::Result<()> {
     let repo = observed_repo(FRESH_PINS, |lock| {
@@ -1392,27 +1405,71 @@ async fn a_fix_another_lock_cannot_resolve_holds_the_downgrades_at_fault() -> ey
     Ok(())
 }
 
-/// Two downgrades that the other lock only resolves together land together, although a third one
-/// has to stay.
+/// Two downgrades that only land together do, although a third one has to stay. The smaller round
+/// that lands a fourth one without its partner holds the first for good neither in the report nor
+/// in the lock.
 #[tokio::test]
-async fn a_fix_keeps_downgrades_together_that_only_resolve_together() -> eyre::Result<()> {
-    let repo = observed_repo(FRESH_PINS, |lock| {
-        let fixed = fixed(lock);
-        let alone = fixed.contains("fresh-a") != fixed.contains("fresh-d");
-        let broken = fixed.contains("fresh-c") || alone;
-        Ok(broken.then(|| unresolvable("fresh-c")))
-    })?;
+async fn a_fix_keeps_downgrades_together_that_only_land_together() -> eyre::Result<()> {
+    let script = LockScript {
+        start: FRESH_PINS,
+        pair: Some(["fresh-a", "fresh-d"]),
+        observed: Some(("zz-nested", |lock| {
+            let broken = fixed(lock).contains("fresh-c");
+            Ok(broken.then(|| unresolvable("fresh-c")))
+        })),
+        ..LockScript::default()
+    };
+    let repo = observed_script(script)?;
 
     let out = repo.ws.fix(&RunOpts::default()).await;
 
     assert!(out.errors.is_empty(), "{:?}", out.errors);
     let ws = lock_of(&repo.root.join("ws"))?;
-    assert_eq!(
-        fixed(&ws),
-        BTreeSet::from(["fresh-a", "fresh-b", "fresh-d", "fresh-e"])
-    );
+    let landed = BTreeSet::from(["fresh-a", "fresh-b", "fresh-d", "fresh-e"]);
+    assert_eq!(fixed(&ws), landed);
+    let rows = out.items.iter().filter_map(UpgradeRow::change);
+    let applied: Vec<&str> = rows
+        .filter(|item| item.project == "ws" && item.applied)
+        .map(|item| item.name.as_str())
+        .collect();
+    assert_eq!(applied.len(), landed.len(), "{applied:?}");
     let held: Vec<&str> = holds(&out.items, "ws").iter().map(|hold| hold.0).collect();
     assert_eq!(held, ["fresh-c"]);
+    Ok(())
+}
+
+/// The `fix` pass over a lock the run refreshed is judged by the other locks too: what the refresh
+/// moved to a too fresh version stays there, held, when the downgrade would break one of them.
+#[tokio::test]
+async fn a_fix_after_a_refresh_another_lock_cannot_resolve_is_held() -> eyre::Result<()> {
+    let staling = |root: &Utf8PathBuf| Staling::OnApply {
+        applied_in: root.join("aa-fuzz"),
+        stales: root.join("ws"),
+    };
+    let script = LockScript {
+        start: &[Pin {
+            name: "moved",
+            version: "3.0.0",
+        }],
+        refresh: &[Pin {
+            name: "moved",
+            version: "3.2.0",
+        }],
+        observed: Some(("aa-fuzz", |lock| {
+            let broken = lock.get("moved").is_some_and(|version| version == "3.1.0");
+            Ok(broken.then(|| unresolvable("moved")))
+        })),
+        ..LockScript::default()
+    };
+    let repo = scripted_repo(["aa-fuzz", "ws"], staling, script)?;
+
+    let out = repo.ws.upgrade(&RunOpts::default()).await;
+
+    assert_eq!(refreshes(&repo)?, [repo.root.join("ws")]);
+    let ws = lock_of(&repo.root.join("ws"))?;
+    assert_eq!(ws.get("moved").map(String::as_str), Some("3.2.0"));
+    let held: Vec<&str> = holds(&out.items, "ws").iter().map(|hold| hold.0).collect();
+    assert_eq!(held, ["moved"], "{:?}", out.items);
     Ok(())
 }
 
@@ -1420,24 +1477,26 @@ async fn a_fix_keeps_downgrades_together_that_only_resolve_together() -> eyre::R
 /// error and never a hold, and the project keeps its lock.
 #[tokio::test]
 async fn a_check_of_another_lock_that_cannot_run_is_an_error() -> eyre::Result<()> {
-    let repo = observed_repo(&[], |_| {
+    let repo = observed_repo(FRESH_PINS, |_| {
         Err(CoreError::Filesystem("no space left on device".to_owned()))
     })?;
 
-    let out = repo.ws.upgrade(&RunOpts::default()).await;
-
-    let errors: Vec<_> = out
-        .errors
-        .iter()
-        .map(|error| (error.project.as_deref(), error.message.as_str()))
-        .collect();
-    assert_eq!(
-        errors,
-        [(Some("ws"), "filesystem error: no space left on device")]
-    );
-    assert_eq!(holds(&out.items, "ws"), []);
-    let ws = lock_of(&repo.root.join("ws"))?;
-    assert_eq!(ws.get("dep").map(String::as_str), Some("1.0.0"));
+    let before = lock_of(&repo.root.join("ws"))?;
+    let opts = RunOpts::default();
+    for out in [repo.ws.upgrade(&opts).await, repo.ws.fix(&opts).await] {
+        let of_rows = out.items.iter().filter_map(UpgradeRow::change);
+        let of_rows = of_rows.filter_map(|item| item.error.as_ref());
+        let errors: BTreeSet<_> = out
+            .errors
+            .iter()
+            .chain(of_rows)
+            .map(|error| (error.project.as_deref(), error.message.as_str()))
+            .collect();
+        let expected = (Some("ws"), "filesystem error: no space left on device");
+        assert_eq!(errors, BTreeSet::from([expected]));
+        assert_eq!(holds(&out.items, "ws"), []);
+        assert_eq!(lock_of(&repo.root.join("ws"))?, before);
+    }
     Ok(())
 }
 

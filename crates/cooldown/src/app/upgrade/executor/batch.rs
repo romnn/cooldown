@@ -5,7 +5,7 @@ use super::super::lock_report::{AbandonedFix, VerifiedBatch};
 use crate::app::change_key::ChangeKey;
 use crate::app::{SkippedInfo, UpgradeItem};
 use cooldown_core::{ApplyReport, BaselineViolation, Change, Diagnostic, EdgeRebind, NativeEdit};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 /// The report produced by one native resolver batch.
 #[derive(Default)]
@@ -23,11 +23,21 @@ pub(super) struct BatchReport {
     /// variant.
     pub(super) attestation: Option<Box<HoldAttestation>>,
     /// How the batch would have left another project's lock unresolvable, for which it was
-    /// restored.
+    /// restored; whoever settles the batch's changes turns it into their holds.
     pub(super) other_lock: Option<SkippedInfo>,
 }
 
 impl BatchReport {
+    /// Takes what each change was held for, and the incompleteness the holds implied.
+    pub(super) fn take_holds(&mut self) -> HashMap<ChangeKey, SkippedInfo> {
+        let held = self.items.extract_if(.., |item| item.skipped.is_some());
+        let holds = held
+            .filter_map(|item| Some((ChangeKey::of_item(&item), item.skipped?)))
+            .collect();
+        self.strict_incomplete = self.items.iter().any(|item| item.error.is_some());
+        holds
+    }
+
     /// Drops what an attempt the run discards decided about its changes, its skip rows, its
     /// warnings and the incompleteness they implied, and keeps the errors the report still owes.
     pub(super) fn discard_verdicts(&mut self) {
@@ -192,12 +202,6 @@ impl BatchOutcome {
         acc.warnings.extend(report.warnings);
         acc.errors.extend(report.errors);
         acc.strict_incomplete |= report.strict_incomplete;
-    }
-
-    /// What each change it did not apply was held for.
-    pub(super) fn into_holds(self) -> impl Iterator<Item = (ChangeKey, SkippedInfo)> {
-        let items = self.into_report().items.into_iter();
-        items.filter_map(|item| Some((ChangeKey::of_item(&item), item.skipped?)))
     }
 
     fn into_report(self) -> BatchReport {

@@ -9,6 +9,7 @@ use crate::tool::resolve_conflicted_lock;
 use async_trait::async_trait;
 use camino::{Utf8Path, Utf8PathBuf};
 use cooldown_core::{CoreError, ObservedLock, Project, Result};
+use parking_lot::Mutex;
 use std::collections::BTreeMap;
 
 /// A lock that resolved when it was observed.
@@ -17,9 +18,13 @@ pub(crate) struct ObservedCargoLock {
     project: Project,
     /// The topology of that resolve, which Cargo cannot describe once the lock is stale.
     layout: StagingLayout,
-    /// The manifests that resolve read, with their contents then.
-    manifests: BTreeMap<Utf8PathBuf, Vec<u8>>,
+    /// The contents of the manifests it reads that it is known to resolve beside, at first those
+    /// that resolve read.
+    resolvable: Mutex<Vec<Manifests>>,
 }
+
+/// The contents of manifests, by path.
+type Manifests = BTreeMap<Utf8PathBuf, Vec<u8>>;
 
 impl ObservedCargoLock {
     /// Observes `project`'s lock, or returns `None` when it does not resolve as it is.
@@ -35,7 +40,7 @@ impl ObservedCargoLock {
         Ok(Some(ObservedCargoLock {
             cargo: cargo.clone(),
             project: project.clone(),
-            manifests: layout.manifests(|path| Some(path.to_owned()))?,
+            resolvable: Mutex::new(vec![layout.manifests(|path| Some(path.to_owned()))?]),
             layout,
         }))
     }
@@ -67,18 +72,21 @@ impl ObservedLock for ObservedCargoLock {
             let file = tree.join(path.strip_prefix(&root).ok()?);
             file.is_file().then_some(file)
         };
-        let edited = self.layout.manifests(in_tree)?;
-        if edited.is_empty() {
+        if self.layout.manifests(in_tree)?.is_empty() {
             return Ok(None);
         }
-        // Another project's edit since can make even the manifests this one started with clash
-        let read = |path: &Utf8Path| Some(in_tree(path).unwrap_or_else(|| path.to_owned()));
-        if self.layout.manifests(read)? == self.manifests {
+        // Edits that other projects published before this one count too
+        let together = |path: &Utf8Path| Some(in_tree(path).unwrap_or_else(|| path.to_owned()));
+        let manifests = self.layout.manifests(together)?;
+        if self.resolvable.lock().contains(&manifests) {
             return Ok(None);
         }
-        let copy = self.layout.copy(&self.project, &edited)?;
+        let copy = self.layout.copy(&self.project, &manifests)?;
         match self.refresh(&copy.project).await {
-            Ok(()) => Ok(None),
+            Ok(()) => {
+                self.resolvable.lock().push(manifests);
+                Ok(None)
+            }
             Err(error) if memoizable_resolver_rejection(&error) => Ok(Some(copy.at_source(error))),
             Err(error) => Err(copy.at_source(error)),
         }
@@ -98,13 +106,14 @@ mod tests {
 
     /// A `cargo` that reads `down`'s local packages, and judges its lock by the `dep` requirement
     /// `up` declares: 1 is current, 2 only stale, 3 a conflict, and 4 stale with a refresh that
-    /// needs an unreachable registry.
+    /// needs an unreachable registry. A `clash` in `down`'s own manifest makes 1 a conflict too.
     const FAKE_CARGO: &str = indoc! {r#"
         #!/bin/sh
         set -eu
         printf '%s\n' "$*" >> "$(dirname "$0")/invocations"
         here="$(pwd -P)"
         required="$(sed -n 's/^dep = "\(.*\)"$/\1/p' shared-link/Cargo.toml)"
+        if grep -q clash Cargo.toml && [ "$required" = 1 ]; then required=3; fi
         case "$required $*" in
           "2 update --workspace") exit 0 ;;
           "4 update --workspace")
@@ -270,22 +279,40 @@ mod tests {
         Ok(())
     }
 
-    /// Manifests that are back to what they were resolved then, but not necessarily beside the edit
-    /// another project has published since.
+    /// An edit is judged beside what other projects published since, which can make even the
+    /// manifest the run started with clash.
     #[tokio::test]
-    async fn an_edit_of_another_manifest_since_needs_a_check() -> eyre::Result<()> {
+    async fn an_edit_is_judged_beside_the_other_manifests_of_now() -> eyre::Result<()> {
         let fixture = Fixture::new()?;
         let lock = fixture.observe().await?;
         let lock = lock.ok_or_else(|| eyre::eyre!("the lock resolves as it is"))?;
         let down = fixture.root.join("down/Cargo.toml");
         let manifest = std::fs::read_to_string(&down)?;
-        std::fs::write(&down, format!("{manifest}other = \"1\"\n"))?;
-        fixture.require("trial", "1")?;
-
+        std::fs::write(&down, format!("{manifest}clash = \"1\"\n"))?;
         let (up, trial) = (fixture.root.join("up"), fixture.root.join("trial"));
+
+        fixture.require("trial", "1")?;
+        std::assert_matches!(lock.refusal(&up, &trial).await, Ok(Some(_)));
+        fixture.require("trial", "2")?;
+        std::assert_matches!(lock.refusal(&up, &trial).await, Ok(None));
+        Ok(())
+    }
+
+    /// Manifests the lock resolved beside once are not resolved again, such as those of a project
+    /// that later changes only its own lock.
+    #[tokio::test]
+    async fn manifests_known_to_resolve_are_not_checked_again() -> eyre::Result<()> {
+        let fixture = Fixture::new()?;
+        let lock = fixture.observe().await?;
+        let lock = lock.ok_or_else(|| eyre::eyre!("the lock resolves as it is"))?;
+        let (up, trial) = (fixture.root.join("up"), fixture.root.join("trial"));
+        fixture.require("trial", "2")?;
+        std::assert_matches!(lock.refusal(&up, &trial).await, Ok(None));
+        let checked = fixture.invocations()?;
+
         std::assert_matches!(lock.refusal(&up, &trial).await, Ok(None));
 
-        assert_eq!(fixture.invocations()?.len(), 2, "Cargo is asked again");
+        assert_eq!(fixture.invocations()?, checked);
         Ok(())
     }
 
