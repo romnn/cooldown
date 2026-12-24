@@ -1284,6 +1284,33 @@ async fn a_rerun_that_cannot_refresh_keeps_the_holds() -> eyre::Result<()> {
     Ok(())
 }
 
+/// A second pass that stops before it plans, here because the refresh locked a release nobody
+/// knows, leaves what the first one held.
+#[tokio::test]
+async fn a_rerun_that_cannot_plan_keeps_the_holds() -> eyre::Result<()> {
+    let unknown = &[Pin {
+        name: "unknown",
+        version: "9.9.9",
+    }];
+    let repo = rerun_with_a_hold("missing", unknown)?;
+
+    let out = repo.ws.fix(&RunOpts::default()).await;
+
+    assert_eq!(refreshes(&repo)?, [repo.root.join("aa-fuzz")]);
+    let failed: Vec<_> = out
+        .errors
+        .iter()
+        .map(|error| error.project.as_deref())
+        .collect();
+    assert_eq!(failed, [Some("aa-fuzz")], "{:?}", out.errors);
+    let held: Vec<&str> = holds(&out.items, "aa-fuzz")
+        .iter()
+        .map(|hold| hold.0)
+        .collect();
+    assert_eq!(held, ["fresh-a"]);
+    Ok(())
+}
+
 /// The warning that a package has no matured release to move to is a verdict of the plan like a
 /// hold, so only the last plan's is reported.
 #[tokio::test]

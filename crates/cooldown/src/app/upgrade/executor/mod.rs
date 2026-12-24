@@ -1189,8 +1189,6 @@ impl<'a, 'b> ProjectUpgradeExecutor<'a, 'b> {
         let Some(deps) = self.scoped_deps(GraphRead::Initial).await else {
             return ProjectRunStatus::Terminated;
         };
-        // From here this pass decides what the project holds, even if that is nothing.
-        self.held();
         self.fetch_advisories(deps.clone()).await;
         let verb = match self.mode {
             PlanMode::Upgrade { .. } => "upgrades",
@@ -1222,6 +1220,7 @@ impl<'a, 'b> ProjectUpgradeExecutor<'a, 'b> {
         if mutation.is_break() {
             return ProjectRunStatus::Terminated;
         }
+        self.acc.planned = true;
 
         // The final pass reconciles run-level observation with committed correction evidence, so
         // temporary batch limitations and overwritten corrections cannot survive in the report.
@@ -4204,10 +4203,12 @@ impl<'a, 'b> ProjectUpgradeExecutor<'a, 'b> {
     }
 
     fn emit_fix_warnings(&mut self, warnings: Vec<FixWarning>) {
-        let mut outcome = self.fix_warnings_outcome(warnings);
-        let held = self.held();
-        held.warnings.append(&mut outcome.warnings);
-        held.incomplete |= outcome.strict_incomplete;
+        for warning in warnings {
+            let warning = self.fix_warning_diag(&warning.message, &warning.package);
+            let held = self.held();
+            held.warnings.push(warning);
+            held.incomplete = true;
+        }
     }
 
     /// What this project's passes held beside their rows.

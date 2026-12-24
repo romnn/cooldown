@@ -63,16 +63,15 @@ pub struct UpgradeOutcome {
 pub(super) struct UpgradeAccum {
     pub(super) items: Vec<UpgradeItem>,
     pub(super) errors: Vec<Diagnostic>,
-    /// Non-fatal advisories — `fix` records a too-fresh pin it left in place, or a violation with no
-    /// matured older version to downgrade to.
+    /// Non-fatal diagnostics other than those that say what a plan held (see [`Held`]).
     pub(super) warnings: Vec<Diagnostic>,
     /// Whether something other than a hold leaves a `--strict` run incomplete.
     pub(super) strict_incomplete: bool,
     /// What the passes of each project held beside the held rows of `items`, by [`lock_key`].
-    ///
-    /// Only a pass that planned its project has an entry, and a rerun's replaces the earlier one
-    /// together with its rows (see [`merge_rerun`]).
     pub(super) held: BTreeMap<(&'static str, String), Held>,
+    /// Whether the pass the run asked for planned its project to the end, so what it held
+    /// replaces what the project's earlier passes held (see [`merge_rerun`]).
+    pub(super) planned: bool,
     /// `None` until a build is attempted; `Some(false)` once any project's build fails.
     pub(super) build_ok: Option<bool>,
     pub(super) build_requested: bool,
@@ -98,7 +97,8 @@ pub(super) struct UpgradeAccum {
 /// What a project's plan held, beside its held rows.
 #[derive(Default)]
 pub(super) struct Held {
-    /// The warnings that say what the plan left in place.
+    /// The warnings that say what the plan left in place, such as a too-fresh pin of a `fix` or a
+    /// violation with no matured older version to downgrade to.
     pub(super) warnings: Vec<Diagnostic>,
     /// Whether a held row or one of the warnings leaves a `--strict` run incomplete.
     pub(super) incomplete: bool,
@@ -402,6 +402,8 @@ impl Workspace {
                     ..pass
                 };
                 self.run_plan_pass(gate_pass, acc).await;
+                // The gate judges the refresh, not what an earlier pass of `mode` held.
+                acc.planned = false;
                 // A project the gate pass could not settle is reported already, and the
                 // requested pass would start from a state the gate never accepted.
                 if acc.errors.len() > errors {
@@ -829,6 +831,7 @@ fn merge_upgrade_accum(target: &mut UpgradeAccum, mut source: UpgradeAccum) {
         earlier.warnings.append(&mut held.warnings);
         earlier.incomplete |= held.incomplete;
     }
+    target.planned |= source.planned;
     target.build_requested |= source.build_requested;
     target.build_ok = combine_build_ok(target.build_ok, source.build_ok);
     // A project's passes fold in the order they ran, so its last verdict stands.
@@ -841,11 +844,11 @@ fn merge_upgrade_accum(target: &mut UpgradeAccum, mut source: UpgradeAccum) {
     }
 }
 
-/// Folds a rerun of `pctx` into the run: what its plan held replaces what the project's earlier
-/// passes held, while a rerun that never planned, or whose trial was discarded, leaves that.
+/// Folds a rerun of `pctx` into the run: what it held replaces what the project's earlier passes
+/// held, unless it did not plan to the end or its trial was discarded.
 fn merge_rerun(run: &mut UpgradeAccum, pctx: &super::ProjectCtx, rerun: UpgradeAccum) {
-    let project = lock_key(pctx);
-    if rerun.held.contains_key(&project) {
+    if rerun.planned {
+        let project = lock_key(pctx);
         run.held.remove(&project);
         run.items.retain(|item| {
             item.skipped.is_none() || (item.tool.as_str(), &item.project) != (project.0, &project.1)
@@ -1373,25 +1376,25 @@ mod tests {
         }
     }
 
-    /// A rerun that planned its project replaces what was held there, even with nothing, and
-    /// leaves the other projects' holds.
-    /// One that stopped before its plan, or whose trial was discarded, replaces nothing.
+    /// A rerun that planned to the end replaces what its project held, even with nothing, and leaves
+    /// the other projects' holds.
+    /// One that stopped before that adds what its gate held, and a discarded trial adds nothing.
     #[test]
     fn only_a_rerun_that_planned_replaces_the_holds() {
         let project = project_ctx(ToolId("cargo"), "/repo/fuzz");
-        let holds_nothing = UpgradeAccum {
-            held: BTreeMap::from([(("cargo", "fuzz".to_owned()), Held::default())]),
-            ..UpgradeAccum::default()
+        let planned = |rerun: UpgradeAccum| UpgradeAccum {
+            planned: true,
+            ..rerun
         };
         let mut discarded = UpgradeAccum::default();
-        merge_discarded_trial(&mut discarded, held_pass("fuzz", "new"));
+        merge_discarded_trial(&mut discarded, planned(held_pass("fuzz", "new")));
         for (rerun, expected) in [
-            (held_pass("fuzz", "new"), vec!["new", "other"]),
-            (holds_nothing, vec!["other"]),
-            (UpgradeAccum::default(), vec!["old", "other"]),
+            (planned(held_pass("fuzz", "new")), vec!["new", "other"]),
+            (planned(UpgradeAccum::default()), vec!["other"]),
+            (held_pass("fuzz", "gate"), vec!["gate", "old", "other"]),
             (discarded, vec!["old", "other"]),
         ] {
-            let mut run = held_pass("fuzz", "old");
+            let mut run = planned(held_pass("fuzz", "old"));
             merge_upgrade_accum(&mut run, held_pass("ws", "other"));
 
             merge_rerun(&mut run, &project, rerun);
@@ -1418,14 +1421,18 @@ mod tests {
             strict: true,
             ..RunOpts::default()
         };
-        for (strict_incomplete, expected) in [(false, Exit::Ok), (true, Exit::Policy)] {
+        for (strict_incomplete, rerun, expected) in [
+            (false, UpgradeAccum::default(), Exit::Ok),
+            (true, UpgradeAccum::default(), Exit::Policy),
+            (false, held_pass("fuzz", "new"), Exit::Policy),
+        ] {
             let mut run = UpgradeAccum {
                 strict_incomplete,
                 ..held_pass("fuzz", "old")
             };
             let rerun = UpgradeAccum {
-                held: BTreeMap::from([(("cargo", "fuzz".to_owned()), Held::default())]),
-                ..UpgradeAccum::default()
+                planned: true,
+                ..rerun
             };
 
             merge_rerun(&mut run, &project, rerun);
