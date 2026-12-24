@@ -1292,6 +1292,51 @@ async fn a_rerun_that_cannot_refresh_keeps_the_holds() -> eyre::Result<()> {
     Ok(())
 }
 
+/// A rerun does not take back the warning about a release the run itself brought in: the rerun finds
+/// it in the lock, and `--package` keeps it from judging it.
+#[tokio::test]
+async fn a_rerun_keeps_the_warning_about_a_release_the_run_brought_in() -> eyre::Result<()> {
+    let staling = |root: &Utf8PathBuf| Staling::OnApply {
+        applied_in: root.join("ws"),
+        stales: root.join("aa-fuzz"),
+    };
+    let script = LockScript {
+        carries: &[(
+            Pin {
+                name: "dep",
+                version: "1.1.0",
+            },
+            Pin {
+                name: "young",
+                version: "5.0.0",
+            },
+        )],
+        ..LockScript::default()
+    };
+    let repo = scripted_repo(["aa-fuzz", "ws"], staling, script)?;
+    let opts = RunOpts {
+        strict: true,
+        package: vec![cooldown_core::PatternGlob::new("dep")?],
+        transitive_mode: cooldown::app::TransitiveGate::Allow,
+        ..RunOpts::default()
+    };
+
+    let out = repo.ws.upgrade(&opts).await;
+
+    assert!(out.errors.is_empty(), "{:?}", out.errors);
+    assert_eq!(refreshes(&repo)?, [repo.root.join("aa-fuzz")]);
+    let warned: Vec<_> = out
+        .warnings
+        .iter()
+        .filter(|warning| warning.kind == cooldown_core::DiagnosticKind::Held)
+        .map(|warning| (warning.project.as_deref(), warning.package.as_deref()))
+        .collect();
+    let young = Some("young from registry.example");
+    assert_eq!(warned, [(Some("aa-fuzz"), young), (Some("ws"), young)]);
+    assert_eq!(out.exit, Exit::Policy);
+    Ok(())
+}
+
 /// A package that another one's move carried to the target its own upgrade was held for is reported
 /// as moved, not as held.
 #[tokio::test]

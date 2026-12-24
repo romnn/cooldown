@@ -1,7 +1,7 @@
 //! Defines graph policy-violation identities and residual comparisons.
 
+use super::FixWarning;
 use crate::app::change_key::ChangeKey;
-use crate::app::upgrade::Hold;
 use cooldown_core::{BaselineViolation, Change, Dependency, PackageId};
 use std::collections::{HashMap, HashSet};
 
@@ -13,7 +13,7 @@ pub(super) enum TransitiveGateVerdict {
     /// `--transitive allow` leaves in place.
     Keep {
         reconcile_needed: bool,
-        allowed: Vec<Hold>,
+        allowed: Vec<FixWarning>,
     },
 }
 

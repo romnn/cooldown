@@ -1194,9 +1194,9 @@ fn applied_item(name: &str, from: &str, to: &str, downgrade: bool) -> UpgradeIte
 }
 
 /// A held upgrade of a transitive is answered once its version is gone and no copy that arrived is
-/// still below the target, whichever line the copy went to.
+/// short of the target.
 #[test]
-fn a_held_upgrade_is_answered_once_no_arrived_copy_is_below_its_target() {
+fn a_held_upgrade_is_answered_once_no_arrived_copy_is_short_of_its_target() {
     let planned = PlannedMove {
         change: Change {
             direct: false,
@@ -1205,8 +1205,12 @@ fn a_held_upgrade_is_answered_once_no_arrived_copy_is_below_its_target() {
         release: LockedRelease::of(&dep("leaf", "1.0.0")),
         reaches: vec![Version::new("1.2.0"), Version::new("2.0.0")],
     };
-    let starting = ["1.0.0", "1.0.3"].map(|version| LockedRelease::of(&dep("leaf", version)));
-    let starting = HashSet::from(starting);
+    let graph = |versions: &[&str]| -> Vec<Dependency> {
+        versions
+            .iter()
+            .map(|version| dep("leaf", version))
+            .collect()
+    };
     for (left, answered) in [
         // The package left the graph
         (&[][..], true),
@@ -1220,47 +1224,69 @@ fn a_held_upgrade_is_answered_once_no_arrived_copy_is_below_its_target() {
         // One dependent took the target, and another one a version below it
         (&["1.0.1", "1.2.0"], false),
     ] {
-        let graph: Vec<Dependency> = left.iter().map(|version| dep("leaf", version)).collect();
+        let starting = graph(&["1.0.0", "1.0.3"]);
         assert_eq!(
-            upgrade_answered(&planned, &starting, &graph),
+            upgrade_answered(&planned, &starting, &graph(left)),
             answered,
             "{left:?}"
         );
     }
 }
 
-/// A held upgrade of a declared package is answered only once every member that declares it binds
-/// the target or a later version, for a Go module under the new major's path.
+/// Each member that declares a package answers for the copies it declares, whatever the graph
+/// holds beside them.
 #[test]
 fn a_held_declared_upgrade_is_answered_by_each_member() {
-    let (app, tool) = (member("app", "app"), member("tool", "tool"));
+    let [app, tool] = ["app", "tool"].map(|name| member(name, name));
     let planned = PlannedMove {
         change: Change {
             members: vec![app.clone(), tool.clone()],
-            ..change("leaf/v2", "1.0.0", "2.0.0")
+            ..change("leaf", "1.0.0", "2.0.0")
         },
         release: LockedRelease::of(&dep("leaf", "1.0.0")),
         reaches: vec![Version::new("2.0.0"), Version::new("2.1.0")],
     };
-    let starting = HashSet::from([planned.release.clone()]);
-    let bound = |name: &str, version: &str, by: &MemberRef| Dependency {
-        members: vec![by.clone()],
-        ..dep(name, version)
+    let declared = |version: &str, by: &[&MemberRef]| Dependency {
+        members: by.iter().copied().cloned().collect(),
+        ..dep("leaf", version)
     };
-    for (version, tool_binds, answered) in [
-        ("2.0.0", ("leaf/v2", "2.0.0"), true),
-        ("2.1.0", ("leaf/v2", "2.1.0"), true),
-        ("2.0.0", ("leaf", "1.1.0"), false),
+    // A dependency of `app` and `tool` requires this copy, so both reach it
+    let reached = |version: &str| Dependency {
+        direct: false,
+        ..declared(version, &[&app, &tool])
+    };
+    let other = member("other", "other");
+    let starting = [
+        declared("1.0.0", &[&app, &tool]),
+        declared("1.1.0", &[&other]),
+    ];
+    for (left, answered) in [
+        (vec![declared("2.0.0", &[&app, &tool])], true),
+        // Each at a version of its own from the target on
+        (
+            vec![declared("2.0.0", &[&app]), declared("2.1.0", &[&tool])],
+            true,
+        ),
+        // Another package still requires the old version
+        (
+            vec![declared("2.0.0", &[&app, &tool]), reached("1.0.0")],
+            true,
+        ),
+        // Only one of them got there
+        (
+            vec![declared("2.0.0", &[&app]), declared("1.0.0", &[&tool])],
+            false,
+        ),
+        // Both moved along their line, to what another member had, beside a copy at the target
+        (
+            vec![declared("1.1.0", &[&app, &tool, &other]), reached("2.0.0")],
+            false,
+        ),
     ] {
-        let (name, bound_version) = tool_binds;
-        let graph = [
-            bound("leaf/v2", version, &app),
-            bound(name, bound_version, &tool),
-        ];
         assert_eq!(
-            upgrade_answered(&planned, &starting, &graph),
+            upgrade_answered(&planned, &starting, &left),
             answered,
-            "{tool_binds:?}"
+            "{left:?}"
         );
     }
 }

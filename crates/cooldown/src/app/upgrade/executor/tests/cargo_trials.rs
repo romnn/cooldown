@@ -4141,7 +4141,7 @@ async fn a_held_downgrade_of_a_release_the_upgrade_brought_and_dropped_is_not_re
     let outcome = workspace.upgrade(&opts).await;
 
     let trials = std::fs::read_to_string(project.root.join("trials"))?;
-    assert!(trials.contains("child@1.1.0"), "{trials}");
+    assert!(trials.contains("1.1.0:child@1.1.0"), "{trials}");
     assert!(!lock(&project)?.contains_key("child"));
     let held: Vec<Row> = rows(&outcome).into_iter().filter(|row| !row.3).collect();
     assert_eq!((held, outcome.exit), (Vec::new(), Exit::Ok));
