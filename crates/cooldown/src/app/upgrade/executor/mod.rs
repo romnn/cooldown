@@ -52,6 +52,7 @@ use cooldown_core::{
 };
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::ops::ControlFlow;
+use std::sync::Arc;
 
 /// The individual fallback retries the writer attested it would refuse, per attempt index.
 ///
@@ -892,17 +893,17 @@ pub(super) struct ProjectUpgradeExecutor<'a, 'b> {
     /// *dependency* (identity, spelling) behind a committed change's landing version to
     /// re-classify its advisories against a full release list; the gate already materialized
     /// exactly that set, so it is kept instead of re-reading the graph.
-    last_gate_graph: Vec<Dependency>,
+    last_gate_graph: Arc<Vec<Dependency>>,
     /// The graph the pass began with.
-    starting_graph: Vec<Dependency>,
+    starting_graph: Arc<Vec<Dependency>>,
     /// What planning knew of each change, under every key a row of it can carry.
     planned_moves: HashMap<ChangeKey, PlannedMove>,
     /// The graph the pass left, once it ran to its end.
-    left_graph: Option<Vec<Dependency>>,
+    left_graph: Option<Arc<Vec<Dependency>>>,
     /// The warnings that say what the pass held.
     held_warnings: Vec<Hold>,
-    /// The warnings of the releases the pass brought in that `--transitive allow` leaves in place.
-    allowed: Vec<FixWarning>,
+    /// See [`Held::brought_in`].
+    brought_in: Vec<Hold>,
     /// The candidates whose search for a target came to an end.
     searched: HashSet<ChangeKey>,
     /// Advisory-package identities a top-up tried and could not cover.
@@ -1021,12 +1022,12 @@ impl<'a, 'b> ProjectUpgradeExecutor<'a, 'b> {
             fallback_changes: HashMap::new(),
             pin_security: HashMap::new(),
             pin_affected: HashMap::new(),
-            last_gate_graph: Vec::new(),
-            starting_graph: Vec::new(),
+            last_gate_graph: Arc::default(),
+            starting_graph: Arc::default(),
             planned_moves: HashMap::new(),
             left_graph: None,
             held_warnings: Vec::new(),
-            allowed: Vec::new(),
+            brought_in: Vec::new(),
             searched: HashSet::new(),
             top_up_declined: HashSet::new(),
             unproven_reported: HashSet::new(),
@@ -1085,8 +1086,7 @@ impl<'a, 'b> ProjectUpgradeExecutor<'a, 'b> {
     /// Settles what the pass held against the graph it left, since a move of the pass can have
     /// answered a hold after it was decided.
     ///
-    /// A pass that applied nothing, did not run to its end, or could not read that graph keeps all
-    /// of its holds.
+    /// A pass that broke off or could not read that graph keeps all of its holds.
     fn settle_holds(&mut self) {
         let graph = self.left_graph.take();
         let rows = self.acc.items.extract_if(.., |item| item.skipped.is_some());
@@ -1113,39 +1113,25 @@ impl<'a, 'b> ProjectUpgradeExecutor<'a, 'b> {
                 report: HoldReport::Row(Box::new(item)),
             }
         }));
-
-        // What is about a release goes with it
-        let left: Option<HashSet<LockedRelease>> =
-            graph.map(|graph| graph.iter().map(LockedRelease::of).collect());
-        let is_gone =
-            |release: &LockedRelease| left.as_ref().is_some_and(|left| !left.contains(release));
-        holds.retain(|hold| !hold.release.as_ref().is_some_and(is_gone));
-        // A rerun of the project finds these releases in the lock and does not say again that the
-        // run brought them in, so its verdict must not replace the warnings.
-        for FixWarning { release, message } in std::mem::take(&mut self.allowed) {
-            if !is_gone(&release) {
-                let package = package_label(&release.package);
-                let warning = self.fix_warning_diag(&message, &package);
-                self.acc.warnings.push(warning);
-                self.acc.strict_incomplete = true;
-            }
-        }
-        let starting = self.starting_graph.iter().map(LockedRelease::of);
-        let departed = starting.filter(is_gone).collect();
         let held = self.acc.held.entry(lock_key(self.ctx.pctx)).or_default();
-        held.then(Held { holds, departed });
+        held.then(Held {
+            holds,
+            brought_in: std::mem::take(&mut self.brought_in),
+            left: graph.map(|graph| graph.iter().map(LockedRelease::of).collect()),
+        });
     }
 
-    /// Reads the graph the pass leaves, while it still holds the project, when it applied anything.
-    async fn read_left_graph(&self) -> Option<Vec<Dependency>> {
+    /// The graph the pass leaves, read while it still holds the project.
+    async fn read_left_graph(&self) -> Option<Arc<Vec<Dependency>>> {
         if !self.acc.items.iter().any(|item| item.applied) {
-            return None;
+            return Some(Arc::clone(&self.starting_graph));
         }
         let project = &self.ctx.pctx.project;
         let graph = self.ctx.reader.dependencies(project, DepScope::Graph).await;
-        graph
-            .inspect_err(|error| tracing::warn!(%error, "could not read the graph the pass left, so its holds stay as decided"))
-            .ok()
+        if graph.is_err() {
+            tracing::warn!("could not read the graph the pass left, so its holds stay as decided");
+        }
+        graph.ok().map(Arc::new)
     }
 
     /// The whole graph the pass left, with its build-backend requirements, or `None` after
@@ -1157,7 +1143,7 @@ impl<'a, 'b> ProjectUpgradeExecutor<'a, 'b> {
     async fn final_graph(&mut self) -> Option<Vec<Dependency>> {
         let project = &self.ctx.pctx.project;
         let read = match &self.left_graph {
-            Some(graph) => Ok(graph.clone()),
+            Some(graph) => Ok(graph.to_vec()),
             None => self.ctx.reader.dependencies(project, DepScope::Graph).await,
         };
         let mut deps = match read {
@@ -1603,7 +1589,7 @@ impl<'a, 'b> ProjectUpgradeExecutor<'a, 'b> {
                 return None;
             }
         };
-        self.starting_graph.clone_from(&self.last_gate_graph);
+        self.starting_graph = Arc::clone(&self.last_gate_graph);
         Some(TrialState {
             baseline_violations: gate.violations.into_keys().collect(),
             allowed_crossings: gate.ceiling_crossings.clone(),
@@ -2805,7 +2791,11 @@ impl<'a, 'b> ProjectUpgradeExecutor<'a, 'b> {
         let restore_conflict = outcome.has_restore_conflict();
         self.lock_refreshed_by_apply |= outcome.lock_refreshed;
         if let BatchOutcome::Committed { state, .. } = &mut outcome {
-            self.allowed.append(&mut state.allowed);
+            for FixWarning { release, message } in std::mem::take(&mut state.allowed) {
+                let package = package_label(&release.package);
+                let hold = self.warning_hold(release, &package, message);
+                self.brought_in.push(hold);
+            }
         }
         if let BatchOutcome::Committed { state, .. } = &mut outcome
             && let Some(evidence) = state.verified.take()
@@ -4342,20 +4332,23 @@ impl<'a, 'b> ProjectUpgradeExecutor<'a, 'b> {
 
     fn emit_fix_warnings(&mut self, warnings: Vec<FixWarning>) {
         for FixWarning { release, message } in warnings {
-            let warning = self.fix_warning_diag(&message, &release.package.name);
-            self.held_warnings.push(Hold {
-                release: Some(release),
-                report: HoldReport::Warning(warning),
-                incomplete: true,
-            });
+            let package = release.package.name.clone();
+            let hold = self.warning_hold(release, &package, message);
+            self.held_warnings.push(hold);
         }
     }
 
-    fn fix_warning_diag(&self, message: &str, package: &str) -> Diagnostic {
-        Diagnostic::new(DiagnosticKind::Held, message.to_string())
+    /// The hold that warns of `release`, whose package the report calls `package`.
+    fn warning_hold(&self, release: LockedRelease, package: &str, message: String) -> Hold {
+        let warning = Diagnostic::new(DiagnosticKind::Held, message)
             .with_tool(self.ctx.tool_name())
             .with_project(self.project_label.clone())
-            .with_package(package)
+            .with_package(package);
+        Hold {
+            release: Some(release),
+            report: HoldReport::Warning(warning),
+            incomplete: true,
+        }
     }
 
     /// Applies one trial's planned changes as one resolver batch under one rollback journal.
@@ -5741,7 +5734,7 @@ impl<'a, 'b> ProjectUpgradeExecutor<'a, 'b> {
             }
             graph.push(dep);
         }
-        self.last_gate_graph = graph;
+        self.last_gate_graph = Arc::new(graph);
         Ok(GraphGate {
             violations,
             ceiling_crossings,
@@ -6241,7 +6234,7 @@ fn upgrade_answered(planned: &PlannedMove, starting: &[Dependency], graph: &[Dep
     } = planned;
     let answered_for = |member: Option<&MemberRef>| {
         let is_its_copy = |dep: &&Dependency| {
-            dep.package == *package
+            [package, &change.package].contains(&&dep.package)
                 && member.is_none_or(|member| dep.direct && dep.members.contains(member))
         };
         let had = |copy: &Version| {
@@ -6250,7 +6243,8 @@ fn upgrade_answered(planned: &PlannedMove, starting: &[Dependency], graph: &[Dep
         };
         graph.iter().filter(is_its_copy).all(|dep| {
             let copy = &dep.current;
-            copy != version && (reaches.contains(copy) || had(copy))
+            let is_the_release = dep.package == *package && copy == version;
+            !is_the_release && (reaches.contains(copy) || had(copy))
         })
     };
     if change.direct && !change.members.is_empty() {

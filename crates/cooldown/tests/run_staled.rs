@@ -1292,31 +1292,89 @@ async fn a_rerun_that_cannot_refresh_keeps_the_holds() -> eyre::Result<()> {
     Ok(())
 }
 
-/// A rerun does not take back the warning about a release the run itself brought in: the rerun finds
-/// it in the lock, and `--package` keeps it from judging it.
+/// A rerun does not take back the warning about a release the run itself brought in, whether or not
+/// `--package` keeps the rerun from judging it again, and the report has it once.
 #[tokio::test]
 async fn a_rerun_keeps_the_warning_about_a_release_the_run_brought_in() -> eyre::Result<()> {
     let staling = |root: &Utf8PathBuf| Staling::OnApply {
         applied_in: root.join("ws"),
         stales: root.join("aa-fuzz"),
     };
+    for package in [vec![cooldown_core::PatternGlob::new("dep")?], Vec::new()] {
+        let script = LockScript {
+            carries: &[(
+                Pin {
+                    name: "dep",
+                    version: "1.1.0",
+                },
+                Pin {
+                    name: "young",
+                    version: "5.0.0",
+                },
+            )],
+            ..LockScript::default()
+        };
+        let repo = scripted_repo(["aa-fuzz", "ws"], staling, script)?;
+        let opts = RunOpts {
+            strict: true,
+            package,
+            transitive_mode: cooldown::app::TransitiveGate::Allow,
+            ..RunOpts::default()
+        };
+
+        let out = repo.ws.upgrade(&opts).await;
+
+        assert!(out.errors.is_empty(), "{:?}", out.errors);
+        assert_eq!(refreshes(&repo)?, [repo.root.join("aa-fuzz")]);
+        let warned: Vec<_> = out
+            .warnings
+            .iter()
+            .filter(|warning| warning.kind == cooldown_core::DiagnosticKind::Held)
+            .filter_map(|warning| warning.project.as_deref())
+            .collect();
+        assert_eq!(warned, ["aa-fuzz", "ws"], "{:?}", out.warnings);
+        assert_eq!(out.exit, Exit::Policy);
+    }
+    Ok(())
+}
+
+/// What one pass brought in and the next one of the same turn dropped is not reported: the gate over
+/// the refreshed lock takes `added` back to a release that needs `young`, and the upgrade after it
+/// to one that does not.
+#[tokio::test]
+async fn a_release_the_gate_brought_in_and_the_upgrade_dropped_is_not_reported() -> eyre::Result<()>
+{
+    let staling = |root: &Utf8PathBuf| Staling::OnApply {
+        applied_in: root.join("aa-fuzz"),
+        stales: root.join("ws"),
+    };
     let script = LockScript {
+        refresh: &[Pin {
+            name: "added",
+            version: "2.1.0",
+        }],
         carries: &[(
             Pin {
-                name: "dep",
-                version: "1.1.0",
+                name: "added",
+                version: "2.0.0",
             },
             Pin {
                 name: "young",
                 version: "5.0.0",
             },
         )],
+        removals: &[Removal {
+            landing: Pin {
+                name: "added",
+                version: "2.2.0",
+            },
+            dropped: "young",
+        }],
         ..LockScript::default()
     };
     let repo = scripted_repo(["aa-fuzz", "ws"], staling, script)?;
     let opts = RunOpts {
         strict: true,
-        package: vec![cooldown_core::PatternGlob::new("dep")?],
         transitive_mode: cooldown::app::TransitiveGate::Allow,
         ..RunOpts::default()
     };
@@ -1324,16 +1382,10 @@ async fn a_rerun_keeps_the_warning_about_a_release_the_run_brought_in() -> eyre:
     let out = repo.ws.upgrade(&opts).await;
 
     assert!(out.errors.is_empty(), "{:?}", out.errors);
-    assert_eq!(refreshes(&repo)?, [repo.root.join("aa-fuzz")]);
-    let warned: Vec<_> = out
-        .warnings
-        .iter()
-        .filter(|warning| warning.kind == cooldown_core::DiagnosticKind::Held)
-        .map(|warning| (warning.project.as_deref(), warning.package.as_deref()))
-        .collect();
-    let young = Some("young from registry.example");
-    assert_eq!(warned, [(Some("aa-fuzz"), young), (Some("ws"), young)]);
-    assert_eq!(out.exit, Exit::Policy);
+    let locked = lock_of(&repo.root.join("ws"))?;
+    assert_eq!(locked.get("added").map(String::as_str), Some("2.2.0"));
+    assert!(!locked.contains_key("young"));
+    assert_eq!(out.exit, Exit::Ok, "{:?}", out.warnings);
     Ok(())
 }
 

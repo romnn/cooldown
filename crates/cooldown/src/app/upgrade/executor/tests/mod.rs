@@ -1233,6 +1233,30 @@ fn a_held_upgrade_is_answered_once_no_arrived_copy_is_short_of_its_target() {
     }
 }
 
+/// A Go move onto another major is answered under that major's module path, where a `replace` can
+/// leave it short of the target.
+#[test]
+fn a_held_upgrade_onto_another_path_is_answered_there() {
+    let planned = PlannedMove {
+        change: change("leaf/v2", "v1.0.0", "v2.3.0"),
+        release: LockedRelease::of(&dep("leaf", "v1.0.0")),
+        reaches: vec![Version::new("v2.3.0")],
+    };
+    let starting = [dep("leaf", "v1.0.0")];
+    for (left, answered) in [
+        (dep("leaf/v2", "v2.3.0"), true),
+        (dep("leaf/v2", "v2.1.0"), false),
+        (dep("leaf", "v1.0.0"), false),
+    ] {
+        let graph = [left];
+        assert_eq!(
+            upgrade_answered(&planned, &starting, &graph),
+            answered,
+            "{graph:?}"
+        );
+    }
+}
+
 /// Each member that declares a package answers for the copies it declares, whatever the graph
 /// holds beside them.
 #[test]

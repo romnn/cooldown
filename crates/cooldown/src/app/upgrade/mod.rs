@@ -99,7 +99,7 @@ impl UpgradeAccum {
     /// Moves what the passes held among the rows and warnings the run reports.
     fn report_holds(&mut self) {
         let held = std::mem::take(&mut self.held).into_values();
-        for hold in held.flat_map(|held| held.holds) {
+        for hold in held.flat_map(|held| held.holds.into_iter().chain(held.brought_in)) {
             self.strict_incomplete |= hold.incomplete;
             match hold.report {
                 HoldReport::Row(item) => self.items.push(*item),
@@ -112,18 +112,30 @@ impl UpgradeAccum {
 /// What the passes over a project held.
 #[derive(Default)]
 pub(super) struct Held {
+    /// What the last passes that planned the project to the end decided (see [`merge_rerun`]).
     pub(super) holds: Vec<Hold>,
-    /// The releases that left the project's graph during the last of the passes.
-    pub(super) departed: HashSet<LockedRelease>,
+    /// The releases the passes brought in that `--transitive allow` leaves in place, apart from
+    /// those in `holds`.
+    /// A rerun finds them in the lock, so it need not hold them again.
+    pub(super) brought_in: Vec<Hold>,
+    /// The releases of the graph the last pass left, unless it broke off or could not read it.
+    pub(super) left: Option<HashSet<LockedRelease>>,
 }
 
 impl Held {
-    /// Adds what a `later` pass of the same turn held, and drops the earlier holds of a release
-    /// that pass moved away.
+    /// Adds what a `later` pass held, and drops what it left no release for.
     pub(super) fn then(&mut self, later: Held) {
-        self.holds.retain(|hold| !hold.is_of(&later.departed));
         self.holds.extend(later.holds);
-        self.departed = later.departed;
+        self.brought_in.extend(later.brought_in);
+        self.left = later.left;
+        if let Some(left) = &self.left {
+            self.holds.retain(|hold| hold.stands(left));
+            self.brought_in.retain(|hold| hold.stands(left));
+        }
+        // A later pass that judged such a release again reports it itself.
+        let holds = &self.holds;
+        self.brought_in
+            .retain(|hold| !holds.iter().any(|held| held.release == hold.release));
     }
 }
 
@@ -138,11 +150,11 @@ pub(super) struct Hold {
 }
 
 impl Hold {
-    /// Whether the hold is about one of `releases`.
-    pub(super) fn is_of(&self, releases: &HashSet<LockedRelease>) -> bool {
+    /// Whether the hold still says something about a graph of the releases in `left`.
+    fn stands(&self, left: &HashSet<LockedRelease>) -> bool {
         self.release
             .as_ref()
-            .is_some_and(|release| releases.contains(release))
+            .is_none_or(|release| left.contains(release))
     }
 }
 
@@ -813,7 +825,8 @@ fn relabel_copy_paths(acc: &mut UpgradeAccum, copy: &camino::Utf8Path, source: &
             relabel_diag(error);
         }
     }
-    for hold in acc.held.values_mut().flat_map(|held| &mut held.holds) {
+    let held = acc.held.values_mut();
+    for hold in held.flat_map(|held| held.holds.iter_mut().chain(&mut held.brought_in)) {
         match &mut hold.report {
             HoldReport::Row(item) => item.skipped.iter_mut().for_each(&relabel_skip),
             HoldReport::Warning(warning) => relabel_diag(warning),
@@ -914,9 +927,12 @@ fn merge_upgrade_accum(target: &mut UpgradeAccum, mut source: UpgradeAccum) {
 
 /// Folds a rerun of `pctx` into the run, where what the project holds is what the last pass that
 /// planned it to the end held: the rerun's holds replace the earlier ones, or go themselves.
+/// What either brought in stays as long as the lock has it.
 fn merge_rerun(run: &mut UpgradeAccum, pctx: &super::ProjectCtx, mut rerun: UpgradeAccum) {
     let superseded = if rerun.planned { &mut *run } else { &mut rerun };
-    superseded.held.remove(&lock_key(pctx));
+    if let Some(held) = superseded.held.get_mut(&lock_key(pctx)) {
+        held.holds.clear();
+    }
     merge_upgrade_accum(run, rerun);
 }
 
@@ -1337,7 +1353,7 @@ mod tests {
         Diagnostic, DiagnosticKind, EdgeBindingAction, LockStatus, PackageId, SkipReason, ToolId,
         UpdateKind, Version,
     };
-    use std::collections::{BTreeMap, HashSet};
+    use std::collections::BTreeMap;
 
     fn edge_item(registry: &str) -> UpgradeItem {
         UpgradeItem {
@@ -1442,7 +1458,7 @@ mod tests {
         });
         let pass = Held {
             holds: holds.into(),
-            departed: HashSet::new(),
+            ..Held::default()
         };
         UpgradeAccum {
             held: BTreeMap::from([(("cargo", project.to_owned()), pass)]),
