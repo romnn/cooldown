@@ -10,7 +10,8 @@ pub(crate) struct PartitionSearch {
     groups: Vec<Vec<Change>>,
     /// The changes of the last trial that failed with a group to split.
     failed: Vec<Change>,
-    /// Whether those changes failed twice in a row, so the failure was no passing one.
+    /// Whether the trial that failed before it applied the same changes, so the failure is unlikely
+    /// to be a passing one.
     confirmed: bool,
 }
 
