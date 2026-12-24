@@ -4,15 +4,17 @@ use super::planning::{
     plan_baseline_violations, target_package, upgrade_view,
 };
 use super::{
-    AttestedHolds, BatchOutcome, CommittedBatch, FixAuthority, FixStep, PlanMode, TrialRollback,
-    admitted_crossings, candidate_scope, collateral_rows, compact_duration, conflict_skip_message,
-    conservative_hold, fix_step, floor_at_trial_start, followed_manifest_warning,
-    graph_hold_warning, indeterminate_trial, insert_graph_violation, is_downgrade,
-    landed_as_collateral, landed_upgrade_changes, newly_introduced_violations, package_label,
-    planned_changes_landed, preserve_rollback_entries, sort_planned_changes, superseded_upgrade,
-    unauthorized_crossings, verify_applied_targets, violation_identity,
+    AttestedHolds, BatchOutcome, CommittedBatch, FixAuthority, FixStep, PlanMode, PlannedMove,
+    TrialRollback, admitted_crossings, candidate_scope, collateral_rows, compact_duration,
+    conflict_skip_message, conservative_hold, fix_step, floor_at_trial_start,
+    followed_manifest_warning, graph_hold_warning, indeterminate_trial, insert_graph_violation,
+    is_downgrade, landed_as_collateral, landed_upgrade_changes, newly_introduced_violations,
+    package_label, planned_changes_landed, preserve_rollback_entries, sort_planned_changes,
+    superseded_upgrade, unauthorized_crossings, upgrade_answered, verify_applied_targets,
+    violation_identity,
 };
 use crate::app::change_key::ChangeKey;
+use crate::app::upgrade::LockedRelease;
 use crate::app::{TransitiveGate, UpgradeItem};
 use color_eyre::eyre;
 use cooldown_core::{
@@ -1191,6 +1193,130 @@ fn applied_item(name: &str, from: &str, to: &str, downgrade: bool) -> UpgradeIte
     }
 }
 
+/// A held upgrade of a transitive is answered once its version is gone and no copy that arrived is
+/// short of the target.
+#[test]
+fn a_held_upgrade_is_answered_once_no_arrived_copy_is_short_of_its_target() {
+    let planned = PlannedMove {
+        change: Change {
+            direct: false,
+            ..change("leaf", "1.0.0", "1.2.0")
+        },
+        release: LockedRelease::of(&dep("leaf", "1.0.0")),
+        reaches: vec![Version::new("1.2.0"), Version::new("2.0.0")],
+    };
+    let graph = |versions: &[&str]| -> Vec<Dependency> {
+        versions
+            .iter()
+            .map(|version| dep("leaf", version))
+            .collect()
+    };
+    for (left, answered) in [
+        // The package left the graph
+        (&[][..], true),
+        // It reached the target, or went past it
+        (&["1.2.0"], true),
+        (&["2.0.0"], true),
+        // Its dependents use the copy that was there before, which has an upgrade of its own
+        (&["1.0.3"], true),
+        // The version is still there beside the target
+        (&["1.0.0", "1.2.0"], false),
+        // One dependent took the target, and another one a version below it
+        (&["1.0.1", "1.2.0"], false),
+    ] {
+        let starting = graph(&["1.0.0", "1.0.3"]);
+        assert_eq!(
+            upgrade_answered(&planned, &starting, &graph(left)),
+            answered,
+            "{left:?}"
+        );
+    }
+}
+
+/// A Go move onto another major is answered under that major's module path, where a `replace` can
+/// leave it short of the target.
+#[test]
+fn a_held_upgrade_onto_another_path_is_answered_there() {
+    let planned = PlannedMove {
+        change: change("leaf/v2", "v1.0.0", "v2.3.0"),
+        release: LockedRelease::of(&dep("leaf", "v1.0.0")),
+        reaches: vec![Version::new("v2.3.0")],
+    };
+    // Another module required the new major before
+    let starting = [dep("leaf", "v1.0.0"), dep("leaf/v2", "v2.1.0")];
+    for (left, answered) in [
+        (dep("leaf/v2", "v2.3.0"), true),
+        (dep("leaf/v2", "v2.1.0"), false),
+        (dep("leaf/v2", "v2.2.0"), false),
+        (dep("leaf", "v1.0.0"), false),
+    ] {
+        let graph = [left];
+        assert_eq!(
+            upgrade_answered(&planned, &starting, &graph),
+            answered,
+            "{graph:?}"
+        );
+    }
+}
+
+/// Each member that declares a package answers for the copies it declares, whatever the graph
+/// holds beside them.
+#[test]
+fn a_held_declared_upgrade_is_answered_by_each_member() {
+    let [app, tool] = ["app", "tool"].map(|name| member(name, name));
+    let planned = PlannedMove {
+        change: Change {
+            members: vec![app.clone(), tool.clone()],
+            ..change("leaf", "1.0.0", "2.0.0")
+        },
+        release: LockedRelease::of(&dep("leaf", "1.0.0")),
+        reaches: vec![Version::new("2.0.0"), Version::new("2.1.0")],
+    };
+    let declared = |version: &str, by: &[&MemberRef]| Dependency {
+        members: by.iter().copied().cloned().collect(),
+        ..dep("leaf", version)
+    };
+    // A dependency of `app` and `tool` requires this copy, so both reach it
+    let reached = |version: &str| Dependency {
+        direct: false,
+        ..declared(version, &[&app, &tool])
+    };
+    let other = member("other", "other");
+    let starting = [
+        declared("1.0.0", &[&app, &tool]),
+        declared("1.1.0", &[&other]),
+    ];
+    for (left, answered) in [
+        (vec![declared("2.0.0", &[&app, &tool])], true),
+        // Each at a version of its own from the target on
+        (
+            vec![declared("2.0.0", &[&app]), declared("2.1.0", &[&tool])],
+            true,
+        ),
+        // Another package still requires the old version
+        (
+            vec![declared("2.0.0", &[&app, &tool]), reached("1.0.0")],
+            true,
+        ),
+        // Only one of them got there
+        (
+            vec![declared("2.0.0", &[&app]), declared("1.0.0", &[&tool])],
+            false,
+        ),
+        // Both moved along their line, to what another member had, beside a copy at the target
+        (
+            vec![declared("1.1.0", &[&app, &tool, &other]), reached("2.0.0")],
+            false,
+        ),
+    ] {
+        assert_eq!(
+            upgrade_answered(&planned, &starting, &left),
+            answered,
+            "{left:?}"
+        );
+    }
+}
+
 fn violations(items: &[(&str, &str)]) -> HashSet<BaselineViolation> {
     items
         .iter()
@@ -1230,6 +1356,7 @@ fn a_memberless_candidate_lands_as_collateral_only_once_its_source_is_gone() {
         crossings_after: HashSet::new(),
         admitted_crossings: HashSet::new(),
         reconcile_needed: false,
+        allowed: Vec::new(),
         native_edit: None,
         verified: None,
     });
@@ -1252,6 +1379,7 @@ fn restore_conflict_does_not_claim_rows_from_an_earlier_committed_batch() {
         crossings_after: HashSet::new(),
         admitted_crossings: HashSet::new(),
         reconcile_needed: false,
+        allowed: Vec::new(),
         native_edit: None,
         verified: None,
     });
@@ -1576,6 +1704,7 @@ fn landed_targets_require_committed_evidence_for_each_original_copy() {
         crossings_after: HashSet::new(),
         admitted_crossings: HashSet::new(),
         reconcile_needed: false,
+        allowed: Vec::new(),
         native_edit: None,
         verified: None,
     });
@@ -1602,6 +1731,7 @@ fn restored_applied_rows_are_not_landed_evidence() {
         crossings_after: HashSet::new(),
         admitted_crossings: HashSet::new(),
         reconcile_needed: false,
+        allowed: Vec::new(),
         native_edit: None,
         verified: None,
     });
@@ -1639,6 +1769,7 @@ fn only_a_committed_attestation_supersedes_a_change() {
             crossings_after: HashSet::new(),
             admitted_crossings: HashSet::new(),
             reconcile_needed: false,
+            allowed: Vec::new(),
             native_edit: None,
             verified: None,
         });

@@ -33,7 +33,7 @@ The summary line at the bottom counts the **whole resolved graph** (direct + tra
 
 The warnings under the table are a different thing, and none of them is a `held` row:
 
-- **`warning [held]`:** a too-fresh transitive the `upgrade` dry run would add and leave in place under `--transitive allow`.
+- **`warning [held]`:** a too-fresh release the `upgrade` dry run would newly lock and keep under `--transitive allow`.
 - **`duplicate_copy`:** a second copy the dry run's resolve added.
 - **`excluded_moved`:** an excluded importer's copy that moved.
 

@@ -86,6 +86,9 @@ struct LockScript {
     staling_apply: &'static [Pin],
     /// The packages an apply drops from the lock when it lands another one on a version.
     removals: &'static [Removal],
+    /// The pins an apply writes too when it lands another package on a version, each after the
+    /// landing that carries it.
+    carries: &'static [(Pin, Pin)],
     /// Two packages of which an apply holds one that it is not given the other for.
     pair: Option<[&'static str; 2]>,
     /// The project whose lock is observed, and what it answers for the lock another one would
@@ -157,6 +160,11 @@ impl StalingFake {
                 if change.package.name == landing.name && change.to.as_str() == landing.version {
                     lock.remove(*dropped);
                 }
+            }
+        }
+        for (landing, carried) in self.script.carries {
+            if lock.get(landing.name).map(String::as_str) == Some(landing.version) {
+                lock.insert(carried.name.to_owned(), carried.version.to_owned());
             }
         }
         state.write_owned(Utf8Path::new(LOCK), &lock_bytes(&lock)?)?;
@@ -1281,6 +1289,205 @@ async fn a_rerun_that_cannot_refresh_keeps_the_holds() -> eyre::Result<()> {
         .map(|hold| hold.0)
         .collect();
     assert_eq!(held, ["fresh-a"]);
+    Ok(())
+}
+
+/// A rerun does not take back the warning about a release the run itself brought in, whether or not
+/// `--package` keeps the rerun from judging it again.
+#[tokio::test]
+async fn a_rerun_keeps_the_warning_about_a_release_the_run_brought_in() -> eyre::Result<()> {
+    let staling = |root: &Utf8PathBuf| Staling::OnApply {
+        applied_in: root.join("ws"),
+        stales: root.join("aa-fuzz"),
+    };
+    for package in [vec![cooldown_core::PatternGlob::new("dep")?], Vec::new()] {
+        let script = LockScript {
+            carries: &[(
+                Pin {
+                    name: "dep",
+                    version: "1.1.0",
+                },
+                Pin {
+                    name: "young",
+                    version: "5.0.0",
+                },
+            )],
+            ..LockScript::default()
+        };
+        let repo = scripted_repo(["aa-fuzz", "ws"], staling, script)?;
+        let opts = RunOpts {
+            strict: true,
+            package,
+            transitive_mode: cooldown::app::TransitiveGate::Allow,
+            ..RunOpts::default()
+        };
+
+        let out = repo.ws.upgrade(&opts).await;
+
+        assert!(out.errors.is_empty(), "{:?}", out.errors);
+        assert_eq!(refreshes(&repo)?, [repo.root.join("aa-fuzz")]);
+        let warned: Vec<_> = out
+            .warnings
+            .iter()
+            .filter(|warning| warning.package.as_deref() == Some("young from registry.example"))
+            .filter_map(|warning| warning.project.as_deref())
+            .collect();
+        assert_eq!(warned, ["aa-fuzz", "ws"], "{:?}", out.warnings);
+        assert_eq!(out.exit, Exit::Policy);
+    }
+    Ok(())
+}
+
+/// What one pass brought in and the next one of the same turn dropped is not reported: the gate over
+/// the refreshed lock takes `added` back to a release that needs `young`, and the upgrade after it
+/// to one that does not.
+#[tokio::test]
+async fn a_release_the_gate_brought_in_and_the_upgrade_dropped_is_not_reported() -> eyre::Result<()>
+{
+    let staling = |root: &Utf8PathBuf| Staling::OnApply {
+        applied_in: root.join("aa-fuzz"),
+        stales: root.join("ws"),
+    };
+    let script = LockScript {
+        refresh: &[Pin {
+            name: "added",
+            version: "2.1.0",
+        }],
+        carries: &[(
+            Pin {
+                name: "added",
+                version: "2.0.0",
+            },
+            Pin {
+                name: "young",
+                version: "5.0.0",
+            },
+        )],
+        removals: &[Removal {
+            landing: Pin {
+                name: "added",
+                version: "2.2.0",
+            },
+            dropped: "young",
+        }],
+        ..LockScript::default()
+    };
+    let repo = scripted_repo(["aa-fuzz", "ws"], staling, script)?;
+    let opts = RunOpts {
+        strict: true,
+        transitive_mode: cooldown::app::TransitiveGate::Allow,
+        ..RunOpts::default()
+    };
+
+    let out = repo.ws.upgrade(&opts).await;
+
+    assert!(out.errors.is_empty(), "{:?}", out.errors);
+    let locked = lock_of(&repo.root.join("ws"))?;
+    assert_eq!(locked.get("added").map(String::as_str), Some("2.2.0"));
+    assert!(!locked.contains_key("young"));
+    assert_eq!(out.exit, Exit::Ok, "{:?}", out.warnings);
+    Ok(())
+}
+
+/// A package that another one's move carried to the target its own upgrade was held for is reported
+/// as moved, not as held.
+#[tokio::test]
+async fn a_held_package_another_move_carried_is_reported_as_moved() -> eyre::Result<()> {
+    let script = LockScript {
+        start: &[Pin {
+            name: "foo",
+            version: "1.0.0",
+        }],
+        pair: Some(["foo", "absent"]),
+        carries: &[(
+            Pin {
+                name: "dep",
+                version: "1.1.0",
+            },
+            Pin {
+                name: "foo",
+                version: "1.2.0",
+            },
+        )],
+        ..LockScript::default()
+    };
+    let repo = scripted_repo(["ws", "other"], |_| Staling::Never, script)?;
+    let opts = RunOpts {
+        strict: true,
+        ..RunOpts::default()
+    };
+
+    let out = repo.ws.upgrade(&opts).await;
+
+    assert!(out.errors.is_empty(), "{:?}", out.errors);
+    assert_eq!(out.exit, Exit::Ok, "{:?}", out.items);
+    let rows: Vec<_> = out
+        .items
+        .iter()
+        .filter_map(cooldown::app::UpgradeRow::change)
+        .filter(|item| item.project == "ws")
+        .map(|item| (item.name.as_str(), item.to.as_str(), item.applied))
+        .collect();
+    assert_eq!(rows, [("dep", "1.1.0", true), ("foo", "1.2.0", true)]);
+    Ok(())
+}
+
+/// What the `fix` pass over a refreshed lock warns of is no hold any more once the upgrade after it
+/// dropped the package from the lock.
+#[tokio::test]
+async fn a_warning_about_a_release_the_upgrade_dropped_is_not_reported() -> eyre::Result<()> {
+    let staling = |root: &Utf8PathBuf| Staling::OnApply {
+        applied_in: root.join("aa-fuzz"),
+        stales: root.join("ws"),
+    };
+    for removals in [
+        &[Removal {
+            landing: Pin {
+                name: "added",
+                version: "2.2.0",
+            },
+            dropped: "young",
+        }][..],
+        &[][..],
+    ] {
+        let script = LockScript {
+            refresh: &[
+                Pin {
+                    name: "young",
+                    version: "5.0.0",
+                },
+                Pin {
+                    name: "added",
+                    version: "2.0.0",
+                },
+            ],
+            removals,
+            ..LockScript::default()
+        };
+        let repo = scripted_repo(["aa-fuzz", "ws"], staling, script)?;
+        let opts = RunOpts {
+            strict: true,
+            ..RunOpts::default()
+        };
+
+        let out = repo.ws.upgrade(&opts).await;
+
+        assert!(out.errors.is_empty(), "{:?}", out.errors);
+        let stays = lock_of(&repo.root.join("ws"))?.contains_key("young");
+        assert_eq!(stays, removals.is_empty());
+        let warned: Vec<_> = out
+            .warnings
+            .iter()
+            .filter(|warning| warning.kind == cooldown_core::DiagnosticKind::Held)
+            .map(|warning| warning.package.as_deref())
+            .collect();
+        let (expected, exit) = if stays {
+            (vec![Some("young")], Exit::Policy)
+        } else {
+            (Vec::new(), Exit::Ok)
+        };
+        assert_eq!((warned, out.exit), (expected, exit));
+    }
     Ok(())
 }
 

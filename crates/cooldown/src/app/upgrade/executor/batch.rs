@@ -2,6 +2,7 @@
 
 use super::super::UpgradeAccum;
 use super::super::lock_report::{AbandonedFix, VerifiedBatch};
+use super::FixWarning;
 use crate::app::change_key::ChangeKey;
 use crate::app::{SkippedInfo, UpgradeItem};
 use cooldown_core::{ApplyReport, BaselineViolation, Change, Diagnostic, EdgeRebind, NativeEdit};
@@ -15,8 +16,8 @@ pub(super) struct BatchReport {
     pub(super) edge_rebinds: Vec<EdgeRebind>,
     pub(super) warnings: Vec<Diagnostic>,
     pub(super) errors: Vec<Diagnostic>,
-    /// Whether the batch leaves a `--strict` run incomplete for more than the holds in `items`,
-    /// which count once the report is merged.
+    /// Whether the batch leaves a `--strict` run incomplete for more than what it held, which counts
+    /// once the pass settles it.
     pub(super) strict_incomplete: bool,
     pub(super) lock_refreshed: bool,
     /// What the writer's apply attested about its planned changes, when an apply ran.
@@ -102,6 +103,8 @@ pub(super) struct CommittedBatch {
     pub(super) admitted_crossings: HashSet<BaselineViolation>,
     /// Whether the batch floated up violations the reconcile pass should mature down.
     pub(super) reconcile_needed: bool,
+    /// The warnings about the violations `--transitive allow` leaves in place.
+    pub(super) allowed: Vec<FixWarning>,
     /// The writer's native settings with this batch's exact exemptions written, applied unchanged
     /// when the batch commits (see [`NativeAssessment::edit`]).
     ///
