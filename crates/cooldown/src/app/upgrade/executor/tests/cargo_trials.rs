@@ -3617,20 +3617,22 @@ async fn a_landed_downgrade_with_an_allowed_violation_fails_strict() -> eyre::Re
 /// it, whether or not it had to move a transitive it floated itself back down.
 #[tokio::test]
 async fn an_upgrade_answers_only_for_the_violations_it_introduced() -> eyre::Result<()> {
-    for floats in [&[][..], &[("parent@1.4.0", "child", "1.2.0")][..]] {
-        let overrides = Overrides {
-            floats,
-            releases: BTreeMap::from([
-                ("young".to_string(), vec![release("5.0.0", true)]),
-                ("holder".to_string(), vec![release("1.0.0", false)]),
-            ]),
-            ..Overrides::default()
-        };
+    for floats in [&[][..], &[("parent@1.4.0", "child", "1.1.0")][..]] {
         let CargoFixture {
             directory: _directory,
             workspace,
             project,
-        } = holder_fixture(&[], ("1.0.0", "1.0.0"), overrides)?;
+        } = fixture_with(
+            Resolver::Scripted { held: &[] },
+            4,
+            false,
+            Vec::new(),
+            Overrides {
+                floats,
+                releases: BTreeMap::from([("young".to_string(), vec![release("5.0.0", true)])]),
+                ..Overrides::default()
+            },
+        )?;
         let mut locked = lock(&project)?;
         locked.insert("young".to_string(), "5.0.0".to_string());
         std::fs::write(
@@ -3648,6 +3650,12 @@ async fn an_upgrade_answers_only_for_the_violations_it_introduced() -> eyre::Res
         assert_eq!(outcome.exit, Exit::Ok, "{:?}", outcome.items);
         locked.insert("parent".to_string(), "1.4.0".to_string());
         assert_eq!(lock(&project)?, locked);
+        let trials = std::fs::read_to_string(project.root.join("trials"))?;
+        assert_eq!(
+            trials.contains("child@1.0.0"),
+            !floats.is_empty(),
+            "{trials}"
+        );
     }
     Ok(())
 }
