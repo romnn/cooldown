@@ -25,6 +25,7 @@ use cooldown_core::{
 
 use super::change_key::ChangeKey;
 use super::lock::EnvironmentWriteGuard;
+use super::partition::PartitionSearch;
 
 #[derive(Debug)]
 pub(crate) enum ApplyFailure {
@@ -441,11 +442,10 @@ async fn without_named_culprit(
 /// A deterministic subset of `changes` that `apply` can resolve together, found by
 /// delta-debugging partitioning.
 ///
-/// `accepted` is grown from the empty set and always stays satisfiable. A work-list of candidate
-/// groups is seeded with the two halves of the full set (the full set is already known to fail, so
-/// testing it again is skipped). For each group, `accepted + group` is trialled: if it resolves, the
-/// group folds into `accepted`; a singleton group that still fails is an irreducible culprit and is
-/// dropped; a larger failing group is split in half and re-queued.
+/// `accepted` is grown from the empty set and always stays satisfiable. For each group of a
+/// [`PartitionSearch`], `accepted + group` is trialled: if it resolves, the group folds into
+/// `accepted`; a singleton group that still fails is an irreducible culprit and is dropped; a
+/// larger failing group is split in half and re-queued.
 /// The partition search is bounded by its tree of groups, but it does not establish that no larger
 /// non-contiguous subset would pass.
 async fn verified_satisfiable_subset(
@@ -460,17 +460,16 @@ async fn verified_satisfiable_subset(
     let mut accepted: Vec<Change> = Vec::new();
     let mut dropped: Vec<(Change, cooldown_core::CoreError)> = Vec::new();
     let mut applied = None;
-    let mut work: Vec<Vec<Change>> = Vec::new();
-    push_halves(&mut work, plan.changes.clone());
+    let mut search = PartitionSearch::new(plan.changes.clone());
 
-    while let Some(group) = work.pop() {
+    while let Some(mut trial) = search.next_trial(&accepted) {
         journal
             .restore_if_unchanged(&current_state)
             .map_err(ApplyFailure::RestoreConflict)?;
-        let trial = mutation
-            .subset(accepted.iter().chain(group.iter()).cloned().collect())
+        let subset = mutation
+            .subset(trial.changes.clone())
             .map_err(ApplyFailure::RestoreConflict)?;
-        let result = apply_checked(writer, &trial, observer, environment).await?;
+        let result = apply_checked(writer, &subset, observer, environment).await?;
         let report = match result {
             cooldown_core::ApplyAttemptOutcome::Finished { report, postimage } => {
                 current_state = *postimage;
@@ -486,7 +485,7 @@ async fn verified_satisfiable_subset(
         applied = None;
         match report {
             Ok(report) => {
-                accepted.extend(group);
+                accepted = trial.changes;
                 applied = Some(report);
             }
             Err(error) if is_mutation_state_conflict(&error) => {
@@ -502,12 +501,8 @@ async fn verified_satisfiable_subset(
             }
             // The group cannot join `accepted`: split it, or drop it if it is a single culprit —
             // keeping the culprit's own error so the caller can report *why* it was dropped.
-            Err(_) if group.len() > 1 => push_halves(&mut work, group),
-            Err(error) => {
-                if let Some(change) = group.into_iter().next() {
-                    dropped.push((change, error));
-                }
-            }
+            Err(_) if trial.group.len() > 1 => search.split(trial),
+            Err(error) => dropped.extend(trial.group.pop().map(|change| (change, error))),
         }
     }
     Ok(Recovery {
@@ -525,18 +520,6 @@ fn is_mutation_state_conflict(error: &cooldown_core::CoreError) -> bool {
             | cooldown_core::CoreError::LockUnreadable(_)
             | cooldown_core::CoreError::PendingRecovery(_)
     )
-}
-
-/// Split `group` in two and push the halves so the left half is processed first (LIFO work-list).
-/// `split_off` consumes `group` without cloning; an empty half is not pushed.
-fn push_halves(work: &mut Vec<Vec<Change>>, mut group: Vec<Change>) {
-    let right = group.split_off(group.len() / 2);
-    if !right.is_empty() {
-        work.push(right);
-    }
-    if !group.is_empty() {
-        work.push(group);
-    }
 }
 
 /// A held skip for a candidate the resolve could not place. It blames itself (the generic "resolver
@@ -1094,6 +1077,47 @@ mod tests {
             BTreeSet::from(["b", "c", "d"].map(str::to_owned))
         );
         assert_eq!(skipped_names(&report), BTreeSet::from(["a".to_owned()]));
+        Ok(())
+    }
+
+    /// With the culprit last, every group on the way to it makes up the failed batch again. The
+    /// batch is tried a second time, then only once more for the culprit itself.
+    #[tokio::test]
+    async fn the_search_tries_the_failed_batch_no_more_than_it_needs() -> eyre::Result<()> {
+        let temp = temp_project();
+        let batch: Vec<String> = (0..16).map(|index| format!("c{index:02}")).collect();
+        let batch: Vec<&str> = batch.iter().map(String::as_str).collect();
+        let writer = MockWriter::new(|names| !names.iter().any(|name| name == "c15"));
+        let report = apply_resilient(&writer, &temp.project, &plan(&batch)).await?;
+
+        let whole = writer.trials();
+        let whole = whole.iter().filter(|trial| trial.len() == batch.len());
+        assert_eq!(whole.count(), 3);
+        assert_eq!(report.applied.len(), 15);
+        assert_eq!(skipped_names(&report), BTreeSet::from(["c15".to_owned()]));
+        Ok(())
+    }
+
+    /// A batch that failed once in passing, for example on a registry error, holds nothing, not
+    /// even the changes that only work together.
+    #[tokio::test]
+    async fn a_batch_that_failed_in_passing_lands_whole() -> eyre::Result<()> {
+        let temp = temp_project();
+        let failures = AtomicUsize::new(1);
+        let writer = MockWriter::new(move |names| {
+            let has = |name: &str| names.iter().any(|other| other == name);
+            let passed = failures
+                .try_update(Ordering::SeqCst, Ordering::SeqCst, |left| {
+                    left.checked_sub(1)
+                })
+                .is_err();
+            passed && has("package") == has("its-peer")
+        });
+        let batch = plan(&["a", "b", "package", "its-peer"]);
+        let report = apply_resilient(&writer, &temp.project, &batch).await?;
+
+        assert_eq!(names(&report.applied), names(&batch.changes));
+        assert!(report.skipped.is_empty(), "{:?}", report.skipped);
         Ok(())
     }
 
