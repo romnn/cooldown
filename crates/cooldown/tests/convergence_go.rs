@@ -967,7 +967,7 @@ fn otel_fixture() -> Fixture {
 /// Under `--major`, `otel/sdk/metric` v1.19.0 requires `otel/metric` v1.19.0, while the plan
 /// advances the indirect `otel/metric` only within v0, to v0.38.1.
 /// The indirect module follows the requirer instead of holding it: the upgrade lands, and the
-/// module's real move is reported.
+/// module, which went past its own target, is not reported as held (#348).
 #[test]
 fn an_indirect_module_follows_a_requirer_that_needs_it_newer() {
     skip_if_missing!("go");
@@ -983,16 +983,9 @@ fn an_indirect_module_follows_a_requirer_that_needs_it_newer() {
         Some("v1.19.0")
     );
     assert_eq!(pins.get(OTEL_METRIC).map(String::as_str), Some("v1.19.0"));
-    // The requirer is not held, and the indirect module's dropped v0 target is a conservative skip
-    // beside its real move.
-    assert!(
-        report.skipped_reasons_for(OTEL_SDK_METRIC).is_empty(),
-        "{report:?}"
-    );
-    assert_eq!(
-        report.skipped_reasons_for(OTEL_METRIC),
-        std::collections::BTreeSet::from(["not_eligible".to_string()])
-    );
+    for module in [OTEL_SDK_METRIC, OTEL_METRIC] {
+        assert!(report.skipped_reasons_for(module).is_empty(), "{report:?}");
+    }
     // Its real move follows its requirers, a collateral change go.mod cannot pair yet: no row
     // claims it, and the warning says so.
     assert!(!report.applied_names().contains(OTEL_METRIC), "{report:?}");
