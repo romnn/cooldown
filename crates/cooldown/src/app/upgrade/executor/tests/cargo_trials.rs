@@ -3576,6 +3576,43 @@ async fn a_hold_before_a_room_that_lands_is_reported_once() -> eyre::Result<()> 
     Ok(())
 }
 
+/// A downgrade that lands with a fresh transitive `--transitive allow` leaves in place still fails
+/// `--strict`, although no later round of a run scoped to the downgrade plans that transitive.
+#[tokio::test]
+async fn a_landed_downgrade_with_an_allowed_violation_fails_strict() -> eyre::Result<()> {
+    let parents = vec![release("1.0.0", false), release("1.1.0", true)];
+    let overrides = Overrides {
+        floats: &[("parent@1.0.0", "child", "1.2.0")],
+        releases: BTreeMap::from([("parent".to_string(), parents)]),
+        ..Overrides::default()
+    };
+    let CargoFixture {
+        directory: _directory,
+        workspace,
+        project,
+    } = holder_fixture(&[], ("1.0.0", "1.0.0"), overrides)?;
+    let locked = BTreeMap::from([("parent", "1.1.0"), ("child", "1.0.0"), ("holder", "1.0.0")]);
+    std::fs::write(
+        project.root.join("Cargo.lock"),
+        serde_json::to_vec(&locked)?,
+    )?;
+    let opts = RunOpts {
+        package: vec![PatternGlob::new("parent")?],
+        transitive_mode: crate::app::TransitiveGate::Allow,
+        strict: true,
+        ..RunOpts::default()
+    };
+    let outcome = workspace.fix(&opts).await;
+    let settled = lock(&project)?;
+    assert_eq!(
+        (settled["parent"].as_str(), settled["child"].as_str()),
+        ("1.0.0", "1.2.0")
+    );
+    assert!(outcome.errors.is_empty(), "{:?}", outcome.errors);
+    assert_eq!(outcome.exit, Exit::Policy, "{:?}", outcome.warnings);
+    Ok(())
+}
+
 /// A room whose apply fails keeps its errors, restores the lock, and still warns that the pin is
 /// held, rather than ending in silence.
 #[tokio::test]

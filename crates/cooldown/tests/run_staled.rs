@@ -1425,14 +1425,15 @@ async fn a_fix_keeps_downgrades_together_that_only_land_together() -> eyre::Resu
 
     assert!(out.errors.is_empty(), "{:?}", out.errors);
     let ws = lock_of(&repo.root.join("ws"))?;
-    let landed = BTreeSet::from(["fresh-a", "fresh-b", "fresh-d", "fresh-e"]);
-    assert_eq!(fixed(&ws), landed);
+    let landed = ["fresh-a", "fresh-b", "fresh-d", "fresh-e"];
+    assert_eq!(fixed(&ws), BTreeSet::from(landed));
     let rows = out.items.iter().filter_map(UpgradeRow::change);
-    let applied: Vec<&str> = rows
+    let mut applied: Vec<&str> = rows
         .filter(|item| item.project == "ws" && item.applied)
         .map(|item| item.name.as_str())
         .collect();
-    assert_eq!(applied.len(), landed.len(), "{applied:?}");
+    applied.sort_unstable();
+    assert_eq!(applied, landed);
     let held: Vec<&str> = holds(&out.items, "ws").iter().map(|hold| hold.0).collect();
     assert_eq!(held, ["fresh-c"]);
     Ok(())

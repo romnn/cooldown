@@ -2729,6 +2729,11 @@ impl<'a, 'b> ProjectUpgradeExecutor<'a, 'b> {
         }
         self.committed_edge_rebinds
             .extend(outcome.edge_rebinds.iter().cloned());
+        let mut holds = outcome
+            .items
+            .iter()
+            .filter_map(|item| item.skipped.as_ref());
+        self.acc.strict_incomplete |= holds.any(|held| !conservative_hold(held.reason, self.mode));
         outcome.merge_into(self.acc);
         if restore_conflict {
             if let Some(lock) = &mut self.lock {
@@ -3986,9 +3991,10 @@ impl<'a, 'b> ProjectUpgradeExecutor<'a, 'b> {
         for change in &changes {
             let held = holds.remove(&ChangeKey::of(change));
             let held = held.unwrap_or_else(|| refusal.clone());
-            round.strict_incomplete |= !conservative_hold(held.reason, self.mode);
             round.items.push(self.change_skip_item(change, Some(held)));
         }
+        // Whatever each of them is held for, the round left its violations.
+        round.strict_incomplete = true;
         round
     }
 
@@ -4486,8 +4492,6 @@ impl<'a, 'b> ProjectUpgradeExecutor<'a, 'b> {
             Ok(None) => true,
             Ok(Some(refusal)) => {
                 self.restore_journal_into_outcome(journal, expected, outcome);
-                outcome.strict_incomplete |=
-                    !conservative_hold(SkipReason::TransitiveInCooldown, self.mode);
                 for change in changes
                     .iter()
                     .filter(|change| report.applied.contains(&ChangeKey::of(change)))
@@ -5163,9 +5167,6 @@ impl<'a, 'b> ProjectUpgradeExecutor<'a, 'b> {
                 .offending
                 .filter(|package| *package != skipped.change.package)
                 .map(|package| package_label(&package));
-            if !conservative_hold(skipped.reason, self.mode) {
-                outcome.strict_incomplete = true;
-            }
             let change = skipped.change;
             // An adapter-supplied detail (e.g. the dependent's verbatim peer range) beats the
             // generic per-reason message — it carries facts only the adapter knows.

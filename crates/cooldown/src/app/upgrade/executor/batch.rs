@@ -15,6 +15,8 @@ pub(super) struct BatchReport {
     pub(super) edge_rebinds: Vec<EdgeRebind>,
     pub(super) warnings: Vec<Diagnostic>,
     pub(super) errors: Vec<Diagnostic>,
+    /// Whether the batch leaves a `--strict` run incomplete for more than the holds in `items`,
+    /// which count once the report is merged.
     pub(super) strict_incomplete: bool,
     pub(super) lock_refreshed: bool,
     /// What the writer's apply attested about its planned changes, when an apply ran.
@@ -28,14 +30,11 @@ pub(super) struct BatchReport {
 }
 
 impl BatchReport {
-    /// Takes what each change was held for, and the incompleteness the holds implied.
+    /// Takes what each change was held for.
     pub(super) fn take_holds(&mut self) -> HashMap<ChangeKey, SkippedInfo> {
         let held = self.items.extract_if(.., |item| item.skipped.is_some());
-        let holds = held
-            .filter_map(|item| Some((ChangeKey::of_item(&item), item.skipped?)))
-            .collect();
-        self.strict_incomplete = self.items.iter().any(|item| item.error.is_some());
-        holds
+        held.filter_map(|item| Some((ChangeKey::of_item(&item), item.skipped?)))
+            .collect()
     }
 
     /// Drops what an attempt the run discards decided about its changes, its skip rows, its
