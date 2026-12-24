@@ -69,8 +69,8 @@ pub(super) struct UpgradeAccum {
     pub(super) strict_incomplete: bool,
     /// What the passes of each project held beside the held rows of `items`, by [`lock_key`].
     pub(super) held: BTreeMap<(&'static str, String), Held>,
-    /// Whether the pass the run asked for planned its project to the end, so what it held
-    /// replaces what the project's earlier passes held (see [`merge_rerun`]).
+    /// Whether the pass the run asked for planned its project to the end, so it decides what the
+    /// project holds (see [`merge_rerun`]).
     pub(super) planned: bool,
     /// `None` until a build is attempted; `Some(false)` once any project's build fails.
     pub(super) build_ok: Option<bool>,
@@ -402,7 +402,7 @@ impl Workspace {
                     ..pass
                 };
                 self.run_plan_pass(gate_pass, acc).await;
-                // The gate judges the refresh, not what an earlier pass of `mode` held.
+                // The gate judges only the refresh, so it does not decide what the project holds.
                 acc.planned = false;
                 // A project the gate pass could not settle is reported already, and the
                 // requested pass would start from a state the gate never accepted.
@@ -844,16 +844,15 @@ fn merge_upgrade_accum(target: &mut UpgradeAccum, mut source: UpgradeAccum) {
     }
 }
 
-/// Folds a rerun of `pctx` into the run: what it held replaces what the project's earlier passes
-/// held, unless it did not plan to the end or its trial was discarded.
-fn merge_rerun(run: &mut UpgradeAccum, pctx: &super::ProjectCtx, rerun: UpgradeAccum) {
-    if rerun.planned {
-        let project = lock_key(pctx);
-        run.held.remove(&project);
-        run.items.retain(|item| {
-            item.skipped.is_none() || (item.tool.as_str(), &item.project) != (project.0, &project.1)
-        });
-    }
+/// Folds a rerun of `pctx` into the run, where what the project holds is what the last pass that
+/// planned it to the end held: the rerun's holds replace the earlier ones, or go themselves.
+fn merge_rerun(run: &mut UpgradeAccum, pctx: &super::ProjectCtx, mut rerun: UpgradeAccum) {
+    let superseded = if rerun.planned { &mut *run } else { &mut rerun };
+    let project = lock_key(pctx);
+    superseded.items.retain(|item| {
+        item.skipped.is_none() || (item.tool.as_str(), &item.project) != (project.0, &project.1)
+    });
+    superseded.held.remove(&project);
     merge_upgrade_accum(run, rerun);
 }
 
@@ -1378,7 +1377,8 @@ mod tests {
 
     /// A rerun that planned to the end replaces what its project held, even with nothing, and leaves
     /// the other projects' holds.
-    /// One that stopped before that adds what its gate held, and a discarded trial adds nothing.
+    /// One that stopped before that, or whose trial was discarded, neither replaces nor adds any,
+    /// so a change both passes held is not reported twice either.
     #[test]
     fn only_a_rerun_that_planned_replaces_the_holds() {
         let project = project_ctx(ToolId("cargo"), "/repo/fuzz");
@@ -1391,7 +1391,8 @@ mod tests {
         for (rerun, expected) in [
             (planned(held_pass("fuzz", "new")), vec!["new", "other"]),
             (planned(UpgradeAccum::default()), vec!["other"]),
-            (held_pass("fuzz", "gate"), vec!["gate", "old", "other"]),
+            (held_pass("fuzz", "old"), vec!["old", "other"]),
+            (held_pass("fuzz", "new"), vec!["old", "other"]),
             (discarded, vec!["old", "other"]),
         ] {
             let mut run = planned(held_pass("fuzz", "old"));
