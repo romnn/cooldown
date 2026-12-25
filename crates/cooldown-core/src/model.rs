@@ -479,7 +479,7 @@ pub enum GraphHoldKind {
 /// recorded as `.` (rendered `./`).
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, serde::Serialize)]
 pub struct MemberRef {
-    /// The package/crate name (e.g. `@airtype/admin`, `airtype-acl-api`).
+    /// The package/crate name (e.g. `@acme/admin`, `acme-api`).
     pub name: String,
     /// The member's directory relative to the workspace root (the root is `.`).
     pub path: String,

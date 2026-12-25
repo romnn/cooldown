@@ -679,8 +679,8 @@ mod tests {
 
     #[test]
     fn base_to_v2_rewrite_does_not_double_the_version_suffix() {
-        // The luup5 armsubscriptions failure: with `new = old + "/v2"`, sequential replaces
-        // re-matched their own output and produced `…/armsubscriptions/v2/v2`.
+        // The module path is a prefix of its next major's: with `new = old + "/v2"`, sequential
+        // replaces re-matched their own output and produced `…/armsubscriptions/v2/v2`.
         let old =
             "github.com/Azure/azure-sdk-for-go/sdk/resourcemanager/resources/armsubscriptions";
         let new =

@@ -531,7 +531,7 @@ mod tests {
         let path_dep = Source {
             registry: None,
             r#virtual: None,
-            editable: Some("../airtype-common".to_string()),
+            editable: Some("../acme-common".to_string()),
             directory: None,
             path: None,
             git: None,
@@ -643,7 +643,7 @@ mod tests {
         );
     }
 
-    /// Mirrors the real monorepo shape: a path package (`luup-common`) pins `protobuf` exactly and
+    /// Mirrors the real monorepo shape: a path package (`globex-common`) pins `protobuf` exactly and
     /// lower-bounds `structlog`, so a downstream project gets protobuf transitively capped at the pin.
     const CEILING_SAMPLE: &str = indoc! {r#"
         version = 1
@@ -654,12 +654,12 @@ mod tests {
         name = "demo"
         version = "0.1.0"
         source = { virtual = "." }
-        dependencies = [{ name = "luup-common" }]
+        dependencies = [{ name = "globex-common" }]
 
         [[package]]
-        name = "luup-common"
+        name = "globex-common"
         version = "0.1.0"
-        source = { editable = "../luup-common" }
+        source = { editable = "../globex-common" }
         dependencies = [{ name = "protobuf" }, { name = "structlog" }]
 
         [package.metadata]
@@ -690,7 +690,7 @@ mod tests {
         );
         // `structlog` is only lower-bounded (`>=25.5.0`) — no exact ceiling, freely upgradable.
         assert_eq!(ceilings.get("structlog"), None);
-        // `graph_floors` skips editable/path packages, so a dep pulled only by `luup-common` has no
+        // `graph_floors` skips editable/path packages, so a dep pulled only by `globex-common` has no
         // floor — the ceiling is the *only* graph constraint that catches such a transitive pin.
         assert_eq!(lock.graph_floors().get("protobuf"), None);
     }

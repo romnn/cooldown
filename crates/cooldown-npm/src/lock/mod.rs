@@ -5860,7 +5860,7 @@ mod tests {
                   vite:
                     specifier: 6.0.0
                     version: 6.0.0
-                  '@airtype/api':
+                  '@acme/api':
                     specifier: workspace:*
                     version: link:../api
 
@@ -5876,10 +5876,7 @@ mod tests {
         );
         assert_eq!(index.members_for("vite", "7.0.0"), vec!["apps/b"]);
         // The internal workspace link is not a registry package, so it is never attributed.
-        assert_eq!(
-            index.members_for("@airtype/api", "0.0.0"),
-            [] as [String; 0]
-        );
+        assert_eq!(index.members_for("@acme/api", "0.0.0"), [] as [String; 0]);
     }
 
     #[test]

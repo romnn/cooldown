@@ -2859,7 +2859,7 @@ async fn declarations_show_every_range_a_member_declares() -> eyre::Result<()> {
     Ok(())
 }
 
-/// The structural cause behind the luup partial landings: the importer left behind declares
+/// The structural cause behind partial landings: the importer left behind declares
 /// the package only in `peerDependencies`, which pnpm auto-installs and records in the lock
 /// but `pnpm update` has no install field to advance.
 /// The row names the importer and the remedy — a library adds a `devDependencies` entry, an

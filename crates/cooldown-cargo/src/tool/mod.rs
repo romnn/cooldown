@@ -8108,7 +8108,7 @@ mod tests {
         let stderr = indoc::indoc! {r#"
             error: failed to select a version for the requirement `bincode = "^2"`
             candidate versions found which didn't match: 3.0.0
-            required by package `y-airtype-core v0.0.20 (/home/user/repo/services/collab/y-airtype-core)`
+            required by package `y-acme-core v0.0.20 (/home/user/repo/services/sync/y-acme-core)`
         "#};
         let error = cooldown_core::CoreError::Tool {
             tool: "cargo".into(),
@@ -8119,7 +8119,7 @@ mod tests {
             summarize_pin_rejection(&error).as_deref(),
             Some(
                 "failed to select a version for the requirement `bincode = \"^2\"` \
-                 (required by y-airtype-core v0.0.20)"
+                 (required by y-acme-core v0.0.20)"
             ),
         );
     }
@@ -8131,8 +8131,8 @@ mod tests {
         let stderr = indoc::indoc! {r"
             Updating crates.io index
             error: failed to select a version for `bincode`.
-                ... required by package `y-airtype-core v0.0.20 (/tmp/tree/services/collab/y-airtype-core)`
-                ... which satisfies path dependency `y-airtype-core` (locked to 0.0.20) of package `y-airtype v0.0.20 (/tmp/tree/services/collab/y-airtype)`
+                ... required by package `y-acme-core v0.0.20 (/tmp/tree/services/sync/y-acme-core)`
+                ... which satisfies path dependency `y-acme-core` (locked to 0.0.20) of package `y-acme v0.0.20 (/tmp/tree/services/sync/y-acme)`
             versions that meet the requirements `^3.0.0` are: 3.0.0
         "};
         let error = cooldown_core::CoreError::Tool {
@@ -8142,7 +8142,7 @@ mod tests {
         };
         assert_eq!(
             summarize_pin_rejection(&error).as_deref(),
-            Some("failed to select a version for `bincode` (required by y-airtype-core v0.0.20)"),
+            Some("failed to select a version for `bincode` (required by y-acme-core v0.0.20)"),
         );
     }
 
@@ -9231,7 +9231,7 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn tentative_auto_widen_is_restored_when_the_pin_still_cannot_land() -> eyre::Result<()> {
-        // The luup5 widen-poison regression: a third-party crate holds the old major, so the
+        // The widen-poison regression: a third-party crate holds the old major, so the
         // widened requirement can never re-lock. The widen must be rolled back byte-identically —
         // a manifest demanding a version the lock does not carry poisons the whole batch at
         // `--locked` verification — and the candidate must keep cargo's own rejection sentence.
