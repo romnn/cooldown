@@ -370,7 +370,8 @@ impl SharedHttp {
     /// request goes out under the per-host concurrency cap, backing off from a throttling host for
     /// up to [`HttpOptions::retry_for`] and falling back to a stale cached copy when the network
     /// fails.
-    /// With [`HttpOptions::fresh`] set there is no cached copy to serve, revalidate or fall back to.
+    /// An online build with [`HttpOptions::fresh`] set has no cached copy to serve, revalidate or
+    /// fall back to.
     ///
     /// # Errors
     ///
@@ -543,6 +544,23 @@ impl SharedHttp {
         .await
     }
 
+    /// The cached copy that can answer `request`.
+    ///
+    /// A fresh run has none, not even one to revalidate: a `304` vouches for the `ETag`, and
+    /// whoever could write the cache chose the body stored beside it.
+    fn cached_copy(&self, cache_key: &str, request: RequestKind<'_>) -> Option<CacheEntry> {
+        if self.inner.opts.fresh && !self.inner.opts.offline {
+            return None;
+        }
+        read_entry(&self.inner.cache_dir, cache_key).filter(|entry| {
+            request
+                .body()
+                .is_none_or(|body| entry.request_body.as_deref() == Some(body))
+                && !(request.requires_body() && entry.body.trim().is_empty())
+                && !(request.requires_date() && entry.last_modified.is_none())
+        })
+    }
+
     async fn request_inner(
         &self,
         url: &str,
@@ -551,22 +569,9 @@ impl SharedHttp {
         ttl: Duration,
         request: RequestKind<'_>,
     ) -> Result<Delivered, CoreError> {
-        let HttpOptions { offline, fresh, .. } = self.inner.opts;
-        // A fresh run does not even revalidate a cached copy: a `304` vouches for the `ETag`, and
-        // whoever could write the cache chose the body stored beside it.
-        let cached = if fresh && !offline {
-            None
-        } else {
-            read_entry(&self.inner.cache_dir, cache_key).filter(|entry| {
-                request
-                    .body()
-                    .is_none_or(|body| entry.request_body.as_deref() == Some(body))
-                    && !(request.requires_body() && entry.body.trim().is_empty())
-                    && !(request.requires_date() && entry.last_modified.is_none())
-            })
-        };
+        let cached = self.cached_copy(cache_key, request);
 
-        if offline {
+        if self.inner.opts.offline {
             return match cached {
                 Some(entry) if entry.status < 400 => {
                     let stale = !cache_is_fresh(&entry, ttl);
@@ -1525,8 +1530,8 @@ mod tests {
         assert_eq!(second.body, "doc");
     }
 
-    /// A `--fresh` run downloads a document whose cached copy the registry would call unchanged,
-    /// so a body planted beside the current `ETag` is never served.
+    /// A `--fresh` run downloads a document although its cached copy is recent and the registry
+    /// would call it unchanged, so a body planted beside the current `ETag` is never served.
     #[tokio::test]
     async fn fresh_mode_never_revalidates_a_cached_copy() {
         let (base, counter) = serve(Duration::ZERO, unchanged_document("doc")).await;
@@ -1534,6 +1539,7 @@ mod tests {
         let url = format!("{base}/doc");
         let mut planted = cache_entry();
         planted.etag = Some(r#""v1""#.to_string());
+        planted.fetched_at = Timestamp::now().to_string();
         write_entry(dir.path(), &url, &planted).expect("cache entry");
         let http = SharedHttp::new(
             dir.path(),
