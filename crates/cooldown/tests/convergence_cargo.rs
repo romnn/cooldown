@@ -4302,6 +4302,35 @@ fn a_tight_requirement_holds_until_rewrite() {
     );
 }
 
+/// A requirement tighter than a caret bounds an upgrade, not a rollback: `fix` lowers it in the
+/// author's own spelling, for a `0.0.z` crate as well.
+#[test]
+fn fix_rolls_back_a_dependency_with_a_tight_requirement() {
+    skip_if_missing!("cargo");
+    let fixture = Fixture::cargo(VERSION_BOUND_AS_OF);
+    fixture
+        .write("Cargo.toml", TIGHT_REQUIREMENT_MANIFEST)
+        .write("src/lib.rs", "");
+    fixture
+        .run_tool("cargo", &["generate-lockfile"], &[])
+        .expect_success();
+
+    // Between linux-raw-sys 0.0.39 and 0.0.40, and before memchr 2.6 and either 1.9
+    let cutoff = "2022-01-27T21:00:00Z";
+    let fixed = fixture.cooldown_json(&["fix", "--freeze", cutoff]);
+
+    assert!(fixed.ok(), "{fixed:#?}");
+    assert_eq!(
+        String::from_utf8_lossy(&fixture.read_bytes("Cargo.toml")),
+        TIGHT_REQUIREMENT_MANIFEST
+            .replace("=1.9", "=1.6.1")
+            .replace("0.0.40", "0.0.39")
+            .replace("~2.6", "~2.4.1")
+    );
+    let check = fixture.cooldown_json(&["check", "--freeze", cutoff]);
+    assert!(check.ok(), "{check:#?}");
+}
+
 /// The cutoff admits pest 2.9.3 (2026-10-09) but neither 2.9.4 (2026-10-16) nor 2.9.5, and every
 /// version the shared-path-crate fixture seeds was published before it.
 const SHARED_PATH_FREEZE: &str = "2026-10-12T00:00:00Z";

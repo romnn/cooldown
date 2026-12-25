@@ -605,13 +605,20 @@ fn navigate_mut<'doc>(
 ///
 /// A bare or caret requirement maps to the caret-equivalent on the target (`^1` → `^2.3.0`, `1` →
 /// `2.3.0`); safe single comparators keep their operator (`>=1` → `>=2.3.0`, `~1.2` → `~2.3.0`).
-/// A strict lower bound becomes inclusive (`>1` → `>=2.3.0`). A multi-comparator, wildcard,
-/// upper-bound-only, or not-equal requirement is replaced with a caret on the target, the least
-/// surprising default that actually admits the target. Exact `=` pins never reach here — they are
-/// held and skipped before apply.
+/// A strict lower bound becomes inclusive (`>1` → `>=2.3.0`).
+/// A comparator list keeps its upper bounds and a `1.2.*` its precision while they admit the target
+/// (`>=1.4, <2` → `>=1.3.9, <2`, `1.4.*` → `1.3.*`).
+/// Any other multi-comparator, wildcard, upper-bound-only, or not-equal requirement is replaced with
+/// a caret on the target, the least surprising default that actually admits the target. Exact `=`
+/// pins never reach here — they are held and skipped before apply.
 fn bump_req(old: &str, target: &str) -> String {
     let target = target.split_once('+').map_or(target, |(base, _)| base);
     let trimmed = old.trim();
+    if let Some(moved) = moved_bounds(trimmed, target)
+        && crate::version::version_in_range(&moved, target)
+    {
+        return moved;
+    }
     if trimmed.is_empty()
         || trimmed.contains(',')
         || trimmed.contains('*')
@@ -632,6 +639,32 @@ fn bump_req(old: &str, target: &str) -> String {
         }
     }
     target.to_string()
+}
+
+/// `requirement` with its lower bounds at `target` and its upper bounds as they are, when it is a
+/// comparator list, or with `target`'s minor when it is a `1.2.*`.
+fn moved_bounds(requirement: &str, target: &str) -> Option<String> {
+    if requirement.contains(',') {
+        let comparators: Vec<String> = requirement
+            .split(',')
+            .map(str::trim)
+            .map(|comparator| {
+                if comparator.starts_with('>') {
+                    format!(">={target}")
+                } else {
+                    comparator.to_string()
+                }
+            })
+            .collect();
+        return Some(comparators.join(", "));
+    }
+    let (major, minor) = requirement.strip_suffix(".*")?.split_once('.')?;
+    let numeric = |part: &str| part.parse::<u64>().is_ok();
+    if !numeric(major) || !numeric(minor) {
+        return None;
+    }
+    let mut parts = target.split('.');
+    Some(format!("{}.{}.*", parts.next()?, parts.next()?))
 }
 
 #[cfg(test)]
@@ -656,6 +689,19 @@ mod tests {
         assert_eq!(bump_req(">=1, <2", "2.3.0"), "^2.3.0");
         assert_eq!(bump_req("<2", "2.3.0"), "^2.3.0");
         assert_eq!(bump_req("<=2", "2.3.0"), "^2.3.0");
+    }
+
+    /// `fix` lowers a requirement, which says nothing about the limit its author set above.
+    #[test]
+    fn bump_req_keeps_an_upper_bound_that_admits_the_target() {
+        assert_eq!(bump_req(">=1.4.2, <1.6", "1.4.1"), ">=1.4.1, <1.6");
+        assert_eq!(bump_req(">1.4, <=1.6", "1.5.0"), ">=1.5.0, <=1.6");
+        assert_eq!(bump_req("~1.4.2", "1.4.1"), "~1.4.1");
+        assert_eq!(bump_req("2.6.*", "2.5.9"), "2.5.*");
+        // One that excludes the target gives way.
+        assert_eq!(bump_req(">=1.4.2, <1.6", "1.7.0"), "^1.7.0");
+        assert_eq!(bump_req("2.*", "3.1.0"), "^3.1.0");
+        assert_eq!(bump_req("2.6.*", "2.7.0-rc.1"), "^2.7.0-rc.1");
     }
 
     #[test]

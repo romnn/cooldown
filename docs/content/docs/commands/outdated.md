@@ -56,7 +56,8 @@ The dry run plans what `upgrade` plans — the whole resolved graph where `upgra
 - **Cross-major candidates are visible.** Unlike `upgrade`, `outdated` shows a new major so it is discoverable; add `--no-major` (alias `--minor`) to stay within the current major — useful for clean CI output.
 
 An explicit manifest upper comparator is intentional policy: `>=5 <6` holds a dependency below 6,
-while the implicit ceiling in `^5` does not. A package-level config `max-major = 5` likewise holds
+while the implicit ceiling in `^5` does not. In a `Cargo.toml`, any requirement tighter than a
+caret, such as `~5.2`, holds as well. A package-level config `max-major = 5` likewise holds
 the dependency at 5.x. Held rows name the reason in the table (`bound >=5 <6`, `max-major 5`,
 `pinned`, and so on); JSON reports the same information in the additive `heldBy` field.
 

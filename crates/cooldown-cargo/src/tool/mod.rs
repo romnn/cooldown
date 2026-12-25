@@ -684,9 +684,13 @@ impl ReleaseFetcher for CargoTool {
 
     fn classify_declared_bound(&self, dep: &Dependency, releases: &mut [Release]) {
         if let Some(requirement) = dep.declared_bound.as_deref() {
+            // The requirement admits the locked version, so an older release it excludes lies below
+            // it, and only `fix` goes there.
             for release in releases {
-                release.beyond_declared_bound =
-                    !version::version_in_range(requirement, release.version.as_str());
+                let version = release.version.as_str();
+                release.beyond_declared_bound = version::compare(version, dep.current.as_str())
+                    .is_gt()
+                    && !version::version_in_range(requirement, version);
             }
         }
     }
