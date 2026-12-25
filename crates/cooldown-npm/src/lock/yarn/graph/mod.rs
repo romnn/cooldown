@@ -40,7 +40,7 @@ pub(in crate::lock) fn packages(content: &str) -> Option<Vec<NameVersion>> {
             (Field::Text(integrity), _) => Some(integrity.clone()),
             (Field::Absent, Field::Text(url)) => url
                 .split_once('#')
-                .filter(|(url, _)| url.ends_with(".tgz"))
+                .filter(|(url, _)| camino::Utf8Path::new(url).extension() == Some("tgz"))
                 .map(|(_, sha1)| sha1.to_string()),
             _ => None,
         };
