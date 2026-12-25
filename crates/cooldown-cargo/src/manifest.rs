@@ -28,6 +28,7 @@ pub struct ManifestRewrite {
 /// Widen the crates.io requirements on `crate_name` that bind the moving version `from`, so they
 /// admit `target`, across every member manifest that declares one, redirecting an inherited
 /// (`workspace = true`) entry to the root `[workspace.dependencies]`.
+/// Without `members`, the root manifest is the one that declares it.
 ///
 /// Every section and key is visited, since a member can declare one crate several times: `toml` 1
 /// in `[dependencies]` beside `toml` 0.5 in `[build-dependencies]`, or two majors side by side, one
@@ -78,10 +79,13 @@ pub(crate) fn widen_constraint_checked(
     mut write: impl FnMut(&Utf8Path, &str) -> Result<(), CoreError>,
 ) -> Result<ManifestRewrite, CoreError> {
     let root_manifest = member_manifest_rel(".");
-    let declaring: BTreeSet<Utf8PathBuf> = members
+    let mut declaring: BTreeSet<Utf8PathBuf> = members
         .iter()
         .map(|member| member_manifest_rel(&member.path))
         .collect();
+    if declaring.is_empty() {
+        declaring.insert(root_manifest.clone());
+    }
     let mut docs: BTreeMap<Utf8PathBuf, DocumentMut> = BTreeMap::new();
     for manifest in declaring.iter().chain([&root_manifest]) {
         if let Some(doc) = parse_document(&root.join(manifest))? {

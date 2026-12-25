@@ -5358,22 +5358,27 @@ fn widen_and_follow(
     mut write: impl FnMut(&Utf8Path, &str) -> Result<()>,
 ) -> Result<manifest::ManifestRewrite> {
     // A generated member attributed to the change (a node only its projection still holds) is
-    // not an author to widen: its projection follows below, and that is all.
+    // not an author to widen, and with no author left the root manifest is not one either: the
+    // projection follows below, and that is all.
     let authors: Vec<MemberRef> = change
         .members
         .iter()
         .filter(|member| !followers.contains(member))
         .cloned()
         .collect();
-    let mut rewrite = manifest::widen_constraint_checked(
-        root,
-        &authors,
-        &change.package.name,
-        change.from.as_str(),
-        change.to.as_str(),
-        mode,
-        &mut write,
-    )?;
+    let mut rewrite = if authors.is_empty() && !change.members.is_empty() {
+        manifest::ManifestRewrite::default()
+    } else {
+        manifest::widen_constraint_checked(
+            root,
+            &authors,
+            &change.package.name,
+            change.from.as_str(),
+            change.to.as_str(),
+            mode,
+            &mut write,
+        )?
+    };
     if !followers.is_empty() {
         let followed = manifest::follow_constraint_checked(
             root,
@@ -7111,10 +7116,7 @@ mod tests {
             kind: cooldown_core::UpdateKind::Minor,
             downgrade,
             direct: true,
-            members: vec![MemberRef {
-                name: "app".to_string(),
-                path: ".".to_string(),
-            }],
+            members: Vec::new(),
         }
     }
 
