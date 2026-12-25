@@ -33,6 +33,10 @@ struct Package {
     releases: Vec<HexRelease>,
     /// The retired versions, each with the owner's reason.
     #[serde(default)]
+    #[expect(
+        clippy::zero_sized_map_values,
+        reason = "the registry sends a map, of which only the keys are needed"
+    )]
     retirements: HashMap<String, serde::de::IgnoredAny>,
 }
 
