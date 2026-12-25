@@ -4,7 +4,7 @@
 //! reused wholesale from [`cooldown_uv`] — and differ only in
 //! which files they read and how their CLI re-pins a dependency.
 
-use crate::declaration::{self, Declared};
+use crate::declaration;
 use crate::{lock, requirements};
 use async_trait::async_trait;
 use camino::{Utf8Path, Utf8PathBuf};
@@ -16,14 +16,14 @@ use cooldown_core::{
     DepScope, Dependency, FetchContext, LockVerifyReport, NativePolicyLayer, PackageId,
     PackageRegistry, Plan, PreparedMutation, Project, ProjectMarker, ProjectMutationFile,
     ProjectMutationJournal, ProjectMutationState, RawRelease, Release, ReleaseFetcher,
-    ReleaseOrder, ReleaseQuality, ResolveInputs, Result, RewriteMode, SkipReason, Skipped, ToolId,
-    ToolRead, ToolWrite, UpdateKind, VerifyReport, Version,
+    ReleaseOrder, ReleaseQuality, ResolveInputs, Result, SkipReason, Skipped, ToolId, ToolRead,
+    ToolWrite, UpdateKind, VerifyReport, Version,
 };
 use cooldown_registry::SharedHttp;
 use cooldown_uv::PyPi;
 use cooldown_uv::pypi::PYPI;
 use cooldown_uv::version;
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::HashMap;
 use std::marker::PhantomData;
 
 /// The per-tool knobs the generic adapter needs: identity, the files it reads, the driver binary,
@@ -73,7 +73,7 @@ pub struct ResolvedDep {
     pub pypi: bool,
     /// Whether the author pinned the distribution to one version, which only they may move.
     pub pinned: bool,
-    /// The strictest declared range with an upper bound its author wrote out.
+    /// The declared constraint that holds until `--rewrite`, such as `<2` or `1.*`.
     pub declared_bound: Option<String>,
 }
 
@@ -125,21 +125,21 @@ impl PyLayout for Poetry {
 
     fn parse(lock: &str, manifest: &str) -> Result<Vec<ResolvedDep>> {
         let direct = lock::parse_poetry_direct(manifest);
-        let constraints = declaration::constraints(manifest).unwrap_or_default();
+        let declarations = declaration::declarations(manifest).unwrap_or_default();
         Ok(lock::parse_poetry_lock(lock)?
             .into_iter()
             .map(|pin| {
-                let declared = constraints
-                    .get(&lock::normalize(&pin.name))
-                    .map_or(&[][..], Vec::as_slice);
+                let name = lock::normalize(&pin.name);
+                let constraints = || {
+                    declarations
+                        .iter()
+                        .filter(|declaration| declaration.name == name)
+                        .map(|declaration| declaration.constraint.as_str())
+                };
                 ResolvedDep {
                     direct: lock::is_direct(&direct, &pin.name),
-                    pinned: declared
-                        .iter()
-                        .any(|constraint| declaration::is_exact(constraint)),
-                    declared_bound: version::most_restrictive_declared_bound(
-                        declared.iter().cloned(),
-                    ),
+                    pinned: constraints().any(declaration::is_exact),
+                    declared_bound: declaration::bound(constraints()),
                     name: pin.name,
                     version: pin.version,
                     pypi: pin.pypi,
@@ -406,7 +406,7 @@ impl<L: PyLayout> ReleaseFetcher for PyTool<L> {
         if let Some(requirement) = dep.declared_bound.as_deref() {
             for release in releases {
                 release.beyond_declared_bound =
-                    !version::version_in_range(requirement, release.version.as_str());
+                    !declaration::admits(requirement, release.version.as_str());
             }
         }
     }
@@ -557,8 +557,6 @@ impl<L: PyLayout> PyTool<L> {
     /// admits.
     /// So the declarations first name the planned versions alone, and once the lock holds those,
     /// each gets its author's constraint back and Poetry locks again.
-    /// Only a constraint that lost its package's version then, and under [`RewriteMode::Always`]
-    /// every one, is widened.
     async fn land_poetry(
         &self,
         project: &Project,
@@ -567,16 +565,16 @@ impl<L: PyLayout> PyTool<L> {
     ) -> Result<ApplyReport> {
         let mut report = ApplyReport::default();
         let manifest = expected_text(project, state, Poetry::MANIFEST)?.to_string();
-        let declared = declaration::constraints(&manifest)?;
+        let declarations = declaration::declarations(&manifest)?;
         let locked = locked_versions(expected_text(project, state, Poetry::LOCKFILE)?)?;
 
         let mut landing: Vec<&Change> = Vec::new();
         for change in &plan.changes {
             let name = lock::normalize(&change.package.name);
-            let held = if !declared.contains_key(&name) {
+            let held = if !declarations.iter().any(|declared| declared.name == name) {
                 "pyproject.toml declares no version of it, so there is no declaration to move"
             } else if locked.get(&name).is_some_and(|versions| versions.len() > 1) {
-                "poetry.lock holds it at several versions for different environments, and its \
+                "poetry.lock holds it several times for different environments, and its \
                  declarations do not say which one to move"
             } else {
                 landing.push(change);
@@ -596,36 +594,16 @@ impl<L: PyLayout> PyTool<L> {
             .iter()
             .map(|change| (lock::normalize(&change.package.name), change.to.as_str()))
             .collect();
-        let pinned = declaration::rewrite(&manifest, |Declared { name, .. }| {
-            targets.get(name).map(|target| format!("=={target}"))
-        })?;
-        let pinned_lock = self.poetry_lock(project, state, &pinned).await?;
-
-        let mut widened: HashSet<&str> = match plan.rewrite {
-            RewriteMode::Auto => HashSet::new(),
-            RewriteMode::Always => targets.keys().map(String::as_str).collect(),
-        };
-        let landed = loop {
-            let restored = declaration::rewrite(&manifest, |Declared { name, constraint }| {
-                targets
-                    .get(name)
-                    .filter(|_| widened.contains(name) && !constraint.is_empty())
-                    .map(|target| declaration::widen(constraint, target))
-            })?;
-            state.write_owned(Utf8Path::new(Poetry::LOCKFILE), pinned_lock.as_bytes())?;
-            let landed = locked_versions(&self.poetry_lock(project, state, &restored).await?)?;
-            let lost: Vec<&str> = targets
-                .iter()
-                .filter(|&(name, target)| {
-                    !widened.contains(name.as_str()) && !is_locked_at(&landed, name, target)
-                })
-                .map(|(name, _)| name.as_str())
-                .collect();
-            if lost.is_empty() {
-                break landed;
-            }
-            widened.extend(lost);
-        };
+        let pinned = declaration::rewrite(&manifest, &declarations, |declared| {
+            let target = targets.get(&declared.name)?;
+            Some(format!("=={target}"))
+        });
+        self.poetry_lock(project, state, &pinned).await?;
+        let restored = declaration::rewrite(&manifest, &declarations, |declared| {
+            let target = targets.get(&declared.name)?;
+            declaration::raised(&declared.constraint, target, plan.rewrite)
+        });
+        let landed = locked_versions(&self.poetry_lock(project, state, &restored).await?)?;
 
         for change in landing {
             let name = lock::normalize(&change.package.name);
@@ -680,24 +658,24 @@ impl<L: PyLayout> PyTool<L> {
 /// The first Poetry whose `poetry lock` keeps the locked versions the declarations still admit.
 const FIRST_KEEPING_POETRY: &str = "2.0";
 
-/// The versions a `poetry.lock` holds, by normalized distribution name.
+/// The version of every entry of a `poetry.lock`, by normalized distribution name.
 ///
 /// # Errors
 ///
 /// Returns [`CoreError::LockUnreadable`] for a lock [`lock::parse_poetry_lock`] refuses.
-fn locked_versions(content: &str) -> Result<HashMap<String, BTreeSet<String>>> {
-    let mut versions: HashMap<String, BTreeSet<String>> = HashMap::new();
+fn locked_versions(content: &str) -> Result<HashMap<String, Vec<String>>> {
+    let mut versions: HashMap<String, Vec<String>> = HashMap::new();
     for pin in lock::parse_poetry_lock(content)? {
         versions
             .entry(lock::normalize(&pin.name))
             .or_default()
-            .insert(pin.version);
+            .push(pin.version);
     }
     Ok(versions)
 }
 
 /// Whether `locked` holds the package `name` at `target`.
-fn is_locked_at(locked: &HashMap<String, BTreeSet<String>>, name: &str, target: &str) -> bool {
+fn is_locked_at(locked: &HashMap<String, Vec<String>>, name: &str, target: &str) -> bool {
     locked.get(name).is_some_and(|versions| {
         versions
             .iter()

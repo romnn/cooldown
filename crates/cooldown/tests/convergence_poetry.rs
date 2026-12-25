@@ -244,8 +244,9 @@ fn ranged_pyproject(coverage: &str, colorama: &str, iniconfig: &str) -> String {
 }
 
 /// `upgrade` moves main and group dependencies alike to the planned version, leaves a range that
-/// admits it as it is, moves the version in one that does not, and keeps the extras, the markers
-/// and the comments, so the lock keeps what an extra brings in.
+/// admits it as it is, moves the version in one that does not, stays below an upper bound beside a
+/// caret, and keeps the extras, the markers and the comments, so the lock keeps what an extra
+/// brings in.
 #[test]
 fn upgrade_keeps_what_the_declarations_say() {
     skip_if_missing!("poetry");
@@ -253,7 +254,7 @@ fn upgrade_keeps_what_the_declarations_say() {
     let fixture = locked_fixture(&ranged_pyproject("==7.4.0", "0.4.4", "1.1.1"));
     fixture.write(
         "pyproject.toml",
-        &ranged_pyproject(">=7.4,<8", ">=0.4.4,<0.5", "^1.1"),
+        &ranged_pyproject(">=7.4,<8", "^0.4.4,<0.4.6", "^1.1"),
     );
     fixture
         .run_tool("poetry", &["lock", "--no-ansi", "--no-interaction"], &[])
@@ -271,7 +272,7 @@ fn upgrade_keeps_what_the_declarations_say() {
     assert_eq!(upgrade.applied_names(), moved.into(), "{upgrade:#?}");
     assert_eq!(
         text("pyproject.toml"),
-        ranged_pyproject(">=7.4,<8", ">=0.4.4,<0.5", "^2.0.0")
+        ranged_pyproject(">=7.4,<8", "^0.4.4,<0.4.6", "^2.0.0")
     );
     let lock: toml::Table = toml::from_str(&text("poetry.lock")).expect("lock is TOML");
     let locked = |name: &str| {
@@ -283,7 +284,7 @@ fn upgrade_keeps_what_the_declarations_say() {
             .and_then(|package| package["version"].as_str())
     };
     assert_eq!(locked("coverage"), Some("7.5.4"));
-    assert_eq!(locked("colorama"), Some("0.4.6"));
+    assert_eq!(locked("colorama"), Some("0.4.5"));
     assert_eq!(locked("iniconfig"), Some("2.0.0"));
     assert!(locked("tomli").is_some(), "the extra still installs tomli");
     fixture

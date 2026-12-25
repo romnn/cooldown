@@ -18,7 +18,6 @@ cooldown-adapter-util.workspace = true
 cooldown-registry.workspace = true
 cooldown-uv.workspace = true
 toml.workspace = true
-toml_edit.workspace = true
 tokio.workspace = true
 async-trait.workspace = true
 camino.workspace = true

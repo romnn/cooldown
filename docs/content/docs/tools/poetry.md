@@ -35,20 +35,27 @@ Publish times come from PyPI. A package that `poetry.lock` records another sourc
 ### How `upgrade` and `fix` move a package
 
 They land the planned version in `poetry.lock` and leave the declaration as you wrote it, with its
-source, extras, markers and comments. The version in it changes only when the target is outside a
-caret, tilde or lower-bound range, and it keeps its operator: `^1.4` becomes `^2.0.0`. `--rewrite`
-changes it always. Two kinds of declaration hold a package, as on uv:
+source, extras, markers and comments. A caret, tilde or lower bound that excludes the target gets
+the target's version and keeps its operator: `^1.4` becomes `^2.0.0`. Everything else you wrote
+holds a package:
 
-- an exact version, such as `1.4.2` or `==1.4.2`, is `pinned`;
-- an upper bound you wrote, such as `<2`, holds without `--rewrite`.
+- **An exact version,** such as `1.4.2` or `==1.4.2`, is `pinned`.
+- **Any other constraint,** such as `<2`, `^1.4,<1.8`, `1.*`, `!=1.5` or `^1 || ^2`, holds without
+  `--rewrite`.
+
+`--rewrite` also raises the ranges that admit the target, and a constraint that excludes it becomes
+`>=2.0.0`.
 
 Poetry picks the version inside a range itself but keeps a locked one the range admits. So
 `cooldown` first locks with the planned versions as exact constraints, then puts your constraints
 back and locks again. That needs a stable Poetry 2.0 or newer, the first whose `poetry lock` keeps
 the versions it need not move. Nothing is installed until `--build`.
 
+A failed or interrupted run puts both files back. If `cooldown` is killed between the two locks,
+`pyproject.toml` still names the planned versions exactly, so restore it from version control.
+
 A package that `pyproject.toml` declares no version of, such as a transitive one, is `not_eligible`,
-and so is one that `poetry.lock` holds at several versions for different environments.
+and so is one that `poetry.lock` holds several times for different environments.
 
 ### How `check` proves the lock current
 
