@@ -2301,8 +2301,8 @@ mod tests {
         let first_line = |total: usize, up_to_date: usize, skipped_stale_projects: usize| {
             let summary = OutdatedSummary {
                 total,
-                up_to_date,
                 skipped_stale_projects,
+                up_to_date,
                 ..two_adoptable_summary()
             };
             let out = render_outdated(&summary, &[], &[], &[], &RenderOptions::default());
