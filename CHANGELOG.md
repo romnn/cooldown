@@ -28,6 +28,11 @@
   are looked up again after an hour instead of a week.
 - **`outdated` and `check` say when they found nothing to evaluate,** and name the locks they read.
   `outdated` used to say `All dependencies are up to date` then.
+- **`check` no longer calls a current `uv.lock` stale because it was resolved with another window, or
+  with none.** It judges the ages in the lock instead, so `baseline` works for uv projects too.
+- **`upgrade --rewrite` rewrites a requirement that a uv workspace member declares.** Such a package
+  used to be held for good.
+- **`check` and `baseline` read a large `uv.lock` once instead of once per package.**
 - **On Windows, `outdated` and `upgrade --dry-run` no longer fail for a Cargo project with a path
   dependency outside its root,** since previews now run in the same staged copy as on Linux and
   macOS.

@@ -13,7 +13,7 @@ use crate::pypi::{PYPI, PyPi};
 use crate::uvcmd::Uv;
 use crate::version;
 use async_trait::async_trait;
-use camino::{Utf8Path, Utf8PathBuf};
+use camino::{Utf8Component, Utf8Path, Utf8PathBuf};
 use cooldown_adapter_util::{
     RegistryVersionClassifier, build_registry_releases, verify_current_report,
 };
@@ -29,6 +29,7 @@ use cooldown_core::{
 use cooldown_registry::SharedHttp;
 use jiff::Timestamp;
 use std::path::Path;
+use std::sync::Arc;
 
 /// The [`ToolId`] for the Python/uv adapter (`"uv"`).
 pub const UV_ID: ToolId = ToolId("uv");
@@ -111,6 +112,18 @@ pub fn build_releases(
 fn read_lock(project: &Project) -> Result<UvLock> {
     let content = std::fs::read_to_string(project.root.join("uv.lock"))?;
     UvLock::parse(&content)
+}
+
+/// The lock of the project `fetch` reads, parsed once per batch, or `None` when it cannot be read.
+fn batch_lock(fetch: &FetchContext<'_>) -> Option<Arc<UvLock>> {
+    let read = || read_lock(fetch.project).ok().map(Arc::new);
+    match fetch.batch {
+        Some(batch) => {
+            let path = fetch.project.root.join("uv.lock");
+            Option::clone(&*batch.entry(path.as_str(), read)?)
+        }
+        None => read(),
+    }
 }
 
 /// The project itself as the single declaring member, for attributing a manifest-only requirement
@@ -275,7 +288,11 @@ impl ToolRead for UvTool {
         let floors = lock.graph_floors();
         let ceilings = lock.graph_ceilings();
         let declared_bounds = lock.declared_bounds();
-        let exact_pins = crate::native::exact_pinned_names(&project.manifest);
+        let exact_pins: std::collections::HashSet<String> = lock
+            .manifests()
+            .iter()
+            .flat_map(|manifest| crate::native::exact_pinned_names(&project.root.join(manifest)))
+            .collect();
         let local = LocalConstraints::read(&project.manifest)?;
         // A uv project is a single package, so it is the source for every dependency it declares.
         let project_member = project_member(project, &lock)?;
@@ -420,11 +437,11 @@ impl ToolRead for UvTool {
     }
 
     async fn verify_lock_current(&self, project: &Project) -> Result<LockVerifyReport> {
-        match self
-            .uv
-            .verify_check(&project.root, &Cutoffs::for_project(project))
-            .await
-        {
+        // uv itself reports a lock it cannot read.
+        let cutoffs = read_lock(project)
+            .map(|lock| lock.cutoffs)
+            .unwrap_or_default();
+        match self.uv.verify_check(&project.root, &cutoffs).await {
             // The stale detail names the project so a repository with several uv locks says which
             // one to refresh (the diagnostic's own path field is not printed on the TTY).
             Ok(ok) => Ok(verify_current_report(
@@ -467,7 +484,7 @@ impl ReleaseFetcher for UvTool {
 
     async fn locked_release(&self, dep: &Dependency, fetch: &FetchContext<'_>) -> Result<Release> {
         // Prefer the lock's recorded per-file upload time; fall back to PyPI.
-        let from_lock = read_lock(fetch.project).ok().and_then(|lock| {
+        let from_lock = batch_lock(fetch).and_then(|lock| {
             lock.find(&dep.package.name, dep.current.as_str())
                 .and_then(|package| {
                     let selected = match fetch.artifacts {
@@ -619,13 +636,7 @@ impl UvTool {
         };
         if matches!(plan.rewrite, RewriteMode::Always) {
             for change in plan.changes.iter().filter(|change| widenable(change)) {
-                widen_manifest(project, state, |manifest| {
-                    manifest::widen_dependency_constraint(
-                        manifest,
-                        &change.package.name,
-                        change.to.as_str(),
-                    )
-                })?;
+                widen_declarations(project, state, change)?;
             }
         }
         self.lock_once(project, upgrade, &[], state).await?;
@@ -644,13 +655,7 @@ impl UvTool {
                     if reached {
                         continue;
                     }
-                    if widen_manifest(project, state, |manifest| {
-                        manifest::widen_dependency_constraint(
-                            manifest,
-                            &change.package.name,
-                            change.to.as_str(),
-                        )
-                    })? {
+                    if widen_declarations(project, state, change)? {
                         widened_any = true;
                     }
                 }
@@ -782,13 +787,18 @@ impl UvTool {
         // (there is no lock to move). A successful raise is `applied`; a no-op floor (already current,
         // or carrying no rewritable specifier) is a benign skip rather than a silent drop.
         for change in plan.changes.iter().filter(|change| is_build_change(change)) {
-            if widen_manifest(project, state, |manifest| {
-                manifest::widen_build_requirement(
-                    manifest,
-                    &change.package.name,
-                    change.to.as_str(),
-                )
-            })? {
+            if widen_manifest(
+                project,
+                state,
+                Utf8Path::new("pyproject.toml"),
+                |manifest| {
+                    manifest::widen_build_requirement(
+                        manifest,
+                        &change.package.name,
+                        change.to.as_str(),
+                    )
+                },
+            )? {
                 report.applied.push(change.clone());
             } else {
                 report.skipped.push(Skipped {
@@ -892,23 +902,50 @@ impl UvTool {
     }
 }
 
-/// Rewrites `project`'s `pyproject.toml` with `widen` through `state`, as cooldown's own checked
+/// Widens every requirement on `change`'s package that excludes its target, in the project's own
+/// manifest and in those of its workspace members, and returns whether anything changed.
+fn widen_declarations(
+    project: &Project,
+    state: &mut ProjectMutationState,
+    change: &Change,
+) -> Result<bool> {
+    let manifests: Vec<Utf8PathBuf> = state
+        .files()
+        .iter()
+        .map(|file| file.path().to_owned())
+        .filter(|path| path.file_name() == Some("pyproject.toml"))
+        .collect();
+    let mut widened = false;
+    for manifest in manifests {
+        widened |= widen_manifest(project, state, &manifest, |manifest| {
+            manifest::widen_dependency_constraint(
+                manifest,
+                &change.package.name,
+                change.to.as_str(),
+            )
+        })?;
+    }
+    Ok(widened)
+}
+
+/// Rewrites the manifest at `path` in `project` with `widen` through `state`, as cooldown's own checked
 /// write over the bytes `state` expects there, and returns whether anything changed.
 ///
 /// An absent manifest has nothing to widen.
 fn widen_manifest(
     project: &Project,
     state: &mut ProjectMutationState,
+    path: &Utf8Path,
     widen: impl FnOnce(&str) -> std::result::Result<Option<String>, toml_edit::TomlError>,
 ) -> Result<bool> {
-    let path = Utf8Path::new("pyproject.toml");
     let Some(contents) = state.file(path).and_then(ProjectMutationFile::contents) else {
         return Ok(false);
     };
     let text = std::str::from_utf8(contents)
-        .map_err(|err| CoreError::Config(format!("{}: {err}", project.manifest)))?;
-    let widened = widen(text)
-        .map_err(|err| CoreError::Config(format!("{}: invalid TOML: {err}", project.manifest)))?;
+        .map_err(|err| CoreError::Config(format!("{}: {err}", project.root.join(path))))?;
+    let widened = widen(text).map_err(|err| {
+        CoreError::Config(format!("{}: invalid TOML: {err}", project.root.join(path)))
+    })?;
     let Some(widened) = widened else {
         return Ok(false);
     };
@@ -1077,12 +1114,19 @@ impl ToolWrite for UvTool {
         project: &Project,
         _plan: &Plan,
     ) -> Result<ProjectMutationJournal> {
-        // Capture the lock and the manifest: `apply` re-locks (uv.lock) and, when the target falls
-        // outside the declared requirement, rewrites the constraint (pyproject.toml). Capturing the
+        // Capture the lock and the manifests: `apply` re-locks (uv.lock) and, when the target falls
+        // outside a declared requirement, rewrites it in the manifest that declares it. Capturing a
         // manifest unconditionally is harmless — restore runs only on rollback.
+        // Without a readable lock no member is known, and nothing is planned either.
+        let manifests = read_lock(project).unwrap_or_default().manifests();
+        // A member outside the project's directory is not the project's alone to edit.
+        let inside = manifests.into_iter().filter(|manifest| {
+            let mut components = manifest.components();
+            components.all(|component| matches!(component, Utf8Component::Normal(_)))
+        });
         ProjectMutationJournal::capture(
             &project.root,
-            [Utf8Path::new("uv.lock"), Utf8Path::new("pyproject.toml")],
+            std::iter::once(Utf8PathBuf::from("uv.lock")).chain(inside),
         )
     }
 
@@ -1692,6 +1736,92 @@ mod tests {
             direct: true,
             members: Vec::new(),
         }
+    }
+
+    /// A workspace can have a member outside its directory, whose manifest is left alone.
+    #[tokio::test]
+    async fn a_member_outside_the_project_is_not_captured() -> eyre::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let root = Utf8PathBuf::from_path_buf(dir.path().join("project"))
+            .map_err(|path| eyre::eyre!("non-UTF-8 path {}", path.display()))?;
+        std::fs::create_dir(&root)?;
+        std::fs::write(root.join("pyproject.toml"), DEMO_PROJECT)?;
+        std::fs::write(
+            root.join("uv.lock"),
+            indoc! {r#"
+                version = 1
+
+                [manifest]
+                members = ["sibling"]
+
+                [[package]]
+                name = "sibling"
+                version = "0.1.0"
+                source = { virtual = "../sibling" }
+            "#},
+        )?;
+        let cache = tempfile::tempdir()?;
+        let http = cooldown_registry::HttpOptions::default();
+        let tool = UvTool::from_http(cooldown_registry::SharedHttp::new(cache.path(), http)?);
+        let project = Project::detected(root.clone(), UV_ID, root.join("pyproject.toml"));
+
+        let journal = tool.mutation_journal(&project, &Plan::default()).await?;
+        let files = journal.files().iter().map(ProjectMutationFile::path);
+        assert_eq!(files.collect::<Vec<_>>(), ["uv.lock", "pyproject.toml"]);
+        Ok(())
+    }
+
+    /// A lock is parsed once for all packages of a batch, since parsing it for each would cost the
+    /// square of their number.
+    #[tokio::test]
+    async fn the_fetches_of_one_batch_share_one_read_of_the_lock() -> eyre::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let root = Utf8PathBuf::from_path_buf(dir.path().to_path_buf())
+            .map_err(|path| eyre::eyre!("non-UTF-8 path {}", path.display()))?;
+        std::fs::write(root.join("pyproject.toml"), DEMO_PROJECT)?;
+        std::fs::write(
+            root.join("uv.lock"),
+            indoc! {r#"
+                version = 1
+                revision = 3
+
+                [[package]]
+                name = "idna"
+                version = "3.4"
+                source = { registry = "https://pypi.org/simple" }
+                wheels = [{ url = "https://x/idna-3.4-py3-none-any.whl", upload-time = "2022-09-14T00:00:00Z" }]
+
+                [[package]]
+                name = "six"
+                version = "1.16.0"
+                source = { registry = "https://pypi.org/simple" }
+                wheels = [{ url = "https://x/six-1.16.0-py3-none-any.whl", upload-time = "2021-05-05T00:00:00Z" }]
+            "#},
+        )?;
+        let cache = tempfile::tempdir()?;
+        let tool = UvTool::from_http(cooldown_registry::SharedHttp::new(
+            cache.path(),
+            cooldown_registry::HttpOptions::default(),
+        )?);
+        let project = Project::detected(root.clone(), UV_ID, root.join("pyproject.toml"));
+        let deps = tool.dependencies(&project, DepScope::Graph).await?;
+        let [idna, six] = deps.as_slice() else {
+            eyre::bail!("expected two packages, got {deps:?}");
+        };
+        let batch = cooldown_core::FetchBatch::default();
+        let fetch = FetchContext {
+            project: &project,
+            artifacts: ArtifactScope::Environment,
+            batch: Some(&batch),
+        };
+
+        let dated = |release: Release| release.published_at.map(|time| time.to_string());
+        let first = tool.locked_release(idna, &fetch).await?;
+        assert_eq!(dated(first).as_deref(), Some("2022-09-14T00:00:00Z"));
+        std::fs::remove_file(root.join("uv.lock"))?;
+        let second = tool.locked_release(six, &fetch).await?;
+        assert_eq!(dated(second).as_deref(), Some("2021-05-05T00:00:00Z"));
+        Ok(())
     }
 
     #[test]

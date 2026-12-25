@@ -75,6 +75,33 @@ fn is_normalized_name(name: &str) -> bool {
         && normalize_name(name) == name
 }
 
+/// The cutoffs in a `uv.lock`'s `[options]` table.
+#[derive(Debug, Default, serde::Deserialize)]
+#[serde(default)]
+pub(crate) struct RecordedOptions {
+    /// The default cutoff's instant, a placeholder beside a span.
+    #[serde(rename = "exclude-newer")]
+    instant: Option<String>,
+    /// The default cutoff's span (`P14D`), when it is relative.
+    #[serde(rename = "exclude-newer-span")]
+    span: Option<String>,
+    #[serde(rename = "exclude-newer-package")]
+    packages: BTreeMap<String, RecordedCutoff>,
+}
+
+/// One entry of a lock's `exclude-newer-package` table.
+#[derive(Debug, serde::Deserialize)]
+#[serde(untagged)]
+enum RecordedCutoff {
+    Instant(String),
+    /// A relative cutoff, beside a placeholder instant.
+    Span {
+        span: String,
+    },
+    /// The package resolved without a cutoff, which uv records as `false`.
+    Disabled(#[expect(dead_code, reason = "uv records no other value than `false`")] bool),
+}
+
 /// The resolution cutoffs one uv invocation pins.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Cutoffs {
@@ -91,6 +118,26 @@ impl Cutoffs {
         Cutoffs {
             default: project.exclude_newer.clone(),
             packages: package_cutoffs(&project.exclude_newer_package),
+        }
+    }
+
+    /// The cutoffs a lock's `[options]` table records.
+    pub(crate) fn recorded(options: &RecordedOptions) -> Self {
+        Cutoffs {
+            default: options.span.clone().or_else(|| options.instant.clone()),
+            packages: options
+                .packages
+                .iter()
+                .map(|(name, cutoff)| {
+                    let cutoff = match cutoff {
+                        RecordedCutoff::Instant(cutoff) | RecordedCutoff::Span { span: cutoff } => {
+                            PackageCutoff::Cutoff(cutoff.clone())
+                        }
+                        RecordedCutoff::Disabled(_) => PackageCutoff::Disabled,
+                    };
+                    (name.clone(), cutoff)
+                })
+                .collect(),
         }
     }
 
@@ -144,7 +191,9 @@ impl Cutoffs {
 #[cfg(test)]
 mod tests {
     use super::{Cutoffs, PackageCutoff, package_cutoffs};
+    use crate::lock::UvLock;
     use cooldown_core::WindowSpec;
+    use indoc::indoc;
     use jiff::SignedDuration;
     use std::collections::BTreeMap;
 
@@ -232,6 +281,50 @@ mod tests {
             ]
         );
         assert_eq!(Cutoffs::uniform(None).args(), [] as [String; 0]);
+    }
+
+    /// A span is what uv compares, and the instant beside it only fills the field for older uv
+    /// versions.
+    #[test]
+    fn a_lock_records_the_cutoffs_it_was_resolved_with() -> color_eyre::eyre::Result<()> {
+        let relative = UvLock::parse(indoc! {r#"
+            version = 1
+
+            [options]
+            exclude-newer = "0001-01-01T00:00:00Z"
+            exclude-newer-span = "P14D"
+
+            [options.exclude-newer-package]
+            numpy = { timestamp = "0001-01-01T00:00:00Z", span = "P30D" }
+            onnxruntime = false
+            six = "2020-01-01T00:00:00Z"
+        "#})?;
+        assert_eq!(
+            relative.cutoffs.args(),
+            [
+                "--exclude-newer",
+                "P14D",
+                "--exclude-newer-package",
+                "numpy=P30D",
+                "--exclude-newer-package",
+                "onnxruntime=false",
+                "--exclude-newer-package",
+                "six=2020-01-01T00:00:00Z",
+            ]
+        );
+
+        let fixed = UvLock::parse(indoc! {r#"
+            version = 1
+
+            [options]
+            exclude-newer = "2025-06-01T00:00:00Z"
+        "#})?;
+        assert_eq!(
+            fixed.cutoffs.args(),
+            ["--exclude-newer", "2025-06-01T00:00:00Z"]
+        );
+        assert_eq!(UvLock::parse("version = 1\n")?.cutoffs, Cutoffs::default());
+        Ok(())
     }
 
     /// A package's own entry wins over the default, and a disabled entry means no cutoff.

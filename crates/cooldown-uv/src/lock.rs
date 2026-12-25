@@ -3,6 +3,8 @@
 //! non-registry sources, and indexes that omit the field.
 
 use crate::artifact::{artifact_id_from_url, newest_or_none, published_at_for_artifacts};
+use crate::cutoff::{Cutoffs, RecordedOptions};
+use camino::{Utf8Path, Utf8PathBuf};
 use cooldown_core::{ArtifactId, CoreError, RawArtifact};
 use jiff::Timestamp;
 use std::collections::HashMap;
@@ -280,6 +282,8 @@ struct UvLockToml {
     conflicts: Vec<serde::de::IgnoredAny>,
     #[serde(default)]
     manifest: Manifest,
+    #[serde(default)]
+    options: RecordedOptions,
 }
 
 /// The context a lock was resolved for, which uv simplifies every marker it records against.
@@ -318,6 +322,8 @@ pub struct UvLock {
     pub members: Vec<String>,
     /// Whether the lock declares `conflicts`: extras or groups that cannot be installed together.
     pub declares_conflicts: bool,
+    /// The resolution cutoffs the lock was made with, which uv records.
+    pub cutoffs: Cutoffs,
 }
 
 impl UvLock {
@@ -339,7 +345,27 @@ impl UvLock {
             },
             members: raw.manifest.members,
             declares_conflicts: !raw.conflicts.is_empty(),
+            cutoffs: Cutoffs::recorded(&raw.options),
         })
+    }
+
+    /// The manifests of the project and its workspace members, relative to the lock's directory.
+    #[must_use]
+    pub fn manifests(&self) -> Vec<Utf8PathBuf> {
+        let manifest = "pyproject.toml";
+        let members = self.packages.iter().filter_map(|package| {
+            let source = package.source.as_ref()?;
+            let directory = source
+                .editable
+                .as_ref()
+                .or(source.r#virtual.as_ref())
+                .or(source.directory.as_ref())?;
+            (self.members.contains(&package.name) && !source.is_project_root())
+                .then(|| Utf8Path::new(directory).join(manifest))
+        });
+        std::iter::once(Utf8PathBuf::from(manifest))
+            .chain(members)
+            .collect()
     }
 
     /// The root project's direct dependency names — normal + dev groups + optional extras (PEP 503
@@ -532,6 +558,46 @@ mod tests {
         let lock = UvLock::parse(SAMPLE).unwrap();
         assert_eq!(lock.packages.len(), 3);
         assert_eq!(lock.direct_names(), vec!["requests".to_string()]);
+    }
+
+    /// A path dependency is no member, so its manifest is not the project's to edit.
+    #[test]
+    fn manifests_are_those_of_the_project_and_its_members() {
+        let lock = UvLock::parse(indoc! {r#"
+            version = 1
+
+            [manifest]
+            members = ["app", "lib", "root"]
+
+            [[package]]
+            name = "app"
+            version = "0.1.0"
+            source = { editable = "packages/app" }
+
+            [[package]]
+            name = "lib"
+            version = "0.1.0"
+            source = { directory = "packages/lib" }
+
+            [[package]]
+            name = "other"
+            version = "0.1.0"
+            source = { editable = "../other" }
+
+            [[package]]
+            name = "root"
+            version = "0.1.0"
+            source = { virtual = "." }
+        "#})
+        .unwrap();
+        assert_eq!(
+            lock.manifests(),
+            [
+                "pyproject.toml",
+                "packages/app/pyproject.toml",
+                "packages/lib/pyproject.toml",
+            ]
+        );
     }
 
     #[test]

@@ -54,10 +54,7 @@ impl Uv {
     /// highest-precedence source, so the lock honors cooldown's policy regardless of the developer's
     /// environment or `~/.config/uv/uv.toml`, which may set a shorter (weaker) window or no
     /// exemption for a package the policy exempts.
-    /// A relative span keeps the *persisted* value stable across runs (no per-run churn in the lock),
-    /// but it still resolves to `now - window` each run, so once a dependency matures past the window
-    /// `uv lock --check` reports the lock needs updating — the intended signal to re-lock, not a
-    /// guarantee `--check`'s verdict never changes.
+    /// A relative span keeps the *persisted* value stable across runs (no per-run churn in the lock).
     ///
     /// A default cutoff also sets `UV_EXCLUDE_NEWER` (overriding the inherited env, `~/.config/uv`,
     /// and any pyproject value, since env beats config).
@@ -107,6 +104,9 @@ impl Uv {
     ///
     /// Runs `uv lock --check`: exit 0 means clean (`true`), and the known
     /// "stale lock" exit means `false`.
+    ///
+    /// uv also calls a lock stale that was resolved with other cutoffs than the ones it is given.
+    /// Pass the ones the lock records, so that only what the project declares decides.
     ///
     /// # Errors
     ///
