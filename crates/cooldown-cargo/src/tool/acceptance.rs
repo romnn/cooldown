@@ -22,7 +22,7 @@
 //! A local package the step dropped from the lock, such as a path-patched crate the upgraded
 //! graph no longer reaches, takes its declarations with it; workspace members always stay.
 
-use super::{compatibility_line, landed, new_direct_lines, reached};
+use super::{landed, new_direct_lines, reached};
 use crate::index::CRATES_IO;
 use crate::lockfile::{
     CRATES_IO_SOURCE, CargoLock, DeclaredEndpoint, DeclaredEndpoints, LockPackage, LockPackageId,
@@ -89,7 +89,7 @@ impl ResolveBaseline {
                         && moved.endpoint.name == *name
                         && moved.endpoint.source() == Some(CRATES_IO_SOURCE)
                         && !self.declared.contains(moved)
-                        && compatibility_line(version) == compatibility_line(target)
+                        && version::major_key(version) == version::major_key(target)
                         && version::compare(version, target).is_gt())
                     .then(|| version.clone())
                 })
@@ -160,7 +160,7 @@ impl ResolveBaseline {
             .package
             .iter()
             .filter(|package| of_identity(package))
-            .filter_map(|package| package.version.as_deref().map(compatibility_line))
+            .filter_map(|package| Some(version::major_key(package.version.as_deref()?).0))
             .collect();
         let mut versions: Vec<String> = after
             .package
@@ -182,7 +182,7 @@ impl ResolveBaseline {
             {
                 continue;
             }
-            if old_lines.contains(&compatibility_line(version)) {
+            if old_lines.contains(&version::major_key(version).0) {
                 retainers.insert(PackageKey::new(&edge.requirer.name, requirer_version));
             } else {
                 movers.insert(edge.requirer.name.clone());

@@ -69,8 +69,8 @@ pub struct ResolvedGraph {
     /// Workspace-member requirements are project-owned constraints that cooldown can rewrite for
     /// direct deps, so they are tracked as `pinned`/members instead of immutable graph floors.
     pub graph_floors: HashMap<(String, String), String>,
-    /// The most restrictive explicit upper-bound requirement declared by workspace members for
-    /// each active resolved node.
+    /// The declared workspace-member requirement with the lowest upper bound its author chose, for
+    /// each active resolved node that has one.
     pub declared_bounds: HashMap<(String, String), String>,
     /// Every active version requirement each resolved package imposes on a concrete resolved edge.
     /// Keyed by [`LockPackageId`] so source-distinct packages never share requirements.
@@ -372,7 +372,7 @@ impl ResolvedGraph {
             .map_or(&[], Vec::as_slice)
     }
 
-    /// The workspace requirement that explicitly upper-bounds `crate_name` at `version`.
+    /// The workspace requirement whose author chose an upper bound for `crate_name` at `version`.
     #[must_use]
     pub fn declared_bound(&self, crate_name: &str, version: &str) -> Option<&str> {
         self.declared_bounds
@@ -649,8 +649,8 @@ struct DeclaredEdge {
     requirement: String,
 }
 
-/// One workspace-member requirement carrying an explicit upper bound, joined to resolve edges the
-/// same way as the requirement candidates.
+/// One workspace-member requirement with an upper bound its author chose, joined to resolve edges
+/// the same way as the requirement candidates.
 struct DeclaredBoundEdge {
     declaration: DeclaredEdge,
     upper: UpperBound,
@@ -764,7 +764,7 @@ impl EdgeCandidates {
             // `exact_pins` above.
             if holds
                 && is_root
-                && let Some(upper) = explicit_upper_bound(&dep.req)
+                && let Some(upper) = chosen_upper_bound(&dep.req)
             {
                 self.declared_bound_edges.push(DeclaredBoundEdge {
                     declaration: DeclaredEdge {
@@ -845,24 +845,39 @@ fn resolved_edges(resolve: Option<RawResolve>) -> ResolvedEdges {
     }
 }
 
-fn explicit_upper_bound(req: &str) -> Option<UpperBound> {
+/// The upper bound the author of `req` chose: a written `<` or `<=`, or the end of the one minor
+/// that `~1.2`, `=1.2` and `1.2.*` admit of a compatibility line.
+///
+/// A requirement that admits the rest of its line, as `1.2` and `~0.3` do, chooses no bound, since
+/// it ends where `--major` begins.
+/// A full `=1.2.3` is a pin, which [`exact_req_version`] reads.
+fn chosen_upper_bound(req: &str) -> Option<UpperBound> {
+    use semver::Op;
     let parsed = semver::VersionReq::parse(req).ok()?;
     parsed
         .comparators
         .iter()
-        .filter_map(|comparator| {
-            let inclusive = match comparator.op {
-                semver::Op::Less => false,
-                semver::Op::LessEq => true,
-                _ => return None,
-            };
-            let mut version = semver::Version::new(
-                comparator.major,
-                comparator.minor.unwrap_or(0),
-                comparator.patch.unwrap_or(0),
-            );
-            version.pre = comparator.pre.clone();
-            Some(UpperBound { version, inclusive })
+        .filter_map(|comparator| match (comparator.op, comparator.minor) {
+            (Op::Less | Op::LessEq, minor) => {
+                let mut version = semver::Version::new(
+                    comparator.major,
+                    minor.unwrap_or(0),
+                    comparator.patch.unwrap_or(0),
+                );
+                version.pre = comparator.pre.clone();
+                Some(UpperBound {
+                    version,
+                    inclusive: comparator.op == Op::LessEq,
+                })
+            }
+            (Op::Exact, Some(_)) if comparator.patch.is_some() => None,
+            (Op::Tilde | Op::Exact | Op::Wildcard, Some(minor)) if comparator.major > 0 => {
+                Some(UpperBound {
+                    version: semver::Version::new(comparator.major, minor + 1, 0),
+                    inclusive: false,
+                })
+            }
+            _ => None,
         })
         .min_by(|a, b| {
             a.version
@@ -894,7 +909,7 @@ impl RenameIndex {
     /// requirement-candidate list because that list is exactly the declarations whose edges can
     /// appear in the resolve graph — every non-dev declaration plus a member's dev declarations
     /// (a non-member's dev edge is never resolved). The bound candidates would not do: they are
-    /// the subset with explicit upper bounds and would miss a rename declared without one (a bare
+    /// the subset with a chosen upper bound and would miss a rename declared without one (a bare
     /// `foo05 = { package = "foo", version = "0.5" }`).
     fn from_declarations<'a>(declarations: impl IntoIterator<Item = &'a DeclaredEdge>) -> Self {
         let mut by_requirer: HashMap<String, HashMap<String, HashSet<String>>> = HashMap::new();
@@ -3150,10 +3165,31 @@ mod tests {
     }
 
     #[test]
-    fn explicit_upper_bound_requires_a_written_less_than_comparator() {
-        assert!(explicit_upper_bound(">=1, <2").is_some());
-        assert!(explicit_upper_bound("^1").is_none());
-        assert!(explicit_upper_bound("=1.2.3").is_none());
+    fn an_upper_bound_is_chosen_by_ending_before_the_compatibility_line() {
+        let below = |major, minor| (semver::Version::new(major, minor, 0), false);
+        for (requirement, bound) in [
+            (">=1, <2", Some(below(2, 0))),
+            ("~2.6", Some(below(2, 7))),
+            ("~2.6.4", Some(below(2, 7))),
+            ("=1.9", Some(below(1, 10))),
+            ("2.6.*", Some(below(2, 7))),
+            (">=2, ~2.6", Some(below(2, 7))),
+            // These admit the rest of their line, or more of it
+            ("1.2.3", None),
+            ("^1", None),
+            ("~1", None),
+            ("1.*", None),
+            ("~0.3.1", None),
+            ("=0.3", None),
+            ("0.0.40", None),
+            ("*", None),
+            // A pin
+            ("=1.2.3", None),
+        ] {
+            let chosen = chosen_upper_bound(requirement)
+                .map(|UpperBound { version, inclusive }| (version, inclusive));
+            assert_eq!(chosen, bound, "{requirement}");
+        }
     }
 
     #[test]
@@ -3196,7 +3232,7 @@ mod tests {
                 package_name: name.to_string(),
                 requirement: requirement.to_string(),
             },
-            upper: explicit_upper_bound(requirement).expect("upper bound"),
+            upper: chosen_upper_bound(requirement).expect("upper bound"),
         })
         .collect();
         let renames = RenameIndex::from_declarations(
@@ -3257,7 +3293,7 @@ mod tests {
                     package_name: "foo".to_string(),
                     requirement: requirement.to_string(),
                 },
-                upper: explicit_upper_bound(requirement).expect("upper bound"),
+                upper: chosen_upper_bound(requirement).expect("upper bound"),
             })
             .collect();
         let renames = RenameIndex::from_declarations(
@@ -3314,7 +3350,7 @@ mod tests {
     #[test]
     fn declared_bounds_exclude_edges_owned_by_a_sibling_renamed_declaration() {
         // The bounds-level plain-beside-rename case, with the rename declared as a bare caret:
-        // `^0.5` writes no explicit upper bound, so its node must end up with *no* declared
+        // `^0.5` chooses no upper bound, so its node must end up with *no* declared
         // bound — the plain `<2` must not leak across the package-identity join onto the
         // rename's node.
         let graph = Cargo::build_graph_from_json(indoc! {r#"

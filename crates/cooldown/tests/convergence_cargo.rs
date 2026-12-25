@@ -945,14 +945,13 @@ fn upgrade_reports_no_move_for_a_crate_it_adds() {
     );
 }
 
-/// bincode 2.0.1 requires `unty = "^0.0.4"` and its derive `virtue = "^0.0.18"`, each of which
-/// admits only that one release; unty 0.0.5 and virtue 0.0.19 (2025-12-17) have matured by the
-/// freeze.
+/// serde-saphyr 0.0.16 requires `regex = ">=1.0, <1.13"`; the seed precedes regex 1.13.0
+/// (2026-07-09), and 1.13.1 (2026-07-15) has matured by the freeze.
 const REQUIREMENT_HOLD_AS_OF: CargoAsOf = CargoAsOf {
-    seed: "2025-06-01T00:00:00Z",
-    run: "2026-02-01T00:00:00Z",
+    seed: "2026-07-05T00:00:00Z",
+    run: "2026-08-01T00:00:00Z",
 };
-const REQUIREMENT_HOLD_FREEZE: &str = "2026-01-15T00:00:00Z";
+const REQUIREMENT_HOLD_FREEZE: &str = "2026-07-31T00:00:00Z";
 
 fn requirement_hold_fixture() -> Fixture {
     let fixture = Fixture::cargo(REQUIREMENT_HOLD_AS_OF);
@@ -966,7 +965,7 @@ fn requirement_hold_fixture() -> Fixture {
                 edition = "2021"
 
                 [dependencies]
-                bincode = "=2.0.1"
+                serde-saphyr = "=0.0.16"
             "#},
         )
         .write("src/lib.rs", "");
@@ -983,27 +982,24 @@ fn requirement_hold_fixture() -> Fixture {
 fn a_dependents_requirement_names_the_holder_of_a_transitive() {
     skip_if_missing!("cargo");
     let fixture = requirement_hold_fixture();
-    let lock = toml_lock_entries(&fixture.read_bytes("Cargo.lock"));
-    assert!(
-        lock.contains(&("unty".to_owned(), "0.0.4".to_owned()))
-            && lock.contains(&("virtue".to_owned(), "0.0.18".to_owned())),
-        "the seed locks bincode 2.0.1's exact transitives; {REGISTRY_HISTORY}"
+    assert_eq!(
+        cargo_lock_versions_of("regex", &fixture.read_bytes("Cargo.lock")),
+        ["1.12.4"],
+        "{REGISTRY_HISTORY}"
     );
 
     let upgrade =
         fixture.cooldown_json(&["upgrade", "--freeze", REQUIREMENT_HOLD_FREEZE, "--dry-run"]);
     assert!(upgrade.ok(), "upgrade --dry-run should succeed");
-    for (name, holder, requirement) in [
-        ("unty", "bincode", "^0.0.4"),
-        ("virtue", "bincode_derive", "^0.0.18"),
-    ] {
-        assert_eq!(
-            upgrade.skip_detail_for(name).as_deref(),
-            Some(format!("held: {holder} requires {name} {requirement}").as_str()),
-            "{name}'s row names the dependency holding it"
-        );
-        assert_eq!(upgrade.skipped_offending_for(name).as_deref(), Some(holder));
-    }
+    assert_eq!(
+        upgrade.skip_detail_for("regex").as_deref(),
+        Some("held: serde-saphyr requires regex >=1.0, <1.13"),
+        "the row names the dependency holding it"
+    );
+    assert_eq!(
+        upgrade.skipped_offending_for("regex").as_deref(),
+        Some("serde-saphyr")
+    );
 
     let outdated = fixture.cooldown_json(&[
         "outdated",
@@ -1012,12 +1008,12 @@ fn a_dependents_requirement_names_the_holder_of_a_transitive() {
         "--transitive",
     ]);
     assert!(
-        outdated.outdated_with_status("blocked").contains("unty"),
-        "outdated agrees that unty is blocked"
+        outdated.outdated_with_status("blocked").contains("regex"),
+        "outdated agrees that regex is blocked"
     );
     assert_eq!(
-        outdated.item_field_str("unty", "blockedBy").as_deref(),
-        Some("bincode")
+        outdated.item_field_str("regex", "blockedBy").as_deref(),
+        Some("serde-saphyr")
     );
 }
 
@@ -4234,6 +4230,75 @@ fn explicit_upper_bound_holds_until_rewrite() {
     assert!(
         !String::from_utf8_lossy(&fixture.read_bytes("Cargo.toml")).contains(">=3, <4"),
         "the crossed bound must be rewritten"
+    );
+}
+
+/// Requirements that admit less of a line than a caret would, and a `0.0.z` crate, each release of
+/// which is a line of its own.
+const TIGHT_REQUIREMENT_MANIFEST: &str = indoc! {r#"
+    [package]
+    name = "cargo-tight-requirements"
+    version = "0.1.0"
+    edition = "2021"
+
+    [dependencies]
+    either = "=1.9"
+    linux-raw-sys = "0.0.40"
+    memchr = "~2.6"
+"#};
+
+/// #414: without `--rewrite`, `upgrade` lands only what a requirement admits, however the author
+/// spelled it, and a `0.0.z` step is one only `--major` takes, as any other step Cargo treats as
+/// incompatible.
+#[test]
+fn a_tight_requirement_holds_until_rewrite() {
+    skip_if_missing!("cargo");
+    let fixture = Fixture::cargo(VERSION_BOUND_AS_OF);
+    fixture
+        .write("Cargo.toml", TIGHT_REQUIREMENT_MANIFEST)
+        .write("src/lib.rs", "");
+    fixture
+        .run_tool("cargo", &["generate-lockfile"], &[])
+        .expect_success();
+    let lock_before = fixture.read_bytes("Cargo.lock");
+
+    let plain = fixture.cooldown_json(&["upgrade", "--freeze", FREEZE]);
+    assert_eq!(plain.applied_names(), BTreeSet::new(), "{plain:#?}");
+    for bounded in ["either", "memchr"] {
+        assert_eq!(
+            plain.skipped_reasons_for(bounded),
+            BTreeSet::from(["declared_bound_held".to_owned()]),
+            "{bounded} says what holds it"
+        );
+    }
+    assert_eq!(
+        String::from_utf8_lossy(&fixture.read_bytes("Cargo.toml")),
+        TIGHT_REQUIREMENT_MANIFEST
+    );
+    assert_eq!(lock_before, fixture.read_bytes("Cargo.lock"));
+
+    // `--major` takes the incompatible step, and still no requirement the author made tight.
+    let major = fixture.cooldown_json(&[
+        "upgrade",
+        "--major",
+        "--package",
+        "linux-raw-sys",
+        "--package",
+        "memchr",
+        "--freeze",
+        FREEZE,
+    ]);
+    assert_eq!(
+        major.applied_names(),
+        BTreeSet::from(["linux-raw-sys".to_owned()]),
+        "{major:#?}"
+    );
+
+    let rewritten = fixture.cooldown_json(&["upgrade", "--rewrite", "--freeze", FREEZE]);
+    assert_eq!(
+        rewritten.applied_names(),
+        BTreeSet::from(["either".to_owned(), "memchr".to_owned()]),
+        "{rewritten:#?}"
     );
 }
 

@@ -1029,7 +1029,7 @@ impl Violation {
             } => {
                 *name == change.package.name
                     && from == change.from.as_str()
-                    && compatibility_line(to) == compatibility_line(change.to.as_str())
+                    && version::major_key(to) == version::major_key(change.to.as_str())
                     && version::compare(to, change.to.as_str()).is_gt()
             }
             _ => false,
@@ -1691,8 +1691,8 @@ fn seed_has_drive_by(before: &CargoLock, after: &CargoLock, moves: &[PlannedNode
                     resolved != &planned.from
                         && resolved != &planned.to
                         && !before.has_crates_io_package(&planned.name, resolved)
-                        && (compatibility_line(resolved) == compatibility_line(&planned.from)
-                            || compatibility_line(resolved) == compatibility_line(&planned.to))
+                        && (version::major_key(resolved) == version::major_key(&planned.from)
+                            || version::major_key(resolved) == version::major_key(&planned.to))
                 })
         })
     })
@@ -5450,7 +5450,7 @@ fn reached(after: &LockedVersions, change: &Change) -> bool {
 /// cross-major move is checked against the target's own major slot.
 /// A transitive move lands only when the copy it moves is gone: a target another consumer already
 /// binds is no landing while the source copy's requirer still holds it, as a `0.0.x` copy beside
-/// its successor shows (each its own Cargo compatibility line, one `major_key` slot).
+/// its successor shows.
 /// A direct move with declaring members is judged on their bindings instead
 /// ([`reached_after`]); one without may leave its source copy to other consumers.
 fn landed(after: &LockedVersions, change: &Change) -> bool {
@@ -5520,7 +5520,7 @@ fn new_direct_lines(
             lines
                 .entry(name)
                 .or_default()
-                .extend(versions.iter().map(|version| compatibility_line(version)));
+                .extend(versions.iter().map(|version| version::major_key(version).0));
         }
         lines
     };
@@ -5566,7 +5566,7 @@ fn splits_requirers(
             .remove(identity)
             .unwrap_or_default()
             .iter()
-            .map(|version| compatibility_line(version))
+            .map(|version| version::major_key(version).0)
             .collect()
     };
     let new_lines: BTreeSet<String> = carried(after)
@@ -5655,17 +5655,9 @@ fn requirer_lines(
                 source: edge.requirer.source.clone(),
             })
             .or_default()
-            .insert(compatibility_line(version));
+            .insert(version::major_key(version).0);
     }
     bound
-}
-
-fn compatibility_line(version: &str) -> String {
-    // Cargo treats different 0.0.x patches as incompatible, too.
-    match version::parse(version) {
-        Some(parsed) if parsed.major == 0 && parsed.minor == 0 => format!("0.0.{}", parsed.patch),
-        _ => version::major_key(version).0,
-    }
 }
 
 /// Refuses new incompatible direct lines and policy-gated growth in distinct resolved versions.
@@ -5726,7 +5718,7 @@ fn direct_split_remedy(
                 && info.source == *source
                 && before.is_some_and(|versions| {
                     versions.iter().any(|version| {
-                        compatibility_line(version) == compatibility_line(&info.version)
+                        version::major_key(version) == version::major_key(&info.version)
                     })
                 })
         })
@@ -7430,8 +7422,8 @@ mod tests {
     }
 
     /// A transitive move whose source copy survives is held, even when another consumer already
-    /// binds its target: Cargo keeps each `0.0.x` release on its own line, so both copies share
-    /// one slot, and only the source copy's disappearance shows that the move landed.
+    /// binds its target: Cargo keeps each `0.0.x` release on its own line, so both copies stand
+    /// side by side, and only the source copy's disappearance shows that the move landed.
     #[test]
     fn a_target_another_consumer_binds_credits_no_move_while_the_source_survives() {
         let mut transitive = change("vello-common", "0.0.8", "0.0.9", false);

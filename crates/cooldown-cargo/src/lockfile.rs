@@ -708,10 +708,6 @@ impl CargoLock {
 }
 
 /// The crates.io versions a lock holds, by `(name, major_key)` slot.
-///
-/// A slot can hold several copies: `major_key` puts every `0.0.x` release in one slot although
-/// Cargo treats each as its own compatibility line, so a move to one of them is judged by the
-/// copies present, not by the slot's highest alone.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct LockedVersions(LockedSlots);
 
