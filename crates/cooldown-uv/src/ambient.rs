@@ -41,7 +41,8 @@ pub(crate) fn declares_index_keys(table: &toml::Value) -> bool {
 /// Whether ambient configuration reroutes this project's resolution: `UV_*` index variables,
 /// index keys in the project, ancestor, user, or system `uv.toml`, or a `[tool.uv]` table with
 /// index keys in the project's or an ancestor's `pyproject.toml`.
-pub(crate) fn reroutes(root: &Utf8Path) -> bool {
+#[must_use]
+pub fn reroutes(root: &Utf8Path) -> bool {
     if ENV_INDEX_VARS
         .iter()
         .any(|key| std::env::var_os(key).is_some())

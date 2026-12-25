@@ -88,6 +88,13 @@ pub fn build_releases(
     let raw: Vec<RawRelease> = raw
         .into_iter()
         .map(|mut release| {
+            // A build requirement's floor is spelled as its author wrote it (`61`), and PyPI lists
+            // that release as `61.0.0`.
+            if version::parse(current).is_some()
+                && version::compare(release.version.as_str(), current).is_eq()
+            {
+                release.version = Version::new(current);
+            }
             if matches!(fetch.artifacts, ArtifactScope::Environment) {
                 release.published_at = candidate_published_at(&release.artifacts, &dep.artifacts);
             }
@@ -1825,6 +1832,44 @@ mod tests {
 
         let result = skipped_on_apply_error(&change, err);
         std::assert_matches!(result, Err(CoreError::ToolSpawn { .. }));
+    }
+
+    /// A release is found under the version's own spelling, so a floor such as `>=61` is known and
+    /// can rise.
+    #[test]
+    fn a_release_takes_the_spelling_of_the_equal_current_version() {
+        let project = Project::detected("app".into(), UV_ID, "app/pyproject.toml".into());
+        let dep = Dependency {
+            package: PackageId::new(UV_ID, "setuptools", Some(PYPI.to_string())),
+            advisory_identity: None,
+            current: Version::new("61"),
+            current_quality: ReleaseQuality::Stable,
+            direct: true,
+            artifacts: Vec::new(),
+            graph_floor: None,
+            graph_ceiling: None,
+            declared_bound: None,
+            members: Vec::new(),
+            pinned: false,
+            hold_edges: Vec::new(),
+        };
+        let fetch = FetchContext {
+            project: &project,
+            artifacts: ArtifactScope::All,
+            batch: None,
+        };
+        let raw = ["60.10.0", "61.0.0", "61.1"].map(|version| RawRelease {
+            version: Version::new(version),
+            published_at: None,
+            yanked: false,
+            artifacts: Vec::new(),
+        });
+        let releases = build_releases("61", raw.to_vec(), &dep, &fetch);
+        let versions: Vec<&str> = releases
+            .iter()
+            .map(|release| release.version.as_str())
+            .collect();
+        assert_eq!(versions, ["60.10.0", "61", "61.1"]);
     }
 
     #[test]

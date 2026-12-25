@@ -9,7 +9,7 @@
 use crate::jsr::{JSR, JsrRegistry};
 use crate::lock::{NameVersion, split_name_version};
 use crate::nodecmd::{EnvOverride, NodeCmd};
-use crate::registry::{NPM, NpmRegistry};
+use crate::registry::{NPM, NpmRegistry, copy_artifact};
 use crate::tool::{build_releases, classify_quality};
 use crate::version;
 use async_trait::async_trait;
@@ -629,13 +629,15 @@ impl DenoTool {
                 };
                 // The npm registry lists the same integrity for a release, while JSR's covers a
                 // manifest of its own.
-                let artifacts = entry
+                // An npm entry without one can come from any registry Deno is configured with.
+                let artifacts: Vec<ArtifactId> = entry
                     .get("integrity")
                     .and_then(|integrity| integrity.as_str())
                     .filter(|_| registry == NPM)
-                    .map(|integrity| ArtifactId(integrity.to_string()))
+                    .map(|integrity| copy_artifact(integrity, false))
                     .into_iter()
                     .collect();
+                let known = registry == JSR || !artifacts.is_empty();
                 let is_direct = direct.contains(&(registry, name.clone()));
                 if scope == DepScope::Direct && !is_direct {
                     continue;
@@ -644,7 +646,7 @@ impl DenoTool {
                     continue;
                 }
                 deps.push(Dependency {
-                    package: PackageId::new(DENO_ID, name, Some(registry.to_string())),
+                    package: PackageId::new(DENO_ID, name, known.then(|| registry.to_string())),
                     // No advisory ecosystem covers the mixed jsr/npm identity space (see
                     // `capabilities`), so no deno package carries an advisory identity.
                     advisory_identity: None,

@@ -39,15 +39,15 @@ use cooldown_adapter_util::{
     verify_current_unknown,
 };
 use cooldown_core::{
-    ApplyAttempt, ApplyObserver, ApplyReport, ArtifactId, CandidateScope, Capabilities, Change,
-    CoreError, Declaration, DepScope, Dependency, Diagnostic, DiagnosticKind, FetchContext,
-    FileImages, LockComparison, LockReporting, LockStatus, LockVerifyReport, MemberRef,
-    MutationBaseline, NativeAdmissionQuery, NativeAssessment, NativeGateQuery, NativeGateRefusal,
-    NativePolicyLayer, PackageId, Plan, PreparedMutation, Project, ProjectMarker,
-    ProjectMutationJournal, ProjectMutationState, RawRelease, Release, ReleaseFetcher,
-    ReleaseOrder, ReleaseQuality, ResolvedPolicy, Result, RewriteMode, SingleCopyPolicy,
-    SkipReason, Skipped, SyncReport, SyncScope, TargetFallback, ToolId, ToolRead, ToolWrite,
-    UpdateKind, VerifyReport, Version, redact,
+    ApplyAttempt, ApplyObserver, ApplyReport, CandidateScope, Capabilities, Change, CoreError,
+    Declaration, DepScope, Dependency, Diagnostic, DiagnosticKind, FetchContext, FileImages,
+    LockComparison, LockReporting, LockStatus, LockVerifyReport, MemberRef, MutationBaseline,
+    NativeAdmissionQuery, NativeAssessment, NativeGateQuery, NativeGateRefusal, NativePolicyLayer,
+    PackageId, Plan, PreparedMutation, Project, ProjectMarker, ProjectMutationJournal,
+    ProjectMutationState, RawRelease, Release, ReleaseFetcher, ReleaseOrder, ReleaseQuality,
+    ResolvedPolicy, Result, RewriteMode, SingleCopyPolicy, SkipReason, Skipped, SyncReport,
+    SyncScope, TargetFallback, ToolId, ToolRead, ToolWrite, UpdateKind, VerifyReport, Version,
+    redact,
 };
 use cooldown_registry::SharedHttp;
 use serde::de::DeserializeOwned;
@@ -770,11 +770,12 @@ impl<L: NodeLock> ToolRead for NpmTool<L> {
             integrity,
         } in entries
         {
+            // A copy that another package's archive ships is judged with that archive.
             // A non-registry resolution — an injected workspace package (`file:`/`link:`), a git
             // or tarball URL — has no registry release history to evaluate and, like cargo's
             // non-registry sources, is not cooldown's to move. The `:` discriminates: registry
             // versions are semver strings, which never contain one.
-            if version.contains(':') {
+            if version.contains(':') || origin == LockOrigin::Bundled {
                 continue;
             }
             // On a v2/v3 lock a copy is owned only by the members whose own lookup binds it, so one
@@ -794,12 +795,12 @@ impl<L: NodeLock> ToolRead for NpmTool<L> {
             }
             let advisory_identity =
                 crate::npmrc::advisory_identity(&name, &origin, &registry_overrides);
+            let from_npmjs = advisory_identity.is_some();
             // The recorded file decides whether the copy is the public release, through a mirror
-            // as well; without one, the URL it was fetched from does.
-            let registry = match (&integrity, &origin) {
-                (None, LockOrigin::Url(url)) if !crate::npmrc::resolved_from_npmjs(url) => None,
-                _ => Some(NPM.to_string()),
-            };
+            // as well; without one, its record has to say that it comes from there.
+            let registry = (integrity.is_some() || from_npmjs).then(|| NPM.to_string());
+            let artifact =
+                integrity.map(|integrity| crate::registry::copy_artifact(&integrity, from_npmjs));
             // A name can resolve to the same version via several paths, which share one row.
             // Any of them proving the release came from the public registry grants its identity,
             // whichever the lock lists first, while the row's age is known only when every copy
@@ -813,10 +814,10 @@ impl<L: NodeLock> ToolRead for NpmTool<L> {
                     if registry.is_none() {
                         dep.package.registry = None;
                     }
-                    for artifact in integrity.map(ArtifactId) {
-                        if !dep.artifacts.contains(&artifact) {
-                            dep.artifacts.push(artifact);
-                        }
+                    if let Some(artifact) = artifact
+                        && !dep.artifacts.contains(&artifact)
+                    {
+                        dep.artifacts.push(artifact);
                     }
                 }
                 continue;
@@ -844,7 +845,7 @@ impl<L: NodeLock> ToolRead for NpmTool<L> {
                 current: Version::new(version.clone()),
                 current_quality: classify_quality(&version),
                 direct: is_direct,
-                artifacts: integrity.map(ArtifactId).into_iter().collect(),
+                artifacts: artifact.into_iter().collect(),
                 graph_floor: None,
                 graph_ceiling: None,
                 declared_bound,

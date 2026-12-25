@@ -35,9 +35,14 @@ pub(in crate::lock) fn packages(content: &str) -> Option<Vec<NameVersion>> {
             }
             Field::Absent | Field::Malformed => LockOrigin::Unrecorded,
         };
-        let integrity = match &entry.integrity {
-            Field::Text(integrity) => Some(integrity.clone()),
-            Field::Absent | Field::Malformed => None,
+        // A lock from before Yarn 1.10 records the SHA-1 of the archive behind its URL alone.
+        let integrity = match (&entry.integrity, &entry.resolved) {
+            (Field::Text(integrity), _) => Some(integrity.clone()),
+            (Field::Absent, Field::Text(url)) => url
+                .split_once('#')
+                .filter(|(url, _)| url.ends_with(".tgz"))
+                .map(|(_, sha1)| sha1.to_string()),
+            _ => None,
         };
         let mut packages: Vec<&str> = Vec::new();
         for Selector { package, .. } in &entry.selectors {

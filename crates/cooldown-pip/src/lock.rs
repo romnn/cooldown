@@ -3,6 +3,7 @@
 //! resolved packages), with `pyproject.toml` supplying Poetry's direct-dependency set.
 
 use cooldown_core::CoreError;
+use cooldown_uv::pypi::is_pypi_index;
 use std::collections::HashSet;
 use toml::{Table, Value};
 
@@ -216,17 +217,16 @@ fn declares_custom_index(content: &str) -> bool {
 /// Whether one comment-stripped, trimmed requirements line routes installation somewhere other
 /// than the default index: a custom index (`--index-url`/`-i`, `--extra-index-url`), direct
 /// archive locations (`--find-links`/`-f`), or index suppression (`--no-index`).
+/// An index option that names PyPI, as `pipenv requirements` writes one, changes nothing.
 pub(crate) fn line_routes_custom(line: &str) -> bool {
-    [
-        "--index-url",
-        "--extra-index-url",
-        "--find-links",
-        "--no-index",
-        "-i",
-        "-f",
-    ]
-    .iter()
-    .any(|directive| matches_directive(line, directive))
+    ["--find-links", "--no-index", "-f"]
+        .iter()
+        .any(|directive| directive_value(line, directive).is_some())
+        || ["--index-url", "--extra-index-url", "-i"]
+            .iter()
+            .any(|directive| {
+                directive_value(line, directive).is_some_and(|url| !is_pypi_index(url))
+            })
 }
 
 /// The file a `-r`/`--requirement`/`-c`/`--constraint` line includes, when it names one.
@@ -242,9 +242,11 @@ pub(crate) fn line_include_target(line: &str) -> Option<&str> {
         .filter(|target| !target.is_empty())
 }
 
-fn matches_directive(line: &str, directive: &str) -> bool {
-    line.strip_prefix(directive)
-        .is_some_and(|rest| rest.is_empty() || rest.starts_with([' ', '\t', '=']))
+/// Everything after `directive` on `line`, or `None` when the line does not start with it.
+fn directive_value<'a>(line: &'a str, directive: &str) -> Option<&'a str> {
+    let rest = line.strip_prefix(directive)?;
+    (rest.is_empty() || rest.starts_with([' ', '\t', '=']))
+        .then(|| rest.trim_start_matches([' ', '\t', '=']).trim_end())
 }
 
 /// An exact `name==version` pin found on one requirements line, borrowing from that line.
@@ -327,7 +329,15 @@ pub(crate) fn poetry_lock_pins(lock: &Table) -> Result<Vec<ResolvedPin>, CoreErr
             Ok(ResolvedPin {
                 name: field("name")?.to_string(),
                 version: field("version")?.to_string(),
-                pypi: package.get("source").is_none(),
+                // Poetry records a source for every index a manifest declares, PyPI itself
+                // included.
+                pypi: package.get("source").is_none_or(|source| {
+                    source.get("type").and_then(Value::as_str) == Some("legacy")
+                        && source
+                            .get("url")
+                            .and_then(Value::as_str)
+                            .is_some_and(is_pypi_index)
+                }),
             })
         })
         .collect()

@@ -67,6 +67,10 @@
   package that a configured index or registry serves, a mirror included.
 - **`outdated` shows a locked version its registry does not list as `unknown age`** instead of up to
   date.
+- **An npm copy that another package ships inside its own archive is no longer listed.** It is as old as
+  that package and moves with it.
+- **uv `upgrade` raises a build requirement written with fewer digits than its release,** such as
+  `setuptools>=61`, which PyPI lists as `61.0.0`.
 
 ## v0.1.6
 

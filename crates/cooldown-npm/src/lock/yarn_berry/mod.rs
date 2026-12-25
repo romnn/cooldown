@@ -915,7 +915,7 @@ fn query_decode(component: &str) -> Option<String> {
 /// configuration keeps it provisional.
 fn combined_origin(first: LockOrigin, second: &LockOrigin) -> LockOrigin {
     let public = |origin: &LockOrigin| match origin {
-        LockOrigin::Unrecorded => false,
+        LockOrigin::Unrecorded | LockOrigin::Bundled => false,
         LockOrigin::Url(url) => crate::npmrc::resolved_from_npmjs(url),
         LockOrigin::ConfiguredRegistry => true,
     };

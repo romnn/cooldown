@@ -22,7 +22,8 @@ pub const PYPI: &str = "pypi";
 /// PyPI mirror) merely *shares a name* with the pypi.org package an OSV document describes, and
 /// a mirror is indistinguishable from a shadowing private index. Advisory data may only loosen
 /// policy, so unproven origin gets no advisory identity at all.
-pub(crate) fn is_pypi_index(index_url: &str) -> bool {
+#[must_use]
+pub fn is_pypi_index(index_url: &str) -> bool {
     let url = index_url.trim_end_matches('/');
     url.eq_ignore_ascii_case("https://pypi.org/simple")
         || url.eq_ignore_ascii_case("https://pypi.python.org/simple")

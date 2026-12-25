@@ -22,8 +22,12 @@ or newer, rather than read in part.
 
 Publish times come from the npm registry. A package counts as that registry's when the integrity
 the lock records is one the registry lists for the version, so installing through a mirror changes
-nothing. A package from anywhere else has an [unknown age]({{< ref "../commands/check.md#unknown-ages-and-stale-locks" >}}),
+nothing. An entry without an integrity counts only when its record names that registry.
+A package from anywhere else has an [unknown age]({{< ref "../commands/check.md#unknown-ages-and-stale-locks" >}}),
 and `upgrade` and `fix` leave it where it is.
+
+A copy that another package ships inside its own archive (`inBundle`) is not listed. It is as old as
+that package and moves with it.
 
 ## How it is driven
 

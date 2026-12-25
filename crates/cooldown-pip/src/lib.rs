@@ -6,6 +6,7 @@
 mod ambient;
 pub mod lock;
 mod poetry_check;
+mod requirements;
 pub mod tool;
 
 pub use tool::{Pip, Poetry, PyTool};

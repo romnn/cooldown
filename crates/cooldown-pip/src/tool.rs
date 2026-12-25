@@ -4,7 +4,7 @@
 //! reused wholesale from [`cooldown_uv`] — and differ only in
 //! which files they read and how their CLI re-pins a dependency.
 
-use crate::lock;
+use crate::{lock, requirements};
 use async_trait::async_trait;
 use camino::{Utf8Path, Utf8PathBuf};
 use cooldown_adapter_util::{
@@ -190,7 +190,7 @@ impl<L: PyLayout> PyTool<L> {
     /// memoized per project root. A query that exits non-zero or produces output
     /// [`crate::ambient::effective_config_is_clean`] cannot vouch for is *not* clean: unknown
     /// routing must not pass as none.
-    /// A binary that is not there has no configuration to route by.
+    /// A machine without pip has no configuration to route by.
     async fn confirmed_clean(&self, root: &Utf8Path) -> bool {
         let mut cache = self.effective_config_clean.lock().await;
         if let Some(&clean) = cache.get(root) {
@@ -200,7 +200,7 @@ impl<L: PyLayout> PyTool<L> {
         // pip prints an index URL as configured, with any password in it.
         let clean = match self.driver.confidential_stdout(root, &args).await {
             Ok(output) => crate::ambient::effective_config_is_clean(&output),
-            Err(err) => err.is_tool_spawn_failure(),
+            Err(_) => is_absent(self.driver.program(), L::BIN),
         };
         cache.insert(root.to_owned(), clean);
         clean
@@ -211,6 +211,14 @@ impl<L: PyLayout> PyTool<L> {
     pub fn from_http(http: SharedHttp) -> Self {
         PyTool::new(PyPi::new(http))
     }
+}
+
+/// Whether `program` is the tool's default binary and is not installed.
+///
+/// One that `COOLDOWN_PIP` names but that is not there is a mistake, which says nothing about the
+/// pip the user installs with.
+fn is_absent(program: &str, default: &str) -> bool {
+    program == default && cooldown_adapter_util::program_on_path(program).is_none()
 }
 
 fn classify_quality(v: &str) -> ReleaseQuality {
@@ -444,6 +452,21 @@ impl<L: PyLayout> ToolWrite for PyTool<L> {
             source_extensions: &["py"],
             ..ResolveInputs::DEFAULT
         }
+    }
+
+    fn external_resolve_roots(&self, project: &Project) -> Result<Vec<Utf8PathBuf>> {
+        if L::ID != Pip::ID {
+            return Ok(Vec::new());
+        }
+        // The selective copy keeps `requirements.txt` by its name, and an included file can have
+        // any name and lie outside the project too.
+        // One that is missing here is missing for pip as well.
+        let start = project.root.join(L::LOCKFILE);
+        Ok(requirements::tree([start.clone()])
+            .into_iter()
+            .filter(|file| file.path != start && file.content.is_ok())
+            .filter_map(|file| file.path.canonicalize_utf8().ok())
+            .collect())
     }
 
     async fn mutation_journal(
@@ -1001,21 +1024,66 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn a_pin_comes_from_pypi_only_under_a_clean_effective_pip_config() -> eyre::Result<()> {
-        for clean in [Some(r#"echo "global.timeout='60'""#), None] {
-            let pin = only_pin(clean).await?;
-            assert_eq!(pin.package.registry.as_deref(), Some(PYPI), "{clean:?}");
-            assert_eq!(pin.advisory_identity.as_deref(), Some("django"));
-        }
+        let pin = only_pin(Some(r#"echo "global.timeout='60'""#)).await?;
+        assert_eq!(pin.package.registry.as_deref(), Some(PYPI));
+        assert_eq!(pin.advisory_identity.as_deref(), Some("django"));
 
-        // Another index, and a query that fails, whose routing must not pass as none
+        // Another index, a query that fails, and a configured pip that is not there, whose routing
+        // must not pass as none
         for unproven in [
-            r#"echo "global.index-url='https://pypi.corp.example/simple'""#,
-            "exit 1",
+            Some(r#"echo "global.index-url='https://pypi.corp.example/simple'""#),
+            Some("exit 1"),
+            None,
         ] {
-            let pin = only_pin(Some(unproven)).await?;
-            assert_eq!(pin.package.registry, None, "{unproven}");
+            let pin = only_pin(unproven).await?;
+            assert_eq!(pin.package.registry, None, "{unproven:?}");
             assert_eq!(pin.advisory_identity, None);
         }
+        Ok(())
+    }
+
+    /// Only the default pip counts as not installed.
+    #[test]
+    fn a_configured_pip_that_is_missing_is_not_absent() {
+        let missing = "cooldown-test-no-such-pip";
+        assert!(is_absent(missing, missing));
+        assert!(!is_absent("/nowhere/pip", missing));
+        assert!(!is_absent("sh", "sh") || cfg!(windows));
+    }
+
+    /// A preview runs on a copy, which needs every file `requirements.txt` includes, whatever it is
+    /// called and wherever it lies.
+    #[test]
+    fn a_preview_stages_every_included_file() -> eyre::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let base = Utf8Path::from_path(dir.path())
+            .ok_or_else(|| eyre::eyre!("non-UTF-8 path"))?
+            .canonicalize_utf8()?;
+        let root = base.join("app");
+        std::fs::create_dir_all(root.join("requirements"))?;
+        std::fs::write(
+            root.join("requirements.txt"),
+            indoc! {"
+                -r requirements/base.pip
+                -r absent.txt
+                -c ../limits.txt
+            "},
+        )?;
+        std::fs::write(root.join("requirements/base.pip"), "idna==3.4\n")?;
+        std::fs::write(base.join("limits.txt"), "idna==3.4\n")?;
+        let cache = tempfile::tempdir()?;
+        let tool = PyTool::<Pip>::from_http(SharedHttp::new(
+            cache.path(),
+            cooldown_registry::HttpOptions::default(),
+        )?);
+        let project = Project::detected(root.clone(), Pip::ID, root.join("requirements.txt"));
+
+        let mut staged = tool.external_resolve_roots(&project)?;
+        staged.sort();
+        assert_eq!(
+            staged,
+            [root.join("requirements/base.pip"), base.join("limits.txt")]
+        );
         Ok(())
     }
 

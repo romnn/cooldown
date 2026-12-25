@@ -63,6 +63,19 @@ struct VersionDoc {
     dist: Dist,
 }
 
+/// What [`copy_artifact`] adds to the hashes of a copy that comes from the public registry.
+const FROM_NPMJS: &str = "registry.npmjs.org";
+
+/// The artifact of a copy a lock records with `integrity`, a list of hashes separated by spaces,
+/// and whether its record says that it comes from the public registry.
+pub(crate) fn copy_artifact(integrity: &str, from_npmjs: bool) -> ArtifactId {
+    ArtifactId(if from_npmjs {
+        format!("{integrity} {FROM_NPMJS}")
+    } else {
+        integrity.to_string()
+    })
+}
+
 /// The hashes the registry lists for a version's one file.
 #[derive(Default, serde::Deserialize)]
 struct Dist {
@@ -76,9 +89,12 @@ struct Dist {
 
 impl Dist {
     /// Whether `integrity`, as a lock records it, names this file by any of its hashes.
+    ///
+    /// Deno and Yarn Classic record the hexadecimal SHA-1 where the registry lists nothing newer.
     fn matches(&self, integrity: &str) -> bool {
         integrity.split_whitespace().any(|recorded| {
             self.integrity.as_deref() == Some(recorded)
+                || self.shasum.as_deref() == Some(recorded)
                 || (recorded.starts_with("sha1-")
                     && self.shasum.as_deref().and_then(sha1_integrity).as_deref() == Some(recorded))
         })
@@ -101,12 +117,13 @@ impl Doc {
     /// the file this registry serves.
     ///
     /// A copy whose file differs comes from another registry's package of the same name.
-    /// An unpublished version lists no file any more, so nothing tells its copies apart.
+    /// An unpublished version lists no file any more, so there the lock has to show that the copy
+    /// comes from here ([`copy_artifact`]).
     fn serves(&self, version: &Version, artifacts: &[ArtifactId]) -> bool {
-        self.versions.get(version.as_str()).is_none_or(|release| {
-            artifacts
-                .iter()
-                .all(|ArtifactId(integrity)| release.dist.matches(integrity))
+        let release = self.versions.get(version.as_str());
+        artifacts.iter().all(|ArtifactId(copy)| match release {
+            Some(release) => release.dist.matches(copy),
+            None => copy.split_whitespace().any(|part| part == FROM_NPMJS),
         })
     }
 }
@@ -708,6 +725,11 @@ mod tests {
                 public_date,
             ),
             ("16.0.0", &["sha1-other sha512-public"], public_date),
+            (
+                "16.0.0",
+                &["78203a4d1c328ae1d86dca6460e369b57f4055ae"],
+                public_date,
+            ),
             // A private package, alone and beside a copy of the public one
             ("16.0.0", &["sha512-private"], None),
             ("16.0.0", &["sha512-public", "sha512-private"], None),
@@ -728,15 +750,25 @@ mod tests {
             );
         }
 
-        // An unpublished version keeps the date it was published at, whatever its file was.
-        let unpublished = tool
-            .locked_release(&locked("15.0.0", &["sha512-gone"]), &fetch)
-            .await
-            .expect("locked");
-        assert_eq!(
-            unpublished.published_at,
-            Some("2024-01-01T00:00:00Z".parse().expect("timestamp"))
-        );
+        // The registry keeps the date of an unpublished version, but no file to compare with, so
+        // only a copy whose record names the registry has it.
+        let public = super::copy_artifact("sha512-gone", true);
+        for (artifact, published_at) in [
+            (public.0.as_str(), Some("2024-01-01T00:00:00Z")),
+            ("sha512-gone", None),
+        ] {
+            let unpublished = tool
+                .locked_release(&locked("15.0.0", &[artifact]), &fetch)
+                .await
+                .expect("locked");
+            assert_eq!(
+                unpublished
+                    .published_at
+                    .map(|time| time.to_string())
+                    .as_deref(),
+                published_at
+            );
+        }
     }
 
     /// A batch fetches a failing document once too: every copy receives the same error instead of

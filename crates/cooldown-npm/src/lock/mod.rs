@@ -2147,8 +2147,8 @@ pub struct NameVersion {
 /// proof.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub enum LockOrigin {
-    /// No per-entry record: a format that keeps none (bun), or an entry without one (a link or
-    /// bundled entry, an injected workspace copy, a git or tarball resolution).
+    /// No per-entry record: a format that keeps none (bun), or an entry without one (a link, an
+    /// injected workspace copy, a git or tarball resolution).
     /// Nothing is proven, so no identity is granted.
     Unrecorded,
     /// The URL the artifact was fetched from — npm's and yarn classic's `resolved`, and pnpm's
@@ -2162,6 +2162,10 @@ pub enum LockOrigin {
     /// identity is granted provisionally and the feed-time confirmation
     /// ([`EffectiveRegistryQuery::Proves`]) supplies the other half of the proof.
     ConfiguredRegistry,
+    /// The archive of the package around it, which ships the copy (npm's `inBundle`).
+    /// The copy is no release of a registry of its own: it is as old as that archive and moves with
+    /// it.
+    Bundled,
 }
 
 /// How a manager's effective-configuration query bears on advisory identity when the feed runs (see
@@ -2943,14 +2947,18 @@ pub(crate) fn npm_lock_packages(
 }
 
 /// The `resolved` URL of one `package-lock.json` entry — npm's record of where the tarball was
-/// actually fetched from. Absent for link/bundled entries, which therefore carry no origin
-/// evidence.
+/// actually fetched from. Absent for link entries, which therefore carry no origin evidence, and
+/// for a copy another package's archive ships.
+/// A package the root project itself bundles is fetched like any other and keeps its URL.
 fn lock_entry_origin(val: &serde_json::Value) -> LockOrigin {
-    val.get("resolved")
-        .and_then(|v| v.as_str())
-        .map_or(LockOrigin::Unrecorded, |url| {
-            LockOrigin::Url(url.to_string())
-        })
+    let text = |key: &str| val.get(key).and_then(serde_json::Value::as_str);
+    match (text("resolved"), text("integrity")) {
+        (Some(url), _) => LockOrigin::Url(url.to_string()),
+        (None, None) if val.get("inBundle").and_then(serde_json::Value::as_bool) == Some(true) => {
+            LockOrigin::Bundled
+        }
+        (None, _) => LockOrigin::Unrecorded,
+    }
 }
 
 /// Parses `pnpm-lock.yaml` (v9, enforced by [`parse_pnpm_document_strict`]): the top-level
@@ -5031,9 +5039,12 @@ mod tests {
                 "{entries:?}"
             );
         }
-        // npm records nothing of a copy its parent's archive bundles.
+        // npm records nothing of a copy its parent's archive ships.
         let bundled = npm.iter().find(|entry| entry.name == "bundled");
-        assert_eq!(bundled.map(|entry| &entry.integrity), Some(&None));
+        assert_eq!(
+            bundled.map(|entry| (&entry.origin, &entry.integrity)),
+            Some((&LockOrigin::Bundled, &None))
+        );
         Ok(())
     }
 

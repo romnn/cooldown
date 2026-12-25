@@ -231,7 +231,7 @@ pub(crate) fn advisory_identity(
     overrides: &RegistryOverrides,
 ) -> Option<String> {
     let recorded = match origin {
-        LockOrigin::Unrecorded => false,
+        LockOrigin::Unrecorded | LockOrigin::Bundled => false,
         LockOrigin::Url(url) => resolved_from_npmjs(url),
         LockOrigin::ConfiguredRegistry => true,
     };

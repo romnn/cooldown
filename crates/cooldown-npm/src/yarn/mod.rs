@@ -296,17 +296,18 @@ impl YarnTool {
         Ok(verification.report)
     }
 
-    /// Drops the registry of every package Yarn's routing sends elsewhere, whose age the public
-    /// release of the same name does not tell.
+    /// Drops the registry of every package that Yarn's routing sends elsewhere, whose age the public
+    /// release of the same name does not tell, and of all of them when the routing cannot be
+    /// established.
     ///
     /// A Berry lock names no registry, so only the configuration can.
-    /// Where it cannot be established, `check` and every landing refuse the lock already.
     async fn drop_rerouted_registries(&self, project: &Project, deps: &mut [Dependency]) {
-        let Some(routing) = self.berry_routing(&project.root).await else {
-            return;
-        };
+        let routing = self.berry_routing(&project.root).await;
         for dep in deps {
-            if routing.reroutes(&dep.package.name) {
+            let public = routing
+                .as_ref()
+                .is_some_and(|routing| !routing.reroutes(&dep.package.name));
+            if !public {
                 dep.package.registry = None;
             }
         }
