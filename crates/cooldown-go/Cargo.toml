@@ -23,6 +23,7 @@ tokio.workspace = true
 async-trait.workspace = true
 camino.workspace = true
 futures.workspace = true
+globset.workspace = true
 regex.workspace = true
 tracing.workspace = true
 

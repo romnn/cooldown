@@ -4,6 +4,9 @@
 
 - **Go: `fix`, `upgrade` and `outdated` keep an edit to `go.mod` or `go.sum` that is saved while they
   look up versions,** instead of writing back the file as it was before.
+- **Go: cooldown asks the proxies Go itself asks, and none for a private module.** It follows
+  `GOPRIVATE`, `GONOPROXY` and what `go env -w` saved, so a private module's path no longer goes to
+  the public proxy.
 - **An `upgrade` no longer reports a package as held once another of its moves answered the hold,**
   by carrying the package to its target, past it, or out of the lock. The row or warning goes, the
   package's own move is reported instead of hidden, and `--strict` passes.

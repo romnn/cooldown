@@ -545,6 +545,7 @@ dependencies = [
  "cooldown-core",
  "cooldown-registry",
  "futures",
+ "globset",
  "indoc",
  "jiff",
  "regex",

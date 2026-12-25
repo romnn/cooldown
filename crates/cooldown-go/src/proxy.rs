@@ -6,23 +6,35 @@ use crate::semver;
 use async_trait::async_trait;
 use cooldown_core::{ArtifactId, CoreError, PackageId, PackageRegistry, RawRelease, Version};
 use cooldown_registry::{SharedHttp, ttl};
+use globset::{GlobBuilder, GlobSet, GlobSetBuilder};
 use jiff::Timestamp;
 
 /// A Go module proxy client over the shared HTTP layer.
 #[derive(Clone)]
 pub struct GoProxy {
     http: SharedHttp,
-    /// Proxy base URLs in order (from `GOPROXY`, minus `direct`/`off`).
+    /// The proxies Go asks, in order.
     bases: Vec<ProxyBase>,
+    /// The modules Go asks no proxy for.
+    unproxied: GlobSet,
+}
+
+/// The settings that decide which proxy Go asks for a module, as `go env` prints them.
+#[derive(Debug, Clone)]
+pub struct ProxySettings {
+    /// `GOPROXY`: the proxies to ask, in order.
+    pub goproxy: String,
+    /// `GONOPROXY`: patterns of the modules to ask no proxy for, by default those of `GOPRIVATE`.
+    pub gonoproxy: String,
 }
 
 /// One parsed GOPROXY base entry, including whether errors should fall through to the next entry.
-#[derive(Clone)]
-pub struct ProxyBase {
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ProxyBase {
     /// The HTTP(S) base URL of this proxy entry.
-    pub url: String,
+    url: String,
     /// Whether errors other than 404/410 should fall through to the next entry (`|` semantics).
-    pub fallback_on_errors: bool,
+    fallback_on_errors: bool,
 }
 
 /// The metadata for a single module version, parsed from a proxy `.info`/`@latest` response.
@@ -43,28 +55,27 @@ struct InfoJson {
 }
 
 impl GoProxy {
-    /// Creates a proxy client over `http` that tries each parsed proxy base in order.
-    #[must_use]
-    pub fn new(http: SharedHttp, bases: Vec<ProxyBase>) -> Self {
-        GoProxy { http, bases }
-    }
-
-    /// Builds a proxy client from the `GOPROXY` environment variable.
+    /// Creates a client over `http` that asks the proxies `settings` name for a module.
     ///
-    /// Defaults to `https://proxy.golang.org,direct` when `GOPROXY` is unset. The
-    /// `direct` and `off` keywords are dropped, leaving the ordered HTTP(S) bases.
-    #[must_use]
-    pub fn from_env(http: SharedHttp) -> Self {
-        let raw = std::env::var("GOPROXY")
-            .unwrap_or_else(|_| "https://proxy.golang.org,direct".to_string());
-        let bases = parse_goproxy(&raw);
-        GoProxy { http, bases }
+    /// # Errors
+    ///
+    /// Returns [`CoreError::Config`] if the `GONOPROXY` patterns cannot be compiled together.
+    pub fn new(http: SharedHttp, settings: &ProxySettings) -> Result<Self, CoreError> {
+        Ok(GoProxy {
+            http,
+            bases: parse_goproxy(&settings.goproxy),
+            unproxied: parse_gonoproxy(&settings.gonoproxy)?,
+        })
     }
 
-    /// The reporting registry name (the first proxy host), for the JSON `registry` field.
+    /// The registry `module` is reported under: the host of the first proxy, or `None` for a module
+    /// Go asks no proxy for.
     #[must_use]
-    pub fn registry_name(&self) -> Option<String> {
-        self.bases.first().and_then(|b| host_of(&b.url))
+    pub fn registry_name(&self, module: &str) -> Option<String> {
+        if self.unproxied.is_match(module) {
+            return None;
+        }
+        self.bases.first().and_then(|base| host_of(&base.url))
     }
 
     /// Escape a module path or version per the `!`-lowercase rule.
@@ -81,14 +92,21 @@ impl GoProxy {
         out
     }
 
+    /// The first proxy's answer for `file` of `module`, or `None` when none has it, or none may be
+    /// asked for the module.
     async fn get_first(
         &self,
-        suffix: &str,
+        module: &str,
+        file: &str,
         ttl: std::time::Duration,
     ) -> Result<Option<String>, CoreError> {
+        if self.unproxied.is_match(module) {
+            return Ok(None);
+        }
+        let module = Self::escape(module);
         let mut last_err: Option<CoreError> = None;
         for base in &self.bases {
-            let url = format!("{}/{}", base.url.trim_end_matches('/'), suffix);
+            let url = format!("{}/{module}/{file}", base.url.trim_end_matches('/'));
             match self.http.get(&url, ttl).await {
                 Ok(resp) if resp.is_not_found() => {} // advance to the next proxy on 404/410
                 Ok(resp) if resp.is_success() => return Ok(Some(resp.body)),
@@ -127,8 +145,7 @@ impl GoProxy {
     /// Returns a [`CoreError`] if a proxy responds with a non-success, non-404 status
     /// or the transport itself fails (see [`cooldown_core::CoreError`]).
     pub async fn list(&self, module: &str) -> Result<Vec<String>, CoreError> {
-        let suffix = format!("{}/@v/list", Self::escape(module));
-        match self.get_first(&suffix, ttl::LISTING).await? {
+        match self.get_first(module, "@v/list", ttl::LISTING).await? {
             Some(body) => Ok(body
                 .lines()
                 .map(str::trim)
@@ -149,8 +166,8 @@ impl GoProxy {
     /// Returns a [`CoreError::Parse`] if the response body is not valid `.info` JSON,
     /// or a transport-level [`CoreError`] (see [`list`](Self::list)).
     pub async fn info(&self, module: &str, version: &str) -> Result<Option<ProxyInfo>, CoreError> {
-        let suffix = format!("{}/@v/{}.info", Self::escape(module), Self::escape(version));
-        let Some(body) = self.get_first(&suffix, ttl::IMMUTABLE).await? else {
+        let file = format!("@v/{}.info", Self::escape(version));
+        let Some(body) = self.get_first(module, &file, ttl::IMMUTABLE).await? else {
             return Ok(None);
         };
         let parsed: InfoJson = serde_json::from_str(&body)
@@ -179,8 +196,8 @@ impl GoProxy {
         module: &str,
         version: &str,
     ) -> Result<Option<String>, CoreError> {
-        let suffix = format!("{}/@v/{}.mod", Self::escape(module), Self::escape(version));
-        let Some(body) = self.get_first(&suffix, ttl::IMMUTABLE).await? else {
+        let file = format!("@v/{}.mod", Self::escape(version));
+        let Some(body) = self.get_first(module, &file, ttl::IMMUTABLE).await? else {
             return Ok(None);
         };
         Ok(crate::gomod::declared_module_path(&body).map(str::to_string))
@@ -196,8 +213,7 @@ impl GoProxy {
     /// Returns a [`CoreError::Parse`] if the response body is not valid `.info` JSON,
     /// or a transport-level [`CoreError`] (see [`list`](Self::list)).
     pub async fn latest(&self, module: &str) -> Result<Option<ProxyInfo>, CoreError> {
-        let suffix = format!("{}/@latest", Self::escape(module));
-        let Some(body) = self.get_first(&suffix, ttl::LISTING).await? else {
+        let Some(body) = self.get_first(module, "@latest", ttl::LISTING).await? else {
             return Ok(None);
         };
         let parsed: InfoJson = serde_json::from_str(&body)
@@ -294,33 +310,50 @@ impl PackageRegistry for GoProxy {
     }
 }
 
-/// Parse `GOPROXY` into ordered proxy bases, preserving the delimiter semantics:
-/// `,` falls through only on 404/410; `|` falls through on any error.
-#[must_use]
-pub fn parse_goproxy(raw: &str) -> Vec<ProxyBase> {
+/// Parses `GOPROXY` into the HTTP(S) proxies Go asks, in order: `,` falls through to the next one
+/// only on 404/410, and `|` on any error.
+///
+/// As in Go, `direct` and `off` end the list, and an entry without a scheme is an `https` one.
+fn parse_goproxy(raw: &str) -> Vec<ProxyBase> {
     let mut bases = Vec::new();
-    let mut current = String::new();
-
-    for ch in raw.chars() {
-        if ch == ',' || ch == '|' {
-            push_proxy_base(&mut bases, &current, ch == '|');
-            current.clear();
-        } else {
-            current.push(ch);
-        }
+    for item in raw.split_inclusive([',', '|']) {
+        let url = item.trim_end_matches([',', '|']).trim();
+        let url = match url {
+            "direct" | "off" => break,
+            _ if url.starts_with("http://") || url.starts_with("https://") => url.to_string(),
+            _ if url.contains(['.', ':', '/']) && !url.contains(":/") && !url.starts_with('/') => {
+                format!("https://{url}")
+            }
+            _ => continue,
+        };
+        bases.push(ProxyBase {
+            url,
+            fallback_on_errors: item.ends_with('|'),
+        });
     }
-    push_proxy_base(&mut bases, &current, false);
     bases
 }
 
-fn push_proxy_base(out: &mut Vec<ProxyBase>, entry: &str, fallback_on_errors: bool) {
-    let entry = entry.trim();
-    if entry.starts_with("http://") || entry.starts_with("https://") {
-        out.push(ProxyBase {
-            url: entry.to_string(),
-            fallback_on_errors,
-        });
+/// Parses `GONOPROXY`, comma-separated globs that each match a module path or a prefix of its
+/// elements (see `go help module-private`).
+///
+/// A malformed glob matches nothing, as in Go.
+fn parse_gonoproxy(raw: &str) -> Result<GlobSet, CoreError> {
+    let mut globs = GlobSetBuilder::new();
+    for pattern in raw.split(',').map(|pattern| pattern.trim_end_matches('/')) {
+        for glob in [pattern.to_string(), format!("{pattern}/**")] {
+            let glob = GlobBuilder::new(&glob)
+                .literal_separator(true)
+                .backslash_escape(true)
+                .build();
+            if let Ok(glob) = glob {
+                globs.add(glob);
+            }
+        }
     }
+    globs
+        .build()
+        .map_err(|err| CoreError::Config(format!("GONOPROXY: {err}")))
 }
 
 /// Extract the host from a base URL without pulling in a URL-parsing dependency.
@@ -352,26 +385,63 @@ mod tests {
         );
     }
 
+    fn base(url: &str, fallback_on_errors: bool) -> ProxyBase {
+        ProxyBase {
+            url: url.to_string(),
+            fallback_on_errors,
+        }
+    }
+
     #[test]
     fn parses_goproxy_list() {
         assert_eq!(
-            parse_goproxy("https://proxy.golang.org,direct")
-                .into_iter()
-                .map(|b| (b.url, b.fallback_on_errors))
-                .collect::<Vec<_>>(),
-            vec![("https://proxy.golang.org".to_string(), false)]
+            parse_goproxy("https://proxy.golang.org,direct"),
+            [base("https://proxy.golang.org", false)]
         );
         assert_eq!(
-            parse_goproxy("https://a.example|https://b.example|off")
-                .into_iter()
-                .map(|b| (b.url, b.fallback_on_errors))
-                .collect::<Vec<_>>(),
-            vec![
-                ("https://a.example".to_string(), true),
-                ("https://b.example".to_string(), true)
+            parse_goproxy("https://a.example|https://b.example|off"),
+            [
+                base("https://a.example", true),
+                base("https://b.example", true)
             ]
         );
-        assert!(parse_goproxy("off").is_empty());
+        // Go asks nothing after `direct` or `off`, so neither may cooldown.
+        assert_eq!(
+            parse_goproxy("localhost:3000|proxy.corp.example/go, direct, https://proxy.golang.org"),
+            [
+                base("https://localhost:3000", true),
+                base("https://proxy.corp.example/go", false)
+            ]
+        );
+        assert_eq!(parse_goproxy("off"), []);
+        assert_eq!(parse_goproxy("file:///srv/modules"), []);
+    }
+
+    /// The cases follow `module.MatchPrefixPatterns`, which Go matches `GONOPROXY` with.
+    #[test]
+    fn gonoproxy_globs_match_a_prefix_of_the_module_path() {
+        let unproxied = parse_gonoproxy("*.corp.example,github.com/acme/*/,example.org/one,[")
+            .expect("patterns");
+        for module in [
+            "git.corp.example",
+            "git.corp.example/team/secret/v2",
+            "github.com/acme/tool",
+            "github.com/acme/tool/v2",
+            "example.org/one",
+        ] {
+            assert!(unproxied.is_match(module), "{module}");
+        }
+        for module in [
+            "corp.example/team",
+            "a.git.corp.example.com/team",
+            "github.com/acme",
+            "github.com/acme-public/tool",
+            "example.org/one-more",
+        ] {
+            assert!(!unproxied.is_match(module), "{module}");
+        }
+        let unproxied = parse_gonoproxy("").expect("no patterns");
+        assert!(!unproxied.is_match("github.com/acme/tool"));
     }
 
     #[tokio::test]
@@ -402,17 +472,12 @@ mod tests {
 
         let proxy = GoProxy::new(
             http,
-            vec![
-                ProxyBase {
-                    url: "https://a.example".into(),
-                    fallback_on_errors: false,
-                },
-                ProxyBase {
-                    url: "https://b.example".into(),
-                    fallback_on_errors: false,
-                },
-            ],
-        );
+            &ProxySettings {
+                goproxy: "https://a.example,https://b.example".into(),
+                gonoproxy: String::new(),
+            },
+        )
+        .expect("proxy settings");
 
         let versions = proxy.list("example.com/mod").await.expect("list");
         assert_eq!(versions, vec!["v1.0.0".to_string()]);

@@ -92,7 +92,6 @@ pub(super) async fn releases(
     proxy: &GoProxy,
     dep: &Dependency,
     candidates: CandidateScope,
-    registry: Option<String>,
     go_versions: Option<&[String]>,
 ) -> Result<Vec<Release>> {
     let module = &dep.package.name;
@@ -135,7 +134,7 @@ pub(super) async fn releases(
         // Lower majors too, so `fix --major` can cross a major boundary downward.
         cross_paths.extend(discover_lower_major_paths(proxy, module).await?);
         for path in cross_paths {
-            let package = PackageId::new(super::GO_ID, path.clone(), registry.clone());
+            let package = PackageId::new(super::GO_ID, path.clone(), dep.package.registry.clone());
             for release in proxy.releases(&package, &dep.current).await? {
                 raw.push((path.clone(), release));
             }
