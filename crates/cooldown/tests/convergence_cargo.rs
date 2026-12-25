@@ -196,8 +196,9 @@ fn policy_isolation_retries_a_target_with_its_verified_companion() {
         );
     }
 
-    // clap 4.6.8 needs syn 3.0.10. The nix upgrade floats mac_address above the
+    // clap 4.6.8 needs syn 3.0.10. The next nix major floats mac_address above the
     // cutoff, so the first trial rolls back and isolation tries clap before syn.
+    // nix then takes the newest release of its current line instead.
     let upgrade = fixture.cooldown_json(&[
         "upgrade",
         "--major",
@@ -215,7 +216,11 @@ fn policy_isolation_retries_a_target_with_its_verified_companion() {
     assert_eq!(upgrade.summary_errors(), 0);
     assert_eq!(upgrade.summary_skipped(), 1);
     let after = fixture.read_bytes("Cargo.lock");
-    for (name, from, to) in [("clap", "4.6.7", "4.6.8"), ("syn", "3.0.9", "3.0.10")] {
+    for (name, from, to) in [
+        ("clap", "4.6.7", "4.6.8"),
+        ("syn", "3.0.9", "3.0.10"),
+        ("nix", "0.31.3", "0.31.4"),
+    ] {
         assert_eq!(
             upgrade.applied_change_for(name),
             Some(ChangeVersions::new(from, to))
@@ -232,7 +237,6 @@ fn policy_isolation_retries_a_target_with_its_verified_companion() {
         upgrade.skipped_offending_for("nix").as_deref(),
         Some("mac_address")
     );
-    assert_eq!(cargo_lock_versions_of("nix", &after), ["0.31.3"]);
     assert_eq!(cargo_lock_versions_of("mac_address", &after), ["1.2.1"]);
 }
 
