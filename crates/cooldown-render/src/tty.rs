@@ -430,9 +430,11 @@ pub fn render_outdated(
     } = *opts;
     let mut out = String::new();
     if items.is_empty() {
-        if summary.total == 0 && !errors.is_empty() {
+        if summary.total == 0 && (!errors.is_empty() || summary.skipped_stale_projects != 0) {
             out.push_str("No dependencies could be evaluated.\n");
-        } else if summary.total == 0 || summary.total == summary.up_to_date {
+        } else if summary.total == 0 {
+            out.push_str("No dependencies to evaluate.\n");
+        } else if summary.total == summary.up_to_date {
             out.push_str("All dependencies are up to date.\n");
         } else {
             out.push_str("No dependencies match the current display filters.\n");
@@ -2290,6 +2292,29 @@ mod tests {
         assert!(
             out.contains("102d/7d"),
             "up-to-date cooldown should read age/window, not a bare window: {out}"
+        );
+    }
+
+    /// An empty table says why it is empty.
+    #[test]
+    fn an_empty_outdated_table_says_why() {
+        let first_line = |total: usize, up_to_date: usize, skipped_stale_projects: usize| {
+            let summary = OutdatedSummary {
+                total,
+                up_to_date,
+                skipped_stale_projects,
+                ..two_adoptable_summary()
+            };
+            let out = render_outdated(&summary, &[], &[], &[], &RenderOptions::default());
+            out.lines().next().unwrap_or_default().to_owned()
+        };
+
+        assert_eq!(first_line(0, 0, 0), "No dependencies to evaluate.");
+        assert_eq!(first_line(0, 0, 1), "No dependencies could be evaluated.");
+        assert_eq!(first_line(3, 3, 0), "All dependencies are up to date.");
+        assert_eq!(
+            first_line(3, 2, 0),
+            "No dependencies match the current display filters."
         );
     }
 

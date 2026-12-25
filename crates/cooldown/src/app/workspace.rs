@@ -8,9 +8,9 @@ use camino::{Utf8Path, Utf8PathBuf};
 use cooldown_core::fs::ManifestFamily;
 use cooldown_core::{
     ArtifactScope, CandidateScope, DepScope, Dependency, Diagnostic, DiagnosticKind, FetchBatch,
-    FetchContext, LockStatus, LockVerifyReport, MutationRecovery, PatternGlob, PolicyLayer,
-    PolicyStack, Project, RecoveryDisposition, Release, ReleaseFetcher, ResolveContext,
-    ResolvedWindow, ToolId, ToolRead, ToolWrite,
+    FetchContext, LockReporting, LockStatus, LockVerifyReport, MutationRecovery, PatternGlob,
+    PolicyLayer, PolicyStack, Project, RecoveryDisposition, Release, ReleaseFetcher,
+    ResolveContext, ResolvedWindow, ToolId, ToolRead, ToolWrite,
 };
 use futures::stream::{self, StreamExt};
 use jiff::Timestamp;
@@ -695,28 +695,6 @@ fn project_location(pctx: &ProjectCtx) -> &Utf8Path {
     }
 }
 
-/// The note a report ends with when the selection left nothing to evaluate, so an empty result
-/// under `-C` is never mistaken for a clean one.
-/// A project skipped for a stale lock already explains its empty result with its own warning, so
-/// the note is withheld then rather than contradicting it.
-pub(crate) fn empty_selection_diagnostic(
-    opts: &RunOpts,
-    evaluated: usize,
-    skipped_stale_projects: usize,
-) -> Option<Diagnostic> {
-    let selected = opts.scope.selected()?;
-    (evaluated == 0 && skipped_stale_projects == 0).then(|| {
-        Diagnostic::new(
-            DiagnosticKind::Config,
-            format!(
-                "nothing to evaluate under {selected}: no detected project or workspace member \
-                 covers it, those have no dependencies, or the package and exclude filters \
-                 removed them; run from the repository root to evaluate everything"
-            ),
-        )
-    })
-}
-
 /// The note for a project that encloses the selection yet contributed no row to it: none of its
 /// members covers the selection, the members that do have no dependencies, or the filters
 /// removed the rows that did.
@@ -1200,6 +1178,67 @@ impl Workspace {
                 && SelectionRelation::of(other_location, selected) != SelectionRelation::Unrelated
         });
         (!nearer_other_tool).then_some(note)
+    }
+
+    /// A workspace in which no project was detected.
+    #[cfg(test)]
+    pub(crate) fn without_projects() -> Self {
+        Workspace::new(
+            AdapterSet::new(),
+            Vec::new(),
+            Timestamp::UNIX_EPOCH,
+            Baseline::default(),
+            Utf8PathBuf::from("/repo"),
+            Vec::new(),
+        )
+    }
+
+    /// The note a report ends with when the run left nothing to evaluate, so an empty result is never
+    /// mistaken for a clean one.
+    /// A project skipped for a stale lock already explains its empty result with its own warning, so
+    /// the note is withheld then rather than contradicting it.
+    pub(crate) fn empty_run_note(
+        &self,
+        opts: &RunOpts,
+        evaluated: usize,
+        skipped_stale_projects: usize,
+    ) -> Option<Diagnostic> {
+        if evaluated != 0 || skipped_stale_projects != 0 {
+            return None;
+        }
+        let message = if let Some(selected) = opts.scope.selected() {
+            format!(
+                "nothing to evaluate under {selected}: no detected project or workspace member \
+                 covers it, those have no dependencies, or the package and exclude filters \
+                 removed them; run from the repository root to evaluate everything"
+            )
+        } else {
+            let locks: Vec<String> = self
+                .scoped_projects(opts)
+                .filter_map(|pctx| {
+                    let lock = match self.mutator(pctx.tool).map(ToolWrite::lock_reporting) {
+                        Some(LockReporting::Unpaired { lock } | LockReporting::Paired { lock }) => {
+                            lock
+                        }
+                        Some(LockReporting::NoLock) | None => pctx.project.manifest.file_name()?,
+                    };
+                    Some(if is_root_member(&pctx.rel_path) {
+                        lock.to_string()
+                    } else {
+                        format!("{}/{lock}", pctx.rel_path)
+                    })
+                })
+                .collect();
+            if locks.is_empty() {
+                return None;
+            }
+            format!(
+                "found nothing to evaluate in {}: no dependency there is one this report covers, \
+                 or the package and exclude filters removed them",
+                locks.join(", ")
+            )
+        };
+        Some(Diagnostic::new(DiagnosticKind::Config, message))
     }
 
     /// Projects in scope for this run: filtered by `--tool`, then by the selection

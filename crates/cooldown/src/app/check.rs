@@ -181,7 +181,7 @@ impl Workspace {
         for project in projects {
             acc.merge(project);
         }
-        finalize_check(opts, acc)
+        finalize_check(self, opts, acc)
     }
 
     /// Evaluate native exact-version admissions while the caller holds the sync lease.
@@ -824,7 +824,7 @@ impl<'a> CheckRunner<'a> {
 }
 
 /// Sorts the merged findings and folds the tallies into the run's verdict.
-fn finalize_check(opts: &RunOpts, mut acc: CheckAccum) -> CheckOutcome {
+fn finalize_check(ws: &Workspace, opts: &RunOpts, mut acc: CheckAccum) -> CheckOutcome {
     // Locked-release metadata is fetched concurrently (`buffer_unordered`); sort for a stable
     // report and `--json`, status-first so gate violations lead.
     acc.items.sort_by(|a, b| {
@@ -860,12 +860,11 @@ fn finalize_check(opts: &RunOpts, mut acc: CheckAccum) -> CheckOutcome {
         },
     };
     let exit = check_exit(&acc, err_count, opts);
-    // An error already explains an empty run; otherwise a selection that evaluated nothing
-    // must say so, or the gate passes on zero dependencies without a word.
+    // An error already explains an empty run; otherwise a run that evaluated nothing must say so,
+    // or the gate passes on zero dependencies without a word.
     if err_count == 0
         && !acc.empty_selection_noted
-        && let Some(note) =
-            super::empty_selection_diagnostic(opts, acc.checked, acc.skipped_stale_projects)
+        && let Some(note) = ws.empty_run_note(opts, acc.checked, acc.skipped_stale_projects)
     {
         acc.warnings.push(note);
     }
@@ -923,7 +922,7 @@ fn error_item(dep: &Dependency, project: &str, tool: &str, diag: Diagnostic) -> 
 #[cfg(test)]
 mod tests {
     use super::{CheckAccum, admits_exactly, error_item, finalize_check};
-    use crate::app::{RunOpts, RunScope};
+    use crate::app::{RunOpts, RunScope, Workspace};
     use camino::Utf8Path;
     use cooldown_core::{
         Dependency, Diagnostic, DiagnosticKind, PackageId, ReleaseQuality, ToolId, Version,
@@ -1114,8 +1113,9 @@ mod tests {
             ..CheckAccum::default()
         });
 
-        let with_note = finalize_check(&opts, CheckAccum::default());
-        let without_note = finalize_check(&opts, noted);
+        let ws = Workspace::without_projects();
+        let with_note = finalize_check(&ws, &opts, CheckAccum::default());
+        let without_note = finalize_check(&ws, &opts, noted);
 
         assert_eq!(with_note.warnings.len(), 1, "{:?}", with_note.warnings);
         assert!(

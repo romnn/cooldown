@@ -48,7 +48,6 @@ pub use workspace::{
 
 pub(crate) use recover::{RecoveryTarget, recover_targets};
 pub(crate) use workspace::{
-    FetchedRelease, LockReportAction, age_days, diag_from_error, empty_selection_diagnostic,
-    lock_report_outcome, recovery_diagnostics, render_window, round2, security_info,
-    stale_evaluation_skipped,
+    FetchedRelease, LockReportAction, age_days, diag_from_error, lock_report_outcome,
+    recovery_diagnostics, render_window, round2, security_info, stale_evaluation_skipped,
 };
