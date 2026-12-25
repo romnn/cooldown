@@ -12,6 +12,7 @@ mod locked_reads;
 mod lockfile;
 mod lockstep;
 mod manifest;
+mod msrv;
 mod native;
 mod observed_lock;
 mod ownership;

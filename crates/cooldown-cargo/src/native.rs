@@ -1,4 +1,4 @@
-use crate::publish_age::{CargoEnvironment, PublishAgeSettings};
+use crate::publish_age::{CargoEnvironment, ResolverSettings};
 use camino::Utf8Path;
 use cooldown_core::{CoreError, NativePolicyLayer, NativeRule, RawWindow, Result, Selector};
 use cooldown_toml_util::read_toml_file;
@@ -16,8 +16,7 @@ pub(crate) fn native_policy_layer(
     if let Some(layer) = parse_native(manifest)? {
         return Ok(Some(layer));
     }
-    let Some(effective) = PublishAgeSettings::discover(root, env)?.effective_crates_io_age()?
-    else {
+    let Some(effective) = ResolverSettings::discover(root, env)?.effective_crates_io_age()? else {
         return Ok(None);
     };
     Ok(Some(NativePolicyLayer {

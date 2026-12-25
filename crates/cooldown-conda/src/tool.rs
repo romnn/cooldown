@@ -247,6 +247,7 @@ impl ReleaseFetcher for CondaTool {
             kind_from_current: None,
             beyond_declared_bound: false,
             beyond_latest_tag: false,
+            needs_rust: None,
             published_at: time,
             yanked: false,
             quality: dep.current_quality,

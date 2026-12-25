@@ -44,6 +44,7 @@ pub fn rel(
         kind_from_current: kind,
         beyond_declared_bound: false,
         beyond_latest_tag: false,
+        needs_rust: None,
         published_at: pub_at.map(ts),
         yanked: false,
         quality,

@@ -109,6 +109,7 @@ mod tests {
             }
         }
         ResolvedGraph {
+            workspace_root: camino::Utf8PathBuf::new(),
             packages: HashMap::new(),
             roots: HashSet::new(),
             generated_roots: HashSet::new(),
@@ -121,7 +122,7 @@ mod tests {
             declared_bounds: HashMap::new(),
             declared_requirements,
             rust_versions: HashMap::new(),
-            workspace_rust_version: None,
+            member_rust_versions: Vec::new(),
         }
     }
 
@@ -204,7 +205,7 @@ mod tests {
     fn canonicalize_respects_the_workspace_msrv() {
         let lock = view(CHURNED_LOCK);
         let mut graph = graph_with(&[("diesel", "2.3.11", "uuid", ">=0.7.0, <2.0.0")]);
-        graph.workspace_rust_version = Some(RustVersion::new(1, 60, 0));
+        graph.member_rust_versions = vec![RustVersion::new(1, 60, 0)];
         graph.rust_versions.insert(
             LockPackageId::new("uuid", "1.24.0", Some(CRATES_IO_SOURCE)),
             RustVersion::new(1, 63, 0),
@@ -215,7 +216,7 @@ mod tests {
         assert_eq!(rebindings(&lock, &RequirementIndex::new(&graph)), []);
 
         // Without a workspace MSRV the rule is inert and the highest satisfying version wins.
-        graph.workspace_rust_version = None;
+        graph.member_rust_versions.clear();
         assert_eq!(rebindings(&lock, &RequirementIndex::new(&graph)).len(), 1);
     }
 
@@ -226,7 +227,7 @@ mod tests {
     fn canonicalize_falls_back_when_no_candidate_is_msrv_compatible() {
         let lock = view(CHURNED_LOCK);
         let mut graph = graph_with(&[("diesel", "2.3.11", "uuid", ">=0.7.0, <2.0.0")]);
-        graph.workspace_rust_version = Some(RustVersion::new(1, 60, 0));
+        graph.member_rust_versions = vec![RustVersion::new(1, 60, 0)];
         graph.rust_versions.insert(
             LockPackageId::new("uuid", "0.8.2", Some(CRATES_IO_SOURCE)),
             RustVersion::new(1, 62, 0),

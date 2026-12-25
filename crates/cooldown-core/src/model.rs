@@ -319,6 +319,13 @@ pub struct Release {
     /// registries without dist-tags, and for the tagged version itself and everything ordered at or
     /// below it.
     pub beyond_latest_tag: bool,
+    /// The Rust version this release needs, when it drops support for one the project builds with
+    /// (Cargo only).
+    ///
+    /// The adapter fills in what the registry states, and
+    /// [`classify_for_project`](crate::ReleaseFetcher::classify_for_project) clears it wherever
+    /// the project's own resolver would not pass over the release for it.
+    pub needs_rust: Option<String>,
     /// The newest upload time over the selected artifacts, or `None` if any selected
     /// artifact's time is unknown.
     pub published_at: Option<jiff::Timestamp>,
@@ -582,6 +589,9 @@ pub enum HeldReason {
     /// The registry's `latest` dist-tag caps adoption at this version; the releases above it (the
     /// current tag points below them, whatever other tag they carry) are held.
     DistTag(String),
+    /// The newer releases need a newer Rust than the project builds with, the newest of them this
+    /// version.
+    RustVersion(String),
 }
 
 impl Verdict {
@@ -1244,6 +1254,11 @@ skip_reasons! {
     /// [`NeedsMajor`](SkipReason::NeedsMajor) this is conservative-correct — the maintainer's own
     /// tag says the newer release is not current — so it never fails a `--strict` run.
     DistTagHeld = "dist_tag_held",
+    /// The newer release needs a newer Rust than the project declares in `rust-version`, so Cargo
+    /// itself would pass over it.
+    /// Like [`NeedsMajor`](SkipReason::NeedsMajor) this is conservative-correct, so it never fails
+    /// a `--strict` run.
+    RustVersionHeld = "rust_version_held",
     /// A resolved dependent's declared peer range excludes the target (e.g. `fumadocs-mdx`
     /// peer-requires `fumadocs-core@^16` while the target is `17.0.0`), so landing it would break
     /// the peer contract even where the native resolver only warns. The offending dependent is
@@ -1307,6 +1322,9 @@ impl SkipReason {
             }
             SkipReason::DistTagHeld => {
                 "the registry's current latest dist-tag points below this newer release; set respect-dist-tags = false to adopt it"
+            }
+            SkipReason::RustVersionHeld => {
+                "needs a newer Rust than the project's rust-version; raise it to adopt"
             }
             SkipReason::PeerHeld => {
                 "a resolved dependent's peer dependency range excludes this target"

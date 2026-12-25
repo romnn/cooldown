@@ -58,8 +58,10 @@ The dry run plans what `upgrade` plans — the whole resolved graph where `upgra
 An explicit manifest upper comparator is intentional policy: `>=5 <6` holds a dependency below 6,
 while the implicit ceiling in `^5` does not. In a `Cargo.toml`, any requirement tighter than a
 caret, such as `~5.2`, holds as well. A package-level config `max-major = 5` likewise holds
-the dependency at 5.x. Held rows name the reason in the table (`bound >=5 <6`, `max-major 5`,
-`pinned`, and so on); JSON reports the same information in the additive `heldBy` field.
+the dependency at 5.x. A Cargo project's [`rust-version`]({{< ref "../tools/cargo.md#rust-versions" >}})
+holds a crate below the releases that need a newer Rust. Held rows name the reason in the table
+(`bound >=5 <6`, `max-major 5`, `needs Rust 1.88`, `pinned`, and so on); JSON reports the same
+information in the additive `heldBy` field.
 
 Two npm-family safeguards refine what counts as adoptable:
 

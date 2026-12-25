@@ -4782,6 +4782,77 @@ fn rewrite_refreshes_a_lock_a_raised_shared_floor_left_unresolvable() {
     assert_both_locks_land_pest(&fixture);
 }
 
+/// `home` 0.5.9 is the newest release at the seed.
+const RUST_VERSION_AS_OF: CargoAsOf = CargoAsOf {
+    seed: "2024-06-01T00:00:00Z",
+    run: "2026-07-24T13:50:15Z",
+};
+
+/// After `home` 0.5.11 (2024-12-16), which needs Rust 1.81, and 0.5.12 (2025-10-23), which needs
+/// 1.88.
+const RUST_VERSION_FREEZE: &str = "2026-01-01T00:00:00Z";
+
+/// #412: where Cargo would pass over a release for the project's `rust-version`, `upgrade` takes
+/// the newest one below it and its row for the other says which Rust that needs.
+/// A project whose resolver ignores `rust-version` takes the newest.
+#[test]
+fn a_release_past_the_rust_version_is_passed_over_as_cargo_does() {
+    skip_if_missing!("cargo");
+    let manifest = |resolver: &str| {
+        formatdoc! {r#"
+            [package]
+            name = "cargo-rust-version"
+            version = "0.1.0"
+            edition = "2024"
+            rust-version = "1.85"
+            resolver = "{resolver}"
+
+            [dependencies]
+            home = "0.5"
+        "#}
+    };
+    let fixture = Fixture::cargo(RUST_VERSION_AS_OF);
+    fixture
+        .write("Cargo.toml", &manifest("3"))
+        .write("src/lib.rs", "");
+    fixture
+        .run_tool("cargo", &["generate-lockfile"], &[])
+        .expect_success();
+    let locked = || cargo_lock_versions_of("home", &fixture.read_bytes("Cargo.lock"));
+    let upgrade = || {
+        fixture.cooldown_json(&[
+            "upgrade",
+            "--strict",
+            "--package",
+            "home",
+            "--freeze",
+            RUST_VERSION_FREEZE,
+        ])
+    };
+    assert_eq!(locked(), ["0.5.9"], "{REGISTRY_HISTORY}");
+
+    let supported = upgrade();
+    assert!(supported.ok(), "{supported:#?}");
+    assert_eq!(locked(), ["0.5.11"], "{supported:#?}");
+    let held = supported
+        .items()
+        .iter()
+        .find(|item| item["to"] == "0.5.12")
+        .unwrap_or_else(|| panic!("no row for the newer release: {supported:#?}"));
+    assert_eq!(held["skipped"]["reason"], "rust_version_held", "{held}");
+    assert!(
+        held["skipped"]["message"]
+            .as_str()
+            .is_some_and(|message| message.contains("needs Rust 1.88")),
+        "{held}"
+    );
+
+    fixture.write("Cargo.toml", &manifest("2"));
+    let ignored = upgrade();
+    assert!(ignored.ok(), "{ignored:#?}");
+    assert_eq!(locked(), ["0.5.12"], "{ignored:#?}");
+}
+
 /// A horizon before `pest_stack_guard` 1.0.1 (2026-11-03T07:13:36Z), whose only `1.x` release is
 /// then 1.0.0 (2026-10-26).
 const HORIZON_PROBE_AS_OF: CargoAsOf = CargoAsOf {

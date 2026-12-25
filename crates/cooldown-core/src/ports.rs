@@ -421,13 +421,20 @@ pub trait ReleaseFetcher: Send + Sync {
         candidates: CandidateScope,
     ) -> Result<Vec<Release>>;
 
-    /// Applies dependency-specific declared-bound classification to cached candidate releases.
+    /// Marks which cached candidate releases of `dep` lie beyond what `project` declares: its
+    /// explicit upper bound, and for Cargo its Rust version.
     ///
     /// The application calls this on its private clone after the shared registry lookup. Adapters
-    /// that support explicit manifest upper bounds must classify them here instead of in
-    /// [`releases`](Self::releases), because two projects can share a package/version cache key
-    /// while declaring different requirements.
-    fn classify_declared_bound(&self, _dep: &Dependency, _releases: &mut [Release]) {}
+    /// that support either must classify it here instead of in [`releases`](Self::releases),
+    /// because two projects can share a package/version cache key while declaring different
+    /// requirements.
+    fn classify_for_project(
+        &self,
+        _dep: &Dependency,
+        _project: &Project,
+        _releases: &mut [Release],
+    ) {
+    }
 
     /// Returns the currently-locked version of `dep` as a [`Release`].
     ///
@@ -463,7 +470,7 @@ pub trait ReleaseFetcher: Send + Sync {
     /// answer; a project-independent fetcher (a global registry index) is shared across the whole
     /// run. Defaults to `false` — correct for every registry-index adapter. Override to `true` when
     /// `releases`/`locked_release` read [`FetchContext::project`] or project-specific state beyond
-    /// the declared bound handled by [`classify_declared_bound`](Self::classify_declared_bound)
+    /// the declarations handled by [`classify_for_project`](Self::classify_for_project)
     /// (e.g. Go's per-module `go list -m -versions`, uv's per-project locked artifact times).
     fn releases_are_project_scoped(&self) -> bool {
         false

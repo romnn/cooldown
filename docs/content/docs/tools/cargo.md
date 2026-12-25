@@ -108,6 +108,22 @@ resolve but is not read as policy.
 [`cooldown sync`]({{< ref "../commands/other.md#cargo" >}}) writes the policy's default window into
 the repository's Cargo configuration as `min-publish-age`.
 
+### Rust versions
+
+With resolver 3, the default since the 2024 edition, Cargo prefers the newest release that supports
+the `rust-version` the workspace's members declare. `cooldown` follows it: `outdated` and `upgrade`
+hold a release that supports fewer of those versions than the locked one does, and the row says
+which Rust it needs.
+
+- `resolver.incompatible-rust-versions` in Cargo's configuration, or
+  `CARGO_RESOLVER_INCOMPATIBLE_RUST_VERSIONS`, overrides the resolver version: `"fallback"` turns the
+  preference on and `"allow"` turns it off.
+- A crate already locked past the declared version keeps moving. `cargo update` moves it back if an
+  older release fits.
+- Where no member declares a `rust-version`, Cargo goes by the installed `rustc`. `cooldown` holds
+  nothing then, so its plan does not depend on the machine.
+- `fix` takes the newest matured release whatever Rust it needs.
+
 ## How it is driven
 
 `cooldown` runs `cargo`, or the program `COOLDOWN_CARGO` names:

@@ -130,7 +130,7 @@ impl<'a> RequirementIndex<'a> {
     /// A candidate declaring no `rust-version` imposes nothing, and a workspace without one disables
     /// the rule entirely.
     pub(crate) fn msrv_admits(&self, dependency: &str, candidate: &str) -> bool {
-        let Some(workspace) = self.graph.workspace_rust_version else {
+        let Some(workspace) = self.graph.member_rust_versions.iter().min() else {
             return true;
         };
         match self.graph.rust_versions.get(&LockPackageId::new(
@@ -138,7 +138,7 @@ impl<'a> RequirementIndex<'a> {
             candidate,
             Some(CRATES_IO_SOURCE),
         )) {
-            Some(required) => *required <= workspace,
+            Some(required) => required <= workspace,
             None => true,
         }
     }

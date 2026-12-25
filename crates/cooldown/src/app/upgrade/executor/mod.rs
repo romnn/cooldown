@@ -3406,7 +3406,8 @@ impl<'a, 'b> ProjectUpgradeExecutor<'a, 'b> {
     }
 
     /// Records the matured target hidden by a package-owned ceiling: a declared manifest upper
-    /// bound, a configured `max-major`, or the registry's `latest` dist-tag.
+    /// bound, a configured `max-major`, the registry's `latest` dist-tag, or the project's Rust
+    /// version.
     ///
     /// A default major-off run probes with majors enabled so it reports the ceiling that would
     /// still block `--major`, rather than giving the false advice to re-run with `--major`.
@@ -3437,7 +3438,12 @@ impl<'a, 'b> ProjectUpgradeExecutor<'a, 'b> {
             CeilingReason::DeclaredBound => SkipReason::DeclaredBoundHeld,
             CeilingReason::MaxMajor => SkipReason::MaxMajorHeld,
             CeilingReason::DistTag => SkipReason::DistTagHeld,
+            CeilingReason::RustVersion => SkipReason::RustVersionHeld,
         };
+        let needs_rust = releases
+            .iter()
+            .find(|release| release.version == hold.target)
+            .and_then(|release| release.needs_rust.as_deref());
         let change = Change {
             package: target_package_for(releases, dep, &hold.target),
             from: dep.current.clone(),
@@ -3455,18 +3461,21 @@ impl<'a, 'b> ProjectUpgradeExecutor<'a, 'b> {
                 crate::app::workspace::security_info(relevance, &change.to),
             );
         }
-        // `--rewrite` cannot lift a bound the writer never widens, so the row says to loosen the
-        // requirement instead.
-        let message = match dep.declared_bound.as_deref() {
-            Some(bound)
-                if reason == SkipReason::DeclaredBoundHeld
-                    && !self.ctx.writer.widens_declared_bounds() =>
+        let message = match (reason, dep.declared_bound.as_deref(), needs_rust) {
+            // `--rewrite` cannot lift a bound the writer never widens, so the row says to loosen
+            // the requirement instead.
+            (SkipReason::DeclaredBoundHeld, Some(bound), _)
+                if !self.ctx.writer.widens_declared_bounds() =>
             {
                 format!(
                     "held by the declared requirement `{bound}` in its manifest; loosen the requirement to adopt {}",
                     change.to
                 )
             }
+            (SkipReason::RustVersionHeld, _, Some(needed)) => format!(
+                "needs Rust {needed}, newer than the project's rust-version; raise it to adopt {}",
+                change.to
+            ),
             _ => reason.message().to_string(),
         };
         self.remember_move(&change, dep, releases);
@@ -5964,6 +5973,7 @@ fn conservative_hold(reason: SkipReason, mode: PlanMode) -> bool {
         SkipReason::NeedsMajor
             | SkipReason::DeclaredBoundHeld
             | SkipReason::DistTagHeld
+            | SkipReason::RustVersionHeld
             | SkipReason::MultiVersionHeld
     )
     // `NotEligible` says cooldown has no editable requirement to act on (a transitive-only

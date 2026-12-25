@@ -210,6 +210,7 @@ mod tests {
                 });
         }
         let graph = ResolvedGraph {
+            workspace_root: camino::Utf8PathBuf::new(),
             packages: HashMap::new(),
             roots: HashSet::new(),
             generated_roots: HashSet::new(),
@@ -222,7 +223,7 @@ mod tests {
             declared_bounds: HashMap::new(),
             declared_requirements: HashMap::new(),
             rust_versions: HashMap::new(),
-            workspace_rust_version: None,
+            member_rust_versions: Vec::new(),
         };
         let edges = LockstepEdges::default();
         edges.record(&graph);

@@ -231,6 +231,7 @@ fn releases() -> Vec<Release> {
         kind_from_current: kind,
         beyond_declared_bound: false,
         beyond_latest_tag: false,
+        needs_rust: None,
         published_at: published.parse().ok(),
         yanked: false,
         quality: ReleaseQuality::Stable,

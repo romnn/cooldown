@@ -470,7 +470,7 @@ impl ReleaseFetcher for UvTool {
         Ok(build_releases(dep.current.as_str(), raw, dep, fetch))
     }
 
-    fn classify_declared_bound(&self, dep: &Dependency, releases: &mut [Release]) {
+    fn classify_for_project(&self, dep: &Dependency, _project: &Project, releases: &mut [Release]) {
         if let Some(requirement) = dep.declared_bound.as_deref() {
             for release in releases {
                 release.beyond_declared_bound =
@@ -521,6 +521,7 @@ impl ReleaseFetcher for UvTool {
             kind_from_current: None,
             beyond_declared_bound: false,
             beyond_latest_tag: false,
+            needs_rust: None,
             published_at: time,
             yanked: false,
             quality: dep.current_quality,

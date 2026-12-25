@@ -381,6 +381,8 @@ pub struct CandidateFilters {
     pub max_major: bool,
     /// Whether the latest registry tag applies.
     pub latest_tag: bool,
+    /// Whether the project's Rust version applies.
+    pub rust_version: bool,
 }
 
 /// A reason an available release was excluded before cooldown evaluation.
@@ -405,6 +407,8 @@ pub enum ReleaseFilter {
     DeclaredBound,
     /// The registry's latest tag excludes the release.
     DistTag,
+    /// The release needs a newer Rust than the project builds with.
+    RustVersion,
     /// The adapter cannot classify the movement.
     Unclassified,
 }

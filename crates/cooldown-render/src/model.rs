@@ -11,7 +11,7 @@ use cooldown_core::{
 use serde::{Serialize, Serializer};
 
 /// The JSON schema version.
-pub const SCHEMA_VERSION: u32 = 10;
+pub const SCHEMA_VERSION: u32 = 11;
 
 /// The one common envelope, identical in shape across tools and commands.
 ///
@@ -288,6 +288,7 @@ pub(crate) fn held_reason_label(reason: &HeldReason) -> String {
         HeldReason::DeclaredBound(requirement) => format!("bound {requirement}"),
         HeldReason::MaxMajor(limit) => format!("max-major {limit}"),
         HeldReason::DistTag(version) => format!("dist-tag latest {version}"),
+        HeldReason::RustVersion(version) => format!("needs Rust {version}"),
     }
 }
 
@@ -599,6 +600,7 @@ impl UpgradeItem {
                     | SkipReason::DeclaredBoundHeld
                     | SkipReason::MaxMajorHeld
                     | SkipReason::DistTagHeld
+                    | SkipReason::RustVersionHeld
             ) {
                 2
             } else {

@@ -21,10 +21,10 @@
 //! two projects pinned to different versions of one package get distinct entries. The artifact scope
 //! is held constant for the whole run, so it is not in the key.
 //!
-//! A declared upper bound is deliberately not part of the key. The cache stores the shared release
-//! set, then [`ReleaseFetcher::classify_declared_bound`] annotates each caller's private clone. Two
-//! projects can therefore share one registry response without one manifest's bound leaking into the
-//! other's verdict.
+//! What a project declares, such as an upper bound, is deliberately not part of the key. The cache
+//! stores the shared release set, then [`ReleaseFetcher::classify_for_project`] annotates each
+//! caller's private clone. Two projects can therefore share one registry response without one
+//! manifest's bound leaking into the other's verdict.
 //!
 //! Whether the *project* is part of the key is the fetcher's call, via
 //! [`ReleaseFetcher::releases_are_project_scoped`]: a global registry index (cargo, npm, …) returns
@@ -241,7 +241,7 @@ impl ReleaseResolver for ReleaseCache {
             };
             self.locked.seed(key, locked);
         }
-        fetcher.classify_declared_bound(dep, &mut releases);
+        fetcher.classify_for_project(dep, fetch.project, &mut releases);
         Ok(releases)
     }
 
@@ -444,7 +444,12 @@ mod tests {
             Ok(vec![test_release()])
         }
 
-        fn classify_declared_bound(&self, dep: &Dependency, releases: &mut [Release]) {
+        fn classify_for_project(
+            &self,
+            dep: &Dependency,
+            _project: &Project,
+            releases: &mut [Release],
+        ) {
             let beyond = dep.declared_bound.as_deref() == Some("<1");
             for release in releases {
                 release.beyond_declared_bound = beyond;
@@ -497,6 +502,7 @@ mod tests {
             kind_from_current: None,
             beyond_declared_bound: false,
             beyond_latest_tag: false,
+            needs_rust: None,
             published_at: None,
             yanked: false,
             quality: ReleaseQuality::Stable,

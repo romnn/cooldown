@@ -668,8 +668,8 @@ impl ReleaseFetcher for YarnTool {
         self.classic.releases(dep, fetch, candidates).await
     }
 
-    fn classify_declared_bound(&self, dep: &Dependency, releases: &mut [Release]) {
-        self.classic.classify_declared_bound(dep, releases);
+    fn classify_for_project(&self, dep: &Dependency, project: &Project, releases: &mut [Release]) {
+        self.classic.classify_for_project(dep, project, releases);
     }
 
     async fn locked_release(&self, dep: &Dependency, fetch: &FetchContext<'_>) -> Result<Release> {

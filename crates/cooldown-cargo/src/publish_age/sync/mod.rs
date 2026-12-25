@@ -9,7 +9,7 @@
 //! only a default window it cannot write and settings that keep cargo from enforcing the age.
 
 use super::{
-    CRATES_IO_AGE_ENV, CRATES_IO_AGE_KEY, CargoEnvironment, PublishAgeSettings, parse_age,
+    CRATES_IO_AGE_ENV, CRATES_IO_AGE_KEY, CargoEnvironment, ResolverSettings, parse_age,
     render_age, writable_config_file,
 };
 use camino::Utf8Path;
@@ -31,7 +31,7 @@ pub(crate) fn write_repo_native(
     let mut warnings = Vec::new();
 
     let enforcement_disabled =
-        PublishAgeSettings::discover(repo_root, env)?.enforcement_disabled()?;
+        ResolverSettings::discover(repo_root, env)?.enforcement_disabled()?;
     if enforcement_disabled {
         warnings.push(Diagnostic::new(
             DiagnosticKind::Config,

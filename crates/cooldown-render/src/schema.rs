@@ -918,6 +918,7 @@ mod tests {
             SkipReason::DeclaredBoundHeld,
             SkipReason::MaxMajorHeld,
             SkipReason::DistTagHeld,
+            SkipReason::RustVersionHeld,
         ];
         for reason in ceiling_reasons {
             let mut item = upgrade_version_item();

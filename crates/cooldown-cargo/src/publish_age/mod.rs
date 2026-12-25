@@ -10,6 +10,9 @@
 //! keeps guarding every other registry untouched.
 //! `include`d config files are not followed; staging refuses them before any mutation, so the
 //! only effect is a read-only import that misses an age set in an included file.
+//!
+//! The same reader answers whether the resolver looks at `rust-version`, which the same `resolver`
+//! table sets.
 
 mod sync;
 
@@ -26,6 +29,9 @@ const GLOBAL_AGE_ENV: &str = "CARGO_REGISTRY_GLOBAL_MIN_PUBLISH_AGE";
 /// The process environment variable cargo reads for `resolver.incompatible-publish-age`.
 const INCOMPATIBLE_ENV: &str = "CARGO_RESOLVER_INCOMPATIBLE_PUBLISH_AGE";
 
+/// The process environment variable cargo reads for `resolver.incompatible-rust-versions`.
+const INCOMPATIBLE_RUST_ENV: &str = "CARGO_RESOLVER_INCOMPATIBLE_RUST_VERSIONS";
+
 /// The process environment variable cargo reads for `registries.crates-io.min-publish-age`.
 ///
 /// Cargo builds a registry's variable from the registry name exactly as the config spells it, so
@@ -38,6 +44,7 @@ pub(crate) const CRATES_IO_AGE_KEY: [&str; 3] = ["registries", "crates-io", "min
 
 const GLOBAL_AGE_KEY: [&str; 2] = ["registry", "global-min-publish-age"];
 const INCOMPATIBLE_KEY: [&str; 2] = ["resolver", "incompatible-publish-age"];
+const INCOMPATIBLE_RUST_KEY: [&str; 2] = ["resolver", "incompatible-rust-versions"];
 
 /// The cargo-relevant parts of the process environment, captured so tests can supply their own.
 #[derive(Debug, Clone, Default)]
@@ -48,6 +55,8 @@ pub(crate) struct CargoEnvironment {
     pub(crate) global_age: Option<String>,
     /// The raw `CARGO_RESOLVER_INCOMPATIBLE_PUBLISH_AGE`.
     pub(crate) incompatible: Option<String>,
+    /// The raw `CARGO_RESOLVER_INCOMPATIBLE_RUST_VERSIONS`.
+    pub(crate) incompatible_rust: Option<String>,
     /// The raw value of every `CARGO_REGISTRIES_<name>_MIN_PUBLISH_AGE`, by variable name.
     pub(crate) registry_ages: BTreeMap<String, String>,
     /// The raw `CARGO_NET_OFFLINE`.
@@ -69,23 +78,24 @@ impl CargoEnvironment {
             // user profile rather than `HOME`.
             .or_else(|| std::env::home_dir().map(|home| home.join(".cargo")))
             .and_then(|path| Utf8PathBuf::from_path_buf(path).ok());
+        // A value that is not Unicode is none cargo parses either, and stays configured so that a
+        // caller treating it as unparsable fails safe.
+        let read = |name| std::env::var_os(name).map(|value| value.to_string_lossy().into_owned());
         let (prefix, suffix) = REGISTRY_AGE_ENV;
         let registry_ages = std::env::vars_os()
             .filter_map(|(name, value)| {
                 let name = name.into_string().ok()?;
                 name.strip_prefix(prefix)?.strip_suffix(suffix)?;
-                // A value that is not Unicode is no age cargo parses either, and stays configured
-                // so that a caller treating it as unparsable fails safe.
                 Some((name, value.to_string_lossy().into_owned()))
             })
             .collect();
         Self {
             cargo_home,
-            global_age: std::env::var(GLOBAL_AGE_ENV).ok(),
-            incompatible: std::env::var(INCOMPATIBLE_ENV).ok(),
+            global_age: read(GLOBAL_AGE_ENV),
+            incompatible: read(INCOMPATIBLE_ENV),
+            incompatible_rust: read(INCOMPATIBLE_RUST_ENV),
             registry_ages,
-            offline: std::env::var_os("CARGO_NET_OFFLINE")
-                .map(|value| value.to_string_lossy().into_owned()),
+            offline: read("CARGO_NET_OFFLINE"),
         }
     }
 
@@ -135,12 +145,13 @@ struct Setting {
     source: AgeSource,
 }
 
-/// The publish-age settings cargo would apply to crates.io in one directory.
+/// The settings by which cargo's resolver passes over crates.io releases in one directory.
 #[derive(Debug, Clone, Default)]
-pub(crate) struct PublishAgeSettings {
+pub(crate) struct ResolverSettings {
     crates_io_age: Option<Setting>,
     global_age: Option<Setting>,
     incompatible: Option<Setting>,
+    incompatible_rust: Option<Setting>,
 }
 
 /// The publish age cargo enforces on crates.io, with the setting that supplied it.
@@ -150,7 +161,7 @@ pub(crate) struct EffectiveAge {
     pub(crate) source: AgeSource,
 }
 
-impl PublishAgeSettings {
+impl ResolverSettings {
     /// Reads the settings cargo would apply to a command run in `dir`.
     ///
     /// Cargo merges the active config file of every ancestor's `.cargo/` directory, nearest first,
@@ -175,6 +186,12 @@ impl PublishAgeSettings {
             )?;
             fill(&mut settings.global_age, &value, &GLOBAL_AGE_KEY, &path)?;
             fill(&mut settings.incompatible, &value, &INCOMPATIBLE_KEY, &path)?;
+            fill(
+                &mut settings.incompatible_rust,
+                &value,
+                &INCOMPATIBLE_RUST_KEY,
+                &path,
+            )?;
             let [registries, crates_io, _] = CRATES_IO_AGE_KEY;
             crates_io_named |= value
                 .get(registries)
@@ -200,6 +217,11 @@ impl PublishAgeSettings {
                 &mut settings.incompatible,
                 env.incompatible.as_ref(),
                 INCOMPATIBLE_ENV,
+            ),
+            (
+                &mut settings.incompatible_rust,
+                env.incompatible_rust.as_ref(),
+                INCOMPATIBLE_RUST_ENV,
             ),
         ] {
             if let Some(value) = value {
@@ -246,6 +268,22 @@ impl PublishAgeSettings {
             "deny" => Ok(false),
             other => Err(CoreError::Config(format!(
                 "{}: invalid cargo resolver.incompatible-publish-age {other:?}: expected `allow` or `deny`",
+                setting.source
+            ))),
+        }
+    }
+
+    /// Whether `resolver.incompatible-rust-versions` has cargo prefer releases that support the
+    /// project's `rust-version`, or `None` when the manifest's resolver version decides.
+    pub(crate) fn prefers_supported_rust(&self) -> Result<Option<bool>, CoreError> {
+        let Some(setting) = &self.incompatible_rust else {
+            return Ok(None);
+        };
+        match setting.value.as_str() {
+            "fallback" => Ok(Some(true)),
+            "allow" => Ok(Some(false)),
+            other => Err(CoreError::Config(format!(
+                "{}: invalid cargo resolver.incompatible-rust-versions {other:?}: expected `allow` or `fallback`",
                 setting.source
             ))),
         }

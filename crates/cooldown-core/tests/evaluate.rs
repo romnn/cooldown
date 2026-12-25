@@ -783,6 +783,62 @@ fn declared_bound_outranks_the_dist_tag_as_held_reason() {
     assert_eq!(hold.reason, CeilingReason::DeclaredBound);
 }
 
+/// A release that needs a newer Rust than the project builds with is no candidate: the newest one
+/// below it is, and the hold names the release passed over.
+/// With nothing below it, the dependency is held and says which Rust the release needs.
+#[test]
+fn a_release_that_needs_a_newer_rust_is_held() {
+    let locked = rel(
+        "0.5.9",
+        &[1],
+        "0.5",
+        None,
+        Some("2026-01-01T00:00:00Z"),
+        ReleaseQuality::Stable,
+    );
+    let supported = rel(
+        "0.5.11",
+        &[2],
+        "0.5",
+        Some(UpdateKind::Patch),
+        Some("2026-01-15T00:00:00Z"),
+        ReleaseQuality::Stable,
+    );
+    let mut newest = rel(
+        "0.5.12",
+        &[3],
+        "0.5",
+        Some(UpdateKind::Patch),
+        Some("2026-02-01T00:00:00Z"),
+        ReleaseQuality::Stable,
+    );
+    newest.needs_rust = Some("1.88".to_string());
+    let d = dep("home", "0.5.9", ReleaseQuality::Stable);
+    let layers = layers_from(vec![]);
+    let h = ctx();
+
+    for (releases, target, held_reason) in [
+        (
+            vec![locked.clone(), supported, newest.clone()],
+            Some(Version::new("0.5.11")),
+            None,
+        ),
+        (
+            vec![locked, newest],
+            None,
+            Some(HeldReason::RustVersion("1.88".to_string())),
+        ),
+    ] {
+        let verdict = evaluate(&d, &releases, &layers, &h.get(), now());
+        assert_eq!(verdict.adoptable_target, target);
+        assert_eq!(verdict.held_reason, held_reason);
+        let hold = evaluate_ceiling_hold(&d, &releases, &layers, &h.get(), now())
+            .expect("the release passed over is named");
+        assert_eq!(hold.reason, CeilingReason::RustVersion);
+        assert_eq!(hold.target, Version::new("0.5.12"));
+    }
+}
+
 /// Stacked ceilings are probed individually: with the declared bound hiding a matured minor the
 /// dist-tag still admits, and the tag hiding the major beyond both, the hold names the bound with
 /// the target ITS removal exposes — `--rewrite` then actually reaches it. Naming the bound
