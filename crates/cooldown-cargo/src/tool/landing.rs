@@ -25,7 +25,7 @@ use super::acceptance::ResolveBaseline;
 use crate::lockfile::CargoLock;
 use crate::rejection_memo::MemoKey;
 use camino::Utf8PathBuf;
-use cooldown_core::{Change, GeneratedMembers, ProjectMutationJournal, RewriteMode};
+use cooldown_core::{Change, GeneratedMembers, Plan, ProjectMutationJournal, RewriteMode};
 use parking_lot::Mutex;
 use std::collections::{BTreeSet, VecDeque};
 
@@ -72,8 +72,7 @@ impl LandingMemo {
         &self,
         start: &MemoKey,
         start_lock: &CargoLock,
-        rewrite: RewriteMode,
-        plan: &[Change],
+        plan: &Plan,
         journal: &ProjectMutationJournal,
         generated: &GeneratedMembers,
     ) -> Option<WarmStart> {
@@ -83,11 +82,17 @@ impl LandingMemo {
             .iter()
             .filter(|landing| {
                 landing.start == *start
-                    && landing.rewrite == rewrite
+                    && landing.rewrite == plan.rewrite
                     && !landing.touched.is_empty()
-                    && (!matches!(rewrite, RewriteMode::Always)
-                        || landing.attempted.iter().all(|change| plan.contains(change)))
-                    && landing.touched.iter().all(|change| plan.contains(change))
+                    && (!matches!(plan.rewrite, RewriteMode::Always)
+                        || landing
+                            .attempted
+                            .iter()
+                            .all(|change| plan.changes.contains(change)))
+                    && landing
+                        .touched
+                        .iter()
+                        .all(|change| plan.changes.contains(change))
                     && landing
                         .files
                         .iter()

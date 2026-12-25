@@ -315,7 +315,7 @@ async fn two_hundred_independent_targets_use_at_most_three_resolves() -> eyre::R
             PinPass {
                 scope: PinScope {
                     project: &fixture.project,
-                    plan: &fixture.changes,
+                    plan: &plan_of(&fixture.changes),
                     journal: &journal,
                     observer: None,
                 },
@@ -968,7 +968,7 @@ async fn a_pin_is_not_undone_for_a_conflict_it_may_not_have_caused() -> eyre::Re
         let mut owned = journal.state_for(&journal)?;
         let scope = PinScope {
             project: &fixture.project,
-            plan: &fixture.changes,
+            plan: &plan_of(&fixture.changes),
             journal: &journal,
             observer: None,
         };
