@@ -83,22 +83,12 @@ impl GitHubReleases {
         let parse = |body: &str| {
             serde_json::from_str(body).map_err(|e| CoreError::Parse(format!("{repo}: {e}")))
         };
-        let lists = |releases: &Vec<GhRelease>| settles(releases, locked.as_str());
+        let lists = |releases: &Vec<GhRelease>| {
+            let mut releases = releases.iter();
+            releases.any(|rel| version::strip_tag_prefix(&rel.tag_name) == locked.as_str())
+        };
         self.http.get_listing(&url, parse, lists).await
     }
-}
-
-/// Whether `releases` can tell if `locked` was released: only a version newer than all of them may
-/// have been released since.
-///
-/// GitHub lists the newest releases alone, and a repository may push tags without a release, so an
-/// older version, or any version of a repository without releases, is not expected among them.
-fn settles(releases: &[GhRelease], locked: &str) -> bool {
-    releases
-        .iter()
-        .map(|release| version::strip_tag_prefix(&release.tag_name))
-        .max_by(|a, b| version::compare(a, b))
-        .is_none_or(|newest| version::compare(newest, locked).is_ge())
 }
 
 #[async_trait]
@@ -151,31 +141,5 @@ impl PackageRegistry for GitHubReleases {
                 .and_then(|rel| rel.published_at.as_deref())
                 .and_then(|s| s.parse::<Timestamp>().ok()),
         ))
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    /// Only a version newer than every listed release sends cooldown back to GitHub, whose hourly
-    /// limit a repository that never lists its versions would otherwise use up.
-    #[test]
-    fn only_a_newer_version_may_have_been_released_since() {
-        let listed = |tags: &[&str]| -> Vec<GhRelease> {
-            tags.iter()
-                .map(|tag| GhRelease {
-                    tag_name: (*tag).to_string(),
-                    published_at: None,
-                    draft: false,
-                })
-                .collect()
-        };
-        let releases = listed(&["v1.2.0", "1.10.0"]);
-
-        assert!(settles(&releases, "1.10.0"));
-        assert!(settles(&releases, "1.0.0"));
-        assert!(!settles(&releases, "1.11.0"));
-        assert!(settles(&listed(&[]), "1.0.0"));
     }
 }
