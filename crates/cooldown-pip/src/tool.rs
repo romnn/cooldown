@@ -37,12 +37,20 @@ pub trait PyLayout: Send + Sync + 'static {
     const MANIFEST: &'static str;
     /// The driver binary, shelled out to for apply/build.
     const BIN: &'static str;
-    /// Parses the lock + manifest into the resolved [`ResolvedDep`] set.
+    /// Reads the resolved [`ResolvedDep`] set of `project`.
     ///
     /// # Errors
     ///
-    /// Returns [`CoreError::LockUnreadable`] for a lock the layout cannot read.
-    fn parse(lock: &str, manifest: &str) -> Result<Vec<ResolvedDep>>;
+    /// Returns [`CoreError::Filesystem`] or [`CoreError::LockUnreadable`] for a file the layout
+    /// cannot read.
+    fn read(project: &Project) -> Result<Vec<ResolvedDep>>;
+
+    /// The files of `project` an apply may write, relative to its root.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreError::Filesystem`] when a file that names others cannot be read.
+    fn written_files(project: &Project) -> Result<Vec<Utf8PathBuf>>;
 
     /// The driver args for the opt-in `--build` step.
     fn build_args() -> Vec<String>;
@@ -89,9 +97,10 @@ impl PyLayout for Pip {
     const MANIFEST: &'static str = "requirements.txt";
     const BIN: &'static str = "pip";
 
-    fn parse(lock: &str, _manifest: &str) -> Result<Vec<ResolvedDep>> {
-        Ok(lock::parse_requirements(lock)
-            .into_iter()
+    fn read(project: &Project) -> Result<Vec<ResolvedDep>> {
+        Ok(requirements::required(&project.root.join(Self::LOCKFILE))?
+            .iter()
+            .flat_map(|(_, content)| lock::parse_requirements(content))
             .map(|pin| ResolvedDep {
                 name: pin.name,
                 version: pin.version,
@@ -102,6 +111,10 @@ impl PyLayout for Pip {
                 declared_bound: None,
             })
             .collect())
+    }
+
+    fn written_files(project: &Project) -> Result<Vec<Utf8PathBuf>> {
+        requirements::in_project(&project.root, Self::LOCKFILE)
     }
 
     fn build_args() -> Vec<String> {
@@ -123,10 +136,12 @@ impl PyLayout for Poetry {
     const MANIFEST: &'static str = "pyproject.toml";
     const BIN: &'static str = "poetry";
 
-    fn parse(lock: &str, manifest: &str) -> Result<Vec<ResolvedDep>> {
-        let direct = lock::parse_poetry_direct(manifest);
-        let declarations = declaration::declarations(manifest).unwrap_or_default();
-        Ok(lock::parse_poetry_lock(lock)?
+    fn read(project: &Project) -> Result<Vec<ResolvedDep>> {
+        let lock = std::fs::read_to_string(project.root.join(Self::LOCKFILE))?;
+        let manifest = std::fs::read_to_string(&project.manifest).unwrap_or_default();
+        let direct = lock::parse_poetry_direct(&manifest);
+        let declarations = declaration::declarations(&manifest).unwrap_or_default();
+        Ok(lock::parse_poetry_lock(&lock)?
             .into_iter()
             .map(|pin| {
                 let name = lock::normalize(&pin.name);
@@ -146,6 +161,10 @@ impl PyLayout for Poetry {
                 }
             })
             .collect())
+    }
+
+    fn written_files(_project: &Project) -> Result<Vec<Utf8PathBuf>> {
+        Ok(vec![Self::LOCKFILE.into(), Self::MANIFEST.into()])
     }
 
     fn build_args() -> Vec<String> {
@@ -329,12 +348,11 @@ impl<L: PyLayout> ToolRead for PyTool<L> {
     }
 
     async fn dependencies(&self, project: &Project, scope: DepScope) -> Result<Vec<Dependency>> {
-        let lock = std::fs::read_to_string(project.root.join(L::LOCKFILE))?;
-        let manifest = std::fs::read_to_string(&project.manifest).unwrap_or_default();
+        let resolved = L::read(project)?;
         let routing_intact = L::ambient_origin_intact(project)
             && (L::RECORDS_ORIGIN || self.confirmed_clean(&project.root).await);
         let mut deps = Vec::new();
-        for resolved in L::parse(&lock, &manifest)? {
+        for resolved in resolved {
             if scope == DepScope::Direct && !resolved.direct {
                 continue;
             }
@@ -489,11 +507,8 @@ impl<L: PyLayout> ToolWrite for PyTool<L> {
         project: &Project,
         _plan: &Plan,
     ) -> Result<ProjectMutationJournal> {
-        let mut paths = vec![Utf8Path::new(L::LOCKFILE)];
-        if L::MANIFEST != L::LOCKFILE {
-            paths.push(Utf8Path::new(L::MANIFEST));
-        }
-        ProjectMutationJournal::capture(&project.root, paths)
+        let paths = L::written_files(project)?;
+        ProjectMutationJournal::capture(&project.root, &paths)
     }
 
     async fn apply(&self, mutation: &PreparedMutation) -> Result<ApplyReport> {
@@ -535,18 +550,9 @@ impl<L: PyLayout> PyTool<L> {
         plan: &Plan,
         state: &mut ProjectMutationState,
     ) -> Result<ApplyReport> {
-        let mut report = ApplyReport::default();
         if L::ID == Pip::ID {
-            for change in &plan.changes {
-                if rewrite_pip_requirement(project, state, change)? {
-                    report.applied.push(change.clone());
-                } else {
-                    report.skipped.push(not_eligible(change));
-                }
-            }
-            return Ok(report);
+            return land_pins(project, plan, state);
         }
-
         self.land_poetry(project, plan, state).await
     }
 
@@ -704,26 +710,36 @@ fn expected_text<'a>(
     std::str::from_utf8(content).map_err(|err| CoreError::Parse(format!("{path}: {err}")))
 }
 
-/// Rewrites `change`'s pin in `project`'s `requirements.txt` through `state`, as cooldown's own
-/// checked write over the bytes `state` expects there, and returns whether the file held a pin to
-/// rewrite.
+/// Moves the pins `plan` names in `project`'s requirements files through `state`, as cooldown's own
+/// checked writes over the bytes `state` expects there.
 ///
-/// # Errors
-///
-/// Returns [`CoreError::Filesystem`] when the file was missing when the apply was prepared.
-fn rewrite_pip_requirement(
+/// A pin that no file of the project holds, or that is pinned by hash too, is not eligible.
+fn land_pins(
     project: &Project,
+    plan: &Plan,
     state: &mut ProjectMutationState,
-    change: &Change,
-) -> Result<bool> {
-    let content = expected_text(project, state, Pip::LOCKFILE)?;
-    let Some(rewritten) =
-        lock::rewrite_requirement_pin(content, &change.package.name, change.to.as_str())
-    else {
-        return Ok(false);
-    };
-    state.write_owned(Utf8Path::new(Pip::LOCKFILE), rewritten.as_bytes())?;
-    Ok(true)
+) -> Result<ApplyReport> {
+    let mut files = Vec::new();
+    for path in state.files().iter().map(ProjectMutationFile::path) {
+        let content = expected_text(project, state, path.as_str())?.to_string();
+        files.push((path.to_owned(), content));
+    }
+    let any = |test: &dyn Fn(&str) -> bool| files.iter().any(|(_, content)| test(content));
+    let (landing, held): (Vec<&Change>, Vec<&Change>) = plan.changes.iter().partition(|change| {
+        any(&|content| lock::holds_pin(content, change))
+            && !any(&lock::requires_hashes)
+            && !any(&|content| lock::pins_by_hash(content, &change.package.name))
+    });
+    for (path, content) in &files {
+        if let Some(moved) = lock::rewrite_requirement_pins(content, &landing) {
+            state.write_owned(path, moved.as_bytes())?;
+        }
+    }
+    Ok(ApplyReport {
+        applied: landing.into_iter().cloned().collect(),
+        skipped: held.into_iter().map(not_eligible).collect(),
+        ..ApplyReport::default()
+    })
 }
 
 fn not_eligible(change: &Change) -> Skipped {
@@ -829,6 +845,196 @@ mod tests {
         Ok(())
     }
 
+    /// Each pin moves in the file that holds it and by the version it starts from, so the target of
+    /// one move is not taken for the start of the next.
+    #[tokio::test]
+    async fn each_pin_moves_in_the_file_that_holds_it() -> eyre::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let root = Utf8Path::from_path(dir.path()).ok_or_else(|| eyre::eyre!("non-UTF-8 path"))?;
+        std::fs::create_dir(root.join("requirements"))?;
+        std::fs::write(
+            root.join("requirements.txt"),
+            indoc! {"
+                -r requirements/base.txt
+                -c limits.txt
+                httpx==0.27.0 ; python_version < '3.9'
+            "},
+        )?;
+        std::fs::write(
+            root.join("requirements/base.txt"),
+            indoc! {"
+                httpx==0.28.1 ; python_version >= '3.9'
+                idna==3.4
+            "},
+        )?;
+        std::fs::write(root.join("limits.txt"), "idna==3.4\n")?;
+        let cache = tempfile::tempdir()?;
+        let tool = PyTool::<Pip>::from_http(SharedHttp::new(
+            cache.path(),
+            cooldown_registry::HttpOptions::default(),
+        )?);
+        let project = Project::detected(root.to_owned(), Pip::ID, root.join("requirements.txt"));
+        let mut read: Vec<(String, String)> = Pip::read(&project)?
+            .into_iter()
+            .map(|dep| (dep.name, dep.version))
+            .collect();
+        read.sort();
+        let pinned = [("httpx", "0.27.0"), ("httpx", "0.28.1"), ("idna", "3.4")];
+        assert_eq!(
+            read,
+            pinned.map(|(name, version)| (name.into(), version.into()))
+        );
+
+        let change = |name: &str, from: &str, to: &str| Change {
+            package: PackageId::new(Pip::ID, name, Some(PYPI.to_string())),
+            from: Version::new(from),
+            to: Version::new(to),
+            kind: UpdateKind::Minor,
+            downgrade: false,
+            direct: true,
+            members: Vec::new(),
+        };
+        let plan = Plan {
+            changes: vec![
+                change("httpx", "0.27.0", "0.28.1"),
+                change("httpx", "0.28.1", "0.29.0"),
+                change("idna", "3.4", "3.7"),
+                change("idna", "3.5", "3.7"),
+            ],
+            ..Plan::default()
+        };
+        let mutation = PreparedMutation::prepare(&tool, &project, &plan).await?;
+        let report = tool.apply(&mutation).await?;
+
+        assert_eq!(report.applied, plan.changes[..3]);
+        assert_eq!(report.skipped.len(), 1);
+        assert_eq!(
+            std::fs::read_to_string(root.join("requirements.txt"))?,
+            indoc! {"
+                -r requirements/base.txt
+                -c limits.txt
+                httpx==0.28.1 ; python_version < '3.9'
+            "}
+        );
+        assert_eq!(
+            std::fs::read_to_string(root.join("requirements/base.txt"))?,
+            indoc! {"
+                httpx==0.29.0 ; python_version >= '3.9'
+                idna==3.7
+            "}
+        );
+        assert_eq!(
+            std::fs::read_to_string(root.join("limits.txt"))?,
+            "idna==3.4\n"
+        );
+        Ok(())
+    }
+
+    /// An option of one requirements file holds for the whole installation, so a pin without a hash
+    /// stays where another file demands them.
+    #[tokio::test]
+    async fn a_file_that_demands_hashes_holds_the_pins_of_the_others() -> eyre::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let root = Utf8Path::from_path(dir.path()).ok_or_else(|| eyre::eyre!("non-UTF-8 path"))?;
+        std::fs::write(
+            root.join("requirements.txt"),
+            indoc! {"
+                --require-hashes
+                -r base.txt
+            "},
+        )?;
+        std::fs::write(root.join("base.txt"), "httpx==0.27.0\n")?;
+        let cache = tempfile::tempdir()?;
+        let tool = PyTool::<Pip>::from_http(SharedHttp::new(
+            cache.path(),
+            cooldown_registry::HttpOptions::default(),
+        )?);
+
+        let Finished { report, .. } = apply_httpx(&tool, root, || Ok(())).await?;
+
+        assert_eq!(report?.skipped.len(), 1);
+        assert_eq!(
+            std::fs::read_to_string(root.join("base.txt"))?,
+            "httpx==0.27.0\n"
+        );
+        Ok(())
+    }
+
+    /// cooldown never writes through a symbolic link, wherever it leads.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_symlinked_requirements_file_is_refused() -> eyre::Result<()> {
+        for link in ["requirements.txt", "base.txt"] {
+            let dir = tempfile::tempdir()?;
+            let root =
+                Utf8Path::from_path(dir.path()).ok_or_else(|| eyre::eyre!("non-UTF-8 path"))?;
+            std::fs::write(root.join("requirements.txt"), "-r base.txt\n")?;
+            std::fs::write(root.join("base.txt"), "httpx==0.27.0\n")?;
+            std::fs::rename(root.join(link), root.join("real"))?;
+            std::os::unix::fs::symlink("real", root.join(link))?;
+            let cache = tempfile::tempdir()?;
+            let tool = PyTool::<Pip>::from_http(SharedHttp::new(
+                cache.path(),
+                cooldown_registry::HttpOptions::default(),
+            )?);
+
+            let refused = apply_httpx(&tool, root, || Ok(())).await.err();
+
+            let refused = refused.ok_or_else(|| eyre::eyre!("{link} was written through"))?;
+            assert!(refused.to_string().contains(link), "{refused}");
+        }
+        Ok(())
+    }
+
+    /// A `..` behind a link leads elsewhere than its spelling, so neither the file pip reads nor
+    /// the one of that spelling is written.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_file_included_through_a_link_and_back_is_refused() -> eyre::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let base = Utf8Path::from_path(dir.path()).ok_or_else(|| eyre::eyre!("non-UTF-8 path"))?;
+        let root = base.join("app");
+        std::fs::create_dir_all(&root)?;
+        std::fs::create_dir_all(base.join("shared/sub"))?;
+        std::os::unix::fs::symlink("../shared/sub", root.join("linked"))?;
+        std::fs::write(root.join("requirements.txt"), "-r linked/../base.txt\n")?;
+        for file in [root.join("base.txt"), base.join("shared/base.txt")] {
+            std::fs::write(file, "httpx==0.27.0\n")?;
+        }
+        let cache = tempfile::tempdir()?;
+        let tool = PyTool::<Pip>::from_http(SharedHttp::new(
+            cache.path(),
+            cooldown_registry::HttpOptions::default(),
+        )?);
+
+        let refused = apply_httpx(&tool, &root, || Ok(())).await.err();
+
+        let refused = refused.ok_or_else(|| eyre::eyre!("another file was written"))?;
+        assert!(
+            refused.to_string().contains("linked/../base.txt"),
+            "{refused}"
+        );
+        for file in [root.join("base.txt"), base.join("shared/base.txt")] {
+            assert_eq!(std::fs::read_to_string(file)?, "httpx==0.27.0\n");
+        }
+        Ok(())
+    }
+
+    /// pip refuses to install without an included file, so the pins it would hold are not
+    /// silently left out.
+    #[test]
+    fn a_missing_included_file_is_an_error() -> eyre::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let root = Utf8Path::from_path(dir.path()).ok_or_else(|| eyre::eyre!("non-UTF-8 path"))?;
+        std::fs::write(root.join("requirements.txt"), "-r absent.txt\n")?;
+        let project = Project::detected(root.to_owned(), Pip::ID, root.join("requirements.txt"));
+        assert!(matches!(
+            Pip::read(&project),
+            Err(CoreError::Filesystem(message)) if message.contains("absent.txt")
+        ));
+        Ok(())
+    }
+
     /// A `requirements.txt` already gone when the apply was prepared is an error, not a pin the
     /// apply skips as ineligible.
     #[tokio::test]
@@ -841,9 +1047,12 @@ mod tests {
             cooldown_registry::HttpOptions::default(),
         )?);
 
-        let Finished { report, .. } = apply_httpx(&tool, root, || Ok(())).await?;
+        let error = apply_httpx(&tool, root, || Ok(()))
+            .await
+            .err()
+            .ok_or_else(|| eyre::eyre!("a missing file should fail"))?;
 
-        std::assert_matches!(report, Err(CoreError::Filesystem(_)));
+        std::assert_matches!(error.downcast_ref(), Some(CoreError::Filesystem(_)));
         Ok(())
     }
 

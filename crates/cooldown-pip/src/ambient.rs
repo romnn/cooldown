@@ -230,6 +230,7 @@ fn config_files(get: &dyn Fn(&str) -> Option<OsString>) -> Vec<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::lock::Include;
     use indoc::indoc;
 
     fn tmp_root() -> (tempfile::TempDir, Utf8PathBuf) {
@@ -325,10 +326,12 @@ mod tests {
             "idna==3.7 --hash=sha256:0"
         ));
         assert_eq!(
-            crate::lock::line_include_targets(
-                "--pre -r base.txt -climits.txt --constraint=all.txt"
-            ),
-            ["base.txt", "limits.txt", "all.txt"]
+            crate::lock::line_includes("--pre -r base.txt -climits.txt --constraint=all.txt"),
+            [
+                Include::Requirements("base.txt"),
+                Include::Constraints("limits.txt"),
+                Include::Constraints("all.txt"),
+            ]
         );
         assert!(env_routes(
             &|key| (key == "PIP_EXTRA_INDEX_URL").then(|| pypi.into())

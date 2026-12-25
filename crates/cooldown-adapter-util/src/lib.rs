@@ -8,7 +8,7 @@ pub mod tree;
 pub use driver::{
     Driver, confidential_output, program_on_path, resolve_program, supervised_output,
 };
-pub use scratch::{canonical_path, outside_project};
+pub use scratch::{canonical_path, lexically_normal, outside_project};
 
 use camino::Utf8Path;
 use cooldown_core::{
