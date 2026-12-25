@@ -31,8 +31,6 @@ fn advisory_mapping_matches_osv() {
 
 struct TestServer {
     base_url: String,
-    /// The path of every request, in order.
-    requests: Arc<parking_lot::Mutex<Vec<String>>>,
     stop: Arc<AtomicBool>,
     handle: Option<JoinHandle<()>>,
 }
@@ -58,8 +56,6 @@ impl TestServer {
         let addr = listener.local_addr().expect("local addr");
         let stop = Arc::new(AtomicBool::new(false));
         let stop_thread = stop.clone();
-        let requests = Arc::new(parking_lot::Mutex::new(Vec::new()));
-        let log = Arc::clone(&requests);
         let handle = thread::spawn(move || {
             while !stop_thread.load(Ordering::Relaxed) {
                 match listener.accept() {
@@ -73,7 +69,6 @@ impl TestServer {
                             .nth(1)
                             .unwrap_or("/")
                             .to_string();
-                        log.lock().push(path.clone());
                         if let Some((delayed_path, delay)) = delayed_response
                             && path == delayed_path
                         {
@@ -100,7 +95,6 @@ impl TestServer {
         });
         TestServer {
             base_url: format!("http://{addr}"),
-            requests,
             stop,
             handle: Some(handle),
         }
@@ -587,10 +581,21 @@ async fn releases_skip_cross_major_probe_when_scope_is_current_major_only() {
 async fn the_proxies_go_env_names_are_asked_and_none_for_a_private_module() -> eyre::Result<()> {
     use std::os::unix::fs::PermissionsExt as _;
 
-    let server = TestServer::new(HashMap::from([(
-        "/example.com/public/@v/v1.0.0.info".to_string(),
-        (200, r#"{"Version":"v1.0.0","Time":"2026-01-01T00:00:00Z"}"#),
-    )]));
+    // The proxy answers for the private module too, so a question about it would show in the result.
+    let info = r#"{"Version":"v1.0.0","Time":"2026-01-01T00:00:00Z"}"#;
+    let server = TestServer::new(HashMap::from(
+        [
+            ("/example.com/public/@v/v1.0.0.info", info),
+            ("/example.com/public/v2/@v/list", "v2.1.0\n"),
+            ("/example.com/public/v2/@v/v2.1.0.info", info),
+            ("/corp.example/secret/v2/@v/v2.0.0.info", info),
+            ("/corp.example/secret/v2/@v/list", "v2.0.0\nv2.1.0\n"),
+            ("/corp.example/secret/v2/@v/v2.1.0.info", info),
+            ("/corp.example/secret/v3/@v/list", "v3.0.0\n"),
+            ("/corp.example/secret/v3/@v/v3.0.0.info", info),
+        ]
+        .map(|(path, body)| (path.to_string(), (200, body))),
+    ));
     let directory = tempfile::tempdir()?;
     let root = Utf8PathBuf::from_path_buf(directory.path().to_path_buf())
         .map_err(|path| eyre::eyre!("temporary path is not UTF-8: {}", path.display()))?;
@@ -638,37 +643,31 @@ async fn the_proxies_go_env_names_are_asked_and_none_for_a_private_module() -> e
     let mut found = Vec::new();
     for dep in tool.dependencies(&project, DepScope::Graph).await? {
         let locked = tool.locked_release(&dep, &fetch).await?;
-        tool.releases(&dep, &fetch, CandidateScope::AllowCrossMajor)
+        let releases = tool
+            .releases(&dep, &fetch, CandidateScope::AllowCrossMajor)
             .await?;
         found.push((
             dep.package.name,
             dep.package.registry,
             locked.published_at.is_some(),
+            releases
+                .iter()
+                .any(|release| release.version != dep.current),
         ));
     }
 
+    // Only the public module has a publish time and another version, its next major.
     assert_eq!(
         found,
         [
             (
                 "example.com/public".to_string(),
                 Some("127.0.0.1".to_string()),
+                true,
                 true
             ),
-            ("corp.example/secret/v2".to_string(), None, false),
+            ("corp.example/secret/v2".to_string(), None, false, false),
         ]
-    );
-    // The public module's other majors are looked for; nothing of the private one is.
-    let requests = server.requests.lock().clone();
-    assert!(
-        requests
-            .iter()
-            .any(|path| path == "/example.com/public/v2/@v/list"),
-        "{requests:?}"
-    );
-    assert!(
-        !requests.iter().any(|path| path.contains("corp.example")),
-        "{requests:?}"
     );
     Ok(())
 }
