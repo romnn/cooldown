@@ -6,7 +6,7 @@
 
 use async_trait::async_trait;
 use cooldown_core::{ArtifactId, CoreError, PackageId, PackageRegistry, RawRelease, Version};
-use cooldown_registry::{SharedHttp, ttl};
+use cooldown_registry::{Freshness, SharedHttp, find_listed, ttl};
 use jiff::Timestamp;
 
 const DEFAULT_BASE: &str = "https://rubygems.org";
@@ -60,12 +60,16 @@ impl RubyGems {
         )
     }
 
-    async fn get_versions(&self, name: &str) -> Result<Option<Vec<GemVersion>>, CoreError> {
+    async fn get_versions(
+        &self,
+        name: &str,
+        freshness: Freshness,
+    ) -> Result<Option<Vec<GemVersion>>, CoreError> {
         let url = format!(
             "{}/api/v1/versions/{name}.json",
             self.base.trim_end_matches('/')
         );
-        let resp = self.http.get(&url, ttl::LISTING).await?;
+        let resp = self.http.get(&url, freshness).await?;
         if resp.is_not_found() {
             return Ok(None);
         }
@@ -81,7 +85,10 @@ impl RubyGems {
 #[async_trait]
 impl PackageRegistry for RubyGems {
     async fn releases(&self, package: &PackageId) -> Result<Vec<RawRelease>, CoreError> {
-        let Some(versions) = self.get_versions(&package.name).await? else {
+        let Some(versions) = self
+            .get_versions(&package.name, ttl::LISTING.into())
+            .await?
+        else {
             return Err(CoreError::NotFound(package.name.clone()));
         };
         Ok(versions
@@ -110,17 +117,15 @@ impl PackageRegistry for RubyGems {
         version: &Version,
         _artifacts: &[ArtifactId],
     ) -> Result<Option<Timestamp>, CoreError> {
-        let Some(versions) = self.get_versions(&pkg.name).await? else {
-            return Ok(None);
-        };
-        Ok(self.guard(
-            &pkg.name,
-            version.as_str(),
-            versions
-                .iter()
-                .find(|gv| gv.number == version.as_str())
-                .and_then(|gv| gv.created_at.as_deref())
-                .and_then(|s| s.parse::<Timestamp>().ok()),
-        ))
+        let published = find_listed(
+            ttl::LISTING,
+            |freshness| self.get_versions(&pkg.name, freshness),
+            |versions| {
+                let gem = versions.iter().find(|gv| gv.number == version.as_str())?;
+                gem.created_at.as_deref()?.parse::<Timestamp>().ok()
+            },
+        )
+        .await?;
+        Ok(self.guard(&pkg.name, version.as_str(), published))
     }
 }

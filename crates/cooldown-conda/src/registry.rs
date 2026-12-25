@@ -10,7 +10,7 @@
 
 use async_trait::async_trait;
 use cooldown_core::{ArtifactId, CoreError, PackageId, PackageRegistry, RawRelease, Version};
-use cooldown_registry::{SharedHttp, ttl};
+use cooldown_registry::{Freshness, SharedHttp, find_listed, ttl};
 use jiff::Timestamp;
 use std::collections::HashMap;
 
@@ -79,13 +79,17 @@ impl Conda {
         )
     }
 
-    async fn get_doc(&self, name: &str) -> Result<Option<PackageDoc>, CoreError> {
+    async fn get_doc(
+        &self,
+        name: &str,
+        freshness: Freshness,
+    ) -> Result<Option<PackageDoc>, CoreError> {
         let url = format!(
             "{}/package/{}/{name}",
             self.base.trim_end_matches('/'),
             self.channel
         );
-        let resp = self.http.get(&url, ttl::LISTING).await?;
+        let resp = self.http.get(&url, freshness).await?;
         if resp.is_not_found() {
             return Ok(None);
         }
@@ -123,7 +127,7 @@ impl Conda {
 #[async_trait]
 impl PackageRegistry for Conda {
     async fn releases(&self, package: &PackageId) -> Result<Vec<RawRelease>, CoreError> {
-        let Some(doc) = self.get_doc(&package.name).await? else {
+        let Some(doc) = self.get_doc(&package.name, ttl::LISTING.into()).await? else {
             return Err(CoreError::NotFound(package.name.clone()));
         };
         let times = Self::earliest_times(doc.files);
@@ -148,14 +152,16 @@ impl PackageRegistry for Conda {
         version: &Version,
         _artifacts: &[ArtifactId],
     ) -> Result<Option<Timestamp>, CoreError> {
-        let Some(doc) = self.get_doc(&pkg.name).await? else {
-            return Ok(None);
-        };
-        let times = Self::earliest_times(doc.files);
-        Ok(self.guard(
-            &pkg.name,
-            version.as_str(),
-            times.get(version.as_str()).copied(),
-        ))
+        let published = find_listed(
+            ttl::LISTING,
+            |freshness| self.get_doc(&pkg.name, freshness),
+            |doc| {
+                Self::earliest_times(doc.files)
+                    .get(version.as_str())
+                    .copied()
+            },
+        )
+        .await?;
+        Ok(self.guard(&pkg.name, version.as_str(), published))
     }
 }

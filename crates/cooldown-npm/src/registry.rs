@@ -5,7 +5,7 @@
 use cooldown_core::{
     ArtifactId, CoreError, Dependency, FetchBatch, PackageId, RawRelease, Version,
 };
-use cooldown_registry::{SharedHttp, ttl};
+use cooldown_registry::{Freshness, SharedHttp, find_listed, ttl};
 use jiff::Timestamp;
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -239,9 +239,9 @@ impl NpmRegistry {
     /// Fetches and parses the package document, returning `None` on a 404 so callers can decide
     /// whether an absent package is a hard error (release listing) or simply unknown (publish-time
     /// lookup).
-    async fn get_doc(&self, name: &str) -> Result<Option<Doc>, CoreError> {
+    async fn get_doc(&self, name: &str, freshness: Freshness) -> Result<Option<Doc>, CoreError> {
         let url = self.doc_url(name);
-        let (resp, deferred) = self.http.get_deferred(&url, self.listing_ttl()).await?;
+        let (resp, deferred) = self.http.get_deferred(&url, freshness).await?;
         let doc = if resp.is_not_found() {
             Ok(None)
         } else if !resp.is_success() {
@@ -262,24 +262,25 @@ impl NpmRegistry {
 
     /// Fetches the package document as [`get_doc`](Self::get_doc) does, once per `batch`.
     ///
-    /// Every copy of the package that the batch reads gets the outcome of the batch's one fetch,
-    /// success or failure, just as one fetch serves every version of a package.
+    /// Every copy of the package that the batch reads with the same `freshness` gets the outcome of
+    /// one fetch, success or failure, just as one fetch serves every version of a package.
     /// A failure that cannot be handed to each copy unchanged is not kept, so the next copy
     /// fetches on its own.
     /// Without a batch, each call fetches.
     async fn batch_doc(
         &self,
         name: &str,
+        freshness: Freshness,
         batch: Option<&FetchBatch>,
     ) -> Result<Option<Arc<Doc>>, CoreError> {
-        let key = format!("npm package document {}", self.doc_url(name));
+        let key = format!("npm package document {} {freshness:?}", self.doc_url(name));
         let Some(cell) = batch.and_then(|batch| batch.entry(&key, OnceCell::<BatchDoc>::new))
         else {
-            return Ok(self.get_doc(name).await?.map(Arc::new));
+            return Ok(self.get_doc(name, freshness).await?.map(Arc::new));
         };
         let outcome = cell
             .get_or_try_init(|| async {
-                match self.get_doc(name).await {
+                match self.get_doc(name, freshness).await {
                     Ok(doc) => Ok(Ok(doc.map(Arc::new))),
                     Err(error) => DocFailure::of(&error).map(Err).ok_or(error),
                 }
@@ -298,19 +299,18 @@ impl NpmRegistry {
         artifacts: &[ArtifactId],
         batch: Option<&FetchBatch>,
     ) -> Result<Option<Timestamp>, CoreError> {
-        let Some(doc) = self.batch_doc(&pkg.name, batch).await? else {
-            return Ok(None);
-        };
-        if !doc.serves(version, artifacts) {
-            return Ok(None);
-        }
-        Ok(self.guard(
-            &pkg.name,
-            version.as_str(),
-            doc.time
-                .get(version.as_str())
-                .and_then(|s| s.parse::<Timestamp>().ok()),
-        ))
+        let published = find_listed(
+            self.listing_ttl(),
+            |freshness| self.batch_doc(&pkg.name, freshness, batch),
+            |doc| {
+                if !doc.serves(version, artifacts) {
+                    return None;
+                }
+                doc.time.get(version.as_str())?.parse::<Timestamp>().ok()
+            },
+        )
+        .await?;
+        Ok(self.guard(&pkg.name, version.as_str(), published))
     }
 }
 
@@ -370,7 +370,10 @@ impl NpmRegistry {
         batch: Option<&FetchBatch>,
     ) -> Result<NpmPackument, CoreError> {
         let name = &locked.package.name;
-        let Some(doc) = self.batch_doc(name, batch).await? else {
+        let Some(doc) = self
+            .batch_doc(name, self.listing_ttl().into(), batch)
+            .await?
+        else {
             return Err(CoreError::NotFound(name.clone()));
         };
         if !doc.serves(&locked.current, &locked.artifacts) {

@@ -4,7 +4,7 @@
 
 use async_trait::async_trait;
 use cooldown_core::{ArtifactId, CoreError, PackageId, PackageRegistry, RawRelease, Version};
-use cooldown_registry::{SharedHttp, ttl};
+use cooldown_registry::{Freshness, SharedHttp, find_listed, ttl};
 use jiff::Timestamp;
 
 const DEFAULT_INDEX: &str = "https://index.crates.io";
@@ -119,13 +119,14 @@ impl CratesIoIndex {
     async fn fetch_lines<T: serde::de::DeserializeOwned>(
         &self,
         name: &str,
+        freshness: Freshness,
     ) -> Result<Vec<T>, CoreError> {
         let url = format!(
             "{}/{}",
             self.base.trim_end_matches('/'),
             Self::index_path(name)
         );
-        let resp = self.http.get(&url, ttl::LISTING).await?;
+        let resp = self.http.get(&url, freshness).await?;
         if resp.is_not_found() {
             return Err(CoreError::NotFound(name.to_string()));
         }
@@ -162,7 +163,7 @@ impl CratesIoIndex {
         dependency: &str,
         version: &str,
     ) -> Result<Vec<Version>, CoreError> {
-        let lines = self.fetch_lines(requirer).await?;
+        let lines = self.fetch_lines(requirer, ttl::LISTING.into()).await?;
         Ok(admitting(lines, dependency, version))
     }
 
@@ -180,7 +181,7 @@ impl CratesIoIndex {
 #[async_trait]
 impl PackageRegistry for CratesIoIndex {
     async fn releases(&self, package: &PackageId) -> Result<Vec<RawRelease>, CoreError> {
-        let lines: Vec<IndexLine> = self.fetch_lines(&package.name).await?;
+        let lines: Vec<IndexLine> = self.fetch_lines(&package.name, ttl::LISTING.into()).await?;
         Ok(lines
             .into_iter()
             .map(|l| {
@@ -205,17 +206,16 @@ impl PackageRegistry for CratesIoIndex {
         version: &Version,
         _artifacts: &[ArtifactId],
     ) -> Result<Option<Timestamp>, CoreError> {
-        let lines: Vec<IndexLine> = self.fetch_lines(&pkg.name).await?;
-        match lines.into_iter().find(|l| l.vers == version.as_str()) {
-            Some(l) => {
-                let t = l
-                    .pubtime
-                    .as_deref()
-                    .and_then(|s| s.parse::<Timestamp>().ok());
-                Ok(self.guard(&pkg.name, version.as_str(), t))
-            }
-            None => Ok(None),
-        }
+        let published = find_listed(
+            ttl::LISTING,
+            |freshness| async move { self.fetch_lines(&pkg.name, freshness).await.map(Some) },
+            |lines: Vec<IndexLine>| {
+                let line = lines.iter().find(|line| line.vers == version.as_str())?;
+                line.pubtime.as_deref()?.parse::<Timestamp>().ok()
+            },
+        )
+        .await?;
+        Ok(self.guard(&pkg.name, version.as_str(), published))
     }
 }
 
@@ -230,6 +230,45 @@ mod tests {
         assert_eq!(CratesIoIndex::index_path("log"), "3/l/log");
         assert_eq!(CratesIoIndex::index_path("serde"), "se/rd/serde");
         assert_eq!(CratesIoIndex::index_path("Serde"), "se/rd/serde"); // lowercased
+    }
+
+    /// A crate locked after its index file was cached is missing from that copy, so its age is not
+    /// called unknown on the copy's word: the registry, unreachable here, is asked and its failure
+    /// reported.
+    #[tokio::test]
+    async fn a_version_the_cached_index_lacks_is_looked_up_in_the_registry() -> Result<(), CoreError>
+    {
+        let cache = tempfile::tempdir()?;
+        let index = CratesIoIndex {
+            http: SharedHttp::new(cache.path(), cooldown_registry::HttpOptions::default())?,
+            base: "http://127.0.0.1:1".to_string(),
+        };
+        cooldown_registry::cache::write_entry(
+            cache.path(),
+            "http://127.0.0.1:1/it/oa/itoa",
+            &cooldown_registry::CacheEntry {
+                fetched_at: Timestamp::now().to_string(),
+                etag: None,
+                status: 200,
+                body: r#"{"name":"itoa","vers":"1.0.18","deps":[],"yanked":false,"pubtime":"2026-01-01T00:00:00Z"}"#
+                    .to_string(),
+                request_body: None,
+                last_modified: None,
+            },
+        )?;
+        let itoa = PackageId::new(crate::CARGO_ID, "itoa", None);
+
+        let cached = index
+            .published_at(&itoa, &Version::new("1.0.18"), &[])
+            .await?;
+        assert_eq!(cached, "2026-01-01T00:00:00Z".parse().ok());
+        std::assert_matches!(
+            index
+                .published_at(&itoa, &Version::new("1.0.19"), &[])
+                .await,
+            Err(CoreError::Transient(_))
+        );
+        Ok(())
     }
 
     /// A release admits a version through any normal or build entry for the crate, renamed ones

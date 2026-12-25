@@ -12,7 +12,7 @@
 use crate::version;
 use async_trait::async_trait;
 use cooldown_core::{ArtifactId, CoreError, PackageId, PackageRegistry, RawRelease, Version};
-use cooldown_registry::{SharedHttp, ttl};
+use cooldown_registry::{Freshness, SharedHttp, find_listed, ttl};
 use jiff::Timestamp;
 
 const DEFAULT_BASE: &str = "https://api.github.com";
@@ -71,12 +71,16 @@ impl GitHubReleases {
     }
 
     /// Fetches up to the 100 most recent releases of `owner/repo`.
-    async fn get_releases(&self, repo: &str) -> Result<Option<Vec<GhRelease>>, CoreError> {
+    async fn get_releases(
+        &self,
+        repo: &str,
+        freshness: Freshness,
+    ) -> Result<Option<Vec<GhRelease>>, CoreError> {
         let url = format!(
             "{}/repos/{repo}/releases?per_page=100",
             self.base.trim_end_matches('/')
         );
-        let resp = self.http.get(&url, ttl::LISTING).await?;
+        let resp = self.http.get(&url, freshness).await?;
         if resp.is_not_found() {
             return Ok(None);
         }
@@ -92,7 +96,10 @@ impl GitHubReleases {
 #[async_trait]
 impl PackageRegistry for GitHubReleases {
     async fn releases(&self, package: &PackageId) -> Result<Vec<RawRelease>, CoreError> {
-        let Some(releases) = self.get_releases(&package.name).await? else {
+        let Some(releases) = self
+            .get_releases(&package.name, ttl::LISTING.into())
+            .await?
+        else {
             return Err(CoreError::NotFound(package.name.clone()));
         };
         Ok(releases
@@ -123,17 +130,17 @@ impl PackageRegistry for GitHubReleases {
         version: &Version,
         _artifacts: &[ArtifactId],
     ) -> Result<Option<Timestamp>, CoreError> {
-        let Some(releases) = self.get_releases(&pkg.name).await? else {
-            return Ok(None);
-        };
-        Ok(self.guard(
-            &pkg.name,
-            version.as_str(),
-            releases
-                .iter()
-                .find(|rel| version::strip_tag_prefix(&rel.tag_name) == version.as_str())
-                .and_then(|rel| rel.published_at.as_deref())
-                .and_then(|s| s.parse::<Timestamp>().ok()),
-        ))
+        let published = find_listed(
+            ttl::LISTING,
+            |freshness| self.get_releases(&pkg.name, freshness),
+            |releases| {
+                let release = releases
+                    .iter()
+                    .find(|rel| version::strip_tag_prefix(&rel.tag_name) == version.as_str())?;
+                release.published_at.as_deref()?.parse::<Timestamp>().ok()
+            },
+        )
+        .await?;
+        Ok(self.guard(&pkg.name, version.as_str(), published))
     }
 }

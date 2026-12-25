@@ -7,7 +7,7 @@ use async_trait::async_trait;
 use cooldown_core::{
     ArtifactId, CoreError, PackageId, PackageRegistry, RawArtifact, RawRelease, Version,
 };
-use cooldown_registry::{SharedHttp, ttl};
+use cooldown_registry::{Freshness, SharedHttp, find_listed, ttl};
 use jiff::Timestamp;
 use std::collections::HashMap;
 
@@ -136,7 +136,8 @@ impl PyPi {
     ///
     /// `None` when PyPI does not know the release or its metadata carries no requirement list,
     /// which a caller must read as "unknown", never as "requires nothing".
-    /// Release metadata is immutable, so the document is cached for as long as a publish time is.
+    /// The requirements of a release never change, so a copy of any age up to
+    /// [`ttl::IMMUTABLE`] serves.
     ///
     /// # Errors
     ///
@@ -161,6 +162,31 @@ impl PyPi {
         let parsed: VersionInfoJson = serde_json::from_str(&resp.body)
             .map_err(|e| CoreError::Parse(format!("{name}@{version}: {e}")))?;
         Ok(parsed.info.requires_dist)
+    }
+
+    /// The files of `name` at `version`, or `None` when PyPI does not know the release.
+    ///
+    /// A listing like any other: files can be added to a release long after its first one.
+    async fn get_files(
+        &self,
+        name: &str,
+        version: &Version,
+        freshness: Freshness,
+    ) -> Result<Option<Vec<PyFile>>, CoreError> {
+        let url = format!(
+            "{}/pypi/{name}/{version}/json",
+            self.base.trim_end_matches('/')
+        );
+        let resp = self.http.get(&url, freshness).await?;
+        if resp.is_not_found() {
+            return Ok(None);
+        }
+        if !resp.is_success() {
+            return Err(CoreError::transient(format!("{url}: HTTP {}", resp.status)));
+        }
+        let parsed: VersionJson = serde_json::from_str(&resp.body)
+            .map_err(|e| CoreError::Parse(format!("{name}@{version}: {e}")))?;
+        Ok(Some(parsed.urls))
     }
 
     fn guard(&self, name: &str, vers: &str, t: Option<Timestamp>) -> Option<Timestamp> {
@@ -221,27 +247,19 @@ impl PackageRegistry for PyPi {
         version: &Version,
         artifacts: &[ArtifactId],
     ) -> Result<Option<Timestamp>, CoreError> {
-        let url = format!(
-            "{}/pypi/{}/{}/json",
-            self.base.trim_end_matches('/'),
-            pkg.name,
-            version
-        );
-        let resp = self.http.get(&url, ttl::IMMUTABLE).await?;
-        if resp.is_not_found() {
-            return Ok(None);
-        }
-        if !resp.is_success() {
-            return Err(CoreError::transient(format!("{url}: HTTP {}", resp.status)));
-        }
-        let parsed: VersionJson = serde_json::from_str(&resp.body)
-            .map_err(|e| CoreError::Parse(format!("{}@{version}: {e}", pkg.name)))?;
-        let release_artifacts = raw_artifacts(&parsed.urls);
-        let published_at = if artifacts.is_empty() || release_artifacts.is_empty() {
-            newest_or_none(file_upload_times(&parsed.urls))
-        } else {
-            published_at_for_artifacts(&release_artifacts, artifacts)
-        };
-        Ok(self.guard(&pkg.name, version.as_str(), published_at))
+        let published = find_listed(
+            ttl::LISTING,
+            |freshness| self.get_files(&pkg.name, version, freshness),
+            |files| {
+                let release_artifacts = raw_artifacts(&files);
+                if artifacts.is_empty() || release_artifacts.is_empty() {
+                    newest_or_none(file_upload_times(&files))
+                } else {
+                    published_at_for_artifacts(&release_artifacts, artifacts)
+                }
+            },
+        )
+        .await?;
+        Ok(self.guard(&pkg.name, version.as_str(), published))
     }
 }

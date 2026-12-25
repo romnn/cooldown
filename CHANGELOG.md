@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- **`check` and `upgrade` no longer let a release pass that was published after its version list was
+  cached.** A locked version the cached list lacks is looked up in the registry, and `check` fails
+  when the registry cannot be reached instead of calling the age unknown. The files of a PyPI release
+  are looked up again after an hour instead of a week.
 - **An `upgrade` no longer reports a package as held once another of its moves answered the hold,**
   by carrying the package to its target, past it, or out of the lock. The row or warning goes, the
   package's own move is reported instead of hidden, and `--strict` passes.

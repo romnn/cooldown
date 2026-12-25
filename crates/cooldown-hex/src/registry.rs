@@ -6,7 +6,7 @@
 
 use async_trait::async_trait;
 use cooldown_core::{ArtifactId, CoreError, PackageId, PackageRegistry, RawRelease, Version};
-use cooldown_registry::{SharedHttp, ttl};
+use cooldown_registry::{Freshness, SharedHttp, find_listed, ttl};
 use jiff::Timestamp;
 use std::collections::HashMap;
 
@@ -78,9 +78,13 @@ impl Hex {
         )
     }
 
-    async fn get_package(&self, name: &str) -> Result<Option<Package>, CoreError> {
+    async fn get_package(
+        &self,
+        name: &str,
+        freshness: Freshness,
+    ) -> Result<Option<Package>, CoreError> {
         let url = format!("{}/api/packages/{name}", self.base.trim_end_matches('/'));
-        let resp = self.http.get(&url, ttl::LISTING).await?;
+        let resp = self.http.get(&url, freshness).await?;
         if resp.is_not_found() {
             return Ok(None);
         }
@@ -96,7 +100,7 @@ impl Hex {
 #[async_trait]
 impl PackageRegistry for Hex {
     async fn releases(&self, package: &PackageId) -> Result<Vec<RawRelease>, CoreError> {
-        let Some(pkg) = self.get_package(&package.name).await? else {
+        let Some(pkg) = self.get_package(&package.name, ttl::LISTING.into()).await? else {
             return Err(CoreError::NotFound(package.name.clone()));
         };
         Ok(pkg
@@ -126,19 +130,17 @@ impl PackageRegistry for Hex {
         version: &Version,
         _artifacts: &[ArtifactId],
     ) -> Result<Option<Timestamp>, CoreError> {
-        let Some(package) = self.get_package(&pkg.name).await? else {
-            return Ok(None);
-        };
-        Ok(self.guard(
-            &pkg.name,
-            version.as_str(),
-            package
-                .releases
-                .iter()
-                .find(|rel| rel.version == version.as_str())
-                .and_then(|rel| rel.inserted_at.as_deref())
-                .and_then(|s| s.parse::<Timestamp>().ok()),
-        ))
+        let published = find_listed(
+            ttl::LISTING,
+            |freshness| self.get_package(&pkg.name, freshness),
+            |package| {
+                let mut releases = package.releases.iter();
+                let release = releases.find(|rel| rel.version == version.as_str())?;
+                release.inserted_at.as_deref()?.parse::<Timestamp>().ok()
+            },
+        )
+        .await?;
+        Ok(self.guard(&pkg.name, version.as_str(), published))
     }
 }
 

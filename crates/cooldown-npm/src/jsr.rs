@@ -7,7 +7,7 @@
 
 use async_trait::async_trait;
 use cooldown_core::{ArtifactId, CoreError, PackageId, PackageRegistry, RawRelease, Version};
-use cooldown_registry::{SharedHttp, ttl};
+use cooldown_registry::{Freshness, SharedHttp, find_listed, ttl};
 use jiff::Timestamp;
 use std::collections::HashMap;
 
@@ -76,9 +76,9 @@ impl JsrRegistry {
         format!("{}/{}/meta.json", self.base.trim_end_matches('/'), name)
     }
 
-    async fn get_meta(&self, name: &str) -> Result<Option<Meta>, CoreError> {
+    async fn get_meta(&self, name: &str, freshness: Freshness) -> Result<Option<Meta>, CoreError> {
         let url = self.meta_url(name);
-        let resp = self.http.get(&url, ttl::LISTING).await?;
+        let resp = self.http.get(&url, freshness).await?;
         if resp.is_not_found() {
             return Ok(None);
         }
@@ -94,7 +94,7 @@ impl JsrRegistry {
 #[async_trait]
 impl PackageRegistry for JsrRegistry {
     async fn releases(&self, package: &PackageId) -> Result<Vec<RawRelease>, CoreError> {
-        let Some(meta) = self.get_meta(&package.name).await? else {
+        let Some(meta) = self.get_meta(&package.name, ttl::LISTING.into()).await? else {
             return Err(CoreError::NotFound(package.name.clone()));
         };
         Ok(meta
@@ -124,16 +124,15 @@ impl PackageRegistry for JsrRegistry {
         version: &Version,
         _artifacts: &[ArtifactId],
     ) -> Result<Option<Timestamp>, CoreError> {
-        let Some(meta) = self.get_meta(&pkg.name).await? else {
-            return Ok(None);
-        };
-        Ok(self.guard(
-            &pkg.name,
-            version.as_str(),
-            meta.versions
-                .get(version.as_str())
-                .and_then(|info| info.created_at.as_deref())
-                .and_then(|s| s.parse::<Timestamp>().ok()),
-        ))
+        let published = find_listed(
+            ttl::LISTING,
+            |freshness| self.get_meta(&pkg.name, freshness),
+            |meta| {
+                let info = meta.versions.get(version.as_str())?;
+                info.created_at.as_deref()?.parse::<Timestamp>().ok()
+            },
+        )
+        .await?;
+        Ok(self.guard(&pkg.name, version.as_str(), published))
     }
 }
