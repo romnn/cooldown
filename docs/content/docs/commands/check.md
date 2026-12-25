@@ -24,6 +24,8 @@ Because the gate is fail-closed, a non-zero exit is its contract — wire it int
 
 `check` evaluates **direct and transitive** dependencies by default, because the resolved graph — not your manifest — is what actually ends up in your build. A [`floor`]({{< ref "../configuration/precedence.md" >}}) applies to transitive dependencies too.
 
+A locked package that comes from Git, a URL or a registry `cooldown` does not read has no known publish time, and `check` does not judge it. The summary line counts such packages as `not judged`, and `--json` names each with its source under `unjudged`. They do not fail the gate. Workspace members and local directories are not among them.
+
 For a too-fresh transitive you can't act on (a graph-held pin, or one you'd rather not block CI on), `--transitive` relaxes the gate — but the strict default stays opt-out, never opt-in:
 
 - **`--transitive allow`** — keep too-fresh transitives visible but non-fatal.

@@ -21,7 +21,7 @@ use cooldown_core::{
     PackageId, PackageRegistry, Plan, PreparedMutation, Project, ProjectMarker,
     ProjectMutationFile, ProjectMutationJournal, ProjectMutationState, Release, ReleaseFetcher,
     ReleaseOrder, Result, RewriteMode, SkipReason, Skipped, ToolId, ToolRead, ToolWrite,
-    UpdateKind, VerifyReport, Version, failure_detail,
+    UnjudgedPackage, UpdateKind, VerifyReport, Version, failure_detail,
 };
 use cooldown_registry::SharedHttp;
 use std::cmp::Ordering;
@@ -912,6 +912,22 @@ impl ToolRead for DenoTool {
 
     fn compare_versions(&self, left: &str, right: &str) -> Option<std::cmp::Ordering> {
         Some(version::compare(left, right))
+    }
+
+    /// The hosts of the modules that the sources import by URL, each named once.
+    async fn unjudged(&self, project: &Project) -> Result<Vec<UnjudgedPackage>> {
+        let content = std::fs::read_to_string(project.root.join("deno.lock"))?;
+        let lock: serde_json::Value = serde_json::from_str(&content)
+            .map_err(|err| CoreError::LockUnreadable(format!("deno.lock: {err}")))?;
+        let modules = lock.get("remote").and_then(serde_json::Value::as_object);
+        let modules = modules.into_iter().flat_map(serde_json::Map::keys);
+        let hosts: BTreeSet<String> = modules
+            .map(|url| cooldown_core::redact::host_label("https", url))
+            .collect();
+        Ok(hosts
+            .into_iter()
+            .map(|host| UnjudgedPackage::new(host.as_str(), None, &host))
+            .collect())
     }
 
     async fn dependencies(&self, project: &Project, scope: DepScope) -> Result<Vec<Dependency>> {

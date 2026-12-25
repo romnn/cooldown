@@ -8,8 +8,8 @@ use super::lock::ProjectAccessWriteGuard;
 use super::read::ReadProjectCtx;
 use super::{
     CheckItem, CheckMeta, CheckStatus, CheckSummary, Exit, FetchedRelease, LockReportAction,
-    ProjectProgress, RunOpts, TransitiveGate, Window, Workspace, age_days, diag_from_error,
-    lock_report_outcome, render_window, stale_evaluation_skipped,
+    ProjectProgress, RunOpts, TransitiveGate, UnjudgedItem, Window, Workspace, age_days,
+    diag_from_error, lock_report_outcome, render_window, stale_evaluation_skipped,
 };
 use cooldown_core::{
     DepScope, Dependency, Diagnostic, DiagnosticKind, LockVerifyReport, Origin, Resolution,
@@ -77,6 +77,7 @@ struct CheckAccum {
     /// Set when a stricter-native override tripped under `strict-native`.
     stricter_native_tripped: bool,
     items: Vec<CheckItem>,
+    unjudged: Vec<UnjudgedItem>,
     warnings: Vec<Diagnostic>,
     errors: Vec<Diagnostic>,
 }
@@ -96,6 +97,7 @@ impl CheckAccum {
         self.security_relevant += project.security_relevant;
         self.stricter_native_tripped |= project.stricter_native_tripped;
         self.items.append(&mut project.items);
+        self.unjudged.append(&mut project.unjudged);
         self.warnings.append(&mut project.warnings);
         self.errors.append(&mut project.errors);
     }
@@ -307,9 +309,15 @@ impl<'a> CheckRunner<'a> {
             return;
         }
 
-        let deps = self.read_dependencies(pctx, &read).await;
-        let deps = match deps {
-            Some(deps) => self.confirm_verified_inputs(pctx, &read, deps).await,
+        let deps = match self.read_dependencies(pctx, &read).await {
+            Some(deps) => {
+                let unjudged = self.read_unjudged(pctx, &read).await;
+                let deps = self.confirm_verified_inputs(pctx, &read, deps).await;
+                if deps.is_some() {
+                    self.acc.unjudged.extend(unjudged);
+                }
+                deps
+            }
             None => None,
         };
         // The leases cover the project reads above; what follows reads no project file.
@@ -371,6 +379,31 @@ impl<'a> CheckRunner<'a> {
                 None
             }
         }
+    }
+
+    /// The locked packages the gate says nothing about.
+    async fn read_unjudged(
+        &mut self,
+        pctx: &super::ProjectCtx,
+        read: &ReadProjectCtx<'_>,
+    ) -> Vec<UnjudgedItem> {
+        let packages = read.adapter.unjudged(&pctx.project).await;
+        let packages = packages.unwrap_or_else(|error| {
+            let error = diag_from_error(&error, pctx.tool, &read.project_label, None);
+            self.acc.errors.push(error);
+            Vec::new()
+        });
+        packages
+            .into_iter()
+            .filter(|package| Workspace::package_in_scope(self.opts, &package.name))
+            .map(|package| UnjudgedItem {
+                name: package.name,
+                tool: pctx.tool.as_str().to_string(),
+                project: read.project_label.clone(),
+                version: package.version,
+                source: package.source,
+            })
+            .collect()
     }
 
     async fn read_dependencies(
@@ -858,6 +891,7 @@ fn finalize_check(ws: &Workspace, opts: &RunOpts, mut acc: CheckAccum) -> CheckO
         } else {
             "environment".into()
         },
+        unjudged: std::mem::take(&mut acc.unjudged),
     };
     let exit = check_exit(&acc, err_count, opts);
     // An error already explains an empty run; otherwise a run that evaluated nothing must say so,

@@ -17,7 +17,7 @@ use cooldown_core::{
     PackageRegistry, Plan, PreparedMutation, Project, ProjectMarker, ProjectMutationFile,
     ProjectMutationJournal, ProjectMutationState, RawRelease, Release, ReleaseFetcher,
     ReleaseOrder, ReleaseQuality, ResolveInputs, Result, SkipReason, Skipped, ToolId, ToolRead,
-    ToolWrite, UpdateKind, VerifyReport, Version,
+    ToolWrite, UnjudgedPackage, UpdateKind, VerifyReport, Version,
 };
 use cooldown_registry::SharedHttp;
 use cooldown_uv::PyPi;
@@ -338,6 +338,11 @@ impl<L: PyLayout> ToolRead for PyTool<L> {
 
     fn compare_versions(&self, left: &str, right: &str) -> Option<std::cmp::Ordering> {
         Some(version::compare(left, right))
+    }
+
+    /// `check` refuses every `requirements.txt`, and `poetry check` a lock with such a package.
+    async fn unjudged(&self, _project: &Project) -> Result<Vec<UnjudgedPackage>> {
+        Ok(Vec::new())
     }
 
     async fn dependencies(&self, project: &Project, scope: DepScope) -> Result<Vec<Dependency>> {

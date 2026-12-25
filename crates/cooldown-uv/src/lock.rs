@@ -5,7 +5,7 @@
 use crate::artifact::{artifact_id_from_url, newest_or_none, published_at_for_artifacts};
 use crate::cutoff::{Cutoffs, RecordedOptions};
 use camino::{Utf8Path, Utf8PathBuf};
-use cooldown_core::{ArtifactId, CoreError, RawArtifact};
+use cooldown_core::{ArtifactId, CoreError, RawArtifact, UnjudgedPackage};
 use jiff::Timestamp;
 use std::collections::HashMap;
 
@@ -327,6 +327,23 @@ pub struct UvLock {
 }
 
 impl UvLock {
+    /// The packages that come from Git or a URL, which no index dates.
+    #[must_use]
+    pub fn unjudged(&self) -> Vec<UnjudgedPackage> {
+        self.packages
+            .iter()
+            .filter_map(|package| {
+                let source = package.source.as_ref()?;
+                let from = source.git.as_ref().or(source.url.as_ref())?;
+                Some(UnjudgedPackage::new(
+                    package.name.clone(),
+                    package.version.clone(),
+                    from,
+                ))
+            })
+            .collect()
+    }
+
     /// Parses the TOML contents of a `uv.lock` file.
     ///
     /// # Errors

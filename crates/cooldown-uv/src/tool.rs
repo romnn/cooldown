@@ -24,7 +24,7 @@ use cooldown_core::{
     Plan, PreparedMutation, Project, ProjectMarker, ProjectMutationFile, ProjectMutationJournal,
     ProjectMutationState, RawRelease, Release, ReleaseFetcher, ReleaseOrder, ReleaseQuality,
     ResolveInputs, ResolvedPolicy, Result, RewriteMode, SkipReason, Skipped, SyncReport, SyncScope,
-    ToolId, ToolRead, ToolWrite, UpdateKind, VerifyReport, Version,
+    ToolId, ToolRead, ToolWrite, UnjudgedPackage, UpdateKind, VerifyReport, Version,
 };
 use cooldown_registry::SharedHttp;
 use jiff::Timestamp;
@@ -289,6 +289,10 @@ impl ToolRead for UvTool {
 
     fn compare_versions(&self, left: &str, right: &str) -> Option<std::cmp::Ordering> {
         Some(version::compare(left, right))
+    }
+
+    async fn unjudged(&self, project: &Project) -> Result<Vec<UnjudgedPackage>> {
+        Ok(read_lock(project)?.unjudged())
     }
 
     async fn dependencies(&self, project: &Project, scope: DepScope) -> Result<Vec<Dependency>> {

@@ -386,6 +386,16 @@ fn pair_the_lock(eco: &FakeEco) {
 
 #[async_trait]
 impl ToolRead for FakeEco {
+    /// The packages an `unjudged` marker lists, one `<name> <source>` per line.
+    async fn unjudged(&self, _project: &Project) -> Result<Vec<UnjudgedPackage>> {
+        let listed = std::fs::read_to_string(self.root.join("unjudged")).unwrap_or_default();
+        Ok(listed
+            .lines()
+            .filter_map(|line| line.split_once(' '))
+            .map(|(name, source)| UnjudgedPackage::new(name, None, source))
+            .collect())
+    }
+
     /// One declaration per attributed member, as an adapter reading a lock with per-member records
     /// would report it: the range is the caret of the current pin, the resolved version the pin.
     /// The `manifest-only-declarations` marker (`<package> <member name> <member path>` per line)
@@ -1103,6 +1113,10 @@ impl ToolRead for UnknownLockFake {
 
     fn project_marker(&self) -> cooldown_core::ProjectMarker {
         self.0.project_marker()
+    }
+
+    async fn unjudged(&self, _project: &Project) -> Result<Vec<cooldown_core::UnjudgedPackage>> {
+        Ok(Vec::new())
     }
 
     async fn dependencies(&self, project: &Project, scope: DepScope) -> Result<Vec<Dependency>> {
@@ -2580,6 +2594,68 @@ async fn a_baseline_drops_only_the_entries_the_run_judged() -> eyre::Result<()> 
 
     let unreachable = workspace(&[old, young]);
     assert!(unreachable.baseline_entries(&opts()).await.is_err());
+    Ok(())
+}
+
+/// A locked package that no registry dates is named beside the verdicts and does not change them.
+#[tokio::test]
+async fn check_names_the_packages_it_does_not_judge() -> eyre::Result<()> {
+    let TmpRoot { guard: _g, root } = tmp_root();
+    std::fs::write(
+        root.join("unjudged"),
+        indoc! {"
+            kit git+https://user:secret@git.example/kit#0123abc
+            other https://files.example/other.tgz
+        "},
+    )?;
+    let fake = FakeEco {
+        direct: vec![dep("a", "v1.0.0", true)],
+        transitive: Vec::new(),
+        fresh_transitive: None,
+        releases: HashMap::new(),
+        locked: HashMap::from([(
+            "a".to_string(),
+            rel("v1.0.0", 0, Some("2026-01-01T00:00:00Z"), None),
+        )]),
+        inject_fresh_on_apply: false,
+        collateral_on_apply: Vec::new(),
+        edge_rebinds_on_apply: Vec::new(),
+        stale_lock: false,
+        fail_graph_after_apply: false,
+        fail_locked_release_after_apply_for: None,
+        stale_lock_after_apply: false,
+        build_fails_after_apply: false,
+        confirm_strips: None,
+        widens_declared_bounds: true,
+        repins_exact_pins: true,
+        state: Mutex::new(State::default()),
+        root,
+    };
+    let ws = workspace(fake, Baseline::default());
+
+    let all = ws.check(&opts()).await;
+    let selected = ws
+        .check(&RunOpts {
+            package: vec![PatternGlob::new("kit")?],
+            ..opts()
+        })
+        .await;
+
+    assert_eq!(all.exit, Exit::Ok);
+    assert_eq!(all.summary.checked, 1);
+    let names: Vec<&str> = all
+        .meta
+        .unjudged
+        .iter()
+        .map(|package| package.name.as_str())
+        .collect();
+    assert_eq!(names, ["kit", "other"]);
+    let source = &all.meta.unjudged[0].source;
+    assert!(
+        source.contains("git.example/kit") && !source.contains("secret"),
+        "{source}"
+    );
+    assert_eq!(selected.meta.unjudged.len(), 1);
     Ok(())
 }
 
@@ -7158,6 +7234,10 @@ impl ToolRead for RepoScopedFake {
             workspace_root: false,
         }
     }
+    async fn unjudged(&self, _project: &Project) -> Result<Vec<cooldown_core::UnjudgedPackage>> {
+        Ok(Vec::new())
+    }
+
     async fn dependencies(&self, _p: &Project, _scope: DepScope) -> Result<Vec<Dependency>> {
         Ok(Vec::new())
     }
@@ -7432,6 +7512,10 @@ impl ToolRead for ProjectScopedFake {
             workspace_root: false,
         }
     }
+    async fn unjudged(&self, _project: &Project) -> Result<Vec<cooldown_core::UnjudgedPackage>> {
+        Ok(Vec::new())
+    }
+
     async fn dependencies(&self, _p: &Project, _scope: DepScope) -> Result<Vec<Dependency>> {
         Ok(Vec::new())
     }
@@ -7628,6 +7712,10 @@ impl ToolRead for HeldConflictFake {
             workspace_root: true,
         }
     }
+    async fn unjudged(&self, _project: &Project) -> Result<Vec<cooldown_core::UnjudgedPackage>> {
+        Ok(Vec::new())
+    }
+
     async fn dependencies(&self, _p: &Project, _scope: DepScope) -> Result<Vec<Dependency>> {
         Ok(vec![dep("typer", "0.25.1", true)])
     }

@@ -594,6 +594,11 @@ impl ToolRead for GradleTool {
         Some(version::compare(left, right))
     }
 
+    /// `check` refuses every `gradle.lockfile`.
+    async fn unjudged(&self, _project: &Project) -> Result<Vec<cooldown_core::UnjudgedPackage>> {
+        Ok(Vec::new())
+    }
+
     /// Every locked module counts as direct in either scope.
     ///
     /// The lock does not say which ones the build declares, and a build script is a program that

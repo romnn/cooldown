@@ -34,7 +34,7 @@ pub use cooldown_render::{
     AdvisoryConfigInfo, BuildInfo, CheckItem, CheckMeta, CheckStatus, CheckSummary, ConfigItem,
     ConfigSummary, EffectiveInfo, ExplainDeclaration, ExplainMeta, ExplainStep,
     GeneratedMembersInfo, LatestInfo, LockEntry, OutdatedItem, OutdatedStatus, OutdatedSummary,
-    SecurityInfo, SkippedInfo, UpgradeEdgeInfo, UpgradeItem, UpgradeMeta, UpgradeRow,
+    SecurityInfo, SkippedInfo, UnjudgedItem, UpgradeEdgeInfo, UpgradeItem, UpgradeMeta, UpgradeRow,
     UpgradeSummary, Window,
 };
 pub use progress::Progress;

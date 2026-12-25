@@ -746,6 +746,13 @@ mod tests {
             }
         }
 
+        async fn unjudged(
+            &self,
+            _project: &Project,
+        ) -> cooldown_core::Result<Vec<cooldown_core::UnjudgedPackage>> {
+            Ok(Vec::new())
+        }
+
         async fn dependencies(
             &self,
             _project: &Project,
