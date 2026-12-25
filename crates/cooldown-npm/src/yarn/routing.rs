@@ -37,8 +37,10 @@ impl Routing {
     /// `yarn config get npmScopes --json` printed, or `None` for output of another shape.
     pub(super) fn parse(registry: &str, scopes: &str) -> Option<Self> {
         let default = serde_json::from_str::<String>(registry.trim()).ok()?;
-        let Value::Object(entries) = serde_json::from_str::<Value>(scopes.trim()).ok()? else {
-            return None;
+        let entries = match scopes.trim() {
+            // Yarn 4 prints no JSON where nothing sets a scope.
+            "undefined" => serde_json::Map::new(),
+            scopes => serde_json::from_str(scopes).ok()?,
         };
         let mut routed = BTreeMap::new();
         for (scope, entry) in entries {
@@ -98,8 +100,8 @@ async fn config_get(driver: &NodeCmd, root: &Utf8Path, setting: &str) -> Option<
         .ok()
 }
 
-/// Real `yarn config get` output, as Yarn 4.18.1 (and, for [`NO_SCOPES`], Yarn 2.4.3 and 3.1.1)
-/// printed it in throwaway projects.
+/// Real `yarn config get` output, as Yarn printed it in throwaway projects, 4.18.1 where nothing
+/// else is said.
 #[cfg(test)]
 pub(super) mod captures {
     /// `yarn config get npmRegistryServer --json` without configuration.
@@ -116,14 +118,20 @@ pub(super) mod captures {
     /// `npmAlwaysAuth`: Yarn resolves the entry's registry to its own default.
     pub(in crate::yarn) const JSR_ENTRY: &str = r#"{"jsr":{"npmAlwaysAuth":true,"npmAuthIdent":null,"npmAuthToken":null,"npmAuditRegistry":null,"npmPublishRegistry":null,"npmRegistryServer":"https://registry.yarnpkg.com","npmMinimalAgeGate":1440}}"#;
 
+    /// `yarn config get npmScopes --json` without scopes, under Yarn 4.18.1.
+    pub(in crate::yarn) const NO_SCOPES: &str = "undefined\n";
+
     /// `yarn config get npmScopes --json` without scopes, under Yarn 2.4.3 and 3.1.1.
-    pub(in crate::yarn) const NO_SCOPES: &str = "{}\n";
+    pub(in crate::yarn) const NO_SCOPES_BEFORE_YARN_4: &str = "{}\n";
 }
 
 #[cfg(test)]
 mod tests {
     use super::Routing;
-    use super::captures::{JSR_ENTRY, MIRROR_REGISTRY, NO_SCOPES, PRIVATE_SCOPE, PUBLIC_REGISTRY};
+    use super::captures::{
+        JSR_ENTRY, MIRROR_REGISTRY, NO_SCOPES, NO_SCOPES_BEFORE_YARN_4, PRIVATE_SCOPE,
+        PUBLIC_REGISTRY,
+    };
 
     fn routing(registry: &str, scopes: &str) -> Routing {
         Routing::parse(registry, scopes).expect("captured output parses")
@@ -141,7 +149,9 @@ mod tests {
         assert!(routing.reroutes("@corp/internal"));
         assert!(routing.reroutes("@jsr/std__path"));
 
-        assert!(!self::routing(PUBLIC_REGISTRY, NO_SCOPES).reroutes("left-pad"));
+        for no_scopes in [NO_SCOPES, NO_SCOPES_BEFORE_YARN_4] {
+            assert!(!self::routing(PUBLIC_REGISTRY, no_scopes).reroutes("left-pad"));
+        }
     }
 
     /// A mirror reroutes every package that falls back to it, while a scope entry naming the
