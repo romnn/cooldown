@@ -42,9 +42,9 @@ use crate::app::{
     recovery_diagnostics, stale_evaluation_skipped,
 };
 use cooldown_core::{
-    ApplyReport, BaselineViolation, CeilingReason, Change, DepScope, Dependency, Diagnostic,
-    DiagnosticKind, EdgePolicy, FixHold, FixVerdict, JudgedPin, LockReporting, LockStatus,
-    LockedVersion, MemberRef, NativeAdmissionQuery, NativeAssessment, NativeGateQuery,
+    ApplyReport, BaselineViolation, Candidate, CeilingReason, Change, DepScope, Dependency,
+    Diagnostic, DiagnosticKind, EdgePolicy, FixHold, FixVerdict, JudgedPin, LockReporting,
+    LockStatus, LockedVersion, MemberRef, NativeAdmissionQuery, NativeAssessment, NativeGateQuery,
     NativeGateRefusal, PackageId, Plan, ProjectMutationJournal, ProjectMutationState, Release,
     ResolveContext, SkipReason, Skipped, Status, TargetFallback, UpdateKind, Version,
     check_pin_advised, downgrade_candidates, evaluate_advised, evaluate_ceiling_hold_advised,
@@ -655,6 +655,14 @@ struct RejectedUpgrade {
     skipped: Option<SkippedInfo>,
 }
 
+/// The alternative targets of one planned change, in the order they are retried.
+struct FallbackTargets {
+    /// Older targets on the planned target's line, newest first.
+    lower: Vec<Change>,
+    /// The newest target on the current version's line, when the planned target leaves it.
+    current_line: Option<Change>,
+}
+
 struct UpgradeFallback {
     original: Change,
     alternatives: Vec<Change>,
@@ -861,13 +869,13 @@ pub(super) struct ProjectUpgradeExecutor<'a, 'b> {
     /// The policy every batch hands the adapter for what a resolve moves beyond its targets, built
     /// once for the project's execution.
     pin_policy: std::sync::Arc<cooldown_core::PinPolicy>,
-    /// The alternative targets of each planned change, in retry order, as the writer's
-    /// [`TargetFallback`] selects them.
+    /// The alternative targets of each planned change, as the writer's [`TargetFallback`] selects
+    /// them.
     ///
     /// Alternatives reuse the original planning evidence across isolation and replay trials.
     /// They are only ever read from here: they come from the graph the planner read, never from a
     /// trial that already moved it.
-    fallback_changes: HashMap<ChangeKey, Vec<Change>>,
+    fallback_changes: HashMap<ChangeKey, FallbackTargets>,
     /// The advisory relevance of locked pins, keyed by `(name, version, registry)`, captured on
     /// every residual-gate pass ([`graph_violations`](Self::graph_violations)).
     ///
@@ -1777,14 +1785,14 @@ impl<'a, 'b> ProjectUpgradeExecutor<'a, 'b> {
     /// Names the planned candidates that stayed held under `--fast`, which a run without it may
     /// still land.
     ///
-    /// Only a writer with [`TargetFallback::LowerOnSelectedLine`] has a search `--fast` shortens:
+    /// Only a writer with [`TargetFallback::LowerThenCurrentLine`] has a search `--fast` shortens:
     /// its companion retries and older-version fallback trials are skipped, and the adapter
     /// shortens its joint resolves.
     /// The notice is built from the rows still `held` once the pass settled them, so it names none
     /// that another move answered, whichever trial held it.
     fn note_fast_holds(&mut self, held: &[UpgradeItem]) {
         if !self.ctx.opts.fast
-            || self.ctx.writer.target_fallback() != TargetFallback::LowerOnSelectedLine
+            || self.ctx.writer.target_fallback() != TargetFallback::LowerThenCurrentLine
         {
             return;
         }
@@ -1799,7 +1807,7 @@ impl<'a, 'b> ProjectUpgradeExecutor<'a, 'b> {
                 .fallback_changes
                 .get(&key)
                 .into_iter()
-                .flatten()
+                .flat_map(|targets| &targets.lower)
                 .map(|alternative| alternative.to.as_str())
                 .collect();
             let entry = if older.is_empty() {
@@ -2038,7 +2046,7 @@ impl<'a, 'b> ProjectUpgradeExecutor<'a, 'b> {
         let mut rejected: Vec<RejectedUpgrade> = Vec::new();
         let mut search = PartitionSearch::new(lock_changes);
         let retry_held_targets = !self.ctx.opts.fast
-            && self.ctx.writer.target_fallback() == TargetFallback::LowerOnSelectedLine;
+            && self.ctx.writer.target_fallback() == TargetFallback::LowerThenCurrentLine;
         let mut stale_holds = 0;
         while let Some(trial) = search.next_trial(&accepted).or_else(|| {
             if !retry_held_targets || stale_holds == 0 {
@@ -2297,13 +2305,23 @@ impl<'a, 'b> ProjectUpgradeExecutor<'a, 'b> {
     ) -> UpgradeSelectionResult {
         match self.ctx.writer.target_fallback() {
             TargetFallback::None => UpgradeSelectionResult::Selected { accepted, rejected },
-            TargetFallback::LowerOnSelectedLine => {
-                self.select_lower_line_fallbacks(accepted, rejected, baseline, state, rollback)
-                    .await
-            }
             TargetFallback::CurrentLine => {
                 self.select_current_line_fallbacks(accepted, rejected, baseline, state, rollback)
                     .await
+            }
+            TargetFallback::LowerThenCurrentLine => {
+                let lower = self
+                    .select_lower_line_fallbacks(accepted, rejected, baseline, state, rollback)
+                    .await;
+                match lower {
+                    UpgradeSelectionResult::Selected { accepted, rejected } => {
+                        self.select_current_line_fallbacks(
+                            accepted, rejected, baseline, state, rollback,
+                        )
+                        .await
+                    }
+                    aborted @ UpgradeSelectionResult::Aborted { .. } => aborted,
+                }
             }
         }
     }
@@ -2330,7 +2348,7 @@ impl<'a, 'b> ProjectUpgradeExecutor<'a, 'b> {
                 alternatives: self
                     .fallback_changes
                     .get(&ChangeKey::of(&item.change))
-                    .cloned()
+                    .map(|targets| targets.lower.clone())
                     .unwrap_or_default(),
             })
             .collect();
@@ -2525,9 +2543,8 @@ impl<'a, 'b> ProjectUpgradeExecutor<'a, 'b> {
             .filter_map(|item| {
                 self.fallback_changes
                     .get(&ChangeKey::of(&item.change))
-                    .and_then(|alternatives| alternatives.first())
+                    .and_then(|targets| targets.current_line.clone())
             })
-            .cloned()
             .collect()
     }
 
@@ -2746,42 +2763,52 @@ impl<'a, 'b> ProjectUpgradeExecutor<'a, 'b> {
         releases: &[Release],
         verdict: &cooldown_core::Verdict,
     ) {
-        let candidates = match self.ctx.writer.target_fallback() {
-            TargetFallback::None => return,
-            TargetFallback::LowerOnSelectedLine => {
-                lower_adoptable_targets(releases, verdict, &change.to)
-            }
-            TargetFallback::CurrentLine => {
-                current_line_target(releases, verdict, &change.from, &change.to)
-                    .into_iter()
-                    .collect()
-            }
+        let fallback = self.ctx.writer.target_fallback();
+        if fallback == TargetFallback::None {
+            return;
+        }
+        let lower = if fallback == TargetFallback::LowerThenCurrentLine {
+            lower_adoptable_targets(releases, verdict, &change.to)
+        } else {
+            Vec::new()
         };
-        let now = self.ws.now();
-        let alternatives = candidates
-            .into_iter()
-            .map(|candidate| {
-                let alternative = Change {
-                    to: candidate.version.clone(),
-                    kind: candidate.kind,
-                    ..change.clone()
-                };
-                if let Some(relevance) = &candidate.security {
-                    self.security_by_change.insert(
-                        ChangeKey::of(&alternative),
-                        crate::app::workspace::security_info(relevance, &alternative.to),
-                    );
-                }
-                self.cutoff_by_change.insert(
-                    ChangeKey::of(&alternative),
-                    admitting_cutoff(&candidate.window, now),
-                );
-                self.remember_move(&alternative, dep, releases);
-                alternative
-            })
-            .collect();
-        self.fallback_changes
-            .insert(ChangeKey::of(change), alternatives);
+        let current_line = current_line_target(releases, verdict, &change.from, &change.to);
+        let targets = FallbackTargets {
+            lower: lower
+                .into_iter()
+                .map(|candidate| self.remember_alternative(change, candidate, dep, releases))
+                .collect(),
+            current_line: current_line
+                .map(|candidate| self.remember_alternative(change, candidate, dep, releases)),
+        };
+        self.fallback_changes.insert(ChangeKey::of(change), targets);
+    }
+
+    /// `change` retargeted at `candidate`, with the evidence its rows report recorded.
+    fn remember_alternative(
+        &mut self,
+        change: &Change,
+        candidate: &Candidate,
+        dep: &Dependency,
+        releases: &[Release],
+    ) -> Change {
+        let alternative = Change {
+            to: candidate.version.clone(),
+            kind: candidate.kind,
+            ..change.clone()
+        };
+        if let Some(relevance) = &candidate.security {
+            self.security_by_change.insert(
+                ChangeKey::of(&alternative),
+                crate::app::workspace::security_info(relevance, &alternative.to),
+            );
+        }
+        self.cutoff_by_change.insert(
+            ChangeKey::of(&alternative),
+            admitting_cutoff(&candidate.window, self.ws.now()),
+        );
+        self.remember_move(&alternative, dep, releases);
+        alternative
     }
 
     /// Fold a batch's report into the run accumulator. Report-only: trial state advances exactly
@@ -3372,7 +3399,7 @@ impl<'a, 'b> ProjectUpgradeExecutor<'a, 'b> {
             .fallback_changes
             .get(&ChangeKey::of(change))
             .into_iter()
-            .flatten()
+            .flat_map(|targets| targets.lower.iter().chain(&targets.current_line))
         {
             self.provenance.tried(alternative, origin, &dep.package);
         }

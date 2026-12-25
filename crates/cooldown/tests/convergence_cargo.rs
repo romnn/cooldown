@@ -4331,6 +4331,116 @@ fn fix_rolls_back_a_dependency_with_a_tight_requirement() {
     assert!(check.ok(), "{check:#?}");
 }
 
+/// The seed locks bitflags 1.3.2 and itoa 1.0.1, both long before [`FREEZE`].
+const RENAMED_AS_OF: CargoAsOf = CargoAsOf {
+    seed: "2022-01-01T00:00:00Z",
+    run: "2026-07-24T13:50:15Z",
+};
+
+/// #415: `upgrade` edits the entry that declares a crate, which its `package` names and its key may
+/// not: `bits` is bitflags, and `itoa` is ryu here.
+#[test]
+fn a_renamed_dependency_is_rewritten_where_it_is_declared() {
+    skip_if_missing!("cargo");
+    let manifest = indoc! {r#"
+        [package]
+        name = "cargo-renamed"
+        version = "0.1.0"
+        edition = "2021"
+
+        [dependencies]
+        bits = { package = "bitflags", version = "1.2" }
+        digits = { package = "itoa", version = "1.0.1" }
+        itoa = { package = "ryu", version = "1.0.5" }
+    "#};
+    let fixture = Fixture::cargo(RENAMED_AS_OF);
+    fixture
+        .write("Cargo.toml", manifest)
+        .write("src/lib.rs", "");
+    fixture
+        .run_tool("cargo", &["generate-lockfile"], &[])
+        .expect_success();
+
+    let major = fixture.cooldown_json(&[
+        "upgrade",
+        "--major",
+        "--package",
+        "bitflags",
+        "--freeze",
+        FREEZE,
+    ]);
+    assert_eq!(
+        major.applied_names(),
+        BTreeSet::from(["bitflags".to_owned()]),
+        "{major:#?}"
+    );
+    let crossed = manifest.replace(
+        r#""bitflags", version = "1.2""#,
+        r#""bitflags", version = "2.5.0""#,
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&fixture.read_bytes("Cargo.toml")),
+        crossed
+    );
+
+    let rewritten = fixture.cooldown_json(&[
+        "upgrade",
+        "--rewrite",
+        "--package",
+        "itoa",
+        "--freeze",
+        FREEZE,
+    ]);
+    assert_eq!(
+        rewritten.applied_names(),
+        BTreeSet::from(["itoa".to_owned()]),
+        "{rewritten:#?}"
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&fixture.read_bytes("Cargo.toml")),
+        crossed.replace(
+            r#""itoa", version = "1.0.1""#,
+            r#""itoa", version = "1.0.11""#
+        )
+    );
+}
+
+/// A crate declared under two names to keep two majors side by side stays so under `--major`, since
+/// Cargo refuses a crate that depends on one package under two names.
+#[test]
+fn two_majors_declared_under_two_names_stay_apart() {
+    skip_if_missing!("cargo");
+    let fixture = Fixture::cargo(RENAMED_AS_OF);
+    fixture
+        .write(
+            "Cargo.toml",
+            indoc! {r#"
+                [package]
+                name = "cargo-two-majors"
+                version = "0.1.0"
+                edition = "2021"
+
+                [dependencies]
+                itoa = "1"
+                itoa04 = { package = "itoa", version = "0.4" }
+            "#},
+        )
+        .write("src/lib.rs", "");
+    fixture
+        .run_tool("cargo", &["generate-lockfile"], &[])
+        .expect_success();
+    let manifest_before = fixture.read_bytes("Cargo.toml");
+
+    let major = fixture.cooldown_json(&["upgrade", "--major", "--freeze", FREEZE]);
+    assert!(major.ok(), "{major:#?}");
+    assert_eq!(major.summary_applied(), 1, "{major:#?}");
+    assert_eq!(manifest_before, fixture.read_bytes("Cargo.toml"));
+    assert_eq!(
+        cargo_lock_versions_of("itoa", &fixture.read_bytes("Cargo.lock")),
+        ["0.4.8", "1.0.11"]
+    );
+}
+
 /// The cutoff admits pest 2.9.3 (2026-10-09) but neither 2.9.4 (2026-10-16) nor 2.9.5, and every
 /// version the shared-path-crate fixture seeds was published before it.
 const SHARED_PATH_FREEZE: &str = "2026-10-12T00:00:00Z";
