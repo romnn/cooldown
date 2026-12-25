@@ -23,12 +23,12 @@ tokio.workspace = true
 async-trait.workspace = true
 camino.workspace = true
 futures.workspace = true
-globset.workspace = true
 regex.workspace = true
 tracing.workspace = true
 
 [dev-dependencies]
 color-eyre.workspace = true
 indoc.workspace = true
+parking_lot.workspace = true
 tempfile.workspace = true
 tokio = { workspace = true, features = ["rt", "macros"] }

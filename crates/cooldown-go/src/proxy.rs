@@ -6,8 +6,8 @@ use crate::semver;
 use async_trait::async_trait;
 use cooldown_core::{ArtifactId, CoreError, PackageId, PackageRegistry, RawRelease, Version};
 use cooldown_registry::{SharedHttp, ttl};
-use globset::{GlobBuilder, GlobSet, GlobSetBuilder};
 use jiff::Timestamp;
+use std::str::Chars;
 
 /// A Go module proxy client over the shared HTTP layer.
 #[derive(Clone)]
@@ -15,16 +15,18 @@ pub struct GoProxy {
     http: SharedHttp,
     /// The proxies Go asks, in order.
     bases: Vec<ProxyBase>,
-    /// The modules Go asks no proxy for.
-    unproxied: GlobSet,
+    /// The patterns of the modules Go asks no proxy for (`GONOPROXY`).
+    gonoproxy: String,
 }
 
-/// The settings that decide which proxy Go asks for a module, as `go env` prints them.
-#[derive(Debug, Clone)]
+/// The settings that decide which proxy Go asks for a module, as `go env -json` prints them.
+#[derive(Debug, Clone, serde::Deserialize)]
 pub struct ProxySettings {
     /// `GOPROXY`: the proxies to ask, in order.
+    #[serde(rename = "GOPROXY")]
     pub goproxy: String,
     /// `GONOPROXY`: patterns of the modules to ask no proxy for, by default those of `GOPRIVATE`.
+    #[serde(rename = "GONOPROXY")]
     pub gonoproxy: String,
 }
 
@@ -56,23 +58,26 @@ struct InfoJson {
 
 impl GoProxy {
     /// Creates a client over `http` that asks the proxies `settings` name for a module.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`CoreError::Config`] if the `GONOPROXY` patterns cannot be compiled together.
-    pub fn new(http: SharedHttp, settings: &ProxySettings) -> Result<Self, CoreError> {
-        Ok(GoProxy {
+    #[must_use]
+    pub fn new(http: SharedHttp, settings: ProxySettings) -> Self {
+        GoProxy {
             http,
             bases: parse_goproxy(&settings.goproxy),
-            unproxied: parse_gonoproxy(&settings.gonoproxy)?,
-        })
+            gonoproxy: settings.gonoproxy,
+        }
+    }
+
+    /// Whether Go asks no proxy for `module`, so that its path stays out of every request.
+    #[must_use]
+    pub fn is_unproxied(&self, module: &str) -> bool {
+        matches_prefix_patterns(&self.gonoproxy, module)
     }
 
     /// The registry `module` is reported under: the host of the first proxy, or `None` for a module
     /// Go asks no proxy for.
     #[must_use]
     pub fn registry_name(&self, module: &str) -> Option<String> {
-        if self.unproxied.is_match(module) {
+        if self.is_unproxied(module) {
             return None;
         }
         self.bases.first().and_then(|base| host_of(&base.url))
@@ -100,7 +105,7 @@ impl GoProxy {
         file: &str,
         ttl: std::time::Duration,
     ) -> Result<Option<String>, CoreError> {
-        if self.unproxied.is_match(module) {
+        if self.is_unproxied(module) {
             return Ok(None);
         }
         let module = Self::escape(module);
@@ -334,26 +339,78 @@ fn parse_goproxy(raw: &str) -> Vec<ProxyBase> {
     bases
 }
 
-/// Parses `GONOPROXY`, comma-separated globs that each match a module path or a prefix of its
-/// elements (see `go help module-private`).
-///
-/// A malformed glob matches nothing, as in Go.
-fn parse_gonoproxy(raw: &str) -> Result<GlobSet, CoreError> {
-    let mut globs = GlobSetBuilder::new();
-    for pattern in raw.split(',').map(|pattern| pattern.trim_end_matches('/')) {
-        for glob in [pattern.to_string(), format!("{pattern}/**")] {
-            let glob = GlobBuilder::new(&glob)
-                .literal_separator(true)
-                .backslash_escape(true)
-                .build();
-            if let Ok(glob) = glob {
-                globs.add(glob);
+/// Whether one of the comma-separated `globs` matches `module` or a prefix of its path elements:
+/// Go's `module.MatchPrefixPatterns`, which it matches `GONOPROXY` with.
+fn matches_prefix_patterns(globs: &str, module: &str) -> bool {
+    globs.split(',').any(|glob| {
+        let glob = glob.strip_suffix('/').unwrap_or(glob);
+        // A glob is held against as many leading path elements as it has itself.
+        let slashes = glob.matches('/').count();
+        let prefix = module
+            .match_indices('/')
+            .nth(slashes)
+            .and_then(|(end, _)| module.get(..end))
+            .unwrap_or(module);
+        !glob.is_empty() && glob_matches(glob, prefix)
+    })
+}
+
+/// Whether `glob` matches all of `name`: Go's `path.Match`, whose dialect no glob crate shares.
+/// A malformed glob matches nothing.
+fn glob_matches(glob: &str, name: &str) -> bool {
+    let mut glob = glob.chars();
+    let mut name = name.chars();
+    let one_matches = match glob.next() {
+        None => return name.as_str().is_empty(),
+        Some('*') => {
+            // Let the star take one character more at a time, within its path element.
+            while !glob_matches(glob.as_str(), name.as_str()) {
+                if name.next().is_none_or(|taken| taken == '/') {
+                    return false;
+                }
             }
+            return true;
+        }
+        Some('?') => name.next().is_some_and(|character| character != '/'),
+        Some('[') => name
+            .next()
+            .is_some_and(|character| class_matches(&mut glob, character) == Some(true)),
+        Some('\\') => glob
+            .next()
+            .is_some_and(|literal| name.next() == Some(literal)),
+        Some(literal) => name.next() == Some(literal),
+    };
+    one_matches && glob_matches(glob.as_str(), name.as_str())
+}
+
+/// Reads the rest of a `[…]` class from `glob`, and returns whether `character` is in it, or `None`
+/// for a malformed class.
+fn class_matches(glob: &mut Chars<'_>, character: char) -> Option<bool> {
+    fn bound(glob: &mut Chars<'_>) -> Option<char> {
+        match glob.next()? {
+            '-' | ']' => None,
+            '\\' => glob.next(),
+            literal => Some(literal),
         }
     }
-    globs
-        .build()
-        .map_err(|err| CoreError::Config(format!("GONOPROXY: {err}")))
+    fn skip(glob: &mut Chars<'_>, expected: char) -> bool {
+        let found = glob.as_str().starts_with(expected);
+        if found {
+            glob.next();
+        }
+        found
+    }
+
+    let negated = skip(glob, '^');
+    let mut found = false;
+    loop {
+        let low = bound(glob)?;
+        let high = if skip(glob, '-') { bound(glob)? } else { low };
+        found |= (low..=high).contains(&character);
+        if skip(glob, ']') {
+            return Some(found != negated);
+        }
+    }
 }
 
 /// Extract the host from a base URL without pulling in a URL-parsing dependency.
@@ -417,31 +474,50 @@ mod tests {
         assert_eq!(parse_goproxy("file:///srv/modules"), []);
     }
 
-    /// The cases follow `module.MatchPrefixPatterns`, which Go matches `GONOPROXY` with.
+    /// Each case holds in Go's `module.MatchPrefixPatterns`.
     #[test]
-    fn gonoproxy_globs_match_a_prefix_of_the_module_path() {
-        let unproxied = parse_gonoproxy("*.corp.example,github.com/acme/*/,example.org/one,[")
-            .expect("patterns");
-        for module in [
-            "git.corp.example",
-            "git.corp.example/team/secret/v2",
-            "github.com/acme/tool",
-            "github.com/acme/tool/v2",
-            "example.org/one",
+    fn gonoproxy_globs_match_as_they_do_in_go() {
+        for (globs, module, expected) in [
+            // A glob matches a module by as many leading path elements as it has.
+            ("*.corp.example", "git.corp.example", true),
+            ("*.corp.example", "git.corp.example/team/secret/v2", true),
+            ("*.corp.example", "corp.example/team", false),
+            ("*.corp.example", "git.corp.example.com/team", false),
+            ("github.com/acme/*", "github.com/acme/tool/v2", true),
+            ("github.com/acme/*", "github.com/acme", false),
+            ("github.com/acme", "github.com/acme/tool", true),
+            ("github.com/acme", "github.com/acme-public/tool", false),
+            // A list, a trailing slash, and an empty or malformed entry
+            (
+                "example.org/one,,[,corp.example/",
+                "corp.example/tool",
+                true,
+            ),
+            (
+                "example.org/one,,[,corp.example/",
+                "example.org/one-more",
+                false,
+            ),
+            ("", "github.com/acme/tool", false),
+            // `*` stays within one path element, doubled or not.
+            ("github.com/**/internal", "github.com/acme/internal", true),
+            ("github.com/**/internal", "github.com/internal", false),
+            // Classes, whose literal `-` needs a backslash, and which only `^` negates
+            (r"corp.example/svc[\-_]*", "corp.example/svc-api", true),
+            (r"corp.example/svc[a-z\-0-9]?", "corp.example/svc-1", true),
+            ("corp.example/[!a]*", "corp.example/api", true),
+            ("corp.example/[^a]*", "corp.example/api", false),
+            ("corp.example/[^a]*", "corp.example/web", true),
+            ("corp.example/[-a]*", "corp.example/api", false),
+            (r"corp.example/a\*b", "corp.example/a*b", true),
+            (r"corp.example\", "corp.example/tool", false),
         ] {
-            assert!(unproxied.is_match(module), "{module}");
+            assert_eq!(
+                matches_prefix_patterns(globs, module),
+                expected,
+                "{globs} on {module}"
+            );
         }
-        for module in [
-            "corp.example/team",
-            "a.git.corp.example.com/team",
-            "github.com/acme",
-            "github.com/acme-public/tool",
-            "example.org/one-more",
-        ] {
-            assert!(!unproxied.is_match(module), "{module}");
-        }
-        let unproxied = parse_gonoproxy("").expect("no patterns");
-        assert!(!unproxied.is_match("github.com/acme/tool"));
     }
 
     #[tokio::test]
@@ -472,12 +548,11 @@ mod tests {
 
         let proxy = GoProxy::new(
             http,
-            &ProxySettings {
+            ProxySettings {
                 goproxy: "https://a.example,https://b.example".into(),
                 gonoproxy: String::new(),
             },
-        )
-        .expect("proxy settings");
+        );
 
         let versions = proxy.list("example.com/mod").await.expect("list");
         assert_eq!(versions, vec!["v1.0.0".to_string()]);

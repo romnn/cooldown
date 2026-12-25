@@ -452,21 +452,19 @@ impl Go {
         Ok((!value.is_empty() && value != "off").then(|| Utf8PathBuf::from(value)))
     }
 
-    /// The proxy settings in effect in `dir` (`go env GOPROXY GONOPROXY`): the environment, then
-    /// what `go env -w` saved, then Go's defaults.
+    /// The proxy settings in effect in `dir` (`go env -json GOPROXY GONOPROXY`): the environment,
+    /// then what `go env -w` saved, then Go's defaults.
     ///
     /// # Errors
     ///
-    /// Returns [`CoreError::ToolSpawn`] if `go` fails to spawn, or [`CoreError::Tool`] if it exits
-    /// non-zero.
+    /// Returns [`CoreError::ToolSpawn`] if `go` fails to spawn, [`CoreError::Tool`] if it exits
+    /// non-zero, or [`CoreError::Parse`] if it prints anything but both settings.
     pub async fn proxy_settings(&self, dir: &Utf8Path) -> Result<ProxySettings, CoreError> {
-        let stdout = self.run(dir, &["env", "GOPROXY", "GONOPROXY"]).await?;
-        // `go env` prints one value per line, an empty line for an empty one.
-        let mut values = stdout.lines().map(str::to_string);
-        Ok(ProxySettings {
-            goproxy: values.next().unwrap_or_default(),
-            gonoproxy: values.next().unwrap_or_default(),
-        })
+        let stdout = self
+            .run(dir, &["env", "-json", "GOPROXY", "GONOPROXY"])
+            .await?;
+        serde_json::from_str(&stdout)
+            .map_err(|err| CoreError::Parse(format!("go env -json: {err}")))
     }
 
     /// `go mod edit -json`: Go's own parse of the project's `go.mod`, as JSON.

@@ -63,7 +63,7 @@ impl GoTool {
         self.proxy
             .get_or_try_init(|| async {
                 let settings = self.go.proxy_settings(&project.root).await?;
-                GoProxy::new(self.http.clone(), &settings)
+                Ok(GoProxy::new(self.http.clone(), settings))
             })
             .await
     }
@@ -167,7 +167,9 @@ impl ToolRead for GoTool {
     }
 
     async fn dependencies(&self, project: &Project, scope: DepScope) -> Result<Vec<Dependency>> {
-        graph::dependencies(&self.go, self.proxy(project).await?, project, scope).await
+        let proxy = self.proxy(project).await?;
+        let registry_of = |module: &str| proxy.registry_name(module);
+        graph::dependencies(&self.go, registry_of, project, scope).await
     }
 
     async fn native_policy(&self, _project: &Project) -> Result<Option<NativePolicyLayer>> {

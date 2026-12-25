@@ -31,6 +31,8 @@ fn advisory_mapping_matches_osv() {
 
 struct TestServer {
     base_url: String,
+    /// The path of every request, in order.
+    requests: Arc<parking_lot::Mutex<Vec<String>>>,
     stop: Arc<AtomicBool>,
     handle: Option<JoinHandle<()>>,
 }
@@ -56,6 +58,8 @@ impl TestServer {
         let addr = listener.local_addr().expect("local addr");
         let stop = Arc::new(AtomicBool::new(false));
         let stop_thread = stop.clone();
+        let requests = Arc::new(parking_lot::Mutex::new(Vec::new()));
+        let log = Arc::clone(&requests);
         let handle = thread::spawn(move || {
             while !stop_thread.load(Ordering::Relaxed) {
                 match listener.accept() {
@@ -69,6 +73,7 @@ impl TestServer {
                             .nth(1)
                             .unwrap_or("/")
                             .to_string();
+                        log.lock().push(path.clone());
                         if let Some((delayed_path, delay)) = delayed_response
                             && path == delayed_path
                         {
@@ -95,6 +100,7 @@ impl TestServer {
         });
         TestServer {
             base_url: format!("http://{addr}"),
+            requests,
             stop,
             handle: Some(handle),
         }
@@ -575,39 +581,34 @@ async fn releases_skip_cross_major_probe_when_scope_is_current_major_only() {
 }
 
 /// Go's effective settings decide which proxy is asked for a module: the one `go env` names, and
-/// none for a module `GONOPROXY` covers, whose path must not leave the machine.
+/// none for a module `GONOPROXY` covers, whose path never reaches a proxy.
 #[cfg(unix)]
 #[tokio::test]
 async fn the_proxies_go_env_names_are_asked_and_none_for_a_private_module() -> eyre::Result<()> {
     use std::os::unix::fs::PermissionsExt as _;
 
-    // The proxy would answer for both modules, so an unknown age proves that it was not asked.
-    let info = |module: &str| {
-        (
-            format!("/{module}/@v/v1.0.0.info"),
-            (200, r#"{"Version":"v1.0.0","Time":"2026-01-01T00:00:00Z"}"#),
-        )
-    };
-    let server = TestServer::new(HashMap::from([
-        info("example.com/public"),
-        info("corp.example/team/secret"),
-    ]));
+    let server = TestServer::new(HashMap::from([(
+        "/example.com/public/@v/v1.0.0.info".to_string(),
+        (200, r#"{"Version":"v1.0.0","Time":"2026-01-01T00:00:00Z"}"#),
+    )]));
     let directory = tempfile::tempdir()?;
     let root = Utf8PathBuf::from_path_buf(directory.path().to_path_buf())
         .map_err(|path| eyre::eyre!("temporary path is not UTF-8: {}", path.display()))?;
     let script = root.join("go");
+    // `GONOPROXY` names one major of the private module, whose other majors are no less private.
     std::fs::write(
         &script,
         formatdoc! {r#"
             #!/bin/sh
             case "$*" in
-              "env GOPROXY GONOPROXY") printf '%s\n' '{proxy},direct' 'corp.example/*' ;;
+              "env -json GOPROXY GONOPROXY")
+                echo '{{"GOPROXY":"{proxy},direct","GONOPROXY":"corp.example/secret/v2"}}' ;;
               "env GOWORK" | "mod graph") ;;
               "mod edit -json")
                 echo '{{"Module":{{"Path":"example.com/app"}},"Go":"1.16"}}' ;;
               "list -m -json all")
                 echo '{{"Path":"example.com/public","Version":"v1.0.0"}}'
-                echo '{{"Path":"corp.example/team/secret","Version":"v1.0.0"}}' ;;
+                echo '{{"Path":"corp.example/secret/v2","Version":"v2.0.0"}}' ;;
               *) exit 1 ;;
             esac
         "#, proxy = server.base_url},
@@ -628,10 +629,17 @@ async fn the_proxies_go_env_names_are_asked_and_none_for_a_private_module() -> e
         exclude_newer_package: std::collections::BTreeMap::new(),
         generated_members: cooldown_core::GeneratedMembers::undeclared(),
     };
+    let fetch = FetchContext {
+        project: &project,
+        artifacts: cooldown_core::ArtifactScope::Environment,
+        batch: None,
+    };
 
     let mut found = Vec::new();
     for dep in tool.dependencies(&project, DepScope::Graph).await? {
-        let locked = graph::locked_release(tool.proxy(&project).await?, &dep).await?;
+        let locked = tool.locked_release(&dep, &fetch).await?;
+        tool.releases(&dep, &fetch, CandidateScope::AllowCrossMajor)
+            .await?;
         found.push((
             dep.package.name,
             dep.package.registry,
@@ -647,8 +655,20 @@ async fn the_proxies_go_env_names_are_asked_and_none_for_a_private_module() -> e
                 Some("127.0.0.1".to_string()),
                 true
             ),
-            ("corp.example/team/secret".to_string(), None, false),
+            ("corp.example/secret/v2".to_string(), None, false),
         ]
+    );
+    // The public module's other majors are looked for; nothing of the private one is.
+    let requests = server.requests.lock().clone();
+    assert!(
+        requests
+            .iter()
+            .any(|path| path == "/example.com/public/v2/@v/list"),
+        "{requests:?}"
+    );
+    assert!(
+        !requests.iter().any(|path| path.contains("corp.example")),
+        "{requests:?}"
     );
     Ok(())
 }
@@ -817,11 +837,11 @@ impl ProxyFixture {
         let http = SharedHttp::new(cache.path(), options)?;
         let proxy = GoProxy::new(
             http,
-            &ProxySettings {
+            ProxySettings {
                 goproxy: server.base_url.clone(),
                 gonoproxy: String::new(),
             },
-        )?;
+        );
         Ok(Self { proxy, cache })
     }
 

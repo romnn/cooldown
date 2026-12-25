@@ -129,7 +129,8 @@ pub(super) async fn releases(
         .into_iter()
         .map(|release| (module.clone(), release))
         .collect();
-    if candidates == CandidateScope::AllowCrossMajor {
+    // The other majors of a private module are private too, whether or not `GONOPROXY` names them.
+    if candidates == CandidateScope::AllowCrossMajor && !proxy.is_unproxied(module) {
         let mut cross_paths = discover_major_paths(proxy, module).await?;
         // Lower majors too, so `fix --major` can cross a major boundary downward.
         cross_paths.extend(discover_lower_major_paths(proxy, module).await?);

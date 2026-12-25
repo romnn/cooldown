@@ -11,7 +11,7 @@ use std::collections::HashMap;
 
 pub(super) async fn dependencies(
     go: &Go,
-    proxy: &GoProxy,
+    registry_of: impl Fn(&str) -> Option<String>,
     project: &Project,
     scope: DepScope,
 ) -> Result<Vec<Dependency>> {
@@ -25,7 +25,7 @@ pub(super) async fn dependencies(
 
     let mut deps = Vec::new();
     for module in &modules {
-        let Some(dep) = dependency_of(module, &floors, proxy) else {
+        let Some(dep) = dependency_of(module, &floors, &registry_of) else {
             continue;
         };
         if scope == DepScope::Direct && !dep.direct {
@@ -98,7 +98,7 @@ pub(super) async fn verify_lock_current(go: &Go, project: &Project) -> Result<Lo
 fn dependency_of(
     module: &GoModule,
     floors: &HashMap<String, String>,
-    proxy: &GoProxy,
+    registry_of: impl Fn(&str) -> Option<String>,
 ) -> Option<Dependency> {
     if module.main || module.is_local_replace() {
         return None;
@@ -106,7 +106,7 @@ fn dependency_of(
     let path = module.effective_path().to_string();
     let version = module.effective_version()?.to_string();
     let graph_floor = floors.get(&path).map(|v| Version::new(v.clone()));
-    let registry = proxy.registry_name(&path);
+    let registry = registry_of(&path);
     Some(Dependency {
         // A Go module's path *is* its global identity — OSV's `Go` ecosystem keys on it — so
         // origin is provable by construction, whatever proxy served the bytes.
@@ -130,9 +130,7 @@ fn dependency_of(
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
-    use crate::proxy::ProxySettings;
     use color_eyre::eyre;
-    use cooldown_registry::{HttpOptions, SharedHttp};
     use indoc::{formatdoc, indoc};
 
     /// A project with a scripted `go` that prints a fixed module graph, `go.mod` and `GOWORK`.
@@ -209,15 +207,7 @@ mod tests {
     }
 
     async fn dependency_names(graph: &ScriptedGraph) -> eyre::Result<Vec<String>> {
-        let cache = tempfile::tempdir()?;
-        let proxy = GoProxy::new(
-            SharedHttp::new(cache.path(), HttpOptions::default())?,
-            &ProxySettings {
-                goproxy: "off".to_string(),
-                gonoproxy: String::new(),
-            },
-        )?;
-        let deps = dependencies(&graph.go, &proxy, &graph.project, DepScope::Graph).await?;
+        let deps = dependencies(&graph.go, |_| None, &graph.project, DepScope::Graph).await?;
         Ok(deps.into_iter().map(|dep| dep.package.name).collect())
     }
 
