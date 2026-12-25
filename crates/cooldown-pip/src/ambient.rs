@@ -7,13 +7,14 @@
 //! every pin. A surface that cannot be read counts as routing, never as clean — and none of
 //! this can *grant* an identity, only withhold one the requirements file would otherwise claim.
 
+use crate::requirements;
 use camino::{Utf8Path, Utf8PathBuf};
-use std::collections::HashSet;
+use cooldown_uv::pypi::is_pypi_index;
 use std::ffi::OsString;
 use std::path::PathBuf;
 
-/// Environment variables that reroute pip's installation; any of them being set at all is a
-/// veto — even one naming PyPI signals index routing this module does not model further.
+/// Environment variables that reroute pip's installation.
+/// Any of them being set is a veto, except for a `PIP_INDEX_URL` that names PyPI itself.
 /// `PIP_REQUIREMENT` and `PIP_CONSTRAINT` are the environment spellings of `-r`/`-c`: they
 /// splice another requirements file into every pip invocation (including cooldown's own install
 /// verification), and that file can carry install-wide index options — so their mere presence
@@ -28,26 +29,26 @@ pub(crate) const ENV_ROUTING_VARS: [&str; 6] = [
 ];
 
 /// Whether anything ambient routes this requirements project away from PyPI: a directive in the
-/// requirements tree (includes followed), a `PIP_*` routing variable, or an index option in any
-/// pip configuration file.
+/// requirements tree (includes followed), a `PIP_*` routing variable, an index option in any
+/// pip configuration file, or uv's own index settings, since `uv pip` installs the file as well.
 pub(crate) fn reroutes(lockfile: &Utf8Path) -> bool {
     requirements_tree_routes_custom(lockfile)
         || env_routes(&|key| std::env::var_os(key))
         || config_files(&|key| std::env::var_os(key))
             .iter()
             .any(|path| config_file_routes(path))
+        || cooldown_uv::ambient::reroutes(lockfile.parent().unwrap_or(Utf8Path::new(".")))
 }
 
 pub(crate) fn evidence_paths(lockfile: &Utf8Path) -> Vec<Utf8PathBuf> {
-    let mut visited = HashSet::new();
-    let mut pending = vec![lockfile.to_owned()];
+    let mut starts = vec![lockfile.to_owned()];
     let mut paths = config_files(&|key| std::env::var_os(key))
         .into_iter()
         .filter_map(|path| Utf8PathBuf::from_path_buf(path).ok())
         .collect::<Vec<_>>();
     for name in ["PIP_REQUIREMENT", "PIP_CONSTRAINT"] {
         if let Some(value) = std::env::var_os(name) {
-            pending.extend(
+            starts.extend(
                 value
                     .to_string_lossy()
                     .split_whitespace()
@@ -55,63 +56,30 @@ pub(crate) fn evidence_paths(lockfile: &Utf8Path) -> Vec<Utf8PathBuf> {
             );
         }
     }
-    while let Some(path) = pending.pop() {
-        let canonical = path.canonicalize_utf8().unwrap_or_else(|_| path.clone());
-        if !visited.insert(canonical) {
-            continue;
-        }
-        paths.push(path.clone());
-        if let Ok(content) = std::fs::read_to_string(&path) {
-            for raw in content.lines() {
-                let line = raw.split('#').next().unwrap_or("").trim();
-                if let Some(target) = crate::lock::line_include_target(line) {
-                    pending.push(path.parent().unwrap_or(Utf8Path::new(".")).join(target));
-                }
-            }
-        }
-    }
+    paths.extend(requirements::tree(starts).into_iter().map(|file| file.path));
     paths
 }
 
 fn env_routes(get: &dyn Fn(&str) -> Option<OsString>) -> bool {
-    ENV_ROUTING_VARS.iter().any(|key| get(key).is_some())
+    ENV_ROUTING_VARS.iter().any(|&key| {
+        get(key).is_some_and(|value| {
+            key != "PIP_INDEX_URL" || !value.to_str().is_some_and(is_pypi_index)
+        })
+    })
 }
 
 /// Whether the requirements file at `path` — or any file it includes via `-r`/`-c`,
 /// transitively — declares a custom index/location directive. An unreadable file (including a
 /// missing include) counts as declaring one.
 pub(crate) fn requirements_tree_routes_custom(path: &Utf8Path) -> bool {
-    let mut visited = HashSet::new();
-    tree_routes(path, &mut visited)
-}
-
-fn tree_routes(path: &Utf8Path, visited: &mut HashSet<Utf8PathBuf>) -> bool {
-    // Includes are cycle-checked on the canonical path, so `a -r ./a` terminates instead of
-    // growing `dir/./a` forever; a file that cannot be canonicalized cannot be read either.
-    let canonical = path.canonicalize_utf8().unwrap_or_else(|_| path.to_owned());
-    if !visited.insert(canonical) {
-        return false; // a repeated include adds nothing new
-    }
-    let Ok(content) = std::fs::read_to_string(path) else {
-        return true; // unseen content must not pass as clean
-    };
-    for raw in content.lines() {
-        let line = raw.split('#').next().unwrap_or("").trim();
-        if crate::lock::line_routes_custom(line) {
-            return true;
-        }
-        if let Some(target) = crate::lock::line_include_target(line) {
-            // pip resolves an include relative to the file containing it.
-            let target = match path.parent() {
-                Some(dir) => dir.join(target),
-                None => Utf8PathBuf::from(target),
-            };
-            if tree_routes(&target, visited) {
-                return true;
-            }
-        }
-    }
-    false
+    requirements::tree([path.to_owned()])
+        .iter()
+        .any(|file| match &file.content {
+            Ok(content) => content.lines().any(|line| {
+                crate::lock::line_routes_custom(line.split('#').next().unwrap_or("").trim())
+            }),
+            Err(_) => true,
+        })
 }
 
 /// Whether the poetry manifest declares any `[[tool.poetry.source]]`: poetry then resolves
@@ -154,14 +122,14 @@ fn config_declares_index(content: &str) -> bool {
         if line.starts_with(['#', ';', '[']) {
             return false;
         }
-        let Some((key, _)) = line.split_once(['=', ':']) else {
+        let Some((key, value)) = line.split_once(['=', ':']) else {
             return false;
         };
-        let key = key.trim().to_ascii_lowercase().replace('-', "_");
-        matches!(
-            key.as_str(),
-            "index_url" | "extra_index_url" | "no_index" | "find_links"
-        )
+        match key.trim().to_ascii_lowercase().replace('-', "_").as_str() {
+            "index_url" => !is_pypi_index(value.trim()),
+            "extra_index_url" | "no_index" | "find_links" => true,
+            _ => false,
+        }
     })
 }
 
@@ -179,30 +147,25 @@ pub(crate) fn effective_config_is_clean(output: &str) -> bool {
         if line.is_empty() {
             return true;
         }
-        let Some((qualified, _)) = line.split_once('=') else {
+        let Some((qualified, value)) = line.split_once('=') else {
             return false;
         };
         let Some((_, key)) = qualified.rsplit_once('.') else {
             return false;
         };
-        let key = key.trim().to_ascii_lowercase().replace('-', "_");
-        !matches!(
-            key.as_str(),
-            "index_url"
-                | "extra_index_url"
-                | "no_index"
-                | "find_links"
-                | "requirement"
-                | "constraint"
-        )
+        match key.trim().to_ascii_lowercase().replace('-', "_").as_str() {
+            "index_url" => is_pypi_index(value.trim().trim_matches(['\'', '"'])),
+            "extra_index_url" | "no_index" | "find_links" | "requirement" | "constraint" => false,
+            _ => true,
+        }
     })
 }
 
 /// The locations pip's precedence documentation names for configuration files:
 /// `PIP_CONFIG_FILE`, the virtualenv's site file, the user files, and the global files. This
 /// walk is an early, spawn-free veto only, never the proof: it cannot locate the site config
-/// of an arbitrary interpreter prefix behind a shim (mise, pyenv), which is why a feed-time
-/// grant is confirmed against pip's own `config list` ([`effective_config_is_clean`]).
+/// of an arbitrary interpreter prefix behind a shim (mise, pyenv), which is why a
+/// claim is confirmed against pip's own `config list` ([`effective_config_is_clean`]).
 /// Checking a location the running platform would skip only risks an extra decline.
 fn config_files(get: &dyn Fn(&str) -> Option<OsString>) -> Vec<PathBuf> {
     let ini = if cfg!(windows) { "pip.ini" } else { "pip.conf" };
@@ -326,6 +289,50 @@ mod tests {
             requirements_tree_routes_custom(&root.join("requirements.txt")),
             "unseen content must not pass as clean"
         );
+    }
+
+    /// Naming the default index routes nothing elsewhere, in any of the places pip reads it from.
+    #[test]
+    fn an_index_option_that_names_pypi_is_no_rerouting() {
+        let pypi = "https://pypi.org/simple";
+        let corp = "https://pypi.corp.example/simple";
+        for (url, routes) in [(pypi, false), (corp, true)] {
+            for line in [format!("-i {url}"), format!("--index-url={url}/")] {
+                assert_eq!(crate::lock::line_routes_custom(&line), routes, "{line}");
+            }
+            assert_eq!(
+                env_routes(&|key| (key == "PIP_INDEX_URL").then(|| url.into())),
+                routes
+            );
+            assert_eq!(config_declares_index(&format!("index-url = {url}")), routes);
+            assert_eq!(
+                effective_config_is_clean(&format!("global.index-url='{url}'")),
+                !routes
+            );
+        }
+        // pip takes several options on one line, a value attached to a short one, and a long one
+        // cut short
+        for line in [
+            format!("-i {pypi} --extra-index-url {corp}"),
+            format!("--trusted-host pypi.corp.example --index-url {corp}"),
+            format!("--pre -i{corp}"),
+            format!("--index {corp}"),
+        ] {
+            assert!(crate::lock::line_routes_custom(&line), "{line}");
+        }
+        assert!(!crate::lock::line_routes_custom(&format!("--pre -i{pypi}")));
+        assert!(!crate::lock::line_routes_custom(
+            "idna==3.7 --hash=sha256:0"
+        ));
+        assert_eq!(
+            crate::lock::line_include_targets(
+                "--pre -r base.txt -climits.txt --constraint=all.txt"
+            ),
+            ["base.txt", "limits.txt", "all.txt"]
+        );
+        assert!(env_routes(
+            &|key| (key == "PIP_EXTRA_INDEX_URL").then(|| pypi.into())
+        ));
     }
 
     #[test]

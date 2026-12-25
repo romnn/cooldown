@@ -2134,6 +2134,9 @@ pub struct NameVersion {
     /// Where the lock records this entry as coming from — the positive origin evidence advisory
     /// identity requires.
     pub origin: LockOrigin,
+    /// The integrity the lock records for the entry's file, which tells a release of the public
+    /// registry from another registry's release of the same name and version.
+    pub integrity: Option<String>,
 }
 
 /// What a lock records about where one resolved entry came from.
@@ -2144,13 +2147,12 @@ pub struct NameVersion {
 /// proof.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub enum LockOrigin {
-    /// No per-entry record: a format that keeps none (bun), or an entry without one (a link or
-    /// bundled entry, an injected workspace copy, a git or tarball resolution).
+    /// No per-entry record: a link, an injected workspace copy, a git or tarball resolution.
     /// Nothing is proven, so no identity is granted.
     Unrecorded,
-    /// The URL the artifact was fetched from — npm's and yarn classic's `resolved`, and pnpm's
-    /// registry `tarball`, which name the registry per entry (the integrity hash pins the artifact
-    /// to what that registry served).
+    /// The URL the artifact was fetched from — npm's and yarn classic's `resolved`, pnpm's
+    /// registry `tarball` and bun's second element, which name the registry per entry (the
+    /// integrity hash pins the artifact to what that registry served).
     Url(String),
     /// A registry entry whose registry the lock does not name: pnpm's `resolution: {integrity: …}`
     /// shape, written only for an artifact fetched from the *configured* registry by package name
@@ -2159,6 +2161,10 @@ pub enum LockOrigin {
     /// identity is granted provisionally and the feed-time confirmation
     /// ([`EffectiveRegistryQuery::Proves`]) supplies the other half of the proof.
     ConfiguredRegistry,
+    /// The archive of the package around it, which ships the copy (npm's `inBundle`).
+    /// The copy is no release of a registry of its own: it is as old as that archive and moves with
+    /// it.
+    Bundled,
 }
 
 /// How a manager's effective-configuration query bears on advisory identity when the feed runs (see
@@ -2186,6 +2192,7 @@ impl NameVersion {
             name: name.into(),
             version: version.into(),
             origin: LockOrigin::Unrecorded,
+            integrity: None,
         }
     }
 }
@@ -2468,7 +2475,7 @@ impl NodeLock for Pnpm {
                     return Some(true);
                 }
                 LockOrigin::ConfiguredRegistry => unnamed = true,
-                LockOrigin::Url(_) | LockOrigin::Unrecorded => {}
+                LockOrigin::Url(_) | LockOrigin::Unrecorded | LockOrigin::Bundled => {}
             }
         }
         (!unnamed).then_some(false)
@@ -2896,6 +2903,10 @@ fn parse_npm(content: &str) -> Result<Vec<NameVersion>> {
                 name: name.to_string(),
                 version: version.to_string(),
                 origin: lock_entry_origin(val),
+                integrity: val
+                    .get("integrity")
+                    .and_then(|integrity| integrity.as_str())
+                    .map(str::to_string),
             });
         }
     }
@@ -2935,14 +2946,18 @@ pub(crate) fn npm_lock_packages(
 }
 
 /// The `resolved` URL of one `package-lock.json` entry — npm's record of where the tarball was
-/// actually fetched from. Absent for link/bundled entries, which therefore carry no origin
-/// evidence.
+/// actually fetched from. Absent for link entries, which therefore carry no origin evidence, and
+/// for a copy another package's archive ships.
+/// A package the root project itself bundles is fetched like any other and keeps its URL.
 fn lock_entry_origin(val: &serde_json::Value) -> LockOrigin {
-    val.get("resolved")
-        .and_then(|v| v.as_str())
-        .map_or(LockOrigin::Unrecorded, |url| {
-            LockOrigin::Url(url.to_string())
-        })
+    let text = |key: &str| val.get(key).and_then(serde_json::Value::as_str);
+    match (text("resolved"), text("integrity")) {
+        (Some(url), _) => LockOrigin::Url(url.to_string()),
+        (None, None) if val.get("inBundle").and_then(serde_json::Value::as_bool) == Some(true) => {
+            LockOrigin::Bundled
+        }
+        (None, _) => LockOrigin::Unrecorded,
+    }
 }
 
 /// Parses `pnpm-lock.yaml` (v9, enforced by [`parse_pnpm_document_strict`]): the top-level
@@ -2969,6 +2984,7 @@ fn parse_pnpm(content: &str) -> Result<Vec<NameVersion>> {
             } else if let Some(tarball) = resolution.and_then(PnpmResolution::tarball) {
                 entry.origin = LockOrigin::Url(tarball.to_string());
             }
+            entry.integrity = resolution.and_then(|resolution| resolution.integrity.clone());
             Some(entry)
         })
         .collect())
@@ -3822,7 +3838,18 @@ fn parse_bun(content: &str) -> Result<Vec<NameVersion>> {
                 bun_identity(Some(val)).and_then(BunIdentity::parse)
                 && is_registry_reference(reference)
             {
-                out.push(NameVersion::new(name, reference));
+                let mut entry = NameVersion::new(name, reference);
+                // Bun leaves out a tarball URL that starts with the public registry's.
+                entry.origin = match val.get(1).and_then(|url| url.as_str()) {
+                    Some("") => LockOrigin::Url(crate::npmrc::NPMJS.to_string()),
+                    Some(url) => LockOrigin::Url(url.to_string()),
+                    None => LockOrigin::Unrecorded,
+                };
+                entry.integrity = val
+                    .get(3)
+                    .and_then(|integrity| integrity.as_str())
+                    .map(str::to_string);
+                out.push(entry);
             }
         }
     }
@@ -4811,6 +4838,7 @@ mod tests {
                 name: "lodash".into(),
                 version: "4.17.15".into(),
                 origin: LockOrigin::Unrecorded,
+                integrity: None,
             })
         );
         assert_eq!(
@@ -4819,6 +4847,7 @@ mod tests {
                 name: "@babel/core".into(),
                 version: "7.1.0".into(),
                 origin: LockOrigin::Unrecorded,
+                integrity: None,
             })
         );
         assert_eq!(split_name_version("no-version"), None);
@@ -4964,12 +4993,75 @@ mod tests {
         assert_eq!(origin_of("unrecorded"), LockOrigin::Unrecorded);
     }
 
-    fn registry_entry(name: &str, version: &str) -> NameVersion {
+    fn registry_entry(name: &str, version: &str, integrity: &str) -> NameVersion {
         NameVersion {
             name: name.into(),
             version: version.into(),
             origin: LockOrigin::ConfiguredRegistry,
+            integrity: Some(integrity.into()),
         }
+    }
+
+    /// Every lock's record of an entry's file is read, whatever the manager calls it, since that
+    /// file tells a public release from a private one of the same name and version.
+    #[test]
+    fn every_lock_format_carries_the_integrity_it_records() -> Result<()> {
+        let npm = Npm::parse(indoc! {r#"
+            {
+                "lockfileVersion": 3,
+                "packages": {
+                    "node_modules/tiny": { "version": "1.0.0", "integrity": "sha512-tiny" },
+                    "node_modules/tiny/node_modules/bundled": { "version": "2.0.0", "inBundle": true }
+                }
+            }"#})?;
+        let pnpm = Pnpm::parse(indoc! {"
+            lockfileVersion: '9.0'
+
+            packages:
+
+              tiny@1.0.0:
+                resolution: {integrity: sha512-tiny, tarball: 'https://npm.corp.example/tiny.tgz'}
+        "})?;
+        let yarn = Yarn::parse(indoc! {r#"
+            tiny@^1.0.0:
+              version "1.0.0"
+              resolved "https://npm.corp.example/tiny/-/tiny-1.0.0.tgz#abc"
+              integrity sha512-tiny
+        "#})?;
+        let bun = Bun::parse(indoc! {r#"
+            {
+                "lockfileVersion": 1,
+                "packages": {
+                    "tiny": ["tiny@1.0.0", "https://npm.corp.example/tiny.tgz", {}, "sha512-tiny"],
+                },
+            }"#})?;
+
+        for entries in [&npm, &pnpm, &yarn, &bun] {
+            let tiny = entries.iter().find(|entry| entry.name == "tiny");
+            assert_eq!(
+                tiny.and_then(|entry| entry.integrity.as_deref()),
+                Some("sha512-tiny"),
+                "{entries:?}"
+            );
+        }
+        // Bun names a registry other than the public one, which it leaves empty.
+        assert_eq!(
+            bun[0].origin,
+            LockOrigin::Url("https://npm.corp.example/tiny.tgz".into())
+        );
+        let public =
+            Bun::parse(r#"{"packages": {"tiny": ["tiny@1.0.0", "", {}, "sha512-tiny"]}}"#)?;
+        let LockOrigin::Url(url) = &public[0].origin else {
+            panic!("no origin: {public:?}");
+        };
+        assert!(crate::npmrc::resolved_from_npmjs(url));
+        // npm records nothing of a copy its parent's archive ships.
+        let bundled = npm.iter().find(|entry| entry.name == "bundled");
+        assert_eq!(
+            bundled.map(|entry| (&entry.origin, &entry.integrity)),
+            Some((&LockOrigin::Bundled, &None))
+        );
+        Ok(())
     }
 
     #[test]
@@ -4999,9 +5091,9 @@ mod tests {
         assert_eq!(
             sorted(parse_pnpm(lock).unwrap()),
             sorted(vec![
-                registry_entry("lodash", "4.17.15"),
-                registry_entry("@babel/core", "7.1.0"),
-                registry_entry("chalk", "4.0.0"),
+                registry_entry("lodash", "4.17.15", "sha512-x"),
+                registry_entry("@babel/core", "7.1.0", "sha512-y"),
+                registry_entry("chalk", "4.0.0", "sha512-z"),
             ])
         );
     }
@@ -5562,14 +5654,25 @@ mod tests {
                     name: "lodash".into(),
                     version: "4.17.15".into(),
                     origin: LockOrigin::Url("https://x".into()),
+                    integrity: None,
                 },
                 NameVersion {
                     name: "@babel/core".into(),
                     version: "7.1.0".into(),
                     origin: LockOrigin::Url("https://y".into()),
+                    integrity: None,
                 },
             ])
         );
+    }
+
+    /// An entry of a `bun.lock` from the public registry.
+    fn bun_entry(name: &str, version: &str, integrity: &str) -> NameVersion {
+        NameVersion {
+            origin: LockOrigin::Url(crate::npmrc::NPMJS.to_string()),
+            integrity: Some(integrity.into()),
+            ..NameVersion::new(name, version)
+        }
     }
 
     #[test]
@@ -5585,8 +5688,8 @@ mod tests {
         assert_eq!(
             sorted(parse_bun(lock).unwrap()),
             sorted(vec![
-                NameVersion::new("lodash", "4.17.15"),
-                NameVersion::new("@babel/core", "7.1.0"),
+                bun_entry("lodash", "4.17.15", "sha512-x"),
+                bun_entry("@babel/core", "7.1.0", "sha512-y"),
             ])
         );
     }
@@ -5614,9 +5717,9 @@ mod tests {
         assert_eq!(
             sorted(parse_bun(lock)?),
             sorted(vec![
-                NameVersion::new("lodash", "4.17.21"),
-                NameVersion::new("chalk", "5.0.0+build.1"),
-                NameVersion::new("@babel/core", "7.1.0"),
+                bun_entry("lodash", "4.17.21", "sha512-a"),
+                bun_entry("chalk", "5.0.0+build.1", "sha512-b"),
+                bun_entry("@babel/core", "7.1.0", "sha512-c"),
             ])
         );
         Ok(())
@@ -7552,6 +7655,7 @@ mod tests {
                     origin: LockOrigin::Url(
                         "https://registry.npmjs.org/other/-/other-2.0.0.tgz".to_string()
                     ),
+                    integrity: None,
                 }]
             );
             assert_eq!(

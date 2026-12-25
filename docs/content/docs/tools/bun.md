@@ -15,7 +15,11 @@ only the binary `bun.lockb` is no Bun project to it.
 
 ## Registry
 
-Publish times come from the npm registry.
+Publish times come from the npm registry. A package counts as that registry's when the integrity
+the lock records is one the registry lists for the version, so installing through a mirror changes
+nothing. An entry without an integrity counts only when its record names that registry.
+A package from anywhere else has an [unknown age]({{< ref "../commands/check.md#unknown-ages-and-stale-locks" >}}),
+and `upgrade` and `fix` leave it where it is.
 
 ## How it is driven
 

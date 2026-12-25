@@ -231,24 +231,24 @@ pub(crate) fn advisory_identity(
     overrides: &RegistryOverrides,
 ) -> Option<String> {
     let recorded = match origin {
-        LockOrigin::Unrecorded => false,
+        LockOrigin::Unrecorded | LockOrigin::Bundled => false,
         LockOrigin::Url(url) => resolved_from_npmjs(url),
         LockOrigin::ConfiguredRegistry => true,
     };
     (recorded && !overrides.reroutes(name)).then(|| name.to_string())
 }
 
+/// The public npm registry's URL.
+pub(crate) const NPMJS: &str = "https://registry.npmjs.org/";
+
 /// Whether a lock entry's `resolved` URL names the public npm registry — the positive origin
 /// evidence advisory identity requires. The integrity hash pins the artifact's content to what
 /// that registry served at lock time, so even a later mirror fetch delivers the same bytes.
 pub(crate) fn resolved_from_npmjs(url: &str) -> bool {
     let url = url.to_ascii_lowercase();
-    [
-        "https://registry.npmjs.org/",
-        "https://registry.yarnpkg.com/",
-    ]
-    .iter()
-    .any(|registry| url.starts_with(registry))
+    [NPMJS, "https://registry.yarnpkg.com/"]
+        .iter()
+        .any(|registry| url.starts_with(registry))
 }
 
 fn npmrc_file_layer(path: &std::path::Path) -> LayerOverrides {

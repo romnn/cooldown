@@ -66,6 +66,7 @@ When `check` goes red, there are three ways forward — covered in [Getting star
 ## Unknown ages and stale locks
 
 - A dependency whose **publish time can't be determined** is reported as `unknown-age`. By default that is a warning; `--fail-on-unknown-age` makes it fatal, and `--offline` turns every cache miss into `unknown-age` rather than a false "ok".
+- A package that is **not known to come from the public registry** `cooldown` reads has an unknown age too, since a public package of the same name says nothing about it. The page of each [tool]({{< ref "../tools/_index.md" >}}) says how it tells.
 - A **stale or absent lock** is an error (exit `4`) by default, because gating an out-of-date graph is meaningless. The error names the project whose lock is stale (`Cargo.lock is stale in /repo/incubator; run …`), so in a repository with several lockfiles you know which one to refresh. `--allow-stale-lock` (or `COOLDOWN_ALLOW_STALE_LOCK`) demotes it to a warning and skips dependency evaluation for that project; the stale graph is never treated as checked. Only the tool's own stale-lock verdict counts:
   - **npm:** `npm ci`'s `EUSAGE` refusal of a lock out of sync with `package.json`, or of a missing lock.
   - **pnpm:** the frozen verification's `ERR_PNPM_OUTDATED_LOCKFILE`, `ERR_PNPM_LOCKFILE_CONFIG_MISMATCH`, `ERR_PNPM_NO_LOCKFILE`, or `ERR_PNPM_FROZEN_LOCKFILE_WITH_OUTDATED_LOCKFILE` refusal.

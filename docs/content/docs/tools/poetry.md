@@ -20,7 +20,9 @@ declares is a direct dependency, wherever it is declared:
 
 ## Registry
 
-Publish times come from PyPI.
+Publish times come from PyPI. A package that `poetry.lock` records another source for has an
+[unknown age]({{< ref "../commands/check.md#unknown-ages-and-stale-locks" >}}), and `upgrade` and
+`fix` leave it where it is.
 
 ## How it is driven
 

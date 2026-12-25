@@ -14,6 +14,7 @@ use camino::Utf8Path;
 use cooldown_core::{
     Change, CoreError, LockStatus, LockVerifyReport, MajorKey, MemberRef, ProjectMutationJournal,
     RawRelease, Release, ReleaseOrder, ReleaseQuality, Result, SkipReason, Skipped, UpdateKind,
+    Version,
 };
 use std::cmp::Ordering;
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -135,11 +136,22 @@ pub fn build_registry_releases(
     raw: Vec<RawRelease>,
     classifier: RegistryVersionClassifier,
 ) -> Vec<Release> {
+    // A requirement can spell a release in fewer digits than its registry (`61` for `61.0.0`), and
+    // callers look the current version up by its own spelling.
+    let respell = (classifier.is_valid)(current)
+        && raw
+            .iter()
+            .all(|release| release.version.as_str() != current);
     let mut releases: Vec<Release> = raw
         .into_iter()
         .filter(|release| (classifier.is_valid)(release.version.as_str()))
         .map(|release| {
-            let version = release.version;
+            let version =
+                if respell && (classifier.compare)(release.version.as_str(), current).is_eq() {
+                    Version::new(current)
+                } else {
+                    release.version
+                };
             let version_text = version.as_str().to_string();
             Release {
                 version,

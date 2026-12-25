@@ -68,6 +68,18 @@
 - **`sync` no longer warns that a package rule is missing from a tool's native config when the
   rule's pattern cannot name a package of that tool,** such as `[package."@scope/*"]` for Cargo
   and uv.
+- **pip, Poetry and the npm family judge a package by the public registry only when it is known to
+  come from there.** Any other package has an unknown age, and `upgrade` and `fix` leave it alone.
+  pip and Yarn Berry locks do not record where a package came from, so there this covers every
+  package that a configured index or registry serves, a mirror included.
+- **`outdated` shows a locked version its registry does not list as `unknown age`** instead of up to
+  date.
+- **An npm copy that another package ships inside its own archive is no longer listed.** It is as old as
+  that package and moves with it.
+- **Yarn 4 projects without `npmScopes` are matched against security advisories.** Yarn prints no JSON
+  for them, which cooldown took for an unknown registry.
+- **A version written with fewer digits than its release is known,** such as `setuptools>=61`, which PyPI
+  lists as `61.0.0`. uv `upgrade` now raises such a build requirement.
 
 ## v0.1.6
 

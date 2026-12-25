@@ -14,8 +14,8 @@ use crate::apply::landing::{
 use crate::exclusions::{MatchSemantics, exact_exclusion};
 use crate::lock::{
     AliasOnlyVersions, CopyLanding, CopyLedger, EffectiveRegistryQuery, ExactLanding, FixedBinding,
-    FixedOwner, LockBinding, MemberAttribution, MemberIndex, MemberResolution, MinimumAgeRefusal,
-    NameVersion, NodeLock, SplitHold, SplitVerdict, UnattributedName, Unproven,
+    FixedOwner, LockBinding, LockOrigin, MemberAttribution, MemberIndex, MemberResolution,
+    MinimumAgeRefusal, NameVersion, NodeLock, SplitHold, SplitVerdict, UnattributedName, Unproven,
     UnprovenDeclaration, UpdateScope, WorkspaceDialect, WorkspaceManifests, YarnBindings,
 };
 use crate::manifest;
@@ -749,12 +749,12 @@ impl<L: NodeLock> ToolRead for NpmTool<L> {
             })
         };
 
-        // Advisory identity needs positive origin evidence: the lock entry's own record — npm's and
-        // yarn's `resolved` URL naming the public npm registry, or pnpm's registry-only resolution
+        // Advisory identity needs positive origin evidence: the lock entry's own record — npm's,
+        // yarn's and bun's URL naming the public npm registry, or pnpm's registry-only resolution
         // shape and Yarn Berry's binding-free npm locator, whose registry the feed-time query then
         // has to name (see `confirm_advisory_identities`).
-        // A format without a per-entry record (bun) grants nothing; the config layers can only veto
-        // a granted identity, never substitute for the record.
+        // An entry without a record grants nothing; the config layers can only veto a granted
+        // identity, never substitute for the record.
         // A manager that never reads npm's configuration (Yarn Berry) gets no veto from it.
         let registry_overrides = if L::NPMRC_ROUTING {
             crate::npmrc::RegistryOverrides::read(&project.root, L::NATIVE_MIN_AGE_FILE)
@@ -767,13 +767,15 @@ impl<L: NodeLock> ToolRead for NpmTool<L> {
             name,
             version,
             origin,
+            integrity,
         } in entries
         {
+            // A copy that another package's archive ships is judged with that archive.
             // A non-registry resolution — an injected workspace package (`file:`/`link:`), a git
             // or tarball URL — has no registry release history to evaluate and, like cargo's
             // non-registry sources, is not cooldown's to move. The `:` discriminates: registry
             // versions are semver strings, which never contain one.
-            if version.contains(':') {
+            if version.contains(':') || origin == LockOrigin::Bundled {
                 continue;
             }
             // On a v2/v3 lock a copy is owned only by the members whose own lookup binds it, so one
@@ -793,15 +795,30 @@ impl<L: NodeLock> ToolRead for NpmTool<L> {
             }
             let advisory_identity =
                 crate::npmrc::advisory_identity(&name, &origin, &registry_overrides);
+            let from_npmjs = advisory_identity.is_some();
+            // The recorded file decides whether the copy is the public release, through a mirror
+            // as well; without one, its record has to say that it comes from there.
+            let registry = (integrity.is_some() || from_npmjs).then(|| NPM.to_string());
+            let artifact =
+                integrity.map(|integrity| crate::registry::copy_artifact(&integrity, from_npmjs));
             // A name can resolve to the same version via several paths, which share one row.
             // Any of them proving the release came from the public registry grants its identity,
-            // whichever the lock lists first.
+            // whichever the lock lists first, while the row's age is known only when every copy
+            // is the public release.
             let release = (name.clone(), version.clone());
             if let Some(&row) = seen.get(&release) {
-                if let Some(dep) = deps.get_mut(row)
-                    && dep.advisory_identity.is_none()
-                {
-                    dep.advisory_identity = advisory_identity;
+                if let Some(dep) = deps.get_mut(row) {
+                    if dep.advisory_identity.is_none() {
+                        dep.advisory_identity = advisory_identity;
+                    }
+                    if registry.is_none() {
+                        dep.package.registry = None;
+                    }
+                    if let Some(artifact) = artifact
+                        && !dep.artifacts.contains(&artifact)
+                    {
+                        dep.artifacts.push(artifact);
+                    }
                 }
                 continue;
             }
@@ -823,12 +840,12 @@ impl<L: NodeLock> ToolRead for NpmTool<L> {
                 None
             };
             deps.push(Dependency {
-                package: PackageId::new(L::ID, name, Some(NPM.to_string())),
+                package: PackageId::new(L::ID, name, registry),
                 advisory_identity,
                 current: Version::new(version.clone()),
                 current_quality: classify_quality(&version),
                 direct: is_direct,
-                artifacts: Vec::new(),
+                artifacts: artifact.into_iter().collect(),
                 graph_floor: None,
                 graph_ceiling: None,
                 declared_bound,
@@ -955,7 +972,10 @@ impl<L: NodeLock> ReleaseFetcher for NpmTool<L> {
         fetch: &FetchContext<'_>,
         _candidates: CandidateScope,
     ) -> Result<Vec<Release>> {
-        let packument = self.registry.packument(&dep.package, fetch.batch).await?;
+        if dep.package.registry.is_none() {
+            return Ok(Vec::new());
+        }
+        let packument = self.registry.packument(dep, fetch.batch).await?;
         Ok(build_releases(
             dep.current.as_str(),
             packument.releases,
@@ -973,10 +993,13 @@ impl<L: NodeLock> ReleaseFetcher for NpmTool<L> {
     }
 
     async fn locked_release(&self, dep: &Dependency, fetch: &FetchContext<'_>) -> Result<Release> {
-        let time = self
-            .registry
-            .locked_published_at(&dep.package, &dep.current, fetch.batch)
-            .await?;
+        let time = if dep.package.registry.is_none() {
+            None
+        } else {
+            self.registry
+                .locked_published_at(&dep.package, &dep.current, &dep.artifacts, fetch.batch)
+                .await?
+        };
         Ok(Release {
             version: dep.current.clone(),
             order: ReleaseOrder(Vec::new()),

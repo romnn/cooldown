@@ -186,11 +186,6 @@ impl ToolRead for UvTool {
             GraphCoverage::Resolved,
             &["uv.toml", ".python-version"],
         );
-        cooldown_adapter_util::evidence::ancestors(
-            &mut evidence,
-            &project.root,
-            &["uv.toml", "pyproject.toml"],
-        );
         for path in cooldown_adapter_util::evidence::candidates(
             &project.root,
             &["pyproject.toml", "uv.toml", ".python-version"],
@@ -236,37 +231,7 @@ impl ToolRead for UvTool {
                 "UV_PYTHON",
             ],
         );
-        cooldown_adapter_util::evidence::environment(
-            &mut evidence,
-            &crate::ambient::ENV_INDEX_VARS,
-        );
-        match crate::ambient::config_paths(&project.root) {
-            Ok(paths) => {
-                let directory = std::env::current_dir()?;
-                let directory = Utf8PathBuf::from_path_buf(directory).map_err(|path| {
-                    cooldown_core::CoreError::PathEncoding(format!(
-                        "ambient uv configuration base is not UTF-8: {}",
-                        path.display()
-                    ))
-                })?;
-                for path in paths {
-                    // Routing reads relative to cooldown; native uv reads relative to the project.
-                    if !path.is_absolute() {
-                        evidence.inputs.push(cooldown_core::trace::EvidenceInput {
-                            path: project.root.join(&path),
-                            role: cooldown_core::trace::InputRole::Configuration,
-                        });
-                    }
-                    evidence.inputs.push(cooldown_core::trace::EvidenceInput {
-                        path: directory.join(path),
-                        role: cooldown_core::trace::InputRole::Configuration,
-                    });
-                }
-            }
-            Err(_) => evidence
-                .limitations
-                .push("uv ambient config includes a non-UTF-8 path".into()),
-        }
+        crate::ambient::record_evidence(&mut evidence, &project.root)?;
         Ok(evidence)
     }
 
@@ -1825,6 +1790,44 @@ mod tests {
 
         let result = skipped_on_apply_error(&change, err);
         std::assert_matches!(result, Err(CoreError::ToolSpawn { .. }));
+    }
+
+    /// A release is found under the version's own spelling, so a floor such as `>=61` is known and
+    /// can rise.
+    #[test]
+    fn a_release_takes_the_spelling_of_the_equal_current_version() {
+        let project = Project::detected("app".into(), UV_ID, "app/pyproject.toml".into());
+        let dep = Dependency {
+            package: PackageId::new(UV_ID, "setuptools", Some(PYPI.to_string())),
+            advisory_identity: None,
+            current: Version::new("61"),
+            current_quality: ReleaseQuality::Stable,
+            direct: true,
+            artifacts: Vec::new(),
+            graph_floor: None,
+            graph_ceiling: None,
+            declared_bound: None,
+            members: Vec::new(),
+            pinned: false,
+            hold_edges: Vec::new(),
+        };
+        let fetch = FetchContext {
+            project: &project,
+            artifacts: ArtifactScope::All,
+            batch: None,
+        };
+        let raw = ["60.10.0", "61.0.0", "61.1"].map(|version| RawRelease {
+            version: Version::new(version),
+            published_at: None,
+            yanked: false,
+            artifacts: Vec::new(),
+        });
+        let releases = build_releases("61", raw.to_vec(), &dep, &fetch);
+        let versions: Vec<&str> = releases
+            .iter()
+            .map(|release| release.version.as_str())
+            .collect();
+        assert_eq!(versions, ["60.10.0", "61", "61.1"]);
     }
 
     #[test]

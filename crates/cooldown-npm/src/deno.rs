@@ -9,19 +9,19 @@
 use crate::jsr::{JSR, JsrRegistry};
 use crate::lock::{NameVersion, split_name_version};
 use crate::nodecmd::{EnvOverride, NodeCmd};
-use crate::registry::{NPM, NpmRegistry};
+use crate::registry::{NPM, NpmRegistry, copy_artifact};
 use crate::tool::{build_releases, classify_quality};
 use crate::version;
 use async_trait::async_trait;
 use camino::{Utf8Path, Utf8PathBuf};
 use cooldown_adapter_util::{canonical_path, outside_project, supervised_output};
 use cooldown_core::{
-    ApplyAttempt, ApplyObserver, ApplyReport, CandidateScope, Capabilities, Change, CoreError,
-    DepScope, Dependency, FetchContext, LockStatus, LockVerifyReport, NativePolicyLayer, PackageId,
-    PackageRegistry, Plan, PreparedMutation, Project, ProjectMarker, ProjectMutationFile,
-    ProjectMutationJournal, ProjectMutationState, Release, ReleaseFetcher, ReleaseOrder, Result,
-    SkipReason, Skipped, ToolId, ToolRead, ToolWrite, UpdateKind, VerifyReport, Version,
-    failure_detail,
+    ApplyAttempt, ApplyObserver, ApplyReport, ArtifactId, CandidateScope, Capabilities, Change,
+    CoreError, DepScope, Dependency, FetchContext, LockStatus, LockVerifyReport, NativePolicyLayer,
+    PackageId, PackageRegistry, Plan, PreparedMutation, Project, ProjectMarker,
+    ProjectMutationFile, ProjectMutationJournal, ProjectMutationState, Release, ReleaseFetcher,
+    ReleaseOrder, Result, SkipReason, Skipped, ToolId, ToolRead, ToolWrite, UpdateKind,
+    VerifyReport, Version, failure_detail,
 };
 use cooldown_registry::SharedHttp;
 use std::collections::hash_map::Entry;
@@ -66,7 +66,7 @@ impl DenoTool {
         if dep.package.registry.as_deref() == Some(JSR) {
             self.jsr.releases(&dep.package).await
         } else {
-            self.npm.releases(&dep.package).await
+            Ok(self.npm.packument(dep, None).await?.releases)
         }
     }
 
@@ -74,7 +74,9 @@ impl DenoTool {
         if dep.package.registry.as_deref() == Some(JSR) {
             self.jsr.published_at(&dep.package, &dep.current, &[]).await
         } else {
-            self.npm.published_at(&dep.package, &dep.current, &[]).await
+            self.npm
+                .locked_published_at(&dep.package, &dep.current, &dep.artifacts, None)
+                .await
         }
     }
 }
@@ -613,6 +615,12 @@ impl DenoTool {
 
         // The workspace's declared specifiers are the direct set, keyed by (registry, name).
         let direct = workspace_direct_specifiers(&lock);
+        // From version 5 on, an entry names its tarball unless that is the public registry's.
+        let names_tarballs = lock
+            .get("version")
+            .and_then(|version| version.as_str())
+            .and_then(|version| version.parse::<u32>().ok())
+            .is_some_and(|version| version >= 5);
 
         let mut seen = HashSet::new();
         let mut deps = Vec::new();
@@ -621,10 +629,27 @@ impl DenoTool {
             let Some(section) = lock.get(registry).and_then(|v| v.as_object()) else {
                 continue;
             };
-            for key in section.keys() {
+            for (key, entry) in section {
                 let Some(NameVersion { name, version, .. }) = split_name_version(key) else {
                     continue;
                 };
+                // The npm registry lists the same integrity for a release, while JSR's covers a
+                // manifest of its own.
+                // An npm entry with neither an integrity nor a sign of the public registry can come
+                // from any registry Deno is configured with.
+                let from_npmjs = registry == NPM
+                    && match entry.get("tarball").and_then(|url| url.as_str()) {
+                        Some(url) => crate::npmrc::resolved_from_npmjs(url),
+                        None => names_tarballs,
+                    };
+                let artifacts: Vec<ArtifactId> = entry
+                    .get("integrity")
+                    .and_then(|integrity| integrity.as_str())
+                    .filter(|_| registry == NPM)
+                    .map(|integrity| copy_artifact(integrity, from_npmjs))
+                    .into_iter()
+                    .collect();
+                let known = registry == JSR || from_npmjs || !artifacts.is_empty();
                 let is_direct = direct.contains(&(registry, name.clone()));
                 if scope == DepScope::Direct && !is_direct {
                     continue;
@@ -633,14 +658,14 @@ impl DenoTool {
                     continue;
                 }
                 deps.push(Dependency {
-                    package: PackageId::new(DENO_ID, name, Some(registry.to_string())),
+                    package: PackageId::new(DENO_ID, name, known.then(|| registry.to_string())),
                     // No advisory ecosystem covers the mixed jsr/npm identity space (see
                     // `capabilities`), so no deno package carries an advisory identity.
                     advisory_identity: None,
                     current: Version::new(version.clone()),
                     current_quality: classify_quality(&version),
                     direct: is_direct,
-                    artifacts: Vec::new(),
+                    artifacts,
                     graph_floor: None,
                     graph_ceiling: None,
                     declared_bound: None,
@@ -1125,6 +1150,56 @@ mod tests {
         let graph = DenoTool::read_deps(&project, DepScope::Graph).expect("graph");
         assert_eq!(graph.len(), 3); // + the transitive `ms`
         assert!(graph.iter().any(|d| d.package.name == "ms" && !d.direct));
+    }
+
+    /// A version 5 lock names an entry's tarball unless the public registry serves it, and an older
+    /// one names none, which proves nothing.
+    #[test]
+    fn an_npm_entry_tells_where_it_comes_from() -> color_eyre::eyre::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let root = camino::Utf8Path::from_path(dir.path())
+            .ok_or_else(|| color_eyre::eyre::eyre!("non-UTF-8 path"))?;
+        let project = Project::detected(root.to_owned(), DENO_ID, root.join("deno.json"));
+        let corp = r#""tarball": "https://npm.corp.example/kit-1.0.0.tgz""#;
+        for (version, entry, registry, artifact) in [
+            (
+                "5",
+                r#""integrity": "sha512-kit""#,
+                Some(NPM),
+                Some(copy_artifact("sha512-kit", true)),
+            ),
+            (
+                "5",
+                &format!(r#""integrity": "sha512-kit", {corp}"#),
+                Some(NPM),
+                Some(copy_artifact("sha512-kit", false)),
+            ),
+            ("5", corp, None, None),
+            (
+                "4",
+                r#""integrity": "sha512-kit""#,
+                Some(NPM),
+                Some(copy_artifact("sha512-kit", false)),
+            ),
+            ("4", "", None, None),
+        ] {
+            std::fs::write(
+                root.join("deno.lock"),
+                format!(r#"{{ "version": "{version}", "npm": {{ "kit@1.0.0": {{ {entry} }} }} }}"#),
+            )?;
+            let deps = DenoTool::read_deps(&project, DepScope::Graph)?;
+            let read: Vec<_> = deps
+                .iter()
+                .map(|dep| {
+                    (
+                        dep.package.registry.as_deref(),
+                        dep.artifacts.first().cloned(),
+                    )
+                })
+                .collect();
+            assert_eq!(read, [(registry, artifact)], "{version} {entry}");
+        }
+        Ok(())
     }
 
     const LOCK: &str = indoc! {r#"

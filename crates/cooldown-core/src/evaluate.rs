@@ -455,8 +455,8 @@ fn classify_candidate(
 /// [`Status::Held`] with `latest` still surfacing the newest version. Two
 /// further cases override the rollup: exact manifest pins are [`Status::Held`] when there is a
 /// candidate to review, and a commit pin (pseudo-version) has no tagged version to compare and
-/// yields [`Status::Held`]. If the current pin is absent from `releases` the result is conservatively
-/// [`Status::UpToDate`] (`check`, via [`check_pin`], is the real gate and does not rely on this).
+/// yields [`Status::Held`]. If the current pin is absent from `releases` the result is
+/// [`Status::UnknownAge`], as it is for a package whose registry cooldown does not read.
 ///
 /// # Examples
 ///
@@ -758,11 +758,10 @@ fn evaluate_filtered<'r>(
     }
 
     let Some(current) = releases.iter().find(|r| r.version == dep.current) else {
-        // Defensive: the adapter is expected to include the current pin among `releases`. Without
-        // its order we cannot classify upgrades, so we conservatively report up-to-date rather
-        // than inventing spurious candidates (`check` is the real gate and does not rely on this).
+        // Without the current pin's order no release can be told newer or older, so nothing is a
+        // candidate, and the pin is as unknown here as it is to `check`.
         return Evaluated::from(Verdict {
-            status: Status::UpToDate,
+            status: Status::UnknownAge,
             adoptable_target: None,
             latest: Some(dep.current.clone()),
             candidates: Vec::new(),

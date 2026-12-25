@@ -178,10 +178,11 @@ pub(crate) fn origin_proven_versions(
         name,
         version,
         origin,
+        ..
     } in entries
     {
         // A non-registry resolution has no registry publish time to compare.
-        if version.contains(':') || matches!(origin, LockOrigin::Unrecorded) {
+        if version.contains(':') || matches!(origin, LockOrigin::Unrecorded | LockOrigin::Bundled) {
             continue;
         }
         if routing == ReportedRouting::MayBeOverridden

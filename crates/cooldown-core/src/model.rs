@@ -196,8 +196,8 @@ pub struct PackageId {
     pub tool: ToolId,
     /// The package name as it appears in the tool's index.
     pub name: String,
-    /// The registry/index the package resolves from (e.g. `crates.io`), or `None` for the
-    /// tool's default.
+    /// The registry/index the package resolves from (e.g. `crates.io`), or `None` when it is not
+    /// known to be one cooldown reads.
     pub registry: Option<String>,
 }
 
@@ -375,8 +375,9 @@ pub struct Dependency {
     pub current_quality: ReleaseQuality,
     /// Whether this is a direct dependency (as opposed to transitive).
     pub direct: bool,
-    /// The locked artifacts for this dependency; empty for version-granular tools and manifest-only
-    /// candidates.
+    /// The locked artifacts for this dependency; empty for manifest-only candidates and for tools
+    /// whose lock names none.
+    /// The npm family names a package's one file by the integrity the lock records.
     pub artifacts: Vec<ArtifactId>,
     /// The lowest version the resolved graph permits (MVS floor or a `=` pin), read from the
     /// lock; `None` when unconstrained.

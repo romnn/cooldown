@@ -265,8 +265,9 @@ fn berry_inventory_matches_yarns_own_registry_releases() -> eyre::Result<()> {
 /// A confined landing asks the executable inside its copy. Elsewhere the landing holds
 /// the row before any Yarn runs, so only the declaration is refused there.
 ///
-/// The lock is a hand-written Classic entry for the one dependency, enough for cooldown to plan
-/// a change against it.
+/// The lock is a hand-written Classic entry for the one dependency, enough for cooldown to plan a
+/// change against it.
+/// Its checksum ties the entry to npm's own release, which is what gives it an age.
 #[test]
 fn a_berry_yarn_never_migrates_a_classic_lock() -> eyre::Result<()> {
     let classic = indoc! {r#"
@@ -276,7 +277,7 @@ fn a_berry_yarn_never_migrates_a_classic_lock() -> eyre::Result<()> {
 
         chalk@^4.1.0:
           version "4.1.2"
-          resolved "https://registry.yarnpkg.com/chalk/-/chalk-4.1.2.tgz#4f0faa9d7a8a5f2a5c41ab1d5ee3d0b5e5e5e5e5"
+          resolved "https://registry.yarnpkg.com/chalk/-/chalk-4.1.2.tgz#aac4e2b7734a740867aeb16bf02aad556a1e7a01"
     "#};
     // The root declares no Yarn, so only the executable `yarn --version` reaches tells; then it
     // declares the pinned Berry release, which is refused before Yarn even runs.
