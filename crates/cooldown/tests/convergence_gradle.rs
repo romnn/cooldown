@@ -323,16 +323,6 @@ fn dispositions(report: &Envelope) -> Vec<Disposition> {
     dispositions
 }
 
-/// Whether the first row of `report` for `name` is a dependency a build script declares.
-fn is_direct(report: &Envelope, name: &str) -> Option<bool> {
-    report.items().iter().find_map(|item| {
-        if item.get("name").and_then(serde_json::Value::as_str) != Some(name) {
-            return None;
-        }
-        item.get("direct").and_then(serde_json::Value::as_bool)
-    })
-}
-
 /// Asserts that the project holds exactly the files of `before`, each byte-identical.
 ///
 /// The file names are compared first, so a file that appears, such as a `.gradle/` cache, is
@@ -652,46 +642,59 @@ fn fix_matures_a_lock_down_to_a_target_its_declaration_admits() {
     );
 }
 
-/// A dependency only the lock names is a transitive one, which `outdated --transitive` reports
-/// as no declared dependency.
-/// Gradle plans declared dependencies only, but the target `upgrade` lands for `commons-text`
-/// requires a newer `commons-lang3` than the lock holds, so whatever the landing does to the
-/// transitive must not be silent: the Gradle lock cannot pair that collateral move yet, so the run
-/// says its collateral changes are unavailable, the applied rows land exactly, and Gradle accepts
-/// the lock.
+/// Every locked module is planned and reported, wherever the build declares it: here a Kotlin build
+/// script takes `commons-text` from a version catalog, and nothing declares `commons-lang3`.
 #[test]
-fn a_transitive_dependency_never_moves_unreported() {
+fn a_module_the_build_script_does_not_name_is_planned() {
     skip_if_missing!("gradle");
-    let fixture = fixture(&[(TEXT, "1.10.0")]);
-    let lock_before = fixture.read_bytes("gradle.lockfile");
-    assert_eq!(
-        gradle_lock_pins(&lock_before)
-            .get(LANG)
-            .and_then(|locked| locked.get("runtimeClasspath"))
-            .map(String::as_str),
-        Some("3.12.0"),
-        "commons-text 1.10.0 locks commons-lang3 3.12.0 for itself"
+    let fixture = Fixture::jvm();
+    fixture.write("settings.gradle.kts", "rootProject.name = \"demo\"\n");
+    fixture.write(
+        "gradle/libs.versions.toml",
+        &formatdoc! {r#"
+            [libraries]
+            commons-text = "{TEXT}:1.10.0"
+        "#},
     );
+    fixture.write(
+        "build.gradle.kts",
+        indoc! {"
+            plugins {
+                `java-library`
+            }
 
-    let outdated = fixture.cooldown_json(&["outdated", "--freeze", FREEZE, "--transitive"]);
+            repositories {
+                mavenCentral()
+            }
+
+            dependencyLocking {
+                lockAllConfigurations()
+            }
+
+            dependencies {
+                implementation(libs.commons.text)
+            }
+        "},
+    );
+    gradle(&fixture, &["dependencies", "--write-locks"]);
+    let lock_before = fixture.read_bytes("gradle.lockfile");
+
+    let outdated = fixture.cooldown_json(&["outdated", "--freeze", FREEZE]);
     let upgrade = fixture.cooldown_json(&["upgrade", "--freeze", FREEZE]);
 
-    assert_eq!(is_direct(&outdated, TEXT), Some(true), "{outdated:#?}");
-    assert_eq!(is_direct(&outdated, LANG), Some(false), "{outdated:#?}");
+    assert_eq!(
+        outdated.outdated_with_status("adoptable"),
+        BTreeSet::from([TEXT.to_owned(), LANG.to_owned()]),
+        "{outdated:#?}"
+    );
     assert!(upgrade.ok(), "{upgrade:#?}");
     let landed = applied_rows(&upgrade);
-    assert!(
-        names(&landed).contains(&TEXT),
-        "commons-text must land: {upgrade:#?}"
+    assert_eq!(names(&landed), [LANG, TEXT], "{upgrade:#?}");
+    assert_lock_moved_exactly(
+        &landed,
+        &lock_before,
+        &fixture.read_bytes("gradle.lockfile"),
     );
-    let lock_after = fixture.read_bytes("gradle.lockfile");
-    assert_lock_moved_exactly(&landed, &lock_before, &lock_after);
-    assert_ne!(
-        gradle_lock_pins(&lock_before).get(LANG),
-        gradle_lock_pins(&lock_after).get(LANG),
-        "the landing moves the transitive"
-    );
-    assert_eq!(upgrade.warnings_of_kind("unpaired_move").len(), 1);
     assert_gradle_selects(&gradle_resolved(&fixture), ":", &landed);
 }
 

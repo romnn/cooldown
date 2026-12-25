@@ -17,6 +17,8 @@ requirement from the lock's `DEPENDENCIES` section:
 - **An exact `= 1.2.3` pin:** holds the gem as `pinned`.
 - **A `~>`, `<` or `<=` bound:** keeps its target inside the bound.
 
+A gem locked for several platforms is one row, and one more for each other version a platform holds.
+
 ## Registry
 
 Publish times come from rubygems.org. `cooldown` plans only gems Bundler fetches from rubygems.org

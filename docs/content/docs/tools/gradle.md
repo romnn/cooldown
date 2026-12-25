@@ -10,8 +10,11 @@ weight: 16
 
 ## What it reads
 
-A Gradle project is a directory with a `gradle.lockfile`, beside its `build.gradle`. `cooldown`
-finds the project by its directory, as the settings place it.
+A Gradle project is a directory with a `gradle.lockfile`. `cooldown` finds the project by its
+directory, as the settings place it.
+
+The lock does not say which modules the build declares, so `cooldown` treats every locked module as a
+direct dependency, whatever language or version catalog the build uses.
 
 ## Registry
 
@@ -24,7 +27,7 @@ Publish times come from Maven Central.
 
 `upgrade` and `fix` relock the project in a scratch copy of that whole build, with your Gradle home,
 init scripts and credentials, and publish only the project's `gradle.lockfile`. They never edit a
-build script, so `fix` holds a target below the version `build.gradle` declares.
+build script, so `fix` holds a target below the version the build declares.
 
 `--build` runs that project's `assemble` alone, without the projects below it.
 

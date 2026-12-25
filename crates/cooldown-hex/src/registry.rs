@@ -1,5 +1,6 @@
 //! The [Hex] registry [`PackageRegistry`]: the release list and per-release publish times from
-//! `api/packages/<name>`, whose `releases` array carries each version's `inserted_at` instant.
+//! `api/packages/<name>`, whose `releases` array carries each version's `inserted_at` instant and
+//! whose `retirements` map names the versions their owner has withdrawn.
 //!
 //! [Hex]: https://github.com/hexpm/specifications/blob/main/apiary.apib
 
@@ -7,6 +8,7 @@ use async_trait::async_trait;
 use cooldown_core::{ArtifactId, CoreError, PackageId, PackageRegistry, RawRelease, Version};
 use cooldown_registry::{SharedHttp, ttl};
 use jiff::Timestamp;
+use std::collections::HashMap;
 
 const DEFAULT_BASE: &str = "https://hex.pm";
 
@@ -29,6 +31,9 @@ pub struct Hex {
 struct Package {
     #[serde(default)]
     releases: Vec<HexRelease>,
+    /// The retired versions, each with the owner's reason.
+    #[serde(default)]
+    retirements: HashMap<String, serde::de::IgnoredAny>,
 }
 
 #[derive(serde::Deserialize)]
@@ -102,9 +107,9 @@ impl PackageRegistry for Hex {
                         .and_then(|s| s.parse::<Timestamp>().ok()),
                 );
                 RawRelease {
+                    yanked: pkg.retirements.contains_key(&rel.version),
                     version: Version::new(rel.version),
                     published_at,
-                    yanked: false,
                     artifacts: Vec::new(),
                 }
             })
@@ -130,5 +135,58 @@ impl PackageRegistry for Hex {
                 .and_then(|rel| rel.inserted_at.as_deref())
                 .and_then(|s| s.parse::<Timestamp>().ok()),
         ))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use cooldown_registry::{CacheEntry, HttpOptions};
+    use indoc::indoc;
+
+    /// The owner of a release can retire it but no longer delete it, so a retired one is Hex's
+    /// yanked one.
+    #[tokio::test]
+    async fn a_retired_release_is_yanked() -> Result<(), CoreError> {
+        let cache = tempfile::tempdir()?;
+        cooldown_registry::cache::write_entry(
+            cache.path(),
+            "https://hex.pm/api/packages/kit",
+            &CacheEntry {
+                fetched_at: Timestamp::now().to_string(),
+                etag: None,
+                status: 200,
+                body: indoc! {r#"
+                    {
+                      "releases": [
+                        {"version": "1.2.0", "inserted_at": "2025-03-01T00:00:00Z"},
+                        {"version": "1.1.0", "inserted_at": "2025-02-01T00:00:00Z"}
+                      ],
+                      "retirements": {"1.2.0": {"reason": "invalid", "message": "broken"}}
+                    }
+                "#}
+                .to_string(),
+                request_body: None,
+                last_modified: None,
+            },
+        )?;
+        let hex = Hex::new(SharedHttp::new(
+            cache.path(),
+            HttpOptions {
+                offline: true,
+                ..HttpOptions::default()
+            },
+        )?);
+
+        let releases = hex
+            .releases(&PackageId::new(cooldown_core::ToolId("hex"), "kit", None))
+            .await?;
+
+        let yanked: Vec<(&str, bool)> = releases
+            .iter()
+            .map(|release| (release.version.as_str(), release.yanked))
+            .collect();
+        assert_eq!(yanked, [("1.2.0", true), ("1.1.0", false)]);
+        Ok(())
     }
 }

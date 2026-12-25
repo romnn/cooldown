@@ -6,7 +6,7 @@
 //! "repo", "outer checksum"}`, whose package differs from the app name for an aliased dependency
 //! (`{:parsec, "~> 1.2", hex: :nimble_parsec}`).
 //! `mix.lock` does not record which deps are direct, so that split is recovered from the `deps`
-//! list in `mix.exs`.
+//! list in `mix.exs`, as far as its text shows it.
 
 use std::collections::{BTreeMap, HashMap};
 
@@ -204,38 +204,37 @@ pub(crate) fn is_umbrella(manifest: &str) -> bool {
     without_comments(manifest).contains("apps_path:")
 }
 
+/// The dependencies one `mix.exs` declares, as far as its text shows them.
+#[derive(Debug, Default)]
+pub(crate) struct ManifestDeps {
+    /// What the manifest says of each app it names.
+    pub apps: HashMap<String, Declared>,
+    /// `apps` holds every dependency the manifest declares, so any other app is a transitive one.
+    pub complete: bool,
+}
+
 /// The dependencies `mix.exs` declares in its `deps` function.
 ///
-/// Every `{:name, …}` tuple in the function names one, a comment none.
-/// The function's requirements and overrides are read only when it returns one literal list,
-/// since anything else, such as a list chosen by `Mix.env()`, may return other declarations than
-/// the ones written first; an app declared twice has no single requirement.
-pub(crate) fn direct_requirements(manifest: &str) -> HashMap<String, Declared> {
-    let Some(block) = deps_block(manifest) else {
-        return HashMap::new();
+/// Only a function that returns one literal list is read, since anything else, such as a list
+/// chosen by `Mix.env()`, may return other declarations than the ones written first; an app
+/// declared twice has no single requirement.
+/// The list is complete when it holds nothing but declarations and the project takes its
+/// dependencies from nowhere else.
+pub(crate) fn manifest_deps(manifest: &str) -> ManifestDeps {
+    let code = without_comments(manifest);
+    let Some(list) = deps_body(&code).and_then(|body| whole_list(body.trim())) else {
+        return ManifestDeps::default();
     };
-    let code = without_comments(block);
-    let names = declared_names(&code);
-    // The function's body follows its `deps do` line.
-    let body = code.split_once('\n').map_or("", |(_, body)| body).trim();
-    let Some(list) = whole_list(body) else {
-        let mut out: HashMap<String, Declared> = HashMap::new();
-        for (name, declared) in names {
-            // An app is local only when no declaration of it names Hex.
-            out.entry(name)
-                .and_modify(|seen| seen.local &= declared.local)
-                .or_insert(declared);
-        }
-        return out;
+    let mut deps = ManifestDeps {
+        apps: HashMap::new(),
+        complete: takes_deps_alone(&code),
     };
-    let mut out: HashMap<String, Declared> = HashMap::new();
-    for declaration in list {
+    for declaration in list.into_iter().filter(|element| !element.is_empty()) {
         // A declaration piped or passed through a function call may come out with another
         // requirement, so only a tuple and nothing else carries one.
-        let Some(parts) = whole_tuple(declaration) else {
-            continue;
-        };
+        let parts = whole_tuple(declaration).unwrap_or_default();
         let Some(app) = parts.first().and_then(|name| name.strip_prefix(':')) else {
+            deps.complete = false;
             continue;
         };
         let declared = Declared {
@@ -246,36 +245,25 @@ pub(crate) fn direct_requirements(manifest: &str) -> HashMap<String, Declared> {
             overrides: parts.contains(&"override: true"),
             local: is_local(&parts),
         };
-        out.entry(app.to_owned())
+        deps.apps
+            .entry(app.to_owned())
             .and_modify(|seen| {
                 seen.requirement = None;
+                // An app is local only when no declaration of it names Hex.
                 seen.local &= declared.local;
             })
             .or_insert(declared);
     }
-    for (name, declared) in names {
-        out.entry(name).or_insert(declared);
-    }
-    out
+    deps
 }
 
-/// Every app a `{:name, …}` tuple in `code` names, with whether that tuple names a local source;
-/// its requirement and override are left unread.
-fn declared_names(code: &str) -> Vec<(String, Declared)> {
-    code.match_indices("{:")
-        .filter_map(|(start, _)| {
-            let parts = tuple_elements(&code[start..]);
-            let name: String = code[start + 2..]
-                .chars()
-                .take_while(|c| c.is_alphanumeric() || *c == '_')
-                .collect();
-            let declared = Declared {
-                local: parts.as_deref().is_some_and(is_local),
-                ..Declared::default()
-            };
-            (!name.is_empty()).then_some((name, declared))
-        })
-        .collect()
+/// Whether the project's `deps:` is what the `deps` function returns and nothing more.
+fn takes_deps_alone(code: &str) -> bool {
+    code.split_once("deps: deps").is_some_and(|(before, rest)| {
+        let other_key = before.ends_with(|last: char| last.is_alphanumeric() || last == '_');
+        let rest = rest.strip_prefix("()").unwrap_or(rest).trim_start();
+        !other_key && rest.starts_with([',', ']'])
+    })
 }
 
 /// Whether the elements of a dependency tuple name a path, Git or sibling-app source, in options
@@ -318,22 +306,28 @@ fn without_comments(code: &str) -> String {
     out
 }
 
-/// Extracts the body of the `deps` function: the text between `deps do` and the function's closing
-/// `end`. Returns `None` if no such function is found.
-fn deps_block(src: &str) -> Option<&str> {
-    let start = src.find("deps do")?;
-    let after = &src[start..];
+/// Extracts the body of the `deps` function: the text between its head and its closing `end`.
+/// Returns `None` if no such function is found.
+fn deps_body(code: &str) -> Option<&str> {
+    let (_, after) = [
+        "def deps do",
+        "defp deps do",
+        "def deps() do",
+        "defp deps() do",
+    ]
+    .iter()
+    .find_map(|head| code.split_once(head))?;
     let end = after
         .find("\n  end")
         .or_else(|| after.find("\nend"))
         .unwrap_or(after.len());
-    Some(&after[..end])
+    after.get(..end)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use indoc::indoc;
+    use indoc::{formatdoc, indoc};
 
     const MIX_EXS: &str = indoc! {r#"
         defmodule Demo.MixProject do
@@ -412,7 +406,9 @@ mod tests {
 
     #[test]
     fn direct_reads_deps_function() {
-        let direct = direct_requirements(MIX_EXS);
+        let deps = manifest_deps(MIX_EXS);
+        assert!(deps.complete);
+        let direct = deps.apps;
         assert_eq!(requirement(&direct, "jason").as_deref(), Some("~> 1.4"));
         assert_eq!(requirement(&direct, "plug").as_deref(), Some("~> 1.14"));
         assert!(!direct.contains_key("mime")); // only inside the lock as a transitive
@@ -422,7 +418,7 @@ mod tests {
     /// a commented-out tuple is none, a multiline one is read whole, a non-literal requirement
     /// is none, and an app declared twice has no single requirement.
     #[test]
-    fn direct_requirements_read_the_literal_list_alone() {
+    fn requirements_are_read_from_the_literal_list_alone() {
         let manifest = indoc! {r#"
             defmodule Demo.MixProject do
               use Mix.Project
@@ -444,7 +440,7 @@ mod tests {
               end
             end
         "#};
-        let direct = direct_requirements(manifest);
+        let direct = manifest_deps(manifest).apps;
         assert_eq!(requirement(&direct, "makeup").as_deref(), Some("~> 1.0"));
         assert_eq!(requirement(&direct, "jason").as_deref(), Some("1.4.1"));
         assert_eq!(requirement(&direct, "local"), None);
@@ -454,22 +450,66 @@ mod tests {
         assert_eq!(direct.len(), 5);
     }
 
-    /// A function that does not return one literal list still names every app it declares, but
-    /// gives none a requirement, since the list it returns may hold other declarations.
+    /// The list is complete only when every dependency the project takes is a literal in it, and
+    /// what a readable literal says is known either way.
     #[test]
-    fn a_computed_deps_list_names_its_apps_without_requirements() {
-        let manifest = indoc! {r#"
-            defmodule Demo.MixProject do
-              use Mix.Project
-              defp deps do
-                [{:a, "~> 1.0"}] ++ [{:b, "1.0.0"}]
-              end
-            end
-        "#};
-        let direct = direct_requirements(manifest);
-        assert_eq!(direct.len(), 2);
-        assert_eq!(requirement(&direct, "a"), None);
-        assert_eq!(requirement(&direct, "b"), None);
+    fn a_list_with_a_part_that_cannot_be_read_is_not_complete() {
+        let complete = |project: &str, function: &str, list: &str| {
+            let manifest = formatdoc! {"
+                defmodule Demo.MixProject do
+                  use Mix.Project
+                  def project do
+                    [app: :demo, {project}]
+                  end
+                  {function} do
+                    {list}
+                  end
+                end
+            "};
+            let ManifestDeps { apps, complete } = manifest_deps(&manifest);
+            (complete, requirement(&apps, "a"))
+        };
+        let one = r#"[{:a, "~> 1.0"}]"#;
+        let read = Some("~> 1.0".to_owned());
+
+        for (project, function, list, expected) in [
+            ("deps: deps()", "defp deps()", one, (true, read.clone())),
+            ("deps: deps", "def deps", "[]", (true, None)),
+            // Another list beside the function's, another key's list, and an element that is no
+            // literal
+            (
+                "deps: deps() ++ more()",
+                "defp deps",
+                one,
+                (false, read.clone()),
+            ),
+            (
+                "test_deps: deps(), deps: []",
+                "defp deps",
+                one,
+                (false, read.clone()),
+            ),
+            (
+                "deps: deps()",
+                "defp deps",
+                r#"[{:a, "~> 1.0"}, dep(:b)]"#,
+                (false, read),
+            ),
+            // No single literal list, and no such function
+            (
+                "deps: deps()",
+                "defp deps",
+                r#"[{:a, "~> 1.0"}] ++ [{:b, "1.0.0"}]"#,
+                (false, None),
+            ),
+            ("deps: []", "defp test_deps", one, (false, None)),
+        ] {
+            assert_eq!(
+                complete(project, function, list),
+                expected,
+                "{project} {function} {list}"
+            );
+        }
     }
 
     /// Every edge of a Hex entry names its requirer, the version the lock holds of it, and the

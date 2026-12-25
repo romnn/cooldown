@@ -1,5 +1,5 @@
-//! The Gradle [`Tool`](cooldown_core::Tool): the resolved graph from `gradle.lockfile`, the direct
-//! split from `build.gradle`, and Maven Central publish times under the Maven version model.
+//! The Gradle [`Tool`](cooldown_core::Tool): the resolved graph from `gradle.lockfile`, and Maven
+//! Central publish times under the Maven version model.
 //!
 //! Reading needs no Gradle run.
 //! An apply relocks the project in a scratch copy of the whole build that owns it, with each
@@ -34,7 +34,7 @@ pub const GRADLE_ID: ToolId = ToolId("gradle");
 /// The lock Gradle's dependency locking writes, which is the project marker and the resolved graph.
 const LOCKFILE: &str = "gradle.lockfile";
 
-/// The build script whose dependency literals name the direct dependencies.
+/// The build script of a project written in Gradle's Groovy DSL.
 const MANIFEST: &str = "build.gradle";
 
 /// The files that make a directory the root of a Gradle build.
@@ -590,16 +590,14 @@ impl ToolRead for GradleTool {
         version::classify_kind(from, to)
     }
 
-    async fn dependencies(&self, project: &Project, scope: DepScope) -> Result<Vec<Dependency>> {
+    /// Every locked module counts as direct in either scope.
+    ///
+    /// The lock does not say which ones the build declares, and a build script is a program that
+    /// can declare them in any way: in Kotlin, through a version catalog or from a plugin.
+    async fn dependencies(&self, project: &Project, _scope: DepScope) -> Result<Vec<Dependency>> {
         let content = std::fs::read_to_string(project.root.join(LOCKFILE))?;
-        let manifest = std::fs::read_to_string(&project.manifest).unwrap_or_default();
-        let direct = lock::parse_gradle_direct(&manifest);
         let mut deps = Vec::new();
         for pin in lock::parse_gradle_lock(&content) {
-            let is_direct = direct.contains(&pin.name);
-            if scope == DepScope::Direct && !is_direct {
-                continue;
-            }
             // No advisory identity, ever: the lock records no per-artifact repository, and the
             // routing that decides real origin lives outside the files this adapter reads —
             // `settings.gradle` `dependencyResolutionManagement` blocks and init scripts.
@@ -614,7 +612,7 @@ impl ToolRead for GradleTool {
                 advisory_identity,
                 current: Version::new(pin.version.clone()),
                 current_quality: version::classify_quality(&pin.version),
-                direct: is_direct,
+                direct: true,
                 artifacts: Vec::new(),
                 graph_floor: None,
                 graph_ceiling: None,
@@ -740,6 +738,48 @@ impl ToolWrite for GradleTool {
 mod tests {
     use super::*;
     use indoc::formatdoc;
+
+    /// A module is listed whatever language or catalog the build declares it in.
+    #[tokio::test]
+    async fn every_locked_module_is_direct() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let root = Utf8PathBuf::from_path_buf(dir.path().to_path_buf())
+            .map_err(|path| CoreError::PathEncoding(path.display().to_string()))?;
+        std::fs::write(
+            root.join(LOCKFILE),
+            indoc! {"
+                com.google.code.gson:gson:2.8.9=compileClasspath
+                org.slf4j:slf4j-api:1.7.30=compileClasspath
+                empty=
+            "},
+        )?;
+        std::fs::write(
+            root.join("build.gradle.kts"),
+            "dependencies { implementation(libs.gson) }\n",
+        )?;
+        let cache = tempfile::tempdir()?;
+        let tool = GradleTool::from_http(SharedHttp::new(
+            cache.path(),
+            cooldown_registry::HttpOptions::default(),
+        )?);
+        let project = Project::detected(root.clone(), GRADLE_ID, root.join(MANIFEST));
+
+        for scope in [DepScope::Direct, DepScope::Graph] {
+            let deps = tool.dependencies(&project, scope).await?;
+            let modules: Vec<(&str, bool)> = deps
+                .iter()
+                .map(|dep| (dep.package.name.as_str(), dep.direct))
+                .collect();
+            assert_eq!(
+                modules,
+                [
+                    ("com.google.code.gson:gson", true),
+                    ("org.slf4j:slf4j-api", true)
+                ]
+            );
+        }
+        Ok(())
+    }
 
     #[test]
     fn advisory_ecosystem_matches_osv() {
