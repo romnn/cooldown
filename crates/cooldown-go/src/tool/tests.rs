@@ -478,6 +478,67 @@ async fn the_reported_workspace_is_leased_and_journaled() -> eyre::Result<()> {
     Ok(())
 }
 
+/// An edit to `go.mod` or `go.sum` saved while `go` looks up versions outlives the lookup, which
+/// removes its own copies and nothing else.
+#[cfg(unix)]
+#[tokio::test]
+async fn an_edit_saved_during_the_version_lookup_is_kept() -> eyre::Result<()> {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let directory = tempfile::tempdir()?;
+    let root = Utf8PathBuf::from_path_buf(directory.path().join("app"))
+        .map_err(|path| eyre::eyre!("temporary path is not UTF-8: {}", path.display()))?;
+    std::fs::create_dir(&root)?;
+    std::fs::write(root.join("go.mod"), "module example.com/app\n")?;
+    // The lookup finds no `go.sum`; the scripted `go` stands in for whoever saves one meanwhile.
+    let script = root.with_file_name("go");
+    std::fs::write(
+        &script,
+        indoc! {r#"
+            #!/bin/sh
+            case "$*" in
+              "list -m -json all")
+                echo '{"Path":"example.com/dep","Version":"v1.0.0"}' ;;
+              *-modfile=*)
+                echo "// saved meanwhile" >> go.mod
+                echo "example.com/dep v1.0.0 h1:saved" > go.sum
+                echo '{"Path":"example.com/dep","Versions":["v1.0.0","v1.1.0"]}' ;;
+              *) exit 1 ;;
+            esac
+        "#},
+    )?;
+    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755))?;
+
+    let versions = Go::with_program(script.as_str())
+        .list_versions(&root)
+        .await?;
+
+    assert_eq!(
+        versions,
+        HashMap::from([(
+            "example.com/dep".to_string(),
+            vec!["v1.0.0".to_string(), "v1.1.0".to_string()]
+        )])
+    );
+    assert_eq!(
+        std::fs::read_to_string(root.join("go.mod"))?,
+        indoc! {"
+            module example.com/app
+            // saved meanwhile
+        "}
+    );
+    assert_eq!(
+        std::fs::read_to_string(root.join("go.sum"))?,
+        "example.com/dep v1.0.0 h1:saved\n"
+    );
+    let mut files: Vec<_> = std::fs::read_dir(&root)?
+        .map(|entry| entry.map(|entry| entry.file_name()))
+        .collect::<Result<_, _>>()?;
+    files.sort();
+    assert_eq!(files, ["go.mod", "go.sum"]);
+    Ok(())
+}
+
 #[tokio::test]
 async fn releases_skip_cross_major_probe_when_scope_is_current_major_only() {
     let routes = HashMap::from([

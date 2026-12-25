@@ -70,18 +70,13 @@ struct ModuleJson {
 /// and removed on drop. The process id and a per-process sequence keep concurrent probes from
 /// colliding on the copy.
 ///
-/// `-modfile` points `go` at the copy, so the real `go.mod`/`go.sum` should never be written. As a
-/// hard guarantee against any `go` internal that drifts them anyway, the real lock is snapshotted on
-/// create and restored byte-for-byte on drop — a version *read* must never leave the lock changed.
+/// `-modfile` points `go` at the copy, so `go` writes the copy alone.
+/// The real files are only ever read here: writing them back would undo an edit saved meanwhile.
 struct TempModfile {
     /// The `-modfile` argument value: the copy's file name, relative to the project directory.
     modfile_name: String,
     mod_path: Utf8PathBuf,
     sum_path: Utf8PathBuf,
-    real_mod: Utf8PathBuf,
-    real_sum: Utf8PathBuf,
-    real_mod_snapshot: Option<Vec<u8>>,
-    real_sum_snapshot: Option<Vec<u8>>,
 }
 
 /// Monotonic suffix making each [`TempModfile`] name unique within the process, so concurrent
@@ -95,27 +90,23 @@ impl TempModfile {
         let modfile_name = format!("{stem}.mod");
         let mod_path = dir.join(&modfile_name);
         let sum_path = dir.join(format!("{stem}.sum"));
-        let real_mod = dir.join("go.mod");
-        let real_sum = dir.join("go.sum");
-        let real_mod_snapshot = std::fs::read(&real_mod).ok();
-        let real_sum_snapshot = std::fs::read(&real_sum).ok();
-        std::fs::copy(&real_mod, &mod_path)
-            .map_err(|e| CoreError::LockUnreadable(format!("stage go.mod copy: {e}")))?;
-        // go.sum may be absent (a module with no checksummed dependencies); seed the copy when it
-        // exists so `go` reuses known sums instead of re-fetching every one.
-        if real_sum_snapshot.is_some() {
-            std::fs::copy(&real_sum, &sum_path)
-                .map_err(|e| CoreError::LockUnreadable(format!("stage go.sum copy: {e}")))?;
-        }
-        Ok(TempModfile {
+        let temp = TempModfile {
             modfile_name,
             mod_path,
             sum_path,
-            real_mod,
-            real_sum,
-            real_mod_snapshot,
-            real_sum_snapshot,
-        })
+        };
+        std::fs::copy(dir.join("go.mod"), &temp.mod_path)
+            .map_err(|err| CoreError::LockUnreadable(format!("stage go.mod copy: {err}")))?;
+        // go.sum may be absent (a module with no checksummed dependencies); seed the copy when it
+        // exists so `go` reuses known sums instead of re-fetching every one.
+        if let Err(err) = std::fs::copy(dir.join("go.sum"), &temp.sum_path)
+            && err.kind() != std::io::ErrorKind::NotFound
+        {
+            return Err(CoreError::LockUnreadable(format!(
+                "stage go.sum copy: {err}"
+            )));
+        }
+        Ok(temp)
     }
 }
 
@@ -124,26 +115,6 @@ impl Drop for TempModfile {
         // Best-effort cleanup; a leftover dotfile is harmless and overwritten on the next run.
         let _ = std::fs::remove_file(&self.mod_path);
         let _ = std::fs::remove_file(&self.sum_path);
-        restore_unchanged(&self.real_mod, self.real_mod_snapshot.as_deref());
-        restore_unchanged(&self.real_sum, self.real_sum_snapshot.as_deref());
-    }
-}
-
-/// Restore `path` to its pre-read `snapshot`, only when it actually drifted (so an untouched lock
-/// keeps its mtime). `None` means the file did not exist before, so any copy that appeared is
-/// removed. Best-effort: a read must not fail because cleanup hit a transient I/O error.
-fn restore_unchanged(path: &Utf8Path, snapshot: Option<&[u8]>) {
-    match snapshot {
-        Some(original) => {
-            if std::fs::read(path).ok().as_deref() != Some(original) {
-                let _ = std::fs::write(path, original);
-            }
-        }
-        None => {
-            if path.exists() {
-                let _ = std::fs::remove_file(path);
-            }
-        }
     }
 }
 
