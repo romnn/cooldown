@@ -44,8 +44,6 @@
   its version or peers.** `outdated`, `upgrade` and `fix` now follow a transitive copy through the
   dependents that moved with it, so such a move is a row of its own instead of a removed and an
   added version, and an upgrade held because its trial lost an earlier move names that move.
-- **npm: projects that use `@prisma/client` or `renovate` work again.** Their registry documents had
-  outgrown the limit of 64 MiB, and every command failed.
 - **A slow resolve in one tool no longer stalls the others:** each tool of a run now works on its
   own task, so a finished pnpm command is picked up while Cargo is still computing.
 - **A Cargo `upgrade` holds the one change whose lock Cargo can no longer resolve, instead of
@@ -63,6 +61,8 @@
   instead of being tried at every step towards the culprit.
 - **Cargo upgrades release a locked blocker whichever side of a version conflict Cargo prints
   first,** so the preferred target is unlocked before the run settles for an older release.
+- **npm: projects that use `@prisma/client` or `renovate` work again.** Their registry documents had
+  outgrown the limit of 64 MiB, and every command failed.
 - **pnpm upgrades no longer claim a dependent's range caps a target the trial did not reach;** the
   row is a `resolver_conflict` that blames no package and says where the copy settled and which
   dependent still binds it.
