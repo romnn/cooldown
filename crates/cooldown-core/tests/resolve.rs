@@ -447,6 +447,58 @@ fn a_residual_floor_still_binds_under_a_higher_layer_allow() {
     }
 }
 
+/// A freeze is one cutoff for every update kind, so a per-kind window beats it only from a rule
+/// that ranks higher, while a bare window of a higher layer still replaces the freeze as before.
+#[test]
+fn a_freeze_applies_to_every_kind() {
+    const FREEZE: &str = r#"freeze = "2026-06-01""#;
+    let patch = ResolveKind::Candidate(UpdateKind::Patch);
+    let weekly_patches = r#"min-age = { default = "14d", patch = "7d" }"#;
+    let frozen =
+        |layers: &[PolicyLayer]| matches!(win(layers, "m", patch).spec, WindowSpec::Freeze(_));
+
+    // Over a lower layer's window for the kind, whichever way the freeze was given
+    assert!(frozen(&[global(weekly_patches), repo(FREEZE)]));
+    assert!(frozen(&[repo(weekly_patches), cli(FREEZE)]));
+    assert!(frozen(&[global(weekly_patches), native(FREEZE)]));
+
+    // The trace shows the windows it outranks beside it
+    let project = Utf8PathBuf::from(".");
+    let layers = [global(weekly_patches), repo(FREEZE)];
+    let trace = resolve(&layers, &q("m", &project, patch), now()).trace;
+    let steps: Vec<_> = trace
+        .iter()
+        .map(|step| (step.layer.token(), step.field.as_str(), step.applied))
+        .collect();
+    assert_eq!(
+        steps,
+        [
+            ("global".into(), "patch", false),
+            ("global".into(), "default", false),
+            ("repo:cooldown.toml".into(), "default", true),
+            ("repo:cooldown.toml".into(), "patch", false),
+        ]
+    );
+
+    // Under a higher layer's window for the kind
+    assert!(!frozen(&[global(FREEZE), repo(weekly_patches)]));
+    // Under a more specific rule of the same layer
+    let package = formatdoc! {r#"
+        {FREEZE}
+
+        [package."m"]
+        min-age = {{ patch = "7d" }}
+    "#};
+    assert!(!frozen(&[repo(&package)]));
+    // Replaced by a higher layer's bare window, which leaves the lower patch window in force
+    let replaced = [
+        global(weekly_patches),
+        repo(FREEZE),
+        cli(r#"min-age = "3d""#),
+    ];
+    assert_eq!(win(&replaced, "m", patch).spec, WindowSpec::MinAge(days(7)));
+}
+
 /// Per-kind fallthrough: a per-kind window wins for its kind; absent one, the bare `min-age`
 /// applies. `CurrentPin` always uses the bare `min-age`.
 #[test]
