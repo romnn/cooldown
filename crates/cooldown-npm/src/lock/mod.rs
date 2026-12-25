@@ -2147,13 +2147,12 @@ pub struct NameVersion {
 /// proof.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub enum LockOrigin {
-    /// No per-entry record: a format that keeps none (bun), or an entry without one (a link, an
-    /// injected workspace copy, a git or tarball resolution).
+    /// No per-entry record: a link, an injected workspace copy, a git or tarball resolution.
     /// Nothing is proven, so no identity is granted.
     Unrecorded,
-    /// The URL the artifact was fetched from — npm's and yarn classic's `resolved`, and pnpm's
-    /// registry `tarball`, which name the registry per entry (the integrity hash pins the artifact
-    /// to what that registry served).
+    /// The URL the artifact was fetched from — npm's and yarn classic's `resolved`, pnpm's
+    /// registry `tarball` and bun's second element, which name the registry per entry (the
+    /// integrity hash pins the artifact to what that registry served).
     Url(String),
     /// A registry entry whose registry the lock does not name: pnpm's `resolution: {integrity: …}`
     /// shape, written only for an artifact fetched from the *configured* registry by package name
@@ -2476,7 +2475,7 @@ impl NodeLock for Pnpm {
                     return Some(true);
                 }
                 LockOrigin::ConfiguredRegistry => unnamed = true,
-                LockOrigin::Url(_) | LockOrigin::Unrecorded => {}
+                LockOrigin::Url(_) | LockOrigin::Unrecorded | LockOrigin::Bundled => {}
             }
         }
         (!unnamed).then_some(false)
@@ -3840,6 +3839,12 @@ fn parse_bun(content: &str) -> Result<Vec<NameVersion>> {
                 && is_registry_reference(reference)
             {
                 let mut entry = NameVersion::new(name, reference);
+                // Bun leaves out a tarball URL that starts with the public registry's.
+                entry.origin = match val.get(1).and_then(|url| url.as_str()) {
+                    Some("") => LockOrigin::Url(crate::npmrc::NPMJS.to_string()),
+                    Some(url) => LockOrigin::Url(url.to_string()),
+                    None => LockOrigin::Unrecorded,
+                };
                 entry.integrity = val
                     .get(3)
                     .and_then(|integrity| integrity.as_str())
@@ -5039,6 +5044,17 @@ mod tests {
                 "{entries:?}"
             );
         }
+        // Bun names a registry other than the public one, which it leaves empty.
+        assert_eq!(
+            bun[0].origin,
+            LockOrigin::Url("https://npm.corp.example/tiny.tgz".into())
+        );
+        let public =
+            Bun::parse(r#"{"packages": {"tiny": ["tiny@1.0.0", "", {}, "sha512-tiny"]}}"#)?;
+        let LockOrigin::Url(url) = &public[0].origin else {
+            panic!("no origin: {public:?}");
+        };
+        assert!(crate::npmrc::resolved_from_npmjs(url));
         // npm records nothing of a copy its parent's archive ships.
         let bundled = npm.iter().find(|entry| entry.name == "bundled");
         assert_eq!(
@@ -5650,9 +5666,10 @@ mod tests {
         );
     }
 
-    /// An entry of a `bun.lock`, which names no registry for it.
+    /// An entry of a `bun.lock` from the public registry.
     fn bun_entry(name: &str, version: &str, integrity: &str) -> NameVersion {
         NameVersion {
+            origin: LockOrigin::Url(crate::npmrc::NPMJS.to_string()),
             integrity: Some(integrity.into()),
             ..NameVersion::new(name, version)
         }

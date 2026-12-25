@@ -26,7 +26,7 @@ pub(crate) fn tree(starts: impl IntoIterator<Item = Utf8PathBuf>) -> Vec<Require
         let content = std::fs::read_to_string(&path);
         for raw in content.iter().flat_map(|content| content.lines()) {
             let line = raw.split('#').next().unwrap_or("").trim();
-            if let Some(target) = crate::lock::line_include_target(line) {
+            for target in crate::lock::line_include_targets(line) {
                 // pip resolves an include relative to the file containing it.
                 pending.push(path.parent().unwrap_or(Utf8Path::new("")).join(target));
             }

@@ -88,13 +88,6 @@ pub fn build_releases(
     let raw: Vec<RawRelease> = raw
         .into_iter()
         .map(|mut release| {
-            // A build requirement's floor is spelled as its author wrote it (`61`), and PyPI lists
-            // that release as `61.0.0`.
-            if version::parse(current).is_some()
-                && version::compare(release.version.as_str(), current).is_eq()
-            {
-                release.version = Version::new(current);
-            }
             if matches!(fetch.artifacts, ArtifactScope::Environment) {
                 release.published_at = candidate_published_at(&release.artifacts, &dep.artifacts);
             }
@@ -243,37 +236,7 @@ impl ToolRead for UvTool {
                 "UV_PYTHON",
             ],
         );
-        cooldown_adapter_util::evidence::environment(
-            &mut evidence,
-            &crate::ambient::ENV_INDEX_VARS,
-        );
-        match crate::ambient::config_paths(&project.root) {
-            Ok(paths) => {
-                let directory = std::env::current_dir()?;
-                let directory = Utf8PathBuf::from_path_buf(directory).map_err(|path| {
-                    cooldown_core::CoreError::PathEncoding(format!(
-                        "ambient uv configuration base is not UTF-8: {}",
-                        path.display()
-                    ))
-                })?;
-                for path in paths {
-                    // Routing reads relative to cooldown; native uv reads relative to the project.
-                    if !path.is_absolute() {
-                        evidence.inputs.push(cooldown_core::trace::EvidenceInput {
-                            path: project.root.join(&path),
-                            role: cooldown_core::trace::InputRole::Configuration,
-                        });
-                    }
-                    evidence.inputs.push(cooldown_core::trace::EvidenceInput {
-                        path: directory.join(path),
-                        role: cooldown_core::trace::InputRole::Configuration,
-                    });
-                }
-            }
-            Err(_) => evidence
-                .limitations
-                .push("uv ambient config includes a non-UTF-8 path".into()),
-        }
+        crate::ambient::record_evidence(&mut evidence, &project.root)?;
         Ok(evidence)
     }
 

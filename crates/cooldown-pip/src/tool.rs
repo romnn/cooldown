@@ -283,6 +283,7 @@ impl<L: PyLayout> ToolRead for PyTool<L> {
                         role: cooldown_core::trace::InputRole::ResolverInput,
                     }),
             );
+            cooldown_uv::ambient::record_evidence(&mut evidence, &project.root)?;
         }
         evidence
             .limitations
@@ -462,10 +463,14 @@ impl<L: PyLayout> ToolWrite for PyTool<L> {
         // any name and lie outside the project too.
         // One that is missing here is missing for pip as well.
         let start = project.root.join(L::LOCKFILE);
-        Ok(requirements::tree([start.clone()])
+        let included = requirements::tree([start.clone()])
             .into_iter()
             .filter(|file| file.path != start && file.content.is_ok())
-            .filter_map(|file| file.path.canonicalize_utf8().ok())
+            .map(|file| file.path);
+        // uv's settings above the project decide where the pins come from.
+        Ok(included
+            .chain(cooldown_uv::ambient::routing_files_above(&project.root))
+            .filter_map(|path| path.canonicalize_utf8().ok())
             .collect())
     }
 
@@ -890,6 +895,7 @@ mod tests {
     /// 503-normalized `PyPI` names, or every advisory for the package is silently lost — and a
     /// requirements file that routes through a custom index proves no pin's origin, so none
     /// carries an identity at all.
+    #[cfg(unix)]
     #[tokio::test]
     async fn advisory_identity_normalizes_per_pep503_and_needs_a_provable_index() {
         let dir = tempfile::tempdir().expect("tempdir");
@@ -906,8 +912,8 @@ mod tests {
         let mut tool = PyTool::<Pip>::from_http(
             SharedHttp::new(cache.path(), cooldown_registry::HttpOptions::default()).expect("http"),
         );
-        // No pip, so no configuration of this machine's pip can reroute the pins.
-        tool.driver = Driver::from_program(root.join("absent-pip").as_str());
+        // A pip without configuration, whatever this machine's own one has.
+        tool.driver = Driver::from_program(pip_config_script(&root, "exit 0").as_str());
 
         std::fs::write(
             root.join("requirements.txt"),
@@ -1052,7 +1058,7 @@ mod tests {
     }
 
     /// A preview runs on a copy, which needs every file `requirements.txt` includes, whatever it is
-    /// called and wherever it lies.
+    /// called and wherever it lies, and uv's index settings above the project.
     #[test]
     fn a_preview_stages_every_included_file() -> eyre::Result<()> {
         let dir = tempfile::tempdir()?;
@@ -1071,6 +1077,10 @@ mod tests {
         )?;
         std::fs::write(root.join("requirements/base.pip"), "idna==3.4\n")?;
         std::fs::write(base.join("limits.txt"), "idna==3.4\n")?;
+        std::fs::write(
+            base.join("uv.toml"),
+            "index-url = 'https://pypi.corp.example/simple'\n",
+        )?;
         let cache = tempfile::tempdir()?;
         let tool = PyTool::<Pip>::from_http(SharedHttp::new(
             cache.path(),
@@ -1082,7 +1092,11 @@ mod tests {
         staged.sort();
         assert_eq!(
             staged,
-            [root.join("requirements/base.pip"), base.join("limits.txt")]
+            [
+                root.join("requirements/base.pip"),
+                base.join("limits.txt"),
+                base.join("uv.toml"),
+            ]
         );
         Ok(())
     }

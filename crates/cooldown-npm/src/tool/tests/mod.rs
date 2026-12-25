@@ -3430,7 +3430,7 @@ async fn dependencies_split_direct_from_transitive() {
             "lockfileVersion": 3,
             "packages": {
                 "": { "version": "0.1.0", "dependencies": { "lodash": "4.17.15" } },
-                "node_modules/lodash": { "version": "4.17.15" },
+                "node_modules/lodash": { "version": "4.17.15", "integrity": "sha512-lodash" },
                 "node_modules/ms": { "version": "2.1.3" }
             }
         }"#};
@@ -3458,7 +3458,12 @@ async fn dependencies_split_direct_from_transitive() {
         .await
         .expect("graph deps");
     assert_eq!(graph.len(), 2); // lodash (direct) + ms (transitive)
-    assert!(graph.iter().any(|d| d.package.name == "ms" && !d.direct));
+    // `ms` has no record of where it comes from.
+    assert!(
+        graph
+            .iter()
+            .any(|d| d.package.name == "ms" && !d.direct && d.package.registry.is_none())
+    );
 }
 
 /// Advisory identity needs the lock entry's own `resolved` URL to name the public registry:

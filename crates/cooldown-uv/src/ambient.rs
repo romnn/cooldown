@@ -12,6 +12,8 @@
 //! its typed-error path; the walk here makes the ambient answer self-sufficient.)
 
 use camino::{Utf8Path, Utf8PathBuf};
+use cooldown_core::CoreError;
+use cooldown_core::trace::{Evidence, EvidenceInput, InputRole};
 
 /// Environment variables that redirect uv's index resolution; any of them being set at all is a
 /// veto — even one naming PyPI signals index routing this module does not model further.
@@ -79,6 +81,59 @@ pub(crate) fn config_paths(root: &Utf8Path) -> Result<Vec<Utf8PathBuf>, NonUtf8P
         files.push(dir.join("uv").join("uv.toml"));
     }
     Ok(files)
+}
+
+/// The files above `root` whose index settings reroute it, which a copy of the project alone lacks.
+#[must_use]
+pub fn routing_files_above(root: &Utf8Path) -> Vec<Utf8PathBuf> {
+    root.ancestors()
+        .skip(1)
+        .flat_map(|dir| {
+            let settings = dir.join("uv.toml");
+            let manifest = dir.join("pyproject.toml");
+            [
+                config_declares_index(&settings).then_some(settings),
+                pyproject_declares_index(&manifest).then_some(manifest),
+            ]
+        })
+        .flatten()
+        .collect()
+}
+
+/// Declares the `UV_*` index variables and every settings file that [`reroutes`] reads for `root`.
+///
+/// # Errors
+///
+/// Returns a [`CoreError`] when the working directory, against which a relative `UV_CONFIG_FILE` is
+/// read, cannot be told.
+pub fn record_evidence(evidence: &mut Evidence, root: &Utf8Path) -> Result<(), CoreError> {
+    cooldown_adapter_util::evidence::environment(evidence, &ENV_INDEX_VARS);
+    let Ok(paths) = config_paths(root) else {
+        evidence
+            .limitations
+            .push("uv ambient config includes a non-UTF-8 path".into());
+        return Ok(());
+    };
+    let directory = Utf8PathBuf::from_path_buf(std::env::current_dir()?).map_err(|path| {
+        CoreError::PathEncoding(format!(
+            "ambient uv configuration base is not UTF-8: {}",
+            path.display()
+        ))
+    })?;
+    for path in paths {
+        // Routing reads relative to cooldown; native uv reads relative to the project.
+        if !path.is_absolute() {
+            evidence.inputs.push(EvidenceInput {
+                path: root.join(&path),
+                role: InputRole::Configuration,
+            });
+        }
+        evidence.inputs.push(EvidenceInput {
+            path: directory.join(path),
+            role: InputRole::Configuration,
+        });
+    }
+    Ok(())
 }
 
 /// A config location whose path exists but is not UTF-8: it cannot be inspected, so the caller

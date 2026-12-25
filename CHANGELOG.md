@@ -69,8 +69,8 @@
   date.
 - **An npm copy that another package ships inside its own archive is no longer listed.** It is as old as
   that package and moves with it.
-- **uv `upgrade` raises a build requirement written with fewer digits than its release,** such as
-  `setuptools>=61`, which PyPI lists as `61.0.0`.
+- **A version written with fewer digits than its release is known,** such as `setuptools>=61`, which PyPI
+  lists as `61.0.0`. uv `upgrade` now raises such a build requirement.
 
 ## v0.1.6
 

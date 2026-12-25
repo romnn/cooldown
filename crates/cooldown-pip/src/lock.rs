@@ -214,39 +214,83 @@ fn declares_custom_index(content: &str) -> bool {
     })
 }
 
+/// One option of a requirements line, as pip reads it.
+struct LineOption<'a> {
+    name: &'a str,
+    /// What follows the name, attached or as the next word.
+    value: Option<&'a str>,
+}
+
+impl LineOption<'_> {
+    /// Whether this is the option `long`, which pip also takes cut short, or its `short` form.
+    fn is(&self, long: &str, short: Option<&str>) -> bool {
+        Some(self.name) == short || (self.name.len() > 2 && long.starts_with(self.name))
+    }
+}
+
+/// The options of a comment-stripped, trimmed requirements line, which holds several or none.
+fn line_options(line: &str) -> Vec<LineOption<'_>> {
+    // The options behind a requirement, such as `--hash`, belong to that requirement alone.
+    if !line.starts_with('-') {
+        return Vec::new();
+    }
+    let words: Vec<&str> = line.split_whitespace().collect();
+    words
+        .iter()
+        .enumerate()
+        .filter(|(_, word)| word.starts_with('-'))
+        .map(|(index, word)| {
+            let next = words.get(index + 1).copied();
+            if word.starts_with("--") {
+                match word.split_once('=') {
+                    Some((name, value)) => LineOption {
+                        name,
+                        value: Some(value),
+                    },
+                    None => LineOption {
+                        name: word,
+                        value: next,
+                    },
+                }
+            } else {
+                match word.char_indices().nth(2) {
+                    Some((end, _)) => LineOption {
+                        name: &word[..end],
+                        value: Some(&word[end..]),
+                    },
+                    None => LineOption {
+                        name: word,
+                        value: next,
+                    },
+                }
+            }
+        })
+        .collect()
+}
+
 /// Whether one comment-stripped, trimmed requirements line routes installation somewhere other
 /// than the default index: a custom index (`--index-url`/`-i`, `--extra-index-url`), direct
 /// archive locations (`--find-links`/`-f`), or index suppression (`--no-index`).
 /// An index option that names PyPI, as `pipenv requirements` writes one, changes nothing.
 pub(crate) fn line_routes_custom(line: &str) -> bool {
-    ["--find-links", "--no-index", "-f"]
-        .iter()
-        .any(|directive| directive_value(line, directive).is_some())
-        || ["--index-url", "--extra-index-url", "-i"]
-            .iter()
-            .any(|directive| {
-                directive_value(line, directive).is_some_and(|url| !is_pypi_index(url))
-            })
+    line_options(line).iter().any(|option| {
+        let index = option.is("--index-url", Some("-i")) || option.is("--extra-index-url", None);
+        option.is("--find-links", Some("-f"))
+            || option.is("--no-index", None)
+            || (index && !option.value.is_some_and(is_pypi_index))
+    })
 }
 
-/// The file a `-r`/`--requirement`/`-c`/`--constraint` line includes, when it names one.
-/// pip resolves the target relative to the file containing the line — the caller's business.
-pub(crate) fn line_include_target(line: &str) -> Option<&str> {
-    ["--requirement", "--constraint", "-r", "-c"]
+/// The files the `-r`/`--requirement` and `-c`/`--constraint` options of a line include.
+/// pip resolves each relative to the file containing the line — the caller's business.
+pub(crate) fn line_include_targets(line: &str) -> Vec<&str> {
+    line_options(line)
         .iter()
-        .find_map(|directive| {
-            line.strip_prefix(directive)
-                .and_then(|rest| rest.strip_prefix([' ', '\t', '=']))
-                .map(str::trim)
+        .filter(|option| {
+            option.is("--requirement", Some("-r")) || option.is("--constraint", Some("-c"))
         })
-        .filter(|target| !target.is_empty())
-}
-
-/// Everything after `directive` on `line`, or `None` when the line does not start with it.
-fn directive_value<'a>(line: &'a str, directive: &str) -> Option<&'a str> {
-    let rest = line.strip_prefix(directive)?;
-    (rest.is_empty() || rest.starts_with([' ', '\t', '=']))
-        .then(|| rest.trim_start_matches([' ', '\t', '=']).trim_end())
+        .filter_map(|option| option.value)
+        .collect()
 }
 
 /// An exact `name==version` pin found on one requirements line, borrowing from that line.

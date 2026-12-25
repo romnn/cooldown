@@ -310,9 +310,26 @@ mod tests {
                 !routes
             );
         }
-        // A second index on the same line is no part of the URL
-        let both = format!("-i {pypi} --extra-index-url {corp}");
-        assert!(crate::lock::line_routes_custom(&both));
+        // pip takes several options on one line, a value attached to a short one, and a long one
+        // cut short
+        for line in [
+            format!("-i {pypi} --extra-index-url {corp}"),
+            format!("--trusted-host pypi.corp.example --index-url {corp}"),
+            format!("--pre -i{corp}"),
+            format!("--index {corp}"),
+        ] {
+            assert!(crate::lock::line_routes_custom(&line), "{line}");
+        }
+        assert!(!crate::lock::line_routes_custom(&format!("--pre -i{pypi}")));
+        assert!(!crate::lock::line_routes_custom(
+            "idna==3.7 --hash=sha256:0"
+        ));
+        assert_eq!(
+            crate::lock::line_include_targets(
+                "--pre -r base.txt -climits.txt --constraint=all.txt"
+            ),
+            ["base.txt", "limits.txt", "all.txt"]
+        );
         assert!(env_routes(
             &|key| (key == "PIP_EXTRA_INDEX_URL").then(|| pypi.into())
         ));
