@@ -6,10 +6,11 @@
 //! ratchet: baseline once, then the set only shrinks.
 
 use super::FetchedRelease;
-use cooldown_core::CoreError;
+use cooldown_core::{CoreError, Dependency};
 use cooldown_toml_util::read_toml_file;
 use jiff::Timestamp;
 use jiff::civil::Date;
+use std::collections::HashSet;
 use std::sync::Arc;
 
 /// The committed baseline file name (`.cooldown-baseline.toml`), resolved against the repo root.
@@ -70,6 +71,17 @@ impl AckEntry {
             && self.package == package
             && self.version == version
             && self.registry.as_deref() == registry
+    }
+
+    /// Whether `other` acknowledges the same pin of the same project.
+    fn is_same_pin(&self, other: &AckEntry) -> bool {
+        self.matches(
+            &other.tool,
+            &other.project,
+            &other.package,
+            &other.version,
+            other.registry.as_deref(),
+        )
     }
 
     /// Whether the entry is still in force at `now` (its `until` has not passed).
@@ -134,6 +146,22 @@ impl Baseline {
             .any(|e| e.matches(tool, project, package, version, registry) && e.in_force(now))
     }
 
+    /// The baseline with the young pins of `scan` it lacks, and without the entries `scan` found
+    /// stale when `prune` is set.
+    #[must_use]
+    pub fn updated(&self, scan: &BaselineScan, prune: bool) -> Baseline {
+        let mut entries = self.entries.clone();
+        if prune {
+            entries.retain(|entry| !scan.stale.iter().any(|stale| stale.is_same_pin(entry)));
+        }
+        for young in &scan.young {
+            if !entries.iter().any(|entry| entry.is_same_pin(young)) {
+                entries.push(young.clone());
+            }
+        }
+        Baseline { entries }
+    }
+
     /// Serialize to the committed TOML format, with a generated header comment.
     ///
     /// # Errors
@@ -160,22 +188,48 @@ impl Baseline {
     }
 }
 
+/// One pin of a project, as a baseline entry names it.
+#[derive(Debug, PartialEq, Eq, Hash)]
+struct Pin {
+    package: String,
+    version: String,
+    registry: Option<String>,
+}
+
+impl From<&Dependency> for Pin {
+    fn from(dep: &Dependency) -> Self {
+        Pin {
+            package: dep.package.name.clone(),
+            version: dep.current.to_string(),
+            registry: dep.package.registry.clone(),
+        }
+    }
+}
+
+impl From<&AckEntry> for Pin {
+    fn from(entry: &AckEntry) -> Self {
+        Pin {
+            package: entry.package.clone(),
+            version: entry.version.clone(),
+            registry: entry.registry.clone(),
+        }
+    }
+}
+
 impl crate::app::Workspace {
     /// The currently-young pins across the resolved graph, as baseline entries (the set
-    /// `cooldown baseline` records as acknowledged), plus the advisory diagnostics gathered on
-    /// the way.
+    /// `cooldown baseline` records as acknowledged), and the acknowledged entries that are stale,
+    /// plus the advisory diagnostics gathered on the way.
     ///
     /// The diagnostics are returned rather than dropped: a failed feed means the pins were
     /// evaluated against their ordinary windows, so an acknowledgement may be persisted for a
     /// security fix the advised gate would have passed — the caller must say so.
     ///
-    /// Per-dependency registry/release failures are skipped silently; only a project-level
-    /// dependency-enumeration failure aborts.
-    ///
     /// # Errors
     ///
     /// Returns the [`CoreError`] from a tool adapter if a project's dependency graph cannot be
-    /// enumerated.
+    /// enumerated or a pin's release cannot be looked up, since nobody knows then whether that pin
+    /// belongs in the baseline.
     pub async fn baseline_entries(&self, opts: &super::RunOpts) -> Result<BaselineScan, CoreError> {
         // Every project is read under a shared lease, so the tools' lanes overlap freely.
         let lanes = self.lanes(opts, super::lanes::LaneAccess::Shared);
@@ -186,49 +240,50 @@ impl crate::app::Workspace {
                 async move { run.workspace.baseline_project(&pctx, &run.opts).await }
             })
             .await;
-        let mut entries = Vec::new();
-        let mut diagnostics = Vec::new();
+        let mut scan = BaselineScan::default();
         // Every lane runs to completion; the first failing project in scoped order then decides
         // the result, so the error a run reports never depends on which lane finished first.
         for project in projects {
-            let (mut project_entries, mut project_diagnostics) = project?;
-            entries.append(&mut project_entries);
-            diagnostics.append(&mut project_diagnostics);
+            let mut project = project?;
+            scan.young.append(&mut project.young);
+            scan.stale.append(&mut project.stale);
+            scan.diagnostics.append(&mut project.diagnostics);
         }
         // Pins are fetched concurrently (`buffer_unordered`); sort so the written baseline file is
         // stable (no spurious diffs when re-running `cooldown baseline`).
-        entries.sort_by(|a, b| {
+        scan.young.sort_by(|a, b| {
             a.project
                 .cmp(&b.project)
                 .then_with(|| a.package.cmp(&b.package))
                 .then_with(|| a.version.cmp(&b.version))
         });
-        Ok(BaselineScan {
-            entries,
-            diagnostics,
-        })
+        Ok(scan)
     }
 
-    /// The young pins of one project, with the advisory diagnostics gathered judging them.
+    /// The young pins and stale entries of one project, with the advisory diagnostics gathered
+    /// judging them.
     async fn baseline_project(
         &self,
         pctx: &super::ProjectCtx,
         opts: &super::RunOpts,
-    ) -> Result<(Vec<AckEntry>, Vec<cooldown_core::Diagnostic>), CoreError> {
+    ) -> Result<BaselineScan, CoreError> {
         use cooldown_core::{DepScope, Status, check_pin_advised};
 
-        let mut entries = Vec::new();
-        let mut diagnostics = Vec::new();
+        let mut scan = BaselineScan::default();
         let progress = opts.progress.project(pctx.tool, pctx.rel_path.as_str());
         progress.phase("resolving dependency graph");
         let Some(adapter) = self.adapter(pctx.tool) else {
-            return Ok((entries, diagnostics));
+            return Ok(scan);
         };
         let read_guard = self.project_read_guard(pctx).await?;
+        let locked = adapter.dependencies(&pctx.project, DepScope::Graph).await?;
+        // The pins an entry may still stand for: all the lock holds, those the run's selection
+        // leaves out included, until one is found old enough.
+        let mut standing: HashSet<Pin> = locked.iter().map(Pin::from).collect();
         let scoped = self
-            .dependencies_in_scope(adapter, pctx, DepScope::Graph, opts)
+            .scope_read_dependencies(adapter, pctx, opts, locked)
             .await?;
-        diagnostics.extend(scoped.notices);
+        scan.diagnostics.extend(scoped.notices);
         let mut deps = scoped.deps;
         // The lease covers the project read above; what follows reads no project file.
         // ast-grep-ignore: no-explicit-drop
@@ -259,15 +314,26 @@ impl crate::app::Workspace {
         );
         let release_fetch =
             self.fetch_locked_releases(adapter, deps, &fctx, &progress, opts.fanout());
-        let (outcome, fetched) = tokio::join!(advisory_fetch, release_fetch);
-        let advisories = outcome.record_flat(&mut diagnostics);
+        let (outcome, mut fetched) = tokio::join!(advisory_fetch, release_fetch);
+        let advisories = outcome.record_flat(&mut scan.diagnostics);
+        // The lookups finish in any order, and the error of a failed run must not depend on it.
+        fetched.sort_by_cached_key(|row| {
+            let Dependency {
+                package, current, ..
+            } = &row.dependency;
+            (
+                package.name.clone(),
+                current.to_string(),
+                package.registry.clone(),
+            )
+        });
 
         for FetchedRelease {
             dependency: dep,
             result,
         } in fetched
         {
-            let Ok(locked) = result else { continue };
+            let locked = result?;
             let advised = advisories
                 .as_ref()
                 .and_then(|project| project.classify(adapter, &dep, std::slice::from_ref(&locked)));
@@ -282,8 +348,8 @@ impl crate::app::Workspace {
                 &rctx,
                 self.now(),
             );
-            if pv.status == Status::CurrentInCooldown {
-                entries.push(AckEntry {
+            match pv.status {
+                Status::CurrentInCooldown => scan.young.push(AckEntry {
                     tool: pctx.tool.as_str().to_string(),
                     project: pctx.rel_path.to_string(),
                     package: dep.package.name.clone(),
@@ -293,22 +359,42 @@ impl crate::app::Workspace {
                     window_days: Some(super::round2(pv.window.effective_min_age_days(self.now()))),
                     reason: Some("recorded by `cooldown baseline`".to_string()),
                     until: None,
-                });
+                }),
+                Status::UpToDate => {
+                    standing.remove(&Pin::from(&dep));
+                }
+                // An unknown age or an `allow` rule does not make the pin old enough.
+                _ => {}
             }
         }
-        Ok((entries, diagnostics))
+        scan.stale = self
+            .baseline
+            .entries
+            .iter()
+            .filter(|entry| {
+                entry.tool == pctx.tool.as_str() && entry.project == pctx.rel_path.as_str()
+            })
+            .filter(|entry| Self::package_in_scope(opts, &entry.package))
+            .filter(|entry| !standing.contains(&Pin::from(*entry)))
+            .cloned()
+            .collect();
+        Ok(scan)
     }
 }
 
-/// The result of scanning for young pins: the entries to acknowledge plus the advisory
-/// diagnostics gathered while evaluating them.
+/// The result of scanning for young pins: the entries to acknowledge and those to drop, plus the
+/// advisory diagnostics gathered while evaluating them.
 ///
 /// An advisory failure is reported as a warning rather than swallowed: the pins were then
 /// evaluated against their ordinary windows, so the written baseline can acknowledge a pin the
 /// advised `check` gate would have passed on its own.
+#[derive(Debug, Default)]
 pub struct BaselineScan {
     /// The young pins, sorted for a stable file.
-    pub entries: Vec<AckEntry>,
+    pub young: Vec<AckEntry>,
+    /// The acknowledged entries whose project this run read, and whose version it found gone from
+    /// the lock or old enough.
+    pub stale: Vec<AckEntry>,
     /// Advisory-feed diagnostics gathered during the scan (surfaced as warnings).
     pub diagnostics: Vec<cooldown_core::Diagnostic>,
 }

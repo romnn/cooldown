@@ -2452,6 +2452,95 @@ async fn check_flags_fresh_transitive_and_baseline_acknowledges() {
     assert_eq!(out.summary.acknowledged, 1);
 }
 
+/// An entry is stale only when the run read its project and found the version gone from the lock or
+/// old enough, and a pin that cannot be looked up fails the run, since it is neither.
+#[tokio::test]
+async fn a_baseline_drops_only_the_entries_the_run_judged() -> eyre::Result<()> {
+    let TmpRoot { guard: _g, root } = tmp_root();
+    let entry = |project: &str, package: &str, version: &str| cooldown::app::baseline::AckEntry {
+        tool: "go".into(),
+        project: project.into(),
+        package: package.into(),
+        version: version.into(),
+        registry: Some("proxy.example".into()),
+        published_at: None,
+        window_days: Some(7.0),
+        reason: Some("reviewed".into()),
+        until: None,
+    };
+    let baseline = Baseline {
+        entries: vec![
+            entry(".", "old", "v1.0.0"),
+            entry(".", "young", "v1.0.0"),
+            entry(".", "undated", "v1.0.0"),
+            entry(".", "young", "v0.9.0"),
+            entry("elsewhere", "old", "v1.0.0"),
+        ],
+    };
+    let workspace = |published: &[(&str, Option<&str>)]| {
+        let fake = FakeEco {
+            direct: ["old", "young", "undated"]
+                .map(|name| dep(name, "v1.0.0", true))
+                .to_vec(),
+            transitive: Vec::new(),
+            fresh_transitive: None,
+            releases: HashMap::new(),
+            locked: published
+                .iter()
+                .map(|(name, published)| ((*name).to_string(), rel("v1.0.0", 0, *published, None)))
+                .collect(),
+            inject_fresh_on_apply: false,
+            collateral_on_apply: Vec::new(),
+            edge_rebinds_on_apply: Vec::new(),
+            stale_lock: false,
+            fail_graph_after_apply: false,
+            fail_locked_release_after_apply_for: None,
+            stale_lock_after_apply: false,
+            build_fails_after_apply: false,
+            confirm_strips: None,
+            widens_declared_bounds: true,
+            repins_exact_pins: true,
+            state: Mutex::new(State::default()),
+            root: root.clone(),
+        };
+        workspace(fake, baseline.clone())
+    };
+    let kept = |scan: &cooldown::app::baseline::BaselineScan, prune: bool| -> Vec<String> {
+        baseline
+            .updated(scan, prune)
+            .entries
+            .iter()
+            .map(|entry| format!("{} {} {}", entry.project, entry.package, entry.version))
+            .collect()
+    };
+    let old = ("old", Some("2026-01-01T00:00:00Z"));
+    let young = ("young", Some("2026-06-16T00:00:00Z"));
+    let ws = workspace(&[old, young, ("undated", None)]);
+
+    let scan = ws.baseline_entries(&opts()).await?;
+    assert_eq!(
+        kept(&scan, true),
+        [". young v1.0.0", ". undated v1.0.0", "elsewhere old v1.0.0"]
+    );
+    assert_eq!(kept(&scan, false).len(), 5);
+    let pruned = baseline.updated(&scan, true);
+    assert_eq!(pruned.entries[0].reason.as_deref(), Some("reviewed"));
+
+    // A run for one package drops no entry of another
+    for (package, dropped) in [("young", 1), ("undated", 0)] {
+        let selected = RunOpts {
+            package: vec![PatternGlob::new(package)?],
+            ..opts()
+        };
+        let scan = ws.baseline_entries(&selected).await?;
+        assert_eq!(kept(&scan, true).len(), 5 - dropped, "{package}");
+    }
+
+    let unreachable = workspace(&[old, young]);
+    assert!(unreachable.baseline_entries(&opts()).await.is_err());
+    Ok(())
+}
+
 #[tokio::test]
 async fn check_transitive_allow_and_hide_modes() {
     let TmpRoot { guard: _g, root } = tmp_root();

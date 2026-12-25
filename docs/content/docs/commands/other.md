@@ -22,6 +22,8 @@ Use it when a young dependency is one you have a reason to trust and you don't w
 cooldown baseline --prune
 ```
 
+An entry goes only when this run read its project and found the version gone or old enough. So a run for one project (`-C`), tool or package keeps the entries of the others, and an entry of a project you deleted stays until you remove it by hand. When a registry cannot be reached, the command fails and leaves the file as it was.
+
 `baseline` accepts the risk; [`fix`]({{< ref "fix.md" >}}) removes it. Reach for `fix` when you can roll back, and `baseline` when you can't or won't.
 
 ## `explain`
