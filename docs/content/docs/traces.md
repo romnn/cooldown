@@ -60,7 +60,7 @@ Names take the form `upgrade-<time>-<directory>-<suffix>.jsonl.zst` (or `fix-` /
 Nothing uploads automatically. Inspect a trace before sharing it: native configuration, registry
 URLs, environment settings, local paths, and command output can contain credentials or private data.
 
-Four kinds of evidence are recorded without the secrets they can carry:
+Five kinds of evidence are recorded without the secrets they can carry:
 
 - **Adapter environment variables:** an evidence snapshot lists the environment variables an
   adapter reads as native configuration, such as `UV_INDEX_URL` or any `YARN_*` variable, by name
@@ -71,6 +71,9 @@ Four kinds of evidence are recorded without the secrets they can carry:
 - **Registry URLs:** a registry request records its URL and cache key without user information,
   so a `GOPROXY` of `https://user:token@proxy.corp/` is recorded as `https://proxy.corp/`, as is
   the URL each HTTP cache entry records.
+- **Files:** the project's manifests and locks are recorded whole, `pnpm-workspace.yaml` included. Any
+  other file, such as a `pip.conf`, a `.npmrc` or a file in the copy that an `upgrade` resolves in, is
+  recorded by length and digest.
 - **Configuration queries:** the output of the configuration queries of Yarn, npm, pnpm and pip,
   which print registry URLs and tokens, is recorded by length and digest.
 
@@ -118,8 +121,8 @@ Three events describe the run itself:
 Read dates and identity from these fields rather than parsing filenames, whose format is only a
 browsing convenience.
 
-Compression runs on a background thread, so it does not hold up the run. While the compressor keeps
-up, the trace reaches the file within about a second, rather than at the end of the command. After an abrupt termination the
+Compression runs on a background thread and is faster than the recording, so it does not hold up the
+run or its end. The trace reaches the file within about a second. After an abrupt termination the
 file ends inside a compressed block: everything flushed before it still decompresses, and only the
 last moments of the run are lost. `zstd -dc` prints the records up to the cut and then reports the
 truncated input; ignore a partial final line.
@@ -198,8 +201,7 @@ default, `cooldown` records a compact trace with the same decisions and evidence
 - native output chunks as they arrive
 - every read of a validated file, and TRACE diagnostics
 
-Use it to reproduce a problem whose cause the compact trace does not show; it is larger and takes
-more time to compress.
+Use it to reproduce a problem whose cause the compact trace does not show; it is larger.
 
 ## Pruning
 
@@ -228,7 +230,7 @@ It leaves these alone:
 
 Cargo's resolver-rejection memo is in memory and has no persisted files to prune.
 
-Three architecture decision records explain the design:
+Four architecture decision records explain the design:
 
 - **[The original decision](https://github.com/romnn/cooldown/blob/main/adr/0001-default-run-traces.md):**
   ownership, graph fidelity, and incremental recording.
@@ -236,3 +238,5 @@ Three architecture decision records explain the design:
   compression and compact traces.
 - **[Compact file states](https://github.com/romnn/cooldown/blob/main/adr/0008-compact-traces-record-file-states.md):**
   validated files recorded by state, without TRACE diagnostics.
+- **[Compression level](https://github.com/romnn/cooldown/blob/main/adr/0010-traces-compress-faster-than-a-run-records.md):**
+  why a trace compresses faster than a run records.

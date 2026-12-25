@@ -94,10 +94,11 @@ impl ToolRead for GoTool {
 
     fn evidence(&self, project: &Project) -> Result<cooldown_core::trace::Evidence> {
         use cooldown_core::trace::GraphCoverage;
-        let mut evidence = cooldown_adapter_util::evidence::native(project, "go.mod", GraphCoverage::Inventory { reason: "module requirements omit resolved dependency bindings; native go graph output is captured when read".into() }, &["go.sum", "go.work", "go.work.sum"]);
+        let mut evidence = cooldown_adapter_util::evidence::native(project, "go.mod", GraphCoverage::Inventory { reason: "module requirements omit resolved dependency bindings; native go graph output is captured when read".into() }, &["go.sum", "go.work", "go.work.sum"], &[]);
         cooldown_adapter_util::evidence::ancestors(
             &mut evidence,
             &project.root,
+            cooldown_core::trace::InputRole::Manifest,
             &["go.work", "go.work.sum"],
         );
         cooldown_adapter_util::evidence::environment(

@@ -489,11 +489,13 @@ impl ToolRead for CargoTool {
             project,
             "Cargo.lock",
             GraphCoverage::Resolved,
+            &[],
             &["rust-toolchain", "rust-toolchain.toml"],
         );
         cooldown_adapter_util::evidence::ancestors(
             &mut evidence,
             &project.root,
+            cooldown_core::trace::InputRole::Configuration,
             &[".cargo/config", ".cargo/config.toml"],
         );
         let candidates =

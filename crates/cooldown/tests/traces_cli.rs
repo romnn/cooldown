@@ -841,8 +841,7 @@ fn uv_trace_summarizes_ambient_routing_evidence() -> eyre::Result<()> {
     )?;
     std::fs::write(root.path().join("uv.lock"), "version = 1\n")?;
     let explicit = root.path().join("external-uv.toml");
-    let content = "index-url = 'https://private.invalid/simple'\n";
-    std::fs::write(&explicit, content)?;
+    std::fs::write(&explicit, format!("index-url = '{SECRET_INDEX}'\n"))?;
     let config = root.path().join("config");
     let output = Command::new(env!("CARGO_BIN_EXE_cooldown"))
         .current_dir(root.path())
@@ -878,16 +877,95 @@ fn uv_trace_summarizes_ambient_routing_evidence() -> eyre::Result<()> {
             .iter()
             .all(|record| !record.to_string().contains("s3cr3t-token"))
     );
-    assert!(events.iter().any(|record| {
-        record["event"]["source"]["path"]
-            .as_str()
-            .is_some_and(|path| Path::new(path).canonicalize().ok() == explicit.canonicalize().ok())
-    }));
-    assert!(
-        events
-            .iter()
-            .any(|record| record["event"]["content"]["data"] == content)
-    );
+    // So does the configuration file of any name that holds it.
+    assert!(summarizes(&events, &explicit));
+    Ok(())
+}
+
+/// Whether `events` record the file at `path` by its length and digest.
+fn summarizes(events: &[Value], path: &Path) -> bool {
+    let path = path.canonicalize().ok();
+    events
+        .iter()
+        .filter_map(|record| record.get("event"))
+        .filter(|event| event.get("kind").and_then(Value::as_str) == Some("artifact_summary"))
+        .filter_map(|event| event.pointer("/source/path").and_then(Value::as_str))
+        .any(|recorded| Path::new(recorded).canonicalize().ok() == path)
+}
+
+/// A password in a package manager's configuration file never reaches the trace, while the
+/// project's manifest and lock are recorded whole.
+#[test]
+fn configuration_file_credentials_never_reach_the_trace() -> eyre::Result<()> {
+    const PASSWORD: &str = "cooldown-trace-secret";
+    for (tool, manifest, lock, configuration) in [
+        ("pip", None, "requirements.txt", "pip.conf"),
+        ("uv", Some("pyproject.toml"), "uv.lock", "uv.toml"),
+        ("bundler", Some("Gemfile"), "Gemfile.lock", ".bundle/config"),
+        (
+            "gradle",
+            Some("build.gradle"),
+            "gradle.lockfile",
+            "gradle.properties",
+        ),
+        (
+            "cargo",
+            Some("Cargo.toml"),
+            "Cargo.lock",
+            ".cargo/config.toml",
+        ),
+        ("conda", None, "conda-lock.yml", ".condarc"),
+    ] {
+        let root = tempfile::tempdir()?;
+        std::fs::create_dir(root.path().join(".git"))?;
+        let marker = format!("# lock of {tool}\n");
+        std::fs::write(root.path().join(lock), &marker)?;
+        if let Some(manifest) = manifest {
+            std::fs::write(root.path().join(manifest), "")?;
+        }
+        let secret = root.path().join(configuration);
+        std::fs::create_dir_all(secret.parent().unwrap_or(root.path()))?;
+        std::fs::write(
+            &secret,
+            format!("# https://user:{PASSWORD}@example.com/simple\n"),
+        )?;
+        let config = root.path().join("config");
+        Command::new(env!("CARGO_BIN_EXE_cooldown"))
+            .current_dir(root.path())
+            .env_remove("COOLDOWN_TRACE_DIR")
+            .env("COOLDOWN_NO_TRACE", "false")
+            .env("XDG_CONFIG_HOME", &config)
+            .env("XDG_CACHE_HOME", root.path().join("cache"))
+            .args([
+                "outdated",
+                "--tool",
+                tool,
+                "--offline",
+                "--no-advisories",
+                "--no-progress",
+            ])
+            .output()?;
+
+        let files = traces(&config)?;
+        let events = records(
+            files
+                .first()
+                .ok_or_else(|| eyre::eyre!("{tool}: no trace"))?,
+        )?;
+        assert!(summarizes(&events, &secret), "{tool}");
+        assert!(
+            events
+                .iter()
+                .all(|record| !record.to_string().contains(PASSWORD)),
+            "{tool}"
+        );
+        assert!(
+            events
+                .iter()
+                .any(|record| record["event"]["content"]["data"] == *marker),
+            "{tool}: the lock is recorded whole"
+        );
+    }
     Ok(())
 }
 
@@ -937,19 +1015,7 @@ fn uv_relative_configuration_preserves_both_routing_and_native_inputs() -> eyre:
     )?;
     for expected in [routing, native] {
         let canonical = expected.canonicalize()?;
-        assert!(events.iter().any(|record| {
-            record["event"]["source"]["path"]
-                .as_str()
-                .is_some_and(|path| {
-                    Path::new(path).canonicalize().ok().as_ref() == Some(&canonical)
-                })
-        }));
-        let content = std::fs::read_to_string(expected)?;
-        assert!(
-            events
-                .iter()
-                .any(|record| record["event"]["content"]["data"] == content)
-        );
+        assert!(summarizes(&events, &canonical));
     }
     Ok(())
 }

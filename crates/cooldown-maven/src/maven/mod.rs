@@ -190,6 +190,7 @@ impl ToolRead for MavenTool {
             GraphCoverage::Inventory {
                 reason: "POMs declare direct dependencies, not the graph Maven resolves".into(),
             },
+            &[],
             &[
                 ".mvn/maven.config",
                 ".mvn/jvm.config",
@@ -210,7 +211,6 @@ impl ToolRead for MavenTool {
                 });
             }
         }
-        cooldown_adapter_util::evidence::ancestors(&mut evidence, &project.root, &[]);
         cooldown_adapter_util::evidence::environment(
             &mut evidence,
             &["JAVA_HOME", "MAVEN_OPTS", "MAVEN_ARGS"],

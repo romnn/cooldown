@@ -128,13 +128,11 @@ impl Recorder {
         directory: &Path,
         command: TraceCommand,
         override_directory: Option<&Path>,
-        detail: cooldown_core::trace::Detail,
     ) -> Result<Arc<Self>, CoreError> {
         Self::in_directory(
             &override_directory.map_or_else(paths::directory, |path| Ok(path.to_owned()))?,
             directory,
             command,
-            detail,
         )
     }
 
@@ -142,7 +140,6 @@ impl Recorder {
         storage: &Path,
         directory: &Path,
         command: TraceCommand,
-        detail: cooldown_core::trace::Detail,
     ) -> Result<Arc<Self>, CoreError> {
         std::fs::create_dir_all(storage)?;
         let repository = directory
@@ -183,7 +180,7 @@ impl Recorder {
             started: Instant::now(),
             identity,
             state: Mutex::new(State {
-                writer: Some(writer::Writer::spawn(file, detail)?),
+                writer: Some(writer::Writer::spawn(file)?),
                 sequence: 0,
                 error: None,
             }),
@@ -341,13 +338,11 @@ mod tests {
             directory.path(),
             Path::new("repository"),
             TraceCommand::Upgrade,
-            cooldown_core::trace::Detail::Compact,
         )?;
         let second = Recorder::in_directory(
             directory.path(),
             Path::new("repository"),
             TraceCommand::Upgrade,
-            cooldown_core::trace::Detail::Compact,
         )?;
         assert_ne!(first.path, second.path);
         let event = serde_json::value::to_raw_value(&serde_json::json!({"kind":"test"}))?;
@@ -376,14 +371,9 @@ mod tests {
             directory.path(),
             Path::new("project"),
             TraceCommand::Outdated,
-            cooldown_core::trace::Detail::Compact,
         )?;
-        let peer = Recorder::in_directory(
-            directory.path(),
-            Path::new("peer"),
-            TraceCommand::Upgrade,
-            cooldown_core::trace::Detail::Compact,
-        )?;
+        let peer =
+            Recorder::in_directory(directory.path(), Path::new("peer"), TraceCommand::Upgrade)?;
         let header = serde_json::value::to_raw_value(&serde_json::json!({"kind": "run_started"}))?;
         recorder.record(&header, &[]);
         peer.record(&header, &[]);
@@ -414,7 +404,7 @@ mod tests {
                 cooldown_core::trace::artifact(
                     ArtifactSource::File {
                         path,
-                        role: InputRole::ResolverInput,
+                        role: InputRole::Manifest,
                     },
                     &bytes,
                 );
@@ -423,7 +413,7 @@ mod tests {
             cooldown_core::trace::artifact(
                 ArtifactSource::File {
                     path: native_path,
-                    role: InputRole::ResolverInput,
+                    role: InputRole::Manifest,
                 },
                 b"actual resolver input",
             );
@@ -469,7 +459,6 @@ mod tests {
             directory.path(),
             Path::new("project"),
             TraceCommand::Upgrade,
-            cooldown_core::trace::Detail::Compact,
         )?;
         let header = serde_json::value::to_raw_value(&serde_json::json!({"kind": "run_started"}))?;
         recorder.record(&header, &[]);
@@ -482,7 +471,7 @@ mod tests {
         ));
         let manifest = |path| ArtifactSource::File {
             path,
-            role: InputRole::ResolverInput,
+            role: InputRole::Manifest,
         };
         tracing::dispatcher::with_default(&dispatch, || {
             cooldown_core::trace::artifact(manifest("/a/Cargo.toml"), b"[package]");

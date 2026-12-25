@@ -56,6 +56,12 @@
 - **Compact traces of long runs are far smaller:** a file cooldown re-reads to validate it is
   recorded once per state instead of on every read, and per-lookup TRACE diagnostics stay in
   `--full-trace`.
+- **`outdated`, `upgrade` and `fix` exit as soon as their result is printed.** They used to wait seconds
+  for the trace to compress, which is now about 1.4 times as large.
+- **A trace holds the contents of manifests and locks alone,** and the length and digest of every other
+  file, which may hold a password. `pip.conf`, `uv.toml`, `.bundle/config`, `gradle.properties` and
+  `.cargo/config.toml` used to be recorded whole. Run `cooldown prune --older-than 0d` to delete old
+  traces.
 - **A rejected batch recovers faster:** the subset whose recovery trial just succeeded is kept as
   that trial applied it instead of being applied a second time, and a set that failed twice is split
   instead of being tried at every step towards the culprit.

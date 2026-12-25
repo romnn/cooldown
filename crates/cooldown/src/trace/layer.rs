@@ -569,7 +569,6 @@ mod tests {
             directory.path(),
             std::path::Path::new("project"),
             TraceCommand::Upgrade,
-            detail,
         )?;
         let dispatch = tracing::Dispatch::new(
             tracing_subscriber::registry()
@@ -681,7 +680,7 @@ mod tests {
         cooldown_core::trace::state_artifact(
             ArtifactSource::File {
                 path,
-                role: InputRole::ResolverInput,
+                role: InputRole::WriteSet,
             },
             content.as_bytes(),
         );
@@ -751,7 +750,7 @@ mod tests {
                 snapshot: Some(1),
                 source: ArtifactSource::File {
                     path,
-                    role: InputRole::ResolverInput,
+                    role: InputRole::WriteSet,
                 },
                 size: None,
                 sha256: None,
@@ -773,7 +772,7 @@ mod tests {
                 snapshot: None,
                 source: ArtifactSource::File {
                     path,
-                    role: InputRole::ResolverInput,
+                    role: InputRole::WriteSet,
                 },
                 size: Some(1),
                 sha256: Some(&sha256),
@@ -1038,6 +1037,30 @@ mod tests {
         assert_ne!(deciding_layers(&compact)[0], deciding_layers(&compact)[1]);
         let full = recorded(Detail::Full, resolve_repeatedly)?;
         assert_eq!(deciding_layers(&full).len(), 3, "{full:?}");
+        Ok(())
+    }
+
+    /// A trace holds the contents of a manifest or a lock, and of any other file the length and
+    /// digest alone, in full detail too.
+    #[test]
+    fn only_manifests_and_locks_are_recorded_whole() -> eyre::Result<()> {
+        for detail in [Detail::Compact, Detail::Full] {
+            for (role, whole) in [
+                (InputRole::Manifest, true),
+                (InputRole::Graph, true),
+                (InputRole::WriteSet, true),
+                (InputRole::Configuration, false),
+                (InputRole::ResolverInput, false),
+            ] {
+                let path = "/project/file";
+                let events = recorded(detail, || {
+                    let source = ArtifactSource::File { path, role };
+                    cooldown_core::trace::artifact(source, b"password");
+                })?;
+                let held = serde_json::to_string(&events)?.contains("password");
+                assert_eq!(held, whole, "{role:?}");
+            }
+        }
         Ok(())
     }
 

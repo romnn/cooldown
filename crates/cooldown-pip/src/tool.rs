@@ -265,24 +265,13 @@ impl<L: PyLayout> ToolRead for PyTool<L> {
             } else {
                 GraphCoverage::Resolved
             },
-            &[
-                "pip.conf",
-                "pip.ini",
-                "poetry.toml",
-                "setup.cfg",
-                "setup.py",
-            ],
+            &["setup.cfg", "setup.py"],
+            &["pip.conf", "pip.ini", "poetry.toml"],
         );
-        cooldown_adapter_util::evidence::ancestors(&mut evidence, &project.root, &[]);
         if L::ID == Pip::ID {
-            evidence.inputs.extend(
-                crate::ambient::evidence_paths(&project.root.join(L::LOCKFILE))
-                    .into_iter()
-                    .map(|path| cooldown_core::trace::EvidenceInput {
-                        path,
-                        role: cooldown_core::trace::InputRole::ResolverInput,
-                    }),
-            );
+            evidence.inputs.extend(crate::ambient::evidence_inputs(
+                &project.root.join(L::LOCKFILE),
+            ));
             cooldown_uv::ambient::record_evidence(&mut evidence, &project.root)?;
         }
         evidence

@@ -111,7 +111,6 @@ mod tests {
             directory.path(),
             Path::new("project"),
             crate::trace::TraceCommand::Upgrade,
-            cooldown_core::trace::Detail::Compact,
         )?;
         let header = serde_json::value::to_raw_value(&serde_json::json!({"kind": "run_started"}))?;
         recorder.record(&header, &[]);

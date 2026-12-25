@@ -1,6 +1,7 @@
 # 2. Run traces are compressed and compact by default
 
-**Status:** accepted · **Date:** 2026-11-13 · supersedes part of [0001](0001-default-run-traces.md)
+**Status:** accepted · **Date:** 2026-11-13 · supersedes part of [0001](0001-default-run-traces.md) ·
+partly superseded by [0010](0010-traces-compress-faster-than-a-run-records.md)
 
 ## Context
 

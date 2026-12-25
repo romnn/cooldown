@@ -139,8 +139,6 @@ pub(super) struct Plan {
     entries: BTreeMap<Utf8PathBuf, Entry>,
     /// The files Yarn reads in place in both runs, which the digest covers where they are.
     in_place: BTreeMap<Utf8PathBuf, InPlace>,
-    /// Every rc file planning read, copied or in place, which may hold registry credentials.
-    rc_files: BTreeSet<Utf8PathBuf>,
     /// Omitted manifest candidates to show Yarn only when verifying workspace coverage.
     workspace_probe: WorkspaceProbe,
 }
@@ -270,8 +268,17 @@ pub(super) fn plan(
     }
 }
 
+/// Records `bytes`, read from `path`, in the trace.
+fn trace(path: &Utf8Path, bytes: &[u8]) {
+    let source = ArtifactSource::File {
+        path: path.as_str(),
+        role: InputRole::ResolverInput,
+    };
+    cooldown_core::trace::artifact(source, bytes);
+}
+
 impl Plan {
-    /// Every file the copy holds or Yarn reads in place, an rc file in the credentials role.
+    /// Every file the copy holds or Yarn reads in place.
     pub(super) fn evidence_inputs(&self) -> Vec<EvidenceInput> {
         let mut paths: BTreeSet<_> = self.in_place.keys().cloned().collect();
         for entry in self.entries.values() {
@@ -285,33 +292,10 @@ impl Plan {
         paths
             .into_iter()
             .map(|path| EvidenceInput {
-                role: self.role(&path),
+                role: InputRole::ResolverInput,
                 path,
             })
             .collect()
-    }
-
-    /// The trace role of the input at `path`.
-    fn role(&self, path: &Utf8Path) -> InputRole {
-        if self.rc_files.contains(path) {
-            InputRole::Credentials
-        } else {
-            InputRole::ResolverInput
-        }
-    }
-
-    /// Records `bytes`, read from `path`, in the trace: an rc file, which may hold registry
-    /// credentials, by length and digest alone.
-    fn trace(&self, path: &Utf8Path, bytes: &[u8]) {
-        let role = self.role(path);
-        let source = ArtifactSource::File {
-            path: path.as_str(),
-            role,
-        };
-        match role {
-            InputRole::Credentials => cooldown_core::trace::summarized_artifact(source, bytes),
-            _ => cooldown_core::trace::artifact(source, bytes),
-        }
     }
 
     /// The source of every file and directory the copy holds, in the copy's order, an empty
@@ -443,7 +427,7 @@ impl Plan {
                     if let Some(destination) = &destination {
                         write_file(destination, &bytes, permissions.clone())?;
                     }
-                    self.trace(source, &bytes);
+                    trace(source, &bytes);
                     digest.record(Record::File(mode(&permissions)), relative, &bytes);
                 }
                 Entry::Screened { source, bytes } => {
@@ -454,7 +438,7 @@ impl Plan {
                     if let Some(destination) = &destination {
                         write_file(destination, bytes, permissions.clone())?;
                     }
-                    self.trace(source, bytes);
+                    trace(source, bytes);
                     digest.record(Record::File(mode(&permissions)), relative, bytes);
                 }
                 Entry::Link { target, directory } => {
@@ -482,7 +466,7 @@ impl Plan {
             }
             match bytes {
                 Some(bytes) => {
-                    self.trace(path, &bytes);
+                    trace(path, &bytes);
                     digest.record(Record::InPlace, path, &bytes);
                 }
                 None => digest.record(Record::Absent, path, &[]),

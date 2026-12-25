@@ -512,9 +512,9 @@ impl ToolRead for BundlerTool {
             project,
             "Gemfile.lock",
             GraphCoverage::Resolved,
+            &[],
             &[".ruby-version", ".bundle/config"],
         );
-        cooldown_adapter_util::evidence::ancestors(&mut evidence, &project.root, &[]);
         cooldown_adapter_util::evidence::environment(
             &mut evidence,
             &[

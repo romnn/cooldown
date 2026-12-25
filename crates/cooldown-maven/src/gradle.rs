@@ -551,8 +551,8 @@ impl ToolRead for GradleTool {
                 "settings.gradle.kts",
                 "build.gradle",
                 "build.gradle.kts",
-                "gradle.properties",
             ],
+            &["gradle.properties"],
         );
         cooldown_adapter_util::evidence::environment(
             &mut evidence,

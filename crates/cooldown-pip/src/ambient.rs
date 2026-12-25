@@ -9,6 +9,7 @@
 
 use crate::requirements;
 use camino::{Utf8Path, Utf8PathBuf};
+use cooldown_core::trace::{EvidenceInput, InputRole};
 use cooldown_uv::pypi::is_pypi_index;
 use std::ffi::OsString;
 use std::path::PathBuf;
@@ -40,11 +41,16 @@ pub(crate) fn reroutes(lockfile: &Utf8Path) -> bool {
         || cooldown_uv::ambient::reroutes(lockfile.parent().unwrap_or(Utf8Path::new(".")))
 }
 
-pub(crate) fn evidence_paths(lockfile: &Utf8Path) -> Vec<Utf8PathBuf> {
+/// pip's configuration files, and every requirements file it reads for `lockfile`.
+pub(crate) fn evidence_inputs(lockfile: &Utf8Path) -> Vec<EvidenceInput> {
     let mut starts = vec![lockfile.to_owned()];
-    let mut paths = config_files(&|key| std::env::var_os(key))
+    let mut inputs = config_files(&|key| std::env::var_os(key))
         .into_iter()
         .filter_map(|path| Utf8PathBuf::from_path_buf(path).ok())
+        .map(|path| EvidenceInput {
+            path,
+            role: InputRole::Configuration,
+        })
         .collect::<Vec<_>>();
     for name in ["PIP_REQUIREMENT", "PIP_CONSTRAINT"] {
         if let Some(value) = std::env::var_os(name) {
@@ -56,8 +62,15 @@ pub(crate) fn evidence_paths(lockfile: &Utf8Path) -> Vec<Utf8PathBuf> {
             );
         }
     }
-    paths.extend(requirements::tree(starts).into_iter().map(|file| file.path));
-    paths
+    inputs.extend(
+        requirements::tree(starts)
+            .into_iter()
+            .map(|file| EvidenceInput {
+                path: file.path,
+                role: InputRole::Manifest,
+            }),
+    );
+    inputs
 }
 
 fn env_routes(get: &dyn Fn(&str) -> Option<OsString>) -> bool {

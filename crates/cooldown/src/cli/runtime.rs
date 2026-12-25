@@ -66,7 +66,6 @@ pub async fn run(cli: Cli, overrides: CliOverrides) -> Exit {
                 .trace_dir
                 .as_deref()
                 .map(camino::Utf8Path::as_std_path),
-            detail,
         ) {
             Ok(recorder) => Some(recorder),
             Err(err) => {

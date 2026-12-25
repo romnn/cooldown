@@ -134,7 +134,7 @@ pub fn operation_id() -> u64 {
     NEXT.fetch_add(1, Ordering::Relaxed)
 }
 
-/// The role of a native input in an adapter's evidence declaration.
+/// The role of a file in a trace, which decides whether the trace holds its contents.
 #[derive(Debug, Clone, Copy, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum InputRole {
@@ -142,13 +142,24 @@ pub enum InputRole {
     Manifest,
     /// A resolved lock or native graph document.
     Graph,
-    /// Native resolver or cooldown configuration.
+    /// A manifest or lock that a mutation may edit.
+    WriteSet,
+    /// Native resolver or cooldown configuration, which may hold registry credentials.
     Configuration,
-    /// A local reference, patch, executable or other resolver input.
+    /// A local reference, patch, executable or other resolver input, such as any file in the copy
+    /// of a project.
     ResolverInput,
-    /// Native configuration that may hold registry credentials, such as an `.npmrc`, which a
-    /// trace records by length and digest alone.
-    Credentials,
+}
+
+impl InputRole {
+    /// Whether a trace records a file whole, rather than by its length and digest.
+    #[must_use]
+    pub fn is_recorded_whole(self) -> bool {
+        match self {
+            Self::Manifest | Self::Graph | Self::WriteSet => true,
+            Self::Configuration | Self::ResolverInput => false,
+        }
+    }
 }
 
 /// One exact native input, declared by the adapter that reads it.
@@ -820,7 +831,8 @@ pub enum Mutation<'a> {
     },
 }
 
-/// Emits already-owned bytes as bounded artifact records without cloning the stream.
+/// Emits already-owned bytes as bounded artifact records without cloning the stream, or as a
+/// summary for a file whose [`InputRole`] says so.
 pub fn artifact(source: ArtifactSource<'_>, bytes: &[u8]) {
     captured_artifact(source, bytes, ArtifactOutcome::Complete);
 }
@@ -861,6 +873,11 @@ fn artifact_records(
     outcome: ArtifactOutcome<'_>,
     state_read: bool,
 ) {
+    if let ArtifactSource::File { role, .. } = source
+        && !role.is_recorded_whole()
+    {
+        return summarized_artifact(source, bytes);
+    }
     if !enabled() {
         return;
     }

@@ -795,6 +795,7 @@ impl ToolRead for HexTool {
             project,
             "mix.lock",
             GraphCoverage::Resolved,
+            &[],
             &["config/config.exs", "config/runtime.exs"],
         );
         // An umbrella app's `mix.exs` declares dependencies too.
@@ -804,7 +805,6 @@ impl ToolRead for HexTool {
                 role: cooldown_core::trace::InputRole::Manifest,
             });
         }
-        cooldown_adapter_util::evidence::ancestors(&mut evidence, &project.root, &[]);
         cooldown_adapter_util::evidence::environment(
             &mut evidence,
             &["HEX_HOME", "HEX_MIRROR", "MIX_ENV", "MIX_HOME"],

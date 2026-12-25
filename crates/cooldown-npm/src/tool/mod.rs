@@ -500,18 +500,13 @@ impl<L: NodeLock> ToolRead for NpmTool<L> {
             project,
             L::LOCKFILE,
             GraphCoverage::Resolved,
-            &[
-                ".npmrc",
-                ".pnpmfile.cjs",
-                "pnpm-workspace.yaml",
-                ".yarnrc",
-                ".yarnrc.yml",
-                "npm-shrinkwrap.json",
-            ],
+            &["pnpm-workspace.yaml", "npm-shrinkwrap.json"],
+            &[".npmrc", ".pnpmfile.cjs", ".yarnrc", ".yarnrc.yml"],
         );
         cooldown_adapter_util::evidence::ancestors(
             &mut evidence,
             &project.root,
+            InputRole::Configuration,
             &[".npmrc", ".yarnrc", ".yarnrc.yml"],
         );
         let mut members = locked_member_paths::<L>(project).unwrap_or_else(|err| {
@@ -545,15 +540,6 @@ impl<L: NodeLock> ToolRead for NpmTool<L> {
                 "PNPM_HOME",
             ],
         );
-        // An rc file may hold registry credentials, which a trace never records.
-        for input in &mut evidence.inputs {
-            if matches!(
-                input.path.file_name(),
-                Some(".npmrc" | ".yarnrc" | ".yarnrc.yml")
-            ) {
-                input.role = InputRole::Credentials;
-            }
-        }
         Ok(evidence)
     }
 

@@ -116,14 +116,9 @@ impl ToolRead for CondaTool {
                 reason: "native lock retains its original platform-specific package evidence"
                     .into(),
             },
-            &[
-                "environment.yml",
-                "environment.yaml",
-                "pyproject.toml",
-                ".condarc",
-            ],
+            &["environment.yml", "environment.yaml", "pyproject.toml"],
+            &[".condarc"],
         );
-        cooldown_adapter_util::evidence::ancestors(&mut evidence, &project.root, &[]);
         cooldown_adapter_util::evidence::environment(
             &mut evidence,
             &["CONDARC", "CONDA_PREFIX", "CONDA_SUBDIR"],
