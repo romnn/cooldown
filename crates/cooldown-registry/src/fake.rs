@@ -110,7 +110,11 @@ fn newest_or_none(times: impl Iterator<Item = Option<Timestamp>>) -> Option<Time
 
 #[async_trait]
 impl PackageRegistry for FakeRegistry {
-    async fn releases(&self, package: &PackageId) -> Result<Vec<RawRelease>, CoreError> {
+    async fn releases(
+        &self,
+        package: &PackageId,
+        _locked: &Version,
+    ) -> Result<Vec<RawRelease>, CoreError> {
         Ok(self
             .releases
             .get(&package.name)

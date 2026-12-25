@@ -398,7 +398,7 @@ impl<L: PyLayout> ReleaseFetcher for PyTool<L> {
         if dep.package.registry.is_none() {
             return Ok(Vec::new());
         }
-        let raw = self.pypi.releases(&dep.package).await?;
+        let raw = self.pypi.releases(&dep.package, &dep.current).await?;
         Ok(build_releases(dep.current.as_str(), raw))
     }
 

@@ -2,12 +2,15 @@
 //! (`upload_time_iso_8601`). A release has several files (wheels per platform + an sdist), each
 //! with its own time; the release time is the newest, but `None` if any file lacks one.
 
-use crate::artifact::{artifact_id_from_filename, newest_or_none, published_at_for_artifacts};
+use crate::artifact::{
+    artifact_id_from_filename, newest_or_none, offers_every, published_at_for_artifacts,
+};
+use crate::version::same_version;
 use async_trait::async_trait;
 use cooldown_core::{
     ArtifactId, CoreError, PackageId, PackageRegistry, RawArtifact, RawRelease, Version,
 };
-use cooldown_registry::{Freshness, SharedHttp, find_listed, ttl};
+use cooldown_registry::{SharedHttp, ttl};
 use jiff::Timestamp;
 use std::collections::HashMap;
 
@@ -166,27 +169,25 @@ impl PyPi {
 
     /// The files of `name` at `version`, or `None` when PyPI does not know the release.
     ///
-    /// A listing like any other: files can be added to a release long after its first one.
-    async fn get_files(
+    /// Files can be added to a release long after its first one, so this is a listing like any
+    /// other, and a cached copy without one of the locked `artifacts` is out of date.
+    async fn files(
         &self,
         name: &str,
         version: &Version,
-        freshness: Freshness,
+        artifacts: &[ArtifactId],
     ) -> Result<Option<Vec<PyFile>>, CoreError> {
         let url = format!(
             "{}/pypi/{name}/{version}/json",
             self.base.trim_end_matches('/')
         );
-        let resp = self.http.get(&url, freshness).await?;
-        if resp.is_not_found() {
-            return Ok(None);
-        }
-        if !resp.is_success() {
-            return Err(CoreError::transient(format!("{url}: HTTP {}", resp.status)));
-        }
-        let parsed: VersionJson = serde_json::from_str(&resp.body)
-            .map_err(|e| CoreError::Parse(format!("{name}@{version}: {e}")))?;
-        Ok(Some(parsed.urls))
+        let parse = |body: &str| {
+            serde_json::from_str(body)
+                .map_err(|e| CoreError::Parse(format!("{name}@{version}: {e}")))
+        };
+        let lists = |release: &VersionJson| offers_every(&raw_artifacts(&release.urls), artifacts);
+        let release = self.http.get_listing(&url, parse, lists).await?;
+        Ok(release.map(|release| release.urls))
     }
 
     fn guard(&self, name: &str, vers: &str, t: Option<Timestamp>) -> Option<Timestamp> {
@@ -202,21 +203,27 @@ impl PyPi {
 
 #[async_trait]
 impl PackageRegistry for PyPi {
-    async fn releases(&self, package: &PackageId) -> Result<Vec<RawRelease>, CoreError> {
+    async fn releases(
+        &self,
+        package: &PackageId,
+        locked: &Version,
+    ) -> Result<Vec<RawRelease>, CoreError> {
         let url = format!(
             "{}/pypi/{}/json",
             self.base.trim_end_matches('/'),
             package.name
         );
-        let resp = self.http.get(&url, ttl::LISTING).await?;
-        if resp.is_not_found() {
+        let parse = |body: &str| {
+            serde_json::from_str(body)
+                .map_err(|e| CoreError::Parse(format!("{}: {e}", package.name)))
+        };
+        let lists = |listing: &AllJson| {
+            let mut versions = listing.releases.keys();
+            versions.any(|listed| same_version(listed, locked.as_str()))
+        };
+        let Some(parsed) = self.http.get_listing(&url, parse, lists).await? else {
             return Err(CoreError::NotFound(package.name.clone()));
-        }
-        if !resp.is_success() {
-            return Err(CoreError::transient(format!("{url}: HTTP {}", resp.status)));
-        }
-        let parsed: AllJson = serde_json::from_str(&resp.body)
-            .map_err(|e| CoreError::Parse(format!("{}: {e}", package.name)))?;
+        };
         Ok(parsed
             .releases
             .into_iter()
@@ -247,19 +254,70 @@ impl PackageRegistry for PyPi {
         version: &Version,
         artifacts: &[ArtifactId],
     ) -> Result<Option<Timestamp>, CoreError> {
-        let published = find_listed(
-            ttl::LISTING,
-            |freshness| self.get_files(&pkg.name, version, freshness),
-            |files| {
-                let release_artifacts = raw_artifacts(&files);
-                if artifacts.is_empty() || release_artifacts.is_empty() {
-                    newest_or_none(file_upload_times(&files))
-                } else {
-                    published_at_for_artifacts(&release_artifacts, artifacts)
-                }
-            },
-        )
-        .await?;
-        Ok(self.guard(&pkg.name, version.as_str(), published))
+        let Some(files) = self.files(&pkg.name, version, artifacts).await? else {
+            return Ok(None);
+        };
+        let release_artifacts = raw_artifacts(&files);
+        let published_at = if artifacts.is_empty() || release_artifacts.is_empty() {
+            newest_or_none(file_upload_times(&files))
+        } else {
+            published_at_for_artifacts(&release_artifacts, artifacts)
+        };
+        Ok(self.guard(&pkg.name, version.as_str(), published_at))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A cached document answers for a version it lists under any spelling, and for a release whose
+    /// locked files it names; otherwise PyPI, unreachable here, is asked.
+    #[tokio::test]
+    async fn a_version_or_file_the_cached_copy_lacks_is_looked_up() -> Result<(), CoreError> {
+        let cache = tempfile::tempdir()?;
+        let pypi = PyPi {
+            http: SharedHttp::new(cache.path(), cooldown_registry::HttpOptions::default())?,
+            base: "http://127.0.0.1:1".to_string(),
+        };
+        let file =
+            r#"{"filename":"demo-1.0.tar.gz","upload_time_iso_8601":"2026-01-01T00:00:00Z"}"#;
+        for (path, body) in [
+            ("demo", format!(r#"{{"releases":{{"1.0":[{file}]}}}}"#)),
+            ("demo/1.0", format!(r#"{{"urls":[{file}]}}"#)),
+        ] {
+            cooldown_registry::cache::write_entry(
+                cache.path(),
+                &format!("http://127.0.0.1:1/pypi/{path}/json"),
+                &cooldown_registry::CacheEntry {
+                    fetched_at: Timestamp::now().to_string(),
+                    etag: None,
+                    status: 200,
+                    body,
+                    request_body: None,
+                    last_modified: None,
+                },
+            )?;
+        }
+        let demo = PackageId::new(crate::tool::UV_ID, "demo", None);
+        let locked = Version::new("1.0");
+        let sdist = artifact_id_from_filename("demo-1.0.tar.gz");
+        let wheel = artifact_id_from_filename("demo-1.0-py3-none-any.whl");
+
+        assert_eq!(pypi.releases(&demo, &Version::new("1.0.0")).await?.len(), 1);
+        assert_eq!(
+            pypi.published_at(&demo, &locked, std::slice::from_ref(&sdist))
+                .await?,
+            "2026-01-01T00:00:00Z".parse().ok()
+        );
+        std::assert_matches!(
+            pypi.releases(&demo, &Version::new("1.1")).await,
+            Err(CoreError::Transient(_))
+        );
+        std::assert_matches!(
+            pypi.published_at(&demo, &locked, &[sdist, wheel]).await,
+            Err(CoreError::Transient(_))
+        );
+        Ok(())
     }
 }

@@ -92,6 +92,9 @@ pub struct HttpResponse {
     pub body: String,
     /// `true` if served from cache (a fresh hit, a 304 revalidation, or a stale fallback).
     pub from_cache: bool,
+    /// `true` if the server answered this request, with the body or with a `304` for the cached
+    /// copy, so the body is what it serves now.
+    pub answered: bool,
     /// `true` if the served cached copy was past its TTL — an offline hit on an aged entry, or
     /// the stale fallback after a network failure.
     ///
@@ -105,34 +108,6 @@ pub struct HttpResponse {
     /// A cached copy carries the header of the response it was stored from, and a `304`
     /// revalidation updates it when the server sends one.
     pub last_modified: Option<Timestamp>,
-}
-
-/// How recent the answer to a request has to be.
-#[derive(Debug, Clone, Copy)]
-pub enum Freshness {
-    /// A cached copy fetched within this time serves without asking the server, and an older one
-    /// serves when the server cannot be reached.
-    Within(Duration),
-    /// What the server answers now: a cached copy is at most revalidated, and an unreachable
-    /// server is an error.
-    /// `--offline` still serves the cached copy.
-    Current,
-}
-
-impl From<Duration> for Freshness {
-    fn from(ttl: Duration) -> Self {
-        Self::Within(ttl)
-    }
-}
-
-impl Freshness {
-    /// Whether `entry` serves without asking the server.
-    fn admits(self, entry: &CacheEntry) -> bool {
-        match self {
-            Self::Within(ttl) => cache_is_fresh(entry, ttl),
-            Self::Current => false,
-        }
-    }
 }
 
 impl HttpResponse {
@@ -388,8 +363,8 @@ impl SharedHttp {
             .clone()
     }
 
-    /// Performs a `GET` of `url`, honoring the `freshness` asked for (a plain cache TTL in most
-    /// cases), offline/fresh modes, `ETag` revalidation, and 429/5xx backoff.
+    /// Performs a `GET` of `url`, honoring the cache `ttl`, offline/fresh modes, `ETag`
+    /// revalidation, and 429/5xx backoff.
     ///
     /// Resolution order: an offline build serves a cached non-error copy or fails with
     /// [`CoreError::OfflineMiss`]; otherwise a fresh cached hit short-circuits (unless
@@ -402,16 +377,12 @@ impl SharedHttp {
     /// Returns [`CoreError::OfflineMiss`] for an offline cache miss; [`CoreError::Transient`] if a
     /// network failure has no stale cache to fall back on, or if the host keeps answering 429 or a
     /// 5xx past the retry budget, naming the URL and the last status.
-    pub async fn get(
-        &self,
-        url: &str,
-        freshness: impl Into<Freshness>,
-    ) -> Result<HttpResponse, CoreError> {
+    pub async fn get(&self, url: &str, ttl: Duration) -> Result<HttpResponse, CoreError> {
         let get = RequestKind::Get {
             require_body: false,
             require_date: false,
         };
-        let (response, _) = self.request(url, url, freshness.into(), get, false).await?;
+        let (response, _) = self.request(url, url, ttl, get, false).await?;
         Ok(response)
     }
 
@@ -431,7 +402,7 @@ impl SharedHttp {
             require_body: true,
             require_date: false,
         };
-        let (response, _) = self.request(url, url, ttl.into(), get, false).await?;
+        let (response, _) = self.request(url, url, ttl, get, false).await?;
         Ok(response)
     }
 
@@ -450,7 +421,7 @@ impl SharedHttp {
             require_body: true,
             require_date: true,
         };
-        let (response, _) = self.request(url, url, ttl.into(), get, false).await?;
+        let (response, _) = self.request(url, url, ttl, get, false).await?;
         Ok(response)
     }
 
@@ -466,7 +437,7 @@ impl SharedHttp {
     pub async fn get_deferred(
         &self,
         url: &str,
-        freshness: impl Into<Freshness>,
+        ttl: Duration,
     ) -> Result<(HttpResponse, Option<DeferredBody>), CoreError> {
         let defer =
             cooldown_core::trace::Detail::current() == Some(cooldown_core::trace::Detail::Compact);
@@ -474,7 +445,7 @@ impl SharedHttp {
             require_body: false,
             require_date: false,
         };
-        self.request(url, url, freshness.into(), get, defer).await
+        self.request(url, url, ttl, get, defer).await
     }
 
     /// Performs a `POST` of a JSON `body` to `url`, cached like [`get`](Self::get) under a key
@@ -505,13 +476,7 @@ impl SharedHttp {
                 {body}"})
         );
         let (response, _) = self
-            .request(
-                url,
-                &cache_key,
-                ttl.into(),
-                RequestKind::PostJson { body },
-                false,
-            )
+            .request(url, &cache_key, ttl, RequestKind::PostJson { body }, false)
             .await?;
         Ok(response)
     }
@@ -523,7 +488,7 @@ impl SharedHttp {
         &self,
         url: &str,
         cache_key: &str,
-        freshness: Freshness,
+        ttl: Duration,
         request: RequestKind<'_>,
         defer: bool,
     ) -> Result<(HttpResponse, Option<DeferredBody>), CoreError> {
@@ -538,7 +503,7 @@ impl SharedHttp {
                 );
             }
             match self
-                .request_inner(url, &shown, cache_key, freshness, request)
+                .request_inner(url, &shown, cache_key, ttl, request)
                 .await
             {
                 Ok(Delivered {
@@ -583,7 +548,7 @@ impl SharedHttp {
         url: &str,
         shown: &str,
         cache_key: &str,
-        freshness: Freshness,
+        ttl: Duration,
         request: RequestKind<'_>,
     ) -> Result<Delivered, CoreError> {
         let cached = read_entry(&self.inner.cache_dir, cache_key).filter(|entry| {
@@ -597,7 +562,7 @@ impl SharedHttp {
         if self.inner.opts.offline {
             return match cached {
                 Some(entry) if entry.status < 400 => {
-                    let stale = !freshness.admits(&entry);
+                    let stale = !cache_is_fresh(&entry, ttl);
                     Ok(Delivered::from_cache(entry, stale))
                 }
                 _ => Err(CoreError::OfflineMiss(shown.to_owned())),
@@ -607,7 +572,7 @@ impl SharedHttp {
         if !self.inner.opts.fresh
             && let Some(entry) = &cached
             && entry.status < 400
-            && freshness.admits(entry)
+            && cache_is_fresh(entry, ttl)
         {
             tracing::trace!(
                 method = request.method(),
@@ -631,7 +596,7 @@ impl SharedHttp {
                 // A connection failure whose retry never started stays one, with its stale
                 // fallback, whatever held the retry back.
                 if let Some(error) = transport_failure {
-                    return self.stale_or(cached, freshness, error);
+                    return self.stale_or(cached, error);
                 }
                 return Err(gave_up(shown, refused.unwrap_or(429), budget.retry_for));
             };
@@ -692,24 +657,17 @@ impl SharedHttp {
                     transport_failure = Some(error);
                     tokio::time::sleep(TRANSPORT_RETRY_DELAY).await;
                 }
-                Err(FetchError::Transient(error)) => {
-                    return self.stale_or(cached, freshness, error);
-                }
+                Err(FetchError::Transient(error)) => return self.stale_or(cached, error),
                 Err(FetchError::Fatal(error)) => return Err(error),
             }
         }
     }
 
-    /// The stale cached copy of a request whose connection failed with `error`, unless the request
-    /// or the run (`--fresh`) takes no old answer, or the copy is an error.
-    fn stale_or(
-        &self,
-        cached: Option<CacheEntry>,
-        freshness: Freshness,
-        error: String,
-    ) -> Result<Delivered, CoreError> {
-        match (cached, freshness) {
-            (Some(entry), Freshness::Within(_)) if !self.inner.opts.fresh && entry.status < 400 => {
+    /// The stale cached copy of a request whose connection failed with `error`, unless the run is
+    /// `--fresh` or the copy is an error.
+    fn stale_or(&self, cached: Option<CacheEntry>, error: String) -> Result<Delivered, CoreError> {
+        match cached {
+            Some(entry) if !self.inner.opts.fresh && entry.status < 400 => {
                 Ok(Delivered::from_cache(entry, true))
             }
             _ => Err(CoreError::transient(error)),
@@ -758,7 +716,10 @@ impl SharedHttp {
             refreshed.last_modified = last_modified.or(refreshed.last_modified);
             let _ = write_entry(&self.inner.cache_dir, cache_key, &refreshed);
             return Ok(Fetched {
-                response: cached_response(refreshed, false),
+                response: HttpResponse {
+                    answered: true,
+                    ..cached_response(refreshed, false)
+                },
                 network_status: status,
             });
         }
@@ -809,6 +770,7 @@ impl SharedHttp {
                 status,
                 body,
                 from_cache: false,
+                answered: true,
                 stale: false,
                 last_modified,
             },
@@ -933,6 +895,7 @@ fn cached_response(entry: CacheEntry, stale: bool) -> HttpResponse {
         status: entry.status,
         body: entry.body,
         from_cache: true,
+        answered: false,
         stale,
         last_modified: entry.last_modified,
     }
@@ -1062,7 +1025,7 @@ fn cache_is_fresh(entry: &CacheEntry, ttl: Duration) -> bool {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use indoc::{formatdoc, indoc};
 
@@ -1477,7 +1440,7 @@ mod tests {
     ///
     /// `reply` gets the zero-based request number and the lowercased request head.
     /// Every answer closes its connection, so the count is also the number of round trips.
-    async fn serve(
+    pub(crate) async fn serve(
         delay: Duration,
         reply: impl Fn(usize, &str) -> String + Send + Sync + 'static,
     ) -> (String, Arc<std::sync::atomic::AtomicUsize>) {
@@ -1512,7 +1475,7 @@ mod tests {
         (base, hits)
     }
 
-    fn ok(body: &str) -> String {
+    pub(crate) fn ok(body: &str) -> String {
         formatdoc! {"
             HTTP/1.1 200 OK\r
             etag: \"v1\"\r
@@ -1561,38 +1524,6 @@ mod tests {
         assert!(!first.from_cache);
         assert!(second.from_cache && !second.stale);
         assert_eq!(second.body, "doc");
-    }
-
-    /// Asked for the current answer, the client revalidates even a copy it cached a moment ago, and
-    /// falls back to that copy only offline.
-    #[tokio::test]
-    async fn the_current_answer_never_comes_from_the_cache_alone() -> Result<(), CoreError> {
-        let (base, counter) = serve(Duration::ZERO, unchanged_document("doc")).await;
-        let dir = tempfile::tempdir()?;
-        let http = SharedHttp::new(dir.path(), HttpOptions::default())?;
-        let url = format!("{base}/list");
-
-        http.get(&url, Duration::from_hours(1)).await?;
-        let current = http.get(&url, Freshness::Current).await?;
-        assert_eq!(hits(&counter), 2);
-        assert_eq!(current.body, "doc");
-
-        // An unreachable server, first online and then offline.
-        let url = "http://127.0.0.1:1/list";
-        write_entry(dir.path(), url, &cache_entry())?;
-        std::assert_matches!(
-            http.get(url, Freshness::Current).await,
-            Err(CoreError::Transient(_))
-        );
-        let offline = SharedHttp::new(
-            dir.path(),
-            HttpOptions {
-                offline: true,
-                ..Default::default()
-            },
-        )?;
-        assert_eq!(offline.get(url, Freshness::Current).await?.body, "cached");
-        Ok(())
     }
 
     /// A response's `Last-Modified` header survives the cache: a `304` that omits it and an

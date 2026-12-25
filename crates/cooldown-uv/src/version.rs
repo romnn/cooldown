@@ -191,6 +191,15 @@ pub fn compare(a: &str, b: &str) -> Ordering {
     }
 }
 
+/// Whether `a` and `b` are one version under PEP 440, or spelled alike where either does not
+/// parse.
+pub(crate) fn same_version(a: &str, b: &str) -> bool {
+    match (parse(a), parse(b)) {
+        (Some(a), Some(b)) => a.cmp(&b).is_eq(),
+        _ => a == b,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

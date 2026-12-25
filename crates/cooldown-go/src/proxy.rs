@@ -261,7 +261,11 @@ impl GoProxy {
 
 #[async_trait]
 impl PackageRegistry for GoProxy {
-    async fn releases(&self, package: &PackageId) -> Result<Vec<RawRelease>, CoreError> {
+    async fn releases(
+        &self,
+        package: &PackageId,
+        _locked: &Version,
+    ) -> Result<Vec<RawRelease>, CoreError> {
         let module = &package.name;
         let mut versions = self.list(module).await?;
         if versions.is_empty()

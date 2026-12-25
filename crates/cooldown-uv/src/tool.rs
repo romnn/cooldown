@@ -445,7 +445,7 @@ impl ReleaseFetcher for UvTool {
         fetch: &FetchContext<'_>,
         _candidates: cooldown_core::CandidateScope,
     ) -> Result<Vec<Release>> {
-        let raw = self.pypi.releases(&dep.package).await?;
+        let raw = self.pypi.releases(&dep.package, &dep.current).await?;
         Ok(build_releases(dep.current.as_str(), raw, dep, fetch))
     }
 
@@ -1369,17 +1369,8 @@ fn locks_pypi_release(lock: &UvLock, name: &str, version: &str) -> bool {
             && package
                 .version
                 .as_deref()
-                .is_some_and(|locked| same_version(locked, version))
+                .is_some_and(|locked| version::same_version(locked, version))
     })
-}
-
-/// Whether `a` and `b` are one version under PEP 440, or spelled alike where either does not
-/// parse.
-fn same_version(a: &str, b: &str) -> bool {
-    match (crate::version::parse(a), crate::version::parse(b)) {
-        (Some(a), Some(b)) => a.cmp(&b).is_eq(),
-        _ => a == b,
-    }
 }
 
 #[cfg(test)]

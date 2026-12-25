@@ -10,8 +10,8 @@ pub mod osv;
 
 pub use cache::{CacheEntry, GuardedTime, PublishStore};
 pub use fake::FakeRegistry;
-pub use http::{Freshness, HttpOptions, HttpResponse, SharedHttp, shown_url};
-pub use listing::find_listed;
+pub use http::{HttpOptions, HttpResponse, SharedHttp, shown_url};
+pub use listing::Listing;
 pub use osv::{OSV_SOURCE_ID, OsvSource};
 
 /// Cache TTLs: an immutable per-version `.info` can be cached for a long time; a mutable listing

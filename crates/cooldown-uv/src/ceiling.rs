@@ -36,8 +36,9 @@ pub(crate) trait DeclaredRequirements: Sync {
     /// The PEP 508 `requires-dist` lines of `name` at `version`; `None` when unknown.
     async fn requires_dist(&self, name: &str, version: &str) -> Result<Option<Vec<String>>>;
 
-    /// Every release of `name` with its publish instant, in no particular order.
-    async fn releases(&self, name: &str) -> Result<Vec<RawRelease>>;
+    /// Every release of `name`, which is `locked` now, with its publish instant, in no particular
+    /// order.
+    async fn releases(&self, name: &str, locked: &str) -> Result<Vec<RawRelease>>;
 }
 
 #[async_trait]
@@ -46,13 +47,18 @@ impl DeclaredRequirements for crate::pypi::PyPi {
         crate::pypi::PyPi::requires_dist(self, name, version).await
     }
 
-    async fn releases(&self, name: &str) -> Result<Vec<RawRelease>> {
+    async fn releases(&self, name: &str, locked: &str) -> Result<Vec<RawRelease>> {
         let package = cooldown_core::PackageId::new(
             crate::tool::UV_ID,
             name.to_string(),
             Some(crate::pypi::PYPI.to_string()),
         );
-        cooldown_core::PackageRegistry::releases(self, &package).await
+        cooldown_core::PackageRegistry::releases(
+            self,
+            &package,
+            &cooldown_core::Version::new(locked),
+        )
+        .await
     }
 }
 
@@ -198,9 +204,10 @@ pub(crate) async fn lift(
         .packages
         .iter()
         .find(|package| package.name == ceiling.blocker)?;
-    let locked = version::parse(ceiling.blocker_version.as_deref()?)?;
+    let blocker_version = ceiling.blocker_version.as_deref()?;
+    let locked = version::parse(blocker_version)?;
     let mut newer: Vec<RawRelease> = registry
-        .releases(&blocker.name)
+        .releases(&blocker.name, blocker_version)
         .await
         .ok()?
         .into_iter()
@@ -633,7 +640,7 @@ mod tests {
                 .cloned())
         }
 
-        async fn releases(&self, name: &str) -> Result<Vec<RawRelease>> {
+        async fn releases(&self, name: &str, _locked: &str) -> Result<Vec<RawRelease>> {
             if self.failing {
                 return Err(CoreError::OfflineMiss(name.to_string()));
             }

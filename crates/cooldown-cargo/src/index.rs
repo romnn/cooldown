@@ -4,7 +4,7 @@
 
 use async_trait::async_trait;
 use cooldown_core::{ArtifactId, CoreError, PackageId, PackageRegistry, RawRelease, Version};
-use cooldown_registry::{Freshness, SharedHttp, find_listed, ttl};
+use cooldown_registry::SharedHttp;
 use jiff::Timestamp;
 
 const DEFAULT_INDEX: &str = "https://index.crates.io";
@@ -119,31 +119,27 @@ impl CratesIoIndex {
     async fn fetch_lines<T: serde::de::DeserializeOwned>(
         &self,
         name: &str,
-        freshness: Freshness,
+        lists: impl Fn(&Vec<T>) -> bool,
     ) -> Result<Vec<T>, CoreError> {
         let url = format!(
             "{}/{}",
             self.base.trim_end_matches('/'),
             Self::index_path(name)
         );
-        let resp = self.http.get(&url, freshness).await?;
-        if resp.is_not_found() {
-            return Err(CoreError::NotFound(name.to_string()));
-        }
-        if !resp.is_success() {
-            return Err(CoreError::transient(format!("{url}: HTTP {}", resp.status)));
-        }
-        let mut out = Vec::new();
-        for line in resp.body.lines() {
-            let line = line.trim();
-            if line.is_empty() {
-                continue;
-            }
-            let parsed: T = serde_json::from_str(line)
-                .map_err(|e| CoreError::Parse(format!("{name} index line: {e}")))?;
-            out.push(parsed);
-        }
-        Ok(out)
+        let parse = |body: &str| {
+            body.lines()
+                .map(str::trim)
+                .filter(|line| !line.is_empty())
+                .map(|line| {
+                    serde_json::from_str(line)
+                        .map_err(|e| CoreError::Parse(format!("{name} index line: {e}")))
+                })
+                .collect()
+        };
+        self.http
+            .get_listing(&url, parse, lists)
+            .await?
+            .ok_or_else(|| CoreError::NotFound(name.to_string()))
     }
 
     /// The releases of `requirer` that admit `dependency` at `version`: those with a normal or
@@ -163,7 +159,7 @@ impl CratesIoIndex {
         dependency: &str,
         version: &str,
     ) -> Result<Vec<Version>, CoreError> {
-        let lines = self.fetch_lines(requirer, ttl::LISTING.into()).await?;
+        let lines = self.fetch_lines(requirer, |_| true).await?;
         Ok(admitting(lines, dependency, version))
     }
 
@@ -178,10 +174,28 @@ impl CratesIoIndex {
     }
 }
 
+impl CratesIoIndex {
+    /// The index lines of every version of `name`, `locked` among them if it was ever published.
+    async fn fetch_versions(
+        &self,
+        name: &str,
+        locked: &Version,
+    ) -> Result<Vec<IndexLine>, CoreError> {
+        self.fetch_lines(name, |lines: &Vec<IndexLine>| {
+            lines.iter().any(|line| line.vers == locked.as_str())
+        })
+        .await
+    }
+}
+
 #[async_trait]
 impl PackageRegistry for CratesIoIndex {
-    async fn releases(&self, package: &PackageId) -> Result<Vec<RawRelease>, CoreError> {
-        let lines: Vec<IndexLine> = self.fetch_lines(&package.name, ttl::LISTING.into()).await?;
+    async fn releases(
+        &self,
+        package: &PackageId,
+        locked: &Version,
+    ) -> Result<Vec<RawRelease>, CoreError> {
+        let lines = self.fetch_versions(&package.name, locked).await?;
         Ok(lines
             .into_iter()
             .map(|l| {
@@ -206,16 +220,17 @@ impl PackageRegistry for CratesIoIndex {
         version: &Version,
         _artifacts: &[ArtifactId],
     ) -> Result<Option<Timestamp>, CoreError> {
-        let published = find_listed(
-            ttl::LISTING,
-            |freshness| async move { self.fetch_lines(&pkg.name, freshness).await.map(Some) },
-            |lines: Vec<IndexLine>| {
-                let line = lines.iter().find(|line| line.vers == version.as_str())?;
-                line.pubtime.as_deref()?.parse::<Timestamp>().ok()
-            },
-        )
-        .await?;
-        Ok(self.guard(&pkg.name, version.as_str(), published))
+        let lines = self.fetch_versions(&pkg.name, version).await?;
+        match lines.into_iter().find(|l| l.vers == version.as_str()) {
+            Some(l) => {
+                let t = l
+                    .pubtime
+                    .as_deref()
+                    .and_then(|s| s.parse::<Timestamp>().ok());
+                Ok(self.guard(&pkg.name, version.as_str(), t))
+            }
+            None => Ok(None),
+        }
     }
 }
 
@@ -232,9 +247,8 @@ mod tests {
         assert_eq!(CratesIoIndex::index_path("Serde"), "se/rd/serde"); // lowercased
     }
 
-    /// A crate locked after its index file was cached is missing from that copy, so its age is not
-    /// called unknown on the copy's word: the registry, unreachable here, is asked and its failure
-    /// reported.
+    /// A crate locked after its index file was cached is missing from that copy, so neither its age
+    /// nor its candidates rest on the copy: the registry, unreachable here, is asked.
     #[tokio::test]
     async fn a_version_the_cached_index_lacks_is_looked_up_in_the_registry() -> Result<(), CoreError>
     {
@@ -257,15 +271,19 @@ mod tests {
             },
         )?;
         let itoa = PackageId::new(crate::CARGO_ID, "itoa", None);
+        let (cached, newer) = (Version::new("1.0.18"), Version::new("1.0.19"));
 
-        let cached = index
-            .published_at(&itoa, &Version::new("1.0.18"), &[])
-            .await?;
-        assert_eq!(cached, "2026-01-01T00:00:00Z".parse().ok());
+        assert_eq!(
+            index.published_at(&itoa, &cached, &[]).await?,
+            "2026-01-01T00:00:00Z".parse().ok()
+        );
+        assert_eq!(index.releases(&itoa, &cached).await?.len(), 1);
         std::assert_matches!(
-            index
-                .published_at(&itoa, &Version::new("1.0.19"), &[])
-                .await,
+            index.published_at(&itoa, &newer, &[]).await,
+            Err(CoreError::Transient(_))
+        );
+        std::assert_matches!(
+            index.releases(&itoa, &newer).await,
             Err(CoreError::Transient(_))
         );
         Ok(())

@@ -12,7 +12,7 @@
 use crate::version;
 use async_trait::async_trait;
 use cooldown_core::{ArtifactId, CoreError, PackageId, PackageRegistry, RawRelease, Version};
-use cooldown_registry::{Freshness, SharedHttp, find_listed, ttl};
+use cooldown_registry::SharedHttp;
 use jiff::Timestamp;
 
 const DEFAULT_BASE: &str = "https://api.github.com";
@@ -74,32 +74,41 @@ impl GitHubReleases {
     async fn get_releases(
         &self,
         repo: &str,
-        freshness: Freshness,
+        locked: &Version,
     ) -> Result<Option<Vec<GhRelease>>, CoreError> {
         let url = format!(
             "{}/repos/{repo}/releases?per_page=100",
             self.base.trim_end_matches('/')
         );
-        let resp = self.http.get(&url, freshness).await?;
-        if resp.is_not_found() {
-            return Ok(None);
-        }
-        if !resp.is_success() {
-            return Err(CoreError::transient(format!("{url}: HTTP {}", resp.status)));
-        }
-        let parsed: Vec<GhRelease> = serde_json::from_str(&resp.body)
-            .map_err(|e| CoreError::Parse(format!("{repo}: {e}")))?;
-        Ok(Some(parsed))
+        let parse = |body: &str| {
+            serde_json::from_str(body).map_err(|e| CoreError::Parse(format!("{repo}: {e}")))
+        };
+        let lists = |releases: &Vec<GhRelease>| settles(releases, locked.as_str());
+        self.http.get_listing(&url, parse, lists).await
     }
+}
+
+/// Whether `releases` can tell if `locked` was released: only a version newer than all of them may
+/// have been released since.
+///
+/// GitHub lists the newest releases alone, and a repository may push tags without a release, so an
+/// older version, or any version of a repository without releases, is not expected among them.
+fn settles(releases: &[GhRelease], locked: &str) -> bool {
+    releases
+        .iter()
+        .map(|release| version::strip_tag_prefix(&release.tag_name))
+        .max_by(|a, b| version::compare(a, b))
+        .is_none_or(|newest| version::compare(newest, locked).is_ge())
 }
 
 #[async_trait]
 impl PackageRegistry for GitHubReleases {
-    async fn releases(&self, package: &PackageId) -> Result<Vec<RawRelease>, CoreError> {
-        let Some(releases) = self
-            .get_releases(&package.name, ttl::LISTING.into())
-            .await?
-        else {
+    async fn releases(
+        &self,
+        package: &PackageId,
+        locked: &Version,
+    ) -> Result<Vec<RawRelease>, CoreError> {
+        let Some(releases) = self.get_releases(&package.name, locked).await? else {
             return Err(CoreError::NotFound(package.name.clone()));
         };
         Ok(releases
@@ -130,17 +139,43 @@ impl PackageRegistry for GitHubReleases {
         version: &Version,
         _artifacts: &[ArtifactId],
     ) -> Result<Option<Timestamp>, CoreError> {
-        let published = find_listed(
-            ttl::LISTING,
-            |freshness| self.get_releases(&pkg.name, freshness),
-            |releases| {
-                let release = releases
-                    .iter()
-                    .find(|rel| version::strip_tag_prefix(&rel.tag_name) == version.as_str())?;
-                release.published_at.as_deref()?.parse::<Timestamp>().ok()
-            },
-        )
-        .await?;
-        Ok(self.guard(&pkg.name, version.as_str(), published))
+        let Some(releases) = self.get_releases(&pkg.name, version).await? else {
+            return Ok(None);
+        };
+        Ok(self.guard(
+            &pkg.name,
+            version.as_str(),
+            releases
+                .iter()
+                .find(|rel| version::strip_tag_prefix(&rel.tag_name) == version.as_str())
+                .and_then(|rel| rel.published_at.as_deref())
+                .and_then(|s| s.parse::<Timestamp>().ok()),
+        ))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Only a version newer than every listed release sends cooldown back to GitHub, whose hourly
+    /// limit a repository that never lists its versions would otherwise use up.
+    #[test]
+    fn only_a_newer_version_may_have_been_released_since() {
+        let listed = |tags: &[&str]| -> Vec<GhRelease> {
+            tags.iter()
+                .map(|tag| GhRelease {
+                    tag_name: (*tag).to_string(),
+                    published_at: None,
+                    draft: false,
+                })
+                .collect()
+        };
+        let releases = listed(&["v1.2.0", "1.10.0"]);
+
+        assert!(settles(&releases, "1.10.0"));
+        assert!(settles(&releases, "1.0.0"));
+        assert!(!settles(&releases, "1.11.0"));
+        assert!(settles(&listed(&[]), "1.0.0"));
     }
 }

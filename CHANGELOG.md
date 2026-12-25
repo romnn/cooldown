@@ -2,10 +2,6 @@
 
 ## Unreleased
 
-- **`check` and `upgrade` no longer let a release pass that was published after its version list was
-  cached.** A locked version the cached list lacks is looked up in the registry, and `check` fails
-  when the registry cannot be reached instead of calling the age unknown. The files of a PyPI release
-  are looked up again after an hour instead of a week.
 - **An `upgrade` no longer reports a package as held once another of its moves answered the hold,**
   by carrying the package to its target, past it, or out of the lock. The row or warning goes, the
   package's own move is reported instead of hidden, and `--strict` passes.
@@ -24,6 +20,10 @@
 - **A Cargo requirement keeps its upper bound when only its lower one moves.** `fix` lowers
   `>=1.4.2, <1.6` to `>=1.4.1, <1.6` instead of refusing it, and `upgrade --rewrite` writes
   `>=1.9.3, <2` instead of `^1.9.3`.
+- **`check`, `fix`, `upgrade` and `outdated` no longer miss a release published after its version
+  list was cached.** A locked version the cached list lacks is looked up in the registry, and a
+  registry that cannot be reached is an error instead of an unknown age. The files of a PyPI release
+  are looked up again after an hour instead of a week.
 - **`outdated` and `check` say when they found nothing to evaluate,** and name the locks they read.
   `outdated` used to say `All dependencies are up to date` then.
 - **On Windows, `outdated` and `upgrade --dry-run` no longer fail for a Cargo project with a path

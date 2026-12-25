@@ -75,7 +75,8 @@ pub(crate) fn candidate_published_at(
     }
 }
 
-fn offers_every(artifacts: &[RawArtifact], selected: &[ArtifactId]) -> bool {
+/// Whether `artifacts` has every one of the `selected` classes.
+pub(crate) fn offers_every(artifacts: &[RawArtifact], selected: &[ArtifactId]) -> bool {
     selected
         .iter()
         .all(|id| artifacts.iter().any(|artifact| &artifact.id == id))

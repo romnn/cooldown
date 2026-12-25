@@ -58,9 +58,9 @@ impl CondaTool {
 
     async fn raw_releases(&self, dep: &Dependency) -> Result<Vec<RawRelease>> {
         if dep.package.registry.as_deref() == Some(CONDA) {
-            self.conda.releases(&dep.package).await
+            self.conda.releases(&dep.package, &dep.current).await
         } else {
-            self.pypi.releases(&dep.package).await
+            self.pypi.releases(&dep.package, &dep.current).await
         }
     }
 }

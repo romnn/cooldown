@@ -64,7 +64,7 @@ impl DenoTool {
     /// else (the default) to npm.
     async fn raw_releases(&self, dep: &Dependency) -> Result<Vec<cooldown_core::RawRelease>> {
         if dep.package.registry.as_deref() == Some(JSR) {
-            self.jsr.releases(&dep.package).await
+            self.jsr.releases(&dep.package, &dep.current).await
         } else {
             Ok(self.npm.packument(dep, None).await?.releases)
         }

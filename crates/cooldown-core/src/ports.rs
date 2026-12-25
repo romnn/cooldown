@@ -1892,11 +1892,19 @@ pub trait PackageRegistry: Send + Sync {
     /// The returned [`RawRelease`]s are unclassified — ordering and `kind_from_current` are the
     /// adapter's job once it has the project's current pin.
     ///
+    /// `locked` is that pin, the anchor every candidate is compared with.
+    /// A cached listing that lacks it was fetched before it was published, so the registry is asked
+    /// again rather than the listing trusted.
+    ///
     /// # Errors
     ///
     /// Returns a [`CoreError`] if the registry is unreachable or its response
     /// cannot be parsed.
-    async fn releases(&self, package: &crate::model::PackageId) -> Result<Vec<RawRelease>>;
+    async fn releases(
+        &self,
+        package: &crate::model::PackageId,
+        locked: &Version,
+    ) -> Result<Vec<RawRelease>>;
 
     /// Returns the publish instant of the locked pin, or `None` if it is unknown.
     ///
