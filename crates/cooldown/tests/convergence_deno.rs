@@ -421,3 +421,99 @@ fn outdated_does_not_falsely_block_a_member_declared_dependency() {
         "member-declared debug must NOT be falsely blocked: blocked={blocked:?}"
     );
 }
+
+/// An upgrade changes the version in every import of a package and nothing else in it: a subpath
+/// and a range that admits the target stay, and the project keeps one version of each package.
+#[test]
+fn upgrade_keeps_the_subpath_and_range_of_every_import() {
+    skip_if_missing!("deno");
+    let manifest = indoc! {r#"
+        {
+          "imports": {
+            "@std/path": "jsr:@std/path@~1.0.5",
+            "@std/path/posix": "jsr:@std/path@~1.0.5/posix",
+            "fmt": "jsr:@std/fmt@^1.0.0/colors",
+            "pinned": "jsr:@std/assert@1.0.5"
+          }
+        }
+    "#};
+    let fixture = Fixture::new();
+    fixture.write("deno.json", manifest);
+    seed_lock(&fixture, "2024-10-01T00:00:00Z");
+
+    let freeze = "2025-06-01T00:00:00Z";
+    let upgrade = fixture.cooldown_json(&["upgrade", "--freeze", freeze]);
+    let landed = |name: &str| {
+        let ChangeVersions { to, .. } = upgrade
+            .change_for(name)
+            .unwrap_or_else(|| panic!("{name} should move: {upgrade:#?}"));
+        to
+    };
+    let path = landed("@std/path");
+    landed("@std/fmt");
+    assert!(
+        !upgrade.applied_names().contains("@std/assert"),
+        "{upgrade:#?}"
+    );
+
+    assert_eq!(
+        String::from_utf8(fixture.read_bytes("deno.json")).unwrap(),
+        manifest.replace("~1.0.5", &format!("~{path}"))
+    );
+    let lock = String::from_utf8(fixture.read_bytes("deno.lock")).unwrap();
+    assert_eq!(lock.matches("\"@std/path@").count(), 1, "{lock}");
+    let check = fixture.cooldown_json(&["check", "--freeze", freeze]);
+    assert!(check.ok(), "{check:#?}");
+
+    let again = fixture.cooldown_json(&["upgrade", "--freeze", freeze]);
+    assert_eq!(again.summary_applied(), 0, "{again:#?}");
+    assert_eq!(
+        String::from_utf8(fixture.read_bytes("deno.lock")).unwrap(),
+        lock
+    );
+}
+
+/// A package with a window of its own lands on its target although its range and the project's
+/// window admit a newer release, and the lock has nothing that only the newer one needs.
+#[test]
+fn upgrade_lands_an_older_target_than_the_range_admits() {
+    skip_if_missing!("deno");
+    let manifest = indoc! {r#"
+        {
+          "imports": {
+            "@std/path": "jsr:@std/path@^1.0.0",
+            "posix/": "jsr:/@std/path@^1.0.0/posix/"
+          }
+        }
+    "#};
+    let fixture = Fixture::new();
+    fixture.write("deno.json", manifest);
+    seed_lock(&fixture, "2024-08-01T00:00:00Z");
+    fixture.write(
+        "cooldown.toml",
+        indoc! {r#"
+            freeze = "2025-07-20T00:00:00Z"
+
+            [package."@std/path"]
+            freeze = "2025-06-20T00:00:00Z"
+        "#},
+    );
+
+    // 1.1.1 came between the two dates and is the first release that needs `@std/internal`.
+    let upgrade = fixture.cooldown_json(&["upgrade"]);
+
+    let ChangeVersions { to, .. } = upgrade
+        .change_for("@std/path")
+        .unwrap_or_else(|| panic!("@std/path should move: {upgrade:#?}"));
+    assert_eq!(to, "1.1.0");
+    assert_eq!(
+        String::from_utf8(fixture.read_bytes("deno.json")).unwrap(),
+        manifest
+    );
+    let lock = String::from_utf8(fixture.read_bytes("deno.lock")).unwrap();
+    assert!(lock.contains(r#""jsr:@std/path@1": "1.1.0""#), "{lock}");
+    assert!(!lock.contains("@std/internal"), "{lock}");
+    assert!(!lock.contains("jsr:@std/path@1.1.0"), "{lock}");
+    let check = fixture.cooldown_json(&["check"]);
+    assert!(check.ok(), "{check:#?}");
+}
