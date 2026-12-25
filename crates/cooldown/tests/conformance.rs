@@ -2167,6 +2167,47 @@ async fn outdated_transitive_scopes_in_indirect_deps() {
     assert!(out.items.iter().any(|item| item.name == "t"));
 }
 
+/// A run that finds nothing to evaluate says so and names the lock it read, in both reports.
+#[tokio::test]
+async fn a_run_without_packages_names_the_lock() {
+    let TmpRoot { guard: _g, root } = tmp_root();
+    std::fs::write(root.join("unpaired-lock"), "").expect("marker");
+    let fake = FakeEco {
+        direct: Vec::new(),
+        transitive: Vec::new(),
+        fresh_transitive: None,
+        releases: HashMap::new(),
+        locked: HashMap::new(),
+        inject_fresh_on_apply: false,
+        collateral_on_apply: Vec::new(),
+        edge_rebinds_on_apply: Vec::new(),
+        stale_lock: false,
+        fail_graph_after_apply: false,
+        fail_locked_release_after_apply_for: None,
+        stale_lock_after_apply: false,
+        build_fails_after_apply: false,
+        confirm_strips: None,
+        widens_declared_bounds: true,
+        repins_exact_pins: true,
+        state: Mutex::new(State::default()),
+        root,
+    };
+    let ws = workspace(fake, Baseline::default());
+
+    let outdated = ws.outdated(&opts()).await;
+    let check = ws.check(&opts()).await;
+
+    assert_eq!(outdated.summary.total, 0);
+    for warnings in [outdated.warnings, check.warnings] {
+        assert!(
+            warnings.iter().any(|warning| warning
+                .message
+                .starts_with("found nothing to evaluate in fake.lock:")),
+            "{warnings:?}"
+        );
+    }
+}
+
 #[tokio::test]
 async fn per_tool_exclude_prunes_workspace_member_dependencies() {
     let TmpRoot { guard: _g, root } = tmp_root();

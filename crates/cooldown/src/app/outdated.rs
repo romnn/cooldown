@@ -133,7 +133,7 @@ impl Workspace {
         for project in projects {
             acc.merge(project);
         }
-        finalize_outdated(opts, acc)
+        finalize_outdated(self, opts, acc)
     }
 
     /// The `outdated` verdict for `package` alone in `pctx`: the rows `outdated --transitive`
@@ -751,7 +751,7 @@ impl<'a> OutdatedRunner<'a> {
 }
 
 /// Sorts the merged rows and folds the tallies into the run's report.
-fn finalize_outdated(opts: &RunOpts, mut acc: OutdatedAccum) -> OutdatedOutcome {
+fn finalize_outdated(ws: &Workspace, opts: &RunOpts, mut acc: OutdatedAccum) -> OutdatedOutcome {
     // Releases are fetched concurrently (`buffer_unordered`), so the items arrive in a
     // non-deterministic order.
     // Sort by (project, status, name, version) for a stable report (and stable `--json`); the
@@ -765,12 +765,11 @@ fn finalize_outdated(opts: &RunOpts, mut acc: OutdatedAccum) -> OutdatedOutcome 
     });
     let mut summary = summarize(&acc.items);
     summary.skipped_stale_projects = acc.skipped_stale_projects;
-    // An error already explains an empty run; otherwise a selection that evaluated nothing
-    // must say so, or the report is indistinguishable from "everything is current".
+    // An error already explains an empty run; otherwise a run that evaluated nothing must say so,
+    // or the report is indistinguishable from "everything is current".
     if acc.errors.is_empty()
         && !acc.empty_selection_noted
-        && let Some(note) =
-            super::empty_selection_diagnostic(opts, acc.evaluated, acc.skipped_stale_projects)
+        && let Some(note) = ws.empty_run_note(opts, acc.evaluated, acc.skipped_stale_projects)
     {
         acc.warnings.push(note);
     }
@@ -1051,8 +1050,9 @@ mod tests {
             ..super::OutdatedAccum::default()
         };
 
-        let with_note = super::finalize_outdated(&opts, super::OutdatedAccum::default());
-        let without_note = super::finalize_outdated(&opts, noted);
+        let ws = crate::app::Workspace::without_projects();
+        let with_note = super::finalize_outdated(&ws, &opts, super::OutdatedAccum::default());
+        let without_note = super::finalize_outdated(&ws, &opts, noted);
 
         assert_eq!(with_note.warnings.len(), 1, "{:?}", with_note.warnings);
         assert!(

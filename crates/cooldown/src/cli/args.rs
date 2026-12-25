@@ -194,8 +194,8 @@ impl Countdown {
 pub(in crate::cli) enum Command {
     /// What could update — split into "adoptable now" vs "in cooldown".
     Outdated {
-        /// Also list transitive (indirect) deps. By default the report shows only direct deps; the
-        /// summary line still counts the whole resolved graph.
+        /// Also report transitive (indirect) deps. By default the rows and the summary line cover only
+        /// direct deps.
         #[arg(long)]
         transitive: bool,
         /// Also list up-to-date deps. Hidden by default so the report shows only deps with something

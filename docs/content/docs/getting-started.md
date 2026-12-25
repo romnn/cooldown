@@ -75,8 +75,8 @@ clear. The **Status** column says what you can do:
   example's `cooldown.toml` turns them on.
 
 A `⚠ fixes GHSA-…` mark names a security advisory the newer version fixes, when the
-[advisory feed]({{< ref "configuration/advisories.md" >}}) is on. The summary line counts the whole
-resolved graph, transitive dependencies included.
+[advisory feed]({{< ref "configuration/advisories.md" >}}) is on. The summary line counts the direct
+dependencies, and with `--transitive` the others too.
 
 ## 3. Move within the cooldown
 

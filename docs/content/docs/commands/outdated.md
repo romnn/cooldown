@@ -29,7 +29,7 @@ cooldown outdated
 | **Cooldown** | `age/window` for the relevant candidate — how old it is versus the window it must clear. A shortened advisory window appends `(security GHSA-…)`; a stricter clamp appends `(≥source)`. |
 | **Status** | `adoptable`, `blocked`, `in cooldown`, `current in cooldown`, `exempt`, `held`, `unknown age`, `error`, or `up-to-date`. A held row shows its reason in place of `held`: `pinned`, `commit pin`, `bound <req>`, `max-major N`, `dist-tag latest X` or `graph ceiling`. A blocked row names its blocker (`blocked by eslint-config-next`) when the resolve named one. Every blocked row carries the full reason the upgrade resolve gave — a partial landing and its remedy, a workspace split and the flag that converges it, a refused duplicate copy — as `blockedReason` in `--json` and, under `--why`, below the table; the sentences are too wide for the column itself. With the [advisory feed]({{< ref "../configuration/advisories.md" >}}) enabled, a candidate that fixes an advisory affecting the current pin is annotated `⚠ fixes GHSA-… (high)`. |
 
-The summary line at the bottom counts the **whole resolved graph** (direct + transitive), even though the table shows only direct dependencies by default. Its `held` figure counts the rows whose status is `held` (exact pins, commit pins, declared bounds, ceilings).
+The summary line at the bottom counts every **direct** dependency, up-to-date ones included, and with `--transitive` the transitive ones too. A run that found nothing to count says so and names the locks it read. Its `held` figure counts the rows whose status is `held` (exact pins, commit pins, declared bounds, ceilings).
 
 The warnings under the table are a different thing, and none of them is a `held` row:
 
@@ -47,7 +47,7 @@ Every row says what [`upgrade --dry-run`]({{< ref "upgrade.md" >}}) does with th
 - **`exempt`** rows stay `exempt` at the version the dry run lands, and read `blocked` like any other row when it holds them.
 - **`held`** rows keep their status unless the dry run moves them anyway, tries them once the requirer holding them moved, or fails for them.
 
-The dry run plans what `upgrade` plans — the whole resolved graph where `upgrade` works it — so `--transitive` only decides which rows the table lists. That makes `outdated` as slow as `upgrade --dry-run` on the same project. The two agree given the same effective flags; mind that `outdated` defaults to `--major` and `upgrade` does not. Under `--offline` there is no dry run, since it needs the registry: the rows are the per-package verdicts, and a warning says how many adoptable rows went unverified.
+The dry run plans what `upgrade` plans — the whole resolved graph where `upgrade` works it — so `--transitive` only decides which rows the report lists and counts. That makes `outdated` as slow as `upgrade --dry-run` on the same project. The two agree given the same effective flags; mind that `outdated` defaults to `--major` and `upgrade` does not. Under `--offline` there is no dry run, since it needs the registry: the rows are the per-package verdicts, and a warning says how many adoptable rows went unverified.
 
 ## What it shows by default
 

@@ -20,6 +20,8 @@
 - **A Cargo requirement keeps its upper bound when only its lower one moves.** `fix` lowers
   `>=1.4.2, <1.6` to `>=1.4.1, <1.6` instead of refusing it, and `upgrade --rewrite` writes
   `>=1.9.3, <2` instead of `^1.9.3`.
+- **`outdated` and `check` say when they found nothing to evaluate,** and name the locks they read.
+  `outdated` used to say `All dependencies are up to date` then.
 - **On Windows, `outdated` and `upgrade --dry-run` no longer fail for a Cargo project with a path
   dependency outside its root,** since previews now run in the same staged copy as on Linux and
   macOS.
