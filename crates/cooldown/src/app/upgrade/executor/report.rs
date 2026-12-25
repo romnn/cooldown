@@ -26,6 +26,10 @@ pub(super) fn conflict_skip_message(
         (SkipReason::TransitiveInCooldown, Some(offending)) => {
             format!("{} ({offending})", reason.message())
         }
+        // The change itself stays on its major, so say which package would not.
+        (SkipReason::NeedsMajor, Some(offending)) => {
+            format!("needs --major: would move {offending} to another major")
+        }
         // Name the capped package the change would lift, since its ceiling is the one to raise.
         (SkipReason::MaxMajorHeld, Some(offending)) if offending != changed => {
             format!(

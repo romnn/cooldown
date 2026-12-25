@@ -1118,8 +1118,47 @@ pub fn check_pin_advised(
     ctx: &ResolveContext<'_>,
     now: Timestamp,
 ) -> PinVerdict {
-    let res = resolve(layers, &query(dep, ctx, ResolveKind::CurrentPin), now);
-    let mut window = res.window;
+    check_locked(
+        dep,
+        locked,
+        ResolveKind::CurrentPin,
+        advisory,
+        layers,
+        ctx,
+        now,
+    )
+}
+
+/// [`check_pin_advised`] against the window of the step that brought the package to `locked`:
+/// the one a candidate of that `kind` has to pass.
+///
+/// This judges a version a resolver moved a package to, which no plan had judged as a candidate.
+/// The bare window of a pin can be shorter than the one of its step.
+#[must_use]
+pub fn check_step_advised(
+    dep: &Dependency,
+    locked: &Release,
+    kind: UpdateKind,
+    advisory: Option<&AdvisoryContext<'_>>,
+    layers: &[PolicyLayer],
+    ctx: &ResolveContext<'_>,
+    now: Timestamp,
+) -> PinVerdict {
+    let kind = ResolveKind::Candidate(kind);
+    check_locked(dep, locked, kind, advisory, layers, ctx, now)
+}
+
+/// Judges the `locked` release against the window of `kind`.
+fn check_locked(
+    dep: &Dependency,
+    locked: &Release,
+    kind: ResolveKind,
+    advisory: Option<&AdvisoryContext<'_>>,
+    layers: &[PolicyLayer],
+    ctx: &ResolveContext<'_>,
+    now: Timestamp,
+) -> PinVerdict {
+    let mut window = resolve(layers, &query(dep, ctx, kind), now).window;
 
     // The pin-side advisory test: the locked version is one of a non-withdrawn advisory's exact
     // fix versions.

@@ -541,6 +541,17 @@ impl ToolRead for FakeCargo {
         }
     }
 
+    fn classify_update_kind(&self, from: &str, to: &str) -> Option<UpdateKind> {
+        let (from, to): (Vec<&str>, Vec<&str>) =
+            (from.split('.').collect(), to.split('.').collect());
+        let differs = |part| from.get(part) != to.get(part);
+        Some(match (differs(0), differs(1)) {
+            (true, _) => UpdateKind::Major,
+            (false, true) => UpdateKind::Minor,
+            (false, false) => UpdateKind::Patch,
+        })
+    }
+
     async fn dependencies(
         &self,
         project: &Project,
@@ -3323,6 +3334,121 @@ async fn a_collateral_major_crossing_holds_its_candidate() -> eyre::Result<()> {
     for target in ["1.4.0", "1.3.0", "1.2.0", "1.1.0"] {
         assert!(trials.contains(&format!("parent@{target}")), "{trials}");
     }
+    Ok(())
+}
+
+/// The `parent` row of an `upgrade` whose resolve moves another package along with it, as `floats`
+/// says, and the versions the lock then holds.
+///
+/// Both 47 days old, `child` 1.1.0 is a minor step that has to wait 60 days, and `sibling` 2.0.0 the
+/// next major of a declared package.
+async fn upgrade_moving_along(
+    floats: &'static [(&'static str, &'static str, &'static str)],
+    opts: &RunOpts,
+) -> eyre::Result<(UpgradeItem, BTreeMap<String, String>)> {
+    let mut layer = PolicyLayer::new(Origin::Repo("cooldown.toml".into()));
+    let mut rule = Rule::new(Selector::Package {
+        glob: PatternGlob::new("child")?,
+        tool: Some(CARGO),
+    });
+    rule.window.minor = Some(cooldown_core::WindowSpec::MinAge(
+        jiff::SignedDuration::from_hours(24 * 60),
+    ));
+    layer.rules.push(rule);
+    let line = |versions: &[&str]| {
+        versions
+            .iter()
+            .map(|version| release(version, false))
+            .collect()
+    };
+    let CargoFixture {
+        directory: _directory,
+        workspace,
+        project,
+    } = fixture_with(
+        Resolver::Scripted { held: &[] },
+        1,
+        true,
+        Vec::new(),
+        Overrides {
+            floats,
+            releases: BTreeMap::from([
+                (
+                    "child".to_string(),
+                    line(&["1.0.0", "1.0.1", "1.1.0", "2.0.0"]),
+                ),
+                ("sibling".to_string(), line(&["1.0.0", "2.0.0"])),
+            ]),
+            layers: vec![layer],
+            ..Overrides::default()
+        },
+    )?;
+    let outcome = workspace.upgrade(opts).await;
+    assert!(outcome.errors.is_empty(), "{:?}", outcome.errors);
+    Ok((item(&outcome, "parent")?.clone(), lock(&project)?))
+}
+
+/// A package the resolver moves along with a planned one is judged by the step it takes from the
+/// version the run found, and a step the policy holds back holds the planned one (#425).
+#[tokio::test]
+async fn a_forced_step_its_window_still_holds_back_holds_the_planned_upgrade() -> eyre::Result<()> {
+    let opts = RunOpts::default();
+
+    // A minor step 47 days after its release, where one has to wait 60.
+    let (parent, locked) =
+        upgrade_moving_along(&[("parent@1.1.0", "child", "1.1.0")], &opts).await?;
+    let held = parent.skipped.expect("held parent");
+    assert_eq!(held.reason, SkipReason::TransitiveInCooldown);
+    assert!(held.message.contains("child: 47d/60d"), "{}", held.message);
+    assert_eq!(
+        (locked["parent"].as_str(), locked["child"].as_str()),
+        ("1.0.0", "1.0.1")
+    );
+
+    // A patch waits only for the default window.
+    let (parent, locked) =
+        upgrade_moving_along(&[("parent@1.1.0", "child", "1.0.1")], &opts).await?;
+    assert!(parent.applied, "{parent:?}");
+    assert_eq!(locked["child"], "1.0.1");
+    Ok(())
+}
+
+/// Only a declared package needs `--major` to be moved to another major: an undeclared one follows
+/// the packages that require it.
+#[tokio::test]
+async fn a_forced_major_of_a_declared_package_needs_the_flag() -> eyre::Result<()> {
+    let opts = RunOpts {
+        package: vec![PatternGlob::new("parent")?],
+        strict: true,
+        ..RunOpts::default()
+    };
+    let sibling = &[("parent@1.1.0", "sibling", "2.0.0")];
+
+    let (parent, locked) = upgrade_moving_along(sibling, &opts).await?;
+    let held = parent.skipped.expect("held parent");
+    assert_eq!(held.reason, SkipReason::NeedsMajor);
+    assert_eq!(held.offending.as_deref(), Some("sibling"));
+    assert_eq!(
+        held.message,
+        "needs --major: would move sibling to another major"
+    );
+    assert_eq!(
+        (locked["parent"].as_str(), locked["sibling"].as_str()),
+        ("1.0.0", "1.0.0")
+    );
+
+    let major = RunOpts {
+        allow_major: true,
+        ..opts.clone()
+    };
+    let (parent, locked) = upgrade_moving_along(sibling, &major).await?;
+    assert!(parent.applied, "{parent:?}");
+    assert_eq!(locked["sibling"], "2.0.0");
+
+    let child = &[("parent@1.1.0", "child", "2.0.0")];
+    let (parent, locked) = upgrade_moving_along(child, &opts).await?;
+    assert!(parent.applied, "{parent:?}");
+    assert_eq!(locked["child"], "2.0.0");
     Ok(())
 }
 

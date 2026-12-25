@@ -360,8 +360,8 @@ fn conflict_skip_message_names_the_package_a_ceiling_hold_would_lift() {
 #[test]
 fn conflict_skip_message_passes_through_non_conflict_reasons() {
     assert_eq!(
-        conflict_skip_message(SkipReason::NeedsMajor, Some("bar"), "foo"),
-        SkipReason::NeedsMajor.message()
+        conflict_skip_message(SkipReason::PinHeld, Some("bar"), "foo"),
+        SkipReason::PinHeld.message()
     );
 }
 
@@ -1354,6 +1354,7 @@ fn a_memberless_candidate_lands_as_collateral_only_once_its_source_is_gone() {
     committed.mark_committed(CommittedBatch {
         violations_after: HashSet::new(),
         crossings_after: HashSet::new(),
+        major_steps_after: HashSet::new(),
         admitted_crossings: HashSet::new(),
         reconcile_needed: false,
         allowed: Vec::new(),
@@ -1377,6 +1378,7 @@ fn restore_conflict_does_not_claim_rows_from_an_earlier_committed_batch() {
     committed.mark_committed(CommittedBatch {
         violations_after: HashSet::new(),
         crossings_after: HashSet::new(),
+        major_steps_after: HashSet::new(),
         admitted_crossings: HashSet::new(),
         reconcile_needed: false,
         allowed: Vec::new(),
@@ -1702,6 +1704,7 @@ fn landed_targets_require_committed_evidence_for_each_original_copy() {
     outcome.mark_committed(CommittedBatch {
         violations_after: HashSet::new(),
         crossings_after: HashSet::new(),
+        major_steps_after: HashSet::new(),
         admitted_crossings: HashSet::new(),
         reconcile_needed: false,
         allowed: Vec::new(),
@@ -1729,6 +1732,7 @@ fn restored_applied_rows_are_not_landed_evidence() {
     committed.mark_committed(CommittedBatch {
         violations_after: HashSet::new(),
         crossings_after: HashSet::new(),
+        major_steps_after: HashSet::new(),
         admitted_crossings: HashSet::new(),
         reconcile_needed: false,
         allowed: Vec::new(),
@@ -1767,6 +1771,7 @@ fn only_a_committed_attestation_supersedes_a_change() {
         outcome.mark_committed(CommittedBatch {
             violations_after: HashSet::new(),
             crossings_after: HashSet::new(),
+            major_steps_after: HashSet::new(),
             admitted_crossings: HashSet::new(),
             reconcile_needed: false,
             allowed: Vec::new(),
