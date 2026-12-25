@@ -47,19 +47,12 @@ pub(crate) fn has_potential_restoration(before: &LockEdgeView, after: &LockEdgeV
     })
 }
 
-/// The unique surviving same-line successor of a vanished binding target, when the edge crossed
-/// release lines.
+/// The same-line successor of a vanished binding target, when the edge crossed release lines.
 ///
 /// `earlier` (the before-lock binding) must have been a crates.io version and be absent from
-/// `after`; the successor is the one crates.io version in `after` sharing `earlier`'s
-/// compatibility line ([`version::major_key`]) while `bound` (the post-apply binding) sits on a
-/// different line. A genuine replacement is new to the after-lock — it could not have coexisted
-/// with `earlier` on the same cargo line — so a candidate already present in the before-lock is
-/// rejected as a bystander. That guard carries the `0.0.x` corner: [`version::major_key`] maps
-/// every `0.0.z` to the one key `"0.0"` although cargo treats each `0.0.z` as its own line and
-/// may lock several side by side, so a pre-existing `0.0.z` node (kept alive by some other
-/// dependent) could otherwise masquerade as the successor. More than one surviving candidate
-/// (again only possible under `"0.0"`) is ambiguous, and restoration abstains.
+/// `after`; the successor is the crates.io version in `after` on `earlier`'s compatibility line
+/// ([`version::major_key`]), of which Cargo locks at most one, while `bound` (the post-apply
+/// binding) sits on a different line.
 fn line_successor(
     before: &LockEdgeView,
     after: &LockEdgeView,
@@ -78,19 +71,10 @@ fn line_successor(
         // not a cross-line collapse.
         return None;
     }
-    let mut successors = after
+    after
         .crates_io_versions(dependency)
-        .filter(|candidate| version::major_key(candidate) == earlier_line)
-        .filter(|candidate| {
-            !before
-                .crates_io_versions(dependency)
-                .any(|existing| existing == *candidate)
-        });
-    let successor = successors.next()?;
-    if successors.next().is_some() {
-        return None;
-    }
-    Some(successor.to_string())
+        .find(|candidate| version::major_key(candidate) == earlier_line)
+        .map(str::to_string)
 }
 
 /// The corrective rewrites that restore churned bindings of `after` back to their `before` state.
@@ -126,7 +110,7 @@ pub(crate) fn restorations(
             // of the name still coexist, cargo's incremental resolver can land the dependent's
             // edge on a different release line than the vanished target's replacement (diesel's
             // `uuid >=0.7, <2` rebound from the vanished `1.25.0` onto the surviving `0.8.2`
-            // while `1.24.0` took the slot). Rebinding to the unique same-line successor keeps
+            // while `1.24.0` took the slot). Rebinding to the same-line successor keeps
             // the downgrade line-continuous; the requirement guard below still applies.
             if after
                 .dependency_source(binding.dependency, earlier)
@@ -352,190 +336,6 @@ mod tests {
         let after = view(&after_text);
         let graph = graph_with(&[("diesel", "2.3.11", "uuid", ">=0.7.0, <2.0.0")]);
 
-        assert_eq!(
-            restorations(&before, &after, &RequirementIndex::new(&graph)),
-            []
-        );
-    }
-
-    /// The `0.0.x` corner: [`version::major_key`] collapses every `0.0.z` to one `"0.0"` key,
-    /// but cargo treats each `0.0.z` as its own line and can lock several side by side — so a
-    /// pre-existing `0.0.z` bystander (kept alive by another dependent) must never be chosen as
-    /// the vanished target's "successor". A genuine replacement is new to the after-lock.
-    #[test]
-    fn a_pre_existing_zero_zero_bystander_is_not_a_successor() {
-        // Before: widget bound to nano 0.0.5; nano 0.0.3 coexists as another dependent's node.
-        let before = view(indoc! {r#"
-            version = 4
-
-            [[package]]
-            name = "widget"
-            version = "1.0.0"
-            source = "registry+https://github.com/rust-lang/crates.io-index"
-            checksum = "aa"
-            dependencies = [
-             "nano 0.0.5",
-            ]
-
-            [[package]]
-            name = "nano"
-            version = "0.0.3"
-            source = "registry+https://github.com/rust-lang/crates.io-index"
-            checksum = "bb"
-
-            [[package]]
-            name = "nano"
-            version = "0.0.5"
-            source = "registry+https://github.com/rust-lang/crates.io-index"
-            checksum = "cc"
-
-            [[package]]
-            name = "nano"
-            version = "1.0.0"
-            source = "registry+https://github.com/rust-lang/crates.io-index"
-            checksum = "dd"
-        "#});
-        // After: 0.0.5 vanished, widget's edge collapsed onto the 1.x line; the surviving 0.0.3
-        // is the untouched bystander, not a replacement.
-        let after_bystander = view(indoc! {r#"
-            version = 4
-
-            [[package]]
-            name = "widget"
-            version = "1.0.0"
-            source = "registry+https://github.com/rust-lang/crates.io-index"
-            checksum = "aa"
-            dependencies = [
-             "nano 1.0.0",
-            ]
-
-            [[package]]
-            name = "nano"
-            version = "0.0.3"
-            source = "registry+https://github.com/rust-lang/crates.io-index"
-            checksum = "bb"
-
-            [[package]]
-            name = "nano"
-            version = "1.0.0"
-            source = "registry+https://github.com/rust-lang/crates.io-index"
-            checksum = "dd"
-        "#});
-        // The dependent's declared range admits every nano version in play, so a rewrite the
-        // guard failed to veto would pass `admits` — the restorations assertion below is only
-        // meaningful with this requirement in the graph (an empty graph rejects everything).
-        let graph = graph_with_resolved(&[("widget", "1.0.0", "nano", ">=0.0.3, <2")], &["1.0.0"]);
-
-        assert!(!has_potential_restoration(&before, &after_bystander));
-        assert_eq!(
-            restorations(&before, &after_bystander, &RequirementIndex::new(&graph)),
-            []
-        );
-
-        // Counterfactual guarding against a vacuous pass: the same shape with a genuinely new
-        // `0.0.z` node (0.0.4, absent from the before-lock) is a real successor candidate.
-        let after_replacement = view(indoc! {r#"
-            version = 4
-
-            [[package]]
-            name = "widget"
-            version = "1.0.0"
-            source = "registry+https://github.com/rust-lang/crates.io-index"
-            checksum = "aa"
-            dependencies = [
-             "nano 1.0.0",
-            ]
-
-            [[package]]
-            name = "nano"
-            version = "0.0.4"
-            source = "registry+https://github.com/rust-lang/crates.io-index"
-            checksum = "ee"
-
-            [[package]]
-            name = "nano"
-            version = "1.0.0"
-            source = "registry+https://github.com/rust-lang/crates.io-index"
-            checksum = "dd"
-        "#});
-        assert!(has_potential_restoration(&before, &after_replacement));
-        assert_eq!(
-            restorations(&before, &after_replacement, &RequirementIndex::new(&graph)),
-            vec![EdgeRewrite {
-                dependent: key("widget", "1.0.0"),
-                dependency: "nano".to_string(),
-                from: "1.0.0".to_string(),
-                to: "0.0.4".to_string(),
-            }],
-            "the genuinely new same-key node is restored — proving the bystander case above \
-             abstained on the guard, not on the requirement"
-        );
-    }
-
-    /// Two surviving `"0.0"`-key candidates are ambiguous (only reachable in the `0.0.x` corner,
-    /// where cargo locks several `0.0.z` versions side by side): restoration abstains.
-    #[test]
-    fn two_zero_zero_survivors_are_ambiguous_and_abstain() {
-        let before = view(indoc! {r#"
-            version = 4
-
-            [[package]]
-            name = "widget"
-            version = "1.0.0"
-            source = "registry+https://github.com/rust-lang/crates.io-index"
-            checksum = "aa"
-            dependencies = [
-             "nano 0.0.5",
-            ]
-
-            [[package]]
-            name = "nano"
-            version = "0.0.5"
-            source = "registry+https://github.com/rust-lang/crates.io-index"
-            checksum = "cc"
-
-            [[package]]
-            name = "nano"
-            version = "1.0.0"
-            source = "registry+https://github.com/rust-lang/crates.io-index"
-            checksum = "dd"
-        "#});
-        // After: 0.0.5 vanished and TWO new 0.0.z nodes appeared beside the 1.x landing.
-        let after = view(indoc! {r#"
-            version = 4
-
-            [[package]]
-            name = "widget"
-            version = "1.0.0"
-            source = "registry+https://github.com/rust-lang/crates.io-index"
-            checksum = "aa"
-            dependencies = [
-             "nano 1.0.0",
-            ]
-
-            [[package]]
-            name = "nano"
-            version = "0.0.3"
-            source = "registry+https://github.com/rust-lang/crates.io-index"
-            checksum = "bb"
-
-            [[package]]
-            name = "nano"
-            version = "0.0.4"
-            source = "registry+https://github.com/rust-lang/crates.io-index"
-            checksum = "ee"
-
-            [[package]]
-            name = "nano"
-            version = "1.0.0"
-            source = "registry+https://github.com/rust-lang/crates.io-index"
-            checksum = "dd"
-        "#});
-        // As in the bystander test: the requirement admits both survivors, so the emptiness
-        // below can only come from the ambiguity abstention itself.
-        let graph = graph_with_resolved(&[("widget", "1.0.0", "nano", ">=0.0.3, <2")], &["1.0.0"]);
-
-        assert!(!has_potential_restoration(&before, &after));
         assert_eq!(
             restorations(&before, &after, &RequirementIndex::new(&graph)),
             []

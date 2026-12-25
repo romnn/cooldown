@@ -396,11 +396,12 @@ pub struct Dependency {
     /// `evaluate` relies on this: a ceiling above the fetched releases would be silently uncapped, and
     /// `check_pin` treats a ceiling at the locked version as graph-held in both directions.
     pub graph_ceiling: Option<Version>,
-    /// The verbatim declared requirement carrying an explicit `<` or `<=` upper bound.
+    /// The verbatim declared requirement carrying an explicit `<` or `<=` upper bound, or, for an
+    /// adapter that judges every spelling alike, one that ends before its compatibility line does.
     ///
     /// The core treats this as display-only opaque text.
     /// The declaring adapter parses it and marks each [`Release::beyond_declared_bound`].
-    /// Implicit caret and tilde ceilings are not recorded.
+    /// The implicit ceiling of a caret is not recorded, nor that of a tilde outside Cargo.
     /// An adapter whose apply must honor a computed ceiling records that requirement too, as
     /// Bundler does for a `~>` requirement, since its relock never edits the `Gemfile`.
     pub declared_bound: Option<String>,

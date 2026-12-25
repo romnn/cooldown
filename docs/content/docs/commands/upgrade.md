@@ -62,9 +62,10 @@ inherited `dep = { workspace = true }` is widened in the root `[workspace.depend
 
 An explicit upper comparator written by the author, such as `<6` or `>=5,<6`, is different: it
 holds under the default behavior, even with `--major`. Pass `--rewrite` to cross and rewrite that
-bound. The same flag still always rewrites an in-range constraint (so `^1.4` becomes `^1.5`), and
-on pnpm it is also what converges a workspace *split* — see `multi_version_held` under
-[Major versions](#major-versions).
+bound. In a `Cargo.toml`, every requirement that admits less than a caret would, such as `~2.6`,
+`=1.9` or `2.6.*`, is such a bound, however it is spelled. The same flag still always rewrites an
+in-range constraint (so `^1.4` becomes `^1.5`), and on pnpm it is also what converges a workspace
+*split* — see `multi_version_held` under [Major versions](#major-versions).
 
 One field is never rewritten, by any flag: **`peerDependencies`** (npm family). That range is not a
 declaration of what the package installs but a contract it publishes to *its* consumers, and
@@ -438,7 +439,7 @@ all of them.
 
 ## Major versions
 
-A cross-major bump is usually breaking work you opt into, so `--major` is **off** by default for `upgrade`. With `--major` it applies to every eligible dependency; narrow it to a subset with `--package`:
+A cross-major bump is usually breaking work you opt into, so `--major` is **off** by default for `upgrade`. Below `1.0`, a step the ecosystem treats as breaking counts as one too: `0.3` to `0.4`, and on Cargo every step between `0.0.z` releases. With `--major` it applies to every eligible dependency; narrow it to a subset with `--package`:
 
 ```sh
 cooldown upgrade --major -p 'serde*'
@@ -448,9 +449,10 @@ When `upgrade` holds a cross-major update back, it explains the required action:
 
 - `needs --major` means re-run with `--major`.
 - `declared_bound_held` means pass `--rewrite` to cross and rewrite the manifest's explicit
-  `<`/`<=` bound. Bundler and Hex never rewrite the manifest (`Gemfile`, `mix.exs`), so there the
-  row asks you to loosen the requirement yourself, and `--rewrite` leaves the bound in place. Only
-  cargo, uv and the npm family widen a bound.
+  `<`/`<=` bound, or on Cargo a requirement as tight as one, such as `~2.6`. Bundler and Hex never
+  rewrite the manifest (`Gemfile`, `mix.exs`), so there the row asks you to loosen the requirement
+  yourself, and `--rewrite` leaves the bound in place. Only cargo, uv and the npm family widen a
+  bound.
 - `max_major_held` means raise the package's `max-major` in `cooldown.toml`; no CLI flag overrides
   this ceiling. When the row names another package, adopting the candidate would lift that package
   above its own ceiling.

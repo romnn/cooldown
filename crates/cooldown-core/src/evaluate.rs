@@ -1373,6 +1373,10 @@ pub fn downgrade_candidates(
 /// Whether policy lets `fix` move `dep` from its `current` release to the older `r`: a quality
 /// it accepts, on its major (unless majors are allowed), within `max-major`, and inside a declared
 /// upper bound.
+///
+/// A patch step counts as staying on the major even where the ecosystem calls it breaking, as Cargo
+/// does between `0.0.z` releases, each of which is a line of its own.
+/// Otherwise no such release could ever be rolled back, whatever its requirers admit.
 fn downgrade_eligible(
     r: &Release,
     dep: &Dependency,
@@ -1381,7 +1385,8 @@ fn downgrade_eligible(
     ctx: &ResolveContext<'_>,
 ) -> bool {
     quality_eligible(r, dep.current_quality)
-        && major_eligible(r, &current.major, ctx.allow_major)
+        && (major_eligible(r, &current.major, ctx.allow_major)
+            || r.kind_from_current == Some(UpdateKind::Patch))
         && within_max_major(r, max_major)
         && !(ctx.honor_declared_bounds && dep.declared_bound.is_some() && r.beyond_declared_bound)
 }
@@ -1839,6 +1844,38 @@ mod tests {
         );
         assert_eq!(verdict.current.status, Status::CurrentInCooldown);
         assert_eq!(verdict.target, Some(Version::new("1.0.1")));
+    }
+
+    /// Each `0.0.z` release is a major of its own on Cargo, and `fix` rolls one back all the same,
+    /// or names it as what the requirers of a transitive one exclude, while a real major stays out.
+    #[test]
+    fn fix_rolls_a_patch_step_back_across_lines_of_its_own() {
+        let now: Timestamp = "2026-01-08T00:00:00Z".parse().expect("now");
+        let mut older = dated("0.0.4", 1, "2025-12-01T00:00:00Z");
+        older.major = MajorKey("0.0.4".into());
+        let mut current = dated("0.0.5", 2, "2026-01-07T00:00:00Z");
+        current.major = MajorKey("0.0.5".into());
+        let releases = [older, current];
+        let layers = [seven_day_layer()];
+
+        let mut dep = fix_dep("0.0.5");
+        let verdict = evaluate_fix(&dep, &releases, &layers, &ctx(), now);
+        assert_eq!(verdict.target, Some(Version::new("0.0.4")));
+
+        dep.direct = false;
+        dep.graph_floor = Some(Version::new("0.0.5"));
+        let verdict = evaluate_fix(&dep, &releases, &layers, &ctx(), now);
+        assert_eq!(verdict.held, Some(FixHold::Graph(Version::new("0.0.4"))));
+        let cutoff = "2026-01-01T00:00:00Z".parse().expect("cutoff");
+        assert_eq!(
+            downgrade_candidates(&dep, &releases, cutoff, &layers, &ctx()),
+            [Version::new("0.0.4")]
+        );
+
+        let [mut minor, current] = releases;
+        minor.kind_from_current = Some(UpdateKind::Minor);
+        let verdict = evaluate_fix(&dep, &[minor, current], &layers, &ctx(), now);
+        assert_eq!(verdict.held, Some(FixHold::Ineligible));
     }
 
     #[test]

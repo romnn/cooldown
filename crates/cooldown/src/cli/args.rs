@@ -248,7 +248,8 @@ pub(in crate::cli) enum Command {
         /// Always rewrite the manifest's version constraint to the adopted version, even for in-range
         /// moves. By default the constraint is left untouched when possible; an opted-in major may
         /// widen an implicit caret/tilde ceiling. This is the only way to cross an explicit `<`/`<=`
-        /// upper bound: by default such a bound holds even with `--major`.
+        /// upper bound: by default such a bound holds even with `--major`. In a `Cargo.toml`, any
+        /// requirement tighter than a caret, such as `~2.6`, is such a bound.
         #[arg(long)]
         rewrite: bool,
         /// How the cargo adapter treats resolved lock *edge bindings* after the re-resolve:

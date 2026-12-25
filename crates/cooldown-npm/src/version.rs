@@ -501,8 +501,7 @@ pub fn is_prerelease(v: &str) -> bool {
 /// `0.2` — so for `0.x` the minor acts as the breaking axis. `--major` gates a jump across this
 /// key. `0.0.x` deliberately maps to the single `0.0` line even though the caret pins each `0.0.z`
 /// exactly (`^0.0.3` ⇔ `=0.0.3`): gating every `0.0.x` step behind `--major` would make such a
-/// package unmovable in practice, and the same convention holds across the other adapters
-/// (cargo's `0.0` line is keyed identically). The peer-feasibility gate refines `0.0.x` steps
+/// package unmovable in practice. The peer-feasibility gate refines `0.0.x` steps
 /// itself where a provable peer violation is at stake. An unparsable version yields an empty
 /// [`MajorKey`].
 ///

@@ -46,8 +46,9 @@ pub fn is_prerelease(v: &str) -> bool {
 /// Returns the Cargo compatibility "major" key for `v`, used to gate `--major` jumps.
 ///
 /// Cargo's compatibility "major": `^1.2` is compatible within `1.x`, but `^0.1` is NOT compatible
-/// with `0.2` — so for `0.x` the minor acts as the breaking axis. `--major` gates a jump across
-/// this key. An unparsable version yields an empty [`MajorKey`].
+/// with `0.2` — so for `0.x` the minor acts as the breaking axis, and `^0.0.3` with no other release
+/// at all. `--major` gates a jump across this key. An unparsable version yields an empty
+/// [`MajorKey`].
 ///
 /// # Examples
 ///
@@ -58,12 +59,15 @@ pub fn is_prerelease(v: &str) -> bool {
 /// assert_eq!(major_key("1.2.3"), MajorKey("1".into()));
 /// // For 0.x the minor is the breaking axis.
 /// assert_eq!(major_key("0.2.0"), MajorKey("0.2".into()));
+/// // Each 0.0.x release is a line of its own.
+/// assert_eq!(major_key("0.0.3"), MajorKey("0.0.3".into()));
 /// ```
 #[must_use]
 pub fn major_key(v: &str) -> MajorKey {
     match parse(v) {
         Some(s) if s.major > 0 => MajorKey(format!("{}", s.major)),
-        Some(s) => MajorKey(format!("0.{}", s.minor)),
+        Some(s) if s.minor > 0 => MajorKey(format!("0.{}", s.minor)),
+        Some(s) => MajorKey(format!("0.0.{}", s.patch)),
         None => MajorKey(String::new()),
     }
 }
@@ -157,6 +161,9 @@ mod tests {
         // 0.x: the minor is the breaking axis.
         assert_eq!(major_key("0.1.5"), MajorKey("0.1".into()));
         assert_eq!(major_key("0.2.0"), MajorKey("0.2".into()));
+        // 0.0.x: no two releases are compatible.
+        assert_eq!(major_key("0.0.40"), MajorKey("0.0.40".into()));
+        assert_eq!(major_key("0.0.46"), MajorKey("0.0.46".into()));
     }
 
     #[test]
