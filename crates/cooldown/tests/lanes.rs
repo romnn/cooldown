@@ -654,7 +654,7 @@ async fn a_dry_run_apply_takes_the_source_roots_environment() -> eyre::Result<()
     Ok(())
 }
 
-/// An apply that installs, like `poetry add`, takes the same turn a build does, so two such
+/// An apply that installs, like `conda install`, takes the same turn a build does, so two such
 /// tools in overlapping lanes install one after the other even at different roots, where their
 /// manifests and leases are unrelated.
 #[tokio::test]

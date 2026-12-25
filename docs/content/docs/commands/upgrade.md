@@ -451,8 +451,8 @@ When `upgrade` holds a cross-major update back, it explains the required action:
 - `declared_bound_held` means pass `--rewrite` to cross and rewrite the manifest's explicit
   `<`/`<=` bound, or on Cargo a requirement as tight as one, such as `~2.6`. Bundler and Hex never
   rewrite the manifest (`Gemfile`, `mix.exs`), so there the row asks you to loosen the requirement
-  yourself, and `--rewrite` leaves the bound in place. Only cargo, uv and the npm family widen a
-  bound.
+  yourself, and `--rewrite` leaves the bound in place. Only cargo, uv, Poetry and the npm family widen
+  a bound.
 - `max_major_held` means raise the package's `max-major` in `cooldown.toml`; no CLI flag overrides
   this ceiling. When the row names another package, adopting the candidate would lift that package
   above its own ceiling.

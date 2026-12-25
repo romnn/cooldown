@@ -1039,15 +1039,14 @@ pub trait ToolWrite: Send + Sync {
     }
 
     /// Whether applying a change installs, fetches, or compiles into an environment rather than
-    /// only rewriting the manifest and lock: poetry's `poetry add` syncs the active virtualenv,
-    /// conda's `conda install` writes the active prefix, and Swift's `package update` fetches and
-    /// builds dependencies into directories a build writes too and an environment variable can
-    /// share.
+    /// only rewriting the manifest and lock: conda's `conda install` writes the active prefix, and
+    /// Swift's `package update` fetches and builds dependencies into directories a build writes too
+    /// and an environment variable can share.
     ///
     /// Such an apply takes the environment turn a `--build` step takes, so it never overlaps
     /// another lane's install or build in an environment the lanes share.
     /// A tool whose apply only rewrites files and its own registry cache, which every package
-    /// manager guards itself (cargo, pip's requirements rewrite, uv's `uv lock`, the npm
+    /// manager guards itself (cargo, pip's requirements rewrite, `uv lock`, `poetry lock`, the npm
     /// family's `--lockfile-only`, Bundler's `bundle lock`, Mix's fetch into a scratch directory),
     /// leaves this `false` and applies side by side.
     fn mutation_installs(&self) -> bool {
