@@ -490,7 +490,8 @@ async fn an_edit_saved_during_the_version_lookup_is_kept() -> eyre::Result<()> {
         .map_err(|path| eyre::eyre!("temporary path is not UTF-8: {}", path.display()))?;
     std::fs::create_dir(&root)?;
     std::fs::write(root.join("go.mod"), "module example.com/app\n")?;
-    // The lookup finds no `go.sum`; the scripted `go` stands in for whoever saves one meanwhile.
+    // The scripted `go` records a checksum beside the copy, as `go` does, and stands in for
+    // whoever edits `go.mod` and saves the project's first `go.sum` meanwhile.
     let script = root.with_file_name("go");
     std::fs::write(
         &script,
@@ -500,6 +501,12 @@ async fn an_edit_saved_during_the_version_lookup_is_kept() -> eyre::Result<()> {
               "list -m -json all")
                 echo '{"Path":"example.com/dep","Version":"v1.0.0"}' ;;
               *-modfile=*)
+                for argument; do
+                  case "$argument" in
+                    -modfile=*) copy="${argument#-modfile=}" ;;
+                  esac
+                done
+                echo "example.com/dep v1.1.0 h1:looked-up" >> "${copy%.mod}.sum"
                 echo "// saved meanwhile" >> go.mod
                 echo "example.com/dep v1.0.0 h1:saved" > go.sum
                 echo '{"Path":"example.com/dep","Versions":["v1.0.0","v1.1.0"]}' ;;
