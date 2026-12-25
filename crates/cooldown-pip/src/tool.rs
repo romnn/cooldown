@@ -1003,6 +1003,7 @@ mod tests {
 
     /// The one pin of a project whose `requirements.txt` names no index, read with a pip that runs
     /// `script`, or with none.
+    #[cfg(unix)]
     async fn only_pin(script: Option<&str>) -> eyre::Result<Dependency> {
         let dir = tempfile::tempdir()?;
         let root = Utf8Path::from_path(dir.path()).ok_or_else(|| eyre::eyre!("non-UTF-8 path"))?;

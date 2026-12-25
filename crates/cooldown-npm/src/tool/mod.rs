@@ -749,12 +749,12 @@ impl<L: NodeLock> ToolRead for NpmTool<L> {
             })
         };
 
-        // Advisory identity needs positive origin evidence: the lock entry's own record — npm's and
-        // yarn's `resolved` URL naming the public npm registry, or pnpm's registry-only resolution
+        // Advisory identity needs positive origin evidence: the lock entry's own record — npm's,
+        // yarn's and bun's URL naming the public npm registry, or pnpm's registry-only resolution
         // shape and Yarn Berry's binding-free npm locator, whose registry the feed-time query then
         // has to name (see `confirm_advisory_identities`).
-        // A format without a per-entry record (bun) grants nothing; the config layers can only veto
-        // a granted identity, never substitute for the record.
+        // An entry without a record grants nothing; the config layers can only veto a granted
+        // identity, never substitute for the record.
         // A manager that never reads npm's configuration (Yarn Berry) gets no veto from it.
         let registry_overrides = if L::NPMRC_ROUTING {
             crate::npmrc::RegistryOverrides::read(&project.root, L::NATIVE_MIN_AGE_FILE)

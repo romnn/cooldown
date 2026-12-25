@@ -186,11 +186,6 @@ impl ToolRead for UvTool {
             GraphCoverage::Resolved,
             &["uv.toml", ".python-version"],
         );
-        cooldown_adapter_util::evidence::ancestors(
-            &mut evidence,
-            &project.root,
-            &["uv.toml", "pyproject.toml"],
-        );
         for path in cooldown_adapter_util::evidence::candidates(
             &project.root,
             &["pyproject.toml", "uv.toml", ".python-version"],

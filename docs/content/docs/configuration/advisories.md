@@ -201,9 +201,9 @@ The same limitation applies to Deno's mixed JSR/npm graph.
 
 The mapping is necessary but not sufficient: a package is only queried when its origin is
 *proven* to be the ecosystem's public registry (see [Registry identity](#registry-identity)
-below). For `bun`, Yarn Classic, `maven`, and `gradle` no resolution record or confirmable
-configuration proves per-package origin, so their packages are currently never queried — the
-mapping exists, the evidence does not.
+below). `bun` and Yarn Classic have no configuration `cooldown` can confirm the lock's record
+against, and `maven` and `gradle` have no such record, so their packages are currently never
+queried — the mapping exists, the evidence does not.
 
 ### Registry identity
 
@@ -237,7 +237,7 @@ What each tool can prove, from the records and configuration it reads:
 | `npm` | per entry, twice over: the lock's `resolved` URL must name registry.npmjs.org (its integrity hash pins the artifact to what that registry served), and when the feed runs, npm itself is asked for its *effective* routing (`npm config list`, all layers merged — global and builtin included); a package that routing reroutes, or every package when the query fails, is withheld |
 | `pnpm` | per entry, twice over: the lock names no registry, but a `pnpm-lock.yaml` entry served from the configured registry by name carries only `resolution: {integrity: …}` — a `tarball`, `repo`/`commit`, or `directory` field marks anything else and withholds that entry — and when the feed runs, pnpm itself is asked for its *effective* routing (`pnpm config list`, all layers merged, `pnpm-workspace.yaml` included), which must *state* a `registry` of registry.npmjs.org: an unstated registry, a failing query, or an unreadable `.npmrc`/`pnpm-workspace.yaml` routing key withholds every package, and an `@scope:registry` override withholds only its scope |
 | `yarn` (Berry) | per release, twice over: every lock entry of the release must be an `npm:` locator Yarn fetched from the configured registry by name (no bindings) or from an `__archiveUrl` on registry.npmjs.org, and when the feed runs, Yarn itself is asked for its effective routing (`yarn config get npmRegistryServer` and `npmScopes`), which must send the package's scope to the public registry; the `jsr` scope without an entry routes to JSR, and a configured plugin, an unreadable `.yarnrc.yml`, or a failing query withholds every package. npm's `.npmrc` vetoes nothing, since Yarn Berry never reads it |
-| `yarn` (Classic), `bun` | never at feed time: bun's lock records no per-entry origin, and yarn classic merges `.yarnrc` files up the directory tree with no reliably parseable effective-config query — so no identity survives to the feed |
+| `yarn` (Classic), `bun` | never at feed time: neither has an effective-config query that `cooldown` can read reliably, and yarn classic merges `.yarnrc` files up the directory tree — so no identity survives to the feed, whatever origin the lock records |
 | `maven`, `gradle` | never: neither format records a per-artifact repository, and the routing that decides real origin — `settings.xml` mirrors, `settings.gradle` repository blocks, init scripts, parent-pom repositories — lives outside the files the adapter reads |
 | `bundler` | per section: the `Gemfile.lock` `GEM` remote must be rubygems.org (`GIT`/`PATH` sections never qualify) |
 | `hex` | per package: the `mix.lock` entry's repo element must be `hexpm` |
