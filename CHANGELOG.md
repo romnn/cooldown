@@ -14,8 +14,9 @@
   `=1.9` or `2.6.*`,** and a step between two `0.0.z` releases now needs `--major`, since Cargo
   treats them as incompatible. An update past such a requirement is held as `declared_bound_held`
   until `--rewrite`, like one past `<3`, with `--major` as well.
-- **Cargo `fix` keeps the upper bound of a requirement it lowers,** so `>=1.4.2, <1.6` becomes
-  `>=1.4.1, <1.6` instead of being refused.
+- **A Cargo requirement keeps its upper bound when only its lower one moves.** `fix` lowers
+  `>=1.4.2, <1.6` to `>=1.4.1, <1.6` instead of refusing it, and `upgrade --rewrite` writes
+  `>=1.9.3, <2` instead of `^1.9.3`.
 - **On Windows, `outdated` and `upgrade --dry-run` no longer fail for a Cargo project with a path
   dependency outside its root,** since previews now run in the same staged copy as on Linux and
   macOS.

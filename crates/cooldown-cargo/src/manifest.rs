@@ -641,18 +641,18 @@ fn bump_req(old: &str, target: &str) -> String {
     target.to_string()
 }
 
-/// `requirement` with its lower bounds at `target` and its upper bounds as they are, when it is a
-/// comparator list, or with `target`'s minor when it is a `1.2.*`.
+/// `requirement` moved to `target` within its author's limits: a comparator list keeps every `<`
+/// and `<=` as it is, and a `1.2.*` its precision.
 fn moved_bounds(requirement: &str, target: &str) -> Option<String> {
     if requirement.contains(',') {
         let comparators: Vec<String> = requirement
             .split(',')
             .map(str::trim)
             .map(|comparator| {
-                if comparator.starts_with('>') {
-                    format!(">={target}")
-                } else {
+                if comparator.starts_with('<') {
                     comparator.to_string()
+                } else {
+                    bump_req(comparator, target)
                 }
             })
             .collect();
@@ -696,6 +696,7 @@ mod tests {
     fn bump_req_keeps_an_upper_bound_that_admits_the_target() {
         assert_eq!(bump_req(">=1.4.2, <1.6", "1.4.1"), ">=1.4.1, <1.6");
         assert_eq!(bump_req(">1.4, <=1.6", "1.5.0"), ">=1.5.0, <=1.6");
+        assert_eq!(bump_req("1.4.2, <1.6", "1.4.1"), "1.4.1, <1.6");
         assert_eq!(bump_req("~1.4.2", "1.4.1"), "~1.4.1");
         assert_eq!(bump_req("2.6.*", "2.5.9"), "2.5.*");
         // One that excludes the target gives way.
