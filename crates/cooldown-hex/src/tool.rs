@@ -2,7 +2,7 @@
 //! graph from that lock, the direct split from `mix.exs`, and hex.pm publish times.
 //! The core owns the verdict; `mix` is driven only to apply.
 
-use crate::lock::{self, HexPin};
+use crate::lock::{self, HexPin, ManifestDeps};
 use crate::registry::{HEXPM, Hex};
 use crate::requirement::Requirement;
 use crate::version;
@@ -1012,15 +1012,15 @@ fn member_manifests(project: &Project) -> Result<Vec<Utf8PathBuf>> {
 
 /// The dependencies a project declares: the root's declarations, which say how each is held, and
 /// every app the project declares from Hex in the root or, for an umbrella, in any app's
-/// `mix.exs`.
+/// `mix.exs`, or `None` when some declaration cannot be read.
 struct Declarations {
     root: HashMap<String, lock::Declared>,
-    direct: HashSet<String>,
+    direct: Option<HashSet<String>>,
 }
 
 /// What the declarations of one dependency say to planning.
 struct Declared {
-    /// The project declares it.
+    /// The project declares it, or may do so in a declaration that cannot be read.
     direct: bool,
     /// The root's requirement is exactly the locked version.
     pinned: bool,
@@ -1037,20 +1037,29 @@ impl Declarations {
     /// the lock may still keep, so it makes no entry direct.
     fn read(project: &Project) -> Result<Self> {
         let manifest = std::fs::read_to_string(&project.manifest).unwrap_or_default();
-        let root = lock::direct_requirements(&manifest);
+        let ManifestDeps {
+            apps: root,
+            mut complete,
+        } = lock::manifest_deps(&manifest);
         let mut direct: HashSet<String> = root.keys().cloned().collect();
         if lock::is_umbrella(&manifest) {
             for app in member_manifests(project)? {
                 let manifest = std::fs::read_to_string(project.root.join(app)).unwrap_or_default();
+                let member = lock::manifest_deps(&manifest);
+                complete &= member.complete;
                 direct.extend(
-                    lock::direct_requirements(&manifest)
+                    member
+                        .apps
                         .into_iter()
                         .filter(|(_, declared)| !declared.local)
                         .map(|(name, _)| name),
                 );
             }
         }
-        Ok(Declarations { root, direct })
+        Ok(Declarations {
+            root,
+            direct: complete.then_some(direct),
+        })
     }
 
     /// What the declarations of `app`, locked at `locked`, say.
@@ -1063,7 +1072,10 @@ impl Declarations {
             .zip(version::parse(locked))
             .is_some_and(|(requirement, locked)| requirement.pins(&locked));
         Declared {
-            direct: self.direct.contains(app),
+            direct: self
+                .direct
+                .as_ref()
+                .is_none_or(|direct| direct.contains(app)),
             pinned,
             bound: requirement.filter(|_| parsed.is_some() && !pinned),
             overridden: root.is_some_and(|declared| declared.overrides),
@@ -1279,6 +1291,9 @@ mod tests {
         std::fs::write(
             root.join("mix.exs"),
             indoc! {r#"
+                def project do
+                  [deps: deps()]
+                end
                 defp deps do
                   [
                     {:jason, "~> 1.4"}
@@ -1299,7 +1314,7 @@ mod tests {
 
     /// In an umbrella, a dependency only an app declares is direct, while its pin and bound stay
     /// the root's, and a sibling app merely sharing a Hex entry's name makes it no direct
-    /// dependency, in a literal list or a computed one.
+    /// dependency.
     #[tokio::test]
     async fn an_umbrella_app_declares_its_own_direct_dependencies() -> Result<()> {
         let dir = tempfile::tempdir()?;
@@ -1362,20 +1377,21 @@ mod tests {
         assert!(!direct[1].pinned);
         assert_eq!(direct[1].declared_bound.as_deref(), Some("~> 1.14"));
 
-        // A computed list still tells a sibling app from a Hex declaration, and one Hex declaration
-        // among local ones keeps its app direct.
+        // A list no text search can read may declare any entry of the lock.
         std::fs::write(
             root.join("apps/core/mix.exs"),
             indoc! {r#"
+                def project do
+                  [deps: deps()]
+                end
                 defp deps do
-                  [{:shared, in_umbrella: true}] ++
-                    if hex?(), do: [{:other, "~> 0.1"}], else: [{:other, path: "../other"}]
+                  if hex?(), do: [{:other, "~> 0.1"}], else: [{:other, path: "../other"}]
                 end
             "#},
         )?;
         let direct = tool.dependencies(&project(&root), DepScope::Direct).await?;
         let names: Vec<&str> = direct.iter().map(|dep| dep.package.name.as_str()).collect();
-        assert_eq!(names, ["jason", "other", "plug"]);
+        assert_eq!(names, ["jason", "other", "plug", "shared"]);
         Ok(())
     }
 
@@ -1393,6 +1409,9 @@ mod tests {
         std::fs::write(
             root.join("mix.exs"),
             indoc! {"
+            def project do
+              [deps: deps()]
+            end
             defp deps do
               []
             end

@@ -31,6 +31,13 @@
 - **`upgrade` and `fix` no longer fail on a Cargo project with an unused local `[patch]`, or with a
   path dependency that inherits from a workspace** nested inside the project or named by the
   dependency's `package.workspace`.
+- **Gradle projects written in Kotlin or with a version catalog are upgraded.** `cooldown` found direct
+  modules only as text in `build.gradle`, and now treats every locked module as direct.
+- **Hex packages are no longer hidden because `mix.exs` is written another way.** When its `deps` are not
+  one literal list, every locked package counts as direct.
+- **A retired Hex release is never a target,** like a yanked one elsewhere.
+- **A gem locked for several platforms is one row.** `outdated` called all but one of them blocked, and
+  the counts were too high.
 - **pnpm upgrades no longer drop a resolved upgrade because a parent of an earlier move changed
   its version or peers.** `outdated`, `upgrade` and `fix` now follow a transitive copy through the
   dependents that moved with it, so such a move is a row of its own instead of a removed and an

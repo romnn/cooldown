@@ -1,11 +1,9 @@
-//! Parsing Gradle's dependency surfaces: `gradle.lockfile`, the fully resolved graph from
-//! Gradle's dependency-locking feature, and `build.gradle`, which supplies the direct/transitive
-//! split.
+//! Parsing `gradle.lockfile`, the fully resolved graph from Gradle's dependency-locking feature.
 //!
 //! Coordinates are normalised to `group:artifact`, which is how the Maven Central registry and the
 //! cooldown [`PackageId`](cooldown_core::PackageId) name them.
 
-use std::collections::{BTreeSet, HashSet};
+use std::collections::BTreeSet;
 
 /// A dependency coordinate and the exact version a build file resolves it to.
 #[derive(Debug, PartialEq)]
@@ -64,43 +62,6 @@ fn names(configurations: &str) -> impl Iterator<Item = &str> {
     configurations.split(',').filter(|name| !name.is_empty())
 }
 
-/// Returns the `group:artifact` coordinates declared directly in a `build.gradle(.kts)`: the
-/// dependency-string literals (`'group:artifact:version'`) found in the build script.
-#[must_use]
-pub fn parse_gradle_direct(content: &str) -> HashSet<String> {
-    let mut out = HashSet::new();
-    for literal in quoted_literals(content) {
-        let mut parts = literal.splitn(3, ':');
-        if let (Some(group), Some(artifact)) = (parts.next(), parts.next())
-            && !group.is_empty()
-            && !artifact.is_empty()
-        {
-            out.insert(format!("{group}:{artifact}"));
-        }
-    }
-    out
-}
-
-/// Yields the contents of every single- or double-quoted string literal in `src`.
-fn quoted_literals(src: &str) -> Vec<&str> {
-    let mut out = Vec::new();
-    let bytes = src.as_bytes();
-    let mut i = 0;
-    while let Some(&q) = bytes.get(i) {
-        if (q == b'\'' || q == b'"')
-            && let Some(rel) = src.get(i + 1..).and_then(|s| s.find(q as char))
-        {
-            if let Some(inner) = src.get(i + 1..i + 1 + rel) {
-                out.push(inner);
-            }
-            i += rel + 2;
-            continue;
-        }
-        i += 1;
-    }
-    out
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -115,7 +76,7 @@ mod tests {
     }
 
     #[test]
-    fn gradle_lock_and_direct() {
+    fn a_lock_line_names_a_module_and_its_version() {
         let lock = indoc! {"
             # This is a Gradle generated file...
             com.google.code.gson:gson:2.8.0=compileClasspath
@@ -131,13 +92,5 @@ mod tests {
                 pin("org.slf4j:slf4j-api", "1.7.30"),
             ]
         );
-
-        let build = indoc! {"
-            dependencies {
-              implementation 'com.google.code.gson:gson:2.8.0'
-            }"};
-        let direct = parse_gradle_direct(build);
-        assert!(direct.contains("com.google.code.gson:gson"));
-        assert!(!direct.contains("org.slf4j:slf4j-api"));
     }
 }

@@ -13,6 +13,9 @@ weight: 14
 A Hex project is a `mix.exs` with its `mix.lock`. `cooldown` reads an aliased dependency, such as
 `{:parsec, "~> 1.2", hex: :nimble_parsec}`, under its Hex package.
 
+A dependency is transitive when the `deps` function is one literal list that does not name it. When
+`mix.exs` puts its list together in any other way, `cooldown` treats every locked package as direct.
+
 In an umbrella, a dependency any app under `apps/` declares from Hex is direct. A declaration from a
 path, Git or sibling app makes no Hex entry direct. Rows name no app, since an app's sibling and
 path dependencies are in no lock entry, and pins, bounds and overrides are read from the root
@@ -30,7 +33,8 @@ any more still holds until `mix deps.unlock --unused` removes it.
 
 ## Registry
 
-Publish times come from hex.pm. `cooldown` plans only packages Hex fetches from hex.pm itself, so
+Publish times come from hex.pm. A release its owner retired counts as withdrawn and is never a target.
+`cooldown` plans only packages Hex fetches from hex.pm itself, so
 none from a private organization or repository, Git or path source.
 
 ## How it is driven

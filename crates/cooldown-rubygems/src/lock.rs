@@ -18,7 +18,9 @@ pub struct ResolvedPin {
     pub rubygems: bool,
 }
 
-/// Returns the [`ResolvedPin`] of every gem in a `specs:` block.
+/// Returns the [`ResolvedPin`] of every gem in a `specs:` block, once for all the platforms that
+/// lock it at the same version.
+///
 /// Nested lines (a gem's own dependencies, indented past four spaces) are skipped, as are non-spec
 /// lines.
 #[must_use]
@@ -51,7 +53,10 @@ pub fn parse_resolved(content: &str) -> Vec<ResolvedPin> {
             }
             if let Some(spec) = parse_spec(rest) {
                 let rubygems = !remotes.is_empty() && remotes.iter().all(|r| is_rubygems_remote(r));
-                out.push(ResolvedPin { rubygems, ..spec });
+                let pin = ResolvedPin { rubygems, ..spec };
+                if !out.contains(&pin) {
+                    out.push(pin);
+                }
             }
         }
     }
@@ -255,6 +260,33 @@ mod tests {
                 pin("nokogiri", "1.13.0"),
                 pin("racc", "1.6.0"),
                 pin("rake", "13.0.6"),
+            ]
+        );
+    }
+
+    /// A gem with native code is locked once per platform and is still one gem, while a platform
+    /// locked at another version is a release of its own.
+    #[test]
+    fn a_gem_is_listed_once_for_all_its_platforms() {
+        let lock = indoc! {"
+            GEM
+              remote: https://rubygems.org/
+              specs:
+                nokogiri (1.15.0-x86-mswin32)
+                nokogiri (1.16.0)
+                  racc (~> 1.4)
+                nokogiri (1.16.0-aarch64-linux)
+                  racc (~> 1.4)
+                nokogiri (1.16.0-x86_64-darwin)
+                  racc (~> 1.4)
+                racc (1.7.3)
+        "};
+        assert_eq!(
+            parse_resolved(lock),
+            [
+                pin("nokogiri", "1.15.0"),
+                pin("nokogiri", "1.16.0"),
+                pin("racc", "1.7.3"),
             ]
         );
     }
