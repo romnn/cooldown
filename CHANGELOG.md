@@ -96,6 +96,11 @@
   for them, which cooldown took for an unknown registry.
 - **A version written with fewer digits than its release is known,** such as `setuptools>=61`, which PyPI
   lists as `61.0.0`. uv `upgrade` now raises such a build requirement.
+- **Poetry upgrades keep the declaration as written: its source, extras, markers and comments, and a
+  range that admits the new version.** Packages in groups and extras move too, an upper bound such as
+  `<3` holds without `--rewrite`, and an exact version is reported as `pinned`. Earlier versions
+  replaced the declaration with an exact version, so loosen those to have them moved again.
+- **Poetry `upgrade` and `fix` need Poetry 2.0 or newer and install nothing without `--build`.**
 
 ## v0.1.6
 

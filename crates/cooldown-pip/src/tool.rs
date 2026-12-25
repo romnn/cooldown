@@ -4,29 +4,30 @@
 //! reused wholesale from [`cooldown_uv`] — and differ only in
 //! which files they read and how their CLI re-pins a dependency.
 
+use crate::declaration::{self, Declared};
 use crate::{lock, requirements};
 use async_trait::async_trait;
 use camino::{Utf8Path, Utf8PathBuf};
 use cooldown_adapter_util::{
-    Driver, RegistryVersionClassifier, build_registry_releases, skipped_on_apply_error,
-    verify_current_unknown,
+    Driver, RegistryVersionClassifier, build_registry_releases, verify_current_unknown,
 };
 use cooldown_core::{
     ApplyAttempt, ApplyObserver, ApplyReport, CandidateScope, Capabilities, Change, CoreError,
     DepScope, Dependency, FetchContext, LockVerifyReport, NativePolicyLayer, PackageId,
     PackageRegistry, Plan, PreparedMutation, Project, ProjectMarker, ProjectMutationFile,
     ProjectMutationJournal, ProjectMutationState, RawRelease, Release, ReleaseFetcher,
-    ReleaseOrder, ReleaseQuality, ResolveInputs, Result, SkipReason, Skipped, ToolId, ToolRead,
-    ToolWrite, UpdateKind, VerifyReport, Version,
+    ReleaseOrder, ReleaseQuality, ResolveInputs, Result, RewriteMode, SkipReason, Skipped, ToolId,
+    ToolRead, ToolWrite, UpdateKind, VerifyReport, Version,
 };
 use cooldown_registry::SharedHttp;
 use cooldown_uv::PyPi;
 use cooldown_uv::pypi::PYPI;
 use cooldown_uv::version;
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::marker::PhantomData;
 
 /// The per-tool knobs the generic adapter needs: identity, the files it reads, the driver binary,
-/// how to split resolved deps into direct/transitive, and how to re-pin one.
+/// and how to split resolved deps into direct/transitive.
 pub trait PyLayout: Send + Sync + 'static {
     /// The tool's canonical [`ToolId`] (`pip` or `poetry`).
     const ID: ToolId;
@@ -36,19 +37,12 @@ pub trait PyLayout: Send + Sync + 'static {
     const MANIFEST: &'static str;
     /// The driver binary, shelled out to for apply/build.
     const BIN: &'static str;
-    /// Whether the apply installs into the active virtualenv as it pins (`poetry add` does;
-    /// pip's apply only rewrites `requirements.txt`).
-    const INSTALLS: bool;
-
     /// Parses the lock + manifest into the resolved [`ResolvedDep`] set.
     ///
     /// # Errors
     ///
     /// Returns [`CoreError::LockUnreadable`] for a lock the layout cannot read.
     fn parse(lock: &str, manifest: &str) -> Result<Vec<ResolvedDep>>;
-
-    /// The driver args that re-pin `name` to `version`.
-    fn upgrade_args(name: &str, version: &str) -> Vec<String>;
 
     /// The driver args for the opt-in `--build` step.
     fn build_args() -> Vec<String>;
@@ -77,6 +71,10 @@ pub struct ResolvedDep {
     pub direct: bool,
     /// Whether the distribution's origin is provably PyPI (see [`lock::ResolvedPin::pypi`]).
     pub pypi: bool,
+    /// Whether the author pinned the distribution to one version, which only they may move.
+    pub pinned: bool,
+    /// The strictest declared range with an upper bound its author wrote out.
+    pub declared_bound: Option<String>,
 }
 
 /// pip: a pinned `requirements.txt` is both the manifest and the version source, and every pinned
@@ -90,7 +88,6 @@ impl PyLayout for Pip {
     const LOCKFILE: &'static str = "requirements.txt";
     const MANIFEST: &'static str = "requirements.txt";
     const BIN: &'static str = "pip";
-    const INSTALLS: bool = false;
 
     fn parse(lock: &str, _manifest: &str) -> Result<Vec<ResolvedDep>> {
         Ok(lock::parse_requirements(lock)
@@ -100,12 +97,11 @@ impl PyLayout for Pip {
                 version: pin.version,
                 direct: true,
                 pypi: pin.pypi,
+                // Every requirement cooldown reads is an exact pin, and moving it is the upgrade.
+                pinned: false,
+                declared_bound: None,
             })
             .collect())
-    }
-
-    fn upgrade_args(name: &str, version: &str) -> Vec<String> {
-        vec!["install".into(), format!("{name}=={version}")]
     }
 
     fn build_args() -> Vec<String> {
@@ -126,26 +122,30 @@ impl PyLayout for Poetry {
     const LOCKFILE: &'static str = "poetry.lock";
     const MANIFEST: &'static str = "pyproject.toml";
     const BIN: &'static str = "poetry";
-    const INSTALLS: bool = true;
 
     fn parse(lock: &str, manifest: &str) -> Result<Vec<ResolvedDep>> {
         let direct = lock::parse_poetry_direct(manifest);
+        let constraints = declaration::constraints(manifest).unwrap_or_default();
         Ok(lock::parse_poetry_lock(lock)?
             .into_iter()
             .map(|pin| {
-                let is_direct = lock::is_direct(&direct, &pin.name);
+                let declared = constraints
+                    .get(&lock::normalize(&pin.name))
+                    .map_or(&[][..], Vec::as_slice);
                 ResolvedDep {
+                    direct: lock::is_direct(&direct, &pin.name),
+                    pinned: declared
+                        .iter()
+                        .any(|constraint| declaration::is_exact(constraint)),
+                    declared_bound: version::most_restrictive_declared_bound(
+                        declared.iter().cloned(),
+                    ),
                     name: pin.name,
                     version: pin.version,
-                    direct: is_direct,
                     pypi: pin.pypi,
                 }
             })
             .collect())
-    }
-
-    fn upgrade_args(name: &str, version: &str) -> Vec<String> {
-        vec!["add".into(), format!("{name}@{version}")]
     }
 
     fn build_args() -> Vec<String> {
@@ -357,9 +357,9 @@ impl<L: PyLayout> ToolRead for PyTool<L> {
                 artifacts: Vec::new(),
                 graph_floor: None,
                 graph_ceiling: None,
-                declared_bound: None,
+                declared_bound: resolved.declared_bound,
                 members: Vec::new(),
-                pinned: false,
+                pinned: resolved.pinned,
                 hold_edges: Vec::new(),
             });
         }
@@ -402,6 +402,15 @@ impl<L: PyLayout> ReleaseFetcher for PyTool<L> {
         Ok(build_releases(dep.current.as_str(), raw))
     }
 
+    fn classify_declared_bound(&self, dep: &Dependency, releases: &mut [Release]) {
+        if let Some(requirement) = dep.declared_bound.as_deref() {
+            for release in releases {
+                release.beyond_declared_bound =
+                    !version::version_in_range(requirement, release.version.as_str());
+            }
+        }
+    }
+
     async fn locked_release(&self, dep: &Dependency, _fetch: &FetchContext<'_>) -> Result<Release> {
         let time = if dep.package.registry.is_none() {
             None
@@ -441,8 +450,9 @@ impl<L: PyLayout> ToolWrite for PyTool<L> {
         }
     }
 
-    fn mutation_installs(&self) -> bool {
-        L::INSTALLS
+    fn widens_declared_bounds(&self) -> bool {
+        // `RewriteMode::Always` moves the declared constraint to each target before the relock.
+        L::ID == Poetry::ID
     }
 
     fn resolve_inputs(&self) -> ResolveInputs {
@@ -499,8 +509,7 @@ impl<L: PyLayout> ToolWrite for PyTool<L> {
     ) -> Result<ApplyAttempt> {
         let (project, plan, journal) = mutation.parts_for(self)?;
         // The apply starts from the prepared state and hands back that state, advanced only by its
-        // own requirement rewrites and what `poetry add` wrote to the manifest and the lock, never
-        // a capture of the disk.
+        // own manifest edits and the locks `poetry lock` wrote, never a capture of the disk.
         // A change someone else makes to any other file, or one a failed command leaves, is
         // never taken for cooldown's own, and a rollback refuses to overwrite it.
         // An edit to a file a command writes, made while that command runs, cannot be told apart
@@ -538,37 +547,183 @@ impl<L: PyLayout> PyTool<L> {
             return Ok(report);
         }
 
-        // `poetry add` writes to the main dependencies, so a package declared only in a group or
-        // an extra, or not at all, would land there beside the declaration that governs it.
-        let main = lock::parse_poetry_main(&std::fs::read_to_string(&project.manifest)?);
+        self.land_poetry(project, plan, state).await
+    }
+
+    /// Lands `plan` in a Poetry project, moving each package to its planned version and keeping
+    /// everything else its declarations say.
+    ///
+    /// Poetry resolves a range to a version of its own choice but keeps a locked one the range
+    /// admits.
+    /// So the declarations first name the planned versions alone, and once the lock holds those,
+    /// each gets its author's constraint back and Poetry locks again.
+    /// Only a constraint that lost its package's version then, and under [`RewriteMode::Always`]
+    /// every one, is widened.
+    async fn land_poetry(
+        &self,
+        project: &Project,
+        plan: &Plan,
+        state: &mut ProjectMutationState,
+    ) -> Result<ApplyReport> {
+        let mut report = ApplyReport::default();
+        let manifest = expected_text(project, state, Poetry::MANIFEST)?.to_string();
+        let declared = declaration::constraints(&manifest)?;
+        let locked = locked_versions(expected_text(project, state, Poetry::LOCKFILE)?)?;
+
+        let mut landing: Vec<&Change> = Vec::new();
         for change in &plan.changes {
-            if !lock::is_direct(&main, &change.package.name) {
+            let name = lock::normalize(&change.package.name);
+            let held = if !declared.contains_key(&name) {
+                "pyproject.toml declares no version of it, so there is no declaration to move"
+            } else if locked.get(&name).is_some_and(|versions| versions.len() > 1) {
+                "poetry.lock holds it at several versions for different environments, and its \
+                 declarations do not say which one to move"
+            } else {
+                landing.push(change);
+                continue;
+            };
+            report.skipped.push(Skipped {
+                detail: Some(held.to_string()),
+                ..not_eligible(change)
+            });
+        }
+        if landing.is_empty() {
+            return Ok(report);
+        }
+        self.require_keeping_lock(project).await?;
+
+        let targets: HashMap<String, &str> = landing
+            .iter()
+            .map(|change| (lock::normalize(&change.package.name), change.to.as_str()))
+            .collect();
+        let pinned = declaration::rewrite(&manifest, |Declared { name, .. }| {
+            targets.get(name).map(|target| format!("=={target}"))
+        })?;
+        let pinned_lock = self.poetry_lock(project, state, &pinned).await?;
+
+        let mut widened: HashSet<&str> = match plan.rewrite {
+            RewriteMode::Auto => HashSet::new(),
+            RewriteMode::Always => targets.keys().map(String::as_str).collect(),
+        };
+        let landed = loop {
+            let restored = declaration::rewrite(&manifest, |Declared { name, constraint }| {
+                targets
+                    .get(name)
+                    .filter(|_| widened.contains(name) && !constraint.is_empty())
+                    .map(|target| declaration::widen(constraint, target))
+            })?;
+            state.write_owned(Utf8Path::new(Poetry::LOCKFILE), pinned_lock.as_bytes())?;
+            let landed = locked_versions(&self.poetry_lock(project, state, &restored).await?)?;
+            let lost: Vec<&str> = targets
+                .iter()
+                .filter(|&(name, target)| {
+                    !widened.contains(name.as_str()) && !is_locked_at(&landed, name, target)
+                })
+                .map(|(name, _)| name.as_str())
+                .collect();
+            if lost.is_empty() {
+                break landed;
+            }
+            widened.extend(lost);
+        };
+
+        for change in landing {
+            let name = lock::normalize(&change.package.name);
+            if is_locked_at(&landed, &name, change.to.as_str()) {
+                report.applied.push(change.clone());
+            } else {
                 report.skipped.push(Skipped {
-                    detail: Some(
-                        "not a main dependency, and `poetry add` would add it to the main \
-                         dependencies"
-                            .to_string(),
-                    ),
+                    reason: SkipReason::ResolverConflict,
                     ..not_eligible(change)
                 });
-                continue;
-            }
-            let args = L::upgrade_args(&change.package.name, change.to.as_str());
-            // `poetry add` writes the manifest and the lock, and nothing else cooldown tracks.
-            let added = state
-                .run_native(
-                    &[Utf8Path::new(L::LOCKFILE), Utf8Path::new(L::MANIFEST)],
-                    self.driver.run(&project.root, &args),
-                    Result::is_ok,
-                )
-                .await?;
-            match added {
-                Ok(()) => report.applied.push(change.clone()),
-                Err(e) => report.skipped.push(skipped_on_apply_error(change, e)?),
             }
         }
         Ok(report)
     }
+
+    /// Writes `manifest`, has Poetry lock it, and returns the lock Poetry wrote.
+    async fn poetry_lock(
+        &self,
+        project: &Project,
+        state: &mut ProjectMutationState,
+        manifest: &str,
+    ) -> Result<String> {
+        state.write_owned(Utf8Path::new(Poetry::MANIFEST), manifest.as_bytes())?;
+        let args = ["lock".to_string(), "--no-interaction".to_string()];
+        state
+            .run_native(
+                &[Utf8Path::new(Poetry::LOCKFILE)],
+                self.driver.run(&project.root, &args),
+                Result::is_ok,
+            )
+            .await??;
+        Ok(expected_text(project, state, Poetry::LOCKFILE)?.to_string())
+    }
+
+    /// Refuses a Poetry whose `poetry lock` moves every package it can, as it did before 2.0.
+    async fn require_keeping_lock(&self, project: &Project) -> Result<()> {
+        let printed = self
+            .driver
+            .stdout(&project.root, &["--version".to_string()])
+            .await?;
+        if crate::poetry_check::is_stable_since(&printed, FIRST_KEEPING_POETRY) {
+            return Ok(());
+        }
+        Err(CoreError::System(format!(
+            "moving a Poetry package needs a stable Poetry >= {FIRST_KEEPING_POETRY}, whose \
+             `poetry lock` keeps the versions it does not have to move, and Poetry printed `{}`",
+            printed.trim()
+        )))
+    }
+}
+
+/// The first Poetry whose `poetry lock` keeps the locked versions the declarations still admit.
+const FIRST_KEEPING_POETRY: &str = "2.0";
+
+/// The versions a `poetry.lock` holds, by normalized distribution name.
+///
+/// # Errors
+///
+/// Returns [`CoreError::LockUnreadable`] for a lock [`lock::parse_poetry_lock`] refuses.
+fn locked_versions(content: &str) -> Result<HashMap<String, BTreeSet<String>>> {
+    let mut versions: HashMap<String, BTreeSet<String>> = HashMap::new();
+    for pin in lock::parse_poetry_lock(content)? {
+        versions
+            .entry(lock::normalize(&pin.name))
+            .or_default()
+            .insert(pin.version);
+    }
+    Ok(versions)
+}
+
+/// Whether `locked` holds the package `name` at `target`.
+fn is_locked_at(locked: &HashMap<String, BTreeSet<String>>, name: &str, target: &str) -> bool {
+    locked.get(name).is_some_and(|versions| {
+        versions
+            .iter()
+            .any(|version| version::compare(version, target).is_eq())
+    })
+}
+
+/// The text `state` expects at `path` in `project`.
+///
+/// # Errors
+///
+/// Returns [`CoreError::Filesystem`] when the file is absent, and [`CoreError::Parse`] when it is
+/// not UTF-8.
+fn expected_text<'a>(
+    project: &Project,
+    state: &'a ProjectMutationState,
+    path: &str,
+) -> Result<&'a str> {
+    let path = Utf8Path::new(path);
+    let Some(content) = state.file(path).and_then(ProjectMutationFile::contents) else {
+        return Err(CoreError::Filesystem(format!(
+            "{} does not exist",
+            project.root.join(path)
+        )));
+    };
+    std::str::from_utf8(content).map_err(|err| CoreError::Parse(format!("{path}: {err}")))
 }
 
 /// Rewrites `change`'s pin in `project`'s `requirements.txt` through `state`, as cooldown's own
@@ -583,21 +738,13 @@ fn rewrite_pip_requirement(
     state: &mut ProjectMutationState,
     change: &Change,
 ) -> Result<bool> {
-    let path = Utf8Path::new(Pip::LOCKFILE);
-    let Some(content) = state.file(path).and_then(ProjectMutationFile::contents) else {
-        return Err(CoreError::Filesystem(format!(
-            "{} does not exist",
-            project.root.join(path)
-        )));
-    };
-    let content =
-        std::str::from_utf8(content).map_err(|err| CoreError::Parse(format!("{path}: {err}")))?;
+    let content = expected_text(project, state, Pip::LOCKFILE)?;
     let Some(rewritten) =
         lock::rewrite_requirement_pin(content, &change.package.name, change.to.as_str())
     else {
         return Ok(false);
     };
-    state.write_owned(path, rewritten.as_bytes())?;
+    state.write_owned(Utf8Path::new(Pip::LOCKFILE), rewritten.as_bytes())?;
     Ok(true)
 }
 
@@ -614,6 +761,8 @@ fn not_eligible(change: &Change) -> Skipped {
 mod tests {
     use super::*;
     use color_eyre::eyre;
+    #[cfg(unix)]
+    use indoc::formatdoc;
     use indoc::indoc;
 
     /// A finished apply with the mutation it applied.
@@ -753,33 +902,49 @@ mod tests {
         Ok(())
     }
 
+    /// A `poetry.lock` holding `httpx` at each of `versions`.
     #[cfg(unix)]
-    const POETRY_MANIFEST: &str = indoc! {r#"
-        [tool.poetry.dependencies]
-        httpx = "^0.27"
-    "#};
+    fn httpx_lock(versions: &[&str]) -> String {
+        versions
+            .iter()
+            .map(|version| {
+                formatdoc! {r#"
+                    [[package]]
+                    name = "httpx"
+                    version = "{version}"
+                "#}
+            })
+            .collect()
+    }
 
-    /// A Poetry tool whose `poetry` is a script that copies `added.toml` and `added.lock` over the
-    /// manifest and the lock, then exits with the status `status` names, 0 when absent.
+    /// A manifest declaring `httpx` as `constraint` with an extra and a comment beside it.
+    #[cfg(unix)]
+    fn httpx_manifest(constraint: &str) -> String {
+        formatdoc! {r#"
+            [tool.poetry.group.api.dependencies]
+            httpx = {{ version = "{constraint}", extras = ["http2"] }}  # the client
+        "#}
+    }
+
+    /// A Poetry tool whose `poetry lock` moves `httpx` to 0.28.1 for the exact pin of it, back to
+    /// 0.27.0 for `^0.27`, and keeps the lock otherwise.
+    /// It exits with the status the file `status` names, 0 when absent.
     #[cfg(unix)]
     fn scripted_poetry(root: &Utf8Path) -> eyre::Result<PyTool<Poetry>> {
         use std::os::unix::fs::PermissionsExt as _;
 
-        std::fs::write(root.join("pyproject.toml"), POETRY_MANIFEST)?;
-        std::fs::write(root.join("poetry.lock"), "httpx 0.27.0\n")?;
-        std::fs::write(
-            root.join("added.toml"),
-            POETRY_MANIFEST.replace("^0.27", "0.28.1"),
-        )?;
-        std::fs::write(root.join("added.lock"), "httpx 0.28.1\n")?;
+        std::fs::write(root.join("poetry.lock"), httpx_lock(&["0.27.0"]))?;
+        std::fs::write(root.join("old.lock"), httpx_lock(&["0.27.0"]))?;
+        std::fs::write(root.join("new.lock"), httpx_lock(&["0.28.1"]))?;
         let script = root.join("poetry-fake");
         std::fs::write(
             &script,
             indoc! {r#"
                 #!/bin/sh
-                [ "$1" = add ] || exit 1
-                cp added.toml pyproject.toml
-                cp added.lock poetry.lock
+                [ "$1" = --version ] && echo "Poetry (version 2.5.1)" && exit 0
+                [ "$1" = lock ] || exit 1
+                grep -q '"==0.28.1"' pyproject.toml && cp new.lock poetry.lock
+                grep -q '"^0.27"' pyproject.toml && cp old.lock poetry.lock
                 exit "$(cat status 2>/dev/null || echo 0)"
             "#},
         )?;
@@ -792,46 +957,80 @@ mod tests {
         })
     }
 
-    /// What a successful `poetry add` wrote to the manifest and the lock is the apply's own, so a
-    /// rollback against the state the apply hands back puts the preimage back.
+    /// A move leaves a range that admits its target as the author wrote it, and otherwise moves
+    /// the version in it, with everything else of the declaration kept.
+    /// Both files are the apply's own writes, so a rollback puts the preimage back.
     #[cfg(unix)]
     #[tokio::test]
-    async fn what_poetry_add_wrote_is_owned_by_the_apply() -> eyre::Result<()> {
-        let dir = tempfile::tempdir()?;
-        let root = Utf8Path::from_path(dir.path()).ok_or_else(|| eyre::eyre!("non-UTF-8 path"))?;
-        let tool = scripted_poetry(root)?;
+    async fn a_poetry_move_keeps_the_declaration() -> eyre::Result<()> {
+        for (declared, landed) in [(">=0.27", ">=0.27"), ("^0.27", "^0.28.1")] {
+            let dir = tempfile::tempdir()?;
+            let root =
+                Utf8Path::from_path(dir.path()).ok_or_else(|| eyre::eyre!("non-UTF-8 path"))?;
+            let tool = scripted_poetry(root)?;
+            std::fs::write(root.join("pyproject.toml"), httpx_manifest(declared))?;
 
-        let Finished {
-            mutation,
-            report,
-            postimage,
-        } = apply_httpx(&tool, root, || Ok(())).await?;
+            let Finished {
+                mutation,
+                report,
+                postimage,
+            } = apply_httpx(&tool, root, || Ok(())).await?;
 
-        assert_eq!(report?.applied.len(), 1);
-        assert_eq!(
-            expected(&postimage, "poetry.lock"),
-            Some(b"httpx 0.28.1\n".to_vec())
-        );
-        mutation.journal().restore_if_unchanged(&postimage)?;
-        assert_eq!(
-            std::fs::read_to_string(root.join("pyproject.toml"))?,
-            POETRY_MANIFEST
-        );
-        assert_eq!(
-            std::fs::read_to_string(root.join("poetry.lock"))?,
-            "httpx 0.27.0\n"
-        );
+            assert_eq!(report?.applied.len(), 1, "{declared}");
+            assert_eq!(
+                std::fs::read_to_string(root.join("pyproject.toml"))?,
+                httpx_manifest(landed)
+            );
+            assert_eq!(
+                std::fs::read_to_string(root.join("poetry.lock"))?,
+                httpx_lock(&["0.28.1"])
+            );
+
+            mutation.journal().restore_if_unchanged(&postimage)?;
+            assert_eq!(
+                std::fs::read_to_string(root.join("pyproject.toml"))?,
+                httpx_manifest(declared)
+            );
+            assert_eq!(
+                std::fs::read_to_string(root.join("poetry.lock"))?,
+                httpx_lock(&["0.27.0"])
+            );
+        }
         Ok(())
     }
 
-    /// A failed `poetry add` cannot show who changed the manifest while it ran, so a change it
-    /// leaves is a conflict rather than the apply's own, and a rollback keeps it.
+    /// Nothing says which declaration governs which of two locked versions, so neither moves.
     #[cfg(unix)]
     #[tokio::test]
-    async fn a_change_a_failed_poetry_add_leaves_is_never_adopted() -> eyre::Result<()> {
+    async fn a_package_poetry_locks_twice_is_held() -> eyre::Result<()> {
         let dir = tempfile::tempdir()?;
         let root = Utf8Path::from_path(dir.path()).ok_or_else(|| eyre::eyre!("non-UTF-8 path"))?;
         let tool = scripted_poetry(root)?;
+        std::fs::write(root.join("pyproject.toml"), httpx_manifest(">=0.27"))?;
+        let lock = httpx_lock(&["0.26.0", "0.27.0"]);
+        std::fs::write(root.join("poetry.lock"), &lock)?;
+
+        let Finished { report, .. } = apply_httpx(&tool, root, || Ok(())).await?;
+
+        let report = report?;
+        assert!(report.applied.is_empty(), "{report:?}");
+        assert_eq!(
+            report.skipped.first().map(|skipped| skipped.reason),
+            Some(SkipReason::NotEligible)
+        );
+        assert_eq!(std::fs::read_to_string(root.join("poetry.lock"))?, lock);
+        Ok(())
+    }
+
+    /// A failed `poetry lock` cannot show who changed the lock while it ran, so a change it leaves
+    /// is a conflict rather than the apply's own, and a rollback keeps it.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_change_a_failed_poetry_lock_leaves_is_never_adopted() -> eyre::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let root = Utf8Path::from_path(dir.path()).ok_or_else(|| eyre::eyre!("non-UTF-8 path"))?;
+        let tool = scripted_poetry(root)?;
+        std::fs::write(root.join("pyproject.toml"), httpx_manifest("^0.27"))?;
         std::fs::write(root.join("status"), "1")?;
 
         let Finished {
@@ -846,30 +1045,18 @@ mod tests {
             Err(CoreError::LockConflict(detail)) if detail.contains("the package manager failed")
         );
         assert_eq!(
-            expected(&postimage, "pyproject.toml"),
-            Some(POETRY_MANIFEST.as_bytes().to_vec())
+            expected(&postimage, "poetry.lock"),
+            Some(httpx_lock(&["0.27.0"]).into_bytes())
         );
         std::assert_matches!(
             mutation.journal().restore_if_unchanged(&postimage),
             Err(CoreError::LockConflict(_))
         );
         assert_eq!(
-            std::fs::read_to_string(root.join("pyproject.toml"))?,
-            POETRY_MANIFEST.replace("^0.27", "0.28.1")
+            std::fs::read_to_string(root.join("poetry.lock"))?,
+            httpx_lock(&["0.28.1"])
         );
         Ok(())
-    }
-
-    /// Only poetry's apply installs: `poetry add` syncs the virtualenv, while pip's apply
-    /// rewrites `requirements.txt` and leaves installing to `--build`.
-    #[test]
-    fn only_the_poetry_apply_installs() {
-        let cache = tempfile::tempdir().expect("cache");
-        let http =
-            SharedHttp::new(cache.path(), cooldown_registry::HttpOptions::default()).expect("http");
-
-        assert!(!PyTool::<Pip>::from_http(http.clone()).mutation_installs());
-        assert!(PyTool::<Poetry>::from_http(http).mutation_installs());
     }
 
     #[test]
@@ -1219,91 +1406,6 @@ mod tests {
         assert!(report.skipped.is_empty());
         let rewritten = std::fs::read_to_string(root.join("requirements.txt"))?;
         assert!(rewritten.contains("requests==2.31.0"));
-        Ok(())
-    }
-
-    /// `poetry add` writes to the main dependencies, so the apply runs it only for a main
-    /// dependency and holds a package declared only in a group as not eligible, without running
-    /// Poetry for it.
-    #[cfg(unix)]
-    #[tokio::test]
-    async fn poetry_apply_never_adds_a_group_only_package() -> eyre::Result<()> {
-        let dir = tempfile::tempdir()?;
-        let root = Utf8PathBuf::from_path_buf(dir.path().to_path_buf())
-            .map_err(|path| eyre::eyre!("temporary path is not UTF-8: {}", path.display()))?;
-        let outside = tempfile::tempdir()?;
-        let outside = Utf8PathBuf::from_path_buf(outside.path().to_path_buf())
-            .map_err(|path| eyre::eyre!("temporary path is not UTF-8: {}", path.display()))?;
-        std::fs::write(
-            root.join("poetry.lock"),
-            indoc! {r#"
-                package = [
-                    { name = "six", version = "1.16.0" },
-                    { name = "pytest", version = "7.4.0" },
-                ]
-            "#},
-        )?;
-        std::fs::write(
-            root.join("pyproject.toml"),
-            indoc! {r#"
-                [project]
-                name = "demo"
-                dependencies = ["six==1.16.0"]
-
-                [tool.poetry.group.test.dependencies]
-                pytest = "7.4.0"
-            "#},
-        )?;
-        let project = Project {
-            root: root.clone(),
-            kind: Poetry::ID,
-            manifest: root.join("pyproject.toml"),
-            exclude_newer: None,
-            exclude_newer_package: std::collections::BTreeMap::new(),
-            generated_members: cooldown_core::GeneratedMembers::undeclared(),
-        };
-        // A Poetry stand-in that records every invocation outside the project
-        let log = outside.join("invocations.log");
-        let script = pip_config_script(&outside, &format!(r#"echo "$@" >> '{log}'"#));
-        let cache = tempfile::tempdir()?;
-        let mut tool = PyTool::<Poetry>::from_http(SharedHttp::new(
-            cache.path(),
-            cooldown_registry::HttpOptions::default(),
-        )?);
-        tool.driver = Driver::from_program(script.as_str());
-        let change = |name: &str, from: &str, to: &str| Change {
-            package: PackageId::new(Poetry::ID, name, Some(PYPI.to_string())),
-            from: Version::new(from),
-            to: Version::new(to),
-            kind: cooldown_core::UpdateKind::Patch,
-            downgrade: false,
-            direct: true,
-            members: Vec::new(),
-        };
-        let plan = Plan {
-            changes: vec![
-                change("pytest", "7.4.0", "7.4.4"),
-                change("six", "1.16.0", "1.17.0"),
-            ],
-            rewrite: cooldown_core::RewriteMode::Auto,
-            ..Plan::default()
-        };
-
-        let mutation = PreparedMutation::prepare(&tool, &project, &plan).await?;
-        let report = tool.apply(&mutation).await?;
-
-        // The main dependency is added, and the group-only package is held without Poetry
-        let applied: Vec<&str> = report
-            .applied
-            .iter()
-            .map(|change| change.package.name.as_str())
-            .collect();
-        assert_eq!(applied, ["six"]);
-        assert_eq!(report.skipped.len(), 1, "{:?}", report.skipped);
-        let held = &report.skipped[0];
-        assert_eq!(held.change.package.name, "pytest");
-        assert_eq!(held.reason, SkipReason::NotEligible);
-        assert_eq!(std::fs::read_to_string(&log)?, "add six@1.17.0\n");
         Ok(())
     }
 

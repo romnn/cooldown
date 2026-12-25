@@ -1,6 +1,6 @@
 use super::{
-    CHANGED, MISSING, Verdict, WARNING_CONTINUATIONS, absent, direct_origin, generator,
-    groups_hashed, readable_format, supports_check, unproven_by_poetry, verdict,
+    CHANGED, MIN_POETRY, MISSING, Verdict, WARNING_CONTINUATIONS, absent, direct_origin, generator,
+    groups_hashed, is_stable_since, readable_format, unproven_by_poetry, verdict,
 };
 use camino::Utf8Path;
 use color_eyre::eyre;
@@ -57,21 +57,24 @@ fn table(document: &str) -> Table {
 #[test]
 fn only_a_stable_poetry_2_3_or_newer_qualifies() {
     // Supported
-    assert!(supports_check("Poetry (version 2.5.1)\n"));
-    assert!(supports_check("Poetry (version 2.3.0)\r\n"));
-    assert!(supports_check("Poetry (version 2.3)"));
-    assert!(supports_check("Poetry (version 3.0.0.post1)"));
+    assert!(is_stable_since("Poetry (version 2.5.1)\n", MIN_POETRY));
+    assert!(is_stable_since("Poetry (version 2.3.0)\r\n", MIN_POETRY));
+    assert!(is_stable_since("Poetry (version 2.3)", MIN_POETRY));
+    assert!(is_stable_since("Poetry (version 3.0.0.post1)", MIN_POETRY));
 
     // Too old, a prerelease, the old spelling, or unparsable
-    assert!(!supports_check("Poetry (version 2.2.1)"));
-    assert!(!supports_check("Poetry (version 2.3.0rc1)"));
-    assert!(!supports_check("Poetry (version 2.3.0.dev0)"));
-    assert!(!supports_check("Poetry version 1.1.15"));
-    assert!(!supports_check("Poetry (version banana)"));
-    assert!(!supports_check(indoc! {"
+    assert!(!is_stable_since("Poetry (version 2.2.1)", MIN_POETRY));
+    assert!(!is_stable_since("Poetry (version 2.3.0rc1)", MIN_POETRY));
+    assert!(!is_stable_since("Poetry (version 2.3.0.dev0)", MIN_POETRY));
+    assert!(!is_stable_since("Poetry version 1.1.15", MIN_POETRY));
+    assert!(!is_stable_since("Poetry (version banana)", MIN_POETRY));
+    assert!(!is_stable_since(
+        indoc! {"
             Poetry (version 2.5.1)
-            Poetry (version 2.5.1)"}));
-    assert!(!supports_check(""));
+            Poetry (version 2.5.1)"},
+        MIN_POETRY
+    ));
+    assert!(!is_stable_since("", MIN_POETRY));
 }
 
 /// A refusal is stale only as Poetry's sole error after exit 1, beside nothing but the warnings

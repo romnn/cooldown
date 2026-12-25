@@ -4,6 +4,7 @@
 //! [`ToolId`](cooldown_core::ToolId) reading its own manifest/lock format.
 
 mod ambient;
+mod declaration;
 pub mod lock;
 mod poetry_check;
 mod requirements;

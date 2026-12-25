@@ -9,7 +9,7 @@ use toml::{Table, Value};
 
 /// Normalises a distribution name per PEP 503 (lowercase; runs of `_`/`.`/`-` collapse to a single
 /// `-`), so a `pyproject.toml` key matches the name Poetry records in the lock.
-fn normalize(name: &str) -> String {
+pub(crate) fn normalize(name: &str) -> String {
     let mut out = String::with_capacity(name.len());
     let mut prev_dash = false;
     for c in name.trim().chars() {
@@ -404,26 +404,6 @@ pub(crate) fn poetry_declared(manifest: &Table) -> HashSet<String> {
         poetry_dependency_tables(manifest),
         requirement_lists(manifest),
     )
-}
-
-/// Returns the normalised set of distributions a Poetry `pyproject.toml` declares among its main
-/// dependencies, `[tool.poetry.dependencies]` and `project.dependencies`, which is where
-/// `poetry add` without `--group` or `--optional` writes.
-#[must_use]
-pub fn parse_poetry_main(manifest: &str) -> HashSet<String> {
-    let Ok(manifest) = toml::from_str::<Table>(manifest) else {
-        return HashSet::new();
-    };
-    let main = manifest
-        .get("tool")
-        .and_then(|tool| tool.get("poetry"))
-        .and_then(|poetry| poetry.get("dependencies"))
-        .and_then(Value::as_table);
-    let requirements = manifest
-        .get("project")
-        .and_then(|project| project.get("dependencies"))
-        .and_then(Value::as_array);
-    declared_names(main, requirements)
 }
 
 /// The normalised names that the Poetry dependency `tables` and the PEP 508 requirement `lists`

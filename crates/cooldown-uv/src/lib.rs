@@ -19,5 +19,6 @@ pub mod tool;
 pub mod uvcmd;
 pub mod version;
 
+pub use manifest::bump_specifier;
 pub use pypi::PyPi;
 pub use tool::{PREVIEW_PRUNED_DIRS, UV_ID, UvTool};

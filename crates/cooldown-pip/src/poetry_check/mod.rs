@@ -125,7 +125,7 @@ pub(crate) async fn lock_current(
         return Err(driver.failure(&out));
     }
     let printed = String::from_utf8_lossy(&out.stdout);
-    if !supports_check(&printed) {
+    if !is_stable_since(&printed, MIN_POETRY) {
         return Ok(unknown(&format!(
             "it requires a stable Poetry >= {MIN_POETRY} to verify {LOCKFILE}, and Poetry printed \
              `{}`",
@@ -197,11 +197,11 @@ fn absent(path: &Utf8Path) -> bool {
 }
 
 /// Whether the Poetry that printed `printed` for `--version` is a stable release no older than
-/// [`MIN_POETRY`].
+/// `floor`.
 ///
 /// Poetry prints `Poetry (version 2.5.1)`.
 /// Releases before 1.2 print `Poetry version 1.1.15` instead, and are too old anyway.
-fn supports_check(printed: &str) -> bool {
+pub(crate) fn is_stable_since(printed: &str, floor: &str) -> bool {
     printed
         .trim()
         .strip_prefix("Poetry (version ")
@@ -209,7 +209,7 @@ fn supports_check(printed: &str) -> bool {
         .is_some_and(|release| {
             version::parse(release).is_some()
                 && !version::is_prerelease(release)
-                && version::compare(release, MIN_POETRY) != Ordering::Less
+                && version::compare(release, floor) != Ordering::Less
         })
 }
 

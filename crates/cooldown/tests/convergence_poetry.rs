@@ -221,34 +221,72 @@ fn check_refuses_a_direct_url_dependency() {
     assert_only_error(&check, "lock_unknown");
 }
 
-/// A package declared only in a Poetry group is a direct dependency to `check`, yet `upgrade`
-/// never moves it with `poetry add`, which would add it to the main dependencies.
-#[test]
-fn a_group_only_package_is_direct_but_never_added_to_the_main_dependencies() {
-    skip_if_missing!("poetry");
-    // `pytest` 7.4.4 matured within the major line before the freeze.
-    let pyproject = formatdoc! {r#"
-            {PYPROJECT}
-            [tool.poetry.group.test.dependencies]
-            pytest = "7.4.0"
-        "#};
-    let fixture = locked_fixture(&pyproject);
+/// A project declaring three packages in the main dependencies and a group, each constraint taken
+/// from the arguments.
+fn ranged_pyproject(coverage: &str, colorama: &str, iniconfig: &str) -> String {
+    formatdoc! {r#"
+        [project]
+        name = "cooldown-poetry-upgrade"
+        version = "0.1.0"
+        requires-python = ">=3.9"
+        dependencies = [
+          # Reads its configuration from pyproject.toml
+          "coverage[toml] ({coverage}); python_version < '4'",
+        ]
 
-    // Direct-only evaluation covers the main and the group dependency alike
+        [tool.poetry]
+        package-mode = false
+
+        [tool.poetry.group.test.dependencies]
+        colorama = {{ version = "{colorama}", markers = "sys_platform == 'win32'" }}  # terminals
+        iniconfig = "{iniconfig}"
+    "#}
+}
+
+/// `upgrade` moves main and group dependencies alike to the planned version, leaves a range that
+/// admits it as it is, moves the version in one that does not, and keeps the extras, the markers
+/// and the comments, so the lock keeps what an extra brings in.
+#[test]
+fn upgrade_keeps_what_the_declarations_say() {
+    skip_if_missing!("poetry");
+    // Lock older versions first, then allow the ranges around them
+    let fixture = locked_fixture(&ranged_pyproject("==7.4.0", "0.4.4", "1.1.1"));
+    fixture.write(
+        "pyproject.toml",
+        &ranged_pyproject(">=7.4,<8", ">=0.4.4,<0.5", "^1.1"),
+    );
+    fixture
+        .run_tool("poetry", &["lock", "--no-ansi", "--no-interaction"], &[])
+        .expect_success();
+
+    // Direct-only evaluation covers the main and the group dependencies alike
     let check = fixture.cooldown_json(&["check", "--freeze", FREEZE, "--transitive", "hide"]);
     assert!(check.ok(), "{check:#?}");
-    assert_eq!(check.summary_checked(), 2, "{check:#?}");
-    assert_eq!(check.summary_direct(), 2, "{check:#?}");
+    assert_eq!(check.summary_direct(), 3, "{check:#?}");
 
-    // The upgrade holds the group dependency rather than adding it to the main dependencies
-    let before = project_files(fixture.root());
-    let upgrade = fixture.cooldown_json(&["upgrade", "--freeze", FREEZE]);
-    assert!(
-        upgrade
-            .skipped_reasons_for("pytest")
-            .contains("not_eligible"),
-        "{upgrade:#?}"
+    let upgrade = fixture.cooldown_json(&["upgrade", "--major", "--freeze", FREEZE]);
+
+    let text = |path: &str| String::from_utf8(fixture.read_bytes(path)).expect("UTF-8");
+    let moved = ["colorama", "coverage", "iniconfig"].map(str::to_string);
+    assert_eq!(upgrade.applied_names(), moved.into(), "{upgrade:#?}");
+    assert_eq!(
+        text("pyproject.toml"),
+        ranged_pyproject(">=7.4,<8", ">=0.4.4,<0.5", "^2.0.0")
     );
-    assert!(!upgrade.applied_names().contains("pytest"), "{upgrade:#?}");
-    assert_eq!(project_files(fixture.root()), before);
+    let lock: toml::Table = toml::from_str(&text("poetry.lock")).expect("lock is TOML");
+    let locked = |name: &str| {
+        lock["package"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .find(|package| package["name"].as_str() == Some(name))
+            .and_then(|package| package["version"].as_str())
+    };
+    assert_eq!(locked("coverage"), Some("7.5.4"));
+    assert_eq!(locked("colorama"), Some("0.4.6"));
+    assert_eq!(locked("iniconfig"), Some("2.0.0"));
+    assert!(locked("tomli").is_some(), "the extra still installs tomli");
+    fixture
+        .run_tool("poetry", &["check", "--lock", "--no-ansi"], &[])
+        .expect_success();
 }

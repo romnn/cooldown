@@ -29,12 +29,26 @@ Publish times come from PyPI. A package that `poetry.lock` records another sourc
 `cooldown` runs `poetry`, or the program `COOLDOWN_POETRY` names:
 
 - **`check`:** proves the lock current, as described below.
-- **`upgrade` and `fix`:** move a package with `poetry add`.
+- **`upgrade` and `fix`:** move a package with `poetry lock`, as described below.
 - **`--build`:** runs `poetry install`.
 
-`poetry add` writes to the main dependencies. So `upgrade` and `fix` hold any package that
-`project.dependencies` and `[tool.poetry.dependencies]` do not declare as `not_eligible`, rather
-than add it there.
+### How `upgrade` and `fix` move a package
+
+They land the planned version in `poetry.lock` and leave the declaration as you wrote it, with its
+source, extras, markers and comments. The version in it changes only when the target is outside a
+caret, tilde or lower-bound range, and it keeps its operator: `^1.4` becomes `^2.0.0`. `--rewrite`
+changes it always. Two kinds of declaration hold a package, as on uv:
+
+- an exact version, such as `1.4.2` or `==1.4.2`, is `pinned`;
+- an upper bound you wrote, such as `<2`, holds without `--rewrite`.
+
+Poetry picks the version inside a range itself but keeps a locked one the range admits. So
+`cooldown` first locks with the planned versions as exact constraints, then puts your constraints
+back and locks again. That needs a stable Poetry 2.0 or newer, the first whose `poetry lock` keeps
+the versions it need not move. Nothing is installed until `--build`.
+
+A package that `pyproject.toml` declares no version of, such as a transitive one, is `not_eligible`,
+and so is one that `poetry.lock` holds at several versions for different environments.
 
 ### How `check` proves the lock current
 
