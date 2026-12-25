@@ -7111,7 +7111,10 @@ mod tests {
             kind: cooldown_core::UpdateKind::Minor,
             downgrade,
             direct: true,
-            members: Vec::new(),
+            members: vec![MemberRef {
+                name: "app".to_string(),
+                path: ".".to_string(),
+            }],
         }
     }
 
