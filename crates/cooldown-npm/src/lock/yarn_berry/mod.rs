@@ -285,6 +285,8 @@ impl BerryLock {
                     name,
                     version: version.clone(),
                     origin,
+                    // Berry records a checksum of its own archive, not of the registry's file.
+                    integrity: None,
                 });
             }
         }

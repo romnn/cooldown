@@ -16,12 +16,12 @@ use async_trait::async_trait;
 use camino::{Utf8Path, Utf8PathBuf};
 use cooldown_adapter_util::{canonical_path, outside_project, supervised_output};
 use cooldown_core::{
-    ApplyAttempt, ApplyObserver, ApplyReport, CandidateScope, Capabilities, Change, CoreError,
-    DepScope, Dependency, FetchContext, LockStatus, LockVerifyReport, NativePolicyLayer, PackageId,
-    PackageRegistry, Plan, PreparedMutation, Project, ProjectMarker, ProjectMutationFile,
-    ProjectMutationJournal, ProjectMutationState, Release, ReleaseFetcher, ReleaseOrder, Result,
-    SkipReason, Skipped, ToolId, ToolRead, ToolWrite, UpdateKind, VerifyReport, Version,
-    failure_detail,
+    ApplyAttempt, ApplyObserver, ApplyReport, ArtifactId, CandidateScope, Capabilities, Change,
+    CoreError, DepScope, Dependency, FetchContext, LockStatus, LockVerifyReport, NativePolicyLayer,
+    PackageId, PackageRegistry, Plan, PreparedMutation, Project, ProjectMarker,
+    ProjectMutationFile, ProjectMutationJournal, ProjectMutationState, Release, ReleaseFetcher,
+    ReleaseOrder, Result, SkipReason, Skipped, ToolId, ToolRead, ToolWrite, UpdateKind,
+    VerifyReport, Version, failure_detail,
 };
 use cooldown_registry::SharedHttp;
 use std::collections::hash_map::Entry;
@@ -66,7 +66,7 @@ impl DenoTool {
         if dep.package.registry.as_deref() == Some(JSR) {
             self.jsr.releases(&dep.package).await
         } else {
-            self.npm.releases(&dep.package).await
+            Ok(self.npm.packument(dep, None).await?.releases)
         }
     }
 
@@ -74,7 +74,9 @@ impl DenoTool {
         if dep.package.registry.as_deref() == Some(JSR) {
             self.jsr.published_at(&dep.package, &dep.current, &[]).await
         } else {
-            self.npm.published_at(&dep.package, &dep.current, &[]).await
+            self.npm
+                .locked_published_at(&dep.package, &dep.current, &dep.artifacts, None)
+                .await
         }
     }
 }
@@ -621,10 +623,19 @@ impl DenoTool {
             let Some(section) = lock.get(registry).and_then(|v| v.as_object()) else {
                 continue;
             };
-            for key in section.keys() {
+            for (key, entry) in section {
                 let Some(NameVersion { name, version, .. }) = split_name_version(key) else {
                     continue;
                 };
+                // The npm registry lists the same integrity for a release, while JSR's covers a
+                // manifest of its own.
+                let artifacts = entry
+                    .get("integrity")
+                    .and_then(|integrity| integrity.as_str())
+                    .filter(|_| registry == NPM)
+                    .map(|integrity| ArtifactId(integrity.to_string()))
+                    .into_iter()
+                    .collect();
                 let is_direct = direct.contains(&(registry, name.clone()));
                 if scope == DepScope::Direct && !is_direct {
                     continue;
@@ -640,7 +651,7 @@ impl DenoTool {
                     current: Version::new(version.clone()),
                     current_quality: classify_quality(&version),
                     direct: is_direct,
-                    artifacts: Vec::new(),
+                    artifacts,
                     graph_floor: None,
                     graph_ceiling: None,
                     declared_bound: None,

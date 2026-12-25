@@ -201,8 +201,8 @@ pub(crate) fn effective_config_is_clean(output: &str) -> bool {
 /// The locations pip's precedence documentation names for configuration files:
 /// `PIP_CONFIG_FILE`, the virtualenv's site file, the user files, and the global files. This
 /// walk is an early, spawn-free veto only, never the proof: it cannot locate the site config
-/// of an arbitrary interpreter prefix behind a shim (mise, pyenv), which is why a feed-time
-/// grant is confirmed against pip's own `config list` ([`effective_config_is_clean`]).
+/// of an arbitrary interpreter prefix behind a shim (mise, pyenv), which is why a
+/// claim is confirmed against pip's own `config list` ([`effective_config_is_clean`]).
 /// Checking a location the running platform would skip only risks an extra decline.
 fn config_files(get: &dyn Fn(&str) -> Option<OsString>) -> Vec<PathBuf> {
     let ini = if cfg!(windows) { "pip.ini" } else { "pip.conf" };

@@ -36,7 +36,7 @@ If the graph pins it and nothing lower satisfies its requirers, `cooldown` names
 
 ## A dependency shows as `unknown-age`. What does that mean?
 
-`cooldown` couldn't determine that version's publish time (a registry gap, or a cache miss under `--offline`). By default that's a warning, not a failure — a `check` won't turn red on it. Make it fatal with `--fail-on-unknown-age` when you want the gate to insist on a known age.
+`cooldown` couldn't determine that version's publish time (a registry gap, a cache miss under `--offline`, or a package that is not known to come from the public registry). By default that's a warning, not a failure — a `check` won't turn red on it. Make it fatal with `--fail-on-unknown-age` when you want the gate to insist on a known age.
 
 ## How is this different from Dependabot or Renovate?
 

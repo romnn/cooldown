@@ -768,6 +768,7 @@ mod verification {
             .dependencies(&world.project, DepScope::Graph)
             .await?;
         assert!(deps.iter().all(|dep| dep.advisory_identity.is_some()));
+        assert!(deps.iter().all(|dep| dep.package.registry.is_some()));
         world
             .tool
             .confirm_advisory_identities(&world.project, &mut deps)
@@ -791,7 +792,8 @@ mod verification {
             "{queries:?}"
         );
 
-        // A mirror withholds every identity that falls back to it.
+        // Another registry withholds every identity that falls back to it, and the public
+        // releases judge none of its packages.
         let world = new_world()?;
         world.answer("registry.json", MIRROR_REGISTRY)?;
         world.answer("scopes.json", JSR_ENTRY)?;
@@ -799,6 +801,10 @@ mod verification {
             .tool
             .dependencies(&world.project, DepScope::Graph)
             .await?;
+        assert!(
+            deps.iter().all(|dep| dep.package.registry.is_none()),
+            "{deps:?}"
+        );
         world
             .tool
             .confirm_advisory_identities(&world.project, &mut deps)
@@ -831,10 +837,6 @@ mod verification {
         let world = new_world()?;
         world.answer("registry.json", PUBLIC_REGISTRY)?;
         world.answer("scopes.json", PRIVATE_SCOPE)?;
-        let mut deps = world
-            .tool
-            .dependencies(&world.project, DepScope::Graph)
-            .await?;
         world.write(
             ".yarnrc.yml",
             indoc! {"
@@ -842,6 +844,10 @@ mod verification {
               - .yarn/plugins/x.cjs
         "},
         )?;
+        let mut deps = world
+            .tool
+            .dependencies(&world.project, DepScope::Graph)
+            .await?;
         world
             .tool
             .confirm_advisory_identities(&world.project, &mut deps)

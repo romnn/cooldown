@@ -438,6 +438,7 @@ impl BindingEvidence<'_> {
             version,
             resolved,
             name: recorded,
+            ..
         })) = self.lock.descriptors.get(&descriptor)
         else {
             return YarnBinding::Unresolved;
@@ -655,6 +656,8 @@ struct LockedEntry {
     version: Field,
     /// The `resolved` URL.
     resolved: Field,
+    /// The `integrity` of the resolved file.
+    integrity: Field,
     /// The package `name`, which Yarn records only where it differs from the descriptor's.
     name: Field,
 }
@@ -722,6 +725,7 @@ fn locked_entry(fields: &[Item]) -> LockedEntry {
     let mut entry = LockedEntry {
         version: Field::Absent,
         resolved: Field::Absent,
+        integrity: Field::Absent,
         name: Field::Absent,
     };
     for Item { keys, value, .. } in fields {
@@ -733,6 +737,7 @@ fn locked_entry(fields: &[Item]) -> LockedEntry {
             match key.as_str() {
                 "version" => entry.version.clone_from(&text),
                 "resolved" => entry.resolved.clone_from(&text),
+                "integrity" => entry.integrity.clone_from(&text),
                 "name" => entry.name.clone_from(&text),
                 _ => {}
             }

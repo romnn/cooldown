@@ -35,6 +35,10 @@ pub(in crate::lock) fn packages(content: &str) -> Option<Vec<NameVersion>> {
             }
             Field::Absent | Field::Malformed => LockOrigin::Unrecorded,
         };
+        let integrity = match &entry.integrity {
+            Field::Text(integrity) => Some(integrity.clone()),
+            Field::Absent | Field::Malformed => None,
+        };
         let mut packages: Vec<&str> = Vec::new();
         for Selector { package, .. } in &entry.selectors {
             if !packages.contains(&package.as_str()) {
@@ -45,6 +49,7 @@ pub(in crate::lock) fn packages(content: &str) -> Option<Vec<NameVersion>> {
             name: package.to_string(),
             version: entry.version.clone(),
             origin: origin.clone(),
+            integrity: integrity.clone(),
         }));
     }
     Some(rows)
@@ -103,6 +108,8 @@ struct ClassicEntry {
     version: String,
     /// The `resolved` URL.
     resolved: Field,
+    /// The `integrity` of the resolved file.
+    integrity: Field,
     /// The recorded package `name`.
     name: Field,
 }
@@ -144,6 +151,7 @@ fn entries(content: &str) -> Option<Vec<ClassicEntry>> {
             let LockedEntry {
                 version,
                 resolved,
+                integrity,
                 name,
             } = locked_entry(fields);
             let Field::Text(version) = version else {
@@ -165,6 +173,7 @@ fn entries(content: &str) -> Option<Vec<ClassicEntry>> {
                 selectors,
                 version,
                 resolved,
+                integrity,
                 name,
             })
         })

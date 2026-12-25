@@ -14,7 +14,11 @@ A pip project is a `requirements.txt`.
 
 ## Registry
 
-Publish times come from PyPI.
+Publish times come from PyPI. A `requirements.txt` does not record where a package came from, so
+its pins count as PyPI's only while nothing sends pip to another index. An index option in the
+file, in a file it includes, in a `PIP_*` variable or in pip's configuration, a mirror's included,
+leaves every pin with an [unknown age]({{< ref "../commands/check.md#unknown-ages-and-stale-locks" >}}),
+and `upgrade` and `fix` leave the pins where they are.
 
 ## How it is driven
 

@@ -1,10 +1,9 @@
-//! The npm registry [`PackageRegistry`]: the full version list and per-version publish times from
+//! The npm registry client: the full version list and per-version publish times from
 //! the package document at `registry.npmjs.org/<pkg>`. npm serves one tarball per version (no
 //! per-file split like PyPI), and the document's `time` map gives each version's publish instant.
 
-use async_trait::async_trait;
 use cooldown_core::{
-    ArtifactId, CoreError, FetchBatch, PackageId, PackageRegistry, RawRelease, Version,
+    ArtifactId, CoreError, Dependency, FetchBatch, PackageId, RawRelease, Version,
 };
 use cooldown_registry::{SharedHttp, ttl};
 use jiff::Timestamp;
@@ -18,7 +17,7 @@ const DEFAULT_BASE: &str = "https://registry.npmjs.org";
 /// (npm, pnpm, yarn, bun) since they all resolve from the same index.
 pub const NPM: &str = "npm";
 
-/// A client for the [npm registry], implementing [`PackageRegistry`].
+/// A client for the [npm registry].
 ///
 /// It fetches the package document (the full version list plus the `time` map) and derives each
 /// release's publish instant from `time[version]`. HTTP is shared and cached via [`SharedHttp`];
@@ -40,17 +39,12 @@ pub struct NpmRegistry {
 /// from `versions` but its timestamp LINGERS in `time` (npm never prunes the `time` map). So the
 /// version list must come from `versions` — sourcing it from `time` would propose an unpublished
 /// version the package manager cannot fetch (e.g. the unpublished `colors` 1.4.1/1.4.2), which then
-/// fails the whole joint resolve. Only the `versions` keys are needed; the heavy per-version metadata
-/// is discarded via [`IgnoredAny`](serde::de::IgnoredAny).
+/// fails the whole joint resolve.
+/// Of the heavy per-version metadata only the file's hashes are kept.
 #[derive(serde::Deserialize)]
 struct Doc {
     #[serde(default)]
-    #[allow(
-        clippy::zero_sized_map_values,
-        reason = "the ZST `IgnoredAny` value makes serde skip the heavy per-version metadata; only \
-                  the keys (the installable version list) are needed"
-    )]
-    versions: HashMap<String, serde::de::IgnoredAny>,
+    versions: HashMap<String, VersionDoc>,
     #[serde(default)]
     time: HashMap<String, String>,
     /// The registry's mutable tag → version pointers. Only `latest` is consumed: it is what a bare
@@ -60,6 +54,61 @@ struct Doc {
     /// the tag is a ceiling on adoption here, never a resolution promise.)
     #[serde(rename = "dist-tags", default)]
     dist_tags: HashMap<String, String>,
+}
+
+/// The slice of one version's metadata we consume.
+#[derive(serde::Deserialize)]
+struct VersionDoc {
+    #[serde(default)]
+    dist: Dist,
+}
+
+/// The hashes the registry lists for a version's one file.
+#[derive(Default, serde::Deserialize)]
+struct Dist {
+    /// The [subresource integrity] of the file, SHA-512 for every release published since 2017.
+    ///
+    /// [subresource integrity]: https://www.w3.org/TR/SRI/
+    integrity: Option<String>,
+    /// The hexadecimal SHA-1 of the file.
+    shasum: Option<String>,
+}
+
+impl Dist {
+    /// Whether `integrity`, as a lock records it, names this file by any of its hashes.
+    fn matches(&self, integrity: &str) -> bool {
+        integrity.split_whitespace().any(|recorded| {
+            self.integrity.as_deref() == Some(recorded)
+                || (recorded.starts_with("sha1-")
+                    && self.shasum.as_deref().and_then(sha1_integrity).as_deref() == Some(recorded))
+        })
+    }
+}
+
+/// The subresource integrity of the hexadecimal SHA-1 `shasum`, which older locks record.
+fn sha1_integrity(shasum: &str) -> Option<String> {
+    use base64::Engine as _;
+    let bytes = (0..shasum.len())
+        .step_by(2)
+        .map(|start| u8::from_str_radix(shasum.get(start..start + 2)?, 16).ok())
+        .collect::<Option<Vec<u8>>>()?;
+    let encoded = base64::engine::general_purpose::STANDARD.encode(bytes);
+    Some(format!("sha1-{encoded}"))
+}
+
+impl Doc {
+    /// Whether `artifacts`, the integrities a lock records for its copies of `version`, all name
+    /// the file this registry serves.
+    ///
+    /// A copy whose file differs comes from another registry's package of the same name.
+    /// An unpublished version lists no file any more, so nothing tells its copies apart.
+    fn serves(&self, version: &Version, artifacts: &[ArtifactId]) -> bool {
+        self.versions.get(version.as_str()).is_none_or(|release| {
+            artifacts
+                .iter()
+                .all(|ArtifactId(integrity)| release.dist.matches(integrity))
+        })
+    }
 }
 
 /// The slice of one npm package document the adapters consume: the installable releases plus the
@@ -223,16 +272,21 @@ impl NpmRegistry {
     }
 
     /// Returns the guarded publish instant of `version` from the package document, read once per
-    /// `batch`, or `None` when the package or its publish time is unknown.
+    /// `batch`, or `None` when the package or its publish time is unknown, or when this registry
+    /// does not serve one of the locked `artifacts`.
     pub(crate) async fn locked_published_at(
         &self,
         pkg: &PackageId,
         version: &Version,
+        artifacts: &[ArtifactId],
         batch: Option<&FetchBatch>,
     ) -> Result<Option<Timestamp>, CoreError> {
         let Some(doc) = self.batch_doc(&pkg.name, batch).await? else {
             return Ok(None);
         };
+        if !doc.serves(version, artifacts) {
+            return Ok(None);
+        }
         Ok(self.guard(
             &pkg.name,
             version.as_str(),
@@ -279,8 +333,12 @@ impl From<DocFailure> for CoreError {
 }
 
 impl NpmRegistry {
-    /// Fetches the package document and returns both the installable releases and the version the
-    /// `latest` dist-tag names — one HTTP round-trip for the two package-level facts adapters need.
+    /// Fetches the package document of `locked` and returns both the installable releases and the
+    /// version the `latest` dist-tag names — one HTTP round-trip for the two package-level facts
+    /// adapters need.
+    ///
+    /// There are no releases when this registry does not serve a locked artifact, since they are
+    /// another package's then.
     ///
     /// The document is read once per `batch`, so every locked copy of the package in one batch
     /// shares a single fetch.
@@ -291,15 +349,22 @@ impl NpmRegistry {
     /// error.
     pub async fn packument(
         &self,
-        package: &PackageId,
+        locked: &Dependency,
         batch: Option<&FetchBatch>,
     ) -> Result<NpmPackument, CoreError> {
-        let Some(doc) = self.batch_doc(&package.name, batch).await? else {
-            return Err(CoreError::NotFound(package.name.clone()));
+        let name = &locked.package.name;
+        let Some(doc) = self.batch_doc(name, batch).await? else {
+            return Err(CoreError::NotFound(name.clone()));
         };
+        if !doc.serves(&locked.current, &locked.artifacts) {
+            return Ok(NpmPackument {
+                releases: Vec::new(),
+                latest_tag: None,
+            });
+        }
         let releases = installable_releases(&doc)
             .map(|release| {
-                let published_at = self.guard(&package.name, release.version, release.published_at);
+                let published_at = self.guard(name, release.version, release.published_at);
                 RawRelease {
                     version: Version::new(release.version.to_string()),
                     published_at,
@@ -312,22 +377,6 @@ impl NpmRegistry {
             releases,
             latest_tag: doc.dist_tags.get("latest").cloned(),
         })
-    }
-}
-
-#[async_trait]
-impl PackageRegistry for NpmRegistry {
-    async fn releases(&self, package: &PackageId) -> Result<Vec<RawRelease>, CoreError> {
-        Ok(self.packument(package, None).await?.releases)
-    }
-
-    async fn published_at(
-        &self,
-        pkg: &PackageId,
-        version: &Version,
-        _artifacts: &[ArtifactId],
-    ) -> Result<Option<Timestamp>, CoreError> {
-        self.locked_published_at(pkg, version, None).await
     }
 }
 
@@ -438,14 +487,13 @@ mod tests {
     #[tokio::test]
     async fn listing_revalidation_sees_a_downward_retag_within_the_ttl() {
         use super::NpmRegistry;
-        use cooldown_core::PackageId;
         use cooldown_registry::SharedHttp;
 
         let base = serve_retagging_packument();
         let dir = tempfile::tempdir().expect("tempdir");
         let http = SharedHttp::new(dir.path(), cooldown_registry::HttpOptions::default())
             .expect("shared http");
-        let package = PackageId::new(cooldown_core::ToolId("npm"), "left-pad".to_string(), None);
+        let package = copy("16.0.0");
 
         let cached = NpmRegistry {
             http: http.clone(),
@@ -543,7 +591,7 @@ mod tests {
             package: cooldown_core::PackageId::new(
                 cooldown_core::ToolId("npm"),
                 "left-pad".to_string(),
-                None,
+                Some(super::NPM.to_string()),
             ),
             advisory_identity: None,
             current: cooldown_core::Version::new(version),
@@ -611,6 +659,84 @@ mod tests {
             .await
             .expect("locked 17");
         assert_eq!(hits(&counter), 4);
+    }
+
+    /// A locked file the public registry does not serve belongs to another registry's package of
+    /// the same name, so the public release gives it neither an age nor a version to move to,
+    /// while a mirror's copy of the public file is the public release.
+    #[tokio::test]
+    async fn only_a_copy_of_the_public_file_is_judged_by_the_public_release() {
+        use cooldown_core::{ArtifactId, CandidateScope, FetchContext, ReleaseFetcher as _};
+
+        let document = indoc! {r#"{
+            "versions": {
+                "16.0.0": { "dist": {
+                    "integrity": "sha512-public",
+                    "shasum": "78203a4d1c328ae1d86dca6460e369b57f4055ae"
+                } },
+                "17.0.0": { "dist": { "integrity": "sha512-newer" } }
+            },
+            "time": {
+                "15.0.0": "2024-01-01T00:00:00.000Z",
+                "16.0.0": "2025-01-01T00:00:00.000Z",
+                "17.0.0": "2025-02-01T00:00:00.000Z"
+            }
+        }"#};
+        let (base, _) = serve_counting(|_| Some(document.to_string()));
+        let cache = tempfile::tempdir().expect("tempdir");
+        let tool = revalidating_tool(base, &cache);
+        let project = project("/repo");
+        let fetch = FetchContext {
+            project: &project,
+            artifacts: cooldown_core::ArtifactScope::Environment,
+            batch: None,
+        };
+        let locked = |version: &str, integrities: &[&str]| cooldown_core::Dependency {
+            artifacts: integrities
+                .iter()
+                .map(|integrity| ArtifactId((*integrity).to_string()))
+                .collect(),
+            ..copy(version)
+        };
+        let public_date = Some("2025-01-01T00:00:00Z".parse().expect("timestamp"));
+        let cases = [
+            ("16.0.0", &["sha512-public"][..], public_date),
+            // The SHA-1 an older lock records, and one entry recording both
+            (
+                "16.0.0",
+                &["sha1-eCA6TRwyiuHYbcpkYONptX9AVa4="],
+                public_date,
+            ),
+            ("16.0.0", &["sha1-other sha512-public"], public_date),
+            // A private package, alone and beside a copy of the public one
+            ("16.0.0", &["sha512-private"], None),
+            ("16.0.0", &["sha512-public", "sha512-private"], None),
+        ];
+
+        for (version, integrities, published_at) in cases {
+            let dep = locked(version, integrities);
+            let release = tool.locked_release(&dep, &fetch).await.expect("locked");
+            assert_eq!(release.published_at, published_at, "{integrities:?}");
+            let candidates = tool
+                .releases(&dep, &fetch, CandidateScope::AllowCrossMajor)
+                .await
+                .expect("candidates");
+            assert_eq!(
+                candidates.is_empty(),
+                published_at.is_none(),
+                "{integrities:?}"
+            );
+        }
+
+        // An unpublished version keeps the date it was published at, whatever its file was.
+        let unpublished = tool
+            .locked_release(&locked("15.0.0", &["sha512-gone"]), &fetch)
+            .await
+            .expect("locked");
+        assert_eq!(
+            unpublished.published_at,
+            Some("2024-01-01T00:00:00Z".parse().expect("timestamp"))
+        );
     }
 
     /// A batch fetches a failing document once too: every copy receives the same error instead of

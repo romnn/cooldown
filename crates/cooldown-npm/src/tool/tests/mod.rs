@@ -3518,6 +3518,50 @@ async fn advisory_identity_requires_a_public_resolved_url() {
     );
 }
 
+/// One row stands for every copy of a release, and its age is known only when each copy is the
+/// public one: a second copy never passes on what the first one proves.
+#[tokio::test]
+async fn a_row_is_public_only_when_every_copy_is() -> eyre::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let root = Utf8PathBuf::from_path_buf(dir.path().to_path_buf())
+        .map_err(|path| eyre::eyre!("temporary path is not UTF-8: {}", path.display()))?;
+    std::fs::write(root.join("package.json"), "{}")?;
+    std::fs::write(
+        root.join("package-lock.json"),
+        indoc! {r#"
+            {
+                "lockfileVersion": 3,
+                "packages": {
+                    "node_modules/mixed": { "version": "1.0.0", "integrity": "sha512-public" },
+                    "node_modules/a/node_modules/mixed": { "version": "1.0.0", "integrity": "sha512-private" },
+                    "node_modules/foreign": { "version": "1.0.0", "resolved": "https://registry.npmjs.org/foreign/-/foreign-1.0.0.tgz" },
+                    "node_modules/a/node_modules/foreign": { "version": "1.0.0", "resolved": "https://npm.corp.example/foreign/-/foreign-1.0.0.tgz" },
+                    "node_modules/public": { "version": "1.0.0", "resolved": "https://registry.npmjs.org/public/-/public-1.0.0.tgz" }
+                }
+            }"#},
+    )?;
+    let project = Project::detected(root.clone(), Npm::ID, root.join("package.json"));
+
+    let deps = tool().dependencies(&project, DepScope::Graph).await?;
+    let row = |name: &str| {
+        deps.iter()
+            .find(|dep| dep.package.name == name)
+            .ok_or_else(|| eyre::eyre!("no row for {name}"))
+    };
+
+    // Both files are recorded, for the registry to compare with its own
+    let files: Vec<&str> = row("mixed")?
+        .artifacts
+        .iter()
+        .map(|cooldown_core::ArtifactId(integrity)| integrity.as_str())
+        .collect();
+    assert_eq!(files.len(), 2, "{files:?}");
+    // Without an integrity, the URL of each copy decides
+    assert_eq!(row("foreign")?.package.registry, None);
+    assert_eq!(row("public")?.package.registry.as_deref(), Some(NPM));
+    Ok(())
+}
+
 /// A dependency as `dependencies()` would grant it: identity present, everything else
 /// minimal — the confirmation hook's input. Unix-only because every consumer fakes the
 /// manager binary with a script, which needs unix permission bits.

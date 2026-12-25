@@ -16,7 +16,8 @@ A Deno project is a `deno.json` with its `deno.lock`.
 
 Deno mixes two registries, and each dependency is resolved against its own source:
 
-- **`npm:` dependencies:** the npm registry.
+- **`npm:` dependencies:** the npm registry, for a package whose recorded integrity is the one that
+  registry lists. Any other has an unknown age.
 - **`jsr:` dependencies:** JSR.
 
 ## How it is driven

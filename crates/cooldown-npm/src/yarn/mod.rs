@@ -296,6 +296,22 @@ impl YarnTool {
         Ok(verification.report)
     }
 
+    /// Drops the registry of every package Yarn's routing sends elsewhere, whose age the public
+    /// release of the same name does not tell.
+    ///
+    /// A Berry lock names no registry, so only the configuration can.
+    /// Where it cannot be established, `check` and every landing refuse the lock already.
+    async fn drop_rerouted_registries(&self, project: &Project, deps: &mut [Dependency]) {
+        let Some(routing) = self.berry_routing(&project.root).await else {
+            return;
+        };
+        for dep in deps {
+            if routing.reroutes(&dep.package.name) {
+                dep.package.registry = None;
+            }
+        }
+    }
+
     /// Withholds every provisional identity of a Berry project that Yarn's routing does not send
     /// to the public registry, and all of them when the routing cannot be established.
     async fn confirm_berry_identities(&self, project: &Project, deps: &mut [Dependency]) {
@@ -555,9 +571,12 @@ impl ToolRead for YarnTool {
     }
 
     async fn dependencies(&self, project: &Project, scope: DepScope) -> Result<Vec<Dependency>> {
-        self.backend_for(project)?
-            .dependencies(project, scope)
-            .await
+        let format = LockFormat::on_disk(&project.root)?;
+        let mut deps = self.backend(format).dependencies(project, scope).await?;
+        if format == LockFormat::Berry {
+            self.drop_rerouted_registries(project, &mut deps).await;
+        }
+        Ok(deps)
     }
 
     async fn manifest_notices(&self, project: &Project) -> Result<Vec<Diagnostic>> {

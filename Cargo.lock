@@ -599,6 +599,7 @@ name = "cooldown-npm"
 version = "0.1.6"
 dependencies = [
  "async-trait",
+ "base64",
  "camino",
  "color-eyre",
  "cooldown-adapter-util",

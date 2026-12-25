@@ -68,7 +68,13 @@ there.
 
 ## Registry
 
-Publish times come from the npm registry.
+Publish times come from the npm registry. A package counts as that registry's when the integrity
+the lock records is one the registry lists for the version, so installing through a mirror changes
+nothing. A package from anywhere else has an [unknown age]({{< ref "../commands/check.md#unknown-ages-and-stale-locks" >}}),
+and `upgrade` and `fix` leave it where it is.
+
+A Berry lock records no such integrity. There a package counts as the npm registry's unless Yarn's
+configuration sends it to another registry, a mirror included.
 
 Yarn's native cooldown is `npmMinimalAgeGate`. For a Berry project run by Yarn 4.10 or later,
 [`cooldown sync`]({{< ref "../commands/other.md#yarn-berry" >}}) writes the native age gate,

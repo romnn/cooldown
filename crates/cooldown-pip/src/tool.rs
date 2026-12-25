@@ -58,13 +58,13 @@ pub trait PyLayout: Send + Sync + 'static {
     /// the grant; this can only withhold it.
     fn ambient_origin_intact(project: &Project) -> bool;
 
-    /// Whether a feed-time grant must additionally be confirmed by the driver binary itself
-    /// (`pip config list`). pip's site configuration lives at the *interpreter's* `sys.prefix` —
-    /// behind a shim (mise, pyenv) that is a location no static walk can enumerate — so only
-    /// the selected pip executable can prove its effective routing clean. Poetry's evidence is
-    /// per-package lock source records plus the manifest source veto, and its resolver does not
-    /// read pip configuration: its identities stand without a confirmation step.
-    const CONFIRMS_WITH_DRIVER: bool;
+    /// Whether the lock records each package's origin, as Poetry's does.
+    ///
+    /// Without such a record a pin comes from wherever pip's configuration sends it, which only
+    /// the selected pip executable can state (`pip config list`): its site configuration lives at
+    /// the *interpreter's* `sys.prefix`, a location no static walk can find behind a shim (mise,
+    /// pyenv).
+    const RECORDS_ORIGIN: bool;
 }
 
 /// One resolved distribution from a [`PyLayout`]'s lock + manifest.
@@ -118,7 +118,7 @@ impl PyLayout for Pip {
         !crate::ambient::reroutes(&project.root.join(Self::LOCKFILE))
     }
 
-    const CONFIRMS_WITH_DRIVER: bool = true;
+    const RECORDS_ORIGIN: bool = false;
 }
 
 impl PyLayout for Poetry {
@@ -159,7 +159,7 @@ impl PyLayout for Poetry {
         !crate::ambient::poetry_declares_sources(&project.manifest)
     }
 
-    const CONFIRMS_WITH_DRIVER: bool = false;
+    const RECORDS_ORIGIN: bool = true;
 }
 
 /// The PyPI-backed implementation of the
@@ -187,9 +187,10 @@ impl<L: PyLayout> PyTool<L> {
     }
 
     /// Whether the driver binary confirms its effective configuration free of routing options,
-    /// memoized per project root. A query that fails to spawn, exits non-zero, or produces
-    /// output [`crate::ambient::effective_config_is_clean`] cannot vouch for is *not* clean:
-    /// unknown routing must not pass as none.
+    /// memoized per project root. A query that exits non-zero or produces output
+    /// [`crate::ambient::effective_config_is_clean`] cannot vouch for is *not* clean: unknown
+    /// routing must not pass as none.
+    /// A binary that is not there has no configuration to route by.
     async fn confirmed_clean(&self, root: &Utf8Path) -> bool {
         let mut cache = self.effective_config_clean.lock().await;
         if let Some(&clean) = cache.get(root) {
@@ -199,7 +200,7 @@ impl<L: PyLayout> PyTool<L> {
         // pip prints an index URL as configured, with any password in it.
         let clean = match self.driver.confidential_stdout(root, &args).await {
             Ok(output) => crate::ambient::effective_config_is_clean(&output),
-            Err(_) => false,
+            Err(err) => err.is_tool_spawn_failure(),
         };
         cache.insert(root.to_owned(), clean);
         clean
@@ -321,21 +322,25 @@ impl<L: PyLayout> ToolRead for PyTool<L> {
     async fn dependencies(&self, project: &Project, scope: DepScope) -> Result<Vec<Dependency>> {
         let lock = std::fs::read_to_string(project.root.join(L::LOCKFILE))?;
         let manifest = std::fs::read_to_string(&project.manifest).unwrap_or_default();
-        let ambient_intact = L::ambient_origin_intact(project);
+        let routing_intact = L::ambient_origin_intact(project)
+            && (L::RECORDS_ORIGIN || self.confirmed_clean(&project.root).await);
         let mut deps = Vec::new();
         for resolved in L::parse(&lock, &manifest)? {
             if scope == DepScope::Direct && !resolved.direct {
                 continue;
             }
+            // A package that is not known to come from PyPI may be another index's package of the
+            // same name, which PyPI's releases and dates say nothing about.
+            let from_pypi = resolved.pypi && (L::RECORDS_ORIGIN || routing_intact);
+            // An advisory loosens the window of a release still to be resolved, so its identity
+            // rests on the configured routing too, whatever the lock records.
             // The lockfile may preserve the author's spelling (`Django`, `jupyter_server`);
             // OSV's `PyPI` ecosystem stores PEP 503-normalized names, and its documents'
-            // `affected[]` entries only match the normalized form. An origin the file cannot
-            // prove to be PyPI — or that ambient configuration reroutes — carries no advisory
-            // identity at all.
-            let advisory_identity = (resolved.pypi && ambient_intact)
+            // `affected[]` entries only match the normalized form.
+            let advisory_identity = (resolved.pypi && routing_intact)
                 .then(|| cooldown_adapter_util::pep503_normalize(&resolved.name));
             deps.push(Dependency {
-                package: PackageId::new(L::ID, resolved.name, Some(PYPI.to_string())),
+                package: PackageId::new(L::ID, resolved.name, from_pypi.then(|| PYPI.to_string())),
                 advisory_identity,
                 current: Version::new(resolved.version.clone()),
                 current_quality: classify_quality(&resolved.version),
@@ -350,26 +355,6 @@ impl<L: PyLayout> ToolRead for PyTool<L> {
             });
         }
         Ok(deps)
-    }
-
-    /// pip's site configuration lives at the selected interpreter's `sys.prefix` — behind a
-    /// shim (mise, pyenv), a location no static walk can enumerate — so a grant only survives
-    /// to the feed once the same pip executable cooldown's future invocations use confirms its
-    /// effective configuration (`pip config list`) free of routing options. A failed or
-    /// unreadable query withholds every identity. Poetry resolves from its own source
-    /// configuration, already vetoed at grant time, and passes through untouched.
-    async fn confirm_advisory_identities(&self, project: &Project, deps: &mut [Dependency]) {
-        if !L::CONFIRMS_WITH_DRIVER {
-            return;
-        }
-        if deps.iter().all(|dep| dep.advisory_identity.is_none()) {
-            return;
-        }
-        if !self.confirmed_clean(&project.root).await {
-            for dep in deps {
-                dep.advisory_identity = None;
-            }
-        }
     }
 
     async fn native_policy(&self, _project: &Project) -> Result<Option<NativePolicyLayer>> {
@@ -401,15 +386,21 @@ impl<L: PyLayout> ReleaseFetcher for PyTool<L> {
         _fetch: &FetchContext<'_>,
         _candidates: CandidateScope,
     ) -> Result<Vec<Release>> {
+        if dep.package.registry.is_none() {
+            return Ok(Vec::new());
+        }
         let raw = self.pypi.releases(&dep.package).await?;
         Ok(build_releases(dep.current.as_str(), raw))
     }
 
     async fn locked_release(&self, dep: &Dependency, _fetch: &FetchContext<'_>) -> Result<Release> {
-        let time = self
-            .pypi
-            .published_at(&dep.package, &dep.current, &[])
-            .await?;
+        let time = if dep.package.registry.is_none() {
+            None
+        } else {
+            self.pypi
+                .published_at(&dep.package, &dep.current, &[])
+                .await?
+        };
         Ok(Release {
             version: dep.current.clone(),
             order: ReleaseOrder(Vec::new()),
@@ -889,9 +880,11 @@ mod tests {
             generated_members: cooldown_core::GeneratedMembers::undeclared(),
         };
         let cache = tempfile::tempdir().expect("cache");
-        let tool = PyTool::<Pip>::from_http(
+        let mut tool = PyTool::<Pip>::from_http(
             SharedHttp::new(cache.path(), cooldown_registry::HttpOptions::default()).expect("http"),
         );
+        // No pip, so no configuration of this machine's pip can reroute the pins.
+        tool.driver = Driver::from_program(root.join("absent-pip").as_str());
 
         std::fs::write(
             root.join("requirements.txt"),
@@ -962,25 +955,6 @@ mod tests {
         );
     }
 
-    /// A pin as `dependencies()` would grant it: identity present, everything else minimal —
-    /// the confirmation hook's input.
-    fn granted_pin(kind: ToolId, name: &str) -> Dependency {
-        Dependency {
-            package: PackageId::new(kind, name.to_string(), Some(PYPI.to_string())),
-            advisory_identity: Some(name.to_string()),
-            current: Version::new("1.0.0".to_string()),
-            current_quality: ReleaseQuality::Stable,
-            direct: true,
-            artifacts: Vec::new(),
-            graph_floor: None,
-            graph_ceiling: None,
-            declared_bound: None,
-            members: Vec::new(),
-            pinned: false,
-            hold_edges: Vec::new(),
-        }
-    }
-
     #[cfg(unix)]
     fn pip_config_script(root: &Utf8Path, body: &str) -> Utf8PathBuf {
         use std::os::unix::fs::PermissionsExt as _;
@@ -998,92 +972,121 @@ mod tests {
         script
     }
 
-    /// Confirmation asks the selected pip executable for its *effective* configuration — the
-    /// merge that includes the interpreter-prefix site file no static walk can locate — and
-    /// keeps identities only when it is visibly clean; a routed config or a failed query
-    /// withholds them all.
-    #[cfg(unix)]
-    #[tokio::test]
-    async fn confirmation_requires_a_clean_effective_pip_config() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        let root = Utf8PathBuf::from_path_buf(dir.path().to_path_buf()).expect("utf8 path");
-        let cache = tempfile::tempdir().expect("cache");
-        let http =
-            SharedHttp::new(cache.path(), cooldown_registry::HttpOptions::default()).expect("http");
-        let project = Project {
-            root: root.clone(),
-            kind: Pip::ID,
-            manifest: root.join("requirements.txt"),
-            exclude_newer: None,
-            exclude_newer_package: std::collections::BTreeMap::new(),
-            generated_members: cooldown_core::GeneratedMembers::undeclared(),
+    /// The one pin of a project whose `requirements.txt` names no index, read with a pip that runs
+    /// `script`, or with none.
+    async fn only_pin(script: Option<&str>) -> eyre::Result<Dependency> {
+        let dir = tempfile::tempdir()?;
+        let root = Utf8Path::from_path(dir.path()).ok_or_else(|| eyre::eyre!("non-UTF-8 path"))?;
+        std::fs::write(root.join("requirements.txt"), "django==5.0.0\n")?;
+        let cache = tempfile::tempdir()?;
+        let mut tool = PyTool::<Pip>::from_http(SharedHttp::new(
+            cache.path(),
+            cooldown_registry::HttpOptions::default(),
+        )?);
+        let program = match script {
+            Some(script) => pip_config_script(root, script),
+            None => root.join("absent-pip"),
         };
-
-        let script = pip_config_script(&root, r#"echo "global.timeout='60'""#);
-        let mut clean: PyTool<Pip> = PyTool::from_http(http.clone());
-        clean.driver = Driver::from_program(script.as_str());
-        let mut deps = vec![granted_pin(Pip::ID, "django")];
-        clean.confirm_advisory_identities(&project, &mut deps).await;
-        assert_eq!(
-            deps[0].advisory_identity.as_deref(),
-            Some("django"),
-            "a visibly clean effective config keeps the grant"
-        );
-
-        let script = pip_config_script(
-            &root,
-            r#"echo "global.index-url='https://pypi.corp.example/simple'""#,
-        );
-        let mut routed: PyTool<Pip> = PyTool::from_http(http.clone());
-        routed.driver = Driver::from_program(script.as_str());
-        let mut deps = vec![granted_pin(Pip::ID, "django")];
-        routed
-            .confirm_advisory_identities(&project, &mut deps)
-            .await;
-        assert_eq!(
-            deps[0].advisory_identity, None,
-            "a routed site config governs the future install and vetoes the grant"
-        );
-
-        let script = pip_config_script(&root, "exit 1");
-        let mut failing: PyTool<Pip> = PyTool::from_http(http);
-        failing.driver = Driver::from_program(script.as_str());
-        let mut deps = vec![granted_pin(Pip::ID, "django")];
-        failing
-            .confirm_advisory_identities(&project, &mut deps)
-            .await;
-        assert_eq!(
-            deps[0].advisory_identity, None,
-            "unknown routing must not pass as none"
-        );
+        tool.driver = Driver::from_program(program.as_str());
+        let project = Project::detected(root.to_owned(), Pip::ID, root.join("requirements.txt"));
+        let mut deps = tool.dependencies(&project, DepScope::Graph).await?;
+        deps.pop()
+            .ok_or_else(|| eyre::eyre!("the pin was not read"))
     }
 
-    /// Poetry's identities rest on per-package lock source records plus the manifest source
-    /// veto, not on pip configuration — confirmation passes them through without spawning
-    /// anything.
+    /// Only the selected pip executable knows its *effective* configuration, which includes the
+    /// interpreter-prefix site file no static walk can locate.
+    /// A pin counts as PyPI's when that configuration is visibly clean, or when there is no pip to
+    /// have one.
+    #[cfg(unix)]
     #[tokio::test]
-    async fn poetry_identities_pass_confirmation_without_spawning() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        let root = Utf8PathBuf::from_path_buf(dir.path().to_path_buf()).expect("utf8 path");
-        let cache = tempfile::tempdir().expect("cache");
-        let mut tool: PyTool<Poetry> = PyTool::from_http(
-            SharedHttp::new(cache.path(), cooldown_registry::HttpOptions::default()).expect("http"),
-        );
-        // A binary that must never run: were it consulted, its failure would withhold the
-        // identity and fail the assertion below.
-        tool.driver = Driver::from_program(root.join("absent-poetry").as_str());
-        let project = Project {
-            root: root.clone(),
-            kind: Poetry::ID,
-            manifest: root.join("pyproject.toml"),
-            exclude_newer: None,
-            exclude_newer_package: std::collections::BTreeMap::new(),
-            generated_members: cooldown_core::GeneratedMembers::undeclared(),
-        };
-        let mut deps = vec![granted_pin(Poetry::ID, "django")];
+    async fn a_pin_comes_from_pypi_only_under_a_clean_effective_pip_config() -> eyre::Result<()> {
+        for clean in [Some(r#"echo "global.timeout='60'""#), None] {
+            let pin = only_pin(clean).await?;
+            assert_eq!(pin.package.registry.as_deref(), Some(PYPI), "{clean:?}");
+            assert_eq!(pin.advisory_identity.as_deref(), Some("django"));
+        }
 
-        tool.confirm_advisory_identities(&project, &mut deps).await;
-        assert_eq!(deps[0].advisory_identity.as_deref(), Some("django"));
+        // Another index, and a query that fails, whose routing must not pass as none
+        for unproven in [
+            r#"echo "global.index-url='https://pypi.corp.example/simple'""#,
+            "exit 1",
+        ] {
+            let pin = only_pin(Some(unproven)).await?;
+            assert_eq!(pin.package.registry, None, "{unproven}");
+            assert_eq!(pin.advisory_identity, None);
+        }
+        Ok(())
+    }
+
+    /// PyPI's release of the same name says nothing about a package of another index: such a
+    /// package has no releases to move to and no known age, and PyPI is not asked for it.
+    #[tokio::test]
+    async fn a_package_of_another_index_is_not_judged_by_pypi() -> eyre::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let root = Utf8Path::from_path(dir.path()).ok_or_else(|| eyre::eyre!("non-UTF-8 path"))?;
+        std::fs::write(
+            root.join("poetry.lock"),
+            indoc! {r#"
+                [[package]]
+                name = "acme-utils"
+                version = "2.0.0"
+
+                [package.source]
+                type = "legacy"
+                url = "https://pypi.corp.example/simple"
+                reference = "corp"
+
+                [[package]]
+                name = "idna"
+                version = "3.7"
+            "#},
+        )?;
+        std::fs::write(
+            root.join("pyproject.toml"),
+            indoc! {r#"
+                [tool.poetry.dependencies]
+                acme-utils = { version = "^2", source = "corp" }
+
+                [[tool.poetry.source]]
+                name = "corp"
+                url = "https://pypi.corp.example/simple"
+                priority = "explicit"
+            "#},
+        )?;
+        let project = Project::detected(root.to_owned(), Poetry::ID, root.join("pyproject.toml"));
+        let cache = tempfile::tempdir()?;
+        // Offline with an empty cache, so asking PyPI fails.
+        let tool = PyTool::<Poetry>::from_http(SharedHttp::new(
+            cache.path(),
+            cooldown_registry::HttpOptions {
+                offline: true,
+                ..cooldown_registry::HttpOptions::default()
+            },
+        )?);
+
+        let deps = tool.dependencies(&project, DepScope::Graph).await?;
+        let [corporate, public] = deps.as_slice() else {
+            eyre::bail!("expected two packages, got {deps:?}");
+        };
+        let fetch = FetchContext {
+            project: &project,
+            artifacts: cooldown_core::ArtifactScope::Environment,
+            batch: None,
+        };
+
+        assert!(
+            tool.releases(corporate, &fetch, CandidateScope::CurrentMajorOnly)
+                .await?
+                .is_empty()
+        );
+        let locked = tool.locked_release(corporate, &fetch).await?;
+        assert_eq!(locked.published_at, None);
+
+        // The package PyPI served is still looked up there
+        assert_eq!(public.package.registry.as_deref(), Some(PYPI));
+        assert!(tool.locked_release(public, &fetch).await.is_err());
+        Ok(())
     }
 
     #[tokio::test]
