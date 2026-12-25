@@ -1350,6 +1350,19 @@ impl Workspace {
         opts: &RunOpts,
     ) -> cooldown_core::Result<ScopedDependencies> {
         let deps = adapter.dependencies(&pctx.project, scope).await?;
+        self.scope_read_dependencies(adapter, pctx, opts, deps)
+            .await
+    }
+
+    /// Narrows `deps`, read from `pctx`, to the run's scope, for a caller that needs the rows
+    /// outside it too.
+    pub(crate) async fn scope_read_dependencies(
+        &self,
+        adapter: &dyn ToolRead,
+        pctx: &ProjectCtx,
+        opts: &RunOpts,
+        deps: Vec<Dependency>,
+    ) -> cooldown_core::Result<ScopedDependencies> {
         cooldown_core::trace::Event::Dependencies {
             project: pctx.project.root.as_str(),
             tool: pctx.tool.as_str(),
