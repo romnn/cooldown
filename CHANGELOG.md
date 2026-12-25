@@ -5,6 +5,9 @@
 - **An `upgrade` no longer reports a package as held once another of its moves answered the hold,**
   by carrying the package to its target, past it, or out of the lock. The row or warning goes, the
   package's own move is reported instead of hidden, and `--strict` passes.
+- **A `freeze` holds for every kind of update,** also where a config file sets a window per kind,
+  such as `min-age = { default = "14d", patch = "7d" }`, which let a patch released after the freeze
+  through. Only a per-kind window from a higher layer or a more specific rule wins over it.
 - **`upgrade` no longer warns of a too fresh release that was locked before, nor fails `--strict` for
   it,** when it also had to move a transitive it pulled in back down. `check` and `fix` report it.
 - **A project that runs twice in one `upgrade` or `fix` reports what it holds once,** as its last

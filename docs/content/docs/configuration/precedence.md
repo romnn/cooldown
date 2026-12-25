@@ -81,6 +81,8 @@ min-age = "10d"
 
 `@corp/ui` waits 10 days for its locked pin and for minor and patch updates, but a major update still waits 30 days: the literal rule sets no `major` window, so the glob's is the most specific one that does. `max-major` is ranked the same way, independently of the windows.
 
+A `freeze` is one cutoff for every kind of update, not a bare `min-age` that a per-kind window fills in for. So `--freeze` applies to patch updates too when a config file sets `min-age = { default = "14d", patch = "7d" }`. Only a per-kind window from a higher layer, or from a more specific rule in the freeze's own layer, wins over it.
+
 This is why a `floor` set high in your config can't be weakened by a more specific block lower down:
 `floor` doesn't follow authority-first, it takes the maximum. `min-age` and `max-major` can be
 replaced by a more specific rule in the same layer or by a rule in a higher-authority layer. A repo

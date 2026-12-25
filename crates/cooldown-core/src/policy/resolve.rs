@@ -66,22 +66,6 @@ struct FieldPick {
     spec: WindowSpec,
 }
 
-/// Find the authority-first winner for a single window field: the highest layer with a matching
-/// rule that sets it, tie-broken within the layer by selector specificity and then by how narrowly
-/// the selector's pattern is spelled.
-fn pick_field(
-    layers: &[PolicyLayer],
-    query: &ResolveQuery<'_>,
-    extract: impl Fn(&ByKind) -> Option<&WindowSpec>,
-) -> Option<FieldPick> {
-    pick_ranked(layers, query, |rule| extract(&rule.window)).map(|pick| FieldPick {
-        position: Some(pick.position),
-        origin: pick.origin.clone(),
-        selector: pick.selector.clone(),
-        spec: pick.value.clone(),
-    })
-}
-
 fn field_for_kind(kind: ResolveKind) -> fn(&ByKind) -> Option<&WindowSpec> {
     match kind {
         ResolveKind::CurrentPin | ResolveKind::EffectiveDefault => {
@@ -133,7 +117,8 @@ fn min_age_days_of(spec: &WindowSpec, now: Timestamp) -> f64 {
 /// An exemption reports the highest-ranked matching `allow` under the same order, so reordering an
 /// `allow` list never changes the reported source.
 /// Each authority-first field is ranked among only the matching rules that set it, so a winner
-/// for one field decides nothing about another.
+/// for one field decides nothing about another, except that a freeze also holds for the update
+/// kinds whose own window ranks below it.
 ///
 /// `layers` are expected low → high authority. If no layer sets the resolved field (e.g. the
 /// caller omitted the built-in `Default` layer), a 7-day `min-age` safety net is used.
@@ -414,6 +399,8 @@ fn trace_max_major(layers: &[PolicyLayer], query: &ResolveQuery<'_>, trace: &mut
 /// per-kind fall-through to the bare `default`.
 /// The requested kind is searched across every layer before the fall-through, so a rule that sets
 /// only the bare window never hides another rule's per-kind window.
+/// A freeze is no age that a kind could shorten but one cutoff for every kind, so where it is the
+/// bare window that applies, it gives way only to a per-kind window of a higher-ranked rule.
 /// The built-in `Default` layer always sets `default = 7d`, so a pick effectively always exists;
 /// if a caller omits that layer, a 7-day safety net is used.
 fn pick_window(
@@ -422,42 +409,59 @@ fn pick_window(
     now: Timestamp,
     trace: &mut Vec<TraceStep>,
 ) -> FieldPick {
-    let kind_pick = pick_field(layers, query, field_for_kind(query.kind));
-    let used_fallthrough = kind_pick.is_none()
-        && !matches!(
-            query.kind,
-            ResolveKind::CurrentPin | ResolveKind::EffectiveDefault
-        );
-    let pick = kind_pick
-        .or_else(|| pick_field(layers, query, |by_kind| by_kind.default.as_ref()))
-        .unwrap_or(FieldPick {
+    let kind_pick = pick_ranked(layers, query, |rule| {
+        field_for_kind(query.kind)(&rule.window)
+    });
+    let default_pick = pick_ranked(layers, query, |rule| rule.window.default.as_ref());
+    let outranked_by_freeze = match (&kind_pick, &default_pick) {
+        (Some(kind), Some(default)) => {
+            matches!(default.value, WindowSpec::Freeze(_)) && default.rank > kind.rank
+        }
+        _ => false,
+    };
+    let used_default = matches!(query.kind, ResolveKind::Candidate(_))
+        && (kind_pick.is_none() || outranked_by_freeze);
+    let winner = if used_default {
+        default_pick
+    } else {
+        kind_pick
+    };
+    let pick = winner.map_or_else(
+        || FieldPick {
             position: None,
             origin: Origin::Default,
             selector: Selector::Default,
             spec: WindowSpec::MinAge(SignedDuration::from_hours(24 * 7)),
-        });
+        },
+        |pick| FieldPick {
+            position: Some(pick.position),
+            origin: pick.origin.clone(),
+            selector: pick.selector.clone(),
+            spec: pick.value.clone(),
+        },
+    );
 
-    // Trace every rule that set the resolved field, marking the winner by its position so that one
-    // of several identical declarations is marked, not all of them.
-    let resolved_field = if used_fallthrough {
-        ResolveKind::CurrentPin
-    } else {
-        query.kind
-    };
+    // Trace every rule that set the requested field or the bare window it gave way to, marking the
+    // winner by its position so that one of several identical declarations is marked, not all.
+    let bare = used_default.then_some(ResolveKind::CurrentPin);
+    let resolved_field = bare.unwrap_or(query.kind);
     for (layer_index, layer) in layers.iter().enumerate() {
         for (rule_index, rule) in layer.rules.iter().enumerate() {
             if !rule.selector.matches(query) {
                 continue;
             }
-            if let Some(spec) = field_for_kind(resolved_field)(&rule.window) {
-                let is_winner = pick.position
-                    == Some(RulePosition {
-                        layer_index,
-                        rule_index,
-                    });
+            for field in std::iter::once(query.kind).chain(bare) {
+                let Some(spec) = field_for_kind(field)(&rule.window) else {
+                    continue;
+                };
+                let position = RulePosition {
+                    layer_index,
+                    rule_index,
+                };
+                let is_winner = pick.position == Some(position) && field == resolved_field;
                 trace.push(TraceStep {
                     layer: layer.origin.clone(),
-                    field: field_name(resolved_field).to_string(),
+                    field: field_name(field).to_string(),
                     selector: Some(rule.selector.clone()),
                     min_age_days: Some(min_age_days_of(spec, now)),
                     applied: is_winner,
@@ -470,17 +474,24 @@ fn pick_window(
             }
         }
     }
-    if used_fallthrough {
+    if used_default {
         trace.push(TraceStep {
             layer: pick.origin.clone(),
             field: field_name(query.kind).to_string(),
             selector: None,
             min_age_days: None,
             applied: false,
-            note: format!(
-                "no rule set the `{}` window; fell through to the bare `min-age`",
-                field_name(query.kind)
-            ),
+            note: if outranked_by_freeze {
+                format!(
+                    "the freeze outranks every `{}` window and applies to all updates",
+                    field_name(query.kind)
+                )
+            } else {
+                format!(
+                    "no rule set the `{}` window; fell through to the bare `min-age`",
+                    field_name(query.kind)
+                )
+            },
         });
     }
     pick
