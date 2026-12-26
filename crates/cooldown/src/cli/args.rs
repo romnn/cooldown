@@ -516,11 +516,11 @@ pub(in crate::cli) struct GlobalArgs {
     )]
     pub(in crate::cli) log_level: LogLevel,
     /// Disable the diagnostic run trace recorded for upgrade, fix, and outdated.
-    #[arg(long = "no-trace", global = true, env = "COOLDOWN_NO_TRACE")]
+    #[arg(long = "no-trace", global = true, env = "COOLDOWN_NO_TRACE", value_parser = parse_switch)]
     pub(in crate::cli) no_trace: bool,
     /// Record the run trace in full: every release list and filtered release where it occurs, and
     /// native output as it arrives. The default compacts repeated evidence.
-    #[arg(long = "full-trace", global = true, env = "COOLDOWN_FULL_TRACE")]
+    #[arg(long = "full-trace", global = true, env = "COOLDOWN_FULL_TRACE", value_parser = parse_switch)]
     pub(in crate::cli) full_trace: bool,
     /// Store traces in this directory instead of the user configuration directory.
     #[arg(long = "trace-dir", global = true, env = "COOLDOWN_TRACE_DIR")]
@@ -549,7 +549,8 @@ pub(in crate::cli) struct GlobalArgs {
     #[arg(
         long = "allow-stale-lock",
         global = true,
-        env = "COOLDOWN_ALLOW_STALE_LOCK"
+        env = "COOLDOWN_ALLOW_STALE_LOCK",
+        value_parser = parse_switch
     )]
     pub(in crate::cli) allow_stale_lock: bool,
     /// Sync the policy into native config (e.g. uv `exclude-newer`) before running this command, so
@@ -557,16 +558,16 @@ pub(in crate::cli) struct GlobalArgs {
     #[arg(long, global = true)]
     pub(in crate::cli) sync: bool,
     /// Resolve and print the plan; never mutate.
-    #[arg(long = "dry-run", short = 'n', global = true, env = "COOLDOWN_DRY_RUN")]
+    #[arg(long = "dry-run", short = 'n', global = true, env = "COOLDOWN_DRY_RUN", value_parser = parse_switch)]
     pub(in crate::cli) dry_run: bool,
     /// Cache only; cache misses become `UnknownAge` (never a false "ok").
-    #[arg(long, global = true, env = "COOLDOWN_OFFLINE")]
+    #[arg(long, global = true, env = "COOLDOWN_OFFLINE", value_parser = parse_switch)]
     pub(in crate::cli) offline: bool,
     /// Ignore the HTTP cache and Cargo memos; always hit the registry (use in CI gates).
     #[arg(long, global = true, visible_alias = "no-cache")]
     pub(in crate::cli) fresh: bool,
     /// Disable Cargo's reuse of rejections and command outcomes while retaining HTTP caching.
-    #[arg(long, global = true, env = "COOLDOWN_NO_MEMO")]
+    #[arg(long, global = true, env = "COOLDOWN_NO_MEMO", value_parser = parse_switch)]
     pub(in crate::cli) no_memo: bool,
     /// How many registry requests to run concurrently — sets both the fan-out width and the
     /// per-host in-flight cap. Higher finishes a large workspace faster; too high can trip a
@@ -708,10 +709,11 @@ pub struct CliOverrides {
 }
 
 impl CliOverrides {
-    /// Capture which flags were given explicitly (on the CLI or via their env var).
+    /// Capture which flags were given explicitly (on the CLI or via their env var, which can also
+    /// turn one off).
     #[must_use]
     pub fn from_matches(matches: &ArgMatches) -> Self {
-        let on = |id: &str| set_on_cli(matches, id).then_some(true);
+        let switch = |id: &str| set_on_cli(matches, id).then(|| matches.get_flag(id));
         // A flag decides over a variable, so `--fresh` turns `COOLDOWN_OFFLINE` off.
         let offline_by_variable = matches.value_source("offline") == Some(ValueSource::EnvVariable);
         CliOverrides {
@@ -734,7 +736,7 @@ impl CliOverrides {
             },
             // `--no-gitignore` is the only CLI control; the default (on) lives in config/built-in.
             gitignore: set_on_cli(matches, "no_gitignore").then_some(false),
-            allow_stale_lock: on("allow_stale_lock"),
+            allow_stale_lock: switch("allow_stale_lock"),
             // Per-command flags: probe the owning subcommand directly. The root never registers
             // them, so `set_on_cli`'s root `value_source` would panic on an unknown id.
             all: set_on_subcommand(matches, "outdated", "all").then_some(true),
@@ -817,14 +819,14 @@ impl CliOverrides {
             exit_code: matches
                 .subcommand_matches("outdated")
                 .and_then(|sub| sub.get_one::<u8>("exit_code").copied()),
-            dry_run: on("dry_run"),
+            dry_run: switch("dry_run"),
             offline: if offline_by_variable && set_on_cli(matches, "fresh") {
                 Some(false)
             } else {
-                on("offline")
+                switch("offline")
             },
-            fresh: on("fresh"),
-            json: on("json"),
+            fresh: switch("fresh"),
+            json: switch("json"),
         }
     }
 }
@@ -854,6 +856,17 @@ fn set_on_subcommand(matches: &ArgMatches, command: &str, id: &str) -> bool {
             Some(ValueSource::CommandLine | ValueSource::EnvVariable)
         )
     })
+}
+
+/// Parses the value of an environment variable that turns an option on or off.
+pub(super) fn parse_switch(value: &str) -> Result<bool, String> {
+    match value.trim().to_ascii_lowercase().as_str() {
+        "1" | "true" | "yes" | "on" => Ok(true),
+        "0" | "false" | "no" | "off" => Ok(false),
+        other => Err(format!(
+            "expected one of 1/true/yes/on or 0/false/no/off, got {other:?}"
+        )),
+    }
 }
 
 /// Parses `--retry-for` in the spelling of the other duration flags ("90s", "1.5s", "P1D"), keeping

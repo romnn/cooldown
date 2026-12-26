@@ -36,28 +36,69 @@ fn cooldown() -> Command {
     command
 }
 
-/// `--fresh` on the command line decides over `COOLDOWN_OFFLINE`, as a flag does over a variable.
+/// `COOLDOWN_OFFLINE` turns offline on or off over a config file, and `--fresh` on the command line
+/// decides over it, as a flag does over a variable.
 ///
 /// An offline `upgrade --dry-run` is refused at once, while an online one goes on to look for
 /// projects, of which there are none here.
 #[test]
-fn a_fresh_flag_decides_over_an_offline_variable() -> eyre::Result<()> {
-    for (flag, outcome) in [
-        (None, "--dry-run previews the plan"),
-        (Some("--fresh"), "no supported tool detected"),
+fn an_offline_variable_decides_over_the_config_and_under_a_flag() -> eyre::Result<()> {
+    let (offline, online) = ("--dry-run previews the plan", "no supported tool detected");
+    for (config, value, flag, outcome) in [
+        ("", "true", None, offline),
+        ("", "1", None, offline),
+        ("[global]\noffline = true\n", "off", None, online),
+        ("", "true", Some("--fresh"), online),
+        (
+            "",
+            "maybe",
+            None,
+            "expected one of 1/true/yes/on or 0/false/no/off",
+        ),
     ] {
         let directory = tempfile::tempdir()?;
         std::fs::create_dir(directory.path().join(".git"))?;
+        std::fs::write(directory.path().join("cooldown.toml"), config)?;
         let output = cooldown()
             .current_dir(directory.path())
-            .env("COOLDOWN_OFFLINE", "true")
+            .env("COOLDOWN_OFFLINE", value)
             .env("XDG_CACHE_HOME", directory.path().join("cache"))
             .args(["upgrade", "--dry-run", "--no-global", "--no-progress"])
             .args(flag)
             .output()?;
 
         let stderr = String::from_utf8_lossy(&output.stderr);
-        assert!(stderr.contains(outcome), "{flag:?}: {stderr}");
+        assert!(stderr.contains(outcome), "{value} {flag:?}: {stderr}");
+    }
+    Ok(())
+}
+
+/// Every variable of an option that is on or off takes the same words.
+#[test]
+fn the_variables_of_switches_take_the_same_words() -> eyre::Result<()> {
+    let directory = tempfile::tempdir()?;
+    std::fs::create_dir(directory.path().join(".git"))?;
+    for variable in [
+        "COOLDOWN_ADVISORIES",
+        "COOLDOWN_ALLOW_STALE_LOCK",
+        "COOLDOWN_DRY_RUN",
+        "COOLDOWN_FULL_TRACE",
+        "COOLDOWN_LATEST",
+        "COOLDOWN_NO_MEMO",
+        "COOLDOWN_NO_TRACE",
+        "COOLDOWN_OFFLINE",
+    ] {
+        for (value, known) in [("Yes", true), ("0", true), ("maybe", false)] {
+            let output = cooldown()
+                .current_dir(directory.path())
+                .env(variable, value)
+                .args(["check", "--no-global", "--no-progress"])
+                .output()?;
+
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            let refused = stderr.contains("expected one of 1/true/yes/on or 0/false/no/off");
+            assert_eq!(refused, !known, "{variable}={value}: {stderr}");
+        }
     }
     Ok(())
 }

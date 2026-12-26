@@ -120,7 +120,7 @@ Several flags mirror an environment variable, so CI can set policy once:
 | `COOLDOWN_MIN_AGE_MAJOR` | `--min-age-major` |
 | `COOLDOWN_MIN_AGE_MINOR` | `--min-age-minor` |
 | `COOLDOWN_MIN_AGE_PATCH` | `--min-age-patch` |
-| `COOLDOWN_LATEST` | `--latest` (set to `1`, `true`, `yes` or `on`) |
+| `COOLDOWN_LATEST` | `--latest` |
 | `COOLDOWN_FREEZE` | `--freeze` |
 | `COOLDOWN_ALLOW` | `--allow` (comma-separated globs) |
 | `COOLDOWN_TOOL` | `--tool` |
@@ -141,6 +141,9 @@ Several flags mirror an environment variable, so CI can set policy once:
 | `COOLDOWN_FULL_TRACE` | `--full-trace` |
 | `RUST_LOG` | overrides `--log-level` |
 | `NO_COLOR` | a non-empty value turns off color under `--color auto` |
+
+A variable that turns an option on takes `1`, `true`, `yes` or `on`. With `0`, `false`, `no` or
+`off` it turns the option off, also when a config file turns it on.
 
 Two variables have no flag:
 

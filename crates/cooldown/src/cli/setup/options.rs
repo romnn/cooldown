@@ -1,4 +1,5 @@
 use crate::app::{MemberExcludes, Progress, RunOpts, RunScope};
+use crate::cli::args::parse_switch;
 use crate::cli::setup::SetupCommand;
 use crate::cli::{CliOverrides, GlobalArgs, LogLevel};
 use cooldown_cargo::CARGO_ID;
@@ -116,7 +117,8 @@ pub(super) fn reject_offline_lock(lock: bool, offline: bool) -> Result<(), CoreE
 
 /// Whether the run is offline, and whether it is fresh.
 ///
-/// A cache choice the invocation makes overrides both settings of the merged configuration.
+/// An invocation that turns one on overrides both settings of the merged configuration, and one that
+/// turns a setting off overrides only that one.
 ///
 /// # Errors
 ///
@@ -126,11 +128,14 @@ fn cache_use(
     overrides: &CliOverrides,
     configured: &CommandConfig,
 ) -> Result<(bool, bool), CoreError> {
-    let asked =
-        |offline: Option<bool>, fresh: Option<bool>| (offline == Some(true), fresh == Some(true));
-    let (offline, fresh) = match asked(overrides.offline, overrides.fresh) {
-        (false, false) => asked(configured.offline, configured.fresh),
-        invocation => invocation,
+    let on = |setting: Option<bool>| setting == Some(true);
+    let (offline, fresh) = if on(overrides.offline) || on(overrides.fresh) {
+        (on(overrides.offline), on(overrides.fresh))
+    } else {
+        (
+            on(overrides.offline.or(configured.offline)),
+            on(overrides.fresh.or(configured.fresh)),
+        )
     };
     if offline && fresh {
         return Err(CoreError::Config(
@@ -384,32 +389,18 @@ fn cli_window_fields(global: &GlobalArgs) -> WindowFields {
 
 fn env_window_fields() -> Result<WindowFields, CoreError> {
     let var = |key: &str| std::env::var(key).ok().filter(|value| !value.is_empty());
-    let truthy = |key: &str| matches!(var(key).as_deref(), Some("1" | "true" | "yes" | "on"));
-    // Unlike the presence-only truthy flags, `COOLDOWN_ADVISORIES=0` must *disable* the feed a
-    // config layer enabled, so an explicit falsy value maps to `Some(false)`, not `None`.
-    // A value that is neither is rejected rather than guessed: silently ignoring it leaves the
-    // feed in whatever state the config chose while the operator believes the variable took
-    // effect, and treating it as falsy would let a typo switch off a feed the org's config
-    // turned on.
-    // The other advisory tokens (`min-age`, `severity`) are validated the same way.
-    let advisories = match var("COOLDOWN_ADVISORIES") {
-        None => None,
-        Some(value) => match value.trim().to_ascii_lowercase().as_str() {
-            "1" | "true" | "yes" | "on" => Some(true),
-            "0" | "false" | "no" | "off" => Some(false),
-            other => {
-                return Err(CoreError::Config(format!(
-                    "COOLDOWN_ADVISORIES: expected one of 1/true/yes/on or 0/false/no/off, got {other:?}"
-                )));
-            }
-        },
+    // An unknown word is an error: ignoring it would leave the option as the config has it while the
+    // operator believes the variable took effect.
+    let switch = |key: &str| {
+        let value = var(key).map(|value| parse_switch(&value)).transpose();
+        value.map_err(|error| CoreError::Config(format!("{key}: {error}")))
     };
     Ok(WindowFields {
         min_age: var("COOLDOWN_MIN_AGE"),
         min_age_major: var("COOLDOWN_MIN_AGE_MAJOR"),
         min_age_minor: var("COOLDOWN_MIN_AGE_MINOR"),
         min_age_patch: var("COOLDOWN_MIN_AGE_PATCH"),
-        latest: truthy("COOLDOWN_LATEST"),
+        latest: switch("COOLDOWN_LATEST")?.unwrap_or(false),
         freeze: var("COOLDOWN_FREEZE"),
         allow: var("COOLDOWN_ALLOW")
             .map(|value| {
@@ -420,7 +411,7 @@ fn env_window_fields() -> Result<WindowFields, CoreError> {
                     .collect()
             })
             .unwrap_or_default(),
-        advisories,
+        advisories: switch("COOLDOWN_ADVISORIES")?,
         advisory_min_age: var("COOLDOWN_ADVISORY_MIN_AGE"),
         advisory_severity: var("COOLDOWN_ADVISORY_SEVERITY"),
     })
@@ -429,8 +420,8 @@ fn env_window_fields() -> Result<WindowFields, CoreError> {
 #[cfg(test)]
 mod tests {
     use super::{
-        ResolvedInvocation, advisory_failure_mode, builtin_command_config, reject_offline_dry_run,
-        reject_offline_lock, resolve_invocation,
+        ResolvedInvocation, advisory_failure_mode, builtin_command_config, cache_use,
+        reject_offline_dry_run, reject_offline_lock, resolve_invocation,
     };
     use crate::app::AdvisoryFailureMode;
     use crate::cli::setup::SetupCommand;
@@ -496,6 +487,24 @@ mod tests {
             let run = run.map(|run| (run.offline(), run.fresh()));
             assert_eq!(run, expected, "{flags:?} over {config:?}");
         }
+    }
+
+    /// `COOLDOWN_OFFLINE=false` turns offline off and leaves `fresh` as the config has it.
+    #[test]
+    fn an_invocation_can_turn_offline_off_alone() -> eyre::Result<()> {
+        let overrides = CliOverrides {
+            offline: Some(false),
+            ..CliOverrides::default()
+        };
+        for (offline, fresh) in [(true, false), (false, true), (true, true)] {
+            let configured = CommandConfig {
+                offline: Some(offline),
+                fresh: Some(fresh),
+                ..CommandConfig::default()
+            };
+            assert_eq!(cache_use(&overrides, &configured)?, (false, fresh));
+        }
+        Ok(())
     }
 
     /// `fast` is off by default, follows the config, and yields to an explicit `--fast` or
