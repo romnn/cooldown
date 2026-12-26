@@ -1,6 +1,6 @@
 use super::releases::{build_releases, classify_kind, classify_quality, major_key_for_path};
 use super::*;
-use crate::proxy::ProxyBase;
+use crate::proxy::ProxySettings;
 use camino::Utf8PathBuf;
 use color_eyre::eyre;
 use cooldown_core::{
@@ -445,7 +445,8 @@ async fn the_reported_workspace_is_leased_and_journaled() -> eyre::Result<()> {
     let cache = tempfile::tempdir()?;
     let http = SharedHttp::new(cache.path(), HttpOptions::default())?;
     let tool = GoTool {
-        proxy: crate::proxy::GoProxy::new(http, Vec::new()),
+        http,
+        proxy: OnceCell::new(),
         go: Go::with_program(script.as_str()),
         version_lists: Mutex::new(HashMap::new()),
     };
@@ -571,6 +572,104 @@ async fn releases_skip_cross_major_probe_when_scope_is_current_major_only() {
         .expect("same-major release fetch");
     assert_eq!(releases.len(), 1);
     assert_eq!(releases[0].version.as_str(), "v1.0.0");
+}
+
+/// Go's effective settings decide which proxy is asked for a module: the one `go env` names, and
+/// none for a module `GONOPROXY` covers, whose path never reaches a proxy.
+#[cfg(unix)]
+#[tokio::test]
+async fn the_proxies_go_env_names_are_asked_and_none_for_a_private_module() -> eyre::Result<()> {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    // The proxy answers for the private module too, so a question about it would show in the result.
+    let info = r#"{"Version":"v1.0.0","Time":"2026-01-01T00:00:00Z"}"#;
+    let server = TestServer::new(HashMap::from(
+        [
+            ("/example.com/public/@v/v1.0.0.info", info),
+            ("/example.com/public/v2/@v/list", "v2.1.0\n"),
+            ("/example.com/public/v2/@v/v2.1.0.info", info),
+            ("/corp.example/secret/v2/@v/v2.0.0.info", info),
+            ("/corp.example/secret/v2/@v/list", "v2.0.0\nv2.1.0\n"),
+            ("/corp.example/secret/v2/@v/v2.1.0.info", info),
+            ("/corp.example/secret/v3/@v/list", "v3.0.0\n"),
+            ("/corp.example/secret/v3/@v/v3.0.0.info", info),
+        ]
+        .map(|(path, body)| (path.to_string(), (200, body))),
+    ));
+    let directory = tempfile::tempdir()?;
+    let root = Utf8PathBuf::from_path_buf(directory.path().to_path_buf())
+        .map_err(|path| eyre::eyre!("temporary path is not UTF-8: {}", path.display()))?;
+    let script = root.join("go");
+    // `GONOPROXY` names one major of the private module, whose other majors are no less private.
+    std::fs::write(
+        &script,
+        formatdoc! {r#"
+            #!/bin/sh
+            case "$*" in
+              "env -json GOPROXY GONOPROXY")
+                echo '{{"GOPROXY":"{proxy},direct","GONOPROXY":"corp.example/secret/v2"}}' ;;
+              "env GOWORK" | "mod graph") ;;
+              "mod edit -json")
+                echo '{{"Module":{{"Path":"example.com/app"}},"Go":"1.16"}}' ;;
+              "list -m -json all")
+                echo '{{"Path":"example.com/public","Version":"v1.0.0"}}'
+                echo '{{"Path":"corp.example/secret/v2","Version":"v2.0.0"}}' ;;
+              *) exit 1 ;;
+            esac
+        "#, proxy = server.base_url},
+    )?;
+    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755))?;
+    let cache = tempfile::tempdir()?;
+    let tool = GoTool {
+        http: SharedHttp::new(cache.path(), HttpOptions::default())?,
+        proxy: OnceCell::new(),
+        go: Go::with_program(script.as_str()),
+        version_lists: Mutex::new(HashMap::new()),
+    };
+    let project = Project {
+        manifest: root.join("go.mod"),
+        root,
+        kind: GO_ID,
+        exclude_newer: None,
+        exclude_newer_package: std::collections::BTreeMap::new(),
+        generated_members: cooldown_core::GeneratedMembers::undeclared(),
+    };
+    let fetch = FetchContext {
+        project: &project,
+        artifacts: cooldown_core::ArtifactScope::Environment,
+        batch: None,
+    };
+
+    let mut found = Vec::new();
+    for dep in tool.dependencies(&project, DepScope::Graph).await? {
+        let locked = tool.locked_release(&dep, &fetch).await?;
+        let releases = tool
+            .releases(&dep, &fetch, CandidateScope::AllowCrossMajor)
+            .await?;
+        found.push((
+            dep.package.name,
+            dep.package.registry,
+            locked.published_at.is_some(),
+            releases
+                .iter()
+                .any(|release| release.version != dep.current),
+        ));
+    }
+
+    // Only the public module has a publish time and another version, its next major.
+    assert_eq!(
+        found,
+        [
+            (
+                "example.com/public".to_string(),
+                Some("127.0.0.1".to_string()),
+                true,
+                true
+            ),
+            ("corp.example/secret/v2".to_string(), None, false, false),
+        ]
+    );
+    Ok(())
 }
 
 #[tokio::test]
@@ -737,10 +836,10 @@ impl ProxyFixture {
         let http = SharedHttp::new(cache.path(), options)?;
         let proxy = GoProxy::new(
             http,
-            vec![ProxyBase {
-                url: server.base_url.clone(),
-                fallback_on_errors: false,
-            }],
+            ProxySettings {
+                goproxy: server.base_url.clone(),
+                gonoproxy: String::new(),
+            },
         );
         Ok(Self { proxy, cache })
     }
@@ -750,14 +849,7 @@ impl ProxyFixture {
         dependency: &Dependency,
         scope: CandidateScope,
     ) -> Result<Vec<Release>> {
-        super::releases::releases(
-            &self.proxy,
-            dependency,
-            scope,
-            self.proxy.registry_name(),
-            None,
-        )
-        .await
+        super::releases::releases(&self.proxy, dependency, scope, None).await
     }
 }
 

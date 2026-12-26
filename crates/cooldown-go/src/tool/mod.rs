@@ -22,7 +22,7 @@ use cooldown_core::{
 use cooldown_registry::SharedHttp;
 use std::collections::HashMap;
 use std::sync::Arc;
-use tokio::sync::Mutex;
+use tokio::sync::{Mutex, OnceCell};
 
 /// The [`ToolId`] for the Go adapter.
 pub const GO_ID: ToolId = ToolId("go");
@@ -31,9 +31,11 @@ pub const GO_ID: ToolId = ToolId("go");
 /// itself would consider (`go list -m -versions`).
 type GoVersions = HashMap<String, Vec<String>>;
 
-/// The Go adapter, constructed from a [`GoProxy`] (itself built over the shared HTTP layer).
+/// The Go adapter over the shared HTTP layer.
 pub struct GoTool {
-    proxy: GoProxy,
+    http: SharedHttp,
+    /// The proxies Go's own settings name, read on the first lookup (see [`GoTool::proxy`]).
+    proxy: OnceCell<GoProxy>,
     go: Go,
     /// Go's authoritative per-module version lists (`go list -m -versions`), cached per project
     /// root. A module's version list does not depend on which project queries it, but the `all`
@@ -43,24 +45,27 @@ pub struct GoTool {
 }
 
 impl GoTool {
-    /// Creates the adapter over `proxy`, using a default [`Go`] driver for resolution/apply.
+    /// Creates the adapter over `http`, using a default [`Go`] driver for resolution/apply.
     #[must_use]
-    pub fn new(proxy: GoProxy) -> Self {
+    pub fn from_http(http: SharedHttp) -> Self {
         GoTool {
-            proxy,
+            http,
+            proxy: OnceCell::new(),
             go: Go::new(),
             version_lists: Mutex::new(HashMap::new()),
         }
     }
 
-    /// Convenience: build the proxy from `GOPROXY` over the shared HTTP client.
-    #[must_use]
-    pub fn from_http(http: SharedHttp) -> Self {
-        GoTool::new(GoProxy::from_env(http))
-    }
-
-    fn registry(&self) -> Option<String> {
-        self.proxy.registry_name()
+    /// The client for the proxies `go` asks.
+    ///
+    /// `go env` is asked once: the settings are the user's, the same in every project.
+    async fn proxy(&self, project: &Project) -> Result<&GoProxy> {
+        self.proxy
+            .get_or_try_init(|| async {
+                let settings = self.go.proxy_settings(&project.root).await?;
+                Ok(GoProxy::new(self.http.clone(), settings))
+            })
+            .await
     }
 
     /// Go's authoritative version list for every module in `project`, fetched once via
@@ -162,7 +167,9 @@ impl ToolRead for GoTool {
     }
 
     async fn dependencies(&self, project: &Project, scope: DepScope) -> Result<Vec<Dependency>> {
-        graph::dependencies(&self.go, self.registry(), project, scope).await
+        let proxy = self.proxy(project).await?;
+        let registry_of = |module: &str| proxy.registry_name(module);
+        graph::dependencies(&self.go, registry_of, project, scope).await
     }
 
     async fn native_policy(&self, _project: &Project) -> Result<Option<NativePolicyLayer>> {
@@ -184,11 +191,17 @@ impl ReleaseFetcher for GoTool {
     ) -> Result<Vec<Release>> {
         let version_lists = self.project_version_lists(fetch.project).await;
         let go_versions = version_lists.get(&dep.package.name).map(Vec::as_slice);
-        releases::releases(&self.proxy, dep, candidates, self.registry(), go_versions).await
+        releases::releases(
+            self.proxy(fetch.project).await?,
+            dep,
+            candidates,
+            go_versions,
+        )
+        .await
     }
 
-    async fn locked_release(&self, dep: &Dependency, _fetch: &FetchContext<'_>) -> Result<Release> {
-        graph::locked_release(&self.proxy, dep).await
+    async fn locked_release(&self, dep: &Dependency, fetch: &FetchContext<'_>) -> Result<Release> {
+        graph::locked_release(self.proxy(fetch.project).await?, dep).await
     }
 
     fn releases_are_project_scoped(&self) -> bool {

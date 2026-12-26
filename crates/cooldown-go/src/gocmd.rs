@@ -1,6 +1,7 @@
 //! Thin wrappers around the project's own `go` binary, used as a resolution/apply engine only —
 //! never as the source of cooldown policy.
 
+use crate::proxy::ProxySettings;
 use camino::{Utf8Path, Utf8PathBuf};
 use cooldown_adapter_util::{resolve_program, supervised_output};
 use cooldown_core::{CoreError, ToolTermination, VerifyReport, failure_detail};
@@ -449,6 +450,21 @@ impl Go {
         let stdout = self.run(dir, &["env", "GOWORK"]).await?;
         let value = stdout.trim();
         Ok((!value.is_empty() && value != "off").then(|| Utf8PathBuf::from(value)))
+    }
+
+    /// The proxy settings in effect in `dir` (`go env -json GOPROXY GONOPROXY`): the environment,
+    /// then what `go env -w` saved, then Go's defaults.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreError::ToolSpawn`] if `go` fails to spawn, [`CoreError::Tool`] if it exits
+    /// non-zero, or [`CoreError::Parse`] if it prints anything but both settings.
+    pub async fn proxy_settings(&self, dir: &Utf8Path) -> Result<ProxySettings, CoreError> {
+        let stdout = self
+            .run(dir, &["env", "-json", "GOPROXY", "GONOPROXY"])
+            .await?;
+        serde_json::from_str(&stdout)
+            .map_err(|err| CoreError::Parse(format!("go env -json: {err}")))
     }
 
     /// `go mod edit -json`: Go's own parse of the project's `go.mod`, as JSON.

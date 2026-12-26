@@ -60,6 +60,9 @@
   its version or peers.** `outdated`, `upgrade` and `fix` now follow a transitive copy through the
   dependents that moved with it, so such a move is a row of its own instead of a removed and an
   added version, and an upgrade held because its trial lost an earlier move names that move.
+- **Go: cooldown asks the proxies Go itself asks, and none for a private module.** It follows
+  `GOPRIVATE`, `GONOPROXY` and what `go env -w` saved, so a private module's path no longer goes to
+  the public proxy.
 - **A slow resolve in one tool no longer stalls the others:** each tool of a run now works on its
   own task, so a finished pnpm command is picked up while Cargo is still computing.
 - **A Cargo `upgrade` holds the one change whose lock Cargo can no longer resolve, instead of

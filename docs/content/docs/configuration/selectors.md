@@ -172,7 +172,8 @@ Scope policy to one registry, named by `cooldown`'s registry id, not by host:
 - `maven-central`
 - `conda`
 - `github`
-- for Go, the host of the first `GOPROXY` entry (`proxy.golang.org` by default)
+- for Go, the host of the first `GOPROXY` entry (`proxy.golang.org` by default), and nothing for a
+  private module
 
 ```toml
 [registry.pypi]

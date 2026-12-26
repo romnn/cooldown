@@ -14,7 +14,11 @@ A Go project is a module: `cooldown` reads its `go.mod` and `go.sum`.
 
 ## Registry
 
-Publish times come from the module proxy, GOPROXY, through each version's `@v/<ver>.info`.
+Publish times come from the module proxy, through each version's `@v/<ver>.info`. `cooldown` asks
+the proxies `go env GOPROXY` prints, so a proxy saved with `go env -w` counts too.
+
+It asks no proxy for a private module, one that `go env GONOPROXY` covers, which defaults to
+`GOPRIVATE`. The age of such a module is unknown, and it has no registry.
 
 ## How it is driven
 
