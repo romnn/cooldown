@@ -19,6 +19,5 @@ pub mod tool;
 pub mod uvcmd;
 pub mod version;
 
-pub use artifact::published_at_for_artifacts;
 pub use pypi::PyPi;
 pub use tool::{PREVIEW_PRUNED_DIRS, UV_ID, UvTool};

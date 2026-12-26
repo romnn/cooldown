@@ -1,12 +1,11 @@
-//! The conda-lock [`Tool`](cooldown_core::Tool).
+//! The conda-lock adapter, which reads the lock and never writes it.
 //! The lockfile pins a mix of conda-channel and PyPI packages, so — like the
 //! Deno adapter — this tool carries two registry clients and dispatches each
 //! dependency's publish-time lookup to the one named on its [`PackageId`].
-//! The lock is read, never written.
 //! Versions use the PEP 440 model reused from [`cooldown_uv`] (a close
 //! approximation of conda's own ordering for the common `X.Y.Z` shapes).
 
-use crate::lock;
+use crate::lock::{self, Kind};
 use crate::registry::{CONDA, Conda};
 use async_trait::async_trait;
 use camino::Utf8Path;
@@ -14,15 +13,13 @@ use cooldown_adapter_util::{
     RegistryVersionClassifier, build_registry_releases, verify_current_unknown,
 };
 use cooldown_core::{
-    ApplyAttempt, ApplyObserver, ApplyReport, CandidateScope, Capabilities, Change, DepScope,
-    Dependency, FetchContext, LockVerifyReport, NativePolicyLayer, PackageId, PackageRegistry,
-    Plan, PreparedMutation, Project, ProjectMarker, ProjectMutationJournal, RawRelease, Release,
-    ReleaseFetcher, ReleaseOrder, ReleaseQuality, Result, SkipReason, Skipped, ToolId, ToolRead,
-    ToolWrite, UpdateKind, VerifyReport, Version,
+    CandidateScope, Capabilities, CoreError, DepScope, Dependency, FetchContext, LockVerifyReport,
+    NativePolicyLayer, PackageId, PackageRegistry, Project, ProjectMarker, RawRelease, Release,
+    ReleaseFetcher, ReleaseOrder, ReleaseQuality, Result, ToolId, ToolRead, UpdateKind, Version,
 };
 use cooldown_registry::SharedHttp;
+use cooldown_uv::PyPi;
 use cooldown_uv::version;
-use cooldown_uv::{PyPi, published_at_for_artifacts};
 use std::collections::HashSet;
 
 /// The [`ToolId`] for the conda-lock adapter (`"conda"`).
@@ -34,7 +31,10 @@ const LOCKFILE: &str = "conda-lock.yml";
 /// The names conda gives the file that declares an environment, in the order they are looked for.
 const ENVIRONMENT_FILES: [&str; 2] = ["environment.yml", "environment.yaml"];
 
-/// The conda-lock implementation of the [`Tool`](cooldown_core::Tool) port.
+/// The conda-lock implementation of the [`ToolRead`] port.
+///
+/// It has no writer: conda-lock cannot write a lock that keeps chosen versions, and `conda install`
+/// changes the active environment rather than the lock.
 pub struct CondaTool {
     conda: Conda,
     pypi: PyPi,
@@ -54,14 +54,18 @@ impl CondaTool {
     }
 }
 
-/// The package names the project's `environment.yml` declares, or `None` without one, so the caller
-/// treats every locked package as direct.
-fn declared_names(root: &Utf8Path) -> Result<Option<HashSet<String>>> {
-    for name in ENVIRONMENT_FILES {
-        match std::fs::read_to_string(root.join(name)) {
-            Ok(content) => return lock::declared_names(&content).map(Some),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-            Err(error) => return Err(error.into()),
+/// The packages the project's environment file declares, or `None` without one, so the caller treats
+/// every locked package as direct.
+fn declared_names(root: &Utf8Path) -> Result<Option<HashSet<(Kind, String)>>> {
+    for file in ENVIRONMENT_FILES {
+        match std::fs::read_to_string(root.join(file)) {
+            Ok(content) => {
+                return lock::declared_names(&content)
+                    .map(Some)
+                    .map_err(|err| CoreError::Parse(format!("{file}: {err}")));
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(err) => return Err(err.into()),
         }
     }
     Ok(None)
@@ -147,16 +151,13 @@ impl ToolRead for CondaTool {
         let lock = lock::read(&std::fs::read_to_string(project.root.join(LOCKFILE))?)?;
         let declared = declared_names(&project.root)?.filter(|names| !names.is_empty());
         let deps = lock.into_iter().map(|package| {
-            let direct = declared
-                .as_ref()
-                .is_none_or(|names| names.contains(&lock::normalize_name(&package.name)));
+            let registry = package.registry.map(ToOwned::to_owned);
+            let key = (package.kind, package.name);
+            let direct = declared.as_ref().is_none_or(|names| names.contains(&key));
+            let (_, name) = key;
             let current = Version::new(package.version);
             Dependency {
-                package: PackageId::new(
-                    CONDA_ID,
-                    package.name,
-                    package.registry.map(ToOwned::to_owned),
-                ),
+                package: PackageId::new(CONDA_ID, name, registry),
                 // No advisory-database ecosystem maps conda channels (see `capabilities`), so
                 // no package carries an advisory identity.
                 advisory_identity: None,
@@ -164,7 +165,7 @@ impl ToolRead for CondaTool {
                 graph_ceiling: package.capped.then(|| current.clone()),
                 current,
                 direct,
-                artifacts: package.files,
+                artifacts: package.builds,
                 graph_floor: None,
                 declared_bound: None,
                 members: Vec::new(),
@@ -196,11 +197,15 @@ impl ReleaseFetcher for CondaTool {
     ) -> Result<Vec<Release>> {
         let raw = match dep.package.registry.as_deref() {
             Some(CONDA) => {
+                // First, so that both read a list that holds the locked builds.
+                let locked = self
+                    .conda
+                    .published_at(&dep.package, &dep.current, &dep.artifacts)
+                    .await?;
                 let mut raw = self.conda.releases(&dep.package, &dep.current).await?;
                 for release in &mut raw {
                     if release.version == dep.current {
-                        release.published_at =
-                            published_at_for_artifacts(&release.artifacts, &dep.artifacts);
+                        release.published_at = locked;
                     }
                 }
                 raw
@@ -241,73 +246,9 @@ impl ReleaseFetcher for CondaTool {
     }
 }
 
-/// A `conda-lock.yml` is only read, so every change is held.
-///
-/// conda-lock has no way to write a lock that keeps chosen versions, and `conda install` changes
-/// the active environment rather than the lock.
-#[async_trait]
-impl ToolWrite for CondaTool {
-    fn mutation_tool(&self) -> ToolId {
-        CONDA_ID
-    }
-
-    async fn mutation_journal(
-        &self,
-        project: &Project,
-        _plan: &Plan,
-    ) -> Result<ProjectMutationJournal> {
-        ProjectMutationJournal::capture(&project.root, [Utf8Path::new(LOCKFILE)])
-    }
-
-    async fn apply(&self, mutation: &PreparedMutation) -> Result<ApplyReport> {
-        let (_, plan, _) = mutation.parts_for(self)?;
-        Ok(ApplyReport {
-            skipped: hold_all(plan, "cooldown reads conda-lock.yml but cannot change it"),
-            ..ApplyReport::default()
-        })
-    }
-
-    async fn apply_with_observer(
-        &self,
-        mutation: &PreparedMutation,
-        _observer: &dyn ApplyObserver,
-    ) -> Result<ApplyAttempt> {
-        let (_, _, journal) = mutation.parts_for(self)?;
-        let report = self.apply(mutation).await;
-        mutation.finished_attempt(report, &journal.state_for(journal)?)
-    }
-
-    async fn build(&self, _project: &Project) -> Result<VerifyReport> {
-        Ok(VerifyReport {
-            ok: true,
-            detail: "cooldown changes nothing in a conda project, so there is nothing to build"
-                .into(),
-        })
-    }
-}
-
-/// Every change of `plan`, held as not eligible for `detail`.
-pub(crate) fn hold_all(plan: &Plan, detail: &str) -> Vec<Skipped> {
-    plan.changes
-        .iter()
-        .map(|change| hold(change, detail.to_owned()))
-        .collect()
-}
-
-/// `change`, held as not eligible for `detail`.
-pub(crate) fn hold(change: &Change, detail: String) -> Skipped {
-    Skipped {
-        change: change.clone(),
-        reason: SkipReason::NotEligible,
-        offending: Some(change.package.clone()),
-        detail: Some(detail),
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use cooldown_core::CoreError;
     use cooldown_registry::HttpOptions;
     use indoc::indoc;
 
@@ -392,41 +333,6 @@ mod tests {
             .releases(iniconfig, &fetch, CandidateScope::CurrentMajorOnly)
             .await?;
         assert!(releases.is_empty());
-        Ok(())
-    }
-
-    /// Every change is held with the reason, and the lock stays as it was.
-    #[tokio::test]
-    async fn every_change_is_held() -> Result<()> {
-        let fixture = fixture()?;
-        let plan = Plan {
-            changes: vec![Change {
-                package: PackageId::new(CONDA_ID, "numpy", Some(CONDA.to_string())),
-                from: Version::new("2.0.0"),
-                to: Version::new("2.5.5"),
-                kind: UpdateKind::Minor,
-                downgrade: false,
-                direct: true,
-                members: Vec::new(),
-            }],
-            ..Plan::default()
-        };
-        let mutation = PreparedMutation::prepare(&fixture.tool, &fixture.project, &plan).await?;
-
-        let report = fixture.tool.apply(&mutation).await?;
-
-        let ([], [held]) = (report.applied.as_slice(), report.skipped.as_slice()) else {
-            return Err(CoreError::System(format!("expected one hold: {report:?}")));
-        };
-        assert_eq!(held.reason, SkipReason::NotEligible);
-        assert_eq!(
-            held.detail.as_deref(),
-            Some("cooldown reads conda-lock.yml but cannot change it")
-        );
-        assert_eq!(
-            std::fs::read_to_string(fixture.project.root.join(LOCKFILE))?,
-            LOCK
-        );
         Ok(())
     }
 

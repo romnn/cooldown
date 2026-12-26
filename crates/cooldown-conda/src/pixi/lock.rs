@@ -1,31 +1,14 @@
 //! The structural reading of a `pixi.lock`: one binding per environment, platform, ecosystem and
 //! package name, joined with the package record that carries its version, digest and upload time.
 
-use crate::lock::{PYPI_FILES, conda_from_url, exact_match_spec, normalize_name, pypi_from_url};
+use crate::lock::{Kind, PYPI_FILES, conda_from_url, exact_match_spec, normal, pypi_from_url};
+use cooldown_adapter_util::lock_yaml_options;
 use cooldown_core::{CoreError, Result};
 use jiff::Timestamp;
 use std::collections::{BTreeMap, HashMap};
 
 /// The index pixi elides from a version 7 lock, and cooldown's PyPI client reads ages from.
 pub(crate) const PUBLIC_PYPI: &str = "https://pypi.org/simple";
-
-/// The ecosystem a locked package comes from.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub(crate) enum Kind {
-    /// A conda package from a channel.
-    Conda,
-    /// A PyPI distribution.
-    Pypi,
-}
-
-/// `name` as its ecosystem compares it: a conda name by case alone, since `foo-bar` and `foo_bar`
-/// are two conda packages, and a PyPI name with its separators folded too.
-pub(crate) fn normal(kind: Kind, name: &str) -> String {
-    match kind {
-        Kind::Conda => name.to_lowercase(),
-        Kind::Pypi => normalize_name(name),
-    }
-}
 
 /// Where a package is bound: one environment on one named platform, per ecosystem and
 /// [`normal`] name.
@@ -169,7 +152,7 @@ impl<'a> Location<'a> {
 ///
 /// Returns [`CoreError::LockUnreadable`] when `content` is not a lock pixi wrote.
 pub(crate) fn read(content: &str) -> Result<Lock> {
-    let raw: RawLock = serde_saphyr::from_str(content)
+    let raw: RawLock = serde_saphyr::from_str_with_options(content, lock_yaml_options())
         .map_err(|err| CoreError::LockUnreadable(format!("pixi.lock: {err}")))?;
     let mut records: HashMap<Location<'_>, Vec<&RawRecord>> = HashMap::new();
     for record in &raw.packages {

@@ -26,8 +26,8 @@ package's age depends on its kind:
 
 ## How it is driven
 
-`cooldown` runs no conda command. `upgrade` and `fix` hold every package and say so, and
-`--build` does nothing. Change the lock with conda-lock itself.
+`cooldown` runs no conda command. `outdated` lists what is newer, and `upgrade` and `fix` hold
+every package with one warning. Change the lock with conda-lock itself.
 
 ## Edge cases
 

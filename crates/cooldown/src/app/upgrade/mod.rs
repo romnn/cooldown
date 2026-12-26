@@ -401,7 +401,9 @@ impl Workspace {
             return acc;
         }
         if self.mutator(pctx.tool).is_none() {
-            acc.errors.push(read_only_mutator_diag(pctx));
+            acc.warnings.push(read_only_tool(pctx));
+            // A `fix` leaves any violation in place.
+            acc.strict_incomplete = matches!(mode, PlanMode::Fix { .. });
             return acc;
         }
         if current_at_start.contains(pctx) {
@@ -1139,13 +1141,12 @@ async fn build_published_project(
     }
 }
 
-fn read_only_mutator_diag(pctx: &super::ProjectCtx) -> Diagnostic {
+/// The one hold for every package of a project whose tool has no writer.
+fn read_only_tool(pctx: &super::ProjectCtx) -> Diagnostic {
+    let lock = pctx.manifest_report_path();
     Diagnostic::new(
-        DiagnosticKind::Config,
-        format!(
-            "{} adapter is read-only; upgrade/fix is not supported",
-            pctx.tool
-        ),
+        DiagnosticKind::Held,
+        format!("every package is held: cooldown reads {lock} but cannot change it"),
     )
     .with_tool(pctx.tool.as_str())
     .with_project(pctx.rel_path.as_str())

@@ -11,13 +11,10 @@
 //! [anaconda.org]: https://api.anaconda.org/docs
 
 use async_trait::async_trait;
-use cooldown_core::{
-    ArtifactId, CoreError, PackageId, PackageRegistry, RawArtifact, RawRelease, Version,
-};
+use cooldown_core::{ArtifactId, CoreError, PackageId, PackageRegistry, RawRelease, Version};
 use cooldown_registry::SharedHttp;
-use cooldown_uv::published_at_for_artifacts;
 use jiff::Timestamp;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 
 const DEFAULT_BASE: &str = "https://api.anaconda.org";
 /// The one channel the client reads.
@@ -50,6 +47,13 @@ struct CondaFile {
     #[serde(default)]
     upload_time: Option<String>,
     md5: Option<String>,
+}
+
+impl CondaFile {
+    /// When the build was uploaded, if the API dates it.
+    fn uploaded(&self) -> Option<Timestamp> {
+        self.upload_time.as_deref().and_then(parse_upload_time)
+    }
 }
 
 /// Parses anaconda.org's `upload_time` (`2017-11-15 14:56:40.319000+00:00`) by promoting the
@@ -91,23 +95,6 @@ impl Conda {
     }
 }
 
-/// The builds of each version, dated and known by their MD5 digest, the one the API gives for every
-/// file.
-fn builds(files: Vec<CondaFile>) -> HashMap<String, Vec<RawArtifact>> {
-    let mut builds: HashMap<String, Vec<RawArtifact>> = HashMap::new();
-    for file in files {
-        let (Some(version), Some(md5)) = (file.version, file.md5) else {
-            continue;
-        };
-        builds.entry(version).or_default().push(RawArtifact {
-            id: ArtifactId(md5),
-            published_at: file.upload_time.as_deref().and_then(parse_upload_time),
-            markers: Vec::new(),
-        });
-    }
-    builds
-}
-
 #[async_trait]
 impl PackageRegistry for Conda {
     async fn releases(
@@ -119,46 +106,48 @@ impl PackageRegistry for Conda {
         let Some(doc) = self.get_doc(&package.name, lists).await? else {
             return Err(CoreError::NotFound(package.name.clone()));
         };
-        let mut builds = builds(doc.files);
+        let mut earliest: HashMap<&str, Timestamp> = HashMap::new();
+        for file in &doc.files {
+            if let (Some(version), Some(uploaded)) = (&file.version, file.uploaded()) {
+                let first = earliest.entry(version).or_insert(uploaded);
+                *first = uploaded.min(*first);
+            }
+        }
         Ok(doc
             .versions
-            .into_iter()
-            .map(|version| {
-                let artifacts = builds.remove(&version).unwrap_or_default();
-                RawRelease {
-                    version: Version::new(version),
-                    published_at: artifacts
-                        .iter()
-                        .filter_map(|build| build.published_at)
-                        .min(),
-                    yanked: false,
-                    artifacts,
-                }
+            .iter()
+            .map(|version| RawRelease {
+                version: Version::new(version.clone()),
+                published_at: earliest.get(version.as_str()).copied(),
+                yanked: false,
+                artifacts: Vec::new(),
             })
             .collect())
     }
 
-    /// Dates the locked builds `artifacts` names, or none of them when the channel lacks one.
+    /// Dates a locked pin by the builds it names, each an `artifacts` MD5 digest, the one the API
+    /// gives for every file.
+    ///
+    /// `None` when it names none, or one the channel lacks or does not date.
     async fn published_at(
         &self,
         pkg: &PackageId,
-        version: &Version,
+        _version: &Version,
         artifacts: &[ArtifactId],
     ) -> Result<Option<Timestamp>, CoreError> {
-        let lists = |doc: &PackageDoc| {
-            let digests: HashSet<&str> =
-                doc.files.iter().filter_map(|f| f.md5.as_deref()).collect();
-            artifacts
-                .iter()
-                .all(|locked| digests.contains(locked.0.as_str()))
+        let build = |doc: &PackageDoc, locked: &ArtifactId| {
+            let mut files = doc.files.iter();
+            files.position(|file| file.md5.as_deref() == Some(locked.0.as_str()))
         };
+        let lists = |doc: &PackageDoc| artifacts.iter().all(|locked| build(doc, locked).is_some());
         let Some(doc) = self.get_doc(&pkg.name, lists).await? else {
             return Ok(None);
         };
-        let builds = builds(doc.files);
-        Ok(builds
-            .get(version.as_str())
-            .and_then(|builds| published_at_for_artifacts(builds, artifacts)))
+        let uploads: Option<Vec<Timestamp>> = artifacts
+            .iter()
+            .map(|locked| doc.files.get(build(&doc, locked)?)?.uploaded())
+            .collect();
+        Ok(uploads.and_then(|uploads| uploads.into_iter().max()))
     }
 }
 
@@ -222,9 +211,8 @@ mod tests {
             .published_at(&demo, &locked, &builds(&["a1", "a2"]))
             .await?;
         assert_eq!(both, rebuilt);
-        // The build of another version is none of this one's.
-        let foreign = conda.published_at(&demo, &locked, &builds(&["b1"])).await?;
-        assert_eq!(foreign, None);
+        let unnamed = conda.published_at(&demo, &locked, &[]).await?;
+        assert_eq!(unnamed, None);
         // The cached copy lacks this build, so the registry, unreachable here, is asked.
         std::assert_matches!(
             conda.published_at(&demo, &locked, &builds(&["a3"])).await,

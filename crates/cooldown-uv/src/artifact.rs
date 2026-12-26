@@ -38,8 +38,7 @@ pub(crate) fn newest_or_none(times: impl Iterator<Item = Option<Timestamp>>) -> 
 /// The locked pin's install set is known exactly, so a missing class (a file list cached before
 /// a wheel was uploaded, or one from another index) leaves its age unknown rather than borrowing
 /// an older file's time.
-#[must_use]
-pub fn published_at_for_artifacts(
+pub(crate) fn published_at_for_artifacts(
     artifacts: &[RawArtifact],
     selected: &[ArtifactId],
 ) -> Option<Timestamp> {

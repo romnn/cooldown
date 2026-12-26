@@ -1083,6 +1083,59 @@ fn workspace_with_layers(fake: FakeEco, baseline: Baseline, layers: Vec<PolicyLa
     )
 }
 
+/// A tool without a writer holds a project with one warning, so it stops no other project of the
+/// run, and only a strict `fix` counts the violations it leaves.
+#[tokio::test]
+async fn a_tool_without_a_writer_holds_every_package() {
+    let TmpRoot { guard: _g, root } = tmp_root();
+    let direct = vec![dep("example.com/x", "1.0.0", true)];
+    let fake = fake(
+        root.clone(),
+        direct,
+        Vec::new(),
+        HashMap::new(),
+        HashMap::new(),
+    );
+    let ctx = ProjectCtx {
+        tool: GO,
+        project: fake.project(),
+        rel_path: Utf8PathBuf::from("."),
+        policy: PolicyStack {
+            layers: vec![builtin_default_layer()],
+            strict_native: false,
+        },
+        edge_policy: EdgePolicy::default(),
+        single_copy: Vec::new(),
+        generated_members: None,
+    };
+    let mut adapters = AdapterSet::new();
+    std::assert_matches!(adapters.register_read(Arc::new(fake)), Ok(()));
+    let ws = Workspace::new(
+        adapters,
+        vec![ctx],
+        now(),
+        Baseline::default(),
+        root,
+        Vec::new(),
+    );
+    let strict = RunOpts {
+        strict: true,
+        ..opts()
+    };
+
+    let upgrade = ws.upgrade(&strict).await;
+    let fix = ws.fix(&strict).await;
+
+    for (outcome, exit) in [(&upgrade, Exit::Ok), (&fix, Exit::Policy)] {
+        assert_eq!(outcome.exit, exit);
+        assert!(outcome.errors.is_empty(), "{:?}", outcome.errors);
+        let [held] = outcome.warnings.as_slice() else {
+            panic!("expected one warning: {:?}", outcome.warnings);
+        };
+        assert_eq!(held.kind, DiagnosticKind::Held);
+    }
+}
+
 struct UnknownLockFake(FakeEco);
 
 impl UnknownLockFake {

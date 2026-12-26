@@ -19,6 +19,7 @@ tokio.workspace = true
 tracing.workspace = true
 process-wrap.workspace = true
 dunce.workspace = true
+serde-saphyr.workspace = true
 
 [dev-dependencies]
 indoc.workspace = true
