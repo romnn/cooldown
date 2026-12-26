@@ -1243,7 +1243,8 @@ macro_rules! skip_reasons {
 skip_reasons! {
     /// The graph requires this version newer (MVS floor / `=` pin) — cannot downgrade.
     GraphHeld = "graph_held",
-    /// Applying it would drag a too-fresh, non-acknowledged transitive into the lock.
+    /// Applying it would drag a too-fresh, non-acknowledged version of another package into the
+    /// lock.
     TransitiveInCooldown = "transitive_in_cooldown",
     /// The resolver/MVS rejected the change outright: the joint resolve failed with this candidate
     /// in it and the tool's own explanation, when it gave one, travels on the [`Skipped`] row.
@@ -1326,9 +1327,7 @@ impl SkipReason {
     pub fn message(self) -> &'static str {
         match self {
             SkipReason::GraphHeld => "graph requires this version newer; cannot downgrade",
-            SkipReason::TransitiveInCooldown => {
-                "would introduce a transitive dependency younger than its window"
-            }
+            SkipReason::TransitiveInCooldown => "would lock a dependency younger than its window",
             SkipReason::ResolverConflict => "the resolver rejected this change",
             SkipReason::GraphCeilingHeld => {
                 "held: another package's requirement caps it below the target"

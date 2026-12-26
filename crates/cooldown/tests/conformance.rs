@@ -2081,6 +2081,153 @@ async fn upgrade_dedupes_a_planned_transitive_with_its_mvs_collateral_while_fix_
     assert!(!t.downgrade);
 }
 
+/// `--transitive allow` and `hide` waive the window of a package the project does not declare, never
+/// that of one it does (#463).
+#[tokio::test]
+async fn upgrade_holds_what_drags_a_declared_package_past_its_window() {
+    use cooldown::app::TransitiveGate;
+
+    let TmpRoot { guard: _g, root } = tmp_root();
+    let start = || rel("v1.0.0", 0, Some("2026-01-01T00:00:00Z"), None);
+    let next = |published| rel("v1.0.1", 1, Some(published), Some(UpdateKind::Patch));
+    let releases = HashMap::from([
+        ("a".to_string(), vec![start(), next("2026-06-01T00:00:00Z")]),
+        ("t".to_string(), vec![start(), next("2026-06-16T00:00:00Z")]),
+    ]);
+    let locked = HashMap::from([("a".to_string(), start()), ("t".to_string(), start())]);
+
+    for (declared, mode, applied) in [
+        (true, TransitiveGate::Enforce, false),
+        (true, TransitiveGate::Allow, false),
+        (true, TransitiveGate::Hide, false),
+        (false, TransitiveGate::Enforce, false),
+        (false, TransitiveGate::Allow, true),
+        (false, TransitiveGate::Hide, true),
+    ] {
+        let mut direct = vec![dep("a", "v1.0.0", true)];
+        let mut transitive = Vec::new();
+        let list = if declared {
+            &mut direct
+        } else {
+            &mut transitive
+        };
+        list.push(dep("t", "v1.0.0", declared));
+        let mut eco = fake(
+            root.clone(),
+            direct,
+            transitive,
+            releases.clone(),
+            locked.clone(),
+        );
+        // Each upgrade of `a` drags `t` to its fresh release.
+        eco.collateral_on_apply = vec![Change {
+            package: PackageId::new(GO, "t", Some("proxy.example".into())),
+            from: Version::new("v1.0.0"),
+            to: Version::new("v1.0.1"),
+            kind: UpdateKind::Patch,
+            downgrade: false,
+            direct: declared,
+            members: Vec::new(),
+        }];
+        let options = RunOpts {
+            transitive_mode: mode,
+            ..opts()
+        };
+
+        let out = workspace(eco, Baseline::default()).upgrade(&options).await;
+
+        let case = format!("declared: {declared}, {mode:?}: {:?}", out.items);
+        assert!(out.errors.is_empty(), "{case}");
+        let rows = changes(&out.items);
+        let a = rows
+            .iter()
+            .find(|item| item.name == "a")
+            .expect("a row for a");
+        assert_eq!(a.applied, applied, "{case}");
+        let hold = a
+            .skipped
+            .as_ref()
+            .map(|skip| (skip.reason, skip.offending.as_deref()));
+        let offending = Some("t from proxy.example");
+        let expected = (!applied).then_some((SkipReason::TransitiveInCooldown, offending));
+        assert_eq!(hold, expected, "{case}");
+        let left = "t@v1.0.1 from proxy.example is younger than its cooldown; left in place by \
+                    --transitive allow";
+        let warnings = out
+            .warnings
+            .iter()
+            .filter(|warning| warning.message == left)
+            .count();
+        let warned = applied && mode == TransitiveGate::Allow;
+        assert_eq!(warnings, usize::from(warned), "{case}");
+    }
+}
+
+/// A `fix` that drags another package to a fresh release keeps the batch only when a later round
+/// downgrades that package too, which `--package` can prevent.
+#[tokio::test]
+async fn fix_rejects_a_fresh_release_outside_its_scope() {
+    for scoped in [false, true] {
+        let TmpRoot { guard: _g, root } = tmp_root();
+        std::fs::write(root.join("collateral-once"), b"").unwrap();
+        let fresh = too_fresh_fix_releases();
+        let releases = ["a", "b"].map(|name| (name.to_string(), fresh.clone()));
+        let locked = [("a", "v1.0.2"), ("b", "v1.0.0")]
+            .map(|(name, version)| (name.to_string(), release_named(&fresh, version)));
+        let mut dragged = dep("b", "v1.0.0", true);
+        dragged.graph_floor = Some(Version::new("v1.0.0"));
+        let mut eco = fake(
+            root,
+            vec![dep("a", "v1.0.2", true), dragged],
+            Vec::new(),
+            HashMap::from(releases),
+            HashMap::from(locked),
+        );
+        eco.collateral_on_apply = vec![Change {
+            package: PackageId::new(GO, "b", Some("proxy.example".into())),
+            from: Version::new("v1.0.0"),
+            to: Version::new("v1.0.2"),
+            kind: UpdateKind::Patch,
+            downgrade: false,
+            direct: true,
+            members: Vec::new(),
+        }];
+        let mut options = opts();
+        if scoped {
+            options.package = vec![PatternGlob::new("a").unwrap()];
+        }
+
+        let out = workspace(eco, Baseline::default()).fix(&options).await;
+
+        assert!(out.errors.is_empty(), "{:?}", out.errors);
+        let rows = changes(&out.items);
+        let holds: Vec<_> = rows
+            .iter()
+            .filter_map(|item| {
+                Some((
+                    item.name.as_str(),
+                    item.skipped.as_ref()?.offending.as_deref(),
+                ))
+            })
+            .collect();
+        let hold = scoped.then_some(("a", Some("b from proxy.example")));
+        assert_eq!(holds, hold.into_iter().collect::<Vec<_>>());
+        let landed: Vec<_> = rows
+            .into_iter()
+            .filter(|item| item.applied)
+            .map(|item| (item.name, item.to))
+            .collect();
+        let expected = if scoped {
+            Vec::new()
+        } else {
+            [("a", "v1.0.1"), ("b", "v1.0.2"), ("b", "v1.0.1")]
+                .map(|(name, version)| (name.to_string(), version.to_string()))
+                .to_vec()
+        };
+        assert_eq!(landed, expected, "scoped: {scoped}, {:?}", out.items);
+    }
+}
+
 #[tokio::test]
 async fn upgrade_advances_a_matured_in_range_transitive_no_direct_pin_drags() {
     // The quinn-proto/dompurify class: a transitive's newer matured release exists, but no direct

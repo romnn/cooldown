@@ -5,12 +5,12 @@ use crate::app::change_key::ChangeKey;
 use cooldown_core::{BaselineViolation, Change, Dependency, PackageId};
 use std::collections::{HashMap, HashSet};
 
-/// The transitive-cooldown gate's decision over a freshly applied batch.
-pub(super) enum TransitiveGateVerdict {
+/// What the cooldown gate decides about a freshly applied batch.
+pub(super) enum BatchGateVerdict {
     /// Restore the journal; the batch must not be kept.
     RollBack,
-    /// Keep the batch, and either reconcile the violations it floated up or warn of those that
-    /// `--transitive allow` leaves in place.
+    /// Keep the batch for now, whether or not it leaves violations to reconcile, and warn of those
+    /// that `--transitive allow` leaves in place.
     Keep {
         reconcile_needed: bool,
         allowed: Vec<FixWarning>,
@@ -88,8 +88,9 @@ fn sort_violations(violations: &mut [BaselineViolation]) {
 pub(super) fn insert_graph_violation(
     violations: &mut HashMap<BaselineViolation, bool>,
     dep: &Dependency,
+    in_scope: bool,
 ) {
-    let reconcilable = dep
+    let lower_floor = dep
         .graph_floor
         .as_ref()
         .is_some_and(|floor| *floor != dep.current);
@@ -98,7 +99,7 @@ pub(super) fn insert_graph_violation(
             package: dep.package.clone(),
             version: dep.current.clone(),
         },
-        reconcilable,
+        in_scope && lower_floor,
     );
 }
 
