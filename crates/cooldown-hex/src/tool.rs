@@ -1091,7 +1091,10 @@ impl ReleaseFetcher for HexTool {
         _fetch: &FetchContext<'_>,
         _candidates: CandidateScope,
     ) -> Result<Vec<Release>> {
-        let raw = self.registry.releases(&hex_package(dep)?).await?;
+        let raw = self
+            .registry
+            .releases(&hex_package(dep)?, &dep.current)
+            .await?;
         Ok(build_releases(dep.current.as_str(), raw))
     }
 

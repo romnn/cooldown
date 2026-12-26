@@ -678,7 +678,7 @@ impl ReleaseFetcher for CargoTool {
         _fetch: &FetchContext<'_>,
         _candidates: cooldown_core::CandidateScope,
     ) -> Result<Vec<Release>> {
-        let raw = self.index.releases(&dep.package).await?;
+        let raw = self.index.releases(&dep.package, &dep.current).await?;
         Ok(build_releases(dep.current.as_str(), raw))
     }
 

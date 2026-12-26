@@ -10,7 +10,7 @@
 
 use async_trait::async_trait;
 use cooldown_core::{ArtifactId, CoreError, PackageId, PackageRegistry, RawRelease, Version};
-use cooldown_registry::{SharedHttp, ttl};
+use cooldown_registry::SharedHttp;
 use jiff::Timestamp;
 use std::collections::HashMap;
 
@@ -79,22 +79,17 @@ impl Conda {
         )
     }
 
-    async fn get_doc(&self, name: &str) -> Result<Option<PackageDoc>, CoreError> {
+    async fn get_doc(&self, name: &str, locked: &Version) -> Result<Option<PackageDoc>, CoreError> {
         let url = format!(
             "{}/package/{}/{name}",
             self.base.trim_end_matches('/'),
             self.channel
         );
-        let resp = self.http.get(&url, ttl::LISTING).await?;
-        if resp.is_not_found() {
-            return Ok(None);
-        }
-        if !resp.is_success() {
-            return Err(CoreError::transient(format!("{url}: HTTP {}", resp.status)));
-        }
-        let doc: PackageDoc = serde_json::from_str(&resp.body)
-            .map_err(|e| CoreError::Parse(format!("{name}: {e}")))?;
-        Ok(Some(doc))
+        let parse = |body: &str| {
+            serde_json::from_str(body).map_err(|e| CoreError::Parse(format!("{name}: {e}")))
+        };
+        let lists = |doc: &PackageDoc| doc.versions.iter().any(|listed| listed == locked.as_str());
+        self.http.get_listing(&url, parse, lists).await
     }
 
     /// Builds a version → earliest-upload-time map from the per-build `files` list.
@@ -122,8 +117,12 @@ impl Conda {
 
 #[async_trait]
 impl PackageRegistry for Conda {
-    async fn releases(&self, package: &PackageId) -> Result<Vec<RawRelease>, CoreError> {
-        let Some(doc) = self.get_doc(&package.name).await? else {
+    async fn releases(
+        &self,
+        package: &PackageId,
+        locked: &Version,
+    ) -> Result<Vec<RawRelease>, CoreError> {
+        let Some(doc) = self.get_doc(&package.name, locked).await? else {
             return Err(CoreError::NotFound(package.name.clone()));
         };
         let times = Self::earliest_times(doc.files);
@@ -148,7 +147,7 @@ impl PackageRegistry for Conda {
         version: &Version,
         _artifacts: &[ArtifactId],
     ) -> Result<Option<Timestamp>, CoreError> {
-        let Some(doc) = self.get_doc(&pkg.name).await? else {
+        let Some(doc) = self.get_doc(&pkg.name, version).await? else {
             return Ok(None);
         };
         let times = Self::earliest_times(doc.files);

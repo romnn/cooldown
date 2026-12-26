@@ -12,7 +12,7 @@
 use crate::version;
 use async_trait::async_trait;
 use cooldown_core::{ArtifactId, CoreError, PackageId, PackageRegistry, RawRelease, Version};
-use cooldown_registry::{SharedHttp, ttl};
+use cooldown_registry::SharedHttp;
 use jiff::Timestamp;
 
 const DEFAULT_BASE: &str = "https://api.github.com";
@@ -71,28 +71,34 @@ impl GitHubReleases {
     }
 
     /// Fetches up to the 100 most recent releases of `owner/repo`.
-    async fn get_releases(&self, repo: &str) -> Result<Option<Vec<GhRelease>>, CoreError> {
+    async fn get_releases(
+        &self,
+        repo: &str,
+        locked: &Version,
+    ) -> Result<Option<Vec<GhRelease>>, CoreError> {
         let url = format!(
             "{}/repos/{repo}/releases?per_page=100",
             self.base.trim_end_matches('/')
         );
-        let resp = self.http.get(&url, ttl::LISTING).await?;
-        if resp.is_not_found() {
-            return Ok(None);
-        }
-        if !resp.is_success() {
-            return Err(CoreError::transient(format!("{url}: HTTP {}", resp.status)));
-        }
-        let parsed: Vec<GhRelease> = serde_json::from_str(&resp.body)
-            .map_err(|e| CoreError::Parse(format!("{repo}: {e}")))?;
-        Ok(Some(parsed))
+        let parse = |body: &str| {
+            serde_json::from_str(body).map_err(|e| CoreError::Parse(format!("{repo}: {e}")))
+        };
+        let lists = |releases: &Vec<GhRelease>| {
+            let mut releases = releases.iter();
+            releases.any(|rel| version::strip_tag_prefix(&rel.tag_name) == locked.as_str())
+        };
+        self.http.get_listing(&url, parse, lists).await
     }
 }
 
 #[async_trait]
 impl PackageRegistry for GitHubReleases {
-    async fn releases(&self, package: &PackageId) -> Result<Vec<RawRelease>, CoreError> {
-        let Some(releases) = self.get_releases(&package.name).await? else {
+    async fn releases(
+        &self,
+        package: &PackageId,
+        locked: &Version,
+    ) -> Result<Vec<RawRelease>, CoreError> {
+        let Some(releases) = self.get_releases(&package.name, locked).await? else {
             return Err(CoreError::NotFound(package.name.clone()));
         };
         Ok(releases
@@ -123,7 +129,7 @@ impl PackageRegistry for GitHubReleases {
         version: &Version,
         _artifacts: &[ArtifactId],
     ) -> Result<Option<Timestamp>, CoreError> {
-        let Some(releases) = self.get_releases(&pkg.name).await? else {
+        let Some(releases) = self.get_releases(&pkg.name, version).await? else {
             return Ok(None);
         };
         Ok(self.guard(

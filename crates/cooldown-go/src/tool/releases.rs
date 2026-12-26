@@ -136,7 +136,7 @@ pub(super) async fn releases(
         cross_paths.extend(discover_lower_major_paths(proxy, module).await?);
         for path in cross_paths {
             let package = PackageId::new(super::GO_ID, path.clone(), registry.clone());
-            for release in proxy.releases(&package).await? {
+            for release in proxy.releases(&package, &dep.current).await? {
                 raw.push((path.clone(), release));
             }
         }

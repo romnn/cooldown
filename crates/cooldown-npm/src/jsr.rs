@@ -7,7 +7,7 @@
 
 use async_trait::async_trait;
 use cooldown_core::{ArtifactId, CoreError, PackageId, PackageRegistry, RawRelease, Version};
-use cooldown_registry::{SharedHttp, ttl};
+use cooldown_registry::SharedHttp;
 use jiff::Timestamp;
 use std::collections::HashMap;
 
@@ -76,25 +76,24 @@ impl JsrRegistry {
         format!("{}/{}/meta.json", self.base.trim_end_matches('/'), name)
     }
 
-    async fn get_meta(&self, name: &str) -> Result<Option<Meta>, CoreError> {
+    async fn get_meta(&self, name: &str, locked: &Version) -> Result<Option<Meta>, CoreError> {
         let url = self.meta_url(name);
-        let resp = self.http.get(&url, ttl::LISTING).await?;
-        if resp.is_not_found() {
-            return Ok(None);
-        }
-        if !resp.is_success() {
-            return Err(CoreError::transient(format!("{url}: HTTP {}", resp.status)));
-        }
-        let meta: Meta = serde_json::from_str(&resp.body)
-            .map_err(|e| CoreError::Parse(format!("{name}: {e}")))?;
-        Ok(Some(meta))
+        let parse = |body: &str| {
+            serde_json::from_str(body).map_err(|e| CoreError::Parse(format!("{name}: {e}")))
+        };
+        let lists = |meta: &Meta| meta.versions.contains_key(locked.as_str());
+        self.http.get_listing(&url, parse, lists).await
     }
 }
 
 #[async_trait]
 impl PackageRegistry for JsrRegistry {
-    async fn releases(&self, package: &PackageId) -> Result<Vec<RawRelease>, CoreError> {
-        let Some(meta) = self.get_meta(&package.name).await? else {
+    async fn releases(
+        &self,
+        package: &PackageId,
+        locked: &Version,
+    ) -> Result<Vec<RawRelease>, CoreError> {
+        let Some(meta) = self.get_meta(&package.name, locked).await? else {
             return Err(CoreError::NotFound(package.name.clone()));
         };
         Ok(meta
@@ -124,7 +123,7 @@ impl PackageRegistry for JsrRegistry {
         version: &Version,
         _artifacts: &[ArtifactId],
     ) -> Result<Option<Timestamp>, CoreError> {
-        let Some(meta) = self.get_meta(&pkg.name).await? else {
+        let Some(meta) = self.get_meta(&pkg.name, version).await? else {
             return Ok(None);
         };
         Ok(self.guard(

@@ -419,7 +419,7 @@ impl ReleaseFetcher for SwiftTool {
         _fetch: &FetchContext<'_>,
         _candidates: CandidateScope,
     ) -> Result<Vec<Release>> {
-        let raw = self.registry.releases(&dep.package).await?;
+        let raw = self.registry.releases(&dep.package, &dep.current).await?;
         Ok(build_releases(dep.current.as_str(), raw))
     }
 

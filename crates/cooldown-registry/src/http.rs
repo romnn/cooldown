@@ -92,6 +92,9 @@ pub struct HttpResponse {
     pub body: String,
     /// `true` if served from cache (a fresh hit, a 304 revalidation, or a stale fallback).
     pub from_cache: bool,
+    /// `true` if the server answered this request, with the body or with a `304` for the cached
+    /// copy, so the body is what it serves now.
+    pub answered: bool,
     /// `true` if the served cached copy was past its TTL — an offline hit on an aged entry, or
     /// the stale fallback after a network failure.
     ///
@@ -713,7 +716,10 @@ impl SharedHttp {
             refreshed.last_modified = last_modified.or(refreshed.last_modified);
             let _ = write_entry(&self.inner.cache_dir, cache_key, &refreshed);
             return Ok(Fetched {
-                response: cached_response(refreshed, false),
+                response: HttpResponse {
+                    answered: true,
+                    ..cached_response(refreshed, false)
+                },
                 network_status: status,
             });
         }
@@ -764,6 +770,7 @@ impl SharedHttp {
                 status,
                 body,
                 from_cache: false,
+                answered: true,
                 stale: false,
                 last_modified,
             },
@@ -888,6 +895,7 @@ fn cached_response(entry: CacheEntry, stale: bool) -> HttpResponse {
         status: entry.status,
         body: entry.body,
         from_cache: true,
+        answered: false,
         stale,
         last_modified: entry.last_modified,
     }
@@ -1017,7 +1025,7 @@ fn cache_is_fresh(entry: &CacheEntry, ttl: Duration) -> bool {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use indoc::{formatdoc, indoc};
 
@@ -1432,7 +1440,7 @@ mod tests {
     ///
     /// `reply` gets the zero-based request number and the lowercased request head.
     /// Every answer closes its connection, so the count is also the number of round trips.
-    async fn serve(
+    pub(crate) async fn serve(
         delay: Duration,
         reply: impl Fn(usize, &str) -> String + Send + Sync + 'static,
     ) -> (String, Arc<std::sync::atomic::AtomicUsize>) {
@@ -1467,7 +1475,7 @@ mod tests {
         (base, hits)
     }
 
-    fn ok(body: &str) -> String {
+    pub(crate) fn ok(body: &str) -> String {
         formatdoc! {"
             HTTP/1.1 200 OK\r
             etag: \"v1\"\r

@@ -6,7 +6,7 @@
 
 use async_trait::async_trait;
 use cooldown_core::{ArtifactId, CoreError, PackageId, PackageRegistry, RawRelease, Version};
-use cooldown_registry::{SharedHttp, ttl};
+use cooldown_registry::SharedHttp;
 use jiff::Timestamp;
 use std::collections::HashMap;
 
@@ -78,25 +78,31 @@ impl Hex {
         )
     }
 
-    async fn get_package(&self, name: &str) -> Result<Option<Package>, CoreError> {
+    async fn get_package(
+        &self,
+        name: &str,
+        locked: &Version,
+    ) -> Result<Option<Package>, CoreError> {
         let url = format!("{}/api/packages/{name}", self.base.trim_end_matches('/'));
-        let resp = self.http.get(&url, ttl::LISTING).await?;
-        if resp.is_not_found() {
-            return Ok(None);
-        }
-        if !resp.is_success() {
-            return Err(CoreError::transient(format!("{url}: HTTP {}", resp.status)));
-        }
-        let parsed: Package = serde_json::from_str(&resp.body)
-            .map_err(|e| CoreError::Parse(format!("{name}: {e}")))?;
-        Ok(Some(parsed))
+        let parse = |body: &str| {
+            serde_json::from_str(body).map_err(|e| CoreError::Parse(format!("{name}: {e}")))
+        };
+        let lists = |package: &Package| {
+            let mut releases = package.releases.iter();
+            releases.any(|release| release.version == locked.as_str())
+        };
+        self.http.get_listing(&url, parse, lists).await
     }
 }
 
 #[async_trait]
 impl PackageRegistry for Hex {
-    async fn releases(&self, package: &PackageId) -> Result<Vec<RawRelease>, CoreError> {
-        let Some(pkg) = self.get_package(&package.name).await? else {
+    async fn releases(
+        &self,
+        package: &PackageId,
+        locked: &Version,
+    ) -> Result<Vec<RawRelease>, CoreError> {
+        let Some(pkg) = self.get_package(&package.name, locked).await? else {
             return Err(CoreError::NotFound(package.name.clone()));
         };
         Ok(pkg
@@ -126,7 +132,7 @@ impl PackageRegistry for Hex {
         version: &Version,
         _artifacts: &[ArtifactId],
     ) -> Result<Option<Timestamp>, CoreError> {
-        let Some(package) = self.get_package(&pkg.name).await? else {
+        let Some(package) = self.get_package(&pkg.name, version).await? else {
             return Ok(None);
         };
         Ok(self.guard(
@@ -183,7 +189,10 @@ mod tests {
         )?);
 
         let releases = hex
-            .releases(&PackageId::new(cooldown_core::ToolId("hex"), "kit", None))
+            .releases(
+                &PackageId::new(cooldown_core::ToolId("hex"), "kit", None),
+                &Version::new("1.0.0"),
+            )
             .await?;
 
         let yanked: Vec<(&str, bool)> = releases

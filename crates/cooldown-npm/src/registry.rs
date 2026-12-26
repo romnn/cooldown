@@ -5,10 +5,11 @@
 use cooldown_core::{
     ArtifactId, CoreError, Dependency, FetchBatch, PackageId, RawRelease, Version,
 };
-use cooldown_registry::{SharedHttp, ttl};
+use cooldown_registry::{Listing, SharedHttp, ttl};
 use jiff::Timestamp;
 use std::collections::HashMap;
 use std::sync::Arc;
+use std::time::Duration;
 use tokio::sync::OnceCell;
 
 const DEFAULT_BASE: &str = "https://registry.npmjs.org";
@@ -202,9 +203,9 @@ impl NpmRegistry {
 
     /// The cache TTL for package-document fetches: zero (always revalidate) when
     /// [`Self::with_listing_revalidation`] enabled it, the shared listing TTL otherwise.
-    fn listing_ttl(&self) -> std::time::Duration {
+    fn listing_ttl(&self) -> Duration {
         if self.revalidate_listings {
-            std::time::Duration::ZERO
+            Duration::ZERO
         } else {
             ttl::LISTING
         }
@@ -236,19 +237,29 @@ impl NpmRegistry {
         )
     }
 
-    /// Fetches and parses the package document, returning `None` on a 404 so callers can decide
-    /// whether an absent package is a hard error (release listing) or simply unknown (publish-time
-    /// lookup).
-    async fn get_doc(&self, name: &str) -> Result<Option<Doc>, CoreError> {
+    /// Fetches and parses the package document, from a cached copy up to `ttl` old, returning
+    /// `None` on a 404 so callers can decide whether an absent package is a hard error (release
+    /// listing) or simply unknown (publish-time lookup).
+    async fn get_doc(
+        &self,
+        name: &str,
+        ttl: Duration,
+    ) -> Result<Option<Listing<Arc<Doc>>>, CoreError> {
         let url = self.doc_url(name);
-        let (resp, deferred) = self.http.get_deferred(&url, self.listing_ttl()).await?;
+        let (resp, deferred) = self.http.get_deferred(&url, ttl).await?;
         let doc = if resp.is_not_found() {
             Ok(None)
         } else if !resp.is_success() {
             Err(CoreError::transient(format!("{url}: HTTP {}", resp.status)))
         } else {
             serde_json::from_str(&resp.body)
-                .map(Some)
+                .map(|doc| {
+                    Some(Listing {
+                        contents: Arc::new(doc),
+                        answered: resp.answered,
+                        stale: resp.stale,
+                    })
+                })
                 .map_err(|e| CoreError::Parse(format!("{name}: {e}")))
         };
         // A compact trace leaves out a decoded document's bytes, often megabytes per package,
@@ -260,27 +271,49 @@ impl NpmRegistry {
         doc
     }
 
-    /// Fetches the package document as [`get_doc`](Self::get_doc) does, once per `batch`.
+    /// The package document that lists the `locked` version, unless the registry never published
+    /// it, read once for every copy of the package in `batch`.
     ///
-    /// Every copy of the package that the batch reads gets the outcome of the batch's one fetch,
-    /// success or failure, just as one fetch serves every version of a package.
+    /// The copies a cached document lacks share one more fetch, which asks the registry.
+    /// An unpublished version stays listed by its publish time.
+    async fn doc_listing(
+        &self,
+        name: &str,
+        locked: &Version,
+        batch: Option<&FetchBatch>,
+    ) -> Result<Option<Arc<Doc>>, CoreError> {
+        let locked = locked.as_str();
+        let lists =
+            |doc: &Arc<Doc>| doc.versions.contains_key(locked) || doc.time.contains_key(locked);
+        let fetch = |ttl| self.batch_doc(name, ttl, batch);
+        self.http
+            .listing_with(&self.doc_url(name), self.listing_ttl(), fetch, lists)
+            .await
+    }
+
+    /// Fetches the package document as [`get_doc`](Self::get_doc) does, once per `batch` and
+    /// `ttl`.
+    ///
+    /// Every copy of the package that the batch reads gets the outcome of that one fetch, success
+    /// or failure, just as one fetch serves every version of a package.
     /// A failure that cannot be handed to each copy unchanged is not kept, so the next copy
     /// fetches on its own.
     /// Without a batch, each call fetches.
     async fn batch_doc(
         &self,
         name: &str,
+        ttl: Duration,
         batch: Option<&FetchBatch>,
-    ) -> Result<Option<Arc<Doc>>, CoreError> {
-        let key = format!("npm package document {}", self.doc_url(name));
+    ) -> Result<Option<Listing<Arc<Doc>>>, CoreError> {
+        let key = format!("npm package document {} {ttl:?}", self.doc_url(name));
         let Some(cell) = batch.and_then(|batch| batch.entry(&key, OnceCell::<BatchDoc>::new))
         else {
-            return Ok(self.get_doc(name).await?.map(Arc::new));
+            return self.get_doc(name, ttl).await;
         };
         let outcome = cell
             .get_or_try_init(|| async {
-                match self.get_doc(name).await {
-                    Ok(doc) => Ok(Ok(doc.map(Arc::new))),
+                match self.get_doc(name, ttl).await {
+                    Ok(doc) => Ok(Ok(doc)),
                     Err(error) => DocFailure::of(&error).map(Err).ok_or(error),
                 }
             })
@@ -298,7 +331,7 @@ impl NpmRegistry {
         artifacts: &[ArtifactId],
         batch: Option<&FetchBatch>,
     ) -> Result<Option<Timestamp>, CoreError> {
-        let Some(doc) = self.batch_doc(&pkg.name, batch).await? else {
+        let Some(doc) = self.doc_listing(&pkg.name, version, batch).await? else {
             return Ok(None);
         };
         if !doc.serves(version, artifacts) {
@@ -315,7 +348,7 @@ impl NpmRegistry {
 }
 
 /// A package-document fetch outcome that the copies of one batch share.
-type BatchDoc = Result<Option<Arc<Doc>>, DocFailure>;
+type BatchDoc = Result<Option<Listing<Arc<Doc>>>, DocFailure>;
 
 /// A failed package-document fetch, in a form every copy that reads the document in one batch can
 /// receive as the same [`CoreError`].
@@ -370,7 +403,7 @@ impl NpmRegistry {
         batch: Option<&FetchBatch>,
     ) -> Result<NpmPackument, CoreError> {
         let name = &locked.package.name;
-        let Some(doc) = self.batch_doc(name, batch).await? else {
+        let Some(doc) = self.doc_listing(name, &locked.current, batch).await? else {
             return Err(CoreError::NotFound(name.clone()));
         };
         if !doc.serves(&locked.current, &locked.artifacts) {
@@ -676,6 +709,53 @@ mod tests {
             .await
             .expect("locked 17");
         assert_eq!(hits(&counter), 4);
+    }
+
+    /// The copies a cached document lacks share one request, and a document the registry has just
+    /// answered with is not asked for again.
+    #[tokio::test]
+    async fn a_batch_asks_once_for_the_copies_the_cached_document_lacks() {
+        use cooldown_core::{CandidateScope, FetchBatch, FetchContext, ReleaseFetcher as _};
+
+        let (base, counter) = serve_counting(|_| Some(LEFT_PAD.to_string()));
+        let cache = tempfile::tempdir().expect("tempdir");
+        let project = project("/repo");
+        for (revalidate_listings, expected) in [(false, 2), (true, 3)] {
+            let http = cooldown_registry::SharedHttp::new(
+                cache.path(),
+                cooldown_registry::HttpOptions::default(),
+            )
+            .expect("shared http");
+            let tool = crate::tool::NpmTool::<crate::lock::Npm>::new(super::NpmRegistry {
+                http,
+                base: base.clone(),
+                revalidate_listings,
+            });
+            let outside = FetchContext {
+                project: &project,
+                artifacts: cooldown_core::ArtifactScope::Environment,
+                batch: None,
+            };
+            if !revalidate_listings {
+                // The copy that the run finds in the cache.
+                let warm = tool.locked_release(&copy("16.0.0"), &outside).await;
+                assert!(warm.expect("locked 16").published_at.is_some());
+            }
+
+            let batch = FetchBatch::default();
+            let fetch = outside.in_batch(&batch);
+            let (newer, newest) = (copy("18.0.0"), copy("19.0.0"));
+            let (newer_locked, newest_locked, candidates) = tokio::join!(
+                tool.locked_release(&newer, &fetch),
+                tool.locked_release(&newest, &fetch),
+                tool.releases(&newer, &fetch, CandidateScope::AllowCrossMajor),
+            );
+
+            assert_eq!(newer_locked.expect("locked 18").published_at, None);
+            assert_eq!(newest_locked.expect("locked 19").published_at, None);
+            assert_eq!(candidates.expect("candidates").len(), 2);
+            assert_eq!(hits(&counter), expected);
+        }
     }
 
     /// A locked file the public registry does not serve belongs to another registry's package of

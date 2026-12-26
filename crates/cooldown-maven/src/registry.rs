@@ -113,20 +113,6 @@ impl MavenCentral {
         MAVEN_CENTRAL.to_string()
     }
 
-    /// Every release Central lists for `package`, as [`PackageRegistry::releases`] returns them,
-    /// plus the project's `pin` when the listing omits it.
-    ///
-    /// The pin is the anchor that every candidate is compared with, so it stays in the list even
-    /// when the metadata no longer names it; it is dated by the same rule as a listed version.
-    /// A snapshot pin is left out like every snapshot.
-    pub(crate) async fn releases_with_pin(
-        &self,
-        package: &PackageId,
-        pin: &Version,
-    ) -> Result<Vec<RawRelease>, CoreError> {
-        self.listing(&package.name, Some(pin.as_str())).await
-    }
-
     fn guard(&self, name: &str, vers: &str, t: Option<Timestamp>) -> Option<Timestamp> {
         let t = t?;
         Some(
@@ -154,15 +140,12 @@ impl MavenCentral {
     ///
     /// Returns [`CoreError::NotFound`] when Central has no metadata for `coord`, the errors of
     /// reading the metadata, and those of reading any version's POM.
-    async fn listing(&self, coord: &str, pin: Option<&str>) -> Result<Vec<RawRelease>, CoreError> {
+    async fn listing(&self, coord: &str, pin: &str) -> Result<Vec<RawRelease>, CoreError> {
         let coordinate = coordinate(coord)?;
         let Some(mut versions) = self.listed_versions(coordinate).await? else {
             return Err(CoreError::NotFound(coord.to_string()));
         };
-        if let Some(pin) = pin
-            && !is_snapshot(pin)
-            && !versions.iter().any(|listed| listed == pin)
-        {
+        if !is_snapshot(pin) && !versions.iter().any(|listed| listed == pin) {
             versions.push(pin.to_string());
         }
         let mut dates = vec![None; versions.len()];
@@ -320,8 +303,18 @@ fn is_release_pom(xml: &str, coordinate: Coordinate<'_>, version: &str) -> bool 
 
 #[async_trait]
 impl PackageRegistry for MavenCentral {
-    async fn releases(&self, package: &PackageId) -> Result<Vec<RawRelease>, CoreError> {
-        self.listing(&package.name, None).await
+    /// Every release Central lists for `package`, plus the `locked` one when the listing omits it.
+    ///
+    /// The locked version is the anchor that every candidate is compared with, so it stays in the
+    /// list even when the metadata does not name it; it is dated by the same rule as a listed
+    /// version.
+    /// A locked snapshot is left out like every snapshot.
+    async fn releases(
+        &self,
+        package: &PackageId,
+        locked: &Version,
+    ) -> Result<Vec<RawRelease>, CoreError> {
+        self.listing(&package.name, locked.as_str()).await
     }
 
     /// Dates `version` as [`releases`](PackageRegistry::releases) does, by its own POM, and a
@@ -528,6 +521,11 @@ mod tests {
         PackageId::new(ToolId("maven"), "software.amazon.awssdk:s3", None)
     }
 
+    /// A version the served metadata lists.
+    fn listed() -> Version {
+        Version::new("2.59.11")
+    }
+
     fn at(stamp: &str) -> Timestamp {
         stamp.parse().expect("a timestamp")
     }
@@ -570,7 +568,7 @@ mod tests {
         let cache = tempfile::tempdir().expect("cache");
 
         let releases = client(&central, &cache)
-            .releases(&package())
+            .releases(&package(), &listed())
             .await
             .expect("releases");
 
@@ -605,7 +603,7 @@ mod tests {
         let central = serve(repository).await;
         let cache = tempfile::tempdir().expect("cache");
         let online = client(&central, &cache)
-            .releases(&package())
+            .releases(&package(), &listed())
             .await
             .expect("online");
         let requests = central.files().len();
@@ -615,7 +613,7 @@ mod tests {
             ..Default::default()
         };
         let releases = client_with(&central, &cache, offline)
-            .releases(&package())
+            .releases(&package(), &listed())
             .await
             .expect("offline");
 
@@ -632,11 +630,11 @@ mod tests {
         let registry = client(&central, &cache);
 
         let releases = registry
-            .releases_with_pin(&package(), &Version::new("2.40.0"))
+            .releases(&package(), &Version::new("2.40.0"))
             .await
             .expect("releases");
         let listed = registry
-            .releases_with_pin(&package(), &Version::new("2.59.11"))
+            .releases(&package(), &Version::new("2.59.11"))
             .await
             .expect("releases");
 
@@ -656,7 +654,7 @@ mod tests {
         let cache = tempfile::tempdir().expect("cache");
 
         let error = client(&central, &cache)
-            .releases(&package())
+            .releases(&package(), &listed())
             .await
             .expect_err("no metadata");
 
@@ -729,7 +727,10 @@ mod tests {
             .published_at(&package(), &pin, &[])
             .await
             .expect("later run");
-        let listed = registry.releases(&package()).await.expect("releases");
+        let listed = registry
+            .releases(&package(), &listed())
+            .await
+            .expect("releases");
 
         assert_eq!(first, Some(at("2026-11-27T21:39:13Z")));
         assert_eq!(later, None);
@@ -764,7 +765,7 @@ mod tests {
         let cache = tempfile::tempdir().expect("cache");
 
         let releases = client(&central, &cache)
-            .releases(&package())
+            .releases(&package(), &listed())
             .await
             .expect("releases");
 
@@ -788,7 +789,7 @@ mod tests {
             .expect("lookup");
         let group = PackageId::new(ToolId("maven"), "software/../amazon:s3", None);
         let error = registry
-            .releases(&group)
+            .releases(&group, &listed())
             .await
             .expect_err("a coordinate with a path in it");
 
@@ -821,7 +822,7 @@ mod tests {
             .await
             .expect_err("a refused POM");
         let listing = registry
-            .releases(&package())
+            .releases(&package(), &listed())
             .await
             .expect_err("a listing with a refused POM");
 
@@ -850,7 +851,7 @@ mod tests {
             };
 
             let error = client_with(&central, &cache, options)
-                .releases(&package())
+                .releases(&package(), &listed())
                 .await
                 .expect_err("a throttled POM");
 
@@ -893,7 +894,7 @@ mod tests {
         };
 
         let error = client_with(&central, &cache, options)
-            .releases(&package())
+            .releases(&package(), &listed())
             .await
             .expect_err("a throttled POM");
 
@@ -934,8 +935,8 @@ mod tests {
         };
 
         let registry = client_with(&central, &cache, options);
-        let package = package();
-        let listing = registry.releases(&package);
+        let (package, pin) = (package(), Version::new("2.59.11"));
+        let listing = registry.releases(&package, &pin);
         let error = tokio::time::timeout(std::time::Duration::from_secs(10), listing)
             .await
             .expect("the listing ends without waiting for the stalled POM")

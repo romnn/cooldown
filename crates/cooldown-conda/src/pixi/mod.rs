@@ -260,7 +260,10 @@ impl ReleaseFetcher for PixiTool {
         _fetch: &FetchContext<'_>,
         _candidates: CandidateScope,
     ) -> Result<Vec<Release>> {
-        let raw: Vec<RawRelease> = self.registry(dep).releases(&dep.package).await?;
+        let raw: Vec<RawRelease> = self
+            .registry(dep)
+            .releases(&dep.package, &dep.current)
+            .await?;
         let mut releases = build_releases(dep.current.as_str(), raw);
         if dep.package.registry.as_deref() == Some(CONDA) {
             let age = locked_age(&dep.artifacts);
