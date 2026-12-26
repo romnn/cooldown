@@ -460,7 +460,7 @@ impl ToolWrite for SwiftTool {
         }
     }
 
-    // `swift package update` fetches the dependency into `.build/`, which `swift build` writes
+    // `swift package resolve` fetches the dependency into `.build/`, which `swift build` writes
     // too.
     fn mutation_installs(&self) -> bool {
         true
@@ -497,7 +497,7 @@ impl ToolWrite for SwiftTool {
     ) -> Result<ApplyAttempt> {
         let (project, plan, journal) = mutation.parts_for(self)?;
         // The apply starts from the prepared state and hands back that state, advanced only by
-        // what each `swift package update` wrote to `Package.resolved`, never a capture of the
+        // what each `swift package resolve` wrote to `Package.resolved`, never a capture of the
         // disk.
         // A change someone else makes to any other file, or one a failed command leaves, is
         // never taken for cooldown's own, and a rollback refuses to overwrite it.
@@ -517,7 +517,7 @@ impl ToolWrite for SwiftTool {
 
 impl SwiftTool {
     /// Lands `plan` in `project` from `state`, the prepared journal's state, which it leaves
-    /// holding what each `swift package update` wrote to `Package.resolved` on every exit.
+    /// holding what each `swift package resolve` wrote to `Package.resolved` on every exit.
     async fn apply_from(
         &self,
         project: &Project,
@@ -526,23 +526,30 @@ impl SwiftTool {
     ) -> Result<ApplyReport> {
         let mut report = ApplyReport::default();
         for change in &plan.changes {
-            // `swift package update <identity>` re-resolves one dependency within Package.swift's
-            // version constraints; the identity is the repository's basename.
+            // Swift pins the package at exactly this version, or fails if Package.swift or another
+            // package does not allow it; the identity is the repository's basename.
             let identity = change
                 .package
                 .name
                 .rsplit('/')
                 .next()
                 .unwrap_or(&change.package.name);
-            let args = vec!["package".into(), "update".into(), identity.to_string()];
-            let updated = state
+            let args = [
+                "package",
+                "resolve",
+                identity,
+                "--version",
+                change.to.as_str(),
+            ]
+            .map(ToOwned::to_owned);
+            let resolved = state
                 .run_native(
                     &[Utf8Path::new("Package.resolved")],
                     self.swift.run(&project.root, &args),
                     Result::is_ok,
                 )
                 .await?;
-            match updated {
+            match resolved {
                 Ok(()) => report.applied.push(change.clone()),
                 Err(e) => report.skipped.push(skipped_on_apply_error(change, e)?),
             }
@@ -586,7 +593,7 @@ mod tests {
             &script,
             indoc::formatdoc! {r#"
                 #!/bin/sh
-                [ "$1 $2" = "package update" ] || exit 1
+                [ "$*" = "package resolve swift-log --version 1.5.0" ] || exit 1
                 cp updated.resolved Package.resolved
                 exit {status}
             "#},
@@ -625,11 +632,11 @@ mod tests {
         })
     }
 
-    /// What a successful `swift package update` wrote to `Package.resolved` is the apply's own,
+    /// What a successful `swift package resolve` wrote to `Package.resolved` is the apply's own,
     /// so a rollback against the state the apply hands back puts the old pins back.
     #[cfg(unix)]
     #[tokio::test]
-    async fn what_swift_package_update_wrote_is_owned_by_the_apply() -> Result<()> {
+    async fn what_swift_package_resolve_wrote_is_owned_by_the_apply() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let root = Utf8Path::from_path(dir.path())
             .ok_or_else(|| CoreError::PathEncoding("non-UTF-8 temporary directory".into()))?;
@@ -655,11 +662,11 @@ mod tests {
         Ok(())
     }
 
-    /// A failed `swift package update` cannot show who changed `Package.resolved` while it ran, so
+    /// A failed `swift package resolve` cannot show who changed `Package.resolved` while it ran, so
     /// a change it leaves is a conflict rather than the apply's own, and a rollback keeps it.
     #[cfg(unix)]
     #[tokio::test]
-    async fn a_change_a_failed_swift_package_update_leaves_is_never_adopted() -> Result<()> {
+    async fn a_change_a_failed_swift_package_resolve_leaves_is_never_adopted() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let root = Utf8Path::from_path(dir.path())
             .ok_or_else(|| CoreError::PathEncoding("non-UTF-8 temporary directory".into()))?;

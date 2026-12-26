@@ -21,11 +21,12 @@ Publish times come from GitHub Releases.
 `cooldown` runs `swift`, or the program `COOLDOWN_SWIFT` names:
 
 - **`check`:** proves the pins current, as described below.
-- **`upgrade` and `fix`:** move each package with `swift package update <identity>`, which
-  re-resolves it within `Package.swift`'s version constraints.
+- **`upgrade` and `fix`:** move each package to its planned version with
+  `swift package resolve <identity> --version <version>`. A version that `Package.swift` or another
+  package does not allow is skipped.
 - **`--build`:** runs `swift build`.
 
-`swift package update` installs as it pins, so Swift upgrades run one at a time across ecosystems;
+`swift package resolve` installs as it pins, so Swift upgrades run one at a time across ecosystems;
 see [Several ecosystems at once]({{< ref "_index.md#several-ecosystems-at-once" >}}).
 
 ### How `check` proves the pins current
