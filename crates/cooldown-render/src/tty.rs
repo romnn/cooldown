@@ -9,7 +9,7 @@ use crate::model::{
 use comfy_table::{Cell, Color, ContentArrangement, Table};
 use cooldown_core::{Diagnostic, MemberRef, SkipReason, Status};
 use std::{
-    collections::{BTreeSet, HashMap, hash_map::Entry},
+    collections::{HashMap, hash_map::Entry},
     fmt::Write as _,
     hash::Hash,
 };
@@ -442,12 +442,12 @@ pub fn render_outdated(
     } else {
         let used_by = needs_used_by_column(items, |it| &it.project, |it| &it.members);
         // The errors below the table name the project a row failed in.
-        let failed = items.iter().filter(|item| item.error.is_some());
-        let failed_projects = failed.map(|item| &item.project).collect::<BTreeSet<_>>();
-        let failed_projects = failed_projects.len();
+        let mut failed = items.iter().filter(|item| item.error.is_some());
+        let first = failed.next().map(|item| &item.project);
+        let several_failed = failed.any(|item| Some(&item.project) != first);
         let project = project_column_needed(
             items,
-            show_projects || failed_projects > 1,
+            show_projects || several_failed,
             |item| item.project.as_str(),
             |item| {
                 (
@@ -1549,10 +1549,11 @@ fn push_diagnostics(
     }
 }
 
-/// What an error is about: its package, or else the project and file it names, so an error that
-/// stopped a whole project says which one.
+/// What an error is about: its package and the project below the root it is in, or else the project
+/// and file it names, so an error that stopped a whole project says which one.
 fn error_subject(error: &Diagnostic) -> String {
     match (&error.package, &error.project, &error.path) {
+        (Some(package), Some(project), _) if project != "." => format!("{package} in {project}"),
         (Some(package), ..) => package.clone(),
         (None, Some(project), Some(path)) => format!("{project} ({path})"),
         (None, Some(project), None) => project.clone(),
@@ -1605,8 +1606,8 @@ mod tests {
             .collect()
     }
 
-    /// An error about a package names it; one that stopped a whole project names the project and
-    /// the file it concerns instead of leaving the slot empty.
+    /// An error about a package names it and its project; one that stopped a whole project names the
+    /// project and the file it concerns instead of leaving the slot empty.
     #[test]
     fn an_error_line_names_its_package_or_else_its_project_and_file() {
         let project = Diagnostic::new(DiagnosticKind::ToolFailed, "tool `cargo` failed")
@@ -1619,7 +1620,7 @@ mod tests {
             out,
             indoc! {"
                 error [tool_failed] nested (Cargo.toml) tool `cargo` failed
-                error [tool_failed] regex tool `cargo` failed
+                error [tool_failed] regex in nested tool `cargo` failed
             "}
         );
     }
@@ -2298,9 +2299,10 @@ mod tests {
             ),
             failed("d", "web", failure("web", "no manifest")),
             failed("e", "web", failure("web", "no manifest")),
+            failed("c", "web", failure("web", "not found").with_package("c")),
         ];
         let summary = OutdatedSummary {
-            total: 5,
+            total: 6,
             skipped_stale_projects: 0,
             adoptable: 0,
             blocked: 0,
@@ -2309,7 +2311,7 @@ mod tests {
             exempt: 0,
             held: 0,
             unknown_age: 0,
-            errors: 5,
+            errors: 6,
         };
         let reported = [failure("web", "no manifest")];
 
@@ -2324,7 +2326,8 @@ mod tests {
             [
                 "error [config] web no manifest",
                 "error [config] app the disk is full",
-                "error [config] c no such package",
+                "error [config] c in app no such package",
+                "error [config] c in web not found",
             ]
         );
         // Rows failed in more than one project, so each says which is its own.
