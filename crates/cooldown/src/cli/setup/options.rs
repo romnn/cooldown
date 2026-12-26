@@ -116,12 +116,12 @@ pub(super) fn reject_offline_lock(lock: bool, offline: bool) -> Result<(), CoreE
 
 /// Whether the run is offline, and whether it is fresh.
 ///
-/// `--fresh` reads no cache and `--offline` nothing else, so an invocation that asks for one of them
-/// decides about both, and only without one does the configuration.
+/// A cache choice the invocation makes overrides both settings of the merged configuration.
 ///
 /// # Errors
 ///
-/// Returns [`CoreError::Config`] when the one that decides asks for both.
+/// Returns [`CoreError::Config`] for a choice that turns on both, since a fresh run reads no cache
+/// and an offline one nothing else.
 fn cache_use(
     overrides: &CliOverrides,
     configured: &CommandConfig,
@@ -447,7 +447,11 @@ mod tests {
         cfg: &CommandConfig,
         command: SetupCommand,
     ) -> eyre::Result<ResolvedInvocation> {
-        let matches = Cli::command().try_get_matches_from(args)?;
+        // The developer's own `COOLDOWN_OFFLINE` is no part of a test.
+        let parser = <Cli as clap::CommandFactory>::command()
+            .mut_arg("offline", |arg| arg.env(None::<&str>));
+        let parser = crate::cli::setup::configure_recovery_help(parser);
+        let matches = parser.try_get_matches_from(args)?;
         let cli = Cli::from_arg_matches(&matches)?;
         let overrides = CliOverrides::from_matches(&matches);
         Ok(resolve_invocation(&cli.global, &overrides, cfg, command)?)
