@@ -1,8 +1,8 @@
-use crate::proxy::GoProxy;
+use crate::proxy::{GoProxy, readable};
 use crate::semver;
 use cooldown_core::{
     CandidateScope, Dependency, MajorKey, PackageId, PackageRegistry, RawRelease, Release,
-    ReleaseOrder, ReleaseQuality, Result, UpdateKind, Version,
+    ReleaseFilter, ReleaseOrder, ReleaseQuality, Result, UpdateKind, Version,
 };
 use std::{cmp::Ordering, time::Duration};
 
@@ -187,33 +187,37 @@ async fn drop_foreign_declarations(
     if !raw.iter().any(|(path, release)| checked(path, release)) {
         return Ok(raw);
     }
-    match proxy.declared_path(module, dep.current.as_str()).await {
-        Ok(declared) if declared.as_deref() == Some(module) => {}
-        Err(err) if err.is_transient() => return Err(err),
-        Ok(_) | Err(_) => return Ok(raw),
+    if !declares_own_path(proxy, dep).await? {
+        return Ok(raw);
     }
     let checks = raw.iter().map(|(path, release)| async move {
-        if !checked(path, release) {
-            return Ok(true);
-        }
-        match proxy.declared_path(path, release.version.as_str()).await {
-            Ok(declared) => Ok(declared.is_none_or(|declared| declared == *path)),
-            Err(err) if err.is_transient() => Err(err),
-            Err(_) => Ok(true),
-        }
+        Ok(checked(path, release) && is_foreign(proxy, path, release.version.as_str()).await?)
     });
-    let keeps = futures::future::join_all(checks).await;
+    let foreign: Vec<Result<bool>> = futures::future::join_all(checks).await;
     let mut kept = Vec::with_capacity(raw.len());
-    for (entry, keep) in raw.into_iter().zip(keeps) {
-        if keep? {
+    for (entry, foreign) in raw.into_iter().zip(foreign) {
+        if !foreign? {
             kept.push(entry);
         }
     }
     Ok(kept)
 }
 
+/// Whether the `go.mod` of the locked `dep` declares the path it is required under.
+async fn declares_own_path(proxy: &GoProxy, dep: &Dependency) -> Result<bool> {
+    let module = dep.package.name.as_str();
+    let declared = readable(proxy.declared_path(module, dep.current.as_str()).await)?;
+    Ok(declared.as_deref() == Some(module))
+}
+
+/// Whether the `go.mod` of `path` at `version` declares another path.
+async fn is_foreign(proxy: &GoProxy, path: &str, version: &str) -> Result<bool> {
+    let declared = readable(proxy.declared_path(path, version).await)?;
+    Ok(declared.is_some_and(|declared| declared != path))
+}
+
 /// Dates the versions between the graph floor of `dep` and its locked one, newest first, until one
-/// that `fix` can take was published by `cutoff`.
+/// that `wanted` accepts was published by `cutoff`, and returns whether one was.
 ///
 /// [`releases`] leaves these without a date, since only a rollback reads them.
 /// Its answer is kept for the whole run, while the floor drops as `fix` moves other modules.
@@ -221,41 +225,33 @@ pub(super) async fn date_older(
     proxy: &GoProxy,
     dep: &Dependency,
     releases: &mut [Release],
+    wanted: &ReleaseFilter<'_>,
     cutoff: jiff::Timestamp,
-) -> Result<()> {
-    let module = &dep.package.name;
+) -> Result<bool> {
+    let module = dep.package.name.as_str();
     let own_path = major_key_for_path(module);
-    let older = releases
+    let above_floor = |release: &Release| {
+        dep.graph_floor.as_ref().is_none_or(|floor| {
+            semver::compare(release.version.as_str(), floor.as_str()) != Ordering::Less
+        })
+    };
+    let candidates = releases
         .iter_mut()
         .rev()
-        .skip_while(|release| release.version != dep.current)
-        .skip(1)
-        .filter(|release| release.major == own_path)
-        .take_while(|release| {
-            dep.graph_floor.as_ref().is_none_or(|floor| {
-                semver::compare(release.version.as_str(), floor.as_str()) != Ordering::Less
-            })
-        })
-        .filter(|release| {
-            release.quality.is_stable_like() || release.quality == dep.current_quality
-        });
-    for release in older {
-        let version = release.version.to_string();
-        let raw = proxy.releases_for(module, vec![version.clone()]).await?;
-        let published = raw.first().and_then(|raw| raw.published_at);
+        .take_while(|release| above_floor(release))
+        .filter(|release| release.major == own_path && wanted(release));
+    for release in candidates {
+        let version = release.version.as_str();
+        let published = proxy.release_date(module, version).await?;
         if published.is_none_or(|published| published > cutoff) {
             continue;
         }
-        let raw = raw.into_iter().map(|raw| (module.clone(), raw)).collect();
-        if !drop_foreign_declarations(proxy, dep, &version, raw)
-            .await?
-            .is_empty()
-        {
+        if !declares_own_path(proxy, dep).await? || !is_foreign(proxy, module, version).await? {
             release.published_at = published;
-            break;
+            return Ok(true);
         }
     }
-    Ok(())
+    Ok(false)
 }
 
 /// Build the module's own-path [`RawRelease`]s, fetching publish times only for the `current`

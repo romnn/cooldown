@@ -1131,6 +1131,7 @@ fn upgrade_in_a_workspace_picks_a_version_go_lists() {
     let pins = go_mod_pins(&fixture.read_bytes("app/go.mod"));
     let landed = pins.get("github.com/klauspost/compress");
     assert_eq!(landed.map(String::as_str), Some("v1.17.11"));
+}
 
 /// `fix` rolls a dependency back that only the project's own `go.mod` requires, past the older
 /// version that is too young as well (#475).

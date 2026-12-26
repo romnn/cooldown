@@ -1435,6 +1435,31 @@ pub fn downgrade_candidates(
     candidates.into_iter().map(|r| r.version.clone()).collect()
 }
 
+/// Whether an older release of `dep` would make a better target than `target`, the one
+/// [`evaluate_fix`] found among `releases`, if it had matured.
+pub fn better_downgrade<'a>(
+    dep: &'a Dependency,
+    releases: &[Release],
+    target: Option<&Version>,
+    layers: &[PolicyLayer],
+    ctx: &'a ResolveContext<'a>,
+) -> impl Fn(&Release) -> bool + Send + Sync + use<'a> {
+    let release = |version: &Version| releases.iter().find(|r| r.version == *version).cloned();
+    let current = release(&dep.current);
+    let target = target.and_then(release);
+    let max_major = current
+        .as_ref()
+        .and_then(|current| active_max_major(current, dep, layers, ctx, true));
+    move |r| {
+        !r.yanked
+            && target.as_ref().is_none_or(|target| r.order > target.order)
+            && current.as_ref().is_some_and(|current| {
+                r.order < current.order
+                    && downgrade_eligible(r, dep, current, max_major.as_ref(), ctx)
+            })
+    }
+}
+
 /// Whether policy lets `fix` move `dep` from its `current` release to the older `r`: a quality
 /// it accepts, on its major (unless majors are allowed), within `max-major`, and inside a declared
 /// upper bound.
@@ -1944,6 +1969,41 @@ mod tests {
         minor.kind_from_current = Some(UpdateKind::Minor);
         let verdict = evaluate_fix(&dep, &[minor, current], &layers, &ctx(), now);
         assert_eq!(verdict.held, Some(FixHold::Ineligible));
+    }
+
+    #[test]
+    fn a_better_downgrade_is_eligible_and_newer_than_the_target() {
+        let undated = |version: &str, order, kind| Release {
+            published_at: None,
+            kind_from_current: Some(kind),
+            ..dated(version, order, "2026-01-01T00:00:00Z")
+        };
+        let mut prerelease = undated("1.2.0-rc.1", 3, UpdateKind::Patch);
+        prerelease.quality = ReleaseQuality::Prerelease;
+        let releases = [
+            undated("0.9.0", 0, UpdateKind::Major),
+            undated("1.0.0", 1, UpdateKind::Minor),
+            undated("1.1.0", 2, UpdateKind::Minor),
+            prerelease,
+            undated("1.2.0", 4, UpdateKind::Patch),
+            undated("1.3.0", 5, UpdateKind::Minor),
+        ];
+        let dep = fix_dep("1.2.0");
+        let layers = [seven_day_layer()];
+        let better = |target: Option<&str>, allow_major| {
+            let target = target.map(Version::new);
+            let ctx = ResolveContext {
+                allow_major,
+                ..ctx()
+            };
+            let better = better_downgrade(&dep, &releases, target.as_ref(), &layers, &ctx);
+            let wanted = releases.iter().filter(|release| better(release));
+            wanted.map(|r| r.version.to_string()).collect::<Vec<_>>()
+        };
+
+        assert_eq!(better(None, false), ["1.0.0", "1.1.0"]);
+        assert_eq!(better(None, true), ["0.9.0", "1.0.0", "1.1.0"]);
+        assert_eq!(better(Some("1.0.0"), true), ["1.1.0"]);
     }
 
     #[test]

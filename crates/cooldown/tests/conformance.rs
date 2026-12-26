@@ -588,27 +588,28 @@ impl ReleaseFetcher for FakeEco {
             .cloned()
             .unwrap_or_default())
     }
-    /// Dates every release without a date at the instant the `older-date` marker holds, and records
-    /// the package in `dated-packages`.
+    /// Dates every wanted release at the instant the `older-date` marker holds, and records the
+    /// package in `dated-packages`.
     async fn date_older(
         &self,
         dep: &Dependency,
         releases: &mut [Release],
+        wanted: &ReleaseFilter<'_>,
         _cutoff: jiff::Timestamp,
         _fetch: &cooldown_core::FetchContext<'_>,
-    ) -> Result<()> {
+    ) -> Result<bool> {
         let Ok(date) = std::fs::read_to_string(self.root.join("older-date")) else {
-            return Ok(());
+            return Ok(false);
         };
-        for release in releases.iter_mut() {
-            release.published_at.get_or_insert(ts(&date));
+        for release in releases.iter_mut().filter(|release| wanted(release)) {
+            release.published_at = Some(ts(&date));
         }
         let mut dated = std::fs::OpenOptions::new()
             .create(true)
             .append(true)
             .open(self.root.join("dated-packages"))?;
         writeln!(dated, "{}", dep.package.name)?;
-        Ok(())
+        Ok(true)
     }
     async fn locked_release(
         &self,
