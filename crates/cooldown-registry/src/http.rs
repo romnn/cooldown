@@ -644,7 +644,8 @@ impl SharedHttp {
         let sent = match request {
             RequestKind::Pages { read, .. } => self.send_pages(url, request, read).await,
             RequestKind::Get { .. } | RequestKind::PostJson { .. } => {
-                self.send(url, shown, cached.as_ref(), request).await
+                let etag = cached.as_ref().and_then(|entry| entry.etag.as_deref());
+                self.send(url, shown, etag, request).await
             }
         };
         match sent {
@@ -667,11 +668,7 @@ impl SharedHttp {
         for number in 1.. {
             let answer = self.send(&url, &shown_url(&url)?, None, request).await?;
             if !(200..300).contains(&answer.status) {
-                // `read` did not choose what to keep of this body, so nothing is.
-                return Ok(Answer {
-                    body: String::new(),
-                    ..answer
-                });
+                return Ok(answer);
             }
             let page = read(number, &answer.body)?;
             items.extend(page.items);
@@ -688,13 +685,13 @@ impl SharedHttp {
         })
     }
 
-    /// Requests `url`, revalidating a `cached` copy, until the server answers or the retry budget
-    /// is spent.
+    /// Requests `url`, revalidating the cached copy with this `etag`, until the server answers or
+    /// the retry budget is spent.
     async fn send(
         &self,
         url: &str,
         shown: &str,
-        cached: Option<&CacheEntry>,
+        etag: Option<&str>,
         request: RequestKind<'_>,
     ) -> Result<Answer, SendError> {
         let host = reqwest::Url::parse(url)
@@ -719,7 +716,7 @@ impl SharedHttp {
             transport_failure = None;
             attempt += 1;
             tracing::debug!(host, method = request.method(), attempt, "http request");
-            match self.fetch_once(url, shown, cached, request).await {
+            match self.fetch_once(url, shown, etag, request).await {
                 Ok(answer) => {
                     tracing::trace!(status = answer.status, "http response");
                     return Ok(answer);
@@ -766,12 +763,12 @@ impl SharedHttp {
         }
     }
 
-    /// The request to send, which revalidates a `cached` copy.
+    /// The request to send, which revalidates the cached copy with this `etag`.
     fn outgoing(
         &self,
         url: &str,
         shown: &str,
-        cached: Option<&CacheEntry>,
+        etag: Option<&str>,
         request: RequestKind<'_>,
     ) -> reqwest::RequestBuilder {
         // Only a URL with user information is shown as another one.
@@ -789,7 +786,7 @@ impl SharedHttp {
                 .body(body.to_string()),
         };
         if request.uses_etag()
-            && let Some(etag) = cached.and_then(|entry| entry.etag.as_deref())
+            && let Some(etag) = etag
         {
             outgoing = outgoing.header(reqwest::header::IF_NONE_MATCH, etag);
         }
@@ -803,11 +800,11 @@ impl SharedHttp {
         &self,
         url: &str,
         shown: &str,
-        cached: Option<&CacheEntry>,
+        etag: Option<&str>,
         request: RequestKind<'_>,
     ) -> Result<Answer, FetchError> {
         let response = self
-            .outgoing(url, shown, cached, request)
+            .outgoing(url, shown, etag, request)
             .send()
             .await
             .map_err(|error| FetchError::Transient(format!("{shown}: {}", error.without_url())))?;
@@ -841,7 +838,14 @@ impl SharedHttp {
         } else {
             None
         };
-        let body = read_limited_body(response, shown).await?;
+        // What refuses a page is no part of the listing, so only its status counts.
+        let refused_page =
+            matches!(request, RequestKind::Pages { .. }) && !(200..300).contains(&status);
+        let body = if refused_page {
+            String::new()
+        } else {
+            read_limited_body(response, shown).await?
+        };
         if request.requires_body() && (200..300).contains(&status) && body.trim().is_empty() {
             return Err(FetchError::Transient(format!(
                 "{shown}: HTTP {status} with an empty body"
@@ -1656,8 +1660,9 @@ pub(crate) mod tests {
         let fallback = get(Duration::ZERO).await?;
         assert_eq!((fallback.body.as_str(), fallback.stale), (old, true));
 
-        // The server refuses the second page.
-        let refusal = ok("secret").replace("200 OK", "403 Forbidden");
+        // The server refuses the second page, and its explanation breaks off.
+        let refusal = ok("secret explanation").replace("200 OK", "403 Forbidden");
+        let refusal = refusal.replace(" explanation", "");
         *state.lock() = (ok("d c"), refusal);
         let refused = get(Duration::ZERO).await?;
         assert_eq!((refused.status, refused.body.as_str()), (403, ""));
