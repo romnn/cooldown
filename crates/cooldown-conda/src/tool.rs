@@ -156,6 +156,10 @@ impl ToolRead for CondaTool {
         version::classify_kind(from, to)
     }
 
+    fn compare_versions(&self, left: &str, right: &str) -> Option<std::cmp::Ordering> {
+        Some(version::compare(left, right))
+    }
+
     async fn dependencies(&self, project: &Project, scope: DepScope) -> Result<Vec<Dependency>> {
         // conda-world locks do not mark direct vs. transitive, so cross-reference the source manifest
         // (`environment.yml`): a package named there is direct, the rest transitive. The

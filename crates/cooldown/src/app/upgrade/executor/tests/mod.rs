@@ -22,11 +22,36 @@ use cooldown_core::{
     GraphHoldEdge, GraphHoldKind, MajorKey, MemberRef, PackageId, ProjectMutationJournal, Release,
     ReleaseOrder, ReleaseQuality, SkipReason, ToolId, UpdateKind, Version,
 };
+use std::cmp::Ordering;
 use std::collections::HashSet;
 
 mod cargo_trials;
 mod node_trials;
 mod room;
+
+/// The parts of a dotted numeric version, the only shape the fakes lock.
+fn version_parts(version: &str) -> Vec<u32> {
+    version
+        .split('.')
+        .map(|part| part.parse().expect("numeric version part"))
+        .collect()
+}
+
+/// The kind of the step between two versions, as the fakes classify it.
+fn step_kind(from: &str, to: &str) -> UpdateKind {
+    let (from, to) = (version_parts(from), version_parts(to));
+    let differs = |part| from.get(part) != to.get(part);
+    match (differs(0), differs(1)) {
+        (true, _) => UpdateKind::Major,
+        (false, true) => UpdateKind::Minor,
+        (false, false) => UpdateKind::Patch,
+    }
+}
+
+/// The order of two versions, as the fakes compare them.
+fn version_order(left: &str, right: &str) -> Ordering {
+    version_parts(left).cmp(&version_parts(right))
+}
 
 /// A residual hold names its offender's age and window in the largest whole unit, so a window
 /// under a day still reads as more than zero.
@@ -360,8 +385,8 @@ fn conflict_skip_message_names_the_package_a_ceiling_hold_would_lift() {
 #[test]
 fn conflict_skip_message_passes_through_non_conflict_reasons() {
     assert_eq!(
-        conflict_skip_message(SkipReason::NeedsMajor, Some("bar"), "foo"),
-        SkipReason::NeedsMajor.message()
+        conflict_skip_message(SkipReason::PinHeld, Some("bar"), "foo"),
+        SkipReason::PinHeld.message()
     );
 }
 
@@ -1355,6 +1380,7 @@ fn a_memberless_candidate_lands_as_collateral_only_once_its_source_is_gone() {
     committed.mark_committed(CommittedBatch {
         violations_after: HashSet::new(),
         crossings_after: HashSet::new(),
+        major_steps_after: HashSet::new(),
         admitted_crossings: HashSet::new(),
         reconcile_needed: false,
         allowed: Vec::new(),
@@ -1378,6 +1404,7 @@ fn restore_conflict_does_not_claim_rows_from_an_earlier_committed_batch() {
     committed.mark_committed(CommittedBatch {
         violations_after: HashSet::new(),
         crossings_after: HashSet::new(),
+        major_steps_after: HashSet::new(),
         admitted_crossings: HashSet::new(),
         reconcile_needed: false,
         allowed: Vec::new(),
@@ -1703,6 +1730,7 @@ fn landed_targets_require_committed_evidence_for_each_original_copy() {
     outcome.mark_committed(CommittedBatch {
         violations_after: HashSet::new(),
         crossings_after: HashSet::new(),
+        major_steps_after: HashSet::new(),
         admitted_crossings: HashSet::new(),
         reconcile_needed: false,
         allowed: Vec::new(),
@@ -1730,6 +1758,7 @@ fn restored_applied_rows_are_not_landed_evidence() {
     committed.mark_committed(CommittedBatch {
         violations_after: HashSet::new(),
         crossings_after: HashSet::new(),
+        major_steps_after: HashSet::new(),
         admitted_crossings: HashSet::new(),
         reconcile_needed: false,
         allowed: Vec::new(),
@@ -1768,6 +1797,7 @@ fn only_a_committed_attestation_supersedes_a_change() {
         outcome.mark_committed(CommittedBatch {
             violations_after: HashSet::new(),
             crossings_after: HashSet::new(),
+            major_steps_after: HashSet::new(),
             admitted_crossings: HashSet::new(),
             reconcile_needed: false,
             allowed: Vec::new(),

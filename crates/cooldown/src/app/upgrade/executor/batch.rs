@@ -99,6 +99,8 @@ pub(super) struct CommittedBatch {
     pub(super) violations_after: HashSet<BaselineViolation>,
     /// The graph's versions above their configured `max-major` after this batch.
     pub(super) crossings_after: HashSet<BaselineViolation>,
+    /// The declared packages this batch leaves on another major without `--major`.
+    pub(super) major_steps_after: HashSet<BaselineViolation>,
     /// The versions outside a configured `max-major` this batch's planned changes authorize.
     pub(super) admitted_crossings: HashSet<BaselineViolation>,
     /// Whether the batch floated up violations the reconcile pass should mature down.

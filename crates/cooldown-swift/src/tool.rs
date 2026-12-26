@@ -130,6 +130,10 @@ impl ToolRead for SwiftTool {
         version::classify_kind(from, to)
     }
 
+    fn compare_versions(&self, left: &str, right: &str) -> Option<std::cmp::Ordering> {
+        Some(version::compare(left, right))
+    }
+
     async fn dependencies(&self, project: &Project, scope: DepScope) -> Result<Vec<Dependency>> {
         // Package.resolved is the resolved graph and does not mark which pins are direct, so cross-
         // reference the manifest: a pin declared via `.package(url: …)` in Package.swift is direct,

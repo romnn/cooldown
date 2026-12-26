@@ -556,6 +556,10 @@ impl ToolRead for YarnTool {
         self.classic.classify_update_kind(from, to)
     }
 
+    fn compare_versions(&self, left: &str, right: &str) -> Option<std::cmp::Ordering> {
+        self.classic.compare_versions(left, right)
+    }
+
     fn advisory_version(&self, version: &str) -> String {
         self.classic.advisory_version(version)
     }

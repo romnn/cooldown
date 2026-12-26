@@ -175,6 +175,41 @@ fn upgrade_converges_to_a_fixed_point() {
     );
 }
 
+/// An upgrade moves the packages it planned and leaves the others alone: one whose only update is a
+/// major stays without `--major`, and `--package` keeps every other package where it is (#425).
+#[test]
+fn upgrade_moves_only_the_planned_packages() {
+    skip_if_missing!("uv");
+    let fixture = Fixture::new();
+    fixture.write(
+        "pyproject.toml",
+        indoc! {r#"
+            [project]
+            name = "cooldown-uv-open-requirements"
+            version = "0.1.0"
+            requires-python = ">=3.10"
+            dependencies = ["attrs>=22", "click>=8.0", "idna>=3"]
+        "#},
+    );
+    fixture.write(".python-version", PYTHON_VERSION);
+    seed_lock(&fixture, "2024-01-15T00:00:00Z");
+    let seeded = fixture.read_bytes("uv.lock");
+    let moved = |fixture: &Fixture| {
+        changed_packages(&seeded, &fixture.read_bytes("uv.lock"), toml_lock_pins)
+            .into_iter()
+            .collect::<Vec<_>>()
+    };
+
+    let one = fixture.cooldown_json(&["upgrade", "--package", "click", "--freeze", FREEZE]);
+    assert!(one.ok(), "{one:?}");
+    assert_eq!(moved(&fixture), ["click"]);
+
+    // attrs numbers its releases by year, so each new year is a major.
+    let all = fixture.cooldown_json(&["upgrade", "--freeze", FREEZE]);
+    assert!(all.ok(), "{all:?}");
+    assert_eq!(moved(&fixture), ["click", "idna"]);
+}
+
 #[test]
 fn upgrade_reports_every_moved_version_no_silent_change() {
     skip_if_missing!("uv");

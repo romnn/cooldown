@@ -4,6 +4,7 @@ use crate::cutoff::Cutoffs;
 use camino::Utf8Path;
 use cooldown_adapter_util::{resolve_program, supervised_output};
 use cooldown_core::{CoreError, ToolTermination, VerifyReport, failure_detail};
+use std::collections::BTreeMap;
 use tokio::process::Command;
 
 /// A handle to the project's own `uv` binary, used only as the resolution/apply engine.
@@ -133,28 +134,12 @@ impl Uv {
         }
     }
 
-    /// Re-resolves the **whole** dependency graph once under cooldown's window, letting uv settle every
-    /// conflict itself.
+    /// Re-locks the project under cooldown's window, letting uv settle every conflict itself.
     ///
-    /// With `upgrade = true` it runs `uv lock --upgrade --exclude-newer <cutoff>`: uv re-resolves the
-    /// entire graph to the maximal versions admissible under the cutoff, resolving every mutual
-    /// exclusion (e.g. raising `huggingface-hub` forces `typer` down) on its own. The result is the
-    /// unique maximal-within-window lock, so a second identical invocation is a fixed point — no
-    /// per-package pins, no oscillation, and no package outside an explicit candidate set is left to
-    /// drift silently, because *every* package is re-resolved under the same cutoff.
-    ///
-    /// With `upgrade = false` it runs `uv lock --exclude-newer <cutoff>` (no `--upgrade`): a minimal
-    /// re-lock that lowers only the packages whose locked version is now *newer* than the cutoff (a
-    /// too-fresh pin is invalid under `--exclude-newer`, so uv must mature it down) while leaving every
-    /// already-compliant package untouched. This is the `fix` / reconcile form — roll the too-fresh
-    /// deps back to the window without otherwise churning the graph.
-    ///
-    /// `ceilings` caps specific packages at `<= version` via uv's own `--upgrade-package <name><=<v>`.
-    /// It is empty in the uniform-window case (one global cutoff governs the whole graph); cooldown
-    /// adds a ceiling only for a package whose verdict is stricter than the global window — a longer
-    /// per-package window, a floor, or an exempt freeze — so that per-package policy is enforced
-    /// without pinning the rest of the graph. The default cutoff still applies to every other
-    /// package, and each per-package cutoff in `cutoffs` to its own package.
+    /// Each package of `bounds` moves to the newest version up to its bound that the graph allows,
+    /// as `uv lock --upgrade-package <name><=<bound>`.
+    /// Every other package keeps its locked version unless that version no longer fits: one that
+    /// moves needs another, or the package is newer than its cutoff and must mature down.
     ///
     /// # Errors
     ///
@@ -163,17 +148,13 @@ impl Uv {
     pub async fn lock_resolve(
         &self,
         dir: &Utf8Path,
-        upgrade: bool,
-        ceilings: &[(String, String)],
+        bounds: &BTreeMap<&str, &str>,
         cutoffs: &Cutoffs,
     ) -> Result<(), CoreError> {
         let mut args = vec!["lock".to_string()];
-        if upgrade {
-            args.push("--upgrade".to_string());
-        }
-        for (name, version) in ceilings {
+        for (name, bound) in bounds {
             args.push("--upgrade-package".to_string());
-            args.push(format!("{name}<={version}"));
+            args.push(format!("{name}<={bound}"));
         }
         let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
         self.run(dir, &arg_refs, cutoffs).await

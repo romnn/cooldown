@@ -28,6 +28,7 @@ use cooldown_core::{
 };
 use cooldown_registry::SharedHttp;
 use jiff::Timestamp;
+use std::collections::BTreeMap;
 use std::path::Path;
 use std::sync::Arc;
 
@@ -284,6 +285,10 @@ impl ToolRead for UvTool {
 
     fn classify_update_kind(&self, from: &str, to: &str) -> Option<UpdateKind> {
         version::classify_kind(from, to)
+    }
+
+    fn compare_versions(&self, left: &str, right: &str) -> Option<std::cmp::Ordering> {
+        Some(version::compare(left, right))
     }
 
     async fn dependencies(&self, project: &Project, scope: DepScope) -> Result<Vec<Dependency>> {
@@ -550,6 +555,35 @@ fn locked_versions(lock: &UvLock) -> std::collections::HashMap<String, String> {
         .collect()
 }
 
+/// The highest version each package of `changes` may end on.
+///
+/// uv applies one bound to every fork of a package, so it has to admit the versions `lock` holds
+/// that no change moves, beside the targets of those that move.
+fn upgrade_bounds<'a>(lock: &'a UvLock, changes: &'a [Change]) -> BTreeMap<&'a str, &'a str> {
+    let mut bounds = BTreeMap::new();
+    for change in changes {
+        let name = change.package.name.as_str();
+        let moves = |version: &str| {
+            changes
+                .iter()
+                .any(|other| other.package.name == name && other.from.as_str() == version)
+        };
+        let kept = lock
+            .packages
+            .iter()
+            .filter(|package| package.name == name)
+            .filter_map(|package| package.version.as_deref())
+            .filter(|version| !moves(version));
+        let bound = bounds.entry(name).or_insert(change.to.as_str());
+        for version in kept.chain([change.to.as_str()]) {
+            if version::compare(version, bound).is_gt() {
+                *bound = version;
+            }
+        }
+    }
+    bounds
+}
+
 /// A net version change `apply` derived from the before/after lock diff for a package the plan did not
 /// itself name — collateral movement the whole-graph re-resolve forced. Reported so no package's
 /// version change is ever silent: a forced downgrade of a non-candidate (e.g. `typer` regressing
@@ -605,21 +639,14 @@ fn collateral_changes(
 }
 
 impl UvTool {
-    /// Re-resolve the **whole** graph once under cooldown's window, honoring [`RewriteMode`] for the
-    /// planned candidates and any per-package ceilings cooldown's verdict imposes.
+    /// Moves the planned candidates in one resolve of the whole graph under cooldown's window,
+    /// honoring [`RewriteMode`] for their declared requirements.
     ///
-    /// `upgrade` selects `uv lock --upgrade` (forward, maximal-within-window) versus a plain re-lock
-    /// (minimal, matures only too-fresh pins down — the `fix`/reconcile form). Widening runs only for
-    /// the planned candidates whose declared `pyproject` requirement would otherwise cap them below
-    /// their target: `Always` widens every candidate up front; `Auto` widens only those the resolve
-    /// left short of their target because of their *own* declared cap (a candidate held by *another*
-    /// package's requirement is a real conflict the full-lock diff then reports, not a missing widen).
-    ///
-    /// After the global-window resolve, any planned candidate that landed *newer* than cooldown's
-    /// target (because that package carries a stricter-than-global per-package window, a floor, or an
-    /// exempt freeze) is re-capped to its target via uv's `--upgrade-package <name><=<target>` and the
-    /// graph re-resolved, so a per-package window is enforced natively without pinning the rest of the
-    /// graph. The uniform-window case adds no ceilings and is a single whole-graph resolve.
+    /// Widening runs only for the planned candidates whose declared `pyproject` requirement would
+    /// otherwise cap them below their target: `Always` widens every candidate up front; `Auto`
+    /// widens only those the resolve left short of their target because of their *own* declared cap
+    /// (a candidate held by *another* package's requirement is a real conflict the full-lock diff
+    /// then reports, not a missing widen).
     ///
     /// Neither widening touches a candidate the project's own `[tool.uv]` declarations hold: an
     /// override makes uv ignore the declared requirement, and a constraint excluding the target
@@ -629,9 +656,9 @@ impl UvTool {
         &self,
         project: &Project,
         plan: &Plan,
-        upgrade: bool,
         state: &mut ProjectMutationState,
     ) -> Result<()> {
+        let upgrade = plan.changes.iter().any(|change| !change.downgrade);
         let local = LocalConstraints::read(&project.manifest)?;
         let widenable = |change: &Change| {
             !local.overrides(&change.package.name)
@@ -644,7 +671,9 @@ impl UvTool {
                 widen_declarations(project, state, change)?;
             }
         }
-        self.lock_once(project, upgrade, &[], state).await?;
+        let lock = read_lock(project)?;
+        let bounds = upgrade_bounds(&lock, &plan.changes);
+        self.lock_once(project, &bounds, state).await?;
 
         if upgrade && matches!(plan.rewrite, RewriteMode::Auto) {
             // Widen only the candidates uv could not raise to their target because their own declared
@@ -667,27 +696,8 @@ impl UvTool {
                 if !widened_any {
                     break;
                 }
-                self.lock_once(project, upgrade, &[], state).await?;
+                self.lock_once(project, &bounds, state).await?;
             }
-        }
-
-        // Per-package window enforcement: a candidate the global-window resolve placed *above*
-        // cooldown's target carries a stricter-than-global window (a longer per-package age, a floor,
-        // or an exempt freeze that cooldown already folded into the target). Cap exactly those packages
-        // at their target and re-resolve; the uniform case finds none and skips this entirely.
-        let after = locked_versions(&read_lock(project)?);
-        let ceilings: Vec<(String, String)> = plan
-            .changes
-            .iter()
-            .filter(|change| {
-                after
-                    .get(&change.package.name)
-                    .is_some_and(|locked| version::compare(locked, change.to.as_str()).is_gt())
-            })
-            .map(|change| (change.package.name.clone(), change.to.as_str().to_string()))
-            .collect();
-        if !ceilings.is_empty() {
-            self.lock_once(project, upgrade, &ceilings, state).await?;
         }
         Ok(())
     }
@@ -742,16 +752,14 @@ impl UvTool {
     async fn lock_once(
         &self,
         project: &Project,
-        upgrade: bool,
-        ceilings: &[(String, String)],
+        bounds: &BTreeMap<&str, &str>,
         state: &mut ProjectMutationState,
     ) -> Result<()> {
         let cutoffs = Cutoffs::for_project(project);
         state
             .run_native(
                 &[Utf8Path::new("uv.lock")],
-                self.uv
-                    .lock_resolve(&project.root, upgrade, ceilings, &cutoffs),
+                self.uv.lock_resolve(&project.root, bounds, &cutoffs),
                 Result::is_ok,
             )
             .await?
@@ -844,16 +852,9 @@ impl UvTool {
             .map(|lock| locked_versions(&lock))
             .unwrap_or_default();
 
-        // The whole graph is re-resolved in one pass under cooldown's window: `--upgrade` for forward
-        // moves (maximal-within-window), a plain re-lock for an all-downgrade plan (`fix`/reconcile —
-        // mature only the too-fresh pins). uv settles every conflict itself, so the result is the unique
-        // fixed point under the window — no per-package pins for the bulk of the graph, no oscillation,
-        // and no package left to drift unreported because *every* package is re-resolved under the cutoff.
-        let upgrade = !lock_plan.changes.iter().all(|change| change.downgrade);
-        match self
-            .whole_graph_resolve(project, &lock_plan, upgrade, state)
-            .await
-        {
+        // One resolve settles every candidate and conflict together, so a second identical run finds
+        // nothing to move.
+        match self.whole_graph_resolve(project, &lock_plan, state).await {
             Ok(()) => {}
             Err(err) if err.is_tool_spawn_failure() => return Err(err),
             // The whole resolve is unsatisfiable (no consistent lock under the window). Propagate so
@@ -1492,6 +1493,7 @@ mod tests {
                 [ "$1" = lock ] || exit 1
                 run=$(( $(cat locks.count 2>/dev/null || echo 0) + 1 ))
                 echo "$run" > locks.count
+                echo "$*" >> commands.log
                 [ ! -f "lock.$run.fails" ] || exit 1
                 cp locked.toml uv.lock
                 [ ! -f meddle.sh ] || . ./meddle.sh
@@ -1547,6 +1549,71 @@ mod tests {
             report,
             postimage: *postimage,
         })
+    }
+
+    /// Every planned change is a target of `uv lock`, a downgrade too, and nothing else may move:
+    /// `--upgrade` would move every package of the project.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn uv_is_asked_to_move_only_the_planned_packages() -> eyre::Result<()> {
+        for (to, downgrade) in [("0.28.1", false), ("0.26.0", true)] {
+            let scripted = scripted_uv()?;
+            let root = &scripted.project.root;
+            std::fs::write(
+                root.join("locked.toml"),
+                STARTING_LOCK.replace("0.27.0", to),
+            )?;
+            let plan = Plan {
+                changes: vec![Change {
+                    downgrade,
+                    ..change("httpx", "0.27.0", to)
+                }],
+                ..Plan::default()
+            };
+
+            let mutation =
+                PreparedMutation::prepare(&scripted.tool, &scripted.project, &plan).await?;
+            scripted.tool.apply(&mutation).await?;
+
+            assert_eq!(
+                std::fs::read_to_string(root.join("commands.log"))?,
+                format!("lock --upgrade-package httpx<={to}\n")
+            );
+        }
+        Ok(())
+    }
+
+    /// uv has one bound for all forks of a package, so a fork that moves leaves room for the one
+    /// that stays, and a fork that moves down does not.
+    #[test]
+    fn one_bound_admits_every_fork_of_a_package() -> eyre::Result<()> {
+        let lock = UvLock::parse(indoc! {r#"
+            version = 1
+
+            [[package]]
+            name = "numpy"
+            version = "1.26.3"
+
+            [[package]]
+            name = "numpy"
+            version = "2.2.3"
+        "#})?;
+        let bound = |changes: &[Change]| {
+            upgrade_bounds(&lock, changes)
+                .get("numpy")
+                .map(ToString::to_string)
+        };
+
+        let lower = change("numpy", "1.26.3", "1.26.4");
+        assert_eq!(
+            bound(std::slice::from_ref(&lower)).as_deref(),
+            Some("2.2.3")
+        );
+        let raised = [lower.clone(), change("numpy", "2.2.3", "2.3.0")];
+        assert_eq!(bound(&raised).as_deref(), Some("2.3.0"));
+        let lowered = [lower, change("numpy", "2.2.3", "2.1.0")];
+        assert_eq!(bound(&lowered).as_deref(), Some("2.1.0"));
+        Ok(())
     }
 
     /// The widened `pyproject.toml` and the lock `uv lock` wrote are the apply's own: the state it

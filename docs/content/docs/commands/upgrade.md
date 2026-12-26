@@ -249,6 +249,13 @@ By default `upgrade` moves the **whole graph**: it advances each dependency — 
 - **`--transitive hide`** — plan direct dependencies only. A re-lock can still move transitives; such moves stay visible as rows where the lock proves them, and as `added` and `removed` rows where it cannot.
 - **`--transitive allow`** — still advance the graph, but leave a floated-up too-fresh transitive in place (reported, not rolled back).
 
+A planned release can need a newer version of a package the run did not plan to move.
+`cooldown` judges that move like any other, by the step from the version your lock had: a longer
+[window per kind]({{< ref "../configuration/basics.md" >}}) applies to it, and a package you declare
+needs `--major` to reach another major. When the policy holds the step back, the planned release is
+held, and its row names the package. A transitive follows the packages that require it to another
+major.
+
 ## Held candidates
 
 A candidate the whole-graph resolve could not land is reported `skipped`, and its **Reason** says
@@ -447,7 +454,8 @@ cooldown upgrade --major -p 'serde*'
 
 When `upgrade` holds a cross-major update back, it explains the required action:
 
-- `needs --major` means re-run with `--major`.
+- `needs --major` means re-run with `--major`. When the row names another package, adopting the
+  candidate would move that package, which you declare, to another major.
 - `declared_bound_held` means pass `--rewrite` to cross and rewrite the manifest's explicit
   `<`/`<=` bound, or on Cargo a requirement as tight as one, such as `~2.6`. Bundler and Hex never
   rewrite the manifest (`Gemfile`, `mix.exs`), so there the row asks you to loosen the requirement

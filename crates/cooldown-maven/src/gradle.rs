@@ -590,6 +590,10 @@ impl ToolRead for GradleTool {
         version::classify_kind(from, to)
     }
 
+    fn compare_versions(&self, left: &str, right: &str) -> Option<std::cmp::Ordering> {
+        Some(version::compare(left, right))
+    }
+
     /// Every locked module counts as direct in either scope.
     ///
     /// The lock does not say which ones the build declares, and a build script is a program that

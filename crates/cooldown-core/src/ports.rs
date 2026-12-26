@@ -21,6 +21,7 @@ use crate::policy::{Origin, PolicyLayer, Rule, Selector, WindowSpec};
 use async_trait::async_trait;
 use camino::{Utf8Path, Utf8PathBuf};
 use jiff::{SignedDuration, Timestamp};
+use std::cmp::Ordering;
 use std::sync::Arc;
 
 /// What an adapter can express, so the conformance suite can capability-gate the right invariants.
@@ -154,6 +155,14 @@ pub trait ToolRead: Send + Sync {
     /// cannot classify arbitrary version strings cheaply can return `None` and the caller will keep
     /// the original leg's kind.
     fn classify_update_kind(&self, _from: &str, _to: &str) -> Option<UpdateKind> {
+        None
+    }
+
+    /// Orders two versions by the adapter's native version semantics, or `None` when it cannot.
+    ///
+    /// A [`ReleaseOrder`](crate::ReleaseOrder) only orders the releases of one listing, while this
+    /// also orders versions that were looked up apart.
+    fn compare_versions(&self, _left: &str, _right: &str) -> Option<Ordering> {
         None
     }
 

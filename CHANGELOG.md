@@ -58,6 +58,12 @@
   modules only as text in `build.gradle`, and now treats every locked module as direct.
 - **Hex packages are no longer hidden because `mix.exs` is written another way.** When its `deps` are not
   one literal list, every locked package counts as direct.
+- **uv: `upgrade` moves only the packages it planned, and others only where a planned one needs it.**
+  It used to move every package as soon as one could, across majors without `--major`, past
+  `--package`, and to releases a longer window per kind still held.
+- **A package that has to move along with a planned upgrade is judged by the step it takes,** for
+  every tool. The upgrade is held when a window per kind still holds that step, or when it takes a
+  package you declare to another major without `--major`.
 - **A retired Hex release is never a target,** like a yanked one elsewhere.
 - **A gem locked for several platforms is one row.** `outdated` called all but one of them blocked, and
   the counts were too high.

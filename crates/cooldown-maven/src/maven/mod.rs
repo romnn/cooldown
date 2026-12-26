@@ -282,6 +282,10 @@ impl ToolRead for MavenTool {
         version::classify_kind(from, to)
     }
 
+    fn compare_versions(&self, left: &str, right: &str) -> Option<std::cmp::Ordering> {
+        Some(version::compare(left, right))
+    }
+
     async fn dependencies(&self, project: &Project, _scope: DepScope) -> Result<Vec<Dependency>> {
         let reactor = Reactor::read(&project.root, &BTreeMap::new())?;
         // One row per dependency and version, attributed to every member that selects it.

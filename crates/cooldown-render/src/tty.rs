@@ -953,8 +953,9 @@ fn mutation_status(it: &UpgradeItem, committed: bool) -> MutationStatus {
 ///
 /// The applied word is per-item, not per-command: a too-fresh pin an `upgrade` rolls back is
 /// `downgraded`, not `upgraded`.
-/// A held-back cross-major is a `skipped` row whose reason is `needs --major`; a clean apply has
-/// an empty reason because Status already says it, unless the move made room for another package.
+/// A held-back cross-major is a `skipped` row whose reason is `needs --major`, or its message when
+/// it is another package that would cross; a clean apply has an empty reason because Status already
+/// says it, unless the move made room for another package.
 fn plain_status(it: &UpgradeItem) -> MutationStatus {
     if it.applied {
         MutationStatus {
@@ -973,7 +974,7 @@ fn plain_status(it: &UpgradeItem) -> MutationStatus {
     } else if let Some(sk) = &it.skipped {
         MutationStatus {
             status: "skipped",
-            reason: if sk.reason == SkipReason::NeedsMajor {
+            reason: if sk.reason == SkipReason::NeedsMajor && sk.offending.is_none() {
                 "needs --major".to_string()
             } else {
                 sk.message.clone()
@@ -1293,6 +1294,8 @@ fn render_mutation(
 
 /// The distinct package names of the cross-major updates held back as `needs --major` rows (sorted,
 /// deduped across projects) — the count and subjects the suggestion card reports.
+///
+/// A row that another package's major holds is no major update itself.
 fn major_held_back(items: &[UpgradeRow]) -> Vec<&str> {
     let mut names: Vec<&str> = items
         .iter()
@@ -1300,7 +1303,7 @@ fn major_held_back(items: &[UpgradeRow]) -> Vec<&str> {
         .filter(|it| {
             it.skipped
                 .as_ref()
-                .is_some_and(|s| s.reason == SkipReason::NeedsMajor)
+                .is_some_and(|s| s.reason == SkipReason::NeedsMajor && s.offending.is_none())
         })
         .map(|it| it.name.as_str())
         .collect();
@@ -2937,6 +2940,22 @@ mod tests {
             out.contains("cooldown upgrade --major"),
             "suggestion command missing: {out}"
         );
+    }
+
+    /// An update held by the major of another package names that package, and the card does not call
+    /// it a major update.
+    #[test]
+    fn an_update_held_by_another_packages_major_says_so() {
+        let mut item = needs_major_item("click", "8.1.7", "8.5.1", UpdateKind::Minor, ".");
+        let held = item.skipped.as_mut().expect("held");
+        held.message = "needs --major: would move numpy to another major".to_string();
+        held.offending = Some("numpy".to_string());
+
+        let out = render_upgrade_of(&[item]);
+
+        assert!(out.contains("would move numpy to another major"), "{out}");
+        assert!(out.contains("1 need --major"), "{out}");
+        assert!(!out.contains("major update available"), "{out}");
     }
 
     #[test]

@@ -44,12 +44,13 @@ use crate::app::{
 use cooldown_core::{
     ApplyReport, BaselineViolation, Candidate, CeilingReason, Change, DepScope, Dependency,
     Diagnostic, DiagnosticKind, EdgePolicy, FixHold, FixVerdict, JudgedPin, LockReporting,
-    LockStatus, LockedVersion, MemberRef, NativeAdmissionQuery, NativeAssessment, NativeGateQuery,
-    NativeGateRefusal, PackageId, Plan, ProjectMutationJournal, ProjectMutationState, Release,
-    ResolveContext, SkipReason, Skipped, Status, TargetFallback, UpdateKind, Version,
-    check_pin_advised, downgrade_candidates, evaluate_advised, evaluate_ceiling_hold_advised,
-    evaluate_fix_advised, exceeds_max_major,
+    LockStatus, LockedVersion, MajorKey, MemberRef, NativeAdmissionQuery, NativeAssessment,
+    NativeGateQuery, NativeGateRefusal, PackageId, Plan, ProjectMutationJournal,
+    ProjectMutationState, Release, ResolveContext, SkipReason, Skipped, Status, TargetFallback,
+    UpdateKind, Version, check_pin_advised, check_step_advised, downgrade_candidates,
+    evaluate_advised, evaluate_ceiling_hold_advised, evaluate_fix_advised, exceeds_max_major,
 };
+use std::cmp::Ordering;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::ops::ControlFlow;
 use std::sync::Arc;
@@ -640,11 +641,13 @@ struct PolicyResidual {
     /// Versions outside their package's configured `max-major` that nothing authorized (see
     /// [`admitted_crossings`]).
     max_major: Vec<BaselineViolation>,
+    /// Declared packages on another major than before, which takes `--major`.
+    major_steps: Vec<BaselineViolation>,
 }
 
 impl PolicyResidual {
     fn is_empty(&self) -> bool {
-        self.cooldown.is_empty() && self.max_major.is_empty()
+        self.cooldown.is_empty() && self.max_major.is_empty() && self.major_steps.is_empty()
     }
 }
 
@@ -719,17 +722,41 @@ enum UpgradeSelectionResult {
 }
 
 /// What one residual-gate pass found in the locked graph.
+#[derive(Default)]
 struct GraphGate {
     /// The too-fresh, non-baselined violations, each mapped to whether a conservative `fix` gate
     /// can prove it reducible.
     violations: HashMap<BaselineViolation, bool>,
     /// Every locked version outside its package's configured `max-major`.
     ceiling_crossings: HashSet<BaselineViolation>,
+    /// Every declared package the upgrade moved to another major without `--major`.
+    major_steps: HashSet<BaselineViolation>,
+    /// Every locked version the pass judged, by package.
+    locked: LockedPins,
     /// Every locked registry version with the gate's verdict on it, collected only for a writer
     /// that records native admissions (see [`accepts_native_admissions`]).
     ///
     /// [`accepts_native_admissions`]: cooldown_core::ToolWrite::accepts_native_admissions
     pins: Vec<JudgedPin>,
+}
+
+/// The locked versions of a graph, by package.
+type LockedPins = HashMap<PackageId, Vec<LockedPin>>;
+
+/// One locked version, as the start of a step an upgrade makes.
+struct LockedPin {
+    version: Version,
+    major: MajorKey,
+    direct: bool,
+}
+
+/// What the policy holds against the step an upgrade made a package take.
+#[derive(Default)]
+struct StepVerdict {
+    /// Whether a declared package left the majors it was declared on, without `--major`.
+    crosses_major: bool,
+    /// The verdict on the version for a step of its kind, when it is too young for one.
+    young: Option<cooldown_core::PinVerdict>,
 }
 
 /// A residual-gate pass and the writer's native assessment of the graph it judged.
@@ -751,6 +778,8 @@ struct TrialState {
     /// The versions outside a configured `max-major` the run authorizes (see
     /// [`admitted_crossings`]).
     allowed_crossings: HashSet<BaselineViolation>,
+    /// Declared packages on another major than the run found them on, without `--major`.
+    major_steps: HashSet<BaselineViolation>,
     /// Whether the last committed batch introduced transitive cooldown violations to reconcile.
     reconcile_needed: bool,
 }
@@ -904,6 +933,10 @@ pub(super) struct ProjectUpgradeExecutor<'a, 'b> {
     last_gate_graph: Arc<Vec<Dependency>>,
     /// The graph the pass began with.
     starting_graph: Arc<Vec<Dependency>>,
+    /// The locked versions an upgrade began with, which every step it makes starts from.
+    ///
+    /// Empty under `fix`, whose moves lead away from too-young versions rather than to new ones.
+    starting_pins: LockedPins,
     /// What planning knew of each change, under every key a row of it can carry.
     planned_moves: HashMap<ChangeKey, PlannedMove>,
     /// The graph the pass left, once it ran to its end.
@@ -1032,6 +1065,7 @@ impl<'a, 'b> ProjectUpgradeExecutor<'a, 'b> {
             pin_affected: HashMap::new(),
             last_gate_graph: Arc::default(),
             starting_graph: Arc::default(),
+            starting_pins: HashMap::new(),
             planned_moves: HashMap::new(),
             left_graph: None,
             held_warnings: Vec::new(),
@@ -1598,10 +1632,14 @@ impl<'a, 'b> ProjectUpgradeExecutor<'a, 'b> {
             }
         };
         self.starting_graph = Arc::clone(&self.last_gate_graph);
+        if matches!(self.mode, PlanMode::Upgrade { .. }) {
+            self.starting_pins = gate.locked;
+        }
         Some(TrialState {
             baseline_violations: gate.violations.into_keys().collect(),
             allowed_crossings: gate.ceiling_crossings.clone(),
             ceiling_crossings: gate.ceiling_crossings,
+            major_steps: HashSet::new(),
             reconcile_needed: false,
         })
     }
@@ -2634,6 +2672,7 @@ impl<'a, 'b> ProjectUpgradeExecutor<'a, 'b> {
             },
             // A configured `max-major` is absolute, so it holds in every transitive mode.
             max_major: unauthorized_crossings(&state.ceiling_crossings, &state.allowed_crossings),
+            major_steps: state.major_steps.iter().cloned().collect(),
         };
         if !residual.is_empty() {
             return UpgradeTrialResult::Blocked(TrialBlock::Policy(residual));
@@ -2663,7 +2702,7 @@ impl<'a, 'b> ProjectUpgradeExecutor<'a, 'b> {
         if let Some(refused) = self.native_trial_verdict(rollback).await? {
             return Ok(Some(TrialBlock::Policy(PolicyResidual {
                 cooldown: refused,
-                max_major: Vec::new(),
+                ..PolicyResidual::default()
             })));
         }
         Ok(self.other_lock_refusal().await?.map(TrialBlock::OtherLock))
@@ -2900,6 +2939,7 @@ impl<'a, 'b> ProjectUpgradeExecutor<'a, 'b> {
             state
                 .ceiling_crossings
                 .clone_from(&committed.crossings_after);
+            state.major_steps.clone_from(&committed.major_steps_after);
             state
                 .allowed_crossings
                 .extend(committed.admitted_crossings.iter().cloned());
@@ -2908,14 +2948,18 @@ impl<'a, 'b> ProjectUpgradeExecutor<'a, 'b> {
     }
 
     /// Reports each change of a policy-blocked trial as held by the package it would lift above
-    /// its configured `max-major`, or else by the transitive it would force into the graph.
+    /// its configured `max-major`, by the declared one it would move to another major, or else by
+    /// the transitive it would force into the graph.
     ///
-    /// The ceiling wins because reconciliation can never clear it and only a config change can.
+    /// The ceiling wins because only a config change can clear it, then the major, which takes a
+    /// flag, while time alone clears the rest.
     fn record_unreconciled_skips(&mut self, changes: &[Change], residual: &PolicyResidual) {
-        let (reason, violations) = if residual.max_major.is_empty() {
-            (SkipReason::TransitiveInCooldown, &residual.cooldown)
-        } else {
+        let (reason, violations) = if !residual.max_major.is_empty() {
             (SkipReason::MaxMajorHeld, &residual.max_major)
+        } else if !residual.major_steps.is_empty() {
+            (SkipReason::NeedsMajor, &residual.major_steps)
+        } else {
+            (SkipReason::TransitiveInCooldown, &residual.cooldown)
         };
         // Name one offender (sorted for a stable report).
         let offender = violations
@@ -4831,6 +4875,8 @@ impl<'a, 'b> ProjectUpgradeExecutor<'a, 'b> {
                 GraphGate {
                     violations: after,
                     ceiling_crossings,
+                    major_steps,
+                    locked: _,
                     pins: _,
                 },
             native:
@@ -4893,6 +4939,7 @@ impl<'a, 'b> ProjectUpgradeExecutor<'a, 'b> {
             } => Some(CommittedBatch {
                 violations_after: after_keys,
                 crossings_after: ceiling_crossings,
+                major_steps_after: major_steps,
                 admitted_crossings: admitted,
                 reconcile_needed,
                 allowed,
@@ -5685,6 +5732,7 @@ impl<'a, 'b> ProjectUpgradeExecutor<'a, 'b> {
         // The gate is the first pass to see a re-locked graph, and the reconcile planner that
         // follows reads the same snapshot, so covering the new pins here covers both.
         self.top_up_advisories(&deps).await;
+        let graph_releases: HashSet<LockedRelease> = deps.iter().map(LockedRelease::of).collect();
         let rctx = Workspace::resolve_ctx(self.ctx.pctx, self.ctx.opts);
         let fctx = Workspace::fetch_context(self.ctx.pctx, self.ctx.opts);
         let fetched = self
@@ -5698,62 +5746,21 @@ impl<'a, 'b> ProjectUpgradeExecutor<'a, 'b> {
             )
             .await;
 
-        let mut violations = HashMap::new();
-        let mut ceiling_crossings = HashSet::new();
+        let mut gate = GraphGate::default();
         let mut graph = Vec::new();
         let collect_pins = self
             .ctx
             .writer
             .accepts_native_admissions(&self.ctx.pctx.project);
-        let mut pins = Vec::new();
-        // A handle of its own, so recording a pin's evidence can borrow the executor mutably.
-        let advisories = self.advisories.clone();
         for FetchedRelease {
             dependency: dep,
             result,
         } in fetched
         {
             let locked = result?;
-            // Advised with the same feed data the planner used: under the shorten mode a
-            // freshly adopted security fix is itself a young pin, and an unadvised gate here
-            // would count it as a new violation and roll back the very change the planner just
-            // made.
-            let advised = advisories.as_ref().and_then(|project| {
-                project.classify(self.ctx.reader, &dep, std::slice::from_ref(&locked))
-            });
-            let advisory_ctx = advised.as_ref().map(ClassifiedAdvisories::context);
-            let pin = check_pin_advised(
-                &dep,
-                &locked,
-                advisory_ctx.as_ref(),
-                &self.ctx.pctx.policy.layers,
-                &rctx,
-                self.ws.now(),
-            );
-            self.record_advisory_evidence(&dep, &locked, &pin, advisory_ctx.as_ref());
-            // The ceiling is policy, not age: no exemption, baseline entry, or transitive mode
-            // relaxes it.
-            if exceeds_max_major(&dep, &locked, &self.ctx.pctx.policy.layers, &rctx) {
-                ceiling_crossings.insert(BaselineViolation {
-                    package: dep.package.clone(),
-                    version: dep.current.clone(),
-                });
-            }
-            let acknowledged = pin.status == Status::CurrentInCooldown
-                && self.ws.baseline.is_acknowledged(
-                    self.ctx.tool_name(),
-                    self.project_label(),
-                    &dep.package.name,
-                    dep.current.as_str(),
-                    dep.package.registry.as_deref(),
-                    self.ws.now(),
-                );
-            if pin.status == Status::CurrentInCooldown && !acknowledged {
-                insert_graph_violation(&mut violations, &dep);
-                self.record_violation_age(&dep, &pin);
-            }
+            let judged = self.judge_locked(&dep, &locked, &graph_releases, &rctx, &mut gate);
             if collect_pins {
-                if let Some(published_at) = pin.published_at {
+                if let Some(published_at) = judged.published_at {
                     self.published_times.insert(
                         LockedVersion {
                             name: dep.package.name.clone(),
@@ -5762,21 +5769,146 @@ impl<'a, 'b> ProjectUpgradeExecutor<'a, 'b> {
                         published_at,
                     );
                 }
-                pins.push(JudgedPin {
-                    name: dep.package.name.clone(),
-                    version: dep.current.clone(),
-                    published_at: pin.published_at,
-                    admitted: admits_exactly(&pin, &locked, acknowledged),
-                });
+                gate.pins.push(judged);
             }
+            gate.locked
+                .entry(dep.package.clone())
+                .or_default()
+                .push(LockedPin {
+                    version: locked.version,
+                    major: locked.major,
+                    direct: dep.direct,
+                });
             graph.push(dep);
         }
         self.last_gate_graph = Arc::new(graph);
-        Ok(GraphGate {
-            violations,
-            ceiling_crossings,
-            pins,
-        })
+        Ok(gate)
+    }
+
+    /// Judges the `locked` release of `dep` by itself and by the step that brought it there, and
+    /// adds what the policy holds against it to `gate`.
+    ///
+    /// `graph` holds every version locked now.
+    fn judge_locked(
+        &mut self,
+        dep: &Dependency,
+        locked: &Release,
+        graph: &HashSet<LockedRelease>,
+        rctx: &ResolveContext<'_>,
+        gate: &mut GraphGate,
+    ) -> JudgedPin {
+        // Advised with the same feed data the planner used: under the shorten mode a freshly
+        // adopted security fix is itself a young pin, and an unadvised gate here would count it as
+        // a new violation and roll back the very change the planner just made.
+        // A handle of its own, so recording a pin's evidence can borrow the executor mutably.
+        let advisories = self.advisories.clone();
+        let advised = advisories.as_ref().and_then(|project| {
+            project.classify(self.ctx.reader, dep, std::slice::from_ref(locked))
+        });
+        let advisory_ctx = advised.as_ref().map(ClassifiedAdvisories::context);
+        let layers = &self.ctx.pctx.policy.layers;
+        let pin = check_pin_advised(
+            dep,
+            locked,
+            advisory_ctx.as_ref(),
+            layers,
+            rctx,
+            self.ws.now(),
+        );
+        let release = || BaselineViolation {
+            package: dep.package.clone(),
+            version: dep.current.clone(),
+        };
+        // The ceiling is policy, not age: no exemption, baseline entry, or transitive mode
+        // relaxes it.
+        if exceeds_max_major(dep, locked, layers, rctx) {
+            gate.ceiling_crossings.insert(release());
+        }
+        let step = self.judge_step(dep, locked, graph, advisory_ctx.as_ref(), rctx);
+        if step.crosses_major {
+            gate.major_steps.insert(release());
+        }
+        let too_young = step
+            .young
+            .as_ref()
+            .or((pin.status == Status::CurrentInCooldown).then_some(&pin));
+        let acknowledged = too_young.is_some()
+            && self.ws.baseline.is_acknowledged(
+                self.ctx.tool_name(),
+                self.project_label(),
+                &dep.package.name,
+                dep.current.as_str(),
+                dep.package.registry.as_deref(),
+                self.ws.now(),
+            );
+        self.record_advisory_evidence(dep, locked, &pin, advisory_ctx.as_ref());
+        if let Some(verdict) = too_young
+            && !acknowledged
+        {
+            insert_graph_violation(&mut gate.violations, dep);
+            self.record_violation_age(dep, verdict);
+        }
+        JudgedPin {
+            name: dep.package.name.clone(),
+            version: dep.current.clone(),
+            published_at: pin.published_at,
+            admitted: admits_exactly(&pin, locked, acknowledged),
+        }
+    }
+
+    /// Judges the step the upgrade made `dep` take to the `locked` release, whoever chose that
+    /// version, as the planner judges a candidate.
+    ///
+    /// A declared package needs `--major` to leave the majors it was declared on when the upgrade
+    /// began, in either direction.
+    /// An undeclared one follows the packages that require it, as a plan expects of it too.
+    ///
+    /// The kind of the step picks its window.
+    /// It starts at the highest version up to `locked` that the upgrade began with.
+    /// While `graph` still holds that version, `locked` is another copy beside it rather than a
+    /// step, and the window of the bare pin is all that judges it, as for a package that is new or
+    /// moved down.
+    fn judge_step(
+        &self,
+        dep: &Dependency,
+        locked: &Release,
+        graph: &HashSet<LockedRelease>,
+        advisory: Option<&cooldown_core::AdvisoryContext<'_>>,
+        rctx: &ResolveContext<'_>,
+    ) -> StepVerdict {
+        let Some(starting) = self.starting_pins.get(&dep.package) else {
+            return StepVerdict::default();
+        };
+        let reader = self.ctx.reader;
+        let kind_from = |from: &LockedPin| {
+            reader.classify_update_kind(from.version.as_str(), locked.version.as_str())
+        };
+        let compare = |left: &Version, right: &Version| {
+            reader.compare_versions(left.as_str(), right.as_str())
+        };
+        let stays_on_major = starting.iter().any(|from| {
+            from.direct && from.major == locked.major && kind_from(from) != Some(UpdateKind::Major)
+        });
+        let young = starting
+            .iter()
+            .filter(|from| compare(&from.version, &locked.version).is_some_and(Ordering::is_le))
+            .max_by(|a, b| compare(&a.version, &b.version).unwrap_or(Ordering::Equal))
+            .filter(|from| {
+                !graph.contains(&LockedRelease {
+                    package: dep.package.clone(),
+                    version: from.version.clone(),
+                })
+            })
+            .and_then(kind_from)
+            .map(|kind| {
+                let layers = &self.ctx.pctx.policy.layers;
+                check_step_advised(dep, locked, kind, advisory, layers, rctx, self.ws.now())
+            })
+            .filter(|verdict| verdict.status == Status::CurrentInCooldown);
+        StepVerdict {
+            crosses_major: dep.direct && !rctx.allow_major && !stays_on_major,
+            young,
+        }
     }
 
     /// Remembers what the advisory feed says about one locked pin, the evidence a committed
