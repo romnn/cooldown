@@ -430,7 +430,7 @@ impl GoProject {
     ///
     /// Returns [`CoreError::ToolSpawn`] if `go mod graph` fails to spawn, or [`CoreError::Tool`]
     /// if it exits non-zero.
-    pub async fn mod_graph(&self) -> Result<String, CoreError> {
+    pub(crate) async fn mod_graph(&self) -> Result<String, CoreError> {
         self.run(&["mod", "graph"]).await
     }
 

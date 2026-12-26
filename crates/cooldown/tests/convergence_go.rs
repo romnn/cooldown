@@ -1120,18 +1120,28 @@ fn every_workspace_module_is_judged_by_its_own_go_mod() {
     write_module(&fixture, "lib", pflag, "v1.0.5");
     write_module(&fixture, "tools", uuid, "v1.6.0");
 
+    let work = fixture.root().join("go.work");
+    let env = [("GOWORK", work.to_str().expect("UTF-8 path"))];
+
     // pflag v1.0.6 is of 2025-01-09.
-    let upgraded = fixture.cooldown_json(&["upgrade", "--freeze", "2025-02-01T00:00:00Z"]);
+    let upgrade = ["upgrade", "--freeze", "2025-02-01T00:00:00Z"];
+    let upgraded = fixture.cooldown_json_env(&upgrade, &env);
     assert!(upgraded.ok(), "{upgraded:#?}");
     for module in ["app", "lib"] {
         let pins = go_mod_pins(&fixture.read_bytes(&format!("{module}/go.mod")));
         assert_eq!(pins.get(pflag).map(String::as_str), Some("v1.0.6"));
     }
 
-    // Both modules require the version that is too young now, and `tools` has nothing to do with it.
-    let young = fixture.cooldown_json(&["check", "--freeze", "2025-01-01T00:00:00Z"]);
+    // Both require the version that is too young now, each by its own choice, and `tools` has
+    // nothing to do with it.
+    let check = ["check", "--freeze", "2025-01-01T00:00:00Z"];
+    let young = fixture.cooldown_json_env(&check, &env);
     assert_eq!(young.summary_checked(), 3, "{young:#?}");
+    assert_eq!(young.summary_direct_violations(), 2, "{young:#?}");
     assert_eq!(young.item_projects_for(pflag), ["app", "lib"], "{young:#?}");
+    for item in young.items() {
+        assert_eq!(item.get("graphFloor"), None, "{item:#?}");
+    }
 }
 
 /// An `upgrade` in a workspace picks among the versions `go` lists there, not all the proxy has.

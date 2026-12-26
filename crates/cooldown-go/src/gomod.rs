@@ -1,5 +1,5 @@
-//! The parts of a `go.mod` that the Go adapter reads: the module's path, the `go` directive, every
-//! `require` with its `// indirect` marker, and every `replace` rule.
+//! The parts of a `go.mod` that the Go adapter reads: the `go` directive, every `require` with its
+//! `// indirect` marker, and every `replace` rule.
 //!
 //! The facts come from `go mod edit -json`, Go's own parse of the file, rather than from reading the
 //! text here.
@@ -27,11 +27,9 @@ struct ReplaceRule {
     target: ModuleVersion,
 }
 
-/// The `module`, `go`, `require` and `replace` directives of a `go.mod`.
+/// The `go`, `require` and `replace` directives of a `go.mod`.
 #[derive(Default)]
 pub(crate) struct GoModFacts {
-    /// The module's own path.
-    pub(crate) path: String,
     /// The `go` directive's version, or `None` when the file has none.
     go_version: Option<String>,
     pub(crate) requires: HashMap<String, Require>,
@@ -53,7 +51,11 @@ impl GoModFacts {
 
     /// The replacement that serves `path` at `version`, as Go selects it: a rule for exactly that
     /// version, else a rule for every version, else none.
-    fn effective_replacement(&self, path: &str, version: &str) -> Option<&ModuleVersion> {
+    pub(crate) fn effective_replacement(
+        &self,
+        path: &str,
+        version: &str,
+    ) -> Option<&ModuleVersion> {
         let rule_for = |wanted: Option<&str>| {
             self.replaces
                 .iter()
@@ -78,8 +80,6 @@ impl GoModFacts {
 #[derive(Deserialize)]
 #[serde(rename_all = "PascalCase")]
 struct GoModJson {
-    #[serde(default)]
-    module: ModuleVersion,
     #[serde(default)]
     go: Option<String>,
     #[serde(default)]
@@ -106,12 +106,12 @@ struct ReplaceJson {
 
 /// A module path with an optional version, as `go mod edit -json` prints both sides of a `replace`.
 /// A replacement directory has no version.
-#[derive(Default, Deserialize, PartialEq, Eq)]
+#[derive(Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "PascalCase")]
-struct ModuleVersion {
-    path: String,
+pub(crate) struct ModuleVersion {
+    pub(crate) path: String,
     #[serde(default)]
-    version: Option<String>,
+    pub(crate) version: Option<String>,
 }
 
 /// Reads the facts from the output of `go mod edit -json`.
@@ -147,7 +147,6 @@ pub(crate) fn from_json(json: &str) -> Result<GoModFacts, CoreError> {
         })
         .collect();
     Ok(GoModFacts {
-        path: parsed.module.path,
         go_version: parsed.go,
         requires,
         replaces,

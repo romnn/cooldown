@@ -4,7 +4,6 @@
 
 pub mod gocmd;
 mod gomod;
-mod modgraph;
 mod mutation;
 pub mod proxy;
 pub mod semver;
