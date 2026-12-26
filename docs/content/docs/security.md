@@ -76,6 +76,8 @@ The lock file is named for the directory and the family, so a `cooldown` from be
 
 A release is as old as its registry says, or as the lock says where the tool records publish times there, as uv and pixi do. `cooldown` has no second source for that date, so it cannot tell when it is wrong.
 
+**Go versions are less protected.** The time a Go module proxy reports for a tagged version is normally that of the commit, not of the tag. A version tagged today passes at once when its commit is old enough, whether the maintainer tagged it late or someone set the commit's date. A pin of a commit (a pseudo-version such as `v0.0.0-20261201120000-abcdef123456`) is exempt from the gate, however young it is.
+
 Registry answers are cached. Two flags control how the cache is used:
 
 - **`--offline`:** turns every cache miss into `unknown-age` (never a false "ok").
