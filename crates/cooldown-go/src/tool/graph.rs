@@ -1,6 +1,6 @@
 use super::GO_ID;
 use super::releases::{classify_quality, major_key_for_path};
-use crate::gocmd::{GoModule, ModuleGo};
+use crate::gocmd::{GoModule, GoProject};
 use crate::gomod;
 use crate::proxy::GoProxy;
 use cooldown_core::{
@@ -10,7 +10,7 @@ use cooldown_core::{
 use std::collections::HashMap;
 
 pub(super) async fn dependencies(
-    go: &ModuleGo,
+    go: &GoProject,
     registry_of: impl Fn(&str) -> Option<String>,
     scope: DepScope,
 ) -> Result<Vec<Dependency>> {
@@ -46,10 +46,13 @@ pub(super) async fn dependencies(
 /// left out.
 /// In workspace mode the workspace's other modules take part in version selection, so one module's
 /// `go.mod` no longer names every module its build compiles, and every module stays.
-async fn build_modules(go: &ModuleGo) -> Result<Vec<GoModule>> {
+async fn build_modules(go: &GoProject) -> Result<Vec<GoModule>> {
     let modules = go.list_modules().await?;
+    if go.workspace().is_some() {
+        return Ok(modules);
+    }
     let facts = gomod::from_json(&go.mod_edit_json().await?)?;
-    if !facts.requires_every_build_module() || go.workspace().is_some() {
+    if !facts.requires_every_build_module() {
         return Ok(modules);
     }
     // `go.mod` requires a module by its own path, before any `replace`.
@@ -76,7 +79,7 @@ pub(super) async fn locked_release(proxy: &GoProxy, dep: &Dependency) -> Result<
     })
 }
 
-pub(super) async fn verify_lock_current(go: &ModuleGo) -> Result<LockVerifyReport> {
+pub(super) async fn verify_lock_current(go: &GoProject) -> Result<LockVerifyReport> {
     match go.mod_tidy_is_clean().await {
         Ok(true) => Ok(LockVerifyReport {
             status: LockStatus::Current,
@@ -212,7 +215,7 @@ mod tests {
 
     async fn dependency_names(graph: &ScriptedGraph) -> eyre::Result<Vec<String>> {
         let deps = dependencies(
-            &graph.go.module(&graph.project.root).await?,
+            &graph.go.project(&graph.project.root).await?,
             |_| None,
             DepScope::Graph,
         )

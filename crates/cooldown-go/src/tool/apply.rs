@@ -1,4 +1,4 @@
-use crate::gocmd::{Go, ModuleGo};
+use crate::gocmd::{Go, GoProject};
 use crate::gomod::{self, GoModFacts, Require};
 use crate::mutation;
 use crate::semver;
@@ -40,7 +40,7 @@ pub(super) async fn apply(
     // It is named as `go env GOWORK` named it, since `go` resolves the `use` entries against
     // that spelling.
     let workspace = journal.shared_files_as_named().next();
-    let go = &go.module_in(&project.root, workspace);
+    let go = &go.project_in(&project.root, workspace);
 
     // The pre-apply `go.mod` requires, read before the re-resolve touches the file (the journal holds
     // the same bytes for restoring). The whole-graph `go get` emits one consistent `go.mod`; the
@@ -194,7 +194,7 @@ fn stale_vendor(project: &Project, workspace: Option<&Utf8Path>) -> Vec<Diagnost
 }
 
 /// The project's `go.mod` as Go parses it.
-async fn read_go_mod(go: &ModuleGo) -> Result<GoModFacts> {
+async fn read_go_mod(go: &GoProject) -> Result<GoModFacts> {
     gomod::from_json(&go.mod_edit_json().await?)
 }
 

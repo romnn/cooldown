@@ -3,7 +3,7 @@
 
 use crate::proxy::ProxySettings;
 use camino::{Utf8Path, Utf8PathBuf};
-use cooldown_adapter_util::{resolve_program, supervised_output};
+use cooldown_adapter_util::{lexically_normal, resolve_program, supervised_output};
 use cooldown_core::{CoreError, ToolTermination, VerifyReport, failure_detail};
 use std::collections::HashMap;
 use tokio::process::Command;
@@ -135,18 +135,17 @@ impl Drop for TempModfile {
 
 /// The `go` binary (default `go`, overridable via `COOLDOWN_GO`).
 ///
-/// It answers about the user's settings; a [`ModuleGo`] answers about a module.
+/// It answers about the user's settings; a [`GoProject`] answers about a module.
 #[derive(Clone)]
 pub struct Go {
     bin: String,
 }
 
-/// The `go` binary for one module, in the workspace that lists the module, or in none.
+/// The `go` commands of one module, in the workspace that lists the module, or in none.
 ///
 /// Left to itself, `go` uses any `go.work` it finds above the module or in `GOWORK`.
 /// In a workspace that does not list the module, it answers for the listed ones instead.
-#[derive(Clone)]
-pub struct ModuleGo {
+pub struct GoProject {
     bin: String,
     root: Utf8PathBuf,
     workspace: Option<Utf8PathBuf>,
@@ -182,25 +181,25 @@ impl Go {
         Go { bin: bin.into() }
     }
 
-    /// The driver for the module at `root`, in its [workspace](Self::workspace_file).
+    /// The commands of the module at `root`, in its [workspace](Self::workspace_file).
     ///
     /// # Errors
     ///
     /// Returns the errors of [`workspace_file`](Self::workspace_file).
-    pub async fn module(&self, root: &Utf8Path) -> Result<ModuleGo, CoreError> {
+    pub async fn project(&self, root: &Utf8Path) -> Result<GoProject, CoreError> {
         let workspace = self.workspace_file(root).await?;
-        Ok(self.module_in(root, workspace.as_deref()))
+        Ok(self.project_in(root, workspace.as_deref()))
     }
 
-    /// The driver for the module at `root`, in `workspace` or in none at all (`GOWORK=off`),
+    /// The commands of the module at `root`, in `workspace` or in none at all (`GOWORK=off`),
     /// whatever `go` would discover on its own.
     ///
     /// A mutation binds its commands to the workspace file its journal captured, so `go` cannot
     /// write a workspace the journal does not cover, such as a `go.work` created above the
     /// project after the capture.
     #[must_use]
-    pub fn module_in(&self, root: &Utf8Path, workspace: Option<&Utf8Path>) -> ModuleGo {
-        ModuleGo {
+    pub(crate) fn project_in(&self, root: &Utf8Path, workspace: Option<&Utf8Path>) -> GoProject {
+        GoProject {
             bin: self.bin.clone(),
             root: root.to_owned(),
             workspace: workspace.map(ToOwned::to_owned),
@@ -233,7 +232,9 @@ impl Go {
         let directory = file.parent().unwrap_or(&file);
         let root = std::fs::canonicalize(root)?;
         let listed = work.uses.unwrap_or_default().iter().any(|used| {
-            std::fs::canonicalize(directory.join(&used.disk_path)).is_ok_and(|used| used == root)
+            // `go` drops a `..` with the name before it, even where that name is a link.
+            let used = lexically_normal(&directory.join(&used.disk_path));
+            std::fs::canonicalize(used).is_ok_and(|used| used == root)
         });
         Ok(listed.then_some(file))
     }
@@ -311,7 +312,7 @@ async fn run(
     }
 }
 
-impl ModuleGo {
+impl GoProject {
     /// The module's root directory.
     #[must_use]
     pub fn root(&self) -> &Utf8Path {
@@ -395,19 +396,24 @@ impl ModuleGo {
             return Ok(HashMap::new());
         }
 
-        // Determining which versions Go would select means fetching each module's go.mod, which can
-        // require go.sum entries the lock does not yet carry — so it needs `-mod=mod`, which writes
-        // those (benign, additive) entries. To keep this a pure read, point `go` at a throwaway copy
-        // of the lock via `-modfile` (its checksum file is the sibling `.sum`); the real go.mod and
-        // go.sum are never touched. The copy lives in the module's root so relative `replace` paths
-        // still resolve, and a Drop guard removes it on every exit path.
-        // `go` refuses `-modfile` in a workspace, which the available versions do not depend on.
-        let stdout = {
+        let mut args = vec!["list", "-m", "-versions", "-json"];
+        let stdout = if self.workspace.is_some() {
+            // In a workspace, `go` records the checksums it still needs in `go.work.sum`, never in
+            // the module, and it refuses `-modfile`.
+            args.extend(paths.iter().map(String::as_str));
+            self.run(&args).await?
+        } else {
+            // Determining which versions Go would select means fetching each module's go.mod, which
+            // can require go.sum entries the lock does not yet carry — so it needs `-mod=mod`, which
+            // writes those (benign, additive) entries. To keep this a pure read, point `go` at a
+            // throwaway copy of the lock via `-modfile` (its checksum file is the sibling `.sum`);
+            // the real go.mod and go.sum are never touched. The copy lives in the module's root so
+            // relative `replace` paths still resolve, and a Drop guard removes it on every exit path.
             let temp = TempModfile::create(&self.root)?;
             let modfile_arg = format!("-modfile={}", temp.modfile_name);
-            let mut args = vec!["list", "-m", "-versions", "-json", "-mod=mod", &modfile_arg];
+            args.extend(["-mod=mod", &modfile_arg]);
             args.extend(paths.iter().map(String::as_str));
-            run(&self.bin, &self.root, Some("off"), &args).await?
+            self.run(&args).await?
         };
 
         let mut out = HashMap::new();

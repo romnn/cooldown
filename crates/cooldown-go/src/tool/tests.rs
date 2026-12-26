@@ -462,18 +462,21 @@ async fn the_reported_workspace_is_leased_and_journaled() -> eyre::Result<()> {
         generated_members: cooldown_core::GeneratedMembers::undeclared(),
     };
 
-    // A workspace with the module
+    // A workspace with the module, also behind a `..` that `go` drops with the link before it
+    let elsewhere = tempfile::tempdir()?;
+    std::os::unix::fs::symlink(elsewhere.path(), workspace.join("link"))?;
     std::fs::write(workspace.join("reported"), format!("{work}\n"))?;
-    std::fs::write(
-        workspace.join("listed"),
-        r#"{"Use": [{"DiskPath": "./other"}, {"DiskPath": "./app"}]}"#,
-    )?;
-    assert_eq!(
-        tool.shared_write_files(&project).await?,
-        std::slice::from_ref(&work)
-    );
-    let journal = tool.mutation_journal(&project, &Plan::default()).await?;
-    assert_eq!(journal.shared_files().collect::<Vec<_>>(), [work.as_path()]);
+    for module in ["./app", "./link/../app"] {
+        let listed =
+            format!(r#"{{"Use": [{{"DiskPath": "./other"}}, {{"DiskPath": "{module}"}}]}}"#);
+        std::fs::write(workspace.join("listed"), listed)?;
+        assert_eq!(
+            tool.shared_write_files(&project).await?,
+            std::slice::from_ref(&work)
+        );
+        let journal = tool.mutation_journal(&project, &Plan::default()).await?;
+        assert_eq!(journal.shared_files().collect::<Vec<_>>(), [work.as_path()]);
+    }
 
     // A workspace of other modules, one of none, and workspace mode turned off
     for (reported, listed) in [
@@ -533,7 +536,7 @@ async fn an_edit_saved_during_the_version_lookup_is_kept() -> eyre::Result<()> {
     std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755))?;
 
     let versions = Go::with_program(script.as_str())
-        .module_in(&root, None)
+        .project_in(&root, None)
         .list_versions()
         .await?;
 

@@ -1074,47 +1074,63 @@ fn a_module_outside_the_workspace_is_judged_by_its_own_go_mod() {
     write_module(&fixture, "app", "github.com/spf13/pflag", "v1.0.5");
     write_module(&fixture, "tools", "github.com/google/uuid", "v1.5.0");
 
-    // uuid v1.5.0 was tagged on 2023-12-12, and v1.6.0 on 2024-01-23.
+    // uuid v1.5.0 was tagged on 2023-12-12, after the cutoff.
     let young = fixture.cooldown_json(&["check", "--freeze", "2023-12-01T00:00:00Z"]);
-    let violations: Vec<String> = young.item_names().into_iter().collect();
-    assert_eq!(violations, ["github.com/google/uuid"], "{young:#?}");
+    assert_eq!(young.summary_errors(), 0, "{young:#?}");
+    assert_eq!(young.summary_violations(), 1, "{young:#?}");
+    let both = ["github.com/google/uuid", "github.com/spf13/pflag"].map(String::from);
+    assert!(young.item_names().contains(&both[0]), "{young:#?}");
 
+    // uuid v1.6.0 is of 2024-01-23, and pflag v1.0.6 of 2025-01-09.
+    let freeze = ["--freeze", "2025-02-01T00:00:00Z"];
     let work = fixture.root().join("go.work");
     let work = [("GOWORK", work.to_str().expect("UTF-8 path"))];
-    let args = [
-        "upgrade",
-        "--freeze",
-        "2024-06-01T00:00:00Z",
-        "--package",
-        "github.com/google/*",
-    ];
-    for env in [&[][..], &work] {
-        let planned = fixture.cooldown_json_env(&[&args[..], &["--dry-run"]].concat(), env);
-        assert!(planned.ok(), "{planned:#?}");
-        assert_eq!(planned.summary_applied(), 1, "{planned:#?}");
+    for command in [&["outdated"][..], &["upgrade", "--dry-run"]] {
+        for env in [&[][..], &work] {
+            let planned = fixture.cooldown_json_env(&[command, &freeze].concat(), env);
+            assert!(planned.ok(), "{command:?} {planned:#?}");
+            assert_eq!(planned.item_names(), both.clone().into(), "{planned:#?}");
+        }
     }
-    let upgraded = fixture.cooldown_json(&args);
+    let upgraded = fixture.cooldown_json(&[&["upgrade"][..], &freeze].concat());
     assert!(upgraded.ok(), "{upgraded:#?}");
-    let pins = go_mod_pins(&fixture.read_bytes("tools/go.mod"));
-    let landed = pins.get("github.com/google/uuid");
-    assert_eq!(landed.map(String::as_str), Some("v1.6.0"));
+    for (module, dependency, version) in [
+        ("app", "github.com/spf13/pflag", "v1.0.6"),
+        ("tools", "github.com/google/uuid", "v1.6.0"),
+    ] {
+        let pins = go_mod_pins(&fixture.read_bytes(&format!("{module}/go.mod")));
+        assert_eq!(pins.get(dependency).map(String::as_str), Some(version));
+    }
 }
 
-/// An `upgrade` in a workspace leaves out a release its author retracted, as `go` does (#473).
-/// compress v1.18.1 of 2025-10-02 is retracted, v1.18.0 is of 2025-02-19, and v1.18.2 of 2025-12-01.
+/// An `upgrade` in a workspace picks among the versions `go` lists there, not all the proxy has.
+/// compress v1.18.1 is retracted, and the sibling `lib` excludes v1.18.0 for the whole workspace
+/// (#473).
 #[test]
-fn upgrade_in_a_workspace_leaves_out_a_retracted_release() {
+fn upgrade_in_a_workspace_picks_a_version_go_lists() {
     skip_if_missing!("go");
     let fixture = Fixture::new();
-    fixture.write("go.work", "go 1.21\n\nuse ./app\n");
-    write_module(&fixture, "app", "github.com/klauspost/compress", "v1.17.11");
+    fixture.write("go.work", "go 1.21\n\nuse (\n\t./app\n\t./lib\n)\n");
+    write_module(&fixture, "app", "github.com/klauspost/compress", "v1.17.10");
+    fixture.write(
+        "lib/go.mod",
+        indoc! {"
+            module example.com/lib
 
+            go 1.21
+
+            exclude github.com/klauspost/compress v1.18.0
+        "},
+    );
+    fixture.write("lib/lib.go", "package lib\n");
+
+    // v1.17.11 is of 2024-10-08, v1.18.1 of 2025-10-02, and v1.18.2 of 2025-12-01.
     let upgraded = fixture.cooldown_json(&["upgrade", "--freeze", "2025-11-20T00:00:00Z"]);
 
     assert!(upgraded.ok(), "{upgraded:#?}");
     let pins = go_mod_pins(&fixture.read_bytes("app/go.mod"));
     let landed = pins.get("github.com/klauspost/compress");
-    assert_eq!(landed.map(String::as_str), Some("v1.18.0"));
+    assert_eq!(landed.map(String::as_str), Some("v1.17.11"));
 }
 
 /// A held upgrade of a workspace module leaves the workspace's `go.work` as it found it.

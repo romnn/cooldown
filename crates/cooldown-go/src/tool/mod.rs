@@ -38,9 +38,7 @@ pub struct GoTool {
     proxy: OnceCell<GoProxy>,
     go: Go,
     /// Go's authoritative per-module version lists (`go list -m -versions`), cached per project
-    /// root. A module's version list does not depend on which project queries it, but the `all`
-    /// query that seeds the cache is per-project — so the cache is keyed by project root and
-    /// populated once, on the first release lookup for that project.
+    /// root, since the `exclude` and `replace` lines in effect there decide what Go lists.
     version_lists: Mutex<HashMap<Utf8PathBuf, Arc<GoVersions>>>,
 }
 
@@ -72,15 +70,19 @@ impl GoTool {
     /// `go list -m -versions` and cached. If that probe fails (e.g. an incomplete module context),
     /// returns an empty map so release discovery degrades to the proxy's own `@v/list` rather than
     /// failing the command; the core's no-major guard still prevents major jumps in that case.
-    async fn project_version_lists(&self, project: &Project) -> Arc<GoVersions> {
+    ///
+    /// # Errors
+    ///
+    /// Returns the errors of [`Go::project`].
+    async fn project_version_lists(&self, project: &Project) -> Result<Arc<GoVersions>> {
         let mut cache = self.version_lists.lock().await;
         if let Some(map) = cache.get(&project.root) {
-            return Arc::clone(map);
+            return Ok(Arc::clone(map));
         }
-        let versions = async { self.go.module(&project.root).await?.list_versions().await };
-        let map = Arc::new(versions.await.unwrap_or_default());
+        let go = self.go.project(&project.root).await?;
+        let map = Arc::new(go.list_versions().await.unwrap_or_default());
         cache.insert(project.root.clone(), Arc::clone(&map));
-        map
+        Ok(map)
     }
 }
 
@@ -175,7 +177,7 @@ impl ToolRead for GoTool {
     async fn dependencies(&self, project: &Project, scope: DepScope) -> Result<Vec<Dependency>> {
         let proxy = self.proxy(project).await?;
         let registry_of = |module: &str| proxy.registry_name(module);
-        graph::dependencies(&self.go.module(&project.root).await?, registry_of, scope).await
+        graph::dependencies(&self.go.project(&project.root).await?, registry_of, scope).await
     }
 
     async fn native_policy(&self, _project: &Project) -> Result<Option<NativePolicyLayer>> {
@@ -183,7 +185,7 @@ impl ToolRead for GoTool {
     }
 
     async fn verify_lock_current(&self, project: &Project) -> Result<LockVerifyReport> {
-        graph::verify_lock_current(&self.go.module(&project.root).await?).await
+        graph::verify_lock_current(&self.go.project(&project.root).await?).await
     }
 }
 
@@ -195,7 +197,7 @@ impl ReleaseFetcher for GoTool {
         fetch: &FetchContext<'_>,
         candidates: CandidateScope,
     ) -> Result<Vec<Release>> {
-        let version_lists = self.project_version_lists(fetch.project).await;
+        let version_lists = self.project_version_lists(fetch.project).await?;
         let go_versions = version_lists.get(&dep.package.name).map(Vec::as_slice);
         releases::releases(
             self.proxy(fetch.project).await?,
@@ -288,6 +290,6 @@ impl ToolWrite for GoTool {
     }
 
     async fn build(&self, project: &Project) -> Result<VerifyReport> {
-        self.go.module(&project.root).await?.build().await
+        self.go.project(&project.root).await?.build().await
     }
 }
