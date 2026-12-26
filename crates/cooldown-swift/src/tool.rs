@@ -134,6 +134,11 @@ impl ToolRead for SwiftTool {
         Some(version::compare(left, right))
     }
 
+    /// `check` refuses a `Package.resolved` with a pin that cooldown does not evaluate.
+    async fn unjudged(&self, _project: &Project) -> Result<Vec<cooldown_core::UnjudgedPackage>> {
+        Ok(Vec::new())
+    }
+
     async fn dependencies(&self, project: &Project, scope: DepScope) -> Result<Vec<Dependency>> {
         // Package.resolved is the resolved graph and does not mark which pins are direct, so cross-
         // reference the manifest: a pin declared via `.package(url: …)` in Package.swift is direct,

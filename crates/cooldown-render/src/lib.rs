@@ -134,6 +134,7 @@ mod tests {
             CheckMeta {
                 scope: "lockfile-graph".into(),
                 artifact_scope: "environment".into(),
+                unjudged: Vec::new(),
             },
             CheckSummary {
                 checked: 10,

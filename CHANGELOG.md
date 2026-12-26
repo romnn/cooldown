@@ -58,6 +58,8 @@
   dependency's `package.workspace`.
 - **Gradle projects written in Kotlin or with a version catalog are upgraded.** `cooldown` found direct
   modules only as text in `build.gradle`, and now treats every locked module as direct.
+- **`check` says how many locked packages it did not judge,** because they come from Git, a URL or a registry
+  it does not read. `--json` names each with its source under `unjudged`, which makes the schema version 11.
 - **Hex packages are no longer hidden because `mix.exs` is written another way.** When its `deps` are not
   one literal list, every locked package counts as direct.
 - **uv: `upgrade` moves only the packages it planned, and others only where a planned one needs it.**

@@ -260,6 +260,18 @@ pub fn json_schema() -> Value {
             },
             "additionalProperties": false
         },
+        "unjudgedItem": {
+            "type": "object",
+            "required": ["name", "tool", "project", "source"],
+            "properties": {
+                "name": { "type": "string" },
+                "tool": { "type": "string" },
+                "project": { "type": "string" },
+                "version": { "type": "string" },
+                "source": { "type": "string" }
+            },
+            "additionalProperties": false
+        },
         "checkItem": {
             "type": "object",
             "required": ["name", "tool", "project", "direct", "current", "window", "status", "graphHeld"],
@@ -541,9 +553,13 @@ pub fn json_schema() -> Value {
                 "check",
                 map(&[
                     ("scope", json!({ "enum": ["lockfile-graph", "direct-only"] })),
-                    ("artifactScope", json!({ "enum": ["environment", "all"] }))
+                    ("artifactScope", json!({ "enum": ["environment", "all"] })),
+                    ("unjudged", json!({
+                        "type": "array",
+                        "items": { "$ref": "#/$defs/unjudgedItem" }
+                    }))
                 ]),
-                vec!["scope", "artifactScope"],
+                vec!["scope", "artifactScope", "unjudged"],
                 "#/$defs/checkSummary",
                 "#/$defs/checkItem"
             ),
@@ -716,7 +732,8 @@ mod tests {
         Envelope, ExplainDeclaration, ExplainMeta, ExplainStep, ExplainSummary,
         GeneratedMembersInfo, LatestInfo, LockEntry, OutdatedItem, OutdatedMeta, OutdatedStatus,
         OutdatedSummary, RecoveryItem, RecoveryMeta, RecoveryStatus, RecoverySummary, SecurityInfo,
-        SkippedInfo, UpgradeEdgeInfo, UpgradeItem, UpgradeMeta, UpgradeRow, UpgradeSummary, Window,
+        SkippedInfo, UnjudgedItem, UpgradeEdgeInfo, UpgradeItem, UpgradeMeta, UpgradeRow,
+        UpgradeSummary, Window,
     };
     use color_eyre::eyre;
     use cooldown_core::{
@@ -978,6 +995,7 @@ mod tests {
         assert_def_keys(schema, "outdatedItem", outdated_item());
         assert_def_keys(schema, "checkSummary", check_summary());
         assert_def_keys(schema, "checkItem", check_item());
+        assert_def_keys(schema, "unjudgedItem", unjudged_item());
         assert_def_keys(schema, "upgradeSummary", upgrade_summary());
         let upgrade_keys: BTreeSet<String> = serialized_keys(upgrade_version_item())
             .union(&serialized_keys(upgrade_edge_item()))
@@ -1265,6 +1283,17 @@ mod tests {
         CheckMeta {
             scope: "lockfile-graph".to_string(),
             artifact_scope: "environment".to_string(),
+            unjudged: vec![unjudged_item()],
+        }
+    }
+
+    fn unjudged_item() -> UnjudgedItem {
+        UnjudgedItem {
+            name: "kit".to_string(),
+            tool: "cargo".to_string(),
+            project: ".".to_string(),
+            version: Some("0.1.0".to_string()),
+            source: "git+https://git.example/kit".to_string(),
         }
     }
 

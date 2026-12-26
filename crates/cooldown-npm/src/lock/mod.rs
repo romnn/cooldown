@@ -37,7 +37,7 @@ pub(crate) use yarn_berry::{
 
 use crate::version::{CeilingHold, RangeMatch, is_exact_npm_specifier, range_match};
 use camino::{Utf8Path, Utf8PathBuf};
-use cooldown_core::{CoreError, Result, ToolId};
+use cooldown_core::{CoreError, Result, ToolId, UnjudgedPackage};
 use serde::Deserialize;
 use serde::de::{Deserializer, IgnoredAny, Visitor};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
@@ -139,6 +139,21 @@ pub trait NodeLock: Send + Sync + 'static {
     ///
     /// Returns a [`CoreError`] if the lockfile cannot be parsed.
     fn parse(content: &str) -> Result<Vec<NameVersion>>;
+
+    /// The locked packages that come from Git or a tarball URL, which no registry dates.
+    ///
+    /// The default is for a lock whose [`parse`](Self::parse) returns such an entry with its source
+    /// in place of a version.
+    ///
+    /// # Errors
+    ///
+    /// Returns the errors of [`parse`](Self::parse).
+    fn unjudged(content: &str) -> Result<Vec<UnjudgedPackage>> {
+        Ok(Self::parse(content)?
+            .iter()
+            .filter_map(|entry| remote_package(&entry.name, &entry.version))
+            .collect())
+    }
 
     /// Every selector the lock binds, with the package and version it binds, which a per-package
     /// apply reports collateral moves by, or `None` for a lock whose moves are read by each
@@ -2197,12 +2212,11 @@ impl NameVersion {
     }
 }
 
-/// Splits a `name@version` (or scoped `@scope/name@version`) specifier into its parts. The version
-/// is taken after the last `@`, so the leading `@` of a scope is preserved in the name.
+/// Splits a `name@version` (or scoped `@scope/name@version`) specifier into its parts, as
+/// [`bindings::split_snapshot_key`] does.
 pub(crate) fn split_name_version(spec: &str) -> Option<NameVersion> {
-    let at = spec.rfind('@').filter(|&i| i > 0)?;
-    let (name, version) = spec.split_at(at);
-    Some(NameVersion::new(name, &version[1..]))
+    let (name, version) = bindings::split_snapshot_key(spec)?;
+    Some(NameVersion::new(name, version))
 }
 
 /// Undoes the quoting of one YAML scalar.
@@ -2826,6 +2840,19 @@ impl NodeLock for Bun {
 
     fn parse(content: &str) -> Result<Vec<NameVersion>> {
         parse_bun(content)
+    }
+
+    /// [`parse`](NodeLock::parse) leaves these entries out.
+    fn unjudged(content: &str) -> Result<Vec<UnjudgedPackage>> {
+        let doc = decode_bun(content)?;
+        Ok(doc
+            .get("packages")
+            .and_then(|packages| packages.as_object())
+            .into_iter()
+            .flat_map(|packages| packages.values())
+            .filter_map(|entry| BunIdentity::parse(bun_identity(Some(entry))?))
+            .filter_map(|BunIdentity { name, reference }| remote_package(name, reference))
+            .collect())
     }
 
     fn member_sources_excluding(content: &str, excluded: &HashSet<String>) -> MemberIndex {
@@ -4381,6 +4408,19 @@ impl<'a> BunIdentity<'a> {
     }
 }
 
+/// The package `name` a lock records with `reference`, when that names Git or a tarball URL, and
+/// neither a registry version nor something on this disk.
+///
+/// A `patch:` hides nothing, since Yarn locks the package it wraps as an entry of its own.
+pub(crate) fn remote_package(name: &str, reference: &str) -> Option<UnjudgedPackage> {
+    let (protocol, _) = reference.split_once(':')?;
+    let local = matches!(
+        protocol,
+        "npm" | "file" | "link" | "portal" | "workspace" | "patch" | "exec" | "root"
+    );
+    (!local).then(|| UnjudgedPackage::new(name, None, reference))
+}
+
 /// Whether an identity's `reference` is a registry version rather than a protocol reference.
 fn is_registry_reference(reference: &str) -> bool {
     !reference.is_empty() && !is_url_resolution(reference)
@@ -5000,6 +5040,68 @@ mod tests {
             origin: LockOrigin::ConfiguredRegistry,
             integrity: Some(integrity.into()),
         }
+    }
+
+    /// A package from Git or a tarball URL is named with its source in every lock that has no
+    /// registry version for it, and a local one is not.
+    #[test]
+    fn a_package_from_git_or_a_url_is_unjudged() -> Result<()> {
+        let pnpm = Pnpm::unjudged(indoc! {"
+            lockfileVersion: '9.0'
+
+            packages:
+
+              kit@https://user:secret@git.example:8443/kit.tgz:
+                resolution: {tarball: https://user:secret@git.example:8443/kit.tgz}
+
+              local@file:packages/local:
+                resolution: {directory: packages/local, type: directory}
+
+              tiny@1.0.0:
+                resolution: {integrity: sha512-tiny}
+        "})?;
+        let bun = Bun::unjudged(indoc! {r#"
+            {
+                "lockfileVersion": 1,
+                "packages": {
+                    "kit": ["kit@github:acme/kit#0123abc", {}, "acme-kit-0123abc"],
+                    "local": ["local@file:packages/local", {}],
+                    "tiny": ["tiny@1.0.0", "", {}, "sha512-tiny"],
+                },
+            }"#})?;
+
+        let berry = YarnBerry::unjudged(indoc! {r#"
+            __metadata:
+              version: 8
+              cacheKey: 10
+
+            "app@workspace:.":
+              version: 0.0.0-use.local
+              resolution: "app@workspace:."
+              languageName: unknown
+              linkType: soft
+
+            "kit@https://files.example/kit.tar.gz":
+              version: 5.0.1
+              resolution: "kit@https://files.example/kit.tar.gz"
+              languageName: node
+              linkType: hard
+
+            "kit@patch:kit@https%3A//files.example/kit.tar.gz#./.yarn/patches/kit.patch::locator=app%40workspace%3A.":
+              version: 5.0.1
+              resolution: "kit@patch:kit@https%3A//files.example/kit.tar.gz#./.yarn/patches/kit.patch::version=5.0.1&hash=dbc4c2&locator=app%40workspace%3A."
+              languageName: node
+              linkType: hard
+        "#})?;
+
+        for (unjudged, source) in [
+            (pnpm, "https://***@git.example:8443/kit.tgz"),
+            (berry, "https://files.example/kit.tar.gz"),
+            (bun, "github:acme/kit#0123abc"),
+        ] {
+            assert_eq!(unjudged, [UnjudgedPackage::new("kit", None, source)]);
+        }
+        Ok(())
     }
 
     /// Every lock's record of an entry's file is read, whatever the manager calls it, since that

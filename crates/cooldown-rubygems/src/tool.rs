@@ -16,8 +16,8 @@ use cooldown_core::{
     DepScope, Dependency, FetchContext, LockStatus, LockVerifyReport, NativePolicyLayer, PackageId,
     PackageRegistry, Plan, PreparedMutation, Project, ProjectMarker, ProjectMutationFile,
     ProjectMutationJournal, ProjectMutationState, RawRelease, Release, ReleaseFetcher,
-    ReleaseOrder, ReleaseQuality, ResolveInputs, Result, ToolId, ToolRead, ToolWrite, UpdateKind,
-    VerifyReport, Version, failure_detail,
+    ReleaseOrder, ReleaseQuality, ResolveInputs, Result, ToolId, ToolRead, ToolWrite,
+    UnjudgedPackage, UpdateKind, VerifyReport, Version, failure_detail,
 };
 use cooldown_registry::SharedHttp;
 use indoc::indoc;
@@ -390,7 +390,7 @@ fn relock_moves(before: &str, after: &str, planned: &[Change]) -> Result<Vec<Cha
         let name = change.package.name.as_str();
         let landed = after.get(name);
         let on_target = landed.is_some_and(|pin| {
-            pin.rubygems && version::compare(&pin.version, change.to.as_str()).is_eq()
+            pin.is_rubygems() && version::compare(&pin.version, change.to.as_str()).is_eq()
         });
         if !on_target {
             let held = landed.map_or_else(
@@ -411,7 +411,7 @@ fn relock_moves(before: &str, after: &str, planned: &[Change]) -> Result<Vec<Cha
         {
             continue;
         }
-        if !(from.rubygems && to.rubygems) {
+        if !(from.is_rubygems() && to.is_rubygems()) {
             return Err(CoreError::UnacceptableResolve(format!(
                 "Bundler would move {name} {} to {}, which is not a rubygems.org gem cooldown can \
                  judge",
@@ -562,6 +562,23 @@ impl ToolRead for BundlerTool {
         Some(version::compare(left, right))
     }
 
+    /// The gems of another server than rubygems.org.
+    /// `check` refuses a lock with a gem from Git or a plugin.
+    async fn unjudged(&self, project: &Project) -> Result<Vec<UnjudgedPackage>> {
+        let content = std::fs::read_to_string(project.root.join("Gemfile.lock"))?;
+        let gems = lock::parse_resolved(&content).into_iter();
+        Ok(gems
+            .filter(|gem| !gem.is_rubygems())
+            .map(|gem| {
+                let remotes = gem.remotes.iter();
+                let remotes: Vec<String> = remotes
+                    .map(|remote| cooldown_core::redact::host_label("gem", remote))
+                    .collect();
+                UnjudgedPackage::new(gem.name, Some(gem.version), &remotes.join(", "))
+            })
+            .collect())
+    }
+
     async fn dependencies(&self, project: &Project, scope: DepScope) -> Result<Vec<Dependency>> {
         let content = std::fs::read_to_string(project.root.join("Gemfile.lock"))?;
         let direct = lock::parse_direct(&content);
@@ -572,7 +589,7 @@ impl ToolRead for BundlerTool {
             // cooldown reads and OSV's `RubyGems` ecosystem describes.
             // A private remote's or a `GIT`/`PATH` section's gem merely shares the name, so it is
             // never planned, while Bundler still honors its requirements when it relocks.
-            if !resolved.rubygems {
+            if !resolved.is_rubygems() {
                 continue;
             }
             let declared = direct.get(&resolved.name);
@@ -1164,7 +1181,7 @@ mod tests {
                     rails (7.1.0)
 
                 GEM
-                  remote: https://gems.example.com/
+                  remote: https://user:secret@gems.example.com/
                   specs:
                     rack (3.0.0)
 
@@ -1186,9 +1203,20 @@ mod tests {
         )?);
 
         let graph = tool.dependencies(&project(&root), DepScope::Graph).await?;
+        let unjudged = tool.unjudged(&project(&root)).await?;
 
         let names: Vec<&str> = graph.iter().map(|dep| dep.package.name.as_str()).collect();
         assert_eq!(names, ["rake"]);
+        let left_out = |name: &str, version: &str, source| {
+            UnjudgedPackage::new(name, Some(version.to_string()), source)
+        };
+        assert_eq!(
+            unjudged,
+            [
+                left_out("rails", "7.1.0", "gem:github.com"),
+                left_out("rack", "3.0.0", "gem:gems.example.com"),
+            ]
+        );
         Ok(())
     }
 

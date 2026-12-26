@@ -59,7 +59,7 @@ use cooldown_core::{
     PackageRegistry, Plan, PreparedMutation, Project, ProjectMutationFile, ProjectMutationJournal,
     ProjectMutationState, Release, ReleaseFetcher, ReleaseOrder, ReleaseQuality, ResolvedPolicy,
     Result, RewriteMode, SkipReason, Skipped, SyncReport, SyncScope, TargetFallback, ToolId,
-    ToolRead, ToolWrite, UpdateKind, VerifyReport, Version, fs::RecoveryAuthority,
+    ToolRead, ToolWrite, UnjudgedPackage, UpdateKind, VerifyReport, Version, fs::RecoveryAuthority,
 };
 use cooldown_registry::SharedHttp;
 use sha2::{Digest as _, Sha256};
@@ -573,6 +573,10 @@ impl ToolRead for CargoTool {
 
     fn compare_versions(&self, left: &str, right: &str) -> Option<std::cmp::Ordering> {
         Some(version::compare(left, right))
+    }
+
+    async fn unjudged(&self, project: &Project) -> Result<Vec<UnjudgedPackage>> {
+        crate::lockfile::unjudged(&std::fs::read_to_string(project.root.join("Cargo.lock"))?)
     }
 
     async fn dependencies(&self, project: &Project, scope: DepScope) -> Result<Vec<Dependency>> {
