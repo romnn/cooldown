@@ -75,8 +75,8 @@ See [Exclusions]({{< ref "../configuration/excludes.md" >}}) for the folder, pac
 |---|---|
 | `--sync` | Sync the policy into native config before `outdated`, `upgrade`, `fix` and `check` (no-op under `--dry-run`). |
 | `-n, --dry-run` | Resolve and print the plan; never mutate. `upgrade` and `fix` reject it together with `--offline`, because the preview runs the real resolver. |
-| `--offline` | Cache only; a cache miss becomes `unknown-age`, never a false "ok". |
-| `--fresh` | Ignore the HTTP cache and Cargo memos; always hit the registry (alias `--no-cache`; use in CI gates). |
+| `--offline` | Cache only; a cache miss becomes `unknown-age`, never a false "ok". Turns off a `fresh` that the config sets. |
+| `--fresh` | Ignore the HTTP cache and Cargo memos; always hit the registry (alias `--no-cache`; use in CI gates). Turns off an `offline` that the config or the environment sets; with `--offline` it is an error. |
 | `--no-memo` | Disable Cargo's reuse of rejections and command outcomes for this run while retaining HTTP caching. |
 | `--concurrency <N>` | Registry request fan-out width and per-host in-flight cap (default `16`). |
 | `--retry-for <DUR>` | How long a request may keep starting retries against a registry that answers 429 or a 5xx, from its first refusal (default `2m`; `0` gives up at the first refusal). A 429 pauses every request to that host; a 5xx delays only the refused request. |

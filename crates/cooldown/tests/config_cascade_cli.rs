@@ -1,5 +1,5 @@
 //! Pins which `cooldown.toml` layers the CLI collects for a project when the repository root and
-//! the project directory arrive spelled differently.
+//! the project directory arrive spelled differently, and that a flag decides over them.
 
 use color_eyre::eyre;
 use indoc::indoc;
@@ -18,6 +18,60 @@ const MIX_LOCK: &str = indoc! {r#"
       "jason": {:hex, :jason, "1.4.0", "e855647bc964a44e2f67df589ccf49105ae039d4179db7f6271dfd3843dc27e6", [:mix], [], "hexpm", "79a3791085b2a0f743ca04cec0f7be26443738779d09302e01318f97bdb82121"},
     }
 "#};
+
+/// `cooldown` without the user's own `COOLDOWN_*` settings, which could change what a run does.
+fn cooldown() -> Command {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_cooldown"));
+    command.env("COOLDOWN_NO_TRACE", "true");
+    // Windows matches variable names regardless of case, so the prefix is compared the same way.
+    for (name, _) in std::env::vars_os() {
+        if name
+            .to_string_lossy()
+            .to_ascii_uppercase()
+            .starts_with("COOLDOWN_")
+        {
+            command.env_remove(name);
+        }
+    }
+    command
+}
+
+/// `--fresh` runs online whether a file or the environment says offline, and a command line that
+/// asks for both is refused.
+///
+/// An offline `upgrade --dry-run` is refused at once, while an online one goes on to look for
+/// projects, of which there are none here.
+#[test]
+fn a_fresh_run_is_never_offline() -> eyre::Result<()> {
+    let offline = "--dry-run previews the plan";
+    let online = "no supported tool detected";
+    let both = "--fresh ignores the cache";
+    let configured = "[global]\noffline = true\n";
+    for (config, variable, flags, outcome) in [
+        (configured, None, &[][..], offline),
+        (configured, None, &["--fresh"], online),
+        ("", Some("true"), &[], offline),
+        ("", Some("true"), &["--fresh"], online),
+        ("", None, &["--fresh", "--offline"], both),
+    ] {
+        let directory = tempfile::tempdir()?;
+        std::fs::create_dir(directory.path().join(".git"))?;
+        std::fs::write(directory.path().join("cooldown.toml"), config)?;
+        let mut command = cooldown();
+        if let Some(variable) = variable {
+            command.env("COOLDOWN_OFFLINE", variable);
+        }
+        let output = command
+            .current_dir(directory.path())
+            .args(["upgrade", "--dry-run", "--no-global", "--no-progress"])
+            .args(flags)
+            .output()?;
+
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(stderr.contains(outcome), "{flags:?}: {stderr}");
+    }
+    Ok(())
+}
 
 /// A repository at the home directory bounds the cascade of a project below it, including when
 /// `HOME` is spelled through a `..` component, so the intermediate layer between the workdir and
@@ -48,20 +102,7 @@ fn a_home_repository_root_spelled_differently_collects_every_layer() -> eyre::Re
     let home = base.join("other").join("..").join("home");
 
     let cache = tempfile::tempdir()?;
-    let mut command = Command::new(env!("CARGO_BIN_EXE_cooldown"));
-    command.env("COOLDOWN_NO_TRACE", "true");
-    // The user's own `COOLDOWN_*` settings could narrow detection, so none reaches the run.
-    // Windows matches variable names regardless of case, so the prefix is compared the same way.
-    for (name, _) in std::env::vars_os() {
-        if name
-            .to_string_lossy()
-            .to_ascii_uppercase()
-            .starts_with("COOLDOWN_")
-        {
-            command.env_remove(name);
-        }
-    }
-    let output = command
+    let output = cooldown()
         .current_dir(&workdir)
         .env("HOME", &home)
         .env("XDG_CACHE_HOME", cache.path())
