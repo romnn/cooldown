@@ -320,7 +320,8 @@ impl StagingLayout {
         let toolchain_paths = rust_toolchain_paths(&toolchain_dirs)?;
         let ambient_config_paths = cargo_config_paths(&ambient_config_dirs)?;
         let configured = configured_packages(&config_paths)?;
-        let ambient = configured_packages(&ambient_config_paths)?;
+        // Cargo reads its home in place, so a package that is patched there needs no copy.
+        let ambient_vendor_roots = configured_packages(&ambient_config_paths)?.vendor_roots;
         let vendor_roots = configured.vendor_roots;
         // A local package outside the selected workspace inherits its `workspace = true` keys from
         // its *own* workspace root, which cargo finds by walking up from the package — so that
@@ -331,7 +332,6 @@ impl StagingLayout {
         let mut searched = foreign_workspace_roots(&package_roots, &canonical_source);
         searched.extend(package_roots.iter().cloned());
         searched.extend(configured.patched);
-        searched.extend(ambient.patched);
         // Cargo lists the targets of the packages the resolve uses alone, yet refuses a manifest
         // without a target wherever it reads one: an unused `[patch]`, or a dependency that only
         // the versions of a trial activate.
@@ -365,7 +365,7 @@ impl StagingLayout {
             ambient_config_dirs,
             toolchain_dirs,
             vendor_roots,
-            ambient_vendor_roots: ambient.vendor_roots,
+            ambient_vendor_roots,
             output_paths,
         })
     }
