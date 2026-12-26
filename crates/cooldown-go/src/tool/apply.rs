@@ -175,19 +175,26 @@ pub(super) async fn apply(
     Ok(report)
 }
 
-/// The warning that the vendored copy of the modules, if there is one, no longer matches them.
-fn stale_vendor(project: &Project, workspace: Option<&Utf8Path>) -> Option<Diagnostic> {
-    let (root, command) = match workspace {
-        Some(file) => (file.parent()?, "go work vendor"),
-        None => (project.root.as_path(), "go mod vendor"),
-    };
-    let vendored = root.join("vendor").join("modules.txt");
-    vendored.exists().then(|| {
-        Diagnostic::new(
-            DiagnosticKind::StaleLock,
-            format!("vendor/ still holds the old modules; run `{command}`"),
-        )
-    })
+/// A warning for each `vendor` directory of the project and of its workspace, which still holds the
+/// modules from before the apply.
+fn stale_vendor(project: &Project, workspace: Option<&Utf8Path>) -> Vec<Diagnostic> {
+    let shared = workspace
+        .and_then(Utf8Path::parent)
+        .filter(|root| *root != project.root);
+    std::iter::once(project.root.as_path())
+        .chain(shared)
+        .map(|root| root.join("vendor"))
+        .filter(|vendor| vendor.join("modules.txt").exists())
+        .map(|vendor| {
+            Diagnostic::new(
+                DiagnosticKind::StaleLock,
+                format!(
+                    "{vendor} still holds the old modules; run `go mod vendor`, or \
+                     `go work vendor` if it is the workspace's"
+                ),
+            )
+        })
+        .collect()
 }
 
 /// The project's `go.mod` as Go parses it.

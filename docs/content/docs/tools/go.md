@@ -27,6 +27,6 @@ Publish times come from the module proxy, GOPROXY, through each version's `@v/<v
   major version also rewrites the `/vN` import paths in the source.
 - **`--build`:** runs `go build ./...`.
 
-Every command runs with `-mod=readonly`, so a `vendor` directory is not used. After `upgrade` or
-`fix` moved a module, `cooldown` warns that `vendor` is out of date and names the command that
-updates it, `go mod vendor` or `go work vendor`.
+`cooldown` sets `GOFLAGS=-mod=readonly`, so listing modules and `--build` ignore a `vendor`
+directory. After `upgrade` or `fix` moved a module, `cooldown` warns that `vendor` still holds the
+old one. Run `go mod vendor` then, or `go work vendor` for a workspace's.
