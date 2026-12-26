@@ -171,6 +171,11 @@ impl ToolRead for GoTool {
         }
     }
 
+    /// `dependencies` lists a module that no proxy serves with an unknown age.
+    async fn unjudged(&self, _project: &Project) -> Result<Vec<cooldown_core::UnjudgedPackage>> {
+        Ok(Vec::new())
+    }
+
     async fn dependencies(&self, project: &Project, scope: DepScope) -> Result<Vec<Dependency>> {
         let proxy = self.proxy(project).await?;
         let registry_of = |module: &str| proxy.registry_name(module);

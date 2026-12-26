@@ -70,6 +70,7 @@ fn no_tool_check(generated_at: String, error: Diagnostic) -> Result<String, Core
             render::CheckMeta {
                 scope: "lockfile-graph".into(),
                 artifact_scope: "environment".into(),
+                unjudged: Vec::new(),
             },
             render::CheckSummary {
                 checked: 0,

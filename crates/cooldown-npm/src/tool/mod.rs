@@ -46,8 +46,8 @@ use cooldown_core::{
     PackageId, Plan, PreparedMutation, Project, ProjectMarker, ProjectMutationJournal,
     ProjectMutationState, RawRelease, Release, ReleaseFetcher, ReleaseOrder, ReleaseQuality,
     ResolvedPolicy, Result, RewriteMode, SingleCopyPolicy, SkipReason, Skipped, SyncReport,
-    SyncScope, TargetFallback, ToolId, ToolRead, ToolWrite, UpdateKind, VerifyReport, Version,
-    redact,
+    SyncScope, TargetFallback, ToolId, ToolRead, ToolWrite, UnjudgedPackage, UpdateKind,
+    VerifyReport, Version, redact,
 };
 use cooldown_registry::SharedHttp;
 use serde::de::DeserializeOwned;
@@ -705,6 +705,10 @@ impl<L: NodeLock> ToolRead for NpmTool<L> {
                 }
             }
         }
+    }
+
+    async fn unjudged(&self, project: &Project) -> Result<Vec<UnjudgedPackage>> {
+        L::unjudged(&read_lock::<L>(project)?)
     }
 
     async fn dependencies(&self, project: &Project, scope: DepScope) -> Result<Vec<Dependency>> {

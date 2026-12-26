@@ -286,6 +286,11 @@ impl ToolRead for MavenTool {
         Some(version::compare(left, right))
     }
 
+    /// `check` refuses every `pom.xml`, which is no lock.
+    async fn unjudged(&self, _project: &Project) -> Result<Vec<cooldown_core::UnjudgedPackage>> {
+        Ok(Vec::new())
+    }
+
     async fn dependencies(&self, project: &Project, _scope: DepScope) -> Result<Vec<Dependency>> {
         let reactor = Reactor::read(&project.root, &BTreeMap::new())?;
         // One row per dependency and version, attributed to every member that selects it.

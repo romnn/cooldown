@@ -12,7 +12,7 @@ use crate::fs::ManifestFamily;
 use crate::model::{
     ApplyReport, ArtifactId, CandidateScope, Change, DepScope, Dependency, FetchContext,
     FileImages, LockComparison, LockInputs, LockReporting, LockVerifyReport, NestedOwnership, Plan,
-    Project, ProjectMarker, Release, ToolId, UpdateKind, VerifyReport, Version,
+    Project, ProjectMarker, Release, ToolId, UnjudgedPackage, UpdateKind, VerifyReport, Version,
 };
 use crate::mutation::{
     AcceptedProjectState, MutationBaseline, ProjectMutationJournal, ProjectMutationState,
@@ -209,6 +209,19 @@ pub trait ToolRead: Send + Sync {
     ///
     /// Returns a [`CoreError`] if the manifest or lock cannot be read or parsed.
     async fn dependencies(&self, project: &Project, scope: DepScope) -> Result<Vec<Dependency>>;
+
+    /// The locked packages [`dependencies`](Self::dependencies) leaves out because they come from
+    /// Git, a URL or a registry cooldown does not read.
+    ///
+    /// The project's own packages and local directories are not among them.
+    /// Nor is a package that `dependencies` returns with an unknown age, or one whose lock
+    /// [`verify_lock_current`](Self::verify_lock_current) never calls current, which `check`
+    /// refuses.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`CoreError`] if the lock cannot be read or parsed.
+    async fn unjudged(&self, project: &Project) -> Result<Vec<UnjudgedPackage>>;
 
     /// The adapter's configured version-only invocation, when it has a native driver.
     fn version_command(&self) -> Option<crate::trace::ToolVersionCommand> {

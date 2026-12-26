@@ -1820,6 +1820,13 @@ pub(crate) mod tests {
             }
         }
 
+        async fn unjudged(
+            &self,
+            _project: &Project,
+        ) -> cooldown_core::Result<Vec<cooldown_core::UnjudgedPackage>> {
+            Ok(Vec::new())
+        }
+
         async fn dependencies(
             &self,
             _project: &Project,
@@ -2174,6 +2181,13 @@ pub(crate) mod tests {
                 alternate_manifests: &[],
                 workspace_root: true,
             }
+        }
+
+        async fn unjudged(
+            &self,
+            _project: &Project,
+        ) -> cooldown_core::Result<Vec<cooldown_core::UnjudgedPackage>> {
+            Ok(Vec::new())
         }
 
         async fn dependencies(

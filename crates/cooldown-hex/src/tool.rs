@@ -17,7 +17,7 @@ use cooldown_core::{
     NativePolicyLayer, PackageId, PackageRegistry, Plan, PreparedMutation, Project, ProjectMarker,
     ProjectMutationFile, ProjectMutationJournal, ProjectMutationState, RawRelease, Release,
     ReleaseFetcher, ReleaseOrder, ReleaseQuality, ResolveInputs, Result, ToolId, ToolRead,
-    ToolWrite, UpdateKind, VerifyReport, Version, failure_detail,
+    ToolWrite, UnjudgedPackage, UpdateKind, VerifyReport, Version, failure_detail,
 };
 use cooldown_registry::SharedHttp;
 use indoc::indoc;
@@ -845,6 +845,20 @@ impl ToolRead for HexTool {
         Some(version::compare(left, right))
     }
 
+    /// The packages of another repository than hex.pm, or of one that an old lock does not name.
+    /// `check` refuses a lock with a package from Git.
+    async fn unjudged(&self, project: &Project) -> Result<Vec<UnjudgedPackage>> {
+        let content = std::fs::read_to_string(project.root.join("mix.lock"))?;
+        let entries = lock::parse(&content).into_iter();
+        Ok(entries
+            .filter_map(|(app, pin)| Some((app, pin.filter(|pin| !pin.is_hexpm())?)))
+            .map(|(app, pin)| {
+                let repository = pin.repo.as_deref().unwrap_or("hex");
+                UnjudgedPackage::new(app, Some(pin.version), repository)
+            })
+            .collect())
+    }
+
     async fn dependencies(&self, project: &Project, scope: DepScope) -> Result<Vec<Dependency>> {
         let content = std::fs::read_to_string(project.root.join("mix.lock"))?;
         let declarations = Declarations::read(project)?;
@@ -1517,6 +1531,16 @@ mod tests {
             .map(|dep| (dep.package.name.as_str(), dep.advisory_identity.as_deref()))
             .collect();
         assert_eq!(identities, [("parsec", Some("nimble_parsec"))]);
+        let left_out = |name: &str, version: &str, source| {
+            UnjudgedPackage::new(name, Some(version.to_string()), source)
+        };
+        assert_eq!(
+            tool.unjudged(&project(&root)).await?,
+            [
+                left_out("jason", "1.4.0", "hexpm:acme"),
+                left_out("legacy", "0.2.0", "hex"),
+            ]
+        );
         assert_eq!(hex_package(&graph[0])?.name, "nimble_parsec");
         Ok(())
     }

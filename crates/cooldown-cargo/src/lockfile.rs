@@ -1,7 +1,7 @@
 //! Cargo lockfile representation and package-slot projections.
 
 use crate::version;
-use cooldown_core::{CoreError, GeneratedMembers, Result};
+use cooldown_core::{CoreError, GeneratedMembers, Result, UnjudgedPackage};
 use parking_lot::Mutex;
 use sha2::{Digest as _, Sha256};
 use std::cmp::Ordering;
@@ -274,6 +274,28 @@ impl LockPackage {
     pub(crate) fn is_crates_io(&self) -> bool {
         self.source.as_deref() == Some(CRATES_IO_SOURCE)
     }
+}
+
+/// The packages of the lock `content` that come from Git or another registry than crates.io, whose
+/// index alone records publish times.
+///
+/// A package without a source is a workspace member or a path dependency.
+pub(crate) fn unjudged(content: &str) -> Result<Vec<UnjudgedPackage>> {
+    let lock: CargoLock = toml::from_str(content)
+        .map_err(|err| CoreError::LockUnreadable(format!("Cargo.lock: {err}")))?;
+    Ok(lock
+        .package
+        .into_iter()
+        .filter(|package| !package.is_crates_io())
+        .filter_map(|package| {
+            let mut source = package.source?;
+            // The path of a private registry can hold a token.
+            if !source.starts_with("git+") {
+                source = cooldown_core::redact::source_host_label(&source);
+            }
+            Some(UnjudgedPackage::new(package.name, package.version, &source))
+        })
+        .collect())
 }
 
 /// A source spelling without a git source's `#commit` fragment — the form a dependency entry
@@ -837,6 +859,49 @@ mod tests {
     use color_eyre::eyre;
     use indoc::{formatdoc, indoc};
     use std::sync::atomic::Ordering;
+
+    /// A Git crate and one from another registry are named with their source, and neither a
+    /// workspace member nor a crate from crates.io is.
+    #[test]
+    fn packages_without_a_known_registry_are_unjudged() -> eyre::Result<()> {
+        let lock = indoc::indoc! {r#"
+            version = 4
+
+            [[package]]
+            name = "app"
+            version = "0.1.0"
+
+            [[package]]
+            name = "itoa"
+            version = "1.0.15"
+            source = "registry+https://github.com/rust-lang/crates.io-index"
+
+            [[package]]
+            name = "kit"
+            version = "0.1.0"
+            source = "git+https://user:secret@git.example/kit#0123abc"
+
+            [[package]]
+            name = "corp"
+            version = "2.0.0"
+            source = "sparse+https://crates.corp.example/SECRET/index/"
+        "#};
+
+        let unjudged = super::unjudged(lock)?;
+
+        let named: Vec<_> = unjudged
+            .iter()
+            .map(|package| (&*package.name, package.version.as_deref(), &*package.source))
+            .collect();
+        assert_eq!(
+            named,
+            [
+                ("kit", Some("0.1.0"), "git+https://git.example/kit#REDACTED"),
+                ("corp", Some("2.0.0"), "sparse:crates.corp.example"),
+            ]
+        );
+        Ok(())
+    }
 
     /// A lock text parsed before is reused, while a text of the same length that differs in one
     /// version is parsed on its own.

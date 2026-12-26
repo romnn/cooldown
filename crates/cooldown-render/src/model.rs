@@ -482,6 +482,25 @@ pub struct CheckMeta {
     pub scope: String,
     /// The artifact scope: `"environment"` (relevant artifacts only) or `"all"`.
     pub artifact_scope: String,
+    /// The locked packages the gate says nothing about.
+    pub unjudged: Vec<UnjudgedItem>,
+}
+
+/// A locked package that `check` does not judge, since no registry cooldown reads knows its age.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UnjudgedItem {
+    /// The package's name in the lock.
+    pub name: String,
+    /// The tool token.
+    pub tool: String,
+    /// The project path relative to the repo root.
+    pub project: String,
+    /// The locked version, omitted when the lock records none.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub version: Option<String>,
+    /// Where the lock says the package comes from, such as a Git URL, without credentials.
+    pub source: String,
 }
 
 /// Why a planned mutation was not applied. Mirrors a [`cooldown_core::SkipReason`].

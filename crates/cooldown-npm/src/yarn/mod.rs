@@ -51,7 +51,7 @@ use cooldown_core::{
     MutationRecovery, NativePolicyLayer, NestedOwnership, Plan, PreparedMutation, Project,
     ProjectMarker, ProjectMutationJournal, ProjectMutationState, Release, ReleaseFetcher,
     ResolveInputs, ResolvedPolicy, Result, SyncReport, SyncScope, TargetFallback, Tool, ToolId,
-    ToolRead, ToolWrite, UpdateKind, VerifyReport,
+    ToolRead, ToolWrite, UnjudgedPackage, UpdateKind, VerifyReport,
 };
 use cooldown_registry::SharedHttp;
 use indoc::formatdoc;
@@ -573,6 +573,10 @@ impl ToolRead for YarnTool {
                     .await;
             }
         }
+    }
+
+    async fn unjudged(&self, project: &Project) -> Result<Vec<UnjudgedPackage>> {
+        self.backend_for(project)?.unjudged(project).await
     }
 
     async fn dependencies(&self, project: &Project, scope: DepScope) -> Result<Vec<Dependency>> {

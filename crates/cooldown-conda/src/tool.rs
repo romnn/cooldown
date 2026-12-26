@@ -145,6 +145,11 @@ impl ToolRead for CondaTool {
         Some(version::compare(left, right))
     }
 
+    /// `check` refuses every `conda-lock.yml`.
+    async fn unjudged(&self, _project: &Project) -> Result<Vec<cooldown_core::UnjudgedPackage>> {
+        Ok(Vec::new())
+    }
+
     async fn dependencies(&self, project: &Project, scope: DepScope) -> Result<Vec<Dependency>> {
         // The lock does not mark direct vs. transitive, so a package the environment file names is
         // direct and the rest transitive.

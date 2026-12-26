@@ -552,6 +552,13 @@ impl ToolRead for FakeCargo {
         Some(version_order(left, right))
     }
 
+    async fn unjudged(
+        &self,
+        _project: &Project,
+    ) -> cooldown_core::Result<Vec<cooldown_core::UnjudgedPackage>> {
+        Ok(Vec::new())
+    }
+
     async fn dependencies(
         &self,
         project: &Project,

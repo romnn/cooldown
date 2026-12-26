@@ -25,8 +25,9 @@ use super::yaml::{YamlEntries, parse_lock_yaml};
 use super::{
     AliasOnlyVersions, ExactLanding, LockOrigin, MemberAttribution, MemberIndex, NameVersion,
     NodeLock, RegistryRelease, WorkspaceDialect, WorkspaceManifests, is_yarn_berry_lock,
+    remote_package,
 };
-use cooldown_core::{CoreError, Result, ToolId};
+use cooldown_core::{CoreError, Result, ToolId, UnjudgedPackage};
 use serde::Deserialize;
 use std::collections::{BTreeMap, HashMap, HashSet};
 
@@ -77,6 +78,19 @@ impl NodeLock for YarnBerry {
 
     fn parse(content: &str) -> Result<Vec<NameVersion>> {
         Ok(BerryLock::read(content)?.registry_releases())
+    }
+
+    /// [`parse`](NodeLock::parse) returns registry releases alone.
+    fn unjudged(content: &str) -> Result<Vec<UnjudgedPackage>> {
+        Ok(BerryLock::read(content)?
+            .packages
+            .iter()
+            .filter(|package| matches!(package.source, BerrySource::Unregistered))
+            .filter_map(|package| {
+                let Locator { ident, reference } = &package.locator;
+                remote_package(&ident.full_name(), reference)
+            })
+            .collect())
     }
 
     fn member_paths(content: &str) -> HashSet<String> {

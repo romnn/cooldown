@@ -195,6 +195,11 @@ impl ToolRead for PixiTool {
         Some(version::compare(left, right))
     }
 
+    /// `check` refuses every `pixi.lock`.
+    async fn unjudged(&self, _project: &Project) -> Result<Vec<cooldown_core::UnjudgedPackage>> {
+        Ok(Vec::new())
+    }
+
     async fn dependencies(&self, project: &Project, scope: DepScope) -> Result<Vec<Dependency>> {
         let lock = lock::read(&std::fs::read_to_string(project.root.join(LOCKFILE))?)?;
         let manifest = Manifest::read(&project.root)?;

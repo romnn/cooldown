@@ -485,6 +485,29 @@ pub struct MemberRef {
     pub path: String,
 }
 
+/// A locked package that cooldown does not judge, since no registry it reads knows its age.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UnjudgedPackage {
+    /// The package's name in the lock.
+    pub name: String,
+    /// The locked version, when the lock records one.
+    pub version: Option<String>,
+    /// Where the lock says the package comes from, such as a Git URL, without credentials.
+    pub source: String,
+}
+
+impl UnjudgedPackage {
+    /// The package `name` from `source`, whose credentials are left out.
+    #[must_use]
+    pub fn new(name: impl Into<String>, version: Option<String>, source: &str) -> Self {
+        UnjudgedPackage {
+            name: name.into(),
+            version,
+            source: crate::redact::url_secrets(source),
+        }
+    }
+}
+
 /// The status of a dependency or pin. Note **graph-held is not a status**: it is a `graph_held`
 /// flag on a [`Status::CurrentInCooldown`] violation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]

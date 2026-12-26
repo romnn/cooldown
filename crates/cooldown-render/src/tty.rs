@@ -663,6 +663,7 @@ pub fn render_check(
         (summary.unknown_age, "unknown-age"),
         (summary.errors, "errors"),
         (summary.security_relevant, "security-relevant"),
+        (meta.unjudged.len(), "not judged"),
     ] {
         if count > 0 {
             let _ = write!(out, " · {count} {label}");
@@ -1959,6 +1960,7 @@ mod tests {
             &CheckMeta {
                 scope: "lockfile-graph".into(),
                 artifact_scope: "environment".into(),
+                unjudged: Vec::new(),
             },
             &CheckSummary {
                 checked: 1,
@@ -2012,6 +2014,13 @@ mod tests {
             &CheckMeta {
                 scope: "lockfile-graph".into(),
                 artifact_scope: "environment".into(),
+                unjudged: vec![crate::UnjudgedItem {
+                    name: "kit".into(),
+                    tool: "cargo".into(),
+                    project: ".".into(),
+                    version: None,
+                    source: "git+https://git.example/kit".into(),
+                }],
             },
             &CheckSummary {
                 checked: 3,
@@ -2040,7 +2049,7 @@ mod tests {
             .expect("the summary line");
         assert_eq!(
             summary_line,
-            "checked 3 (3 direct) · 0 violations · 1 exempt · 2 security-relevant"
+            "checked 3 (3 direct) · 0 violations · 1 exempt · 2 security-relevant · 1 not judged"
         );
         assert!(out.contains("advisory source `osv` is unavailable"));
     }
