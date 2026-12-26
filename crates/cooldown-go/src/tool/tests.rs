@@ -631,7 +631,10 @@ async fn the_proxies_go_env_names_are_asked_and_none_for_a_private_module() -> e
             case "$*" in
               "env -json GOPROXY GONOPROXY")
                 echo '{{"GOPROXY":"{proxy},direct","GONOPROXY":"corp.example/secret/v2"}}' ;;
-              "env GOWORK" | "mod graph") ;;
+              "env GOWORK") ;;
+              "mod graph")
+                echo 'example.com/app example.com/public@v1.0.0'
+                echo 'example.com/app corp.example/secret/v2@v2.0.0' ;;
               "mod edit -json")
                 echo '{{"Go":"1.16","Require":[{{"Path":"example.com/public","Version":"v1.0.0"}},'
                 echo '{{"Path":"corp.example/secret/v2","Version":"v2.0.0"}}]}}' ;;

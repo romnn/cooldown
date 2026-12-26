@@ -12,10 +12,10 @@ weight: 2
 
 A Go project is a module: `cooldown` reads its `go.mod` and `go.sum`.
 
-A module that a `go.work` lists is read and changed within that workspace, but judged by what its own
-requirements lead to. Where a sibling leads to a newer version of the same package, the build has
-that one, and it is reported for the sibling. So check every module of a workspace, not only the one
-you build.
+A module that a `go.work` lists is read and changed within that workspace, but judged by its own
+`go.mod`. Where a sibling requires a newer version of the same package, the build has that one, and it
+is reported for the sibling. A version that only dependencies require is reported for every module. So
+check all modules of a workspace, not only the one you build.
 
 For a module that the `go.work` does not list, such as a `tools` module beside the workspace,
 `cooldown` turns the workspace off.
