@@ -211,6 +211,8 @@ impl Workspace {
             mut errors,
             ..
         } = runner.acc;
+        // The registry answers in any order.
+        items.sort_by(|a, b| (&a.name, &a.current).cmp(&(&b.name, &b.current)));
         errors.extend(items.iter_mut().filter_map(|item| item.error.take()));
         if !errors.is_empty() {
             return Err(errors);
