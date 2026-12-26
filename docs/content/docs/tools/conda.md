@@ -1,32 +1,33 @@
 ---
 title: conda
-description: "How cooldown reads a conda-lock.yml, which registries it asks, and how it runs conda."
+description: "How cooldown reads a conda-lock.yml, which registries it asks, and why it never changes one."
 weight: 6
 ---
 
 # conda
 
-`cooldown` gates conda projects through `--tool conda` (aliases `mamba`, `micromamba`).
+`cooldown` reads conda projects through `--tool conda` (aliases `mamba`, `micromamba`). It shows
+what is outdated, but it cannot change the lock.
 
 ## What it reads
 
-A conda project is a `conda-lock.yml`.
+A conda project is a `conda-lock.yml`. The packages that an `environment.yml` or `environment.yaml`
+beside it names are its direct dependencies. Without one, every locked package counts as direct.
 
 ## Registry
 
-Publish times come from anaconda.org for conda packages and from PyPI for PyPI packages: each
-dependency is resolved against its own source.
+Publish times come from anaconda.org for conda packages and from PyPI for PyPI packages. A
+package's age depends on its kind:
+
+- **A conda package from conda-forge:** the upload of the newest build the lock names, since a
+  version is rebuilt under the same number.
+- **A PyPI package:** the newest upload of its version's files.
+- **A package from another channel or index:** unknown.
 
 ## How it is driven
 
-`cooldown` runs `conda`, or the program `COOLDOWN_CONDA` names:
-
-- **`upgrade` and `fix`:** install each planned version with `conda install -y <name>=<version>`,
-  which writes the active environment, not the project.
-- **`--build`:** runs `conda list`.
-
-`conda install` installs as it pins, so conda upgrades run one at a time across ecosystems; see
-[Several ecosystems at once]({{< ref "_index.md#several-ecosystems-at-once" >}}).
+`cooldown` runs no conda command. `upgrade` and `fix` hold every package and say so, and
+`--build` does nothing. Change the lock with conda-lock itself.
 
 ## Edge cases
 

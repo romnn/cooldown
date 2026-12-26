@@ -1,7 +1,7 @@
 //! The structural reading of a `pixi.lock`: one binding per environment, platform, ecosystem and
 //! package name, joined with the package record that carries its version, digest and upload time.
 
-use crate::lock::{conda_from_url, exact_match_spec, normalize_name, pypi_from_url};
+use crate::lock::{PYPI_FILES, conda_from_url, exact_match_spec, normalize_name, pypi_from_url};
 use cooldown_core::{CoreError, Result};
 use jiff::Timestamp;
 use std::collections::{BTreeMap, HashMap};
@@ -261,8 +261,7 @@ fn model(
         }
         Location::Pypi(url) if url.starts_with("https://") || url.starts_with("http://") => {
             let index = record.index.as_deref().unwrap_or(PUBLIC_PYPI);
-            let public = index.trim_end_matches('/') == PUBLIC_PYPI
-                && url.starts_with("https://files.pythonhosted.org/");
+            let public = index.trim_end_matches('/') == PUBLIC_PYPI && url.starts_with(PYPI_FILES);
             let source = if public {
                 PUBLIC_PYPI.to_owned()
             } else if record.index.is_some() {

@@ -9,12 +9,13 @@ use super::lock::{self, Binding, Kind, Lock, PUBLIC_PYPI, Slot, normal};
 use super::manifest::{Location, Manifest};
 use super::{LOCKFILE, PIXI_ID, kind_of, registry_of};
 use crate::registry::CONDA;
+use crate::tool::{hold, hold_all};
 use camino::{Utf8Path, Utf8PathBuf};
 use cooldown_adapter_util::tree::utf8;
 use cooldown_adapter_util::{Driver, canonical_path, lexically_normal};
 use cooldown_core::{
     ApplyReport, Change, CoreError, PackageId, Plan, Project, ProjectMutationFile,
-    ProjectMutationState, Result, SkipReason, Skipped, UpdateKind, Version, failure_detail,
+    ProjectMutationState, Result, Skipped, UpdateKind, Version, failure_detail,
 };
 use cooldown_uv::version;
 use jiff::Timestamp;
@@ -328,24 +329,6 @@ fn prepare<'a>(
         held,
         forced,
     })
-}
-
-/// Every change of `plan`, held as not eligible for `detail`.
-fn hold_all(plan: &Plan, detail: &str) -> Vec<Skipped> {
-    plan.changes
-        .iter()
-        .map(|change| hold(change, detail.to_owned()))
-        .collect()
-}
-
-/// `change`, held as not eligible for `detail`.
-fn hold(change: &Change, detail: String) -> Skipped {
-    Skipped {
-        change: change.clone(),
-        reason: SkipReason::NotEligible,
-        offending: Some(change.package.clone()),
-        detail: Some(detail),
-    }
 }
 
 /// Decides whether `change` can land: every binding of its package in the lock sits at the

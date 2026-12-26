@@ -1796,6 +1796,7 @@ impl ResolveInputs {
         "Package.swift",
         "Package.resolved",
         // conda
+        "conda-lock.yml",
         "environment.yml",
         "environment.yaml",
         // pixi
