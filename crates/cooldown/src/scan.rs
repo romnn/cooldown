@@ -534,7 +534,7 @@ fn split_topmost(dirs: Vec<Utf8PathBuf>) -> (Vec<Utf8PathBuf>, Vec<Utf8PathBuf>)
 
 /// `exclude-folders` compiled for filtering workspace members by *location*.
 /// A member is excluded
-/// when its path — or any ancestor, so `packages/ts/luup` also excludes `packages/ts/luup/api` —
+/// when its path — or any ancestor, so `packages/ts/globex` also excludes `packages/ts/globex/api` —
 /// matches a folder glob (`.gitignore` semantics; see [`compile_folder_globset`]).
 #[derive(Debug, Clone)]
 pub(crate) struct FolderExcludeSet(GlobSet);
@@ -574,7 +574,7 @@ impl FolderExcludeSet {
 
 /// `exclude-packages` compiled for filtering workspace members by *package name*.
 /// A scoped glob like
-/// `@luup/*` excludes every `@luup/...` member regardless of where it lives in the tree (see
+/// `@globex/*` excludes every `@globex/...` member regardless of where it lives in the tree (see
 /// [`compile_package_globset`]).
 #[derive(Debug, Clone)]
 pub(crate) struct PackageExcludeSet(GlobSet);
@@ -614,10 +614,10 @@ mod tests {
 
     #[test]
     fn folder_exclude_set_matches_member_by_path_prefix() {
-        let set = FolderExcludeSet::compile(&["packages/ts/luup".to_string()]).expect("compile");
+        let set = FolderExcludeSet::compile(&["packages/ts/globex".to_string()]).expect("compile");
         // A path under an excluded directory is excluded (ancestor match).
-        assert!(set.excludes_path(Utf8Path::new("packages/ts/luup/api"), None));
-        assert!(set.excludes_path(Utf8Path::new("packages/ts/luup"), None));
+        assert!(set.excludes_path(Utf8Path::new("packages/ts/globex/api"), None));
+        assert!(set.excludes_path(Utf8Path::new("packages/ts/globex"), None));
         // A sibling path is kept.
         assert!(!set.excludes_path(Utf8Path::new("apps/admin"), None));
         // The root importer (`.`) is never matched by a sub-path exclude.
@@ -647,12 +647,12 @@ mod tests {
 
     #[test]
     fn package_exclude_set_matches_member_by_name_glob() {
-        let set = PackageExcludeSet::compile(&["@luup/*".to_string()]).expect("compile");
+        let set = PackageExcludeSet::compile(&["@globex/*".to_string()]).expect("compile");
         // Excluded by scoped package-name glob regardless of where it lives.
-        assert!(set.excludes_name("@luup/landingpage"));
-        assert!(set.excludes_name("@luup/api"));
+        assert!(set.excludes_name("@globex/website"));
+        assert!(set.excludes_name("@globex/api"));
         // A different scope / unscoped name is kept.
-        assert!(!set.excludes_name("@airtype/admin"));
+        assert!(!set.excludes_name("@acme/admin"));
         assert!(!set.excludes_name("root-pkg"));
     }
 
@@ -666,7 +666,7 @@ mod tests {
         assert!(
             !PackageExcludeSet::compile(&[])
                 .expect("compile")
-                .excludes_name("@luup/api")
+                .excludes_name("@globex/api")
         );
     }
 

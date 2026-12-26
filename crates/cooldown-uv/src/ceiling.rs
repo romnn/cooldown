@@ -666,7 +666,7 @@ mod tests {
         LocalConstraints::read(&manifest).expect("a valid manifest")
     }
 
-    /// The luup4 shape: `transformers` is pulled by two docling packages, neither of which the
+    /// `transformers` is pulled by two docling packages, neither of which the
     /// lock carries `requires-dist` for, and one of them caps it on darwin.
     fn docling_lock() -> UvLock {
         parse_lock(indoc! {r#"

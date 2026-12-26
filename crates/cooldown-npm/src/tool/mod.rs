@@ -3073,7 +3073,7 @@ impl<L: NodeLock> NpmTool<L> {
         if new_lock_inconsistency::<L>(before_content, &after_content).is_some() {
             // pnpm's targeted `update` can float an *unrelated* importer entry out of its
             // declared range: peer unification across linked workspace members pulls a sibling
-            // importer's version line into this one (observed on luup5 as `vite: ^6` landing
+            // importer's version line into this one (observed as `vite: ^6` landing
             // at 7.3.5 while updating `@playwright/test`). The override-based repair engine
             // resolves through a plain install, which provably respects declared ranges, so
             // the same pins are retried through it; only a repair that still leaves a fresh

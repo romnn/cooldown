@@ -1,5 +1,5 @@
 //! End-to-end tests for the pnpm whole-graph resolve on a dependency declared by SEVERAL workspace
-//! members at DIFFERENT version lines — the case that surfaced two real defects against the luup
+//! members at DIFFERENT version lines — the case that surfaced two real defects in a large
 //! monorepo:
 //!
 //! 1. **Conservative holds.** A dependency split across workspace members must be reported as held
@@ -247,7 +247,7 @@ fn upgrade_holds_multi_version_dependency_without_mutating_lock() {
 }
 
 /// A member that pins `semver` to the `7.3.x` line with a tilde range — a DELIBERATE narrow
-/// constraint (the luup analogue is `airtype`'s `tailwindcss: ">=3.4.19 <4"` cap). It shares the
+/// constraint (in practice, one member's `tailwindcss: ">=3.4.19 <4"` cap). It shares the
 /// resolved `7.3.8` with the `^7.0.0` member below, so the before-lock holds `semver` at a SINGLE
 /// resolved version even though the two members declare DIFFERENT ranges.
 const MEMBER_TILDE_PACKAGE_JSON: &str = indoc! {r#"

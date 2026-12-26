@@ -2679,7 +2679,7 @@ async fn a_partial_landing_is_rolled_back_and_names_its_importers() -> eyre::Res
     let members = [
         ("@x/admin", "apps/admin"),
         ("@x/web", "apps/web"),
-        ("@x/pdf-view", "packages/pdf-view"),
+        ("@x/viewer", "packages/viewer"),
     ];
     let plan = Plan {
         changes: vec![
@@ -2710,11 +2710,11 @@ async fn a_partial_landing_is_rolled_back_and_names_its_importers() -> eyre::Res
         "the importers that moved: {detail}"
     );
     assert!(
-        detail.contains("@x/pdf-view at 1.9.14"),
+        detail.contains("@x/viewer at 1.9.14"),
         "the importer left behind: {detail}"
     );
     assert!(detail.contains("rolled back"), "{detail}");
-    // pdf-view installs solid-js through `dependencies`, so the row has no structural cause
+    // viewer installs solid-js through `dependencies`, so the row has no structural cause
     // to name and must not invent the peer-only one.
     assert!(
         !detail.contains("peerDependencies"),
@@ -2859,7 +2859,7 @@ async fn declarations_show_every_range_a_member_declares() -> eyre::Result<()> {
     Ok(())
 }
 
-/// The structural cause behind the luup partial landings: the importer left behind declares
+/// The structural cause behind partial landings: the importer left behind declares
 /// the package only in `peerDependencies`, which pnpm auto-installs and records in the lock
 /// but `pnpm update` has no install field to advance.
 /// The row names the importer and the remedy — a library adds a `devDependencies` entry, an
@@ -2875,18 +2875,18 @@ async fn a_partial_landing_names_a_peer_only_declaration_and_its_remedy() -> eyr
     ] {
         let (_dir, root) = tempdir_root()?;
         let tool = tool_with(&solid_js_fixture(&root)?)?;
-        // The fixture's manifests install solid-js; only pdf-view's is rewritten to the
+        // The fixture's manifests install solid-js; only viewer's is rewritten to the
         // peer-only shape, so the advice must single it out.
         std::fs::write(
-            root.join("packages/pdf-view/package.json"),
+            root.join("packages/viewer/package.json"),
             format!(
-                r#"{{ "name": "@x/pdf-view", "private": {private}, "peerDependencies": {{ "solid-js": "^1.9.14" }} }}"#
+                r#"{{ "name": "@x/viewer", "private": {private}, "peerDependencies": {{ "solid-js": "^1.9.14" }} }}"#
             ),
         )?;
         let members = [
             ("@x/admin", "apps/admin"),
             ("@x/web", "apps/web"),
-            ("@x/pdf-view", "packages/pdf-view"),
+            ("@x/viewer", "packages/viewer"),
         ];
         let plan = Plan {
             changes: vec![change("solid-js", "1.9.14", "1.9.15", &members)],
@@ -2910,7 +2910,7 @@ async fn a_partial_landing_names_a_peer_only_declaration_and_its_remedy() -> eyr
         );
         assert!(
             detail.contains(
-                "@x/pdf-view declares solid-js only in `peerDependencies`, which `pnpm update` cannot advance; "
+                "@x/viewer declares solid-js only in `peerDependencies`, which `pnpm update` cannot advance; "
             ),
             "{detail}"
         );
@@ -2924,7 +2924,7 @@ async fn a_partial_landing_names_a_peer_only_declaration_and_its_remedy() -> eyr
 }
 
 /// Three importers on `solid-js@^1.9.14` (admin also on `lodash@^4.17.20`), and a scripted pnpm
-/// whose joint pin lands solid-js in admin and web only — pdf-view keeps 1.9.14 — while a
+/// whose joint pin lands solid-js in admin and web only — viewer keeps 1.9.14 — while a
 /// resolve without the solid-js pin moves just lodash.
 /// Returns the script path.
 fn solid_js_fixture(root: &Utf8Path) -> eyre::Result<Utf8PathBuf> {
@@ -2946,8 +2946,8 @@ fn solid_js_fixture(root: &Utf8Path) -> eyre::Result<Utf8PathBuf> {
                 deps: vec![("solid-js", solid.0, solid.1)],
             },
             Importer {
-                path: "packages/pdf-view",
-                name: "@x/pdf-view",
+                path: "packages/viewer",
+                name: "@x/viewer",
                 deps: vec![("solid-js", solid.0, solid.1)],
             },
         ],

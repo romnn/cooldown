@@ -235,7 +235,7 @@ mod tests {
         lock
     }
 
-    /// The luup regression shape: diesel's wide `uuid >=0.7,<2.0` edge was bound to 1.24.0 before
+    /// Diesel's wide `uuid >=0.7,<2.0` edge was bound to 1.24.0 before
     /// the apply; the re-resolve collapsed it onto the coexisting 0.8.2.
     /// Preserve restores it.
     #[test]
@@ -289,7 +289,7 @@ mod tests {
         );
     }
 
-    /// The luup fix-collapse shape: diesel's wide `uuid >=0.7,<2.0` edge was bound to `1.25.0`, a
+    /// The fix-collapse shape: diesel's wide `uuid >=0.7,<2.0` edge was bound to `1.25.0`, a
     /// planned downgrade replaced that node with `1.24.0`, and cargo's incremental re-resolve
     /// rebound the edge onto the coexisting `0.8.2` line instead of the successor.
     /// The vanished target licenses no line change: preserve rebinds to the `1.x` successor.
