@@ -1,11 +1,12 @@
 //! Thin wrappers around the project's own `go` binary, used as a resolution/apply engine only —
 //! never as the source of cooldown policy.
 
+use crate::gomod;
 use crate::proxy::ProxySettings;
 use camino::{Utf8Path, Utf8PathBuf};
 use cooldown_adapter_util::{lexically_normal, resolve_program, supervised_output};
 use cooldown_core::{CoreError, ToolTermination, VerifyReport, failure_detail};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use tokio::process::Command;
 
 /// A resolved module from `go list -m -json all`.
@@ -385,6 +386,16 @@ impl GoProject {
             .filter(|module| !module.main && !module.is_local_replace())
             .map(|module| module.effective_path().to_string())
             .collect();
+        if self.workspace.is_some() {
+            // The list lacks a requirement of the module that a module of the workspace excludes.
+            let facts = gomod::from_json(&self.mod_edit_json().await?)?;
+            let listed: HashSet<&str> = modules.iter().map(|it| it.path.as_str()).collect();
+            let dropped = facts.requires.iter().filter(|(path, required)| {
+                let replacement = facts.effective_replacement(path, &required.version);
+                !listed.contains(path.as_str()) && replacement.is_none()
+            });
+            paths.extend(dropped.map(|(path, _)| path.clone()));
+        }
         paths.sort();
         paths.dedup();
         if paths.is_empty() {

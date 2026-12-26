@@ -36,25 +36,21 @@ pub(super) async fn dependencies(
     // compiled, and `go mod tidy` drops a requirement an upgrade would add for one.
     // In a workspace a sibling's requirement can change which packages are compiled.
     if in_workspace || !facts.requires_every_build_module() {
-        for module in &modules {
-            if module.main || graph.is_required_by_a_main_module(module) {
-                continue;
-            }
-            // One replacement may serve both versions of a module.
-            if let Some(dep) = unowned_version(module, in_workspace, &graph, &registry_of)
-                && !deps
-                    .iter()
-                    .any(|own| own.package == dep.package && own.current == dep.current)
-            {
-                deps.push(dep);
-            }
-        }
+        let unowned = modules
+            .iter()
+            .filter(|module| !module.main && !graph.is_required_by_a_main_module(module));
+        deps.extend(
+            unowned
+                .filter_map(|module| unowned_version(module, in_workspace, &graph, &registry_of)),
+        );
     }
     deps.retain(|dep| dep.direct || scope == DepScope::Graph);
+    // Stable, so where one replacement serves both versions of a module, its own requirement stays.
     deps.sort_by(|a, b| {
         let by_name = a.package.name.cmp(&b.package.name);
         by_name.then_with(|| semver::compare(a.current.as_str(), b.current.as_str()))
     });
+    deps.dedup_by(|dep, kept| dep.package == kept.package && dep.current == kept.current);
     Ok(deps)
 }
 
@@ -384,18 +380,21 @@ mod tests {
             example.com/other@v1.0.0 example.com/unowned@v1.5.0
         "};
 
-        assert_eq!(
-            pins(r#""1.16""#, &requires, list, graph, Some("/work/go.work")).await?,
-            [
-                "example.com/direct v1.0.0 direct",
-                "example.com/excluded v1.0.0 direct",
-                "example.com/fork v1.2.1 direct",
-                "example.com/fork-too v1.0.1 direct",
-                "example.com/indirect v1.0.5 >=v1.0.5 <=v1.0.5",
-                "example.com/indirect v1.1.0 >=v1.0.5",
-                "example.com/unowned v1.5.0 >=v1.5.0 <=v1.5.0"
-            ]
-        );
+        for go_directive in [r#""1.16""#, r#""1.21""#] {
+            assert_eq!(
+                pins(go_directive, &requires, list, graph, Some("/work/go.work")).await?,
+                [
+                    "example.com/direct v1.0.0 direct",
+                    "example.com/excluded v1.0.0 direct",
+                    "example.com/fork v1.2.1 direct",
+                    "example.com/fork-too v1.0.1 direct",
+                    "example.com/indirect v1.0.5 >=v1.0.5 <=v1.0.5",
+                    "example.com/indirect v1.1.0 >=v1.0.5",
+                    "example.com/unowned v1.5.0 >=v1.5.0 <=v1.5.0"
+                ],
+                "go {go_directive}"
+            );
+        }
         Ok(())
     }
 }

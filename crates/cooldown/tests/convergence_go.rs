@@ -1146,32 +1146,36 @@ fn every_workspace_module_is_judged_by_its_own_go_mod() {
 
 /// An `upgrade` in a workspace picks among the versions `go` lists there, not all the proxy has.
 /// compress v1.18.1 is retracted, and the sibling `lib` excludes v1.18.0 for the whole workspace
-/// (#473).
+/// (#473), and in the second case the required version as well, so the workspace's list lacks it.
 #[test]
 fn upgrade_in_a_workspace_picks_a_version_go_lists() {
     skip_if_missing!("go");
-    let fixture = Fixture::new();
-    fixture.write("go.work", "go 1.21\n\nuse (\n\t./app\n\t./lib\n)\n");
-    write_module(&fixture, "app", "github.com/klauspost/compress", "v1.17.10");
-    fixture.write(
-        "lib/go.mod",
-        indoc! {"
-            module example.com/lib
+    for excluded in ["", "\texclude github.com/klauspost/compress v1.17.10\n"] {
+        let fixture = Fixture::new();
+        fixture.write("go.work", "go 1.21\n\nuse (\n\t./app\n\t./lib\n)\n");
+        write_module(&fixture, "app", "github.com/klauspost/compress", "v1.17.10");
+        fixture.write(
+            "lib/go.mod",
+            &formatdoc! {"
+                module example.com/lib
 
-            go 1.21
+                go 1.21
 
-            exclude github.com/klauspost/compress v1.18.0
-        "},
-    );
-    fixture.write("lib/lib.go", "package lib\n");
+                exclude github.com/klauspost/compress v1.18.0
 
-    // v1.17.11 is of 2024-10-08, v1.18.1 of 2025-10-02, and v1.18.2 of 2025-12-01.
-    let upgraded = fixture.cooldown_json(&["upgrade", "--freeze", "2025-11-20T00:00:00Z"]);
+                {excluded}"
+            },
+        );
+        fixture.write("lib/lib.go", "package lib\n");
 
-    assert!(upgraded.ok(), "{upgraded:#?}");
-    let pins = go_mod_pins(&fixture.read_bytes("app/go.mod"));
-    let landed = pins.get("github.com/klauspost/compress");
-    assert_eq!(landed.map(String::as_str), Some("v1.17.11"));
+        // v1.17.11 is of 2024-10-08, v1.18.1 of 2025-10-02, and v1.18.2 of 2025-12-01.
+        let upgraded = fixture.cooldown_json(&["upgrade", "--freeze", "2025-11-20T00:00:00Z"]);
+
+        assert!(upgraded.ok(), "{upgraded:#?}");
+        let pins = go_mod_pins(&fixture.read_bytes("app/go.mod"));
+        let landed = pins.get("github.com/klauspost/compress");
+        assert_eq!(landed.map(String::as_str), Some("v1.17.11"));
+    }
 }
 
 /// `fix` rolls a dependency back that only the project's own `go.mod` requires, past the older
