@@ -175,6 +175,9 @@ root before coordinating access. A symlink inside a writable project path, such 
 workspace member whose manifest may be rewritten, is rejected, because the project lease cannot
 govern the resolved target safely.
 
+A `path` to a workspace member has to be relative and in the project, not in the Cargo home. An
+absolute one leads out of the copy to the original, so Cargo finds the member twice and the run fails.
+
 ### When cargo crashes
 
 Cargo has been seen to crash with a signal, such as a segmentation fault, right after printing an

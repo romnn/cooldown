@@ -68,6 +68,8 @@
   it does not read. `--json` names each with its source under `unjudged`, which makes the schema version 11.
 - **Cargo `upgrade` and `fix` support a `[patch]` with a local path in `.cargo/config.toml`,** in the
   project, a parent directory or the Cargo home.
+- **Cargo: the error for an absolute `path` to a workspace member says what to do.** `upgrade`, `fix` and
+  `outdated` need a relative one. Cargo's own message only named the same directory twice.
 - **Hex packages are no longer hidden because `mix.exs` is written another way.** When its `deps` are not
   one literal list, every locked package counts as direct.
 - **uv: `upgrade` moves only the packages it planned, and others only where a planned one needs it.**
