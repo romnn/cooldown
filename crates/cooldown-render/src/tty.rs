@@ -511,7 +511,15 @@ pub fn render_outdated(
         push_blocked_reasons(&mut out, items);
     }
     push_outdated_summary(&mut out, summary);
-    push_diagnostics(&mut out, warnings, errors, use_color);
+    // The table has no room for why a row failed, and a failure of a whole project is on each of
+    // its rows.
+    let mut failures = errors.to_vec();
+    for error in items.iter().filter_map(|item| item.error.as_ref()) {
+        if !failures.contains(error) {
+            failures.push(error.clone());
+        }
+    }
+    push_diagnostics(&mut out, warnings, &failures, use_color);
     out
 }
 
@@ -2242,6 +2250,50 @@ mod tests {
         assert!(
             block.contains(": held: conflicts with eslint-config-next\n"),
             "{why}"
+        );
+    }
+
+    /// The report says why its rows failed, and says once what failed every row of a project.
+    #[test]
+    fn outdated_names_each_failure_of_its_rows_once() {
+        let failure = |message: &str| Diagnostic::new(DiagnosticKind::Config, message);
+        let failed = |name: &str, error: &Diagnostic| OutdatedItem {
+            status: OutdatedStatus::Error,
+            error: Some(error.clone()),
+            ..project_outdated_item(name, ".")
+        };
+        let project = failure("the project could not be copied").with_project(".");
+        let package = failure("no such package").with_package("c");
+        let items = [
+            failed("a", &project),
+            failed("b", &project),
+            failed("c", &package),
+        ];
+        let summary = OutdatedSummary {
+            total: 3,
+            skipped_stale_projects: 0,
+            adoptable: 0,
+            blocked: 0,
+            in_cooldown: 0,
+            up_to_date: 0,
+            exempt: 0,
+            held: 0,
+            unknown_age: 0,
+            errors: 3,
+        };
+
+        let out = render_outdated(&summary, &items, &[], &[], &RenderOptions::default());
+
+        let failures: Vec<&str> = out
+            .lines()
+            .filter(|line| line.starts_with("error"))
+            .collect();
+        assert_eq!(
+            failures,
+            [
+                "error [config] . the project could not be copied",
+                "error [config] c no such package",
+            ]
         );
     }
 
