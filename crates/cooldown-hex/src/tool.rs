@@ -841,6 +841,10 @@ impl ToolRead for HexTool {
         version::classify_kind(from, to)
     }
 
+    fn compare_versions(&self, left: &str, right: &str) -> Option<std::cmp::Ordering> {
+        Some(version::compare(left, right))
+    }
+
     async fn dependencies(&self, project: &Project, scope: DepScope) -> Result<Vec<Dependency>> {
         let content = std::fs::read_to_string(project.root.join("mix.lock"))?;
         let declarations = Declarations::read(project)?;

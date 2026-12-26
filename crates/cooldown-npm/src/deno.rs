@@ -910,6 +910,10 @@ impl ToolRead for DenoTool {
         version::classify_kind(from, to)
     }
 
+    fn compare_versions(&self, left: &str, right: &str) -> Option<std::cmp::Ordering> {
+        Some(version::compare(left, right))
+    }
+
     async fn dependencies(&self, project: &Project, scope: DepScope) -> Result<Vec<Dependency>> {
         DenoTool::read_deps(project, scope)
     }

@@ -28,6 +28,7 @@ use cooldown_core::{
 };
 use cooldown_registry::SharedHttp;
 use jiff::Timestamp;
+use std::collections::BTreeMap;
 use std::path::Path;
 use std::sync::Arc;
 
@@ -284,6 +285,10 @@ impl ToolRead for UvTool {
 
     fn classify_update_kind(&self, from: &str, to: &str) -> Option<UpdateKind> {
         version::classify_kind(from, to)
+    }
+
+    fn compare_versions(&self, left: &str, right: &str) -> Option<std::cmp::Ordering> {
+        Some(version::compare(left, right))
     }
 
     async fn dependencies(&self, project: &Project, scope: DepScope) -> Result<Vec<Dependency>> {
@@ -549,6 +554,35 @@ fn locked_versions(lock: &UvLock) -> std::collections::HashMap<String, String> {
         .collect()
 }
 
+/// The highest version each package of `changes` may end on.
+///
+/// uv applies one bound to every fork of a package, so it has to admit the versions `lock` holds
+/// that no change moves, beside the targets of those that move.
+fn upgrade_bounds<'a>(lock: &'a UvLock, changes: &'a [Change]) -> BTreeMap<&'a str, &'a str> {
+    let mut bounds = BTreeMap::new();
+    for change in changes {
+        let name = change.package.name.as_str();
+        let moves = |version: &str| {
+            changes
+                .iter()
+                .any(|other| other.package.name == name && other.from.as_str() == version)
+        };
+        let kept = lock
+            .packages
+            .iter()
+            .filter(|package| package.name == name)
+            .filter_map(|package| package.version.as_deref())
+            .filter(|version| !moves(version));
+        let bound = bounds.entry(name).or_insert(change.to.as_str());
+        for version in kept.chain([change.to.as_str()]) {
+            if version::compare(version, bound).is_gt() {
+                *bound = version;
+            }
+        }
+    }
+    bounds
+}
+
 /// A net version change `apply` derived from the before/after lock diff for a package the plan did not
 /// itself name — collateral movement the whole-graph re-resolve forced. Reported so no package's
 /// version change is ever silent: a forced downgrade of a non-candidate (e.g. `typer` regressing
@@ -636,7 +670,9 @@ impl UvTool {
                 widen_declarations(project, state, change)?;
             }
         }
-        self.lock_once(project, &plan.changes, state).await?;
+        let lock = read_lock(project)?;
+        let bounds = upgrade_bounds(&lock, &plan.changes);
+        self.lock_once(project, &bounds, state).await?;
 
         if upgrade && matches!(plan.rewrite, RewriteMode::Auto) {
             // Widen only the candidates uv could not raise to their target because their own declared
@@ -659,7 +695,7 @@ impl UvTool {
                 if !widened_any {
                     break;
                 }
-                self.lock_once(project, &plan.changes, state).await?;
+                self.lock_once(project, &bounds, state).await?;
             }
         }
         Ok(())
@@ -715,14 +751,14 @@ impl UvTool {
     async fn lock_once(
         &self,
         project: &Project,
-        targets: &[Change],
+        bounds: &BTreeMap<&str, &str>,
         state: &mut ProjectMutationState,
     ) -> Result<()> {
         let cutoffs = Cutoffs::for_project(project);
         state
             .run_native(
                 &[Utf8Path::new("uv.lock")],
-                self.uv.lock_resolve(&project.root, targets, &cutoffs),
+                self.uv.lock_resolve(&project.root, bounds, &cutoffs),
                 Result::is_ok,
             )
             .await?
@@ -1543,6 +1579,39 @@ mod tests {
                 format!("lock --upgrade-package httpx<={to}\n")
             );
         }
+        Ok(())
+    }
+
+    /// uv has one bound for all forks of a package, so a fork that moves leaves room for the one
+    /// that stays, and a fork that moves down does not.
+    #[test]
+    fn one_bound_admits_every_fork_of_a_package() -> eyre::Result<()> {
+        let lock = UvLock::parse(indoc! {r#"
+            version = 1
+
+            [[package]]
+            name = "numpy"
+            version = "1.26.3"
+
+            [[package]]
+            name = "numpy"
+            version = "2.2.3"
+        "#})?;
+        let bound = |changes: &[Change]| {
+            upgrade_bounds(&lock, changes)
+                .get("numpy")
+                .map(ToString::to_string)
+        };
+
+        let lower = change("numpy", "1.26.3", "1.26.4");
+        assert_eq!(
+            bound(std::slice::from_ref(&lower)).as_deref(),
+            Some("2.2.3")
+        );
+        let raised = [lower.clone(), change("numpy", "2.2.3", "2.3.0")];
+        assert_eq!(bound(&raised).as_deref(), Some("2.3.0"));
+        let lowered = [lower, change("numpy", "2.2.3", "2.1.0")];
+        assert_eq!(bound(&lowered).as_deref(), Some("2.1.0"));
         Ok(())
     }
 

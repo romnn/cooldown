@@ -336,6 +336,10 @@ impl<L: PyLayout> ToolRead for PyTool<L> {
         version::classify_kind(from, to)
     }
 
+    fn compare_versions(&self, left: &str, right: &str) -> Option<std::cmp::Ordering> {
+        Some(version::compare(left, right))
+    }
+
     async fn dependencies(&self, project: &Project, scope: DepScope) -> Result<Vec<Dependency>> {
         let resolved = L::read(project)?;
         let routing_intact = L::ambient_origin_intact(project)

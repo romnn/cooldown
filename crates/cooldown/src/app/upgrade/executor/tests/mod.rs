@@ -22,11 +22,36 @@ use cooldown_core::{
     GraphHoldEdge, GraphHoldKind, MajorKey, MemberRef, PackageId, ProjectMutationJournal, Release,
     ReleaseOrder, ReleaseQuality, SkipReason, ToolId, UpdateKind, Version,
 };
+use std::cmp::Ordering;
 use std::collections::HashSet;
 
 mod cargo_trials;
 mod node_trials;
 mod room;
+
+/// The parts of a dotted numeric version, the only shape the fakes lock.
+fn version_parts(version: &str) -> Vec<u32> {
+    version
+        .split('.')
+        .map(|part| part.parse().expect("numeric version part"))
+        .collect()
+}
+
+/// The kind of the step between two versions, as the fakes classify it.
+fn step_kind(from: &str, to: &str) -> UpdateKind {
+    let (from, to) = (version_parts(from), version_parts(to));
+    let differs = |part| from.get(part) != to.get(part);
+    match (differs(0), differs(1)) {
+        (true, _) => UpdateKind::Major,
+        (false, true) => UpdateKind::Minor,
+        (false, false) => UpdateKind::Patch,
+    }
+}
+
+/// The order of two versions, as the fakes compare them.
+fn version_order(left: &str, right: &str) -> Ordering {
+    version_parts(left).cmp(&version_parts(right))
+}
 
 /// A residual hold names its offender's age and window in the largest whole unit, so a window
 /// under a day still reads as more than zero.

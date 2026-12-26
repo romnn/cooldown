@@ -1,5 +1,6 @@
 //! File-backed Cargo trials exercise real rollback, remediation, and bounded target fallback.
 
+use super::{step_kind, version_order};
 use crate::app::upgrade::UpgradeOutcome;
 use crate::app::{
     AdapterSet, Baseline, Exit, OutdatedStatus, Progress, ProjectCtx, RunOpts, TransitiveGate,
@@ -19,6 +20,7 @@ use cooldown_core::{
     VerifyReport, Version,
 };
 use indoc::indoc;
+use std::cmp::Ordering;
 use std::collections::BTreeMap;
 use std::io::Write as _;
 use std::sync::Arc;
@@ -542,14 +544,11 @@ impl ToolRead for FakeCargo {
     }
 
     fn classify_update_kind(&self, from: &str, to: &str) -> Option<UpdateKind> {
-        let (from, to): (Vec<&str>, Vec<&str>) =
-            (from.split('.').collect(), to.split('.').collect());
-        let differs = |part| from.get(part) != to.get(part);
-        Some(match (differs(0), differs(1)) {
-            (true, _) => UpdateKind::Major,
-            (false, true) => UpdateKind::Minor,
-            (false, false) => UpdateKind::Patch,
-        })
+        Some(step_kind(from, to))
+    }
+
+    fn compare_versions(&self, left: &str, right: &str) -> Option<Ordering> {
+        Some(version_order(left, right))
     }
 
     async fn dependencies(
@@ -3355,12 +3354,17 @@ async fn upgrade_moving_along(
         jiff::SignedDuration::from_hours(24 * 60),
     ));
     layer.rules.push(rule);
-    let line = |versions: &[&str]| {
+    let line = |versions: &[&str]| -> Vec<Release> {
         versions
             .iter()
             .map(|version| release(version, false))
             .collect()
     };
+    // The locked version is a backport, published after the minor and the major above it.
+    let mut child = line(&["1.0.0", "1.0.1", "1.1.0", "2.0.0"]);
+    for release in child.iter_mut().take(1) {
+        release.published_at = Some(timestamp("2026-06-01T00:00:00Z"));
+    }
     let CargoFixture {
         directory: _directory,
         workspace,
@@ -3373,10 +3377,7 @@ async fn upgrade_moving_along(
         Overrides {
             floats,
             releases: BTreeMap::from([
-                (
-                    "child".to_string(),
-                    line(&["1.0.0", "1.0.1", "1.1.0", "2.0.0"]),
-                ),
+                ("child".to_string(), child),
                 ("sibling".to_string(), line(&["1.0.0", "2.0.0"])),
             ]),
             layers: vec![layer],

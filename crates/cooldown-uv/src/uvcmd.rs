@@ -3,7 +3,8 @@
 use crate::cutoff::Cutoffs;
 use camino::Utf8Path;
 use cooldown_adapter_util::{resolve_program, supervised_output};
-use cooldown_core::{Change, CoreError, ToolTermination, VerifyReport, failure_detail};
+use cooldown_core::{CoreError, ToolTermination, VerifyReport, failure_detail};
+use std::collections::BTreeMap;
 use tokio::process::Command;
 
 /// A handle to the project's own `uv` binary, used only as the resolution/apply engine.
@@ -135,10 +136,10 @@ impl Uv {
 
     /// Re-locks the project under cooldown's window, letting uv settle every conflict itself.
     ///
-    /// Each of `targets` moves to the newest version at or below its own that the graph allows, as
-    /// `uv lock --upgrade-package <name><=<version>`.
-    /// Every other package keeps its locked version unless that version no longer fits: a target
-    /// needs another one, or the package is newer than its cutoff and must mature down.
+    /// Each package of `bounds` moves to the newest version up to its bound that the graph allows,
+    /// as `uv lock --upgrade-package <name><=<bound>`.
+    /// Every other package keeps its locked version unless that version no longer fits: one that
+    /// moves needs another, or the package is newer than its cutoff and must mature down.
     ///
     /// # Errors
     ///
@@ -147,13 +148,13 @@ impl Uv {
     pub async fn lock_resolve(
         &self,
         dir: &Utf8Path,
-        targets: &[Change],
+        bounds: &BTreeMap<&str, &str>,
         cutoffs: &Cutoffs,
     ) -> Result<(), CoreError> {
         let mut args = vec!["lock".to_string()];
-        for target in targets {
+        for (name, bound) in bounds {
             args.push("--upgrade-package".to_string());
-            args.push(format!("{}<={}", target.package.name, target.to));
+            args.push(format!("{name}<={bound}"));
         }
         let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
         self.run(dir, &arg_refs, cutoffs).await

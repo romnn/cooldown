@@ -157,6 +157,10 @@ impl ToolRead for GoTool {
         releases::classify_kind(from, to)
     }
 
+    fn compare_versions(&self, left: &str, right: &str) -> Option<std::cmp::Ordering> {
+        Some(crate::semver::compare(left, right))
+    }
+
     fn advisory_version(&self, version: &str) -> String {
         // OSV's `Go` ecosystem records semver without the `v` prefix Go module versions carry
         // ("0.31.0" for the module version "v0.31.0").

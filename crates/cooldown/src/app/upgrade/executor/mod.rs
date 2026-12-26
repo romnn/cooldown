@@ -44,12 +44,13 @@ use crate::app::{
 use cooldown_core::{
     ApplyReport, BaselineViolation, Candidate, CeilingReason, Change, DepScope, Dependency,
     Diagnostic, DiagnosticKind, EdgePolicy, FixHold, FixVerdict, JudgedPin, LockReporting,
-    LockStatus, LockedVersion, MemberRef, NativeAdmissionQuery, NativeAssessment, NativeGateQuery,
-    NativeGateRefusal, PackageId, Plan, ProjectMutationJournal, ProjectMutationState, Release,
-    ResolveContext, SkipReason, Skipped, Status, TargetFallback, UpdateKind, Version,
-    check_pin_advised, check_step_advised, downgrade_candidates, evaluate_advised,
-    evaluate_ceiling_hold_advised, evaluate_fix_advised, exceeds_max_major,
+    LockStatus, LockedVersion, MajorKey, MemberRef, NativeAdmissionQuery, NativeAssessment,
+    NativeGateQuery, NativeGateRefusal, PackageId, Plan, ProjectMutationJournal,
+    ProjectMutationState, Release, ResolveContext, SkipReason, Skipped, Status, TargetFallback,
+    UpdateKind, Version, check_pin_advised, check_step_advised, downgrade_candidates,
+    evaluate_advised, evaluate_ceiling_hold_advised, evaluate_fix_advised, exceeds_max_major,
 };
+use std::cmp::Ordering;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::ops::ControlFlow;
 use std::sync::Arc;
@@ -730,8 +731,8 @@ struct GraphGate {
     ceiling_crossings: HashSet<BaselineViolation>,
     /// Every declared package the upgrade moved to another major without `--major`.
     major_steps: HashSet<BaselineViolation>,
-    /// Every locked release the pass judged, by package.
-    releases: LockedReleases,
+    /// Every locked version the pass judged, by package.
+    locked: LockedPins,
     /// Every locked registry version with the gate's verdict on it, collected only for a writer
     /// that records native admissions (see [`accepts_native_admissions`]).
     ///
@@ -739,13 +740,20 @@ struct GraphGate {
     pins: Vec<JudgedPin>,
 }
 
-/// The locked releases of a graph, by package.
-type LockedReleases = HashMap<PackageId, Vec<Release>>;
+/// The locked versions of a graph, by package.
+type LockedPins = HashMap<PackageId, Vec<LockedPin>>;
+
+/// One locked version, as the start of a step an upgrade makes.
+struct LockedPin {
+    version: Version,
+    major: MajorKey,
+    direct: bool,
+}
 
 /// What the policy holds against the step an upgrade made a package take.
 #[derive(Default)]
 struct StepVerdict {
-    /// Whether a declared package is on another major than before, without `--major`.
+    /// Whether a declared package left the majors it was declared on, without `--major`.
     crosses_major: bool,
     /// The verdict on the version for a step of its kind, when it is too young for one.
     young: Option<cooldown_core::PinVerdict>,
@@ -925,10 +933,10 @@ pub(super) struct ProjectUpgradeExecutor<'a, 'b> {
     last_gate_graph: Arc<Vec<Dependency>>,
     /// The graph the pass began with.
     starting_graph: Arc<Vec<Dependency>>,
-    /// The locked releases an upgrade began with, which every step it makes starts from.
+    /// The locked versions an upgrade began with, which every step it makes starts from.
     ///
     /// Empty under `fix`, whose moves lead away from too-young versions rather than to new ones.
-    starting_releases: LockedReleases,
+    starting_pins: LockedPins,
     /// What planning knew of each change, under every key a row of it can carry.
     planned_moves: HashMap<ChangeKey, PlannedMove>,
     /// The graph the pass left, once it ran to its end.
@@ -1057,7 +1065,7 @@ impl<'a, 'b> ProjectUpgradeExecutor<'a, 'b> {
             pin_affected: HashMap::new(),
             last_gate_graph: Arc::default(),
             starting_graph: Arc::default(),
-            starting_releases: HashMap::new(),
+            starting_pins: HashMap::new(),
             planned_moves: HashMap::new(),
             left_graph: None,
             held_warnings: Vec::new(),
@@ -1625,13 +1633,13 @@ impl<'a, 'b> ProjectUpgradeExecutor<'a, 'b> {
         };
         self.starting_graph = Arc::clone(&self.last_gate_graph);
         if matches!(self.mode, PlanMode::Upgrade { .. }) {
-            self.starting_releases = gate.releases;
+            self.starting_pins = gate.locked;
         }
         Some(TrialState {
             baseline_violations: gate.violations.into_keys().collect(),
             allowed_crossings: gate.ceiling_crossings.clone(),
             ceiling_crossings: gate.ceiling_crossings,
-            major_steps: gate.major_steps,
+            major_steps: HashSet::new(),
             reconcile_needed: false,
         })
     }
@@ -4859,7 +4867,7 @@ impl<'a, 'b> ProjectUpgradeExecutor<'a, 'b> {
                     violations: after,
                     ceiling_crossings,
                     major_steps,
-                    releases: _,
+                    locked: _,
                     pins: _,
                 },
             native:
@@ -5715,7 +5723,7 @@ impl<'a, 'b> ProjectUpgradeExecutor<'a, 'b> {
         // The gate is the first pass to see a re-locked graph, and the reconcile planner that
         // follows reads the same snapshot, so covering the new pins here covers both.
         self.top_up_advisories(&deps).await;
-        let departed = self.departed_releases(&deps);
+        let graph_releases: HashSet<LockedRelease> = deps.iter().map(LockedRelease::of).collect();
         let rctx = Workspace::resolve_ctx(self.ctx.pctx, self.ctx.opts);
         let fctx = Workspace::fetch_context(self.ctx.pctx, self.ctx.opts);
         let fetched = self
@@ -5741,7 +5749,7 @@ impl<'a, 'b> ProjectUpgradeExecutor<'a, 'b> {
         } in fetched
         {
             let locked = result?;
-            let judged = self.judge_locked(&dep, &locked, &departed, &rctx, &mut gate);
+            let judged = self.judge_locked(&dep, &locked, &graph_releases, &rctx, &mut gate);
             if collect_pins {
                 if let Some(published_at) = judged.published_at {
                     self.published_times.insert(
@@ -5754,10 +5762,14 @@ impl<'a, 'b> ProjectUpgradeExecutor<'a, 'b> {
                 }
                 gate.pins.push(judged);
             }
-            gate.releases
+            gate.locked
                 .entry(dep.package.clone())
                 .or_default()
-                .push(locked);
+                .push(LockedPin {
+                    version: locked.version,
+                    major: locked.major,
+                    direct: dep.direct,
+                });
             graph.push(dep);
         }
         self.last_gate_graph = Arc::new(graph);
@@ -5766,11 +5778,13 @@ impl<'a, 'b> ProjectUpgradeExecutor<'a, 'b> {
 
     /// Judges the `locked` release of `dep` by itself and by the step that brought it there, and
     /// adds what the policy holds against it to `gate`.
+    ///
+    /// `graph` holds every version locked now.
     fn judge_locked(
         &mut self,
         dep: &Dependency,
         locked: &Release,
-        departed: &LockedReleases,
+        graph: &HashSet<LockedRelease>,
         rctx: &ResolveContext<'_>,
         gate: &mut GraphGate,
     ) -> JudgedPin {
@@ -5801,7 +5815,7 @@ impl<'a, 'b> ProjectUpgradeExecutor<'a, 'b> {
         if exceeds_max_major(dep, locked, layers, rctx) {
             gate.ceiling_crossings.insert(release());
         }
-        let step = self.judge_step(dep, locked, departed, advisory_ctx.as_ref(), rctx);
+        let step = self.judge_step(dep, locked, graph, advisory_ctx.as_ref(), rctx);
         if step.crosses_major {
             gate.major_steps.insert(release());
         }
@@ -5833,57 +5847,49 @@ impl<'a, 'b> ProjectUpgradeExecutor<'a, 'b> {
         }
     }
 
-    /// The releases the upgrade began with that `deps` no longer locks, which it moved or dropped.
-    ///
-    /// A version whose predecessor is still locked is another copy beside it rather than a step.
-    fn departed_releases(&self, deps: &[Dependency]) -> LockedReleases {
-        let mut departed = self.starting_releases.clone();
-        for dep in deps {
-            if let Some(releases) = departed.get_mut(&dep.package) {
-                releases.retain(|release| release.version != dep.current);
-            }
-        }
-        departed
-    }
-
     /// Judges the step the upgrade made `dep` take to the `locked` release, whoever chose that
     /// version, as the planner judges a candidate.
     ///
-    /// The step starts at one of the `departed` releases of the package: the last one published
-    /// before `locked`, on its major if one is there.
-    /// Without one the version is new to the lock, or older than what it replaces, and the bare
-    /// window of its pin is all that judges it.
-    ///
-    /// Only a declared package needs `--major` for another major.
+    /// A declared package needs `--major` to leave the majors it was declared on when the upgrade
+    /// began, in either direction.
     /// An undeclared one follows the packages that require it, as a plan expects of it too.
+    ///
+    /// The kind of the step picks its window.
+    /// It starts at the highest version up to `locked` that the upgrade began with.
+    /// While `graph` still holds that version, `locked` is another copy beside it rather than a
+    /// step, and the window of the bare pin is all that judges it, as for a package that is new or
+    /// moved down.
     fn judge_step(
         &self,
         dep: &Dependency,
         locked: &Release,
-        departed: &LockedReleases,
+        graph: &HashSet<LockedRelease>,
         advisory: Option<&cooldown_core::AdvisoryContext<'_>>,
         rctx: &ResolveContext<'_>,
     ) -> StepVerdict {
-        let began_locked = self
-            .starting_releases
-            .get(&dep.package)
-            .is_some_and(|releases| releases.iter().any(|from| from.version == locked.version));
-        let departed = departed.get(&dep.package).map_or(&[][..], Vec::as_slice);
-        if began_locked || departed.is_empty() {
+        let Some(starting) = self.starting_pins.get(&dep.package) else {
             return StepVerdict::default();
-        }
-        let kind_from = |from: &Release| {
-            self.ctx
-                .reader
-                .classify_update_kind(from.version.as_str(), locked.version.as_str())
         };
-        let same_major = |from: &Release| {
-            from.major == locked.major && kind_from(from) != Some(UpdateKind::Major)
+        let reader = self.ctx.reader;
+        let kind_from = |from: &LockedPin| {
+            reader.classify_update_kind(from.version.as_str(), locked.version.as_str())
         };
-        let young = departed
+        let compare = |left: &Version, right: &Version| {
+            reader.compare_versions(left.as_str(), right.as_str())
+        };
+        let stays_on_major = starting.iter().any(|from| {
+            from.direct && from.major == locked.major && kind_from(from) != Some(UpdateKind::Major)
+        });
+        let young = starting
             .iter()
-            .filter(|from| from.published_at <= locked.published_at)
-            .max_by_key(|from| (from.major == locked.major, from.published_at))
+            .filter(|from| compare(&from.version, &locked.version).is_some_and(Ordering::is_le))
+            .max_by(|a, b| compare(&a.version, &b.version).unwrap_or(Ordering::Equal))
+            .filter(|from| {
+                !graph.contains(&LockedRelease {
+                    package: dep.package.clone(),
+                    version: from.version.clone(),
+                })
+            })
             .and_then(kind_from)
             .map(|kind| {
                 let layers = &self.ctx.pctx.policy.layers;
@@ -5891,7 +5897,7 @@ impl<'a, 'b> ProjectUpgradeExecutor<'a, 'b> {
             })
             .filter(|verdict| verdict.status == Status::CurrentInCooldown);
         StepVerdict {
-            crosses_major: dep.direct && !rctx.allow_major && !departed.iter().any(same_major),
+            crosses_major: dep.direct && !rctx.allow_major && !stays_on_major,
             young,
         }
     }

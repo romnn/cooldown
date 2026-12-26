@@ -674,6 +674,10 @@ impl<L: NodeLock> ToolRead for NpmTool<L> {
         version::classify_kind(from, to)
     }
 
+    fn compare_versions(&self, left: &str, right: &str) -> Option<std::cmp::Ordering> {
+        Some(version::compare(left, right))
+    }
+
     /// The lock's origin evidence says where the *locked* artifact came from; adopting a shortened
     /// window fetches a *future* target under the manager's effective registry routing, whose
     /// global and builtin layers no file walk can locate.

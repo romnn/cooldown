@@ -2,6 +2,7 @@
 //! retries the highest adoptable target on the current major line through the same rollback and
 //! replay the lower-line fallback uses.
 
+use super::{step_kind, version_order};
 use crate::app::{
     AdapterSet, Baseline, Exit, OutdatedStatus, ProjectCtx, RunOpts, TransitiveGate, UpgradeRow,
     Workspace,
@@ -23,6 +24,7 @@ use cooldown_core::{
 };
 use indoc::indoc;
 use parking_lot::Mutex;
+use std::cmp::Ordering;
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
@@ -287,6 +289,8 @@ struct FakeNode {
     unavailable: &'static [&'static str],
     /// The lock keys whose copy an exact pin holds.
     pinned: &'static [&'static str],
+    /// The lock keys whose copy only other packages require.
+    undeclared: &'static [&'static str],
     advisory_ecosystem: Option<&'static str>,
     /// Each apply's plan as `name@target` entries, kept outside the project because a policy
     /// preview runs in a throwaway copy.
@@ -329,6 +333,7 @@ impl FakeNode {
             releases: BTreeMap::new(),
             unavailable: &[],
             pinned: &[],
+            undeclared: &[],
             advisory_ecosystem: None,
             trials: Mutex::new(Vec::new()),
             shared: None,
@@ -532,6 +537,14 @@ impl ToolRead for FakeNode {
         }
     }
 
+    fn classify_update_kind(&self, from: &str, to: &str) -> Option<UpdateKind> {
+        Some(step_kind(from, to))
+    }
+
+    fn compare_versions(&self, left: &str, right: &str) -> Option<Ordering> {
+        Some(version_order(left, right))
+    }
+
     fn project_marker(&self) -> ProjectMarker {
         ProjectMarker {
             marker: LOCKFILE,
@@ -563,6 +576,7 @@ impl ToolRead for FakeNode {
             let name = copy_name(name);
             let mut dep = dependency(name, version);
             dep.pinned = self.pinned.contains(&key.as_str());
+            dep.direct &= !self.undeclared.contains(&key.as_str());
             if dep.direct {
                 let forked = self
                     .script
@@ -663,11 +677,16 @@ impl ReleaseFetcher for FakeNode {
                 format!("the registry cannot serve {}", dep.package.name).into(),
             ));
         }
-        Ok(self
+        let mut releases = self
             .releases
             .get(&dep.package.name)
             .cloned()
-            .unwrap_or_default())
+            .unwrap_or_default();
+        for release in &mut releases {
+            let kind = step_kind(dep.current.as_str(), release.version.as_str());
+            release.kind_from_current = Some(kind);
+        }
+        Ok(releases)
     }
 
     async fn locked_release(
@@ -3690,6 +3709,92 @@ async fn a_native_refusal_isolates_the_candidate_that_caused_it() -> eyre::Resul
             .any(|item| item.name == "other" && item.applied),
         "{:?}",
         outcome.items
+    );
+    Ok(())
+}
+
+/// A copy that moves within its major beside another one that stays is no step from a third copy
+/// on an older major, so it needs no `--major`.
+#[tokio::test]
+async fn a_patch_beside_a_kept_copy_is_no_step_to_another_major() -> eyre::Result<()> {
+    let mut fake = FakeNode::new(TargetFallback::CurrentLine, Script::default()).with_releases(
+        "dep",
+        &[
+            ("1.0.0", false),
+            ("1.1.0", false),
+            ("2.0.0", false),
+            ("2.0.1", false),
+        ],
+    );
+    fake.pinned = &["dep#kept"];
+    let fixture = fixture(
+        fake,
+        &[
+            ("dep", "2.0.0"),
+            ("dep#kept", "2.0.0"),
+            ("dep#old", "1.0.0"),
+        ],
+    )?;
+
+    let outcome = fixture.workspace.upgrade(&RunOpts::default()).await;
+
+    assert!(outcome.errors.is_empty(), "{:?}", outcome.errors);
+    assert_eq!(locked(&fixture, "dep")?.as_deref(), Some("2.0.1"));
+    assert_eq!(locked(&fixture, "dep#kept")?.as_deref(), Some("2.0.0"));
+    assert_eq!(locked(&fixture, "dep#old")?.as_deref(), Some("1.1.0"));
+    Ok(())
+}
+
+/// A declared copy that a planned move puts on another major needs `--major`, also when some
+/// other package already had that major locked.
+#[tokio::test]
+async fn a_declared_copy_moved_onto_a_locked_major_needs_the_flag() -> eyre::Result<()> {
+    let mut fake = FakeNode::new(
+        TargetFallback::CurrentLine,
+        Script {
+            float: Some(Float {
+                trigger: "parent",
+                floated: "dep",
+                from: "1.0.0",
+                to: "2.0.0",
+            }),
+            ..Script::default()
+        },
+    )
+    .with_releases("parent", &[("1.0.0", false), ("1.1.0", false)])
+    .with_releases("dep", &[("1.0.0", false), ("2.0.0", false)]);
+    fake.undeclared = &["dep#transitive"];
+    let fixture = fixture(
+        fake,
+        &[
+            ("dep", "1.0.0"),
+            ("dep#transitive", "2.0.0"),
+            ("parent", "1.0.0"),
+        ],
+    )?;
+
+    let outcome = fixture.workspace.upgrade(&RunOpts::default()).await;
+
+    assert!(outcome.errors.is_empty(), "{:?}", outcome.errors);
+    assert_eq!(locked(&fixture, "dep")?.as_deref(), Some("1.0.0"));
+    assert_eq!(
+        rows(&outcome.items),
+        vec![
+            skipped(
+                "dep",
+                "1.0.0",
+                "2.0.0",
+                SkipReason::NeedsMajor,
+                "needs --major to adopt",
+            ),
+            skipped(
+                "parent",
+                "1.0.0",
+                "1.1.0",
+                SkipReason::NeedsMajor,
+                "needs --major: would move dep to another major",
+            ),
+        ]
     );
     Ok(())
 }
