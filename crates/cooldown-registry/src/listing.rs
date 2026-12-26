@@ -37,23 +37,38 @@ impl SharedHttp {
         parse: impl Fn(&str) -> Result<T, CoreError>,
         lists: impl Fn(&T) -> bool,
     ) -> Result<Option<T>, CoreError> {
-        let parse = &parse;
-        let fetch = |ttl| async move {
-            let response = self.get(url, ttl).await?;
-            if response.is_not_found() {
-                return Ok(None);
-            }
-            if !response.is_success() {
-                let status = response.status;
-                return Err(CoreError::transient(format!("{url}: HTTP {status}")));
-            }
-            Ok(Some(Listing {
-                contents: parse(&response.body)?,
-                answered: response.answered,
-                stale: response.stale,
-            }))
-        };
+        let fetch = |ttl| self.get_page(url, ttl, &parse);
         self.listing_with(url, ttl::LISTING, fetch, lists).await
+    }
+
+    /// Reads a listing, or one page of it, at `url` with `parse`, from a copy cached within `ttl`
+    /// or else from the registry.
+    ///
+    /// `None` when the registry does not know the package.
+    ///
+    /// # Errors
+    ///
+    /// Returns the errors of `parse` and [`get`](Self::get), and [`CoreError::Transient`] for any
+    /// status other than a success, `404` or `410`.
+    pub async fn get_page<T>(
+        &self,
+        url: &str,
+        ttl: Duration,
+        parse: impl Fn(&str) -> Result<T, CoreError>,
+    ) -> Result<Option<Listing<T>>, CoreError> {
+        let response = self.get(url, ttl).await?;
+        if response.is_not_found() {
+            return Ok(None);
+        }
+        if !response.is_success() {
+            let status = response.status;
+            return Err(CoreError::transient(format!("{url}: HTTP {status}")));
+        }
+        Ok(Some(Listing {
+            contents: parse(&response.body)?,
+            answered: response.answered,
+            stale: response.stale,
+        }))
     }
 
     /// Reads the listing of `url` with `fetch`, which takes a cached copy up to the given age.

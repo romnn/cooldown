@@ -14,7 +14,6 @@ use camino::{Utf8Path, Utf8PathBuf};
 use cooldown_core::CoreError;
 use cooldown_registry::HttpOptions;
 use std::collections::BTreeMap;
-use std::time::Duration;
 
 pub(crate) struct PreparedRun {
     pub(crate) repo_root: Utf8PathBuf,
@@ -82,11 +81,27 @@ impl SetupCommand {
     }
 }
 
-/// How long a refused registry request keeps retrying: `--retry-for`, else the client's default.
-fn retry_budget(global: &GlobalArgs) -> Duration {
-    global
-        .retry_for
-        .unwrap_or_else(|| HttpOptions::default().retry_for)
+/// How the run asks registries, including the `GITHUB_TOKEN` it sends to GitHub's API, which allows
+/// 60 requests an hour without one.
+fn http_options(global: &GlobalArgs, invocation: &options::ResolvedInvocation) -> HttpOptions {
+    let defaults = HttpOptions::default();
+    let github_token = std::env::var("GITHUB_TOKEN")
+        .ok()
+        .filter(|token| !token.is_empty());
+    HttpOptions {
+        offline: invocation.offline(),
+        fresh: invocation.fresh(),
+        // The resolve knob caps both the fan-out width and the per-host in-flight requests, so
+        // raising `--concurrency` actually widens the registry fetch (the per-host semaphore,
+        // not the fan-out, is otherwise the binding cap since every dep of one tool hits one host).
+        per_host_concurrency: invocation.concurrency().max(1),
+        retry_for: global.retry_for.unwrap_or(defaults.retry_for),
+        per_host_token: github_token
+            .map(|token| ("api.github.com".to_owned(), token))
+            .into_iter()
+            .collect(),
+        ..defaults
+    }
 }
 
 pub(crate) async fn prepare_run(
@@ -139,16 +154,7 @@ pub(crate) async fn prepare_run(
     // conditional request per npm-family package would buy nothing.
     let adopting = command.adopts_versions();
     let (adapters, http) = detect::adapter_set(
-        HttpOptions {
-            offline: invocation.offline(),
-            fresh: invocation.fresh(),
-            // The resolve knob caps both the fan-out width and the per-host in-flight requests, so
-            // raising `--concurrency` actually widens the registry fetch (the per-host semaphore,
-            // not the fan-out, is otherwise the binding cap since every dep of one tool hits one host).
-            per_host_concurrency: invocation.concurrency().max(1),
-            retry_for: retry_budget(global),
-            ..Default::default()
-        },
+        http_options(global, &invocation),
         global.rejection_memo_enabled(invocation.fresh()),
         adopting && invocation.respect_dist_tags(),
     )?;

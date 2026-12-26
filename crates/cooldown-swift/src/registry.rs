@@ -4,18 +4,21 @@
 //! [`PackageId`] name is its `owner/repo`.
 //!
 //! Limitations: only packages hosted on github.com that publish GitHub **Releases** (not bare tags)
-//! resolve here; others report as not found and surface as `unknown-age`. Requests are
-//! unauthenticated, so a project with many dependencies can hit GitHub's hourly rate limit.
+//! resolve here; others report as not found and surface as `unknown-age`. Without a token for
+//! `api.github.com`, a project with many dependencies can hit GitHub's hourly rate limit.
 //!
 //! [GitHub Releases]: https://docs.github.com/en/rest/releases/releases
 
 use crate::version;
 use async_trait::async_trait;
 use cooldown_core::{ArtifactId, CoreError, PackageId, PackageRegistry, RawRelease, Version};
-use cooldown_registry::SharedHttp;
+use cooldown_registry::{SharedHttp, ttl};
 use jiff::Timestamp;
 
 const DEFAULT_BASE: &str = "https://api.github.com";
+
+/// The most releases GitHub lists on one page.
+const PAGE_SIZE: usize = 100;
 
 /// The registry name used to tag GitHub-sourced [`PackageId`]s.
 pub const GITHUB: &str = "github";
@@ -60,24 +63,46 @@ impl GitHubReleases {
         GITHUB.to_string()
     }
 
-    /// Fetches up to the 100 most recent releases of `owner/repo`.
+    /// Fetches the releases of `owner/repo`, the newest first, up to the page that has `locked`.
     async fn get_releases(
         &self,
         repo: &str,
         locked: &Version,
     ) -> Result<Option<Vec<GhRelease>>, CoreError> {
         let url = format!(
-            "{}/repos/{repo}/releases?per_page=100",
+            "{}/repos/{repo}/releases?per_page={PAGE_SIZE}",
             self.base.trim_end_matches('/')
         );
-        let parse = |body: &str| {
-            serde_json::from_str(body).map_err(|e| CoreError::Parse(format!("{repo}: {e}")))
+        let parse = &|body: &str| {
+            serde_json::from_str::<Vec<GhRelease>>(body)
+                .map_err(|e| CoreError::Parse(format!("{repo}: {e}")))
         };
-        let lists = |releases: &Vec<GhRelease>| {
+        let lists = &|releases: &Vec<GhRelease>| {
             let mut releases = releases.iter();
             releases.any(|rel| version::strip_tag_prefix(&rel.tag_name) == locked.as_str())
         };
-        self.http.get_listing(&url, parse, lists).await
+        let first_page = url.as_str();
+        let fetch = |ttl| async move {
+            let Some(mut listing) = self.http.get_page(first_page, ttl, parse).await? else {
+                return Ok(None);
+            };
+            let mut page = 1;
+            let mut read = listing.contents.len();
+            while read == PAGE_SIZE && !lists(&listing.contents) {
+                page += 1;
+                let url = format!("{first_page}&page={page}");
+                // A release published after the cached copies is on the first page, so a listing
+                // that lacks the locked version costs one request a run rather than all of them.
+                let older = self.http.get_page(&url, ttl::LISTING, parse).await?;
+                let older = older.map(|page| page.contents).unwrap_or_default();
+                read = older.len();
+                listing.contents.extend(older);
+            }
+            Ok(Some(listing))
+        };
+        self.http
+            .listing_with(&url, ttl::LISTING, fetch, lists)
+            .await
     }
 }
 
@@ -124,5 +149,52 @@ impl PackageRegistry for GitHubReleases {
             .find(|rel| version::strip_tag_prefix(&rel.tag_name) == version.as_str())
             .and_then(|rel| rel.published_at.as_deref())
             .and_then(|s| s.parse::<Timestamp>().ok()))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use cooldown_registry::{CacheEntry, HttpOptions, cache::write_entry};
+
+    /// The pages are read from the cache offline, so asking for one past the last would fail.
+    #[tokio::test]
+    async fn releases_are_read_up_to_the_page_with_the_locked_one() -> Result<(), CoreError> {
+        let cache = tempfile::tempdir()?;
+        let url = "https://api.github.com/repos/demo/demo/releases?per_page=100";
+        let pages = [(url.to_owned(), 3, 100), (format!("{url}&page=2"), 2, 100)];
+        for (url, major, count) in pages.into_iter().chain([(format!("{url}&page=3"), 1, 1)]) {
+            let releases: Vec<_> = (0..count)
+                .rev()
+                .map(|patch| serde_json::json!({ "tag_name": format!("v{major}.0.{patch}") }))
+                .collect();
+            let entry = CacheEntry {
+                fetched_at: Timestamp::now().to_string(),
+                etag: None,
+                status: 200,
+                body: serde_json::Value::Array(releases).to_string(),
+                request_body: None,
+                last_modified: None,
+            };
+            write_entry(cache.path(), &url, &entry)?;
+        }
+        let options = HttpOptions {
+            offline: true,
+            ..HttpOptions::default()
+        };
+        let github = GitHubReleases::new(SharedHttp::new(cache.path(), options)?);
+        let demo = PackageId::new(crate::SWIFT_ID, "demo/demo", Some(GITHUB.to_owned()));
+
+        // The last one was never released, so every page is read for it.
+        for (locked, read) in [
+            ("3.0.7", 100),
+            ("2.0.7", 200),
+            ("1.0.0", 201),
+            ("0.9.0", 201),
+        ] {
+            let releases = github.releases(&demo, &Version::new(locked)).await?;
+            assert_eq!(releases.len(), read, "{locked}");
+        }
+        Ok(())
     }
 }

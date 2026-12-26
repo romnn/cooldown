@@ -38,7 +38,9 @@ const MAX_PAUSE: Duration = Duration::from_hours(24);
 const MAX_RESPONSE_BYTES: usize = 512 * 1024 * 1024;
 
 /// Configuration knobs for a [`SharedHttp`] client.
-#[derive(Debug, Clone)]
+///
+/// It has no `Debug`, which would show its tokens.
+#[derive(Clone)]
 pub struct HttpOptions {
     /// Serve from cache only; a miss is a hard [`CoreError::OfflineMiss`] (the `--offline` mode).
     pub offline: bool,
@@ -55,6 +57,8 @@ pub struct HttpOptions {
     ///
     /// [`per_host_concurrency`]: HttpOptions::per_host_concurrency
     pub per_host_min_interval: HashMap<String, Duration>,
+    /// The bearer token to send with every request to a host, keyed by host.
+    pub per_host_token: HashMap<String, String>,
     /// The per-request timeout applied by the underlying `reqwest::Client`.
     pub request_timeout: Duration,
     /// How long a request may keep retrying a host that answers 429 or a 5xx, counted from its
@@ -75,6 +79,7 @@ impl Default for HttpOptions {
             .to_string(),
             per_host_concurrency: 16,
             per_host_min_interval: default_host_min_intervals(),
+            per_host_token: HashMap::new(),
             request_timeout: Duration::from_secs(30),
             retry_for: Duration::from_mins(2),
         }
@@ -606,7 +611,7 @@ impl SharedHttp {
             attempt += 1;
             tracing::debug!(host, method = request.method(), attempt, "http request");
             let fetched = self
-                .fetch_once(url, shown, cache_key, cached.as_ref(), request)
+                .fetch_once(url, &host, shown, cache_key, cached.as_ref(), request)
                 .await;
             match fetched {
                 Ok(Fetched {
@@ -668,6 +673,7 @@ impl SharedHttp {
     async fn fetch_once(
         &self,
         url: &str,
+        host: &str,
         shown: &str,
         cache_key: &str,
         cached: Option<&CacheEntry>,
@@ -686,6 +692,9 @@ impl SharedHttp {
             && let Some(etag) = cached.and_then(|entry| entry.etag.as_deref())
         {
             outgoing = outgoing.header(reqwest::header::IF_NONE_MATCH, etag);
+        }
+        if let Some(token) = self.inner.opts.per_host_token.get(host) {
+            outgoing = outgoing.bearer_auth(token);
         }
         let response = outgoing
             .send()
@@ -1433,6 +1442,27 @@ pub(crate) mod tests {
         assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 2);
         let cached = read_entry(dir.path(), &url).expect("cached entry");
         assert_eq!(cached.body, "cached");
+    }
+
+    #[tokio::test]
+    async fn a_token_is_sent_to_its_host_alone() -> Result<(), CoreError> {
+        let (base, _) = serve(Duration::ZERO, |_, head| {
+            let authorized = head.contains("authorization: bearer s3cr3t");
+            ok(if authorized { "known" } else { "unknown" })
+        })
+        .await;
+        let cache = tempfile::tempdir()?;
+        let options = HttpOptions {
+            per_host_token: HashMap::from([("127.0.0.1".to_owned(), "s3cr3t".to_owned())]),
+            ..HttpOptions::default()
+        };
+        let http = SharedHttp::new(cache.path(), options)?;
+
+        let elsewhere = base.replace("127.0.0.1", "localhost");
+        for (url, body) in [(base, "known"), (elsewhere, "unknown")] {
+            assert_eq!(http.get(&url, Duration::ZERO).await?.body, body);
+        }
+        Ok(())
     }
 
     /// Serves each request on a loopback port with the raw HTTP response `reply` builds, after
