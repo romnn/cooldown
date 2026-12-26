@@ -2,7 +2,7 @@
 //! and each adapter routes a dependency to the anaconda.org or PyPI registry it belongs to, reusing
 //! the PyPI client and PEP 440 version model from `cooldown_uv`.
 
-pub mod lock;
+mod lock;
 mod pixi;
 pub mod registry;
 mod tool;

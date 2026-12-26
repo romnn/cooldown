@@ -1083,6 +1083,72 @@ fn workspace_with_layers(fake: FakeEco, baseline: Baseline, layers: Vec<PolicyLa
     )
 }
 
+/// Without a writer, `upgrade` holds the project in one warning, and `fix` names what it leaves
+/// too young, which is all that makes a strict run incomplete.
+/// Neither has anything to say about a selection without a package of the project.
+#[tokio::test]
+async fn a_tool_without_a_writer_holds_what_it_would_have_changed() {
+    let held = |warnings: &[Diagnostic]| -> Vec<Option<String>> {
+        assert!(warnings.iter().all(|it| it.kind == DiagnosticKind::Held));
+        warnings.iter().map(|it| it.package.clone()).collect()
+    };
+    let old = rel("v1.0.0", 0, Some("2026-01-01T00:00:00Z"), None);
+    let young = rel("v1.0.0", 0, Some(&now().to_string()), None);
+    for (locked, left) in [
+        (old, Vec::new()),
+        (young, vec![Some("example.com/x".into())]),
+    ] {
+        let TmpRoot { guard: _g, root } = tmp_root();
+        let fake = fake(
+            root.clone(),
+            vec![dep("example.com/x", "v1.0.0", true)],
+            Vec::new(),
+            HashMap::new(),
+            HashMap::from([("example.com/x".to_owned(), locked)]),
+        );
+        let ctx = ProjectCtx {
+            tool: GO,
+            project: fake.project(),
+            rel_path: Utf8PathBuf::from("."),
+            policy: PolicyStack {
+                layers: vec![builtin_default_layer()],
+                strict_native: false,
+            },
+            edge_policy: EdgePolicy::default(),
+            single_copy: Vec::new(),
+            generated_members: None,
+        };
+        let mut adapters = AdapterSet::new();
+        std::assert_matches!(adapters.register_read(Arc::new(fake)), Ok(()));
+        let baseline = Baseline::default();
+        let ws = Workspace::new(adapters, vec![ctx], now(), baseline, root, Vec::new());
+        let strict = RunOpts {
+            strict: true,
+            ..opts()
+        };
+        let elsewhere = RunOpts {
+            package: vec![PatternGlob::new("example.com/y").expect("glob")],
+            ..strict.clone()
+        };
+
+        let upgrade = ws.upgrade(&strict).await;
+        assert_eq!(held(&upgrade.warnings), [None]);
+        assert_eq!(upgrade.exit, Exit::Ok);
+        let fix = ws.fix(&strict).await;
+        let exit = if left.is_empty() {
+            Exit::Ok
+        } else {
+            Exit::Policy
+        };
+        assert_eq!(held(&fix.warnings), left);
+        assert_eq!(fix.exit, exit);
+        for outcome in [ws.upgrade(&elsewhere).await, ws.fix(&elsewhere).await] {
+            assert_eq!(held(&outcome.warnings), []);
+            assert_eq!(outcome.exit, Exit::Ok);
+        }
+    }
+}
+
 struct UnknownLockFake(FakeEco);
 
 impl UnknownLockFake {

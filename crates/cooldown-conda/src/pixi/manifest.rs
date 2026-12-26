@@ -6,7 +6,7 @@
 //! top-level tables of a scratch copy to force a landing's targets, leaving how features combine
 //! to pixi; the project's own manifest is never written.
 
-use super::lock::{Kind, normal};
+use crate::lock::{Kind, normal};
 use camino::Utf8Path;
 use cooldown_core::{CoreError, NativePolicyLayer, NativeRule, RawWindow, Result, Selector};
 use cooldown_uv::pypi::PYPI;

@@ -54,6 +54,23 @@ pub fn pep503_normalize(name: &str) -> String {
     normalized
 }
 
+/// The parser options for a YAML lockfile of any size.
+///
+/// The default budget caps events, nodes and scalar bytes at totals a large lock can legitimately
+/// exceed, and a breach would surface as a spurious parse failure.
+/// The lock is a project-local file, so these caps are lifted, while the structural guards on
+/// nesting depth and alias amplification stay.
+#[must_use]
+pub fn lock_yaml_options() -> serde_saphyr::Options {
+    let mut options = serde_saphyr::Options::default();
+    if let Some(budget) = options.budget.as_mut() {
+        budget.max_events = usize::MAX;
+        budget.max_nodes = usize::MAX;
+        budget.max_total_scalar_bytes = usize::MAX;
+    }
+    options
+}
+
 /// The workspace `roots` that reach `target` through the resolved dependency graph — directly or
 /// transitively — for attributing a transitive dependency to the members that pull it in.
 ///

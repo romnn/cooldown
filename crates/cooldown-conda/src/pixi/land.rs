@@ -5,9 +5,10 @@
 //! The promised moves come from that lock alone; pixi owns how features, constraints and solve
 //! groups combine, and the comparison of the two locks decides what is published.
 
-use super::lock::{self, Binding, Kind, Lock, PUBLIC_PYPI, Slot, normal};
+use super::lock::{self, Binding, Lock, PUBLIC_PYPI, Slot};
 use super::manifest::{Location, Manifest};
 use super::{LOCKFILE, PIXI_ID, kind_of, registry_of};
+use crate::lock::{Kind, normal};
 use crate::registry::CONDA;
 use camino::{Utf8Path, Utf8PathBuf};
 use cooldown_adapter_util::tree::utf8;

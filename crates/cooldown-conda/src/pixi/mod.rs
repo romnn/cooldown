@@ -10,6 +10,7 @@ mod land;
 mod lock;
 mod manifest;
 
+use crate::lock::Kind;
 use crate::registry::{CONDA, Conda};
 use crate::tool::build_releases;
 use async_trait::async_trait;
@@ -27,7 +28,6 @@ use cooldown_uv::PyPi;
 use cooldown_uv::pypi::PYPI;
 use cooldown_uv::version;
 use jiff::Timestamp;
-use lock::Kind;
 use manifest::Manifest;
 use std::collections::{BTreeMap, BTreeSet};
 

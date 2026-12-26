@@ -171,7 +171,7 @@ pub(super) fn line_leaving_nodes(
 /// (a security patch no direct pin drags); `upgrade` therefore plans transitives too, advancing
 /// each within its major line, and `fix` downgrades too-fresh ones. `--transitive hide` narrows
 /// either direction to direct dependencies.
-pub(super) const fn candidate_scope(mode: PlanMode) -> DepScope {
+pub(crate) const fn candidate_scope(mode: PlanMode) -> DepScope {
     match mode.transitive_mode() {
         TransitiveGate::Hide => DepScope::Direct,
         TransitiveGate::Enforce | TransitiveGate::Allow => DepScope::Graph,

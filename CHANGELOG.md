@@ -76,6 +76,10 @@
 - **Go: cooldown asks the proxies Go itself asks, and none for a private module.** It follows
   `GOPRIVATE`, `GONOPROXY` and what `go env -w` saved, so a private module's path no longer goes to
   the public proxy.
+- **conda: a `conda-lock.yml` is read as conda-lock writes it.** Its packages were not found, so
+  `outdated` called everything up to date. A pin is now dated by the builds the lock names.
+- **conda: `upgrade` and `fix` hold every package and run nothing.** They ran `conda install`, which
+  changed the active environment and never the lock.
 - **A slow resolve in one tool no longer stalls the others:** each tool of a run now works on its
   own task, so a finished pnpm command is picked up while Cargo is still computing.
 - **A Cargo `upgrade` holds the one change whose lock Cargo can no longer resolve, instead of

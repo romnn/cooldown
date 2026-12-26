@@ -1053,14 +1053,10 @@ impl Workspace {
                 guard: None,
             });
         }
-        let Some(writer) = self.mutator(pctx.tool) else {
-            return Ok(LockRefresh {
-                report: Ok(None),
-                warnings: Vec::new(),
-                guard: None,
-            });
-        };
-        if !writer.supports_lock_refresh() {
+        let writer = self
+            .mutator(pctx.tool)
+            .filter(|writer| writer.supports_lock_refresh());
+        let Some(writer) = writer else {
             // The flag was requested and cannot be honored here; say so where a script can see
             // it (the warnings reach JSON and survive `--no-progress`), as a usage note rather
             // than a new diagnostic kind, which would be a JSON schema bump.
@@ -1079,7 +1075,7 @@ impl Workspace {
                 warnings: vec![note],
                 guard: None,
             });
-        }
+        };
         let RefreshLease { guard, warnings } = self.refresh_lease(pctx, writer, progress).await?;
         Ok(LockRefresh {
             report: writer.refresh_lock(&pctx.project, None).await,

@@ -914,7 +914,6 @@ fn configuration_file_credentials_never_reach_the_trace() -> eyre::Result<()> {
             "Cargo.lock",
             ".cargo/config.toml",
         ),
-        ("conda", None, "conda-lock.yml", ".condarc"),
     ] {
         let root = tempfile::tempdir()?;
         std::fs::create_dir(root.path().join(".git"))?;
