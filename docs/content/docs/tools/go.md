@@ -12,6 +12,9 @@ weight: 2
 
 A Go project is a module: `cooldown` reads its `go.mod` and `go.sum`.
 
+A module that a `go.work` lists is read and changed within that workspace. For a module that it does
+not list, such as a `tools` module beside the workspace, `cooldown` turns the workspace off.
+
 ## Registry
 
 The age of a tagged version comes from the `Time` in the module proxy's `@v/<ver>.info`. That is

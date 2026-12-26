@@ -1,4 +1,4 @@
-use crate::gocmd::Go;
+use crate::gocmd::{Go, GoProject};
 use crate::gomod::{self, GoModFacts, Require};
 use crate::mutation;
 use crate::semver;
@@ -40,14 +40,14 @@ pub(super) async fn apply(
     // It is named as `go env GOWORK` named it, since `go` resolves the `use` entries against
     // that spelling.
     let workspace = journal.shared_files_as_named().next();
-    let go = &go.bound_to_workspace(workspace);
+    let go = &go.project_in(&project.root, workspace);
 
     // The pre-apply `go.mod` requires, read before the re-resolve touches the file (the journal holds
     // the same bytes for restoring). The whole-graph `go get` emits one consistent `go.mod`; the
     // report is the diff of this snapshot against the result, so *every* net version change is
     // surfaced — the planned moves, the MVS floor-raises another candidate forced, and the indirect
     // churn `go mod tidy` introduced. Go parses both snapshots itself (see `gomod`).
-    let before = read_go_mod(go, project).await?;
+    let before = read_go_mod(go).await?;
     let protected = protected_pins(&before, plan);
 
     // The whole graph is settled in one MVS pass: every active `module@version` target is handed to
@@ -73,11 +73,7 @@ pub(super) async fn apply(
             .map(|change| (change.package.name.clone(), change.to.as_str().to_string()))
             .collect();
         let resolved = state
-            .run_native(
-                &get_outputs,
-                go.get_many(&project.root, &targets),
-                Result::is_ok,
-            )
+            .run_native(&get_outputs, go.get_many(&targets), Result::is_ok)
             .await?;
         match resolved {
             Ok(()) => break,
@@ -109,13 +105,13 @@ pub(super) async fn apply(
     state
         .run_native(
             &[Utf8Path::new("go.mod"), Utf8Path::new("go.sum")],
-            go.mod_tidy(&project.root),
+            go.mod_tidy(),
             Result::is_ok,
         )
         .await??;
 
     // The resolved `go.mod` requires after the joint resolve + tidy.
-    let after = read_go_mod(go, project).await?;
+    let after = read_go_mod(go).await?;
 
     // A direct commit pin the plan did not name must stay on its commit.
     // The check runs after tidy, because tidy can raise a floor `go get` never loaded (a new test
@@ -198,8 +194,8 @@ fn stale_vendor(project: &Project, workspace: Option<&Utf8Path>) -> Vec<Diagnost
 }
 
 /// The project's `go.mod` as Go parses it.
-async fn read_go_mod(go: &Go, project: &Project) -> Result<GoModFacts> {
-    gomod::from_json(&go.mod_edit_json(&project.root).await?)
+async fn read_go_mod(go: &GoProject) -> Result<GoModFacts> {
+    gomod::from_json(&go.mod_edit_json().await?)
 }
 
 /// Whether a planned candidate landed at or beyond its target in `after`, respecting the move's

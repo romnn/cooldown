@@ -3,7 +3,7 @@
 
 use crate::proxy::ProxySettings;
 use camino::{Utf8Path, Utf8PathBuf};
-use cooldown_adapter_util::{resolve_program, supervised_output};
+use cooldown_adapter_util::{lexically_normal, resolve_program, supervised_output};
 use cooldown_core::{CoreError, ToolTermination, VerifyReport, failure_detail};
 use std::collections::HashMap;
 use tokio::process::Command;
@@ -45,6 +45,20 @@ impl GoModule {
     pub fn is_local_replace(&self) -> bool {
         self.replace_path.is_some() && self.replace_version.is_none()
     }
+}
+
+/// A `go.work` file, as `go work edit -json` prints it.
+#[derive(serde::Deserialize)]
+struct WorkJson {
+    #[serde(rename = "Use")]
+    uses: Option<Vec<UseJson>>,
+}
+
+#[derive(serde::Deserialize)]
+struct UseJson {
+    /// The module's directory, absolute or relative to the file.
+    #[serde(rename = "DiskPath")]
+    disk_path: String,
 }
 
 #[derive(serde::Deserialize)]
@@ -119,29 +133,28 @@ impl Drop for TempModfile {
     }
 }
 
-/// The `go` driver, bound to a binary (default `go`, overridable via `COOLDOWN_GO`).
+/// The `go` binary (default `go`, overridable via `COOLDOWN_GO`).
+///
+/// It answers about the user's settings; a [`GoProject`] answers about a module.
 #[derive(Clone)]
 pub struct Go {
     bin: String,
-    workspace: WorkspaceBinding,
 }
 
-/// Which workspace file the driver's `go` commands use.
-#[derive(Clone, Debug, PartialEq, Eq)]
-enum WorkspaceBinding {
-    /// Whatever `go` discovers, from `GOWORK` or a `go.work` above the command's directory.
-    Discovered,
-    /// No workspace: `GOWORK=off`.
-    Off,
-    /// Exactly this workspace file.
-    File(Utf8PathBuf),
+/// The `go` commands of one module, in the workspace that lists the module, or in none.
+///
+/// Left to itself, `go` uses any `go.work` it finds above the module or in `GOWORK`.
+/// In a workspace that does not list the module, it answers for the listed ones instead.
+pub struct GoProject {
+    bin: String,
+    root: Utf8PathBuf,
+    workspace: Option<Utf8PathBuf>,
 }
 
 impl Default for Go {
     fn default() -> Self {
         Go {
             bin: std::env::var("COOLDOWN_GO").unwrap_or_else(|_| "go".to_string()),
-            workspace: WorkspaceBinding::Discovered,
         }
     }
 }
@@ -165,86 +178,163 @@ impl Go {
     /// The scripts are shell scripts, so only Unix tests use it.
     #[cfg(all(test, unix))]
     pub(crate) fn with_program(bin: impl Into<String>) -> Self {
-        Go {
-            bin: bin.into(),
-            workspace: WorkspaceBinding::Discovered,
-        }
+        Go { bin: bin.into() }
     }
 
-    /// This driver with every command bound to `workspace`, or to no workspace at all
-    /// (`GOWORK=off`) for `None`, whatever `go` would discover on its own.
+    /// The commands of the module at `root`, in its [workspace](Self::workspace_file).
+    ///
+    /// # Errors
+    ///
+    /// Returns the errors of [`workspace_file`](Self::workspace_file).
+    pub async fn project(&self, root: &Utf8Path) -> Result<GoProject, CoreError> {
+        let workspace = self.workspace_file(root).await?;
+        Ok(self.project_in(root, workspace.as_deref()))
+    }
+
+    /// The commands of the module at `root`, in `workspace` or in none at all (`GOWORK=off`),
+    /// whatever `go` would discover on its own.
     ///
     /// A mutation binds its commands to the workspace file its journal captured, so `go` cannot
     /// write a workspace the journal does not cover, such as a `go.work` created above the
     /// project after the capture.
     #[must_use]
-    pub fn bound_to_workspace(&self, workspace: Option<&Utf8Path>) -> Self {
-        Go {
+    pub(crate) fn project_in(&self, root: &Utf8Path, workspace: Option<&Utf8Path>) -> GoProject {
+        GoProject {
             bin: self.bin.clone(),
-            workspace: workspace.map_or(WorkspaceBinding::Off, |file| {
-                WorkspaceBinding::File(file.to_owned())
-            }),
+            root: root.to_owned(),
+            workspace: workspace.map(ToOwned::to_owned),
         }
     }
 
-    async fn output(
-        &self,
-        dir: &Utf8Path,
-        args: &[&str],
-    ) -> Result<std::process::Output, CoreError> {
-        tracing::debug!(bin = self.bin, args = ?args, dir = %dir, "spawn go");
-        let started = std::time::Instant::now();
-        let mut command = Command::new(resolve_program(&self.bin));
-        command
-            .args(args)
-            // Neutralize an ambient GOFLAGS for cooldown's own invocations. Repos commonly set
-            // `GOFLAGS=-mod=mod` (via .env, a dotenv loaded by their task runner, or `go env -w`),
-            // which would turn cooldown's *read* commands (`go list -m`, `go mod graph`) into
-            // lock-mutating ones — they would rewrite go.sum just to report what is outdated.
-            // A saved editing flag such as `-droprequire` would also make `go mod edit -json` report
-            // a `go.mod` that is not on disk.
-            // `-mod=readonly` is Go's own default without a `vendor` directory, and leaves go.mod
-            // and go.sum untouched.
-            // With one, Go would default to `-mod=vendor`, which can neither list the module graph
-            // nor look up a version, and fails once a module has moved.
-            // The `-modfile` version probe passes `-mod=mod` itself, against a throwaway copy.
-            .env("GOFLAGS", "-mod=readonly")
-            .current_dir(dir.as_std_path());
-        match &self.workspace {
-            WorkspaceBinding::Discovered => {}
-            WorkspaceBinding::Off => {
-                command.env("GOWORK", "off");
-            }
-            WorkspaceBinding::File(file) => {
-                command.env("GOWORK", file.as_std_path());
-            }
+    /// The workspace file `go` uses for the module at `root` (`go env GOWORK`), or `None` outside
+    /// workspace mode, including when `GOWORK=off` disables it or the file does not list the module.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreError::ToolSpawn`] if `go` fails to spawn, [`CoreError::Tool`] if it exits
+    /// non-zero, for example on a `go.work` it cannot parse, or [`CoreError::Parse`] if it prints
+    /// anything but the file's contents.
+    pub async fn workspace_file(&self, root: &Utf8Path) -> Result<Option<Utf8PathBuf>, CoreError> {
+        let stdout = run(&self.bin, root, None, &["env", "GOWORK"]).await?;
+        let file = Utf8PathBuf::from(stdout.trim());
+        if file.as_str().is_empty() || file == "off" {
+            return Ok(None);
         }
-        let result = supervised_output(&mut command, &self.bin, || {
-            format!("{} {}", self.bin, args.join(" "))
+        let stdout = run(
+            &self.bin,
+            root,
+            None,
+            &["work", "edit", "-json", file.as_str()],
+        )
+        .await?;
+        let work: WorkJson = serde_json::from_str(&stdout)
+            .map_err(|err| CoreError::Parse(format!("go work edit -json: {err}")))?;
+        let directory = file.parent().unwrap_or(&file);
+        let root = std::fs::canonicalize(root)?;
+        let listed = work.uses.unwrap_or_default().iter().any(|used| {
+            // `go` drops a `..` with the name before it, even where that name is a link.
+            let used = lexically_normal(&directory.join(&used.disk_path));
+            std::fs::canonicalize(used).is_ok_and(|used| used == root)
+        });
+        Ok(listed.then_some(file))
+    }
+
+    /// The proxy settings in effect in `dir` (`go env -json GOPROXY GONOPROXY`): the environment,
+    /// then what `go env -w` saved, then Go's defaults.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreError::ToolSpawn`] if `go` fails to spawn, [`CoreError::Tool`] if it exits
+    /// non-zero, or [`CoreError::Parse`] if it prints anything but both settings.
+    pub async fn proxy_settings(&self, dir: &Utf8Path) -> Result<ProxySettings, CoreError> {
+        let args = ["env", "-json", "GOPROXY", "GONOPROXY"];
+        let stdout = run(&self.bin, dir, None, &args).await?;
+        serde_json::from_str(&stdout)
+            .map_err(|err| CoreError::Parse(format!("go env -json: {err}")))
+    }
+}
+
+/// Runs `bin` with `args` in `dir`, with `GOWORK` set to `gowork` if there is one.
+async fn output(
+    bin: &str,
+    dir: &Utf8Path,
+    gowork: Option<&str>,
+    args: &[&str],
+) -> Result<std::process::Output, CoreError> {
+    tracing::debug!(bin, args = ?args, dir = %dir, "spawn go");
+    let started = std::time::Instant::now();
+    let mut command = Command::new(resolve_program(bin));
+    command
+        .args(args)
+        // Neutralize an ambient GOFLAGS for cooldown's own invocations. Repos commonly set
+        // `GOFLAGS=-mod=mod` (via .env, a dotenv loaded by their task runner, or `go env -w`),
+        // which would turn cooldown's *read* commands (`go list -m`, `go mod graph`) into
+        // lock-mutating ones — they would rewrite go.sum just to report what is outdated.
+        // A saved editing flag such as `-droprequire` would also make `go mod edit -json` report
+        // a `go.mod` that is not on disk.
+        // `-mod=readonly` is Go's own default without a `vendor` directory, and leaves go.mod
+        // and go.sum untouched.
+        // With one, Go would default to `-mod=vendor`, which can neither list the module graph
+        // nor look up a version, and fails once a module has moved.
+        // The `-modfile` version probe passes `-mod=mod` itself, against a throwaway copy.
+        .env("GOFLAGS", "-mod=readonly")
+        .current_dir(dir.as_std_path());
+    if let Some(gowork) = gowork {
+        command.env("GOWORK", gowork);
+    }
+    let result = supervised_output(&mut command, bin, || format!("{bin} {}", args.join(" "))).await;
+    tracing::debug!(
+        bin,
+        args = ?args,
+        elapsed_ms = started.elapsed().as_millis(),
+        ok = result.is_ok(),
+        "go finished"
+    );
+    result
+}
+
+/// Runs `bin` as [`output`] does, requiring success, and returns its stdout.
+async fn run(
+    bin: &str,
+    dir: &Utf8Path,
+    gowork: Option<&str>,
+    args: &[&str],
+) -> Result<String, CoreError> {
+    let out = output(bin, dir, gowork, args).await?;
+    if out.status.success() {
+        Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+    } else {
+        Err(CoreError::Tool {
+            tool: bin.to_owned(),
+            termination: ToolTermination::from_exit_status(out.status),
+            stderr: failure_detail(&out),
         })
-        .await;
-        tracing::debug!(
-            bin = self.bin,
-            args = ?args,
-            elapsed_ms = started.elapsed().as_millis(),
-            ok = result.is_ok(),
-            "go finished"
-        );
-        result
+    }
+}
+
+impl GoProject {
+    /// The module's root directory.
+    #[must_use]
+    pub fn root(&self) -> &Utf8Path {
+        &self.root
     }
 
-    /// Run, requiring success; returns stdout.
-    async fn run(&self, dir: &Utf8Path, args: &[&str]) -> Result<String, CoreError> {
-        let out = self.output(dir, args).await?;
-        if out.status.success() {
-            Ok(String::from_utf8_lossy(&out.stdout).into_owned())
-        } else {
-            Err(CoreError::Tool {
-                tool: self.bin.clone(),
-                termination: ToolTermination::from_exit_status(out.status),
-                stderr: failure_detail(&out),
-            })
-        }
+    /// The workspace file that lists the module, if one does.
+    #[must_use]
+    pub fn workspace(&self) -> Option<&Utf8Path> {
+        self.workspace.as_deref()
+    }
+
+    fn gowork(&self) -> &str {
+        self.workspace.as_deref().map_or("off", Utf8Path::as_str)
+    }
+
+    async fn output(&self, args: &[&str]) -> Result<std::process::Output, CoreError> {
+        output(&self.bin, &self.root, Some(self.gowork()), args).await
+    }
+
+    async fn run(&self, args: &[&str]) -> Result<String, CoreError> {
+        run(&self.bin, &self.root, Some(self.gowork()), args).await
     }
 
     /// The resolved module graph (`go list -m -json all`). The main module is marked `main: true`.
@@ -253,8 +343,8 @@ impl Go {
     ///
     /// Returns [`CoreError::ToolSpawn`] if the `go` command fails to spawn, [`CoreError::Tool`] if
     /// it exits non-zero, or [`CoreError::LockUnreadable`] if its JSON output cannot be parsed.
-    pub async fn list_modules(&self, dir: &Utf8Path) -> Result<Vec<GoModule>, CoreError> {
-        let stdout = self.run(dir, &["list", "-m", "-json", "all"]).await?;
+    pub async fn list_modules(&self) -> Result<Vec<GoModule>, CoreError> {
+        let stdout = self.run(&["list", "-m", "-json", "all"]).await?;
         let mut out = Vec::new();
         let de = serde_json::Deserializer::from_str(&stdout);
         for v in de.into_iter::<ModuleJson>() {
@@ -289,15 +379,12 @@ impl Go {
     ///
     /// Returns [`CoreError::ToolSpawn`] if `go` fails to spawn, [`CoreError::Tool`] if it exits
     /// non-zero, or [`CoreError::LockUnreadable`] if its JSON output cannot be parsed.
-    pub async fn list_versions(
-        &self,
-        dir: &Utf8Path,
-    ) -> Result<HashMap<String, Vec<String>>, CoreError> {
+    pub async fn list_versions(&self) -> Result<HashMap<String, Vec<String>>, CoreError> {
         // Target the actual dependency module paths, never `all`: `go list -m -versions all` also
         // tries to resolve versions for the local main module (and any local-path replacements),
         // which have no published versions, so the whole command fails. Resolve the dependency
         // paths first, then ask Go for just their versions.
-        let modules = self.list_modules(dir).await?;
+        let modules = self.list_modules().await?;
         let mut paths: Vec<String> = modules
             .iter()
             .filter(|module| !module.main && !module.is_local_replace())
@@ -309,18 +396,24 @@ impl Go {
             return Ok(HashMap::new());
         }
 
-        // Determining which versions Go would select means fetching each module's go.mod, which can
-        // require go.sum entries the lock does not yet carry — so it needs `-mod=mod`, which writes
-        // those (benign, additive) entries. To keep this a pure read, point `go` at a throwaway copy
-        // of the lock via `-modfile` (its checksum file is the sibling `.sum`); the real go.mod and
-        // go.sum are never touched. The copy lives in `dir` so relative `replace` paths still
-        // resolve, and a Drop guard removes it on every exit path.
-        let stdout = {
-            let temp = TempModfile::create(dir)?;
-            let modfile_arg = format!("-modfile={}", temp.modfile_name);
-            let mut args = vec!["list", "-m", "-versions", "-json", "-mod=mod", &modfile_arg];
+        let mut args = vec!["list", "-m", "-versions", "-json"];
+        let stdout = if self.workspace.is_some() {
+            // In a workspace, `go` records the checksums it still needs in `go.work.sum`, never in
+            // the module, and it refuses `-modfile`.
             args.extend(paths.iter().map(String::as_str));
-            self.run(dir, &args).await?
+            self.run(&args).await?
+        } else {
+            // Determining which versions Go would select means fetching each module's go.mod, which
+            // can require go.sum entries the lock does not yet carry — so it needs `-mod=mod`, which
+            // writes those (benign, additive) entries. To keep this a pure read, point `go` at a
+            // throwaway copy of the lock via `-modfile` (its checksum file is the sibling `.sum`);
+            // the real go.mod and go.sum are never touched. The copy lives in the module's root so
+            // relative `replace` paths still resolve, and a Drop guard removes it on every exit path.
+            let temp = TempModfile::create(&self.root)?;
+            let modfile_arg = format!("-modfile={}", temp.modfile_name);
+            args.extend(["-mod=mod", &modfile_arg]);
+            args.extend(paths.iter().map(String::as_str));
+            self.run(&args).await?
         };
 
         let mut out = HashMap::new();
@@ -346,10 +439,9 @@ impl Go {
     /// if it exits non-zero.
     pub async fn mod_graph_floors(
         &self,
-        dir: &Utf8Path,
         main_path: &str,
     ) -> Result<HashMap<String, String>, CoreError> {
-        let stdout = self.run(dir, &["mod", "graph"]).await?;
+        let stdout = self.run(&["mod", "graph"]).await?;
         let mut floors: HashMap<String, String> = HashMap::new();
         for line in stdout.lines() {
             let mut parts = line.split_whitespace();
@@ -383,8 +475,8 @@ impl Go {
     /// Returns [`CoreError::ToolSpawn`] if `go mod tidy -diff` fails to spawn, or
     /// [`CoreError::Tool`] if it fails for a reason other than reporting a diff (e.g. the flag is
     /// unsupported on an older Go).
-    pub async fn mod_tidy_is_clean(&self, dir: &Utf8Path) -> Result<bool, CoreError> {
-        let out = self.output(dir, &["mod", "tidy", "-diff"]).await?;
+    pub async fn mod_tidy_is_clean(&self) -> Result<bool, CoreError> {
+        let out = self.output(&["mod", "tidy", "-diff"]).await?;
         if out.status.success() {
             return Ok(true);
         }
@@ -405,8 +497,8 @@ impl Go {
     ///
     /// Returns [`CoreError::ToolSpawn`] if `go get` fails to spawn, or [`CoreError::Tool`] if it
     /// exits non-zero (e.g. the resolver rejects the requested version).
-    pub async fn get(&self, dir: &Utf8Path, module: &str, version: &str) -> Result<(), CoreError> {
-        self.get_many(dir, &[(module.to_string(), version.to_string())])
+    pub async fn get(&self, module: &str, version: &str) -> Result<(), CoreError> {
+        self.get_many(&[(module.to_string(), version.to_string())])
             .await
     }
 
@@ -422,11 +514,7 @@ impl Go {
     ///
     /// Returns [`CoreError::ToolSpawn`] if `go get` fails to spawn, or [`CoreError::Tool`] if it
     /// exits non-zero (e.g. the joint resolve/compile rejects the requested set).
-    pub async fn get_many(
-        &self,
-        dir: &Utf8Path,
-        targets: &[(String, String)],
-    ) -> Result<(), CoreError> {
+    pub async fn get_many(&self, targets: &[(String, String)]) -> Result<(), CoreError> {
         if targets.is_empty() {
             return Ok(());
         }
@@ -436,35 +524,7 @@ impl Go {
             .collect();
         let mut args = vec!["get"];
         args.extend(specs.iter().map(String::as_str));
-        self.run(dir, &args).await.map(|_| ())
-    }
-
-    /// The workspace file `go` uses in `dir` (`go env GOWORK`), or `None` outside workspace mode,
-    /// including when `GOWORK=off` disables it.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`CoreError::ToolSpawn`] if `go` fails to spawn, or [`CoreError::Tool`] if it exits
-    /// non-zero.
-    pub async fn workspace_file(&self, dir: &Utf8Path) -> Result<Option<Utf8PathBuf>, CoreError> {
-        let stdout = self.run(dir, &["env", "GOWORK"]).await?;
-        let value = stdout.trim();
-        Ok((!value.is_empty() && value != "off").then(|| Utf8PathBuf::from(value)))
-    }
-
-    /// The proxy settings in effect in `dir` (`go env -json GOPROXY GONOPROXY`): the environment,
-    /// then what `go env -w` saved, then Go's defaults.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`CoreError::ToolSpawn`] if `go` fails to spawn, [`CoreError::Tool`] if it exits
-    /// non-zero, or [`CoreError::Parse`] if it prints anything but both settings.
-    pub async fn proxy_settings(&self, dir: &Utf8Path) -> Result<ProxySettings, CoreError> {
-        let stdout = self
-            .run(dir, &["env", "-json", "GOPROXY", "GONOPROXY"])
-            .await?;
-        serde_json::from_str(&stdout)
-            .map_err(|err| CoreError::Parse(format!("go env -json: {err}")))
+        self.run(&args).await.map(|_| ())
     }
 
     /// `go mod edit -json`: Go's own parse of the project's `go.mod`, as JSON.
@@ -474,8 +534,8 @@ impl Go {
     ///
     /// Returns [`CoreError::ToolSpawn`] if `go` fails to spawn, or [`CoreError::Tool`] if it exits
     /// non-zero, for example on a `go.mod` it cannot parse.
-    pub async fn mod_edit_json(&self, dir: &Utf8Path) -> Result<String, CoreError> {
-        self.run(dir, &["mod", "edit", "-json"]).await
+    pub async fn mod_edit_json(&self) -> Result<String, CoreError> {
+        self.run(&["mod", "edit", "-json"]).await
     }
 
     /// `go mod tidy` — prune/add indirects and sync `go.sum`.
@@ -484,8 +544,8 @@ impl Go {
     ///
     /// Returns [`CoreError::ToolSpawn`] if `go mod tidy` fails to spawn, or [`CoreError::Tool`] if
     /// it exits non-zero.
-    pub async fn mod_tidy(&self, dir: &Utf8Path) -> Result<(), CoreError> {
-        self.run(dir, &["mod", "tidy"]).await.map(|_| ())
+    pub async fn mod_tidy(&self) -> Result<(), CoreError> {
+        self.run(&["mod", "tidy"]).await.map(|_| ())
     }
 
     /// `go build ./...` — the opt-in compile verification (`--build`).
@@ -496,8 +556,8 @@ impl Go {
     /// # Errors
     ///
     /// Returns [`CoreError::ToolSpawn`] only if the `go` binary cannot be spawned at all.
-    pub async fn build(&self, dir: &Utf8Path) -> Result<VerifyReport, CoreError> {
-        let out = self.output(dir, &["build", "./..."]).await?;
+    pub async fn build(&self) -> Result<VerifyReport, CoreError> {
+        let out = self.output(&["build", "./..."]).await?;
         Ok(VerifyReport {
             ok: out.status.success(),
             detail: if out.status.success() {
