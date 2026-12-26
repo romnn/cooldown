@@ -712,6 +712,8 @@ impl CliOverrides {
     #[must_use]
     pub fn from_matches(matches: &ArgMatches) -> Self {
         let on = |id: &str| set_on_cli(matches, id).then_some(true);
+        // A flag decides over a variable, so `--fresh` turns `COOLDOWN_OFFLINE` off.
+        let offline_by_variable = matches.value_source("offline") == Some(ValueSource::EnvVariable);
         CliOverrides {
             // `--major` forces cross-major on; `--no-major` (alias `--minor`) forces it off.
             major: if set_on_cli(matches, "major") {
@@ -816,7 +818,11 @@ impl CliOverrides {
                 .subcommand_matches("outdated")
                 .and_then(|sub| sub.get_one::<u8>("exit_code").copied()),
             dry_run: on("dry_run"),
-            offline: on("offline"),
+            offline: if offline_by_variable && set_on_cli(matches, "fresh") {
+                Some(false)
+            } else {
+                on("offline")
+            },
             fresh: on("fresh"),
             json: on("json"),
         }

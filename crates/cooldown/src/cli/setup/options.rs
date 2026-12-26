@@ -114,6 +114,33 @@ pub(super) fn reject_offline_lock(lock: bool, offline: bool) -> Result<(), CoreE
     Ok(())
 }
 
+/// Whether the run is offline, and whether it is fresh.
+///
+/// A cache choice the invocation makes overrides both settings of the merged configuration.
+///
+/// # Errors
+///
+/// Returns [`CoreError::Config`] for a choice that turns on both, since a fresh run reads no cache
+/// and an offline one nothing else.
+fn cache_use(
+    overrides: &CliOverrides,
+    configured: &CommandConfig,
+) -> Result<(bool, bool), CoreError> {
+    let asked =
+        |offline: Option<bool>, fresh: Option<bool>| (offline == Some(true), fresh == Some(true));
+    let (offline, fresh) = match asked(overrides.offline, overrides.fresh) {
+        (false, false) => asked(configured.offline, configured.fresh),
+        invocation => invocation,
+    };
+    if offline && fresh {
+        return Err(CoreError::Config(
+            "`fresh` ignores the cache and `offline` reads nothing else; turn on only one of them"
+                .to_string(),
+        ));
+    }
+    Ok((offline, fresh))
+}
+
 pub(super) fn resolve_invocation(
     global: &GlobalArgs,
     overrides: &CliOverrides,
@@ -125,6 +152,7 @@ pub(super) fn resolve_invocation(
     let merged = builtin_command_config(default_major)
         .merge_layer(cfg.clone())
         .apply_explicit(&explicit);
+    let (offline, fresh) = cache_use(overrides, &merged)?;
     let tools = resolve_tools(&merged)?;
     let package = resolve_globs(&merged)?;
     let json = merged.json.unwrap_or(false);
@@ -173,7 +201,7 @@ pub(super) fn resolve_invocation(
             // `outdated`'s dry run.
             fast: command.shortens_search() && merged.fast.unwrap_or(false),
             dry_run: merged.dry_run.unwrap_or(false),
-            offline: merged.offline.unwrap_or(false),
+            offline,
             outdated_exit_code: merged.exit_code,
             show_all: merged.all.unwrap_or(false),
             // Pure presentation flags, read straight from the CLI (not config-file backed).
@@ -195,8 +223,8 @@ pub(super) fn resolve_invocation(
             // No CLI flag: the built-in fix-round budget always applies to real invocations.
             fix_round_budget: None,
         },
-        offline: merged.offline.unwrap_or(false),
-        fresh: merged.fresh.unwrap_or(false),
+        offline,
+        fresh,
         respect_gitignore: merged.gitignore.unwrap_or(true),
         env_policy: env_window_fields()?,
         cli_policy: cli_window_fields(global),
@@ -401,8 +429,8 @@ fn env_window_fields() -> Result<WindowFields, CoreError> {
 #[cfg(test)]
 mod tests {
     use super::{
-        advisory_failure_mode, builtin_command_config, reject_offline_dry_run, reject_offline_lock,
-        resolve_invocation,
+        ResolvedInvocation, advisory_failure_mode, builtin_command_config, reject_offline_dry_run,
+        reject_offline_lock, resolve_invocation,
     };
     use crate::app::AdvisoryFailureMode;
     use crate::cli::setup::SetupCommand;
@@ -413,17 +441,61 @@ mod tests {
     use cooldown_core::config::CommandConfig;
     use strum::IntoEnumIterator as _;
 
+    /// The invocation `args` resolve to over the config layer `cfg`.
+    fn resolved(
+        args: &[&str],
+        cfg: &CommandConfig,
+        command: SetupCommand,
+    ) -> eyre::Result<ResolvedInvocation> {
+        // The developer's own `COOLDOWN_OFFLINE` is no part of a test.
+        let parser = <Cli as clap::CommandFactory>::command()
+            .mut_arg("offline", |arg| arg.env(None::<&str>));
+        let parser = crate::cli::setup::configure_recovery_help(parser);
+        let matches = parser.try_get_matches_from(args)?;
+        let cli = Cli::from_arg_matches(&matches)?;
+        let overrides = CliOverrides::from_matches(&matches);
+        Ok(resolve_invocation(&cli.global, &overrides, cfg, command)?)
+    }
+
     /// The `fast` run option `args` resolve to over the config layer `cfg`.
     fn resolved_fast(
         args: &[&str],
         cfg: &CommandConfig,
         command: SetupCommand,
     ) -> eyre::Result<bool> {
-        let matches = Cli::command().try_get_matches_from(args)?;
-        let cli = Cli::from_arg_matches(&matches)?;
-        let overrides = CliOverrides::from_matches(&matches);
-        let invocation = resolve_invocation(&cli.global, &overrides, cfg, command)?;
-        Ok(invocation.into_run_opts().fast)
+        Ok(resolved(args, cfg, command)?.into_run_opts().fast)
+    }
+
+    /// `--fresh` and `--offline` decide over whichever of the two the config turns on, and asking
+    /// for both at once is an error, on the command line as in the config.
+    #[test]
+    fn a_run_is_fresh_or_offline_but_never_both() {
+        let configured = |offline, fresh| CommandConfig {
+            offline: Some(offline),
+            fresh: Some(fresh),
+            ..CommandConfig::default()
+        };
+        // Each with whether the run is offline, and whether it is fresh
+        for (flags, config, expected) in [
+            (&[][..], configured(false, false), Some((false, false))),
+            (&[], configured(true, false), Some((true, false))),
+            (&[], configured(false, true), Some((false, true))),
+            (&["--fresh"], configured(true, false), Some((false, true))),
+            (
+                &["--no-cache"],
+                configured(true, false),
+                Some((false, true)),
+            ),
+            (&["--offline"], configured(false, true), Some((true, false))),
+            (&["--fresh"], configured(true, true), Some((false, true))),
+            (&[], configured(true, true), None),
+            (&["--fresh", "--offline"], configured(false, false), None),
+        ] {
+            let args = [&["cooldown", "check"], flags].concat();
+            let run = resolved(&args, &config, SetupCommand::Check).ok();
+            let run = run.map(|run| (run.offline(), run.fresh()));
+            assert_eq!(run, expected, "{flags:?} over {config:?}");
+        }
     }
 
     /// `fast` is off by default, follows the config, and yields to an explicit `--fast` or
