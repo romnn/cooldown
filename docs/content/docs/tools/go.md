@@ -26,3 +26,7 @@ Publish times come from the module proxy, GOPROXY, through each version's `@v/<v
   settles them in a single minimal version selection, then run `go mod tidy` once. A move to a new
   major version also rewrites the `/vN` import paths in the source.
 - **`--build`:** runs `go build ./...`.
+
+Every command runs with `-mod=readonly`, so a `vendor` directory is not used. After `upgrade` or
+`fix` moved a module, `cooldown` warns that `vendor` is out of date and names the command that
+updates it, `go mod vendor` or `go work vendor`.

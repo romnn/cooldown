@@ -765,6 +765,51 @@ fn a_module_only_the_graph_holds_is_neither_listed_nor_planned() {
     }
 }
 
+/// A `vendor` directory makes Go default to `-mod=vendor`, which can neither list the modules nor
+/// build one that moved.
+/// An upgrade leaves the directory out of date, says so once, and has nothing left to do once
+/// `go mod vendor` has run (#397).
+#[test]
+fn a_vendored_module_is_read_and_upgraded() {
+    skip_if_missing!("go");
+    let fixture = graph_only_fixture();
+    // Go stamps a program with the state of its repository, which the fixture's lacks.
+    fixture.write(
+        "main.go",
+        &GRAPH_ONLY_MAIN.replace("package main", "package demo"),
+    );
+    let vendor = || {
+        fixture
+            .run_tool("go", &["mod", "vendor"], &[("GOFLAGS", "")])
+            .expect_success();
+    };
+    vendor();
+
+    let check = fixture.cooldown_json(&["check", "--freeze", FREEZE]);
+    assert!(check.ok(), "{check:?}");
+
+    let upgrade = fixture.cooldown_json(&["upgrade", "--build", "--freeze", FREEZE]);
+    assert!(upgrade.ok(), "{upgrade:?}");
+    assert!(
+        upgrade
+            .applied_names()
+            .contains("github.com/stretchr/testify"),
+        "{upgrade:?}"
+    );
+    let warnings = upgrade.warnings_of_kind("stale_lock");
+    assert_eq!(warnings.len(), 1, "{upgrade:?}");
+    assert!(
+        format!("{warnings:?}").contains("run `go mod vendor`"),
+        "{warnings:?}"
+    );
+
+    vendor();
+    let again = fixture.cooldown_json(&["upgrade", "--freeze", FREEZE]);
+    assert!(again.ok(), "{again:?}");
+    assert!(again.applied_names().is_empty(), "{again:?}");
+    assert!(again.warnings_of_kind("stale_lock").is_empty(), "{again:?}");
+}
+
 /// The cutoff for the `max-major` test, at which `go.opentelemetry.io/otel/sdk/metric` v1.19.0
 /// has matured.
 const FREEZE_MAX_MAJOR: &str = "2023-10-01T00:00:00Z";

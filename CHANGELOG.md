@@ -91,6 +91,8 @@
 
 - **Interrupting `upgrade` or `fix` now ends the run promptly with one interruption error,**
   instead of trying the remaining candidates and reporting the interruption once per candidate.
+- **Go: a module with a `vendor` directory works.** Every command failed there. `upgrade` and `fix` now
+  also say when `go mod vendor` is due.
 - **A Cargo upgrade held because the target no longer has an enabled feature, or would add a
   second package linking the same native library, now says so on its row,** naming the feature
   and who enables it, or the library and both packages, instead of only `failed to select a

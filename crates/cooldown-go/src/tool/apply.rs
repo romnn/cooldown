@@ -4,8 +4,8 @@ use crate::mutation;
 use crate::semver;
 use camino::Utf8Path;
 use cooldown_core::{
-    ApplyReport, Change, CoreError, PackageId, Plan, Project, ProjectMutationJournal,
-    ProjectMutationState, Result, SkipReason, Skipped, UpdateKind, Version,
+    ApplyReport, Change, CoreError, Diagnostic, DiagnosticKind, PackageId, Plan, Project,
+    ProjectMutationJournal, ProjectMutationState, Result, SkipReason, Skipped, UpdateKind, Version,
 };
 use std::collections::{HashMap, HashSet};
 
@@ -39,7 +39,8 @@ pub(super) async fn apply(
     // only rewrite a `go.work` the caller can roll back and has leased.
     // It is named as `go env GOWORK` named it, since `go` resolves the `use` entries against
     // that spelling.
-    let go = &go.bound_to_workspace(journal.shared_files_as_named().next());
+    let workspace = journal.shared_files_as_named().next();
+    let go = &go.bound_to_workspace(workspace);
 
     // The pre-apply `go.mod` requires, read before the re-resolve touches the file (the journal holds
     // the same bytes for restoring). The whole-graph `go get` emits one consistent `go.mod`; the
@@ -168,7 +169,25 @@ pub(super) async fn apply(
         .collect();
     collateral.sort_by(|a, b| a.package.name.cmp(&b.package.name));
     report.applied.extend(collateral);
+    if !report.applied.is_empty() {
+        report.warnings.extend(stale_vendor(project, workspace));
+    }
     Ok(report)
+}
+
+/// The warning that the vendored copy of the modules, if there is one, no longer matches them.
+fn stale_vendor(project: &Project, workspace: Option<&Utf8Path>) -> Option<Diagnostic> {
+    let (root, command) = match workspace {
+        Some(file) => (file.parent()?, "go work vendor"),
+        None => (project.root.as_path(), "go mod vendor"),
+    };
+    let vendored = root.join("vendor").join("modules.txt");
+    vendored.exists().then(|| {
+        Diagnostic::new(
+            DiagnosticKind::StaleLock,
+            format!("vendor/ still holds the old modules; run `{command}`"),
+        )
+    })
 }
 
 /// The project's `go.mod` as Go parses it.

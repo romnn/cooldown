@@ -202,12 +202,12 @@ impl Go {
             // lock-mutating ones — they would rewrite go.sum just to report what is outdated.
             // A saved editing flag such as `-droprequire` would also make `go mod edit -json` report
             // a `go.mod` that is not on disk.
-            // cooldown drives `-mod` explicitly where it needs it (the `-modfile` version probe runs
-            // `-mod=mod` against a throwaway copy), so neutralizing the value keeps reads read-only
-            // and leaves the project's go.mod/go.sum untouched.
-            // Go falls back to the `go env -w` value when GOFLAGS is unset or empty, so it is set to
-            // a single space instead: present in the environment, yet holding no flags.
-            .env("GOFLAGS", " ")
+            // `-mod=readonly` is Go's own default without a `vendor` directory, and leaves go.mod
+            // and go.sum untouched.
+            // With one, Go would default to `-mod=vendor`, which can neither list the module graph
+            // nor look up a version, and fails once a module has moved.
+            // The `-modfile` version probe passes `-mod=mod` itself, against a throwaway copy.
+            .env("GOFLAGS", "-mod=readonly")
             .current_dir(dir.as_std_path());
         match &self.workspace {
             WorkspaceBinding::Discovered => {}
