@@ -13,6 +13,8 @@
 - **A `freeze` holds for every kind of update,** also where a config file sets a window per kind,
   such as `min-age = { default = "14d", patch = "7d" }`, which let a patch released after the freeze
   through. Only a per-kind window from a higher layer or a more specific rule wins over it.
+- **`outdated` says why a row failed.** The row said only `error`, and the reason was in `--json`
+  alone.
 - **`upgrade` no longer warns of a too fresh release that was locked before, nor fails `--strict` for
   it,** when it also had to move a transitive it pulled in back down. `check` and `fix` report it.
 - **A project that runs twice in one `upgrade` or `fix` reports what it holds once,** as its last
