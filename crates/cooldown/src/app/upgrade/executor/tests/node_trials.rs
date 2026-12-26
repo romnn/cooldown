@@ -2575,7 +2575,7 @@ async fn a_held_copy_and_its_landed_sibling_are_credited_separately() -> eyre::R
 /// moves commit.
 #[tokio::test]
 async fn a_held_copy_falls_back_beside_its_landed_sibling() -> eyre::Result<()> {
-    let fixture = converging_copies(TargetFallback::LowerOnSelectedLine)?;
+    let fixture = converging_copies(TargetFallback::LowerThenCurrentLine)?;
 
     let outcome = fixture.workspace.upgrade(&RunOpts::default()).await;
 

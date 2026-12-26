@@ -7,8 +7,8 @@
 //!
 //! The undeclared runs pin today's behaviour as the regression baseline: the hack's mirrored lines
 //! are ordinary direct rows attributed to it, and the authored `bitflags 1` line cannot cross its
-//! major because the hack's hash-aliased entry, which the authored widen never sees, keeps the old
-//! major demanded. The declared runs show the follower semantics: the hack's rows disappear from
+//! major because the hack's two hash-aliased entries would then name one crate twice, which Cargo
+//! refuses. The declared runs show the follower semantics: the hack's rows disappear from
 //! the direct report while `check` still gates every crate they name, the cross-major move lands
 //! with the hack's aliased entry following it (so the workspace still resolves `--locked` with no
 //! second `bitflags` copy), and the run ends by telling the user to regenerate the hack.
@@ -164,8 +164,8 @@ fn assert_locked(fixture: &Fixture) {
 }
 
 /// The regression baseline: undeclared, the hack is an ordinary member. Its mirrored lines are
-/// direct rows attributed to it, the authored `bitflags 1` line is `blocked` because the hack's
-/// hash-aliased entry keeps the old major demanded, and the run hints at the declaration.
+/// direct rows attributed to it, the authored `bitflags 1` line is `blocked` because the hack
+/// keeps both majors under names of their own, and the run hints at the declaration.
 #[test]
 fn undeclared_hack_is_reported_and_blocks_as_today() {
     skip_if_missing!("cargo");
@@ -192,7 +192,7 @@ fn undeclared_hack_is_reported_and_blocks_as_today() {
         outdated
             .outdated_with_status("blocked")
             .contains("bitflags"),
-        "the cross-major move is blocked by the hack's aliased entry: {:?}",
+        "the cross-major move is blocked by the hack's aliased entries: {:?}",
         outdated.outdated_with_status("blocked")
     );
     assert!(
@@ -219,7 +219,7 @@ fn undeclared_hack_is_reported_and_blocks_as_today() {
     ]);
     assert!(
         !upgrade.applied_names().contains("bitflags"),
-        "the aliased entry the widen never sees holds the move: {:?}",
+        "the hack's entry for the newer major holds the move: {:?}",
         upgrade.applied_names()
     );
     assert_eq!(

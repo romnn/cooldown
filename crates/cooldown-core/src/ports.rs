@@ -983,14 +983,6 @@ pub enum TargetFallback {
     /// A held or rejected target stays held; nothing else is tried.
     #[default]
     None,
-    /// Up to three lower adoptable targets on the line of the selected target, newest first.
-    ///
-    /// Every held or rejected candidate enters the fallback, and a candidate with no lower
-    /// target keeps its original target in the retries.
-    /// The accepted subset is replayed from the restored baseline even when no candidate has a
-    /// lower target.
-    /// `upgrade --fast` runs no fallback trial at all and replays the accepted subset directly.
-    LowerOnSelectedLine,
     /// The highest adoptable target on the current version's major line, tried only for a
     /// candidate whose planned target crosses to another line.
     ///
@@ -1004,6 +996,15 @@ pub enum TargetFallback {
     /// When no rejected candidate has an in-line target, the run's outcome is exactly what it
     /// would be without a fallback.
     CurrentLine,
+    /// Up to three lower adoptable targets on the line of the selected target, newest first, and
+    /// then [`CurrentLine`](Self::CurrentLine)'s target for a candidate none of them lands.
+    ///
+    /// Every held or rejected candidate enters the lower-target retries, and a candidate with no
+    /// lower target keeps its original target in them.
+    /// The accepted subset is replayed from the restored baseline even when no candidate has an
+    /// alternative.
+    /// `upgrade --fast` skips the lower targets.
+    LowerThenCurrentLine,
 }
 
 /// The mutation-side port for tools that can rewrite project state.

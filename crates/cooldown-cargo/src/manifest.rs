@@ -6,16 +6,15 @@
 //! requirement — a member's `[dependencies]`/`[dev-dependencies]`/`[build-dependencies]` entries
 //! (and the `[target.<cfg>.*]` variants), or, when the member inherits with `workspace = true`, the
 //! root `[workspace.dependencies]` entry — and rewrites just those requirements via `toml_edit`,
-//! leaving comments, key order, and every other field of each entry untouched. Every section is
-//! visited, not just the first that declares the crate: a member can declare one crate twice (e.g.
-//! `[dependencies] toml = "1"` beside `[build-dependencies] toml = "0.5"`), and an untouched second
-//! entry would keep the old-major line in the lock no matter how the first is widened.
+//! leaving comments, key order, and every other field of each entry untouched.
+//! An entry declares the crate its `package` names, whatever its key, and [`registry_declarations`]
+//! is the one place that reads this.
 
 use crate::version;
 use camino::{Utf8Path, Utf8PathBuf};
 use cooldown_core::{CoreError, MemberRef, RewriteMode};
 use cooldown_toml_util::{parse_document, replace_value};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use toml_edit::{DocumentMut, Item, TableLike};
 
 /// The manifests a single rewrite touched, relative to the workspace root — used to journal the
@@ -26,19 +25,24 @@ pub struct ManifestRewrite {
     pub modified: Vec<Utf8PathBuf>,
 }
 
-/// Widen the requirement on `crate_name` so it admits `target`, across every member manifest that
-/// declares it, redirecting an inherited (`workspace = true`) entry to the root
-/// `[workspace.dependencies]`. When attribution gave no members (or none declared it directly), the
-/// root manifest is the best-effort fallback.
+/// Widen the crates.io requirements on `crate_name` that bind the moving version `from`, so they
+/// admit `target`, across every member manifest that declares one, redirecting an inherited
+/// (`workspace = true`) entry to the root `[workspace.dependencies]`.
+/// Without `members`, the root manifest is the one that declares it.
+///
+/// Every section and key is visited, since a member can declare one crate several times: `toml` 1
+/// in `[dependencies]` beside `toml` 0.5 in `[build-dependencies]`, or two majors side by side, one
+/// of them renamed with `package`.
+/// An entry that excludes `from` binds another copy, which this move leaves where it is.
 ///
 /// Under [`RewriteMode::Auto`], a requirement that already admits `target` is left as written: the
 /// default mode preserves in-range constraints, and raising such a floor would only demand a newer
 /// version from every other project that resolves this manifest.
 /// [`RewriteMode::Always`] normalizes every requirement to the target.
 ///
-/// Returns the manifest paths whose contents changed. An empty result means either no editable
-/// requirement was found or every editable requirement already admits the target (under `Auto`) or
-/// has the normalized target constraint (under `Always`), so the caller should not re-lock.
+/// Returns the manifest paths whose contents changed. An empty result means either no requirement
+/// binds `from` or every one already admits the target (under `Auto`) or has the normalized target
+/// constraint (under `Always`), so the caller should not re-lock.
 ///
 /// # Errors
 ///
@@ -48,10 +52,19 @@ pub fn widen_constraint(
     root: &Utf8Path,
     members: &[MemberRef],
     crate_name: &str,
+    from: &str,
     target: &str,
     mode: RewriteMode,
 ) -> Result<ManifestRewrite, CoreError> {
-    widen_constraint_checked(root, members, crate_name, target, mode, write_to(root))
+    widen_constraint_checked(
+        root,
+        members,
+        crate_name,
+        from,
+        target,
+        mode,
+        write_to(root),
+    )
 }
 
 /// [`widen_constraint`], handing each rewritten manifest to `write` as its project-relative path
@@ -60,61 +73,90 @@ pub(crate) fn widen_constraint_checked(
     root: &Utf8Path,
     members: &[MemberRef],
     crate_name: &str,
+    from: &str,
     target: &str,
     mode: RewriteMode,
     mut write: impl FnMut(&Utf8Path, &str) -> Result<(), CoreError>,
 ) -> Result<ManifestRewrite, CoreError> {
-    let mut rewrite = ManifestRewrite::default();
-    let mut needs_workspace = false;
-    let mut matched_member = false;
-    let mut seen: BTreeSet<Utf8PathBuf> = BTreeSet::new();
-
-    for member in members {
-        let rel = member_manifest_rel(&member.path);
-        if !seen.insert(rel.clone()) {
-            continue;
+    let root_manifest = member_manifest_rel(".");
+    let mut declaring: BTreeSet<Utf8PathBuf> = members
+        .iter()
+        .map(|member| member_manifest_rel(&member.path))
+        .collect();
+    if declaring.is_empty() {
+        declaring.insert(root_manifest.clone());
+    }
+    let mut docs: BTreeMap<Utf8PathBuf, DocumentMut> = BTreeMap::new();
+    for manifest in declaring.iter().chain([&root_manifest]) {
+        if let Some(doc) = parse_document(&root.join(manifest))? {
+            docs.insert(manifest.clone(), doc);
         }
-        let abs = root.join(&rel);
-        let Some(mut doc) = parse_document(&abs)? else {
+    }
+
+    // Several members can inherit one workspace entry, so each entry is located before any is
+    // rewritten and stops binding `from`.
+    let mut entries: BTreeSet<EntryPath> = BTreeSet::new();
+    for manifest in &declaring {
+        let Some(doc) = docs.get(manifest) else {
             continue;
         };
-        let edits = rewrite_member(&mut doc, crate_name, target, mode);
-        if edits.edited {
-            write(&rel, &doc.to_string())?;
-            rewrite.modified.push(rel);
-        }
-        matched_member |= edits.matched;
-        needs_workspace |= edits.inherited;
-    }
-
-    // An inherited entry lives in the root `[workspace.dependencies]`; the members-empty / nothing-
-    // found case falls back to the root manifest (workspace table first, then its own dep sections).
-    if needs_workspace || !matched_member {
-        let rel = Utf8PathBuf::from("Cargo.toml");
-        let abs = root.join(&rel);
-        if let Some(mut doc) = parse_document(&abs)? {
-            let changed = if needs_workspace {
-                matches!(
-                    rewrite_workspace(&mut doc, crate_name, target, mode),
-                    Edit::Done
-                )
-            } else {
-                match rewrite_workspace(&mut doc, crate_name, target, mode) {
-                    Edit::Done => true,
-                    Edit::Unchanged => false,
-                    Edit::Inherited | Edit::NoVersion | Edit::NotFound => {
-                        rewrite_member(&mut doc, crate_name, target, mode).edited
-                    }
-                }
-            };
-            if changed && !rewrite.modified.iter().any(|path| path == &rel) {
-                write(&rel, &doc.to_string())?;
-                rewrite.modified.push(rel);
+        for declaration in registry_declarations(doc, docs.get(&root_manifest)) {
+            if !declaration.declares_crate(crate_name)
+                || !version::version_in_range(&declaration.requirement, from)
+            {
+                continue;
             }
+            entries.insert(if declaration.inherited {
+                EntryPath {
+                    manifest: root_manifest.clone(),
+                    table: workspace_dependencies(),
+                    key: declaration.key,
+                }
+            } else {
+                EntryPath {
+                    manifest: manifest.clone(),
+                    table: declaration.table,
+                    key: declaration.key,
+                }
+            });
         }
     }
 
+    let mut modified: BTreeSet<Utf8PathBuf> = BTreeSet::new();
+    for EntryPath {
+        manifest,
+        table,
+        key,
+    } in entries
+    {
+        let rewritten = docs
+            .get_mut(&manifest)
+            .and_then(|doc| navigate_mut(doc, &table))
+            .and_then(|table| table.get_mut(&key))
+            .is_some_and(|item| rewrite_dep_item(item, target, mode));
+        if rewritten {
+            modified.insert(manifest);
+        }
+    }
+    let mut rewrite = ManifestRewrite::default();
+    for (manifest, doc) in &docs {
+        if modified.contains(manifest) {
+            write(manifest, &doc.to_string())?;
+            rewrite.modified.push(manifest.clone());
+        }
+    }
     Ok(rewrite)
+}
+
+/// Where one dependency entry sits.
+#[derive(PartialEq, Eq, PartialOrd, Ord)]
+struct EntryPath {
+    /// The project-relative path of its manifest.
+    manifest: Utf8PathBuf,
+    /// The dotted key path of its dependency table.
+    table: Vec<String>,
+    /// Its key in that table.
+    key: String,
 }
 
 /// Make the generated members' projections of `crate_name` follow a lock move from `from` to
@@ -200,14 +242,6 @@ pub(crate) fn write_to(root: &Utf8Path) -> impl FnMut(&Utf8Path, &str) -> Result
     }
 }
 
-/// One crates.io dependency entry of a manifest declaring the followed crate: where it sits and
-/// what it requires.
-struct ProjectedEntry {
-    section: Vec<String>,
-    key: String,
-    requirement: String,
-}
-
 /// How one moving entry follows, decided against its siblings (see [`follow_constraint`]).
 enum Follow {
     /// No other entry projects the target line: bump the requirement in place.
@@ -220,8 +254,12 @@ enum Follow {
 
 /// Applies [`follow_constraint`]'s edits to one manifest document; `true` when it changed.
 fn follow_document(doc: &mut DocumentMut, crate_name: &str, from: &str, target: &str) -> bool {
-    let entries = projected_entries(doc, crate_name);
-    let admits = |entry: &ProjectedEntry, version: &str| {
+    // An inherited entry's requirement is the workspace's, so it projects nothing of its own.
+    let entries: Vec<RegistryDeclaration> = registry_declarations(doc, None)
+        .into_iter()
+        .filter(|declaration| declaration.declares_crate(crate_name))
+        .collect();
+    let admits = |entry: &RegistryDeclaration, version: &str| {
         crate::version::version_in_range(&entry.requirement, version)
     };
     let mut edited = false;
@@ -232,23 +270,19 @@ fn follow_document(doc: &mut DocumentMut, crate_name: &str, from: &str, target: 
         let siblings = entries
             .iter()
             .filter(|other| other.key != entry.key && admits(other, target));
-        let follow = match siblings.min_by_key(|other| other.section != entry.section) {
+        let follow = match siblings.min_by_key(|other| other.table != entry.table) {
             None => Follow::Bump,
-            Some(sibling) if sibling.section == entry.section => Follow::Remove,
+            Some(sibling) if sibling.table == entry.table => Follow::Remove,
             Some(sibling) => Follow::RenameTo(sibling.key.clone()),
         };
-        let keys: Vec<&str> = entry.section.iter().map(String::as_str).collect();
-        let Some(table) = navigate_mut(doc, &keys) else {
+        let Some(table) = navigate_mut(doc, &entry.table) else {
             continue;
         };
         match follow {
             // The entry does not admit the target, so either mode bumps it alike.
             Follow::Bump => {
                 if let Some(item) = table.get_mut(&entry.key) {
-                    edited |= matches!(
-                        rewrite_dep_item(item, target, RewriteMode::Always),
-                        Edit::Done
-                    );
+                    edited |= rewrite_dep_item(item, target, RewriteMode::Always);
                 }
             }
             Follow::Remove => edited |= table.remove(&entry.key).is_some(),
@@ -290,32 +324,6 @@ fn name_package(item: &mut Item, crate_name: &str) {
     }
 }
 
-/// Every crates.io entry in every dependency section of `doc` that declares `crate_name` with a
-/// version requirement of its own: an inherited entry's requirement is the workspace's, and a
-/// `git`, `path`, or `registry` entry is another source, whose `version` (cargo checks it against
-/// the checkout) no crates.io move may touch.
-fn projected_entries(doc: &DocumentMut, crate_name: &str) -> Vec<ProjectedEntry> {
-    let mut entries = Vec::new();
-    for section in dependency_section_paths(doc) {
-        let Some(table) = navigate(doc, &section) else {
-            continue;
-        };
-        for (key, item) in table.iter() {
-            if declared_package(key, item) != crate_name || !is_crates_io_entry(item) {
-                continue;
-            }
-            if let Some(requirement) = declared_requirement(item) {
-                entries.push(ProjectedEntry {
-                    section: section.clone(),
-                    key: key.to_string(),
-                    requirement,
-                });
-            }
-        }
-    }
-    entries
-}
-
 /// One dependency a manifest declares from a registry with a version requirement.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct RegistryDeclaration {
@@ -330,6 +338,16 @@ pub(crate) struct RegistryDeclaration {
     pub(crate) requirement: String,
     /// Whether it resolves from crates.io rather than an alternative registry.
     pub(crate) crates_io: bool,
+    /// Whether it inherits the `[workspace.dependencies]` entry of its key, which then holds the
+    /// requirement.
+    pub(crate) inherited: bool,
+}
+
+impl RegistryDeclaration {
+    /// Whether it declares the crates.io crate `name`.
+    fn declares_crate(&self, name: &str) -> bool {
+        self.crates_io && self.package == name
+    }
 }
 
 /// Every dependency `doc` declares from a registry with a version requirement.
@@ -341,12 +359,8 @@ pub(crate) fn registry_declarations(
     doc: &DocumentMut,
     workspace: Option<&DocumentMut>,
 ) -> Vec<RegistryDeclaration> {
-    let inherited_table = workspace.and_then(|workspace| {
-        navigate(
-            workspace,
-            &["workspace".to_owned(), "dependencies".to_owned()],
-        )
-    });
+    let inherited_table =
+        workspace.and_then(|workspace| navigate(workspace, &workspace_dependencies()));
     let mut declarations = Vec::new();
     for table in dependency_section_paths(doc) {
         let Some(entries) = navigate(doc, &table) else {
@@ -383,19 +397,28 @@ pub(crate) fn registry_declarations(
                 package: declared_package(key, declared).to_owned(),
                 requirement,
                 crates_io: is_crates_io_entry(declared),
+                inherited: inherits,
             });
         }
     }
     declarations
 }
 
+/// The key path of the table an inherited entry reads.
+fn workspace_dependencies() -> Vec<String> {
+    vec!["workspace".to_owned(), "dependencies".to_owned()]
+}
+
 /// Whether a dependency entry resolves from crates.io: a bare requirement, or a table naming no
 /// other source.
 fn is_crates_io_entry(item: &Item) -> bool {
     item.as_table_like().is_none_or(|table| {
-        ["git", "path", "registry", "registry-index"]
+        ["git", "path", "registry-index"]
             .iter()
             .all(|source| table.get(source).is_none())
+            && table
+                .get("registry")
+                .is_none_or(|registry| registry.as_str() == Some("crates-io"))
     })
 }
 
@@ -435,74 +458,6 @@ pub(crate) fn member_manifest_rel(member_path: &str) -> Utf8PathBuf {
     }
 }
 
-/// What happened when looking for a crate's requirement in one manifest.
-enum Edit {
-    /// The crate is not declared in any of this manifest's dependency sections.
-    NotFound,
-    /// The crate inherits from the workspace (`crate = { workspace = true }`).
-    Inherited,
-    /// The crate is declared but carries no version requirement (a path/git source).
-    NoVersion,
-    /// The requirement already admits the target (under [`RewriteMode::Auto`]) or has the
-    /// normalized target constraint.
-    Unchanged,
-    /// The requirement was rewritten in place.
-    Done,
-}
-
-/// What rewriting one member manifest changed, aggregated across all of its dependency sections.
-#[derive(Default)]
-struct MemberEdits {
-    /// At least one editable requirement was found.
-    matched: bool,
-    /// At least one requirement was rewritten in place.
-    edited: bool,
-    /// At least one entry inherits from the workspace (`crate = { workspace = true }`).
-    inherited: bool,
-}
-
-/// Rewrite the crate's requirement in **every** dependency section of a member manifest that
-/// declares it. Stopping at the first hit is not enough: a crate declared twice (`[dependencies]
-/// toml = "1"` beside `[build-dependencies] toml = "0.5"`) keeps its old-major lock line alive
-/// through the second, untouched entry, so the planned move can never complete.
-fn rewrite_member(
-    doc: &mut DocumentMut,
-    crate_name: &str,
-    target: &str,
-    mode: RewriteMode,
-) -> MemberEdits {
-    let mut edits = MemberEdits::default();
-    for section in dependency_section_paths(doc) {
-        let keys: Vec<&str> = section.iter().map(String::as_str).collect();
-        match rewrite_entry(doc, &keys, crate_name, target, mode) {
-            Edit::Done => {
-                edits.matched = true;
-                edits.edited = true;
-            }
-            Edit::Unchanged => edits.matched = true,
-            Edit::Inherited => edits.inherited = true,
-            Edit::NoVersion | Edit::NotFound => {}
-        }
-    }
-    edits
-}
-
-/// Rewrite a crate's requirement in the root `[workspace.dependencies]` table, if present.
-fn rewrite_workspace(
-    doc: &mut DocumentMut,
-    crate_name: &str,
-    target: &str,
-    mode: RewriteMode,
-) -> Edit {
-    rewrite_entry(
-        doc,
-        &["workspace", "dependencies"],
-        crate_name,
-        target,
-        mode,
-    )
-}
-
 /// The dotted key paths of every dependency table in a manifest, including per-target sections.
 fn dependency_section_paths(doc: &DocumentMut) -> Vec<Vec<String>> {
     let kinds = ["dependencies", "dev-dependencies", "build-dependencies"];
@@ -521,49 +476,28 @@ fn dependency_section_paths(doc: &DocumentMut) -> Vec<Vec<String>> {
     paths
 }
 
-/// Rewrite `crate_name`'s requirement under the table at `section`, if it is declared there.
-fn rewrite_entry(
-    doc: &mut DocumentMut,
-    section: &[&str],
-    crate_name: &str,
-    target: &str,
-    mode: RewriteMode,
-) -> Edit {
-    let Some(table) = navigate_mut(doc, section) else {
-        return Edit::NotFound;
-    };
-    let Some(item) = table.get_mut(crate_name) else {
-        return Edit::NotFound;
-    };
-    rewrite_dep_item(item, target, mode)
-}
-
-/// Rewrite one dependency entry, handling the bare-string form (`dep = "1"`) and the table form
-/// (`dep = { version = "1", … }` / `[deps.dep]`), preserving every other field.
-fn rewrite_dep_item(item: &mut Item, target: &str, mode: RewriteMode) -> Edit {
-    if let Some(req) = item.as_str().map(str::to_owned) {
-        let Some(bumped) = widened_req(&req, target, mode) else {
-            return Edit::Unchanged;
+/// Rewrites the requirement of one dependency entry, the bare string (`dep = "1"`) or a table's
+/// `version` field, preserving every other field, and returns whether it changed.
+fn rewrite_dep_item(item: &mut Item, target: &str, mode: RewriteMode) -> bool {
+    let requirement = if item.is_str() {
+        item
+    } else {
+        let Some(version) = item
+            .as_table_like_mut()
+            .and_then(|table| table.get_mut("version"))
+        else {
+            return false;
         };
-        replace_value(item, bumped);
-        return Edit::Done;
-    }
-    let Some(table) = item.as_table_like_mut() else {
-        return Edit::NotFound;
+        version
     };
-    if table.get("workspace").and_then(Item::as_bool) == Some(true) {
-        return Edit::Inherited;
-    }
-    if let Some(version) = table.get_mut("version")
-        && let Some(req) = version.as_str().map(str::to_owned)
-    {
-        let Some(bumped) = widened_req(&req, target, mode) else {
-            return Edit::Unchanged;
-        };
-        replace_value(version, bumped);
-        return Edit::Done;
-    }
-    Edit::NoVersion
+    let Some(widened) = requirement
+        .as_str()
+        .and_then(|req| widened_req(req, target, mode))
+    else {
+        return false;
+    };
+    replace_value(requirement, widened);
+    true
 }
 
 /// The requirement that replaces `req` so it admits `target` under `mode`, or `None` when `req`
@@ -588,7 +522,7 @@ fn navigate<'doc>(doc: &'doc DocumentMut, path: &[String]) -> Option<&'doc dyn T
 /// Descend `path` into a mutable table-like node, or `None` if any segment is missing or not a table.
 fn navigate_mut<'doc>(
     doc: &'doc mut DocumentMut,
-    path: &[&str],
+    path: &[String],
 ) -> Option<&'doc mut dyn TableLike> {
     let mut table: &mut dyn TableLike = doc.as_table_mut();
     for key in path {
@@ -670,6 +604,7 @@ fn moved_bounds(requirement: &str, target: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use color_eyre::eyre;
     use indoc::indoc;
 
     fn member(name: &str, path: &str) -> MemberRef {
@@ -742,6 +677,7 @@ mod tests {
             root,
             &[member("app", "crates/app")],
             "serde",
+            "1.0.0",
             "2.3.0",
             RewriteMode::Always,
         )
@@ -760,7 +696,7 @@ mod tests {
     }
 
     /// The issue #5 shape: `"2"` already admits `2.9.3`, so the default mode leaves both entry
-    /// forms as written and takes no root fallback, while `--rewrite` normalizes them.
+    /// forms as written, while `--rewrite` normalizes them.
     #[test]
     fn auto_widen_keeps_a_requirement_that_already_admits_the_target() {
         let dir = tempfile::tempdir().expect("tempdir");
@@ -787,7 +723,8 @@ mod tests {
 
         for name in ["pest", "pest_derive"] {
             let rewrite =
-                widen_constraint(root, &shared, name, "2.9.3", RewriteMode::Auto).expect("widen");
+                widen_constraint(root, &shared, name, "2.0.0", "2.9.3", RewriteMode::Auto)
+                    .expect("widen");
             assert!(
                 rewrite.modified.is_empty(),
                 "{name}: {:?}",
@@ -805,7 +742,8 @@ mod tests {
 
         for name in ["pest", "pest_derive"] {
             let rewrite =
-                widen_constraint(root, &shared, name, "2.9.3", RewriteMode::Always).expect("widen");
+                widen_constraint(root, &shared, name, "2.0.0", "2.9.3", RewriteMode::Always)
+                    .expect("widen");
             assert_eq!(
                 rewrite.modified,
                 vec![Utf8PathBuf::from("shared/Cargo.toml")]
@@ -841,6 +779,7 @@ mod tests {
             root,
             &[member("app", "crates/app")],
             "serde",
+            "1.0.0",
             "2.3.0",
             RewriteMode::Auto,
         )
@@ -858,7 +797,7 @@ mod tests {
     }
 
     #[test]
-    fn already_widened_member_is_unchanged_without_root_fallback() {
+    fn already_widened_member_leaves_the_workspace_entry_alone() {
         let dir = tempfile::tempdir().expect("tempdir");
         let root = Utf8Path::from_path(dir.path()).expect("utf8");
         std::fs::create_dir_all(root.join("crates/app")).expect("mkdir");
@@ -883,6 +822,7 @@ mod tests {
             root,
             &[member("app", "crates/app")],
             "serde",
+            "1.0.0",
             "2.3.0+build.1",
             RewriteMode::Always,
         )
@@ -932,6 +872,7 @@ mod tests {
             root,
             &[member("app", "crates/app")],
             "serde",
+            "1.0.0",
             "2.3.0",
             RewriteMode::Always,
         )
@@ -940,6 +881,7 @@ mod tests {
             root,
             &[member("app", "crates/app")],
             "toml",
+            "0.5.11",
             "1.1.2",
             RewriteMode::Always,
         )
@@ -959,11 +901,12 @@ mod tests {
     }
 
     #[test]
-    fn rewrites_every_section_declaring_the_crate() {
+    fn widens_the_section_that_binds_the_moving_version() {
         // A crate declared in `[dependencies]` and again in `[build-dependencies]` (rawloader's
-        // `toml = "1"` beside `toml = "0.5"`) needs both entries widened: stopping at the first
-        // leaves the second demanding the old major, and the stale lock line it owns can then never
-        // move — while masking the failure behind the already-satisfied first entry.
+        // `toml = "1"` beside `toml = "0.5"`) needs the second entry widened: stopping at the first
+        // leaves it demanding the old major, and the stale lock line it owns can then never move —
+        // while masking the failure behind the already-satisfied first entry.
+        // That first entry binds another copy, with a move of its own.
         let dir = tempfile::tempdir().expect("tempdir");
         let root = Utf8Path::from_path(dir.path()).expect("utf8");
         std::fs::create_dir_all(root.join("crates/app")).expect("mkdir");
@@ -986,6 +929,7 @@ mod tests {
             root,
             &[member("app", "crates/app")],
             "toml",
+            "0.5.11",
             "1.1.2",
             RewriteMode::Always,
         )
@@ -1000,11 +944,8 @@ mod tests {
             !after.contains(r#""0.5""#),
             "build-dependencies entry must be widened too: {after}"
         );
-        assert_eq!(
-            after.matches(r#"toml = "1.1.2""#).count(),
-            2,
-            "both entries land on the target: {after}"
-        );
+        assert!(after.contains(r#"toml = "1""#), "{after}");
+        assert!(after.contains(r#"toml = "1.1.2""#), "{after}");
     }
 
     #[test]
@@ -1024,6 +965,7 @@ mod tests {
             root,
             &[member("root", ".")],
             "serde",
+            "1.0.0",
             "2.3.0",
             RewriteMode::Always,
         )
@@ -1040,6 +982,7 @@ mod tests {
             root,
             &[member("root", ".")],
             "serde",
+            "1.0.0",
             "2.3.0",
             RewriteMode::Always,
         )
@@ -1076,6 +1019,7 @@ mod tests {
             root,
             &[member("app", "crates/app")],
             "serde",
+            "1.0.0",
             "2.3.0",
             RewriteMode::Always,
         )
@@ -1113,6 +1057,7 @@ mod tests {
             root,
             &[member("mcp", "crates/mcp")],
             "nix",
+            "0.28.0",
             "0.31.3",
             RewriteMode::Always,
         )
@@ -1148,6 +1093,7 @@ mod tests {
             root,
             &[member("root", ".")],
             "tokio",
+            "1.0.0",
             "2.3.0",
             RewriteMode::Always,
         )
@@ -1437,14 +1383,66 @@ mod tests {
         assert_eq!(unchanged, HACK_MANIFEST);
     }
 
-    /// The authored widen matches a manifest key, so the hash-aliased line is invisible to it —
-    /// the gap the follower closes for generated members.
+    /// A crate is found by the package an entry declares, under any key and through the workspace
+    /// table, and only the entry that binds the moving version is widened.
     #[test]
-    fn widen_does_not_see_a_renamed_entry() {
-        let (_dir, root) = hack_fixture();
-        let hack = member("workspace-hack", "crates/workspace-hack");
-        let rewrite = widen_constraint(&root, &[hack], "hashbrown", "0.17.1", RewriteMode::Always)
-            .expect("widen");
-        assert_eq!(rewrite.modified, [] as [Utf8PathBuf; 0]);
+    fn widen_finds_a_renamed_entry_by_its_package() -> eyre::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let root = Utf8Path::from_path(dir.path()).ok_or_else(|| eyre::eyre!("non-UTF-8 path"))?;
+        std::fs::create_dir_all(root.join("app"))?;
+        std::fs::write(
+            root.join("Cargo.toml"),
+            indoc! {r#"
+                [workspace]
+                members = ["app"]
+
+                [workspace.dependencies]
+                shared-bits = { package = "bitflags", version = "1.2" }
+            "#},
+        )?;
+        std::fs::write(
+            root.join("app/Cargo.toml"),
+            indoc! {r#"
+                [package]
+                name = "app"
+
+                [dependencies]
+                bitflags = { package = "ryu", version = "1.0" }
+                bits = { package = "bitflags", version = "1.3", features = ["std"] }
+                bits2 = { package = "bitflags", version = "2.1" }
+                forked = { package = "bitflags", version = "1.2", registry = "corp" }
+                shared-bits.workspace = true
+            "#},
+        )?;
+
+        let rewrite = widen_constraint(
+            root,
+            &[member("app", "app")],
+            "bitflags",
+            "1.3.2",
+            "2.13.2",
+            RewriteMode::Auto,
+        )?;
+
+        assert_eq!(rewrite.modified, ["Cargo.toml", "app/Cargo.toml"]);
+        assert_eq!(
+            std::fs::read_to_string(root.join("app/Cargo.toml"))?,
+            indoc! {r#"
+                [package]
+                name = "app"
+
+                [dependencies]
+                bitflags = { package = "ryu", version = "1.0" }
+                bits = { package = "bitflags", version = "2.13.2", features = ["std"] }
+                bits2 = { package = "bitflags", version = "2.1" }
+                forked = { package = "bitflags", version = "1.2", registry = "corp" }
+                shared-bits.workspace = true
+            "#}
+        );
+        assert!(
+            std::fs::read_to_string(root.join("Cargo.toml"))?
+                .contains(r#"shared-bits = { package = "bitflags", version = "2.13.2" }"#)
+        );
+        Ok(())
     }
 }

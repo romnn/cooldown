@@ -1332,6 +1332,12 @@ async fn previously_refused_candidates_land_in_one_joint_widen_seed() -> eyre::R
     std::fs::write(
         root.join("Cargo.toml"),
         indoc! {r#"
+            [package]
+            name = "app"
+            version = "0.1.0"
+            [dependencies]
+            pkg000.workspace = true
+            pkg001.workspace = true
             [workspace]
             [workspace.dependencies]
             pkg000 = "=1.0.0"

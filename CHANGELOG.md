@@ -31,6 +31,12 @@
 - **On Windows, `outdated` and `upgrade --dry-run` no longer fail for a Cargo project with a path
   dependency outside its root,** since previews now run in the same staged copy as on Linux and
   macOS.
+- **A renamed Cargo dependency, such as `bits = { package = "bitflags", … }`, now takes major
+  upgrades and `--rewrite`,** instead of being held by its own requirement. An entry that merely
+  uses the crate's name for another package is no longer edited in its place.
+- **A Cargo `upgrade --major` takes the newest matured release on the current major when the new
+  major cannot land,** as `upgrade` without `--major` does and as npm projects already did. The
+  held major keeps its row and its reason.
 - **A Cargo `upgrade` or `fix` holds a change that would leave another workspace's lock
   unresolvable,** such as a nested workspace that path-depends on a member, instead of publishing
   the edit and failing at that workspace. The held row names the lock and the conflict.

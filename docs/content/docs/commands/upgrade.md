@@ -328,8 +328,8 @@ transitive gates and lock verification.
   `--fast` skips those retries.
 - **Older-version fallback.** When the resolve cannot land a candidate's target, a full run
   retries up to three older matured versions on the same line, first for all held candidates
-  together and then for each alone. `--fast` skips those retries and commits what the planned
-  targets landed.
+  together and then for each alone. `--fast` skips those retries. It still tries the newest release
+  on the current line for a held [major](#major-versions).
 - **Joint widen culprits.** When a joint resolve of several widened requirements breaks the
   acceptance rule, a full run drops the candidates the first violation names and resolves again,
   one round per culprit. `--fast` drops every culprit the resolve names at once. Each dropped
@@ -510,10 +510,11 @@ When `upgrade` holds a cross-major update back, it explains the required action:
 Only a matured release beyond the hold is reported. A fresh release still in cooldown does not
 produce an action that cannot yet be taken. Suppress command tips with `--no-suggestions`.
 
-On the npm family, a held cross-major target does not cost the move on the current line. When the
-planned major is held or rejected (`peer_held`, `multi_version_held`, `pin_held`, a resolver
-conflict, a transitive it would drag into cooldown), `upgrade --major` still tries the newest
-matured release on the current major line in the same run, the release `--no-major` would take.
+On Cargo and the npm family, a held cross-major target does not cost the move on the current line.
+When the planned major is held or rejected (`peer_held`, `multi_version_held`, `pin_held`, a
+resolver conflict, a transitive it would drag into cooldown), `upgrade --major` still tries the
+newest matured release on the current major line in the same run, the release `--no-major` would
+take. Cargo tries up to three older releases of the new major before that.
 That move is reported as its own applied row beside the held major row, which keeps its reason,
 and `outdated --major` reports the in-line release as the row's adoptable target. A package held as `not_eligible` has no
 editable requirement to move, so it is not retried; a `pin_held` major is, since the pin can admit

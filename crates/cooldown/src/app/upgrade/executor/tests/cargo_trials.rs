@@ -747,7 +747,7 @@ impl ToolWrite for FakeCargo {
     }
 
     fn target_fallback(&self) -> TargetFallback {
-        TargetFallback::LowerOnSelectedLine
+        TargetFallback::LowerThenCurrentLine
     }
 
     async fn lock_edge_snapshot(
@@ -2330,6 +2330,89 @@ async fn a_child_deferred_for_a_held_major_parent_still_upgrades() -> eyre::Resu
             .any(|line| line.contains("child@1.1.0") && !line.contains("parent@")),
         "{trials}"
     );
+    Ok(())
+}
+
+/// One run of [`a_held_major_falls_back_to_its_own_line_and_then_the_current_one`].
+struct HeldMajor {
+    /// The `parent` targets the resolver refuses.
+    refused: &'static [&'static str],
+    fast: bool,
+    /// The `parent` version the lock ends on.
+    landed: &'static str,
+    rows: Vec<Row>,
+}
+
+/// #416: a held major first gives way to an older release of its own line, and when none of those
+/// lands either, to the release a run without majors would take, beside the held major's row.
+/// `--fast` skips the older releases, not the current line, so majors never land less than none.
+#[tokio::test]
+async fn a_held_major_falls_back_to_its_own_line_and_then_the_current_one() -> eyre::Result<()> {
+    let applied = |to: &str| row("parent", "1.0.0", to, None);
+    let held = || {
+        let reason = SkipReason::ResolverConflict;
+        row("parent", "1.0.0", "2.1.0", Some(reason))
+    };
+    for HeldMajor {
+        refused,
+        fast,
+        landed,
+        rows: expected,
+    } in [
+        HeldMajor {
+            refused: &["parent@2.1.0"],
+            fast: false,
+            landed: "2.0.0",
+            rows: vec![applied("2.0.0")],
+        },
+        HeldMajor {
+            refused: &["parent@2.1.0", "parent@2.0.0"],
+            fast: false,
+            landed: "1.1.0",
+            rows: vec![applied("1.1.0"), held()],
+        },
+        HeldMajor {
+            refused: &["parent@2.1.0"],
+            fast: true,
+            landed: "1.1.0",
+            rows: vec![applied("1.1.0"), held()],
+        },
+    ] {
+        let CargoFixture {
+            directory: _directory,
+            workspace,
+            project,
+        } = fixture_with(
+            Resolver::Scripted { held: refused },
+            1,
+            false,
+            Vec::new(),
+            Overrides {
+                releases: BTreeMap::from([(
+                    "parent".to_string(),
+                    ["1.0.0", "1.1.0", "2.0.0", "2.1.0"]
+                        .map(|version| release(version, false))
+                        .to_vec(),
+                )]),
+                ..Overrides::default()
+            },
+        )?;
+
+        let outcome = workspace
+            .upgrade(&RunOpts {
+                allow_major: true,
+                fast,
+                ..RunOpts::default()
+            })
+            .await;
+
+        assert_eq!(outcome.exit, Exit::Ok, "{:?}", outcome.errors);
+        assert_eq!(rows(&outcome), expected, "{refused:?}, fast: {fast}");
+        assert_eq!(
+            lock(&project)?.get("parent").map(String::as_str),
+            Some(landed)
+        );
+    }
     Ok(())
 }
 

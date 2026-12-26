@@ -1456,10 +1456,12 @@ async fn rejected_singleton_restores_bytes_permissions_and_absent_member_manifes
         .changes
         .first_mut()
         .ok_or_else(|| eyre::eyre!("candidate"))?
-        .members = vec![MemberRef {
-        name: "created".to_owned(),
-        path: "missing".to_owned(),
-    }];
+        .members = [("app", "."), ("created", "missing")]
+        .map(|(name, path)| MemberRef {
+            name: name.to_owned(),
+            path: path.to_owned(),
+        })
+        .to_vec();
     let lock = fixture.project.root.join("Cargo.lock");
     std::fs::set_permissions(&lock, std::fs::Permissions::from_mode(0o640))?;
     let original_manifest = std::fs::read(&fixture.project.manifest)?;

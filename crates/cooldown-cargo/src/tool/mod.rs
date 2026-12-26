@@ -5358,9 +5358,8 @@ fn widen_and_follow(
     mut write: impl FnMut(&Utf8Path, &str) -> Result<()>,
 ) -> Result<manifest::ManifestRewrite> {
     // A generated member attributed to the change (a node only its projection still holds) is
-    // not an author to widen: the key-based, source-blind authored rewrite would touch whatever
-    // entry of that name the projection carries, and with no author left there is no root
-    // fallback to take either — the projection follows below, and that is all.
+    // not an author to widen, and with no author left the root manifest is not one either: the
+    // projection follows below, and that is all.
     let authors: Vec<MemberRef> = change
         .members
         .iter()
@@ -5374,6 +5373,7 @@ fn widen_and_follow(
             root,
             &authors,
             &change.package.name,
+            change.from.as_str(),
             change.to.as_str(),
             mode,
             &mut write,
@@ -5857,7 +5857,7 @@ impl ToolWrite for CargoTool {
     }
 
     fn target_fallback(&self) -> TargetFallback {
-        TargetFallback::LowerOnSelectedLine
+        TargetFallback::LowerThenCurrentLine
     }
 
     fn mutation_execution(&self) -> MutationExecution<'_> {
@@ -6968,8 +6968,7 @@ mod tests {
     }
 
     /// A change attributed only to a generated member (a node its projection alone holds) has
-    /// no author to widen, so the source-blind key rewrite never touches the projection's git
-    /// namesake, and no root fallback runs either; the projection's crates.io line still follows.
+    /// no author to widen, so nothing but the projection's own crates.io line follows it.
     #[test]
     fn widen_and_follow_never_widens_a_generated_member_as_an_author() {
         let dir = tempfile::tempdir().expect("tempdir");
@@ -7024,7 +7023,7 @@ mod tests {
         let root_after = std::fs::read_to_string(root.join("Cargo.toml")).expect("read");
         assert!(
             root_after.contains(r#"foo = "1""#),
-            "no root fallback: {root_after}"
+            "no member inherits it: {root_after}"
         );
     }
 
@@ -7688,6 +7687,7 @@ mod tests {
             &root,
             std::slice::from_ref(&mcp_member),
             "nix",
+            "0.28.0",
             "0.31.3",
             RewriteMode::Always,
         )
