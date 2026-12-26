@@ -11,7 +11,6 @@
 //! A withdrawn file has the label `broken`, sometimes beside `main`.
 //!
 //! Packages are resolved from the `conda-forge` channel — by far the dominant community channel.
-//! A package only on another channel (e.g. `defaults`) reports as not found.
 //!
 //! [anaconda.org]: https://api.anaconda.org/docs
 
@@ -74,10 +73,10 @@ impl CondaFile {
     }
 }
 
-/// The release of a version that has `files`, or `None` if the channel offers nothing of it.
+/// The available or withdrawn release that has `files`, or `None` if the channel offers neither.
 ///
 /// A version without an available build is yanked if a build of it was withdrawn.
-/// The locked one is listed in any case, since the others are ordered against it.
+/// The locked one is listed even without a build, since the others are ordered against it.
 fn release(version: &str, files: &[&CondaFile], is_locked: bool) -> Option<RawRelease> {
     let is_offered = files.iter().any(|file| file.is_available());
     let yanked = !is_offered && files.iter().any(|file| file.is_broken());
