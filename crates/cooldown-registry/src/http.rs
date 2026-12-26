@@ -142,6 +142,8 @@ pub struct SharedHttp {
 
 struct Inner {
     client: reqwest::Client,
+    /// Sends the requests that carry a credential.
+    credentialed_client: reqwest::Client,
     cache_dir: PathBuf,
     opts: HttpOptions,
     hosts: Mutex<HashMap<String, Arc<Host>>>,
@@ -296,6 +298,20 @@ impl Host {
     }
 }
 
+/// Follows redirects on the server a request's credential is for, and one to another server, which
+/// does not get the credential, but none from there.
+fn redirects_with_a_credential() -> reqwest::redirect::Policy {
+    reqwest::redirect::Policy::custom(|attempt| {
+        let origin = |url: Option<&reqwest::Url>| url.map(reqwest::Url::origin);
+        let requested = attempt.previous();
+        if origin(requested.last()) == origin(requested.first()) {
+            reqwest::redirect::Policy::default().redirect(attempt)
+        } else {
+            attempt.stop()
+        }
+    })
+}
+
 impl SharedHttp {
     /// Builds a client rooted at `cache_dir` with the given [`HttpOptions`].
     ///
@@ -305,16 +321,22 @@ impl SharedHttp {
     /// example, the platform TLS backend fails to initialize).
     pub fn new(cache_dir: impl Into<PathBuf>, opts: HttpOptions) -> Result<Self, CoreError> {
         let cache_dir = cache_dir.into();
-        let client = reqwest::Client::builder()
-            .user_agent(&opts.user_agent)
-            .gzip(true)
-            .timeout(opts.request_timeout)
-            .build()
-            .map_err(|e| CoreError::System(format!("build http client: {e}")))?;
+        let client = |redirects| {
+            reqwest::Client::builder()
+                .user_agent(&opts.user_agent)
+                .gzip(true)
+                .timeout(opts.request_timeout)
+                .redirect(redirects)
+                .build()
+                .map_err(|e| CoreError::System(format!("build http client: {e}")))
+        };
+        let credentialed_client = client(redirects_with_a_credential())?;
+        let client = client(reqwest::redirect::Policy::default())?;
         let cache_lease = crate::cache::protect_from_prune(&cache_dir);
         Ok(SharedHttp {
             inner: Arc::new(Inner {
                 client,
+                credentialed_client,
                 cache_dir,
                 opts,
                 hosts: Mutex::new(HashMap::new()),
@@ -378,25 +400,30 @@ impl SharedHttp {
         Ok(response)
     }
 
-    /// Performs a `GET` of `url` as [`get`](Self::get) does, with `token` as its bearer token.
+    /// Performs a `GET` of `url` as [`get`](Self::get) does, with `token` as its bearer token if
+    /// there is one, for a document of which only what `keep` returns is delivered, cached and
+    /// recorded in a run trace.
     ///
     /// The copy is cached for the URL with the token as its user information, so two tokens never
     /// share one, and nothing stores or shows the token.
     ///
     /// # Errors
     ///
-    /// Returns the errors of [`get`](Self::get), and [`CoreError::Config`] for a URL without a
-    /// host.
-    pub async fn get_with_token(
+    /// Returns the errors of `keep` and [`get`](Self::get), and [`CoreError::Config`] for a URL
+    /// without a host.
+    pub async fn get_excerpt(
         &self,
         url: &str,
-        token: &str,
+        token: Option<&str>,
+        keep: fn(&str) -> Result<String, CoreError>,
         ttl: Duration,
     ) -> Result<HttpResponse, CoreError> {
         let invalid = || CoreError::Config("a registry URL is not valid".to_owned());
         let mut key = reqwest::Url::parse(url).map_err(|_| invalid())?;
-        key.set_username(token).map_err(|()| invalid())?;
-        let get = RequestKind::Authorized { token };
+        if let Some(token) = token {
+            key.set_username(token).map_err(|()| invalid())?;
+        }
+        let get = RequestKind::Excerpt { token, keep };
         let (response, _) = self.request(url, key.as_str(), ttl, get, false).await?;
         Ok(response)
     }
@@ -688,20 +715,24 @@ impl SharedHttp {
         }
     }
 
-    async fn fetch_once(
+    /// The request to send, which revalidates a `cached` copy.
+    fn outgoing(
         &self,
         url: &str,
         shown: &str,
-        cache_key: &str,
         cached: Option<&CacheEntry>,
         request: RequestKind<'_>,
-    ) -> Result<Fetched, FetchError> {
+    ) -> reqwest::RequestBuilder {
+        // Only a URL with user information is shown as another one.
+        let credentialed = request.token().is_some() || shown != url;
+        let client = if credentialed {
+            &self.inner.credentialed_client
+        } else {
+            &self.inner.client
+        };
         let mut outgoing = match request {
-            RequestKind::Get { .. } => self.inner.client.get(url),
-            RequestKind::Authorized { token } => self.inner.client.get(url).bearer_auth(token),
-            RequestKind::PostJson { body } => self
-                .inner
-                .client
+            RequestKind::Get { .. } | RequestKind::Excerpt { .. } => client.get(url),
+            RequestKind::PostJson { body } => client
                 .post(url)
                 .header(reqwest::header::CONTENT_TYPE, "application/json")
                 .body(body.to_string()),
@@ -711,7 +742,22 @@ impl SharedHttp {
         {
             outgoing = outgoing.header(reqwest::header::IF_NONE_MATCH, etag);
         }
-        let response = outgoing
+        if let Some(token) = request.token() {
+            outgoing = outgoing.bearer_auth(token);
+        }
+        outgoing
+    }
+
+    async fn fetch_once(
+        &self,
+        url: &str,
+        shown: &str,
+        cache_key: &str,
+        cached: Option<&CacheEntry>,
+        request: RequestKind<'_>,
+    ) -> Result<Fetched, FetchError> {
+        let response = self
+            .outgoing(url, shown, cached, request)
             .send()
             .await
             .map_err(|error| FetchError::Transient(format!("{shown}: {}", error.without_url())))?;
@@ -762,7 +808,12 @@ impl SharedHttp {
         } else {
             None
         };
-        let body = read_limited_body(response, shown).await?;
+        let mut body = read_limited_body(response, shown).await?;
+        if let RequestKind::Excerpt { keep, .. } = request
+            && (200..300).contains(&status)
+        {
+            body = keep(&body).map_err(FetchError::Fatal)?;
+        }
         if request.requires_body() && (200..300).contains(&status) && body.trim().is_empty() {
             return Err(FetchError::Transient(format!(
                 "{shown}: HTTP {status} with an empty body"
@@ -812,9 +863,10 @@ enum RequestKind<'a> {
         require_body: bool,
         require_date: bool,
     },
-    /// A `GET` with a bearer token (see [`SharedHttp::get_with_token`]).
-    Authorized {
-        token: &'a str,
+    /// A `GET` of which only a part is kept (see [`SharedHttp::get_excerpt`]).
+    Excerpt {
+        token: Option<&'a str>,
+        keep: fn(&str) -> Result<String, CoreError>,
     },
     PostJson {
         body: &'a str,
@@ -824,20 +876,27 @@ enum RequestKind<'a> {
 impl<'a> RequestKind<'a> {
     const fn body(self) -> Option<&'a str> {
         match self {
-            Self::Get { .. } | Self::Authorized { .. } => None,
+            Self::Get { .. } | Self::Excerpt { .. } => None,
             Self::PostJson { body } => Some(body),
         }
     }
 
     const fn method(self) -> &'static str {
         match self {
-            Self::Get { .. } | Self::Authorized { .. } => "GET",
+            Self::Get { .. } | Self::Excerpt { .. } => "GET",
             Self::PostJson { .. } => "POST",
         }
     }
 
+    const fn token(self) -> Option<&'a str> {
+        match self {
+            Self::Excerpt { token, .. } => token,
+            Self::Get { .. } | Self::PostJson { .. } => None,
+        }
+    }
+
     const fn uses_etag(self) -> bool {
-        matches!(self, Self::Get { .. } | Self::Authorized { .. })
+        matches!(self, Self::Get { .. } | Self::Excerpt { .. })
     }
 
     const fn requires_body(self) -> bool {
@@ -1463,32 +1522,70 @@ pub(crate) mod tests {
         assert_eq!(cached.body, "cached");
     }
 
-    /// What one token may read is never served to a request without it, and no file of the cache
-    /// holds the token.
+    /// What one token may read is served to no request without it, and the cache holds neither a
+    /// token nor the part of a document that was not kept.
     #[tokio::test]
-    async fn a_token_has_its_own_copies_and_stays_out_of_them() -> Result<(), CoreError> {
+    async fn each_token_has_its_own_excerpts() -> Result<(), CoreError> {
         let (base, hits) = serve(Duration::ZERO, |_, head| {
-            let known = head.contains("authorization: bearer s3cr3t");
-            ok(if known { "private" } else { "public" })
+            let known = ["first", "second"].into_iter();
+            let mut known = known.filter(|token| head.contains(&format!("bearer {token}-token")));
+            let reader = known.next().unwrap_or("anyone");
+            ok(&format!("for {reader}, unpublished"))
         })
         .await;
+        let keep = |body: &str| Ok(body.replace(", unpublished", ""));
         let cache = tempfile::tempdir()?;
         let http = SharedHttp::new(cache.path(), HttpOptions::default())?;
-        let ttl = Duration::from_hours(1);
 
         for _ in 0..2 {
-            let known = http.get_with_token(&base, "s3cr3t", ttl).await?;
-            assert_eq!(known.body, "private");
-            assert_eq!(http.get(&base, ttl).await?.body, "public");
+            for (token, kept) in [
+                (Some("first-token"), "for first"),
+                (Some("second-token"), "for second"),
+                (None, "for anyone"),
+            ] {
+                let excerpt = http.get_excerpt(&base, token, keep, Duration::from_hours(1));
+                assert_eq!(excerpt.await?.body, kept);
+            }
         }
 
-        assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 2);
-        let entries = std::fs::read_dir(cache.path().join("http"))?;
-        let entries: Vec<_> = entries.collect::<Result<_, _>>()?;
-        assert_eq!(entries.len(), 2);
-        for entry in entries {
-            assert!(!std::fs::read_to_string(entry.path())?.contains("s3cr3t"));
+        assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 3);
+        for entry in std::fs::read_dir(cache.path().join("http"))? {
+            let entry = std::fs::read_to_string(entry?.path())?;
+            assert!(!entry.contains("-token") && !entry.contains("unpublished"));
         }
+        Ok(())
+    }
+
+    /// A credential reaches the server it is for and no other, however often that one redirects.
+    #[tokio::test]
+    async fn a_credential_stays_on_its_server() -> Result<(), CoreError> {
+        let redirect = |to: &str| {
+            formatdoc! {"
+                HTTP/1.1 302 Found\r
+                location: {to}\r
+                content-length: 0\r
+                connection: close\r
+                \r
+            "}
+        };
+        let (elsewhere, hits) = serve(Duration::ZERO, move |_, head| {
+            assert!(!head.contains("authorization"));
+            redirect("/again")
+        })
+        .await;
+        let elsewhere = elsewhere.replace("127.0.0.1", "localhost");
+        let (base, _) = serve(Duration::ZERO, move |_, _| redirect(&elsewhere)).await;
+        let cache = tempfile::tempdir()?;
+        let http = SharedHttp::new(cache.path(), HttpOptions::default())?;
+
+        let keep = |body: &str| Ok(body.to_owned());
+        let token = http.get_excerpt(&base, Some("s3cr3t"), keep, Duration::ZERO);
+        assert_eq!(token.await?.status, 302);
+        let url = base.replace("http://", "http://user:s3cr3t@");
+        assert_eq!(http.get(&url, Duration::ZERO).await?.status, 302);
+
+        // One request each, which the other server answered with a redirect of its own.
+        assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 2);
         Ok(())
     }
 

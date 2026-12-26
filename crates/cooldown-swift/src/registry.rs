@@ -33,7 +33,7 @@ pub struct GitHubReleases {
     token: Option<String>,
 }
 
-#[derive(serde::Deserialize)]
+#[derive(Default, serde::Deserialize, serde::Serialize)]
 struct GhRelease {
     #[serde(default)]
     tag_name: String,
@@ -66,29 +66,22 @@ impl GitHubReleases {
         GITHUB.to_string()
     }
 
-    /// Fetches the published releases of `owner/repo`, the newest first, up to the page that has
-    /// `locked`.
+    /// Fetches the releases of `owner/repo`, the newest first, up to the page that has `locked`.
     async fn get_releases(
         &self,
         repo: &str,
         locked: &Version,
     ) -> Result<Option<Vec<GhRelease>>, CoreError> {
-        let first_page = format!(
+        let first_page = &format!(
             "{}/repos/{repo}/releases?per_page={PAGE_SIZE}",
             self.base.trim_end_matches('/')
         );
-        let parse = &|body: &str| {
-            serde_json::from_str::<Vec<GhRelease>>(body)
-                .map_err(|e| CoreError::Parse(format!("{repo}: {e}")))
-        };
+        let parse =
+            &|body: &str| parse_page(body).map_err(|e| CoreError::Parse(format!("{repo}: {e}")));
         let lists = &|releases: &Vec<GhRelease>| {
             let mut releases = releases.iter();
             releases.any(|rel| version::strip_tag_prefix(&rel.tag_name) == locked.as_str())
         };
-        let first_page = first_page.as_str();
-        // A new release moves the last one of every page to the next, so cached pages of different
-        // ages can lack one between them.
-        // If that is the locked one, `listing_with` asks for every page again.
         let fetch = |ttl| async move {
             let mut listing = Listing {
                 contents: Vec::new(),
@@ -97,23 +90,23 @@ impl GitHubReleases {
             };
             for page in 1.. {
                 let url = match page {
-                    1 => first_page.to_owned(),
+                    1 => first_page.clone(),
                     _ => format!("{first_page}&page={page}"),
                 };
-                let response = match &self.token {
-                    Some(token) => self.http.get_with_token(&url, token, ttl).await?,
-                    None => self.http.get(&url, ttl).await?,
-                };
-                let Some(read) = Listing::read(&url, &response, parse)? else {
+                let token = self.token.as_deref();
+                let response = self.http.get_excerpt(&url, token, tags_and_dates, ttl);
+                let Some(read) = Listing::read(&url, &response.await?, parse)? else {
                     return Ok(None);
                 };
+                let last = read.contents.len() < PAGE_SIZE;
+                let found = lists(&read.contents);
+                // Each new release moves an older one to the next page, so a page the registry
+                // answers for does not continue cached ones: `listing_with` starts again.
+                let restart = read.answered && !listing.answered;
                 listing.answered &= read.answered;
                 listing.stale |= read.stale;
-                let last = read.contents.len() < PAGE_SIZE;
-                // GitHub shows drafts to whoever may edit them.
-                let published = read.contents.into_iter().filter(|rel| !rel.draft);
-                listing.contents.extend(published);
-                if last || lists(&listing.contents) {
+                listing.contents.extend(read.contents);
+                if last || found || restart {
                     break;
                 }
             }
@@ -123,6 +116,27 @@ impl GitHubReleases {
             .listing_with(first_page, ttl::LISTING, fetch, lists)
             .await
     }
+}
+
+fn parse_page(body: &str) -> Result<Vec<GhRelease>, serde_json::Error> {
+    serde_json::from_str(body)
+}
+
+/// The part of a page that is kept: without release notes, and with a blank for each draft, which
+/// GitHub shows to whoever may edit it.
+fn tags_and_dates(body: &str) -> Result<String, CoreError> {
+    let kept = |release: GhRelease| {
+        if release.draft {
+            GhRelease::default()
+        } else {
+            release
+        }
+    };
+    parse_page(body)
+        .and_then(|page| {
+            serde_json::to_string(&page.into_iter().map(kept).collect::<Vec<GhRelease>>())
+        })
+        .map_err(|e| CoreError::Parse(format!("a page of GitHub releases: {e}")))
 }
 
 #[async_trait]
@@ -174,76 +188,91 @@ impl PackageRegistry for GitHubReleases {
 mod tests {
     use super::*;
     use cooldown_registry::{CacheEntry, HttpOptions, cache::write_entry};
+    use indoc::formatdoc;
     use std::io::{BufRead as _, BufReader, Write as _};
+    use std::sync::mpsc::{Receiver, channel};
 
-    /// A page with the releases `major.0.n` for each `n` of `patches`, the newest first.
-    fn page(major: u8, patches: std::ops::Range<u8>) -> String {
-        let releases = patches.rev().map(|patch| {
+    /// A full page with the releases `major.0.0` to `major.0.99`, the newest first, of which the
+    /// newest is still a draft.
+    fn page(major: u8) -> String {
+        let releases = (0..100).rev().map(|patch| {
             serde_json::json!({
                 "tag_name": format!("v{major}.0.{patch}"),
-                "published_at": "2026-01-01T00:00:00Z",
+                "published_at": (patch < 99).then_some("2026-01-01T00:00:00Z"),
+                "draft": patch == 99,
+                "body": "what changed",
             })
         });
         serde_json::Value::Array(releases.collect()).to_string()
     }
 
-    /// Serves `pages` by the `page` parameter of each request.
-    fn serve(pages: [String; 3]) -> std::io::Result<String> {
+    /// Serves `pages`, and reports the number of each page it was asked for.
+    fn serve(pages: [String; 3]) -> std::io::Result<(String, Receiver<usize>)> {
         let listener = std::net::TcpListener::bind("127.0.0.1:0")?;
         let base = format!("http://{}", listener.local_addr()?);
+        let (asked, requests) = channel();
         std::thread::spawn(move || {
             for mut stream in listener.incoming().flatten() {
-                let head = BufReader::new(&stream).lines().map_while(Result::ok);
-                let head: Vec<String> = head.take_while(|line| !line.is_empty()).collect();
-                let asked = |page: &str| head.iter().any(|line| line.contains(page));
-                let [first, second, third] = &pages;
-                let body = match (asked("&page=2"), asked("&page=3")) {
-                    (true, _) => second,
-                    (_, true) => third,
-                    _ => first,
-                };
+                let lines = BufReader::new(&stream).lines().map_while(Result::ok);
+                let head: Vec<String> = lines.take_while(|line| !line.is_empty()).collect();
+                let target = head.first().and_then(|line| line.split(' ').nth(1));
+                let number = target.and_then(|target| target.split("&page=").nth(1));
+                let number = number.map_or(1, |number| number.parse().unwrap_or(0));
+                let body = pages.get(number - 1).map_or("[]", String::as_str);
                 let length = body.len();
-                write!(
-                    stream,
-                    "HTTP/1.1 200 OK\r\ncontent-length: {length}\r\nconnection: close\r\n\r\n{body}"
-                )
-                .ok();
+                let response = formatdoc! {"
+                    HTTP/1.1 200 OK\r
+                    content-length: {length}\r
+                    connection: close\r
+                    \r
+                    {body}"};
+                asked.send(number).ok();
+                stream.write_all(response.as_bytes()).ok();
             }
         });
-        Ok(base)
+        Ok((base, requests))
     }
 
+    /// Pages are read up to the one with the locked release, and from the first one again when the
+    /// cached ones lack it.
     #[tokio::test]
-    async fn releases_are_read_up_to_the_page_with_the_locked_one() -> Result<(), CoreError> {
-        let base = serve([page(3, 0..100), page(2, 0..100), page(1, 0..1)])?;
+    async fn pages_are_read_up_to_the_locked_release() -> Result<(), CoreError> {
+        let first = r#"[{"tag_name":"1.0.0","published_at":"2026-01-01T00:00:00Z"}]"#;
+        let (base, requests) = serve([page(3), page(2), first.to_owned()])?;
         let cache = tempfile::tempdir()?;
-        // The second page was cached before the newest release moved 2.0.99 onto it.
-        let url = format!("{base}/repos/demo/demo/releases?per_page=100&page=2");
+        let github = GitHubReleases {
+            http: SharedHttp::new(cache.path(), HttpOptions::default())?,
+            base: base.clone(),
+            token: None,
+        };
+        let demo = PackageId::new(crate::SWIFT_ID, "demo/demo", Some(GITHUB.to_owned()));
+        // The first page as it was before the 3.x releases.
         let entry = CacheEntry {
             fetched_at: Timestamp::now().to_string(),
             etag: None,
             status: 200,
-            body: page(2, 0..99),
+            body: page(2),
             request_body: None,
             last_modified: None,
         };
+        let url = format!("{base}/repos/demo/demo/releases?per_page=100");
         write_entry(cache.path(), &url, &entry)?;
-        let github = GitHubReleases {
-            http: SharedHttp::new(cache.path(), HttpOptions::default())?,
-            base,
-            token: None,
-        };
-        let demo = PackageId::new(crate::SWIFT_ID, "demo/demo", Some(GITHUB.to_owned()));
 
-        // The last one was never released, so every page is read for it.
-        for (locked, read) in [
-            ("3.0.7", 100),
-            ("2.0.99", 200),
-            ("1.0.0", 201),
-            ("0.9.0", 201),
+        for (locked, published, asked) in [
+            // Released since the first page was cached
+            ("3.0.98", true, vec![2, 1]),
+            // On a cached page, and on the one after those
+            ("2.0.7", true, vec![]),
+            ("1.0.0", true, vec![3]),
+            // A draft, and a version without a release
+            ("3.0.99", false, vec![1, 2, 3]),
+            ("0.9.0", false, vec![1, 2, 3]),
         ] {
-            let releases = github.releases(&demo, &Version::new(locked)).await?;
-            assert_eq!(releases.len(), read, "{locked}");
+            let date = github
+                .published_at(&demo, &Version::new(locked), &[])
+                .await?;
+            assert_eq!(date.is_some(), published, "{locked}");
+            assert_eq!(requests.try_iter().collect::<Vec<_>>(), asked, "{locked}");
         }
         Ok(())
     }
