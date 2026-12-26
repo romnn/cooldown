@@ -2299,7 +2299,11 @@ mod tests {
             ),
             failed("d", "web", failure("web", "no manifest")),
             failed("e", "web", failure("web", "no manifest")),
-            failed("c", "web", failure("web", "not found").with_package("c")),
+            // At another version, so that the rows alone tell the two projects apart
+            OutdatedItem {
+                current: "2.0.0".to_string(),
+                ..failed("c", "web", failure("web", "not found").with_package("c"))
+            },
         ];
         let summary = OutdatedSummary {
             total: 6,
