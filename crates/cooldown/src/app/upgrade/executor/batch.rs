@@ -201,7 +201,12 @@ impl BatchOutcome {
     pub(super) fn merge_into(self, acc: &mut UpgradeAccum) {
         let report = self.into_report();
         acc.items.extend(report.items);
-        acc.warnings.extend(report.warnings);
+        // Every batch that moves something can repeat a warning about the project as a whole.
+        for warning in report.warnings {
+            if !acc.warnings.contains(&warning) {
+                acc.warnings.push(warning);
+            }
+        }
         acc.errors.extend(report.errors);
         acc.strict_incomplete |= report.strict_incomplete;
     }

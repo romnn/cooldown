@@ -30,3 +30,7 @@ It asks no proxy for a private module, one that `go env GONOPROXY` covers, which
   settles them in a single minimal version selection, then run `go mod tidy` once. A move to a new
   major version also rewrites the `/vN` import paths in the source.
 - **`--build`:** runs `go build ./...`.
+
+`cooldown` sets `GOFLAGS=-mod=readonly`, so listing modules and `--build` ignore a `vendor`
+directory. After `upgrade` or `fix` moved a module, `cooldown` warns that `vendor` still holds the
+old one. Run `go mod vendor` then, or `go work vendor` for a workspace's.
