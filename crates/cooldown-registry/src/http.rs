@@ -400,30 +400,37 @@ impl SharedHttp {
         Ok(response)
     }
 
-    /// Performs a `GET` of `url` as [`get`](Self::get) does, with `token` as its bearer token if
-    /// there is one, for a document of which only what `keep` returns is delivered, cached and
-    /// recorded in a run trace.
+    /// Performs a `GET` of a listing that the server splits into pages, of which `url` is the
+    /// first, as [`get`](Self::get) does for a single document.
     ///
-    /// The copy is cached for the URL with the token as its user information, so two tokens never
-    /// share one, and nothing stores or shows the token.
+    /// `read` gets the number and the body of each page, and says which items to keep and where the
+    /// next page is.
+    /// The delivered body is a JSON array of those items.
+    /// It is cached and replaced as a whole: a new item moves others to later pages, so pages
+    /// fetched at different times do not continue each other.
+    ///
+    /// The requests carry `token` as their bearer token, if there is one.
+    /// Each token has a cached copy of its own, and nothing stores or shows the token.
     ///
     /// # Errors
     ///
-    /// Returns the errors of `keep` and [`get`](Self::get), and [`CoreError::Config`] for a URL
+    /// Returns the errors of `read` and [`get`](Self::get), and [`CoreError::Config`] for a URL
     /// without a host.
-    pub async fn get_excerpt(
+    pub async fn get_pages(
         &self,
         url: &str,
         token: Option<&str>,
-        keep: fn(&str) -> Result<String, CoreError>,
         ttl: Duration,
+        read: &ReadPage<'_>,
     ) -> Result<HttpResponse, CoreError> {
         let invalid = || CoreError::Config("a registry URL is not valid".to_owned());
         let mut key = reqwest::Url::parse(url).map_err(|_| invalid())?;
         if let Some(token) = token {
             key.set_username(token).map_err(|()| invalid())?;
         }
-        let get = RequestKind::Excerpt { token, keep };
+        // The document at `url` itself is the first page.
+        key.set_fragment(Some("pages"));
+        let get = RequestKind::Pages { token, read };
         let (response, _) = self.request(url, key.as_str(), ttl, get, false).await?;
         Ok(response)
     }
@@ -634,6 +641,62 @@ impl SharedHttp {
             return Ok(Delivered::from_cache(entry.clone(), false));
         }
 
+        let sent = match request {
+            RequestKind::Pages { read, .. } => self.send_pages(url, request, read).await,
+            RequestKind::Get { .. } | RequestKind::PostJson { .. } => {
+                self.send(url, shown, cached.as_ref(), request).await
+            }
+        };
+        match sent {
+            Ok(answer) => Ok(self.deliver(cache_key, cached, answer, request)),
+            Err(SendError::Unreachable(error)) => stale_or(cached, error),
+            Err(SendError::Failed(error)) => Err(error),
+        }
+    }
+
+    /// Requests each page of a listing from the first, at `url`, to the last that `read` asks for,
+    /// and joins what it keeps.
+    async fn send_pages(
+        &self,
+        url: &str,
+        request: RequestKind<'_>,
+        read: &ReadPage<'_>,
+    ) -> Result<Answer, SendError> {
+        let mut items = Vec::new();
+        let mut url = url.to_owned();
+        for number in 1.. {
+            let answer = self.send(&url, &shown_url(&url)?, None, request).await?;
+            if !(200..300).contains(&answer.status) {
+                // `read` did not choose what to keep of this body, so nothing is.
+                return Ok(Answer {
+                    body: String::new(),
+                    ..answer
+                });
+            }
+            let page = read(number, &answer.body)?;
+            items.extend(page.items);
+            match page.next {
+                Some(next) => url = next,
+                None => break,
+            }
+        }
+        Ok(Answer {
+            status: 200,
+            body: serde_json::Value::Array(items).to_string(),
+            etag: None,
+            last_modified: None,
+        })
+    }
+
+    /// Requests `url`, revalidating a `cached` copy, until the server answers or the retry budget
+    /// is spent.
+    async fn send(
+        &self,
+        url: &str,
+        shown: &str,
+        cached: Option<&CacheEntry>,
+        request: RequestKind<'_>,
+    ) -> Result<Answer, SendError> {
         let host = reqwest::Url::parse(url)
             .ok()
             .and_then(|parsed| parsed.host_str().map(str::to_string))
@@ -648,30 +711,18 @@ impl SharedHttp {
                 // A connection failure whose retry never started stays one, with its stale
                 // fallback, whatever held the retry back.
                 if let Some(error) = transport_failure {
-                    return stale_or(cached, error);
+                    return Err(SendError::Unreachable(error));
                 }
-                return Err(gave_up(shown, refused.unwrap_or(429), budget.retry_for));
+                let status = refused.unwrap_or(429);
+                return Err(gave_up(shown, status, budget.retry_for).into());
             };
             transport_failure = None;
             attempt += 1;
             tracing::debug!(host, method = request.method(), attempt, "http request");
-            let fetched = self
-                .fetch_once(url, shown, cache_key, cached.as_ref(), request)
-                .await;
-            match fetched {
-                Ok(Fetched {
-                    response,
-                    network_status,
-                }) => {
-                    tracing::trace!(
-                        status = network_status,
-                        from_cache = response.from_cache,
-                        "http response"
-                    );
-                    return Ok(Delivered {
-                        response,
-                        network_status: Some(network_status),
-                    });
+            match self.fetch_once(url, shown, cached, request).await {
+                Ok(answer) => {
+                    tracing::trace!(status = answer.status, "http response");
+                    return Ok(answer);
                 }
                 Err(FetchError::Backoff {
                     retry_after,
@@ -688,7 +739,7 @@ impl SharedHttp {
                     // ast-grep-ignore: no-explicit-drop
                     drop(permit);
                     if resume > budget.deadline() {
-                        return Err(gave_up(shown, status, budget.retry_for));
+                        return Err(gave_up(shown, status, budget.retry_for).into());
                     }
                     tracing::debug!(host, status, ?delay, "host refused; backing off");
                     refused = Some(status);
@@ -709,8 +760,8 @@ impl SharedHttp {
                     transport_failure = Some(error);
                     tokio::time::sleep(TRANSPORT_RETRY_DELAY).await;
                 }
-                Err(FetchError::Transient(error)) => return stale_or(cached, error),
-                Err(FetchError::Fatal(error)) => return Err(error),
+                Err(FetchError::Transient(error)) => return Err(SendError::Unreachable(error)),
+                Err(FetchError::Fatal(error)) => return Err(SendError::Failed(error)),
             }
         }
     }
@@ -731,7 +782,7 @@ impl SharedHttp {
             &self.inner.client
         };
         let mut outgoing = match request {
-            RequestKind::Get { .. } | RequestKind::Excerpt { .. } => client.get(url),
+            RequestKind::Get { .. } | RequestKind::Pages { .. } => client.get(url),
             RequestKind::PostJson { body } => client
                 .post(url)
                 .header(reqwest::header::CONTENT_TYPE, "application/json")
@@ -752,10 +803,9 @@ impl SharedHttp {
         &self,
         url: &str,
         shown: &str,
-        cache_key: &str,
         cached: Option<&CacheEntry>,
         request: RequestKind<'_>,
-    ) -> Result<Fetched, FetchError> {
+    ) -> Result<Answer, FetchError> {
         let response = self
             .outgoing(url, shown, cached, request)
             .send()
@@ -768,23 +818,6 @@ impl SharedHttp {
             .get(reqwest::header::LAST_MODIFIED)
             .and_then(|header| header.to_str().ok())
             .and_then(http_date);
-        if request.uses_etag()
-            && status == 304
-            && let Some(entry) = cached
-        {
-            let mut refreshed = entry.clone();
-            refreshed.fetched_at = Timestamp::now().to_string();
-            refreshed.last_modified = last_modified.or(refreshed.last_modified);
-            let _ = write_entry(&self.inner.cache_dir, cache_key, &refreshed);
-            return Ok(Fetched {
-                response: HttpResponse {
-                    answered: true,
-                    ..cached_response(refreshed, false)
-                },
-                network_status: status,
-            });
-        }
-
         if status == 429 || (500..600).contains(&status) {
             let retry_after = retry_after_delay(
                 response
@@ -808,16 +841,49 @@ impl SharedHttp {
         } else {
             None
         };
-        let mut body = read_limited_body(response, shown).await?;
-        if let RequestKind::Excerpt { keep, .. } = request
-            && (200..300).contains(&status)
-        {
-            body = keep(&body).map_err(FetchError::Fatal)?;
-        }
+        let body = read_limited_body(response, shown).await?;
         if request.requires_body() && (200..300).contains(&status) && body.trim().is_empty() {
             return Err(FetchError::Transient(format!(
                 "{shown}: HTTP {status} with an empty body"
             )));
+        }
+        Ok(Answer {
+            status,
+            body,
+            etag,
+            last_modified,
+        })
+    }
+
+    /// Caches what the server answered and delivers it, or the `cached` copy that a `304` vouches
+    /// for.
+    fn deliver(
+        &self,
+        cache_key: &str,
+        cached: Option<CacheEntry>,
+        answer: Answer,
+        request: RequestKind<'_>,
+    ) -> Delivered {
+        let Answer {
+            status,
+            body,
+            etag,
+            last_modified,
+        } = answer;
+        if request.uses_etag()
+            && status == 304
+            && let Some(mut entry) = cached
+        {
+            entry.fetched_at = Timestamp::now().to_string();
+            entry.last_modified = last_modified.or(entry.last_modified);
+            let _ = write_entry(&self.inner.cache_dir, cache_key, &entry);
+            return Delivered {
+                response: HttpResponse {
+                    answered: true,
+                    ..cached_response(entry, false)
+                },
+                network_status: Some(status),
+            };
         }
         if (200..300).contains(&status) && !(request.requires_date() && last_modified.is_none()) {
             let entry = CacheEntry {
@@ -830,8 +896,7 @@ impl SharedHttp {
             };
             let _ = write_entry(&self.inner.cache_dir, cache_key, &entry);
         }
-
-        Ok(Fetched {
+        Delivered {
             response: HttpResponse {
                 status,
                 body,
@@ -840,8 +905,8 @@ impl SharedHttp {
                 stale: false,
                 last_modified,
             },
-            network_status: status,
-        })
+            network_status: Some(status),
+        }
     }
 }
 
@@ -854,6 +919,17 @@ fn stale_or(cached: Option<CacheEntry>, error: String) -> Result<Delivered, Core
     }
 }
 
+/// What one page of a listing contributes to it (see [`SharedHttp::get_pages`]).
+pub struct Page {
+    /// The items to keep, in order.
+    pub items: Vec<serde_json::Value>,
+    /// The URL of the next page to read, unless this one is the last.
+    pub next: Option<String>,
+}
+
+/// Reads the page with the given number, counted from one, from its body.
+pub type ReadPage<'a> = dyn Fn(usize, &str) -> Result<Page, CoreError> + Sync + 'a;
+
 #[derive(Clone, Copy)]
 enum RequestKind<'a> {
     /// A `GET`; `require_body` marks a document that is never blank (see
@@ -863,10 +939,10 @@ enum RequestKind<'a> {
         require_body: bool,
         require_date: bool,
     },
-    /// A `GET` of which only a part is kept (see [`SharedHttp::get_excerpt`]).
-    Excerpt {
+    /// A `GET` of each page of a listing (see [`SharedHttp::get_pages`]).
+    Pages {
         token: Option<&'a str>,
-        keep: fn(&str) -> Result<String, CoreError>,
+        read: &'a ReadPage<'a>,
     },
     PostJson {
         body: &'a str,
@@ -876,27 +952,27 @@ enum RequestKind<'a> {
 impl<'a> RequestKind<'a> {
     const fn body(self) -> Option<&'a str> {
         match self {
-            Self::Get { .. } | Self::Excerpt { .. } => None,
+            Self::Get { .. } | Self::Pages { .. } => None,
             Self::PostJson { body } => Some(body),
         }
     }
 
     const fn method(self) -> &'static str {
         match self {
-            Self::Get { .. } | Self::Excerpt { .. } => "GET",
+            Self::Get { .. } | Self::Pages { .. } => "GET",
             Self::PostJson { .. } => "POST",
         }
     }
 
     const fn token(self) -> Option<&'a str> {
         match self {
-            Self::Excerpt { token, .. } => token,
+            Self::Pages { token, .. } => token,
             Self::Get { .. } | Self::PostJson { .. } => None,
         }
     }
 
     const fn uses_etag(self) -> bool {
-        matches!(self, Self::Get { .. } | Self::Excerpt { .. })
+        matches!(self, Self::Get { .. })
     }
 
     const fn requires_body(self) -> bool {
@@ -969,12 +1045,12 @@ impl Delivered {
     }
 }
 
-/// The outcome of one network round trip that the server answered.
-struct Fetched {
-    response: HttpResponse,
-    /// The status the server answered, which is `304` when `response` is the revalidated
-    /// cached copy.
-    network_status: u16,
+/// What the server answered.
+struct Answer {
+    status: u16,
+    body: String,
+    etag: Option<String>,
+    last_modified: Option<Timestamp>,
 }
 
 fn cached_response(entry: CacheEntry, stale: bool) -> HttpResponse {
@@ -985,6 +1061,19 @@ fn cached_response(entry: CacheEntry, stale: bool) -> HttpResponse {
         answered: false,
         stale,
         last_modified: entry.last_modified,
+    }
+}
+
+/// Why a request got no answer.
+enum SendError {
+    /// The connection failed, so an older copy may stand in.
+    Unreachable(String),
+    Failed(CoreError),
+}
+
+impl From<CoreError> for SendError {
+    fn from(error: CoreError) -> Self {
+        SendError::Failed(error)
     }
 }
 
@@ -1522,36 +1611,103 @@ pub(crate) mod tests {
         assert_eq!(cached.body, "cached");
     }
 
-    /// What one token may read is served to no request without it, and the cache holds neither a
-    /// token nor the part of a document that was not kept.
+    /// Keeps the words of a page but `secret`, and goes on to the next of the two pages at `base`.
+    fn words(base: &str) -> impl Fn(usize, &str) -> Result<Page, CoreError> + Sync {
+        let next = format!("{base}/2");
+        move |number, body| {
+            let words = body.split_whitespace().filter(|word| *word != "secret");
+            Ok(Page {
+                items: words.map(serde_json::Value::from).collect(),
+                next: (number == 1).then(|| next.clone()),
+            })
+        }
+    }
+
+    /// The pages of a listing are one document: a page that cannot be had leaves the cached copy as
+    /// it was, and that copy serves only when the server cannot be reached.
     #[tokio::test]
-    async fn each_token_has_its_own_excerpts() -> Result<(), CoreError> {
+    async fn a_listing_is_fetched_and_cached_as_a_whole() -> Result<(), CoreError> {
+        let state = Arc::new(Mutex::new((ok("c b"), ok("a"))));
+        let pages = state.clone();
+        let (base, hits) = serve(Duration::ZERO, move |_, head| {
+            let (first, second) = &*pages.lock();
+            let page = if head.starts_with("get /2 ") {
+                second
+            } else {
+                first
+            };
+            page.clone()
+        })
+        .await;
+        let read = words(&base);
+        let cache = tempfile::tempdir()?;
+        let http = SharedHttp::new(cache.path(), HttpOptions::default())?;
+        let get = |ttl| http.get_pages(&base, None, ttl, &read);
+        let hour = Duration::from_hours(1);
+        let old = r#"["c","b","a"]"#;
+
+        assert_eq!(get(hour).await?.body, old);
+        let copy = get(hour).await?;
+        assert_eq!((copy.body.as_str(), copy.answered), (old, false));
+        assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 2);
+
+        // The first page has a new item, but the connection fails on the second.
+        *state.lock() = (ok("d c"), String::new());
+        let fallback = get(Duration::ZERO).await?;
+        assert_eq!((fallback.body.as_str(), fallback.stale), (old, true));
+
+        // The server refuses the second page.
+        let refusal = ok("secret").replace("200 OK", "403 Forbidden");
+        *state.lock() = (ok("d c"), refusal);
+        let refused = get(Duration::ZERO).await?;
+        assert_eq!((refused.status, refused.body.as_str()), (403, ""));
+        assert_eq!(get(hour).await?.body, old);
+
+        *state.lock() = (ok("d c"), ok("b a"));
+        assert_eq!(get(Duration::ZERO).await?.body, r#"["d","c","b","a"]"#);
+        assert_eq!(get(hour).await?.body, r#"["d","c","b","a"]"#);
+        Ok(())
+    }
+
+    /// What one token may read is served to no request without it, and neither the cache nor the
+    /// trace holds a token or what was not kept of a page.
+    #[tokio::test]
+    async fn each_token_has_its_own_pages() -> Result<(), CoreError> {
         let (base, hits) = serve(Duration::ZERO, |_, head| {
             let known = ["first", "second"].into_iter();
             let mut known = known.filter(|token| head.contains(&format!("bearer {token}-token")));
-            let reader = known.next().unwrap_or("anyone");
-            ok(&format!("for {reader}, unpublished"))
+            ok(&format!("{} secret", known.next().unwrap_or("anyone")))
         })
         .await;
-        let keep = |body: &str| Ok(body.replace(", unpublished", ""));
+        let read = words(&base);
         let cache = tempfile::tempdir()?;
         let http = SharedHttp::new(cache.path(), HttpOptions::default())?;
+        let observed = Observed::default();
+        let _subscriber = observed.install();
 
         for _ in 0..2 {
             for (token, kept) in [
-                (Some("first-token"), "for first"),
-                (Some("second-token"), "for second"),
-                (None, "for anyone"),
+                (Some("first-token"), r#"["first","first"]"#),
+                (Some("second-token"), r#"["second","second"]"#),
+                (None, r#"["anyone","anyone"]"#),
             ] {
-                let excerpt = http.get_excerpt(&base, token, keep, Duration::from_hours(1));
-                assert_eq!(excerpt.await?.body, kept);
+                let pages = http.get_pages(&base, token, Duration::from_hours(1), &read);
+                assert_eq!(pages.await?.body, kept);
             }
         }
 
-        assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 3);
+        assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 6);
+        assert_eq!(observed.http_sources().len(), 6);
+        let mut written = vec![serde_json::Value::from(observed.0.lock().clone()).to_string()];
         for entry in std::fs::read_dir(cache.path().join("http"))? {
-            let entry = std::fs::read_to_string(entry?.path())?;
-            assert!(!entry.contains("-token") && !entry.contains("unpublished"));
+            written.push(std::fs::read_to_string(entry?.path())?);
+        }
+        assert_eq!(written.len(), 4);
+        for text in written {
+            assert!(
+                !text.contains("-token") && !text.contains("secret"),
+                "{text}"
+            );
         }
         Ok(())
     }
@@ -1578,9 +1734,9 @@ pub(crate) mod tests {
         let cache = tempfile::tempdir()?;
         let http = SharedHttp::new(cache.path(), HttpOptions::default())?;
 
-        let keep = |body: &str| Ok(body.to_owned());
-        let token = http.get_excerpt(&base, Some("s3cr3t"), keep, Duration::ZERO);
-        assert_eq!(token.await?.status, 302);
+        let read = words(&base);
+        let pages = http.get_pages(&base, Some("s3cr3t"), Duration::ZERO, &read);
+        assert_eq!(pages.await?.status, 302);
         let url = base.replace("http://", "http://user:s3cr3t@");
         assert_eq!(http.get(&url, Duration::ZERO).await?.status, 302);
 

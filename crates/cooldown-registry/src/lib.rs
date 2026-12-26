@@ -10,7 +10,7 @@ pub mod osv;
 
 pub use cache::CacheEntry;
 pub use fake::FakeRegistry;
-pub use http::{HttpOptions, HttpResponse, SharedHttp, shown_url};
+pub use http::{HttpOptions, HttpResponse, Page, SharedHttp, shown_url};
 pub use listing::Listing;
 pub use osv::{OSV_SOURCE_ID, OsvSource};
 
