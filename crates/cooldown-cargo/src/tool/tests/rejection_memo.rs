@@ -148,7 +148,7 @@ impl MemoFixture {
                             SeedGroup {
                                 moves: &moves,
                                 changes: &changes,
-                                plan: std::slice::from_ref(&self.change),
+                                plan: &plan_of(std::slice::from_ref(&self.change)),
                                 release_lockstep: operation == MemoOperation::FamilySeed,
                             },
                             journal,
@@ -168,7 +168,7 @@ impl MemoFixture {
                     .tentative_widen_logged(
                         WidenProbe {
                             project: &self.project,
-                            plan: std::slice::from_ref(&self.change),
+                            plan: &plan_of(std::slice::from_ref(&self.change)),
                             rewrite: RewriteMode::Auto,
                             candidates: &[&self.change],
                             protected: &[],
@@ -206,7 +206,7 @@ impl MemoFixture {
                 PinPass {
                     scope: PinScope {
                         project: &self.project,
-                        plan: std::slice::from_ref(&self.change),
+                        plan: &plan_of(std::slice::from_ref(&self.change)),
                         journal,
                         observer: None,
                     },
@@ -307,7 +307,7 @@ async fn failed_seed_repeats_without_cargo_or_per_member_diagnostics() -> eyre::
                     SeedGroup {
                         moves: &moves,
                         changes: &changes,
-                        plan: std::slice::from_ref(&fixture.change),
+                        plan: &plan_of(std::slice::from_ref(&fixture.change)),
                         release_lockstep: false,
                     },
                     &journal,
@@ -361,7 +361,7 @@ async fn tentative_widen_hit_preserves_files_and_the_rejection_detail() -> eyre:
             .tentative_widen_logged(
                 WidenProbe {
                     project: &fixture.project,
-                    plan: std::slice::from_ref(&fixture.change),
+                    plan: &plan_of(std::slice::from_ref(&fixture.change)),
                     rewrite: RewriteMode::Auto,
                     candidates: &[&fixture.change],
                     protected: &[],
@@ -640,7 +640,7 @@ async fn disabled_memo_repeats_every_native_attempt_and_preserves_details() -> e
                         .tentative_widen_logged(
                             WidenProbe {
                                 project: &fixture.project,
-                                plan: std::slice::from_ref(&fixture.change),
+                                plan: &plan_of(std::slice::from_ref(&fixture.change)),
                                 rewrite: RewriteMode::Auto,
                                 candidates: &[&fixture.change],
                                 protected: &[],

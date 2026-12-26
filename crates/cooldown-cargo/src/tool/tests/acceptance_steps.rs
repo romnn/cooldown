@@ -242,7 +242,7 @@ async fn a_joint_widen_that_moves_a_declared_crate_restores_its_manifest_edit() 
         .joint_widen_probe(
             WidenProbe {
                 project: &fixture.project,
-                plan: &plan.changes,
+                plan: &plan,
                 rewrite: RewriteMode::Auto,
                 candidates: &[&planned],
                 protected: &[],
@@ -286,7 +286,7 @@ async fn a_joint_widen_that_keeps_declared_crates_is_retained() -> eyre::Result<
         .joint_widen_probe(
             WidenProbe {
                 project: &fixture.project,
-                plan: &plan.changes,
+                plan: &plan,
                 rewrite: RewriteMode::Auto,
                 candidates: &[&planned],
                 protected: &[],
@@ -354,7 +354,7 @@ impl DeclaredFixture {
                 PinPass {
                     scope: PinScope {
                         project: &self.project,
-                        plan,
+                        plan: &plan_of(plan),
                         journal: &journal,
                         observer: None,
                     },
@@ -597,7 +597,7 @@ async fn a_replayed_pin_is_judged_against_the_plan_of_its_step() -> eyre::Result
             .update_precise(
                 PinScope {
                     project: &fixture.project,
-                    plan,
+                    plan: &plan_of(plan),
                     journal: &journal,
                     observer: None,
                 },

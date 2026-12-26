@@ -43,6 +43,9 @@
 - **A Cargo `upgrade` or `fix` holds a change that would leave another workspace's lock
   unresolvable,** such as a nested workspace that path-depends on a member, instead of publishing
   the edit and failing at that workspace. The held row names the lock and the conflict.
+- **A Cargo `fix` rolls a too fresh crate back even when the older release needs another major of a
+  crate the project declares,** and lists the copy it adds, instead of leaving `check` red. The
+  project keeps the major it asks for, and `--fail-on-new-duplicate` still refuses the copy.
 - **`upgrade` and `fix` no longer fail on a Cargo project with an unused local `[patch]`, or with a
   path dependency that inherits from a workspace** nested inside the project or named by the
   dependency's `package.workspace`.

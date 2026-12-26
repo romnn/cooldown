@@ -74,6 +74,8 @@ When the requirers of a too-fresh crate admit no matured release of it, Cargo's 
 
 A requirer moved this way was not too fresh itself, so its row names the crate it made room for, as `madeRoomFor` in `--json`. `fix` reads the requirements crates.io publishes for each release to choose these versions, whether or not Cargo enforces `min-publish-age`, and Cargo then confirms the whole set resolves. `upgrade` does the same for a crate its upgrade floats, but never moves a package it upgrades below the version it started from. The search takes the newest release that works at each step rather than trying every combination, and follows only requirements whose lowest admitted version it can name, so a crate can still be reported held where some other set of versions would work. Resolving is not building, so preview a large rollback with `--dry-run`.
 
+On Cargo an older release can need an older major of a crate the project declares itself, as `serde` 1.0.228 needs `syn` 2 where the project asks for `syn = "3"`. `fix` then locks both majors and lists the one it added. The project keeps the major it asks for. `--fail-on-new-duplicate` leaves the too-fresh release in place instead. `upgrade` never adds such a second major: it holds the update that needs it.
+
 `--transitive` relaxes this, mirroring `check`:
 
 - **`--transitive hide`** — direct-only: ignore transitive dependencies entirely.

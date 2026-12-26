@@ -4759,6 +4759,7 @@ impl<'a, 'b> ProjectUpgradeExecutor<'a, 'b> {
                 names: self.ctx.pctx.single_copy.iter().cloned().collect(),
                 every_name: self.ctx.opts.fail_on_new_duplicate,
             },
+            allow_direct_splits: matches!(self.mode, PlanMode::Fix { .. }),
             initial_lock_snapshot: self
                 .initial_duplicate_snapshot
                 .as_ref()

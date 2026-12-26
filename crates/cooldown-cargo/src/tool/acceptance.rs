@@ -15,7 +15,7 @@
 //!    counts as reached: another move settled the crate elsewhere, and the cooldown gate judges
 //!    where it went.
 //! 4. No crate an authored package declares gains a split it did not have, where requirers that
-//!    shared a compatibility line no longer share one.
+//!    shared a compatibility line no longer share one, unless [`Plan::allow_direct_splits`].
 //!
 //! A declared crate moved outside the plan is never gated as a planned direct change is, and a
 //! planned crate drifting past its target can land a version younger than the cooldown permits.
@@ -29,7 +29,7 @@ use crate::lockfile::{
     LockedVersions, PackageKey,
 };
 use crate::version;
-use cooldown_core::{Change, GeneratedMembers};
+use cooldown_core::{Change, GeneratedMembers, Plan};
 use std::collections::{BTreeSet, HashSet};
 use std::fmt;
 
@@ -102,7 +102,7 @@ impl ResolveBaseline {
         &self,
         after: &CargoLock,
         generated: &GeneratedMembers,
-        plan: &[Change],
+        plan: &Plan,
     ) -> Option<Violation> {
         self.violations(after, generated, plan).next()
     }
@@ -116,11 +116,17 @@ impl ResolveBaseline {
         &'s self,
         after: &'s CargoLock,
         generated: &'s GeneratedMembers,
-        plan: &'s [Change],
+        plan: &'s Plan,
     ) -> impl Iterator<Item = Violation> + 's {
-        self.declared_violations(after, generated, plan)
-            .chain(std::iter::once(()).flat_map(move |()| self.planned_violations(after, plan)))
-            .chain(std::iter::once(()).flat_map(move |()| self.split_violations(after, generated)))
+        let changes = &plan.changes;
+        let splits = (!plan.allow_direct_splits).then_some(());
+        self.declared_violations(after, generated, changes)
+            .chain(std::iter::once(()).flat_map(move |()| self.planned_violations(after, changes)))
+            .chain(
+                splits
+                    .into_iter()
+                    .flat_map(move |()| self.split_violations(after, generated)),
+            )
     }
 
     /// Each crate an authored package declares that the step split, judged as the final guard
@@ -405,7 +411,7 @@ mod tests {
     use super::{ResolveBaseline, Violation};
     use crate::index::CRATES_IO;
     use crate::lockfile::{CargoLock, LockPackageId, PackageKey};
-    use cooldown_core::{Change, GeneratedMembers, PackageId, UpdateKind, Version};
+    use cooldown_core::{Change, GeneratedMembers, PackageId, Plan, UpdateKind, Version};
     use indoc::{formatdoc, writedoc};
     use std::fmt::Write as _;
 
@@ -451,7 +457,11 @@ mod tests {
 
     fn violation(before: &CargoLock, after: &CargoLock, plan: &[Change]) -> Option<Violation> {
         let generated = GeneratedMembers::undeclared();
-        ResolveBaseline::capture(before, &generated).violation(after, &generated, plan)
+        let plan = Plan {
+            changes: plan.to_vec(),
+            ..Plan::default()
+        };
+        ResolveBaseline::capture(before, &generated).violation(after, &generated, &plan)
     }
 
     /// A lock of the authored `app` and the crates.io `holder`, which binds `dep` at
@@ -509,6 +519,30 @@ mod tests {
         // Moving together keeps the line shared, so the step is kept.
         let together = shared_lock("dep", "dep", &["2.0.0"]);
         assert_eq!(violation(&before, &together, &plan), None);
+    }
+
+    /// The issue #417 shape: rolling `holder` back brings in the older line of `dep` that only its
+    /// older release needs, beside the line `app` declares.
+    #[test]
+    fn a_plan_may_allow_the_split_of_a_declared_crate() {
+        let before = shared_lock("dep", "dep", &["2.0.0"]);
+        let split = shared_lock("dep 2.0.0", "dep 1.0.0", &["1.0.0", "2.0.0"]);
+        let generated = GeneratedMembers::undeclared();
+        let baseline = ResolveBaseline::capture(&before, &generated);
+        let fixing = Plan {
+            changes: vec![planned("holder", "1.1.0", "1.0.0")],
+            allow_direct_splits: true,
+            ..Plan::default()
+        };
+        assert_eq!(baseline.violation(&split, &generated, &fixing), None);
+        let holding = Plan {
+            allow_direct_splits: false,
+            ..fixing
+        };
+        assert!(matches!(
+            baseline.violation(&split, &generated, &holding),
+            Some(Violation::DirectSplit { .. })
+        ));
     }
 
     /// The issue #55 shape: landing the planned pest family must not drag the `psm` the
@@ -691,14 +725,14 @@ mod tests {
         let generated = GeneratedMembers::declared(vec!["hack".to_owned()]);
         let baseline = ResolveBaseline::capture(&projection("1.0.0"), &generated);
         assert_eq!(
-            baseline.violation(&projection("1.1.0"), &generated, &[]),
+            baseline.violation(&projection("1.1.0"), &generated, &Plan::default()),
             None
         );
         let authored = GeneratedMembers::undeclared();
         let baseline = ResolveBaseline::capture(&projection("1.0.0"), &authored);
         assert!(
             baseline
-                .violation(&projection("1.1.0"), &authored, &[])
+                .violation(&projection("1.1.0"), &authored, &Plan::default())
                 .is_some()
         );
     }

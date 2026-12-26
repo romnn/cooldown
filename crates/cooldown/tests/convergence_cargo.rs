@@ -3471,6 +3471,71 @@ fn fix_moves_a_parent_down_to_admit_a_matured_release() {
     assert!(again.items().is_empty(), "{again:?}");
 }
 
+/// Two days after `serde` 1.0.230 shipped, whose derive macro moved from `syn` 2 to `syn` 3.
+const DERIVE_MOVED_AS_OF: CargoAsOf = CargoAsOf {
+    seed: "2026-12-11T00:00:00Z",
+    run: "2026-12-11T00:00:00Z",
+};
+
+/// Before `serde` 1.0.230, and after every other release the fixture locks.
+const DERIVE_MOVED_FREEZE: &str = "2026-12-01T00:00:00Z";
+
+/// #417: the last `serde` before the too-fresh one needs `syn` 2, while the project declares
+/// `syn` 3 itself.
+/// `fix` rolls `serde` back all the same, lists the `syn` 2 it adds, and leaves the declared one
+/// where it is.
+#[test]
+fn fix_adds_an_older_major_of_a_declared_crate() {
+    skip_if_missing!("cargo");
+    let fixture = Fixture::cargo(DERIVE_MOVED_AS_OF);
+    fixture
+        .write(
+            "Cargo.toml",
+            indoc! {r#"
+                [package]
+                name = "cargo-derive-moved"
+                version = "0.1.0"
+                edition = "2021"
+
+                [dependencies]
+                serde = { version = "1", features = ["derive"] }
+                syn = "3"
+            "#},
+        )
+        .write("src/lib.rs", "");
+    fixture
+        .run_tool("cargo", &["generate-lockfile"], &[])
+        .expect_success();
+    let locked = |name: &str| cargo_lock_versions_of(name, &fixture.read_bytes("Cargo.lock"));
+    assert_eq!(locked("serde_derive"), ["1.0.230"], "{REGISTRY_HISTORY}");
+    assert_eq!(locked("syn"), ["3.0.10"], "{REGISTRY_HISTORY}");
+    let manifest_before = fixture.read_bytes("Cargo.toml");
+
+    let refused = fixture.cooldown_json(&[
+        "fix",
+        "--fail-on-new-duplicate",
+        "--freeze",
+        DERIVE_MOVED_FREEZE,
+    ]);
+    assert_eq!(refused.summary_applied(), 0, "{refused:?}");
+    assert_eq!(locked("syn"), ["3.0.10"], "{refused:?}");
+
+    let fixed = fixture.cooldown_json(&["fix", "--freeze", DERIVE_MOVED_FREEZE]);
+    assert!(fixed.ok(), "{fixed:?}");
+    assert_eq!(locked("serde_derive"), ["1.0.228"], "{fixed:?}");
+    assert_eq!(locked("syn"), ["2.0.119", "3.0.10"], "{fixed:?}");
+    let added = row_of(&fixed, "syn");
+    assert_eq!(
+        (added["from"].as_str(), added["to"].as_str()),
+        (None, Some("2.0.119")),
+        "{fixed:?}"
+    );
+    assert_eq!(manifest_before, fixture.read_bytes("Cargo.toml"));
+
+    let check = fixture.cooldown_json(&["check", "--freeze", DERIVE_MOVED_FREEZE]);
+    assert_eq!(check.summary_violations(), 0, "{check:?}");
+}
+
 /// The locked versions of `names`, in order.
 fn locked_versions(fixture: &Fixture, names: &[&str]) -> Vec<String> {
     let locked = toml_lock_pins(&fixture.read_bytes("Cargo.lock"));

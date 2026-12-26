@@ -1153,6 +1153,13 @@ pub struct Plan {
     /// The packages the resolve must not leave at a second resolved copy (`[tool.pnpm]
     /// single-copy`, `--fail-on-new-duplicate`); see [`SingleCopyPolicy`].
     pub single_copy: SingleCopyPolicy,
+    /// Whether the resolve may lock a second major of a crate the project declares itself.
+    ///
+    /// Only Cargo's adapter reads it.
+    /// `fix` sets it, since an older release can need an older major of such a crate, and refusing
+    /// the copy would leave the too-fresh release locked.
+    /// Defaults to `false`: an `upgrade` holds the change that needs the copy instead.
+    pub allow_direct_splits: bool,
     /// The adapter-owned lock snapshot from before this run, when available.
     ///
     /// Cargo compares new duplicate lines and copy counts against this fixed baseline across

@@ -577,7 +577,7 @@ async fn a_refused_split_completion_hands_the_refusal_to_its_partner() -> eyre::
     let mut owned = journal.state_for(&journal)?;
     let probe = WidenProbe {
         project: &fixture.project,
-        plan: &plan.changes,
+        plan: &plan,
         rewrite: RewriteMode::Auto,
         candidates: &[],
         protected: &[],
@@ -1100,7 +1100,7 @@ async fn a_completion_releasing_a_blocker_is_not_skipped_as_failed() -> eyre::Re
     let mut owned = journal.state_for(&journal)?;
     let probe = WidenProbe {
         project: &fixture.project,
-        plan: &plan.changes,
+        plan: &plan,
         rewrite: RewriteMode::Auto,
         candidates: &[],
         protected: &[],

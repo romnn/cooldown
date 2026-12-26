@@ -891,7 +891,7 @@ struct SeedGroup<'a> {
     moves: &'a [PlannedNodeMove],
     changes: &'a [&'a Change],
     /// The whole plan, which the seeded resolve's [acceptance rule](acceptance) is judged against.
-    plan: &'a [Change],
+    plan: &'a Plan,
     /// Whether a refusal naming a lockstep family member is retried with the family released.
     ///
     /// Only the final atomic attempt over the rejected changes retries: a bisecting worklist
@@ -1105,9 +1105,8 @@ impl ApplyObserver for ResolveCounter<'_> {
 #[derive(Clone, Copy)]
 struct WidenProbe<'a> {
     project: &'a Project,
-    /// Every change of the plan, which each widen's [acceptance rule](acceptance) is judged
-    /// against.
-    plan: &'a [Change],
+    /// The whole plan, which each widen's [acceptance rule](acceptance) is judged against.
+    plan: &'a Plan,
     /// The plan's rewrite mode, which decides whether an already admitting requirement is kept.
     rewrite: RewriteMode,
     candidates: &'a [&'a Change],
@@ -1492,9 +1491,9 @@ enum PrecisePinOutcome {
 #[derive(Clone, Copy)]
 struct PinScope<'a> {
     project: &'a Project,
-    /// Every change of the plan being applied, which each resolve step's
-    /// [acceptance rule](acceptance) is judged against.
-    plan: &'a [Change],
+    /// The plan being applied, which each resolve step's [acceptance rule](acceptance) is judged
+    /// against.
+    plan: &'a Plan,
     journal: &'a ProjectMutationJournal,
     observer: Option<&'a dyn ApplyObserver>,
 }
@@ -2498,7 +2497,7 @@ impl CargoTool {
         let mut rejections = BTreeMap::new();
         let scope = PinScope {
             project,
-            plan: &plan.changes,
+            plan,
             journal,
             observer,
         };
@@ -2595,8 +2594,7 @@ impl CargoTool {
         let Some(warm) = self.landings.recall(
             &start.key,
             &start.lock,
-            plan.rewrite,
-            &plan.changes,
+            plan,
             journal,
             &project.generated_members,
         ) else {
@@ -2681,7 +2679,7 @@ impl CargoTool {
         let graph = self.widen_round_graph(context, needs_graph, owned).await?;
         let scope = WidenProbe {
             project: context.project,
-            plan: &plan.changes,
+            plan,
             rewrite: plan.rewrite,
             candidates: &[],
             protected: &[],
@@ -2951,7 +2949,7 @@ impl CargoTool {
             .copied()
             .filter(|change| !reached.contains(change))
             .collect();
-        let role = attempt_roles(&baseline, probe.plan, reached, &short);
+        let role = attempt_roles(&baseline, &probe.plan.changes, reached, &short);
         let replay_released: Vec<_> = released
             .nodes()
             .iter()
@@ -2990,7 +2988,7 @@ impl CargoTool {
             .copied()
             .filter(|change| !candidates.contains(change))
             .collect();
-        let role = attempt_roles(&baseline, probe.plan, candidates, &dropped);
+        let role = attempt_roles(&baseline, &probe.plan.changes, candidates, &dropped);
         Ok(self
             .lockstep
             .releases(&lock, &locked_parties(&lock, parties), role))
@@ -3146,9 +3144,13 @@ impl CargoTool {
         let mut coalition = vec![change];
         let mut split = heal;
         let mut tried = Vec::new();
-        for _ in 0..probe.plan.len() {
-            let partners =
-                split_partners(probe.plan, &read_lock(probe.project)?, &split, &coalition);
+        for _ in 0..probe.plan.changes.len() {
+            let partners = split_partners(
+                &probe.plan.changes,
+                &read_lock(probe.project)?,
+                &split,
+                &coalition,
+            );
             if partners.is_empty() {
                 break;
             }
@@ -3226,7 +3228,7 @@ impl CargoTool {
         let changes = [change];
         let memo_attempt = MemoAttempt {
             project: probe.project,
-            plan: probe.plan,
+            plan: &probe.plan.changes,
             operation: MemoOperation::Widen,
             metadata_mode: probe.metadata_mode(),
             changes: &changes,
@@ -3663,7 +3665,7 @@ impl CargoTool {
                 SeedGroup {
                     moves: &moves,
                     changes: &obligations,
-                    plan: &plan.changes,
+                    plan,
                     release_lockstep: true,
                 },
                 journal,
@@ -3724,7 +3726,7 @@ impl CargoTool {
         let followers = self.pin_followers(project).await?;
         let memo_attempt = MemoAttempt {
             project,
-            plan: group.plan,
+            plan: &group.plan.changes,
             operation: group.memo_operation(),
             metadata_mode: MemoMetadataMode::Resolve,
             changes: group.changes,
@@ -3740,7 +3742,7 @@ impl CargoTool {
             return Ok(SeedOutcome::Refused);
         }
         let snapshot = widen_checkpoint(project, owned, &[], &followers)?;
-        let role = attempt_roles(&baseline, group.plan, group.changes, &[]);
+        let role = attempt_roles(&baseline, &group.plan.changes, group.changes, &[]);
         let mut released = Released::default();
         let resolved = loop {
             write_seed(project, journal, owned, moves, &followers, &seeded)?;
@@ -3837,7 +3839,10 @@ impl CargoTool {
         let mut owned = journal.state_for(journal)?;
         let scope = PinScope {
             project,
-            plan: changes,
+            plan: &Plan {
+                changes: changes.to_vec(),
+                ..Plan::default()
+            },
             journal,
             observer,
         };
@@ -4121,7 +4126,7 @@ impl CargoTool {
                 let changes = [change];
                 let memo_attempt = MemoAttempt {
                     project,
-                    plan: pass.scope.plan,
+                    plan: &pass.scope.plan.changes,
                     operation: MemoOperation::Precise,
                     metadata_mode: MemoMetadataMode::Skip,
                     changes: &changes,
@@ -4477,7 +4482,7 @@ impl CargoTool {
         // include a planned co-requirer the pin cannot land without; the acceptance rule judges
         // where that one lands.
         let subjects = [change];
-        let role = attempt_roles(&baseline, plan, &subjects, &[]);
+        let role = attempt_roles(&baseline, &plan.changes, &subjects, &[]);
         let blockers_of = |parties: &[ConflictParty]| {
             let mut blockers = pin_blockers(&before, &baseline, change, batch, parties);
             for node in self
@@ -4934,7 +4939,7 @@ impl CargoTool {
         let graph = if needs_graph || corrective_edges {
             let scope = PinScope {
                 project,
-                plan: &plan.changes,
+                plan,
                 journal,
                 observer,
             };
@@ -5050,13 +5055,13 @@ impl CargoTool {
         };
         held.into_iter()
             .filter(|held| {
-                let mut narrowed = applied.clone();
-                narrowed.push((*held).clone());
+                let mut narrowed = plan.clone();
+                narrowed.changes.clone_from(&applied);
+                narrowed.changes.push((*held).clone());
                 self.landings
                     .recall(
                         &unmoved.key,
                         &unmoved.lock,
-                        plan.rewrite,
                         &narrowed,
                         journal,
                         &project.generated_members,
@@ -5118,7 +5123,8 @@ impl CargoTool {
         let before = initial.as_ref().or(before);
         // Authored direct intent comes from Cargo's resolved edges, including renamed and
         // workspace-inherited declarations, after generated projections and edge policy settle.
-        if graph.is_none()
+        if !plan.allow_direct_splits
+            && graph.is_none()
             && !new_direct_lines(before, after, &project.generated_members).is_empty()
         {
             if let Some(observer) = observer {
@@ -5129,7 +5135,7 @@ impl CargoTool {
         guard_resolved_copies(
             before,
             after,
-            graph.as_ref(),
+            graph.as_ref().filter(|_| !plan.allow_direct_splits),
             &plan.single_copy,
             &project.generated_members,
         )?;
@@ -6687,15 +6693,10 @@ mod tests {
         Ok(())
     }
 
-    /// The inherited alias is authored intent even when only its sibling is in the plan.
-    ///
-    /// The settled lock keeps the alias's own `beta` 2.3.0, so only the duplicate guard, not the
-    /// acceptance rule, has a reason to refuse it.
+    /// A project whose settled lock holds a `beta` 3.0.0 for `alpha` beside the 2.3.0 that `app`
+    /// declares under an inherited alias.
     #[cfg(unix)]
-    #[tokio::test]
-    async fn duplicate_guard_apply_rejects_inherited_alias_split() -> eyre::Result<()> {
-        let tmp = tempfile::tempdir()?;
-        let root = Utf8Path::from_path(tmp.path()).ok_or_else(|| eyre::eyre!("utf8 root"))?;
+    fn alias_split_fixture(root: &Utf8Path) -> eyre::Result<(Project, CargoTool)> {
         let (project, tool) = atomic_fixture(root, "")?;
         std::fs::write(
             root.join("Cargo.toml"),
@@ -6778,6 +6779,20 @@ mod tests {
                 exit 1
             "#},
         )?;
+        Ok((project, tool))
+    }
+
+    /// The inherited alias is authored intent even when only its sibling is in the plan.
+    ///
+    /// The settled lock keeps the alias's own `beta` 2.3.0, so only the duplicate guard, not the
+    /// acceptance rule, has a reason to refuse it.
+    /// A plan that allows the split, as `fix` does, lands the same resolve.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn duplicate_guard_apply_rejects_inherited_alias_split() -> eyre::Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let root = Utf8Path::from_path(tmp.path()).ok_or_else(|| eyre::eyre!("utf8 root"))?;
+        let (project, tool) = alias_split_fixture(root)?;
         let plan = Plan {
             changes: vec![Change {
                 direct: false,
@@ -6785,6 +6800,7 @@ mod tests {
             }],
             ..Default::default()
         };
+        let lock = std::fs::read(root.join("Cargo.lock"))?;
         let journal = tool.mutation_journal(&project, &plan).await?;
         let mut owned = journal.state_for(&journal)?;
         let error = tool
@@ -6797,6 +6813,24 @@ mod tests {
             && detail.contains("keep this candidate held")
             && !detail.contains("keep beta held")));
         assert!(tool.guards_duplicate_copies());
+
+        std::fs::write(root.join("Cargo.lock"), lock)?;
+        let fixing = Plan {
+            allow_direct_splits: true,
+            ..plan
+        };
+        let journal = tool.mutation_journal(&project, &fixing).await?;
+        let mut owned = journal.state_for(&journal)?;
+        let report = tool
+            .apply_plan(&project, &fixing, &journal, &mut owned, None)
+            .await?;
+        assert!(
+            fixing
+                .changes
+                .iter()
+                .all(|change| report.applied.contains(change)),
+            "{report:?}"
+        );
         Ok(())
     }
     // Only [`InPlaceCargoFamilyWriter`] implements a trait here, and it is Unix-only.
@@ -7106,6 +7140,15 @@ mod tests {
             movers: Vec::new(),
         };
         assert!(!split.overshoots(&zip));
+    }
+
+    /// A plan of `changes` under the default policies.
+    #[cfg(unix)]
+    fn plan_of(changes: &[Change]) -> Plan {
+        Plan {
+            changes: changes.to_vec(),
+            ..Plan::default()
+        }
     }
 
     fn change(name: &str, from: &str, to: &str, downgrade: bool) -> Change {
@@ -9069,7 +9112,7 @@ mod tests {
         tool.land_rejected_group_atomically(
             PinScope {
                 project: &project,
-                plan: &plan.changes,
+                plan: &plan,
                 journal: &journal,
                 observer: None,
             },
@@ -9118,7 +9161,7 @@ mod tests {
         tool.land_rejected_group_atomically(
             PinScope {
                 project: &project,
-                plan: &plan.changes,
+                plan: &plan,
                 journal: &journal,
                 observer: None,
             },
@@ -9276,7 +9319,7 @@ mod tests {
         let candidates = [&planned];
         let probe = WidenProbe {
             project: &project,
-            plan: &plan.changes,
+            plan: &plan,
             rewrite: RewriteMode::Auto,
             candidates: &candidates,
             protected: &[],
