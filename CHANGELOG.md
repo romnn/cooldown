@@ -45,6 +45,8 @@
 - **A Cargo `upgrade --major` takes the newest matured release on the current major when the new
   major cannot land,** as `upgrade` without `--major` does and as npm projects already did. The
   held major keeps its row and its reason.
+- **Swift: `upgrade` and `fix` land the version they plan.** Swift was told only which package to
+  move and took the newest release, so `fix` never rolled one back.
 - **A Cargo `upgrade` or `fix` holds a change that would leave another workspace's lock
   unresolvable,** such as a nested workspace that path-depends on a member, instead of publishing
   the edit and failing at that workspace. The held row names the lock and the conflict.

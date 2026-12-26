@@ -119,34 +119,29 @@ fn check_leaves_a_pin_the_package_no_longer_reaches_unknown() {
     assert!(check.error_kinds().contains("lock_unknown"), "{check:#?}");
 }
 
-#[test]
-fn upgrade_lands_a_matured_pin_that_swift_accepts_and_keeps() {
-    skip_if_missing!("swift");
-    // Both 1.3 releases had matured by this cutoff. The upper bound keeps Swift's own update
-    // within that release line even as later releases appear.
-    let fixture = package(r#""1.3.0"..<"1.4.0""#);
-    let manifest = fixture.read_bytes("Package.swift");
+/// A package whose requirement allows any 1.x release and whose `Package.resolved` pins
+/// `swift-argument-parser` at `version`.
+fn pinned_at(version: &str) -> Fixture {
+    let fixture = package(r#"from: "1.3.0""#);
+    let args = ["package", "resolve"];
+    fixture.run_tool("swift", &args, &[]).expect_success();
+    let args = [
+        "package",
+        "resolve",
+        "swift-argument-parser",
+        "--version",
+        version,
+    ];
+    fixture.run_tool("swift", &args, &[]).expect_success();
     fixture
-        .run_tool("swift", &["package", "resolve"], &[])
-        .expect_success();
-    fixture
-        .run_tool(
-            "swift",
-            &[
-                "package",
-                "resolve",
-                "swift-argument-parser",
-                "--version",
-                "1.3.0",
-            ],
-            &[],
-        )
-        .expect_success();
+}
 
-    let args = ["upgrade", "--freeze", "2024-05-01T00:00:00Z"];
+/// A cache directory that already holds the release dates of `swift-argument-parser`.
+///
+/// The runner's shared unauthenticated GitHub API quota can be exhausted even while Swift can fetch
+/// the repository.
+fn release_cache() -> tempfile::TempDir {
     let cache_home = tempfile::tempdir().expect("private release cache");
-    // Replay the release dates around the cutoff through cooldown's cache. The runner's shared
-    // unauthenticated GitHub API quota can be exhausted even while Swift can fetch the repository.
     write_entry(
         &cache_home.path().join("cooldown"),
         "https://api.github.com/repos/apple/swift-argument-parser/releases?per_page=100",
@@ -167,30 +162,34 @@ fn upgrade_lands_a_matured_pin_that_swift_accepts_and_keeps() {
         },
     )
     .expect("seed the GitHub release dates");
-    let env = [(
-        "XDG_CACHE_HOME",
-        cache_home.path().to_str().expect("UTF-8 cache path"),
-    )];
-    let upgraded = fixture.cooldown_json_env(&args, &env);
+    cache_home
+}
 
-    assert!(upgraded.ok(), "{upgraded:#?}");
-    assert_eq!(upgraded.lock_status(), Some("current"));
-    let change = upgraded
+/// Runs `command` under the cutoff `freeze`, asserts that it moves the pin `from` one version `to` another in a
+/// lock Swift accepts, and that a second run changes nothing.
+fn assert_moves(command: &str, freeze: &str, from: &str, to: &str) {
+    let fixture = pinned_at(from);
+    let manifest = fixture.read_bytes("Package.swift");
+    let cache_home = release_cache();
+    let cache_home = cache_home.path().to_str().expect("UTF-8 cache path");
+    let env = [("XDG_CACHE_HOME", cache_home)];
+    let args = [command, "--freeze", freeze];
+
+    let moved = fixture.cooldown_json_env(&args, &env);
+
+    assert!(moved.ok(), "{moved:#?}");
+    assert_eq!(moved.lock_status(), Some("current"));
+    let change = moved
         .applied_change_for("apple/swift-argument-parser")
-        .expect("cooldown applies the matured patch");
-    assert_eq!(change.from, "1.3.0");
-    assert_eq!(change.to, "1.3.1");
+        .expect("cooldown moves the pin");
+    assert_eq!((change.from.as_str(), change.to.as_str()), (from, to));
     let landed = fixture.read_bytes("Package.resolved");
     let lock: serde_json::Value = serde_json::from_slice(&landed).expect("SwiftPM lockfile");
-    assert_eq!(lock["pins"][0]["state"]["version"], change.to);
+    let pinned = lock.pointer("/pins/0/state/version");
+    assert_eq!(pinned.and_then(serde_json::Value::as_str), Some(to));
 
-    fixture
-        .run_tool(
-            "swift",
-            &["package", "resolve", "--force-resolved-versions"],
-            &[],
-        )
-        .expect_success();
+    let force = ["package", "resolve", "--force-resolved-versions"];
+    fixture.run_tool("swift", &force, &[]).expect_success();
     assert_eq!(fixture.read_bytes("Package.resolved"), landed);
 
     let again = fixture.cooldown_json_env(&args, &env);
@@ -198,4 +197,19 @@ fn upgrade_lands_a_matured_pin_that_swift_accepts_and_keeps() {
     assert_eq!(again.summary_applied(), 0, "{again:#?}");
     assert_eq!(fixture.read_bytes("Package.resolved"), landed);
     assert_eq!(fixture.read_bytes("Package.swift"), manifest);
+}
+
+/// `Package.swift` allows releases newer than the matured one, which Swift would pick on its own
+/// (#401).
+#[test]
+fn upgrade_lands_the_matured_release_below_the_newest_one() {
+    skip_if_missing!("swift");
+    assert_moves("upgrade", "2024-05-01T00:00:00Z", "1.3.0", "1.3.1");
+}
+
+/// 1.3.1 was released after this cutoff.
+#[test]
+fn fix_rolls_a_pin_that_is_too_young_back() {
+    skip_if_missing!("swift");
+    assert_moves("fix", "2024-03-01T00:00:00Z", "1.3.1", "1.3.0");
 }

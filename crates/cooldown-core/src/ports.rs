@@ -1041,7 +1041,7 @@ pub trait ToolWrite: Send + Sync {
 
     /// Whether applying a change installs, fetches, or compiles into an environment rather than
     /// only rewriting the manifest and lock: conda's `conda install` writes the active prefix, and
-    /// Swift's `package update` fetches and builds dependencies into directories a build writes too
+    /// Swift's `package resolve` fetches and builds dependencies into directories a build writes too
     /// and an environment variable can share.
     ///
     /// Such an apply takes the environment turn a `--build` step takes, so it never overlaps
