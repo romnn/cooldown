@@ -144,7 +144,7 @@ fn release_cache() -> tempfile::TempDir {
     let cache_home = tempfile::tempdir().expect("private release cache");
     write_entry(
         &cache_home.path().join("cooldown"),
-        "https://api.github.com/repos/apple/swift-argument-parser/releases?per_page=100",
+        "https://api.github.com/repos/apple/swift-argument-parser/releases?per_page=100#pages",
         &CacheEntry {
             fetched_at: jiff::Timestamp::now().to_string(),
             etag: None,

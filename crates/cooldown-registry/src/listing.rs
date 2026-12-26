@@ -5,7 +5,7 @@
 //! A version locked since then is exactly the one a cooldown is there for, so only the registry
 //! itself may say that a version is not listed.
 
-use crate::{SharedHttp, ttl};
+use crate::{HttpResponse, SharedHttp, ttl};
 use cooldown_core::CoreError;
 use std::time::Duration;
 
@@ -21,6 +21,35 @@ pub struct Listing<T> {
     pub stale: bool,
 }
 
+impl<T> Listing<T> {
+    /// Reads the listing, or the page of one, that `url` answered with `response`.
+    ///
+    /// `None` when the registry does not know the package.
+    ///
+    /// # Errors
+    ///
+    /// Returns the errors of `parse`, and [`CoreError::Transient`] for any status other than a
+    /// success, `404` or `410`.
+    pub fn read(
+        url: &str,
+        response: &HttpResponse,
+        parse: impl Fn(&str) -> Result<T, CoreError>,
+    ) -> Result<Option<Self>, CoreError> {
+        if response.is_not_found() {
+            return Ok(None);
+        }
+        if !response.is_success() {
+            let status = response.status;
+            return Err(CoreError::transient(format!("{url}: HTTP {status}")));
+        }
+        Ok(Some(Listing {
+            contents: parse(&response.body)?,
+            answered: response.answered,
+            stale: response.stale,
+        }))
+    }
+}
+
 impl SharedHttp {
     /// Reads the listing at `url` with `parse`, from a copy cached within [`ttl::LISTING`] if it
     /// [`lists`](Self::listing_with) what the caller looks for.
@@ -29,8 +58,7 @@ impl SharedHttp {
     ///
     /// # Errors
     ///
-    /// Returns the errors of `parse` and [`listing_with`](Self::listing_with), and
-    /// [`CoreError::Transient`] for any status other than a success, `404` or `410`.
+    /// Returns the errors of [`Listing::read`] and [`listing_with`](Self::listing_with).
     pub async fn get_listing<T>(
         &self,
         url: &str,
@@ -38,21 +66,7 @@ impl SharedHttp {
         lists: impl Fn(&T) -> bool,
     ) -> Result<Option<T>, CoreError> {
         let parse = &parse;
-        let fetch = |ttl| async move {
-            let response = self.get(url, ttl).await?;
-            if response.is_not_found() {
-                return Ok(None);
-            }
-            if !response.is_success() {
-                let status = response.status;
-                return Err(CoreError::transient(format!("{url}: HTTP {status}")));
-            }
-            Ok(Some(Listing {
-                contents: parse(&response.body)?,
-                answered: response.answered,
-                stale: response.stale,
-            }))
-        };
+        let fetch = |ttl| async move { Listing::read(url, &self.get(url, ttl).await?, parse) };
         self.listing_with(url, ttl::LISTING, fetch, lists).await
     }
 

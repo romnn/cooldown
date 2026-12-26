@@ -14,7 +14,9 @@ A Swift package is a `Package.swift` with its `Package.resolved`.
 
 ## Registry
 
-Publish times come from GitHub Releases.
+Publish times come from GitHub Releases. GitHub allows 60 requests an hour per address, which CI
+runners share, and a pin with many newer releases takes several. Set `GITHUB_TOKEN` to raise the
+limit; `cooldown` sends it to `api.github.com` alone.
 
 ## How it is driven
 

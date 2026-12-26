@@ -91,6 +91,8 @@ pub fn unread_pin(content: &str) -> Result<Option<String>> {
     }))
 }
 
+/// The `owner/repo` that `url` names on GitHub, if both are names GitHub allows, since they become
+/// part of the requests to its API.
 pub(crate) fn github_repo(url: &str) -> Option<String> {
     let rest = url
         .strip_prefix("https://github.com/")
@@ -99,10 +101,11 @@ pub(crate) fn github_repo(url: &str) -> Option<String> {
     let rest = rest.trim_end_matches('/');
     let rest = rest.strip_suffix(".git").unwrap_or(rest);
     let (owner, repo) = rest.split_once('/')?;
-    if owner.is_empty() || repo.is_empty() || repo.contains('/') {
-        return None;
-    }
-    Some(format!("{owner}/{repo}"))
+    let is_name = |name: &str| {
+        let allowed = |c: char| c.is_ascii_alphanumeric() || "-_.".contains(c);
+        !matches!(name, "" | "." | "..") && name.chars().all(allowed)
+    };
+    (is_name(owner) && is_name(repo)).then(|| format!("{owner}/{repo}"))
 }
 
 /// The `owner/repo` of each GitHub dependency declared *directly* in a `Package.swift` manifest (its
@@ -159,6 +162,16 @@ mod tests {
                 .as_deref(),
             Some("https://gitlab.com/a/b")
         );
+        // Text that would change a request to GitHub's API is no repository name.
+        for location in [
+            "https://github.com/a/b?per_page=100#",
+            "https://github.com/../user",
+        ] {
+            assert_eq!(
+                unread_pin(&pin(location, versioned)).unwrap().as_deref(),
+                Some(location)
+            );
+        }
         assert_eq!(
             unread_pin(&pin("", versioned)).unwrap().as_deref(),
             Some("a pin without a location")

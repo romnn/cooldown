@@ -583,6 +583,8 @@ impl Fixture {
         );
         let output = Command::new(exe)
             .env("COOLDOWN_NO_TRACE", "true")
+            // A release list that a test caches is one asked for without a token.
+            .env_remove("GITHUB_TOKEN")
             .current_dir(self.dir.path())
             .envs(self.tool_env())
             .envs(self.run_horizon())
