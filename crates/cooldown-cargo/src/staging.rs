@@ -319,8 +319,10 @@ impl StagingLayout {
         let config_paths = cargo_config_paths(&config_dirs)?;
         let toolchain_paths = rust_toolchain_paths(&toolchain_dirs)?;
         let ambient_config_paths = cargo_config_paths(&ambient_config_dirs)?;
-        let vendor_roots = discover_vendor_roots(&config_paths)?;
-        let ambient_vendor_roots = discover_vendor_roots(&ambient_config_paths)?;
+        let configured = configured_packages(&config_paths)?;
+        // Cargo reads its home in place, so a package that is patched there needs no copy.
+        let ambient_vendor_roots = configured_packages(&ambient_config_paths)?.vendor_roots;
+        let vendor_roots = configured.vendor_roots;
         // A local package outside the selected workspace inherits its `workspace = true` keys from
         // its *own* workspace root, which cargo finds by walking up from the package — so that
         // root manifest must exist in the staged topology, or every inherited key dies with
@@ -329,6 +331,7 @@ impl StagingLayout {
         // `dep.workspace = true`.
         let mut searched = foreign_workspace_roots(&package_roots, &canonical_source);
         searched.extend(package_roots.iter().cloned());
+        searched.extend(configured.patched);
         // Cargo lists the targets of the packages the resolve uses alone, yet refuses a manifest
         // without a target wherever it reads one: an unused `[patch]`, or a dependency that only
         // the versions of a trial activate.
@@ -714,8 +717,17 @@ fn reject_ancestor_overrides(
     Ok(())
 }
 
-fn discover_vendor_roots(configs: &BTreeSet<Utf8PathBuf>) -> Result<BTreeSet<Utf8PathBuf>> {
-    let mut roots = BTreeSet::new();
+/// The local packages that Cargo configuration adds to those of the manifests.
+#[derive(Default)]
+struct ConfiguredPackages {
+    /// The directories of vendored packages, by their real paths.
+    vendor_roots: BTreeSet<Utf8PathBuf>,
+    /// The packages that a `[patch]` names by path, whether or not the resolve uses them.
+    patched: BTreeSet<Utf8PathBuf>,
+}
+
+fn configured_packages(configs: &BTreeSet<Utf8PathBuf>) -> Result<ConfiguredPackages> {
+    let mut configured = ConfiguredPackages::default();
     for config in configs {
         let value: toml::Value =
             toml::from_str(&std::fs::read_to_string(config)?).map_err(|error| {
@@ -724,11 +736,17 @@ fn discover_vendor_roots(configs: &BTreeSet<Utf8PathBuf>) -> Result<BTreeSet<Utf
                 ))
             })?;
         reject_unsupported_config_inputs(config, &value)?;
-        for directory in cargo_config_references(config, &value)?.vendors {
-            roots.insert(canonical_utf8(&directory)?);
+        let references = cargo_config_references(config, &value)?;
+        for directory in &references.vendors {
+            configured.vendor_roots.insert(canonical_utf8(directory)?);
+        }
+        for package in &references.packages {
+            configured
+                .patched
+                .insert(crate::ownership::normalize(package));
         }
     }
-    Ok(roots)
+    Ok(configured)
 }
 
 #[derive(Debug, Default)]
@@ -837,12 +855,6 @@ fn reject_unsupported_config_inputs(config: &Utf8Path, value: &toml::Value) -> R
             "uses local `paths` overrides, which are not yet supported",
         ));
     }
-    if config_patch_uses_path(value) {
-        return Err(unsupported_config(
-            config,
-            "uses a path-based `[patch]`, whose local source closure is not yet supported",
-        ));
-    }
     let has_local_registry = value
         .get("source")
         .and_then(toml::Value::as_table)
@@ -878,23 +890,6 @@ fn custom_lockfile_configured(value: &toml::Value) -> bool {
         .get("resolver")
         .and_then(toml::Value::as_table)
         .is_some_and(|resolver| resolver.contains_key("lockfile-path"))
-}
-
-fn config_patch_uses_path(value: &toml::Value) -> bool {
-    value
-        .get("patch")
-        .and_then(toml::Value::as_table)
-        .is_some_and(|registries| {
-            registries.values().any(|registry| {
-                registry.as_table().is_some_and(|dependencies| {
-                    dependencies.values().any(|dependency| {
-                        dependency
-                            .as_table()
-                            .is_some_and(|specification| specification.contains_key("path"))
-                    })
-                })
-            })
-        })
 }
 
 fn config_uses_file_registry(value: &toml::Value) -> bool {
@@ -1629,13 +1624,6 @@ mod tests {
             ),
             (
                 indoc! {r#"
-                    [patch.crates-io]
-                    local = { path = "../local" }
-                "#},
-                "uses a path-based `[patch]`",
-            ),
-            (
-                indoc! {r#"
                     [source.local]
                     local-registry = "registry"
                 "#},
@@ -1956,6 +1944,62 @@ mod tests {
         generate_lock(&root)?;
 
         staged(&root).await?;
+        Ok(())
+    }
+
+    /// A patch in a configuration file reaches its package as one in the manifest does, from the
+    /// directory that holds `.cargo`, and whether or not the resolve uses it.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_patch_in_the_configuration_is_staged() -> eyre::Result<()> {
+        let app = indoc! {r#"
+            [package]
+            name = "app"
+            version = "0.1.0"
+            edition = "2024"
+
+            [dependencies]
+            codec = "9"
+        "#};
+        let package = |name: &str| {
+            formatdoc! {r#"
+                [package]
+                name = "{name}"
+                version = "9.0.0"
+                edition = "2024"
+            "#}
+        };
+        let (codec, spare) = (package("codec"), package("spare"));
+        let above = indoc! {r#"
+            [patch.crates-io]
+            codec = { path = "kit/codec" }
+        "#};
+        let own = indoc! {r#"
+            [patch.crates-io]
+            spare = { path = "../kit/spare" }
+        "#};
+        let directory = tempfile::tempdir()?;
+        let base = canonical_root(&directory)?;
+        let files = [
+            (".cargo/config.toml", above),
+            ("app/.cargo/config.toml", own),
+            ("app/Cargo.toml", app),
+            ("app/src/lib.rs", ""),
+            ("kit/codec/Cargo.toml", codec.as_str()),
+            ("kit/codec/src/lib.rs", ""),
+            ("kit/spare/Cargo.toml", spare.as_str()),
+            ("kit/spare/src/lib.rs", ""),
+        ];
+        write_all(&base, &files)?;
+        let root = base.join("app");
+        generate_lock(&root)?;
+
+        let stage = staged(&root).await?;
+
+        for package in ["codec", "spare"] {
+            let copy = stage.staged.root.join("../kit").join(package);
+            assert!(copy.join("src/lib.rs").is_file(), "{package}");
+        }
         Ok(())
     }
 

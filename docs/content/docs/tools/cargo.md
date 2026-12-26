@@ -160,7 +160,6 @@ closure:
 
 - Cargo configuration `include`
 - legacy `paths`
-- path-backed config patches
 - local registries
 - file-backed registry indices, including `CARGO_REGISTRIES_<NAME>_INDEX` overrides
 
