@@ -1,6 +1,6 @@
 ---
 title: Go
-description: "How cooldown reads Go modules, where it gets their publish times, and how it runs go."
+description: "How cooldown reads Go modules, what the age of a version means, and how it runs go."
 weight: 2
 ---
 
@@ -14,8 +14,12 @@ A Go project is a module: `cooldown` reads its `go.mod` and `go.sum`.
 
 ## Registry
 
-Publish times come from the module proxy, through each version's `@v/<ver>.info`. `cooldown` asks
-the proxies `go env GOPROXY` prints, so a proxy saved with `go env -w` counts too.
+A version is as old as its commit. The module proxy gives that date in the version's
+`@v/<ver>.info`, and records no publish time, so a new tag on an old commit passes the cooldown at
+once. [Publish times]({{< ref "../security.md#publish-times-and-the-cache" >}}) says what that means
+for the protection a cooldown gives.
+
+`cooldown` asks the proxies `go env GOPROXY` prints, so a proxy saved with `go env -w` counts too.
 
 It asks no proxy for a private module, one that `go env GONOPROXY` covers, which defaults to
 `GOPRIVATE`. The age of such a module is unknown, and it has no registry.

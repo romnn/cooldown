@@ -1,5 +1,6 @@
 //! The GOPROXY-backed [`PackageRegistry`]. Publish times come from `.info` `Time` fields parsed to
 //! typed instants (never compared as strings).
+//! Such a time is that of the version's commit, since no proxy records when a version was published.
 //! Module paths are escaped with the `!`-lowercase rule; 404/410 is the single "absent" signal.
 
 use crate::semver;
@@ -44,7 +45,7 @@ struct ProxyBase {
 pub struct ProxyInfo {
     /// The canonical version string reported by the proxy.
     pub version: String,
-    /// The publish time, if the `.info` response carried a parseable `Time` field.
+    /// The time of the version's commit, if the `.info` response carried a parseable `Time` field.
     pub time: Option<Timestamp>,
 }
 

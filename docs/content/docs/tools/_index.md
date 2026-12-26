@@ -57,7 +57,7 @@ across ecosystems.
 One generic adapter is specialised per lockfile format. Publish times come from each registry's own
 metadata:
 
-- **Go:** GOPROXY `@v/<ver>.info`.
+- **Go:** GOPROXY `@v/<ver>.info`, which has the time of the commit rather than of publishing.
 - **Rust:** crates.io.
 - **Python:** PyPI and anaconda.org.
 - **JavaScript:** the npm registry and JSR.

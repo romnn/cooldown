@@ -76,6 +76,8 @@ The lock file is named for the directory and the family, so a `cooldown` from be
 
 A release is as old as its registry says, or as the lock says where the tool records publish times there, as uv and pixi do. `cooldown` has no second source for that date, so it cannot tell when it is wrong.
 
+**Go is the weak spot.** No Go proxy says when a version was published. The date it gives is that of the commit, which whoever makes the commit chooses. A version tagged today on an old or backdated commit is old enough at once, so for Go a cooldown holds back the ordinary new release, but not an attacker who sets the date.
+
 Registry answers are cached. Two flags control how the cache is used:
 
 - **`--offline`:** turns every cache miss into `unknown-age` (never a false "ok").
