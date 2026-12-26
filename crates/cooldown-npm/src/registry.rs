@@ -21,9 +21,7 @@ pub const NPM: &str = "npm";
 /// A client for the [npm registry].
 ///
 /// It fetches the package document (the full version list plus the `time` map) and derives each
-/// release's publish instant from `time[version]`. HTTP is shared and cached via [`SharedHttp`];
-/// publish times pass through the store's monotonic guard so a version's recorded time never moves
-/// backwards across runs.
+/// release's publish instant from `time[version]`. HTTP is shared and cached via [`SharedHttp`].
 ///
 /// [npm registry]: https://github.com/npm/registry/blob/main/docs/REGISTRY-API.md
 #[derive(Clone)]
@@ -217,16 +215,6 @@ impl NpmRegistry {
         NPM.to_string()
     }
 
-    fn guard(&self, name: &str, vers: &str, t: Option<Timestamp>) -> Option<Timestamp> {
-        let t = t?;
-        Some(
-            self.http
-                .publish_store()
-                .guard(&format!("npm|{name}@{vers}"), t)
-                .effective,
-        )
-    }
-
     /// The package-document URL. A scoped name (`@scope/pkg`) keeps its leading `@` but the
     /// separating slash is percent-encoded, as the registry expects.
     fn doc_url(&self, name: &str) -> String {
@@ -321,7 +309,7 @@ impl NpmRegistry {
         outcome.clone().map_err(CoreError::from)
     }
 
-    /// Returns the guarded publish instant of `version` from the package document, read once per
+    /// Returns the publish instant of `version` from the package document, read once per
     /// `batch`, or `None` when the package or its publish time is unknown, or when this registry
     /// does not serve one of the locked `artifacts`.
     pub(crate) async fn locked_published_at(
@@ -337,13 +325,10 @@ impl NpmRegistry {
         if !doc.serves(version, artifacts) {
             return Ok(None);
         }
-        Ok(self.guard(
-            &pkg.name,
-            version.as_str(),
-            doc.time
-                .get(version.as_str())
-                .and_then(|s| s.parse::<Timestamp>().ok()),
-        ))
+        Ok(doc
+            .time
+            .get(version.as_str())
+            .and_then(|s| s.parse::<Timestamp>().ok()))
     }
 }
 
@@ -413,14 +398,11 @@ impl NpmRegistry {
             });
         }
         let releases = installable_releases(&doc)
-            .map(|release| {
-                let published_at = self.guard(name, release.version, release.published_at);
-                RawRelease {
-                    version: Version::new(release.version.to_string()),
-                    published_at,
-                    yanked: false,
-                    artifacts: Vec::new(),
-                }
+            .map(|release| RawRelease {
+                version: Version::new(release.version.to_string()),
+                published_at: release.published_at,
+                yanked: false,
+                artifacts: Vec::new(),
             })
             .collect();
         Ok(NpmPackument {

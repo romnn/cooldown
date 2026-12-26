@@ -18,8 +18,7 @@ pub const JSR: &str = "jsr";
 
 /// A client for the [JSR] registry, implementing [`PackageRegistry`] against `meta.json`.
 ///
-/// HTTP is shared and cached via [`SharedHttp`]; publish times pass through the store's monotonic
-/// guard so a version's recorded time never moves backwards across runs.
+/// HTTP is shared and cached via [`SharedHttp`].
 ///
 /// [JSR]: https://jsr.io
 #[derive(Clone)]
@@ -60,16 +59,6 @@ impl JsrRegistry {
         JSR.to_string()
     }
 
-    fn guard(&self, name: &str, vers: &str, t: Option<Timestamp>) -> Option<Timestamp> {
-        let t = t?;
-        Some(
-            self.http
-                .publish_store()
-                .guard(&format!("jsr|{name}@{vers}"), t)
-                .effective,
-        )
-    }
-
     /// The `meta.json` URL for a scoped package name (`@scope/name`), which JSR serves verbatim in
     /// the path.
     fn meta_url(&self, name: &str) -> String {
@@ -100,13 +89,10 @@ impl PackageRegistry for JsrRegistry {
             .versions
             .into_iter()
             .map(|(vers, info)| {
-                let published_at = self.guard(
-                    &package.name,
-                    &vers,
-                    info.created_at
-                        .as_deref()
-                        .and_then(|s| s.parse::<Timestamp>().ok()),
-                );
+                let published_at = info
+                    .created_at
+                    .as_deref()
+                    .and_then(|s| s.parse::<Timestamp>().ok());
                 RawRelease {
                     version: Version::new(vers),
                     published_at,
@@ -126,13 +112,10 @@ impl PackageRegistry for JsrRegistry {
         let Some(meta) = self.get_meta(&pkg.name, version).await? else {
             return Ok(None);
         };
-        Ok(self.guard(
-            &pkg.name,
-            version.as_str(),
-            meta.versions
-                .get(version.as_str())
-                .and_then(|info| info.created_at.as_deref())
-                .and_then(|s| s.parse::<Timestamp>().ok()),
-        ))
+        Ok(meta
+            .versions
+            .get(version.as_str())
+            .and_then(|info| info.created_at.as_deref())
+            .and_then(|s| s.parse::<Timestamp>().ok()))
     }
 }

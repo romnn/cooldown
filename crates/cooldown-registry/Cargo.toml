@@ -1,6 +1,6 @@
 [package]
 name = "cooldown-registry"
-description = "Shared HTTP client, on-disk metadata cache (with a monotonic publish-time floor), and per-host concurrency for cooldown registry adapters."
+description = "Shared HTTP client, on-disk metadata cache, and per-host concurrency for cooldown registry adapters."
 version.workspace = true
 edition.workspace = true
 license.workspace = true

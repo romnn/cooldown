@@ -101,6 +101,8 @@
   second package linking the same native library, now says so on its row,** naming the feature
   and who enables it, or the library and both packages, instead of only `failed to select a
   version`.
+- **The docs no longer promise that a backdated release is rejected.** The record of publish times
+  behind that promise was never saved, so it ended with each run, and it is gone.
 - **pnpm `duplicate_copy` warnings for a package that already had several versions now list every
   version before and after the run,** and name what holds or requires each copy, the ones that
   stayed included.

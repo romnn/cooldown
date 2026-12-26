@@ -69,16 +69,6 @@ impl Conda {
         CONDA.to_string()
     }
 
-    fn guard(&self, name: &str, vers: &str, t: Option<Timestamp>) -> Option<Timestamp> {
-        let t = t?;
-        Some(
-            self.http
-                .publish_store()
-                .guard(&format!("conda|{name}@{vers}"), t)
-                .effective,
-        )
-    }
-
     async fn get_doc(&self, name: &str, locked: &Version) -> Result<Option<PackageDoc>, CoreError> {
         let url = format!(
             "{}/package/{}/{name}",
@@ -129,14 +119,11 @@ impl PackageRegistry for Conda {
         Ok(doc
             .versions
             .into_iter()
-            .map(|vers| {
-                let published_at = self.guard(&package.name, &vers, times.get(&vers).copied());
-                RawRelease {
-                    version: Version::new(vers),
-                    published_at,
-                    yanked: false,
-                    artifacts: Vec::new(),
-                }
+            .map(|vers| RawRelease {
+                published_at: times.get(&vers).copied(),
+                version: Version::new(vers),
+                yanked: false,
+                artifacts: Vec::new(),
             })
             .collect())
     }
@@ -151,10 +138,6 @@ impl PackageRegistry for Conda {
             return Ok(None);
         };
         let times = Self::earliest_times(doc.files);
-        Ok(self.guard(
-            &pkg.name,
-            version.as_str(),
-            times.get(version.as_str()).copied(),
-        ))
+        Ok(times.get(version.as_str()).copied())
     }
 }

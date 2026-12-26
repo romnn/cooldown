@@ -9,8 +9,7 @@
 //! Failure stays fail-open at the caller: an unreachable feed can only fail to shorten a
 //! window.
 //! A response served from a cache past its TTL marks the whole fetch stale, and stale advisory
-//! data may annotate but never shorten — the feed is a *loosening* input, so its trust rule is
-//! the inverse of the registry's monotonic publish-time floor.
+//! data may annotate but never shorten, since the feed is a *loosening* input.
 
 use crate::http::SharedHttp;
 use async_trait::async_trait;

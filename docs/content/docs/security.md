@@ -1,6 +1,6 @@
 ---
 title: Security model
-description: "What cooldown defends against and what it does not, the resolved graph as the risk surface, cache hardening and audited escape hatches."
+description: "What cooldown defends against and what it does not, the resolved graph as the risk surface, where publish times come from and audited escape hatches."
 weight: 7
 ---
 
@@ -72,21 +72,16 @@ Every tool installs into the same `node_modules` or `.venv` in a directory, so t
 
 The lock file is named for the directory and the family, so a `cooldown` from before the per-family locks does not see a newer `cooldown`'s locks, nor the reverse. Do not run the two side by side in one repository.
 
-## Cache hardening
+## Publish times and the cache
 
-Publish times are cached, and the cache is treated as adversarial input:
+A release is as old as its registry says, or as the lock says where the tool records publish times there, as uv and pixi do. `cooldown` has no second source for that date, so it cannot tell when it is wrong.
 
-- A cached publish time may **never move earlier** on refresh — it is a monotonic floor.
-- A **backdated** upstream timestamp (a release claiming to be older than what was already recorded) is rejected, not trusted.
-
-This closes the obvious bypass — an attacker backdating a release so it appears to have already cleared the window.
-
-Two flags control how the cache is used at the boundary:
+Registry answers are cached. Two flags control how the cache is used:
 
 - **`--offline`:** turns every cache miss into `unknown-age` (never a false "ok").
 - **`--fresh`:** ignores the cache entirely and re-fetches — the right choice for a CI gate that must not pass on stale data.
 
-The [advisory feed]({{< ref "configuration/advisories.md" >}}) inverts the rule, because it is a *loosening* input where publish times are a tightening one: stale cached advisory data may still annotate a row, but it never shortens a window — the shorten mode degrades to annotate-only, with a warning. An unreachable feed likewise fails open (the ordinary, stricter window stands) where a registry outage fails closed.
+The [advisory feed]({{< ref "configuration/advisories.md" >}}) can loosen the policy, so its cached data counts for less once it is stale: it may still annotate a row, but it never shortens a window — the shorten mode degrades to annotate-only, with a warning. An unreachable feed likewise fails open (the ordinary, stricter window stands) where a registry outage fails closed.
 
 ## Escape hatches are explicit and audited
 

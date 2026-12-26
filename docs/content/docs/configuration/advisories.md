@@ -126,9 +126,7 @@ The feed's failure semantics are deliberately the *inverse* of the registry's:
   `flag` for that project, with a warning saying so. When staleness arrives later — an upgrade's
   re-lock introduces packages the settled snapshot must grow to cover — the demotion is scoped to
   exactly those packages: their evidence still annotates and still warns when a `fix` rollback
-  would re-enter an advisory, but never earns the security window. The registry cache's rule is a monotonic
-  *floor* because publish times are a tightening input; the advisory feed is a *loosening* input,
-  so its trust rule points the other way.
+  would re-enter an advisory, but never earns the security window.
 - **A `floor` still clamps the security window.** By default the worst a poisoned or lying feed
   can do is drop a window to your [`floor`]({{< ref "precedence.md" >}}). To let the security
   window undercut a floor, declare `bypass-floor = true` **in the floor's own layer** — the same

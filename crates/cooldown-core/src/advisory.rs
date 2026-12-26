@@ -283,8 +283,8 @@ pub struct PackageAdvisories {
 /// One batched advisory fetch: the per-package advisories plus whether any of it was served
 /// from a stale cache.
 ///
-/// Stale advisory data may still annotate, but must never shorten a window — the feed is a
-/// *loosening* input, so the trust rule is the inverse of the registry's monotonic floor.
+/// Stale advisory data may still annotate, but must never shorten a window, since the feed is a
+/// *loosening* input.
 #[derive(Debug, Clone)]
 pub struct AdvisoryFetch {
     /// The advisories per queried package (packages with none are omitted).

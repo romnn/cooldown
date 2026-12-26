@@ -1,6 +1,6 @@
 //! The crates.io sparse-index [`PackageRegistry`]. The modern sparse index carries a `pubtime` per
 //! version (RFC3339), so one fetch per crate yields versions + yanked + publish time — no API call
-//! and no rate-limit gymnastics. Publish times pass through the monotonic floor.
+//! and no rate-limit gymnastics.
 
 use async_trait::async_trait;
 use cooldown_core::{ArtifactId, CoreError, PackageId, PackageRegistry, RawRelease, Version};
@@ -162,16 +162,6 @@ impl CratesIoIndex {
         let lines = self.fetch_lines(requirer, |_| true).await?;
         Ok(admitting(lines, dependency, version))
     }
-
-    fn guard(&self, name: &str, vers: &str, t: Option<Timestamp>) -> Option<Timestamp> {
-        let t = t?;
-        Some(
-            self.http
-                .publish_store()
-                .guard(&format!("cargo|{name}@{vers}"), t)
-                .effective,
-        )
-    }
 }
 
 impl CratesIoIndex {
@@ -199,11 +189,10 @@ impl PackageRegistry for CratesIoIndex {
         Ok(lines
             .into_iter()
             .map(|l| {
-                let t = l
+                let published_at = l
                     .pubtime
                     .as_deref()
                     .and_then(|s| s.parse::<Timestamp>().ok());
-                let published_at = self.guard(&package.name, &l.vers, t);
                 RawRelease {
                     version: Version::new(l.vers),
                     published_at,
@@ -221,16 +210,11 @@ impl PackageRegistry for CratesIoIndex {
         _artifacts: &[ArtifactId],
     ) -> Result<Option<Timestamp>, CoreError> {
         let lines = self.fetch_versions(&pkg.name, version).await?;
-        match lines.into_iter().find(|l| l.vers == version.as_str()) {
-            Some(l) => {
-                let t = l
-                    .pubtime
-                    .as_deref()
-                    .and_then(|s| s.parse::<Timestamp>().ok());
-                Ok(self.guard(&pkg.name, version.as_str(), t))
-            }
-            None => Ok(None),
-        }
+        Ok(lines
+            .into_iter()
+            .find(|l| l.vers == version.as_str())
+            .and_then(|l| l.pubtime)
+            .and_then(|s| s.parse::<Timestamp>().ok()))
     }
 }
 

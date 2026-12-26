@@ -1,15 +1,9 @@
-//! On-disk metadata cache with provenance, plus the monotonic publish-time floor.
-//!
-//! **Trust hardening:** a cached publish time may never move *earlier* on refresh. A backdated
-//! upstream timestamp (an attempt to make a fresh version look mature) is rejected and flagged, not
-//! trusted — the stored value only ever ratchets later (younger), the conservative direction.
+//! On-disk metadata cache with provenance.
 
 use crate::http::shown_url;
 use cooldown_core::CoreError;
 use cooldown_core::fs::{atomic_write, fnv1a_64, hex_sha256};
 use jiff::Timestamp;
-use parking_lot::Mutex;
-use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
 pub(crate) fn protect_from_prune(cache_dir: &Path) -> Option<std::fs::File> {
@@ -44,7 +38,7 @@ pub struct PrunedCache {
     pub busy: bool,
 }
 
-/// Removes old HTTP entries while preserving publication trust and active cache users.
+/// Removes old HTTP entries while preserving active cache users.
 ///
 /// The maintenance lock is exclusive and non-blocking; a busy cache is skipped.
 /// Only correctly named, parseable cache entries are eligible, never symbolic links.
@@ -264,130 +258,6 @@ pub fn write_entry(cache_dir: &Path, key: &str, entry: &CacheEntry) -> Result<()
     atomic_write(&path, &bytes)
 }
 
-/// The outcome of guarding an observed publish time against the monotonic floor.
-///
-/// Returned by [`PublishStore::guard`].
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct GuardedTime {
-    /// The effective (trusted) publish instant — never earlier than any previously observed one.
-    pub effective: Timestamp,
-    /// `true` if the upstream value was earlier than the stored floor (a rejected backdating).
-    pub backdated: bool,
-}
-
-/// A persisted store of the latest-trusted publish instant per key `(package@version@registry)`.
-///
-/// Loaded once per run with [`Self::load`], updated as publish times are observed
-/// ([`Self::guard`]), and flushed with [`Self::save`]. The store is the home of the trust
-/// hardening described at the module level: a stored instant only ever ratchets later (younger),
-/// never earlier, so a backdated upstream timestamp cannot make a fresh version look mature.
-///
-/// # Examples
-///
-/// ```
-/// use cooldown_registry::PublishStore;
-/// use jiff::Timestamp;
-///
-/// // A fresh, empty directory: no prior floor, so the first observation is trusted as-is.
-/// let dir = std::env::temp_dir().join(format!("cooldown-doctest-{}", std::process::id()));
-/// let store = PublishStore::load(&dir);
-/// let later: Timestamp = "2026-06-15T00:00:00Z".parse().unwrap();
-/// let earlier: Timestamp = "2026-06-01T00:00:00Z".parse().unwrap();
-///
-/// let first = store.guard("serde@1.0.0", later);
-/// assert!(!first.backdated);
-///
-/// // A later refresh that claims an earlier instant is rejected; the floor holds.
-/// let second = store.guard("serde@1.0.0", earlier);
-/// assert!(second.backdated);
-/// assert_eq!(second.effective, later);
-/// ```
-pub struct PublishStore {
-    path: PathBuf,
-    inner: Mutex<HashMap<String, String>>,
-}
-
-impl PublishStore {
-    /// Loads the store under `cache_dir`, starting empty if it is absent or unreadable.
-    ///
-    /// A missing or corrupt `publish-times.json` is treated as an empty store rather than an
-    /// error: the floor it protects is rebuilt as publish times are re-observed.
-    #[must_use]
-    pub fn load(cache_dir: &Path) -> Self {
-        let path = cache_dir.join("publish-times.json");
-        let inner = match std::fs::read(&path) {
-            Ok(bytes) => {
-                serde_json::from_slice::<HashMap<String, String>>(&bytes).unwrap_or_else(|error| {
-                    tracing::warn!(
-                        path = %path.display(),
-                        error = %error,
-                        "discarding corrupt publish-time store"
-                    );
-                    HashMap::new()
-                })
-            }
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => HashMap::new(),
-            Err(error) => {
-                tracing::warn!(
-                    path = %path.display(),
-                    error = %error,
-                    "discarding unreadable publish-time store"
-                );
-                HashMap::new()
-            }
-        };
-        PublishStore {
-            path,
-            inner: Mutex::new(inner),
-        }
-    }
-
-    /// Guards an observed publish instant against the stored monotonic floor for `key`.
-    ///
-    /// The effective value never moves earlier than any previously stored one. This records the
-    /// (possibly unchanged) floor and reports, via [`GuardedTime::backdated`], whether the
-    /// observation was a rejected backdating.
-    ///
-    /// A poisoned lock (a thread panicked while holding it) is recovered rather than propagated:
-    /// the guarded map is a plain string-to-string table with no cross-entry invariant, so a
-    /// partial write cannot leave it inconsistent.
-    pub fn guard(&self, key: &str, observed: Timestamp) -> GuardedTime {
-        let mut map = self.inner.lock();
-        match map.get(key).and_then(|s| s.parse::<Timestamp>().ok()) {
-            Some(stored) if stored > observed => GuardedTime {
-                effective: stored,
-                backdated: true,
-            },
-            _ => {
-                map.insert(key.to_string(), observed.to_string());
-                GuardedTime {
-                    effective: observed,
-                    backdated: false,
-                }
-            }
-        }
-    }
-
-    /// Persists the store to `publish-times.json` under the cache directory.
-    ///
-    /// A poisoned lock is recovered rather than propagated, for the same reason as in
-    /// [`Self::guard`]: the guarded map carries no invariant a partial write could break.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`CoreError::Filesystem`] if the cache directory cannot be created or the file
-    /// cannot be written, or [`CoreError::Serialization`] if the store cannot be serialized.
-    pub fn save(&self) -> Result<(), CoreError> {
-        if let Some(parent) = self.path.parent() {
-            std::fs::create_dir_all(parent)?;
-        }
-        let map = self.inner.lock();
-        let bytes = serde_json::to_vec_pretty(&*map)
-            .map_err(|e| CoreError::Serialization(format!("serialize publish store: {e}")))?;
-        atomic_write(&self.path, &bytes)
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -430,7 +300,7 @@ mod tests {
     }
 
     #[test]
-    fn prune_respects_live_clients_and_preserves_publish_trust() -> Result<(), CoreError> {
+    fn prune_respects_live_clients_and_files_it_does_not_own() -> Result<(), CoreError> {
         let directory = tempfile::tempdir()?;
         let cache = directory.path();
         let entry = response("package data");
@@ -440,8 +310,6 @@ mod tests {
         write_entry(cache, credentialed, &entry)?;
         let legacy = legacy_entry_path(cache, plain);
         write_raw(&legacy, plain, None, &entry)?;
-        let trust = cache.join("publish-times.json");
-        std::fs::write(&trust, "trust evidence")?;
         let unrelated = cache.join("http").join("unknown.json");
         std::fs::write(&unrelated, "{}")?;
         // Cache-shaped files whose name is not the one their content proves: an earlier entry
@@ -482,7 +350,6 @@ mod tests {
         assert!(!path_for(cache, credentialed).exists());
         assert!(!legacy.exists());
         // Everything else stays.
-        assert!(trust.exists());
         assert!(unrelated.exists());
         assert!(misnamed_legacy.exists());
         assert!(misnamed.exists());
@@ -559,35 +426,6 @@ mod tests {
         let stored = std::fs::read_to_string(path_for(cache, key))?;
         assert!(!stored.contains("secret"), "{stored}");
         Ok(())
-    }
-
-    #[test]
-    fn publish_floor_rejects_backdating() {
-        let dir = tempfile::tempdir().unwrap();
-        let store = PublishStore::load(dir.path());
-        let later: Timestamp = "2026-06-15T00:00:00Z".parse().unwrap();
-        let earlier: Timestamp = "2026-06-01T00:00:00Z".parse().unwrap();
-
-        let first = store.guard("pkg@v1", later);
-        assert!(!first.backdated);
-        assert_eq!(first.effective, later);
-
-        // A later refresh claims an earlier time → rejected, floor held, flagged.
-        let second = store.guard("pkg@v1", earlier);
-        assert!(second.backdated);
-        assert_eq!(second.effective, later);
-    }
-
-    #[test]
-    fn publish_floor_allows_later() {
-        let dir = tempfile::tempdir().unwrap();
-        let store = PublishStore::load(dir.path());
-        let t1: Timestamp = "2026-06-01T00:00:00Z".parse().unwrap();
-        let t2: Timestamp = "2026-06-10T00:00:00Z".parse().unwrap();
-        store.guard("pkg@v1", t1);
-        let g = store.guard("pkg@v1", t2);
-        assert!(!g.backdated);
-        assert_eq!(g.effective, t2);
     }
 
     #[test]
