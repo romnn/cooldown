@@ -12,13 +12,11 @@ mod manifest;
 
 use crate::lock::Kind;
 use crate::registry::{CONDA, Conda};
-use crate::tool::locked_release;
-use crate::version::{self, versions_of};
+use crate::tool::{date_locked, locked_release};
+use crate::version::{build_releases, versions_of};
 use async_trait::async_trait;
 use camino::{Utf8Path, Utf8PathBuf};
-use cooldown_adapter_util::{
-    Driver, build_registry_releases, canonical_path, single_lock_journal, verify_current_unknown,
-};
+use cooldown_adapter_util::{Driver, canonical_path, single_lock_journal, verify_current_unknown};
 use cooldown_core::{
     ApplyAttempt, ApplyObserver, ApplyReport, ArtifactId, CandidateScope, Capabilities, Change,
     CoreError, DepScope, Dependency, FetchContext, LockVerifyReport, NativePolicyLayer, PackageId,
@@ -189,12 +187,23 @@ impl ToolRead for PixiTool {
         }
     }
 
-    fn classify_update_kind(&self, from: &str, to: &str) -> Option<UpdateKind> {
-        version::classify_kind(from, to)
+    fn classify_update_kind(
+        &self,
+        package: &PackageId,
+        from: &str,
+        to: &str,
+    ) -> Option<UpdateKind> {
+        (versions_of(package.registry.as_deref()).classify_kind)(from, to)
     }
 
-    fn compare_versions(&self, left: &str, right: &str) -> Option<std::cmp::Ordering> {
-        Some(version::compare(left, right))
+    fn compare_versions(
+        &self,
+        package: &PackageId,
+        left: &str,
+        right: &str,
+    ) -> Option<std::cmp::Ordering> {
+        let versions = versions_of(package.registry.as_deref());
+        Some((versions.compare)(left, right))
     }
 
     /// `check` refuses every `pixi.lock`.
@@ -275,15 +284,10 @@ impl ReleaseFetcher for PixiTool {
             .registry(dep)
             .releases(&dep.package, &dep.current)
             .await?;
-        let versions = versions_of(dep.package.registry.as_deref());
-        let mut releases = build_registry_releases(dep.current.as_str(), raw, versions);
-        if dep.package.registry.as_deref() == Some(CONDA) {
-            let age = locked_age(&dep.artifacts);
-            for release in &mut releases {
-                if release.version == dep.current {
-                    release.published_at = age;
-                }
-            }
+        let registry = dep.package.registry.as_deref();
+        let mut releases = build_releases(registry, dep.current.as_str(), raw);
+        if registry == Some(CONDA) {
+            date_locked(&mut releases, dep, locked_age(&dep.artifacts));
         }
         Ok(releases)
     }

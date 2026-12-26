@@ -187,9 +187,17 @@ pub fn build_registry_releases(
         .collect();
     releases.sort_by(|a, b| (classifier.compare)(a.version.as_str(), b.version.as_str()));
     releases.dedup_by(|a, b| a.version == b.version);
-    for (index, release) in releases.iter_mut().enumerate() {
-        let token = u32::try_from(index).unwrap_or(u32::MAX);
-        release.order = ReleaseOrder(token.to_be_bytes().to_vec());
+    // Two spellings of one version, such as `1.1` and `1.1.0`, are no step apart.
+    let mut token = 0u32;
+    let mut previous: Option<&Version> = None;
+    for Release { version, order, .. } in &mut releases {
+        if previous.is_some_and(|previous| {
+            (classifier.compare)(previous.as_str(), version.as_str()).is_ne()
+        }) {
+            token = token.saturating_add(1);
+        }
+        *order = ReleaseOrder(token.to_be_bytes().to_vec());
+        previous = Some(version);
     }
     cooldown_core::debug_assert_sorted(&releases);
     releases

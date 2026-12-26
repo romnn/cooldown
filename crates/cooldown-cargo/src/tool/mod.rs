@@ -567,11 +567,21 @@ impl ToolRead for CargoTool {
         crate::ownership::nested_ownership(primary, nested)
     }
 
-    fn classify_update_kind(&self, from: &str, to: &str) -> Option<UpdateKind> {
+    fn classify_update_kind(
+        &self,
+        _package: &PackageId,
+        from: &str,
+        to: &str,
+    ) -> Option<UpdateKind> {
         version::classify_kind(from, to)
     }
 
-    fn compare_versions(&self, left: &str, right: &str) -> Option<std::cmp::Ordering> {
+    fn compare_versions(
+        &self,
+        _package: &PackageId,
+        left: &str,
+        right: &str,
+    ) -> Option<std::cmp::Ordering> {
         Some(version::compare(left, right))
     }
 

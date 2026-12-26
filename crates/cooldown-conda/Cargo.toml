@@ -27,6 +27,7 @@ serde-saphyr.workspace = true
 tempfile.workspace = true
 toml_edit.workspace = true
 humantime.workspace = true
+rattler_conda_version.workspace = true
 tracing.workspace = true
 
 [dev-dependencies]

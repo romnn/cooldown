@@ -86,8 +86,8 @@
   `outdated` called everything up to date. A pin is now dated by the builds the lock names.
 - **conda: `upgrade` and `fix` hold every package and run nothing.** They ran `conda install`, which
   changed the active environment and never the lock.
-- **conda and pixi: packages are ordered by conda's own version rules.** `tzdata` 2026e, `jpeg` 9e and every R
-  package such as `r-matrix` 1.7_6 had an unknown age and got no update, and `tzdata` 2025b counted as a beta.
+- **conda and pixi: versions such as `jpeg` 9e, `tzdata` 2026e and `r-matrix` 1.7_6 are recognized.** They
+  had an unknown age and got no update. The letter of `tzdata` 2025b no longer makes it a beta.
 - **A slow resolve in one tool no longer stalls the others:** each tool of a run now works on its
   own task, so a finished pnpm command is picked up while Cargo is still computing.
 - **`--fresh` asks the registries even when the config or `COOLDOWN_OFFLINE` says offline.** It was

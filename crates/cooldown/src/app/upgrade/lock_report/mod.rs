@@ -974,7 +974,11 @@ fn edge_rows<'a>(
                 pctx: report.pctx,
                 // Informational: the kind of the binding jump, when classifiable.
                 kind: reader
-                    .classify_update_kind(rebind.from.as_str(), rebind.to.as_str())
+                    .classify_update_kind(
+                        &rebind.dependency,
+                        rebind.from.as_str(),
+                        rebind.to.as_str(),
+                    )
                     .unwrap_or(UpdateKind::Minor),
                 rebind: rebind.clone(),
             })

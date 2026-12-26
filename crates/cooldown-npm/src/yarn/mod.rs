@@ -48,8 +48,8 @@ use cooldown_core::{
     ApplyAttempt, ApplyObserver, ApplyReport, CandidateScope, Capabilities, CoreError, Declaration,
     DepScope, Dependency, Diagnostic, EdgeNormalizationReport, EdgePolicy, EdgeRebind,
     FetchContext, LockStatus, LockVerifyReport, MemberRef, MutationBaseline, MutationExecution,
-    MutationRecovery, NativePolicyLayer, NestedOwnership, Plan, PreparedMutation, Project,
-    ProjectMarker, ProjectMutationJournal, ProjectMutationState, Release, ReleaseFetcher,
+    MutationRecovery, NativePolicyLayer, NestedOwnership, PackageId, Plan, PreparedMutation,
+    Project, ProjectMarker, ProjectMutationJournal, ProjectMutationState, Release, ReleaseFetcher,
     ResolveInputs, ResolvedPolicy, Result, SyncReport, SyncScope, TargetFallback, Tool, ToolId,
     ToolRead, ToolWrite, UnjudgedPackage, UpdateKind, VerifyReport,
 };
@@ -552,12 +552,22 @@ impl ToolRead for YarnTool {
         self.classic.nested_ownership(primary, nested)
     }
 
-    fn classify_update_kind(&self, from: &str, to: &str) -> Option<UpdateKind> {
-        self.classic.classify_update_kind(from, to)
+    fn classify_update_kind(
+        &self,
+        package: &PackageId,
+        from: &str,
+        to: &str,
+    ) -> Option<UpdateKind> {
+        self.classic.classify_update_kind(package, from, to)
     }
 
-    fn compare_versions(&self, left: &str, right: &str) -> Option<std::cmp::Ordering> {
-        self.classic.compare_versions(left, right)
+    fn compare_versions(
+        &self,
+        package: &PackageId,
+        left: &str,
+        right: &str,
+    ) -> Option<std::cmp::Ordering> {
+        self.classic.compare_versions(package, left, right)
     }
 
     fn advisory_version(&self, version: &str) -> String {
