@@ -319,7 +319,6 @@ struct GraphHeldPin {
     /// The newest older version that would do, which the graph excludes.
     excluded: Version,
     effective: EffectiveHold,
-    baselined: bool,
 }
 
 impl GraphHeldPin {
@@ -331,14 +330,7 @@ impl GraphHeldPin {
         releases: &[Release],
         obstacle: Option<&str>,
     ) -> FixWarning {
-        graph_hold_warning(
-            dep,
-            releases,
-            &self.effective,
-            &self.excluded,
-            obstacle,
-            self.baselined,
-        )
+        graph_hold_warning(dep, releases, &self.effective, &self.excluded, obstacle)
     }
 }
 
@@ -440,15 +432,7 @@ struct FixAuthority {
 /// Decides what `fix` does with the too-fresh `dep`: downgrade it to its target, or leave it in
 /// place with the deferred warning `fix` surfaces once the fixpoint settles — a dep held in an
 /// early round may become fixable in a later one.
-///
-/// `baselined` says the baseline already acknowledges the pin, so the warning never suggests
-/// recording it there.
-fn fix_step(
-    dep: &Dependency,
-    fix: &FixVerdict,
-    authority: FixAuthority,
-    baselined: bool,
-) -> FixStep {
+fn fix_step(dep: &Dependency, fix: &FixVerdict, authority: FixAuthority) -> FixStep {
     let pin = format!("{}@{}", dep.package.name, dep.current);
     let hold = |message: String| {
         FixStep::Hold(FixWarning {
@@ -479,11 +463,6 @@ fn fix_step(
     if let Some(target) = &fix.target {
         return FixStep::Downgrade(target.clone());
     }
-    let wait = if baselined {
-        "wait"
-    } else {
-        "`baseline` it or wait"
-    };
     let reason = match &fix.held {
         Some(FixHold::Graph(excluded)) => return FixStep::GraphHeld(excluded.clone()),
         Some(FixHold::Yanked) => "every eligible older version that has matured is yanked",
@@ -493,7 +472,7 @@ fn fix_step(
         Some(FixHold::NoneMatured) | None => "no older version is known to have matured",
     };
     hold(format!(
-        "{pin} is younger than its cooldown and {reason}; {wait}"
+        "{pin} is younger than its cooldown and {reason}; `baseline` it or wait"
     ))
 }
 
@@ -505,10 +484,8 @@ fn graph_hold_warning(
     effective: &EffectiveHold,
     excluded: &Version,
     obstacle: Option<&str>,
-    baselined: bool,
 ) -> FixWarning {
     let pin = format!("{}@{}", dep.package.name, dep.current);
-    let baseline_or = if baselined { "" } else { "baseline it or " };
     let excluded = format!("{excluded}, the newest matured release fix could move to");
     let obstacle = obstacle
         .map(|obstacle| format!(", and {obstacle}"))
@@ -517,11 +494,11 @@ fn graph_hold_warning(
     // that version.
     let message = match effective.strictest_holder(releases) {
         Some(holder) => format!(
-            "{pin} is younger than its cooldown, but {} {} requires `{}`, which excludes {excluded}{obstacle}; {baseline_or}relax that dependency",
+            "{pin} is younger than its cooldown, but {} {} requires `{}`, which excludes {excluded}{obstacle}; baseline it or relax that dependency",
             holder.requirer, holder.requirer_version, holder.requirement
         ),
         None => format!(
-            "{pin} is younger than its cooldown, but the resolved graph excludes {excluded}{obstacle}; {baseline_or}relax the dependency forcing it"
+            "{pin} is younger than its cooldown, but the resolved graph excludes {excluded}{obstacle}; baseline it or relax the dependency forcing it"
         ),
     };
     FixWarning {
@@ -575,6 +552,9 @@ fn blocked_obstacle(blocked: &room::Blocked) -> String {
         }
         Blocked::Immovable((name, version), Immovable::TransitiveAllowed) => {
             format!("--transitive allow leaves {name} {version} in place")
+        }
+        Blocked::Immovable((name, version), Immovable::Acknowledged) => {
+            format!("the baseline acknowledges {name} {version}")
         }
         Blocked::NoRelease((name, version)) => {
             format!("no release of {name} older than {version} that has matured admits it")
@@ -3674,8 +3654,8 @@ impl<'a, 'b> ProjectUpgradeExecutor<'a, 'b> {
     /// is itself in this set is conditioned on the resolution being fixed, not a real obstacle.
     ///
     /// Only *movable* violations enter the set: a too-fresh transitive `--transitive allow`
-    /// leaves in place, or a pin left alone without `--downgrade-pinned`, holds its dependents
-    /// exactly like a compliant requirer — discounting its edges would plan changes whose only
+    /// leaves in place, a version the baseline acknowledges, or a pin left alone without
+    /// `--downgrade-pinned`, holds its dependents exactly like a compliant requirer — discounting its edges would plan changes whose only
     /// landing path is the atomic reconcile moving the very node the flag promised not to touch.
     /// A violation with no matured target stays in the set: whether it can move is for the
     /// resolver to decide (the `icu_locale_fallback` shape — a fresh-era-only crate that simply
@@ -3726,10 +3706,11 @@ impl<'a, 'b> ProjectUpgradeExecutor<'a, 'b> {
                 &dep_resolve_ctx(rctx, &dep),
                 self.ws.now(),
             );
-            // The two immovable shapes, spelled positively for the lint: an allow-gated
-            // transitive, and a pin without --downgrade-pinned.
+            // The immovable shapes, spelled positively for the lint: an allow-gated transitive, a
+            // pin without --downgrade-pinned, and an acknowledged version.
             let movable = (dep.direct || transitive != TransitiveGate::Allow)
-                && (downgrade_pinned || !dep.pinned);
+                && (downgrade_pinned || !dep.pinned)
+                && !self.is_acknowledged(&dep);
             if fix.current.status == Status::CurrentInCooldown && movable {
                 violations.insert((dep.package.name.clone(), dep.current.as_str().to_string()));
             }
@@ -3774,7 +3755,7 @@ impl<'a, 'b> ProjectUpgradeExecutor<'a, 'b> {
         for (index, (dep, releases, fix, advised)) in evaluated.iter().enumerate() {
             // Only a too-fresh pin needs fixing; a compliant (or exempt / unknown-age) dep is left
             // alone, so `fix` only ever touches what `check` would reject.
-            if fix.current.status != Status::CurrentInCooldown {
+            if fix.current.status != Status::CurrentInCooldown || self.is_acknowledged(dep) {
                 continue;
             }
             let advisory_ctx = advised.as_ref().map(ClassifiedAdvisories::context);
@@ -3795,15 +3776,7 @@ impl<'a, 'b> ProjectUpgradeExecutor<'a, 'b> {
             } else {
                 fix.clone()
             };
-            let baselined = self.ws.baseline.is_acknowledged(
-                self.ctx.pctx.tool.as_str(),
-                &self.project_label,
-                &dep.package.name,
-                dep.current.as_str(),
-                dep.package.registry.as_deref(),
-                self.ws.now(),
-            );
-            let target = match fix_step(dep, &fix, authority, baselined) {
+            let target = match fix_step(dep, &fix, authority) {
                 FixStep::Hold(warning) => {
                     warnings.push(warning);
                     continue;
@@ -3813,7 +3786,6 @@ impl<'a, 'b> ProjectUpgradeExecutor<'a, 'b> {
                         index,
                         excluded,
                         effective,
-                        baselined,
                     });
                     continue;
                 }
@@ -3843,6 +3815,19 @@ impl<'a, 'b> ProjectUpgradeExecutor<'a, 'b> {
             held,
             errors,
         }
+    }
+
+    /// Whether the baseline acknowledges the locked version of `dep`, which every command then
+    /// leaves in place.
+    fn is_acknowledged(&self, dep: &Dependency) -> bool {
+        self.ws.baseline.is_acknowledged(
+            self.ctx.tool_name(),
+            self.project_label(),
+            &dep.package.name,
+            dep.current.as_str(),
+            dep.package.registry.as_deref(),
+            self.ws.now(),
+        )
     }
 
     fn fix_authority(&self, transitive: TransitiveGate, downgrade_pinned: bool) -> FixAuthority {
@@ -3984,6 +3969,8 @@ impl<'a, 'b> ProjectUpgradeExecutor<'a, 'b> {
                 Some(room::Immovable::Pinned)
             } else if authority.transitive == TransitiveGate::Allow && !dep.direct {
                 Some(room::Immovable::TransitiveAllowed)
+            } else if self.is_acknowledged(dep) {
+                Some(room::Immovable::Acknowledged)
             } else {
                 None
             };
@@ -4282,7 +4269,7 @@ impl<'a, 'b> ProjectUpgradeExecutor<'a, 'b> {
                 }
             };
             let FixPlan {
-                changes,
+                mut changes,
                 // The gate over the trial's final graph decides what the upgrade answers for.
                 warnings: _,
                 notes,
@@ -4298,6 +4285,15 @@ impl<'a, 'b> ProjectUpgradeExecutor<'a, 'b> {
                 outcomes.push(outcome);
                 return outcomes;
             }
+            // What was too young before the trial is left to `fix`, unless the run selects it.
+            changes.retain(|change| {
+                let start = BaselineViolation {
+                    package: change.package.clone(),
+                    version: change.from.clone(),
+                };
+                !known.contains(&start)
+                    || Workspace::package_in_scope(self.ctx.opts, &change.package.name)
+            });
             let mut applied = 0;
             if !changes.is_empty() {
                 let outcome = self
@@ -5817,15 +5813,7 @@ impl<'a, 'b> ProjectUpgradeExecutor<'a, 'b> {
             .young
             .as_ref()
             .or((pin.status == Status::CurrentInCooldown).then_some(&pin));
-        let acknowledged = too_young.is_some()
-            && self.ws.baseline.is_acknowledged(
-                self.ctx.tool_name(),
-                self.project_label(),
-                &dep.package.name,
-                dep.current.as_str(),
-                dep.package.registry.as_deref(),
-                self.ws.now(),
-            );
+        let acknowledged = too_young.is_some() && self.is_acknowledged(dep);
         self.record_advisory_evidence(dep, locked, &pin, advisory_ctx.as_ref());
         if let Some(verdict) = too_young
             && !acknowledged

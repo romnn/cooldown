@@ -99,6 +99,9 @@
 - **A Cargo `upgrade` holds the one change whose lock Cargo can no longer resolve, instead of
   blaming its conflict on every change tried after it.** The other changes land, without a refused
   retry for each of them.
+- **`fix` and `upgrade` leave a version that the baseline acknowledges in place.** `fix` downgraded it, and so
+  could an `upgrade` of another package. `upgrade --package` also no longer downgrades a package you did not
+  select and that was too young before the run.
 - **`baseline --prune` deletes only entries it judged.** A run for one project, tool or package used to
   delete all others, with the `reason` and `until` written by hand.
 - **`baseline` fails when a version cannot be looked up,** and leaves the file as it was. An unreachable

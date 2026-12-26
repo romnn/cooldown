@@ -32,6 +32,8 @@ pub(super) enum Immovable {
     Pinned,
     /// A transitive dependency `--transitive allow` leaves in place.
     TransitiveAllowed,
+    /// A version the baseline acknowledges.
+    Acknowledged,
 }
 
 /// Why no room was found: the requirer the search could not move.

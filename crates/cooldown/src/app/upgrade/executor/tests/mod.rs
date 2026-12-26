@@ -1884,7 +1884,7 @@ fn held_below_its_requirer() -> (Dependency, Vec<Release>) {
 }
 
 /// The message of the warning `fix` holds `pin` with, on 2026-12-08 under a 14-day window.
-fn hold_message(pin: &Dependency, releases: &[Release], baselined: bool) -> String {
+fn hold_message(pin: &Dependency, releases: &[Release]) -> String {
     let mut layer = cooldown_core::PolicyLayer::new(cooldown_core::Origin::Default);
     let mut rule = cooldown_core::Rule::new(cooldown_core::Selector::Default);
     rule.window = cooldown_core::ByKind::scalar(cooldown_core::WindowSpec::MinAge(
@@ -1906,30 +1906,24 @@ fn hold_message(pin: &Dependency, releases: &[Release], baselined: bool) -> Stri
         downgrade_pinned: false,
         repins_exact_pins: false,
     };
-    match fix_step(pin, &fix, authority, baselined) {
+    match fix_step(pin, &fix, authority) {
         FixStep::Hold(warning) => warning.message,
         FixStep::GraphHeld(excluded) => {
-            graph_hold_warning(pin, releases, &effective, &excluded, None, baselined).message
+            graph_hold_warning(pin, releases, &effective, &excluded, None).message
         }
         FixStep::Downgrade(target) => panic!("expected a hold, planned {target}"),
     }
 }
 
-/// The warning names the requirer whose requirement excludes the matured release, and suggests a
-/// baseline only for a pin the baseline does not acknowledge yet (#302).
+/// The warning names the requirer whose requirement excludes the matured release (#302).
 #[test]
 fn a_held_pin_names_the_requirer_that_excludes_its_matured_release() {
     let (pin, releases) = held_below_its_requirer();
     assert_eq!(
-        hold_message(&pin, &releases, false),
+        hold_message(&pin, &releases),
         "pin-project-lite@0.2.19 is younger than its cooldown, but tracing 0.1.44 requires `^0.2.9`, \
          which excludes 0.2.6, the newest matured release fix could move to; baseline it or relax that \
          dependency"
-    );
-    assert_eq!(
-        hold_message(&pin, &releases, true),
-        "pin-project-lite@0.2.19 is younger than its cooldown, but tracing 0.1.44 requires `^0.2.9`, \
-         which excludes 0.2.6, the newest matured release fix could move to; relax that dependency"
     );
 }
 
@@ -1939,14 +1933,9 @@ fn a_held_pin_whose_matured_releases_are_yanked_says_so() {
     let (pin, mut releases) = held_below_its_requirer();
     releases.remove(0);
     assert_eq!(
-        hold_message(&pin, &releases, false),
+        hold_message(&pin, &releases),
         "pin-project-lite@0.2.19 is younger than its cooldown and every eligible older version \
          that has matured is yanked; `baseline` it or wait"
-    );
-    assert_eq!(
-        hold_message(&pin, &releases, true),
-        "pin-project-lite@0.2.19 is younger than its cooldown and every eligible older version \
-         that has matured is yanked; wait"
     );
 }
 
