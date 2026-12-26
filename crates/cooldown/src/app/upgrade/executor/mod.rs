@@ -556,6 +556,9 @@ fn blocked_obstacle(blocked: &room::Blocked) -> String {
         Blocked::Immovable((name, version), Immovable::Acknowledged) => {
             format!("the baseline acknowledges {name} {version}")
         }
+        Blocked::Immovable((name, version), Immovable::Unselected) => {
+            format!("--package does not select {name} {version}")
+        }
         Blocked::NoRelease((name, version)) => {
             format!("no release of {name} older than {version} that has matured admits it")
         }
@@ -3653,18 +3656,16 @@ impl<'a, 'b> ProjectUpgradeExecutor<'a, 'b> {
     /// keys the circular-hold discount in pass two: a graph hold contributed by a requirer that
     /// is itself in this set is conditioned on the resolution being fixed, not a real obstacle.
     ///
-    /// Only *movable* violations enter the set: a too-fresh transitive `--transitive allow`
-    /// leaves in place, a version the baseline acknowledges, or a pin left alone without
-    /// `--downgrade-pinned`, holds its dependents exactly like a compliant requirer — discounting its edges would plan changes whose only
-    /// landing path is the atomic reconcile moving the very node the flag promised not to touch.
+    /// Only *movable* violations enter the set: one the run may not downgrade (see
+    /// [`immovable`](Self::immovable)) holds its dependents exactly like a compliant requirer.
+    /// Discounting its edges would plan downgrades that only its own could make room for.
     /// A violation with no matured target stays in the set: whether it can move is for the
     /// resolver to decide (the `icu_locale_fallback` shape — a fresh-era-only crate that simply
     /// drops out once its family moves — depends on discounting it).
     async fn evaluate_fix_candidates<'p>(
         &mut self,
         deps: &[Dependency],
-        transitive: TransitiveGate,
-        downgrade_pinned: bool,
+        authority: FixAuthority,
         rctx: &ResolveContext<'_>,
         advisories: Option<&'p ProjectAdvisories>,
         errors: &mut Vec<Diagnostic>,
@@ -3706,12 +3707,9 @@ impl<'a, 'b> ProjectUpgradeExecutor<'a, 'b> {
                 &dep_resolve_ctx(rctx, &dep),
                 self.ws.now(),
             );
-            // The immovable shapes, spelled positively for the lint: an allow-gated transitive, a
-            // pin without --downgrade-pinned, and an acknowledged version.
-            let movable = (dep.direct || transitive != TransitiveGate::Allow)
-                && (downgrade_pinned || !dep.pinned)
-                && !self.is_acknowledged(&dep);
-            if fix.current.status == Status::CurrentInCooldown && movable {
+            if fix.current.status == Status::CurrentInCooldown
+                && self.immovable(&dep, authority).is_none()
+            {
                 violations.insert((dep.package.name.clone(), dep.current.as_str().to_string()));
             }
             evaluated.push((dep, releases, fix, advised));
@@ -3742,20 +3740,20 @@ impl<'a, 'b> ProjectUpgradeExecutor<'a, 'b> {
         let mut notes = Vec::new();
         let mut errors = Vec::new();
         let (evaluated, violations) = self
-            .evaluate_fix_candidates(
-                deps,
-                transitive,
-                downgrade_pinned,
-                &rctx,
-                advisories.as_deref(),
-                &mut errors,
-            )
+            .evaluate_fix_candidates(deps, authority, &rctx, advisories.as_deref(), &mut errors)
             .await;
         let mut graph_held = Vec::new();
         for (index, (dep, releases, fix, advised)) in evaluated.iter().enumerate() {
             // Only a too-fresh pin needs fixing; a compliant (or exempt / unknown-age) dep is left
             // alone, so `fix` only ever touches what `check` would reject.
-            if fix.current.status != Status::CurrentInCooldown || self.is_acknowledged(dep) {
+            if fix.current.status != Status::CurrentInCooldown {
+                continue;
+            }
+            // `check` passes an acknowledged version, and an unselected one is not this run's.
+            // The other immovable ones get a warning below.
+            if let Some(room::Immovable::Acknowledged | room::Immovable::Unselected) =
+                self.immovable(dep, authority)
+            {
                 continue;
             }
             let advisory_ctx = advised.as_ref().map(ClassifiedAdvisories::context);
@@ -3817,8 +3815,30 @@ impl<'a, 'b> ProjectUpgradeExecutor<'a, 'b> {
         }
     }
 
-    /// Whether the baseline acknowledges the locked version of `dep`, which every command then
-    /// leaves in place.
+    /// Why this run may not choose an older version for the locked `dep`, if it may not.
+    fn immovable(&self, dep: &Dependency, authority: FixAuthority) -> Option<room::Immovable> {
+        // `fix` plans the selected packages alone, while the reconciliation of an `upgrade` reads
+        // the whole graph.
+        let locked_before_the_run = self
+            .starting_pins
+            .get(&dep.package)
+            .is_some_and(|pins| pins.iter().any(|pin| pin.version == dep.current));
+        if self.is_acknowledged(dep) {
+            Some(room::Immovable::Acknowledged)
+        } else if locked_before_the_run
+            && !Workspace::package_in_scope(self.ctx.opts, &dep.package.name)
+        {
+            Some(room::Immovable::Unselected)
+        } else if dep.pinned && !authority.downgrade_pinned {
+            Some(room::Immovable::Pinned)
+        } else if authority.transitive == TransitiveGate::Allow && !dep.direct {
+            Some(room::Immovable::TransitiveAllowed)
+        } else {
+            None
+        }
+    }
+
+    /// Whether the baseline acknowledges the locked version of `dep`.
     fn is_acknowledged(&self, dep: &Dependency) -> bool {
         self.ws.baseline.is_acknowledged(
             self.ctx.tool_name(),
@@ -3965,15 +3985,6 @@ impl<'a, 'b> ProjectUpgradeExecutor<'a, 'b> {
         let mut graph = HashMap::new();
         for (index, (dep, releases, fix)) in evaluated.iter().enumerate() {
             let cutoff = admitting_cutoff(&fix.current.window, now).unwrap_or(now);
-            let immovable = if dep.pinned && !authority.downgrade_pinned {
-                Some(room::Immovable::Pinned)
-            } else if authority.transitive == TransitiveGate::Allow && !dep.direct {
-                Some(room::Immovable::TransitiveAllowed)
-            } else if self.is_acknowledged(dep) {
-                Some(room::Immovable::Acknowledged)
-            } else {
-                None
-            };
             let mut candidates = downgrade_candidates(
                 dep,
                 releases,
@@ -3990,7 +4001,7 @@ impl<'a, 'b> ProjectUpgradeExecutor<'a, 'b> {
                     dep,
                     releases,
                     candidates,
-                    immovable,
+                    immovable: self.immovable(dep, authority),
                 },
             );
         }
@@ -4269,7 +4280,7 @@ impl<'a, 'b> ProjectUpgradeExecutor<'a, 'b> {
                 }
             };
             let FixPlan {
-                mut changes,
+                changes,
                 // The gate over the trial's final graph decides what the upgrade answers for.
                 warnings: _,
                 notes,
@@ -4285,15 +4296,6 @@ impl<'a, 'b> ProjectUpgradeExecutor<'a, 'b> {
                 outcomes.push(outcome);
                 return outcomes;
             }
-            // What was too young before the trial is left to `fix`, unless the run selects it.
-            changes.retain(|change| {
-                let start = BaselineViolation {
-                    package: change.package.clone(),
-                    version: change.from.clone(),
-                };
-                !known.contains(&start)
-                    || Workspace::package_in_scope(self.ctx.opts, &change.package.name)
-            });
             let mut applied = 0;
             if !changes.is_empty() {
                 let outcome = self

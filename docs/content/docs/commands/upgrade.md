@@ -16,7 +16,7 @@ Preview the plan without touching anything with `--dry-run`:
 
 {{< terminal "upgrade" >}}
 
-The **From → To** columns show the move from the version your lock had; a row can be a `downgraded` as well as an `upgraded` when your lock already held a too-fresh transitive and the run reconciles it back down (see [Transitive dependencies](#transitive-dependencies)). A version the [baseline]({{< ref "other.md" >}}) acknowledges stays, and with `--package` so does one that was too fresh before the run in a package you did not select. On Cargo, pnpm and uv, a package the run adds to the lock or drops from it, such as a new transitive a newer release requires, is an `added` or `removed` row (see [Additions and removals](#additions-and-removals)); on the other tools only the lock diff shows it.
+The **From → To** columns show the move from the version your lock had; a row can be a `downgraded` as well as an `upgraded` when your lock already held a too-fresh transitive and the run reconciles it back down (see [Transitive dependencies](#transitive-dependencies)). That repair passes over a version the [baseline]({{< ref "other.md" >}}) acknowledges and, with `--package`, over what the lock already held of packages you did not select. On Cargo, pnpm and uv, a package the run adds to the lock or drops from it, such as a new transitive a newer release requires, is an `added` or `removed` row (see [Additions and removals](#additions-and-removals)); on the other tools only the lock diff shows it.
 
 For Cargo, pnpm and uv, the rows of a lock are its moves from the lock before the run's first write to it, a refresh of a lock another project staled included, to the lock the run leaves. Each move is proven by one requirement both locks hold:
 

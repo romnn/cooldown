@@ -34,6 +34,8 @@ pub(super) enum Immovable {
     TransitiveAllowed,
     /// A version the baseline acknowledges.
     Acknowledged,
+    /// A version the run found, of a package `--package` does not select.
+    Unselected,
 }
 
 /// Why no room was found: the requirer the search could not move.
