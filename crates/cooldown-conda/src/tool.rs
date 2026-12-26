@@ -2,24 +2,22 @@
 //! The lockfile pins a mix of conda-channel and PyPI packages, so — like the
 //! Deno adapter — this tool carries two registry clients and dispatches each
 //! dependency's publish-time lookup to the one named on its [`PackageId`].
-//! Versions use the PEP 440 model reused from [`cooldown_uv`] (a close
-//! approximation of conda's own ordering for the common `X.Y.Z` shapes).
+//! Each registry's versions compare by its own rules (see [`version`]).
 
 use crate::lock::{self, Kind};
 use crate::registry::{CONDA, Conda};
+use crate::version::{self, versions_of};
 use async_trait::async_trait;
 use camino::Utf8Path;
-use cooldown_adapter_util::{
-    RegistryVersionClassifier, build_registry_releases, verify_current_unknown,
-};
+use cooldown_adapter_util::{build_registry_releases, verify_current_unknown};
 use cooldown_core::{
     CandidateScope, Capabilities, CoreError, DepScope, Dependency, FetchContext, LockVerifyReport,
-    NativePolicyLayer, PackageId, PackageRegistry, Project, ProjectMarker, RawRelease, Release,
-    ReleaseFetcher, ReleaseOrder, ReleaseQuality, Result, ToolId, ToolRead, UpdateKind, Version,
+    NativePolicyLayer, PackageId, PackageRegistry, Project, ProjectMarker, Release, ReleaseFetcher,
+    ReleaseOrder, Result, ToolId, ToolRead, UpdateKind, Version,
 };
 use cooldown_registry::SharedHttp;
 use cooldown_uv::PyPi;
-use cooldown_uv::version;
+use jiff::Timestamp;
 use std::collections::HashSet;
 
 /// The [`ToolId`] for the conda-lock adapter (`"conda"`).
@@ -71,27 +69,22 @@ fn declared_names(root: &Utf8Path) -> Result<Option<HashSet<(Kind, String)>>> {
     Ok(None)
 }
 
-pub(crate) fn classify_quality(v: &str) -> ReleaseQuality {
-    if version::is_prerelease(v) {
-        ReleaseQuality::Prerelease
-    } else {
-        ReleaseQuality::Stable
+/// The release `dep` is locked at, published at `published_at`.
+pub(crate) fn locked_release(dep: &Dependency, published_at: Option<Timestamp>) -> Release {
+    let versions = versions_of(dep.package.registry.as_deref());
+    Release {
+        version: dep.current.clone(),
+        order: ReleaseOrder(Vec::new()),
+        major: (versions.major_key)(dep.current.as_str()),
+        major_number: (versions.major_number)(dep.current.as_str()),
+        kind_from_current: None,
+        beyond_declared_bound: false,
+        beyond_latest_tag: false,
+        needs_rust: None,
+        published_at,
+        yanked: false,
+        quality: dep.current_quality,
     }
-}
-
-pub(crate) fn build_releases(current: &str, raw: Vec<RawRelease>) -> Vec<Release> {
-    build_registry_releases(
-        current,
-        raw,
-        RegistryVersionClassifier {
-            is_valid: |value| version::parse(value).is_some(),
-            compare: version::compare,
-            major_key: version::major_key,
-            major_number: version::major_number,
-            classify_kind: version::classify_kind,
-            classify_quality,
-        },
-    )
 }
 
 #[async_trait]
@@ -161,12 +154,13 @@ impl ToolRead for CondaTool {
             let direct = declared.as_ref().is_none_or(|names| names.contains(&key));
             let (_, name) = key;
             let current = Version::new(package.version);
+            let versions = versions_of(registry.as_deref());
             Dependency {
                 package: PackageId::new(CONDA_ID, name, registry),
                 // No advisory-database ecosystem maps conda channels (see `capabilities`), so
                 // no package carries an advisory identity.
                 advisory_identity: None,
-                current_quality: classify_quality(current.as_str()),
+                current_quality: (versions.classify_quality)(current.as_str()),
                 graph_ceiling: package.capped.then(|| current.clone()),
                 current,
                 direct,
@@ -218,7 +212,8 @@ impl ReleaseFetcher for CondaTool {
             Some(_) => self.pypi.releases(&dep.package, &dep.current).await?,
             None => Vec::new(),
         };
-        Ok(build_releases(dep.current.as_str(), raw))
+        let versions = versions_of(dep.package.registry.as_deref());
+        Ok(build_registry_releases(dep.current.as_str(), raw, versions))
     }
 
     async fn locked_release(&self, dep: &Dependency, _fetch: &FetchContext<'_>) -> Result<Release> {
@@ -235,19 +230,7 @@ impl ReleaseFetcher for CondaTool {
             }
             None => None,
         };
-        Ok(Release {
-            version: dep.current.clone(),
-            order: ReleaseOrder(Vec::new()),
-            major: version::major_key(dep.current.as_str()),
-            major_number: version::major_number(dep.current.as_str()),
-            kind_from_current: None,
-            beyond_declared_bound: false,
-            beyond_latest_tag: false,
-            needs_rust: None,
-            published_at,
-            yanked: false,
-            quality: dep.current_quality,
-        })
+        Ok(locked_release(dep, published_at))
     }
 }
 

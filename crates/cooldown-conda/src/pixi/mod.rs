@@ -12,21 +12,23 @@ mod manifest;
 
 use crate::lock::Kind;
 use crate::registry::{CONDA, Conda};
-use crate::tool::build_releases;
+use crate::tool::locked_release;
+use crate::version::{self, versions_of};
 use async_trait::async_trait;
 use camino::{Utf8Path, Utf8PathBuf};
-use cooldown_adapter_util::{Driver, canonical_path, single_lock_journal, verify_current_unknown};
+use cooldown_adapter_util::{
+    Driver, build_registry_releases, canonical_path, single_lock_journal, verify_current_unknown,
+};
 use cooldown_core::{
     ApplyAttempt, ApplyObserver, ApplyReport, ArtifactId, CandidateScope, Capabilities, Change,
     CoreError, DepScope, Dependency, FetchContext, LockVerifyReport, NativePolicyLayer, PackageId,
     PackageRegistry, Plan, PreparedMutation, Project, ProjectMarker, ProjectMutationJournal,
-    RawRelease, Release, ReleaseFetcher, ReleaseOrder, Result, ToolId, ToolRead, ToolWrite,
-    UpdateKind, VerifyReport, Version,
+    RawRelease, Release, ReleaseFetcher, Result, ToolId, ToolRead, ToolWrite, UpdateKind,
+    VerifyReport, Version,
 };
 use cooldown_registry::SharedHttp;
 use cooldown_uv::PyPi;
 use cooldown_uv::pypi::PYPI;
-use cooldown_uv::version;
 use jiff::Timestamp;
 use manifest::Manifest;
 use std::collections::{BTreeMap, BTreeSet};
@@ -237,7 +239,7 @@ impl ToolRead for PixiTool {
                 // No advisory-database ecosystem maps conda channels (see `capabilities`), so no
                 // package carries an advisory identity.
                 advisory_identity: None,
-                current_quality: crate::tool::classify_quality(&current),
+                current_quality: (versions_of(Some(registry_of(kind))).classify_quality)(&current),
                 graph_ceiling: bound.capped.then(|| Version::new(current.clone())),
                 current: Version::new(current),
                 direct,
@@ -273,7 +275,8 @@ impl ReleaseFetcher for PixiTool {
             .registry(dep)
             .releases(&dep.package, &dep.current)
             .await?;
-        let mut releases = build_releases(dep.current.as_str(), raw);
+        let versions = versions_of(dep.package.registry.as_deref());
+        let mut releases = build_registry_releases(dep.current.as_str(), raw, versions);
         if dep.package.registry.as_deref() == Some(CONDA) {
             let age = locked_age(&dep.artifacts);
             for release in &mut releases {
@@ -293,19 +296,7 @@ impl ReleaseFetcher for PixiTool {
                 .published_at(&dep.package, &dep.current, &[])
                 .await?
         };
-        Ok(Release {
-            version: dep.current.clone(),
-            order: ReleaseOrder(Vec::new()),
-            major: version::major_key(dep.current.as_str()),
-            major_number: version::major_number(dep.current.as_str()),
-            kind_from_current: None,
-            beyond_declared_bound: false,
-            beyond_latest_tag: false,
-            needs_rust: None,
-            published_at,
-            yanked: false,
-            quality: dep.current_quality,
-        })
+        Ok(locked_release(dep, published_at))
     }
 }
 
