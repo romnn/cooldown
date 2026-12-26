@@ -1,4 +1,5 @@
 use crate::app::{MemberExcludes, Progress, RunOpts, RunScope};
+use crate::cli::args::parse_switch;
 use crate::cli::setup::SetupCommand;
 use crate::cli::{CliOverrides, GlobalArgs, LogLevel};
 use cooldown_cargo::CARGO_ID;
@@ -384,32 +385,19 @@ fn cli_window_fields(global: &GlobalArgs) -> WindowFields {
 
 fn env_window_fields() -> Result<WindowFields, CoreError> {
     let var = |key: &str| std::env::var(key).ok().filter(|value| !value.is_empty());
-    let truthy = |key: &str| matches!(var(key).as_deref(), Some("1" | "true" | "yes" | "on"));
-    // Unlike the presence-only truthy flags, `COOLDOWN_ADVISORIES=0` must *disable* the feed a
-    // config layer enabled, so an explicit falsy value maps to `Some(false)`, not `None`.
-    // A value that is neither is rejected rather than guessed: silently ignoring it leaves the
-    // feed in whatever state the config chose while the operator believes the variable took
-    // effect, and treating it as falsy would let a typo switch off a feed the org's config
-    // turned on.
-    // The other advisory tokens (`min-age`, `severity`) are validated the same way.
-    let advisories = match var("COOLDOWN_ADVISORIES") {
-        None => None,
-        Some(value) => match value.trim().to_ascii_lowercase().as_str() {
-            "1" | "true" | "yes" | "on" => Some(true),
-            "0" | "false" | "no" | "off" => Some(false),
-            other => {
-                return Err(CoreError::Config(format!(
-                    "COOLDOWN_ADVISORIES: expected one of 1/true/yes/on or 0/false/no/off, got {other:?}"
-                )));
-            }
-        },
+    // An unknown word is an error: ignoring it would leave the option as the config has it while the
+    // operator believes the variable took effect, and reading it as false would let a typo turn off
+    // what the config turned on.
+    let switch = |key: &str| {
+        let value = var(key).map(|value| parse_switch(&value)).transpose();
+        value.map_err(|error| CoreError::Config(format!("{key}: {error}")))
     };
     Ok(WindowFields {
         min_age: var("COOLDOWN_MIN_AGE"),
         min_age_major: var("COOLDOWN_MIN_AGE_MAJOR"),
         min_age_minor: var("COOLDOWN_MIN_AGE_MINOR"),
         min_age_patch: var("COOLDOWN_MIN_AGE_PATCH"),
-        latest: truthy("COOLDOWN_LATEST"),
+        latest: switch("COOLDOWN_LATEST")?.unwrap_or(false),
         freeze: var("COOLDOWN_FREEZE"),
         allow: var("COOLDOWN_ALLOW")
             .map(|value| {
@@ -420,7 +408,7 @@ fn env_window_fields() -> Result<WindowFields, CoreError> {
                     .collect()
             })
             .unwrap_or_default(),
-        advisories,
+        advisories: switch("COOLDOWN_ADVISORIES")?,
         advisory_min_age: var("COOLDOWN_ADVISORY_MIN_AGE"),
         advisory_severity: var("COOLDOWN_ADVISORY_SEVERITY"),
     })
