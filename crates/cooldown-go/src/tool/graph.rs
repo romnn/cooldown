@@ -118,6 +118,10 @@ fn dependency_of(
     in_workspace: bool,
     registry_of: impl Fn(&str) -> Option<String>,
 ) -> Option<Dependency> {
+    // The project itself, and in a workspace a sibling, whose source is at hand
+    if module.main {
+        return None;
+    }
     // `go.mod` and the graph have a module under its own path, before any `replace`.
     let required = facts.requires.get(&module.path);
     let floor = floors.get(module.path.as_str()).copied();
@@ -225,7 +229,8 @@ mod tests {
                     "Require": [
                         {{"Path": "example.com/direct", "Version": "v1.0.0"}},
                         {{"Path": "example.com/indirect", "Version": "v1.1.0", "Indirect": true}},
-                        {{"Path": "example.com/forked", "Version": "v1.2.0"}}
+                        {{"Path": "example.com/forked", "Version": "v1.2.0"}},
+                        {{"Path": "example.com/sibling", "Version": "v0.0.0"}}
                     ],
                     "Replace": [
                         {{"Old": {{"Path": "example.com/forked", "Version": "v1.2.0"}},
@@ -296,7 +301,7 @@ mod tests {
     }
 
     /// In a workspace `go list` prints the versions that its modules select together.
-    /// Each module keeps the versions its own requirements lead to.
+    /// Each module keeps the versions its own requirements lead to, except of a sibling itself.
     /// It also has a module that no `go.mod` requires, unless a sibling leads to a newer version.
     #[tokio::test]
     async fn a_workspace_module_is_judged_by_its_own_requirements() -> eyre::Result<()> {
