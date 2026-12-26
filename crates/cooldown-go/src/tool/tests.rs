@@ -687,13 +687,13 @@ async fn the_proxies_go_env_names_are_asked_and_none_for_a_private_module() -> e
     assert_eq!(
         found,
         [
+            ("corp.example/secret/v2".to_string(), None, false, false),
             (
                 "example.com/public".to_string(),
                 Some("127.0.0.1".to_string()),
                 true,
                 true
             ),
-            ("corp.example/secret/v2".to_string(), None, false, false),
         ]
     );
     Ok(())
