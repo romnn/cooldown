@@ -378,6 +378,29 @@ impl SharedHttp {
         Ok(response)
     }
 
+    /// Performs a `GET` of `url` as [`get`](Self::get) does, with `token` as its bearer token.
+    ///
+    /// The copy is cached for the URL with the token as its user information, so two tokens never
+    /// share one, and nothing stores or shows the token.
+    ///
+    /// # Errors
+    ///
+    /// Returns the errors of [`get`](Self::get), and [`CoreError::Config`] for a URL without a
+    /// host.
+    pub async fn get_with_token(
+        &self,
+        url: &str,
+        token: &str,
+        ttl: Duration,
+    ) -> Result<HttpResponse, CoreError> {
+        let invalid = || CoreError::Config("a registry URL is not valid".to_owned());
+        let mut key = reqwest::Url::parse(url).map_err(|_| invalid())?;
+        key.set_username(token).map_err(|()| invalid())?;
+        let get = RequestKind::Authorized { token };
+        let (response, _) = self.request(url, key.as_str(), ttl, get, false).await?;
+        Ok(response)
+    }
+
     /// Performs a `GET` of `url` as [`get`](Self::get) does, for a document whose body can never
     /// be blank.
     ///
@@ -485,7 +508,7 @@ impl SharedHttp {
         defer: bool,
     ) -> Result<(HttpResponse, Option<DeferredBody>), CoreError> {
         let shown = shown_url(url)?;
-        let shown_key = cache_key.replacen(url, &shown, 1);
+        let shown_key = shown_url(cache_key)?;
         let span = tracing::info_span!("registry_request", url = %shown, cache_key = %shown_key);
         async {
             if let Some(body) = request.body() {
@@ -675,6 +698,7 @@ impl SharedHttp {
     ) -> Result<Fetched, FetchError> {
         let mut outgoing = match request {
             RequestKind::Get { .. } => self.inner.client.get(url),
+            RequestKind::Authorized { token } => self.inner.client.get(url).bearer_auth(token),
             RequestKind::PostJson { body } => self
                 .inner
                 .client
@@ -788,6 +812,10 @@ enum RequestKind<'a> {
         require_body: bool,
         require_date: bool,
     },
+    /// A `GET` with a bearer token (see [`SharedHttp::get_with_token`]).
+    Authorized {
+        token: &'a str,
+    },
     PostJson {
         body: &'a str,
     },
@@ -796,20 +824,20 @@ enum RequestKind<'a> {
 impl<'a> RequestKind<'a> {
     const fn body(self) -> Option<&'a str> {
         match self {
-            Self::Get { .. } => None,
+            Self::Get { .. } | Self::Authorized { .. } => None,
             Self::PostJson { body } => Some(body),
         }
     }
 
     const fn method(self) -> &'static str {
         match self {
-            Self::Get { .. } => "GET",
+            Self::Get { .. } | Self::Authorized { .. } => "GET",
             Self::PostJson { .. } => "POST",
         }
     }
 
     const fn uses_etag(self) -> bool {
-        matches!(self, Self::Get { .. })
+        matches!(self, Self::Get { .. } | Self::Authorized { .. })
     }
 
     const fn requires_body(self) -> bool {
@@ -1433,6 +1461,35 @@ pub(crate) mod tests {
         assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 2);
         let cached = read_entry(dir.path(), &url).expect("cached entry");
         assert_eq!(cached.body, "cached");
+    }
+
+    /// What one token may read is never served to a request without it, and no file of the cache
+    /// holds the token.
+    #[tokio::test]
+    async fn a_token_has_its_own_copies_and_stays_out_of_them() -> Result<(), CoreError> {
+        let (base, hits) = serve(Duration::ZERO, |_, head| {
+            let known = head.contains("authorization: bearer s3cr3t");
+            ok(if known { "private" } else { "public" })
+        })
+        .await;
+        let cache = tempfile::tempdir()?;
+        let http = SharedHttp::new(cache.path(), HttpOptions::default())?;
+        let ttl = Duration::from_hours(1);
+
+        for _ in 0..2 {
+            let known = http.get_with_token(&base, "s3cr3t", ttl).await?;
+            assert_eq!(known.body, "private");
+            assert_eq!(http.get(&base, ttl).await?.body, "public");
+        }
+
+        assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 2);
+        let entries = std::fs::read_dir(cache.path().join("http"))?;
+        let entries: Vec<_> = entries.collect::<Result<_, _>>()?;
+        assert_eq!(entries.len(), 2);
+        for entry in entries {
+            assert!(!std::fs::read_to_string(entry.path())?.contains("s3cr3t"));
+        }
+        Ok(())
     }
 
     /// Serves each request on a loopback port with the raw HTTP response `reply` builds, after
