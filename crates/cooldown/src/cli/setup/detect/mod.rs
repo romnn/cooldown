@@ -80,7 +80,7 @@ pub(super) fn adapter_set(
     adapters.register_target_verified_mutator(Arc::new(GradleTool::from_http(http.clone())))?;
     adapters.register_target_verified_mutator(Arc::new(PipTool::from_http(http.clone())))?;
     adapters.register_target_verified_mutator(Arc::new(PoetryTool::from_http(http.clone())))?;
-    adapters.register_target_verified_mutator(Arc::new(CondaTool::from_http(http.clone())))?;
+    adapters.register_read(Arc::new(CondaTool::from_http(http.clone())))?;
     adapters.register_target_verified_mutator(Arc::new(PixiTool::from_http(http.clone())))?;
     adapters.register_target_verified_mutator(Arc::new(SwiftTool::from_http(http.clone())))?;
     // Returned beside the adapters so the advisory feed (OSV) can share the same client — one

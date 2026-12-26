@@ -184,6 +184,43 @@ impl Workspace {
         finalize_check(self, opts, acc)
     }
 
+    /// The pins of `pctx` younger than their cooldown, judged as [`check`](Self::check) judges
+    /// them but without proving the lock current, or every reason one could not be judged.
+    pub(crate) async fn violations(
+        &self,
+        pctx: &super::ProjectCtx,
+        opts: &RunOpts,
+        progress: ProjectProgress,
+    ) -> Result<Vec<CheckItem>, Vec<Diagnostic>> {
+        let Some(read) = self.read_project_ctx(pctx, opts, progress) else {
+            return Ok(Vec::new());
+        };
+        let mut runner = CheckRunner::new(self, opts);
+        let deps = match self.project_read_guard(pctx).await {
+            Ok(_guard) => runner.read_dependencies(pctx, &read).await,
+            Err(error) => {
+                let label = &read.project_label;
+                return Err(vec![diag_from_error(&error, pctx.tool, label, None)]);
+            }
+        };
+        if let Some(deps) = deps {
+            runner.evaluate_dependencies(pctx, &read, deps).await;
+        }
+        let CheckAccum {
+            mut items,
+            mut errors,
+            ..
+        } = runner.acc;
+        // The registry answers in any order.
+        items.sort_by(|a, b| (&a.name, &a.current).cmp(&(&b.name, &b.current)));
+        errors.extend(items.iter_mut().filter_map(|item| item.error.take()));
+        if !errors.is_empty() {
+            return Err(errors);
+        }
+        items.retain(|item| item.status == CheckStatus::Violation);
+        Ok(items)
+    }
+
     /// Evaluate native exact-version admissions while the caller holds the sync lease.
     ///
     /// Every admitted locked version inside `scope` is returned with its age, mature ones

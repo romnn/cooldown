@@ -114,9 +114,9 @@ Some work still takes turns:
   `--dry-run` mutates a throwaway copy, so it reads side by side too.
 - **`--build` steps:** run one at a time across ecosystems, since every ecosystem installs into the
   environment shared at a root (`node_modules`, `.venv`).
-- **Upgrades of tools whose native command installs as it pins** (`conda install`,
-  `swift package resolve`): run one at a time too, and so does `outdated`'s preview of such an
-  update, which runs the same command on a copy.
+- **Upgrades of tools whose native command installs as it pins** (`swift package resolve`): run one
+  at a time too, and so does `outdated`'s preview of such an update, which runs the same command on
+  a copy.
 
 `--jobs <N>` caps how many ecosystems run at once; `--jobs 1` runs them one after another. The
 reports, their order, and the exit code are the same as a sequential run's. The interactive

@@ -19,7 +19,7 @@ mod run_staled;
 pub(super) use self::run_staled::{lock_report_path, tools_with_several_projects};
 
 pub(super) use self::executor::{CopyOutcome, Judged, PlannedCopy, upgrade_verdict};
-use self::executor::{PlanMode, ProjectRunStatus, ProjectUpgradeExecutor};
+use self::executor::{PlanMode, ProjectRunStatus, ProjectUpgradeExecutor, candidate_scope};
 use self::lock_report::{EdgeBaseline, LockTrail, ProjectLock, fix_loss_warnings};
 use self::run_staled::{CurrentAtStart, ProjectPass, TurnLock, refresh_gate, run_pass};
 use super::dependent_locks::ObservedLocks;
@@ -397,11 +397,12 @@ impl Workspace {
             return acc;
         }
         let progress = opts.progress.project(pctx.tool, pctx.rel_path.as_str());
-        if self.adapter(pctx.tool).is_none() {
+        let Some(reader) = self.adapter(pctx.tool) else {
             return acc;
-        }
+        };
         if self.mutator(pctx.tool).is_none() {
-            acc.errors.push(read_only_mutator_diag(pctx));
+            self.hold_read_only_project(reader, pctx, opts, mode, progress, &mut acc)
+                .await;
             return acc;
         }
         if current_at_start.contains(pctx) {
@@ -418,6 +419,60 @@ impl Workspace {
             self.run_plan_pass(pass, &mut acc).await;
         }
         acc
+    }
+
+    /// Reports what stays as it is in a project whose tool has no writer: every package an
+    /// `upgrade` selects, in one warning, or each violation a `fix` would have to remove.
+    async fn hold_read_only_project(
+        &self,
+        reader: &dyn ToolRead,
+        pctx: &super::ProjectCtx,
+        opts: &RunOpts,
+        mode: PlanMode,
+        progress: ProjectProgress,
+        acc: &mut UpgradeAccum,
+    ) {
+        let lock = pctx.manifest_report_path();
+        let held = |message: String| {
+            Diagnostic::new(DiagnosticKind::Held, message)
+                .with_tool(pctx.tool.as_str())
+                .with_project(pctx.rel_path.as_str())
+                .with_path(lock.clone())
+        };
+        if matches!(mode, PlanMode::Fix { .. }) {
+            match self.violations(pctx, opts, progress).await {
+                Ok(violations) => {
+                    acc.strict_incomplete = !violations.is_empty();
+                    acc.warnings.extend(violations.into_iter().map(|pin| {
+                        held(format!(
+                            "{}@{} is younger than its cooldown, but cooldown cannot change {lock}",
+                            pin.name, pin.current
+                        ))
+                        .with_package(pin.name)
+                    }));
+                }
+                Err(errors) => acc.errors.extend(errors),
+            }
+            return;
+        }
+        let selected = match self.project_read_guard(pctx).await {
+            Ok(_guard) => {
+                self.dependencies_in_scope(reader, pctx, candidate_scope(mode), opts)
+                    .await
+            }
+            Err(error) => Err(error),
+        };
+        match selected {
+            Ok(selected) if selected.deps.is_empty() => {}
+            Ok(_) => acc.warnings.push(held(format!(
+                "every package is held: cooldown reads {lock} but cannot change it"
+            ))),
+            Err(error) => {
+                let label = pctx.rel_path.as_str();
+                acc.errors
+                    .push(diag_from_error(&error, pctx.tool, label, None));
+            }
+        }
     }
 
     /// Runs a project whose lock was current when the run began.
@@ -1137,19 +1192,6 @@ async fn build_published_project(
             ));
         }
     }
-}
-
-fn read_only_mutator_diag(pctx: &super::ProjectCtx) -> Diagnostic {
-    Diagnostic::new(
-        DiagnosticKind::Config,
-        format!(
-            "{} adapter is read-only; upgrade/fix is not supported",
-            pctx.tool
-        ),
-    )
-    .with_tool(pctx.tool.as_str())
-    .with_project(pctx.rel_path.as_str())
-    .with_path(pctx.manifest_report_path())
 }
 
 /// Records a failure raised for one project before anything about it was staged or written.

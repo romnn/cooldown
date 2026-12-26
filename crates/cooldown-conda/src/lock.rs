@@ -1,145 +1,142 @@
-//! Parsing `conda-lock.yml` (the conda-lock tool's output), which pins a mix of conda-channel
-//! packages and PyPI packages, so each resolved entry carries whether it came from conda or pip —
-//! the adapter routes its publish time to the matching registry. The lockfile is read with a small
-//! line scanner rather than a full YAML dependency, since only a few fields per entry are needed.
+//! Reading `conda-lock.yml` (the conda-lock tool's output) and the `environment.yml` it is made from.
 //! The conda match-spec, archive-name and package-name helpers are shared with the pixi adapter.
 
-use std::collections::{HashMap, HashSet};
+use crate::registry::{CHANNEL, CONDA};
+use cooldown_adapter_util::{lock_yaml_options, pep503_normalize};
+use cooldown_core::{ArtifactId, CoreError, Result};
+use cooldown_uv::pypi::PYPI;
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 
-/// One resolved dependency from a conda-world lock: its name, pinned version, and which registry
-/// owns it (`conda` ⇒ anaconda.org, otherwise PyPI).
-#[derive(Debug, PartialEq, Eq, Hash)]
-pub struct CondaDep {
+/// Where PyPI serves every file from, which tells a locked PyPI file from one of another index.
+pub(crate) const PYPI_FILES: &str = "https://files.pythonhosted.org/";
+
+/// The ecosystem a locked package comes from, as conda-lock names its installer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, serde::Deserialize)]
+pub(crate) enum Kind {
+    /// A conda package from a channel.
+    #[serde(rename = "conda")]
+    Conda,
+    /// A PyPI distribution.
+    #[serde(rename = "pip")]
+    Pypi,
+}
+
+/// `name` as its ecosystem compares it: a conda name by case alone, since `foo-bar` and `foo_bar`
+/// are two conda packages, and a PyPI name with its separators folded too.
+pub(crate) fn normal(kind: Kind, name: &str) -> String {
+    match kind {
+        Kind::Conda => name.to_lowercase(),
+        Kind::Pypi => pep503_normalize(name),
+    }
+}
+
+/// The name and version an archive's file name spells.
+pub(crate) struct CondaDep {
     /// The package name.
     pub name: String,
     /// The pinned version.
     pub version: String,
-    /// Whether the package is a conda-channel package (vs a PyPI one).
-    pub conda: bool,
 }
 
-/// Parses `conda-lock.yml`: a `package:` list whose entries carry `name`, `version`, and `manager`
-/// (`conda` or `pip`). Per-platform duplicates are collapsed.
-#[must_use]
-pub fn parse_conda_lock(content: &str) -> Vec<CondaDep> {
-    let mut seen = HashSet::new();
-    let mut out = Vec::new();
-    let mut in_package = false;
-    let mut name: Option<String> = None;
-    let mut version: Option<String> = None;
-    let mut manager: Option<String> = None;
-    let flush = |name: &mut Option<String>,
-                 version: &mut Option<String>,
-                 manager: &mut Option<String>,
-                 seen: &mut HashSet<CondaDep>,
-                 out: &mut Vec<CondaDep>| {
-        if let (Some(n), Some(v)) = (name.take(), version.take()) {
-            let dep = CondaDep {
-                name: n,
-                version: v,
-                conda: manager.take().as_deref() != Some("pip"),
-            };
-            if seen.insert(CondaDep {
-                name: dep.name.clone(),
-                version: dep.version.clone(),
-                conda: dep.conda,
-            }) {
-                out.push(dep);
+/// One package version a `conda-lock.yml` holds, on whichever platforms.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct LockedPackage {
+    pub kind: Kind,
+    /// The [`normal`] name.
+    pub name: String,
+    pub version: String,
+    /// The registry that serves the package, or `None` for another channel or index, whose
+    /// packages cooldown cannot date.
+    pub registry: Option<&'static str>,
+    /// The MD5 digest of each locked build, or none when the lock lacks one of them, as it does
+    /// for every PyPI file.
+    pub builds: Vec<ArtifactId>,
+    /// Whether another conda package in the lock requires exactly this version.
+    pub capped: bool,
+}
+
+#[derive(serde::Deserialize)]
+struct RawLock {
+    package: Vec<RawPackage>,
+}
+
+#[derive(serde::Deserialize)]
+struct RawPackage {
+    name: String,
+    version: String,
+    manager: Kind,
+    /// What the package requires, by name, each with the version and build a conda spec allows.
+    #[serde(default)]
+    dependencies: BTreeMap<String, String>,
+    url: String,
+    #[serde(default)]
+    hash: RawHash,
+}
+
+#[derive(Default, serde::Deserialize)]
+struct RawHash {
+    md5: Option<String>,
+}
+
+impl RawPackage {
+    /// The registry the locked file comes from, if cooldown reads it.
+    ///
+    /// A conda file sits at `<channel>/<subdir>/<file>`, on a mirror too.
+    fn registry(&self) -> Option<&'static str> {
+        match self.manager {
+            Kind::Conda => {
+                let channel = self.url.rsplit('/').nth(2)?;
+                (channel == CHANNEL).then_some(CONDA)
             }
-        }
-    };
-
-    for line in content.lines() {
-        if !line.starts_with(' ') && !line.trim().is_empty() {
-            flush(&mut name, &mut version, &mut manager, &mut seen, &mut out);
-            in_package = line.starts_with("package:");
-            continue;
-        }
-        if !in_package {
-            continue;
-        }
-        let trimmed = line.trim_start();
-        if let Some(rest) = trimmed.strip_prefix("- name:") {
-            flush(&mut name, &mut version, &mut manager, &mut seen, &mut out);
-            name = Some(clean(rest));
-        } else if let Some(rest) = trimmed.strip_prefix("name:") {
-            name = Some(clean(rest));
-        } else if let Some(rest) = trimmed.strip_prefix("version:") {
-            version = Some(clean(rest));
-        } else if let Some(rest) = trimmed.strip_prefix("manager:") {
-            manager = Some(clean(rest));
+            Kind::Pypi => self.url.starts_with(PYPI_FILES).then_some(PYPI),
         }
     }
-    flush(&mut name, &mut version, &mut manager, &mut seen, &mut out);
-    out
 }
 
-fn clean(s: &str) -> String {
-    s.trim().trim_matches(['"', '\'']).to_string()
-}
-
-/// Records `version` as one of the exact pins requirers impose on `name`, de-duplicated. A name maps
-/// to *all* distinct exact pins, not a single one: a multi-platform lock can pin the same name to
-/// different versions per platform, so collapsing to one value (last-write-wins) could drop the pin
-/// that matches the resolved version. The consumer picks the pin equal to the resolved version.
-fn push_ceiling(ceilings: &mut HashMap<String, Vec<String>>, name: String, version: String) {
-    let versions = ceilings.entry(name).or_default();
-    if !versions.contains(&version) {
-        versions.push(version);
-    }
-}
-
-/// The graph ceiling candidates for each conda package some *requirer* pins exactly in
-/// `conda-lock.yml`: every `package:` entry's `dependencies:` mapping (`name: "spec"`) is scanned, and
-/// a `name: "==X"` or bare `name: "X [build]"` value caps that dep at `X` (a trailing build string is
-/// dropped, matching the pixi path). Indent-aware: only entries nested below the `dependencies:` key
-/// are mapping values, not sibling fields (`version:`, `manager:`).
-#[must_use]
-pub fn conda_lock_ceilings(content: &str) -> HashMap<String, Vec<String>> {
-    let mut ceilings = HashMap::new();
-    let mut in_package = false;
-    let mut deps_indent: Option<usize> = None;
-    for line in content.lines() {
-        if !line.starts_with(' ') && !line.trim().is_empty() {
-            in_package = line.starts_with("package:");
-            deps_indent = None;
-            continue;
-        }
-        if !in_package {
-            continue;
-        }
-        let indent = line.len() - line.trim_start().len();
-        let trimmed = line.trim_start();
-        if let Some(open) = deps_indent {
-            if indent > open {
-                if let Some((key, spec)) = trimmed.split_once(':') {
-                    let cleaned = clean(spec);
-                    // The value is a match-spec; drop a trailing build string before testing it,
-                    // exactly as `exact_match_spec` does for the pixi path.
-                    if let Some(version) = cleaned.split_whitespace().next().and_then(exact_version)
-                    {
-                        push_ceiling(
-                            &mut ceilings,
-                            normalize_name(key.trim()),
-                            version.to_string(),
-                        );
-                    }
+/// Reads the `conda-lock.yml` `content`, one entry per package, version and registry.
+///
+/// # Errors
+///
+/// Returns [`CoreError::LockUnreadable`] when `content` is not a lock conda-lock wrote.
+pub(crate) fn read(content: &str) -> Result<Vec<LockedPackage>> {
+    let raw: RawLock = serde_saphyr::from_str_with_options(content, lock_yaml_options())
+        .map_err(|err| CoreError::LockUnreadable(format!("conda-lock.yml: {err}")))?;
+    let mut pins: HashSet<(String, &str)> = HashSet::new();
+    let mut builds: BTreeMap<_, BTreeSet<Option<&str>>> = BTreeMap::new();
+    for package in &raw.package {
+        if package.manager == Kind::Conda {
+            for (name, spec) in &package.dependencies {
+                // The build after the version says nothing about the version.
+                if let Some(version) = spec.split_whitespace().next().and_then(exact_version) {
+                    pins.insert((normal(Kind::Conda, name), version));
                 }
-                continue;
             }
-            deps_indent = None; // dedented back to the entry's fields: the mapping has ended
         }
-        // A new list entry resets per-entry state; `dependencies:` opens the mapping block. `field`
-        // has any `- ` list marker stripped, so a new package entry surfaces as a bare `name:`.
-        let field = trimmed.strip_prefix("- ").unwrap_or(trimmed);
-        if field.starts_with("name:") {
-            deps_indent = None;
-        }
-        if field.starts_with("dependencies:") {
-            deps_indent = Some(indent);
-        }
+        let kind = package.manager;
+        let name = normal(kind, &package.name);
+        builds
+            .entry((name, package.version.as_str(), kind, package.registry()))
+            .or_default()
+            .insert(package.hash.md5.as_deref());
     }
-    ceilings
+    Ok(builds
+        .into_iter()
+        .map(|((name, version, kind, registry), builds)| {
+            let digest = |md5: Option<&str>| md5.map(|md5| ArtifactId(md5.to_owned()));
+            let builds: Option<Vec<ArtifactId>> = builds.into_iter().map(digest).collect();
+            let pin = (name, version);
+            let capped = kind == Kind::Conda && pins.contains(&pin);
+            let (name, version) = pin;
+            LockedPackage {
+                kind,
+                name,
+                version: version.to_owned(),
+                registry,
+                builds: builds.unwrap_or_default(),
+                capped,
+            }
+        })
+        .collect())
 }
 
 /// A conda match-spec that pins a package to one exact version, borrowing from the spec.
@@ -189,7 +186,6 @@ pub(crate) fn conda_from_url(url: &str) -> Option<CondaDep> {
     Some(CondaDep {
         name: name.to_string(),
         version: version.to_string(),
-        conda: true,
     })
 }
 
@@ -204,7 +200,6 @@ pub(crate) fn pypi_from_url(url: &str) -> Option<CondaDep> {
         return Some(CondaDep {
             name: name.to_string(),
             version: version.to_string(),
-            conda: false,
         });
     }
     let stem = file.strip_suffix(".tar.gz")?;
@@ -212,78 +207,59 @@ pub(crate) fn pypi_from_url(url: &str) -> Option<CondaDep> {
     Some(CondaDep {
         name: name.to_string(),
         version: version.to_string(),
-        conda: false,
     })
 }
 
-/// Normalize a package name so the manifest's spelling matches the lock's. PyPI names are
-/// case-insensitive and fold runs of `-`, `_`, `.` to a single `-` (PEP 503); conda names lower-case
-/// the same way. So `scikit-learn`/`scikit_learn`, `Flask`/`flask`, and `ruamel.yaml`/`ruamel-yaml`
-/// all compare equal — the manifest and the URL-derived lock name need not be spelled identically.
-#[must_use]
-pub fn normalize_name(name: &str) -> String {
-    let mut out = String::with_capacity(name.len());
-    let mut prev_sep = false;
-    for c in name.trim().chars() {
-        if matches!(c, '-' | '_' | '.') {
-            if !prev_sep {
-                out.push('-');
-            }
-            prev_sep = true;
-        } else {
-            out.extend(c.to_lowercase());
-            prev_sep = false;
-        }
-    }
-    out
-}
-
 /// The conda/PyPI package name of a manifest dependency entry, stripped of a channel prefix
-/// (`conda-forge::numpy`), version constraint (`numpy>=1.20`), or extras (`requests[security]`).
-/// `None` for a blank or nested-mapping entry.
-fn spec_name(spec: &str) -> Option<String> {
-    let cleaned = clean(spec);
-    let bare = cleaned.rsplit("::").next().unwrap_or(cleaned.as_str());
+/// (`conda-forge::numpy`), version constraint (`numpy>=1.20`), extras (`requests[security]`) or
+/// address (`demo @ https://…`).
+fn spec_name(spec: &str) -> &str {
+    let bare = spec.rsplit("::").next().unwrap_or(spec).trim();
     let end = bare
-        .find(['=', '<', '>', '!', '~', ' ', '[', ';'])
+        .find(|c: char| c.is_whitespace() || "=<>!~[;@".contains(c))
         .unwrap_or(bare.len());
-    let name = bare[..end].trim();
-    (!name.is_empty()).then(|| name.to_string())
+    &bare[..end]
 }
 
-/// The directly-declared package names in an `environment.yml` — every `dependencies:` list entry,
-/// including the names under a nested `- pip:` list. Used to split the resolved lock into direct vs.
-/// transitive (the lock itself does not say). A best-effort line scan, matching the lock parsers.
-#[must_use]
-pub fn environment_yml_direct(content: &str) -> HashSet<String> {
+#[derive(serde::Deserialize)]
+struct Environment {
+    dependencies: Option<Vec<Requirement>>,
+}
+
+/// One entry of an `environment.yml`: a conda spec, or the list under `pip:`.
+#[derive(serde::Deserialize)]
+#[serde(untagged)]
+enum Requirement {
+    Conda(String),
+    Pip { pip: Option<Vec<String>> },
+}
+
+/// The packages the environment file `content` declares, by kind and [`normal`] name.
+///
+/// They split the lock into direct and transitive packages, which the lock itself does not.
+///
+/// # Errors
+///
+/// Returns why `content` is not an environment file.
+pub(crate) fn declared_names(
+    content: &str,
+) -> std::result::Result<HashSet<(Kind, String)>, serde_saphyr::Error> {
+    let environment: Option<Environment> = serde_saphyr::from_str(content)?;
     let mut names = HashSet::new();
-    let mut in_deps = false;
-    for line in content.lines() {
-        let trimmed = line.trim_start();
-        if trimmed.is_empty() || trimmed.starts_with('#') {
-            continue;
-        }
-        // A top-level mapping key (indent 0, not a list item) opens or closes the deps block.
-        if line.starts_with(|c: char| !c.is_whitespace()) && !trimmed.starts_with('-') {
-            in_deps = trimmed.starts_with("dependencies:");
-            continue;
-        }
-        if !in_deps {
-            continue;
-        }
-        let Some(item) = trimmed.strip_prefix('-') else {
-            continue;
+    for requirement in environment
+        .and_then(|it| it.dependencies)
+        .into_iter()
+        .flatten()
+    {
+        let (kind, specs) = match requirement {
+            Requirement::Conda(spec) => (Kind::Conda, vec![spec]),
+            Requirement::Pip { pip } => (Kind::Pypi, pip.unwrap_or_default()),
         };
-        let item = item.trim();
-        // `- pip:` (or any nested mapping) is a marker, not a package.
-        if item.is_empty() || item.ends_with(':') {
-            continue;
-        }
-        if let Some(name) = spec_name(item) {
-            names.insert(normalize_name(&name));
-        }
+        // An entry under `pip:` can be an option such as `-r requirements.txt`.
+        let packages = specs.iter().filter(|spec| !spec.starts_with('-'));
+        names.extend(packages.map(|spec| (kind, normal(kind, spec_name(spec)))));
     }
-    names
+    Ok(names)
 }
 
 #[cfg(test)]
@@ -291,120 +267,157 @@ mod tests {
     use super::*;
     use indoc::indoc;
 
+    /// The lock as conda-lock writes it, its entries at the start of the line.
+    ///
+    /// Each platform's build of one version belongs to one package, a version another conda
+    /// package requires exactly is capped, only conda-forge and PyPI files have a registry, and a
+    /// package with a build the lock gives no digest for has none.
     #[test]
-    fn conda_lock_mixes_conda_and_pip() {
-        let lock = indoc! {r#"
+    fn a_lock_conda_lock_wrote_is_read() -> Result<()> {
+        let lock = indoc! {"
             version: 1
+            metadata:
+              channels:
+              - url: conda-forge
+                used_env_vars: []
+              platforms:
+              - linux-64
+              - osx-64
             package:
-              - name: numpy
-                version: "1.24.0"
-                manager: conda
-                platform: linux-64
-              - name: numpy
-                version: "1.24.0"
-                manager: conda
-                platform: osx-64
-              - name: requests
-                version: "2.28.0"
-                manager: pip
-                platform: linux-64
-            metadata: {}
-        "#};
-        let deps = parse_conda_lock(lock);
-        assert_eq!(deps.len(), 2); // numpy de-duplicated across platforms
-        assert!(deps.contains(&CondaDep {
-            name: "numpy".into(),
-            version: "1.24.0".into(),
-            conda: true
-        }));
-        assert!(deps.contains(&CondaDep {
-            name: "requests".into(),
-            version: "2.28.0".into(),
-            conda: false
-        }));
+            - name: libcurl
+              version: 8.9.1
+              manager: conda
+              platform: linux-64
+              dependencies:
+                libzlib: '>=1.3.1,<2.0a0'
+              url: https://conda.anaconda.org/conda-forge/linux-64/libcurl-8.9.1-hdb1bdb2_0.conda
+              hash:
+                md5: 7da1d242ca3591e174a3c7d82230d3c0
+              category: main
+              optional: false
+            - name: curl
+              version: 8.9.1
+              manager: conda
+              platform: linux-64
+              dependencies:
+                libcurl: 8.9.1 hdb1bdb2_0
+              url: https://mirror.example/conda-forge/linux-64/curl-8.9.1-h18eb788_0.conda
+              hash:
+                md5: 2e7dedf73dfbfcee662e2a0f6175e4bb
+            - name: libcurl
+              version: 8.9.1
+              manager: conda
+              platform: osx-64
+              dependencies: {}
+              url: https://conda.anaconda.org/conda-forge/osx-64/libcurl-8.9.1-hfcf2730_0.conda
+              hash:
+                md5: 6ea09f173c46d135ee6d6845fe50a9c0
+            - name: tool
+              version: '1.10'
+              manager: conda
+              platform: linux-64
+              dependencies: {}
+              url: https://conda.anaconda.org/bioconda/noarch/tool-1.10-0.tar.bz2
+              hash:
+                md5: 0123456789abcdef0123456789abcdef
+            - name: Typing_Extensions
+              version: 4.12.2
+              manager: pip
+              platform: linux-64
+              dependencies:
+                libcurl: ==1.0
+              url: https://files.pythonhosted.org/packages/f9/9b/typing_extensions-4.12.2-py3-none-any.whl
+              hash:
+                sha256: 70761cfe03c773ceb22aa2f671b4757976145175cdfca038c02654d061d6dcc6
+            - name: internal
+              version: 1.0.0
+              manager: pip
+              platform: linux-64
+              dependencies: {}
+              url: https://pypi.example/internal-1.0.0-py3-none-any.whl
+              hash:
+                sha256: 60761cfe03c773ceb22aa2f671b4757976145175cdfca038c02654d061d6dcc6
+        "};
+        let packages = read(lock)?;
+        let package = |name: &str| {
+            packages
+                .iter()
+                .find(|package| package.name == name)
+                .expect("locked package")
+        };
+        assert_eq!(packages.len(), 5);
+        assert_eq!(
+            *package("libcurl"),
+            LockedPackage {
+                kind: Kind::Conda,
+                name: "libcurl".into(),
+                version: "8.9.1".into(),
+                registry: Some(CONDA),
+                builds: vec![
+                    ArtifactId("6ea09f173c46d135ee6d6845fe50a9c0".into()),
+                    ArtifactId("7da1d242ca3591e174a3c7d82230d3c0".into()),
+                ],
+                capped: true,
+            }
+        );
+        assert_eq!(package("curl").registry, Some(CONDA));
+        assert!(!package("curl").capped);
+        assert_eq!(package("tool").version, "1.10");
+        assert_eq!(package("tool").registry, None);
+        assert_eq!(package("typing-extensions").registry, Some(PYPI));
+        assert_eq!(package("typing-extensions").builds, []);
+        assert_eq!(package("internal").registry, None);
+        Ok(())
     }
 
+    /// A file that is no lock is an error rather than a lock without packages.
     #[test]
-    fn normalize_name_folds_case_and_separators() {
-        assert_eq!(normalize_name("Flask"), "flask");
-        assert_eq!(normalize_name("scikit_learn"), "scikit-learn");
-        assert_eq!(normalize_name("ruamel.yaml"), "ruamel-yaml");
-        assert_eq!(normalize_name("PyYAML"), "pyyaml");
-        // Runs of separators collapse to a single dash (PEP 503).
-        assert_eq!(normalize_name("foo__bar"), "foo-bar");
+    fn a_file_without_packages_is_unreadable() {
+        for content in ["version: 1\n", "package: 3\n", "- name: numpy\n"] {
+            std::assert_matches!(read(content), Err(CoreError::LockUnreadable(_)));
+        }
     }
 
+    /// Names are normalized as their ecosystem compares them, so two conda packages that differ
+    /// in a separator stay apart, and neither the `pip:` marker nor an option of pip is a package.
     #[test]
-    fn environment_yml_direct_collects_and_normalizes_names() {
-        let yml = indoc! {"
+    fn declared_names_are_collected_and_normalized() -> std::result::Result<(), serde_saphyr::Error>
+    {
+        let names = declared_names(indoc! {"
             name: myenv
             channels:
-              - conda-forge
+            - conda-forge
             dependencies:
-              - python=3.9
-              - conda-forge::numpy>=1.20
-              - pandas
-              - pip
-              - pip:
-                - Flask==2.0
-                - scikit_learn>=1.0
-        "};
-        let direct = environment_yml_direct(yml);
-        // PEP 503-normalized so the manifest spelling matches the URL-derived lock name
-        // (`Flask`→`flask`, `scikit_learn`→`scikit-learn`).
-        for name in ["python", "numpy", "pandas", "pip", "flask", "scikit-learn"] {
-            assert!(direct.contains(name), "missing {name}: {direct:?}");
+            - python=3.9
+            - conda-forge::typing_extensions >=4
+            - 'pandas'
+            - pip:
+              - Flask==2.0
+              - scikit_learn>=1.0
+              - demo @ https://example.com/demo.whl
+              - -r requirements.txt
+        "})?;
+        let expected = [
+            (Kind::Conda, "python"),
+            (Kind::Conda, "typing_extensions"),
+            (Kind::Conda, "pandas"),
+            (Kind::Pypi, "flask"),
+            (Kind::Pypi, "scikit-learn"),
+            (Kind::Pypi, "demo"),
+        ];
+        let expected = expected.map(|(kind, name)| (kind, name.to_owned()));
+        assert_eq!(names, expected.into());
+
+        // A section whose entries are all commented out declares nothing.
+        for content in [
+            "",
+            "name: demo\n",
+            "dependencies:\n",
+            "dependencies:\n- pip:\n",
+        ] {
+            assert_eq!(declared_names(content)?, HashSet::new());
         }
-        // The `pip:` nested-list marker is not itself a package, and `channels:` entries are ignored.
-        assert!(!direct.contains("conda-forge"));
-    }
-
-    #[test]
-    fn conda_lock_ceilings_reads_dependencies_mapping_exact_pins() {
-        // numpy's `dependencies:` mapping pins libprotobuf exactly and python as a range; the
-        // sibling `version:`/`manager:` fields are not mistaken for dependency entries.
-        let lock = indoc! {r#"
-            version: 1
-            package:
-              - name: numpy
-                version: "1.24.0"
-                manager: conda
-                dependencies:
-                  libprotobuf: "==6.31.1"
-                  python: ">=3.9,<3.13"
-              - name: requests
-                version: "2.28.0"
-                manager: pip
-            metadata: {}
-        "#};
-        let ceilings = conda_lock_ceilings(lock);
-        assert_eq!(
-            ceilings.get("libprotobuf").map(Vec::as_slice),
-            Some(["6.31.1".to_string()].as_slice())
-        );
-        assert_eq!(ceilings.get("python"), None); // compound range
-        assert_eq!(ceilings.get("version"), None); // a sibling field, not a dependency
-        assert_eq!(ceilings.len(), 1);
-    }
-
-    #[test]
-    fn conda_lock_ceilings_drops_build_suffix_on_value() {
-        // A build-qualified exact value (`6.31.1 h1234_0`) is recognized; the build string is dropped.
-        let lock = indoc! {r#"
-            version: 1
-            package:
-              - name: numpy
-                version: "1.24.0"
-                manager: conda
-                dependencies:
-                  libprotobuf: "6.31.1 h1234_0"
-            metadata: {}
-        "#};
-        let ceilings = conda_lock_ceilings(lock);
-        assert_eq!(
-            ceilings.get("libprotobuf").map(Vec::as_slice),
-            Some(["6.31.1".to_string()].as_slice())
-        );
+        Ok(())
     }
 
     #[test]

@@ -24,20 +24,11 @@ pub(crate) fn parse_lock_yaml<T: serde::de::DeserializeOwned + Default>(
     if content.trim().is_empty() {
         return Ok(T::default());
     }
-    let mut options = serde_saphyr::Options::default();
+    let mut options = cooldown_adapter_util::lock_yaml_options();
     // Neither manager writes duplicate keys, but a hand-edited lock may carry them; `LastWins`
     // passes duplicate pairs through to the map visitor, so [`YamlEntries`] keeps each of them (the
     // default policy errors out instead) and the decoder decides whether they conflict.
     options.duplicate_keys = serde_saphyr::options::DuplicateKeyPolicy::LastWins;
-    // The default budget caps events/nodes/scalar bytes at totals a large monorepo lock can
-    // legitimately exceed, and a breach would surface as a spurious parse failure.
-    // Lift the size-proportional caps — the input is a project-local file — while keeping the
-    // structural guards (nesting depth, alias amplification).
-    if let Some(budget) = options.budget.as_mut() {
-        budget.max_events = usize::MAX;
-        budget.max_nodes = usize::MAX;
-        budget.max_total_scalar_bytes = usize::MAX;
-    }
     serde_saphyr::from_str_with_options(content, options)
         .map_err(|err| CoreError::LockUnreadable(format!("{lockfile}: {err}")))
 }

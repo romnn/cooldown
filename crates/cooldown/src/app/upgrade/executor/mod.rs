@@ -17,11 +17,11 @@ use self::batch::{
 };
 use self::outcome::Provenance;
 pub(crate) use self::outcome::{CopyOutcome, PlannedCopy};
+pub(super) use self::planning::candidate_scope;
 use self::planning::{
-    EffectiveHold, admitting_cutoff, candidate_scope, crosses_line, current_line_target,
-    dep_resolve_ctx, effective_hold, fix_change, is_downgrade, line_leaving_nodes,
-    lower_adoptable_targets, plan_baseline_violations, sort_planned_changes, upgrade_resolve_ctx,
-    upgrade_view,
+    EffectiveHold, admitting_cutoff, crosses_line, current_line_target, dep_resolve_ctx,
+    effective_hold, fix_change, is_downgrade, line_leaving_nodes, lower_adoptable_targets,
+    plan_baseline_violations, sort_planned_changes, upgrade_resolve_ctx, upgrade_view,
 };
 pub(crate) use self::planning::{Judged, target_package_for, upgrade_verdict};
 use self::report::conflict_skip_message;
