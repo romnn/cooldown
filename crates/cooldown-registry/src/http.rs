@@ -31,7 +31,11 @@ const TRANSPORT_RETRY_DELAY: Duration = Duration::from_millis(500);
 const PAUSE_SPREAD: Duration = Duration::from_secs(1);
 /// The longest pause a `Retry-After` can ask for; a longer one could not be scheduled.
 const MAX_PAUSE: Duration = Duration::from_hours(24);
-const MAX_RESPONSE_BYTES: usize = 64 * 1024 * 1024;
+/// The largest decompressed body a response may have, which only stops a runaway one.
+///
+/// npm records publish times only in the full document of a package, which lists every version ever
+/// published: 75 MiB for the largest known one at the end of 2026, and growing.
+const MAX_RESPONSE_BYTES: usize = 512 * 1024 * 1024;
 
 /// Configuration knobs for a [`SharedHttp`] client.
 #[derive(Debug, Clone)]

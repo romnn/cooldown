@@ -74,6 +74,8 @@
   instead of being tried at every step towards the culprit.
 - **Cargo upgrades release a locked blocker whichever side of a version conflict Cargo prints
   first,** so the preferred target is unlocked before the run settles for an older release.
+- **npm: projects that use `@prisma/client` or `renovate` work again.** Their registry documents had
+  outgrown the limit of 64 MiB, and every command failed.
 - **pnpm upgrades no longer claim a dependent's range caps a target the trial did not reach;** the
   row is a `resolver_conflict` that blames no package and says where the copy settled and which
   dependent still binds it.
