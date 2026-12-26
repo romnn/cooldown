@@ -89,6 +89,11 @@
 - **A rejected batch recovers faster:** the subset whose recovery trial just succeeded is kept as
   that trial applied it instead of being applied a second time, and a set that failed twice is split
   instead of being tried at every step towards the culprit.
+- **Cargo upgrades respect the project's `rust-version` where Cargo does,** with resolver 3 (the
+  default since the 2024 edition) or `resolver.incompatible-rust-versions = "fallback"`. `outdated`
+  and `upgrade` offer the newest matured release that keeps the declared Rust working, and a newer
+  one is held as `rust_version_held`, saying which Rust it needs, instead of being pinned and then
+  moved back by the next `cargo update`. `schemaVersion` is now `11`.
 - **Cargo upgrades release a locked blocker whichever side of a version conflict Cargo prints
   first,** so the preferred target is unlocked before the run settles for an older release.
 - **npm: projects that use `@prisma/client` or `renovate` work again.** Their registry documents had

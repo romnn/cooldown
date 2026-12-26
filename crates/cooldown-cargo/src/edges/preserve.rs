@@ -197,6 +197,7 @@ mod tests {
             }
         }
         ResolvedGraph {
+            workspace_root: camino::Utf8PathBuf::new(),
             packages: HashMap::new(),
             roots: HashSet::new(),
             generated_roots: HashSet::new(),
@@ -209,7 +210,7 @@ mod tests {
             declared_bounds: HashMap::new(),
             declared_requirements,
             rust_versions: HashMap::new(),
-            workspace_rust_version: None,
+            member_rust_versions: Vec::new(),
         }
     }
 

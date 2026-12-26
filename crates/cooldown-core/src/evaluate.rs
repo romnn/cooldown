@@ -64,6 +64,8 @@ pub enum CeilingReason {
     /// The registry's `latest` dist-tag currently sits below the release — it is not what a plain
     /// install would resolve to today.
     DistTag,
+    /// The release needs a newer Rust than the project builds with ([`Release::needs_rust`]).
+    RustVersion,
 }
 
 /// A matured release that normal evaluation excludes because of a package ceiling.
@@ -91,6 +93,7 @@ impl CeilingFilters {
             declared_bound: ctx.honor_declared_bounds,
             max_major: true,
             latest_tag: ctx.honor_latest_tag,
+            rust_version: true,
         }
     }
 
@@ -99,6 +102,7 @@ impl CeilingFilters {
             declared_bound: false,
             max_major: false,
             latest_tag: false,
+            rust_version: false,
         }
     }
 }
@@ -212,9 +216,13 @@ fn empty_candidate_held_reason(
     });
     let dist_tag_blocks =
         latest_tagged.is_some() && newer.clone().any(|release| release.beyond_latest_tag);
+    let rust_needed = newer
+        .rev()
+        .find_map(|release| release.needs_rust.clone())
+        .filter(|_| filters.rust_version);
 
-    // The dist-tag comes last: it is the least user-actionable ceiling (the registry owns the tag),
-    // so a coincident manifest bound or configured max-major names the hold the user can act on.
+    // The dist-tag comes after the ceilings the user can act on, since the registry owns the tag, so
+    // a coincident manifest bound or configured max-major names the hold.
     if graph_blocks {
         Some(HeldReason::GraphCeiling)
     } else if declaration_blocks {
@@ -226,7 +234,7 @@ fn empty_candidate_held_reason(
     } else if dist_tag_blocks {
         latest_tagged.map(|tagged| HeldReason::DistTag(tagged.version.to_string()))
     } else {
-        None
+        rust_needed.map(HeldReason::RustVersion)
     }
 }
 
@@ -451,7 +459,8 @@ fn classify_candidate(
 /// otherwise it is the newest candidate's status, or [`Status::UpToDate`] when no newer candidate
 /// exists — except when the only newer releases lie above the dependency's
 /// [`graph_ceiling`](Dependency::graph_ceiling), an explicit declared upper bound, a configured
-/// `max-major`, or the registry's `latest` dist-tag ([`Release::beyond_latest_tag`]), which yields
+/// `max-major`, the registry's `latest` dist-tag ([`Release::beyond_latest_tag`]), or the
+/// project's Rust version ([`Release::needs_rust`]), which yields
 /// [`Status::Held`] with `latest` still surfacing the newest version. Two
 /// further cases override the rollup: exact manifest pins are [`Status::Held`] when there is a
 /// candidate to review, and a commit pin (pseudo-version) has no tagged version to compare and
@@ -495,6 +504,7 @@ fn classify_candidate(
 ///         kind_from_current: None,
 ///         beyond_declared_bound: false,
 ///         beyond_latest_tag: false,
+///         needs_rust: None,
 ///         published_at: Some(mature),
 ///         yanked: false,
 ///         quality: ReleaseQuality::Stable,
@@ -507,6 +517,7 @@ fn classify_candidate(
 ///         kind_from_current: Some(UpdateKind::Patch),
 ///         beyond_declared_bound: false,
 ///         beyond_latest_tag: false,
+///         needs_rust: None,
 ///         published_at: Some(now), // published right now → still cooling
 ///         yanked: false,
 ///         quality: ReleaseQuality::Stable,
@@ -728,6 +739,8 @@ impl CeilingFilters {
             Some(ReleaseFilter::DeclaredBound)
         } else if latest_tagged && release.beyond_latest_tag {
             Some(ReleaseFilter::DistTag)
+        } else if self.rust_version && release.needs_rust.is_some() {
+            Some(ReleaseFilter::RustVersion)
         } else {
             None
         }
@@ -883,8 +896,8 @@ fn evaluate_filtered<'r>(
     })
 }
 
-/// Finds the newest matured target hidden by a declared bound, a configured `max-major`, or the
-/// registry's `latest` dist-tag.
+/// Finds the newest matured target hidden by a declared bound, a configured `max-major`, the
+/// registry's `latest` dist-tag, or the project's Rust version.
 ///
 /// The ordinary graph ceiling and the context's major scope remain active; only the package-owned
 /// ceilings are probed. Each ceiling is probed *individually*: the reported hold names a ceiling
@@ -1000,6 +1013,18 @@ pub fn evaluate_ceiling_hold_advised(
         return Some(hold);
     }
 
+    if releases.iter().any(|release| release.needs_rust.is_some())
+        && let Some(hold) = singly_causal(
+            CeilingReason::RustVersion,
+            CeilingFilters {
+                rust_version: false,
+                ..filters
+            },
+        )
+    {
+        return Some(hold);
+    }
+
     // No single ceiling exposes anything by itself — only the stack's joint removal reaches
     // `target`. Name the first ceiling the target provably violates (staged guidance, see above).
     let target_release = releases.iter().find(|release| release.version == target)?;
@@ -1042,6 +1067,8 @@ fn joint_ceiling_reason(
         Some(CeilingReason::MaxMajor)
     } else if filters.latest_tag && !current.beyond_latest_tag && target_release.beyond_latest_tag {
         Some(CeilingReason::DistTag)
+    } else if target_release.needs_rust.is_some() {
+        Some(CeilingReason::RustVersion)
     } else {
         None
     }
@@ -1422,6 +1449,7 @@ mod tests {
             kind_from_current: kind,
             beyond_declared_bound: false,
             beyond_latest_tag: false,
+            needs_rust: None,
             published_at: None,
             yanked: false,
             quality: ReleaseQuality::Stable,
@@ -1457,6 +1485,7 @@ mod tests {
             kind_from_current: Some(UpdateKind::Patch),
             beyond_declared_bound: false,
             beyond_latest_tag: false,
+            needs_rust: None,
             published_at: Some(published.parse().expect("timestamp")),
             yanked: false,
             quality: ReleaseQuality::Stable,
@@ -1477,6 +1506,7 @@ mod tests {
             kind_from_current: kind,
             beyond_declared_bound: false,
             beyond_latest_tag: false,
+            needs_rust: None,
             published_at: Some("2025-12-01T00:00:00Z".parse().expect("timestamp")),
             yanked: false,
             quality: ReleaseQuality::Stable,

@@ -869,6 +869,7 @@ mod tests {
                 kind_from_current: None,
                 beyond_declared_bound: false,
                 beyond_latest_tag: false,
+                needs_rust: None,
                 published_at: self.published_at,
                 yanked: self.yanked,
                 quality: dep.current_quality,

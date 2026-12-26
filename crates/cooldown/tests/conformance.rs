@@ -60,6 +60,7 @@ fn rel(v: &str, ord: u32, pub_at: Option<&str>, kind: Option<UpdateKind>) -> Rel
         kind_from_current: kind,
         beyond_declared_bound: false,
         beyond_latest_tag: false,
+        needs_rust: None,
         published_at: pub_at.map(ts),
         yanked: false,
         quality: ReleaseQuality::Stable,
@@ -4112,7 +4113,7 @@ async fn bundler_fake(
     let direct = bundler.dependencies(&project, DepScope::Direct).await?;
     for dependency in &direct {
         if let Some(candidates) = releases.get_mut(&dependency.package.name) {
-            bundler.classify_declared_bound(dependency, candidates);
+            bundler.classify_for_project(dependency, &project, candidates);
         }
     }
     Ok(FakeEco {
@@ -4338,7 +4339,7 @@ async fn hex_fake(
         .partition(|dependency| dependency.direct);
     for dependency in direct.iter().chain(&transitive) {
         if let Some(candidates) = releases.get_mut(&dependency.package.name) {
-            hex.classify_declared_bound(dependency, candidates);
+            hex.classify_for_project(dependency, &project, candidates);
         }
     }
     Ok(FakeEco {

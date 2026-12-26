@@ -56,6 +56,7 @@ fn release(version: &str, fresh: bool) -> Release {
         }),
         beyond_declared_bound: false,
         beyond_latest_tag: false,
+        needs_rust: None,
         published_at: Some(timestamp(if fresh {
             "2026-06-16T00:00:00Z"
         } else {

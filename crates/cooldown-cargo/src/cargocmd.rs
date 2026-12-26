@@ -1,7 +1,7 @@
 //! Thin wrappers around the project's own `cargo` binary (resolution/apply engine only).
 
-use crate::publish_age::{CRATES_IO_AGE_KEY, CargoEnvironment, PublishAgeSettings, parse_age};
-use camino::Utf8Path;
+use crate::publish_age::{CRATES_IO_AGE_KEY, CargoEnvironment, ResolverSettings, parse_age};
+use camino::{Utf8Path, Utf8PathBuf};
 use cooldown_adapter_util::{resolve_program, supervised_output};
 use cooldown_core::{
     CoreError, GeneratedMembers, LockStatus, LockVerifyReport, MemberRef, ProjectMutationJournal,
@@ -20,6 +20,8 @@ const CRATES_IO_SPEC_SOURCE: &str = "https://github.com/rust-lang/crates.io-inde
 
 /// The resolved dependency graph, distilled from `cargo metadata`.
 pub struct ResolvedGraph {
+    /// The directory of the workspace's root manifest, which can lie above the project's.
+    pub workspace_root: Utf8PathBuf,
     /// package id → (name, version, source).
     pub packages: HashMap<String, PkgInfo>,
     /// workspace members / roots (their edges are what `upgrade` can change).
@@ -79,11 +81,8 @@ pub struct ResolvedGraph {
     /// none (or it is unparsable, which cargo's MSRV-aware resolver likewise treats as
     /// compatible).
     pub rust_versions: HashMap<LockPackageId, RustVersion>,
-    /// The lowest `rust-version` any workspace member declares, used as cooldown's conservative
-    /// compatibility preference.
-    /// Cargo uses heuristics for mixed-MSRV workspaces and may select a dependency above or below
-    /// an individual member's needs.
-    pub workspace_rust_version: Option<RustVersion>,
+    /// The `rust-version` of each workspace member that declares one.
+    pub member_rust_versions: Vec<RustVersion>,
 }
 
 /// A declared `rust-version` (MSRV) as a release triple.
@@ -115,7 +114,7 @@ impl RustVersion {
 /// [`RustVersion`], with missing components zeroed.
 /// Returns `None` for anything else because the field forbids ranges and prereleases, so an
 /// unparsable value is treated as undeclared.
-fn parse_rust_version(value: &str) -> Option<RustVersion> {
+pub(crate) fn parse_rust_version(value: &str) -> Option<RustVersion> {
     let mut components = value.trim().splitn(3, '.');
     let major = components.next()?.parse().ok()?;
     let minor = components.next().map_or(Some(0), |c| c.parse().ok())?;
@@ -128,11 +127,11 @@ fn parse_rust_version(value: &str) -> Option<RustVersion> {
 }
 
 /// Accumulates the MSRV data [`build_graph`](Cargo::build_graph) collects per package: each
-/// declared `rust-version` keyed by package identity, and the workspace minimum across members.
+/// declared `rust-version` keyed by package identity, and those of the workspace members.
 #[derive(Default)]
 struct MsrvIndex {
     rust_versions: HashMap<LockPackageId, RustVersion>,
-    workspace_rust_version: Option<RustVersion>,
+    member_rust_versions: Vec<RustVersion>,
 }
 
 impl MsrvIndex {
@@ -148,13 +147,8 @@ impl MsrvIndex {
             ),
             msrv,
         );
-        // Use the lowest member declaration as cooldown's conservative compatibility threshold;
-        // Cargo's mixed-MSRV workspace selection remains heuristic.
         if is_member {
-            self.workspace_rust_version = Some(
-                self.workspace_rust_version
-                    .map_or(msrv, |current| current.min(msrv)),
-            );
+            self.member_rust_versions.push(msrv);
         }
     }
 }
@@ -579,7 +573,7 @@ struct RawMeta {
 /// Cargo's authoritative package and target topology for one locked resolve.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct StagingMetadata {
-    pub(crate) workspace_root: camino::Utf8PathBuf,
+    pub(crate) workspace_root: Utf8PathBuf,
     pub(crate) packages: Vec<StagingPackage>,
 }
 
@@ -589,8 +583,8 @@ pub(crate) struct StagingPackage {
     pub(crate) id: String,
     pub(crate) name: String,
     pub(crate) version: String,
-    pub(crate) manifest_path: camino::Utf8PathBuf,
-    pub(crate) target_paths: Vec<camino::Utf8PathBuf>,
+    pub(crate) manifest_path: Utf8PathBuf,
+    pub(crate) target_paths: Vec<Utf8PathBuf>,
     pub(crate) source: Option<String>,
     pub(crate) workspace_member: bool,
 }
@@ -1457,7 +1451,7 @@ impl Cargo {
             })?;
             return Ok(Some(age.clone()));
         }
-        let enforced = PublishAgeSettings::discover(dir, env)?
+        let enforced = ResolverSettings::discover(dir, env)?
             .effective_crates_io_age()?
             .filter(|effective| !effective.age.is_zero());
         Ok(enforced.map(|_| "0".to_owned()))
@@ -1681,7 +1675,7 @@ impl Cargo {
     pub(crate) async fn workspace_manifest_paths(
         &self,
         dir: &Utf8Path,
-    ) -> Result<Vec<camino::Utf8PathBuf>, CoreError> {
+    ) -> Result<Vec<Utf8PathBuf>, CoreError> {
         let command = self.command_line(
             dir,
             &[
@@ -1732,7 +1726,7 @@ impl Cargo {
         let stdout = self.locked_metadata_output(dir).await?;
         let raw: RawMeta = serde_json::from_str(&stdout)
             .map_err(|error| CoreError::LockUnreadable(format!("cargo metadata: {error}")))?;
-        let workspace_root = camino::Utf8PathBuf::from(raw.workspace_root);
+        let workspace_root = Utf8PathBuf::from(raw.workspace_root);
         if !workspace_root.is_absolute() {
             return Err(CoreError::LockUnreadable(
                 "cargo metadata returned a relative or empty workspace root".to_string(),
@@ -1741,7 +1735,7 @@ impl Cargo {
         let members: HashSet<_> = raw.workspace_members.into_iter().collect();
         let mut packages = Vec::with_capacity(raw.packages.len());
         for package in raw.packages {
-            let manifest_path = camino::Utf8PathBuf::from(package.manifest_path);
+            let manifest_path = Utf8PathBuf::from(package.manifest_path);
             if !manifest_path.is_absolute() {
                 return Err(CoreError::LockUnreadable(
                     "cargo metadata returned a relative or empty package manifest path".to_string(),
@@ -1750,7 +1744,7 @@ impl Cargo {
             let mut target_paths = package
                 .targets
                 .into_iter()
-                .map(|target| camino::Utf8PathBuf::from(target.src_path))
+                .map(|target| Utf8PathBuf::from(target.src_path))
                 .collect::<Vec<_>>();
             if target_paths.iter().any(|path| !path.is_absolute()) {
                 return Err(CoreError::LockUnreadable(format!(
@@ -1865,6 +1859,7 @@ impl Cargo {
             &renames,
         );
         Ok(ResolvedGraph {
+            workspace_root: workspace_root.into(),
             packages,
             roots,
             generated_roots,
@@ -1877,7 +1872,7 @@ impl Cargo {
             declared_bounds,
             declared_requirements,
             rust_versions: msrv.rust_versions,
-            workspace_rust_version: msrv.workspace_rust_version,
+            member_rust_versions: msrv.member_rust_versions,
         })
     }
 
@@ -2885,8 +2880,8 @@ mod tests {
 
     #[test]
     fn build_graph_collects_msrv_data_for_the_edge_policy() {
-        // The workspace MSRV is the lowest member declaration; per-package `rust-version`s are
-        // keyed by full lock identity for the canonicalize candidate filter.
+        // Per-package `rust-version`s are keyed by full lock identity for the canonicalize
+        // candidate filter.
         let json = indoc! {r#"
             {
                 "packages": [
@@ -2904,8 +2899,8 @@ mod tests {
             }"#};
         let graph = Cargo::build_graph_from_json(json);
         assert_eq!(
-            graph.workspace_rust_version,
-            Some(RustVersion::new(1, 70, 1))
+            graph.member_rust_versions,
+            [RustVersion::new(1, 75, 0), RustVersion::new(1, 70, 1)]
         );
         assert_eq!(
             graph
@@ -3657,6 +3652,7 @@ mod tests {
     #[test]
     fn exact_pin_is_version_specific() {
         let graph = ResolvedGraph {
+            workspace_root: Utf8PathBuf::new(),
             packages: HashMap::new(),
             roots: HashSet::new(),
             generated_roots: HashSet::new(),
@@ -3669,7 +3665,7 @@ mod tests {
             declared_bounds: HashMap::new(),
             declared_requirements: HashMap::new(),
             rust_versions: HashMap::new(),
-            workspace_rust_version: None,
+            member_rust_versions: Vec::new(),
         };
 
         assert!(graph.is_exact_pinned("serde", "1.0.197"));
@@ -3681,6 +3677,7 @@ mod tests {
         // serde_derive is capped at 1.0.228 by some requirer's `=1.0.228`; a coexisting 1.0.300 node
         // pulled by a caret requirer is not capped — the ceiling is keyed per (name, version) node.
         let graph = ResolvedGraph {
+            workspace_root: Utf8PathBuf::new(),
             packages: HashMap::new(),
             roots: HashSet::new(),
             generated_roots: HashSet::new(),
@@ -3693,7 +3690,7 @@ mod tests {
             declared_bounds: HashMap::new(),
             declared_requirements: HashMap::new(),
             rust_versions: HashMap::new(),
-            workspace_rust_version: None,
+            member_rust_versions: Vec::new(),
         };
 
         assert!(graph.is_graph_capped("serde_derive", "1.0.228"));
@@ -3737,6 +3734,7 @@ mod tests {
     #[test]
     fn direct_members_returns_roots_that_declare_dependency() {
         let graph = ResolvedGraph {
+            workspace_root: Utf8PathBuf::new(),
             packages: HashMap::from([
                 (
                     "root-a".to_string(),
@@ -3782,7 +3780,7 @@ mod tests {
             declared_bounds: HashMap::new(),
             declared_requirements: HashMap::new(),
             rust_versions: HashMap::new(),
-            workspace_rust_version: None,
+            member_rust_versions: Vec::new(),
         };
 
         assert_eq!(
@@ -3981,6 +3979,7 @@ mod tests {
             path: path.to_string(),
         };
         let graph = ResolvedGraph {
+            workspace_root: Utf8PathBuf::new(),
             packages: HashMap::from([
                 ("root-a".to_string(), pkg("app-a", "apps/a")),
                 ("root-b".to_string(), pkg("app-b", "apps/b")),
@@ -4003,7 +4002,7 @@ mod tests {
             declared_bounds: HashMap::new(),
             declared_requirements: HashMap::new(),
             rust_versions: HashMap::new(),
-            workspace_rust_version: None,
+            member_rust_versions: Vec::new(),
         };
 
         let names = |members: Vec<MemberRef>| {

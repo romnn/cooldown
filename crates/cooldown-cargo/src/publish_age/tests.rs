@@ -1,5 +1,5 @@
 use super::{
-    AgeSource, CRATES_IO_AGE_ENV, CargoEnvironment, EffectiveAge, PublishAgeSettings, parse_age,
+    AgeSource, CRATES_IO_AGE_ENV, CargoEnvironment, EffectiveAge, ResolverSettings, parse_age,
     render_age, writable_config_file,
 };
 use camino::{Utf8Path, Utf8PathBuf};
@@ -50,7 +50,7 @@ fn bare_env() -> CargoEnvironment {
 }
 
 fn effective(dir: &Utf8Path, env: &CargoEnvironment) -> Result<Option<EffectiveAge>, CoreError> {
-    PublishAgeSettings::discover(dir, env)?.effective_crates_io_age()
+    ResolverSettings::discover(dir, env)?.effective_crates_io_age()
 }
 
 fn days(count: i64) -> SignedDuration {
@@ -287,6 +287,37 @@ fn cargo_home_ranks_below_every_project_file() -> eyre::Result<()> {
         effective(&project, &env)?.map(|found| found.age),
         Some(days(3))
     );
+    Ok(())
+}
+
+/// The nearest file decides whether cargo looks at `rust-version`, the environment overrides it,
+/// and without either the setting is absent.
+#[test]
+fn the_rust_version_preference_is_read_like_an_age() -> eyre::Result<()> {
+    let tree = Tree::new()?;
+    let project = tree.dir("project")?;
+    let preference = |env: &CargoEnvironment| -> Result<Option<bool>, CoreError> {
+        ResolverSettings::discover(&project, env)?.prefers_supported_rust()
+    };
+    assert_eq!(preference(&bare_env())?, None);
+
+    tree.write(
+        ".cargo/config.toml",
+        indoc! {r#"
+            [resolver]
+            incompatible-rust-versions = "fallback"
+        "#},
+    )?;
+    assert_eq!(preference(&bare_env())?, Some(true));
+    let env = |value: &str| CargoEnvironment {
+        incompatible_rust: Some(value.to_owned()),
+        ..bare_env()
+    };
+    assert_eq!(preference(&env("allow"))?, Some(false));
+    assert!(matches!(
+        preference(&env("deny")),
+        Err(CoreError::Config(_))
+    ));
     Ok(())
 }
 

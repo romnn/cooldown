@@ -1098,7 +1098,7 @@ impl ReleaseFetcher for HexTool {
         Ok(build_releases(dep.current.as_str(), raw))
     }
 
-    fn classify_declared_bound(&self, dep: &Dependency, releases: &mut [Release]) {
+    fn classify_for_project(&self, dep: &Dependency, _project: &Project, releases: &mut [Release]) {
         let Some(requirement) = dep.declared_bound.as_deref().and_then(Requirement::parse) else {
             return;
         };
@@ -1121,6 +1121,7 @@ impl ReleaseFetcher for HexTool {
             kind_from_current: None,
             beyond_declared_bound: false,
             beyond_latest_tag: false,
+            needs_rust: None,
             published_at: time,
             yanked: false,
             quality: dep.current_quality,

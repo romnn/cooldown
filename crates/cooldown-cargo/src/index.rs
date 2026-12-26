@@ -29,6 +29,8 @@ struct IndexLine {
     yanked: bool,
     #[serde(default)]
     pubtime: Option<String>,
+    #[serde(default)]
+    rust_version: Option<String>,
 }
 
 /// An index line with its release's dependency requirements, read only when a search asks which
@@ -162,6 +164,32 @@ impl CratesIoIndex {
         let lines = self.fetch_lines(requirer, |_| true).await?;
         Ok(admitting(lines, dependency, version))
     }
+
+    /// The releases of `package`, each with the `rust-version` it declares, `locked` among them if it
+    /// was ever published.
+    pub(crate) async fn releases_with_rust_version(
+        &self,
+        package: &PackageId,
+        locked: &Version,
+    ) -> Result<Vec<(RawRelease, Option<String>)>, CoreError> {
+        let lines = self.fetch_versions(&package.name, locked).await?;
+        Ok(lines
+            .into_iter()
+            .map(|l| {
+                let published_at = l
+                    .pubtime
+                    .as_deref()
+                    .and_then(|s| s.parse::<Timestamp>().ok());
+                let release = RawRelease {
+                    version: Version::new(l.vers),
+                    published_at,
+                    yanked: l.yanked,
+                    artifacts: Vec::new(),
+                };
+                (release, l.rust_version)
+            })
+            .collect())
+    }
 }
 
 impl CratesIoIndex {
@@ -185,22 +213,8 @@ impl PackageRegistry for CratesIoIndex {
         package: &PackageId,
         locked: &Version,
     ) -> Result<Vec<RawRelease>, CoreError> {
-        let lines = self.fetch_versions(&package.name, locked).await?;
-        Ok(lines
-            .into_iter()
-            .map(|l| {
-                let published_at = l
-                    .pubtime
-                    .as_deref()
-                    .and_then(|s| s.parse::<Timestamp>().ok());
-                RawRelease {
-                    version: Version::new(l.vers),
-                    published_at,
-                    yanked: l.yanked,
-                    artifacts: Vec::new(),
-                }
-            })
-            .collect())
+        let releases = self.releases_with_rust_version(package, locked).await?;
+        Ok(releases.into_iter().map(|(release, _)| release).collect())
     }
 
     async fn published_at(

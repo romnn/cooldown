@@ -28,7 +28,7 @@
 
 use crate::CARGO_ID;
 use crate::cargocmd::{
-    Cargo, ConflictParty, PackageKey, RequiredBy, ResolvedGraph, conflict_parties,
+    Cargo, ConflictParty, PackageKey, RequiredBy, ResolvedGraph, RustVersion, conflict_parties,
     memoizable_resolver_rejection, seed_resolver_rejection,
 };
 use crate::command_memo::{CommandOutcomes, MemoizedCargo, StagedTrees};
@@ -40,6 +40,7 @@ use crate::lockfile::{
     rewrite_planned_nodes,
 };
 use crate::manifest;
+use crate::msrv;
 use crate::native::native_policy_layer;
 use crate::publish_age::CargoEnvironment;
 use crate::rejection_memo::{
@@ -114,6 +115,9 @@ pub struct CargoTool {
     /// (workspace membership cannot change within a run). A staged copy is a root of its own and
     /// establishes its own.
     generated: tokio::sync::Mutex<HashMap<Utf8PathBuf, Arc<GeneratedFacts>>>,
+    /// The Rust versions the resolver of each project root heeds ([`msrv::heeded`]), established by
+    /// the dependency read whose rows the releases are then classified for.
+    rust_versions: parking_lot::Mutex<HashMap<Utf8PathBuf, Vec<RustVersion>>>,
     /// The `(name, from, to)` moves a precise pin refused on their own during this run.
     ///
     /// Ordinary pin batches route it to its precise pin to avoid repeated bisection.
@@ -200,6 +204,7 @@ impl CargoTool {
             index,
             cargo: Cargo::new(),
             generated: tokio::sync::Mutex::new(HashMap::new()),
+            rust_versions: parking_lot::Mutex::new(HashMap::new()),
             refused_alone: parking_lot::Mutex::new(HashSet::new()),
             refusal_constraints: parking_lot::Mutex::new(HashMap::new()),
             lockstep: LockstepEdges::default(),
@@ -468,6 +473,7 @@ fn derive_locked_release(dep: &Dependency, releases: &[Release]) -> Option<Relea
         kind_from_current: None,
         beyond_declared_bound: false,
         beyond_latest_tag: false,
+        needs_rust: None,
         published_at: candidate.published_at,
         yanked: false,
         quality: dep.current_quality,
@@ -570,6 +576,10 @@ impl ToolRead for CargoTool {
         edges::enforce::ensure_no_pending(project)?;
         let graph = self.locked_reader().graph(project).await?;
         self.remember_generated_facts(project, &graph).await?;
+        let heeded = msrv::heeded(project, &graph, &CargoEnvironment::current())?;
+        self.rust_versions
+            .lock()
+            .insert(project.root.clone(), heeded);
         let reaching = graph.reaching_members_by_node();
         let mut deps = Vec::new();
         for (id, info) in &graph.packages {
@@ -680,11 +690,32 @@ impl ReleaseFetcher for CargoTool {
         _fetch: &FetchContext<'_>,
         _candidates: cooldown_core::CandidateScope,
     ) -> Result<Vec<Release>> {
-        let raw = self.index.releases(&dep.package, &dep.current).await?;
-        Ok(build_releases(dep.current.as_str(), raw))
+        let mut needs_rust = HashMap::new();
+        let mut raw = Vec::new();
+        let listed = self
+            .index
+            .releases_with_rust_version(&dep.package, &dep.current)
+            .await?;
+        for (release, rust_version) in listed {
+            if let Some(rust_version) = rust_version {
+                needs_rust.insert(release.version.to_string(), rust_version);
+            }
+            raw.push(release);
+        }
+        let mut releases = build_releases(dep.current.as_str(), raw);
+        for release in &mut releases {
+            release.needs_rust = needs_rust.remove(release.version.as_str());
+        }
+        Ok(releases)
     }
 
-    fn classify_declared_bound(&self, dep: &Dependency, releases: &mut [Release]) {
+    fn classify_for_project(&self, dep: &Dependency, project: &Project, releases: &mut [Release]) {
+        let rust_versions = self.rust_versions.lock();
+        let heeded = rust_versions
+            .get(&project.root)
+            .map(Vec::as_slice)
+            .unwrap_or_default();
+        msrv::keep_unsupported(heeded, &dep.current, releases);
         if let Some(requirement) = dep.declared_bound.as_deref() {
             // The requirement admits the locked version, so an older release it excludes lies below
             // it, and only `fix` goes there.
@@ -710,6 +741,7 @@ impl ReleaseFetcher for CargoTool {
             kind_from_current: None,
             beyond_declared_bound: false,
             beyond_latest_tag: false,
+            needs_rust: None,
             published_at: time,
             yanked: false,
             quality: dep.current_quality,
@@ -7369,6 +7401,7 @@ mod tests {
             kind_from_current: Some(UpdateKind::Patch),
             beyond_declared_bound: false,
             beyond_latest_tag: false,
+            needs_rust: None,
             published_at: Some(published_at),
             yanked: true,
             quality: ReleaseQuality::Prerelease,

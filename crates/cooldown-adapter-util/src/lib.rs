@@ -161,6 +161,7 @@ pub fn build_registry_releases(
                 kind_from_current: (classifier.classify_kind)(current, &version_text),
                 beyond_declared_bound: false,
                 beyond_latest_tag: false,
+                needs_rust: None,
                 published_at: release.published_at,
                 yanked: release.yanked,
                 quality: (classifier.classify_quality)(&version_text),
