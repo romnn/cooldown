@@ -98,7 +98,7 @@ pub(crate) fn build_releases(current: &str, raw: Vec<RawRelease>) -> Vec<Release
 impl ToolRead for CondaTool {
     fn evidence(&self, project: &Project) -> Result<cooldown_core::trace::Evidence> {
         use cooldown_core::trace::GraphCoverage;
-        let mut evidence = cooldown_adapter_util::evidence::native(
+        let evidence = cooldown_adapter_util::evidence::native(
             project,
             LOCKFILE,
             GraphCoverage::Inventory {
