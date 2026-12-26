@@ -544,11 +544,16 @@ impl ToolRead for FakeCargo {
         }
     }
 
-    fn classify_update_kind(&self, from: &str, to: &str) -> Option<UpdateKind> {
+    fn classify_update_kind(
+        &self,
+        _package: &PackageId,
+        from: &str,
+        to: &str,
+    ) -> Option<UpdateKind> {
         Some(step_kind(from, to))
     }
 
-    fn compare_versions(&self, left: &str, right: &str) -> Option<Ordering> {
+    fn compare_versions(&self, _package: &PackageId, left: &str, right: &str) -> Option<Ordering> {
         Some(version_order(left, right))
     }
 

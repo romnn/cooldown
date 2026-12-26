@@ -10,6 +10,7 @@ use super::manifest::{Location, Manifest};
 use super::{LOCKFILE, PIXI_ID, kind_of, registry_of};
 use crate::lock::{Kind, normal};
 use crate::registry::CONDA;
+use crate::version::versions_of;
 use camino::{Utf8Path, Utf8PathBuf};
 use cooldown_adapter_util::tree::utf8;
 use cooldown_adapter_util::{Driver, canonical_path, lexically_normal};
@@ -17,7 +18,6 @@ use cooldown_core::{
     ApplyReport, Change, CoreError, PackageId, Plan, Project, ProjectMutationFile,
     ProjectMutationState, Result, SkipReason, Skipped, UpdateKind, Version, failure_detail,
 };
-use cooldown_uv::version;
 use jiff::Timestamp;
 use std::collections::{BTreeMap, BTreeSet};
 use std::hash::Hasher as _;
@@ -532,11 +532,12 @@ fn verify(
         if was.version == binding.version || planned || collateral.iter().any(moves) {
             continue;
         }
+        let versions = versions_of(Some(registry_of(*kind)));
         collateral.push(Change {
             package: PackageId::new(PIXI_ID, name.clone(), Some(registry_of(*kind).to_owned())),
-            kind: version::classify_kind(&was.version, &binding.version)
+            kind: (versions.classify_kind)(&was.version, &binding.version)
                 .unwrap_or(UpdateKind::Minor),
-            downgrade: version::compare(&binding.version, &was.version).is_lt(),
+            downgrade: (versions.compare)(&binding.version, &was.version).is_lt(),
             from: Version::new(was.version.clone()),
             to: Version::new(binding.version.clone()),
             direct: false,

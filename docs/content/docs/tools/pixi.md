@@ -23,6 +23,11 @@ A package's age depends on its kind:
   records none.
 - **A PyPI package:** the newest upload of its version's files.
 
+For conda-forge, `cooldown` suggests versions with at least one build that has the label `main` and
+was not withdrawn. A version with a word such as `rc` or `dev`, or a numbered letter as in 1.0b2, is a
+prerelease. For a package of another channel or label it suggests no update, and `fix` goes by the
+build times in the lock.
+
 The workspace's `exclude-newer` and `pypi-exclude-newer` are read as native cooldown windows, a
 span in pixi's units such as `1month`. One `cooldown` cannot read is ignored with a warning.
 

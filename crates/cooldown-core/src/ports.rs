@@ -11,8 +11,9 @@ use crate::error::{CoreError, Result};
 use crate::fs::ManifestFamily;
 use crate::model::{
     ApplyReport, ArtifactId, CandidateScope, Change, DepScope, Dependency, FetchContext,
-    FileImages, LockComparison, LockInputs, LockReporting, LockVerifyReport, NestedOwnership, Plan,
-    Project, ProjectMarker, Release, ToolId, UnjudgedPackage, UpdateKind, VerifyReport, Version,
+    FileImages, LockComparison, LockInputs, LockReporting, LockVerifyReport, NestedOwnership,
+    PackageId, Plan, Project, ProjectMarker, Release, ToolId, UnjudgedPackage, UpdateKind,
+    VerifyReport, Version,
 };
 use crate::mutation::{
     AcceptedProjectState, MutationBaseline, ProjectMutationJournal, ProjectMutationState,
@@ -148,21 +149,32 @@ pub trait ToolRead: Send + Sync {
         nested.iter().map(|_| NestedOwnership::Enclosing).collect()
     }
 
-    /// Classifies a version-to-version movement using the adapter's native version semantics.
+    /// Classifies a version-to-version movement of `package` using its native version semantics.
     ///
-    /// The core normally carries [`UpdateKind`] from registry release metadata. This hook is only for
-    /// net rows synthesized after several lock movements collapse into one report row; adapters that
-    /// cannot classify arbitrary version strings cheaply can return `None` and the caller will keep
-    /// the original leg's kind.
-    fn classify_update_kind(&self, _from: &str, _to: &str) -> Option<UpdateKind> {
+    /// The core normally carries [`UpdateKind`] from registry release metadata. This hook is for
+    /// movements between two locked versions: those the final gate judges, and net rows synthesized
+    /// after several lock movements collapse into one report row. Adapters that cannot classify
+    /// arbitrary version strings cheaply can return `None`.
+    fn classify_update_kind(
+        &self,
+        _package: &PackageId,
+        _from: &str,
+        _to: &str,
+    ) -> Option<UpdateKind> {
         None
     }
 
-    /// Orders two versions by the adapter's native version semantics, or `None` when it cannot.
+    /// Orders two versions of `package` by its native version semantics, or `None` when the adapter
+    /// cannot.
     ///
     /// A [`ReleaseOrder`](crate::ReleaseOrder) only orders the releases of one listing, while this
     /// also orders versions that were looked up apart.
-    fn compare_versions(&self, _left: &str, _right: &str) -> Option<Ordering> {
+    fn compare_versions(
+        &self,
+        _package: &PackageId,
+        _left: &str,
+        _right: &str,
+    ) -> Option<Ordering> {
         None
     }
 
@@ -510,8 +522,8 @@ pub trait ReleaseFetcher: Send + Sync {
     /// Returns a [`CoreError`] if the registry lookup fails.
     async fn releases_admitting(
         &self,
-        _requirer: &crate::model::PackageId,
-        _dependency: &crate::model::PackageId,
+        _requirer: &PackageId,
+        _dependency: &PackageId,
         _version: &Version,
     ) -> Result<Option<Vec<Version>>> {
         Ok(None)
@@ -1928,11 +1940,7 @@ pub trait PackageRegistry: Send + Sync {
     ///
     /// Returns a [`CoreError`] if the registry is unreachable or its response
     /// cannot be parsed.
-    async fn releases(
-        &self,
-        package: &crate::model::PackageId,
-        locked: &Version,
-    ) -> Result<Vec<RawRelease>>;
+    async fn releases(&self, package: &PackageId, locked: &Version) -> Result<Vec<RawRelease>>;
 
     /// Returns the publish instant of the locked pin, or `None` if it is unknown.
     ///
@@ -1946,7 +1954,7 @@ pub trait PackageRegistry: Send + Sync {
     /// Returns a [`CoreError`] if the registry lookup fails.
     async fn published_at(
         &self,
-        pkg: &crate::model::PackageId,
+        pkg: &PackageId,
         version: &Version,
         artifacts: &[ArtifactId],
     ) -> Result<Option<Timestamp>>;

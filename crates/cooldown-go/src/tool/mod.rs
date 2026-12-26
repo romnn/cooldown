@@ -15,7 +15,7 @@ use async_trait::async_trait;
 use camino::Utf8PathBuf;
 use cooldown_core::{
     ApplyAttempt, ApplyObserver, ApplyReport, CandidateScope, Capabilities, DepScope, Dependency,
-    FetchContext, LockVerifyReport, NativePolicyLayer, Plan, PreparedMutation, Project,
+    FetchContext, LockVerifyReport, NativePolicyLayer, PackageId, Plan, PreparedMutation, Project,
     ProjectMarker, ProjectMutationJournal, Release, ReleaseFetcher, ResolveInputs, Result, ToolId,
     ToolRead, ToolWrite, UpdateKind, VerifyReport,
 };
@@ -151,11 +151,21 @@ impl ToolRead for GoTool {
         }
     }
 
-    fn classify_update_kind(&self, from: &str, to: &str) -> Option<UpdateKind> {
+    fn classify_update_kind(
+        &self,
+        _package: &PackageId,
+        from: &str,
+        to: &str,
+    ) -> Option<UpdateKind> {
         releases::classify_kind(from, to)
     }
 
-    fn compare_versions(&self, left: &str, right: &str) -> Option<std::cmp::Ordering> {
+    fn compare_versions(
+        &self,
+        _package: &PackageId,
+        left: &str,
+        right: &str,
+    ) -> Option<std::cmp::Ordering> {
         Some(crate::semver::compare(left, right))
     }
 

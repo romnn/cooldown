@@ -5870,10 +5870,14 @@ impl<'a, 'b> ProjectUpgradeExecutor<'a, 'b> {
         };
         let reader = self.ctx.reader;
         let kind_from = |from: &LockedPin| {
-            reader.classify_update_kind(from.version.as_str(), locked.version.as_str())
+            reader.classify_update_kind(
+                &dep.package,
+                from.version.as_str(),
+                locked.version.as_str(),
+            )
         };
         let compare = |left: &Version, right: &Version| {
-            reader.compare_versions(left.as_str(), right.as_str())
+            reader.compare_versions(&dep.package, left.as_str(), right.as_str())
         };
         let stays_on_major = starting.iter().any(|from| {
             from.direct && from.major == locked.major && kind_from(from) != Some(UpdateKind::Major)

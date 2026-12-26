@@ -24,6 +24,10 @@ package's age depends on its kind:
 - **A PyPI package:** the newest upload of its version's files.
 - **A package from another channel or index:** unknown.
 
+For conda-forge, `cooldown` suggests versions with at least one build that has the label `main` and
+was not withdrawn. A version with a word such as `rc` or `dev`, or a numbered letter as in 1.0b2, is a
+prerelease. For another channel or label it suggests nothing.
+
 ## How it is driven
 
 `cooldown` runs no conda command. `outdated` lists what is newer, `upgrade` holds every package with

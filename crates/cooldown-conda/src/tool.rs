@@ -2,24 +2,22 @@
 //! The lockfile pins a mix of conda-channel and PyPI packages, so — like the
 //! Deno adapter — this tool carries two registry clients and dispatches each
 //! dependency's publish-time lookup to the one named on its [`PackageId`].
-//! Versions use the PEP 440 model reused from [`cooldown_uv`] (a close
-//! approximation of conda's own ordering for the common `X.Y.Z` shapes).
+//! Each registry's versions compare by its own rules (see [`version`]).
 
 use crate::lock::{self, Kind};
 use crate::registry::{CONDA, Conda};
+use crate::version::versions_of;
 use async_trait::async_trait;
 use camino::Utf8Path;
-use cooldown_adapter_util::{
-    RegistryVersionClassifier, build_registry_releases, verify_current_unknown,
-};
+use cooldown_adapter_util::{build_registry_releases, verify_current_unknown};
 use cooldown_core::{
     CandidateScope, Capabilities, CoreError, DepScope, Dependency, FetchContext, LockVerifyReport,
-    NativePolicyLayer, PackageId, PackageRegistry, Project, ProjectMarker, RawRelease, Release,
-    ReleaseFetcher, ReleaseOrder, ReleaseQuality, Result, ToolId, ToolRead, UpdateKind, Version,
+    NativePolicyLayer, PackageId, PackageRegistry, Project, ProjectMarker, Release, ReleaseFetcher,
+    ReleaseOrder, Result, ToolId, ToolRead, UpdateKind, Version,
 };
 use cooldown_registry::SharedHttp;
 use cooldown_uv::PyPi;
-use cooldown_uv::version;
+use jiff::Timestamp;
 use std::collections::HashSet;
 
 /// The [`ToolId`] for the conda-lock adapter (`"conda"`).
@@ -71,27 +69,35 @@ fn declared_names(root: &Utf8Path) -> Result<Option<HashSet<(Kind, String)>>> {
     Ok(None)
 }
 
-pub(crate) fn classify_quality(v: &str) -> ReleaseQuality {
-    if version::is_prerelease(v) {
-        ReleaseQuality::Prerelease
-    } else {
-        ReleaseQuality::Stable
+/// Dates the locked version among the `releases` of `dep` by the builds the lock holds.
+pub(crate) fn date_locked(
+    releases: &mut [Release],
+    dep: &Dependency,
+    published_at: Option<Timestamp>,
+) {
+    for release in releases {
+        if release.version == dep.current {
+            release.published_at = published_at;
+        }
     }
 }
 
-pub(crate) fn build_releases(current: &str, raw: Vec<RawRelease>) -> Vec<Release> {
-    build_registry_releases(
-        current,
-        raw,
-        RegistryVersionClassifier {
-            is_valid: |value| version::parse(value).is_some(),
-            compare: version::compare,
-            major_key: version::major_key,
-            major_number: version::major_number,
-            classify_kind: version::classify_kind,
-            classify_quality,
-        },
-    )
+/// The release `dep` is locked at, published at `published_at`.
+pub(crate) fn locked_release(dep: &Dependency, published_at: Option<Timestamp>) -> Release {
+    let versions = versions_of(dep.package.registry.as_deref());
+    Release {
+        version: dep.current.clone(),
+        order: ReleaseOrder(Vec::new()),
+        major: (versions.major_key)(dep.current.as_str()),
+        major_number: (versions.major_number)(dep.current.as_str()),
+        kind_from_current: None,
+        beyond_declared_bound: false,
+        beyond_latest_tag: false,
+        needs_rust: None,
+        published_at,
+        yanked: false,
+        quality: dep.current_quality,
+    }
 }
 
 #[async_trait]
@@ -137,12 +143,23 @@ impl ToolRead for CondaTool {
         }
     }
 
-    fn classify_update_kind(&self, from: &str, to: &str) -> Option<UpdateKind> {
-        version::classify_kind(from, to)
+    fn classify_update_kind(
+        &self,
+        package: &PackageId,
+        from: &str,
+        to: &str,
+    ) -> Option<UpdateKind> {
+        (versions_of(package.registry.as_deref()).classify_kind)(from, to)
     }
 
-    fn compare_versions(&self, left: &str, right: &str) -> Option<std::cmp::Ordering> {
-        Some(version::compare(left, right))
+    fn compare_versions(
+        &self,
+        package: &PackageId,
+        left: &str,
+        right: &str,
+    ) -> Option<std::cmp::Ordering> {
+        let versions = versions_of(package.registry.as_deref());
+        Some((versions.compare)(left, right))
     }
 
     /// `check` refuses every `conda-lock.yml`.
@@ -161,12 +178,13 @@ impl ToolRead for CondaTool {
             let direct = declared.as_ref().is_none_or(|names| names.contains(&key));
             let (_, name) = key;
             let current = Version::new(package.version);
+            let versions = versions_of(registry.as_deref());
             Dependency {
                 package: PackageId::new(CONDA_ID, name, registry),
                 // No advisory-database ecosystem maps conda channels (see `capabilities`), so
                 // no package carries an advisory identity.
                 advisory_identity: None,
-                current_quality: classify_quality(current.as_str()),
+                current_quality: (versions.classify_quality)(current.as_str()),
                 graph_ceiling: package.capped.then(|| current.clone()),
                 current,
                 direct,
@@ -200,25 +218,24 @@ impl ReleaseFetcher for CondaTool {
         _fetch: &FetchContext<'_>,
         _candidates: CandidateScope,
     ) -> Result<Vec<Release>> {
-        let raw = match dep.package.registry.as_deref() {
+        let registry = dep.package.registry.as_deref();
+        let versions = versions_of(registry);
+        let build = |raw| build_registry_releases(dep.current.as_str(), raw, versions);
+        match registry {
             Some(CONDA) => {
                 // First, so that both read a list that holds the locked builds.
                 let locked = self
                     .conda
                     .published_at(&dep.package, &dep.current, &dep.artifacts)
                     .await?;
-                let mut raw = self.conda.releases(&dep.package, &dep.current).await?;
-                for release in &mut raw {
-                    if release.version == dep.current {
-                        release.published_at = locked;
-                    }
-                }
-                raw
+                let raw = self.conda.releases(&dep.package, &dep.current).await?;
+                let mut releases = build(raw);
+                date_locked(&mut releases, dep, locked);
+                Ok(releases)
             }
-            Some(_) => self.pypi.releases(&dep.package, &dep.current).await?,
-            None => Vec::new(),
-        };
-        Ok(build_releases(dep.current.as_str(), raw))
+            Some(_) => Ok(build(self.pypi.releases(&dep.package, &dep.current).await?)),
+            None => Ok(Vec::new()),
+        }
     }
 
     async fn locked_release(&self, dep: &Dependency, _fetch: &FetchContext<'_>) -> Result<Release> {
@@ -235,19 +252,7 @@ impl ReleaseFetcher for CondaTool {
             }
             None => None,
         };
-        Ok(Release {
-            version: dep.current.clone(),
-            order: ReleaseOrder(Vec::new()),
-            major: version::major_key(dep.current.as_str()),
-            major_number: version::major_number(dep.current.as_str()),
-            kind_from_current: None,
-            beyond_declared_bound: false,
-            beyond_latest_tag: false,
-            needs_rust: None,
-            published_at,
-            yanked: false,
-            quality: dep.current_quality,
-        })
+        Ok(locked_release(dep, published_at))
     }
 }
 
@@ -255,6 +260,7 @@ impl ReleaseFetcher for CondaTool {
 mod tests {
     use super::*;
     use cooldown_registry::HttpOptions;
+    use cooldown_uv::pypi::PYPI;
     use indoc::indoc;
 
     const LOCK: &str = indoc! {"
@@ -305,6 +311,23 @@ mod tests {
             project,
             tool: CondaTool::from_http(http),
         })
+    }
+
+    /// The final gate compares two locked versions of a package by the rules of its registry.
+    /// Python sorts a development release before a release candidate, and conda after it.
+    #[test]
+    fn a_package_compares_by_the_rules_of_its_registry() -> Result<()> {
+        let tool = fixture()?.tool;
+        let from = |registry: &str| PackageId::new(CONDA_ID, "bokeh", Some(registry.to_owned()));
+        let compare = |registry| tool.compare_versions(&from(registry), "3.10.1.dev0", "3.10.1rc1");
+        assert_eq!(compare(PYPI), Some(std::cmp::Ordering::Less));
+        assert_eq!(compare(CONDA), Some(std::cmp::Ordering::Greater));
+        assert_eq!(tool.classify_update_kind(&from(PYPI), "9e", "10e"), None);
+        assert_eq!(
+            tool.classify_update_kind(&from(CONDA), "9e", "10e"),
+            Some(UpdateKind::Major)
+        );
+        Ok(())
     }
 
     /// The environment file tells direct from transitive packages, and a package from another
