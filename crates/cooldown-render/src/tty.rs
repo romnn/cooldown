@@ -9,7 +9,7 @@ use crate::model::{
 use comfy_table::{Cell, Color, ContentArrangement, Table};
 use cooldown_core::{Diagnostic, MemberRef, SkipReason, Status};
 use std::{
-    collections::{HashMap, hash_map::Entry},
+    collections::{BTreeSet, HashMap, hash_map::Entry},
     fmt::Write as _,
     hash::Hash,
 };
@@ -441,9 +441,13 @@ pub fn render_outdated(
         }
     } else {
         let used_by = needs_used_by_column(items, |it| &it.project, |it| &it.members);
+        // The errors below the table name the project a row failed in.
+        let failed = items.iter().filter(|item| item.error.is_some());
+        let failed_projects = failed.map(|item| &item.project).collect::<BTreeSet<_>>();
+        let failed_projects = failed_projects.len();
         let project = project_column_needed(
             items,
-            show_projects,
+            show_projects || failed_projects > 1,
             |item| item.project.as_str(),
             |item| {
                 (
@@ -511,16 +515,34 @@ pub fn render_outdated(
         push_blocked_reasons(&mut out, items);
     }
     push_outdated_summary(&mut out, summary);
-    // The table has no room for why a row failed, and a failure of a whole project is on each of
-    // its rows.
+    push_diagnostics(
+        &mut out,
+        warnings,
+        &with_row_errors(errors, items),
+        use_color,
+    );
+    out
+}
+
+/// `errors`, followed by why rows of `items` failed, which the table has no room for.
+///
+/// What failed several rows of a project is one failure of that project.
+fn with_row_errors(errors: &[Diagnostic], items: &[OutdatedItem]) -> Vec<Diagnostic> {
     let mut failures = errors.to_vec();
     for error in items.iter().filter_map(|item| item.error.as_ref()) {
-        if !failures.contains(error) {
-            failures.push(error.clone());
+        let known = failures.iter_mut().find(|failure| {
+            failure.message == error.message
+                && failure.kind == error.kind
+                && failure.project == error.project
+                && failure.tool == error.tool
+        });
+        match known {
+            None => failures.push(error.clone()),
+            Some(known) if known.package != error.package => known.package = None,
+            Some(_) => {}
         }
     }
-    push_diagnostics(&mut out, warnings, &failures, use_color);
-    out
+    failures
 }
 
 /// The `--why` block: one line per blocked row with the reason the upgrade resolve gave, in table
@@ -2253,24 +2275,32 @@ mod tests {
         );
     }
 
-    /// The report says why its rows failed, and says once what failed every row of a project.
+    /// The report says why its rows failed, and says once what failed several rows of a project,
+    /// whether or not each of them names its package.
     #[test]
     fn outdated_names_each_failure_of_its_rows_once() {
-        let failure = |message: &str| Diagnostic::new(DiagnosticKind::Config, message);
-        let failed = |name: &str, error: &Diagnostic| OutdatedItem {
-            status: OutdatedStatus::Error,
-            error: Some(error.clone()),
-            ..project_outdated_item(name, ".")
+        let failure = |project: &str, message: &str| {
+            Diagnostic::new(DiagnosticKind::Config, message).with_project(project)
         };
-        let project = failure("the project could not be copied").with_project(".");
-        let package = failure("no such package").with_package("c");
+        let failed = |name: &str, project: &str, error: Diagnostic| OutdatedItem {
+            status: OutdatedStatus::Error,
+            error: Some(error),
+            ..project_outdated_item(name, project)
+        };
+        let disk = || failure("app", "the disk is full");
         let items = [
-            failed("a", &project),
-            failed("b", &project),
-            failed("c", &package),
+            failed("a", "app", disk().with_package("a")),
+            failed("b", "app", disk().with_package("b")),
+            failed(
+                "c",
+                "app",
+                failure("app", "no such package").with_package("c"),
+            ),
+            failed("d", "web", failure("web", "no manifest")),
+            failed("e", "web", failure("web", "no manifest")),
         ];
         let summary = OutdatedSummary {
-            total: 3,
+            total: 5,
             skipped_stale_projects: 0,
             adoptable: 0,
             blocked: 0,
@@ -2279,10 +2309,11 @@ mod tests {
             exempt: 0,
             held: 0,
             unknown_age: 0,
-            errors: 3,
+            errors: 5,
         };
+        let reported = [failure("web", "no manifest")];
 
-        let out = render_outdated(&summary, &items, &[], &[], &RenderOptions::default());
+        let out = render_outdated(&summary, &items, &[], &reported, &RenderOptions::default());
 
         let failures: Vec<&str> = out
             .lines()
@@ -2291,10 +2322,13 @@ mod tests {
         assert_eq!(
             failures,
             [
-                "error [config] . the project could not be copied",
+                "error [config] web no manifest",
+                "error [config] app the disk is full",
                 "error [config] c no such package",
             ]
         );
+        // Rows failed in more than one project, so each says which is its own.
+        assert!(out.contains("Project"), "{out}");
     }
 
     #[test]
