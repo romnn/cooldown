@@ -854,7 +854,7 @@ fn relabel_copy_paths(acc: &mut UpgradeAccum, copy: &camino::Utf8Path, source: &
     }
     let relabel = |text: &mut String| {
         if text.contains(copy.as_str()) {
-            let names_both = names_copy_and_source(text, copy.as_str(), source.as_str());
+            let names_both = names_copy_and_source(text, copy, source);
             *text = replace_path_prefix(text, copy.as_str(), source.as_str());
             if names_both {
                 text.push_str(
@@ -907,18 +907,26 @@ fn relabel_copy_paths(acc: &mut UpgradeAccum, copy: &camino::Utf8Path, source: &
     }
 }
 
-/// Whether `text` names a path below `copy` and the same one below `source`, as Cargo does when an
-/// absolute `path` leads out of the copy to a package that the copy has as well.
-fn names_copy_and_source(text: &str, copy: &str, source: &str) -> bool {
-    let source = source.trim_end_matches(std::path::is_separator);
-    text.match_indices(copy).any(|(at, _)| {
-        let below = text.get(at + copy.len()..).unwrap_or_default();
-        let ends = |c: char| c.is_whitespace() || matches!(c, ')' | '`' | '"' | '\'' | ',' | ';');
-        let below = below.split(ends).next().unwrap_or_default();
-        // Without the copy's path, which a source at the filesystem root is a part of
-        let others = text.replace(&format!("{copy}{below}"), "");
-        below.starts_with(std::path::is_separator) && others.contains(&format!("{source}{below}"))
-    })
+/// Whether `text` names a directory of the `copy` and the same one of the `source`, as Cargo does
+/// when an absolute `path` leads out of the copy to a package that the copy has as well.
+///
+/// Cargo names the directory of a package in parentheses.
+fn names_copy_and_source(text: &str, copy: &camino::Utf8Path, source: &camino::Utf8Path) -> bool {
+    let in_parentheses = text
+        .split('(')
+        .skip(1)
+        .filter_map(|rest| rest.split_once(')'));
+    let (copied, others): (Vec<_>, Vec<_>) = in_parentheses
+        .map(|(path, _)| camino::Utf8Path::new(path))
+        .partition(|path| path.starts_with(copy));
+    let in_copy = |below| {
+        copied
+            .iter()
+            .any(|path| path.strip_prefix(copy) == Ok(below))
+    };
+    others
+        .iter()
+        .any(|path| path.strip_prefix(source).is_ok_and(in_copy))
 }
 
 /// `text` with every occurrence of the path `from` that ends at a path boundary (the end of the
@@ -1702,19 +1710,31 @@ mod tests {
                 relabel_copy_paths(&mut acc, Utf8Path::new("/tmp/copy"), Utf8Path::new("/repo"));
                 acc.errors.remove(0).message
             };
-            let twice = relabeled("packages a (/tmp/copy/a) and a (/repo/a) are different");
-            let explained =
-                "packages a (/repo/a) and a (/repo/a) are different; one of the two is ";
-            assert!(twice.starts_with(explained), "{twice}");
-            // Two packages of the project
-            assert_eq!(
-                relabeled("packages a (/tmp/copy/a) and a (/tmp/copy/b) are different"),
-                "packages a (/repo/a) and a (/repo/b) are different"
-            );
-            assert_eq!(
-                relabeled("packages a (/tmp/copy/a) and a (/repo/b) are different"),
-                "packages a (/repo/a) and a (/repo/b) are different"
-            );
+            for (named, reported) in [
+                ("(/tmp/copy/a) and a (/repo/a)", "(/repo/a) and a (/repo/a)"),
+                // The package at the root of the workspace
+                ("(/tmp/copy) and a (/repo)", "(/repo) and a (/repo)"),
+            ] {
+                let message = relabeled(&format!("packages a {named} are different"));
+                let start = format!("packages a {reported} are different; one of the two is ");
+                assert!(message.starts_with(&start), "{message}");
+            }
+            // Two packages of one name
+            for (named, reported) in [
+                (
+                    "(/tmp/copy/a) and a (/tmp/copy/b)",
+                    "(/repo/a) and a (/repo/b)",
+                ),
+                (
+                    "(/tmp/copy/a) and a (/repo/a-fork)",
+                    "(/repo/a) and a (/repo/a-fork)",
+                ),
+            ] {
+                assert_eq!(
+                    relabeled(&format!("packages a {named} are different")),
+                    format!("packages a {reported} are different")
+                );
+            }
         }
 
         /// A staging ancestor that is a filesystem root spells the copy root as nothing, so the
