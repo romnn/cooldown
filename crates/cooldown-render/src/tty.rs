@@ -2140,8 +2140,8 @@ mod tests {
             declarations: vec![
                 ExplainDeclaration {
                     member: MemberRef {
-                        name: "@x/pdf-view".into(),
-                        path: "packages/pdf-view".into(),
+                        name: "@x/viewer".into(),
+                        path: "packages/viewer".into(),
                     },
                     range: Some("^5.0.14".into()),
                     resolved: Some("5.0.14".into()),
@@ -2174,7 +2174,7 @@ mod tests {
         assert!(
             out.contains(indoc! {"
                     declared by:
-                      @x/pdf-view (packages/pdf-view): ^5.0.14 → 5.0.14 [dependencies]
+                      @x/viewer (packages/viewer): ^5.0.14 → 5.0.14 [dependencies]
                       @x/legacy (packages/legacy): ^5.0.0 [peerDependencies] (excluded)
                 "}),
             "{out}"
@@ -2208,7 +2208,7 @@ mod tests {
         named.current = "5.0.14".into();
         named.adoptable_target = Some("5.0.15".into());
         named.blocked_reason = Some(
-            "the resolve landed 5.0.15 in 1 of 2 importers (@x/pdf-view) and left @x/pdf-view-solid at 5.0.14; rolled back rather than split zustand across importers".into(),
+            "the resolve landed 5.0.15 in 1 of 2 importers (@x/viewer) and left @x/viewer-solid at 5.0.14; rolled back rather than split zustand across importers".into(),
         );
         let mut blamed = project_outdated_item("typescript", ".");
         blamed.status = OutdatedStatus::Blocked;
