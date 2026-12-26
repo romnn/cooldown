@@ -15,8 +15,10 @@ A Go project is a module: `cooldown` reads its `go.mod` and `go.sum`.
 ## Registry
 
 The age of a tagged version comes from the `Time` in the module proxy's `@v/<ver>.info`. That is
-normally the time of the commit, so a new tag on an old commit passes the cooldown at once. A pin of
-a commit, a pseudo-version, is exempt: `check` lets it pass, and `upgrade` does not move it.
+normally the time of the commit, so a new tag on an old commit passes the cooldown at once.
+
+A pin of a commit, a pseudo-version, is exempt from the cooldown in `check`. `upgrade` keeps a direct
+one, while an indirect one moves when another module requires a newer version.
 
 `cooldown` asks the proxies `go env GOPROXY` prints, so a proxy saved with `go env -w` counts too.
 
