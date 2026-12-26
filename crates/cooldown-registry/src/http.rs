@@ -4,7 +4,8 @@
 //!
 //! - `--offline`: cache only; a miss is a hard [`CoreError::OfflineMiss`] (the caller maps it to
 //!   `UnknownAge` — never a false "ok").
-//! - `--fresh`/`--no-cache`: always hit the registry (CI gates use it).
+//! - `--fresh`/`--no-cache`: no cached copy is read, so every response is downloaded in full (CI
+//!   gates use it).
 //! - On a transient failure with a cached copy, the stale copy is served (better than failing an
 //!   `outdated`); with no cache, the transient error propagates so `check` can fail closed.
 
@@ -37,7 +38,8 @@ const MAX_RESPONSE_BYTES: usize = 64 * 1024 * 1024;
 pub struct HttpOptions {
     /// Serve from cache only; a miss is a hard [`CoreError::OfflineMiss`] (the `--offline` mode).
     pub offline: bool,
-    /// Always hit the registry, ignoring a fresh cache hit (the `--fresh`/`--no-cache` mode).
+    /// Read no cached copy, not even to revalidate it (the `--fresh`/`--no-cache` mode).
+    /// [`offline`](Self::offline) wins over it.
     pub fresh: bool,
     /// The `User-Agent` header sent on every request.
     pub user_agent: String,
@@ -367,10 +369,12 @@ impl SharedHttp {
     /// revalidation, and 429/5xx backoff.
     ///
     /// Resolution order: an offline build serves a cached non-error copy or fails with
-    /// [`CoreError::OfflineMiss`]; otherwise a fresh cached hit short-circuits (unless
-    /// [`HttpOptions::fresh`] is set); otherwise the request goes out under the per-host
-    /// concurrency cap, backing off from a throttling host for up to [`HttpOptions::retry_for`] and
-    /// falling back to a stale cached copy when the network fails.
+    /// [`CoreError::OfflineMiss`]; otherwise a fresh cached hit short-circuits; otherwise the
+    /// request goes out under the per-host concurrency cap, backing off from a throttling host for
+    /// up to [`HttpOptions::retry_for`] and falling back to a stale cached copy when the network
+    /// fails.
+    /// An online build with [`HttpOptions::fresh`] set has no cached copy to serve, revalidate or
+    /// fall back to.
     ///
     /// # Errors
     ///
@@ -543,6 +547,23 @@ impl SharedHttp {
         .await
     }
 
+    /// The cached copy that can answer `request`.
+    ///
+    /// A fresh run has none, not even one to revalidate: a `304` vouches for the `ETag`, and
+    /// whoever could write the cache chose the body stored beside it.
+    fn cached_copy(&self, cache_key: &str, request: RequestKind<'_>) -> Option<CacheEntry> {
+        if self.inner.opts.fresh && !self.inner.opts.offline {
+            return None;
+        }
+        read_entry(&self.inner.cache_dir, cache_key).filter(|entry| {
+            request
+                .body()
+                .is_none_or(|body| entry.request_body.as_deref() == Some(body))
+                && !(request.requires_body() && entry.body.trim().is_empty())
+                && !(request.requires_date() && entry.last_modified.is_none())
+        })
+    }
+
     async fn request_inner(
         &self,
         url: &str,
@@ -551,13 +572,7 @@ impl SharedHttp {
         ttl: Duration,
         request: RequestKind<'_>,
     ) -> Result<Delivered, CoreError> {
-        let cached = read_entry(&self.inner.cache_dir, cache_key).filter(|entry| {
-            request
-                .body()
-                .is_none_or(|body| entry.request_body.as_deref() == Some(body))
-                && !(request.requires_body() && entry.body.trim().is_empty())
-                && !(request.requires_date() && entry.last_modified.is_none())
-        });
+        let cached = self.cached_copy(cache_key, request);
 
         if self.inner.opts.offline {
             return match cached {
@@ -569,8 +584,7 @@ impl SharedHttp {
             };
         }
 
-        if !self.inner.opts.fresh
-            && let Some(entry) = &cached
+        if let Some(entry) = &cached
             && entry.status < 400
             && cache_is_fresh(entry, ttl)
         {
@@ -596,7 +610,7 @@ impl SharedHttp {
                 // A connection failure whose retry never started stays one, with its stale
                 // fallback, whatever held the retry back.
                 if let Some(error) = transport_failure {
-                    return self.stale_or(cached, error);
+                    return stale_or(cached, error);
                 }
                 return Err(gave_up(shown, refused.unwrap_or(429), budget.retry_for));
             };
@@ -657,20 +671,9 @@ impl SharedHttp {
                     transport_failure = Some(error);
                     tokio::time::sleep(TRANSPORT_RETRY_DELAY).await;
                 }
-                Err(FetchError::Transient(error)) => return self.stale_or(cached, error),
+                Err(FetchError::Transient(error)) => return stale_or(cached, error),
                 Err(FetchError::Fatal(error)) => return Err(error),
             }
-        }
-    }
-
-    /// The stale cached copy of a request whose connection failed with `error`, unless the run is
-    /// `--fresh` or the copy is an error.
-    fn stale_or(&self, cached: Option<CacheEntry>, error: String) -> Result<Delivered, CoreError> {
-        match cached {
-            Some(entry) if !self.inner.opts.fresh && entry.status < 400 => {
-                Ok(Delivered::from_cache(entry, true))
-            }
-            _ => Err(CoreError::transient(error)),
         }
     }
 
@@ -776,6 +779,15 @@ impl SharedHttp {
             },
             network_status: status,
         })
+    }
+}
+
+/// The stale cached copy of a request whose connection failed with `error`, unless there is none
+/// or the copy is an error.
+fn stale_or(cached: Option<CacheEntry>, error: String) -> Result<Delivered, CoreError> {
+    match cached {
+        Some(entry) if entry.status < 400 => Ok(Delivered::from_cache(entry, true)),
+        _ => Err(CoreError::transient(error)),
     }
 }
 
@@ -1524,6 +1536,39 @@ pub(crate) mod tests {
         assert!(!first.from_cache);
         assert!(second.from_cache && !second.stale);
         assert_eq!(second.body, "doc");
+    }
+
+    /// A `--fresh` run downloads a document although its cached copy is recent and the registry
+    /// would call it unchanged, so a body planted beside the current `ETag` is never served.
+    #[tokio::test]
+    async fn fresh_mode_never_revalidates_a_cached_copy() {
+        let (base, counter) = serve(Duration::ZERO, unchanged_document("doc")).await;
+        let dir = tempfile::tempdir().expect("tempdir");
+        let url = format!("{base}/doc");
+        let mut planted = cache_entry();
+        planted.etag = Some(r#""v1""#.to_string());
+        planted.fetched_at = Timestamp::now().to_string();
+        write_entry(dir.path(), &url, &planted).expect("cache entry");
+        let http = SharedHttp::new(
+            dir.path(),
+            HttpOptions {
+                fresh: true,
+                ..Default::default()
+            },
+        )
+        .expect("shared http");
+
+        let response = http
+            .get(&url, Duration::from_hours(1))
+            .await
+            .expect("download");
+
+        assert_eq!(hits(&counter), 1);
+        assert!(!response.from_cache);
+        assert_eq!(response.body, "doc");
+        // The download replaces the planted copy for later runs.
+        let cached = read_entry(dir.path(), &url).expect("cached entry");
+        assert_eq!(cached.body, "doc");
     }
 
     /// A response's `Last-Modified` header survives the cache: a `304` that omits it and an
