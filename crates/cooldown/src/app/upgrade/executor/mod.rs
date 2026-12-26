@@ -2646,8 +2646,8 @@ impl<'a, 'b> ProjectUpgradeExecutor<'a, 'b> {
         if !lock_committed {
             return UpgradeTrialResult::Settled(pending);
         }
-        // The relaxed modes move no package on their own account, so there the residual below holds
-        // an update that leaves a declared package too young.
+        // Only the default mode downgrades what the update made too young. In the others the residual
+        // below holds an update that leaves a declared package so.
         if self.transitive_mode() == TransitiveGate::Enforce
             && upgraded_cleanly
             && state.reconcile_needed
@@ -5401,8 +5401,8 @@ impl<'a, 'b> ProjectUpgradeExecutor<'a, 'b> {
     ///
     /// The violations the transitive mode waives stay, and `Allow` warns of them.
     /// Any other makes `fix` reject the batch, unless a later round can downgrade it.
-    /// `upgrade` keeps the batch for its trial, which tries to downgrade such versions before it
-    /// rejects the whole.
+    /// `upgrade` keeps the batch for now: its trial rejects what is still too young at the end, in the
+    /// default mode after an attempt to downgrade it.
     /// `outcome` receives only skip rows; the warnings of a batch it keeps and the state consequences
     /// travel in the returned [`BatchGateVerdict`].
     fn gate_batch_violations(

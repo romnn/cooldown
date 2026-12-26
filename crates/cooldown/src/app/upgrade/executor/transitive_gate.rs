@@ -9,8 +9,8 @@ use std::collections::{HashMap, HashSet};
 pub(super) enum BatchGateVerdict {
     /// Restore the journal; the batch must not be kept.
     RollBack,
-    /// Keep the batch, reconcile the violations it floated up, and warn of those that
-    /// `--transitive allow` leaves in place.
+    /// Keep the batch for now, whether or not it leaves violations to reconcile, and warn of those
+    /// that `--transitive allow` leaves in place.
     Keep {
         reconcile_needed: bool,
         allowed: Vec<FixWarning>,

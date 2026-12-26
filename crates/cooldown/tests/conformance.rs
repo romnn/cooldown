@@ -2199,7 +2199,20 @@ async fn fix_rejects_a_fresh_release_outside_its_scope() {
 
         let out = workspace(eco, Baseline::default()).fix(&options).await;
 
-        let landed: Vec<_> = changes(&out.items)
+        assert!(out.errors.is_empty(), "{:?}", out.errors);
+        let rows = changes(&out.items);
+        let holds: Vec<_> = rows
+            .iter()
+            .filter_map(|item| {
+                Some((
+                    item.name.as_str(),
+                    item.skipped.as_ref()?.offending.as_deref(),
+                ))
+            })
+            .collect();
+        let hold = scoped.then_some(("a", Some("b from proxy.example")));
+        assert_eq!(holds, hold.into_iter().collect::<Vec<_>>());
+        let landed: Vec<_> = rows
             .into_iter()
             .filter(|item| item.applied)
             .map(|item| (item.name, item.to))
