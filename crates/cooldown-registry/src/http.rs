@@ -38,9 +38,7 @@ const MAX_PAUSE: Duration = Duration::from_hours(24);
 const MAX_RESPONSE_BYTES: usize = 512 * 1024 * 1024;
 
 /// Configuration knobs for a [`SharedHttp`] client.
-///
-/// It has no `Debug`, which would show its tokens.
-#[derive(Clone)]
+#[derive(Debug, Clone)]
 pub struct HttpOptions {
     /// Serve from cache only; a miss is a hard [`CoreError::OfflineMiss`] (the `--offline` mode).
     pub offline: bool,
@@ -57,8 +55,6 @@ pub struct HttpOptions {
     ///
     /// [`per_host_concurrency`]: HttpOptions::per_host_concurrency
     pub per_host_min_interval: HashMap<String, Duration>,
-    /// The bearer token to send with every request to a host, keyed by host.
-    pub per_host_token: HashMap<String, String>,
     /// The per-request timeout applied by the underlying `reqwest::Client`.
     pub request_timeout: Duration,
     /// How long a request may keep retrying a host that answers 429 or a 5xx, counted from its
@@ -79,7 +75,6 @@ impl Default for HttpOptions {
             .to_string(),
             per_host_concurrency: 16,
             per_host_min_interval: default_host_min_intervals(),
-            per_host_token: HashMap::new(),
             request_timeout: Duration::from_secs(30),
             retry_for: Duration::from_mins(2),
         }
@@ -383,6 +378,29 @@ impl SharedHttp {
         Ok(response)
     }
 
+    /// Performs a `GET` of `url` as [`get`](Self::get) does, with `token` as its bearer token.
+    ///
+    /// The copy is cached for the URL with the token as its user information, so two tokens never
+    /// share one, and nothing stores or shows the token.
+    ///
+    /// # Errors
+    ///
+    /// Returns the errors of [`get`](Self::get), and [`CoreError::Config`] for a URL without a
+    /// host.
+    pub async fn get_with_token(
+        &self,
+        url: &str,
+        token: &str,
+        ttl: Duration,
+    ) -> Result<HttpResponse, CoreError> {
+        let invalid = || CoreError::Config("a registry URL is not valid".to_owned());
+        let mut key = reqwest::Url::parse(url).map_err(|_| invalid())?;
+        key.set_username(token).map_err(|()| invalid())?;
+        let get = RequestKind::Authorized { token };
+        let (response, _) = self.request(url, key.as_str(), ttl, get, false).await?;
+        Ok(response)
+    }
+
     /// Performs a `GET` of `url` as [`get`](Self::get) does, for a document whose body can never
     /// be blank.
     ///
@@ -490,7 +508,7 @@ impl SharedHttp {
         defer: bool,
     ) -> Result<(HttpResponse, Option<DeferredBody>), CoreError> {
         let shown = shown_url(url)?;
-        let shown_key = cache_key.replacen(url, &shown, 1);
+        let shown_key = shown_url(cache_key)?;
         let span = tracing::info_span!("registry_request", url = %shown, cache_key = %shown_key);
         async {
             if let Some(body) = request.body() {
@@ -611,7 +629,7 @@ impl SharedHttp {
             attempt += 1;
             tracing::debug!(host, method = request.method(), attempt, "http request");
             let fetched = self
-                .fetch_once(url, &host, shown, cache_key, cached.as_ref(), request)
+                .fetch_once(url, shown, cache_key, cached.as_ref(), request)
                 .await;
             match fetched {
                 Ok(Fetched {
@@ -673,7 +691,6 @@ impl SharedHttp {
     async fn fetch_once(
         &self,
         url: &str,
-        host: &str,
         shown: &str,
         cache_key: &str,
         cached: Option<&CacheEntry>,
@@ -681,6 +698,7 @@ impl SharedHttp {
     ) -> Result<Fetched, FetchError> {
         let mut outgoing = match request {
             RequestKind::Get { .. } => self.inner.client.get(url),
+            RequestKind::Authorized { token } => self.inner.client.get(url).bearer_auth(token),
             RequestKind::PostJson { body } => self
                 .inner
                 .client
@@ -692,9 +710,6 @@ impl SharedHttp {
             && let Some(etag) = cached.and_then(|entry| entry.etag.as_deref())
         {
             outgoing = outgoing.header(reqwest::header::IF_NONE_MATCH, etag);
-        }
-        if let Some(token) = self.inner.opts.per_host_token.get(host) {
-            outgoing = outgoing.bearer_auth(token);
         }
         let response = outgoing
             .send()
@@ -797,6 +812,10 @@ enum RequestKind<'a> {
         require_body: bool,
         require_date: bool,
     },
+    /// A `GET` with a bearer token (see [`SharedHttp::get_with_token`]).
+    Authorized {
+        token: &'a str,
+    },
     PostJson {
         body: &'a str,
     },
@@ -805,20 +824,20 @@ enum RequestKind<'a> {
 impl<'a> RequestKind<'a> {
     const fn body(self) -> Option<&'a str> {
         match self {
-            Self::Get { .. } => None,
+            Self::Get { .. } | Self::Authorized { .. } => None,
             Self::PostJson { body } => Some(body),
         }
     }
 
     const fn method(self) -> &'static str {
         match self {
-            Self::Get { .. } => "GET",
+            Self::Get { .. } | Self::Authorized { .. } => "GET",
             Self::PostJson { .. } => "POST",
         }
     }
 
     const fn uses_etag(self) -> bool {
-        matches!(self, Self::Get { .. })
+        matches!(self, Self::Get { .. } | Self::Authorized { .. })
     }
 
     const fn requires_body(self) -> bool {
@@ -1444,23 +1463,31 @@ pub(crate) mod tests {
         assert_eq!(cached.body, "cached");
     }
 
+    /// What one token may read is never served to a request without it, and no file of the cache
+    /// holds the token.
     #[tokio::test]
-    async fn a_token_is_sent_to_its_host_alone() -> Result<(), CoreError> {
-        let (base, _) = serve(Duration::ZERO, |_, head| {
-            let authorized = head.contains("authorization: bearer s3cr3t");
-            ok(if authorized { "known" } else { "unknown" })
+    async fn a_token_has_its_own_copies_and_stays_out_of_them() -> Result<(), CoreError> {
+        let (base, hits) = serve(Duration::ZERO, |_, head| {
+            let known = head.contains("authorization: bearer s3cr3t");
+            ok(if known { "private" } else { "public" })
         })
         .await;
         let cache = tempfile::tempdir()?;
-        let options = HttpOptions {
-            per_host_token: HashMap::from([("127.0.0.1".to_owned(), "s3cr3t".to_owned())]),
-            ..HttpOptions::default()
-        };
-        let http = SharedHttp::new(cache.path(), options)?;
+        let http = SharedHttp::new(cache.path(), HttpOptions::default())?;
+        let ttl = Duration::from_hours(1);
 
-        let elsewhere = base.replace("127.0.0.1", "localhost");
-        for (url, body) in [(base, "known"), (elsewhere, "unknown")] {
-            assert_eq!(http.get(&url, Duration::ZERO).await?.body, body);
+        for _ in 0..2 {
+            let known = http.get_with_token(&base, "s3cr3t", ttl).await?;
+            assert_eq!(known.body, "private");
+            assert_eq!(http.get(&base, ttl).await?.body, "public");
+        }
+
+        assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 2);
+        let entries = std::fs::read_dir(cache.path().join("http"))?;
+        let entries: Vec<_> = entries.collect::<Result<_, _>>()?;
+        assert_eq!(entries.len(), 2);
+        for entry in entries {
+            assert!(!std::fs::read_to_string(entry.path())?.contains("s3cr3t"));
         }
         Ok(())
     }

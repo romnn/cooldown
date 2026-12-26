@@ -44,7 +44,11 @@ impl SwiftTool {
     /// Creates the adapter from a shared HTTP client, building the [`GitHubReleases`] client.
     #[must_use]
     pub fn from_http(http: SharedHttp) -> Self {
-        SwiftTool::new(GitHubReleases::new(http))
+        let token = std::env::var("GITHUB_TOKEN")
+            .ok()
+            .map(|token| token.trim().to_owned())
+            .filter(|token| !token.is_empty());
+        SwiftTool::new(GitHubReleases::new(http, token))
     }
 }
 

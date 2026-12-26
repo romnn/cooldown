@@ -5,7 +5,7 @@
 //! A version locked since then is exactly the one a cooldown is there for, so only the registry
 //! itself may say that a version is not listed.
 
-use crate::{SharedHttp, ttl};
+use crate::{HttpResponse, SharedHttp, ttl};
 use cooldown_core::CoreError;
 use std::time::Duration;
 
@@ -21,42 +21,20 @@ pub struct Listing<T> {
     pub stale: bool,
 }
 
-impl SharedHttp {
-    /// Reads the listing at `url` with `parse`, from a copy cached within [`ttl::LISTING`] if it
-    /// [`lists`](Self::listing_with) what the caller looks for.
+impl<T> Listing<T> {
+    /// Reads the listing, or the page of one, that `url` answered with `response`.
     ///
     /// `None` when the registry does not know the package.
     ///
     /// # Errors
     ///
-    /// Returns the errors of `parse` and [`listing_with`](Self::listing_with), and
-    /// [`CoreError::Transient`] for any status other than a success, `404` or `410`.
-    pub async fn get_listing<T>(
-        &self,
+    /// Returns the errors of `parse`, and [`CoreError::Transient`] for any status other than a
+    /// success, `404` or `410`.
+    pub fn read(
         url: &str,
+        response: &HttpResponse,
         parse: impl Fn(&str) -> Result<T, CoreError>,
-        lists: impl Fn(&T) -> bool,
-    ) -> Result<Option<T>, CoreError> {
-        let fetch = |ttl| self.get_page(url, ttl, &parse);
-        self.listing_with(url, ttl::LISTING, fetch, lists).await
-    }
-
-    /// Reads a listing, or one page of it, at `url` with `parse`, from a copy cached within `ttl`
-    /// or else from the registry.
-    ///
-    /// `None` when the registry does not know the package.
-    ///
-    /// # Errors
-    ///
-    /// Returns the errors of `parse` and [`get`](Self::get), and [`CoreError::Transient`] for any
-    /// status other than a success, `404` or `410`.
-    pub async fn get_page<T>(
-        &self,
-        url: &str,
-        ttl: Duration,
-        parse: impl Fn(&str) -> Result<T, CoreError>,
-    ) -> Result<Option<Listing<T>>, CoreError> {
-        let response = self.get(url, ttl).await?;
+    ) -> Result<Option<Self>, CoreError> {
         if response.is_not_found() {
             return Ok(None);
         }
@@ -69,6 +47,27 @@ impl SharedHttp {
             answered: response.answered,
             stale: response.stale,
         }))
+    }
+}
+
+impl SharedHttp {
+    /// Reads the listing at `url` with `parse`, from a copy cached within [`ttl::LISTING`] if it
+    /// [`lists`](Self::listing_with) what the caller looks for.
+    ///
+    /// `None` when the registry does not know the package.
+    ///
+    /// # Errors
+    ///
+    /// Returns the errors of [`Listing::read`] and [`listing_with`](Self::listing_with).
+    pub async fn get_listing<T>(
+        &self,
+        url: &str,
+        parse: impl Fn(&str) -> Result<T, CoreError>,
+        lists: impl Fn(&T) -> bool,
+    ) -> Result<Option<T>, CoreError> {
+        let parse = &parse;
+        let fetch = |ttl| async move { Listing::read(url, &self.get(url, ttl).await?, parse) };
+        self.listing_with(url, ttl::LISTING, fetch, lists).await
     }
 
     /// Reads the listing of `url` with `fetch`, which takes a cached copy up to the given age.

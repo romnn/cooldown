@@ -4,15 +4,15 @@
 //! [`PackageId`] name is its `owner/repo`.
 //!
 //! Limitations: only packages hosted on github.com that publish GitHub **Releases** (not bare tags)
-//! resolve here; others report as not found and surface as `unknown-age`. Without a token for
-//! `api.github.com`, a project with many dependencies can hit GitHub's hourly rate limit.
+//! resolve here; others report as not found and surface as `unknown-age`. Without a token, a
+//! project with many dependencies can hit GitHub's hourly rate limit.
 //!
 //! [GitHub Releases]: https://docs.github.com/en/rest/releases/releases
 
 use crate::version;
 use async_trait::async_trait;
 use cooldown_core::{ArtifactId, CoreError, PackageId, PackageRegistry, RawRelease, Version};
-use cooldown_registry::{SharedHttp, ttl};
+use cooldown_registry::{Listing, SharedHttp, ttl};
 use jiff::Timestamp;
 
 const DEFAULT_BASE: &str = "https://api.github.com";
@@ -30,6 +30,7 @@ pub const GITHUB: &str = "github";
 pub struct GitHubReleases {
     http: SharedHttp,
     base: String,
+    token: Option<String>,
 }
 
 #[derive(serde::Deserialize)]
@@ -48,12 +49,14 @@ impl GitHubReleases {
         self.http.options().offline
     }
 
-    /// Creates a client against the public GitHub API (`https://api.github.com`).
+    /// Creates a client against the public GitHub API (`https://api.github.com`), which allows more
+    /// requests an hour with a `token`.
     #[must_use]
-    pub fn new(http: SharedHttp) -> Self {
+    pub fn new(http: SharedHttp, token: Option<String>) -> Self {
         GitHubReleases {
             http,
             base: DEFAULT_BASE.to_string(),
+            token,
         }
     }
 
@@ -63,13 +66,14 @@ impl GitHubReleases {
         GITHUB.to_string()
     }
 
-    /// Fetches the releases of `owner/repo`, the newest first, up to the page that has `locked`.
+    /// Fetches the published releases of `owner/repo`, the newest first, up to the page that has
+    /// `locked`.
     async fn get_releases(
         &self,
         repo: &str,
         locked: &Version,
     ) -> Result<Option<Vec<GhRelease>>, CoreError> {
-        let url = format!(
+        let first_page = format!(
             "{}/repos/{repo}/releases?per_page={PAGE_SIZE}",
             self.base.trim_end_matches('/')
         );
@@ -81,27 +85,42 @@ impl GitHubReleases {
             let mut releases = releases.iter();
             releases.any(|rel| version::strip_tag_prefix(&rel.tag_name) == locked.as_str())
         };
-        let first_page = url.as_str();
+        let first_page = first_page.as_str();
+        // A new release moves the last one of every page to the next, so cached pages of different
+        // ages can lack one between them.
+        // If that is the locked one, `listing_with` asks for every page again.
         let fetch = |ttl| async move {
-            let Some(mut listing) = self.http.get_page(first_page, ttl, parse).await? else {
-                return Ok(None);
+            let mut listing = Listing {
+                contents: Vec::new(),
+                answered: true,
+                stale: false,
             };
-            let mut page = 1;
-            let mut read = listing.contents.len();
-            while read == PAGE_SIZE && !lists(&listing.contents) {
-                page += 1;
-                let url = format!("{first_page}&page={page}");
-                // A release published after the cached copies is on the first page, so a listing
-                // that lacks the locked version costs one request a run rather than all of them.
-                let older = self.http.get_page(&url, ttl::LISTING, parse).await?;
-                let older = older.map(|page| page.contents).unwrap_or_default();
-                read = older.len();
-                listing.contents.extend(older);
+            for page in 1.. {
+                let url = match page {
+                    1 => first_page.to_owned(),
+                    _ => format!("{first_page}&page={page}"),
+                };
+                let response = match &self.token {
+                    Some(token) => self.http.get_with_token(&url, token, ttl).await?,
+                    None => self.http.get(&url, ttl).await?,
+                };
+                let Some(read) = Listing::read(&url, &response, parse)? else {
+                    return Ok(None);
+                };
+                listing.answered &= read.answered;
+                listing.stale |= read.stale;
+                let last = read.contents.len() < PAGE_SIZE;
+                // GitHub shows drafts to whoever may edit them.
+                let published = read.contents.into_iter().filter(|rel| !rel.draft);
+                listing.contents.extend(published);
+                if last || lists(&listing.contents) {
+                    break;
+                }
             }
             Ok(Some(listing))
         };
         self.http
-            .listing_with(&url, ttl::LISTING, fetch, lists)
+            .listing_with(first_page, ttl::LISTING, fetch, lists)
             .await
     }
 }
@@ -118,7 +137,6 @@ impl PackageRegistry for GitHubReleases {
         };
         Ok(releases
             .into_iter()
-            .filter(|rel| !rel.draft)
             .map(|rel| {
                 let vers = version::strip_tag_prefix(&rel.tag_name).to_string();
                 let published_at = rel
@@ -156,39 +174,71 @@ impl PackageRegistry for GitHubReleases {
 mod tests {
     use super::*;
     use cooldown_registry::{CacheEntry, HttpOptions, cache::write_entry};
+    use std::io::{BufRead as _, BufReader, Write as _};
 
-    /// The pages are read from the cache offline, so asking for one past the last would fail.
+    /// A page with the releases `major.0.n` for each `n` of `patches`, the newest first.
+    fn page(major: u8, patches: std::ops::Range<u8>) -> String {
+        let releases = patches.rev().map(|patch| {
+            serde_json::json!({
+                "tag_name": format!("v{major}.0.{patch}"),
+                "published_at": "2026-01-01T00:00:00Z",
+            })
+        });
+        serde_json::Value::Array(releases.collect()).to_string()
+    }
+
+    /// Serves `pages` by the `page` parameter of each request.
+    fn serve(pages: [String; 3]) -> std::io::Result<String> {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0")?;
+        let base = format!("http://{}", listener.local_addr()?);
+        std::thread::spawn(move || {
+            for mut stream in listener.incoming().flatten() {
+                let head = BufReader::new(&stream).lines().map_while(Result::ok);
+                let head: Vec<String> = head.take_while(|line| !line.is_empty()).collect();
+                let asked = |page: &str| head.iter().any(|line| line.contains(page));
+                let [first, second, third] = &pages;
+                let body = match (asked("&page=2"), asked("&page=3")) {
+                    (true, _) => second,
+                    (_, true) => third,
+                    _ => first,
+                };
+                let length = body.len();
+                write!(
+                    stream,
+                    "HTTP/1.1 200 OK\r\ncontent-length: {length}\r\nconnection: close\r\n\r\n{body}"
+                )
+                .ok();
+            }
+        });
+        Ok(base)
+    }
+
     #[tokio::test]
     async fn releases_are_read_up_to_the_page_with_the_locked_one() -> Result<(), CoreError> {
+        let base = serve([page(3, 0..100), page(2, 0..100), page(1, 0..1)])?;
         let cache = tempfile::tempdir()?;
-        let url = "https://api.github.com/repos/demo/demo/releases?per_page=100";
-        let pages = [(url.to_owned(), 3, 100), (format!("{url}&page=2"), 2, 100)];
-        for (url, major, count) in pages.into_iter().chain([(format!("{url}&page=3"), 1, 1)]) {
-            let releases: Vec<_> = (0..count)
-                .rev()
-                .map(|patch| serde_json::json!({ "tag_name": format!("v{major}.0.{patch}") }))
-                .collect();
-            let entry = CacheEntry {
-                fetched_at: Timestamp::now().to_string(),
-                etag: None,
-                status: 200,
-                body: serde_json::Value::Array(releases).to_string(),
-                request_body: None,
-                last_modified: None,
-            };
-            write_entry(cache.path(), &url, &entry)?;
-        }
-        let options = HttpOptions {
-            offline: true,
-            ..HttpOptions::default()
+        // The second page was cached before the newest release moved 2.0.99 onto it.
+        let url = format!("{base}/repos/demo/demo/releases?per_page=100&page=2");
+        let entry = CacheEntry {
+            fetched_at: Timestamp::now().to_string(),
+            etag: None,
+            status: 200,
+            body: page(2, 0..99),
+            request_body: None,
+            last_modified: None,
         };
-        let github = GitHubReleases::new(SharedHttp::new(cache.path(), options)?);
+        write_entry(cache.path(), &url, &entry)?;
+        let github = GitHubReleases {
+            http: SharedHttp::new(cache.path(), HttpOptions::default())?,
+            base,
+            token: None,
+        };
         let demo = PackageId::new(crate::SWIFT_ID, "demo/demo", Some(GITHUB.to_owned()));
 
         // The last one was never released, so every page is read for it.
         for (locked, read) in [
             ("3.0.7", 100),
-            ("2.0.7", 200),
+            ("2.0.99", 200),
             ("1.0.0", 201),
             ("0.9.0", 201),
         ] {
