@@ -36,7 +36,7 @@
 
 mod support;
 
-use indoc::indoc;
+use indoc::{formatdoc, indoc};
 use std::collections::BTreeMap;
 use support::{ChangeVersions, Envelope, Fixture, changed_packages, toml_lock_pins};
 
@@ -991,4 +991,83 @@ fn package_exemption_reaches_uv_in_a_project_that_shadows_the_repo_config() {
     let check = fixture.cooldown_json(&["check", "--tool", "uv"]);
     assert!(check.ok(), "check must accept the lock upgrade produced");
     assert_eq!(check.summary_violations(), 0);
+}
+
+/// A plain `uv lock` records no window, and the lock is current all the same: cooldown judges the
+/// ages in it, and only a change to what the project declares makes it stale.
+#[test]
+fn check_judges_a_lock_that_was_resolved_without_a_window() {
+    skip_if_missing!("uv");
+    let manifest = |dependencies: &str| {
+        formatdoc! {r#"
+            [project]
+            name = "cooldown-uv-plain-lock"
+            version = "0.1.0"
+            requires-python = ">=3.12"
+            dependencies = [{dependencies}]
+        "#}
+    };
+    let fixture = Fixture::new();
+    fixture.write(
+        "pyproject.toml",
+        &manifest(r#""iniconfig==2.0.0", "six==1.16.0""#),
+    );
+    fixture.write(".python-version", PYTHON_VERSION);
+    fixture.run_tool("uv", &["lock"], &[]).expect_success();
+
+    let check = fixture.cooldown_json(&["check", "--freeze", FREEZE]);
+    assert!(check.ok(), "{check:#?}");
+    assert_eq!(check.summary_checked(), 2, "{check:#?}");
+
+    // iniconfig 2.0.0 is from January 2023, and six 1.16.0 from May 2021
+    let young = fixture.cooldown_json(&["check", "--freeze", "2022-01-01T00:00:00Z"]);
+    assert_eq!(young.summary_violations(), 1, "{young:#?}");
+    assert!(young.error_kinds().is_empty(), "{young:#?}");
+
+    fixture.write(
+        "pyproject.toml",
+        &manifest(r#""iniconfig==2.0.0", "six==1.16.0", "idna==3.7""#),
+    );
+    let stale = fixture.cooldown_json(&["check", "--freeze", FREEZE]);
+    assert!(stale.error_kinds().contains("stale_lock"), "{stale:#?}");
+}
+
+/// A requirement that keeps a package below its target is rewritten where it is declared, which in
+/// a workspace is mostly a member's manifest.
+#[test]
+fn upgrade_rewrites_a_requirement_in_the_member_that_declares_it() {
+    skip_if_missing!("uv");
+    let fixture = Fixture::new();
+    fixture.write("pyproject.toml", WORKSPACE_ROOT_PYPROJECT);
+    fixture.write(
+        "packages/app/pyproject.toml",
+        indoc! {r#"
+            [project]
+            name = "cooldown-uv-workspace-member"
+            version = "0.1.0"
+            requires-python = ">=3.12"
+            dependencies = ["idna~=3.4.0", "packaging>=23,<24"]
+        "#},
+    );
+    fixture.write(".python-version", PYTHON_VERSION);
+    seed_lock(&fixture, WORKSPACE_SEED);
+    let seeded = toml_lock_pins(&fixture.read_bytes("uv.lock"));
+
+    let upgrade = fixture.cooldown_json(&["upgrade", "--freeze", FREEZE, "--major", "--rewrite"]);
+    let landed = toml_lock_pins(&fixture.read_bytes("uv.lock"));
+    for name in ["idna", "packaging"] {
+        assert!(upgrade.applied_names().contains(name), "{upgrade:#?}");
+        assert_ne!(landed[name], seeded[name]);
+    }
+    let member = String::from_utf8(fixture.read_bytes("packages/app/pyproject.toml")).unwrap();
+    assert!(
+        !member.contains("~=3.4.0") && !member.contains("<24"),
+        "{member}"
+    );
+    assert_eq!(
+        String::from_utf8(fixture.read_bytes("pyproject.toml")).unwrap(),
+        WORKSPACE_ROOT_PYPROJECT
+    );
+    let check = fixture.cooldown_json(&["check", "--freeze", FREEZE]);
+    assert!(check.ok(), "{check:#?}");
 }

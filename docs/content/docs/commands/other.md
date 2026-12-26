@@ -333,15 +333,10 @@ written, since those are the names the gate matches against `uv.lock`; glob rule
 `[package."types-*"]` have no `exclude-newer-package` form, stay enforced by the gate alone, and are
 reported as a `config` warning, as are a package rule's per-kind windows.
 
-Every uv command `cooldown` runs passes the project's resolved policy the same way, as
-`--exclude-newer` and `--exclude-newer-package <name>=<cutoff>` arguments:
-
-- **`check`:** `uv lock --check`.
-- **`fix` and `upgrade`:** the re-locks.
-- **`--build`:** `uv sync`.
-
+The re-locks of `fix` and `upgrade` and the `uv sync` of `--build` pass the project's resolved policy
+the same way, as `--exclude-newer` and `--exclude-newer-package <name>=<cutoff>` arguments.
 For a project the repository `uv.toml` governs, whose policy is the repository's own (no nearer
-`cooldown.toml` changes it), the lock `cooldown` accepts is therefore the lock a plain `uv lock`
+`cooldown.toml` changes it), the lock `cooldown` writes is therefore the lock a plain `uv lock`
 produces under the synced file.
 
 uv reads only the nearest configuration file, so a project below the repository root whose
