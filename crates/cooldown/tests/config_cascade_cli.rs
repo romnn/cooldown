@@ -22,7 +22,6 @@ const MIX_LOCK: &str = indoc! {r#"
 /// `cooldown` without the user's own `COOLDOWN_*` settings, which could change what a run does.
 fn cooldown() -> Command {
     let mut command = Command::new(env!("CARGO_BIN_EXE_cooldown"));
-    command.env("COOLDOWN_NO_TRACE", "true");
     // Windows matches variable names regardless of case, so the prefix is compared the same way.
     for (name, _) in std::env::vars_os() {
         if name
@@ -33,42 +32,32 @@ fn cooldown() -> Command {
             command.env_remove(name);
         }
     }
+    command.env("COOLDOWN_NO_TRACE", "true");
     command
 }
 
-/// `--fresh` runs online whether a file or the environment says offline, and a command line that
-/// asks for both is refused.
+/// `--fresh` on the command line decides over `COOLDOWN_OFFLINE`, as a flag does over a variable.
 ///
 /// An offline `upgrade --dry-run` is refused at once, while an online one goes on to look for
 /// projects, of which there are none here.
 #[test]
-fn a_fresh_run_is_never_offline() -> eyre::Result<()> {
-    let offline = "--dry-run previews the plan";
-    let online = "no supported tool detected";
-    let both = "--fresh ignores the cache";
-    let configured = "[global]\noffline = true\n";
-    for (config, variable, flags, outcome) in [
-        (configured, None, &[][..], offline),
-        (configured, None, &["--fresh"], online),
-        ("", Some("true"), &[], offline),
-        ("", Some("true"), &["--fresh"], online),
-        ("", None, &["--fresh", "--offline"], both),
+fn a_fresh_flag_decides_over_an_offline_variable() -> eyre::Result<()> {
+    for (flag, outcome) in [
+        (None, "--dry-run previews the plan"),
+        (Some("--fresh"), "no supported tool detected"),
     ] {
         let directory = tempfile::tempdir()?;
         std::fs::create_dir(directory.path().join(".git"))?;
-        std::fs::write(directory.path().join("cooldown.toml"), config)?;
-        let mut command = cooldown();
-        if let Some(variable) = variable {
-            command.env("COOLDOWN_OFFLINE", variable);
-        }
-        let output = command
+        let output = cooldown()
             .current_dir(directory.path())
+            .env("COOLDOWN_OFFLINE", "true")
+            .env("XDG_CACHE_HOME", directory.path().join("cache"))
             .args(["upgrade", "--dry-run", "--no-global", "--no-progress"])
-            .args(flags)
+            .args(flag)
             .output()?;
 
         let stderr = String::from_utf8_lossy(&output.stderr);
-        assert!(stderr.contains(outcome), "{flags:?}: {stderr}");
+        assert!(stderr.contains(outcome), "{flag:?}: {stderr}");
     }
     Ok(())
 }

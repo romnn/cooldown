@@ -712,8 +712,8 @@ impl CliOverrides {
     #[must_use]
     pub fn from_matches(matches: &ArgMatches) -> Self {
         let on = |id: &str| set_on_cli(matches, id).then_some(true);
-        // A flag decides over a variable, and `--fresh` turns `COOLDOWN_OFFLINE` off.
-        let only_fresh_flag = set_by_flag(matches, "fresh") && !set_by_flag(matches, "offline");
+        // A flag decides over a variable, so `--fresh` turns `COOLDOWN_OFFLINE` off.
+        let offline_by_variable = matches.value_source("offline") == Some(ValueSource::EnvVariable);
         CliOverrides {
             // `--major` forces cross-major on; `--no-major` (alias `--minor`) forces it off.
             major: if set_on_cli(matches, "major") {
@@ -818,19 +818,15 @@ impl CliOverrides {
                 .subcommand_matches("outdated")
                 .and_then(|sub| sub.get_one::<u8>("exit_code").copied()),
             dry_run: on("dry_run"),
-            offline: on("offline").filter(|_| !only_fresh_flag),
+            offline: if offline_by_variable && set_on_cli(matches, "fresh") {
+                Some(false)
+            } else {
+                on("offline")
+            },
             fresh: on("fresh"),
             json: on("json"),
         }
     }
-}
-
-/// Whether the global arg `id` was set on the command line itself.
-fn set_by_flag(matches: &ArgMatches, id: &str) -> bool {
-    let subcommand = matches.subcommand().map(|(_, sub)| sub);
-    std::iter::once(matches)
-        .chain(subcommand)
-        .any(|matches| matches.value_source(id) == Some(ValueSource::CommandLine))
 }
 
 /// Whether `id` was set on the command line or via its env var (not by a default). A global arg can
