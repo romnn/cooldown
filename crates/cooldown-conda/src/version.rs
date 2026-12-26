@@ -2,14 +2,14 @@
 //! by Python's.
 //!
 //! Conda accepts versions that Python does not, such as `9e` of `jpeg` or `1.7_6` of `r-matrix`.
-//! Its order comes from the library pixi uses, while what counts as a major step or a prerelease is
-//! cooldown's reading of the text.
+//! Their parts and their order come from the library pixi uses.
+//! What counts as a major step or a prerelease is cooldown's reading of those parts.
 
 use crate::registry::CONDA;
 use cooldown_adapter_util::{RegistryVersionClassifier, build_registry_releases};
 use cooldown_core::{MajorKey, RawRelease, Release, ReleaseQuality, UpdateKind};
 use cooldown_uv::version as pep440;
-use rattler_conda_version::Version;
+use rattler_conda_version::version::{Component, SegmentIter, Version};
 
 /// How the versions of a package from `registry` compare.
 pub(crate) fn versions_of(registry: Option<&str>) -> RegistryVersionClassifier {
@@ -18,9 +18,11 @@ pub(crate) fn versions_of(registry: Option<&str>) -> RegistryVersionClassifier {
             is_valid: |version| parse(version).is_some(),
             compare: |left, right| parse(left).cmp(&parse(right)),
             major_key,
-            major_number: |version| number_at(version, 0),
+            major_number: |version| number_at(&parse(version)?, 0),
             classify_kind,
-            classify_quality: |version| quality(components(version).any(marks_prerelease)),
+            classify_quality: |version| {
+                quality(parse(version).is_some_and(|v| v.segments().any(|s| marks_prerelease(&s))))
+            },
         };
     }
     RegistryVersionClassifier {
@@ -39,22 +41,23 @@ pub(crate) fn build_releases(
     current: &str,
     raw: Vec<RawRelease>,
 ) -> Vec<Release> {
-    // A last letter is a beta in `mvapich` 5.0.0b, and counts releases in `tzdata` 2025b.
-    // A package that got as far as `d` counts them.
-    let counts_by_letter = registry == Some(CONDA)
-        && raw
-            .iter()
-            .filter_map(|release| last_letter(release.version.as_str()))
-            .any(|letter| letter > 'c');
-    let mut releases = build_registry_releases(current, raw, versions_of(registry));
-    if counts_by_letter {
-        for release in &mut releases {
-            if last_letter(release.version.as_str()).is_some() {
-                release.quality = ReleaseQuality::Stable;
-            }
-        }
+    let mut versions = versions_of(registry);
+    // A letter after a number is a beta in `mvapich` 5.0.0b, and counts releases in `tzdata` 2025b.
+    // The version does not tell, so this takes a package that got past `c` for one that counts.
+    let counts_by_letter = |release: &RawRelease| {
+        parse(release.version.as_str())
+            .is_some_and(|version| version.segments().any(|s| letter(&s) > Some('c')))
+    };
+    if registry == Some(CONDA) && raw.iter().any(counts_by_letter) {
+        versions.classify_quality = |version| {
+            quality(parse(version).is_some_and(|version| {
+                version
+                    .segments()
+                    .any(|s| marks_prerelease(&s) && letter(&s).is_none())
+            }))
+        };
     }
-    releases
+    build_registry_releases(current, raw, versions)
 }
 
 fn quality(prerelease: bool) -> ReleaseQuality {
@@ -69,65 +72,69 @@ fn parse(version: &str) -> Option<Version> {
     version.parse().ok()
 }
 
-/// The parts of `version` between dots and underscores, without its epoch and its local part.
-fn components(version: &str) -> impl Iterator<Item = &str> {
-    let version = version.split_once('!').map_or(version, |(_, rest)| rest);
-    let version = version.split_once('+').map_or(version, |(rest, _)| rest);
-    version.split(['.', '_'])
-}
-
-/// The first number in the component at `index`, as the 8 of `v8p5r1`.
-fn number_at(version: &str, index: usize) -> Option<u64> {
-    components(version)
-        .nth(index)?
-        .split(|c: char| !c.is_ascii_digit())
-        .find(|digits| !digits.is_empty())?
-        .parse()
-        .ok()
+/// The first number written in the segment at `index`, as the 8 of `v8p5r1`.
+fn number_at(version: &Version, index: usize) -> Option<u64> {
+    let segment = version.segments().nth(index)?;
+    // Conda puts a zero before a letter to compare the two.
+    let written = usize::from(segment.has_implicit_default());
+    segment
+        .components()
+        .skip(written)
+        .find_map(Component::as_number)
 }
 
 /// The epoch and the first number, the same key [`pep440::major_key`] gives.
 fn major_key(version: &str) -> MajorKey {
-    let key = parse(version).zip(number_at(version, 0));
-    MajorKey(key.map_or_else(String::new, |(version, major)| {
-        format!("{}!{major}", version.epoch())
-    }))
+    let key = parse(version).and_then(|version| {
+        let major = number_at(&version, 0)?;
+        Some(format!("{}!{major}", version.epoch()))
+    });
+    MajorKey(key.unwrap_or_default())
 }
 
 /// The kind of the step from `current` to `candidate`: by the first number that differs, as for
 /// Python versions.
 fn classify_kind(current: &str, candidate: &str) -> Option<UpdateKind> {
-    parse(current).zip(parse(candidate))?;
-    let minor = |version| number_at(version, 1).unwrap_or_default();
-    Some(if major_key(current) != major_key(candidate) {
+    let (from, to) = (parse(current)?, parse(candidate)?);
+    let differs = |index| {
+        let number = |version| number_at(version, index).unwrap_or_default();
+        number(&from) != number(&to)
+    };
+    Some(if from.epoch() != to.epoch() || differs(0) {
         UpdateKind::Major
-    } else if minor(current) != minor(candidate) {
+    } else if differs(1) {
         UpdateKind::Minor
     } else {
         UpdateKind::Patch
     })
 }
 
-/// Whether `component` is a prerelease marker, with a number on either side or none.
+/// Whether `segment` has a prerelease marker, and beside it nothing but numbers.
 ///
 /// Conda orders versions but does not say which are stable, so this goes by what projects write.
-fn marks_prerelease(component: &str) -> bool {
-    let marker = component
-        .trim_matches(|c: char| c.is_ascii_digit())
-        .to_ascii_lowercase();
-    matches!(
-        marker.as_str(),
-        "a" | "b" | "c" | "alpha" | "beta" | "rc" | "pre" | "preview" | "dev"
-    )
+/// More text makes it something else, such as a git revision or the `8a_` of `tmux` 3.8a_, which
+/// conda orders after 3.8_.
+fn marks_prerelease(segment: &SegmentIter<'_>) -> bool {
+    let mut texts = segment.components().filter(|part| !part.is_numeric());
+    let marker = match texts.next() {
+        Some(Component::Dev) => true,
+        Some(Component::Iden(text)) => matches!(
+            text.as_ref(),
+            "a" | "b" | "c" | "alpha" | "beta" | "rc" | "pre" | "preview"
+        ),
+        _ => false,
+    };
+    marker && texts.next().is_none()
 }
 
-/// The single letter after the last number of `version`, as the `e` of `9e`.
-fn last_letter(version: &str) -> Option<char> {
-    let mut end = version.chars().rev();
-    let letter = end.next().filter(char::is_ascii_lowercase)?;
-    end.next()
-        .is_some_and(|c| c.is_ascii_digit())
-        .then_some(letter)
+/// The letter of a `segment` that is a number and one letter, as the `e` of `9e`.
+fn letter(segment: &SegmentIter<'_>) -> Option<char> {
+    let mut parts = segment.components();
+    let (number, text) = (parts.next()?, parts.next()?.as_iden()?);
+    let mut letters = text.chars();
+    let letter = letters.next()?;
+    let alone = number.is_numeric() && letters.next().is_none() && parts.next().is_none();
+    alone.then_some(letter)
 }
 
 #[cfg(test)]
@@ -207,6 +214,12 @@ mod tests {
         let tzdata = ["2025b", "2025c", "2026a", "2026e"];
         assert_eq!(prereleases(CONDA, &tzdata), [""; 0]);
         assert_eq!(prereleases(CONDA, &["4.1", "5.0.0b"]), ["5.0.0b"]);
+        // `tmux` spells its patch releases so that conda orders them after the release.
+        let tmux = ["3.7_", "3.7b_", "3.7c_", "3.8_", "3.8a_"];
+        assert_eq!(prereleases(CONDA, &tmux), [""; 0]);
+        // The letters of a git revision count nothing.
+        let revisions = ["1.0_8e9025e", "1.0_b760e9e", "2.0b"];
+        assert_eq!(prereleases(CONDA, &revisions), ["2.0b"]);
         // On PyPI a letter is what Python says it is.
         assert_eq!(
             prereleases(PYPI, &["1.0", "1.1a", "1.1b"]),
@@ -221,7 +234,7 @@ mod tests {
             "1.1.0dev1",
             "1.1.b2",
             "2.0.beta",
-            "2.6.0rc1",
+            "2.6.0RC1",
             "3.0_alpha",
             "11.0.0a.0",
         ];
