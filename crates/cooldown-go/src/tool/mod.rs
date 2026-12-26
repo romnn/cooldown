@@ -17,7 +17,7 @@ use cooldown_core::{
     ApplyAttempt, ApplyObserver, ApplyReport, CandidateScope, Capabilities, DepScope, Dependency,
     FetchContext, LockVerifyReport, NativePolicyLayer, PackageId, Plan, PreparedMutation, Project,
     ProjectMarker, ProjectMutationJournal, Release, ReleaseFetcher, ResolveInputs, Result, ToolId,
-    ToolRead, ToolWrite, UpdateKind, VerifyReport, Version,
+    ToolRead, ToolWrite, UpdateKind, VerifyReport,
 };
 use cooldown_registry::SharedHttp;
 use std::collections::HashMap;
@@ -222,13 +222,15 @@ impl ReleaseFetcher for GoTool {
         graph::locked_release(self.proxy(fetch.project).await?, dep).await
     }
 
-    async fn older_release_date(
+    async fn date_older(
         &self,
         dep: &Dependency,
-        version: &Version,
+        releases: &mut [Release],
+        cutoff: jiff::Timestamp,
         fetch: &FetchContext<'_>,
-    ) -> Result<Option<jiff::Timestamp>> {
-        releases::older_release_date(self.proxy(fetch.project).await?, dep, version).await
+    ) -> Result<()> {
+        let proxy = self.proxy(fetch.project).await?;
+        releases::date_older(proxy, dep, releases, cutoff).await
     }
 
     fn releases_are_project_scoped(&self) -> bool {

@@ -1550,23 +1550,23 @@ impl Workspace {
         results
     }
 
-    /// When the older `version` of `dep`, which its releases left without a date, was published, as
-    /// the tool's fetcher reads it (see [`ReleaseFetcher::older_release_date`]).
+    /// Dates older versions among the `releases` of `dep` (see [`ReleaseFetcher::date_older`]).
     ///
     /// # Errors
     ///
     /// Returns the fetcher's error.
-    pub(crate) async fn older_release_date(
+    pub(crate) async fn date_older(
         &self,
         adapter: &dyn ToolRead,
         dep: &Dependency,
-        version: &cooldown_core::Version,
+        releases: &mut [Release],
+        cutoff: jiff::Timestamp,
         fetch: &FetchContext<'_>,
-    ) -> cooldown_core::Result<Option<jiff::Timestamp>> {
+    ) -> cooldown_core::Result<()> {
         let Some(fetcher) = self.adapters.release_fetcher(adapter.id()) else {
-            return Ok(None);
+            return Ok(());
         };
-        fetcher.older_release_date(dep, version, fetch).await
+        fetcher.date_older(dep, releases, cutoff, fetch).await
     }
 
     /// The releases of `requirer` whose requirements admit `dependency` at `version`, as the

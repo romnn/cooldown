@@ -129,6 +129,10 @@ fn quality_classification() {
         ReleaseQuality::Incompatible
     );
     assert_eq!(
+        classify_quality("v3.0.0-rc.1+incompatible"),
+        ReleaseQuality::Prerelease
+    );
+    assert_eq!(
         classify_quality("v0.0.0-20191109021931-daa7c04131f5"), // spellcheck:ignore-line
         ReleaseQuality::Pseudo
     );
@@ -961,71 +965,62 @@ async fn a_version_whose_go_mod_declares_another_path_is_not_a_release() -> eyre
     Ok(())
 }
 
-/// A downgrade can select a version below the current one, so those are checked down to the graph
-/// floor too.
+/// Older versions are dated on request, down to the first that has matured and that `go get`
+/// accepts, or to the one another module requires.
+/// The walk passes a release candidate without a request, a version without a readable date, one
+/// that is too young itself, and one whose `go.mod` declares another path.
 #[tokio::test]
-async fn a_foreign_declaration_below_the_current_version_is_not_a_downgrade_target()
--> eyre::Result<()> {
-    let server = TestServer::new(declaring_routes(
-        "example.com/mod",
-        &[
-            ("v0.31.0", Some("example.com/mod")),
-            ("v0.32.0", Some("example.dev/mod")),
-            ("v0.33.0", Some("example.com/mod")),
-        ],
-    ));
-    let proxied = ProxyFixture::new(&server, HttpOptions::default())?;
-    let mut too_fresh = dep("example.com/mod", "v0.33.0");
-    too_fresh.graph_floor = Some(Version::new("v0.31.0"));
-
-    let releases = proxied
-        .releases(&too_fresh, CandidateScope::CurrentMajorOnly)
-        .await?;
-
-    assert_eq!(release_versions(&releases), ["v0.31.0", "v0.33.0"]);
-    Ok(())
-}
-
-/// `releases` dates no version below the locked one that no other module requires, and `fix` asks
-/// for the date of one at a time.
-/// A version that `go get` would refuse for its `module` line has none.
-#[tokio::test]
-async fn an_older_version_is_dated_on_request() -> eyre::Result<()> {
+async fn older_versions_are_dated_down_to_the_first_usable_one() -> eyre::Result<()> {
+    let own = Some("example.com/mod");
     let mut routes = declaring_routes(
         "example.com/mod",
         &[
-            ("v0.30.0", Some("example.com/mod")),
-            ("v0.31.0", Some("example.com/mod")),
-            ("v0.32.0", Some("example.dev/mod")),
-            ("v0.33.0", Some("example.com/mod")),
+            ("v0.29.0", own),
+            ("v0.30.0", own),
+            ("v0.31.0", Some("example.dev/mod")),
+            ("v0.32.0", own),
+            ("v0.33.0-rc.1", own),
+            ("v0.33.0", own),
+            ("v0.34.0", own),
         ],
     );
-    routes.insert(
-        "/example.com/mod/@v/v0.30.0.info".to_string(),
-        (500, "nobody asks for this version"),
-    );
+    for (version, answer) in [
+        ("v0.29.0", (500, "below the first usable version")),
+        ("v0.32.0", (200, "no JSON")),
+        ("v0.33.0-rc.1", (500, "a release candidate")),
+        (
+            "v0.33.0",
+            (
+                200,
+                r#"{"Version":"v0.33.0","Time":"2026-03-01T00:00:00Z"}"#,
+            ),
+        ),
+    ] {
+        routes.insert(format!("/example.com/mod/@v/{version}.info"), answer);
+    }
     let server = TestServer::new(routes);
     let proxied = ProxyFixture::new(&server, HttpOptions::default())?;
-    let locked = dep("example.com/mod", "v0.33.0");
-
-    let listed = proxied
+    let locked = dep("example.com/mod", "v0.34.0");
+    let mut releases = proxied
         .releases(&locked, CandidateScope::CurrentMajorOnly)
         .await?;
-    let dated: Vec<_> = listed
-        .iter()
-        .filter(|release| release.published_at.is_some())
-        .map(|release| release.version.as_str())
-        .collect();
-    assert_eq!(dated, ["v0.33.0"]);
+    let dated = |releases: &[Release]| -> Vec<String> {
+        releases
+            .iter()
+            .filter(|release| release.published_at.is_some())
+            .map(|release| release.version.to_string())
+            .collect()
+    };
+    assert_eq!(dated(&releases), ["v0.34.0"]);
+    let cutoff = "2026-02-01T00:00:00Z".parse()?;
 
-    for (version, expected) in [
-        ("v0.32.0", None),
-        ("v0.31.0", Some("2026-01-01T00:00:00Z".parse()?)),
-    ] {
-        let version = Version::new(version);
-        let date = releases::older_release_date(&proxied.proxy, &locked, &version).await?;
-        assert_eq!(date, expected, "{version}");
-    }
+    let mut held = locked.clone();
+    held.graph_floor = Some(Version::new("v0.31.0"));
+    super::releases::date_older(&proxied.proxy, &held, &mut releases, cutoff).await?;
+    assert_eq!(dated(&releases), ["v0.34.0"]);
+
+    super::releases::date_older(&proxied.proxy, &locked, &mut releases, cutoff).await?;
+    assert_eq!(dated(&releases), ["v0.30.0", "v0.34.0"]);
     Ok(())
 }
 

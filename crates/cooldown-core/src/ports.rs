@@ -510,22 +510,23 @@ pub trait ReleaseFetcher: Send + Sync {
         false
     }
 
-    /// When the older `version` of `dep`, which [`releases`](Self::releases) left without a date,
-    /// was published, or `None` when nobody knows or `dep` cannot move to it.
+    /// Dates the versions among `releases` that the too-young `dep` may move back to and that
+    /// [`releases`](Self::releases) left without a date, newest first, until one was published by
+    /// `cutoff`.
     ///
-    /// `fix` asks for one version after the other, newest first, until one has matured.
-    /// The default suits a registry whose listing dates every version it can.
+    /// Only an adapter that leaves dates out to save requests has any to fill in.
     ///
     /// # Errors
     ///
     /// Returns a [`CoreError`] if the registry lookup fails.
-    async fn older_release_date(
+    async fn date_older(
         &self,
         _dep: &Dependency,
-        _version: &Version,
+        _releases: &mut [Release],
+        _cutoff: jiff::Timestamp,
         _fetch: &FetchContext<'_>,
-    ) -> Result<Option<jiff::Timestamp>> {
-        Ok(None)
+    ) -> Result<()> {
+        Ok(())
     }
 
     /// The releases of `requirer` whose own requirements admit `dependency` at `version`, or

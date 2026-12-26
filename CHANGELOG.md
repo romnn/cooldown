@@ -85,6 +85,8 @@
   added version, and an upgrade held because its trial lost an earlier move names that move.
 - **Go: `fix` rolls back a direct dependency that no other module requires.** It kept the version that was too
   young and said that no older one had matured.
+- **Go: a release candidate of a `+incompatible` module is no stable release.** `upgrade` moved
+  `github.com/docker/cli` from v29.8.2 to v29.9.0-rc.2.
 - **Go: cooldown asks the proxies Go itself asks, and none for a private module.** It follows
   `GOPRIVATE`, `GONOPROXY` and what `go env -w` saved, so a private module's path no longer goes to
   the public proxy.
