@@ -4,14 +4,13 @@ use super::planning::{
     plan_baseline_violations, target_package, upgrade_view,
 };
 use super::{
-    AttestedHolds, BatchOutcome, CommittedBatch, FixAuthority, FixStep, PlanMode, PlannedMove,
-    TrialRollback, admitted_crossings, candidate_scope, collateral_rows, compact_duration,
-    conflict_skip_message, conservative_hold, fix_step, floor_at_trial_start,
-    followed_manifest_warning, graph_hold_warning, indeterminate_trial, insert_graph_violation,
-    is_downgrade, landed_as_collateral, landed_upgrade_changes, newly_introduced_violations,
-    package_label, planned_changes_landed, preserve_rollback_entries, sort_planned_changes,
-    superseded_upgrade, unauthorized_crossings, upgrade_answered, verify_applied_targets,
-    violation_identity,
+    AttestedHolds, BatchOutcome, CommittedBatch, FixStep, PlanMode, PlannedMove, TrialRollback,
+    admitted_crossings, candidate_scope, collateral_rows, compact_duration, conflict_skip_message,
+    conservative_hold, fix_step, floor_at_trial_start, followed_manifest_warning,
+    graph_hold_warning, indeterminate_trial, insert_graph_violation, is_downgrade,
+    landed_as_collateral, landed_upgrade_changes, newly_introduced_violations, package_label,
+    planned_changes_landed, preserve_rollback_entries, sort_planned_changes, superseded_upgrade,
+    unauthorized_crossings, upgrade_answered, verify_applied_targets, violation_identity,
 };
 use crate::app::change_key::ChangeKey;
 use crate::app::upgrade::LockedRelease;
@@ -1901,17 +1900,13 @@ fn hold_message(pin: &Dependency, releases: &[Release]) -> String {
     let now = "2026-12-08T00:00:00Z".parse().expect("a valid instant");
     let fix = cooldown_core::evaluate_fix(pin, releases, &[layer], &ctx, now);
     let effective = effective_hold(pin, releases, &HashSet::new());
-    let authority = FixAuthority {
-        transitive: TransitiveGate::Enforce,
-        downgrade_pinned: false,
-        repins_exact_pins: false,
-    };
-    match fix_step(pin, &fix, authority) {
+    match fix_step(pin, &fix, None, false) {
         FixStep::Hold(warning) => warning.message,
         FixStep::GraphHeld(excluded) => {
             graph_hold_warning(pin, releases, &effective, &excluded, None).message
         }
         FixStep::Downgrade(target) => panic!("expected a hold, planned {target}"),
+        FixStep::Leave => panic!("expected a hold"),
     }
 }
 

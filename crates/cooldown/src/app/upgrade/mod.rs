@@ -9,7 +9,7 @@
 //! A trial whose violation cannot be cleared is restored and partitioned;
 //! the safe subset is replayed and committed together while unsafe singletons report
 //! `TransitiveInCooldown`.
-//! No committed lock introduces a cooldown violation that was absent before the trial.
+//! By default no committed lock has a cooldown violation that the upgrade did not start with.
 //! `fix` is the dual, downgrading too-fresh pins.
 
 mod executor;
@@ -315,10 +315,10 @@ impl Workspace {
     /// deps advance to their newest matured version, so an indirect dep a `fix` rolled back is
     /// re-adopted once its newer version clears the window. `Hide` narrows to direct deps; `Allow`
     /// leaves floated-up transitives in place. After the forward moves, the graph is reconciled —
-    /// any too-fresh transitive a re-lock dragged in is rolled back — so a single `upgrade` ends
-    /// gate-clean. If a forced fresh transitive can't be reconciled, that change is restored and
-    /// reported as skipped, never committing a state a subsequent `check` would reject. With
-    /// `--dry-run` the plan is reported without mutation.
+    /// any too-fresh transitive a re-lock dragged in is rolled back. If a forced fresh transitive
+    /// can't be reconciled, that change is restored and reported as skipped, so the lock gets no
+    /// violation the upgrade did not start with. It also tries to repair those it found, which can
+    /// remain. With `--dry-run` the plan is reported without mutation.
     pub async fn upgrade(&self, opts: &RunOpts) -> UpgradeOutcome {
         let mode = PlanMode::Upgrade {
             transitive: opts.transitive_mode,

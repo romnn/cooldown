@@ -8,7 +8,7 @@ weight: 3
 
 `fix` is the dual of [`upgrade`]({{< ref "upgrade.md" >}}): it **downgrades** each violating dependency to the newest version that has *already* matured past its cooldown, so [`check`]({{< ref "check.md" >}}) passes while the protection holds. It never moves a dependency forward, and it only touches dependencies that are actually in violation.
 
-A version the [baseline]({{< ref "other.md" >}}) acknowledges is no violation, so `fix` does not downgrade it. It still follows when a package that `fix` moves requires an older version of it.
+A version the [baseline]({{< ref "other.md" >}}) acknowledges is no violation, so `fix` does not downgrade it. The package manager can still downgrade it to satisfy what another package requires.
 
 ```sh
 cooldown fix

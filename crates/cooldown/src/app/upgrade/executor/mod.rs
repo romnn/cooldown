@@ -354,8 +354,8 @@ impl room::Admission for WorkspaceAdmission<'_> {
 }
 
 /// What limits the rooms a fix round makes. In `upgrade`'s reconcile, rooms are made only for
-/// the violations in `rooms_for`, those the trial introduced, and the copies `trial` changes
-/// never move below where the trial found them.
+/// the violations in `rooms_for`, those absent at the start of the upgrade, and a planned package
+/// never moves below its version at the start of the trial, which `trial` has.
 #[derive(Clone, Copy)]
 struct RoomLimits<'a> {
     rooms_for: Option<&'a HashSet<BaselineViolation>>,
@@ -418,21 +418,29 @@ enum FixStep {
     GraphHeld(Version),
     /// Leave the pin in place, with the warning saying why.
     Hold(FixWarning),
+    /// Leave the pin in place without a word.
+    Leave,
 }
 
-/// What the run lets `fix` do with a too-fresh pin, beside the pin's own verdict.
+/// What the run's options let `fix` do with a too-fresh pin.
 #[derive(Clone, Copy)]
 struct FixAuthority {
     transitive: TransitiveGate,
     downgrade_pinned: bool,
-    /// Whether the writer repins an exact pin ([`ToolWrite::repins_exact_pins`]).
-    repins_exact_pins: bool,
 }
 
 /// Decides what `fix` does with the too-fresh `dep`: downgrade it to its target, or leave it in
 /// place with the deferred warning `fix` surfaces once the fixpoint settles — a dep held in an
 /// early round may become fixable in a later one.
-fn fix_step(dep: &Dependency, fix: &FixVerdict, authority: FixAuthority) -> FixStep {
+///
+/// `immovable` is what prevents the run from downgrading `dep`, and `repins_exact_pins` whether the
+/// writer repins an exact pin ([`ToolWrite::repins_exact_pins`]).
+fn fix_step(
+    dep: &Dependency,
+    fix: &FixVerdict,
+    immovable: Option<room::Immovable>,
+    repins_exact_pins: bool,
+) -> FixStep {
     let pin = format!("{}@{}", dep.package.name, dep.current);
     let hold = |message: String| {
         FixStep::Hold(FixWarning {
@@ -440,25 +448,31 @@ fn fix_step(dep: &Dependency, fix: &FixVerdict, authority: FixAuthority) -> FixS
             message,
         })
     };
-    // `--transitive allow`: leave a too-fresh transitive in place (still reported), only
-    // downgrade direct deps.
-    // `hide` never reaches here — transitives aren't in scope.
-    if authority.transitive == TransitiveGate::Allow && !dep.direct {
-        return hold(format!(
-            "{pin} is younger than its cooldown; left in place by --transitive allow"
-        ));
-    }
-    if dep.pinned && !authority.downgrade_pinned {
-        // An exact pin is a deliberate choice: warn and leave it unless `--downgrade-pinned`,
-        // which is no remedy where the writer cannot repin it.
-        let remedy = if authority.repins_exact_pins {
-            "downgrade it manually or rerun with --downgrade-pinned"
-        } else {
-            "lower the pin in its manifest to downgrade it"
-        };
-        return hold(format!(
-            "{pin} is pinned and younger than its cooldown; {remedy}"
-        ));
+    match immovable {
+        // `check` passes an acknowledged version, and an unselected one is not this run's to report.
+        Some(room::Immovable::Acknowledged | room::Immovable::Unselected) => {
+            return FixStep::Leave;
+        }
+        // `--transitive allow` leaves a too-fresh transitive in place (still reported).
+        // `hide` never reaches here — transitives aren't in scope.
+        Some(room::Immovable::TransitiveAllowed) => {
+            return hold(format!(
+                "{pin} is younger than its cooldown; left in place by --transitive allow"
+            ));
+        }
+        Some(room::Immovable::Pinned) => {
+            // An exact pin is a deliberate choice: warn and leave it unless `--downgrade-pinned`,
+            // which is no remedy where the writer cannot repin it.
+            let remedy = if repins_exact_pins {
+                "downgrade it manually or rerun with --downgrade-pinned"
+            } else {
+                "lower the pin in its manifest to downgrade it"
+            };
+            return hold(format!(
+                "{pin} is pinned and younger than its cooldown; {remedy}"
+            ));
+        }
+        None => {}
     }
     if let Some(target) = &fix.target {
         return FixStep::Downgrade(target.clone());
@@ -544,7 +558,8 @@ fn floor_at_trial_start(
 fn blocked_obstacle(blocked: &room::Blocked) -> String {
     use room::{Blocked, Immovable};
     match blocked {
-        Blocked::OutOfScope((name, version)) => {
+        Blocked::OutOfScope((name, version))
+        | Blocked::Immovable((name, version), Immovable::Unselected) => {
             format!("{name} {version} is not among the dependencies fix may move")
         }
         Blocked::Immovable((name, version), Immovable::Pinned) => {
@@ -555,9 +570,6 @@ fn blocked_obstacle(blocked: &room::Blocked) -> String {
         }
         Blocked::Immovable((name, version), Immovable::Acknowledged) => {
             format!("the baseline acknowledges {name} {version}")
-        }
-        Blocked::Immovable((name, version), Immovable::Unselected) => {
-            format!("--package does not select {name} {version}")
         }
         Blocked::NoRelease((name, version)) => {
             format!("no release of {name} older than {version} that has matured admits it")
@@ -925,6 +937,9 @@ pub(super) struct ProjectUpgradeExecutor<'a, 'b> {
     ///
     /// Empty under `fix`, whose moves lead away from too-young versions rather than to new ones.
     starting_pins: LockedPins,
+    /// The too-young versions an upgrade began with, and so did not introduce, even where one
+    /// batch drops a version and a later one brings it back.
+    starting_violations: HashSet<BaselineViolation>,
     /// What planning knew of each change, under every key a row of it can carry.
     planned_moves: HashMap<ChangeKey, PlannedMove>,
     /// The graph the pass left, once it ran to its end.
@@ -990,8 +1005,8 @@ enum StartingVerdict {
     ///
     /// The tool's own window made them unacceptable, so each earns an exact exemption while the
     /// lock still holds it.
-    /// No trial introduced them, so a trial's native verdict counts only the others, as the
-    /// residual gate counts only the violations a trial introduced; a version a trial makes the
+    /// The run did not bring them in, so a trial's native verdict counts only the others, as the
+    /// residual gate counts only the violations absent at the start; a version a trial makes the
     /// gate refuse anew, such as one whose inherited exemption a newly written list masks, still
     /// counts.
     Refused(HashSet<LockedVersion>),
@@ -1054,6 +1069,7 @@ impl<'a, 'b> ProjectUpgradeExecutor<'a, 'b> {
             last_gate_graph: Arc::default(),
             starting_graph: Arc::default(),
             starting_pins: HashMap::new(),
+            starting_violations: HashSet::new(),
             planned_moves: HashMap::new(),
             left_graph: None,
             held_warnings: Vec::new(),
@@ -1342,8 +1358,11 @@ impl<'a, 'b> ProjectUpgradeExecutor<'a, 'b> {
                 transitive,
                 downgrade_pinned,
             } => {
-                self.fix_to_fixpoint(deps, transitive, downgrade_pinned, &mut state)
-                    .await
+                let authority = FixAuthority {
+                    transitive,
+                    downgrade_pinned,
+                };
+                self.fix_to_fixpoint(deps, authority, &mut state).await
             }
         };
 
@@ -1620,11 +1639,13 @@ impl<'a, 'b> ProjectUpgradeExecutor<'a, 'b> {
             }
         };
         self.starting_graph = Arc::clone(&self.last_gate_graph);
+        let baseline_violations: HashSet<_> = gate.violations.into_keys().collect();
         if matches!(self.mode, PlanMode::Upgrade { .. }) {
             self.starting_pins = gate.locked;
+            self.starting_violations.clone_from(&baseline_violations);
         }
         Some(TrialState {
-            baseline_violations: gate.violations.into_keys().collect(),
+            baseline_violations,
             waived_violations: gate.waived,
             allowed_crossings: gate.ceiling_crossings.clone(),
             ceiling_crossings: gate.ceiling_crossings,
@@ -1875,13 +1896,7 @@ impl<'a, 'b> ProjectUpgradeExecutor<'a, 'b> {
         let baseline_before_lock = state.clone();
         let mut rollback = TrialRollback::default();
         let initial = self
-            .try_upgrade_group(
-                lock_changes.clone(),
-                &[],
-                &baseline_before_lock,
-                state,
-                &mut rollback,
-            )
+            .try_upgrade_group(lock_changes.clone(), &[], state, &mut rollback)
             .await;
         match initial {
             UpgradeTrialResult::Settled(outcomes) => {
@@ -2096,7 +2111,7 @@ impl<'a, 'b> ProjectUpgradeExecutor<'a, 'b> {
             search.next_trial(&accepted)
         }) {
             let result = self
-                .try_upgrade_group(trial.changes.clone(), &[], baseline, state, rollback)
+                .try_upgrade_group(trial.changes.clone(), &[], state, rollback)
                 .await;
             match result {
                 UpgradeTrialResult::Settled(outcomes) => {
@@ -2193,7 +2208,7 @@ impl<'a, 'b> ProjectUpgradeExecutor<'a, 'b> {
         // `landed_as_collateral` would credit below.
         let withheld: Vec<Change> = rejected.iter().map(|item| item.change.clone()).collect();
         match self
-            .try_upgrade_group(accepted.clone(), &withheld, baseline, state, rollback)
+            .try_upgrade_group(accepted.clone(), &withheld, state, rollback)
             .await
         {
             UpgradeTrialResult::Settled(outcomes) => {
@@ -2254,7 +2269,7 @@ impl<'a, 'b> ProjectUpgradeExecutor<'a, 'b> {
     }
 
     /// Runs one policy trial: applies `changes` as one resolver batch, reconciles the floated
-    /// transitives, then judges the residual violations against the fixed `policy_baseline`.
+    /// transitives, then judges the violations the upgrade introduced.
     ///
     /// Every mutation is captured into `rollback` (first snapshot per path), so the caller can
     /// restore the pre-trial worktree no matter how far the trial got. A settled trial's outcomes
@@ -2266,11 +2281,10 @@ impl<'a, 'b> ProjectUpgradeExecutor<'a, 'b> {
         &mut self,
         changes: Vec<Change>,
         withheld: &[Change],
-        policy_baseline: &TrialState,
         state: &mut TrialState,
         rollback: &mut TrialRollback,
     ) -> UpgradeTrialResult {
-        self.try_upgrade_group_once(changes, withheld, policy_baseline, state, rollback)
+        self.try_upgrade_group_once(changes, withheld, state, rollback)
             .await
     }
 
@@ -2414,7 +2428,7 @@ impl<'a, 'b> ProjectUpgradeExecutor<'a, 'b> {
                     continue;
                 };
                 let result = self
-                    .try_upgrade_group_once(retry.clone(), &[], baseline, state, rollback)
+                    .try_upgrade_group_once(retry.clone(), &[], state, rollback)
                     .await;
                 match result {
                     UpgradeTrialResult::Settled(outcomes) => {
@@ -2511,7 +2525,7 @@ impl<'a, 'b> ProjectUpgradeExecutor<'a, 'b> {
                 self.observe_fallback(change);
             }
             let result = self
-                .try_upgrade_group_once(retry.clone(), &[], baseline, state, rollback)
+                .try_upgrade_group_once(retry.clone(), &[], state, rollback)
                 .await;
             let mut improved = None;
             match result {
@@ -2580,12 +2594,11 @@ impl<'a, 'b> ProjectUpgradeExecutor<'a, 'b> {
         &mut self,
         changes: Vec<Change>,
         withheld: &[Change],
-        policy_baseline: &TrialState,
         state: &mut TrialState,
         rollback: &mut TrialRollback,
     ) -> impl std::future::Future<Output = UpgradeTrialResult> {
         // A trial is polled beneath fallback and reconciliation scopes; own its state once.
-        Box::pin(self.run_upgrade_trial(changes, withheld, policy_baseline, state, rollback))
+        Box::pin(self.run_upgrade_trial(changes, withheld, state, rollback))
     }
 
     #[tracing::instrument(name = "try_upgrade_group_once", skip_all, fields(project = %self.ctx.pctx.rel_path, tool = %self.ctx.pctx.tool))]
@@ -2593,7 +2606,6 @@ impl<'a, 'b> ProjectUpgradeExecutor<'a, 'b> {
         &mut self,
         changes: Vec<Change>,
         withheld: &[Change],
-        policy_baseline: &TrialState,
         state: &mut TrialState,
         rollback: &mut TrialRollback,
     ) -> UpgradeTrialResult {
@@ -2635,15 +2647,7 @@ impl<'a, 'b> ProjectUpgradeExecutor<'a, 'b> {
             && upgraded_cleanly
             && state.reconcile_needed
         {
-            pending.extend(
-                self.reconcile_to_fixpoint(
-                    state,
-                    rollback,
-                    &observed,
-                    &policy_baseline.baseline_violations,
-                )
-                .await,
-            );
+            pending.extend(self.reconcile_to_fixpoint(state, rollback, &observed).await);
         }
         if pending.iter().any(|outcome| outcome.errored_count() > 0) {
             return UpgradeTrialResult::Aborted(pending);
@@ -2651,10 +2655,8 @@ impl<'a, 'b> ProjectUpgradeExecutor<'a, 'b> {
 
         // Baselines acknowledge exact pins; replacing one fresh pin with another still introduces a
         // violation, even if the number of violating copies does not grow.
-        let mut introduced = newly_introduced_violations(
-            &policy_baseline.baseline_violations,
-            &state.baseline_violations,
-        );
+        let mut introduced =
+            newly_introduced_violations(&self.starting_violations, &state.baseline_violations);
         introduced.retain(|violation| !state.waived_violations.contains(violation));
         let residual = PolicyResidual {
             cooldown: introduced,
@@ -3658,7 +3660,6 @@ impl<'a, 'b> ProjectUpgradeExecutor<'a, 'b> {
     ///
     /// Only *movable* violations enter the set: one the run may not downgrade (see
     /// [`immovable`](Self::immovable)) holds its dependents exactly like a compliant requirer.
-    /// Discounting its edges would plan downgrades that only its own could make room for.
     /// A violation with no matured target stays in the set: whether it can move is for the
     /// resolver to decide (the `icu_locale_fallback` shape — a fresh-era-only crate that simply
     /// drops out once its family moves — depends on discounting it).
@@ -3722,18 +3723,13 @@ impl<'a, 'b> ProjectUpgradeExecutor<'a, 'b> {
     /// `downgrade_pinned`; a violation with no matured older version is reported as a warning too.
     /// Warnings are returned (not emitted) so the fixpoint caller surfaces only the final round's —
     /// a dep held now may become fixable once an umbrella module ahead of it is downgraded.
-    async fn plan_fix_changes(
-        &mut self,
-        deps: &[Dependency],
-        transitive: TransitiveGate,
-        downgrade_pinned: bool,
-    ) -> FixPlan {
+    async fn plan_fix_changes(&mut self, deps: &[Dependency], authority: FixAuthority) -> FixPlan {
         self.ctx.progress.phase(format!(
             "fetching metadata for {} cooldown fix candidates",
             deps.len()
         ));
         let rctx = Workspace::resolve_ctx(self.ctx.pctx, self.ctx.opts);
-        let authority = self.fix_authority(transitive, downgrade_pinned);
+        let repins_exact_pins = self.ctx.writer.repins_exact_pins();
         let advisories = self.advisories.clone();
         let mut planned = Vec::new();
         let mut warnings = Vec::new();
@@ -3747,13 +3743,6 @@ impl<'a, 'b> ProjectUpgradeExecutor<'a, 'b> {
             // Only a too-fresh pin needs fixing; a compliant (or exempt / unknown-age) dep is left
             // alone, so `fix` only ever touches what `check` would reject.
             if fix.current.status != Status::CurrentInCooldown {
-                continue;
-            }
-            // `check` passes an acknowledged version, and an unselected one is not this run's.
-            // The other immovable ones get a warning below.
-            if let Some(room::Immovable::Acknowledged | room::Immovable::Unselected) =
-                self.immovable(dep, authority)
-            {
                 continue;
             }
             let advisory_ctx = advised.as_ref().map(ClassifiedAdvisories::context);
@@ -3774,7 +3763,9 @@ impl<'a, 'b> ProjectUpgradeExecutor<'a, 'b> {
             } else {
                 fix.clone()
             };
-            let target = match fix_step(dep, &fix, authority) {
+            let immovable = self.immovable(dep, authority);
+            let target = match fix_step(dep, &fix, immovable, repins_exact_pins) {
+                FixStep::Leave => continue,
                 FixStep::Hold(warning) => {
                     warnings.push(warning);
                     continue;
@@ -3815,7 +3806,7 @@ impl<'a, 'b> ProjectUpgradeExecutor<'a, 'b> {
         }
     }
 
-    /// Why this run may not choose an older version for the locked `dep`, if it may not.
+    /// What prevents this run from downgrading `dep`.
     fn immovable(&self, dep: &Dependency, authority: FixAuthority) -> Option<room::Immovable> {
         // `fix` plans the selected packages alone, while the reconciliation of an `upgrade` reads
         // the whole graph.
@@ -3829,10 +3820,10 @@ impl<'a, 'b> ProjectUpgradeExecutor<'a, 'b> {
             && !Workspace::package_in_scope(self.ctx.opts, &dep.package.name)
         {
             Some(room::Immovable::Unselected)
-        } else if dep.pinned && !authority.downgrade_pinned {
-            Some(room::Immovable::Pinned)
         } else if authority.transitive == TransitiveGate::Allow && !dep.direct {
             Some(room::Immovable::TransitiveAllowed)
+        } else if dep.pinned && !authority.downgrade_pinned {
+            Some(room::Immovable::Pinned)
         } else {
             None
         }
@@ -3848,14 +3839,6 @@ impl<'a, 'b> ProjectUpgradeExecutor<'a, 'b> {
             dep.package.registry.as_deref(),
             self.ws.now(),
         )
-    }
-
-    fn fix_authority(&self, transitive: TransitiveGate, downgrade_pinned: bool) -> FixAuthority {
-        FixAuthority {
-            transitive,
-            downgrade_pinned,
-            repins_exact_pins: self.ctx.writer.repins_exact_pins(),
-        }
     }
 
     /// The downgrade of `dep` to `target`, recording the window it is judged against, and the
@@ -4048,8 +4031,7 @@ impl<'a, 'b> ProjectUpgradeExecutor<'a, 'b> {
     async fn fix_to_fixpoint(
         &mut self,
         mut deps: Vec<Dependency>,
-        transitive: TransitiveGate,
-        downgrade_pinned: bool,
+        authority: FixAuthority,
         state: &mut TrialState,
     ) -> MutationFlow {
         let budget = self.ctx.opts.fix_round_budget.unwrap_or(MAX_FIX_ROUNDS);
@@ -4064,9 +4046,7 @@ impl<'a, 'b> ProjectUpgradeExecutor<'a, 'b> {
                 notes,
                 held,
                 errors,
-            } = self
-                .plan_fix_changes(&deps, transitive, downgrade_pinned)
-                .await;
+            } = self.plan_fix_changes(&deps, authority).await;
             self.acc.errors.extend(errors);
             let mut applied = 0;
             let mut failed = false;
@@ -4105,7 +4085,6 @@ impl<'a, 'b> ProjectUpgradeExecutor<'a, 'b> {
                     self.emit_fix_warnings(warnings);
                     return self.merge_batch_outcomes(stalled);
                 }
-                let authority = self.fix_authority(transitive, downgrade_pinned);
                 let round = Box::pin(self.plan_rooms(held, authority, limits)).await;
                 self.acc.errors.extend(round.errors);
                 warnings.extend(round.warnings);
@@ -4141,9 +4120,7 @@ impl<'a, 'b> ProjectUpgradeExecutor<'a, 'b> {
             notes: _,
             held,
             errors,
-        } = self
-            .plan_fix_changes(&deps, transitive, downgrade_pinned)
-            .await;
+        } = self.plan_fix_changes(&deps, authority).await;
         self.acc.errors.extend(errors);
         // A graph-held pin may still have a room this pass does not search.
         let pins = changes
@@ -4258,13 +4235,16 @@ impl<'a, 'b> ProjectUpgradeExecutor<'a, 'b> {
         state: &mut TrialState,
         rollback: &mut TrialRollback,
         withheld: &[Change],
-        known: &HashSet<BaselineViolation>,
     ) -> Vec<BatchOutcome> {
         let mut outcomes = Vec::new();
         if !state.reconcile_needed {
             return outcomes;
         }
         state.reconcile_needed = false;
+        let authority = FixAuthority {
+            transitive: TransitiveGate::Enforce,
+            downgrade_pinned: false,
+        };
         let budget = self.ctx.opts.fix_round_budget.unwrap_or(MAX_FIX_ROUNDS);
         for _ in 0..budget {
             self.ctx
@@ -4286,9 +4266,7 @@ impl<'a, 'b> ProjectUpgradeExecutor<'a, 'b> {
                 notes,
                 held,
                 errors,
-            } = self
-                .plan_fix_changes(&deps, TransitiveGate::Enforce, false)
-                .await;
+            } = self.plan_fix_changes(&deps, authority).await;
             if !errors.is_empty() {
                 let mut outcome = BatchOutcome::default();
                 outcome.errors = errors;
@@ -4320,17 +4298,16 @@ impl<'a, 'b> ProjectUpgradeExecutor<'a, 'b> {
                 }
             }
             if applied == 0 {
-                // The trial answers only for the violations it introduced.
+                // The upgrade answers only for the violations it introduced.
                 let introduced: HashSet<BaselineViolation> = state
                     .baseline_violations
-                    .difference(known)
+                    .difference(&self.starting_violations)
                     .cloned()
                     .collect();
                 let limits = RoomLimits {
                     rooms_for: Some(&introduced),
                     trial: withheld,
                 };
-                let authority = self.fix_authority(TransitiveGate::Enforce, false);
                 let round = Box::pin(self.plan_rooms(held, authority, limits)).await;
                 if !round.errors.is_empty() {
                     let mut outcome = BatchOutcome::default();

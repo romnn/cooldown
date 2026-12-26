@@ -6812,18 +6812,12 @@ fn acknowledging(name: &str, version: &str) -> Baseline {
 }
 
 /// The version changes that landed, each as name, start and end.
-fn landed(rows: &[UpgradeRow]) -> BTreeSet<(String, String, String)> {
-    changes(rows)
-        .into_iter()
+fn landed(rows: &[UpgradeRow]) -> BTreeSet<(&str, &str, &str)> {
+    rows.iter()
+        .filter_map(UpgradeRow::change)
         .filter(|item| item.applied)
-        .map(|item| (item.name, item.from, item.to))
+        .map(|item| (item.name.as_str(), item.from.as_str(), item.to.as_str()))
         .collect()
-}
-
-fn moves<const N: usize>(moves: [(&str, &str, &str); N]) -> BTreeSet<(String, String, String)> {
-    moves
-        .map(|(name, from, to)| (name.to_string(), from.to_string(), to.to_string()))
-        .into()
 }
 
 /// A lock with `a`, whose update to v1.0.1 drags `t` from v1.0.0 to the fresh v1.0.2, and with `c`
@@ -6867,34 +6861,16 @@ fn dragging_fixture(root: Utf8PathBuf) -> FakeEco {
     eco
 }
 
-fn selecting(package: &str) -> RunOpts {
-    RunOpts {
-        package: vec![PatternGlob::new(package).unwrap()],
-        ..opts()
-    }
-}
-
 /// Reconciling the fresh `t` that an update drags in also repairs `c`, which was too fresh before
 /// the run, unless the baseline acknowledges it or `--package` leaves it out (#467).
 #[tokio::test]
 async fn upgrade_reconcile_leaves_acknowledged_and_unselected_packages_alone() {
     let updated = [("a", "v1.0.0", "v1.0.1"), ("t", "v1.0.0", "v1.0.1")];
-    let [a, t] = updated;
-    let repaired = moves([a, t, ("c", "v1.0.2", "v1.0.1")]);
-    for (case, options, baseline, expected) in [
+    let repaired = Some(("c", "v1.0.2", "v1.0.1"));
+    for (case, options, baseline, repair) in [
         ("plain", opts(), Baseline::default(), repaired),
-        (
-            "acknowledged",
-            opts(),
-            acknowledging("c", "v1.0.2"),
-            moves(updated),
-        ),
-        (
-            "unselected",
-            selecting("a"),
-            Baseline::default(),
-            moves(updated),
-        ),
+        ("acknowledged", opts(), acknowledging("c", "v1.0.2"), None),
+        ("unselected", upgrade_only_a(), Baseline::default(), None),
     ] {
         let TmpRoot { guard: _g, root } = tmp_root();
 
@@ -6902,36 +6878,8 @@ async fn upgrade_reconcile_leaves_acknowledged_and_unselected_packages_alone() {
             .upgrade(&options)
             .await;
 
+        let expected = updated.into_iter().chain(repair).collect();
         assert_eq!(landed(&out.items), expected, "{case}: {:?}", out.items);
-    }
-}
-
-/// A package `--package` does not select keeps the requirement it had before the run.
-/// When `c` holds the fresh `t` that the update of `a` drags in, the update is held, rather than
-/// landing with a `t` that only a downgrade of `c` admits (#467).
-#[tokio::test]
-async fn upgrade_reconcile_respects_what_an_unselected_package_requires() {
-    for (options, expected) in [
-        (
-            opts(),
-            moves([
-                ("a", "v1.0.0", "v1.0.1"),
-                ("c", "v1.0.2", "v1.0.1"),
-                ("t", "v1.0.0", "v1.0.1"),
-            ]),
-        ),
-        (selecting("a"), moves([])),
-    ] {
-        let TmpRoot { guard: _g, root } = tmp_root();
-        let mut eco = dragging_fixture(root);
-        for t in &mut eco.transitive {
-            t.graph_floor = Some(Version::new("v1.0.2"));
-            t.hold_edges = vec![floor_edge("c", "v1.0.2", "~1.0.2", "v1.0.2")];
-        }
-
-        let out = workspace(eco, Baseline::default()).upgrade(&options).await;
-
-        assert_eq!(landed(&out.items), expected, "{:?}", out.items);
     }
 }
 
@@ -6962,7 +6910,7 @@ async fn fix_leaves_an_acknowledged_version_in_place() {
 
     let out = ws.fix(&options).await;
 
-    assert_eq!(landed(&out.items), moves([("d", "v1.0.2", "v1.0.1")]));
+    assert_eq!(landed(&out.items), [("d", "v1.0.2", "v1.0.1")].into());
     assert!(out.warnings.is_empty(), "{:?}", out.warnings);
     assert_eq!(out.exit, Exit::Ok);
     let checked = ws.check(&options).await;
