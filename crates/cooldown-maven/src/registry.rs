@@ -28,8 +28,7 @@ pub(crate) const CENTRAL_URL: &str = "https://repo.maven.apache.org/maven2";
 
 /// A client for [Maven Central], implementing [`PackageRegistry`].
 ///
-/// HTTP is shared and cached via [`SharedHttp`]; publish times pass through the store's monotonic
-/// guard so a version's recorded time never moves backwards within a run.
+/// HTTP is shared and cached via [`SharedHttp`].
 ///
 /// [Maven Central]: https://central.sonatype.org/
 #[derive(Clone)]
@@ -113,16 +112,6 @@ impl MavenCentral {
         MAVEN_CENTRAL.to_string()
     }
 
-    fn guard(&self, name: &str, vers: &str, t: Option<Timestamp>) -> Option<Timestamp> {
-        let t = t?;
-        Some(
-            self.http
-                .publish_store()
-                .guard(&format!("maven|{name}@{vers}"), t)
-                .effective,
-        )
-    }
-
     /// The releases of `coord` the repository metadata lists, plus `pin` when it is missing, each
     /// dated by its own POM.
     ///
@@ -172,8 +161,8 @@ impl MavenCentral {
             .into_iter()
             .zip(dates)
             .map(|(version, published_at)| RawRelease {
-                published_at: self.guard(coord, &version, published_at),
                 version: Version::new(version),
+                published_at,
                 yanked: false,
                 artifacts: Vec::new(),
             })
@@ -331,8 +320,7 @@ impl PackageRegistry for MavenCentral {
             return Ok(None);
         }
         let coordinate = coordinate(&pkg.name)?;
-        let published_at = self.pom_published_at(coordinate, version.as_str()).await?;
-        Ok(self.guard(&pkg.name, version.as_str(), published_at))
+        self.pom_published_at(coordinate, version.as_str()).await
     }
 }
 

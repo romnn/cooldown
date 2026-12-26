@@ -17,8 +17,7 @@ pub const HEXPM: &str = "hexpm";
 
 /// A client for the [Hex] registry, implementing [`PackageRegistry`].
 ///
-/// HTTP is shared and cached via [`SharedHttp`]; publish times pass through the store's monotonic
-/// guard so a version's recorded time never moves backwards across runs.
+/// HTTP is shared and cached via [`SharedHttp`].
 ///
 /// [Hex]: https://github.com/hexpm/specifications/blob/main/apiary.apib
 #[derive(Clone)]
@@ -68,16 +67,6 @@ impl Hex {
         HEXPM.to_string()
     }
 
-    fn guard(&self, name: &str, vers: &str, t: Option<Timestamp>) -> Option<Timestamp> {
-        let t = t?;
-        Some(
-            self.http
-                .publish_store()
-                .guard(&format!("hexpm|{name}@{vers}"), t)
-                .effective,
-        )
-    }
-
     async fn get_package(
         &self,
         name: &str,
@@ -109,13 +98,10 @@ impl PackageRegistry for Hex {
             .releases
             .into_iter()
             .map(|rel| {
-                let published_at = self.guard(
-                    &package.name,
-                    &rel.version,
-                    rel.inserted_at
-                        .as_deref()
-                        .and_then(|s| s.parse::<Timestamp>().ok()),
-                );
+                let published_at = rel
+                    .inserted_at
+                    .as_deref()
+                    .and_then(|s| s.parse::<Timestamp>().ok());
                 RawRelease {
                     yanked: pkg.retirements.contains_key(&rel.version),
                     version: Version::new(rel.version),
@@ -135,16 +121,12 @@ impl PackageRegistry for Hex {
         let Some(package) = self.get_package(&pkg.name, version).await? else {
             return Ok(None);
         };
-        Ok(self.guard(
-            &pkg.name,
-            version.as_str(),
-            package
-                .releases
-                .iter()
-                .find(|rel| rel.version == version.as_str())
-                .and_then(|rel| rel.inserted_at.as_deref())
-                .and_then(|s| s.parse::<Timestamp>().ok()),
-        ))
+        Ok(package
+            .releases
+            .iter()
+            .find(|rel| rel.version == version.as_str())
+            .and_then(|rel| rel.inserted_at.as_deref())
+            .and_then(|s| s.parse::<Timestamp>().ok()))
     }
 }
 

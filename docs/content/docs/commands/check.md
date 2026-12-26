@@ -60,9 +60,6 @@ When `check` goes red, there are three ways forward — covered in [Getting star
 2. [**`baseline`**]({{< ref "other.md" >}}) it — acknowledge the specific version so `check` adopts it cleanly.
 3. [**`fix`**]({{< ref "fix.md" >}}) it — downgrade the violating dependency to a matured version.
 
-> [!NOTE]
-> `check` never trusts a backdated timestamp: a cached publish time may only ever move *later* on refresh (a monotonic floor), so an upstream that reports an earlier date is rejected, not adopted. See the [Security model]({{< ref "../security.md" >}}).
-
 ## Unknown ages and stale locks
 
 - A dependency whose **publish time can't be determined** is reported as `unknown-age`. By default that is a warning; `--fail-on-unknown-age` makes it fatal, and `--offline` turns every cache miss into `unknown-age` rather than a false "ok".

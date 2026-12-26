@@ -36,8 +36,7 @@ pub fn is_pypi_index(index_url: &str) -> bool {
 ///
 /// It fetches the full version list and, per release, the newest per-file upload
 /// time (PyPI's PEP 700 `upload_time_iso_8601`). HTTP is shared and cached via
-/// [`SharedHttp`]; publish times pass through the store's monotonic guard so a
-/// version's recorded time never moves backwards across runs.
+/// [`SharedHttp`].
 ///
 /// [PyPI JSON API]: https://docs.pypi.org/api/json/
 #[derive(Clone)]
@@ -189,16 +188,6 @@ impl PyPi {
         let release = self.http.get_listing(&url, parse, lists).await?;
         Ok(release.map(|release| release.urls))
     }
-
-    fn guard(&self, name: &str, vers: &str, t: Option<Timestamp>) -> Option<Timestamp> {
-        let t = t?;
-        Some(
-            self.http
-                .publish_store()
-                .guard(&format!("pypi|{name}@{vers}"), t)
-                .effective,
-        )
-    }
 }
 
 #[async_trait]
@@ -229,15 +218,11 @@ impl PackageRegistry for PyPi {
             .into_iter()
             .map(|(vers, files)| {
                 let artifacts = raw_artifacts(&files);
-                let published_at = self.guard(
-                    &package.name,
-                    &vers,
-                    if artifacts.is_empty() {
-                        newest_or_none(file_upload_times(&files))
-                    } else {
-                        newest_or_none(artifacts.iter().map(|artifact| artifact.published_at))
-                    },
-                );
+                let published_at = if artifacts.is_empty() {
+                    newest_or_none(file_upload_times(&files))
+                } else {
+                    newest_or_none(artifacts.iter().map(|artifact| artifact.published_at))
+                };
                 RawRelease {
                     version: Version::new(vers),
                     published_at,
@@ -258,12 +243,11 @@ impl PackageRegistry for PyPi {
             return Ok(None);
         };
         let release_artifacts = raw_artifacts(&files);
-        let published_at = if artifacts.is_empty() || release_artifacts.is_empty() {
+        Ok(if artifacts.is_empty() || release_artifacts.is_empty() {
             newest_or_none(file_upload_times(&files))
         } else {
             published_at_for_artifacts(&release_artifacts, artifacts)
-        };
-        Ok(self.guard(&pkg.name, version.as_str(), published_at))
+        })
     }
 }
 

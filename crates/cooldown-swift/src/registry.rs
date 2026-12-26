@@ -60,16 +60,6 @@ impl GitHubReleases {
         GITHUB.to_string()
     }
 
-    fn guard(&self, name: &str, vers: &str, t: Option<Timestamp>) -> Option<Timestamp> {
-        let t = t?;
-        Some(
-            self.http
-                .publish_store()
-                .guard(&format!("github|{name}@{vers}"), t)
-                .effective,
-        )
-    }
-
     /// Fetches up to the 100 most recent releases of `owner/repo`.
     async fn get_releases(
         &self,
@@ -106,13 +96,10 @@ impl PackageRegistry for GitHubReleases {
             .filter(|rel| !rel.draft)
             .map(|rel| {
                 let vers = version::strip_tag_prefix(&rel.tag_name).to_string();
-                let published_at = self.guard(
-                    &package.name,
-                    &vers,
-                    rel.published_at
-                        .as_deref()
-                        .and_then(|s| s.parse::<Timestamp>().ok()),
-                );
+                let published_at = rel
+                    .published_at
+                    .as_deref()
+                    .and_then(|s| s.parse::<Timestamp>().ok());
                 RawRelease {
                     version: Version::new(vers),
                     published_at,
@@ -132,14 +119,10 @@ impl PackageRegistry for GitHubReleases {
         let Some(releases) = self.get_releases(&pkg.name, version).await? else {
             return Ok(None);
         };
-        Ok(self.guard(
-            &pkg.name,
-            version.as_str(),
-            releases
-                .iter()
-                .find(|rel| version::strip_tag_prefix(&rel.tag_name) == version.as_str())
-                .and_then(|rel| rel.published_at.as_deref())
-                .and_then(|s| s.parse::<Timestamp>().ok()),
-        ))
+        Ok(releases
+            .iter()
+            .find(|rel| version::strip_tag_prefix(&rel.tag_name) == version.as_str())
+            .and_then(|rel| rel.published_at.as_deref())
+            .and_then(|s| s.parse::<Timestamp>().ok()))
     }
 }

@@ -1,5 +1,5 @@
 //! The GOPROXY-backed [`PackageRegistry`]. Publish times come from `.info` `Time` fields parsed to
-//! typed instants (never compared as strings) and passed through the monotonic publish-time floor.
+//! typed instants (never compared as strings).
 //! Module paths are escaped with the `!`-lowercase rule; 404/410 is the single "absent" signal.
 
 use crate::semver;
@@ -212,14 +212,7 @@ impl GoProxy {
         }))
     }
 
-    /// Apply the monotonic publish-time floor and return the trusted instant.
-    fn guard(&self, module: &str, version: &str, observed: Option<Timestamp>) -> Option<Timestamp> {
-        let observed = observed?;
-        let key = format!("go|{module}@{version}");
-        Some(self.http.publish_store().guard(&key, observed).effective)
-    }
-
-    /// Attach publish times (passed through the monotonic floor) to an explicit version list,
+    /// Attach publish times to an explicit version list,
     /// producing [`RawRelease`]s. The Go adapter uses this to time the version set Go itself
     /// reports (`go list -m -versions`) rather than the raw `@v/list`, so cooldown reasons over the
     /// versions Go would actually select.
@@ -243,7 +236,7 @@ impl GoProxy {
         let mut out = Vec::with_capacity(infos.len());
         for (version, info) in infos {
             let time = match info {
-                Ok(Some(i)) => self.guard(module, &version, i.time),
+                Ok(Some(i)) => i.time,
                 Err(e) if e.is_transient() => return Err(e),
                 // A proxy 404 or a single non-transient `.info` failure → unknown age.
                 Ok(None) | Err(_) => None,
@@ -282,15 +275,13 @@ impl PackageRegistry for GoProxy {
         version: &Version,
         _artifacts: &[ArtifactId],
     ) -> Result<Option<Timestamp>, CoreError> {
-        // Pseudo-versions encode their commit time; trust the embedded value (also passed through
-        // the floor) without a network round-trip.
+        // Pseudo-versions encode their commit time; trust the embedded value without a network
+        // round-trip.
         if let Some(t) = semver::pseudo_time(version.as_str()) {
-            return Ok(self.guard(&pkg.name, version.as_str(), Some(t)));
+            return Ok(Some(t));
         }
-        match self.info(&pkg.name, version.as_str()).await? {
-            Some(info) => Ok(self.guard(&pkg.name, version.as_str(), info.time)),
-            None => Ok(None),
-        }
+        let info = self.info(&pkg.name, version.as_str()).await?;
+        Ok(info.and_then(|info| info.time))
     }
 }
 

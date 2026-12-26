@@ -1,6 +1,6 @@
-//! Shared registry plumbing: one HTTP client, an on-disk metadata cache hardened with a monotonic
-//! publish-time floor, per-host concurrency, and a `PackageRegistry` fake for tests. Adapters are
-//! *built from* this; the package manager is never the source of cooldown truth.
+//! Shared registry plumbing: one HTTP client, an on-disk metadata cache, per-host concurrency, and a
+//! `PackageRegistry` fake for tests. Adapters are *built from* this; the package manager is never
+//! the source of cooldown truth.
 
 pub mod cache;
 pub mod fake;
@@ -8,7 +8,7 @@ pub mod http;
 mod listing;
 pub mod osv;
 
-pub use cache::{CacheEntry, GuardedTime, PublishStore};
+pub use cache::CacheEntry;
 pub use fake::FakeRegistry;
 pub use http::{HttpOptions, HttpResponse, SharedHttp, shown_url};
 pub use listing::Listing;

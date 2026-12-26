@@ -188,7 +188,7 @@ default, `cooldown` records a compact trace with the same decisions and evidence
 - An npm package document that `cooldown` decoded is an `artifact_summary` with its `http` `source`,
   length (`bytes`) and `sha256`, not its body; its releases are in the `release_set`. A 404, error
   or malformed body is recorded in full. Use `--full-trace` to see the document itself, such as the
-  literal `latest` tag or publish times before `cooldown`'s monotonic guard.
+  literal `latest` tag.
 
 `--full-trace` records the trace as it happens:
 
@@ -223,8 +223,6 @@ It leaves these alone:
 - active trace files
 - caches held by a running registry-backed adapter
 - unrelated files
-- the monotonic `publish-times.json` trust store, which is always retained, because deleting that
-  evidence could make a backdated registry publication appear safe
 
 Cargo's resolver-rejection memo is in memory and has no persisted files to prune.
 

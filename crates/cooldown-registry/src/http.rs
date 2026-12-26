@@ -8,7 +8,7 @@
 //! - On a transient failure with a cached copy, the stale copy is served (better than failing an
 //!   `outdated`); with no cache, the transient error propagates so `check` can fail closed.
 
-use crate::cache::{CacheEntry, PublishStore, read_entry, write_entry};
+use crate::cache::{CacheEntry, read_entry, write_entry};
 use cooldown_core::CoreError;
 use indoc::formatdoc;
 use jiff::Timestamp;
@@ -99,8 +99,7 @@ pub struct HttpResponse {
     /// the stale fallback after a network failure.
     ///
     /// Consumers whose data may only *loosen* a decision while fresh (the advisory feed) key
-    /// off this; registry consumers can ignore it (their hardening is the monotonic
-    /// publish-time floor instead).
+    /// off this; registry consumers can ignore it.
     pub stale: bool,
     /// The instant the response's `Last-Modified` header names, or `None` when the server sent
     /// none or one that is not an HTTP date.
@@ -128,8 +127,8 @@ impl HttpResponse {
 /// The shared HTTP client, on-disk cache, and per-host concurrency limiter.
 ///
 /// Cheap to [`Clone`] — the state lives behind an [`Arc`], so every clone shares one
-/// `reqwest::Client`, one cache directory, one [`PublishStore`], and one set of per-host
-/// semaphores. Construct it with [`Self::new`] and fetch through [`Self::get`].
+/// `reqwest::Client`, one cache directory, and one set of per-host semaphores.
+/// Construct it with [`Self::new`] and fetch through [`Self::get`].
 #[derive(Clone)]
 pub struct SharedHttp {
     inner: Arc<Inner>,
@@ -139,7 +138,6 @@ struct Inner {
     client: reqwest::Client,
     cache_dir: PathBuf,
     opts: HttpOptions,
-    publish: Arc<PublishStore>,
     hosts: Mutex<HashMap<String, Arc<Host>>>,
     // This shared lease excludes pruning for the lifetime of every cloned HTTP client.
     #[expect(
@@ -295,9 +293,6 @@ impl Host {
 impl SharedHttp {
     /// Builds a client rooted at `cache_dir` with the given [`HttpOptions`].
     ///
-    /// Loads the [`PublishStore`] from `cache_dir` eagerly so the monotonic publish-time floor is
-    /// in effect from the first request.
-    ///
     /// # Errors
     ///
     /// Returns [`CoreError::System`] if the underlying `reqwest::Client` cannot be built (for
@@ -310,27 +305,16 @@ impl SharedHttp {
             .timeout(opts.request_timeout)
             .build()
             .map_err(|e| CoreError::System(format!("build http client: {e}")))?;
-        let publish = Arc::new(PublishStore::load(&cache_dir));
         let cache_lease = crate::cache::protect_from_prune(&cache_dir);
         Ok(SharedHttp {
             inner: Arc::new(Inner {
                 client,
                 cache_dir,
                 opts,
-                publish,
                 hosts: Mutex::new(HashMap::new()),
                 cache_lease,
             }),
         })
-    }
-
-    /// Returns the shared [`PublishStore`] backing the monotonic publish-time floor.
-    ///
-    /// Adapters use it to [`guard`](PublishStore::guard) observed publish instants and to
-    /// [`save`](PublishStore::save) the floor at the end of a run.
-    #[must_use]
-    pub fn publish_store(&self) -> Arc<PublishStore> {
-        self.inner.publish.clone()
     }
 
     /// Returns the [`HttpOptions`] this client was built with.
