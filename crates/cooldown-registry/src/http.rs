@@ -98,8 +98,8 @@ pub struct HttpResponse {
     /// `true` if the served cached copy was past its TTL — an offline hit on an aged entry, or
     /// the stale fallback after a network failure.
     ///
-    /// Consumers whose data may only *loosen* a decision while fresh (the advisory feed) key
-    /// off this; registry consumers can ignore it.
+    /// Data that may only *loosen* a decision while fresh, such as the advisory feed, must not be
+    /// used for that from such a copy.
     pub stale: bool,
     /// The instant the response's `Last-Modified` header names, or `None` when the server sent
     /// none or one that is not an HTTP date.

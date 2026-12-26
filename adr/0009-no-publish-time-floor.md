@@ -16,10 +16,11 @@ run would write every version of every package it looks up.
 
 ## Decision
 
-**A release is as old as its registry says.** There is no store of publish times and no comparison
-with an earlier answer, and `cooldown prune` has none to keep.
+**A release is as old as its registry says,** or as the lock says where the tool records publish
+times there. There is no store of publish times and no comparison with an earlier answer, and
+`cooldown prune` has none to keep.
 
 ## Consequences
 
-- The security page says that cooldown cannot tell when a registry reports a wrong date.
+- The security page says that cooldown cannot tell when such a date is wrong.
 - A cached answer is replaced by a newer one, whatever dates it holds.

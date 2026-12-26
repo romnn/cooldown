@@ -74,7 +74,7 @@ The lock file is named for the directory and the family, so a `cooldown` from be
 
 ## Publish times and the cache
 
-A release is as old as its registry says. `cooldown` has no second source for that date, so it cannot tell when a registry reports a wrong one.
+A release is as old as its registry says, or as the lock says where the tool records publish times there, as uv and pixi do. `cooldown` has no second source for that date, so it cannot tell when it is wrong.
 
 Registry answers are cached. Two flags control how the cache is used:
 

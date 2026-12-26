@@ -350,7 +350,7 @@ pub(in crate::cli) enum Command {
     Schema,
     /// Remove old inactive run traces and disposable HTTP cache entries.
     Prune {
-        /// Remove artifacts older than this age, preserving active runs and publication trust.
+        /// Remove artifacts older than this age, preserving active runs.
         #[arg(long, value_name = "DURATION", default_value = "30d")]
         older_than: String,
     },
