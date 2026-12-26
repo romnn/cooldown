@@ -1488,8 +1488,8 @@ fn graph_violation_state_remains_distinct_for_source_twins() {
     registry_b.graph_floor = Some(Version::new("1.0.0"));
     let mut violations = std::collections::HashMap::new();
 
-    insert_graph_violation(&mut violations, &registry_a);
-    insert_graph_violation(&mut violations, &registry_b);
+    insert_graph_violation(&mut violations, &registry_a, true);
+    insert_graph_violation(&mut violations, &registry_b, true);
 
     assert_eq!(violations.len(), 2);
     assert_eq!(

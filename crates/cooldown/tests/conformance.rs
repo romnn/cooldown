@@ -2137,18 +2137,81 @@ async fn upgrade_holds_what_drags_a_declared_package_past_its_window() {
         let out = workspace(eco, Baseline::default()).upgrade(&options).await;
 
         let case = format!("declared: {declared}, {mode:?}: {:?}", out.items);
-        let a = changes(&out.items)
+        assert!(out.errors.is_empty(), "{case}");
+        let rows = changes(&out.items);
+        let a = rows
+            .iter()
+            .find(|item| item.name == "a")
+            .expect("a row for a");
+        assert_eq!(a.applied, applied, "{case}");
+        let hold = a
+            .skipped
+            .as_ref()
+            .map(|skip| (skip.reason, skip.offending.as_deref()));
+        let offending = Some("t from proxy.example");
+        let expected = (!applied).then_some((SkipReason::TransitiveInCooldown, offending));
+        assert_eq!(hold, expected, "{case}");
+        let left = "t@v1.0.1 from proxy.example is younger than its cooldown; left in place by \
+                    --transitive allow";
+        let warnings = out
+            .warnings
+            .iter()
+            .filter(|warning| warning.message == left)
+            .count();
+        let warned = applied && mode == TransitiveGate::Allow;
+        assert_eq!(warnings, usize::from(warned), "{case}");
+    }
+}
+
+/// A `fix` that drags another package to a fresh release keeps the batch only when a later round
+/// downgrades that package too, which `--package` can prevent.
+#[tokio::test]
+async fn fix_rejects_a_fresh_release_outside_its_scope() {
+    for scoped in [false, true] {
+        let TmpRoot { guard: _g, root } = tmp_root();
+        std::fs::write(root.join("collateral-once"), b"").unwrap();
+        let fresh = too_fresh_fix_releases();
+        let releases = ["a", "b"].map(|name| (name.to_string(), fresh.clone()));
+        let locked = [("a", "v1.0.2"), ("b", "v1.0.0")]
+            .map(|(name, version)| (name.to_string(), release_named(&fresh, version)));
+        let mut dragged = dep("b", "v1.0.0", true);
+        dragged.graph_floor = Some(Version::new("v1.0.0"));
+        let mut eco = fake(
+            root,
+            vec![dep("a", "v1.0.2", true), dragged],
+            Vec::new(),
+            HashMap::from(releases),
+            HashMap::from(locked),
+        );
+        eco.collateral_on_apply = vec![Change {
+            package: PackageId::new(GO, "b", Some("proxy.example".into())),
+            from: Version::new("v1.0.0"),
+            to: Version::new("v1.0.2"),
+            kind: UpdateKind::Patch,
+            downgrade: false,
+            direct: true,
+            members: Vec::new(),
+        }];
+        let mut options = opts();
+        if scoped {
+            options.package = vec![PatternGlob::new("a").unwrap()];
+        }
+
+        let out = workspace(eco, Baseline::default()).fix(&options).await;
+
+        let landed: Vec<_> = changes(&out.items)
             .into_iter()
-            .find(|item| item.name == "a");
-        let reason = a.and_then(|item| item.skipped).map(|skip| skip.reason);
-        let held = (!applied).then_some(SkipReason::TransitiveInCooldown);
-        assert_eq!(reason, held, "{case}");
-        let warned = out.warnings.iter().any(|warning| {
-            warning
-                .message
-                .contains("left in place by --transitive allow")
-        });
-        assert_eq!(warned, applied && mode == TransitiveGate::Allow, "{case}");
+            .filter(|item| item.applied)
+            .map(|item| (item.name, item.to))
+            .collect();
+        let expected = if scoped {
+            Vec::new()
+        } else {
+            [("a", "v1.0.1"), ("b", "v1.0.2"), ("b", "v1.0.1")]
+                .map(|(name, version)| (name.to_string(), version.to_string()))
+                .to_vec()
+        };
+        assert_eq!(landed, expected, "scoped: {scoped}, {:?}", out.items);
     }
 }
 

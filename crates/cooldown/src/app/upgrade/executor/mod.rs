@@ -785,7 +785,7 @@ struct TrialState {
     allowed_crossings: HashSet<BaselineViolation>,
     /// Declared packages on another major than the run found them on, without `--major`.
     major_steps: HashSet<BaselineViolation>,
-    /// Whether the last committed batch introduced cooldown violations to reconcile.
+    /// Whether the last committed batch introduced transitive cooldown violations to reconcile.
     reconcile_needed: bool,
 }
 
@@ -2646,7 +2646,12 @@ impl<'a, 'b> ProjectUpgradeExecutor<'a, 'b> {
         if !lock_committed {
             return UpgradeTrialResult::Settled(pending);
         }
-        if upgraded_cleanly && state.reconcile_needed {
+        // The relaxed modes move no package on their own account, so there the residual below holds
+        // an update that leaves a declared package too young.
+        if self.transitive_mode() == TransitiveGate::Enforce
+            && upgraded_cleanly
+            && state.reconcile_needed
+        {
             pending.extend(
                 self.reconcile_to_fixpoint(
                     state,
@@ -4284,7 +4289,7 @@ impl<'a, 'b> ProjectUpgradeExecutor<'a, 'b> {
                 held,
                 errors,
             } = self
-                .plan_fix_changes(&deps, self.transitive_mode(), false)
+                .plan_fix_changes(&deps, TransitiveGate::Enforce, false)
                 .await;
             if !errors.is_empty() {
                 let mut outcome = BatchOutcome::default();
@@ -4327,7 +4332,7 @@ impl<'a, 'b> ProjectUpgradeExecutor<'a, 'b> {
                     rooms_for: Some(&introduced),
                     trial: withheld,
                 };
-                let authority = self.fix_authority(self.transitive_mode(), false);
+                let authority = self.fix_authority(TransitiveGate::Enforce, false);
                 let round = Box::pin(self.plan_rooms(held, authority, limits)).await;
                 if !round.errors.is_empty() {
                     let mut outcome = BatchOutcome::default();
@@ -5395,8 +5400,9 @@ impl<'a, 'b> ProjectUpgradeExecutor<'a, 'b> {
     /// the graph.
     ///
     /// The violations the transitive mode waives stay, and `Allow` warns of them.
-    /// For the others, forward `upgrade` batches are reconciled optimistically, while backward `fix`
-    /// batches roll back immediately when a new violation has no lower graph floor to try.
+    /// Any other makes `fix` reject the batch, unless a later round can downgrade it.
+    /// `upgrade` keeps the batch for its trial, which tries to downgrade such versions before it
+    /// rejects the whole.
     /// `outcome` receives only skip rows; the warnings of a batch it keeps and the state consequences
     /// travel in the returned [`BatchGateVerdict`].
     fn gate_batch_violations(
@@ -5408,48 +5414,41 @@ impl<'a, 'b> ProjectUpgradeExecutor<'a, 'b> {
         applied: &HashSet<ChangeKey>,
         baseline_violations: &HashSet<BaselineViolation>,
     ) -> BatchGateVerdict {
-        let introduced = after
-            .iter()
-            .filter(|(violation, _)| !baseline_violations.contains(*violation));
-        let (left, held): (Vec<_>, Vec<_>) =
-            introduced.partition(|(violation, _)| waived.contains(*violation));
-        let forced = held.iter().find(|(_, reducible)| !**reducible);
-        // `upgrade` is optimistic: a forward move that floats a too-fresh version up is never
-        // rolled back on a per-node prediction, because a cooled parent cannot require a child
-        // newer than the cooldown window — an older version every requirer already accepts exists by
-        // construction. Keep the lock and let the reconcile pass mature the floated-up versions
-        // down; `run_upgrade` makes a final gate check and rolls the lock back only for a violation
-        // reconcile genuinely could not clear. `fix` stays conservative: it moves *backward*, so a
-        // fresh version it cannot reduce here is a real, unrecoverable conflict that must roll the
-        // batch back immediately.
-        if let Some((forced, _)) = forced
-            && matches!(self.mode, PlanMode::Fix { .. })
-        {
-            self.hold_applied_changes(
-                outcome,
-                changes,
-                applied,
-                SkipReason::TransitiveInCooldown,
-                &package_label(&forced.package),
-            );
-            return BatchGateVerdict::RollBack;
+        let mut reconcile_needed = false;
+        let mut allowed = Vec::new();
+        for (violation, reducible) in after {
+            if baseline_violations.contains(violation) {
+                continue;
+            }
+            if waived.contains(violation) {
+                if self.transitive_mode() == TransitiveGate::Allow {
+                    allowed.push(FixWarning {
+                        release: LockedRelease {
+                            package: violation.package.clone(),
+                            version: violation.version.clone(),
+                        },
+                        message: format!(
+                            "{} is younger than its cooldown; left in place by --transitive allow",
+                            violation_identity(violation)
+                        ),
+                    });
+                }
+            } else if !reducible && matches!(self.mode, PlanMode::Fix { .. }) {
+                self.hold_applied_changes(
+                    outcome,
+                    changes,
+                    applied,
+                    SkipReason::TransitiveInCooldown,
+                    &package_label(&violation.package),
+                );
+                return BatchGateVerdict::RollBack;
+            } else {
+                reconcile_needed = true;
+            }
         }
-        let allowed = left
-            .into_iter()
-            .filter(|_| self.transitive_mode() == TransitiveGate::Allow)
-            .map(|(violation, _)| FixWarning {
-                release: LockedRelease {
-                    package: violation.package.clone(),
-                    version: violation.version.clone(),
-                },
-                message: format!(
-                    "{} is younger than its cooldown; left in place by --transitive allow",
-                    violation_identity(violation)
-                ),
-            });
         BatchGateVerdict::Keep {
-            reconcile_needed: !held.is_empty(),
-            allowed: allowed.collect(),
+            reconcile_needed,
+            allowed,
         }
     }
 
@@ -5486,14 +5485,14 @@ impl<'a, 'b> ProjectUpgradeExecutor<'a, 'b> {
 
     #[tracing::instrument(skip_all, fields(project = %self.ctx.pctx.rel_path, tool = %self.ctx.pctx.tool))]
     async fn read_reconcile_deps(&self) -> cooldown_core::Result<Vec<Dependency>> {
-        // A scoped upgrade can float packages that do not match `--package`; reconcile is the safety
-        // pass over the post-apply graph, so only the transitive mode narrows it.
+        // A scoped upgrade can float transitives that do not match `--package`; reconcile is the
+        // safety pass over the post-apply graph, so it must see the raw graph like `graph_violations`.
         // Excluded members still leave the rows: a reconcile change built from them would hand the
         // adapter an excluded importer as a pin target, which it must never move.
         let mut deps = self
             .ctx
             .reader
-            .dependencies(&self.ctx.pctx.project, candidate_scope(self.mode))
+            .dependencies(&self.ctx.pctx.project, DepScope::Graph)
             .await?;
         crate::app::workspace::prune_excluded_members(&mut deps, &self.excluded_members);
         if !self.excluded_members.is_empty() {
@@ -5691,9 +5690,9 @@ impl<'a, 'b> ProjectUpgradeExecutor<'a, 'b> {
 
     /// The graph's too-fresh, non-baselined violations, each mapped to whether a conservative `fix`
     /// gate can prove it is reducible: the graph floor sits below the locked version, so a downgrade
-    /// can try to roll it back without violating known lower bounds. `upgrade` uses this same set for
-    /// the final residual check, but it no longer relies on the boolean prediction before attempting
-    /// reconciliation.
+    /// can try to roll it back without violating known lower bounds, and `--package` covers it, so a
+    /// later round plans that downgrade. `upgrade` uses this same set for the final residual check, but
+    /// it no longer relies on the boolean prediction before attempting reconciliation.
     ///
     /// The same pass collects every locked version outside its configured `max-major`.
     async fn graph_violations(&mut self) -> cooldown_core::Result<GraphGate> {
@@ -5831,7 +5830,8 @@ impl<'a, 'b> ProjectUpgradeExecutor<'a, 'b> {
         if let Some(verdict) = too_young
             && !acknowledged
         {
-            insert_graph_violation(&mut gate.violations, dep);
+            let in_scope = Workspace::package_in_scope(self.ctx.opts, &dep.package.name);
+            insert_graph_violation(&mut gate.violations, dep, in_scope);
             if !dep.direct && self.transitive_mode() != TransitiveGate::Enforce {
                 gate.waived.insert(release());
             }

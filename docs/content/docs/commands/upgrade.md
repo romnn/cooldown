@@ -249,7 +249,7 @@ By default `upgrade` moves the **whole graph**: it advances each dependency — 
 - **`--transitive hide`** — plan direct dependencies only. A re-lock can still move transitives; such moves stay visible as rows where the lock proves them, and as `added` and `removed` rows where it cannot.
 - **`--transitive allow`** — still advance the graph, but leave a floated-up too-fresh transitive in place (reported, not rolled back).
 
-Neither waives the window of a package the project declares: an update that would move one to a too-fresh version is held, as without the flag.
+Both keep the window of a package the project declares: an update that would move one to a too-fresh version is held.
 
 A planned release can need a newer version of a package the run did not plan to move.
 `cooldown` judges that move like any other, by the step from the version your lock had: a longer

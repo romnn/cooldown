@@ -35,6 +35,8 @@
   with none.** It judges the ages in the lock instead, so `baseline` works for uv projects too.
 - **`upgrade --transitive allow` and `hide` no longer move a declared package past its window.** On Go, an
   update that needed a newer version of another package in `go.mod` did so, and the next `check` failed.
+- **`fix --package` no longer leaves another package too young.** It holds a downgrade whose resolve moves a
+  package outside the selection to a too-fresh version.
 - **`upgrade --rewrite` rewrites a requirement that a uv workspace member declares.** Such a package
   used to be held for good.
 - **`check` and `baseline` read a large `uv.lock` once instead of once per package.**

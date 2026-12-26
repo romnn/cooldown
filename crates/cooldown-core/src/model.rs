@@ -1243,7 +1243,8 @@ macro_rules! skip_reasons {
 skip_reasons! {
     /// The graph requires this version newer (MVS floor / `=` pin) — cannot downgrade.
     GraphHeld = "graph_held",
-    /// Applying it would drag a too-fresh, non-acknowledged transitive into the lock.
+    /// Applying it would drag a too-fresh, non-acknowledged version of another package into the
+    /// lock.
     TransitiveInCooldown = "transitive_in_cooldown",
     /// The resolver/MVS rejected the change outright: the joint resolve failed with this candidate
     /// in it and the tool's own explanation, when it gave one, travels on the [`Skipped`] row.
