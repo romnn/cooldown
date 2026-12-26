@@ -135,6 +135,9 @@ impl PackageRegistry for Conda {
         _version: &Version,
         artifacts: &[ArtifactId],
     ) -> Result<Option<Timestamp>, CoreError> {
+        if artifacts.is_empty() {
+            return Ok(None);
+        }
         let build = |doc: &PackageDoc, locked: &ArtifactId| {
             let mut files = doc.files.iter();
             files.position(|file| file.md5.as_deref() == Some(locked.0.as_str()))
