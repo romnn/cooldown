@@ -14,15 +14,14 @@ A Go project is a module: `cooldown` reads its `go.mod` and `go.sum`.
 
 ## Registry
 
-A version is as old as its commit. The module proxy gives that date in the version's
-`@v/<ver>.info`, and records no publish time, so a new tag on an old commit passes the cooldown at
-once. [Publish times]({{< ref "../security.md#publish-times-and-the-cache" >}}) says what that means
-for the protection a cooldown gives.
+The age of a tagged version comes from the `Time` in the module proxy's `@v/<ver>.info`. That is
+normally the time of the commit, so a new tag on an old commit passes the cooldown at once. A pin of
+a commit, a pseudo-version, is exempt: `check` lets it pass, and `upgrade` does not move it.
 
 `cooldown` asks the proxies `go env GOPROXY` prints, so a proxy saved with `go env -w` counts too.
 
 It asks no proxy for a private module, one that `go env GONOPROXY` covers, which defaults to
-`GOPRIVATE`. The age of such a module is unknown, and it has no registry.
+`GOPRIVATE`. The age of a tagged version of such a module is unknown, and it has no registry.
 
 ## How it is driven
 
