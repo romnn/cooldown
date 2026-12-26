@@ -160,8 +160,8 @@ pub trait ToolRead: Send + Sync {
 
     /// Orders two versions by the adapter's native version semantics, or `None` when it cannot.
     ///
-    /// A [`ReleaseOrder`] only orders the releases of one listing, while this also orders versions
-    /// that were looked up apart.
+    /// A [`ReleaseOrder`](crate::ReleaseOrder) only orders the releases of one listing, while this
+    /// also orders versions that were looked up apart.
     fn compare_versions(&self, _left: &str, _right: &str) -> Option<Ordering> {
         None
     }
