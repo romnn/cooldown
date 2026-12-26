@@ -13,6 +13,8 @@
 - **A `freeze` holds for every kind of update,** also where a config file sets a window per kind,
   such as `min-age = { default = "14d", patch = "7d" }`, which let a patch released after the freeze
   through. Only a per-kind window from a higher layer or a more specific rule wins over it.
+- **`fix` and `upgrade` no longer say "Nothing to fix" after changing a lock whose changes they cannot
+  list,** as a run of several rounds on Go does.
 - **`outdated` says why a row failed.** The row said only `error`, and the reason was in `--json`
   alone.
 - **`upgrade` no longer warns of a too fresh release that was locked before, nor fails `--strict` for

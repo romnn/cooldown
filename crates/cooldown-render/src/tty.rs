@@ -1264,8 +1264,12 @@ fn render_mutation(
         why: _,
     } = opts;
     let mut out = String::new();
+    // Some tools' locks cannot be compared, so a run may change one and have no row for it.
+    let unlisted = meta.applied && !items.iter().any(UpgradeRow::applied);
     if items.is_empty() {
-        let _ = writeln!(out, "Nothing to {verb}.");
+        if !unlisted {
+            let _ = writeln!(out, "Nothing to {verb}.");
+        }
     } else {
         // Explicit, not inferred from an absent lock status: a real run can end before the
         // final lock verification with a batch already committed, and its rows must not read
@@ -1273,6 +1277,14 @@ fn render_mutation(
         let committed = !meta.dry_run;
         out.push_str(&mutation_table(items, committed, opts));
         out.push('\n');
+    }
+    if unlisted {
+        let changed = if meta.dry_run {
+            "would change"
+        } else {
+            "changed"
+        };
+        let _ = writeln!(out, "The lock {changed}, but the changes cannot be listed.");
     }
     let lock = lock_line(meta);
     // The held-back `needs --major` rows are counted in `skipped`; break out how many so the user
@@ -3199,36 +3211,54 @@ mod tests {
         );
     }
 
+    /// A report without rows says that there was nothing to do only if the lock stayed as it was.
     #[test]
-    fn empty_fix_report_uses_fix_wording() {
-        let out = render_fix(
-            &UpgradeMeta {
-                applied: false,
-                dry_run: false,
-                lock_status: Some(cooldown_core::LockStatus::Current),
-                build: BuildInfo {
-                    requested: false,
-                    ok: None,
+    fn a_fix_without_rows_says_whether_the_lock_changed() {
+        let report = |applied, dry_run| {
+            render_fix(
+                &UpgradeMeta {
+                    applied,
+                    dry_run,
+                    lock_status: Some(cooldown_core::LockStatus::Current),
+                    build: BuildInfo {
+                        requested: false,
+                        ok: None,
+                    },
                 },
-            },
-            &UpgradeSummary {
-                applied: 0,
-                added: 0,
-                removed: 0,
-                skipped: 0,
-                errors: 0,
-                edges_corrected: 0,
-                edges_rebound: 0,
-                edges_held: 0,
-                edges_unaddressable: 0,
-            },
-            &[],
-            &[],
-            &[],
-            &RenderOptions::default(),
-        );
+                &UpgradeSummary {
+                    applied: 0,
+                    added: 0,
+                    removed: 0,
+                    skipped: 0,
+                    errors: 0,
+                    edges_corrected: 0,
+                    edges_rebound: 0,
+                    edges_held: 0,
+                    edges_unaddressable: 0,
+                },
+                &[],
+                &[],
+                &[],
+                &RenderOptions::default(),
+            )
+        };
 
-        assert!(out.starts_with("Nothing to fix."));
+        for (applied, dry_run, sentence) in [
+            (false, false, "Nothing to fix.\n"),
+            (
+                true,
+                false,
+                "The lock changed, but the changes cannot be listed.\n",
+            ),
+            (
+                true,
+                true,
+                "The lock would change, but the changes cannot be listed.\n",
+            ),
+        ] {
+            let report = report(applied, dry_run);
+            assert!(report.starts_with(sentence), "{report}");
+        }
     }
 
     #[test]
