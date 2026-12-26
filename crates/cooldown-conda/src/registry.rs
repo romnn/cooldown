@@ -1,11 +1,13 @@
 //! The [anaconda.org] registry [`PackageRegistry`] for conda packages: the version list and
 //! per-version publish times from `api/anaconda.org/package/<channel>/<name>`. The response carries
 //! a `files` array (one per build/platform), each file stamped with an `upload_time`.
-//! A version's publish instant is the earliest upload across its files, while a locked pin is as
-//! young as the newest of the builds it names, since a version is rebuilt under the same number.
+//! A version's publish instant is the earliest upload among its available files, while a locked pin
+//! is as young as the newest of the builds it names, since a version is rebuilt under the same
+//! number.
 //!
 //! The `labels` of a file say who gets it.
-//! conda and pixi see the files with the label `main`, while a release candidate usually has another.
+//! conda and pixi see the files with the label `main`, while a release candidate usually has
+//! another.
 //! A withdrawn file has the label `broken`, sometimes beside `main`.
 //!
 //! Packages are resolved from the `conda-forge` channel — by far the dominant community channel.
@@ -72,23 +74,23 @@ impl CondaFile {
     }
 }
 
-/// The release that the `files` of a version make, or `None` if the channel does not offer it.
+/// The release of a version that has `files`, or `None` if the channel offers nothing of it.
 ///
-/// A withdrawn build does not date a version that has others.
-fn release(version: &str, files: &[&CondaFile]) -> Option<RawRelease> {
-    let with = |wanted: fn(&CondaFile) -> bool| -> Vec<&CondaFile> {
-        files.iter().copied().filter(|file| wanted(file)).collect()
-    };
-    let available = with(CondaFile::is_available);
-    let yanked = available.is_empty();
-    let builds = if yanked {
-        with(CondaFile::is_broken)
-    } else {
-        available
-    };
-    (!builds.is_empty()).then(|| RawRelease {
+/// A version without an available build is yanked if a build of it was withdrawn.
+/// The locked one is listed in any case, since the others are ordered against it.
+fn release(version: &str, files: &[&CondaFile], is_locked: bool) -> Option<RawRelease> {
+    let is_offered = files.iter().any(|file| file.is_available());
+    let yanked = !is_offered && files.iter().any(|file| file.is_broken());
+    let dating = files.iter().filter(|file| {
+        if yanked {
+            file.is_broken()
+        } else {
+            file.is_available()
+        }
+    });
+    (is_offered || yanked || is_locked).then(|| RawRelease {
         version: Version::new(version),
-        published_at: builds.iter().filter_map(|file| file.uploaded()).min(),
+        published_at: dating.filter_map(|file| file.uploaded()).min(),
         yanked,
         artifacts: Vec::new(),
     })
@@ -151,19 +153,10 @@ impl PackageRegistry for Conda {
                 versions.entry(version).or_default().push(file);
             }
         }
-        // The locked version stays whatever its labels, since the others are ordered against it.
-        let unavailable = |version: &str| {
-            (version == locked.as_str()).then(|| RawRelease {
-                version: locked.clone(),
-                published_at: None,
-                yanked: false,
-                artifacts: Vec::new(),
-            })
-        };
         versions.entry(locked.as_str()).or_default();
         Ok(versions
-            .iter()
-            .filter_map(|(version, files)| release(version, files).or_else(|| unavailable(version)))
+            .into_iter()
+            .filter_map(|(version, files)| release(version, &files, version == locked.as_str()))
             .collect())
     }
 
@@ -250,12 +243,12 @@ mod tests {
     }
 
     /// A version is as old as its first build, a locked pin as young as the newest build it names,
-    /// and a build the channel lacks leaves the pin undated.
+    /// withdrawn or not, and a build the channel lacks leaves the pin undated.
     #[tokio::test]
     async fn a_pin_is_dated_by_the_builds_it_names() -> Result<(), CoreError> {
         let cached = cached(&[
             build("1.0", "a1", "2024-01-01", &["main"]),
-            build("1.0", "a2", "2026-06-01", &["main"]),
+            build("1.0", "a2", "2026-06-01", &["main", "broken"]),
             build("1.1", "b1", "2025-01-01", &["main"]),
         ])?;
         let (conda, demo) = (&cached.conda, &cached.demo);
@@ -287,7 +280,7 @@ mod tests {
     /// The channel offers the builds labeled `main` that are not withdrawn, and they alone date a
     /// version.
     /// A withdrawn version is listed as yanked, one under another label not at all, and the locked
-    /// one in any case.
+    /// one in any case. A file without labels is offered to nobody.
     #[tokio::test]
     async fn the_labels_say_which_versions_the_channel_offers() -> Result<(), CoreError> {
         let cached = cached(&[
@@ -298,6 +291,7 @@ mod tests {
             build("1.2", "c1", "2024-05-01", &["main", "broken"]),
             build("1.3", "d1", "2024-06-01", &["demo_rc"]),
             build("1.4", "e1", "2024-07-01", &["demo_rc"]),
+            json!({ "version": "1.5", "md5": "f1", "upload_time": null }),
         ])?;
 
         let releases = cached

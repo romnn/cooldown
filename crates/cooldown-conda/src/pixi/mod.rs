@@ -11,7 +11,7 @@ mod lock;
 mod manifest;
 
 use crate::lock::Kind;
-use crate::registry::{CONDA, Conda};
+use crate::registry::{CHANNEL, CONDA, Conda};
 use crate::tool::{date_locked, locked_release};
 use crate::version::versions_of;
 use async_trait::async_trait;
@@ -63,8 +63,8 @@ struct Bound {
     builds: BTreeSet<String>,
 }
 
-/// One conda build as a graph read observes it: its digest and its upload time in milliseconds,
-/// or `undated`, which a dependency carries as one of its artifacts.
+/// One conda build as a graph read observes it: its channel, its digest and its upload time in
+/// milliseconds, or `undated`, which a dependency carries as one of its artifacts.
 ///
 /// The age travels with the observation, so a rebuild the lock takes at the same version is
 /// another artifact, and the answers cached for the dependency are keyed apart.
@@ -73,7 +73,15 @@ fn build_id(binding: &lock::Binding) -> String {
         || "undated".to_owned(),
         |at| at.as_millisecond().to_string(),
     );
-    format!("{}@{uploaded}", binding.identity)
+    format!("{} {}@{uploaded}", binding.source, binding.identity)
+}
+
+/// Whether all `builds` a dependency is locked at come from conda-forge, on a mirror or not.
+fn from_conda_forge(builds: &[ArtifactId]) -> bool {
+    builds.iter().all(|build| {
+        let channel = build.0.split_once(' ').map(|(channel, _)| channel);
+        channel.and_then(|channel| channel.rsplit('/').next()) == Some(CHANNEL)
+    })
 }
 
 /// When the newest of the conda `builds` a dependency is locked at was uploaded, or `None` when
@@ -282,11 +290,15 @@ impl ReleaseFetcher for PixiTool {
         _fetch: &FetchContext<'_>,
         _candidates: CandidateScope,
     ) -> Result<Vec<Release>> {
+        let registry = dep.package.registry.as_deref();
+        if registry == Some(CONDA) && !from_conda_forge(&dep.artifacts) {
+            // The client reads conda-forge only, which may have another package of that name.
+            return Ok(vec![locked_release(dep, locked_age(&dep.artifacts))]);
+        }
         let raw: Vec<RawRelease> = self
             .registry(dep)
             .releases(&dep.package, &dep.current)
             .await?;
-        let registry = dep.package.registry.as_deref();
         let versions = versions_of(registry);
         let mut releases = build_registry_releases(dep.current.as_str(), raw, versions);
         if registry == Some(CONDA) {
@@ -456,6 +468,94 @@ mod tests {
         assert_eq!(locked_age(&dated), Some(newer));
         let undated = observed(&[binding("a", Some(newer)), binding("b", None)]);
         assert_eq!(locked_age(&undated), None);
+        Ok(())
+    }
+
+    /// conda-forge says nothing about a package of the same name that another channel serves, not
+    /// even on one platform only: the lock dates it, and nothing else is known of it.
+    #[tokio::test]
+    async fn conda_forge_answers_only_for_its_own_packages() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let root = Utf8Path::from_path(dir.path())
+            .ok_or_else(|| CoreError::PathEncoding("non-UTF-8 temporary directory".into()))?;
+        std::fs::write(
+            root.join(LOCKFILE),
+            indoc::indoc! {"
+                version: 7
+                environments:
+                  default:
+                    packages:
+                      linux-64:
+                      - conda: https://conda.anaconda.org/conda-forge/linux-64/own-1.0-h0_0.conda
+                      - conda: https://conda.anaconda.org/conda-forge/linux-64/both-1.0-h0_0.conda
+                      - conda: https://conda.anaconda.org/other/linux-64/other-1.0-h0_0.conda
+                      osx-64:
+                      - conda: https://conda.anaconda.org/other/osx-64/both-1.0-h0_0.conda
+                packages:
+                - conda: https://conda.anaconda.org/conda-forge/linux-64/own-1.0-h0_0.conda
+                  timestamp: 1700000000000
+                - conda: https://conda.anaconda.org/conda-forge/linux-64/both-1.0-h0_0.conda
+                  timestamp: 1700000000000
+                - conda: https://conda.anaconda.org/other/linux-64/other-1.0-h0_0.conda
+                  timestamp: 1700000000000
+                - conda: https://conda.anaconda.org/other/osx-64/both-1.0-h0_0.conda
+                  timestamp: 1700000000000
+            "},
+        )?;
+        // conda-forge has a withdrawn 1.0 and a newer version of each name.
+        let cache = root.join("cache");
+        for name in ["own", "both", "other"] {
+            cooldown_registry::cache::write_entry(
+                cache.as_std_path(),
+                &format!("https://api.anaconda.org/package/{CHANNEL}/{name}"),
+                &cooldown_registry::CacheEntry {
+                    fetched_at: Timestamp::now().to_string(),
+                    etag: None,
+                    status: 200,
+                    body: serde_json::json!({ "files": [
+                        { "version": "1.0", "labels": ["main", "broken"] },
+                        { "version": "1.1", "labels": ["main"] },
+                    ]})
+                    .to_string(),
+                    request_body: None,
+                    last_modified: None,
+                },
+            )?;
+        }
+        let options = cooldown_registry::HttpOptions {
+            offline: true,
+            ..Default::default()
+        };
+        let tool = PixiTool::from_http(SharedHttp::new(cache, options)?);
+        let project = Project::detected(root.to_owned(), PIXI_ID, root.join(LOCKFILE));
+        let fetch = FetchContext {
+            project: &project,
+            artifacts: cooldown_core::ArtifactScope::Environment,
+            batch: None,
+        };
+
+        let mut known = Vec::new();
+        for dep in tool.dependencies(&project, DepScope::Graph).await? {
+            let releases = tool
+                .releases(&dep, &fetch, CandidateScope::AllowCrossMajor)
+                .await?;
+            for release in releases {
+                let dated = release.published_at.is_some();
+                known.push(format!(
+                    "{} {} dated={dated} yanked={}",
+                    dep.package.name, release.version, release.yanked
+                ));
+            }
+        }
+        assert_eq!(
+            known,
+            [
+                "both 1.0 dated=true yanked=false",
+                "other 1.0 dated=true yanked=false",
+                "own 1.0 dated=true yanked=true",
+                "own 1.1 dated=false yanked=false",
+            ]
+        );
         Ok(())
     }
 }

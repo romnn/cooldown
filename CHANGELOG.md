@@ -89,7 +89,7 @@
 - **conda and pixi: updates to versions such as `jpeg` 9e, `tzdata` 2026e and `r-matrix` 1.7_6 are found.**
   The letter of `tzdata` 2025b no longer makes it a beta.
 - **conda and pixi: only what conda-forge offers is suggested.** Builds that were withdrawn, or that need
-  a label such as `jupyterlab_rc`, are no targets, and they no longer make a version look older.
+  a label such as `jupyterlab_rc`, are left out, and they no longer make a version look older.
 - **A slow resolve in one tool no longer stalls the others:** each tool of a run now works on its
   own task, so a finished pnpm command is picked up while Cargo is still computing.
 - **`--fresh` asks the registries even when the config or `COOLDOWN_OFFLINE` says offline.** It was

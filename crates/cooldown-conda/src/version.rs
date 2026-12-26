@@ -84,7 +84,7 @@ fn classify_kind(current: &str, candidate: &str) -> Option<UpdateKind> {
     })
 }
 
-/// Whether `segment` is a prerelease marker with numbers at most.
+/// Whether `segment` is a prerelease marker, which may have a number on either side.
 ///
 /// Conda orders versions but does not say which are stable, so this goes by what projects write.
 /// An `a`, `b` or `c` marks one only before a number.
@@ -192,10 +192,11 @@ mod tests {
             "1.24.0.130_g21895fa6",
             "1.24.0.132_gc74611b1",
             "1.0.post1",
-            // Betas that no rule tells from the first ones
+            // These betas are spelled as the stable releases with a letter above.
             "5.0.0b",
             "11.0.0b.0",
         ] {
+            assert!((versions_of(Some(CONDA)).is_valid)(version), "{version}");
             assert!(!is_prerelease(CONDA, version), "{version}");
         }
         // On PyPI a letter is what Python says it is.
