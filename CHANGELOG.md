@@ -154,9 +154,10 @@
 
 - **Interrupting `upgrade` or `fix` now ends the run promptly with one interruption error,**
   instead of trying the remaining candidates and reporting the interruption once per candidate.
-- **Go: `check` and `upgrade` see a module that the repository's `go.work` does not list.** They read a
-  listed module in its place. With `GOWORK` set to a file, `outdated` and `upgrade --dry-run` no longer
-  fail, and in a workspace `upgrade` picks among the versions `go` lists, without retracted ones.
+- **Go checks and upgrades modules omitted from `go.work`.** It read a listed module in their place.
+  Previews ignore unrelated workspace files, and workspace upgrades use Go's filtered version list.
+- **Go: `upgrade` moves every module of a `go.work` workspace.** Where two required the same package, it
+  moved the first and left the other at the old version. Each module is now judged by its own `go.mod`.
 - **Go: a module with a `vendor` directory works.** Every command failed there. `upgrade` and `fix` now
   also say when `go mod vendor` is due.
 - **A Cargo upgrade held because the target no longer has an enabled feature, or would add a

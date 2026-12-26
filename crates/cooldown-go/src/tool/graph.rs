@@ -1,64 +1,28 @@
 use super::GO_ID;
 use super::releases::{classify_quality, major_key_for_path};
 use crate::gocmd::{GoModule, GoProject};
-use crate::gomod;
+use crate::gomod::{self, GoModFacts};
+use crate::modgraph::ModuleGraph;
 use crate::proxy::GoProxy;
 use cooldown_core::{
     DepScope, Dependency, LockStatus, LockVerifyReport, PackageId, PackageRegistry, Release,
     ReleaseOrder, Result, Version,
 };
-use std::collections::HashMap;
 
 pub(super) async fn dependencies(
     go: &GoProject,
     registry_of: impl Fn(&str) -> Option<String>,
     scope: DepScope,
 ) -> Result<Vec<Dependency>> {
-    let modules = build_modules(go).await?;
-    let main_path = modules
-        .iter()
-        .find(|module| module.main)
-        .map(|module| module.path.clone())
-        .unwrap_or_default();
-    let floors = go.mod_graph_floors(&main_path).await?;
-
-    let mut deps = Vec::new();
-    for module in &modules {
-        let Some(dep) = dependency_of(module, &floors, &registry_of) else {
-            continue;
-        };
-        if scope == DepScope::Direct && !dep.direct {
-            continue;
-        }
-        deps.push(dep);
-    }
-    Ok(deps)
-}
-
-/// The modules of `go list -m all` whose versions reach the project's build, the main module
-/// included.
-///
-/// A module that `go.mod` does not require is only in the module graph: its `go.mod` was read
-/// while selecting versions, but no package of it is compiled, its version follows the modules
-/// that require it, and `go mod tidy` drops a requirement an upgrade would add for it.
-/// So when `go.mod` is known to require every module that provides a package (see
-/// [`requires_every_build_module`](gomod::GoModFacts::requires_every_build_module)), the rest are
-/// left out.
-/// In workspace mode the workspace's other modules take part in version selection, so one module's
-/// `go.mod` no longer names every module its build compiles, and every module stays.
-async fn build_modules(go: &GoProject) -> Result<Vec<GoModule>> {
     let modules = go.list_modules().await?;
-    if go.workspace().is_some() {
-        return Ok(modules);
-    }
     let facts = gomod::from_json(&go.mod_edit_json().await?)?;
-    if !facts.requires_every_build_module() {
-        return Ok(modules);
-    }
-    // `go.mod` requires a module by its own path, before any `replace`.
-    Ok(modules
-        .into_iter()
-        .filter(|module| module.main || facts.requires.contains_key(&module.path))
+    let output = go.mod_graph().await?;
+    let graph = ModuleGraph::of(&facts.path, &output);
+    let deps = modules
+        .iter()
+        .filter_map(|module| dependency_of(module, &facts, &graph, &registry_of));
+    Ok(deps
+        .filter(|dep| dep.direct || scope == DepScope::Graph)
         .collect())
 }
 
@@ -98,28 +62,50 @@ pub(super) async fn verify_lock_current(go: &GoProject) -> Result<LockVerifyRepo
     }
 }
 
+/// The dependency of the project that `module` of `go list -m all` is, or `None` if it is none.
+///
+/// A module that `go.mod` does not require is only in the module graph: its `go.mod` was read
+/// while selecting versions, but no package of it is compiled, its version follows the modules
+/// that require it, and `go mod tidy` drops a requirement an upgrade would add for it.
+/// So it is none when `go.mod` is known to require every module that provides a package (see
+/// [`requires_every_build_module`](GoModFacts::requires_every_build_module)).
 fn dependency_of(
     module: &GoModule,
-    floors: &HashMap<String, String>,
+    facts: &GoModFacts,
+    graph: &ModuleGraph<'_>,
     registry_of: impl Fn(&str) -> Option<String>,
 ) -> Option<Dependency> {
     if module.main || module.is_local_replace() {
         return None;
     }
+    // `go.mod` and the graph have a module under its own path, before any `replace`.
+    let required = facts.requires.get(&module.path);
+    if required.is_none() && facts.requires_every_build_module() {
+        return None;
+    }
+    let own_version = graph.version(&module.path)?;
     let path = module.effective_path().to_string();
-    let version = module.effective_version()?.to_string();
-    let graph_floor = floors.get(&path).map(|v| Version::new(v.clone()));
+    let selected = module.effective_version()?;
+    let (version, floor) = if module.replace_path.is_some() {
+        (selected, graph.floor(&path))
+    } else if graph.is_required(&path, selected) {
+        // Another module of the workspace may require a newer version, which is that one's to judge.
+        (own_version, graph.floor(&path))
+    } else {
+        // Only dependencies require the version the build has, so it is judged here, and held.
+        (selected, Some(selected))
+    };
     let registry = registry_of(&path);
     Some(Dependency {
         // A Go module's path *is* its global identity — OSV's `Go` ecosystem keys on it — so
         // origin is provable by construction, whatever proxy served the bytes.
         advisory_identity: Some(path.clone()),
         package: PackageId::new(GO_ID, path, registry),
-        current: Version::new(version.clone()),
-        current_quality: classify_quality(&version),
-        direct: !module.indirect,
+        current: Version::new(version),
+        current_quality: classify_quality(version),
+        direct: required.is_some_and(|required| !required.indirect),
         artifacts: Vec::new(),
-        graph_floor,
+        graph_floor: floor.map(Version::new),
         // Go's module graph yields only a floor (MVS minimum); it does not impose an `==`-style
         // upper bound on a transitive module, so there is no ceiling to record.
         graph_ceiling: None,
@@ -135,22 +121,20 @@ mod tests {
     use super::*;
     use crate::gocmd::Go;
     use color_eyre::eyre;
-    use cooldown_core::Project;
     use indoc::{formatdoc, indoc};
 
-    /// A project with a scripted `go` that prints a fixed module graph, `go.mod` and `GOWORK`.
+    /// A project with a scripted `go` that prints a fixed module graph and `go.mod`.
     struct ScriptedGraph {
         #[expect(dead_code, reason = "dropping the guard deletes the project directory")]
         directory: tempfile::TempDir,
-        project: Project,
+        root: camino::Utf8PathBuf,
         go: Go,
     }
 
     /// The scripted graph: the main module, a direct requirement, an indirect requirement, a
     /// module only the graph holds, and a requirement replaced by a fork.
-    /// `go_directive` is the `go.mod`'s `go` line (JSON), and `gowork` what `go env GOWORK` prints,
-    /// a workspace that lists the module.
-    fn scripted_graph(go_directive: &str, gowork: &str) -> eyre::Result<ScriptedGraph> {
+    /// `go_directive` is the `go.mod`'s `go` line (JSON).
+    fn scripted_graph(go_directive: &str) -> eyre::Result<ScriptedGraph> {
         use std::os::unix::fs::PermissionsExt as _;
 
         let directory = tempfile::tempdir()?;
@@ -168,6 +152,16 @@ mod tests {
             "#},
         )?;
         std::fs::write(
+            root.join("graph.txt"),
+            indoc! {"
+                example.com/demo example.com/direct@v1.0.0
+                example.com/demo example.com/indirect@v1.1.0
+                example.com/demo example.com/forked@v1.2.0
+                example.com/direct@v1.0.0 example.com/indirect@v1.0.0
+                example.com/direct@v1.0.0 example.com/graph-only@v0.21.0
+            "},
+        )?;
+        std::fs::write(
             root.join("gomod.json"),
             formatdoc! {r#"
                 {{
@@ -181,7 +175,6 @@ mod tests {
                 }}
             "#},
         )?;
-        std::fs::write(root.join("gowork.txt"), gowork)?;
         let script = root.join("go");
         std::fs::write(
             &script,
@@ -190,85 +183,106 @@ mod tests {
                 case "$1 $2" in
                   "list -m") cat list.json ;;
                   "mod edit") cat gomod.json ;;
-                  "env GOWORK") cat gowork.txt ;;
-                  "work edit") printf '{"Use": [{"DiskPath": "%s"}]}' "$PWD" ;;
-                  "mod graph") ;;
+                  "mod graph") cat graph.txt ;;
                   *) exit 1 ;;
                 esac
             "#},
         )?;
         std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755))?;
-        let project = Project {
-            root: root.clone(),
-            kind: GO_ID,
-            manifest: root.join("go.mod"),
-            exclude_newer: None,
-            exclude_newer_package: std::collections::BTreeMap::new(),
-            generated_members: cooldown_core::GeneratedMembers::undeclared(),
-        };
         Ok(ScriptedGraph {
             directory,
-            project,
+            root,
             go: Go::with_program(script.as_str()),
         })
     }
 
-    async fn dependency_names(graph: &ScriptedGraph) -> eyre::Result<Vec<String>> {
-        let deps = dependencies(
-            &graph.go.project(&graph.project.root).await?,
-            |_| None,
-            DepScope::Graph,
-        )
-        .await?;
-        Ok(deps.into_iter().map(|dep| dep.package.name).collect())
+    /// Each dependency as `name version`, with the version it is held at, if any.
+    async fn pins(graph: &ScriptedGraph) -> eyre::Result<Vec<String>> {
+        let project = graph.go.project_in(&graph.root, None);
+        let deps = dependencies(&project, |_| None, DepScope::Graph).await?;
+        let pins = deps.into_iter().map(|dep| {
+            let held = dep.graph_floor.map(|floor| format!(" >= {floor}"));
+            let name = dep.package.name;
+            format!("{name} {}{}", dep.current, held.unwrap_or_default())
+        });
+        Ok(pins.collect())
     }
 
     /// A pruned `go.mod` requires every module the build compiles, so a module only the graph
     /// holds is no dependency: nothing of it builds and `go mod tidy` drops any requirement on it.
     #[tokio::test]
     async fn a_module_go_mod_does_not_require_is_no_dependency() -> eyre::Result<()> {
-        let graph = scripted_graph(r#""1.21""#, "\n")?;
+        let graph = scripted_graph(r#""1.21""#)?;
 
         // The replaced requirement matches by its own path and is reported under the fork's.
         assert_eq!(
-            dependency_names(&graph).await?,
+            pins(&graph).await?,
             [
-                "example.com/direct",
-                "example.com/indirect",
-                "example.com/fork"
+                "example.com/direct v1.0.0",
+                "example.com/indirect v1.1.0 >= v1.0.0",
+                "example.com/fork v1.2.1"
             ]
         );
         Ok(())
     }
 
-    /// Below `go 1.17`, and in workspace mode, one `go.mod` does not name every module the build
-    /// compiles, so every module of the graph stays a dependency.
+    /// Below `go 1.17`, `go.mod` does not name every module the build compiles, so every module of
+    /// the graph stays a dependency.
     #[tokio::test]
     async fn every_module_stays_when_go_mod_may_not_list_the_build() -> eyre::Result<()> {
-        let all = [
-            "example.com/direct",
-            "example.com/indirect",
-            "example.com/graph-only",
-            "example.com/fork",
-        ];
-        for (go_directive, gowork) in [
-            (r#""1.16""#, "\n"),
-            ("null", "\n"),
-            (r#""1.21""#, "/work/go.work\n"),
-        ] {
-            let graph = scripted_graph(go_directive, gowork)?;
+        for go_directive in [r#""1.16""#, "null"] {
+            let graph = scripted_graph(go_directive)?;
             assert_eq!(
-                dependency_names(&graph).await?,
-                all,
-                "go {go_directive}, GOWORK {gowork:?}"
+                pins(&graph).await?,
+                [
+                    "example.com/direct v1.0.0",
+                    "example.com/indirect v1.1.0 >= v1.0.0",
+                    "example.com/graph-only v0.21.0 >= v0.21.0",
+                    "example.com/fork v1.2.1"
+                ],
+                "go {go_directive}"
             );
         }
-        // `GOWORK=off` turns workspace mode off again.
-        let graph = scripted_graph(r#""1.21""#, "off\n")?;
-        assert!(
-            !dependency_names(&graph)
-                .await?
-                .contains(&"example.com/graph-only".to_string())
+        Ok(())
+    }
+
+    /// In a workspace `go list` prints the versions its modules get together.
+    /// A module is judged at the version its own requirements lead to, unless the build has one
+    /// that no `go.mod` requires, which would be judged nowhere.
+    #[tokio::test]
+    async fn a_workspace_module_is_judged_by_its_own_requirements() -> eyre::Result<()> {
+        let graph = scripted_graph(r#""1.21""#)?;
+        std::fs::write(
+            graph.root.join("list.json"),
+            indoc! {r#"
+                {"Path": "example.com/demo", "Main": true}
+                {"Path": "example.com/sibling", "Main": true}
+                {"Path": "example.com/direct", "Version": "v1.3.0"}
+                {"Path": "example.com/indirect", "Version": "v1.4.0"}
+                {"Path": "example.com/forked", "Version": "v1.2.0",
+                 "Replace": {"Path": "example.com/fork", "Version": "v1.2.1"}}
+                {"Path": "example.com/other", "Version": "v1.0.0"}
+            "#},
+        )?;
+        std::fs::write(
+            graph.root.join("graph.txt"),
+            indoc! {"
+                example.com/demo example.com/direct@v1.0.0
+                example.com/demo example.com/indirect@v1.1.0
+                example.com/demo example.com/forked@v1.2.0
+                example.com/sibling example.com/direct@v1.3.0
+                example.com/sibling example.com/other@v1.0.0
+                example.com/other@v1.0.0 example.com/indirect@v1.4.0
+            "},
+        )?;
+
+        assert_eq!(
+            pins(&graph).await?,
+            [
+                "example.com/direct v1.0.0",
+                "example.com/indirect v1.4.0 >= v1.4.0",
+                "example.com/fork v1.2.1"
+            ]
         );
         Ok(())
     }

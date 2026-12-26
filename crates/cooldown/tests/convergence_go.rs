@@ -1085,12 +1085,14 @@ fn a_module_outside_the_workspace_is_judged_by_its_own_go_mod() {
     let freeze = ["--freeze", "2025-02-01T00:00:00Z"];
     let work = fixture.root().join("go.work");
     let work = [("GOWORK", work.to_str().expect("UTF-8 path"))];
-    for command in [&["outdated"][..], &["upgrade", "--dry-run"]] {
-        for env in [&[][..], &work] {
-            let planned = fixture.cooldown_json_env(&[command, &freeze].concat(), env);
-            assert!(planned.ok(), "{command:?} {planned:#?}");
-            assert_eq!(planned.item_names(), both.clone().into(), "{planned:#?}");
-        }
+    for env in [&[][..], &work] {
+        let outdated = fixture.cooldown_json_env(&[&["outdated"][..], &freeze].concat(), env);
+        let adoptable = outdated.outdated_with_status("adoptable");
+        assert_eq!(adoptable, both.clone().into(), "{outdated:#?}");
+        let preview = ["upgrade", "--dry-run"];
+        let planned = fixture.cooldown_json_env(&[&preview[..], &freeze].concat(), env);
+        assert!(planned.ok(), "{planned:#?}");
+        assert_eq!(planned.applied_names(), both.clone().into(), "{planned:#?}");
     }
     let upgraded = fixture.cooldown_json(&[&["upgrade"][..], &freeze].concat());
     assert!(upgraded.ok(), "{upgraded:#?}");
@@ -1101,6 +1103,35 @@ fn a_module_outside_the_workspace_is_judged_by_its_own_go_mod() {
         let pins = go_mod_pins(&fixture.read_bytes(&format!("{module}/go.mod")));
         assert_eq!(pins.get(dependency).map(String::as_str), Some(version));
     }
+}
+
+/// Each module of a workspace is judged and changed by its own `go.mod`, although `go list` answers
+/// for all of them together (#476).
+#[test]
+fn every_workspace_module_is_judged_by_its_own_go_mod() {
+    skip_if_missing!("go");
+    let (pflag, uuid) = ("github.com/spf13/pflag", "github.com/google/uuid");
+    let fixture = Fixture::new();
+    fixture.write(
+        "go.work",
+        "go 1.21\n\nuse (\n\t./app\n\t./lib\n\t./tools\n)\n",
+    );
+    write_module(&fixture, "app", pflag, "v1.0.5");
+    write_module(&fixture, "lib", pflag, "v1.0.5");
+    write_module(&fixture, "tools", uuid, "v1.6.0");
+
+    // pflag v1.0.6 is of 2025-01-09.
+    let upgraded = fixture.cooldown_json(&["upgrade", "--freeze", "2025-02-01T00:00:00Z"]);
+    assert!(upgraded.ok(), "{upgraded:#?}");
+    for module in ["app", "lib"] {
+        let pins = go_mod_pins(&fixture.read_bytes(&format!("{module}/go.mod")));
+        assert_eq!(pins.get(pflag).map(String::as_str), Some("v1.0.6"));
+    }
+
+    // Both modules require the version that is too young now, and `tools` has nothing to do with it.
+    let young = fixture.cooldown_json(&["check", "--freeze", "2025-01-01T00:00:00Z"]);
+    assert_eq!(young.summary_checked(), 3, "{young:#?}");
+    assert_eq!(young.item_projects_for(pflag), ["app", "lib"], "{young:#?}");
 }
 
 /// An `upgrade` in a workspace picks among the versions `go` lists there, not all the proxy has.
