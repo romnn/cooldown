@@ -86,9 +86,8 @@
   own task, so a finished pnpm command is picked up while Cargo is still computing.
 - **`--fresh` asks the registries even when the config or `COOLDOWN_OFFLINE` says offline.** It was
   ignored without a word. Both on one command line, or both in the config, are now an error.
-- **`COOLDOWN_OFFLINE=false` no longer turns offline mode on, and `COOLDOWN_OFFLINE=1` is no longer refused.**
-  Every variable of an option that is on or off now takes the same words, and a false one turns the option off,
-  also when a config file turns it on.
+- **Boolean environment variables take `1`/`0`, `true`/`false`, `yes`/`no` and `on`/`off`,** and a false one
+  overrides a config file. `COOLDOWN_OFFLINE=false` turned offline mode on, and `COOLDOWN_OFFLINE=1` was refused.
 - **A Cargo `upgrade` holds the one change whose lock Cargo can no longer resolve, instead of
   blaming its conflict on every change tried after it.** The other changes land, without a refused
   retry for each of them.

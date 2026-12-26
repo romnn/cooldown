@@ -36,13 +36,12 @@ fn cooldown() -> Command {
     command
 }
 
-/// `COOLDOWN_OFFLINE` turns offline on or off over a config file, and `--fresh` on the command line
-/// decides over it, as a flag does over a variable.
+/// `COOLDOWN_OFFLINE` overrides a config file, and `--fresh` on the command line overrides it.
 ///
 /// An offline `upgrade --dry-run` is refused at once, while an online one goes on to look for
 /// projects, of which there are none here.
 #[test]
-fn an_offline_variable_decides_over_the_config_and_under_a_flag() -> eyre::Result<()> {
+fn an_offline_variable_overrides_the_config_and_a_flag_overrides_it() -> eyre::Result<()> {
     let (offline, online) = ("--dry-run previews the plan", "no supported tool detected");
     for (config, value, flag, outcome) in [
         ("", "true", None, offline),
@@ -73,9 +72,9 @@ fn an_offline_variable_decides_over_the_config_and_under_a_flag() -> eyre::Resul
     Ok(())
 }
 
-/// Every variable of an option that is on or off takes the same words.
+/// A known word lets `check` go on to look for projects, of which there are none here.
 #[test]
-fn the_variables_of_switches_take_the_same_words() -> eyre::Result<()> {
+fn boolean_variables_take_the_same_words() -> eyre::Result<()> {
     let directory = tempfile::tempdir()?;
     std::fs::create_dir(directory.path().join(".git"))?;
     for variable in [
@@ -88,7 +87,7 @@ fn the_variables_of_switches_take_the_same_words() -> eyre::Result<()> {
         "COOLDOWN_NO_TRACE",
         "COOLDOWN_OFFLINE",
     ] {
-        for (value, known) in [("Yes", true), ("0", true), ("maybe", false)] {
+        for (value, exit_code) in [("Yes", 3), ("0", 3), ("maybe", 2)] {
             let output = cooldown()
                 .current_dir(directory.path())
                 .env(variable, value)
@@ -96,8 +95,8 @@ fn the_variables_of_switches_take_the_same_words() -> eyre::Result<()> {
                 .output()?;
 
             let stderr = String::from_utf8_lossy(&output.stderr);
-            let refused = stderr.contains("expected one of 1/true/yes/on or 0/false/no/off");
-            assert_eq!(refused, !known, "{variable}={value}: {stderr}");
+            let code = output.status.code();
+            assert_eq!(code, Some(exit_code), "{variable}={value}: {stderr}");
         }
     }
     Ok(())

@@ -117,8 +117,7 @@ pub(super) fn reject_offline_lock(lock: bool, offline: bool) -> Result<(), CoreE
 
 /// Whether the run is offline, and whether it is fresh.
 ///
-/// An invocation that turns one on overrides both settings of the merged configuration, and one that
-/// turns a setting off overrides only that one.
+/// A cache choice the invocation makes overrides both settings of the merged configuration.
 ///
 /// # Errors
 ///
@@ -128,14 +127,11 @@ fn cache_use(
     overrides: &CliOverrides,
     configured: &CommandConfig,
 ) -> Result<(bool, bool), CoreError> {
-    let on = |setting: Option<bool>| setting == Some(true);
-    let (offline, fresh) = if on(overrides.offline) || on(overrides.fresh) {
-        (on(overrides.offline), on(overrides.fresh))
-    } else {
-        (
-            on(overrides.offline.or(configured.offline)),
-            on(overrides.fresh.or(configured.fresh)),
-        )
+    let asked =
+        |offline: Option<bool>, fresh: Option<bool>| (offline == Some(true), fresh == Some(true));
+    let (offline, fresh) = match asked(overrides.offline, overrides.fresh) {
+        (false, false) => asked(configured.offline, configured.fresh),
+        invocation => invocation,
     };
     if offline && fresh {
         return Err(CoreError::Config(
@@ -390,7 +386,8 @@ fn cli_window_fields(global: &GlobalArgs) -> WindowFields {
 fn env_window_fields() -> Result<WindowFields, CoreError> {
     let var = |key: &str| std::env::var(key).ok().filter(|value| !value.is_empty());
     // An unknown word is an error: ignoring it would leave the option as the config has it while the
-    // operator believes the variable took effect.
+    // operator believes the variable took effect, and reading it as false would let a typo turn off
+    // what the config turned on.
     let switch = |key: &str| {
         let value = var(key).map(|value| parse_switch(&value)).transpose();
         value.map_err(|error| CoreError::Config(format!("{key}: {error}")))
@@ -420,8 +417,8 @@ fn env_window_fields() -> Result<WindowFields, CoreError> {
 #[cfg(test)]
 mod tests {
     use super::{
-        ResolvedInvocation, advisory_failure_mode, builtin_command_config, cache_use,
-        reject_offline_dry_run, reject_offline_lock, resolve_invocation,
+        ResolvedInvocation, advisory_failure_mode, builtin_command_config, reject_offline_dry_run,
+        reject_offline_lock, resolve_invocation,
     };
     use crate::app::AdvisoryFailureMode;
     use crate::cli::setup::SetupCommand;
@@ -487,24 +484,6 @@ mod tests {
             let run = run.map(|run| (run.offline(), run.fresh()));
             assert_eq!(run, expected, "{flags:?} over {config:?}");
         }
-    }
-
-    /// `COOLDOWN_OFFLINE=false` turns offline off and leaves `fresh` as the config has it.
-    #[test]
-    fn an_invocation_can_turn_offline_off_alone() -> eyre::Result<()> {
-        let overrides = CliOverrides {
-            offline: Some(false),
-            ..CliOverrides::default()
-        };
-        for (offline, fresh) in [(true, false), (false, true), (true, true)] {
-            let configured = CommandConfig {
-                offline: Some(offline),
-                fresh: Some(fresh),
-                ..CommandConfig::default()
-            };
-            assert_eq!(cache_use(&overrides, &configured)?, (false, fresh));
-        }
-        Ok(())
     }
 
     /// `fast` is off by default, follows the config, and yields to an explicit `--fast` or

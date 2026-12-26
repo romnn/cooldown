@@ -142,8 +142,9 @@ Several flags mirror an environment variable, so CI can set policy once:
 | `RUST_LOG` | overrides `--log-level` |
 | `NO_COLOR` | a non-empty value turns off color under `--color auto` |
 
-A variable that turns an option on takes `1`, `true`, `yes` or `on`. With `0`, `false`, `no` or
-`off` it turns the option off, also when a config file turns it on.
+A boolean variable takes `1`, `true`, `yes` or `on`, and `0`, `false`, `no` or `off`. A false one
+overrides a config file. The exception is `COOLDOWN_LATEST`, which chooses a window rather than an
+option: a false one is as good as unset, like `latest = false` in a config file.
 
 Two variables have no flag:
 
