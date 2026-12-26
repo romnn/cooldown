@@ -135,10 +135,10 @@ fn visible_at(r: &Release, now: Timestamp) -> bool {
 
 /// Whether a candidate's quality makes it eligible: prereleases are excluded unless the current
 /// pin is itself a prerelease; pseudo-versions (commit pins) are never normal upgrade targets.
-fn quality_eligible(r: &Release, current: &Release) -> bool {
+fn quality_eligible(r: &Release, current_quality: ReleaseQuality) -> bool {
     match r.quality {
         ReleaseQuality::Stable | ReleaseQuality::Incompatible => true,
-        ReleaseQuality::Prerelease => current.quality == ReleaseQuality::Prerelease,
+        ReleaseQuality::Prerelease => current_quality == ReleaseQuality::Prerelease,
         ReleaseQuality::Pseudo => false,
     }
 }
@@ -571,7 +571,9 @@ pub fn newest_eligible(
         .find(|release| release.version == dep.current)?;
     releases
         .iter()
-        .filter(|release| eligibility_rejection(release, current, allow_major, now).is_none())
+        .filter(|release| {
+            eligibility_rejection(release, dep, &current.major, allow_major, now).is_none()
+        })
         .max_by(|a, b| a.order.cmp(&b.order))
         .map(|release| release.version.clone())
 }
@@ -700,18 +702,19 @@ impl<'r, 'e> FilterLog<'r, 'e> {
 
 fn eligibility_rejection(
     release: &Release,
-    current: &Release,
+    dep: &Dependency,
+    current_major: &MajorKey,
     allow_major: bool,
     now: Timestamp,
 ) -> Option<crate::trace::ReleaseFilter> {
     use crate::trace::ReleaseFilter;
-    if !quality_eligible(release, current) {
+    if !quality_eligible(release, dep.current_quality) {
         Some(ReleaseFilter::Quality)
-    } else if !major_eligible(release, &current.major, allow_major) {
+    } else if !major_eligible(release, current_major, allow_major) {
         Some(ReleaseFilter::Major)
     } else if release.yanked {
         Some(ReleaseFilter::Yanked)
-    } else if release.version != current.version && !visible_at(release, now) {
+    } else if release.version != dep.current && !visible_at(release, now) {
         Some(ReleaseFilter::NotPublished)
     } else {
         None
@@ -779,6 +782,7 @@ fn evaluate_filtered<'r>(
         });
     };
     let current_order = current.order.clone();
+    let current_major = current.major.clone();
 
     // A requirer may pin this dependency exactly (`==`), capping it below newer releases; candidates
     // ordered above that ceiling are excluded (the upgrade-direction mirror of `graph_floor`). A
@@ -804,7 +808,7 @@ fn evaluate_filtered<'r>(
         .filter(|release| {
             log.passes(
                 release,
-                eligibility_rejection(release, current, ctx.allow_major, now),
+                eligibility_rejection(release, dep, &current_major, ctx.allow_major, now),
             )
         })
         .collect();
@@ -1445,7 +1449,7 @@ fn downgrade_eligible(
     max_major: Option<&MaxMajorPick>,
     ctx: &ResolveContext<'_>,
 ) -> bool {
-    quality_eligible(r, current)
+    quality_eligible(r, dep.current_quality)
         && (major_eligible(r, &current.major, ctx.allow_major)
             || r.kind_from_current == Some(UpdateKind::Patch))
         && within_max_major(r, max_major)
@@ -1594,25 +1598,6 @@ mod tests {
             honor_declared_bounds: true,
             honor_latest_tag: true,
         }
-    }
-
-    /// Only the release list tells that the `b` of `tzdata` 2025b marks no beta.
-    #[test]
-    fn a_pin_that_is_stable_in_the_list_gets_no_prerelease() {
-        let mut prerelease = dated("2025d.rc1", 2, "2025-12-02T00:00:00Z");
-        prerelease.quality = ReleaseQuality::Prerelease;
-        let releases = [
-            dated("2025b", 0, "2025-10-01T00:00:00Z"),
-            dated("2025c", 1, "2025-12-01T00:00:00Z"),
-            prerelease,
-        ];
-        let mut dep = fix_dep("2025b");
-        dep.current_quality = ReleaseQuality::Prerelease;
-        let now = "2026-01-01T00:00:00Z".parse().expect("timestamp");
-
-        let verdict = evaluate(&dep, &releases, &[seven_day_layer()], &ctx(), now);
-
-        assert_eq!(verdict.adoptable_target, Some(Version::new("2025c")));
     }
 
     #[test]

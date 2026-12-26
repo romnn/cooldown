@@ -340,10 +340,9 @@ pub struct Release {
 /// mutate that manifest floor directly; those candidates use the declared floor as `current`, have no
 /// locked artifacts, and never participate in lock-gating commands.
 ///
-/// `current_quality` tells `evaluate` a commit pin, which no release list has. For lock-backed
+/// `current_quality` lets `evaluate` apply the prerelease rule in the core. For lock-backed
 /// dependencies, `current_quality == locked_release(dep, ctx).quality` (the adapter derives both from
-/// the same lock entry). Where the list has the locked version, `evaluate` goes by the quality it has
-/// there. `graph_floor` is the lowest version the resolved graph permits (MVS floor /
+/// the same lock entry). `graph_floor` is the lowest version the resolved graph permits (MVS floor /
 /// a `=` pin), read from the lock.
 #[derive(Debug, Clone, serde::Serialize)]
 pub struct Dependency {

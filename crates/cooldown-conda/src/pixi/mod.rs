@@ -13,10 +13,12 @@ mod manifest;
 use crate::lock::Kind;
 use crate::registry::{CONDA, Conda};
 use crate::tool::{date_locked, locked_release};
-use crate::version::{build_releases, versions_of};
+use crate::version::versions_of;
 use async_trait::async_trait;
 use camino::{Utf8Path, Utf8PathBuf};
-use cooldown_adapter_util::{Driver, canonical_path, single_lock_journal, verify_current_unknown};
+use cooldown_adapter_util::{
+    Driver, build_registry_releases, canonical_path, single_lock_journal, verify_current_unknown,
+};
 use cooldown_core::{
     ApplyAttempt, ApplyObserver, ApplyReport, ArtifactId, CandidateScope, Capabilities, Change,
     CoreError, DepScope, Dependency, FetchContext, LockVerifyReport, NativePolicyLayer, PackageId,
@@ -285,7 +287,8 @@ impl ReleaseFetcher for PixiTool {
             .releases(&dep.package, &dep.current)
             .await?;
         let registry = dep.package.registry.as_deref();
-        let mut releases = build_releases(registry, dep.current.as_str(), raw);
+        let versions = versions_of(registry);
+        let mut releases = build_registry_releases(dep.current.as_str(), raw, versions);
         if registry == Some(CONDA) {
             date_locked(&mut releases, dep, locked_age(&dep.artifacts));
         }

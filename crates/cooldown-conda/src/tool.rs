@@ -6,10 +6,10 @@
 
 use crate::lock::{self, Kind};
 use crate::registry::{CONDA, Conda};
-use crate::version::{build_releases, versions_of};
+use crate::version::versions_of;
 use async_trait::async_trait;
 use camino::Utf8Path;
-use cooldown_adapter_util::verify_current_unknown;
+use cooldown_adapter_util::{build_registry_releases, verify_current_unknown};
 use cooldown_core::{
     CandidateScope, Capabilities, CoreError, DepScope, Dependency, FetchContext, LockVerifyReport,
     NativePolicyLayer, PackageId, PackageRegistry, Project, ProjectMarker, Release, ReleaseFetcher,
@@ -219,7 +219,8 @@ impl ReleaseFetcher for CondaTool {
         _candidates: CandidateScope,
     ) -> Result<Vec<Release>> {
         let registry = dep.package.registry.as_deref();
-        let build = |raw| build_releases(registry, dep.current.as_str(), raw);
+        let versions = versions_of(registry);
+        let build = |raw| build_registry_releases(dep.current.as_str(), raw, versions);
         match registry {
             Some(CONDA) => {
                 // First, so that both read a list that holds the locked builds.
