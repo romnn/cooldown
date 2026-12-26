@@ -10,7 +10,8 @@ weight: 4
 
 ## What it reads
 
-A pip project is a `requirements.txt`.
+A pip project is a `requirements.txt` with the files its `-r` lines include. Files that `-c` lines
+include only limit versions, so their pins are not read.
 
 ## Registry
 
@@ -28,7 +29,8 @@ and `upgrade` and `fix` leave the pins where they are. `cooldown` looks for one 
 
 `cooldown` runs `pip`, or the program `COOLDOWN_PIP` names:
 
-- **`upgrade` and `fix`:** rewrite each package's pin in `requirements.txt`.
+- **`upgrade` and `fix`:** rewrite each pin in the file that holds it, as long as that file lies in
+  the project's directory. A package pinned at one version per Python version moves pin by pin.
 - **`--build`:** runs `pip install -r requirements.txt`.
 
 ## Edge cases

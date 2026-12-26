@@ -12,7 +12,8 @@ use parking_lot::Mutex;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use camino::{Utf8Component, Utf8Path, Utf8PathBuf};
+use camino::{Utf8Path, Utf8PathBuf};
+use cooldown_adapter_util::lexically_normal;
 use cooldown_core::Project;
 
 use super::stable_resolution;
@@ -186,21 +187,6 @@ fn resolved(path: &Utf8Path) -> Option<Utf8PathBuf> {
             Err(_) => return None,
         }
     }
-}
-
-/// `path` without `.` components and with each `..` removing the component before it.
-fn lexically_normal(path: &Utf8Path) -> Utf8PathBuf {
-    let mut normal = Utf8PathBuf::new();
-    for component in path.components() {
-        match component {
-            Utf8Component::CurDir => {}
-            Utf8Component::ParentDir => {
-                normal.pop();
-            }
-            other => normal.push(other.as_str()),
-        }
-    }
-    normal
 }
 
 /// The path a target table of a manifest names, if any.

@@ -6,12 +6,12 @@
 //! groups combine, and the comparison of the two locks decides what is published.
 
 use super::lock::{self, Binding, Kind, Lock, PUBLIC_PYPI, Slot, normal};
-use super::manifest::{Location, Manifest, lexical};
+use super::manifest::{Location, Manifest};
 use super::{LOCKFILE, PIXI_ID, kind_of, registry_of};
 use crate::registry::CONDA;
 use camino::{Utf8Path, Utf8PathBuf};
 use cooldown_adapter_util::tree::utf8;
-use cooldown_adapter_util::{Driver, canonical_path};
+use cooldown_adapter_util::{Driver, canonical_path, lexically_normal};
 use cooldown_core::{
     ApplyReport, Change, CoreError, PackageId, Plan, Project, ProjectMutationFile,
     ProjectMutationState, Result, SkipReason, Skipped, UpdateKind, Version, failure_detail,
@@ -37,7 +37,7 @@ pub(super) fn find_links(
 ) -> std::result::Result<Vec<Utf8PathBuf>, String> {
     let mut directories = Vec::new();
     for link in manifest.find_links()? {
-        let path = lexical(&root.join(link));
+        let path = lexically_normal(&root.join(link));
         let unreadable =
             |err: std::io::Error| format!("the find-links directory {link} cannot be read: {err}");
         if canonical_path(&path).map_err(unreadable)? != path {

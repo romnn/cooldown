@@ -7,7 +7,7 @@
 //! to pixi; the project's own manifest is never written.
 
 use super::lock::{Kind, normal};
-use camino::{Utf8Component, Utf8Path, Utf8PathBuf};
+use camino::Utf8Path;
 use cooldown_core::{CoreError, NativePolicyLayer, NativeRule, RawWindow, Result, Selector};
 use cooldown_uv::pypi::PYPI;
 use cooldown_uv::requirement;
@@ -463,22 +463,6 @@ fn native_window(cutoff: &str) -> Option<RawWindow> {
     }
     let span = humantime::parse_duration(cutoff).ok()?;
     Some(RawWindow::RelativeDuration(span.try_into().ok()?))
-}
-
-/// `path` with each `..` taking off the component before it, as pixi joins a relative path to
-/// the project root.
-pub(crate) fn lexical(path: &Utf8Path) -> Utf8PathBuf {
-    let mut normal = Utf8PathBuf::new();
-    for component in path.components() {
-        match component {
-            Utf8Component::ParentDir => {
-                normal.pop();
-            }
-            Utf8Component::CurDir => {}
-            other => normal.push(other.as_str()),
-        }
-    }
-    normal
 }
 
 /// `base` followed by `more`.

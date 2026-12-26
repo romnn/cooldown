@@ -102,6 +102,10 @@
   for them, which cooldown took for an unknown registry.
 - **A version written with fewer digits than its release is known,** such as `setuptools>=61`, which PyPI
   lists as `61.0.0`. uv `upgrade` now raises such a build requirement.
+- **pip pins in files that `requirements.txt` includes with `-r` are read,** and `upgrade` and `fix`
+  move a pin in the file that holds it. A file that `-r` names and that is missing is an error.
+- **A package that `requirements.txt` pins at one version per Python version moves pin by pin.** The
+  last target used to be written into every pin of the package, past a major that was held.
 - **Poetry upgrades keep the declaration as written: its source, extras, markers and comments, and a
   range that admits the new version.** Packages in groups and extras move too, a constraint such as
   `<3`, `1.*` or `!=1.5` holds without `--rewrite`, and an exact version is reported as `pinned`.

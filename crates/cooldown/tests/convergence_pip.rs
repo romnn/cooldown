@@ -145,3 +145,31 @@ fn upgrade_refuses_hash_checked_requirements_without_mutating_them() {
         "hash-checked requirements must remain byte-identical"
     );
 }
+
+/// A `requirements.txt` that only includes others has pins all the same, and the preview, which
+/// runs on a copy, agrees with the upgrade.
+#[test]
+fn upgrade_moves_a_pin_in_the_included_file_that_holds_it() {
+    let fixture = requirements_fixture("-r requirements/base.txt\n");
+    fixture.write("requirements/base.txt", "requests==2.28.0\n");
+
+    let preview =
+        fixture.cooldown_json(&["upgrade", "--tool", "pip", "--freeze", FREEZE, "--dry-run"]);
+    let ChangeVersions { to: planned, .. } = preview
+        .change_for("requests")
+        .expect("the preview should plan the move");
+    let upgrade = fixture.cooldown_json(&["upgrade", "--tool", "pip", "--freeze", FREEZE]);
+    let ChangeVersions { to, .. } = upgrade
+        .change_for("requests")
+        .expect("requests should be reported applied");
+
+    assert_eq!(planned, to);
+    assert_eq!(
+        String::from_utf8(fixture.read_bytes("requirements/base.txt")).unwrap(),
+        format!("requests=={to}\n")
+    );
+    assert_eq!(
+        fixture.read_bytes("requirements.txt"),
+        b"-r requirements/base.txt\n"
+    );
+}

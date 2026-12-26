@@ -2,7 +2,7 @@
 //! `requirements.txt` (pinned `name==version` lines) and Poetry's `poetry.lock` (a TOML list of
 //! resolved packages), with `pyproject.toml` supplying Poetry's direct-dependency set.
 
-use cooldown_core::CoreError;
+use cooldown_core::{Change, CoreError};
 use cooldown_uv::pypi::is_pypi_index;
 use std::collections::HashSet;
 use toml::{Table, Value};
@@ -26,35 +26,50 @@ pub(crate) fn normalize(name: &str) -> String {
     out
 }
 
-/// Rewrite every exact pinned requirement for `name` to `target`, preserving comments and markers.
+/// Moves the exact pins of `content` that `changes` name to their targets, preserving comments and
+/// markers.
 ///
-/// Returns `None` when the requirements file does not contain an editable exact pin for the package
-/// or when every matching pin already names `target`.
+/// A file pins a package once per Python range where its versions differ, so a change moves only
+/// the pins of the version it starts from.
+/// One pass moves them all, because the target of one change can be the start of another.
+///
+/// Returns `None` when `content` holds no such pin.
 #[must_use]
-pub(crate) fn rewrite_requirement_pin(content: &str, name: &str, target: &str) -> Option<String> {
-    let wanted = normalize(name);
-    if requirement_pin_has_hashes(content, &wanted) {
-        return None;
-    }
-    let mut changed = false;
+pub(crate) fn rewrite_requirement_pins(content: &str, changes: &[&Change]) -> Option<String> {
+    let mut any_moved = false;
     let mut out = String::with_capacity(content.len());
     for raw in content.split_inclusive('\n') {
-        if let Some(rewritten) = rewrite_requirement_line(raw, &wanted, target) {
-            changed = true;
+        if let Some(rewritten) = rewrite_requirement_line(raw, changes) {
+            any_moved = true;
             out.push_str(&rewritten);
         } else {
             out.push_str(raw);
         }
     }
-    changed.then_some(out)
+    any_moved.then_some(out)
 }
 
-fn requirement_pin_has_hashes(content: &str, wanted: &str) -> bool {
-    let require_hashes = content
+/// Whether `content` pins `change`'s package at the version it starts from.
+#[must_use]
+pub(crate) fn holds_pin(content: &str, change: &Change) -> bool {
+    content
         .lines()
-        .any(|line| line_has_option(line, "--require-hashes"));
+        .filter_map(parse_requirement_pin)
+        .any(|pin| pin.is_start_of(change))
+}
+
+/// Whether `content` has pip refuse every package without a hash, those of other files included.
+#[must_use]
+pub(crate) fn requires_hashes(content: &str) -> bool {
+    let mut lines = content.lines();
+    lines.any(|line| line_has_option(line, "--require-hashes"))
+}
+
+/// Whether `content` pins `name` by hash, which moving the version alone would break.
+#[must_use]
+pub(crate) fn pins_by_hash(content: &str, name: &str) -> bool {
+    let wanted = normalize(name);
     let mut matching_continuation = false;
-    let mut matching_pin = false;
     for raw in content.split_inclusive('\n') {
         if matching_continuation {
             if line_has_hash_option(raw) {
@@ -63,15 +78,14 @@ fn requirement_pin_has_hashes(content: &str, wanted: &str) -> bool {
             matching_continuation = requirement_line_continues(raw);
             continue;
         }
-        if requirement_line_matches(raw, wanted) {
-            matching_pin = true;
+        if requirement_line_matches(raw, &wanted) {
             if line_has_hash_option(raw) {
                 return true;
             }
             matching_continuation = requirement_line_continues(raw);
         }
     }
-    require_hashes && matching_pin
+    false
 }
 
 fn requirement_line_matches(raw: &str, wanted: &str) -> bool {
@@ -125,7 +139,7 @@ fn exact_pin_operator(line: &str) -> Option<usize> {
     None
 }
 
-fn rewrite_requirement_line(raw: &str, wanted: &str, target: &str) -> Option<String> {
+fn rewrite_requirement_line(raw: &str, changes: &[&Change]) -> Option<String> {
     let (body, line_ending) = raw
         .strip_suffix('\n')
         .map_or((raw, ""), |body| (body, "\n"));
@@ -137,11 +151,6 @@ fn rewrite_requirement_line(raw: &str, wanted: &str, target: &str) -> Option<Str
     if equals > comment_start {
         return None;
     }
-    let requirement_name = body[..equals].trim().split('[').next().unwrap_or("");
-    if normalize(requirement_name) != wanted {
-        return None;
-    }
-
     let mut version_start = equals + 2;
     while body
         .as_bytes()
@@ -157,12 +166,14 @@ fn rewrite_requirement_line(raw: &str, wanted: &str, target: &str) -> Option<Str
         }
         version_end = version_start + offset + ch.len_utf8();
     }
-    if version_end == version_start || body.get(version_start..version_end) == Some(target) {
-        return None;
-    }
+    let pin = RequirementPin {
+        name: body[..equals].split('[').next().unwrap_or("").trim(),
+        version: &body[version_start..version_end],
+    };
+    let change = changes.iter().find(|change| pin.is_start_of(change))?;
 
     let mut rewritten = body.to_string();
-    rewritten.replace_range(version_start..version_end, target);
+    rewritten.replace_range(version_start..version_end, change.to.as_str());
     rewritten.push_str(carriage);
     rewritten.push_str(line_ending);
     Some(rewritten)
@@ -281,15 +292,30 @@ pub(crate) fn line_routes_custom(line: &str) -> bool {
     })
 }
 
-/// The files the `-r`/`--requirement` and `-c`/`--constraint` options of a line include.
-/// pip resolves each relative to the file containing the line — the caller's business.
-pub(crate) fn line_include_targets(line: &str) -> Vec<&str> {
+/// A file one requirements line includes.
+/// pip resolves it relative to the file containing the line, which is the caller's business.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum Include<'a> {
+    /// `-r`/`--requirement`: the file's requirements count as this one's.
+    Requirements(&'a str),
+    /// `-c`/`--constraint`: the file limits versions and requires nothing.
+    Constraints(&'a str),
+}
+
+/// The files `line` includes.
+pub(crate) fn line_includes(line: &str) -> Vec<Include<'_>> {
     line_options(line)
-        .iter()
-        .filter(|option| {
-            option.is("--requirement", Some("-r")) || option.is("--constraint", Some("-c"))
+        .into_iter()
+        .filter_map(|option| {
+            let target = option.value?;
+            if option.is("--requirement", Some("-r")) {
+                Some(Include::Requirements(target))
+            } else if option.is("--constraint", Some("-c")) {
+                Some(Include::Constraints(target))
+            } else {
+                None
+            }
         })
-        .filter_map(|option| option.value)
         .collect()
 }
 
@@ -299,6 +325,14 @@ struct RequirementPin<'a> {
     name: &'a str,
     /// The exactly pinned version.
     version: &'a str,
+}
+
+impl RequirementPin<'_> {
+    /// Whether this is the pin `change` moves.
+    fn is_start_of(&self, change: &Change) -> bool {
+        self.version == change.from.as_str()
+            && normalize(self.name) == normalize(&change.package.name)
+    }
 }
 
 fn parse_requirement_pin(raw: &str) -> Option<RequirementPin<'_>> {
@@ -494,6 +528,7 @@ pub fn is_direct<S: std::hash::BuildHasher>(direct: &HashSet<String, S>, lock_na
 #[cfg(test)]
 mod tests {
     use super::*;
+    use cooldown_core::{PackageId, ToolId, UpdateKind, Version};
     use indoc::indoc;
 
     fn pin(name: &str, version: &str) -> ResolvedPin {
@@ -527,54 +562,67 @@ mod tests {
         );
     }
 
+    fn change(name: &str, from: &str, to: &str) -> Change {
+        Change {
+            package: PackageId::new(ToolId("pip"), name, None),
+            from: Version::new(from),
+            to: Version::new(to),
+            kind: UpdateKind::Minor,
+            downgrade: false,
+            direct: true,
+            members: Vec::new(),
+        }
+    }
+
     #[test]
-    fn rewrites_exact_requirement_pin_preserving_context() {
+    fn a_pin_moves_from_its_own_version_only() {
         let reqs = indoc! {"
             # comment
             Requests[socks] == 2.28.0 ; python_version >= '3.10'
+            requests==2.27.1 ; python_version < '3.10'
             flask==2.2.0  # web
             click>=8.0
         "};
-        let got = rewrite_requirement_pin(reqs, "requests", "2.31.0").expect("rewrite");
+        let requests = change("requests", "2.28.0", "2.31.0");
+        let flask = change("flask", "2.2.0", "2.3.0");
         assert_eq!(
-            got,
-            indoc! {"
+            rewrite_requirement_pins(reqs, &[&requests, &flask]).as_deref(),
+            Some(indoc! {"
                 # comment
                 Requests[socks] == 2.31.0 ; python_version >= '3.10'
-                flask==2.2.0  # web
+                requests==2.27.1 ; python_version < '3.10'
+                flask==2.3.0  # web
                 click>=8.0
-            "}
+            "})
         );
     }
 
     #[test]
-    fn rewrite_requirement_pin_ignores_uneditable_requirements() {
+    fn only_an_exact_pin_can_move() {
         let reqs = indoc! {"
             requests>=2.28
             requests===2.28.0
             -r base.txt
         "};
-        assert!(rewrite_requirement_pin(reqs, "requests", "2.31.0").is_none());
+        let requests = change("requests", "2.28.0", "2.31.0");
+        assert!(!holds_pin(reqs, &requests));
+        assert_eq!(rewrite_requirement_pins(reqs, &[&requests]), None);
     }
 
     #[test]
-    fn rewrite_requirement_pin_refuses_hash_checked_requirements() {
-        let inline = indoc! {"
-            requests==2.28.0 --hash=sha256:old
-        "};
-        assert!(rewrite_requirement_pin(inline, "requests", "2.31.0").is_none());
-
-        let continuation = indoc! {r"
-            requests==2.28.0 \
-                --hash=sha256:old
-        "};
-        assert!(rewrite_requirement_pin(continuation, "requests", "2.31.0").is_none());
-
-        let require_hashes = indoc! {"
-            --require-hashes
-            requests==2.28.0
-        "};
-        assert!(rewrite_requirement_pin(require_hashes, "requests", "2.31.0").is_none());
+    fn hashed_pins_are_recognized() {
+        for reqs in [
+            indoc! {"
+                requests==2.28.0 --hash=sha256:old
+            "},
+            indoc! {r"
+                requests==2.28.0 \
+                    --hash=sha256:old
+            "},
+        ] {
+            assert!(pins_by_hash(reqs, "Requests"), "{reqs}");
+        }
+        assert!(!pins_by_hash("requests==2.28.0\n", "requests"));
     }
 
     #[test]
