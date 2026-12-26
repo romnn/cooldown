@@ -1037,6 +1037,86 @@ fn an_indirect_module_follows_a_requirer_that_needs_it_newer() {
     assert_eq!(report.warnings_of_kind("unpaired_move").len(), 1);
 }
 
+/// Writes the tidy module `example.com/<name>` into the directory `name`.
+/// It requires `dependency` at `version` and imports its root package.
+fn write_module(fixture: &Fixture, name: &str, dependency: &str, version: &str) {
+    fixture.write(
+        &format!("{name}/go.mod"),
+        &formatdoc! {"
+            module example.com/{name}
+
+            go 1.21
+
+            require {dependency} {version}
+        "},
+    );
+    fixture.write(
+        &format!("{name}/{name}.go"),
+        &formatdoc! {r#"
+            package {name}
+
+            import _ "{dependency}"
+        "#},
+    );
+    fixture
+        .run_tool("go", &["-C", name, "mod", "tidy"], &[("GOWORK", "off")])
+        .expect_success();
+}
+
+/// A module that the `go.work` above it does not list is judged and upgraded by its own `go.mod`:
+/// left to itself, `go` answers for the listed module instead (#471).
+/// `GOWORK` can name a workspace as well, which does not list the copy a dry run works on (#468).
+#[test]
+fn a_module_outside_the_workspace_is_judged_by_its_own_go_mod() {
+    skip_if_missing!("go");
+    let fixture = Fixture::new();
+    fixture.write("go.work", "go 1.21\n\nuse ./app\n");
+    write_module(&fixture, "app", "github.com/spf13/pflag", "v1.0.5");
+    write_module(&fixture, "tools", "github.com/google/uuid", "v1.5.0");
+
+    // uuid v1.5.0 was tagged on 2023-12-12, and v1.6.0 on 2024-01-23.
+    let young = fixture.cooldown_json(&["check", "--freeze", "2023-12-01T00:00:00Z"]);
+    let violations: Vec<String> = young.item_names().into_iter().collect();
+    assert_eq!(violations, ["github.com/google/uuid"], "{young:#?}");
+
+    let work = fixture.root().join("go.work");
+    let work = [("GOWORK", work.to_str().expect("UTF-8 path"))];
+    let args = [
+        "upgrade",
+        "--freeze",
+        "2024-06-01T00:00:00Z",
+        "--package",
+        "github.com/google/*",
+    ];
+    for env in [&[][..], &work] {
+        let planned = fixture.cooldown_json_env(&[&args[..], &["--dry-run"]].concat(), env);
+        assert!(planned.ok(), "{planned:#?}");
+        assert_eq!(planned.summary_applied(), 1, "{planned:#?}");
+    }
+    let upgraded = fixture.cooldown_json(&args);
+    assert!(upgraded.ok(), "{upgraded:#?}");
+    let pins = go_mod_pins(&fixture.read_bytes("tools/go.mod"));
+    let landed = pins.get("github.com/google/uuid");
+    assert_eq!(landed.map(String::as_str), Some("v1.6.0"));
+}
+
+/// An `upgrade` in a workspace leaves out a release its author retracted, as `go` does (#473).
+/// compress v1.18.1 of 2025-10-02 is retracted, v1.18.0 is of 2025-02-19, and v1.18.2 of 2025-12-01.
+#[test]
+fn upgrade_in_a_workspace_leaves_out_a_retracted_release() {
+    skip_if_missing!("go");
+    let fixture = Fixture::new();
+    fixture.write("go.work", "go 1.21\n\nuse ./app\n");
+    write_module(&fixture, "app", "github.com/klauspost/compress", "v1.17.11");
+
+    let upgraded = fixture.cooldown_json(&["upgrade", "--freeze", "2025-11-20T00:00:00Z"]);
+
+    assert!(upgraded.ok(), "{upgraded:#?}");
+    let pins = go_mod_pins(&fixture.read_bytes("app/go.mod"));
+    let landed = pins.get("github.com/klauspost/compress");
+    assert_eq!(landed.map(String::as_str), Some("v1.18.0"));
+}
+
 /// A held upgrade of a workspace module leaves the workspace's `go.work` as it found it.
 /// The trial's `go get` raises `go.work` to the Go the candidates need before the commit-pin
 /// check refuses them, so the rollback must restore `go.work` along with the module's `go.mod`.

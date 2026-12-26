@@ -77,12 +77,8 @@ impl GoTool {
         if let Some(map) = cache.get(&project.root) {
             return Arc::clone(map);
         }
-        let map = Arc::new(
-            self.go
-                .list_versions(&project.root)
-                .await
-                .unwrap_or_default(),
-        );
+        let versions = async { self.go.module(&project.root).await?.list_versions().await };
+        let map = Arc::new(versions.await.unwrap_or_default());
         cache.insert(project.root.clone(), Arc::clone(&map));
         map
     }
@@ -179,7 +175,7 @@ impl ToolRead for GoTool {
     async fn dependencies(&self, project: &Project, scope: DepScope) -> Result<Vec<Dependency>> {
         let proxy = self.proxy(project).await?;
         let registry_of = |module: &str| proxy.registry_name(module);
-        graph::dependencies(&self.go, registry_of, project, scope).await
+        graph::dependencies(&self.go.module(&project.root).await?, registry_of, scope).await
     }
 
     async fn native_policy(&self, _project: &Project) -> Result<Option<NativePolicyLayer>> {
@@ -187,7 +183,7 @@ impl ToolRead for GoTool {
     }
 
     async fn verify_lock_current(&self, project: &Project) -> Result<LockVerifyReport> {
-        graph::verify_lock_current(&self.go, project).await
+        graph::verify_lock_current(&self.go.module(&project.root).await?).await
     }
 }
 
@@ -292,6 +288,6 @@ impl ToolWrite for GoTool {
     }
 
     async fn build(&self, project: &Project) -> Result<VerifyReport> {
-        self.go.build(&project.root).await
+        self.go.module(&project.root).await?.build().await
     }
 }

@@ -1,27 +1,26 @@
 use super::GO_ID;
 use super::releases::{classify_quality, major_key_for_path};
-use crate::gocmd::{Go, GoModule};
+use crate::gocmd::{GoModule, ModuleGo};
 use crate::gomod;
 use crate::proxy::GoProxy;
 use cooldown_core::{
-    DepScope, Dependency, LockStatus, LockVerifyReport, PackageId, PackageRegistry, Project,
-    Release, ReleaseOrder, Result, Version,
+    DepScope, Dependency, LockStatus, LockVerifyReport, PackageId, PackageRegistry, Release,
+    ReleaseOrder, Result, Version,
 };
 use std::collections::HashMap;
 
 pub(super) async fn dependencies(
-    go: &Go,
+    go: &ModuleGo,
     registry_of: impl Fn(&str) -> Option<String>,
-    project: &Project,
     scope: DepScope,
 ) -> Result<Vec<Dependency>> {
-    let modules = build_modules(go, project).await?;
+    let modules = build_modules(go).await?;
     let main_path = modules
         .iter()
         .find(|module| module.main)
         .map(|module| module.path.clone())
         .unwrap_or_default();
-    let floors = go.mod_graph_floors(&project.root, &main_path).await?;
+    let floors = go.mod_graph_floors(&main_path).await?;
 
     let mut deps = Vec::new();
     for module in &modules {
@@ -47,10 +46,10 @@ pub(super) async fn dependencies(
 /// left out.
 /// In workspace mode the workspace's other modules take part in version selection, so one module's
 /// `go.mod` no longer names every module its build compiles, and every module stays.
-async fn build_modules(go: &Go, project: &Project) -> Result<Vec<GoModule>> {
-    let modules = go.list_modules(&project.root).await?;
-    let facts = gomod::from_json(&go.mod_edit_json(&project.root).await?)?;
-    if !facts.requires_every_build_module() || go.workspace_file(&project.root).await?.is_some() {
+async fn build_modules(go: &ModuleGo) -> Result<Vec<GoModule>> {
+    let modules = go.list_modules().await?;
+    let facts = gomod::from_json(&go.mod_edit_json().await?)?;
+    if !facts.requires_every_build_module() || go.workspace().is_some() {
         return Ok(modules);
     }
     // `go.mod` requires a module by its own path, before any `replace`.
@@ -77,8 +76,8 @@ pub(super) async fn locked_release(proxy: &GoProxy, dep: &Dependency) -> Result<
     })
 }
 
-pub(super) async fn verify_lock_current(go: &Go, project: &Project) -> Result<LockVerifyReport> {
-    match go.mod_tidy_is_clean(&project.root).await {
+pub(super) async fn verify_lock_current(go: &ModuleGo) -> Result<LockVerifyReport> {
+    match go.mod_tidy_is_clean().await {
         Ok(true) => Ok(LockVerifyReport {
             status: LockStatus::Current,
             detail: "go.mod/go.sum are tidy".to_string(),
@@ -89,7 +88,7 @@ pub(super) async fn verify_lock_current(go: &Go, project: &Project) -> Result<Lo
             status: LockStatus::Stale,
             detail: format!(
                 "go.mod/go.sum are stale in {}; run `go mod tidy`",
-                project.root
+                go.root()
             ),
         }),
         Err(error) => Err(error),
@@ -131,7 +130,9 @@ fn dependency_of(
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
+    use crate::gocmd::Go;
     use color_eyre::eyre;
+    use cooldown_core::Project;
     use indoc::{formatdoc, indoc};
 
     /// A project with a scripted `go` that prints a fixed module graph, `go.mod` and `GOWORK`.
@@ -144,7 +145,8 @@ mod tests {
 
     /// The scripted graph: the main module, a direct requirement, an indirect requirement, a
     /// module only the graph holds, and a requirement replaced by a fork.
-    /// `go_directive` is the `go.mod`'s `go` line (JSON), and `gowork` what `go env GOWORK` prints.
+    /// `go_directive` is the `go.mod`'s `go` line (JSON), and `gowork` what `go env GOWORK` prints,
+    /// a workspace that lists the module.
     fn scripted_graph(go_directive: &str, gowork: &str) -> eyre::Result<ScriptedGraph> {
         use std::os::unix::fs::PermissionsExt as _;
 
@@ -186,6 +188,7 @@ mod tests {
                   "list -m") cat list.json ;;
                   "mod edit") cat gomod.json ;;
                   "env GOWORK") cat gowork.txt ;;
+                  "work edit") printf '{"Use": [{"DiskPath": "%s"}]}' "$PWD" ;;
                   "mod graph") ;;
                   *) exit 1 ;;
                 esac
@@ -208,7 +211,12 @@ mod tests {
     }
 
     async fn dependency_names(graph: &ScriptedGraph) -> eyre::Result<Vec<String>> {
-        let deps = dependencies(&graph.go, |_| None, &graph.project, DepScope::Graph).await?;
+        let deps = dependencies(
+            &graph.go.module(&graph.project.root).await?,
+            |_| None,
+            DepScope::Graph,
+        )
+        .await?;
         Ok(deps.into_iter().map(|dep| dep.package.name).collect())
     }
 
