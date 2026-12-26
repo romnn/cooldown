@@ -120,6 +120,7 @@ pub(super) async fn releases(
     // not just the current pin and newer. The floor is the current pin for a graph-held dep (no extra
     // work) and usually just below it otherwise, so this stays clear of the historical-tag burst the
     // timing skip in `own_path_releases` avoids.
+    // Without a floor, `fix` asks for older dates one by one (see `older_release_date`).
     let timing_floor = dep
         .graph_floor
         .as_ref()
@@ -222,6 +223,24 @@ async fn drop_foreign_declarations(
     Ok(kept)
 }
 
+/// The publish time of the older `version` of `dep`, or `None` when it is unknown or the version's
+/// `go.mod` declares another path than the locked one's does, so `go get` would refuse it.
+pub(super) async fn older_release_date(
+    proxy: &GoProxy,
+    dep: &Dependency,
+    version: &Version,
+) -> Result<Option<jiff::Timestamp>> {
+    let module = dep.package.name.as_str();
+    let older = proxy.declared_path(module, version.as_str()).await?;
+    let locked = proxy.declared_path(module, dep.current.as_str()).await?;
+    if let (Some(older), Some(locked)) = (older, locked)
+        && older != locked
+    {
+        return Ok(None);
+    }
+    proxy.published_at(&dep.package, version, &[]).await
+}
+
 /// Build the module's own-path [`RawRelease`]s, fetching publish times only for `timing_floor` and
 /// newer.
 ///
@@ -230,7 +249,7 @@ async fn drop_foreign_declarations(
 /// to the newest matured version the graph still allows, so the publish times of the
 /// `[floor, current)` window must be known too. Versions older than the floor can never be an upgrade
 /// candidate ([`evaluate`] only considers releases ordered above the current pin), the checked pin,
-/// nor a downgrade target (it would fall below the graph floor), so their publish time is never read.
+/// nor a downgrade target (it would fall below the graph floor), so their publish time is not read.
 /// Fetching `.info` for every historical tag just to discard it is what turned a many-versioned
 /// module — the Azure SDK submodules carry ~100 tags each — into a ~100-request burst per module that
 /// tripped the proxy's rate limit on a cold cache and surfaced as spurious `error` rows. Older

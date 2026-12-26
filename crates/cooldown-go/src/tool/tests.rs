@@ -986,6 +986,49 @@ async fn a_foreign_declaration_below_the_current_version_is_not_a_downgrade_targ
     Ok(())
 }
 
+/// `releases` dates no version below the locked one that no other module requires, and `fix` asks
+/// for the date of one at a time.
+/// A version that `go get` would refuse for its `module` line has none.
+#[tokio::test]
+async fn an_older_version_is_dated_on_request() -> eyre::Result<()> {
+    let mut routes = declaring_routes(
+        "example.com/mod",
+        &[
+            ("v0.30.0", Some("example.com/mod")),
+            ("v0.31.0", Some("example.com/mod")),
+            ("v0.32.0", Some("example.dev/mod")),
+            ("v0.33.0", Some("example.com/mod")),
+        ],
+    );
+    routes.insert(
+        "/example.com/mod/@v/v0.30.0.info".to_string(),
+        (500, "nobody asks for this version"),
+    );
+    let server = TestServer::new(routes);
+    let proxied = ProxyFixture::new(&server, HttpOptions::default())?;
+    let locked = dep("example.com/mod", "v0.33.0");
+
+    let listed = proxied
+        .releases(&locked, CandidateScope::CurrentMajorOnly)
+        .await?;
+    let dated: Vec<_> = listed
+        .iter()
+        .filter(|release| release.published_at.is_some())
+        .map(|release| release.version.as_str())
+        .collect();
+    assert_eq!(dated, ["v0.33.0"]);
+
+    for (version, expected) in [
+        ("v0.32.0", None),
+        ("v0.31.0", Some("2026-01-01T00:00:00Z".parse()?)),
+    ] {
+        let version = Version::new(version);
+        let date = releases::older_release_date(&proxied.proxy, &locked, &version).await?;
+        assert_eq!(date, expected, "{version}");
+    }
+    Ok(())
+}
+
 /// A fork that a `replace` points at keeps its upstream's `module` line, which Go accepts.
 #[tokio::test]
 async fn a_module_whose_current_version_declares_another_path_keeps_every_release()

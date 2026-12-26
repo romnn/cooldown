@@ -1421,18 +1421,50 @@ pub fn downgrade_candidates(
     layers: &[PolicyLayer],
     ctx: &ResolveContext<'_>,
 ) -> Vec<Version> {
+    older_eligible(dep, releases, layers, ctx)
+        .into_iter()
+        .filter(|r| r.published_at.is_some_and(|published| published <= cutoff))
+        .map(|r| r.version.clone())
+        .collect()
+}
+
+/// The older versions without a date that `fix` would move `dep` to before any of its
+/// [`downgrade_candidates`] if they had matured, newest first.
+#[must_use]
+pub fn undated_downgrades(
+    dep: &Dependency,
+    releases: &[Release],
+    cutoff: Timestamp,
+    layers: &[PolicyLayer],
+    ctx: &ResolveContext<'_>,
+) -> Vec<Version> {
+    older_eligible(dep, releases, layers, ctx)
+        .into_iter()
+        .take_while(|r| r.published_at.is_none_or(|published| published > cutoff))
+        .filter(|r| r.published_at.is_none())
+        .map(|r| r.version.clone())
+        .collect()
+}
+
+/// The unyanked releases older than the locked one that policy lets `fix` move `dep` to, whatever
+/// their age, newest first.
+fn older_eligible<'r>(
+    dep: &Dependency,
+    releases: &'r [Release],
+    layers: &[PolicyLayer],
+    ctx: &ResolveContext<'_>,
+) -> Vec<&'r Release> {
     let Some(current) = releases.iter().find(|r| r.version == dep.current) else {
         return Vec::new();
     };
     let max_major = active_max_major(current, dep, layers, ctx, true);
-    let mut candidates: Vec<&Release> = releases
+    let mut older: Vec<&Release> = releases
         .iter()
         .filter(|r| r.order < current.order && !r.yanked)
-        .filter(|r| matches!(r.published_at, Some(published) if published <= cutoff))
         .filter(|r| downgrade_eligible(r, dep, current, max_major.as_ref(), ctx))
         .collect();
-    candidates.sort_by(|a, b| b.order.cmp(&a.order));
-    candidates.into_iter().map(|r| r.version.clone()).collect()
+    older.sort_by(|a, b| b.order.cmp(&a.order));
+    older
 }
 
 /// Whether policy lets `fix` move `dep` from its `current` release to the older `r`: a quality
@@ -1944,6 +1976,42 @@ mod tests {
         minor.kind_from_current = Some(UpdateKind::Minor);
         let verdict = evaluate_fix(&dep, &[minor, current], &layers, &ctx(), now);
         assert_eq!(verdict.held, Some(FixHold::Ineligible));
+    }
+
+    /// Only what a date could make the target is worth one: an eligible version above the newest
+    /// matured one.
+    #[test]
+    fn undated_downgrades_end_at_the_newest_matured_version() {
+        let release = |version: &str, order, published: Option<&str>| Release {
+            published_at: published.map(|at| at.parse().expect("instant")),
+            ..dated(version, order, "2026-01-01T00:00:00Z")
+        };
+        let mut prerelease = release("1.4.0-rc.1", 5, None);
+        prerelease.quality = ReleaseQuality::Prerelease;
+        let mut yanked = release("1.3.0", 4, None);
+        yanked.yanked = true;
+        let releases = [
+            release("1.0.0", 1, None),
+            release("1.1.0", 2, Some("2025-06-01T00:00:00Z")),
+            release("1.2.0", 3, None),
+            yanked,
+            prerelease,
+            release("1.4.0", 6, Some("2026-01-06T00:00:00Z")),
+            release("1.5.0", 7, None),
+            release("1.6.0", 8, Some("2026-01-07T00:00:00Z")),
+            release("1.7.0", 9, None),
+        ];
+        let cutoff = "2026-01-01T00:00:00Z".parse().expect("cutoff");
+
+        let undated = undated_downgrades(
+            &fix_dep("1.6.0"),
+            &releases,
+            cutoff,
+            &[seven_day_layer()],
+            &ctx(),
+        );
+
+        assert_eq!(undated, [Version::new("1.5.0"), Version::new("1.2.0")]);
     }
 
     #[test]

@@ -49,6 +49,7 @@ use cooldown_core::{
     ProjectMutationState, Release, ResolveContext, SkipReason, Skipped, Status, TargetFallback,
     UpdateKind, Version, check_pin_advised, check_step_advised, downgrade_candidates,
     evaluate_advised, evaluate_ceiling_hold_advised, evaluate_fix_advised, exceeds_max_major,
+    undated_downgrades,
 };
 use std::cmp::Ordering;
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -3690,7 +3691,7 @@ impl<'a, 'b> ProjectUpgradeExecutor<'a, 'b> {
             result,
         } in fetched
         {
-            let releases = match result {
+            let mut releases = match result {
                 Ok(releases) => releases,
                 Err(error) => {
                     errors.push(self.project_diag(&error, Some(&dep.package.name)));
@@ -3700,22 +3701,65 @@ impl<'a, 'b> ProjectUpgradeExecutor<'a, 'b> {
             let advised =
                 advisories.and_then(|project| project.classify(self.ctx.reader, &dep, &releases));
             let advisory_ctx = advised.as_ref().map(ClassifiedAdvisories::context);
-            let fix = evaluate_fix_advised(
-                &dep,
-                &releases,
-                advisory_ctx.as_ref(),
-                &self.ctx.pctx.policy.layers,
-                &dep_resolve_ctx(rctx, &dep),
-                self.ws.now(),
-            );
+            let evaluate = |releases: &[Release]| {
+                evaluate_fix_advised(
+                    &dep,
+                    releases,
+                    advisory_ctx.as_ref(),
+                    &self.ctx.pctx.policy.layers,
+                    &dep_resolve_ctx(rctx, &dep),
+                    self.ws.now(),
+                )
+            };
+            let mut fix = evaluate(&releases);
             if fix.current.status == Status::CurrentInCooldown
                 && self.immovable(&dep, authority).is_none()
             {
+                let cutoff = fix.current.window.cutoff(self.ws.now());
+                match self
+                    .date_downgrades(&dep, &mut releases, cutoff, rctx)
+                    .await
+                {
+                    Ok(true) => fix = evaluate(&releases),
+                    Ok(false) => {}
+                    Err(error) => {
+                        errors.push(self.project_diag(&error, Some(&dep.package.name)));
+                        continue;
+                    }
+                }
                 violations.insert((dep.package.name.clone(), dep.current.as_str().to_string()));
             }
             evaluated.push((dep, releases, fix, advised));
         }
         (evaluated, violations)
+    }
+
+    /// Dates the older `releases` of the too-fresh `dep` that were listed without a date, newest
+    /// first, until one was published by `cutoff`, and returns whether one was.
+    async fn date_downgrades(
+        &self,
+        dep: &Dependency,
+        releases: &mut [Release],
+        cutoff: jiff::Timestamp,
+        rctx: &ResolveContext<'_>,
+    ) -> cooldown_core::Result<bool> {
+        let layers = &self.ctx.pctx.policy.layers;
+        let fetch = Workspace::fetch_context(self.ctx.pctx, self.ctx.opts);
+        for version in
+            undated_downgrades(dep, releases, cutoff, layers, &dep_resolve_ctx(rctx, dep))
+        {
+            let published = self
+                .ws
+                .older_release_date(self.ctx.reader, dep, &version, &fetch)
+                .await?;
+            for release in releases.iter_mut().filter(|r| r.version == version) {
+                release.published_at = published;
+            }
+            if published.is_some_and(|published| published <= cutoff) {
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
 
     /// Plan downgrades for `fix`: every dependency whose locked version is too fresh moves to the
