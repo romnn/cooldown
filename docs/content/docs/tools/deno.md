@@ -10,7 +10,9 @@ weight: 12
 
 ## What it reads
 
-A Deno project is a `deno.json` with its `deno.lock`.
+A Deno project is a `deno.json` with its `deno.lock`, in the format Deno 2 writes. Deno keeps an older
+lock as it is, so `cooldown` reports one as `lockfile_unreadable`. Delete it and run `deno install`
+to get a current one.
 
 ## Registry
 
@@ -25,6 +27,9 @@ Deno mixes two registries, and each dependency is resolved against its own sourc
 `cooldown` runs `deno`, or the program `COOLDOWN_DENO` names:
 
 - **`check`:** proves the lock current, as described below.
+- **`upgrade` and `fix`:** move the version in every import of a package and keep its subpath. A range
+  that admits the new version stays, unless you pass `--rewrite`. An import of one exact version is
+  held.
 - **`--build`:** runs `deno install`.
 
 ### How `check` proves the lock current

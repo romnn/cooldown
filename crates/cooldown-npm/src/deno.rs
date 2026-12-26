@@ -7,11 +7,11 @@
 //! Both registries speak `SemVer`, so the version model is shared.
 
 use crate::jsr::{JSR, JsrRegistry};
-use crate::lock::{NameVersion, split_name_version};
+use crate::manifest::{bump_range, remove_entries, replace_declared_range};
 use crate::nodecmd::{EnvOverride, NodeCmd};
 use crate::registry::{NPM, NpmRegistry, copy_artifact};
 use crate::tool::{build_releases, classify_quality};
-use crate::version;
+use crate::version::{self, RangeMatch};
 use async_trait::async_trait;
 use camino::{Utf8Path, Utf8PathBuf};
 use cooldown_adapter_util::{canonical_path, outside_project, supervised_output};
@@ -20,12 +20,12 @@ use cooldown_core::{
     CoreError, DepScope, Dependency, FetchContext, LockStatus, LockVerifyReport, NativePolicyLayer,
     PackageId, PackageRegistry, Plan, PreparedMutation, Project, ProjectMarker,
     ProjectMutationFile, ProjectMutationJournal, ProjectMutationState, Release, ReleaseFetcher,
-    ReleaseOrder, Result, SkipReason, Skipped, ToolId, ToolRead, ToolWrite, UpdateKind,
-    VerifyReport, Version, failure_detail,
+    ReleaseOrder, Result, RewriteMode, SkipReason, Skipped, ToolId, ToolRead, ToolWrite,
+    UpdateKind, VerifyReport, Version, failure_detail,
 };
 use cooldown_registry::SharedHttp;
-use std::collections::hash_map::Entry;
-use std::collections::{HashMap, HashSet};
+use std::cmp::Ordering;
+use std::collections::{BTreeSet, HashMap, HashSet};
 
 /// The [`ToolId`] for the Deno adapter (`"deno"`).
 pub const DENO_ID: ToolId = ToolId("deno");
@@ -81,82 +81,232 @@ impl DenoTool {
     }
 }
 
-/// The registry-backed parts of a `deno.lock` specifier.
+/// A package by the registry it comes from.
+type Package = (&'static str, String);
+
+/// A specifier of a package on a registry, such as `jsr:@std/fmt@^1.0.0/colors`.
 #[derive(Debug, PartialEq)]
-struct SpecifierParts {
-    /// The registry the specifier's scheme names: [`NPM`] or [`JSR`].
+struct Specifier<'a> {
     registry: &'static str,
-    /// The package name, with a scope's leading `@` preserved.
-    name: String,
-    /// The requested version.
+    /// The package name, with a scope's leading `@`.
+    name: &'a str,
+    /// Everything up to the version requirement.
+    before: &'a str,
+    /// The version requirement.
+    range: &'a str,
+    /// The path inside the package, with its leading slash, or nothing.
+    subpath: &'a str,
+}
+
+impl<'a> Specifier<'a> {
+    /// Reads `text`, or returns `None` when it names no registry package or no version.
+    fn parse(text: &'a str) -> Option<Self> {
+        let (scheme, path) = text.split_once(':')?;
+        let registry = match scheme {
+            "npm" => NPM,
+            "jsr" => JSR,
+            _ => return None,
+        };
+        // An import that maps a directory spells the package `jsr:/@std/path@1/`.
+        let (name, rest) = split_package(path.strip_prefix('/').unwrap_or(path))?;
+        let (range, subpath) = rest.split_at(rest.find('/').unwrap_or(rest.len()));
+        Some(Specifier {
+            registry,
+            name,
+            before: text.strip_suffix(rest)?,
+            range,
+            subpath,
+        })
+    }
+
+    fn with_range(&self, range: &str) -> String {
+        format!("{}{range}{}", self.before, self.subpath)
+    }
+
+    fn package(&self) -> Package {
+        (self.registry, self.name.to_string())
+    }
+
+    /// The specifier as a lock has it, without a path.
+    fn requirement(&self) -> String {
+        format!("{}:{}@{}", self.registry, self.name, self.range)
+    }
+}
+
+/// Splits `name@rest` at the `@` that ends the name, which may start with a scope.
+fn split_package(text: &str) -> Option<(&str, &str)> {
+    let scope = if text.starts_with('@') {
+        text.find('/')? + 1
+    } else {
+        0
+    };
+    let end = scope + text.get(scope..)?.find(['@', '/'])?;
+    Some((text.get(..end)?, text.get(end..)?.strip_prefix('@')?))
+}
+
+/// The version of a locked release, without the peers Deno resolved it with
+/// (`18.3.1_react@18.3.1`).
+fn without_peers(version: &str) -> &str {
+    version
+        .split_once('_')
+        .map_or(version, |(version, _)| version)
+}
+
+/// Parses the text of a `deno.lock`.
+///
+/// # Errors
+///
+/// Returns [`CoreError::LockUnreadable`] when it is not JSON or has a version other than the ones
+/// Deno 2 writes, whose packages sit elsewhere in the document.
+fn parse_lock(content: &str) -> Result<serde_json::Value> {
+    let lock: serde_json::Value = serde_json::from_str(content)
+        .map_err(|error| CoreError::LockUnreadable(format!("deno.lock: {error}")))?;
+    match lock.get("version").and_then(serde_json::Value::as_str) {
+        Some("4" | "5") => Ok(lock),
+        version => Err(CoreError::LockUnreadable(format!(
+            "deno.lock has version {}, which cooldown does not read; delete it and run \
+             `deno install` to write a current one",
+            version.unwrap_or("none")
+        ))),
+    }
+}
+
+/// The versions a `deno.lock` holds.
+#[derive(Default)]
+struct Locked {
+    /// Every version of each package.
+    versions: HashMap<Package, Vec<String>>,
+    /// What the project's own imports resolve to.
+    imports: Vec<LockedImport>,
+}
+
+/// An import of the project as `deno.lock` has it.
+struct LockedImport {
+    package: Package,
+    /// The version requirement, which Deno can spell shorter than the project does, such as `1` for
+    /// `^1.0.0`.
+    range: String,
     version: String,
 }
 
-/// Splits a `deno.lock` specifier (`npm:lodash@4.17.15`, `jsr:@std/path@1.0.0`) into its registry,
-/// package name, and requested version. An unknown scheme (e.g. an `https:` import) yields `None`,
-/// so only registry-backed dependencies are surfaced.
-fn split_specifier(spec: &str) -> Option<SpecifierParts> {
-    let (scheme, rest) = spec.split_once(':')?;
-    let registry = match scheme {
-        "npm" => NPM,
-        "jsr" => JSR,
-        _ => return None,
-    };
-    let NameVersion { name, version, .. } = split_name_version(rest)?;
-    Some(SpecifierParts {
-        registry,
-        name,
-        version,
-    })
+/// The specifiers of the project's imports in `lock`.
+///
+/// Deno records a workspace member's imports under the member, and the root's own beside them.
+fn project_imports(lock: &serde_json::Value) -> impl Iterator<Item = &str> {
+    let members = lock
+        .pointer("/workspace/members")
+        .and_then(serde_json::Value::as_object);
+    lock.get("workspace")
+        .into_iter()
+        .chain(members.into_iter().flat_map(serde_json::Map::values))
+        .filter_map(|importer| importer.get("dependencies")?.as_array())
+        .flatten()
+        .filter_map(serde_json::Value::as_str)
 }
 
-/// The resolved lock's `name -> (registry, newest version)` map, the snapshot `apply` diffs
-/// before/after the whole-graph re-resolve so *every* net version change is reported (the planned
-/// moves, the collateral churn the joint resolve forced on other packages, and the candidates left
-/// held below their target). A Deno graph spans two registries, so both the `jsr` and `npm` sections
-/// are read; a name that resolves to several copies keeps its newest, so a moved direct declaration
-/// is never masked by a stale transitive copy of the same name. An unparsable lock yields an empty
-/// map, so a package that moved is still reported (never silent).
-fn locked_versions(content: &str) -> HashMap<String, (&'static str, String)> {
-    let Ok(lock) = serde_json::from_str::<serde_json::Value>(content) else {
-        return HashMap::new();
-    };
-    let mut out: HashMap<String, (&'static str, String)> = HashMap::new();
-    for registry in [JSR, NPM] {
-        let Some(section) = lock.get(registry).and_then(|v| v.as_object()) else {
-            continue;
-        };
-        for key in section.keys() {
-            let Some(NameVersion { name, version, .. }) = split_name_version(key) else {
-                continue;
-            };
-            match out.entry(name) {
-                Entry::Occupied(mut slot) => {
-                    if version::compare(&version, &slot.get().1).is_gt() {
-                        *slot.get_mut() = (registry, version);
+impl Locked {
+    /// Reads `lock`.
+    fn read(lock: &serde_json::Value) -> Self {
+        let mut locked = Locked::default();
+        for registry in [JSR, NPM] {
+            let section = lock.get(registry).and_then(serde_json::Value::as_object);
+            for key in section.into_iter().flat_map(serde_json::Map::keys) {
+                if let Some((name, version)) = split_package(key) {
+                    let versions = locked
+                        .versions
+                        .entry((registry, name.to_string()))
+                        .or_default();
+                    // Deno locks a version once for each set of peers.
+                    let version = without_peers(version).to_string();
+                    if !versions.contains(&version) {
+                        versions.push(version);
                     }
-                }
-                Entry::Vacant(slot) => {
-                    slot.insert((registry, version));
                 }
             }
         }
+        for specifier in project_imports(lock) {
+            let resolved = lock
+                .get("specifiers")
+                .and_then(|specifiers| specifiers.get(specifier)?.as_str());
+            if let (Some(import), Some(version)) = (Specifier::parse(specifier), resolved) {
+                locked.imports.push(LockedImport {
+                    package: import.package(),
+                    range: import.range.to_string(),
+                    version: without_peers(version).to_string(),
+                });
+            }
+        }
+        locked
     }
-    out
+
+    /// The version that the project's `import` resolves to.
+    ///
+    /// An import whose range the lock spells in another way gets the newest version it admits of
+    /// those that the project imports.
+    fn resolved(&self, import: &Specifier<'_>) -> Option<&str> {
+        let package = import.package();
+        let imports = || {
+            self.imports
+                .iter()
+                .filter(|locked| locked.package == package)
+        };
+        let spelled = imports().find(|locked| locked.range == import.range);
+        let admitted = || {
+            imports()
+                .filter(|locked| version::version_in_range(import.range, &locked.version))
+                .max_by(|a, b| version::compare(&a.version, &b.version))
+        };
+        spelled
+            .or_else(admitted)
+            .map(|locked| locked.version.as_str())
+    }
+
+    /// The versions of `change`'s package that the change is about: what the project's imports
+    /// resolve to, or for a transitive all that are locked.
+    fn versions_of(&self, change: &Change) -> Vec<&str> {
+        let Some(package) = package_of(change) else {
+            return Vec::new();
+        };
+        if change.direct {
+            let imports = self.imports.iter();
+            return imports
+                .filter(|locked| locked.package == package)
+                .map(|locked| locked.version.as_str())
+                .collect();
+        }
+        let versions = self.versions.get(&package).into_iter().flatten();
+        versions.map(String::as_str).collect()
+    }
+
+    /// Whether `change`'s package left the version it starts from and landed at its target.
+    ///
+    /// Only the window moves a transitive, so it can land beyond its target too.
+    fn reached(&self, change: &Change) -> bool {
+        let beyond = if change.downgrade {
+            Ordering::Less
+        } else {
+            Ordering::Greater
+        };
+        let versions = self.versions_of(change);
+        let left = versions
+            .iter()
+            .all(|version| version::compare(version, change.from.as_str()).is_ne());
+        let landed = versions.iter().any(|version| {
+            let ordering = version::compare(version, change.to.as_str());
+            ordering.is_eq() || (!change.direct && ordering == beyond)
+        });
+        left && landed
+    }
 }
 
-/// Whether a planned candidate landed at or beyond its target in `after`, respecting the move's
-/// direction: a forward move must reach at/above its target, a downgrade at/below it. A package the
-/// resolve dropped from the lock (no entry) counts as not reached.
-fn reached(after: &HashMap<String, (&'static str, String)>, change: &Change) -> bool {
-    after.get(&change.package.name).is_some_and(|(_, landed)| {
-        let ordering = version::compare(landed, change.to.as_str());
-        if change.downgrade {
-            ordering.is_le()
-        } else {
-            ordering.is_ge()
-        }
-    })
+/// The package `change` moves, or `None` when its registry is not one of Deno's.
+fn package_of(change: &Change) -> Option<Package> {
+    let registry = match change.package.registry.as_deref() {
+        Some(JSR) => JSR,
+        Some(NPM) | None => NPM,
+        Some(_) => return None,
+    };
+    Some((registry, change.package.name.clone()))
 }
 
 /// A net version change `apply` derived from the before/after lock diff for a package the plan did
@@ -177,10 +327,6 @@ fn collateral_change(registry: &'static str, name: &str, from: &str, to: &str) -
     }
 }
 
-/// The held skip for a candidate the joint resolve could not place at its target. Deno's resolver
-/// imposes no transitive `==` ceiling (the npm family floats a transitive up unless a manifest pins
-/// it), so there is no structural blocker to attribute — the candidate names itself, yielding the
-/// unattributed graph-ceiling message.
 /// The net version changes of the before/after lock diff that `applied` does not already report,
 /// as sorted collateral rows.
 ///
@@ -191,21 +337,25 @@ fn collateral_change(registry: &'static str, name: &str, from: &str, to: &str) -
 /// *different* landing (a directional overshoot the executor re-verifies into a skip) does not
 /// suppress the movement row either. Matching the destination rather than the exact `(from, to)`
 /// pair keeps a candidate planned off a stale duplicate copy from double-reporting its move.
-fn collateral_changes(
-    before: &HashMap<String, (&'static str, String)>,
-    after: &HashMap<String, (&'static str, String)>,
-    applied: &[Change],
-) -> Vec<Change> {
-    let reported = |name: &str, to: &str| {
+///
+/// A package locked at several versions on either side is left out, since its versions alone do not
+/// say which one became which; the lock comparison lists them as added and removed.
+fn collateral_changes(before: &Locked, after: &Locked, applied: &[Change]) -> Vec<Change> {
+    let reported = |package: &Package, to: &str| {
         applied.iter().any(|change| {
-            change.package.name == name && version::compare(change.to.as_str(), to).is_eq()
+            package_of(change).as_ref() == Some(package)
+                && version::compare(change.to.as_str(), to).is_eq()
         })
     };
     let mut changes: Vec<Change> = before
+        .versions
         .iter()
-        .filter_map(|(name, (_, from))| {
-            let (registry, to) = after.get(name)?;
-            (version::compare(from, to).is_ne() && !reported(name, to))
+        .filter_map(|(package, from)| {
+            let ([from], [to]) = (from.as_slice(), after.versions.get(package)?.as_slice()) else {
+                return None;
+            };
+            let (registry, name) = package;
+            (version::compare(from, to).is_ne() && !reported(package, to))
                 .then(|| collateral_change(registry, name, from, to))
         })
         .collect();
@@ -217,16 +367,12 @@ fn collateral_changes(
 ///
 /// Nothing names a requirement that caps it, so it is a resolver conflict that says what the
 /// resolve left instead.
-fn unreached_hold(change: &Change, after: &HashMap<String, (&'static str, String)>) -> Skipped {
+fn unreached_hold(change: &Change, after: &Locked) -> Skipped {
     let to = &change.to;
-    // The map keeps one registry's entry per name, so a version from another registry is not
-    // what this move left.
-    let landed = after
-        .get(&change.package.name)
-        .filter(|(registry, _)| change.package.registry.as_deref() == Some(*registry));
+    let versions = after.versions_of(change);
+    let landed = versions.iter().max_by(|a, b| version::compare(a, b));
     let detail = match landed {
-        Some((_, landed)) => format!("requested {to}, resolved {landed}"),
-        // Absent, or only another registry's entry is known: nothing shows what this move left.
+        Some(landed) => format!("requested {to}, resolved {landed}"),
         None => format!("requested {to}, which the resolve did not land"),
     };
     Skipped {
@@ -261,74 +407,114 @@ fn deno_cutoff_arg(cutoff: Option<&str>) -> Option<String> {
     (minutes > 0).then(|| minutes.to_string())
 }
 
-/// Pin the `deno.json`/`deno.jsonc` import that resolves `(scheme, name)` to the exact `target`,
-/// rewriting its specifier to `<scheme>:<name>@<target>`.
+/// Every import of a `deno.json` that names a registry package, as its alias and specifier.
 ///
-/// Deno's `deno install` is conservative — it keeps an existing lock pin even when the window would
-/// exclude it, and a range like `^1.4.0` re-resolves to the window-newest, not cooldown's per-package
-/// target. So the only way to land exactly `change.to` (the version cooldown computed under this
-/// package's own window) is to narrow its declared specifier to that exact version; the resolve then
-/// pins it there in both directions (a forward move or a `fix` downgrade). This mirrors cargo's
-/// `--precise`/pnpm's `update <pkg>@<target>` — the per-package target encodes the per-package window,
-/// so pinning it enforces that window exactly while the `--minimum-dependency-age` cutoff floors the
-/// transitives. A candidate not declared in the manifest (a transitive) has no import to pin and is
-/// left to the cutoff. The edit rewrites only this import's value, leaving the rest of the file
-/// byte-identical so a converged graph re-applies stably.
+/// A `deno.jsonc` with comments is not plain JSON and gives none, which leaves its imports to the
+/// cutoff.
+fn registry_imports(manifest: &str) -> Vec<(String, String)> {
+    let manifest: serde_json::Value = serde_json::from_str(manifest).unwrap_or_default();
+    manifest
+        .get("imports")
+        .and_then(serde_json::Value::as_object)
+        .into_iter()
+        .flatten()
+        .filter_map(|(alias, specifier)| Some((alias.clone(), specifier.as_str()?.to_string())))
+        .filter(|(_, specifier)| Specifier::parse(specifier).is_some())
+        .collect()
+}
+
+/// `manifest` with the version requirement of every import that `changes` move replaced by what
+/// `range` makes of it and the target, and nothing else changed.
 ///
-/// The manifests are the ones `state` carries, read as `state` expects them, and the edit lands
-/// through [`ProjectMutationState::write_owned`], so it is cooldown's own write and never one over a
-/// change someone else made.
-fn pin_import(
-    state: &mut ProjectMutationState,
-    scheme: &str,
-    name: &str,
-    target: &str,
-) -> Result<()> {
-    let manifests: Vec<Utf8PathBuf> = state
-        .files()
-        .iter()
-        .map(ProjectMutationFile::path)
-        .filter(|path| *path != Utf8Path::new("deno.lock"))
-        .map(Utf8Path::to_owned)
-        .collect();
-    for rel in manifests {
-        let Some(content) = state
-            .file(&rel)
-            .and_then(ProjectMutationFile::contents)
-            .and_then(|bytes| std::str::from_utf8(bytes).ok())
-        else {
+/// A change moves the imports that `before` resolves to the version it starts from.
+fn move_imports(
+    manifest: &str,
+    changes: &[Change],
+    before: &Locked,
+    range: &dyn Fn(&str, &str) -> String,
+) -> String {
+    let mut moved = manifest.to_string();
+    for (alias, specifier) in registry_imports(manifest) {
+        let Some(import) = Specifier::parse(&specifier) else {
             continue;
         };
-        let Ok(doc) = serde_json::from_str::<serde_json::Value>(content) else {
-            continue; // a deno.jsonc with comments is not plain JSON; leave it to the cutoff
-        };
-        let Some(imports) = doc.get("imports").and_then(|v| v.as_object()) else {
-            continue;
-        };
-        // The import alias whose specifier resolves this package, paired with that specifier. Keying
-        // the edit on the alias (not just the specifier text) targets exactly this import's value even
-        // when the alias equals the specifier or the same string appears under `scopes`.
-        let entry = imports.iter().find_map(|(alias, value)| {
-            let spec = value.as_str()?;
-            split_specifier(spec)
-                .is_some_and(|parts| parts.registry == scheme && parts.name == name)
-                .then(|| (alias.clone(), spec.to_string()))
+        let package = import.package();
+        let from = before.resolved(&import);
+        let change = changes.iter().find(|change| {
+            package_of(change).as_ref() == Some(&package) && Some(change.from.as_str()) == from
         });
-        let Some((alias, old_spec)) = entry else {
-            continue;
-        };
-        let new_spec = format!("{scheme}:{name}@{target}");
-        if old_spec == new_spec {
-            return Ok(()); // already at the target — no edit keeps the file byte-stable
+        let edited = change.and_then(|change| {
+            let next = import.with_range(&range(import.range, change.to.as_str()));
+            replace_declared_range(&moved, "imports", &alias, &specifier, &next)
+        });
+        moved = edited.unwrap_or(moved);
+    }
+    moved
+}
+
+/// The imports of `pinned`, as alias and specifier, that `declared` has with another specifier.
+fn pins(pinned: &str, declared: &str) -> Vec<(String, String)> {
+    let declared: HashMap<String, String> = registry_imports(declared).into_iter().collect();
+    let mut imports = registry_imports(pinned);
+    imports.retain(|(alias, specifier)| declared.get(alias) != Some(specifier));
+    imports
+}
+
+/// `declared` with the [`pins`] of `pinned` beside its own imports.
+fn with_pins(declared: &str, pinned: &str) -> String {
+    let mut manifest: serde_json::Value = serde_json::from_str(declared).unwrap_or_default();
+    let imports = manifest
+        .get_mut("imports")
+        .and_then(|imports| imports.as_object_mut());
+    let Some(imports) = imports else {
+        return declared.to_string();
+    };
+    for (alias, specifier) in pins(pinned, declared) {
+        imports.insert(format!("cooldown-pin/{alias}"), specifier.into());
+    }
+    manifest.to_string()
+}
+
+/// `lock` without the exact versions that the imports were pinned to for a while.
+///
+/// One that `before` or a JSR package names as well stays among the resolved specifiers.
+///
+/// Returns `None` when a lock lacks a part Deno always writes.
+fn without_pins(lock: &str, pins: &BTreeSet<String>, before: &str) -> Option<String> {
+    let parsed = parse_lock(lock).ok()?;
+    let before = parse_lock(before).ok()?;
+    let packages = parsed.get("jsr").and_then(serde_json::Value::as_object);
+    let required: HashSet<&str> = packages
+        .into_iter()
+        .flat_map(serde_json::Map::values)
+        .filter_map(|package| package.get("dependencies")?.as_array())
+        .flatten()
+        .filter_map(serde_json::Value::as_str)
+        .collect();
+    let mut lock = lock.to_string();
+    for pin in pins {
+        let key = serde_json::to_string(pin).ok()?;
+        lock = remove_entries(&lock, "workspace", &key)?;
+        let specifier = |lock: &serde_json::Value| lock.get("specifiers")?.get(pin).cloned();
+        let named = specifier(&before).is_some() || required.contains(pin.as_str());
+        if let Some(version) = specifier(&parsed).filter(|_| !named) {
+            lock = remove_entries(&lock, "specifiers", &format!("{key}: {version}"))?;
         }
-        // Reuse the package.json range editor: a byte-targeted rewrite of the `imports` → `alias`
-        // value that leaves the rest of the file untouched.
-        if let Some(updated) = crate::manifest::replace_declared_range(
-            content, "imports", &alias, &old_spec, &new_spec,
-        ) {
-            state.write_owned(&rel, updated.as_bytes())?;
+    }
+    Some(lock)
+}
+
+/// Writes each of `manifests` that differs from what `state` expects through it, as cooldown's own
+/// checked write.
+fn write_manifests(
+    state: &mut ProjectMutationState,
+    manifests: &[(Utf8PathBuf, String)],
+) -> Result<()> {
+    for (path, content) in manifests {
+        let expected = state.file(path).and_then(ProjectMutationFile::contents);
+        if expected != Some(content.as_bytes()) {
+            state.write_owned(path, content.as_bytes())?;
         }
-        return Ok(());
     }
     Ok(())
 }
@@ -476,54 +662,22 @@ fn workspace_manifest_rels(root: &Utf8Path) -> Vec<Utf8PathBuf> {
     rels
 }
 
-/// Every direct specifier the workspace declares, keyed by `(registry, name)`: the root
-/// `workspace.dependencies` unioned with each `workspace.members.<name>.dependencies`. deno records a
-/// member's own direct imports under its member entry (the root list carries only the root package's),
-/// so a dependency a member alone declares must still count as direct — otherwise it is misclassified
-/// as transitive and dropped from the default (direct-only) scope, so the upgrade never moves it.
-fn workspace_direct_specifiers(lock: &serde_json::Value) -> HashSet<(&'static str, String)> {
-    let mut direct = HashSet::new();
-    let mut collect = |array: Option<&serde_json::Value>| {
-        for spec in array
-            .and_then(|value| value.as_array())
-            .into_iter()
-            .flatten()
-        {
-            if let Some(spec) = spec.as_str()
-                && let Some(SpecifierParts { registry, name, .. }) = split_specifier(spec)
-            {
-                direct.insert((registry, name));
-            }
-        }
-    };
-    collect(lock.pointer("/workspace/dependencies"));
-    if let Some(members) = lock
-        .pointer("/workspace/members")
-        .and_then(|value| value.as_object())
-    {
-        for member in members.values() {
-            collect(member.get("dependencies"));
-        }
-    }
-    direct
-}
-
 impl DenoTool {
-    /// Re-resolve the **whole** dependency graph once under cooldown's window, pinning every planned
-    /// candidate to its EXACT per-package target, then report the full before/after `deno.lock` diff
-    /// — the cargo/pnpm whole-graph pattern, with deno's native publish-date cutoff doing the
-    /// windowing (the uv model) instead of out-of-band transitive pins.
+    /// Moves every planned package to its target and keeps the rest of the graph where it is.
     ///
-    /// Each planned candidate's declared `deno.json` specifier is narrowed to its exact `change.to`
-    /// (the version cooldown-core computed under that package's own window), then a single
-    /// `deno install --lockfile-only --minimum-dependency-age <cutoff>` settles the entire graph —
-    /// direct *and* transitive — in one pass. The cutoff is handed to deno verbatim as its native
-    /// floor, so a fresh transitive the pins drag in is capped to the project-default window, exactly
-    /// as pnpm's `minimumReleaseAge`; transitives floated past it are reconciled down by the caller's
-    /// transitive-cooldown gate. The report is the diff of the journal's pre-apply lock against the
-    /// result, so every planned candidate is reported reached or held and every collateral move of an
-    /// unplanned package surfaces as its own row — no version change is ever silent. A resolver
-    /// failure marks all candidates held and lets the caller restore the journal.
+    /// For a range, `deno install` takes the newest release the project's window admits, not the
+    /// target, which the package's own window decided, unless the project already has a release
+    /// that the range admits.
+    /// So the imports are pinned to their exact targets first, and the graph is resolved with them.
+    /// Then each range joins its pin, changed only where it excludes the target or under
+    /// [`RewriteMode::Always`], and Deno resolves it to the pinned release.
+    /// Deno would drop that release together with the pin, so the pins leave the lock and the
+    /// manifests at once ([`without_pins`]), which Deno confirms in a last run.
+    /// A transitive has no import, and only the window moves it.
+    ///
+    /// The report is the diff of the journal's lock against the result, so every planned candidate
+    /// is reported reached or held and every move of an unplanned package is a row of its own.
+    /// A resolver failure is the apply's error, which lets the caller isolate the candidate.
     ///
     /// The apply runs from `state`, the prepared `journal`'s state, which it leaves holding what
     /// the apply wrote on every exit.
@@ -539,61 +693,68 @@ impl DenoTool {
             return Ok(report);
         }
 
-        let before = journal
+        let locked = journal
             .files()
             .iter()
             .find(|file| file.path() == Utf8Path::new("deno.lock"))
             .and_then(ProjectMutationFile::contents)
             .and_then(|bytes| std::str::from_utf8(bytes).ok())
-            .map(locked_versions)
             .unwrap_or_default();
+        let before = Locked::read(&parse_lock(locked)?);
+        let manifests: Vec<(Utf8PathBuf, String)> = state
+            .files()
+            .iter()
+            .filter(|file| file.path() != Utf8Path::new("deno.lock"))
+            .filter_map(|file| {
+                let content = std::str::from_utf8(file.contents()?).ok()?;
+                Some((file.path().to_owned(), content.to_string()))
+            })
+            .collect();
+        let moved = |range: &dyn Fn(&str, &str) -> String| -> Vec<(Utf8PathBuf, String)> {
+            manifests
+                .iter()
+                .map(|(path, content)| {
+                    let content = move_imports(content, &plan.changes, &before, range);
+                    (path.clone(), content)
+                })
+                .collect()
+        };
+        let pinned = moved(&|_, target| target.to_string());
+        let declared = moved(&|range, target| {
+            // A tag such as `latest` proves nothing about a version, and Deno judges it.
+            let excluded = version::range_match(range, target) == RangeMatch::Excludes;
+            if !excluded && !matches!(plan.rewrite, RewriteMode::Always) {
+                range.to_string()
+            } else {
+                bump_range(range, target)
+            }
+        });
 
-        // Pin each planned candidate to its exact per-package target in the manifest so the
-        // conservative resolve lands that target, not the range/window-newest. A transitive (no import
-        // to pin) is windowed by the cutoff alone.
+        write_manifests(state, &pinned)?;
+        let mut lock = self.relock(project, state).await?;
+        if declared != pinned {
+            let pairs = || declared.iter().zip(&pinned);
+            let joined: Vec<(Utf8PathBuf, String)> = pairs()
+                .map(|((path, declared), (_, pinned))| (path.clone(), with_pins(declared, pinned)))
+                .collect();
+            let pins: BTreeSet<String> = pairs()
+                .flat_map(|((_, declared), (_, pinned))| pins(pinned, declared))
+                .filter_map(|(_, specifier)| Some(Specifier::parse(&specifier)?.requirement()))
+                .collect();
+            write_manifests(state, &joined)?;
+            let joined = self.relock(project, state).await?;
+            let unpinned = without_pins(&joined, &pins, locked).ok_or_else(|| {
+                CoreError::LockUnreadable("deno.lock lacks its resolved specifiers".to_string())
+            })?;
+            write_manifests(state, &declared)?;
+            state.write_owned(Utf8Path::new("deno.lock"), unpinned.as_bytes())?;
+            lock = self.relock(project, state).await?;
+        }
+
+        let after = Locked::read(&parse_lock(&lock)?);
         for change in &plan.changes {
-            let scheme = change.package.registry.as_deref().unwrap_or(NPM);
-            pin_import(state, scheme, &change.package.name, change.to.as_str())?;
-        }
-
-        let mut args = vec!["install".to_string(), "--lockfile-only".to_string()];
-        if let Some(cutoff) = deno_cutoff_arg(project.exclude_newer.as_deref()) {
-            args.push("--minimum-dependency-age".to_string());
-            args.push(cutoff);
-        }
-        // `deno install --lockfile-only` writes `deno.lock` alone.
-        let resolved = state
-            .run_native(
-                &[Utf8Path::new("deno.lock")],
-                self.cmd.run(&project.root, &args),
-                Result::is_ok,
-            )
-            .await?;
-        match resolved {
-            Ok(()) => {}
-            Err(err) if err.is_tool_spawn_failure() => return Err(err),
-            // The joint resolve is unsatisfiable as a whole.
-            // Let `apply_resilient` isolate the offending candidate instead of holding the
-            // complete batch; its preserving transaction restores partial work.
-            Err(err) => return Err(err),
-        }
-
-        let after = locked_versions(&std::fs::read_to_string(project.root.join("deno.lock"))?);
-
-        for change in &plan.changes {
-            let name = change.package.name.as_str();
-            // Whether the lock's version for this name actually moved. Reporting only genuine moves
-            // keeps the report set equal to the lock-diff set, so a converged re-run reports zero
-            // applied (no oscillation).
-            let moved = match (before.get(name), after.get(name)) {
-                (Some((_, from)), Some((_, to))) => version::compare(from, to).is_ne(),
-                (None, Some(_)) | (Some(_), None) => true,
-                (None, None) => false,
-            };
-            if reached(&after, change) {
-                if moved {
-                    report.applied.push(change.clone());
-                }
+            if after.reached(change) {
+                report.applied.push(change.clone());
             } else {
                 report.skipped.push(unreached_hold(change, &after));
             }
@@ -608,19 +769,29 @@ impl DenoTool {
         Ok(report)
     }
 
-    fn read_deps(project: &Project, scope: DepScope) -> Result<Vec<Dependency>> {
-        let content = std::fs::read_to_string(project.root.join("deno.lock"))?;
-        let lock: serde_json::Value = serde_json::from_str(&content)
-            .map_err(|e| cooldown_core::CoreError::Parse(format!("deno.lock: {e}")))?;
+    /// Re-locks `project` under its window and returns the lock Deno wrote.
+    async fn relock(&self, project: &Project, state: &mut ProjectMutationState) -> Result<String> {
+        let mut args = vec!["install".to_string(), "--lockfile-only".to_string()];
+        if let Some(cutoff) = deno_cutoff_arg(project.exclude_newer.as_deref()) {
+            args.push("--minimum-dependency-age".to_string());
+            args.push(cutoff);
+        }
+        // `deno install --lockfile-only` writes `deno.lock` alone.
+        state
+            .run_native(
+                &[Utf8Path::new("deno.lock")],
+                self.cmd.run(&project.root, &args),
+                Result::is_ok,
+            )
+            .await??;
+        Ok(std::fs::read_to_string(project.root.join("deno.lock"))?)
+    }
 
-        // The workspace's declared specifiers are the direct set, keyed by (registry, name).
-        let direct = workspace_direct_specifiers(&lock);
+    fn read_deps(project: &Project, scope: DepScope) -> Result<Vec<Dependency>> {
+        let lock = parse_lock(&std::fs::read_to_string(project.root.join("deno.lock"))?)?;
+        let locked = Locked::read(&lock);
         // From version 5 on, an entry names its tarball unless that is the public registry's.
-        let names_tarballs = lock
-            .get("version")
-            .and_then(|version| version.as_str())
-            .and_then(|version| version.parse::<u32>().ok())
-            .is_some_and(|version| version >= 5);
+        let names_tarballs = lock.get("version").and_then(|version| version.as_str()) == Some("5");
 
         let mut seen = HashSet::new();
         let mut deps = Vec::new();
@@ -630,9 +801,11 @@ impl DenoTool {
                 continue;
             };
             for (key, entry) in section {
-                let Some(NameVersion { name, version, .. }) = split_name_version(key) else {
+                let Some((name, version)) = split_package(key) else {
                     continue;
                 };
+                let version = without_peers(version);
+                let package = (registry, name.to_string());
                 // The npm registry lists the same integrity for a release, while JSR's covers a
                 // manifest of its own.
                 // An npm entry with neither an integrity nor a sign of the public registry can come
@@ -650,11 +823,16 @@ impl DenoTool {
                     .into_iter()
                     .collect();
                 let known = registry == JSR || from_npmjs || !artifacts.is_empty();
-                let is_direct = direct.contains(&(registry, name.clone()));
+                let imports: Vec<&LockedImport> = locked
+                    .imports
+                    .iter()
+                    .filter(|import| import.package == package && import.version == version)
+                    .collect();
+                let is_direct = !imports.is_empty();
                 if scope == DepScope::Direct && !is_direct {
                     continue;
                 }
-                if !seen.insert((name.clone(), version.clone())) {
+                if !seen.insert((package.clone(), version.to_string())) {
                     continue;
                 }
                 deps.push(Dependency {
@@ -662,15 +840,17 @@ impl DenoTool {
                     // No advisory ecosystem covers the mixed jsr/npm identity space (see
                     // `capabilities`), so no deno package carries an advisory identity.
                     advisory_identity: None,
-                    current: Version::new(version.clone()),
-                    current_quality: classify_quality(&version),
+                    current: Version::new(version),
+                    current_quality: classify_quality(version),
                     direct: is_direct,
                     artifacts,
                     graph_floor: None,
                     graph_ceiling: None,
                     declared_bound: None,
                     members: Vec::new(),
-                    pinned: false,
+                    pinned: imports
+                        .iter()
+                        .any(|import| version::is_exact_npm_specifier(&import.range)),
                     hold_edges: Vec::new(),
                 });
             }
@@ -880,6 +1060,17 @@ impl ToolWrite for DenoTool {
         cooldown_core::LockReporting::Unpaired { lock: "deno.lock" }
     }
 
+    fn widens_declared_bounds(&self) -> bool {
+        // `RewriteMode::Always` rewrites the range of every moved import.
+        true
+    }
+
+    fn repins_exact_pins(&self) -> bool {
+        // An import pinned to one version is planned only when the run may move the pin, and is
+        // then written with its target.
+        true
+    }
+
     async fn mutation_journal(
         &self,
         project: &Project,
@@ -1040,8 +1231,8 @@ mod tests {
                 .and_then(ProjectMutationFile::contents)
                 .map(<[u8]>::to_vec)
         };
-        let pinned = MANIFEST.replace("npm:debug@^4.0.0", "npm:debug@4.3.6");
-        assert_eq!(expected("deno.json"), Some(pinned.into_bytes()));
+        // The import has its range back, which admits the target
+        assert_eq!(expected("deno.json"), Some(MANIFEST.as_bytes().to_vec()));
         assert_eq!(expected("deno.lock"), Some(lock_at("4.3.6").into_bytes()));
         mutation.journal().restore_if_unchanged(&postimage)?;
         assert_eq!(std::fs::read_to_string(root.join("deno.json"))?, MANIFEST);
@@ -1089,24 +1280,64 @@ mod tests {
     }
 
     #[test]
-    fn splits_npm_and_jsr_specifiers() {
-        assert_eq!(
-            split_specifier("npm:lodash@4.17.15"),
-            Some(SpecifierParts {
-                registry: NPM,
-                name: "lodash".into(),
-                version: "4.17.15".into()
-            })
-        );
-        assert_eq!(
-            split_specifier("jsr:@std/path@1.0.0"),
-            Some(SpecifierParts {
-                registry: JSR,
-                name: "@std/path".into(),
-                version: "1.0.0".into()
-            })
-        );
-        assert_eq!(split_specifier("https://example.com/mod.ts"), None);
+    fn a_specifier_keeps_everything_around_its_range() {
+        for (text, registry, name, range, moved) in [
+            (
+                "npm:lodash@4.17.15",
+                NPM,
+                "lodash",
+                "4.17.15",
+                "npm:lodash@2",
+            ),
+            (
+                "jsr:@std/path@~1.0.5",
+                JSR,
+                "@std/path",
+                "~1.0.5",
+                "jsr:@std/path@2",
+            ),
+            (
+                "jsr:@std/fmt@^1.0.0/colors",
+                JSR,
+                "@std/fmt",
+                "^1.0.0",
+                "jsr:@std/fmt@2/colors",
+            ),
+            (
+                "jsr:/@std/path@^1/",
+                JSR,
+                "@std/path",
+                "^1",
+                "jsr:/@std/path@2/",
+            ),
+        ] {
+            let import = Specifier::parse(text).expect(text);
+            assert_eq!(import.package(), (registry, name.to_string()), "{text}");
+            assert_eq!(import.range, range, "{text}");
+            assert_eq!(import.with_range("2"), moved, "{text}");
+        }
+        for other in [
+            "https://example.com/mod.ts",
+            "jsr:@std/path",
+            "npm:chalk/source@1",
+            "./local@1.ts",
+        ] {
+            assert_eq!(Specifier::parse(other), None, "{other}");
+        }
+    }
+
+    /// Deno 1 keeps the packages of its lock under another key, so reading one as current would
+    /// find nothing in it.
+    #[test]
+    fn a_lock_of_another_version_is_unreadable() {
+        for version in [r#""version": "3", "#, r#""version": "6", "#, ""] {
+            let lock = format!(r#"{{ {version}"packages": {{}} }}"#);
+            assert!(
+                matches!(parse_lock(&lock), Err(CoreError::LockUnreadable(message)) if message.contains("deno install")),
+                "{lock}"
+            );
+        }
+        assert!(parse_lock(r#"{ "version": "4" }"#).is_ok());
     }
 
     #[test]
@@ -1202,33 +1433,50 @@ mod tests {
         Ok(())
     }
 
-    const LOCK: &str = indoc! {r#"
-        {
-            "version": "5",
-            "specifiers": { "npm:debug@4": "4.3.6", "jsr:@std/path@1": "1.0.3" },
-            "jsr": { "@std/path@1.0.3": { "integrity": "p" } },
-            "npm": {
-                "debug@4.3.6": { "integrity": "d" },
-                "ms@2.1.2": { "integrity": "m1" },
-                "ms@2.1.3": { "integrity": "m2" }
-            }
-        }"#};
+    /// The versions of a lock with `debug` imported at `debug` and `ms` locked at each of `ms`.
+    fn locked(debug: &str, ms: &[&str]) -> Locked {
+        let versions = |versions: &[&str]| versions.iter().map(ToString::to_string).collect();
+        let package = |name: &str| (NPM, name.to_string());
+        Locked {
+            versions: HashMap::from([
+                (package("debug"), versions(&[debug])),
+                (package("ms"), versions(ms)),
+            ]),
+            imports: vec![LockedImport {
+                package: package("debug"),
+                range: "4".to_string(),
+                version: debug.to_string(),
+            }],
+        }
+    }
 
     #[test]
-    fn locked_versions_unions_registries_and_keeps_newest_copy() {
-        let pins = locked_versions(LOCK);
-        assert_eq!(pins.get("debug"), Some(&(NPM, "4.3.6".to_string())));
-        assert_eq!(pins.get("@std/path"), Some(&(JSR, "1.0.3".to_string())));
-        // `ms` resolves to two copies; the newest is kept so a moved direct is never masked.
-        assert_eq!(pins.get("ms"), Some(&(NPM, "2.1.3".to_string())));
-        // An unparsable lock is empty (a moved package is still reported, never silent).
-        assert!(locked_versions("not json").is_empty());
+    fn a_locked_version_leaves_out_its_peers() {
+        let lock = parse_lock(indoc! {r#"
+            {
+              "version": "5",
+              "specifiers": { "npm:react-dom@18": "18.3.1_react@18.3.1" },
+              "npm": {
+                "react-dom@18.3.1": {},
+                "react-dom@18.3.1_react@18.3.1": {},
+                "react@18.3.1": {}
+              },
+              "workspace": { "members": { "app": { "dependencies": ["npm:react-dom@18"] } } }
+            }
+        "#})
+        .expect("lock");
+        let read = Locked::read(&lock);
+        let package = (NPM, "react-dom".to_string());
+        assert_eq!(read.versions[&package], ["18.3.1"]);
+        let resolved = |import: &str| read.resolved(&Specifier::parse(import).expect(import));
+        assert_eq!(resolved("npm:react-dom@^18.0.0"), Some("18.3.1"));
+        assert_eq!(resolved("npm:react-dom@^17.0.0"), None);
     }
 
     fn change(name: &str, registry: &str, to: &str, downgrade: bool) -> Change {
         Change {
             package: PackageId::new(DENO_ID, name, Some(registry.to_string())),
-            from: Version::new("0.0.0"),
+            from: Version::new("4.3.5"),
             to: Version::new(to),
             kind: UpdateKind::Minor,
             downgrade,
@@ -1241,8 +1489,8 @@ mod tests {
     /// resolve left, since nothing shows a requirement capping it (#220).
     #[test]
     fn an_unreached_target_says_what_the_resolve_left() {
-        let mut after: HashMap<String, (&'static str, String)> = HashMap::new();
-        after.insert("debug".to_string(), (NPM, "4.3.6".to_string()));
+        let after = locked("4.3.6", &[]);
+        let detail = |change: &Change| unreached_hold(change, &after).detail;
 
         let short = unreached_hold(&change("debug", NPM, "4.4.0", false), &after);
         assert_eq!(short.reason, SkipReason::ResolverConflict);
@@ -1251,30 +1499,66 @@ mod tests {
             short.detail.as_deref(),
             Some("requested 4.4.0, resolved 4.3.6")
         );
-        let dropped = unreached_hold(&change("ms", NPM, "2.1.3", false), &after);
-        assert_eq!(
-            dropped.detail.as_deref(),
-            Some("requested 2.1.3, which the resolve did not land")
-        );
         // A same-named entry from the other registry is not what the move left.
-        let other = unreached_hold(&change("debug", JSR, "4.4.0", false), &after);
-        assert_eq!(
-            other.detail.as_deref(),
-            Some("requested 4.4.0, which the resolve did not land")
-        );
+        for missing in [
+            change("gone", NPM, "4.4.0", false),
+            change("debug", JSR, "4.4.0", false),
+        ] {
+            assert_eq!(
+                detail(&missing).as_deref(),
+                Some("requested 4.4.0, which the resolve did not land")
+            );
+        }
     }
 
+    /// An import has to land on its target, whatever version of the package another one keeps, and
+    /// a transitive there or beyond in the direction of the move, whatever the project imports.
     #[test]
-    fn reached_respects_move_direction() {
-        let mut after: HashMap<String, (&'static str, String)> = HashMap::new();
-        after.insert("debug".to_string(), (NPM, "4.3.6".to_string()));
-
-        assert!(reached(&after, &change("debug", NPM, "4.3.6", false))); // forward, exact
-        assert!(reached(&after, &change("debug", NPM, "4.3.0", false))); // forward, landed higher
-        assert!(!reached(&after, &change("debug", NPM, "4.4.0", false))); // forward, short
-        assert!(reached(&after, &change("debug", NPM, "4.4.0", true))); // downgrade, landed lower
-        assert!(!reached(&after, &change("debug", NPM, "4.3.0", true))); // downgrade, not low enough
-        assert!(!reached(&after, &change("absent", NPM, "1.0.0", false))); // dropped from the lock
+    fn reached_follows_the_import_or_the_direction() {
+        let after = |import: &str, locked_at: &[&str]| {
+            let mut after = locked(import, &[]);
+            let versions = locked_at.iter().map(ToString::to_string).collect();
+            after.versions.insert((NPM, "debug".to_string()), versions);
+            after
+        };
+        let import = |to: &str, downgrade| change("debug", NPM, to, downgrade);
+        let transitive = |to: &str, downgrade| Change {
+            direct: false,
+            ..change("debug", NPM, to, downgrade)
+        };
+        for (after, change, reached) in [
+            (
+                after("4.3.6", &["4.3.5", "4.3.6"]),
+                import("4.3.6", false),
+                true,
+            ),
+            (after("4.3.6", &["4.3.6"]), import("4.4.0", false), false),
+            (after("4.4.1", &["4.4.1"]), import("4.4.0", false), false),
+            (after("4.3.0", &["4.3.0"]), import("4.3.0", true), true),
+            (after("4.3.5", &["4.3.5"]), import("4.3.6", false), false),
+            (
+                after("4.3.6", &["4.3.6"]),
+                change("debug", JSR, "4.3.6", false),
+                false,
+            ),
+            (
+                after("4.2.0", &["4.2.0", "4.3.5"]),
+                transitive("4.3.0", true),
+                false,
+            ),
+            (
+                after("4.2.0", &["4.2.0", "4.3.0"]),
+                transitive("4.3.0", true),
+                true,
+            ),
+            (
+                after("5.0.0", &["4.4.1", "5.0.0"]),
+                transitive("4.4.0", false),
+                true,
+            ),
+        ] {
+            assert_eq!(after.reached(&change), reached, "{change:?}");
+        }
     }
 
     #[test]
@@ -1290,8 +1574,9 @@ mod tests {
 
     #[test]
     fn collateral_changes_surface_a_held_candidates_real_movement() {
-        let before = HashMap::from([("debug".to_string(), (NPM, "4.3.5".to_string()))]);
-        let after = HashMap::from([("debug".to_string(), (NPM, "4.3.7".to_string()))]);
+        // `ms` is locked twice, so nothing says which copy became which.
+        let before = locked("4.3.5", &["2.1.2", "2.1.3"]);
+        let after = locked("4.3.7", &["2.1.3"]);
 
         // A held planned candidate has no applied row, yet the resolve still floated it off its
         // baseline. That net move must surface as a collateral row beside the held skip instead of
@@ -1321,81 +1606,112 @@ mod tests {
         assert_eq!(deno_cutoff_arg(None), None);
     }
 
-    /// `json` as `deno.json` once [`pin_import`] pinned `(scheme, name)` to `target` in it.
-    fn pin(root: &camino::Utf8Path, json: &str, scheme: &str, name: &str, target: &str) -> String {
-        std::fs::write(root.join("deno.json"), json).expect("write");
-        let journal =
-            ProjectMutationJournal::capture(root, [Utf8Path::new("deno.json")]).expect("journal");
-        let mut state = journal.state_for(&journal).expect("state");
-        pin_import(&mut state, scheme, name, target).expect("pin");
-        std::fs::read_to_string(root.join("deno.json")).expect("read")
-    }
-
+    /// Only the version requirement of the imports a change moves is replaced, in every one of them.
     #[test]
-    fn pin_import_narrows_only_the_matching_specifier() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        let root = camino::Utf8PathBuf::from_path_buf(dir.path().to_path_buf()).expect("utf8");
+    fn a_move_edits_the_range_of_each_import_it_covers() {
         let manifest = indoc! {r#"
             {
+              "scopes": { "https://example.com/": { "debug": "npm:debug@^4.0.0" } },
               "imports": {
-                "debug": "npm:debug@^4.0.0",
+                "npm:debug@^4.0.0": "npm:debug@^4.0.0",
+                "debug/node": "npm:debug@~4.3.0/src/node.js",
+                "debug-old": "npm:debug@^3.0.0",
+                "ms": "npm:ms@^2.0.0",
                 "path": "jsr:@std/path@^1.0.0"
               }
             }
         "#};
-        let after = pin(&root, manifest, NPM, "debug", "4.3.6");
-        assert!(after.contains(r#""debug": "npm:debug@4.3.6""#));
-        // Only the matched specifier changed; the jsr import and the alias keys are untouched.
-        assert!(after.contains(r#""path": "jsr:@std/path@^1.0.0""#));
+        let mut before = locked("4.3.5", &["2.1.2"]);
+        for (range, version) in [("~4.3.0", "4.3.5"), ("3", "3.2.7")] {
+            before.imports.push(LockedImport {
+                package: (NPM, "debug".to_string()),
+                range: range.to_string(),
+                version: version.to_string(),
+            });
+        }
+        let changes = [change("debug", NPM, "4.4.0", false)];
 
-        // A package not declared in any import is a no-op (a transitive left to the cutoff).
-        assert_eq!(pin(&root, &after, NPM, "leftpad", "1.0.0"), after);
+        let moved = move_imports(manifest, &changes, &before, &|_, target| target.to_string());
+        let expected = manifest
+            .replace(r#": "npm:debug@^4.0.0","#, r#": "npm:debug@4.4.0","#)
+            .replace("npm:debug@~4.3.0/src", "npm:debug@4.4.0/src");
+        assert_eq!(moved, expected);
     }
 
+    /// The pins go, except for a specifier that a package or the project had before as well, and
+    /// everything else keeps its bytes.
     #[test]
-    fn pin_import_targets_the_value_not_a_matching_key() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        let root = camino::Utf8PathBuf::from_path_buf(dir.path().to_path_buf()).expect("utf8");
-        // A bare-specifier import whose alias *equals* its specifier: the edit must rewrite the value,
-        // not the key, or the resolve overshoots/never converges.
-        let manifest = indoc! {r#"
+    fn the_pins_leave_the_lock_alone() {
+        let before = indoc! {r#"
             {
-              "imports": {
-                "npm:debug@^4.0.0": "npm:debug@^4.0.0"
-              }
+              "version": "5",
+              "specifiers": { "npm:kept@1.0.0": "1.0.0" }
             }
         "#};
-        let after = pin(&root, manifest, NPM, "debug", "4.3.6");
-        assert!(
-            after.contains(r#""npm:debug@^4.0.0": "npm:debug@4.3.6""#),
-            "the key must stay and only the value pin to the target, got: {after}"
-        );
-    }
-
-    #[test]
-    fn pin_import_ignores_an_identical_specifier_under_scopes() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        let root = camino::Utf8PathBuf::from_path_buf(dir.path().to_path_buf()).expect("utf8");
-        // A `scopes` entry carrying the same specifier *before* `imports`: the edit must rewrite the
-        // `imports` value, leaving the scoped copy untouched.
-        let manifest = indoc! {r#"
+        let lock = indoc! {r#"
             {
-              "scopes": {
-                "https://example.com/": { "debug": "npm:debug@^4.0.0" }
+              "version": "5",
+              "specifiers": {
+                "jsr:@std/fmt@1": "1.0.3",
+                "jsr:@std/fmt@1.0.3": "1.0.3",
+                "jsr:@std/path@1.1.0": "1.1.0",
+                "npm:kept@1.0.0": "1.0.0",
+                "npm:react-dom@18": "18.3.1_react@18.3.1",
+                "npm:react-dom@18.3.1": "18.3.1_react@18.3.1"
               },
-              "imports": {
-                "debug": "npm:debug@^4.0.0"
+              "jsr": {
+                "@std/fmt@1.0.3": {
+                  "integrity": "a",
+                  "dependencies": [
+                    "jsr:@std/path@1.1.0"
+                  ]
+                }
+              },
+              "workspace": {
+                "dependencies": [
+                  "jsr:@std/fmt@1",
+                  "jsr:@std/fmt@1.0.3"
+                ],
+                "members": {
+                  "app": {
+                    "dependencies": [
+                      "jsr:@std/path@1",
+                      "jsr:@std/path@1.1.0",
+                      "npm:kept@1.0.0",
+                      "npm:react-dom@18",
+                      "npm:react-dom@18.3.1"
+                    ]
+                  }
+                }
               }
             }
         "#};
-        let after = pin(&root, manifest, NPM, "debug", "4.3.6");
-        assert!(
-            after.contains(r#""debug": "npm:debug@4.3.6""#),
-            "the imports value must pin to the target"
-        );
-        assert!(
-            after.contains(r#""debug": "npm:debug@^4.0.0""#),
-            "the scoped copy must be left untouched, got: {after}"
-        );
+        let pins = [
+            "jsr:@std/fmt@1.0.3",
+            "jsr:@std/path@1.1.0",
+            "npm:kept@1.0.0",
+            "npm:react-dom@18.3.1",
+        ];
+
+        let unpinned = without_pins(lock, &pins.map(String::from).into(), before);
+
+        let gone = [
+            r#"    "jsr:@std/fmt@1.0.3": "1.0.3",
+"#,
+            r#",
+    "npm:react-dom@18.3.1": "18.3.1_react@18.3.1""#,
+            r#",
+      "jsr:@std/fmt@1.0.3""#,
+            r#"          "jsr:@std/path@1.1.0",
+"#,
+            r#"          "npm:kept@1.0.0",
+"#,
+            r#",
+          "npm:react-dom@18.3.1""#,
+        ];
+        let expected = gone
+            .iter()
+            .fold(lock.to_string(), |lock, gone| lock.replacen(gone, "", 1));
+        assert_eq!(unpinned.as_deref(), Some(expected.as_str()));
     }
 }

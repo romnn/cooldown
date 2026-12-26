@@ -104,6 +104,12 @@
   date.
 - **An npm copy that another package ships inside its own archive is no longer listed.** It is as old as
   that package and moves with it.
+- **Deno `upgrade` and `fix` keep the subpath and range of an import** and move every import of a
+  package together. They used to write `scheme:name@version` over the first one. An import of an
+  exact version, such as earlier runs left behind, is now held: write its range again to let it move.
+- **A `deno.lock` in the format of Deno 1 is `lockfile_unreadable`** instead of passing `check` as a
+  lock without packages.
+- **An npm package that Deno locks with its peers is read under its own name.**
 - **Yarn 4 projects without `npmScopes` are matched against security advisories.** Yarn prints no JSON
   for them, which cooldown took for an unknown registry.
 - **A version written with fewer digits than its release is known,** such as `setuptools>=61`, which PyPI

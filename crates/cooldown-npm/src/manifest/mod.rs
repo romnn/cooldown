@@ -764,7 +764,7 @@ pub(crate) fn pin_declarations(
 /// `=` equality (`=v1.2.3`, `= v1.2.3`) becomes `=target`.
 /// A pin already admitting `target` is returned verbatim, so a rewrite that only shifts ranges
 /// never respells a pin it did not need to move.
-fn bump_range(old: &str, target: &str) -> String {
+pub(crate) fn bump_range(old: &str, target: &str) -> String {
     let target = target.split_once('+').map_or(target, |(base, _)| base);
     let trimmed = old.trim();
     // This runs before the whitespace fallback, which would turn a spaced `= v1.2.3` into a caret.
@@ -832,6 +832,24 @@ pub(crate) fn replace_declared_range(
     let mut out = content.to_string();
     out.replace_range(value_start..value_end, &new_value);
     Some(out)
+}
+
+/// `content` without the entries of its top-level object `field`, or of an array in it, that are
+/// written as `entry`, or `None` when it has no such object.
+///
+/// Everything else keeps its bytes, the line breaks and indentation around the entries included.
+pub(crate) fn remove_entries(content: &str, field: &str, entry: &str) -> Option<String> {
+    let start = find_top_level_object_for_key(content, &serde_json::to_string(field).ok()?)?;
+    let end = find_matching_brace(content, start)?;
+    let mut object = content.get(start..end)?.to_string();
+    while let Some((before, after)) = object.split_once(entry) {
+        object = match after.strip_prefix(',') {
+            Some(after) => format!("{before}{}", after.trim_start()),
+            // The last entry takes the comma of the one before it along
+            None => format!("{}{after}", before.trim_end().trim_end_matches(',')),
+        };
+    }
+    Some([content.get(..start)?, &object, content.get(end..)?].concat())
 }
 
 fn find_top_level_object_for_key(content: &str, key: &str) -> Option<usize> {
