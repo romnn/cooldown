@@ -441,9 +441,13 @@ pub fn render_outdated(
         }
     } else {
         let used_by = needs_used_by_column(items, |it| &it.project, |it| &it.members);
+        // The errors below the table name the project a row failed in.
+        let mut failed = items.iter().filter(|item| item.error.is_some());
+        let first = failed.next().map(|item| &item.project);
+        let several_failed = failed.any(|item| Some(&item.project) != first);
         let project = project_column_needed(
             items,
-            show_projects,
+            show_projects || several_failed,
             |item| item.project.as_str(),
             |item| {
                 (
@@ -511,8 +515,34 @@ pub fn render_outdated(
         push_blocked_reasons(&mut out, items);
     }
     push_outdated_summary(&mut out, summary);
-    push_diagnostics(&mut out, warnings, errors, use_color);
+    push_diagnostics(
+        &mut out,
+        warnings,
+        &with_row_errors(errors, items),
+        use_color,
+    );
     out
+}
+
+/// `errors`, followed by why rows of `items` failed, which the table has no room for.
+///
+/// What failed several rows of a project is one failure of that project.
+fn with_row_errors(errors: &[Diagnostic], items: &[OutdatedItem]) -> Vec<Diagnostic> {
+    let mut failures = errors.to_vec();
+    for error in items.iter().filter_map(|item| item.error.as_ref()) {
+        let known = failures.iter_mut().find(|failure| {
+            failure.message == error.message
+                && failure.kind == error.kind
+                && failure.project == error.project
+                && failure.tool == error.tool
+        });
+        match known {
+            None => failures.push(error.clone()),
+            Some(known) if known.package != error.package => known.package = None,
+            Some(_) => {}
+        }
+    }
+    failures
 }
 
 /// The `--why` block: one line per blocked row with the reason the upgrade resolve gave, in table
@@ -1520,10 +1550,11 @@ fn push_diagnostics(
     }
 }
 
-/// What an error is about: its package, or else the project and file it names, so an error that
-/// stopped a whole project says which one.
+/// What an error is about: its package and the project below the root it is in, or else the project
+/// and file it names, so an error that stopped a whole project says which one.
 fn error_subject(error: &Diagnostic) -> String {
     match (&error.package, &error.project, &error.path) {
+        (Some(package), Some(project), _) if project != "." => format!("{package} in {project}"),
         (Some(package), ..) => package.clone(),
         (None, Some(project), Some(path)) => format!("{project} ({path})"),
         (None, Some(project), None) => project.clone(),
@@ -1576,8 +1607,8 @@ mod tests {
             .collect()
     }
 
-    /// An error about a package names it; one that stopped a whole project names the project and
-    /// the file it concerns instead of leaving the slot empty.
+    /// An error about a package names it and its project; one that stopped a whole project names the
+    /// project and the file it concerns instead of leaving the slot empty.
     #[test]
     fn an_error_line_names_its_package_or_else_its_project_and_file() {
         let project = Diagnostic::new(DiagnosticKind::ToolFailed, "tool `cargo` failed")
@@ -1590,7 +1621,7 @@ mod tests {
             out,
             indoc! {"
                 error [tool_failed] nested (Cargo.toml) tool `cargo` failed
-                error [tool_failed] regex tool `cargo` failed
+                error [tool_failed] regex in nested tool `cargo` failed
             "}
         );
     }
@@ -2252,6 +2283,68 @@ mod tests {
             block.contains(": held: conflicts with eslint-config-next\n"),
             "{why}"
         );
+    }
+
+    /// The report says why its rows failed, and says once what failed several rows of a project,
+    /// whether or not each of them names its package.
+    #[test]
+    fn outdated_names_each_failure_of_its_rows_once() {
+        let failure = |project: &str, message: &str| {
+            Diagnostic::new(DiagnosticKind::Config, message).with_project(project)
+        };
+        let failed = |name: &str, project: &str, error: Diagnostic| OutdatedItem {
+            status: OutdatedStatus::Error,
+            error: Some(error),
+            ..project_outdated_item(name, project)
+        };
+        let disk = || failure("app", "the disk is full");
+        let items = [
+            failed("a", "app", disk().with_package("a")),
+            failed("b", "app", disk().with_package("b")),
+            failed(
+                "c",
+                "app",
+                failure("app", "no such package").with_package("c"),
+            ),
+            failed("d", "web", failure("web", "no manifest")),
+            failed("e", "web", failure("web", "no manifest")),
+            // At another version, so that the rows alone tell the two projects apart
+            OutdatedItem {
+                current: "2.0.0".to_string(),
+                ..failed("c", "web", failure("web", "not found").with_package("c"))
+            },
+        ];
+        let summary = OutdatedSummary {
+            total: 6,
+            skipped_stale_projects: 0,
+            adoptable: 0,
+            blocked: 0,
+            in_cooldown: 0,
+            up_to_date: 0,
+            exempt: 0,
+            held: 0,
+            unknown_age: 0,
+            errors: 6,
+        };
+        let reported = [failure("web", "no manifest")];
+
+        let out = render_outdated(&summary, &items, &[], &reported, &RenderOptions::default());
+
+        let failures: Vec<&str> = out
+            .lines()
+            .filter(|line| line.starts_with("error"))
+            .collect();
+        assert_eq!(
+            failures,
+            [
+                "error [config] web no manifest",
+                "error [config] app the disk is full",
+                "error [config] c in app no such package",
+                "error [config] c in web not found",
+            ]
+        );
+        // Rows failed in more than one project, so each says which is its own.
+        assert!(out.contains("Project"), "{out}");
     }
 
     #[test]
