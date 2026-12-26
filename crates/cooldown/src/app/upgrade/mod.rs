@@ -846,13 +846,22 @@ impl Workspace {
 /// the reader nothing.
 /// Only a whole path component is replaced, so a sibling temp directory that shares the copy root
 /// as a string prefix is left alone.
+/// Text that names a path in the copy and the same one in the source would then name one path
+/// twice, so it says what they are.
 fn relabel_copy_paths(acc: &mut UpgradeAccum, copy: &camino::Utf8Path, source: &camino::Utf8Path) {
     if copy == source {
         return;
     }
     let relabel = |text: &mut String| {
         if text.contains(copy.as_str()) {
+            let names_both = names_copy_and_source(text, copy.as_str(), source.as_str());
             *text = replace_path_prefix(text, copy.as_str(), source.as_str());
+            if names_both {
+                text.push_str(
+                    "; one of the two is cooldown's copy of the other: name it by a relative path in \
+                     the project, since an absolute one leads out of the copy",
+                );
+            }
         }
     };
     let relabel_diag = |diag: &mut Diagnostic| {
@@ -896,6 +905,20 @@ fn relabel_copy_paths(acc: &mut UpgradeAccum, copy: &camino::Utf8Path, source: &
             CopyOutcome::Landed { .. } | CopyOutcome::Undecided => {}
         }
     }
+}
+
+/// Whether `text` names a path below `copy` and the same one below `source`, as Cargo does when an
+/// absolute `path` leads out of the copy to a package that the copy has as well.
+fn names_copy_and_source(text: &str, copy: &str, source: &str) -> bool {
+    let source = source.trim_end_matches(std::path::is_separator);
+    text.match_indices(copy).any(|(at, _)| {
+        let below = text.get(at + copy.len()..).unwrap_or_default();
+        let ends = |c: char| c.is_whitespace() || matches!(c, ')' | '`' | '"' | '\'' | ',' | ';');
+        let below = below.split(ends).next().unwrap_or_default();
+        // Without the copy's path, which a source at the filesystem root is a part of
+        let others = text.replace(&format!("{copy}{below}"), "");
+        below.starts_with(std::path::is_separator) && others.contains(&format!("{source}{below}"))
+    })
 }
 
 /// `text` with every occurrence of the path `from` that ends at a path boundary (the end of the
@@ -1665,6 +1688,32 @@ mod tests {
                     "/repo"
                 ),
                 "resolved in /repo. kept /tmp/copy.bak (see /repo.) and /repo..."
+            );
+        }
+
+        /// Cargo names a package of the copy and the original of it, which read as one path once the
+        /// copy's is spelled as the source's.
+        #[test]
+        fn a_path_in_the_copy_and_in_the_source_is_explained() {
+            let relabeled = |message: &str| {
+                let mut acc = UpgradeAccum::default();
+                let diagnostic = Diagnostic::new(DiagnosticKind::ToolFailed, message);
+                acc.errors.push(diagnostic);
+                relabel_copy_paths(&mut acc, Utf8Path::new("/tmp/copy"), Utf8Path::new("/repo"));
+                acc.errors.remove(0).message
+            };
+            let twice = relabeled("packages a (/tmp/copy/a) and a (/repo/a) are different");
+            let explained =
+                "packages a (/repo/a) and a (/repo/a) are different; one of the two is ";
+            assert!(twice.starts_with(explained), "{twice}");
+            // Two packages of the project
+            assert_eq!(
+                relabeled("packages a (/tmp/copy/a) and a (/tmp/copy/b) are different"),
+                "packages a (/repo/a) and a (/repo/b) are different"
+            );
+            assert_eq!(
+                relabeled("packages a (/tmp/copy/a) and a (/repo/b) are different"),
+                "packages a (/repo/a) and a (/repo/b) are different"
             );
         }
 

@@ -1600,24 +1600,11 @@ impl Cargo {
     }
 
     /// The tool error of a command that exited unsuccessfully.
-    ///
-    /// cooldown resolves in a copy of the project, where an absolute `path` still names the
-    /// original.
-    /// Cargo then sees one package twice, and the report spells both paths as the original's, so
-    /// the error says what that means.
     pub(crate) fn failure(&self, out: &std::process::Output) -> CoreError {
-        let mut stderr = failure_detail(out);
-        if stderr.contains("package collision in the lockfile") {
-            stderr.push_str(
-                "; if both are the same directory, an absolute `path` or the Cargo home names a \
-                 package of the workspace, which cooldown cannot follow into the copy it resolves: \
-                 use a relative `path` in the project",
-            );
-        }
         CoreError::Tool {
             tool: self.bin.clone(),
             termination: ToolTermination::from_exit_status(out.status),
-            stderr,
+            stderr: failure_detail(out),
         }
     }
 

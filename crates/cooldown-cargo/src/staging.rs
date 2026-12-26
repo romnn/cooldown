@@ -1947,54 +1947,6 @@ mod tests {
         Ok(())
     }
 
-    /// An absolute path in a copy names the original, so Cargo has a member twice, and the error
-    /// names the way out.
-    #[cfg(unix)]
-    #[tokio::test]
-    async fn an_absolute_path_to_a_member_is_explained() -> eyre::Result<()> {
-        let directory = tempfile::tempdir()?;
-        let root = canonical_utf8(&utf8_path(directory.path().to_owned())?)?;
-        for name in ["app", "itoa"] {
-            package(&root.join(name), name)?;
-        }
-        write(
-            &root.join("app/Cargo.toml"),
-            indoc! {r#"
-                [package]
-                name = "app"
-                version = "0.1.0"
-                edition = "2024"
-
-                [dependencies]
-                itoa = "0.1"
-            "#},
-        )?;
-        let workspace = |itoa: &str| {
-            formatdoc! {r#"
-                [workspace]
-                members = ["app", "itoa"]
-                resolver = "3"
-
-                [patch.crates-io]
-                itoa = {{ path = "{itoa}" }}
-            "#}
-        };
-        write(&root.join("Cargo.toml"), &workspace("itoa"))?;
-        generate_lock(&root)?;
-        staged(&root).await?;
-
-        write(
-            &root.join("Cargo.toml"),
-            &workspace(root.join("itoa").as_str()),
-        )?;
-        let refused = staged(&root).await.err().map(|error| error.to_string());
-
-        assert!(
-            refused.is_some_and(|error| error.contains("use a relative `path` in the project"))
-        );
-        Ok(())
-    }
-
     /// A patch in a configuration file reaches its package as one in the manifest does, from the
     /// directory that holds `.cargo`, and whether or not the resolve uses it.
     #[cfg(unix)]
