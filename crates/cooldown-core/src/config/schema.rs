@@ -228,13 +228,20 @@ impl CommandConfig {
         self.transitive = transitive.or(self.transitive);
         self.downgrade_pinned = downgrade_pinned.or(self.downgrade_pinned);
         self.dry_run = dry_run.or(self.dry_run);
-        self.offline = offline.or(self.offline);
-        self.fresh = fresh.or(self.fresh);
+        self.layer_cache_use(offline, fresh);
         self.json = json.or(self.json);
         self.exit_code = exit_code.or(self.exit_code);
         self.concurrency = concurrency.or(self.concurrency);
         self.jobs = jobs.or(self.jobs);
         self
+    }
+
+    /// Merges a higher layer's `offline` and `fresh`, which exclude each other: a layer that turns
+    /// one on turns off the other as a lower layer set it.
+    fn layer_cache_use(&mut self, offline: Option<bool>, fresh: Option<bool>) {
+        let off_under = |other: Option<bool>| (other == Some(true)).then_some(false);
+        self.offline = offline.or(off_under(fresh)).or(self.offline);
+        self.fresh = fresh.or(off_under(offline)).or(self.fresh);
     }
 
     /// Apply explicit invocation overrides on top of `self`.
@@ -297,8 +304,7 @@ impl CommandConfig {
         self.transitive = (*transitive).or(self.transitive);
         self.downgrade_pinned = (*downgrade_pinned).or(self.downgrade_pinned);
         self.dry_run = (*dry_run).or(self.dry_run);
-        self.offline = (*offline).or(self.offline);
-        self.fresh = (*fresh).or(self.fresh);
+        self.layer_cache_use(*offline, *fresh);
         self.json = (*json).or(self.json);
         self.exit_code = (*exit_code).or(self.exit_code);
         self.concurrency = (*concurrency).or(self.concurrency);
@@ -449,6 +455,31 @@ impl WindowFields {
 #[cfg(test)]
 mod tests {
     use super::{CommandConfig, ExcludeList};
+
+    /// A layer that asks for the one turns off the other below it, and a layer that asks for
+    /// neither changes neither.
+    #[test]
+    fn the_higher_layer_decides_between_fresh_and_offline() {
+        let layer = |(offline, fresh)| CommandConfig {
+            offline,
+            fresh,
+            ..CommandConfig::default()
+        };
+        let (on, off) = (Some(true), Some(false));
+        for (lower, higher, decided) in [
+            ((on, None), (None, on), (off, on)),
+            ((None, on), (on, None), (on, off)),
+            ((on, None), (None, off), (on, off)),
+            ((on, None), (None, None), (on, None)),
+        ] {
+            for merged in [
+                layer(lower).merge_layer(layer(higher)),
+                layer(lower).apply_explicit(&layer(higher)),
+            ] {
+                assert_eq!((merged.offline, merged.fresh), decided);
+            }
+        }
+    }
 
     #[test]
     fn override_excludes_replaces_non_empty_validates_and_noops_on_empty() {

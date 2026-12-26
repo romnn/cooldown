@@ -70,6 +70,8 @@
   the public proxy.
 - **A slow resolve in one tool no longer stalls the others:** each tool of a run now works on its
   own task, so a finished pnpm command is picked up while Cargo is still computing.
+- **`--fresh` asks the registries even when the config or `COOLDOWN_OFFLINE` says offline.** It was
+  ignored without a word. `--fresh` with `--offline` is now an error.
 - **A Cargo `upgrade` holds the one change whose lock Cargo can no longer resolve, instead of
   blaming its conflict on every change tried after it.** The other changes land, without a refused
   retry for each of them.

@@ -114,6 +114,18 @@ pub(super) fn reject_offline_lock(lock: bool, offline: bool) -> Result<(), CoreE
     Ok(())
 }
 
+/// `--fresh` reads no cache and `--offline` nothing else, so one layer that asks for both, such as
+/// a command line, asks for no run there could be.
+fn reject_offline_fresh(merged: &CommandConfig) -> Result<(), CoreError> {
+    if merged.offline == Some(true) && merged.fresh == Some(true) {
+        return Err(CoreError::Config(
+            "--fresh ignores the cache and --offline reads nothing else; they cannot be combined"
+                .to_string(),
+        ));
+    }
+    Ok(())
+}
+
 pub(super) fn resolve_invocation(
     global: &GlobalArgs,
     overrides: &CliOverrides,
@@ -125,6 +137,7 @@ pub(super) fn resolve_invocation(
     let merged = builtin_command_config(default_major)
         .merge_layer(cfg.clone())
         .apply_explicit(&explicit);
+    reject_offline_fresh(&merged)?;
     let tools = resolve_tools(&merged)?;
     let package = resolve_globs(&merged)?;
     let json = merged.json.unwrap_or(false);
