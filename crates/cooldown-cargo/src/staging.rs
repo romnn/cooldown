@@ -319,10 +319,9 @@ impl StagingLayout {
         let config_paths = cargo_config_paths(&config_dirs)?;
         let toolchain_paths = rust_toolchain_paths(&toolchain_dirs)?;
         let ambient_config_paths = cargo_config_paths(&ambient_config_dirs)?;
-        let config_references = read_config_references(&config_paths)?;
-        let vendor_roots = canonical_vendors(&config_references)?;
-        let ambient_vendor_roots =
-            canonical_vendors(&read_config_references(&ambient_config_paths)?)?;
+        let configured = configured_packages(&config_paths)?;
+        let ambient = configured_packages(&ambient_config_paths)?;
+        let vendor_roots = configured.vendor_roots;
         // A local package outside the selected workspace inherits its `workspace = true` keys from
         // its *own* workspace root, which cargo finds by walking up from the package — so that
         // root manifest must exist in the staged topology, or every inherited key dies with
@@ -331,9 +330,8 @@ impl StagingLayout {
         // `dep.workspace = true`.
         let mut searched = foreign_workspace_roots(&package_roots, &canonical_source);
         searched.extend(package_roots.iter().cloned());
-        // The Cargo home is not copied, so a patch there names its package from any project.
-        let patched = config_references.iter().flat_map(|config| &config.packages);
-        searched.extend(patched.map(|package| crate::ownership::normalize(package)));
+        searched.extend(configured.patched);
+        searched.extend(ambient.patched);
         // Cargo lists the targets of the packages the resolve uses alone, yet refuses a manifest
         // without a target wherever it reads one: an unused `[patch]`, or a dependency that only
         // the versions of a trial activate.
@@ -367,7 +365,7 @@ impl StagingLayout {
             ambient_config_dirs,
             toolchain_dirs,
             vendor_roots,
-            ambient_vendor_roots,
+            ambient_vendor_roots: ambient.vendor_roots,
             output_paths,
         })
     }
@@ -719,9 +717,17 @@ fn reject_ancestor_overrides(
     Ok(())
 }
 
-/// What each of `configs` refers to, which staging must support.
-fn read_config_references(configs: &BTreeSet<Utf8PathBuf>) -> Result<Vec<CargoConfigReferences>> {
-    let mut references = Vec::new();
+/// The local packages that Cargo configuration adds to those of the manifests.
+#[derive(Default)]
+struct ConfiguredPackages {
+    /// The directories of vendored packages, by their real paths.
+    vendor_roots: BTreeSet<Utf8PathBuf>,
+    /// The packages that a `[patch]` names by path, whether or not the resolve uses them.
+    patched: BTreeSet<Utf8PathBuf>,
+}
+
+fn configured_packages(configs: &BTreeSet<Utf8PathBuf>) -> Result<ConfiguredPackages> {
+    let mut configured = ConfiguredPackages::default();
     for config in configs {
         let value: toml::Value =
             toml::from_str(&std::fs::read_to_string(config)?).map_err(|error| {
@@ -730,14 +736,17 @@ fn read_config_references(configs: &BTreeSet<Utf8PathBuf>) -> Result<Vec<CargoCo
                 ))
             })?;
         reject_unsupported_config_inputs(config, &value)?;
-        references.push(cargo_config_references(config, &value)?);
+        let references = cargo_config_references(config, &value)?;
+        for directory in &references.vendors {
+            configured.vendor_roots.insert(canonical_utf8(directory)?);
+        }
+        for package in &references.packages {
+            configured
+                .patched
+                .insert(crate::ownership::normalize(package));
+        }
     }
-    Ok(references)
-}
-
-fn canonical_vendors(configs: &[CargoConfigReferences]) -> Result<BTreeSet<Utf8PathBuf>> {
-    let vendors = configs.iter().flat_map(|config| &config.vendors);
-    vendors.map(|vendor| canonical_utf8(vendor)).collect()
+    Ok(configured)
 }
 
 #[derive(Debug, Default)]
