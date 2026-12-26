@@ -1326,9 +1326,7 @@ impl SkipReason {
     pub fn message(self) -> &'static str {
         match self {
             SkipReason::GraphHeld => "graph requires this version newer; cannot downgrade",
-            SkipReason::TransitiveInCooldown => {
-                "would introduce a transitive dependency younger than its window"
-            }
+            SkipReason::TransitiveInCooldown => "would lock a dependency younger than its window",
             SkipReason::ResolverConflict => "the resolver rejected this change",
             SkipReason::GraphCeilingHeld => {
                 "held: another package's requirement caps it below the target"

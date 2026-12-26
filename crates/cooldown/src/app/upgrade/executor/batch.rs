@@ -97,6 +97,8 @@ pub(super) enum BatchOutcome {
 pub(super) struct CommittedBatch {
     /// The graph's non-baselined violations after this batch (the next trial baseline).
     pub(super) violations_after: HashSet<BaselineViolation>,
+    /// Those of them that the transitive mode leaves in place.
+    pub(super) waived_after: HashSet<BaselineViolation>,
     /// The graph's versions above their configured `max-major` after this batch.
     pub(super) crossings_after: HashSet<BaselineViolation>,
     /// The declared packages this batch leaves on another major without `--major`.

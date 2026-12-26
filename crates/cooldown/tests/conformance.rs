@@ -2081,6 +2081,77 @@ async fn upgrade_dedupes_a_planned_transitive_with_its_mvs_collateral_while_fix_
     assert!(!t.downgrade);
 }
 
+/// `--transitive allow` and `hide` waive the window of a package the project does not declare, never
+/// that of one it does (#463).
+#[tokio::test]
+async fn upgrade_holds_what_drags_a_declared_package_past_its_window() {
+    use cooldown::app::TransitiveGate;
+
+    let TmpRoot { guard: _g, root } = tmp_root();
+    let start = || rel("v1.0.0", 0, Some("2026-01-01T00:00:00Z"), None);
+    let next = |published| rel("v1.0.1", 1, Some(published), Some(UpdateKind::Patch));
+    let releases = HashMap::from([
+        ("a".to_string(), vec![start(), next("2026-06-01T00:00:00Z")]),
+        ("t".to_string(), vec![start(), next("2026-06-16T00:00:00Z")]),
+    ]);
+    let locked = HashMap::from([("a".to_string(), start()), ("t".to_string(), start())]);
+
+    for (declared, mode, applied) in [
+        (true, TransitiveGate::Enforce, false),
+        (true, TransitiveGate::Allow, false),
+        (true, TransitiveGate::Hide, false),
+        (false, TransitiveGate::Enforce, false),
+        (false, TransitiveGate::Allow, true),
+        (false, TransitiveGate::Hide, true),
+    ] {
+        let mut direct = vec![dep("a", "v1.0.0", true)];
+        let mut transitive = Vec::new();
+        let list = if declared {
+            &mut direct
+        } else {
+            &mut transitive
+        };
+        list.push(dep("t", "v1.0.0", declared));
+        let mut eco = fake(
+            root.clone(),
+            direct,
+            transitive,
+            releases.clone(),
+            locked.clone(),
+        );
+        // Each upgrade of `a` drags `t` to its fresh release.
+        eco.collateral_on_apply = vec![Change {
+            package: PackageId::new(GO, "t", Some("proxy.example".into())),
+            from: Version::new("v1.0.0"),
+            to: Version::new("v1.0.1"),
+            kind: UpdateKind::Patch,
+            downgrade: false,
+            direct: declared,
+            members: Vec::new(),
+        }];
+        let options = RunOpts {
+            transitive_mode: mode,
+            ..opts()
+        };
+
+        let out = workspace(eco, Baseline::default()).upgrade(&options).await;
+
+        let case = format!("declared: {declared}, {mode:?}: {:?}", out.items);
+        let a = changes(&out.items)
+            .into_iter()
+            .find(|item| item.name == "a");
+        let reason = a.and_then(|item| item.skipped).map(|skip| skip.reason);
+        let held = (!applied).then_some(SkipReason::TransitiveInCooldown);
+        assert_eq!(reason, held, "{case}");
+        let warned = out.warnings.iter().any(|warning| {
+            warning
+                .message
+                .contains("left in place by --transitive allow")
+        });
+        assert_eq!(warned, applied && mode == TransitiveGate::Allow, "{case}");
+    }
+}
+
 #[tokio::test]
 async fn upgrade_advances_a_matured_in_range_transitive_no_direct_pin_drags() {
     // The quinn-proto/dompurify class: a transitive's newer matured release exists, but no direct

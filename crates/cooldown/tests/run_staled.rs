@@ -279,7 +279,8 @@ impl ToolRead for StalingFake {
                 package: package(&name),
                 current: Version::new(current),
                 current_quality: ReleaseQuality::Stable,
-                direct: true,
+                // Only another package's move brings `young` in.
+                direct: name != "young",
                 artifacts: Vec::new(),
                 graph_floor: None,
                 graph_ceiling: None,

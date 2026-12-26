@@ -5,8 +5,8 @@ use crate::app::change_key::ChangeKey;
 use cooldown_core::{BaselineViolation, Change, Dependency, PackageId};
 use std::collections::{HashMap, HashSet};
 
-/// The transitive-cooldown gate's decision over a freshly applied batch.
-pub(super) enum TransitiveGateVerdict {
+/// The cooldown gate's decision over a freshly applied batch.
+pub(super) enum BatchGateVerdict {
     /// Restore the journal; the batch must not be kept.
     RollBack,
     /// Keep the batch, and either reconcile the violations it floated up or warn of those that

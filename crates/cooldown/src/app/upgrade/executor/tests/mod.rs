@@ -1379,6 +1379,7 @@ fn a_memberless_candidate_lands_as_collateral_only_once_its_source_is_gone() {
     committed.items.push(row);
     committed.mark_committed(CommittedBatch {
         violations_after: HashSet::new(),
+        waived_after: HashSet::new(),
         crossings_after: HashSet::new(),
         major_steps_after: HashSet::new(),
         admitted_crossings: HashSet::new(),
@@ -1403,6 +1404,7 @@ fn restore_conflict_does_not_claim_rows_from_an_earlier_committed_batch() {
         .push(applied_item("kept", "1.0.0", "1.1.0", false));
     committed.mark_committed(CommittedBatch {
         violations_after: HashSet::new(),
+        waived_after: HashSet::new(),
         crossings_after: HashSet::new(),
         major_steps_after: HashSet::new(),
         admitted_crossings: HashSet::new(),
@@ -1729,6 +1731,7 @@ fn landed_targets_require_committed_evidence_for_each_original_copy() {
     outcome.items.push(other_copy);
     outcome.mark_committed(CommittedBatch {
         violations_after: HashSet::new(),
+        waived_after: HashSet::new(),
         crossings_after: HashSet::new(),
         major_steps_after: HashSet::new(),
         admitted_crossings: HashSet::new(),
@@ -1757,6 +1760,7 @@ fn restored_applied_rows_are_not_landed_evidence() {
     let mut committed = BatchOutcome::default();
     committed.mark_committed(CommittedBatch {
         violations_after: HashSet::new(),
+        waived_after: HashSet::new(),
         crossings_after: HashSet::new(),
         major_steps_after: HashSet::new(),
         admitted_crossings: HashSet::new(),
@@ -1796,6 +1800,7 @@ fn only_a_committed_attestation_supersedes_a_change() {
     let committed = |mut outcome: BatchOutcome| {
         outcome.mark_committed(CommittedBatch {
             violations_after: HashSet::new(),
+            waived_after: HashSet::new(),
             crossings_after: HashSet::new(),
             major_steps_after: HashSet::new(),
             admitted_crossings: HashSet::new(),
