@@ -4,7 +4,8 @@ use camino::Utf8Path;
 use cooldown_core::Project;
 use cooldown_core::trace::{Evidence, EvidenceInput, GraphCoverage, GraphSource, InputRole};
 
-/// Declares a project's exact manifest, native graph, and explicitly named configuration files.
+/// Declares a project's exact manifest, native graph, and explicitly named further manifests and
+/// configuration files.
 ///
 /// Graph availability is determined by successful artifact capture, including when a lock is absent.
 /// Callers add their workspace and external input closure using their own native inventory.
@@ -13,6 +14,7 @@ pub fn native(
     project: &Project,
     lockfile: &str,
     coverage: GraphCoverage,
+    manifests: &[&str],
     configs: &[&str],
 ) -> Evidence {
     let graph = project.root.join(lockfile);
@@ -35,10 +37,12 @@ pub fn native(
         limitations: Vec::new(),
         environment: Vec::new(),
     };
-    for config in configs {
+    let manifests = manifests.iter().map(|name| (name, InputRole::Manifest));
+    let configs = configs.iter().map(|name| (name, InputRole::Configuration));
+    for (name, role) in manifests.chain(configs) {
         evidence.inputs.push(EvidenceInput {
-            path: project.root.join(config),
-            role: InputRole::Configuration,
+            path: project.root.join(name),
+            role,
         });
     }
     evidence
@@ -50,16 +54,13 @@ pub fn native(
     evidence
 }
 
-/// Adds exact ancestor configuration candidates in native search order, including absent files.
-pub fn ancestors(evidence: &mut Evidence, root: &Utf8Path, names: &[&str]) {
+/// Adds exact ancestor candidates of `role` in native search order, including absent files.
+pub fn ancestors(evidence: &mut Evidence, root: &Utf8Path, role: InputRole, names: &[&str]) {
     for directory in root.ancestors() {
         for name in names {
             let path = directory.join(name);
             if !evidence.inputs.iter().any(|input| input.path == path) {
-                evidence.inputs.push(EvidenceInput {
-                    path,
-                    role: InputRole::Configuration,
-                });
+                evidence.inputs.push(EvidenceInput { path, role });
             }
         }
     }

@@ -88,12 +88,12 @@ impl ToolRead for SwiftTool {
             GraphCoverage::Inventory {
                 reason: "Package.resolved records pins without dependency edges".into(),
             },
+            &[],
             &[
                 ".swiftpm/configuration/registries.json",
                 ".swiftpm/configuration/mirrors.json",
             ],
         );
-        cooldown_adapter_util::evidence::ancestors(&mut evidence, &project.root, &[]);
         cooldown_adapter_util::evidence::environment(
             &mut evidence,
             &["SWIFT_EXEC", "DEVELOPER_DIR", "SDKROOT"],

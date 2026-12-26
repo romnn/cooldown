@@ -108,7 +108,12 @@ pub fn routing_files_above(root: &Utf8Path) -> Vec<Utf8PathBuf> {
 /// read, cannot be told.
 pub fn record_evidence(evidence: &mut Evidence, root: &Utf8Path) -> Result<(), CoreError> {
     cooldown_adapter_util::evidence::environment(evidence, &ENV_INDEX_VARS);
-    cooldown_adapter_util::evidence::ancestors(evidence, root, &["pyproject.toml"]);
+    cooldown_adapter_util::evidence::ancestors(
+        evidence,
+        root,
+        InputRole::Manifest,
+        &["pyproject.toml"],
+    );
     let Ok(paths) = config_paths(root) else {
         evidence
             .limitations

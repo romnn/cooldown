@@ -867,6 +867,7 @@ impl ToolRead for DenoTool {
             "deno.lock",
             cooldown_core::trace::GraphCoverage::Resolved,
             &["deno.json", "deno.jsonc", "import_map.json"],
+            &[],
         ))
     }
 

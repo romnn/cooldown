@@ -545,7 +545,7 @@ impl MutationBaseline {
                 crate::trace::artifact(
                     crate::trace::ArtifactSource::File {
                         path: absolute.as_str(),
-                        role: crate::trace::InputRole::ResolverInput,
+                        role: crate::trace::InputRole::Manifest,
                     },
                     bytes,
                 );
@@ -1359,7 +1359,7 @@ impl ProjectMutationFile {
         crate::trace::state_artifact(
             crate::trace::ArtifactSource::File {
                 path: path.as_str(),
-                role: crate::trace::InputRole::ResolverInput,
+                role: crate::trace::InputRole::WriteSet,
             },
             &bytes,
         );

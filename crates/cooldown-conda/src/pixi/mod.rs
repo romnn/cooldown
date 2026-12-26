@@ -151,9 +151,9 @@ impl ToolRead for PixiTool {
                 reason: "native lock retains its original platform-specific package evidence"
                     .into(),
             },
-            &["pixi.toml", "pyproject.toml", ".pixi/config.toml"],
+            &["pixi.toml", "pyproject.toml"],
+            &[".pixi/config.toml"],
         );
-        cooldown_adapter_util::evidence::ancestors(&mut evidence, &project.root, &[]);
         cooldown_adapter_util::evidence::environment(
             &mut evidence,
             &["PIXI_HOME", "PIXI_CONFIG_FILE", "PIXI_NO_CONFIG"],

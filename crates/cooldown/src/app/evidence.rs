@@ -49,9 +49,10 @@ impl Session {
         }
         .emit();
         for input in &self.evidence.inputs {
-            match input.role {
-                InputRole::Credentials => summarize_file(&input.path, input.role),
-                _ => capture_file(snapshot, &input.path, input.role),
+            if input.role.is_recorded_whole() {
+                capture_file(snapshot, &input.path, input.role);
+            } else {
+                summarize_file(&input.path, input.role);
             }
         }
         Event::SnapshotFinished { snapshot }.emit();
@@ -64,8 +65,7 @@ impl Drop for Session {
     }
 }
 
-/// Records the length and digest of the input at `path`, which may hold credentials, when it can
-/// be read, and never its bytes.
+/// Records the length and digest of the input at `path` when it can be read, and never its bytes.
 fn summarize_file(path: &Utf8Path, role: InputRole) {
     if let Ok(bytes) = std::fs::read(path) {
         let source = ArtifactSource::File {
@@ -279,7 +279,7 @@ mod tests {
             captures: Arc::clone(&captures),
         }));
         tracing::dispatcher::with_default(&dispatch, || {
-            capture_file(1, utf8, cooldown_core::trace::InputRole::ResolverInput);
+            capture_file(1, utf8, cooldown_core::trace::InputRole::Manifest);
         });
         let captures = captures.lock();
         assert_eq!(captures.error, None);

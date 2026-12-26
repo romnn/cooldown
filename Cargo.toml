@@ -126,7 +126,7 @@ parking_lot = "0.12"
 strum = { version = "0.28", features = ["derive"] }
 indicatif = "0.18"
 console = "0.16"
-zstd = { version = "0.14.3", default-features = false, features = ["zstdmt"] }
+zstd = { version = "0.14.3", default-features = false }
 
 # Dev
 tempfile = "3"

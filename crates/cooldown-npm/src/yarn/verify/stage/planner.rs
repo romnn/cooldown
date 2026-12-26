@@ -158,7 +158,6 @@ impl<'a> Planner<'a> {
             folders: planner.folders,
             entries: planner.entries,
             in_place: planner.in_place,
-            rc_files: planner.rc_files,
             workspace_probe,
         })
     }

@@ -150,7 +150,6 @@ mod tests {
             directory,
             Path::new("project"),
             TraceCommand::Upgrade,
-            cooldown_core::trace::Detail::Compact,
         )?)
     }
 

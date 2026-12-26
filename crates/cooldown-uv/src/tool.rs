@@ -184,16 +184,20 @@ impl ToolRead for UvTool {
             project,
             "uv.lock",
             GraphCoverage::Resolved,
+            &[],
             &["uv.toml", ".python-version"],
         );
         for path in cooldown_adapter_util::evidence::candidates(
             &project.root,
             &["pyproject.toml", "uv.toml", ".python-version"],
         )? {
-            evidence.inputs.push(cooldown_core::trace::EvidenceInput {
-                path,
-                role: cooldown_core::trace::InputRole::Manifest,
-            });
+            let role = match path.file_name() {
+                Some("pyproject.toml") => cooldown_core::trace::InputRole::Manifest,
+                _ => cooldown_core::trace::InputRole::Configuration,
+            };
+            evidence
+                .inputs
+                .push(cooldown_core::trace::EvidenceInput { path, role });
         }
         if let Ok(lock) = read_lock(project) {
             for package in &lock.packages {

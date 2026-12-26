@@ -1,10 +1,9 @@
 //! The background thread that compresses a run's records and writes them to its trace file.
 //!
 //! The recording path only serializes a record and queues it.
-//! Compression with zstd's own worker threads and every write happen on this thread, so a slow
-//! disk or a busy compressor delays the run only once the bounded queue is full.
+//! Compression and every write happen on this thread, so a slow disk or a busy compressor delays
+//! the run only once the bounded queue is full.
 
-use cooldown_core::trace::Detail;
 use parking_lot::{Condvar, Mutex};
 use std::fs::File;
 use std::io::Write as _;
@@ -12,26 +11,11 @@ use std::sync::Arc;
 use std::sync::mpsc::{self, RecvTimeoutError, TryRecvError};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
-use zstd::zstd_safe::CParameter;
 
-/// Level 19 compresses run traces within about 1% of level 20 at a higher throughput.
-const LEVEL: i32 = 19;
+/// A level that compresses faster than a run records, so nothing is left to do when the run ends.
+const LEVEL: i32 = 3;
 /// A 128 MiB window, the largest a stock `zstd -d` decodes without `--long` or `--memory`.
 const WINDOW_LOG: u32 = 27;
-/// Compression workers for a compact trace, besides this thread.
-///
-/// Each worker holds level 19's match tables of about 80 MiB, and a compact trace is a fraction
-/// of a full one.
-const COMPACT_WORKERS: usize = 2;
-/// Compression workers for a full trace, which must keep up with several times the volume.
-const FULL_WORKERS: usize = 4;
-/// The input size at which zstd hands a job to a worker without a flush.
-///
-/// Small jobs keep output flowing while the writer is behind, when it does not flush.
-const JOB_SIZE: u32 = 8 << 20;
-/// A 1 MiB prefix per job instead of the level's default 16 MiB, which each job would index
-/// again; long-distance matching still finds repeats across the whole window.
-const OVERLAP_LOG: u32 = 5;
 /// How long a caught-up writer keeps records in the compressor before it flushes them to the file.
 const FLUSH_INTERVAL: Duration = Duration::from_secs(1);
 /// The serialized bytes the recording path may queue before it waits for the writer.
@@ -55,8 +39,8 @@ pub(super) struct Writer {
 
 impl Writer {
     /// Starts compressing into `file`, which the writer owns, and so keeps locked, until it ends.
-    pub(super) fn spawn(file: File, detail: Detail) -> std::io::Result<Self> {
-        let encoder = encoder(file, detail)?;
+    pub(super) fn spawn(file: File) -> std::io::Result<Self> {
+        let encoder = encoder(file)?;
         let (sender, receiver) = mpsc::channel();
         let budget = Arc::new(Budget::default());
         let thread = std::thread::Builder::new()
@@ -102,30 +86,19 @@ impl Writer {
     }
 }
 
-fn encoder(
-    file: File,
-    detail: Detail,
-) -> std::io::Result<zstd::stream::write::Encoder<'static, File>> {
-    let workers = match detail {
-        Detail::Compact => COMPACT_WORKERS,
-        Detail::Full => FULL_WORKERS,
-    };
-    let workers = std::thread::available_parallelism().map_or(1, |count| count.get().min(workers));
+fn encoder(file: File) -> std::io::Result<zstd::stream::write::Encoder<'static, File>> {
     let mut encoder = zstd::stream::write::Encoder::new(file, LEVEL)?;
     encoder.long_distance_matching(true)?;
     encoder.window_log(WINDOW_LOG)?;
     encoder.include_checksum(true)?;
-    encoder.multithread(u32::try_from(workers).unwrap_or(1))?;
-    encoder.set_parameter(CParameter::JobSize(JOB_SIZE))?;
-    encoder.set_parameter(CParameter::OverlapSizeLog(OVERLAP_LOG))?;
     Ok(encoder)
 }
 
 /// Compresses queued records until every sender is gone, then ends the frame.
 ///
-/// A flush is a barrier across zstd's workers, so the writer flushes only when it has caught up
-/// with the run.
-/// While it is behind, compression stays parallel and output appears as jobs fill.
+/// A flush ends a compressed block early, which costs size, so the writer flushes only when it has
+/// caught up with the run.
+/// While it is behind, output appears as blocks fill.
 fn write(
     receiver: &mpsc::Receiver<Message>,
     budget: &Budget,
