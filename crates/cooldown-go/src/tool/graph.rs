@@ -29,19 +29,20 @@ pub(super) async fn dependencies(
     let mut deps = Vec::new();
     for module in modules.iter().filter(|module| !module.main) {
         let required = facts.requires.get(&module.path);
-        if let Some(required) = required {
-            deps.extend(own_requirement(
-                module,
-                required,
-                &facts,
-                &graph,
-                &registry_of,
-            ));
-        }
-        if !build_is_listed && !graph.is_required_by_a_main_module(module) {
-            let settled = required.is_some() || facts.requires_every_build_module();
-            deps.extend(unowned_version(module, settled, &graph, &registry_of));
-        }
+        let own = required
+            .and_then(|required| own_requirement(module, required, &facts, &graph, &registry_of));
+        let unowned =
+            (!build_is_listed && !graph.is_required_by_a_main_module(module)).then(|| {
+                let settled = required.is_some() || facts.requires_every_build_module();
+                unowned_version(module, settled, &graph, &registry_of)
+            });
+        // One replacement may serve both versions.
+        let is_own = |dep: &Dependency| {
+            own.as_ref()
+                .is_some_and(|own| own.package == dep.package && own.current == dep.current)
+        };
+        deps.extend(unowned.flatten().filter(|dep| !is_own(dep)));
+        deps.extend(own);
     }
     Ok(deps
         .into_iter()
@@ -253,6 +254,7 @@ mod tests {
                         {{"Path": "example.com/indirect", "Version": "v1.1.0", "Indirect": true}},
                         {{"Path": "example.com/forked", "Version": "v1.2.0"}},
                         {{"Path": "example.com/local", "Version": "v1.0.0"}},
+                        {{"Path": "example.com/forked-too", "Version": "v1.0.0"}},
                         {{"Path": "example.com/sibling", "Version": "v0.0.0"}}
                     ],
                     "Replace": [
@@ -338,6 +340,8 @@ mod tests {
             {"Path": "example.com/local", "Version": "v1.1.0", "Replace": {"Path": "../local"}}
             {"Path": "example.com/other", "Version": "v1.0.0"}
             {"Path": "example.com/unowned", "Version": "v1.5.0"}
+            {"Path": "example.com/forked-too", "Version": "v1.1.0",
+             "Replace": {"Path": "example.com/fork-too", "Version": "v1.0.1"}}
         "#};
         // Go leaves out the requirement of a version that a module of the workspace excludes, here
         // that of `demo` on `example.com/indirect` v1.1.0.
@@ -350,6 +354,7 @@ mod tests {
             example.com/sibling example.com/local@v1.1.0
             example.com/sibling example.com/other@v1.0.0
             example.com/direct@v1.0.0 example.com/indirect@v1.0.5
+            example.com/direct@v1.0.0 example.com/forked-too@v1.1.0
             example.com/other@v1.0.0 example.com/unowned@v1.5.0
         "};
 
@@ -357,10 +362,11 @@ mod tests {
             pins(r#""1.21""#, list, graph, Some("/work/go.work")).await?,
             [
                 "example.com/direct v1.0.0 direct",
-                "example.com/indirect v1.1.0 >=v1.0.5",
                 "example.com/indirect v1.0.5 >=v1.0.5 <=v1.0.5",
+                "example.com/indirect v1.1.0 >=v1.0.5",
                 "example.com/fork v1.2.1 direct",
-                "example.com/unowned v1.5.0 >=v1.5.0 <=v1.5.0"
+                "example.com/unowned v1.5.0 >=v1.5.0 <=v1.5.0",
+                "example.com/fork-too v1.0.1 direct"
             ]
         );
         Ok(())
