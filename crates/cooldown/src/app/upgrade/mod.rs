@@ -846,13 +846,22 @@ impl Workspace {
 /// the reader nothing.
 /// Only a whole path component is replaced, so a sibling temp directory that shares the copy root
 /// as a string prefix is left alone.
+/// Text that names a path in the copy and the same one in the source would then name one path
+/// twice, so it says what they are.
 fn relabel_copy_paths(acc: &mut UpgradeAccum, copy: &camino::Utf8Path, source: &camino::Utf8Path) {
     if copy == source {
         return;
     }
     let relabel = |text: &mut String| {
         if text.contains(copy.as_str()) {
+            let names_both = names_copy_and_source(text, copy, source);
             *text = replace_path_prefix(text, copy.as_str(), source.as_str());
+            if names_both {
+                text.push_str(
+                    "; one of the two is cooldown's copy of the other: name it by a relative path in \
+                     the project, since an absolute one leads out of the copy",
+                );
+            }
         }
     };
     let relabel_diag = |diag: &mut Diagnostic| {
@@ -896,6 +905,28 @@ fn relabel_copy_paths(acc: &mut UpgradeAccum, copy: &camino::Utf8Path, source: &
             CopyOutcome::Landed { .. } | CopyOutcome::Undecided => {}
         }
     }
+}
+
+/// Whether `text` names a directory of the `copy` and the same one of the `source`, as Cargo does
+/// when an absolute `path` leads out of the copy to a package that the copy has as well.
+///
+/// Cargo names the directory of a package in parentheses.
+fn names_copy_and_source(text: &str, copy: &camino::Utf8Path, source: &camino::Utf8Path) -> bool {
+    let in_parentheses = text
+        .split('(')
+        .skip(1)
+        .filter_map(|rest| rest.split_once(')'));
+    let (copied, others): (Vec<_>, Vec<_>) = in_parentheses
+        .map(|(path, _)| camino::Utf8Path::new(path))
+        .partition(|path| path.starts_with(copy));
+    let in_copy = |below| {
+        copied
+            .iter()
+            .any(|path| path.strip_prefix(copy) == Ok(below))
+    };
+    others
+        .iter()
+        .any(|path| path.strip_prefix(source).is_ok_and(in_copy))
 }
 
 /// `text` with every occurrence of the path `from` that ends at a path boundary (the end of the
@@ -1666,6 +1697,44 @@ mod tests {
                 ),
                 "resolved in /repo. kept /tmp/copy.bak (see /repo.) and /repo..."
             );
+        }
+
+        /// Cargo names a package of the copy and the original of it, which read as one path once the
+        /// copy's is spelled as the source's.
+        #[test]
+        fn a_path_in_the_copy_and_in_the_source_is_explained() {
+            let relabeled = |message: &str| {
+                let mut acc = UpgradeAccum::default();
+                let diagnostic = Diagnostic::new(DiagnosticKind::ToolFailed, message);
+                acc.errors.push(diagnostic);
+                relabel_copy_paths(&mut acc, Utf8Path::new("/tmp/copy"), Utf8Path::new("/repo"));
+                acc.errors.remove(0).message
+            };
+            for (named, reported) in [
+                ("(/tmp/copy/a) and a (/repo/a)", "(/repo/a) and a (/repo/a)"),
+                // The package at the root of the workspace
+                ("(/tmp/copy) and a (/repo)", "(/repo) and a (/repo)"),
+            ] {
+                let message = relabeled(&format!("packages a {named} are different"));
+                let start = format!("packages a {reported} are different; one of the two is ");
+                assert!(message.starts_with(&start), "{message}");
+            }
+            // Two packages of one name
+            for (named, reported) in [
+                (
+                    "(/tmp/copy/a) and a (/tmp/copy/b)",
+                    "(/repo/a) and a (/repo/b)",
+                ),
+                (
+                    "(/tmp/copy/a) and a (/repo/a-fork)",
+                    "(/repo/a) and a (/repo/a-fork)",
+                ),
+            ] {
+                assert_eq!(
+                    relabeled(&format!("packages a {named} are different")),
+                    format!("packages a {reported} are different")
+                );
+            }
         }
 
         /// A staging ancestor that is a filesystem root spells the copy root as nothing, so the
