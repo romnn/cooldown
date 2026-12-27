@@ -437,7 +437,7 @@ impl ToolWrite for MavenTool {
 
     // A preview copies what an apply's scratch copy holds, so Maven activates the same profiles
     // and builds the same projects in both.
-    fn external_resolve_roots(&self, project: &Project) -> Result<Vec<Utf8PathBuf>> {
+    async fn external_resolve_roots(&self, project: &Project) -> Result<Vec<Utf8PathBuf>> {
         let reactor = Reactor::read(&project.root, &BTreeMap::new()).ok();
         let external: Vec<&Utf8Path> = reactor.iter().flat_map(Reactor::external_paths).collect();
         verify::sources(&project.root, &external)
@@ -537,8 +537,8 @@ mod tests {
     /// A preview copies every file of the project but its version control metadata and build
     /// output, so a file that activates a profile reaches it as it reaches the apply's copy,
     /// together with a local parent outside the project and a `.mvn` above it.
-    #[test]
-    fn preview_roots_hold_every_file_maven_can_read() -> Result<()> {
+    #[tokio::test]
+    async fn preview_roots_hold_every_file_maven_can_read() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let base = Utf8PathBuf::from_path_buf(dir.path().to_path_buf())
             .map_err(|path| CoreError::PathEncoding(path.display().to_string()))?;
@@ -580,8 +580,11 @@ mod tests {
             generated_members: cooldown_core::GeneratedMembers::undeclared(),
         };
 
-        let roots: BTreeSet<Utf8PathBuf> =
-            tool.external_resolve_roots(&project)?.into_iter().collect();
+        let roots: BTreeSet<Utf8PathBuf> = tool
+            .external_resolve_roots(&project)
+            .await?
+            .into_iter()
+            .collect();
 
         let expected = [
             "project/pom.xml",

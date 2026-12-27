@@ -209,7 +209,11 @@ pub(super) struct UpgradeCtx<'a> {
 
 enum ProjectExecution {
     Source,
-    Copy,
+    /// A throwaway copy of the project and of what its resolver reads beside it.
+    Copy {
+        /// The canonical root of everything copied.
+        tree: camino::Utf8PathBuf,
+    },
     Isolated(cooldown_core::IsolatedMutationProject),
 }
 
@@ -246,7 +250,7 @@ impl UpgradeCtx<'_> {
                 );
                 Ok(Some(guard))
             }
-            ProjectExecution::Copy | ProjectExecution::Isolated(_) => Ok(None),
+            ProjectExecution::Copy { .. } | ProjectExecution::Isolated(_) => Ok(None),
         }
     }
 
@@ -266,24 +270,28 @@ impl UpgradeCtx<'_> {
                 cooldown_core::PreparedMutation::prepare_isolated(self.writer, project, plan)
                     .await?
             }
-            ProjectExecution::Source | ProjectExecution::Copy => {
+            ProjectExecution::Source | ProjectExecution::Copy { .. } => {
                 cooldown_core::PreparedMutation::prepare(self.writer, &self.pctx.project, plan)
                     .await?
             }
         }
         .with_source_root(self.source_root);
         let journal = prepared.journal();
+        let outside_project = || {
+            let files = journal.files().iter();
+            files
+                .map(cooldown_core::ProjectMutationFile::path)
+                .filter(|path| path.is_absolute())
+        };
         let unleased = match &self.access {
             ProjectExecution::Source => journal
                 .shared_files()
                 .find(|file| leased.iter().all(|leased| leased != file))
                 .map(ToOwned::to_owned),
-            ProjectExecution::Copy | ProjectExecution::Isolated(_) => journal
-                .files()
-                .iter()
-                .map(cooldown_core::ProjectMutationFile::path)
-                .find(|path| path.is_absolute())
+            ProjectExecution::Copy { tree } => outside_project()
+                .find(|path| !path.starts_with(tree))
                 .map(ToOwned::to_owned),
+            ProjectExecution::Isolated(_) => outside_project().next().map(ToOwned::to_owned),
         };
         match unleased {
             Some(file) => Err(cooldown_core::CoreError::LockConflict(format!(
@@ -584,7 +592,9 @@ impl Workspace {
         } else {
             progress.phase("preparing isolated dry-run project");
             let copy = match self.project_read_guard(pctx).await {
-                Ok(_guard) => super::project_copy::ProjectCopy::for_preview(&pctx.project, writer),
+                Ok(_guard) => {
+                    super::project_copy::ProjectCopy::for_preview(&pctx.project, writer).await
+                }
                 Err(error) => Err(error),
             };
             match copy {
@@ -615,10 +625,9 @@ impl Workspace {
             }
         };
 
-        let access = if opts.mutates_source() {
-            ProjectExecution::Source
-        } else {
-            ProjectExecution::Copy
+        let access = match &dry_roots {
+            None => ProjectExecution::Source,
+            Some((tree, _)) => ProjectExecution::Copy { tree: tree.clone() },
         };
         let edge_baseline = acc.edge_baseline(pctx);
         ProjectUpgradeExecutor::new(

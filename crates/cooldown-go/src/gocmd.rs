@@ -22,6 +22,8 @@ pub struct GoModule {
     pub replace_path: Option<String>,
     /// The effective version if a `replace` directive applies; `None` for a local-path replace.
     pub replace_version: Option<String>,
+    /// The directory `go` reads the module from, absolute, or `None` for one not downloaded yet.
+    pub directory: Option<Utf8PathBuf>,
 }
 
 impl GoModule {
@@ -70,6 +72,8 @@ struct ModuleJson {
     main: Option<bool>,
     #[serde(rename = "Replace")]
     replace: Option<Box<ModuleJson>>,
+    #[serde(rename = "Dir")]
+    directory: Option<Utf8PathBuf>,
     /// Present only under `-versions`: the module's available versions, already filtered by Go's
     /// own selection rules (ancient pre-module and `+incompatible` tags omitted for module-aware
     /// modules).
@@ -356,6 +360,7 @@ impl GoProject {
                 main: m.main.unwrap_or(false),
                 replace_path,
                 replace_version,
+                directory: m.directory,
             });
         }
         Ok(out)

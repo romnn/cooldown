@@ -750,7 +750,7 @@ impl ToolWrite for YarnTool {
     /// above the project that a landing reads in place.
     ///
     /// A Classic landing that holds every candidate copies nothing, so its preview names nothing.
-    fn external_resolve_roots(&self, project: &Project) -> Result<Vec<Utf8PathBuf>> {
+    async fn external_resolve_roots(&self, project: &Project) -> Result<Vec<Utf8PathBuf>> {
         if LockFormat::on_disk(&project.root)? == LockFormat::Classic
             && self.classic_declined().is_some()
         {

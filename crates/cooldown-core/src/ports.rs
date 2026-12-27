@@ -1188,7 +1188,7 @@ pub trait ToolWrite: Send + Sync {
     ///
     /// Returns the error that keeps the adapter from naming every root an apply would stage, so
     /// the preview fails as the apply would rather than resolving a copy that lacks them.
-    fn external_resolve_roots(&self, _project: &Project) -> Result<Vec<camino::Utf8PathBuf>> {
+    async fn external_resolve_roots(&self, _project: &Project) -> Result<Vec<camino::Utf8PathBuf>> {
         Ok(Vec::new())
     }
 

@@ -44,6 +44,9 @@
 - **`upgrade --rewrite` rewrites a requirement that a uv workspace member declares.** Such a package
   used to be held for good.
 - **`check` and `baseline` read a large `uv.lock` once instead of once per package.**
+- **Go: `outdated` and `upgrade --dry-run` no longer fail for a module that a `replace` takes from a
+  directory beside it.** For a module of a `go.work` they now offer the version that `upgrade` picks
+  within the workspace.
 - **On Windows, `outdated` and `upgrade --dry-run` no longer fail for a Cargo project with a path
   dependency outside its root,** since previews now run in the same staged copy as on Linux and
   macOS.

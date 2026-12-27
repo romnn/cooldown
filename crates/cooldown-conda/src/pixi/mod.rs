@@ -331,7 +331,7 @@ impl ToolWrite for PixiTool {
 
     // A preview copies what an apply's scratch copy holds, so pixi locks the same project in
     // both, and fails where the apply would hold the batch for what no copy can reproduce.
-    fn external_resolve_roots(&self, project: &Project) -> Result<Vec<Utf8PathBuf>> {
+    async fn external_resolve_roots(&self, project: &Project) -> Result<Vec<Utf8PathBuf>> {
         let Some(manifest) = Manifest::read(&project.root)? else {
             return Ok(Vec::new());
         };
@@ -400,8 +400,8 @@ mod tests {
     /// A preview copies the files of each flat index, a directory only for one that holds none,
     /// and fails, as the apply holds, once a link sits in one.
     #[cfg(unix)]
-    #[test]
-    fn a_preview_copies_flat_indexes_and_refuses_a_link() -> Result<()> {
+    #[tokio::test]
+    async fn a_preview_copies_flat_indexes_and_refuses_a_link() -> Result<()> {
         let cache = tempfile::tempdir()?;
         let http = SharedHttp::new(cache.path(), cooldown_registry::HttpOptions::default())?;
         let tool = PixiTool::from_http(http);
@@ -422,7 +422,7 @@ mod tests {
         )?;
         let project = Project::detected(root.clone(), PIXI_ID, root.join(LOCKFILE));
 
-        let roots = tool.external_resolve_roots(&project)?;
+        let roots = tool.external_resolve_roots(&project).await?;
 
         assert!(roots.contains(&root.join("wheels").join("a-1-py3-none-any.whl")));
         assert!(roots.contains(&root.join("empty")));
@@ -435,7 +435,7 @@ mod tests {
             root.join("wheels").join("a-1-py3-none-any.whl"),
             root.join("wheels").join("b-1-py3-none-any.whl"),
         )?;
-        let refused = tool.external_resolve_roots(&project);
+        let refused = tool.external_resolve_roots(&project).await;
         assert!(
             matches!(&refused, Err(CoreError::Config(detail)) if detail.contains("holds the link")),
             "{refused:?}"
