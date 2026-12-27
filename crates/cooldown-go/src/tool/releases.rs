@@ -92,7 +92,15 @@ pub(super) async fn releases(
     // no versions for this module (or its probe failed) so discovery still works.
     let own_versions = match go_versions {
         Some(versions) if !versions.is_empty() => versions.to_vec(),
-        _ => proxy.selectable_versions(module, current).await?,
+        _ => {
+            let mut listed = proxy.list(module).await?;
+            if listed.is_empty()
+                && let Some(latest) = proxy.latest(module).await?
+            {
+                listed.push(latest.version);
+            }
+            listed
+        }
     };
     let own_path = own_path_releases(proxy, module, current, own_versions).await?;
     // (source_path, raw_release) across the module's own path and discovered higher majors.
@@ -248,7 +256,7 @@ async fn own_path_releases(
     let (to_time, untimed): (Vec<String>, Vec<String>) = versions
         .into_iter()
         .partition(|version| semver::compare(version, current) != Ordering::Less);
-    let mut releases = proxy.releases_for(module, to_time).await?;
+    let mut releases = proxy.releases_for(module, to_time, current).await?;
     releases.extend(untimed.into_iter().map(|version| RawRelease {
         version: Version::new(version),
         published_at: None,

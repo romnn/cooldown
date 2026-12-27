@@ -235,29 +235,6 @@ impl GoProxy {
         }))
     }
 
-    /// The versions a proxy lists for `module`, or its latest one if it lists none.
-    ///
-    /// Those that Go would not select for a module locked at `current` are left out, so nothing is
-    /// looked up for them.
-    ///
-    /// # Errors
-    ///
-    /// Returns the errors of [`list`](Self::list) and [`latest`](Self::latest).
-    pub(crate) async fn selectable_versions(
-        &self,
-        module: &str,
-        current: &str,
-    ) -> Result<Vec<String>, CoreError> {
-        let mut versions = self.list(module).await?;
-        if versions.is_empty()
-            && let Some(latest) = self.latest(module).await?
-        {
-            versions.push(latest.version);
-        }
-        versions.retain(|version| is_selectable(version, current));
-        Ok(versions)
-    }
-
     /// When `module` was published at `version`, or `None` when no proxy has a readable date.
     ///
     /// # Errors
@@ -286,6 +263,9 @@ impl GoProxy {
     /// reports (`go list -m -versions`) rather than the raw `@v/list`, so cooldown reasons over the
     /// versions Go would actually select.
     ///
+    /// Those that Go would not select for a module locked at `locked` are left out, so nothing is
+    /// looked up for them.
+    ///
     /// # Errors
     ///
     /// Returns the lookup error if a required `.info` file cannot be fetched.
@@ -293,8 +273,10 @@ impl GoProxy {
     pub async fn releases_for(
         &self,
         module: &str,
-        versions: Vec<String>,
+        mut versions: Vec<String>,
+        locked: &str,
     ) -> Result<Vec<RawRelease>, CoreError> {
+        versions.retain(|version| is_selectable(version, locked));
         // Fetch .info for every version concurrently; the per-host semaphore bounds load.
         let dates = versions
             .iter()
@@ -348,8 +330,13 @@ impl PackageRegistry for GoProxy {
         locked: &Version,
     ) -> Result<Vec<RawRelease>, CoreError> {
         let module = &package.name;
-        let versions = self.selectable_versions(module, locked.as_str()).await?;
-        self.releases_for(module, versions).await
+        let mut versions = self.list(module).await?;
+        if versions.is_empty()
+            && let Some(latest) = self.latest(module).await?
+        {
+            versions.push(latest.version);
+        }
+        self.releases_for(module, versions, locked.as_str()).await
     }
 
     async fn published_at(

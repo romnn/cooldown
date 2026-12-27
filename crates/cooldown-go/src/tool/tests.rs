@@ -1021,13 +1021,15 @@ async fn an_offline_run_does_without_answers_that_cannot_matter() -> eyre::Resul
     online.latest(UNTAGGED).await?;
 
     let offline = client(&server, &cache, true)?;
-    for (module, locked, listed) in [
-        (BASE, "v1.0.0", &["v1.0.0", "v2.1.0"][..]),
-        (V2, "v2.1.0", &["v1.0.0", "v2.1.0"]),
-        (UNTAGGED, PSEUDO, &[PSEUDO]),
+    let native = ["v1.0.0", "v2.0.0+incompatible"].map(str::to_string);
+    for (module, locked, native, listed) in [
+        (BASE, "v1.0.0", None, &["v1.0.0", "v2.1.0"][..]),
+        (BASE, "v1.0.0", Some(&native[..]), &["v1.0.0", "v2.1.0"]),
+        (V2, "v2.1.0", None, &["v1.0.0", "v2.1.0"]),
+        (UNTAGGED, PSEUDO, None, &[PSEUDO]),
     ] {
         let scope = CandidateScope::AllowCrossMajor;
-        let releases = releases::releases(&offline, &dep(module, locked), scope, None).await?;
+        let releases = releases::releases(&offline, &dep(module, locked), scope, native).await?;
         assert_eq!(release_versions(&releases), listed);
         let dated = |release: &Release| release.published_at.is_some();
         assert!(releases.iter().all(dated), "{releases:?}");
