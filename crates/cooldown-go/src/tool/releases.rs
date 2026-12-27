@@ -1,8 +1,8 @@
 use crate::proxy::{GoProxy, readable};
 use crate::semver;
 use cooldown_core::{
-    CandidateScope, Dependency, MajorKey, PackageId, PackageRegistry, RawRelease, Release,
-    ReleaseFilter, ReleaseOrder, ReleaseQuality, Result, UpdateKind, Version,
+    CandidateScope, CoreError, Dependency, MajorKey, PackageId, PackageRegistry, RawRelease,
+    Release, ReleaseFilter, ReleaseOrder, ReleaseQuality, Result, UpdateKind, Version,
 };
 use std::{cmp::Ordering, time::Duration};
 
@@ -386,12 +386,13 @@ async fn discover_lower_major_paths(proxy: &GoProxy, module: &str) -> Result<Vec
 
 async fn list_major_discovery_path(proxy: &GoProxy, path: &str) -> Result<Option<Vec<String>>> {
     // Major-path discovery is speculative: cooldown does not know whether `vN+1` exists. A genuine
-    // absence and a transient failure both mean "do not include this path", so these probes should
-    // not be allowed to consume the full registry request timeout.
+    // absence, a transient failure and an answer that is not cached under `--offline` all mean "do
+    // not include this path", so these probes should not be allowed to consume the full registry
+    // request timeout.
     match tokio::time::timeout(MAJOR_DISCOVERY_TIMEOUT, proxy.list(path)).await {
         Ok(Ok(list)) => Ok(Some(list)),
-        Ok(Err(err)) if err.is_transient() => {
-            tracing::debug!(%path, %err, "major-path discovery probe failed transiently; treating as absent");
+        Ok(Err(err @ (CoreError::Transient(_) | CoreError::OfflineMiss(_)))) => {
+            tracing::debug!(%path, %err, "major-path discovery probe got no answer; treating as absent");
             Ok(None)
         }
         Ok(Err(err)) => Err(err),

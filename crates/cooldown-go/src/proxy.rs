@@ -126,7 +126,8 @@ impl GoProxy {
                         break;
                     }
                 }
-                Err(CoreError::OfflineMiss(_)) => {} // try the next proxy's cache before giving up
+                // The next proxy's answer may be cached.
+                Err(err @ CoreError::OfflineMiss(_)) => last_err = Some(err),
                 Err(e) => {
                     last_err = Some(e);
                     if !base.fallback_on_errors {
@@ -529,6 +530,8 @@ mod tests {
         }
     }
 
+    /// Offline, a proxy whose answer is cached serves it, whatever its place in the list.
+    /// An answer that no proxy has cached is a miss, which is not the same as no versions.
     #[tokio::test]
     async fn offline_tries_later_proxy_cache_entries() {
         let dir = tempfile::tempdir().expect("tempdir");
@@ -565,5 +568,11 @@ mod tests {
 
         let versions = proxy.list("example.com/mod").await.expect("list");
         assert_eq!(versions, vec!["v1.0.0".to_string()]);
+        let uncached = proxy.list("example.com/other").await;
+        std::assert_matches!(uncached, Err(CoreError::OfflineMiss(_)));
+        let package = PackageId::new(crate::GO_ID, "example.com/other", None);
+        let version = Version::new("v1.0.0");
+        let date = proxy.published_at(&package, &version, &[]).await;
+        std::assert_matches!(date, Err(CoreError::OfflineMiss(_)));
     }
 }
