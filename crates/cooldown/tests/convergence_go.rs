@@ -1085,12 +1085,14 @@ fn a_module_outside_the_workspace_is_judged_by_its_own_go_mod() {
     let freeze = ["--freeze", "2025-02-01T00:00:00Z"];
     let work = fixture.root().join("go.work");
     let work = [("GOWORK", work.to_str().expect("UTF-8 path"))];
-    for command in [&["outdated"][..], &["upgrade", "--dry-run"]] {
-        for env in [&[][..], &work] {
-            let planned = fixture.cooldown_json_env(&[command, &freeze].concat(), env);
-            assert!(planned.ok(), "{command:?} {planned:#?}");
-            assert_eq!(planned.item_names(), both.clone().into(), "{planned:#?}");
-        }
+    for env in [&[][..], &work] {
+        let outdated = fixture.cooldown_json_env(&[&["outdated"][..], &freeze].concat(), env);
+        let adoptable = outdated.outdated_with_status("adoptable");
+        assert_eq!(adoptable, both.clone().into(), "{outdated:#?}");
+        let preview = ["upgrade", "--dry-run"];
+        let planned = fixture.cooldown_json_env(&[&preview[..], &freeze].concat(), env);
+        assert!(planned.ok(), "{planned:#?}");
+        assert_eq!(planned.applied_names(), both.clone().into(), "{planned:#?}");
     }
     let upgraded = fixture.cooldown_json(&[&["upgrade"][..], &freeze].concat());
     assert!(upgraded.ok(), "{upgraded:#?}");
@@ -1103,34 +1105,82 @@ fn a_module_outside_the_workspace_is_judged_by_its_own_go_mod() {
     }
 }
 
+/// Each module of a workspace is judged and changed by its own `go.mod`, although `go list` answers
+/// for all of them together (#476).
+#[test]
+fn every_workspace_module_is_judged_by_its_own_go_mod() {
+    skip_if_missing!("go");
+    let (pflag, uuid) = ("github.com/spf13/pflag", "github.com/google/uuid");
+    let fixture = Fixture::new();
+    fixture.write(
+        "go.work",
+        "go 1.21\n\nuse (\n\t./app\n\t./lib\n\t./tools\n)\n",
+    );
+    write_module(&fixture, "app", pflag, "v1.0.5");
+    write_module(&fixture, "lib", pflag, "v1.0.5");
+    write_module(&fixture, "tools", uuid, "v1.6.0");
+
+    let work = fixture.root().join("go.work");
+    let env = [("GOWORK", work.to_str().expect("UTF-8 path"))];
+
+    // pflag v1.0.6 is of 2025-01-09.
+    let upgrade = ["upgrade", "--freeze", "2025-02-01T00:00:00Z"];
+    let upgraded = fixture.cooldown_json_env(&upgrade, &env);
+    assert!(upgraded.ok(), "{upgraded:#?}");
+    for module in ["app", "lib"] {
+        let pins = go_mod_pins(&fixture.read_bytes(&format!("{module}/go.mod")));
+        assert_eq!(pins.get(pflag).map(String::as_str), Some("v1.0.6"));
+    }
+
+    // Both require the version that is too young now, each by its own choice, and `tools` has
+    // nothing to do with it.
+    let check = ["check", "--freeze", "2025-01-01T00:00:00Z"];
+    let young = fixture.cooldown_json_env(&check, &env);
+    assert_eq!(young.summary_checked(), 3, "{young:#?}");
+    assert_eq!(young.summary_direct_violations(), 2, "{young:#?}");
+    assert_eq!(young.item_projects_for(pflag), ["app", "lib"], "{young:#?}");
+    for item in young.items() {
+        assert_eq!(item.get("graphFloor"), None, "{item:#?}");
+    }
+}
+
 /// An `upgrade` in a workspace picks among the versions `go` lists there, not all the proxy has.
 /// compress v1.18.1 is retracted, and the sibling `lib` excludes v1.18.0 for the whole workspace
-/// (#473).
+/// (#473), and in the other cases the required version as well, so the workspace's list lacks it.
+/// A replacement of that version alone still leaves the next one to choose.
 #[test]
 fn upgrade_in_a_workspace_picks_a_version_go_lists() {
     skip_if_missing!("go");
-    let fixture = Fixture::new();
-    fixture.write("go.work", "go 1.21\n\nuse (\n\t./app\n\t./lib\n)\n");
-    write_module(&fixture, "app", "github.com/klauspost/compress", "v1.17.10");
-    fixture.write(
-        "lib/go.mod",
-        indoc! {"
-            module example.com/lib
+    let compress = "github.com/klauspost/compress";
+    let exclude = format!("exclude {compress} v1.17.10\n");
+    let replace = format!("\nreplace {compress} v1.17.10 => {compress} v1.17.9\n");
+    for (excluded, replaced) in [("", ""), (&*exclude, ""), (&*exclude, &*replace)] {
+        let fixture = Fixture::new();
+        fixture.write("go.work", "go 1.21\n\nuse (\n\t./app\n\t./lib\n)\n");
+        write_module(&fixture, "app", compress, "v1.17.10");
+        let own = String::from_utf8(fixture.read_bytes("app/go.mod")).expect("UTF-8 go.mod");
+        fixture.write("app/go.mod", &format!("{own}{replaced}"));
+        fixture.write(
+            "lib/go.mod",
+            &formatdoc! {"
+                module example.com/lib
 
-            go 1.21
+                go 1.21
 
-            exclude github.com/klauspost/compress v1.18.0
-        "},
-    );
-    fixture.write("lib/lib.go", "package lib\n");
+                exclude {compress} v1.18.0
+                {excluded}"
+            },
+        );
+        fixture.write("lib/lib.go", "package lib\n");
 
-    // v1.17.11 is of 2024-10-08, v1.18.1 of 2025-10-02, and v1.18.2 of 2025-12-01.
-    let upgraded = fixture.cooldown_json(&["upgrade", "--freeze", "2025-11-20T00:00:00Z"]);
+        // v1.17.11 is of 2024-10-08, v1.18.1 of 2025-10-02, and v1.18.2 of 2025-12-01.
+        let upgraded = fixture.cooldown_json(&["upgrade", "--freeze", "2025-11-20T00:00:00Z"]);
 
-    assert!(upgraded.ok(), "{upgraded:#?}");
-    let pins = go_mod_pins(&fixture.read_bytes("app/go.mod"));
-    let landed = pins.get("github.com/klauspost/compress");
-    assert_eq!(landed.map(String::as_str), Some("v1.17.11"));
+        assert!(upgraded.ok(), "{upgraded:#?}");
+        let pins = go_mod_pins(&fixture.read_bytes("app/go.mod"));
+        let landed = pins.get(compress).map(String::as_str);
+        assert_eq!(landed, Some("v1.17.11"), "{excluded:?} {replaced:?}");
+    }
 }
 
 /// `fix` rolls a dependency back that only the project's own `go.mod` requires, past the older
@@ -1169,6 +1219,48 @@ fn fix_rolls_back_a_dependency_no_other_module_requires() {
     let pins = go_mod_pins(&fixture.read_bytes("go.mod"));
     let landed = pins.get("github.com/google/uuid");
     assert_eq!(landed.map(String::as_str), Some("v1.4.0"));
+}
+
+/// `fix` rolls back what a workspace module requires, although the build has a newer version for the
+/// sibling's testify: `go get` changes the module's own `go.mod` alone (#476).
+/// objx v0.5.1 is of 2023-08-08, and v0.5.2 and testify v1.9.0, which requires it, of 2024-02-29.
+#[test]
+fn fix_is_not_held_by_what_a_sibling_depends_on() {
+    skip_if_missing!("go");
+    let fixture = Fixture::new();
+    fixture.write("go.work", "go 1.21\n\nuse (\n\t./app\n\t./lib\n)\n");
+    write_module(&fixture, "app", "github.com/stretchr/objx", "v0.5.1");
+    fixture.write(
+        "lib/go.mod",
+        indoc! {"
+            module example.com/lib
+
+            go 1.21
+
+            require github.com/stretchr/testify v1.9.0
+        "},
+    );
+    fixture.write(
+        "lib/lib.go",
+        indoc! {r#"
+            package lib
+
+            import _ "github.com/stretchr/testify/assert"
+        "#},
+    );
+    fixture
+        .run_tool("go", &["-C", "lib", "mod", "tidy"], &[("GOWORK", "off")])
+        .expect_success();
+
+    let freeze = ["--freeze", "2023-08-01T00:00:00Z"];
+    let fixed = fixture.cooldown_json(&[&["fix"][..], &freeze].concat());
+
+    assert!(fixed.ok(), "{fixed:#?}");
+    let pins = go_mod_pins(&fixture.read_bytes("app/go.mod"));
+    let landed = pins.get("github.com/stretchr/objx");
+    assert_eq!(landed.map(String::as_str), Some("v0.5.0"));
+    let checked = fixture.cooldown_json(&[&["check"][..], &freeze].concat());
+    assert!(checked.ok(), "{checked:#?}");
 }
 
 /// A held upgrade of a workspace module leaves the workspace's `go.work` as it found it.

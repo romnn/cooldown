@@ -1,11 +1,12 @@
 //! Thin wrappers around the project's own `go` binary, used as a resolution/apply engine only —
 //! never as the source of cooldown policy.
 
+use crate::gomod;
 use crate::proxy::ProxySettings;
 use camino::{Utf8Path, Utf8PathBuf};
 use cooldown_adapter_util::{lexically_normal, resolve_program, supervised_output};
 use cooldown_core::{CoreError, ToolTermination, VerifyReport, failure_detail};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use tokio::process::Command;
 
 /// A resolved module from `go list -m -json all`.
@@ -17,8 +18,6 @@ pub struct GoModule {
     pub version: Option<String>,
     /// Whether this is the main module (the one being built).
     pub main: bool,
-    /// Whether the module is an indirect (transitive) dependency.
-    pub indirect: bool,
     /// The effective path if a `replace` directive applies.
     pub replace_path: Option<String>,
     /// The effective version if a `replace` directive applies; `None` for a local-path replace.
@@ -69,8 +68,6 @@ struct ModuleJson {
     version: Option<String>,
     #[serde(rename = "Main")]
     main: Option<bool>,
-    #[serde(rename = "Indirect")]
-    indirect: Option<bool>,
     #[serde(rename = "Replace")]
     replace: Option<Box<ModuleJson>>,
     /// Present only under `-versions`: the module's available versions, already filtered by Go's
@@ -357,7 +354,6 @@ impl GoProject {
                 path: m.path,
                 version: m.version,
                 main: m.main.unwrap_or(false),
-                indirect: m.indirect.unwrap_or(false),
                 replace_path,
                 replace_version,
             });
@@ -390,13 +386,35 @@ impl GoProject {
             .filter(|module| !module.main && !module.is_local_replace())
             .map(|module| module.effective_path().to_string())
             .collect();
+        if self.workspace.is_some() {
+            // The list has another version of what the module requires where a sibling requires a
+            // later one, and nothing where one excludes it.
+            let facts = gomod::from_json(&self.mod_edit_json().await?)?;
+            let unpublished: HashSet<&str> = modules
+                .iter()
+                .filter(|module| module.main || module.is_local_replace())
+                .map(|module| module.path.as_str())
+                .collect();
+            let required = facts
+                .requires
+                .iter()
+                .filter(|(path, _)| !unpublished.contains(path.as_str()));
+            paths.extend(required.filter_map(|(path, required)| {
+                match facts.effective_replacement(path, &required.version) {
+                    // A directory has no versions.
+                    Some(target) => target.version.is_some().then(|| target.path.clone()),
+                    None => Some(path.clone()),
+                }
+            }));
+        }
         paths.sort();
         paths.dedup();
         if paths.is_empty() {
             return Ok(HashMap::new());
         }
 
-        let mut args = vec!["list", "-m", "-versions", "-json"];
+        // With `-e`, a module whose versions cannot be listed does not take those of the others along.
+        let mut args = vec!["list", "-m", "-e", "-versions", "-json"];
         let stdout = if self.workspace.is_some() {
             // In a workspace, `go` records the checksums it still needs in `go.work.sum`, never in
             // the module, and it refuses `-modfile`.
@@ -429,42 +447,14 @@ impl GoProject {
         Ok(out)
     }
 
-    /// The MVS floor each module is held at by *other* modules' requirements, from `go mod graph`.
-    /// A module whose resolved version equals this floor cannot be lowered by changing direct deps
-    /// alone → `check` annotates it `graph_held`.
+    /// The module requirement graph as `go mod graph` prints it, one requirement per line.
     ///
     /// # Errors
     ///
     /// Returns [`CoreError::ToolSpawn`] if `go mod graph` fails to spawn, or [`CoreError::Tool`]
     /// if it exits non-zero.
-    pub async fn mod_graph_floors(
-        &self,
-        main_path: &str,
-    ) -> Result<HashMap<String, String>, CoreError> {
-        let stdout = self.run(&["mod", "graph"]).await?;
-        let mut floors: HashMap<String, String> = HashMap::new();
-        for line in stdout.lines() {
-            let mut parts = line.split_whitespace();
-            let (Some(src), Some(tgt)) = (parts.next(), parts.next()) else {
-                continue;
-            };
-            let src_path = src.split('@').next().unwrap_or(src);
-            if src_path == main_path {
-                continue; // the main module's direct requirement is what `upgrade` can change
-            }
-            let Some((tgt_path, tgt_ver)) = tgt.split_once('@') else {
-                continue;
-            };
-            floors
-                .entry(tgt_path.to_string())
-                .and_modify(|cur| {
-                    if crate::semver::compare(tgt_ver, cur) == std::cmp::Ordering::Greater {
-                        *cur = tgt_ver.to_string();
-                    }
-                })
-                .or_insert_with(|| tgt_ver.to_string());
-        }
-        Ok(floors)
+    pub(crate) async fn mod_graph(&self) -> Result<String, CoreError> {
+        self.run(&["mod", "graph"]).await
     }
 
     /// Whether `go.mod`/`go.sum` are current relative to source (`go mod tidy -diff`, Go ≥ 1.23).

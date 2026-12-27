@@ -159,6 +159,8 @@
 - **Go: `check` and `upgrade` see a module that the repository's `go.work` does not list.** They read a
   listed module in its place. With `GOWORK` set to a file, `outdated` and `upgrade --dry-run` no longer
   fail, and in a workspace `upgrade` picks among the versions `go` lists, without retracted ones.
+- **Go upgrades a shared dependency in every workspace module that requires it.** It moved the first
+  `go.mod` and left the others behind. Each module is now judged by its own `go.mod`.
 - **Go: a module with a `vendor` directory works.** Every command failed there. `upgrade` and `fix` now
   also say when `go mod vendor` is due.
 - **A Cargo upgrade held because the target no longer has an enabled feature, or would add a
