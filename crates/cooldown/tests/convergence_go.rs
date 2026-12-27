@@ -1063,6 +1063,30 @@ fn write_module(fixture: &Fixture, name: &str, dependency: &str, version: &str) 
         .expect_success();
 }
 
+/// The copy that a preview works on has a package in a directory named `target` (#490).
+#[test]
+fn a_preview_reads_a_package_named_target() {
+    skip_if_missing!("go");
+    let fixture = Fixture::new();
+    write_module(&fixture, "app", "github.com/spf13/pflag", "v1.0.5");
+    fixture.write("app/internal/target/target.go", "package target\n");
+    fixture.write(
+        "app/target.go",
+        indoc! {r#"
+            package app
+
+            import _ "example.com/app/internal/target"
+        "#},
+    );
+
+    // pflag v1.0.6 is of 2025-01-09.
+    let freeze = ["--freeze", "2025-02-01T00:00:00Z"];
+    let preview = fixture.cooldown_json(&[&["upgrade", "--dry-run"][..], &freeze].concat());
+
+    assert!(preview.ok(), "{preview:#?}");
+    assert_eq!(preview.summary_applied(), 1, "{preview:#?}");
+}
+
 /// A module that the `go.work` above it does not list is judged and upgraded by its own `go.mod`:
 /// left to itself, `go` answers for the listed module instead (#471).
 /// `GOWORK` can name a workspace as well, which does not list the copy a dry run works on (#468).
@@ -1101,30 +1125,6 @@ fn a_module_outside_the_workspace_is_judged_by_its_own_go_mod() {
         let pins = go_mod_pins(&fixture.read_bytes(&format!("{module}/go.mod")));
         assert_eq!(pins.get(dependency).map(String::as_str), Some(version));
     }
-}
-
-/// The copy that a preview works on has a package in a directory named `target` (#490).
-#[test]
-fn a_preview_reads_a_package_named_target() {
-    skip_if_missing!("go");
-    let fixture = Fixture::new();
-    write_module(&fixture, "app", "github.com/spf13/pflag", "v1.0.5");
-    fixture.write("app/internal/target/target.go", "package target\n");
-    fixture.write(
-        "app/target.go",
-        indoc! {r#"
-            package app
-
-            import _ "example.com/app/internal/target"
-        "#},
-    );
-
-    // pflag v1.0.6 is of 2025-01-09.
-    let freeze = ["--freeze", "2025-02-01T00:00:00Z"];
-    let preview = fixture.cooldown_json(&[&["upgrade", "--dry-run"][..], &freeze].concat());
-
-    assert!(preview.ok(), "{preview:#?}");
-    assert_eq!(preview.summary_applied(), 1, "{preview:#?}");
 }
 
 /// An `upgrade` in a workspace picks among the versions `go` lists there, not all the proxy has.
