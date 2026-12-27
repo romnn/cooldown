@@ -1787,9 +1787,6 @@ pub struct ResolveInputs {
     /// Go (`go`) and adapters with executable manifests validate resolver input against source, so
     /// their generic preview must include it; declaration-only resolvers leave this empty.
     pub source_extensions: &'static [&'static str],
-    /// Names of directories that hold nothing the resolver reads, skipped wherever they appear.
-    /// A name that is a build or cache directory for one tool can be a source directory for another.
-    pub pruned_directories: &'static [&'static str],
 }
 
 impl ResolveInputs {
@@ -1867,27 +1864,11 @@ impl ResolveInputs {
         ".pixi/config.toml",
     ];
 
-    /// Version control, dependency and build directories across all supported managers.
-    pub const PRUNED_DIRECTORIES: &'static [&'static str] = &[
-        ".venv",
-        "venv",
-        ".git",
-        ".jj",
-        ".hg",
-        ".svn",
-        "__pycache__",
-        "node_modules",
-        "target",
-        "vendor",
-        "testdata",
-    ];
-
     /// The declaration-only default: every known manifest/lock/config basename, no source files.
     pub const DEFAULT: ResolveInputs = ResolveInputs {
         filenames: Self::FILENAMES,
         path_prefixes: Self::PATH_PREFIXES,
         source_extensions: &[],
-        pruned_directories: Self::PRUNED_DIRECTORIES,
     };
 }
 

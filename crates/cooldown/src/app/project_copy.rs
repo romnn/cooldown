@@ -5,6 +5,22 @@
 
 use cooldown_core::{CoreError, Project, ResolveInputs};
 
+/// Directory names pruned from every selective copy walk, beside the caches that [`is_cache`]
+/// recognizes: `target` and `venv` are ordinary package names in Go, for example. Mirrored by
+/// `cooldown_uv::PREVIEW_PRUNED_DIRS`, which the uv adapter uses to surface in-tree directory
+/// sources the copy would otherwise drop; a test below pins the two lists equal.
+const SKIP_DIRS: &[&str] = &[
+    ".venv",
+    ".git",
+    ".jj",
+    ".hg",
+    ".svn",
+    "__pycache__",
+    "node_modules",
+    "vendor",
+    "testdata",
+];
+
 /// A project copied into a throwaway temp directory.
 ///
 /// The copy is deleted when this value drops, so resolver mutations never reach the source tree.
@@ -295,7 +311,7 @@ fn copy_project_tree_inner(
         let to = dest.join(&name);
         let child_rel = rel.join(&name);
         if file_type.is_dir() {
-            if should_prune_dir(&name, &child_rel, inputs) {
+            if should_prune_dir(&name, &child_rel, inputs) || is_cache(&from) {
                 continue;
             }
             copy_project_tree_inner(&from, &to, &child_rel, inputs, rebase)?;
@@ -383,13 +399,19 @@ fn should_prune_dir(name: &std::ffi::OsStr, rel: &std::path::Path, inputs: &Reso
     let Some(name) = name.to_str() else {
         return true;
     };
-    if inputs.pruned_directories.contains(&name) {
+    if SKIP_DIRS.contains(&name) {
         return true;
     }
     if rel_is_under_dot_dir(rel) {
         return !path_prefix_relevant(rel, inputs);
     }
     false
+}
+
+/// Whether `dir` says that it is a build directory, such as Cargo's `target`, or a Python virtual
+/// environment.
+fn is_cache(dir: &std::path::Path) -> bool {
+    dir.join("CACHEDIR.TAG").is_file() || dir.join("pyvenv.cfg").is_file()
 }
 
 /// Whether a file is one the resolver reads: an exact manifest/lock/config basename, or a source file
@@ -751,6 +773,14 @@ mod tests {
         );
     }
 
+    /// The uv adapter mirrors the prune list to surface in-tree directory sources the selective
+    /// copy would drop; the two lists must stay identical or a newly pruned directory would
+    /// silently reintroduce the vanished-source failure that staging exists to avoid.
+    #[test]
+    fn skip_dirs_match_the_uv_adapters_mirrored_prune_list() {
+        assert_eq!(super::SKIP_DIRS, cooldown_uv::PREVIEW_PRUNED_DIRS);
+    }
+
     /// GAP end to end: a lock's in-tree `directory = "vendor/mylib"` source sits under a pruned
     /// directory, so the selective walk alone would drop its manifest from the copy. The uv
     /// adapter surfaces it as a root, the copy stages it at its project-relative position, and a
@@ -936,6 +966,33 @@ mod tests {
             .expect("an outside-root manifest must be rejected");
 
         std::assert_matches!(error, cooldown_core::CoreError::System(detail) if detail.contains("outside project root"));
+    }
+
+    /// A build directory or a virtual environment is recognized by what its tool writes into it, so
+    /// a package of the same name stays (#490).
+    #[test]
+    fn a_cache_is_pruned_by_its_marker_and_not_by_its_name() {
+        let src = tempfile::tempdir().expect("src");
+        let dest = tempfile::tempdir().expect("dest");
+        for (directory, marker) in [
+            ("target", Some("CACHEDIR.TAG")),
+            ("tools/env", Some("pyvenv.cfg")),
+            ("internal/target", None),
+            ("internal/venv", None),
+        ] {
+            let directory = src.path().join(directory);
+            std::fs::create_dir_all(&directory).expect("mkdir");
+            std::fs::write(directory.join("go.mod"), "").expect("write");
+            if let Some(marker) = marker {
+                std::fs::write(directory.join(marker), "").expect("write");
+            }
+        }
+
+        copy_project_tree(src.path(), dest.path(), &ResolveInputs::DEFAULT, None).expect("copy");
+
+        let copied = |directory: &str| dest.path().join(directory).exists();
+        assert!(!copied("target") && !copied("tools/env"));
+        assert!(copied("internal/target/go.mod") && copied("internal/venv/go.mod"));
     }
 
     /// The skeleton copy reproduces the directory structure and the resolver inputs (manifests, locks,

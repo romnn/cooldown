@@ -802,7 +802,6 @@ impl ToolWrite for FakeNode {
             filenames: &[LOCKFILE, MANIFEST, NATIVE],
             path_prefixes: &[],
             source_extensions: &[],
-            ..ResolveInputs::DEFAULT
         }
     }
 

@@ -264,16 +264,6 @@ impl ToolWrite for GoTool {
         // of a repo (build output, modules) is in pruned dirs.
         ResolveInputs {
             source_extensions: &["go"],
-            // `target` and `venv` are ordinary package names.
-            pruned_directories: &[
-                ".git",
-                ".jj",
-                ".hg",
-                ".svn",
-                "node_modules",
-                "testdata",
-                "vendor",
-            ],
             ..ResolveInputs::DEFAULT
         }
     }
