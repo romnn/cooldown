@@ -844,6 +844,40 @@ async fn releases_discover_lower_major_paths_for_cross_major_downgrade() {
 }
 
 /// Registry-only discovery with a fresh cache and no native Go version list.
+/// Offline, the versions come from the cached list, and a probe for a next major version, whose 404
+/// is not cached, is skipped.
+/// A module whose list is not cached is an error, not one without newer versions (#488).
+#[tokio::test]
+async fn offline_releases_come_from_the_cached_list() -> eyre::Result<()> {
+    let server = TestServer::new(declaring_routes(
+        "example.com/mod",
+        &[("v1.0.0", None), ("v1.1.0", None)],
+    ));
+    let cache = tempfile::tempdir()?;
+    let releases = async |offline, module| {
+        let options = HttpOptions {
+            offline,
+            ..HttpOptions::default()
+        };
+        let settings = ProxySettings {
+            goproxy: server.base_url.clone(),
+            gonoproxy: String::new(),
+        };
+        let proxy = GoProxy::new(SharedHttp::new(cache.path(), options)?, settings);
+        let scope = CandidateScope::AllowCrossMajor;
+        super::releases::releases(&proxy, &dep(module, "v1.0.0"), scope, None).await
+    };
+
+    let online = releases(false, "example.com/mod").await?;
+    let offline = releases(true, "example.com/mod").await?;
+    let uncached = releases(true, "example.com/other").await;
+
+    assert_eq!(release_versions(&online), ["v1.0.0", "v1.1.0"]);
+    assert_eq!(release_versions(&offline), ["v1.0.0", "v1.1.0"]);
+    std::assert_matches!(uncached, Err(cooldown_core::CoreError::OfflineMiss(_)));
+    Ok(())
+}
+
 struct ProxyFixture {
     proxy: GoProxy,
     #[expect(

@@ -320,10 +320,7 @@ impl PackageRegistry for GoProxy {
         if let Some(t) = semver::pseudo_time(version.as_str()) {
             return Ok(Some(t));
         }
-        let info = match self.info(&pkg.name, version.as_str()).await {
-            Err(CoreError::OfflineMiss(_)) => None,
-            info => info?,
-        };
+        let info = self.info(&pkg.name, version.as_str()).await?;
         Ok(info.and_then(|info| info.time))
     }
 }
@@ -576,6 +573,6 @@ mod tests {
         let package = PackageId::new(crate::GO_ID, "example.com/other", None);
         let version = Version::new("v1.0.0");
         let date = proxy.published_at(&package, &version, &[]).await;
-        assert_eq!(date.expect("an unknown date"), None);
+        std::assert_matches!(date, Err(CoreError::OfflineMiss(_)));
     }
 }
