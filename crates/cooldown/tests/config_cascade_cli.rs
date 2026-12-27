@@ -163,3 +163,43 @@ fn a_home_repository_root_spelled_differently_collects_every_layer() -> eyre::Re
     );
     Ok(())
 }
+
+/// Refuse the whole selection before any project runs, even with no Go requirements to move.
+#[test]
+fn offline_changes_depend_on_the_selected_projects() -> eyre::Result<()> {
+    let directory = tempfile::tempdir()?;
+    let root = directory.path();
+    std::fs::create_dir(root.join(".git"))?;
+    std::fs::create_dir(root.join("garden"))?;
+    std::fs::write(root.join("garden/go.mod"), "module example.org/garden\n")?;
+    std::fs::create_dir(root.join("orchard"))?;
+    std::fs::write(root.join("orchard/requirements.txt"), "")?;
+
+    for (command, selection, expected) in [
+        ("upgrade", &["--tool", "go"][..], 2),
+        ("upgrade", &["--tool", "pip,go"], 2),
+        ("fix", &[], 2),
+        ("upgrade", &["--tool", "pip"], 0),
+        ("upgrade", &["--dir", "orchard"], 0),
+    ] {
+        let output = cooldown()
+            .current_dir(root)
+            .env("XDG_CACHE_HOME", root.join("cache"))
+            .args([command, "--offline", "--no-global", "--no-progress"])
+            .args(selection)
+            .output()?;
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(
+            output.status.code(),
+            Some(expected),
+            "{selection:?}: {stderr}"
+        );
+        if expected == 2 {
+            assert!(
+                stderr.contains("--offline") && stderr.contains("Go project"),
+                "{stderr}"
+            );
+        }
+    }
+    Ok(())
+}

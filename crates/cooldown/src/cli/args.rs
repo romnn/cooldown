@@ -572,6 +572,7 @@ pub(in crate::cli) struct GlobalArgs {
     )]
     pub(in crate::cli) dry_run: bool,
     /// Use the registry cache only and report an error if a required answer is missing.
+    /// `upgrade` and `fix` refuse it for a Go project.
     #[arg(long, global = true, env = "COOLDOWN_OFFLINE", value_parser = parse_switch)]
     pub(in crate::cli) offline: bool,
     /// Ignore the HTTP cache and Cargo memos; always hit the registry (use in CI gates).

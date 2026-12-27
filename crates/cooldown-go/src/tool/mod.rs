@@ -11,6 +11,7 @@ mod tests;
 use crate::gocmd::Go;
 use crate::mutation;
 use crate::proxy::GoProxy;
+use crate::versions::GoVersions;
 use async_trait::async_trait;
 use camino::Utf8PathBuf;
 use cooldown_core::{
@@ -26,10 +27,6 @@ use tokio::sync::{Mutex, OnceCell};
 
 /// The [`ToolId`] for the Go adapter.
 pub const GO_ID: ToolId = ToolId("go");
-
-/// Go's authoritative available-version lists for one project: module path → the versions Go
-/// itself would consider (`go list -m -versions`).
-type GoVersions = HashMap<String, Vec<String>>;
 
 /// The Go adapter over the shared HTTP layer.
 pub struct GoTool {
@@ -47,9 +44,9 @@ impl GoTool {
     #[must_use]
     pub fn from_http(http: SharedHttp) -> Self {
         GoTool {
+            go: Go::new(http.options().offline),
             http,
             proxy: OnceCell::new(),
-            go: Go::new(),
             version_lists: Mutex::new(HashMap::new()),
         }
     }
@@ -61,26 +58,22 @@ impl GoTool {
         self.proxy
             .get_or_try_init(|| async {
                 let settings = self.go.proxy_settings(&project.root).await?;
-                Ok(GoProxy::new(self.http.clone(), settings))
+                Ok(GoProxy::new(self.http.clone(), settings.clone()))
             })
             .await
     }
 
-    /// Go's authoritative version list for every module in `project`, fetched once via
-    /// `go list -m -versions` and cached. If that probe fails (e.g. an incomplete module context),
-    /// returns an empty map so release discovery degrades to the proxy's own `@v/list` rather than
-    /// failing the command; the core's no-major guard still prevents major jumps in that case.
-    ///
-    /// # Errors
-    ///
-    /// Returns the errors of [`Go::project`].
+    /// One batch covers all release queries in the same project.
     async fn project_version_lists(&self, project: &Project) -> Result<Arc<GoVersions>> {
         let mut cache = self.version_lists.lock().await;
         if let Some(map) = cache.get(&project.root) {
             return Ok(Arc::clone(map));
         }
-        let go = self.go.project(&project.root).await?;
-        let map = Arc::new(go.list_versions().await.unwrap_or_default());
+        let map = Arc::new(
+            self.go
+                .version_lists(&project.root, self.http.cache_dir())
+                .await?,
+        );
         cache.insert(project.root.clone(), Arc::clone(&map));
         Ok(map)
     }
@@ -89,6 +82,10 @@ impl GoTool {
 #[async_trait]
 impl ToolRead for GoTool {
     fn version_command(&self) -> Option<cooldown_core::trace::ToolVersionCommand> {
+        // The trace driver cannot pin the local toolchain.
+        if self.http.options().offline {
+            return None;
+        }
         Some(cooldown_core::trace::ToolVersionCommand {
             program: self.go.program().to_string(),
             arguments: vec!["version".into()],
@@ -209,6 +206,12 @@ impl ReleaseFetcher for GoTool {
     ) -> Result<Vec<Release>> {
         let version_lists = self.project_version_lists(fetch.project).await?;
         let go_versions = version_lists.get(&dep.package.name).map(Vec::as_slice);
+        if self.http.options().offline && go_versions.is_none() {
+            return Err(cooldown_core::CoreError::OfflineMiss(format!(
+                "Go version list for {}",
+                dep.package.name
+            )));
+        }
         releases::releases(
             self.proxy(fetch.project).await?,
             dep,

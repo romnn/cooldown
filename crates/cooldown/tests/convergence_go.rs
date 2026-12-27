@@ -1555,3 +1555,62 @@ fn a_held_upgrade_restores_the_workspace_go_work() {
         "the rolled-back trial leaves go.work unchanged"
     );
 }
+
+/// The same proxy chain serves both runs so the cached answers have the same keys.
+/// Its first proxy drops every connection and counts even attempts that fall through.
+#[test]
+fn offline_go_reads_reuse_the_online_preview() {
+    skip_if_missing!("go");
+    let fixture = Fixture::new();
+    write_module(&fixture, "briar", "github.com/spf13/pflag", "v1.0.5");
+    let sum = fixture.read_bytes("briar/go.sum");
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let proxy = format!(
+        "http://{}|https://proxy.golang.org",
+        listener.local_addr().unwrap()
+    );
+    let cache = tempfile::tempdir().unwrap();
+    let env = [
+        ("GOPROXY", proxy.as_str()),
+        ("XDG_CACHE_HOME", cache.path().to_str().unwrap()),
+        ("COOLDOWN_RETRY_FOR", "0s"),
+    ];
+    let run = |args: &[&str]| {
+        std::thread::scope(|scope| {
+            let process = scope.spawn(|| fixture.cooldown_json_env(args, &env));
+            let mut attempts = 0;
+            while !process.is_finished() {
+                match listener.accept() {
+                    Ok(_) => attempts += 1,
+                    Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(std::time::Duration::from_millis(5));
+                    }
+                    Err(err) => panic!("proxy: {err}"),
+                }
+            }
+            let report = process.join().unwrap();
+            assert_eq!(
+                attempts == 0,
+                args.contains(&"--offline"),
+                "{args:?}: {attempts}"
+            );
+            assert!(report.ok(), "{report:#?}");
+            assert_eq!(report.summary_errors(), 0, "{report:#?}");
+            report
+        })
+    };
+    let online = run(&["outdated", "--freeze", "2025-02-01T00:00:00Z", "--all"]);
+    let offline = run(&[
+        "outdated",
+        "--freeze",
+        "2025-02-01T00:00:00Z",
+        "--all",
+        "--offline",
+    ]);
+    assert_eq!(online.items().len(), 1);
+    assert_eq!(offline.items(), online.items());
+    let checked = run(&["check", "--offline", "--freeze", "2025-02-01T00:00:00Z"]);
+    assert_eq!(checked.summary_checked(), 1);
+    assert_eq!(fixture.read_bytes("briar/go.sum"), sum);
+}

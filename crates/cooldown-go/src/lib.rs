@@ -8,6 +8,7 @@ mod mutation;
 pub mod proxy;
 pub mod semver;
 pub mod tool;
+mod versions;
 
 pub use proxy::GoProxy;
 pub use tool::{GO_ID, GoTool};

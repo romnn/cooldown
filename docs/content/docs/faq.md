@@ -48,6 +48,10 @@ The one place they used to disagree is a security PR: Dependabot proposes a fix 
 
 By default, `cooldown` asks registries for release data. With `--offline`, it reads that data from the cache. If a required answer is missing, `check`, `upgrade` and `fix` exit with 4. `outdated` marks the row as an error. Its `--exit-code` flag still applies only to adoptable updates. In CI, prefer `--fresh` so the gate checks the latest data.
 
+For [Go]({{< ref "tools/go.md#working-offline" >}}), run `cooldown outdated` online to save the
+version lists. With a Go project selected, `upgrade --offline` and `fix --offline` exit with 2
+before changing any project.
+
 ## Can I pin an absolute cutoff instead of a rolling window?
 
 Yes — `freeze = "2026-06-01"` (or `--freeze`) evaluates against a fixed instant: nothing published

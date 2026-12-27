@@ -3,12 +3,15 @@
 
 use crate::gomod::{self, ReplaceJson};
 use crate::proxy::ProxySettings;
+use crate::versions::{GoVersions, VersionRules};
 use camino::{Utf8Path, Utf8PathBuf};
 use cooldown_adapter_util::{lexically_normal, resolve_program, supervised_output};
 use cooldown_core::{CoreError, ToolTermination, VerifyReport, failure_detail};
 use futures::future::try_join_all;
 use std::collections::{BTreeSet, HashMap, HashSet};
+use std::sync::Arc;
 use tokio::process::Command;
+use tokio::sync::OnceCell;
 
 /// A resolved module from `go list -m -json all`.
 #[derive(Debug, Clone)]
@@ -61,8 +64,8 @@ struct Workspace {
     file: Utf8PathBuf,
     /// The directories of its other modules, as the file names them.
     siblings: Vec<Utf8PathBuf>,
-    /// The directories that its `replace` rules name.
-    replacements: Vec<Utf8PathBuf>,
+    /// Workspace rules take precedence over replacements in member modules.
+    replacements: Vec<ReplaceJson>,
 }
 
 #[derive(serde::Deserialize)]
@@ -87,6 +90,9 @@ struct ModuleJson {
     /// modules).
     #[serde(rename = "Versions")]
     versions: Option<Vec<String>>,
+    // With `-e`, a failed lookup and a successful empty list both omit `Versions`.
+    #[serde(rename = "Error")]
+    error: Option<serde::de::IgnoredAny>,
 }
 
 /// A throwaway copy of `go.mod`/`go.sum` used to run a read under `-mod=mod` without mutating the
@@ -148,6 +154,27 @@ impl Drop for TempModfile {
 #[derive(Clone)]
 pub struct Go {
     bin: String,
+    offline: bool,
+    settings: Arc<OnceCell<Settings>>,
+}
+
+#[derive(serde::Deserialize)]
+struct Settings {
+    #[serde(flatten)]
+    proxy: ProxySettings,
+    #[serde(rename = "GOSUMDB")]
+    sumdb: String,
+}
+
+// Go uses the first field as the verifier and the optional second as its server.
+// An explicit file URL keeps cached verification working and prevents direct lookups.
+fn offline_sumdb(setting: &str) -> String {
+    let key = match setting {
+        "off" => return setting.to_owned(),
+        "sum.golang.google.cn" => "sum.golang.org",
+        _ => setting.split_whitespace().next().unwrap_or_default(),
+    };
+    format!("{key} file:///nonexistent")
 }
 
 /// The `go` commands of one module, in the workspace that lists the module, or in none.
@@ -155,39 +182,34 @@ pub struct Go {
 /// Left to itself, `go` uses any `go.work` it finds above the module or in `GOWORK`.
 /// In a workspace that does not list the module, it answers for the listed ones instead.
 pub struct GoProject {
-    bin: String,
+    go: Go,
     root: Utf8PathBuf,
     workspace: Option<Utf8PathBuf>,
 }
 
-impl Default for Go {
-    fn default() -> Self {
+impl Go {
+    pub(crate) fn new(offline: bool) -> Self {
         Go {
             bin: std::env::var("COOLDOWN_GO").unwrap_or_else(|_| "go".to_string()),
+            offline,
+            settings: Arc::default(),
         }
     }
-}
 
-impl Go {
     /// The executable selected for this driver, including any explicit override.
     #[must_use]
     pub fn program(&self) -> &str {
         &self.bin
     }
 
-    /// Creates a driver bound to the `go` binary, honoring the `COOLDOWN_GO` override.
-    ///
-    /// Equivalent to [`Go::default`].
-    #[must_use]
-    pub fn new() -> Self {
-        Self::default()
-    }
-
     /// A driver bound to `bin`, for tests that substitute a scripted `go`.
     /// The scripts are shell scripts, so only Unix tests use it.
     #[cfg(all(test, unix))]
-    pub(crate) fn with_program(bin: impl Into<String>) -> Self {
-        Go { bin: bin.into() }
+    pub(crate) fn with_program(self, bin: impl Into<String>) -> Self {
+        Go {
+            bin: bin.into(),
+            ..self
+        }
     }
 
     /// The commands of the module at `root`, in its [workspace](Self::workspace_file).
@@ -209,7 +231,7 @@ impl Go {
     #[must_use]
     pub(crate) fn project_in(&self, root: &Utf8Path, workspace: Option<&Utf8Path>) -> GoProject {
         GoProject {
-            bin: self.bin.clone(),
+            go: self.clone(),
             root: root.to_owned(),
             workspace: workspace.map(ToOwned::to_owned),
         }
@@ -246,41 +268,49 @@ impl Go {
         if let Some(workspace) = self.workspace(root).await? {
             let file = workspace.file;
             let base = file.parent().unwrap_or(&file);
-            let relative = |named: Vec<Utf8PathBuf>| {
-                let named = named.into_iter();
-                named.filter_map(|named| relative_to(base, &named))
-            };
-            directories.extend(relative(workspace.replacements));
-            siblings.extend(relative(workspace.siblings));
+            let replacements = workspace
+                .replacements
+                .iter()
+                .filter_map(|rule| rule.new.directory());
+            directories.extend(replacements.filter_map(|named| relative_to(base, named)));
+            siblings.extend(
+                workspace
+                    .siblings
+                    .iter()
+                    .filter_map(|named| relative_to(base, named)),
+            );
             files = vec![Utf8PathBuf::from(format!("{file}.sum")), file];
         }
         let modules = std::iter::once(root).chain(siblings.iter().map(Utf8PathBuf::as_path));
-        let replacements = modules.map(|module| async move {
-            let json = run(&self.bin, module, None, &["mod", "edit", "-json"]).await?;
-            let facts = gomod::from_json(&json)?;
+        for (module, facts) in self.manifests(modules).await? {
             let named = facts.replacement_directories();
-            let directories: Vec<_> = named.filter_map(|it| relative_to(module, it)).collect();
-            Ok::<_, CoreError>(directories)
-        });
-        directories.extend(try_join_all(replacements).await?.concat());
+            directories.extend(named.filter_map(|it| relative_to(module, it)));
+        }
         directories.extend(siblings);
         let beside = files.into_iter().chain(directories);
         Ok(beside.filter(|path| path.exists()).collect())
     }
 
+    async fn manifests<'a>(
+        &self,
+        modules: impl Iterator<Item = &'a Utf8Path>,
+    ) -> Result<Vec<(&'a Utf8Path, gomod::GoModFacts)>, CoreError> {
+        try_join_all(modules.map(|module| async move {
+            let json = self.run(module, &["mod", "edit", "-json"]).await?;
+            Ok((module, gomod::from_json(&json)?))
+        }))
+        .await
+    }
+
     async fn workspace(&self, root: &Utf8Path) -> Result<Option<Workspace>, CoreError> {
-        let stdout = run(&self.bin, root, None, &["env", "GOWORK"]).await?;
+        let stdout = self.run(root, &["env", "GOWORK"]).await?;
         let file = Utf8PathBuf::from(stdout.trim());
         if file.as_str().is_empty() || file == "off" {
             return Ok(None);
         }
-        let stdout = run(
-            &self.bin,
-            root,
-            None,
-            &["work", "edit", "-json", file.as_str()],
-        )
-        .await?;
+        let stdout = self
+            .run(root, &["work", "edit", "-json", file.as_str()])
+            .await?;
         let work: WorkJson = serde_json::from_str(&stdout)
             .map_err(|err| CoreError::Parse(format!("go work edit -json: {err}")))?;
         let directory = file.parent().unwrap_or(&file);
@@ -291,27 +321,78 @@ impl Go {
             let used = resolved(directory, named);
             std::fs::canonicalize(used).is_ok_and(|used| used == root)
         });
-        let rules = work.replaces.unwrap_or_default();
-        let replacements = rules.iter().filter_map(|rule| rule.new.directory());
         Ok((!own.is_empty()).then(|| Workspace {
             file,
             siblings,
-            replacements: replacements.map(ToOwned::to_owned).collect(),
+            replacements: work.replaces.unwrap_or_default(),
         }))
     }
 
-    /// The proxy settings in effect in `dir` (`go env -json GOPROXY GONOPROXY`): the environment,
-    /// then what `go env -w` saved, then Go's defaults.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`CoreError::ToolSpawn`] if `go` fails to spawn, [`CoreError::Tool`] if it exits
-    /// non-zero, or [`CoreError::Parse`] if it prints anything but both settings.
-    pub async fn proxy_settings(&self, dir: &Utf8Path) -> Result<ProxySettings, CoreError> {
-        let args = ["env", "-json", "GOPROXY", "GONOPROXY"];
-        let stdout = run(&self.bin, dir, None, &args).await?;
-        serde_json::from_str(&stdout)
-            .map_err(|err| CoreError::Parse(format!("go env -json: {err}")))
+    pub(crate) async fn version_lists(
+        &self,
+        root: &Utf8Path,
+        cache_dir: &std::path::Path,
+    ) -> Result<GoVersions, CoreError> {
+        let workspace = self.workspace(root).await?;
+        let project = self.project_in(root, workspace.as_ref().map(|work| work.file.as_path()));
+        let facts = gomod::from_json(&project.mod_edit_json().await?)?;
+        let paths = project.version_paths(&facts).await?;
+        let mut rules = VersionRules::default();
+        rules.module(facts);
+        if let Some(workspace) = workspace {
+            rules.workspace(workspace.replacements);
+            let base = workspace.file.parent().unwrap_or(&workspace.file);
+            let siblings: Vec<_> = workspace
+                .siblings
+                .iter()
+                .map(|dir| resolved(base, dir))
+                .collect();
+            for (_, facts) in self
+                .manifests(siblings.iter().map(Utf8PathBuf::as_path))
+                .await?
+            {
+                rules.module(facts);
+            }
+        }
+        let proxy = self.proxy_settings(root).await?;
+        let key = |module: &str| rules.key(proxy, module);
+        if self.offline {
+            let mut lists = HashMap::new();
+            for path in paths {
+                if let Some(versions) = crate::versions::read(cache_dir, &key(&path)?) {
+                    lists.insert(path, versions);
+                }
+            }
+            return Ok(lists);
+        }
+        // An incomplete module context can still use the proxy's raw list online.
+        let lists = project.list_versions(&paths).await.unwrap_or_default();
+        for (path, versions) in &lists {
+            if let Err(err) = crate::versions::save(cache_dir, &key(path)?, versions) {
+                tracing::warn!(%err, "could not cache Go version list");
+            }
+        }
+        Ok(lists)
+    }
+
+    pub(crate) async fn proxy_settings(&self, dir: &Utf8Path) -> Result<&ProxySettings, CoreError> {
+        Ok(&self.settings(dir).await?.proxy)
+    }
+
+    async fn run(&self, dir: &Utf8Path, args: &[&str]) -> Result<String, CoreError> {
+        let out = output(self, dir, None, args).await?;
+        stdout(&self.bin, &out)
+    }
+
+    async fn settings(&self, dir: &Utf8Path) -> Result<&Settings, CoreError> {
+        self.settings
+            .get_or_try_init(|| async {
+                let args = ["env", "-json", "GOPROXY", "GONOPROXY", "GOSUMDB"];
+                let stdout = self.run(dir, &args).await?;
+                serde_json::from_str(&stdout)
+                    .map_err(|err| CoreError::Parse(format!("go env -json: {err}")))
+            })
+            .await
     }
 }
 
@@ -327,13 +408,18 @@ fn relative_to(base: &Utf8Path, named: &Utf8Path) -> Option<Utf8PathBuf> {
     named.is_relative().then(|| resolved(base, named))
 }
 
-/// Runs `bin` with `args` in `dir`, with `GOWORK` set to `gowork` if there is one.
+struct ProjectEnv<'a> {
+    gowork: &'a str,
+    sumdb: Option<String>,
+}
+
 async fn output(
-    bin: &str,
+    go: &Go,
     dir: &Utf8Path,
-    gowork: Option<&str>,
+    project: Option<ProjectEnv<'_>>,
     args: &[&str],
 ) -> Result<std::process::Output, CoreError> {
+    let bin = go.program();
     tracing::debug!(bin, args = ?args, dir = %dir, "spawn go");
     let started = std::time::Instant::now();
     let mut command = Command::new(resolve_program(bin));
@@ -352,8 +438,19 @@ async fn output(
         // The `-modfile` version probe passes `-mod=mod` itself, against a throwaway copy.
         .env("GOFLAGS", "-mod=readonly")
         .current_dir(dir.as_std_path());
-    if let Some(gowork) = gowork {
-        command.env("GOWORK", gowork);
+    if go.offline {
+        // Even a local settings query can otherwise download a toolchain.
+        command.env("GOTOOLCHAIN", "local");
+    }
+    if let Some(project) = project {
+        command.env("GOWORK", project.gowork);
+        if let Some(sumdb) = project.sumdb {
+            // An empty GONOPROXY would inherit GOPRIVATE and allow direct VCS access.
+            command
+                .env("GOPROXY", "off")
+                .env("GONOPROXY", "none")
+                .env("GOSUMDB", sumdb);
+        }
     }
     let result = supervised_output(&mut command, bin, || format!("{bin} {}", args.join(" "))).await;
     tracing::debug!(
@@ -366,21 +463,14 @@ async fn output(
     result
 }
 
-/// Runs `bin` as [`output`] does, requiring success, and returns its stdout.
-async fn run(
-    bin: &str,
-    dir: &Utf8Path,
-    gowork: Option<&str>,
-    args: &[&str],
-) -> Result<String, CoreError> {
-    let out = output(bin, dir, gowork, args).await?;
+fn stdout(bin: &str, out: &std::process::Output) -> Result<String, CoreError> {
     if out.status.success() {
         Ok(String::from_utf8_lossy(&out.stdout).into_owned())
     } else {
         Err(CoreError::Tool {
             tool: bin.to_owned(),
             termination: ToolTermination::from_exit_status(out.status),
-            stderr: failure_detail(&out),
+            stderr: failure_detail(out),
         })
     }
 }
@@ -403,11 +493,20 @@ impl GoProject {
     }
 
     async fn output(&self, args: &[&str]) -> Result<std::process::Output, CoreError> {
-        output(&self.bin, &self.root, Some(self.gowork()), args).await
+        let sumdb = if self.go.offline {
+            Some(offline_sumdb(&self.go.settings(&self.root).await?.sumdb))
+        } else {
+            None
+        };
+        let env = ProjectEnv {
+            gowork: self.gowork(),
+            sumdb,
+        };
+        output(&self.go, &self.root, Some(env), args).await
     }
 
     async fn run(&self, args: &[&str]) -> Result<String, CoreError> {
-        run(&self.bin, &self.root, Some(self.gowork()), args).await
+        stdout(&self.go.bin, &self.output(args).await?)
     }
 
     /// The resolved module graph (`go list -m -json all`). The main module is marked `main: true`.
@@ -437,21 +536,7 @@ impl GoProject {
         Ok(out)
     }
 
-    /// Go's authoritative available-version list per module (`go list -m -versions`), as a map
-    /// from module path to the versions Go itself would consider.
-    ///
-    /// This is the single source of truth for *which versions exist* — unlike the raw GOPROXY
-    /// `@v/list`, it applies Go's own selection rules. A module-aware module (one that adopted a
-    /// `go.mod`) never lists its ancient pre-module tags: `k8s.io/client-go` reports only its
-    /// `v0.x` line, never `v1.5.2` or `v11.0.0+incompatible`, while `github.com/docker/cli` (no
-    /// `go.mod`) correctly keeps its `+incompatible` line. Sourcing candidates from here is what
-    /// makes cooldown "only suggest what Go would".
-    ///
-    /// # Errors
-    ///
-    /// Returns [`CoreError::ToolSpawn`] if `go` fails to spawn, [`CoreError::Tool`] if it exits
-    /// non-zero, or [`CoreError::LockUnreadable`] if its JSON output cannot be parsed.
-    pub async fn list_versions(&self) -> Result<HashMap<String, Vec<String>>, CoreError> {
+    async fn version_paths(&self, facts: &gomod::GoModFacts) -> Result<Vec<String>, CoreError> {
         // Target the actual dependency module paths, never `all`: `go list -m -versions all` also
         // tries to resolve versions for the local main module (and any local-path replacements),
         // which have no published versions, so the whole command fails. Resolve the dependency
@@ -465,7 +550,6 @@ impl GoProject {
         if self.workspace.is_some() {
             // The list has another version of what the module requires where a sibling requires a
             // later one, and nothing where one excludes it.
-            let facts = gomod::from_json(&self.mod_edit_json().await?)?;
             let unpublished: HashSet<&str> = modules
                 .iter()
                 .filter(|module| module.main || module.is_local_replace())
@@ -485,6 +569,19 @@ impl GoProject {
         }
         paths.sort();
         paths.dedup();
+        Ok(paths)
+    }
+
+    /// Go's authoritative available-version list per module (`go list -m -versions`), as a map
+    /// from module path to the versions Go itself would consider.
+    ///
+    /// This is the single source of truth for *which versions exist* — unlike the raw GOPROXY
+    /// `@v/list`, it applies Go's own selection rules. A module-aware module (one that adopted a
+    /// `go.mod`) never lists its ancient pre-module tags: `k8s.io/client-go` reports only its
+    /// `v0.x` line, never `v1.5.2` or `v11.0.0+incompatible`, while `github.com/docker/cli` (no
+    /// `go.mod`) correctly keeps its `+incompatible` line. Sourcing candidates from here is what
+    /// makes cooldown "only suggest what Go would".
+    async fn list_versions(&self, paths: &[String]) -> Result<GoVersions, CoreError> {
         if paths.is_empty() {
             return Ok(HashMap::new());
         }
@@ -516,8 +613,8 @@ impl GoProject {
             let module = value.map_err(|e| {
                 CoreError::LockUnreadable(format!("go list -m -versions -json: {e}"))
             })?;
-            if let Some(versions) = module.versions {
-                out.insert(module.path, versions);
+            if module.error.is_none() {
+                out.insert(module.path, module.versions.unwrap_or_default());
             }
         }
         Ok(out)
@@ -551,7 +648,7 @@ impl GoProject {
             return Ok(false); // a diff was printed → stale
         }
         Err(CoreError::Tool {
-            tool: self.bin.clone(),
+            tool: self.go.bin.clone(),
             termination: ToolTermination::from_exit_status(out.status),
             stderr: failure_detail(&out),
         })

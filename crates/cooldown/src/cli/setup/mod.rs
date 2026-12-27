@@ -152,11 +152,10 @@ pub(crate) async fn prepare_run(
         global.rejection_memo_enabled(invocation.fresh()),
         adopting && invocation.respect_dist_tags(),
     )?;
-    let selected_dir = scope.selected_dir();
     let detected = detect::detect_projects(
         &adapters,
         &scan_root,
-        selected_dir.as_deref(),
+        scope.selected_dir().as_deref(),
         &scan,
         &cfg,
         invocation.tools(),
@@ -214,6 +213,7 @@ pub(crate) async fn prepare_run(
     .with_covered_dirs(detected.covered);
     let mut opts = invocation.into_run_opts();
     opts.scope = scope;
+    reject_offline_go(command, &ws, &opts)?;
     // The scan-exclude globs also filter workspace-member dependencies (folders by member
     // location, packages by member name), so the same resolved lists travel into the run.
     opts.excludes = MemberExcludes::compile(
@@ -227,6 +227,26 @@ pub(crate) async fn prepare_run(
         ws,
         opts,
     })
+}
+
+// A mixed selection must fail before any tool can sync policy or change a lock.
+fn reject_offline_go(
+    command: SetupCommand,
+    ws: &Workspace,
+    opts: &crate::app::RunOpts,
+) -> Result<(), CoreError> {
+    if command.adopts_versions()
+        && opts.offline
+        && ws
+            .scoped_projects(opts)
+            .any(|project| project.tool == cooldown_go::GO_ID)
+    {
+        return Err(CoreError::Config(format!(
+            "{} cannot run with --offline when a Go project is selected",
+            command.key()
+        )));
+    }
+    Ok(())
 }
 
 /// A `--exclude-folders` glob typed on the same command line as the selection it would prune is

@@ -790,7 +790,7 @@ mod tests {
         Ok(ScriptedProject {
             directory,
             project,
-            go: Go::with_program(script.as_str()),
+            go: Go::new(false).with_program(script.as_str()),
         })
     }
 
@@ -1221,7 +1221,7 @@ mod tests {
         Ok(ScriptedGets {
             directory,
             project,
-            go: Go::with_program(script.as_str()),
+            go: Go::new(false).with_program(script.as_str()),
         })
     }
 
