@@ -31,9 +31,9 @@ pub(super) async fn dependencies(
         own_requirement(path, required, selected, &facts, &graph, &registry_of)
     });
     let mut deps: Vec<Dependency> = own.collect();
-    // Outside a workspace, a `go.mod` that requires every module providing a package to the build
-    // leaves only modules whose `go.mod` was read while selecting versions: nothing of them is
-    // compiled, and `go mod tidy` drops a requirement an upgrade would add for one.
+    // From `go 1.17` on, `go.mod` requires every module that provides a package to the build.
+    // The others are in the list only because their `go.mod` was read while selecting versions:
+    // nothing of them is compiled, and `go mod tidy` drops a requirement an upgrade adds for one.
     // In a workspace a sibling's requirement can change which packages are compiled.
     if in_workspace || !facts.requires_every_build_module() {
         let unowned = modules

@@ -1221,6 +1221,48 @@ fn fix_rolls_back_a_dependency_no_other_module_requires() {
     assert_eq!(landed.map(String::as_str), Some("v1.4.0"));
 }
 
+/// `fix` rolls back what a workspace module requires, although the build has a newer version for the
+/// sibling's testify: `go get` changes the module's own `go.mod` alone (#476).
+/// objx v0.5.1 is of 2023-08-08, and v0.5.2 and testify v1.9.0, which requires it, of 2024-02-29.
+#[test]
+fn fix_is_not_held_by_what_a_sibling_depends_on() {
+    skip_if_missing!("go");
+    let fixture = Fixture::new();
+    fixture.write("go.work", "go 1.21\n\nuse (\n\t./app\n\t./lib\n)\n");
+    write_module(&fixture, "app", "github.com/stretchr/objx", "v0.5.1");
+    fixture.write(
+        "lib/go.mod",
+        indoc! {"
+            module example.com/lib
+
+            go 1.21
+
+            require github.com/stretchr/testify v1.9.0
+        "},
+    );
+    fixture.write(
+        "lib/lib.go",
+        indoc! {r#"
+            package lib
+
+            import _ "github.com/stretchr/testify/assert"
+        "#},
+    );
+    fixture
+        .run_tool("go", &["-C", "lib", "mod", "tidy"], &[("GOWORK", "off")])
+        .expect_success();
+
+    let freeze = ["--freeze", "2023-08-01T00:00:00Z"];
+    let fixed = fixture.cooldown_json(&[&["fix"][..], &freeze].concat());
+
+    assert!(fixed.ok(), "{fixed:#?}");
+    let pins = go_mod_pins(&fixture.read_bytes("app/go.mod"));
+    let landed = pins.get("github.com/stretchr/objx");
+    assert_eq!(landed.map(String::as_str), Some("v0.5.0"));
+    let checked = fixture.cooldown_json(&[&["check"][..], &freeze].concat());
+    assert!(checked.ok(), "{checked:#?}");
+}
+
 /// A held upgrade of a workspace module leaves the workspace's `go.work` as it found it.
 /// The trial's `go get` raises `go.work` to the Go the candidates need before the commit-pin
 /// check refuses them, so the rollback must restore `go.work` along with the module's `go.mod`.
