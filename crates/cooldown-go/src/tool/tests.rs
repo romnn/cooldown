@@ -4,8 +4,8 @@ use crate::proxy::ProxySettings;
 use camino::Utf8PathBuf;
 use color_eyre::eyre;
 use cooldown_core::{
-    CandidateScope, Change, Dependency, MajorKey, PackageId, Plan, RawRelease, ReleaseQuality,
-    UpdateKind, Version,
+    CandidateScope, Change, CoreError, Dependency, MajorKey, PackageId, Plan, RawRelease,
+    ReleaseQuality, UpdateKind, Version,
 };
 use cooldown_registry::{HttpOptions, SharedHttp};
 use indoc::{formatdoc, indoc, writedoc};
@@ -918,37 +918,122 @@ async fn releases_discover_lower_major_paths_for_cross_major_downgrade() {
     assert_eq!(v1.major.0, "");
 }
 
-/// Offline, the versions come from the cached list, and a probe for a next major version, whose 404
-/// is not cached, is skipped.
-/// A module whose list is not cached is an error, not one without newer versions (#488).
+/// A client of `server` over the HTTP cache in `cache`.
+fn client(server: &TestServer, cache: &tempfile::TempDir, offline: bool) -> Result<GoProxy> {
+    let options = HttpOptions {
+        offline,
+        ..HttpOptions::default()
+    };
+    let settings = ProxySettings {
+        goproxy: server.base_url.clone(),
+        gonoproxy: String::new(),
+    };
+    Ok(GoProxy::new(
+        SharedHttp::new(cache.path(), options)?,
+        settings,
+    ))
+}
+
+/// An offline run needs the module's own list, dates and declarations.
+/// A probe for a next major is speculative, so its uncached 404 can be skipped.
 #[tokio::test]
 async fn offline_releases_come_from_the_cached_list() -> eyre::Result<()> {
+    let module = "example.com/fern";
+    let own = Some(module);
     let server = TestServer::new(declaring_routes(
-        "example.com/mod",
-        &[("v1.0.0", None), ("v1.1.0", None)],
+        module,
+        &[("v1.0.0", own), ("v1.1.0", own), ("v1.2.0", own)],
     ));
     let cache = tempfile::tempdir()?;
-    let releases = async |offline, module| {
-        let options = HttpOptions {
-            offline,
-            ..HttpOptions::default()
-        };
-        let settings = ProxySettings {
-            goproxy: server.base_url.clone(),
-            gonoproxy: String::new(),
-        };
-        let proxy = GoProxy::new(SharedHttp::new(cache.path(), options)?, settings);
+    let online = client(&server, &cache, false)?;
+    let offline = client(&server, &cache, true)?;
+    let scope = CandidateScope::AllowCrossMajor;
+    let locked = dep(module, "v1.1.0");
+    let candidates = async || releases::releases(&offline, &locked, scope, None).await;
+
+    // Warm one answer at a time so each failure identifies the missing file.
+    std::assert_matches!(
+        candidates().await,
+        Err(CoreError::OfflineMiss(url)) if url.ends_with("@v/list")
+    );
+    online.list(module).await?;
+    online.info(module, "v1.1.0").await?;
+    std::assert_matches!(
+        candidates().await,
+        Err(CoreError::OfflineMiss(url)) if url.ends_with("v1.2.0.info")
+    );
+    online.info(module, "v1.2.0").await?;
+    std::assert_matches!(
+        candidates().await,
+        Err(CoreError::OfflineMiss(url)) if url.ends_with("v1.1.0.mod")
+    );
+    online.declared_path(module, "v1.1.0").await?;
+    std::assert_matches!(
+        candidates().await,
+        Err(CoreError::OfflineMiss(url)) if url.ends_with("v1.2.0.mod")
+    );
+
+    let warmed = releases::releases(&online, &locked, scope, None).await?;
+    let mut listed = candidates().await?;
+    assert_eq!(release_versions(&warmed), ["v1.0.0", "v1.1.0", "v1.2.0"]);
+    assert_eq!(release_versions(&listed), release_versions(&warmed));
+
+    // Only a rollback needs the older tag's date.
+    let older = |release: &Release| release.version.as_str() == "v1.0.0";
+    std::assert_matches!(
+        releases::date_older(&offline, &locked, &mut listed, &older, &|_| true).await,
+        Err(CoreError::OfflineMiss(url)) if url.ends_with("v1.0.0.info")
+    );
+
+    // A pin newer than the cached list needs its own lookup.
+    std::assert_matches!(
+        releases::releases(&offline, &dep(module, "v1.3.0"), scope, None).await,
+        Err(CoreError::OfflineMiss(url)) if url.ends_with("v1.3.0.info")
+    );
+    Ok(())
+}
+
+/// Offline, an answer that cannot change the result may be missing: the date that a pseudo-version
+/// carries itself, and anything about a tag that Go would not select.
+#[tokio::test]
+async fn an_offline_run_does_without_answers_that_cannot_matter() -> eyre::Result<()> {
+    const BASE: &str = "example.com/moss";
+    const V2: &str = "example.com/moss/v2";
+    const UNTAGGED: &str = "example.com/untagged";
+    const PSEUDO: &str = "v0.0.0-20240101000000-aaaaaaaaaaaa";
+    let mut routes = declaring_routes(
+        BASE,
+        &[("v1.0.0", Some(BASE)), ("v2.0.0+incompatible", None)],
+    );
+    routes.extend(declaring_routes(V2, &[("v2.1.0", Some(V2))]));
+    routes.insert(format!("/{UNTAGGED}/@v/list"), (200, ""));
+    let latest = leak(format!(r#"{{"Version":"{PSEUDO}"}}"#));
+    routes.insert(format!("/{UNTAGGED}/@latest"), (200, latest));
+    let server = TestServer::new(routes);
+    let cache = tempfile::tempdir()?;
+    let online = client(&server, &cache, false)?;
+    for (module, version) in [(BASE, "v1.0.0"), (V2, "v2.1.0")] {
+        online.list(module).await?;
+        online.info(module, version).await?;
+        online.declared_path(module, version).await?;
+    }
+    online.list(UNTAGGED).await?;
+    online.latest(UNTAGGED).await?;
+
+    let offline = client(&server, &cache, true)?;
+    let native = ["v1.0.0", "v2.0.0+incompatible"].map(str::to_string);
+    for (module, locked, native, listed) in [
+        (BASE, "v1.0.0", None, &["v1.0.0", "v2.1.0"][..]),
+        (BASE, "v1.0.0", Some(&native[..]), &["v1.0.0", "v2.1.0"]),
+        (V2, "v2.1.0", None, &["v1.0.0", "v2.1.0"]),
+        (UNTAGGED, PSEUDO, None, &[PSEUDO]),
+    ] {
         let scope = CandidateScope::AllowCrossMajor;
-        super::releases::releases(&proxy, &dep(module, "v1.0.0"), scope, None).await
-    };
-
-    let online = releases(false, "example.com/mod").await?;
-    let offline = releases(true, "example.com/mod").await?;
-    let uncached = releases(true, "example.com/other").await;
-
-    assert_eq!(release_versions(&online), ["v1.0.0", "v1.1.0"]);
-    assert_eq!(release_versions(&offline), ["v1.0.0", "v1.1.0"]);
-    std::assert_matches!(uncached, Err(cooldown_core::CoreError::OfflineMiss(_)));
+        let releases = releases::releases(&offline, &dep(module, locked), scope, native).await?;
+        assert_eq!(release_versions(&releases), listed);
+        let dated = |release: &Release| release.published_at.is_some();
+        assert!(releases.iter().all(dated), "{releases:?}");
+    }
     Ok(())
 }
 

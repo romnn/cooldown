@@ -239,13 +239,22 @@ impl GoProxy {
     ///
     /// # Errors
     ///
-    /// Returns a transient [`CoreError`] if the `.info` fetch fails transiently.
+    /// Returns the lookup error if the proxy cannot be reached or the offline cache misses.
     pub(crate) async fn release_date(
         &self,
         module: &str,
         version: &str,
     ) -> Result<Option<Timestamp>, CoreError> {
-        let info = readable(self.info(module, version).await)?;
+        readable(self.date(module, version).await)
+    }
+
+    async fn date(&self, module: &str, version: &str) -> Result<Option<Timestamp>, CoreError> {
+        // Pseudo-versions encode their commit time; trust the embedded value without a network
+        // round-trip.
+        if let Some(time) = semver::pseudo_time(version) {
+            return Ok(Some(time));
+        }
+        let info = self.info(module, version).await?;
         Ok(info.and_then(|info| info.time))
     }
 
@@ -254,15 +263,20 @@ impl GoProxy {
     /// reports (`go list -m -versions`) rather than the raw `@v/list`, so cooldown reasons over the
     /// versions Go would actually select.
     ///
+    /// Those that Go would not select for a module locked at `locked` are left out, so nothing is
+    /// looked up for them.
+    ///
     /// # Errors
     ///
-    /// Returns a transient [`CoreError`] if any `.info` fetch fails transiently; a 404 or a single
-    /// non-transient per-version failure degrades that version to an unknown publish time.
+    /// Returns the lookup error if a required `.info` file cannot be fetched.
+    /// A proxy response of 404, 410 or unreadable metadata leaves only that version undated.
     pub async fn releases_for(
         &self,
         module: &str,
-        versions: Vec<String>,
+        mut versions: Vec<String>,
+        locked: &str,
     ) -> Result<Vec<RawRelease>, CoreError> {
+        versions.retain(|version| is_selectable(version, locked));
         // Fetch .info for every version concurrently; the per-host semaphore bounds load.
         let dates = versions
             .iter()
@@ -283,11 +297,27 @@ impl GoProxy {
     }
 }
 
-/// A proxy's answer about one version, or none where it has no readable one.
-/// A transient error is passed on, and any other failure counts as no answer.
+/// Whether Go would select `version` for a module locked at `current`.
+///
+/// Mirrors Go's `go get -u`/`@latest` rule for `+incompatible` versions (major ≥ 2 tagged on a
+/// path with no `/vN` suffix and no `go.mod`). The raw GOPROXY `@v/list` returns every such tag,
+/// but Go only *selects* one when the module has not adopted module-style versioning on the line
+/// you are on: a pin already on the `+incompatible` line (github.com/docker/cli
+/// v29.5.2+incompatible) keeps moving within it, while a pin on a compatible, go.mod-bearing
+/// version (k8s.io/client-go v0.36.1) never jumps to a bare `+incompatible` tag (its ancient
+/// v11.0.0+incompatible). This matches what `go list -m -versions` reports, so cooldown only ever
+/// suggests what Go would. The current pin is itself never dropped (a compatible pin is not
+/// `+incompatible`; an incompatible pin keeps the whole line).
+pub(crate) fn is_selectable(version: &str, current: &str) -> bool {
+    semver::is_valid(version)
+        && (semver::is_incompatible(current) || !semver::is_incompatible(version))
+}
+
+/// A proxy's answer about one version, or none where it is not readable.
+/// A failed lookup says nothing about the version, so it stays an error.
 pub(crate) fn readable<T>(answer: Result<Option<T>, CoreError>) -> Result<Option<T>, CoreError> {
     match answer {
-        Err(err) if !err.is_transient() => Ok(None),
+        Err(CoreError::Parse(_)) => Ok(None),
         answer => answer,
     }
 }
@@ -297,7 +327,7 @@ impl PackageRegistry for GoProxy {
     async fn releases(
         &self,
         package: &PackageId,
-        _locked: &Version,
+        locked: &Version,
     ) -> Result<Vec<RawRelease>, CoreError> {
         let module = &package.name;
         let mut versions = self.list(module).await?;
@@ -306,7 +336,7 @@ impl PackageRegistry for GoProxy {
         {
             versions.push(latest.version);
         }
-        self.releases_for(module, versions).await
+        self.releases_for(module, versions, locked.as_str()).await
     }
 
     async fn published_at(
@@ -315,13 +345,7 @@ impl PackageRegistry for GoProxy {
         version: &Version,
         _artifacts: &[ArtifactId],
     ) -> Result<Option<Timestamp>, CoreError> {
-        // Pseudo-versions encode their commit time; trust the embedded value without a network
-        // round-trip.
-        if let Some(t) = semver::pseudo_time(version.as_str()) {
-            return Ok(Some(t));
-        }
-        let info = self.info(&pkg.name, version.as_str()).await?;
-        Ok(info.and_then(|info| info.time))
+        self.date(&pkg.name, version.as_str()).await
     }
 }
 

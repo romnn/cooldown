@@ -75,7 +75,7 @@ See [Exclusions]({{< ref "../configuration/excludes.md" >}}) for the folder, pac
 |---|---|
 | `--sync` | Sync the policy into native config before `outdated`, `upgrade`, `fix` and `check` (no-op under `--dry-run`). |
 | `-n, --dry-run` | Resolve and print the plan; never mutate. `upgrade` and `fix` reject it together with `--offline`, because the preview runs the real resolver. |
-| `--offline` | Cache only; a cache miss becomes `unknown-age`, never a false "ok". Decides over a `fresh` in the config. |
+| `--offline` | Use only cached registry answers. If a required answer is missing, `check`, `upgrade` and `fix` exit with 4. `outdated` marks the row as an error and keeps its usual exit rules. Overrides `fresh` in the config. |
 | `--fresh` | Ignore the HTTP cache and Cargo memos; always hit the registry (alias `--no-cache`; use in CI gates). Decides over an `offline` in the config or the environment. Asking for both at once is an error. |
 | `--no-memo` | Disable Cargo's reuse of rejections and command outcomes for this run while retaining HTTP caching. |
 | `--concurrency <N>` | Registry request fan-out width and per-host in-flight cap (default `16`). |
@@ -163,6 +163,6 @@ A `COOLDOWN_*` environment layer also feeds config values; it sits above the fil
 | `1` | Policy violation (`check`), or an incomplete mutation under `upgrade` / `fix --strict`. |
 | `2` | Usage / config error (bad duration, unknown `--tool`, mutually-exclusive flags, …), a tripped `check --fail-on-stricter-native` or `strict-native`, or `init` refusing to overwrite an existing `cooldown.toml`. |
 | `3` | No tool detected. |
-| `4` | Stale/absent lock, registry unreachable, a tool failed, or unknown-age under a flag. |
+| `4` | Stale or missing lock, unreachable registry, failed tool, or `check --fail-on-unknown-age` found an unknown age. Also applies to `check`, `upgrade` and `fix` when the offline cache lacks required release data. |
 | `N` | `outdated --exit-code[=N]` found adoptable updates. |
 | `130` | Interrupted by a signal (`SIGINT`, `SIGTERM`, `SIGHUP`). The first signal stops the package manager and rolls back the trial in progress; a second quits at once, without finishing the rollback. |

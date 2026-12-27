@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- **Breaking:** **`--offline` reports an error when the cache lacks required release data.**
+  `check`, `upgrade` and `fix` exit with 4, and `outdated` marks the affected rows as errors.
+
 ## v0.2.0
 
 - **Go: `fix`, `upgrade` and `outdated` keep an edit to `go.mod` or `go.sum` that is saved while they

@@ -1,4 +1,4 @@
-use crate::proxy::{GoProxy, readable};
+use crate::proxy::{GoProxy, is_selectable, readable};
 use crate::semver;
 use cooldown_core::{
     CandidateScope, CoreError, Dependency, MajorKey, PackageId, PackageRegistry, RawRelease,
@@ -34,22 +34,9 @@ pub(super) fn major_key_for_path(path: &str) -> MajorKey {
 /// the adapter's classification logic is unit-testable without network.
 #[must_use]
 pub(super) fn build_releases(current: &str, raw: Vec<(String, RawRelease)>) -> Vec<Release> {
-    // Mirror Go's `go get -u`/`@latest` rule for `+incompatible` versions (major ≥ 2 tagged on a
-    // path with no `/vN` suffix and no `go.mod`). The raw GOPROXY `@v/list` returns every such tag,
-    // but Go only *selects* one when the module has not adopted module-style versioning on the line
-    // you are on: a pin already on the `+incompatible` line (github.com/docker/cli
-    // v29.5.2+incompatible) keeps moving within it, while a pin on a compatible, go.mod-bearing
-    // version (k8s.io/client-go v0.36.1) never jumps to a bare `+incompatible` tag (its ancient
-    // v11.0.0+incompatible). This matches what `go list -m -versions` reports, so cooldown only ever
-    // suggests what Go would. The current pin is itself never dropped (a compatible pin is not
-    // `+incompatible`; an incompatible pin keeps the whole line).
-    let current_is_incompatible = semver::is_incompatible(current);
     let mut releases: Vec<Release> = raw
         .into_iter()
-        .filter(|(_, release)| {
-            semver::is_valid(release.version.as_str())
-                && (current_is_incompatible || !semver::is_incompatible(release.version.as_str()))
-        })
+        .filter(|(_, release)| is_selectable(release.version.as_str(), current))
         .map(|(path, release)| {
             let version = release.version.as_str();
             Release {
@@ -141,10 +128,7 @@ pub(super) async fn releases(
         .iter()
         .any(|(_, release)| release.version.as_str() == current)
     {
-        let time = proxy
-            .published_at(&dep.package, &dep.current, &[])
-            .await
-            .unwrap_or(None);
+        let time = proxy.release_date(module, current).await?;
         raw.push((
             module.clone(),
             RawRelease {
@@ -170,7 +154,8 @@ pub(super) async fn releases(
 /// Nothing is dropped unless the current version's `go.mod` declares the dependency's own path.
 /// A module served under another path, such as a fork a `replace` points at, keeps its upstream's
 /// `module` line in every version, and Go accepts that.
-/// A version whose `go.mod` cannot be fetched or read stays, and the apply has the last word on it.
+/// A version with no clear module declaration stays for Go to judge at apply time.
+/// A failed lookup leaves the set of candidates uncertain and stops planning for this module.
 async fn drop_foreign_declarations(
     proxy: &GoProxy,
     dep: &Dependency,
@@ -271,7 +256,7 @@ async fn own_path_releases(
     let (to_time, untimed): (Vec<String>, Vec<String>) = versions
         .into_iter()
         .partition(|version| semver::compare(version, current) != Ordering::Less);
-    let mut releases = proxy.releases_for(module, to_time).await?;
+    let mut releases = proxy.releases_for(module, to_time, current).await?;
     releases.extend(untimed.into_iter().map(|version| RawRelease {
         version: Version::new(version),
         published_at: None,
