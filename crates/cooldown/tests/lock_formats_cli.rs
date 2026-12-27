@@ -258,7 +258,7 @@ fn a_yarn_berry_lock_is_inventoried() -> eyre::Result<()> {
         ),
         "outdated envelope: {outdated:#}"
     );
-    // Every row reached evaluation and missed only the empty offline cache.
+    // A missing registry answer belongs to its row, leaving the project diagnostics empty.
     assert!(
         fields(&outdated, "errors", "kind").is_empty(),
         "{outdated:#}"
@@ -355,16 +355,15 @@ mod check {
         {"type":"error","name":0,"displayName":"YN0000","indent":"· ","data":"Failed with errors in 0s 280ms"}
     "#};
 
-    /// Runs `cooldown check --offline` in `project` with a fake `yarn` printing `report` after
-    /// running `install_hook`, under a home and cache of their own.
-    fn check(
+    /// Berry locks omit the registry, so the fake Yarn must confirm the public origin.
+    /// Its install prints `report` after running `install_hook` under an isolated home and cache.
+    fn offline_command(
         project: &tempfile::TempDir,
+        scratch: &tempfile::TempDir,
         report: &str,
         install_hook: &str,
-        extra: &[&str],
-    ) -> eyre::Result<(Option<i32>, serde_json::Value)> {
+    ) -> eyre::Result<Command> {
         use std::os::unix::fs::PermissionsExt as _;
-        let scratch = tempfile::tempdir()?;
         let report_path = scratch.path().join("report.ndjson");
         std::fs::write(&report_path, report)?;
         let script = scratch.path().join("fake-yarn.sh");
@@ -374,6 +373,11 @@ mod check {
                 #!/bin/sh
                 case "$1" in
                   --version) echo 4.18.1 ;;
+                  config)
+                    case "$3" in
+                      npmRegistryServer) echo '"https://registry.yarnpkg.com"' ;;
+                      npmScopes) echo undefined ;;
+                    esac ;;
                   install) {install_hook}; cat "{report}"; exit 1 ;;
                   *) exit 1 ;;
                 esac
@@ -382,13 +386,26 @@ mod check {
         std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755))?;
         let home = scratch.path().join("home");
         std::fs::create_dir_all(&home)?;
-        let output = Command::new(env!("CARGO_BIN_EXE_cooldown"))
+        let mut command = Command::new(env!("CARGO_BIN_EXE_cooldown"));
+        command
             .env("COOLDOWN_NO_TRACE", "true")
             .current_dir(project.path())
             .env("COOLDOWN_YARN", &script)
             .env("HOME", &home)
             .env("XDG_CACHE_HOME", scratch.path().join("cache"))
-            .args(["check", "--offline", "--json", "--no-progress"])
+            .args(["--offline", "--no-progress", "--no-advisories"]);
+        Ok(command)
+    }
+
+    fn check(
+        project: &tempfile::TempDir,
+        report: &str,
+        install_hook: &str,
+        extra: &[&str],
+    ) -> eyre::Result<(Option<i32>, serde_json::Value)> {
+        let scratch = tempfile::tempdir()?;
+        let output = offline_command(project, &scratch, report, install_hook)?
+            .args(["check", "--json"])
             .args(extra)
             .output()?;
         let document = serde_json::from_slice(&output.stdout).map_err(|err| {
@@ -398,6 +415,76 @@ mod check {
             )
         })?;
         Ok((output.status.code(), document))
+    }
+
+    #[test]
+    fn a_cold_cache_fails_check_but_only_marks_the_row_in_outdated() -> eyre::Result<()> {
+        let project = berry_project(BERRY_LOCK)?;
+        let scratch = tempfile::tempdir()?;
+        let command = || offline_command(&project, &scratch, CURRENT_REPORT, ":");
+        let plain = command()?.args(["check", "--package", "chalk"]).output()?;
+        assert_eq!(plain.status.code(), Some(4), "{plain:?}");
+        assert!(
+            String::from_utf8_lossy(&plain.stdout).contains("offline cache miss"),
+            "{plain:?}"
+        );
+
+        for (args, code) in [
+            (["check", "--fail-on-unknown-age"], 4),
+            (["outdated", "--exit-code=7"], 0),
+        ] {
+            let output = command()?
+                .args(["--package", "chalk", "--json"])
+                .args(args)
+                .output()?;
+            let report: serde_json::Value = serde_json::from_slice(&output.stdout)?;
+            assert_eq!(output.status.code(), Some(code), "{report:#}");
+            assert_eq!(report["summary"]["errors"], 1);
+            assert_eq!(report["summary"]["unknownAge"], 0);
+            let item = &report["items"][0];
+            assert_eq!(item["status"], "error");
+            assert!(
+                item["error"]["message"]
+                    .as_str()
+                    .is_some_and(|message| message.contains("offline cache miss")),
+                "{report:#}"
+            );
+        }
+        Ok(())
+    }
+
+    /// The lock pins 4.1.2, so only a listing that names it can answer the age check.
+    #[test]
+    fn only_a_listed_release_without_a_date_has_unknown_age() -> eyre::Result<()> {
+        let project = berry_project(BERRY_LOCK)?;
+        let scratch = tempfile::tempdir()?;
+        let mut command = offline_command(&project, &scratch, CURRENT_REPORT, ":")?;
+        command.args(["check", "--package", "chalk", "--json"]);
+        let cache = scratch.path().join("cache").join("cooldown");
+        for (body, code, statuses) in [
+            (r#"{"time":{"4.1.2":"2020-01-01T00:00:00Z"}}"#, 0, &[][..]),
+            (r#"{"versions":{"4.1.1":{}}}"#, 4, &["error"]),
+            (r#"{"versions":{"4.1.2":{}}}"#, 0, &["unknown_age"]),
+        ] {
+            let entry = cooldown_registry::CacheEntry {
+                fetched_at: "2025-01-01T00:00:00Z".into(),
+                etag: None,
+                status: 200,
+                body: body.into(),
+                request_body: None,
+                last_modified: None,
+            };
+            cooldown_registry::cache::write_entry(
+                &cache,
+                "https://registry.npmjs.org/chalk",
+                &entry,
+            )?;
+            let output = command.output()?;
+            let report: serde_json::Value = serde_json::from_slice(&output.stdout)?;
+            assert_eq!(output.status.code(), Some(code), "{report:#}");
+            assert_eq!(fields(&report, "items", "status"), statuses, "{report:#}");
+        }
+        Ok(())
     }
 
     /// The kinds of the envelope's lock diagnostics in `section`.

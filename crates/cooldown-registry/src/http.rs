@@ -2,8 +2,7 @@
 //! per-host concurrency cap with optional per-host request pacing, a per-host backoff from a
 //! throttling host within a retry budget, and offline/fresh modes.
 //!
-//! - `--offline`: cache only; a miss is a hard [`CoreError::OfflineMiss`] (the caller maps it to
-//!   `UnknownAge` — never a false "ok").
+//! - `--offline` uses only the cache and returns [`CoreError::OfflineMiss`] on a miss.
 //! - `--fresh`/`--no-cache`: no cached copy is read, so every response is downloaded in full (CI
 //!   gates use it).
 //! - On a transient failure with a cached copy, the stale copy is served (better than failing an

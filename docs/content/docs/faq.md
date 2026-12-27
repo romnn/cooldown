@@ -36,7 +36,7 @@ If the graph pins it and nothing lower satisfies its requirers, `cooldown` names
 
 ## A dependency shows as `unknown-age`. What does that mean?
 
-`cooldown` couldn't determine that version's publish time (a registry gap, a cache miss under `--offline`, or a package that is not known to come from the public registry). By default that's a warning, not a failure — a `check` won't turn red on it. Make it fatal with `--fail-on-unknown-age` when you want the gate to insist on a known age.
+The release metadata gives no publish time, or `cooldown` cannot establish the age from the package's source. For example, a public registry's date says nothing about a private package with the same name. `check` warns by default and exits with 4 if you pass `--fail-on-unknown-age`.
 
 ## How is this different from Dependabot or Renovate?
 
@@ -46,7 +46,7 @@ The one place they used to disagree is a security PR: Dependabot proposes a fix 
 
 ## Does it need network access?
 
-Yes, to read publish times from each registry — unless you run `--offline` against a warm cache, in which case a cache miss becomes `unknown-age` rather than a guess. In CI, prefer `--fresh` so the gate re-fetches and can't pass on stale data.
+By default, `cooldown` asks registries for release data. With `--offline`, it reads that data from the cache. If a required answer is missing, `check`, `upgrade` and `fix` exit with 4. `outdated` marks the row as an error. Its `--exit-code` flag still applies only to adoptable updates. In CI, prefer `--fresh` so the gate checks the latest data.
 
 ## Can I pin an absolute cutoff instead of a rolling window?
 

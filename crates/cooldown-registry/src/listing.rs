@@ -74,12 +74,13 @@ impl SharedHttp {
     ///
     /// A copy within `ttl` serves if it `lists` what the caller looks for, such as a locked
     /// version, and otherwise the registry is asked.
-    /// An offline run has no registry to ask, so there any copy serves.
+    /// Offline, a copy of any age serves if it lists what the caller needs.
     ///
     /// # Errors
     ///
-    /// Returns the errors of `fetch`, and [`CoreError::Transient`] when the registry cannot be
-    /// reached and the cached copy does not list what the caller looks for.
+    /// Returns the errors of `fetch`.
+    /// An incomplete cached copy gives [`CoreError::OfflineMiss`] offline or
+    /// [`CoreError::Transient`] if the registry cannot be reached.
     pub async fn listing_with<T, Fetch>(
         &self,
         url: &str,
@@ -90,25 +91,25 @@ impl SharedHttp {
     where
         Fetch: Future<Output = Result<Option<Listing<T>>, CoreError>>,
     {
-        let settled = |listing: &Listing<T>| {
-            listing.answered || self.options().offline || lists(&listing.contents)
-        };
-        let mut listing = fetch(ttl).await?;
-        // A copy past its time to live serves only once the registry could not be reached, so
-        // asking again would only fail again.
-        if listing
-            .as_ref()
-            .is_some_and(|copy| !settled(copy) && !copy.stale)
-        {
-            listing = fetch(Duration::ZERO).await?;
+        for age in [ttl, Duration::ZERO] {
+            let Some(copy) = fetch(age).await? else {
+                return Ok(None);
+            };
+            if copy.answered || lists(&copy.contents) {
+                return Ok(Some(copy.contents));
+            }
+            if self.options().offline {
+                return Err(CoreError::OfflineMiss(crate::shown_url(url)?));
+            }
+            // A stale copy means the registry was already unreachable.
+            if copy.stale {
+                break;
+            }
         }
-        match listing {
-            Some(copy) if !settled(&copy) => Err(CoreError::transient(format!(
-                "{}: the registry cannot be reached, and the cached copy lacks the locked version",
-                crate::shown_url(url)?
-            ))),
-            listing => Ok(listing.map(|listing| listing.contents)),
-        }
+        Err(CoreError::transient(format!(
+            "{}: the registry cannot be reached, and the cached copy lacks the locked version",
+            crate::shown_url(url)?
+        )))
     }
 }
 
@@ -184,8 +185,7 @@ mod tests {
         Ok(())
     }
 
-    /// Without the registry, a cached copy of any age still answers for the versions it lists and
-    /// leaves the others open, which is an error unless the run is offline by choice.
+    /// Without the registry, a cached copy of any age answers only for the versions it lists.
     #[tokio::test]
     async fn an_unreachable_registry_leaves_a_missing_version_open() -> Result<(), CoreError> {
         const UNREACHABLE: &str = "http://127.0.0.1:1/versions";
@@ -213,7 +213,11 @@ mod tests {
                 versions(&http, UNREACHABLE, "1.1.0").await,
                 Err(CoreError::Transient(_))
             );
-            assert_eq!(versions(&offline, UNREACHABLE, "1.1.0").await?, copy);
+            assert_eq!(versions(&offline, UNREACHABLE, "1.0.0").await?, copy);
+            std::assert_matches!(
+                versions(&offline, UNREACHABLE, "1.1.0").await,
+                Err(CoreError::OfflineMiss(_))
+            );
         }
         Ok(())
     }

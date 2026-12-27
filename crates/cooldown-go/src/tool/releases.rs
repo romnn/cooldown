@@ -1,4 +1,4 @@
-use crate::proxy::{GoProxy, readable};
+use crate::proxy::GoProxy;
 use crate::semver;
 use cooldown_core::{
     CandidateScope, CoreError, Dependency, MajorKey, PackageId, PackageRegistry, RawRelease,
@@ -141,10 +141,7 @@ pub(super) async fn releases(
         .iter()
         .any(|(_, release)| release.version.as_str() == current)
     {
-        let time = proxy
-            .published_at(&dep.package, &dep.current, &[])
-            .await
-            .unwrap_or(None);
+        let time = proxy.published_at(&dep.package, &dep.current, &[]).await?;
         raw.push((
             module.clone(),
             RawRelease {
@@ -170,7 +167,8 @@ pub(super) async fn releases(
 /// Nothing is dropped unless the current version's `go.mod` declares the dependency's own path.
 /// A module served under another path, such as a fork a `replace` points at, keeps its upstream's
 /// `module` line in every version, and Go accepts that.
-/// A version whose `go.mod` cannot be fetched or read stays, and the apply has the last word on it.
+/// A version with no clear module declaration stays for Go to judge at apply time.
+/// A failed lookup leaves the set of candidates uncertain and stops planning for this module.
 async fn drop_foreign_declarations(
     proxy: &GoProxy,
     dep: &Dependency,
@@ -206,13 +204,13 @@ async fn drop_foreign_declarations(
 /// Whether the `go.mod` of the locked `dep` declares the path it is required under.
 async fn declares_own_path(proxy: &GoProxy, dep: &Dependency) -> Result<bool> {
     let module = dep.package.name.as_str();
-    let declared = readable(proxy.declared_path(module, dep.current.as_str()).await)?;
+    let declared = proxy.declared_path(module, dep.current.as_str()).await?;
     Ok(declared.as_deref() == Some(module))
 }
 
 /// Whether the `go.mod` of `path` at `version` declares another path.
 async fn is_foreign(proxy: &GoProxy, path: &str, version: &str) -> Result<bool> {
-    let declared = readable(proxy.declared_path(path, version).await)?;
+    let declared = proxy.declared_path(path, version).await?;
     Ok(declared.is_some_and(|declared| declared != path))
 }
 

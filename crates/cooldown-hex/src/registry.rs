@@ -173,7 +173,7 @@ mod tests {
         let releases = hex
             .releases(
                 &PackageId::new(cooldown_core::ToolId("hex"), "kit", None),
-                &Version::new("1.0.0"),
+                &Version::new("1.1.0"),
             )
             .await?;
 

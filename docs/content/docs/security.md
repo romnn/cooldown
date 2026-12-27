@@ -80,8 +80,10 @@ A release is as old as its registry says, or as the lock says where the tool rec
 
 Registry answers are cached. Two flags control how the cache is used:
 
-- **`--offline`:** turns every cache miss into `unknown-age` (never a false "ok").
+- **`--offline`** uses only cached registry answers. If a required answer is missing, `check`, `upgrade` and `fix` exit with 4. `outdated` marks the affected row as an error and keeps its usual exit rules.
 - **`--fresh`:** ignores the cache entirely and re-fetches — the right choice for a CI gate that must not pass on stale data.
+
+A cached version list can be incomplete. It may predate the locked version, or the registry may supply dates separately. For example, Maven and Gradle need each release's POM from Maven Central. Go may need both a version's `.info` file for its date and its `.mod` file for the module path.
 
 The [advisory feed]({{< ref "configuration/advisories.md" >}}) can loosen the policy, so its cached data counts for less once it is stale: it may still annotate a row, but it never shortens a window — the shorten mode degrades to annotate-only, with a warning. An unreachable feed likewise fails open (the ordinary, stricter window stands) where a registry outage fails closed.
 

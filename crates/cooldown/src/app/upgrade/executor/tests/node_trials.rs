@@ -715,7 +715,7 @@ impl ReleaseFetcher for FakeNode {
                     .find(|release| release.version == dep.current)
             })
             .cloned()
-            .ok_or_else(|| CoreError::NotFound(format!("{}@{}", dep.package.name, dep.current)))
+            .ok_or_else(|| CoreError::OfflineMiss(format!("{}@{}", dep.package.name, dep.current)))
     }
 }
 
@@ -1306,6 +1306,49 @@ async fn held_major_lands_its_current_line_target_beside_the_held_row() -> eyre:
             .all(|trial| trial.iter().any(|target| target == "safe@1.1.0")),
         "{trials:?}"
     );
+    Ok(())
+}
+
+/// The resolver pulls in a child whose date is missing only in the new graph.
+#[tokio::test]
+async fn an_offline_miss_in_the_trial_graph_restores_the_lock() -> eyre::Result<()> {
+    let fake = dom_and_safe(
+        TargetFallback::CurrentLine,
+        Script {
+            fresh_child_on_major: true,
+            ..Script::default()
+        },
+        true,
+    )
+    .with_releases("child", &[("1.0.0", false)]);
+    let fixture = fixture(fake, &[("child", "1.0.0"), ("dom", "1.0.0")])?;
+    let before = lock(&fixture.project)?;
+
+    let outcome = fixture
+        .workspace
+        .upgrade(&RunOpts {
+            offline: true,
+            ..major()
+        })
+        .await;
+
+    assert!(
+        fixture.fake.events().contains(&"apply"),
+        "{:?}",
+        outcome.errors
+    );
+    assert_eq!(outcome.exit, Exit::Environment);
+    let mut errors = outcome
+        .items
+        .iter()
+        .filter_map(UpgradeRow::change)
+        .filter_map(|item| item.error.as_ref());
+    assert!(
+        errors.any(|err| err.message.contains("offline cache miss: child@1.1.0")),
+        "{:?}",
+        outcome.items
+    );
+    assert_eq!(lock(&fixture.project)?, before);
     Ok(())
 }
 

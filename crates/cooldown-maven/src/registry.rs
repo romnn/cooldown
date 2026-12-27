@@ -122,8 +122,6 @@ impl MavenCentral {
     /// release did not exist.
     /// The first such failure to arrive, in whatever order the requests finish, ends the listing
     /// and drops the requests still in flight or waiting for a turn.
-    /// An offline run that never cached a POM leaves its version undated, the unknown age
-    /// `--offline` promises for a cache miss.
     ///
     /// # Errors
     ///
@@ -144,11 +142,7 @@ impl MavenCentral {
                 .iter()
                 .enumerate()
                 .map(|(index, version)| async move {
-                    let date = match self.pom_published_at(coordinate, version).await {
-                        Err(CoreError::OfflineMiss(_)) => Ok(None),
-                        read => read,
-                    };
-                    (index, date)
+                    (index, self.pom_published_at(coordinate, version).await)
                 })
                 .collect();
             while let Some((index, date)) = pending.next().await {
@@ -583,12 +577,17 @@ mod tests {
         );
     }
 
-    /// An offline run serves the metadata and the POMs' cached `Last-Modified`, and asks the
-    /// network for nothing; a POM that was missing online is still undated rather than failing
-    /// the listing.
+    /// An offline run dates every release by its POM's cached `Last-Modified`.
     #[tokio::test]
     async fn an_offline_listing_dates_releases_from_cached_poms() {
-        let central = serve(repository).await;
+        let central = serve(|path| {
+            if path.ends_with("2.59.12.pom") {
+                pom("2.59.12", "Sat, 28 Nov 2026 00:00:00 GMT")
+            } else {
+                repository(path)
+            }
+        })
+        .await;
         let cache = tempfile::tempdir().expect("cache");
         let online = client(&central, &cache)
             .releases(&package(), &listed())
@@ -607,6 +606,26 @@ mod tests {
 
         assert_eq!(dated(&releases), dated(&online));
         assert_eq!(central.files().len(), requests);
+    }
+
+    /// Central's 404 leaves the version undated online, but the cache keeps no copy of it.
+    #[tokio::test]
+    async fn one_uncached_pom_fails_the_offline_listing() -> Result<(), CoreError> {
+        let central = serve(repository).await;
+        let cache = tempfile::tempdir()?;
+        client(&central, &cache)
+            .releases(&package(), &listed())
+            .await?;
+        let offline = HttpOptions {
+            offline: true,
+            ..Default::default()
+        };
+        let registry = client_with(&central, &cache, offline);
+        std::assert_matches!(
+            registry.releases(&package(), &listed()).await,
+            Err(CoreError::OfflineMiss(url)) if url.ends_with("2.59.12.pom")
+        );
+        Ok(())
     }
 
     /// The project's pin stays in the listing as the anchor candidates are compared with, even

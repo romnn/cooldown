@@ -239,14 +239,17 @@ impl GoProxy {
     ///
     /// # Errors
     ///
-    /// Returns a transient [`CoreError`] if the `.info` fetch fails transiently.
+    /// Returns the lookup error if the proxy cannot be reached or the offline cache misses.
     pub(crate) async fn release_date(
         &self,
         module: &str,
         version: &str,
     ) -> Result<Option<Timestamp>, CoreError> {
-        let info = readable(self.info(module, version).await)?;
-        Ok(info.and_then(|info| info.time))
+        match self.info(module, version).await {
+            Ok(info) => Ok(info.and_then(|info| info.time)),
+            Err(CoreError::Parse(_)) => Ok(None),
+            Err(err) => Err(err),
+        }
     }
 
     /// Attach publish times to an explicit version list,
@@ -256,8 +259,8 @@ impl GoProxy {
     ///
     /// # Errors
     ///
-    /// Returns a transient [`CoreError`] if any `.info` fetch fails transiently; a 404 or a single
-    /// non-transient per-version failure degrades that version to an unknown publish time.
+    /// Returns the lookup error if a required `.info` file cannot be fetched.
+    /// A proxy response of 404, 410 or unreadable metadata leaves only that version undated.
     pub async fn releases_for(
         &self,
         module: &str,
@@ -280,15 +283,6 @@ impl GoProxy {
                 })
             })
             .collect()
-    }
-}
-
-/// A proxy's answer about one version, or none where it has no readable one.
-/// A transient error is passed on, and any other failure counts as no answer.
-pub(crate) fn readable<T>(answer: Result<Option<T>, CoreError>) -> Result<Option<T>, CoreError> {
-    match answer {
-        Err(err) if !err.is_transient() => Ok(None),
-        answer => answer,
     }
 }
 

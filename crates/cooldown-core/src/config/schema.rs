@@ -154,7 +154,8 @@ pub struct CommandConfig {
     pub downgrade_pinned: Option<bool>,
     /// Resolve and print the plan; never mutate (`--dry-run`).
     pub dry_run: Option<bool>,
-    /// Cache only; a miss becomes `UnknownAge` (`--offline`).
+    /// Use only the registry cache (`--offline`).
+    /// A missing required answer is an error.
     pub offline: Option<bool>,
     /// Ignore the local cache; always hit the registry (`--fresh`).
     pub fresh: Option<bool>,
