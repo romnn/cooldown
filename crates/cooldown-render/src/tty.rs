@@ -1264,7 +1264,8 @@ fn render_mutation(
         why: _,
     } = opts;
     let mut out = String::new();
-    // Some tools' locks cannot be compared, so a run may change one and have no row for it.
+    // A lock may have changed without a row: some tools' locks cannot be compared, and one that
+    // cannot be read at the end counts as changed.
     let unlisted = meta.applied && !items.iter().any(UpgradeRow::applied);
     if items.is_empty() {
         if !unlisted {
@@ -1279,12 +1280,7 @@ fn render_mutation(
         out.push('\n');
     }
     if unlisted {
-        let changed = if meta.dry_run {
-            "would change"
-        } else {
-            "changed"
-        };
-        let _ = writeln!(out, "The lock {changed}, but the changes cannot be listed.");
+        let _ = writeln!(out, "Changes to the lock could not be listed.");
     }
     let lock = lock_line(meta);
     // The held-back `needs --major` rows are counted in `skipped`; break out how many so the user
@@ -3211,14 +3207,17 @@ mod tests {
         );
     }
 
-    /// A report without rows says that there was nothing to do only if the lock stayed as it was.
+    /// A run whose lock may have changed without a row says so, and not that it had nothing to do,
+    /// also below rows that did not land.
     #[test]
-    fn a_fix_without_rows_says_whether_the_lock_changed() {
-        let report = |applied, dry_run| {
+    fn a_fix_says_that_it_cannot_list_lock_changes() {
+        let mut held = applied_item("held", "1.0.0", "2.0.0", false);
+        held.applied = false;
+        let report = |applied, items: &[UpgradeRow]| {
             render_fix(
                 &UpgradeMeta {
                     applied,
-                    dry_run,
+                    dry_run: false,
                     lock_status: Some(cooldown_core::LockStatus::Current),
                     build: BuildInfo {
                         requested: false,
@@ -3236,29 +3235,23 @@ mod tests {
                     edges_held: 0,
                     edges_unaddressable: 0,
                 },
-                &[],
+                items,
                 &[],
                 &[],
                 &RenderOptions::default(),
             )
         };
+        let unlisted = "Changes to the lock could not be listed.\n";
 
-        for (applied, dry_run, sentence) in [
-            (false, false, "Nothing to fix.\n"),
-            (
-                true,
-                false,
-                "The lock changed, but the changes cannot be listed.\n",
-            ),
-            (
-                true,
-                true,
-                "The lock would change, but the changes cannot be listed.\n",
-            ),
-        ] {
-            let report = report(applied, dry_run);
-            assert!(report.starts_with(sentence), "{report}");
-        }
+        assert!(report(false, &[]).starts_with("Nothing to fix.\n"));
+        assert!(report(true, &[]).starts_with(unlisted));
+        let rows = [UpgradeRow::Change(held)];
+        assert!(!report(false, &rows).contains(unlisted));
+        let below = report(true, &rows);
+        assert!(
+            below.contains("held") && below.contains(unlisted),
+            "{below}"
+        );
     }
 
     #[test]
