@@ -1264,15 +1264,21 @@ fn render_mutation(
         why: _,
     } = opts;
     let mut out = String::new();
-    if items.is_empty() {
-        let _ = writeln!(out, "Nothing to {verb}.");
-    } else {
+    // A lock may have changed without a row: some tools' locks cannot be compared, and one that
+    // cannot be read at the end counts as changed.
+    let unlisted = meta.applied && !items.iter().any(UpgradeRow::applied);
+    if !items.is_empty() {
         // Explicit, not inferred from an absent lock status: a real run can end before the
         // final lock verification with a batch already committed, and its rows must not read
         // as a dry run's.
         let committed = !meta.dry_run;
         out.push_str(&mutation_table(items, committed, opts));
         out.push('\n');
+    }
+    if unlisted {
+        let _ = writeln!(out, "Changes to the lock could not be listed.");
+    } else if items.is_empty() {
+        let _ = writeln!(out, "Nothing to {verb}.");
     }
     let lock = lock_line(meta);
     // The held-back `needs --major` rows are counted in `skipped`; break out how many so the user
@@ -3199,36 +3205,54 @@ mod tests {
         );
     }
 
+    /// A run whose lock may have changed without a row says so, and not that it had nothing to do,
+    /// also below rows that did not land.
     #[test]
-    fn empty_fix_report_uses_fix_wording() {
-        let out = render_fix(
-            &UpgradeMeta {
-                applied: false,
-                dry_run: false,
-                lock_status: Some(cooldown_core::LockStatus::Current),
-                build: BuildInfo {
-                    requested: false,
-                    ok: None,
+    fn a_fix_says_that_it_cannot_list_lock_changes() {
+        let landed = applied_item("landed", "1.0.0", "2.0.0", false);
+        let mut held = applied_item("held", "1.0.0", "2.0.0", false);
+        held.applied = false;
+        let report = |applied, items: &[UpgradeRow]| {
+            render_fix(
+                &UpgradeMeta {
+                    applied,
+                    dry_run: false,
+                    lock_status: Some(cooldown_core::LockStatus::Current),
+                    build: BuildInfo {
+                        requested: false,
+                        ok: None,
+                    },
                 },
-            },
-            &UpgradeSummary {
-                applied: 0,
-                added: 0,
-                removed: 0,
-                skipped: 0,
-                errors: 0,
-                edges_corrected: 0,
-                edges_rebound: 0,
-                edges_held: 0,
-                edges_unaddressable: 0,
-            },
-            &[],
-            &[],
-            &[],
-            &RenderOptions::default(),
-        );
+                &UpgradeSummary {
+                    applied: 0,
+                    added: 0,
+                    removed: 0,
+                    skipped: 0,
+                    errors: 0,
+                    edges_corrected: 0,
+                    edges_rebound: 0,
+                    edges_held: 0,
+                    edges_unaddressable: 0,
+                },
+                items,
+                &[],
+                &[],
+                &RenderOptions::default(),
+            )
+        };
+        let unlisted = "Changes to the lock could not be listed.\n";
 
-        assert!(out.starts_with("Nothing to fix."));
+        assert!(report(false, &[]).starts_with("Nothing to fix.\n"));
+        assert!(report(true, &[]).starts_with(unlisted));
+        let rows = [UpgradeRow::Change(Box::new(held))];
+        assert!(!report(false, &rows).contains(unlisted));
+        let below = report(true, &rows);
+        assert!(
+            below.contains("held") && below.contains(unlisted),
+            "{below}"
+        );
+        let rows = [UpgradeRow::Change(Box::new(landed))];
+        assert!(!report(true, &rows).contains(unlisted));
     }
 
     #[test]
