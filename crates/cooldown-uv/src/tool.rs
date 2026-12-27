@@ -1065,7 +1065,7 @@ impl ToolWrite for UvTool {
         true
     }
 
-    fn external_resolve_roots(&self, project: &Project) -> Result<Vec<Utf8PathBuf>> {
+    async fn external_resolve_roots(&self, project: &Project) -> Result<Vec<Utf8PathBuf>> {
         // `uv lock` regenerates metadata for every local source in the lock — editable installs,
         // directory dependencies, and local archives (`path` sources, a wheel/sdist file) — via
         // the PEP 517 backend or the archive itself. A source outside the project root must
@@ -2892,8 +2892,8 @@ mod tests {
     /// `path` archives outside the project must be staged into a preview copy, while the project
     /// root itself, in-tree directory sources the selective tree copy reproduces in place, and
     /// stale entries pointing at removed paths contribute nothing.
-    #[test]
-    fn external_resolve_roots_read_out_of_tree_local_sources_from_the_lock() {
+    #[tokio::test]
+    async fn external_resolve_roots_read_out_of_tree_local_sources_from_the_lock() {
         let base = tempfile::tempdir().expect("tempdir");
         let base_path = base.path();
         std::fs::create_dir_all(base_path.join("project/sub")).expect("mkdir");
@@ -2949,6 +2949,7 @@ mod tests {
 
         let roots = uv_tool()
             .external_resolve_roots(&project)
+            .await
             .expect("resolve roots");
 
         let canonical = |rel: &str| {
@@ -2973,8 +2974,8 @@ mod tests {
     /// copy never descends into `vendor/` (or a top-level dot-dir), so without staging the copy
     /// loses the member's manifest and the resolve fails with "Distribution not found". A
     /// directory source anywhere else stays out — the copy reproduces it in place.
-    #[test]
-    fn external_resolve_roots_include_in_tree_directory_sources_the_copy_prunes() {
+    #[tokio::test]
+    async fn external_resolve_roots_include_in_tree_directory_sources_the_copy_prunes() {
         let base = tempfile::tempdir().expect("tempdir");
         let base_path = base.path();
         std::fs::create_dir_all(base_path.join("project/vendor/mylib")).expect("mkdir");
@@ -3018,6 +3019,7 @@ mod tests {
 
         let roots = uv_tool()
             .external_resolve_roots(&project)
+            .await
             .expect("resolve roots");
 
         let canonical = |rel: &str| {
@@ -3038,8 +3040,8 @@ mod tests {
     /// An in-tree `path` archive is surfaced even though it lives under the project root: the
     /// selective preview copy keeps only resolver inputs, and a `.tar.gz`/`.whl` basename matches
     /// none of them, so the file must be staged explicitly for the copy's resolve to read it.
-    #[test]
-    fn external_resolve_roots_include_in_tree_archive_files() {
+    #[tokio::test]
+    async fn external_resolve_roots_include_in_tree_archive_files() {
         let base = tempfile::tempdir().expect("tempdir");
         let base_path = base.path();
         std::fs::create_dir_all(base_path.join("project/wheels")).expect("mkdir");
@@ -3072,6 +3074,7 @@ mod tests {
 
         let roots = uv_tool()
             .external_resolve_roots(&project)
+            .await
             .expect("resolve roots");
 
         let archive = Utf8PathBuf::from_path_buf(
@@ -3090,8 +3093,8 @@ mod tests {
     /// what must be staged, and the copy layer recreates the in-tree link on top of it so the
     /// lock's relative reference still resolves.
     #[cfg(unix)]
-    #[test]
-    fn external_resolve_roots_canonicalize_an_in_tree_symlink_source() {
+    #[tokio::test]
+    async fn external_resolve_roots_canonicalize_an_in_tree_symlink_source() {
         let base = tempfile::tempdir().expect("tempdir");
         let base_path = base.path();
         std::fs::create_dir_all(base_path.join("project/libs")).expect("mkdir");
@@ -3124,6 +3127,7 @@ mod tests {
 
         let roots = uv_tool()
             .external_resolve_roots(&project)
+            .await
             .expect("resolve roots");
 
         let target = Utf8PathBuf::from_path_buf(

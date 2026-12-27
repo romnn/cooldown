@@ -492,7 +492,7 @@ impl<L: PyLayout> ToolWrite for PyTool<L> {
         }
     }
 
-    fn external_resolve_roots(&self, project: &Project) -> Result<Vec<Utf8PathBuf>> {
+    async fn external_resolve_roots(&self, project: &Project) -> Result<Vec<Utf8PathBuf>> {
         if L::ID != Pip::ID {
             return Ok(Vec::new());
         }
@@ -1443,8 +1443,8 @@ mod tests {
 
     /// A preview runs on a copy, which needs every file `requirements.txt` includes, whatever it is
     /// called and wherever it lies, and uv's index settings above the project.
-    #[test]
-    fn a_preview_stages_every_included_file() -> eyre::Result<()> {
+    #[tokio::test]
+    async fn a_preview_stages_every_included_file() -> eyre::Result<()> {
         let dir = tempfile::tempdir()?;
         let base = Utf8Path::from_path(dir.path())
             .ok_or_else(|| eyre::eyre!("non-UTF-8 path"))?
@@ -1472,7 +1472,7 @@ mod tests {
         )?);
         let project = Project::detected(root.clone(), Pip::ID, root.join("requirements.txt"));
 
-        let mut staged = tool.external_resolve_roots(&project)?;
+        let mut staged = tool.external_resolve_roots(&project).await?;
         staged.sort();
         assert_eq!(
             staged,

@@ -698,7 +698,7 @@ impl ToolWrite for GradleTool {
 
     // A preview copies what an apply's scratch copy holds, so Gradle reads the same build in
     // both.
-    fn external_resolve_roots(&self, project: &Project) -> Result<Vec<Utf8PathBuf>> {
+    async fn external_resolve_roots(&self, project: &Project) -> Result<Vec<Utf8PathBuf>> {
         Build::locate(&project.root)?.files()
     }
 

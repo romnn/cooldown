@@ -1,12 +1,13 @@
 //! Thin wrappers around the project's own `go` binary, used as a resolution/apply engine only —
 //! never as the source of cooldown policy.
 
-use crate::gomod;
+use crate::gomod::{self, ReplaceJson};
 use crate::proxy::ProxySettings;
 use camino::{Utf8Path, Utf8PathBuf};
 use cooldown_adapter_util::{lexically_normal, resolve_program, supervised_output};
 use cooldown_core::{CoreError, ToolTermination, VerifyReport, failure_detail};
-use std::collections::{HashMap, HashSet};
+use futures::future::try_join_all;
+use std::collections::{BTreeSet, HashMap, HashSet};
 use tokio::process::Command;
 
 /// A resolved module from `go list -m -json all`.
@@ -51,13 +52,24 @@ impl GoModule {
 struct WorkJson {
     #[serde(rename = "Use")]
     uses: Option<Vec<UseJson>>,
+    #[serde(rename = "Replace")]
+    replaces: Option<Vec<ReplaceJson>>,
+}
+
+/// The workspace that lists a module.
+struct Workspace {
+    file: Utf8PathBuf,
+    /// The directories of its other modules, as the file names them.
+    siblings: Vec<Utf8PathBuf>,
+    /// The directories that its `replace` rules name.
+    replacements: Vec<Utf8PathBuf>,
 }
 
 #[derive(serde::Deserialize)]
 struct UseJson {
     /// The module's directory, absolute or relative to the file.
     #[serde(rename = "DiskPath")]
-    disk_path: String,
+    disk_path: Utf8PathBuf,
 }
 
 #[derive(serde::Deserialize)]
@@ -212,6 +224,51 @@ impl Go {
     /// non-zero, for example on a `go.work` it cannot parse, or [`CoreError::Parse`] if it prints
     /// anything but the file's contents.
     pub async fn workspace_file(&self, root: &Utf8Path) -> Result<Option<Utf8PathBuf>, CoreError> {
+        let workspace = self.workspace(root).await?;
+        Ok(workspace.map(|workspace| workspace.file))
+    }
+
+    /// What `go` reads beside the module at `root`: the workspace file and its checksums, the other
+    /// modules of the workspace, and the directories that `replace` rules name.
+    ///
+    /// They come from the files that name them, since `go list -m all` may write a `go.work.sum` and
+    /// leaves out a directory that only another version of a dependency brings into the build.
+    /// One named by an absolute path is left out: a copy of the module reads it in place.
+    ///
+    /// # Errors
+    ///
+    /// Returns the errors of [`workspace_file`](Self::workspace_file), or those of reading a
+    /// module's `go.mod`.
+    pub(crate) async fn beside(&self, root: &Utf8Path) -> Result<Vec<Utf8PathBuf>, CoreError> {
+        let mut files = Vec::new();
+        let mut directories = BTreeSet::new();
+        let mut siblings = Vec::new();
+        if let Some(workspace) = self.workspace(root).await? {
+            let file = workspace.file;
+            let base = file.parent().unwrap_or(&file);
+            let relative = |named: Vec<Utf8PathBuf>| {
+                let named = named.into_iter();
+                named.filter_map(|named| relative_to(base, &named))
+            };
+            directories.extend(relative(workspace.replacements));
+            siblings.extend(relative(workspace.siblings));
+            files = vec![Utf8PathBuf::from(format!("{file}.sum")), file];
+        }
+        let modules = std::iter::once(root).chain(siblings.iter().map(Utf8PathBuf::as_path));
+        let replacements = modules.map(|module| async move {
+            let json = run(&self.bin, module, None, &["mod", "edit", "-json"]).await?;
+            let facts = gomod::from_json(&json)?;
+            let named = facts.replacement_directories();
+            let directories: Vec<_> = named.filter_map(|it| relative_to(module, it)).collect();
+            Ok::<_, CoreError>(directories)
+        });
+        directories.extend(try_join_all(replacements).await?.concat());
+        directories.extend(siblings);
+        let beside = files.into_iter().chain(directories);
+        Ok(beside.filter(|path| path.exists()).collect())
+    }
+
+    async fn workspace(&self, root: &Utf8Path) -> Result<Option<Workspace>, CoreError> {
         let stdout = run(&self.bin, root, None, &["env", "GOWORK"]).await?;
         let file = Utf8PathBuf::from(stdout.trim());
         if file.as_str().is_empty() || file == "off" {
@@ -228,12 +285,19 @@ impl Go {
             .map_err(|err| CoreError::Parse(format!("go work edit -json: {err}")))?;
         let directory = file.parent().unwrap_or(&file);
         let root = std::fs::canonicalize(root)?;
-        let listed = work.uses.unwrap_or_default().iter().any(|used| {
-            // `go` drops a `..` with the name before it, even where that name is a link.
-            let used = lexically_normal(&directory.join(&used.disk_path));
+        let named = work.uses.unwrap_or_default().into_iter();
+        let named = named.map(|used| used.disk_path);
+        let (own, siblings): (Vec<_>, Vec<_>) = named.partition(|named| {
+            let used = resolved(directory, named);
             std::fs::canonicalize(used).is_ok_and(|used| used == root)
         });
-        Ok(listed.then_some(file))
+        let rules = work.replaces.unwrap_or_default();
+        let replacements = rules.iter().filter_map(|rule| rule.new.directory());
+        Ok((!own.is_empty()).then(|| Workspace {
+            file,
+            siblings,
+            replacements: replacements.map(ToOwned::to_owned).collect(),
+        }))
     }
 
     /// The proxy settings in effect in `dir` (`go env -json GOPROXY GONOPROXY`): the environment,
@@ -249,6 +313,18 @@ impl Go {
         serde_json::from_str(&stdout)
             .map_err(|err| CoreError::Parse(format!("go env -json: {err}")))
     }
+}
+
+/// The directory that a file in `base` names as `named`.
+///
+/// `go` drops a `..` with the name before it, even where that name is a link.
+fn resolved(base: &Utf8Path, named: &Utf8Path) -> Utf8PathBuf {
+    lexically_normal(&base.join(named))
+}
+
+/// The directory that a file in `base` names as `named`, or `None` for an absolute path.
+fn relative_to(base: &Utf8Path, named: &Utf8Path) -> Option<Utf8PathBuf> {
+    named.is_relative().then(|| resolved(base, named))
 }
 
 /// Runs `bin` with `args` in `dir`, with `GOWORK` set to `gowork` if there is one.

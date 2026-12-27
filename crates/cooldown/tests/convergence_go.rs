@@ -1144,10 +1144,67 @@ fn every_workspace_module_is_judged_by_its_own_go_mod() {
     }
 }
 
+/// A preview works on a copy, which also has the directory that a `replace` names (#485).
+#[test]
+fn a_preview_reads_a_module_that_a_replace_takes_from_a_directory() {
+    skip_if_missing!("go");
+    let fixture = Fixture::new();
+    fixture.write("lib/go.mod", "module example.com/lib\n\ngo 1.21\n");
+    fixture.write("lib/lib.go", "package lib\n");
+    fixture.write(
+        "app/go.mod",
+        indoc! {"
+            module example.com/app
+
+            go 1.21
+
+            require (
+                example.com/lib v0.0.0
+                github.com/spf13/pflag v1.0.5
+            )
+
+            replace example.com/lib => ../lib
+        "},
+    );
+    fixture.write(
+        "app/app.go",
+        indoc! {r#"
+            package app
+
+            import (
+                _ "example.com/lib"
+                _ "github.com/spf13/pflag"
+            )
+        "#},
+    );
+    fixture
+        .run_tool("go", &["-C", "app", "mod", "tidy"], &[])
+        .expect_success();
+
+    let freeze = ["--freeze", "2025-02-01T00:00:00Z"];
+    let before = fixture.read_bytes("app/go.mod");
+    let outdated = fixture.cooldown_json(&[&["outdated"][..], &freeze].concat());
+    assert_eq!(outdated.summary_errors(), 0, "{outdated:#?}");
+    let row = outdated.first_item();
+    let target = row.as_ref().and_then(|row| row["adoptableTarget"].as_str());
+    assert_eq!(target, Some("v1.0.6"), "{outdated:#?}");
+    let preview = fixture.cooldown_json(&[&["upgrade", "--dry-run"][..], &freeze].concat());
+    assert!(preview.ok(), "{preview:#?}");
+    assert_eq!(preview.summary_applied(), 1, "{preview:#?}");
+    assert_eq!(fixture.read_bytes("app/go.mod"), before);
+
+    let upgraded = fixture.cooldown_json(&[&["upgrade"][..], &freeze].concat());
+    assert!(upgraded.ok(), "{upgraded:#?}");
+    let pins = go_mod_pins(&fixture.read_bytes("app/go.mod"));
+    let landed = pins.get("github.com/spf13/pflag").map(String::as_str);
+    assert_eq!(landed, Some("v1.0.6"));
+}
+
 /// An `upgrade` in a workspace picks among the versions `go` lists there, not all the proxy has.
 /// compress v1.18.1 is retracted, and the sibling `lib` excludes v1.18.0 for the whole workspace
 /// (#473), and in the other cases the required version as well, so the workspace's list lacks it.
 /// A replacement of that version alone still leaves the next one to choose.
+/// A preview has the workspace in its copy and names the same version (#485).
 #[test]
 fn upgrade_in_a_workspace_picks_a_version_go_lists() {
     skip_if_missing!("go");
@@ -1174,8 +1231,15 @@ fn upgrade_in_a_workspace_picks_a_version_go_lists() {
         fixture.write("lib/lib.go", "package lib\n");
 
         // v1.17.11 is of 2024-10-08, v1.18.1 of 2025-10-02, and v1.18.2 of 2025-12-01.
-        let upgraded = fixture.cooldown_json(&["upgrade", "--freeze", "2025-11-20T00:00:00Z"]);
+        let upgrade = ["upgrade", "--freeze", "2025-11-20T00:00:00Z"];
+        let preview = fixture.cooldown_json(&[&upgrade[..], &["--dry-run"]].concat());
+        let upgraded = fixture.cooldown_json(&upgrade);
 
+        assert!(preview.ok(), "{preview:#?}");
+        assert_eq!(preview.summary_applied(), 1, "{preview:#?}");
+        let first = preview.first_item();
+        let target = first.as_ref().and_then(|item| item["to"].as_str());
+        assert_eq!(target, Some("v1.17.11"), "{preview:#?}");
         assert!(upgraded.ok(), "{upgraded:#?}");
         let pins = go_mod_pins(&fixture.read_bytes("app/go.mod"));
         let landed = pins.get(compress).map(String::as_str);

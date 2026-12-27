@@ -268,6 +268,10 @@ impl ToolWrite for GoTool {
         }
     }
 
+    async fn external_resolve_roots(&self, project: &Project) -> Result<Vec<Utf8PathBuf>> {
+        self.go.beside(&project.root).await
+    }
+
     async fn mutation_journal(
         &self,
         project: &Project,

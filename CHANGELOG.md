@@ -4,6 +4,9 @@
 
 - **Go: `fix`, `upgrade` and `outdated` keep an edit to `go.mod` or `go.sum` that is saved while they
   look up versions,** instead of writing back the file as it was before.
+- **Go: `outdated` and `upgrade --dry-run` no longer fail for a module that a `replace` takes from a
+  directory beside it.** For a module of a `go.work` they now offer the version that `upgrade` picks
+  within the workspace.
 - **`--fresh` no longer uses the cached copy of a registry document that the registry calls
   unchanged,** so a changed cache directory cannot make a too fresh release pass. Every document is
   downloaded in full.

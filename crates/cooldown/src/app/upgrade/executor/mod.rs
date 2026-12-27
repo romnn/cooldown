@@ -1228,7 +1228,7 @@ impl<'a, 'b> ProjectUpgradeExecutor<'a, 'b> {
             let package = PackageId::new(tool, name.clone(), registry.clone());
             lock.security.note_pin(package, version, security);
         }
-        if matches!(self.ctx.access, ProjectExecution::Copy) {
+        if matches!(self.ctx.access, ProjectExecution::Copy { .. }) {
             let paired = matches!(
                 self.ctx.writer.lock_reporting(),
                 LockReporting::Paired { .. }

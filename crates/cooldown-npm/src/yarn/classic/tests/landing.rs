@@ -559,14 +559,14 @@ async fn a_rejected_landing_rolls_back_from_what_it_published() -> eyre::Result<
 
 /// A preview copies what a landing copies, so a project no copy can reproduce is an error there
 /// too rather than a copy missing its inputs.
-#[test]
-fn a_preview_of_a_project_no_copy_reproduces_is_refused() -> eyre::Result<()> {
+#[tokio::test]
+async fn a_preview_of_a_project_no_copy_reproduces_is_refused() -> eyre::Result<()> {
     let world = new_world(&[("package.json", MANIFEST)], STARTING)?;
     let tool = world
         .tool
         .with_verification(YarnEnvironment::default(), Vec::new());
 
-    let roots = tool.external_resolve_roots(&world.project);
+    let roots = tool.external_resolve_roots(&world.project).await;
 
     assert!(matches!(roots, Err(CoreError::Config(_))), "{roots:?}");
     Ok(())

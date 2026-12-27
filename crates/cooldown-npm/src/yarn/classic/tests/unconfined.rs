@@ -177,14 +177,14 @@ mod declined {
 
     /// A preview of a project whose landing declines names nothing to copy, and fails nothing,
     /// even where no copy could be made: here no home directory is established.
-    #[test]
-    fn a_declined_preview_names_no_roots() -> eyre::Result<()> {
+    #[tokio::test]
+    async fn a_declined_preview_names_no_roots() -> eyre::Result<()> {
         let world = new_world(Err("no Landlock here".to_string()), Vec::new())?;
         let tool = world
             .tool
             .with_verification(YarnEnvironment::default(), Vec::new());
 
-        let roots = tool.external_resolve_roots(&world.project)?;
+        let roots = tool.external_resolve_roots(&world.project).await?;
 
         assert_eq!(roots, Vec::<Utf8PathBuf>::new());
         Ok(())

@@ -194,12 +194,17 @@ impl ProjectCopy {
     /// # Errors
     ///
     /// Returns the error that keeps `writer` from naming its roots, or that stops the copy.
-    pub(crate) fn for_preview(
+    pub(crate) async fn for_preview(
         project: &Project,
         writer: &dyn cooldown_core::ToolWrite,
     ) -> cooldown_core::Result<Self> {
-        let roots = writer.external_resolve_roots(project)?;
+        let roots = writer.external_resolve_roots(project).await?;
         Self::create(project, &writer.resolve_inputs(), &roots)
+    }
+
+    /// The canonical root of everything copied: the project and what is staged beside it.
+    pub(crate) fn tree(&self) -> &camino::Utf8Path {
+        &self.rebase.scratch_root
     }
 
     /// The scratch tree and what to spell it as in a report: a path under the copy — the
@@ -781,8 +786,8 @@ mod tests {
     /// adapter surfaces it as a root, the copy stages it at its project-relative position, and a
     /// scripted fake uv standing in for `uv lock` finds the distribution inside the copy.
     #[cfg(unix)]
-    #[test]
-    fn uv_preview_copy_stages_an_in_tree_directory_source_under_a_pruned_dir() {
+    #[tokio::test]
+    async fn uv_preview_copy_stages_an_in_tree_directory_source_under_a_pruned_dir() {
         use cooldown_core::ToolWrite as _;
         use std::os::unix::fs::PermissionsExt as _;
         let repo = tempfile::tempdir().expect("repo");
@@ -828,6 +833,7 @@ mod tests {
 
         let roots = tool
             .external_resolve_roots(&project)
+            .await
             .expect("resolve roots");
         assert_eq!(
             roots,
@@ -1131,14 +1137,16 @@ mod tests {
     /// names, as its content, as Maven's own copy stages it: a profile that marker activates is
     /// active in the preview too.
     #[cfg(unix)]
-    #[test]
-    fn a_linked_marker_below_a_pruned_directory_keeps_its_path() {
+    #[tokio::test]
+    async fn a_linked_marker_below_a_pruned_directory_keeps_its_path() {
         let (_dir, _cache, project, tool) = maven_project();
         std::fs::create_dir(project.root.join(".mvn")).expect("create .mvn");
         std::os::unix::fs::symlink("../markers/on", project.root.join(".mvn/extra.enabled"))
             .expect("link the marker");
 
-        let copy = ProjectCopy::for_preview(&project, &tool).expect("copy project");
+        let copy = ProjectCopy::for_preview(&project, &tool)
+            .await
+            .expect("copy project");
 
         let marker = std::fs::symlink_metadata(copy.project.root.join(".mvn/extra.enabled"))
             .expect("the marker is in the copy");
@@ -1194,12 +1202,12 @@ mod tests {
     /// A link to a directory fails the preview as it fails Maven's own copy, rather than leaving
     /// the preview to resolve without it.
     #[cfg(unix)]
-    #[test]
-    fn a_linked_directory_fails_the_preview() {
+    #[tokio::test]
+    async fn a_linked_directory_fails_the_preview() {
         let (_dir, _cache, project, tool) = maven_project();
         std::os::unix::fs::symlink("markers", project.root.join("linked")).expect("link");
 
-        let copy = ProjectCopy::for_preview(&project, &tool);
+        let copy = ProjectCopy::for_preview(&project, &tool).await;
 
         assert!(
             matches!(&copy, Err(cooldown_core::CoreError::System(detail)) if detail.starts_with("linked ")),
