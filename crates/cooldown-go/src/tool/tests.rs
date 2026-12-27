@@ -1015,10 +1015,11 @@ async fn older_versions_are_dated_down_to_the_first_usable_one() -> eyre::Result
     let listed = proxied
         .releases(&locked, CandidateScope::CurrentMajorOnly)
         .await?;
+    let cutoff: jiff::Timestamp = "2026-02-01T00:00:00Z".parse()?;
     let wanted = |release: &Release| {
-        release.version != locked.current && release.quality == ReleaseQuality::Stable
+        let matured = release.published_at.is_none_or(|date| date <= cutoff);
+        release.version != locked.current && release.quality == ReleaseQuality::Stable && matured
     };
-    let cutoff = "2026-02-01T00:00:00Z".parse()?;
     for (floor, found) in [
         (Some("v0.31.0"), None),
         (Some("v0.30.0"), Some("v0.30.0")),
@@ -1029,7 +1030,7 @@ async fn older_versions_are_dated_down_to_the_first_usable_one() -> eyre::Result
         let mut releases = listed.clone();
 
         let proxy = &proxied.proxy;
-        let dated = releases::date_older(proxy, &dep, &mut releases, &wanted, cutoff).await?;
+        let dated = releases::date_older(proxy, &dep, &mut releases, &wanted).await?;
 
         assert_eq!(dated, found.is_some(), "floor {floor:?}");
         let dated: Vec<_> = releases

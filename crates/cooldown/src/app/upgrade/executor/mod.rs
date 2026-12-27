@@ -49,7 +49,7 @@ use cooldown_core::{
     ProjectMutationState, Release, ResolveContext, SkipReason, Skipped, Status, TargetFallback,
     UpdateKind, Version, better_downgrade, check_pin_advised, check_step_advised,
     downgrade_candidates, evaluate_advised, evaluate_ceiling_hold_advised, evaluate_fix_advised,
-    exceeds_max_major,
+    exceeds_max_major, rollback_cutoff,
 };
 use std::cmp::Ordering;
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -273,8 +273,8 @@ type EvaluatedDep<'p> = (
     Option<ClassifiedAdvisories<'p>>,
 );
 
-/// One dependency of a round's graph as the room search reads it: its releases and verdict.
-type HeldDep = (Dependency, Vec<Release>, FixVerdict);
+/// One dependency of a round's graph as the room search reads it, with its releases.
+type HeldDep = (Dependency, Vec<Release>);
 
 /// The too-fresh pins a round's resolved graph holds, beside the round's graph.
 #[derive(Default)]
@@ -290,7 +290,7 @@ impl HeldPins {
         self.pins
             .iter()
             .filter_map(|pin| {
-                let (dep, releases, _) = self.graph.get(pin.index)?;
+                let (dep, releases) = self.graph.get(pin.index)?;
                 Some(pin.warning(dep, releases, None))
             })
             .collect()
@@ -299,7 +299,7 @@ impl HeldPins {
     /// The locked release of each pin.
     fn releases(&self) -> impl Iterator<Item = LockedRelease> {
         self.pins.iter().filter_map(|pin| {
-            let (dep, _, _) = self.graph.get(pin.index)?;
+            let (dep, _) = self.graph.get(pin.index)?;
             Some(LockedRelease::of(dep))
         })
     }
@@ -3715,13 +3715,20 @@ impl<'a, 'b> ProjectUpgradeExecutor<'a, 'b> {
             if fix.current.status == Status::CurrentInCooldown
                 && self.immovable(&dep, authority).is_none()
             {
-                let cutoff = fix.current.window.cutoff(self.ws.now());
                 let layers = &self.ctx.pctx.policy.layers;
                 let ctx = dep_resolve_ctx(rctx, &dep);
-                let wanted = better_downgrade(&dep, &releases, fix.target.as_ref(), layers, &ctx);
+                let wanted = better_downgrade(
+                    &dep,
+                    &releases,
+                    fix.target.as_ref(),
+                    advisory_ctx.as_ref(),
+                    layers,
+                    &ctx,
+                    self.ws.now(),
+                );
                 match self
                     .ws
-                    .date_older(self.ctx.reader, &dep, &mut releases, &wanted, cutoff, &fctx)
+                    .date_older(self.ctx.reader, &dep, &mut releases, &wanted, &fctx)
                     .await
                 {
                     Ok(true) => fix = evaluate(&releases),
@@ -3801,7 +3808,7 @@ impl<'a, 'b> ProjectUpgradeExecutor<'a, 'b> {
                 FixStep::Downgrade(target) => target,
             };
             let (change, note) =
-                self.fix_target_change(dep, releases, &fix, advisory_ctx.as_ref(), target);
+                self.fix_target_change(dep, releases, advisory_ctx.as_ref(), target);
             notes.extend(note);
             planned.push(change);
         }
@@ -3812,7 +3819,7 @@ impl<'a, 'b> ProjectUpgradeExecutor<'a, 'b> {
             HeldPins {
                 graph: evaluated
                     .into_iter()
-                    .map(|(dep, releases, fix, _)| (dep, releases, fix))
+                    .map(|(dep, releases, ..)| (dep, releases))
                     .collect(),
                 pins: graph_held,
             }
@@ -3867,7 +3874,6 @@ impl<'a, 'b> ProjectUpgradeExecutor<'a, 'b> {
         &mut self,
         dep: &Dependency,
         releases: &[Release],
-        fix: &FixVerdict,
         advisory_ctx: Option<&cooldown_core::AdvisoryContext<'_>>,
         target: Version,
     ) -> (Change, Option<(ChangeKey, String)>) {
@@ -3878,11 +3884,14 @@ impl<'a, 'b> ProjectUpgradeExecutor<'a, 'b> {
             .unwrap_or(UpdateKind::Minor);
         let change = fix_change(releases, dep, target, kind);
         self.remember_move(&change, dep, releases);
-        // A fix target is judged against the window the pin itself failed.
-        self.cutoff_by_change.insert(
-            ChangeKey::of(&change),
-            admitting_cutoff(&fix.current.window, self.ws.now()),
-        );
+        let landing = releases.iter().find(|release| release.version == change.to);
+        let cutoff = landing.and_then(|landing| {
+            let rctx = Workspace::resolve_ctx(self.ctx.pctx, self.ctx.opts);
+            let layers = &self.ctx.pctx.policy.layers;
+            let ctx = dep_resolve_ctx(&rctx, dep);
+            rollback_cutoff(dep, landing, advisory_ctx, layers, &ctx, self.ws.now())
+        });
+        self.cutoff_by_change.insert(ChangeKey::of(&change), cutoff);
         let note = reintroduction_step(
             dep,
             releases,
@@ -3913,7 +3922,7 @@ impl<'a, 'b> ProjectUpgradeExecutor<'a, 'b> {
             reader: self.ctx.reader,
         };
         for pin in &held.pins {
-            let Some((dep, releases, _)) = held.graph.get(pin.index) else {
+            let Some((dep, releases)) = held.graph.get(pin.index) else {
                 continue;
             };
             let warning = |obstacle: Option<&str>| pin.warning(dep, releases, obstacle);
@@ -3983,17 +3992,20 @@ impl<'a, 'b> ProjectUpgradeExecutor<'a, 'b> {
         HashMap<room::NodeKey, room::Node<'e>>,
         HashMap<room::NodeKey, usize>,
     ) {
-        let now = self.ws.now();
+        let advisories = self.advisories.clone();
         let mut positions = HashMap::new();
         let mut graph = HashMap::new();
-        for (index, (dep, releases, fix)) in evaluated.iter().enumerate() {
-            let cutoff = admitting_cutoff(&fix.current.window, now).unwrap_or(now);
+        for (index, (dep, releases)) in evaluated.iter().enumerate() {
+            let advised = advisories
+                .as_deref()
+                .and_then(|project| project.classify(self.ctx.reader, dep, releases));
             let mut candidates = downgrade_candidates(
                 dep,
                 releases,
-                cutoff,
+                advised.as_ref().map(ClassifiedAdvisories::context).as_ref(),
                 &self.ctx.pctx.policy.layers,
                 &dep_resolve_ctx(rctx, dep),
+                self.ws.now(),
             );
             floor_at_trial_start(dep, releases, limits.trial, &mut candidates);
             let key: room::NodeKey = (dep.package.name.clone(), dep.current.clone());
@@ -4024,7 +4036,7 @@ impl<'a, 'b> ProjectUpgradeExecutor<'a, 'b> {
             let mut changes = Vec::new();
             let mut notes = Vec::new();
             for (node, target) in proposal {
-                let Some((dep, releases, fix)) =
+                let Some((dep, releases)) =
                     positions.get(&node).and_then(|index| evaluated.get(*index))
                 else {
                     continue;
@@ -4034,7 +4046,7 @@ impl<'a, 'b> ProjectUpgradeExecutor<'a, 'b> {
                     .and_then(|project| project.classify(self.ctx.reader, dep, releases));
                 let advisory_ctx = advised.as_ref().map(ClassifiedAdvisories::context);
                 let (change, note) =
-                    self.fix_target_change(dep, releases, fix, advisory_ctx.as_ref(), target);
+                    self.fix_target_change(dep, releases, advisory_ctx.as_ref(), target);
                 notes.extend(note);
                 changes.push(change);
             }

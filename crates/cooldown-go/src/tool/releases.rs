@@ -226,7 +226,6 @@ pub(super) async fn date_older(
     dep: &Dependency,
     releases: &mut [Release],
     wanted: &ReleaseFilter<'_>,
-    cutoff: jiff::Timestamp,
 ) -> Result<bool> {
     let module = dep.package.name.as_str();
     let own_path = major_key_for_path(module);
@@ -243,11 +242,15 @@ pub(super) async fn date_older(
     for release in candidates {
         let version = release.version.as_str();
         let published = proxy.release_date(module, version).await?;
-        if published.is_none_or(|published| published > cutoff) {
+        let dated = Release {
+            published_at: published,
+            ..release.clone()
+        };
+        if published.is_none() || !wanted(&dated) {
             continue;
         }
         if !declares_own_path(proxy, dep).await? || !is_foreign(proxy, module, version).await? {
-            release.published_at = published;
+            *release = dated;
             return Ok(true);
         }
     }

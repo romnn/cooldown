@@ -515,11 +515,11 @@ pub trait ReleaseFetcher: Send + Sync {
     }
 
     /// Dates older versions among `releases` that [`releases`](Self::releases) left without a date,
-    /// newest first, until one that `wanted` accepts was published by `cutoff`.
-    /// Returns whether one was.
+    /// newest first, until `wanted` accepts one with its date.
+    /// Returns whether it did.
     ///
     /// `fix` asks for this when the locked version of `dep` is too young, with the versions it could
-    /// move to as `wanted`.
+    /// move to as `wanted`, which accepts one without a date as if it had matured.
     /// It fills in the caller's copy, so a later round, with another graph, starts afresh.
     /// Only an adapter that leaves dates out to save requests has any to look up.
     ///
@@ -531,7 +531,6 @@ pub trait ReleaseFetcher: Send + Sync {
         _dep: &Dependency,
         _releases: &mut [Release],
         _wanted: &ReleaseFilter<'_>,
-        _cutoff: Timestamp,
         _fetch: &FetchContext<'_>,
     ) -> Result<bool> {
         Ok(false)

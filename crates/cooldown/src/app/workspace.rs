@@ -1561,15 +1561,12 @@ impl Workspace {
         dep: &Dependency,
         releases: &mut [Release],
         wanted: &ReleaseFilter<'_>,
-        cutoff: jiff::Timestamp,
         fetch: &FetchContext<'_>,
     ) -> cooldown_core::Result<bool> {
         let Some(fetcher) = self.adapters.release_fetcher(adapter.id()) else {
             return Ok(false);
         };
-        fetcher
-            .date_older(dep, releases, wanted, cutoff, fetch)
-            .await
+        fetcher.date_older(dep, releases, wanted, fetch).await
     }
 
     /// The releases of `requirer` whose requirements admit `dependency` at `version`, as the
