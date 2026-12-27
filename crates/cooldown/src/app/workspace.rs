@@ -1561,14 +1561,14 @@ impl Workspace {
         dep: &Dependency,
         releases: &mut [Release],
         wanted: &ReleaseFilter<'_>,
-        cutoff: jiff::Timestamp,
+        matured: &ReleaseFilter<'_>,
         fetch: &FetchContext<'_>,
     ) -> cooldown_core::Result<bool> {
         let Some(fetcher) = self.adapters.release_fetcher(adapter.id()) else {
             return Ok(false);
         };
         fetcher
-            .date_older(dep, releases, wanted, cutoff, fetch)
+            .date_older(dep, releases, wanted, matured, fetch)
             .await
     }
 

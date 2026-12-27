@@ -227,11 +227,11 @@ impl ReleaseFetcher for GoTool {
         dep: &Dependency,
         releases: &mut [Release],
         wanted: &ReleaseFilter<'_>,
-        cutoff: jiff::Timestamp,
+        matured: &ReleaseFilter<'_>,
         fetch: &FetchContext<'_>,
     ) -> Result<bool> {
         let proxy = self.proxy(fetch.project).await?;
-        releases::date_older(proxy, dep, releases, wanted, cutoff).await
+        releases::date_older(proxy, dep, releases, wanted, matured).await
     }
 
     fn releases_are_project_scoped(&self) -> bool {
