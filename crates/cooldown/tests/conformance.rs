@@ -595,6 +595,7 @@ impl ReleaseFetcher for FakeEco {
         dep: &Dependency,
         releases: &mut [Release],
         wanted: &ReleaseFilter<'_>,
+        _matured: &ReleaseFilter<'_>,
         _fetch: &cooldown_core::FetchContext<'_>,
     ) -> Result<bool> {
         let Ok(date) = std::fs::read_to_string(self.root.join("older-date")) else {

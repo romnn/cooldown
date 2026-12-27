@@ -1175,6 +1175,77 @@ pub fn check_step_advised(
     check_locked(dep, locked, kind, advisory, layers, ctx, now)
 }
 
+/// The window that each release of one package has once it is locked.
+///
+/// Policy gives all of them the same one, and an advisory shortens that of a release that fixes it.
+pub struct PinWindows<'a> {
+    ordinary: ResolvedWindow,
+    advisory: Option<&'a AdvisoryContext<'a>>,
+    now: Timestamp,
+}
+
+impl<'a> PinWindows<'a> {
+    /// The windows of the releases of `dep`, as [`check_pin_advised`] resolves that of a locked one.
+    #[must_use]
+    pub fn new(
+        dep: &Dependency,
+        advisory: Option<&'a AdvisoryContext<'a>>,
+        layers: &[PolicyLayer],
+        ctx: &ResolveContext<'_>,
+        now: Timestamp,
+    ) -> Self {
+        Self {
+            ordinary: resolve(layers, &query(dep, ctx, ResolveKind::CurrentPin), now).window,
+            advisory,
+            now,
+        }
+    }
+
+    /// The window of `release`.
+    #[must_use]
+    pub fn of(&self, release: &Release) -> ResolvedWindow {
+        let (window, _) = self.judge(release);
+        window
+    }
+
+    /// Whether `release` passes [`check_pin_advised`] by its age, or by an `allow` rule.
+    #[must_use]
+    pub fn admits(&self, release: &Release) -> bool {
+        let window = self.of(release);
+        let cutoff = window.cutoff(self.now);
+        window.exempt || release.published_at.is_some_and(|date| date <= cutoff)
+    }
+
+    fn judge(&self, release: &Release) -> (ResolvedWindow, Option<SecurityRelevance>) {
+        let mut window = self.ordinary.clone();
+
+        // The pin-side advisory test: the locked version is one of a non-withdrawn advisory's exact
+        // fix versions.
+        // Membership needs no ordering, so `check`'s locked-release-only fetch (no candidate list)
+        // still decides it — even when that minimal release list leaves the advisory's ranges
+        // unorderable.
+        // The `!affects` guard rejects contradictory feed data (a version listed as both fixed and
+        // affected earns nothing).
+        let security = self.advisory.and_then(|advisory| {
+            let fixed: Vec<&Advisory> = advisory
+                .advisories
+                .iter()
+                .filter(|candidate| {
+                    !candidate.withdrawn
+                        && candidate.fixed_by(&release.version)
+                        && !candidate.affects(&release.version, Some(&release.order))
+                })
+                .collect();
+            if fixed.is_empty() {
+                return None;
+            }
+            // Every pin-side entry is already an exact fix-version match, the strongest evidence.
+            security_relevance(&fixed, &fixed, advisory, &mut window, self.now)
+        });
+        (window, security)
+    }
+}
+
 /// Judges the `locked` release against the window of `kind`.
 fn check_locked(
     dep: &Dependency,
@@ -1185,31 +1256,12 @@ fn check_locked(
     ctx: &ResolveContext<'_>,
     now: Timestamp,
 ) -> PinVerdict {
-    let mut window = resolve(layers, &query(dep, ctx, kind), now).window;
-
-    // The pin-side advisory test: the locked version is one of a non-withdrawn advisory's exact
-    // fix versions.
-    // Membership needs no ordering, so `check`'s locked-release-only fetch (no candidate list)
-    // still decides it — even when that minimal release list leaves the advisory's ranges
-    // unorderable.
-    // The `!affects` guard rejects contradictory feed data (a version listed as both fixed and
-    // affected earns nothing).
-    let security = advisory.and_then(|advisory| {
-        let fixed: Vec<&Advisory> = advisory
-            .advisories
-            .iter()
-            .filter(|candidate| {
-                !candidate.withdrawn
-                    && candidate.fixed_by(&locked.version)
-                    && !candidate.affects(&locked.version, Some(&locked.order))
-            })
-            .collect();
-        if fixed.is_empty() {
-            return None;
-        }
-        // Every pin-side entry is already an exact fix-version match, the strongest evidence.
-        security_relevance(&fixed, &fixed, advisory, &mut window, now)
-    });
+    let windows = PinWindows {
+        ordinary: resolve(layers, &query(dep, ctx, kind), now).window,
+        advisory,
+        now,
+    };
+    let (window, security) = windows.judge(locked);
 
     let status = if window.exempt || locked.quality == ReleaseQuality::Pseudo {
         // An `allow` exemption, or a pseudo-version/commit pin with no tagged version to
@@ -1273,7 +1325,7 @@ pub enum FixHold {
     /// The resolved graph's floor or ceiling excludes every older version that would do, the
     /// newest of which this carries: only moving the requirers that hold the pin reaches it.
     Graph(Version),
-    /// No older release has a known publish time past the pin's window.
+    /// No older release has a known publish time past its window.
     NoneMatured,
     /// Older releases have matured, but policy excludes each of them: another major or one beyond
     /// `max-major`, a prerelease, or a version past a declared upper bound.
@@ -1289,7 +1341,7 @@ pub enum FixHold {
 /// *older* releases for the newest one already past the cooldown: the minimal downgrade that makes
 /// [`check_pin`] pass for this dependency. The target stays within the current major unless
 /// [`ResolveContext::allow_major`] is set, is quality-eligible and not yanked, and is judged against
-/// its own current-pin window (see [`rollback_cutoff`]), so the chosen version is one `check` will
+/// the window [`check_pin`] gives it once it is locked, so the chosen version is one `check` will
 /// accept.
 #[must_use]
 pub fn evaluate_fix(
@@ -1355,6 +1407,7 @@ fn evaluate_fix_inner(
             held: None,
         };
     }
+    let windows = PinWindows::new(dep, advisory, layers, ctx, now);
     let max_major = active_max_major(current, dep, layers, ctx, true);
     // Never roll below the graph floor: the resolved graph requires at least that version, so a lower
     // one would not actually be selected (and would be re-bumped on the next lock). When the floor is
@@ -1372,7 +1425,7 @@ fn evaluate_fix_inner(
     let newer =
         |candidate: Option<&Release>, r: &Release| candidate.is_none_or(|c| r.order > c.order);
     for r in releases.iter().filter(|r| r.order < current.order) {
-        if rollback_cutoff(dep, r, advisory, layers, ctx, now).is_none() {
+        if !windows.admits(r) {
             continue;
         }
         matured = true;
@@ -1406,33 +1459,8 @@ fn evaluate_fix_inner(
     }
 }
 
-/// The newest publish instant that the window of the older `release` admits, or `None` if `release`
-/// is no version to roll `dep` back to: too young, or undated.
-///
-/// [`check_pin_advised`] judges `release` as the locked version. So a release that is itself a
-/// security fix earns the shorter window, and one that is not gains nothing from the window that the
-/// version it replaces has earned.
-#[must_use]
-pub fn rollback_cutoff(
-    dep: &Dependency,
-    release: &Release,
-    advisory: Option<&AdvisoryContext<'_>>,
-    layers: &[PolicyLayer],
-    ctx: &ResolveContext<'_>,
-    now: Timestamp,
-) -> Option<Timestamp> {
-    let window = check_pin_advised(dep, release, advisory, layers, ctx, now).window;
-    let cutoff = if window.exempt {
-        now
-    } else {
-        window.cutoff(now)
-    };
-    let published = release.published_at?;
-    (published <= cutoff).then_some(cutoff)
-}
-
 /// The older versions `fix` may move `dep` to, newest first, whatever the resolved graph
-/// requires: matured (see [`rollback_cutoff`]), unyanked, and eligible by quality, major,
+/// requires: admitted by its own window in `windows`, unyanked, and eligible by quality, major,
 /// `max-major` and a declared bound, as [`evaluate_fix`] judges a target.
 ///
 /// Empty when `releases` lacks the locked version.
@@ -1440,10 +1468,9 @@ pub fn rollback_cutoff(
 pub fn downgrade_candidates(
     dep: &Dependency,
     releases: &[Release],
-    advisory: Option<&AdvisoryContext<'_>>,
+    windows: &PinWindows<'_>,
     layers: &[PolicyLayer],
     ctx: &ResolveContext<'_>,
-    now: Timestamp,
 ) -> Vec<Version> {
     let Some(current) = releases.iter().find(|r| r.version == dep.current) else {
         return Vec::new();
@@ -1451,24 +1478,21 @@ pub fn downgrade_candidates(
     let max_major = active_max_major(current, dep, layers, ctx, true);
     let mut candidates: Vec<&Release> = releases
         .iter()
-        .filter(|r| r.order < current.order && !r.yanked)
-        .filter(|r| rollback_cutoff(dep, r, advisory, layers, ctx, now).is_some())
+        .filter(|r| r.order < current.order && !r.yanked && windows.admits(r))
         .filter(|r| downgrade_eligible(r, dep, current, max_major.as_ref(), ctx))
         .collect();
     candidates.sort_by(|a, b| b.order.cmp(&a.order));
     candidates.into_iter().map(|r| r.version.clone()).collect()
 }
 
-/// Whether an older release of `dep` is a better target than `target`, the one
-/// [`evaluate_fix_advised`] found among `releases`. One without a date counts as matured.
+/// Whether an older release of `dep` would make a better target than `target`, the one
+/// [`evaluate_fix`] found among `releases`, if it had matured.
 pub fn better_downgrade<'a>(
     dep: &'a Dependency,
     releases: &[Release],
     target: Option<&Version>,
-    advisory: Option<&'a AdvisoryContext<'a>>,
-    layers: &'a [PolicyLayer],
+    layers: &[PolicyLayer],
     ctx: &'a ResolveContext<'a>,
-    now: Timestamp,
 ) -> impl Fn(&Release) -> bool + Send + Sync + use<'a> {
     let release = |version: &Version| releases.iter().find(|r| r.version == *version).cloned();
     let current = release(&dep.current);
@@ -1483,8 +1507,6 @@ pub fn better_downgrade<'a>(
                 r.order < current.order
                     && downgrade_eligible(r, dep, current, max_major.as_ref(), ctx)
             })
-            && (r.published_at.is_none()
-                || rollback_cutoff(dep, r, advisory, layers, ctx, now).is_some())
     }
 }
 
@@ -1987,8 +2009,9 @@ mod tests {
         dep.graph_floor = Some(Version::new("0.0.5"));
         let verdict = evaluate_fix(&dep, &releases, &layers, &ctx(), now);
         assert_eq!(verdict.held, Some(FixHold::Graph(Version::new("0.0.4"))));
+        let windows = PinWindows::new(&dep, None, &layers, &ctx(), now);
         assert_eq!(
-            downgrade_candidates(&dep, &releases, None, &layers, &ctx(), now),
+            downgrade_candidates(&dep, &releases, &windows, &layers, &ctx()),
             [Version::new("0.0.4")]
         );
 
@@ -2005,19 +2028,16 @@ mod tests {
             kind_from_current: Some(kind),
             ..dated(version, order, "2026-01-01T00:00:00Z")
         };
-        let mut prerelease = undated("1.2.0-rc.1", 4, UpdateKind::Patch);
+        let mut prerelease = undated("1.2.0-rc.1", 3, UpdateKind::Patch);
         prerelease.quality = ReleaseQuality::Prerelease;
         let releases = [
             undated("0.9.0", 0, UpdateKind::Major),
             undated("1.0.0", 1, UpdateKind::Minor),
             undated("1.1.0", 2, UpdateKind::Minor),
-            // Too young, now that its date is known
-            dated("1.1.5", 3, "2026-01-07T00:00:00Z"),
             prerelease,
-            undated("1.2.0", 5, UpdateKind::Patch),
-            undated("1.3.0", 6, UpdateKind::Minor),
+            undated("1.2.0", 4, UpdateKind::Patch),
+            undated("1.3.0", 5, UpdateKind::Minor),
         ];
-        let now: Timestamp = "2026-01-08T00:00:00Z".parse().expect("now");
         let dep = fix_dep("1.2.0");
         let layers = [seven_day_layer()];
         let better = |target: Option<&str>, allow_major| {
@@ -2026,8 +2046,7 @@ mod tests {
                 allow_major,
                 ..ctx()
             };
-            let target = target.as_ref();
-            let better = better_downgrade(&dep, &releases, target, None, &layers, &ctx, now);
+            let better = better_downgrade(&dep, &releases, target.as_ref(), &layers, &ctx);
             let wanted = releases.iter().filter(|release| better(release));
             wanted.map(|r| r.version.to_string()).collect::<Vec<_>>()
         };
@@ -2725,6 +2744,13 @@ mod tests {
             assert_eq!(fix.current.status, Status::CurrentInCooldown);
             assert!(fix.current.window.shortened_by.is_some());
             assert_eq!(fix.target, Some(Version::new("1.0.1")));
+
+            // An older release that is a security fix itself has the shorter window too.
+            let dep = fix_dep("1.0.4");
+            let windows = PinWindows::new(&dep, Some(&advisory_ctx), &layers, &ctx(), now());
+            let four_days_old = "2026-06-14T00:00:00Z";
+            assert!(windows.admits(&dated("1.0.3", 3, four_days_old)));
+            assert!(!windows.admits(&dated("1.0.2", 2, four_days_old)));
         }
 
         /// Contradictory feed data — a version listed as both a fix and (enumerated) affected —

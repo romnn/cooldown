@@ -217,7 +217,7 @@ async fn is_foreign(proxy: &GoProxy, path: &str, version: &str) -> Result<bool> 
 }
 
 /// Dates the versions between the graph floor of `dep` and its locked one, newest first, until one
-/// that `wanted` accepts was published by `cutoff`, and returns whether one was.
+/// that `wanted` accepts has `matured`, and returns whether one has.
 ///
 /// [`releases`] leaves these without a date, since only a rollback reads them.
 /// Its answer is kept for the whole run, while the floor drops as `fix` moves other modules.
@@ -226,6 +226,7 @@ pub(super) async fn date_older(
     dep: &Dependency,
     releases: &mut [Release],
     wanted: &ReleaseFilter<'_>,
+    matured: &ReleaseFilter<'_>,
 ) -> Result<bool> {
     let module = dep.package.name.as_str();
     let own_path = major_key_for_path(module);
@@ -240,19 +241,15 @@ pub(super) async fn date_older(
         .take_while(|release| above_floor(release))
         .filter(|release| release.major == own_path && wanted(release));
     for release in candidates {
+        release.published_at = proxy.release_date(module, release.version.as_str()).await?;
         let version = release.version.as_str();
-        let published = proxy.release_date(module, version).await?;
-        let dated = Release {
-            published_at: published,
-            ..release.clone()
-        };
-        if published.is_none() || !wanted(&dated) {
-            continue;
-        }
-        if !declares_own_path(proxy, dep).await? || !is_foreign(proxy, module, version).await? {
-            *release = dated;
+        if matured(release)
+            && (!declares_own_path(proxy, dep).await?
+                || !is_foreign(proxy, module, version).await?)
+        {
             return Ok(true);
         }
+        release.published_at = None;
     }
     Ok(false)
 }

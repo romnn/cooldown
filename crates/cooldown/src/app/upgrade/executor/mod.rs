@@ -45,11 +45,11 @@ use cooldown_core::{
     ApplyReport, BaselineViolation, Candidate, CeilingReason, Change, DepScope, Dependency,
     Diagnostic, DiagnosticKind, EdgePolicy, FixHold, FixVerdict, JudgedPin, LockReporting,
     LockStatus, LockedVersion, MajorKey, MemberRef, NativeAdmissionQuery, NativeAssessment,
-    NativeGateQuery, NativeGateRefusal, PackageId, Plan, ProjectMutationJournal,
+    NativeGateQuery, NativeGateRefusal, PackageId, PinWindows, Plan, ProjectMutationJournal,
     ProjectMutationState, Release, ResolveContext, SkipReason, Skipped, Status, TargetFallback,
     UpdateKind, Version, better_downgrade, check_pin_advised, check_step_advised,
     downgrade_candidates, evaluate_advised, evaluate_ceiling_hold_advised, evaluate_fix_advised,
-    exceeds_max_major, rollback_cutoff,
+    exceeds_max_major,
 };
 use std::cmp::Ordering;
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -3717,18 +3717,20 @@ impl<'a, 'b> ProjectUpgradeExecutor<'a, 'b> {
             {
                 let layers = &self.ctx.pctx.policy.layers;
                 let ctx = dep_resolve_ctx(rctx, &dep);
-                let wanted = better_downgrade(
-                    &dep,
-                    &releases,
-                    fix.target.as_ref(),
-                    advisory_ctx.as_ref(),
-                    layers,
-                    &ctx,
-                    self.ws.now(),
-                );
+                let wanted = better_downgrade(&dep, &releases, fix.target.as_ref(), layers, &ctx);
+                let windows =
+                    PinWindows::new(&dep, advisory_ctx.as_ref(), layers, &ctx, self.ws.now());
+                let matured = |release: &Release| windows.admits(release);
                 match self
                     .ws
-                    .date_older(self.ctx.reader, &dep, &mut releases, &wanted, &fctx)
+                    .date_older(
+                        self.ctx.reader,
+                        &dep,
+                        &mut releases,
+                        &wanted,
+                        &matured,
+                        &fctx,
+                    )
                     .await
                 {
                     Ok(true) => fix = evaluate(&releases),
@@ -3884,14 +3886,15 @@ impl<'a, 'b> ProjectUpgradeExecutor<'a, 'b> {
             .unwrap_or(UpdateKind::Minor);
         let change = fix_change(releases, dep, target, kind);
         self.remember_move(&change, dep, releases);
-        let landing = releases.iter().find(|release| release.version == change.to);
-        let cutoff = landing.and_then(|landing| {
+        if let Some(landing) = releases.iter().find(|release| release.version == change.to) {
             let rctx = Workspace::resolve_ctx(self.ctx.pctx, self.ctx.opts);
             let layers = &self.ctx.pctx.policy.layers;
-            let ctx = dep_resolve_ctx(&rctx, dep);
-            rollback_cutoff(dep, landing, advisory_ctx, layers, &ctx, self.ws.now())
-        });
-        self.cutoff_by_change.insert(ChangeKey::of(&change), cutoff);
+            let windows = PinWindows::new(dep, advisory_ctx, layers, &rctx, self.ws.now());
+            self.cutoff_by_change.insert(
+                ChangeKey::of(&change),
+                admitting_cutoff(&windows.of(landing), self.ws.now()),
+            );
+        }
         let note = reintroduction_step(
             dep,
             releases,
@@ -3992,21 +3995,17 @@ impl<'a, 'b> ProjectUpgradeExecutor<'a, 'b> {
         HashMap<room::NodeKey, room::Node<'e>>,
         HashMap<room::NodeKey, usize>,
     ) {
-        let advisories = self.advisories.clone();
         let mut positions = HashMap::new();
         let mut graph = HashMap::new();
         for (index, (dep, releases)) in evaluated.iter().enumerate() {
-            let advised = advisories
-                .as_deref()
-                .and_then(|project| project.classify(self.ctx.reader, dep, releases));
-            let mut candidates = downgrade_candidates(
-                dep,
-                releases,
-                advised.as_ref().map(ClassifiedAdvisories::context).as_ref(),
-                &self.ctx.pctx.policy.layers,
-                &dep_resolve_ctx(rctx, dep),
-                self.ws.now(),
-            );
+            let layers = &self.ctx.pctx.policy.layers;
+            let ctx = dep_resolve_ctx(rctx, dep);
+            let advisories = self.advisories.as_deref();
+            let advised =
+                advisories.and_then(|project| project.classify(self.ctx.reader, dep, releases));
+            let advisory_ctx = advised.as_ref().map(ClassifiedAdvisories::context);
+            let windows = PinWindows::new(dep, advisory_ctx.as_ref(), layers, &ctx, self.ws.now());
+            let mut candidates = downgrade_candidates(dep, releases, &windows, layers, &ctx);
             floor_at_trial_start(dep, releases, limits.trial, &mut candidates);
             let key: room::NodeKey = (dep.package.name.clone(), dep.current.clone());
             positions.insert(key.clone(), index);

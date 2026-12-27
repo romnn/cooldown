@@ -27,10 +27,11 @@ pub use advisory::{
 };
 pub use error::{CoreError, Diagnostic, DiagnosticKind, Result, ToolTermination, failure_detail};
 pub use evaluate::{
-    CeilingHold, CeilingReason, FixHold, FixVerdict, ResolveContext, advisories_reintroduced_by,
-    better_downgrade, check_pin, check_pin_advised, check_step_advised, downgrade_candidates,
-    evaluate, evaluate_advised, evaluate_ceiling_hold, evaluate_ceiling_hold_advised, evaluate_fix,
-    evaluate_fix_advised, exceeds_max_major, newest_eligible, rollback_cutoff,
+    CeilingHold, CeilingReason, FixHold, FixVerdict, PinWindows, ResolveContext,
+    advisories_reintroduced_by, better_downgrade, check_pin, check_pin_advised, check_step_advised,
+    downgrade_candidates, evaluate, evaluate_advised, evaluate_ceiling_hold,
+    evaluate_ceiling_hold_advised, evaluate_fix, evaluate_fix_advised, exceeds_max_major,
+    newest_eligible,
 };
 pub use model::*;
 pub use mutation::{
