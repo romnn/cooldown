@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## v0.2.0
+
 - **Go: `fix`, `upgrade` and `outdated` keep an edit to `go.mod` or `go.sum` that is saved while they
   look up versions,** instead of writing back the file as it was before.
 - **Go: `outdated` and `upgrade --dry-run` no longer fail for a module that a `replace` takes from a
