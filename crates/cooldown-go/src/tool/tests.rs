@@ -843,7 +843,6 @@ async fn releases_discover_lower_major_paths_for_cross_major_downgrade() {
     assert_eq!(v1.major.0, "");
 }
 
-/// Registry-only discovery with a fresh cache and no native Go version list.
 /// Offline, the versions come from the cached list, and a probe for a next major version, whose 404
 /// is not cached, is skipped.
 /// A module whose list is not cached is an error, not one without newer versions (#488).
@@ -878,6 +877,7 @@ async fn offline_releases_come_from_the_cached_list() -> eyre::Result<()> {
     Ok(())
 }
 
+/// Registry-only discovery with a fresh cache and no native Go version list.
 struct ProxyFixture {
     proxy: GoProxy,
     #[expect(
