@@ -918,6 +918,22 @@ async fn releases_discover_lower_major_paths_for_cross_major_downgrade() {
     assert_eq!(v1.major.0, "");
 }
 
+/// A client of `server` over the HTTP cache in `cache`.
+fn client(server: &TestServer, cache: &tempfile::TempDir, offline: bool) -> Result<GoProxy> {
+    let options = HttpOptions {
+        offline,
+        ..HttpOptions::default()
+    };
+    let settings = ProxySettings {
+        goproxy: server.base_url.clone(),
+        gonoproxy: String::new(),
+    };
+    Ok(GoProxy::new(
+        SharedHttp::new(cache.path(), options)?,
+        settings,
+    ))
+}
+
 /// An offline run needs the module's own list, dates and declarations.
 /// A probe for a next major is speculative, so its uncached 404 can be skipped.
 #[tokio::test]
@@ -929,22 +945,8 @@ async fn offline_releases_come_from_the_cached_list() -> eyre::Result<()> {
         &[("v1.0.0", own), ("v1.1.0", own), ("v1.2.0", own)],
     ));
     let cache = tempfile::tempdir()?;
-    let proxy = |offline| -> Result<GoProxy> {
-        let options = HttpOptions {
-            offline,
-            ..HttpOptions::default()
-        };
-        let settings = ProxySettings {
-            goproxy: server.base_url.clone(),
-            gonoproxy: String::new(),
-        };
-        Ok(GoProxy::new(
-            SharedHttp::new(cache.path(), options)?,
-            settings,
-        ))
-    };
-    let online = proxy(false)?;
-    let offline = proxy(true)?;
+    let online = client(&server, &cache, false)?;
+    let offline = client(&server, &cache, true)?;
     let scope = CandidateScope::AllowCrossMajor;
     let locked = dep(module, "v1.1.0");
     let candidates = async || releases::releases(&offline, &locked, scope, None).await;
@@ -995,56 +997,40 @@ async fn offline_releases_come_from_the_cached_list() -> eyre::Result<()> {
 /// carries itself, and anything about a tag that Go would not select.
 #[tokio::test]
 async fn an_offline_run_does_without_answers_that_cannot_matter() -> eyre::Result<()> {
+    const BASE: &str = "example.com/moss";
+    const V2: &str = "example.com/moss/v2";
+    const UNTAGGED: &str = "example.com/untagged";
     const PSEUDO: &str = "v0.0.0-20240101000000-aaaaaaaaaaaa";
-    let server = TestServer::new(HashMap::from([
-        (
-            "/example.com/moss/@v/list".to_string(),
-            (200, "v1.0.0\nv2.0.0+incompatible\n"),
-        ),
-        (
-            "/example.com/moss/@v/v1.0.0.info".to_string(),
-            (200, r#"{"Version":"v1.0.0","Time":"2026-01-01T00:00:00Z"}"#),
-        ),
-        ("/example.com/untagged/@v/list".to_string(), (200, "")),
-        (
-            "/example.com/untagged/@latest".to_string(),
-            (200, r#"{"Version":"v0.0.0-20240101000000-aaaaaaaaaaaa"}"#),
-        ),
-    ]));
+    let mut routes = declaring_routes(
+        BASE,
+        &[("v1.0.0", Some(BASE)), ("v2.0.0+incompatible", None)],
+    );
+    routes.extend(declaring_routes(V2, &[("v2.1.0", Some(V2))]));
+    routes.insert(format!("/{UNTAGGED}/@v/list"), (200, ""));
+    let latest = leak(format!(r#"{{"Version":"{PSEUDO}"}}"#));
+    routes.insert(format!("/{UNTAGGED}/@latest"), (200, latest));
+    let server = TestServer::new(routes);
     let cache = tempfile::tempdir()?;
-    let proxy = |offline| -> Result<GoProxy> {
-        let options = HttpOptions {
-            offline,
-            ..HttpOptions::default()
-        };
-        let settings = ProxySettings {
-            goproxy: server.base_url.clone(),
-            gonoproxy: String::new(),
-        };
-        Ok(GoProxy::new(
-            SharedHttp::new(cache.path(), options)?,
-            settings,
-        ))
-    };
-    let online = proxy(false)?;
-    online.list("example.com/moss").await?;
-    online.info("example.com/moss", "v1.0.0").await?;
-    online.list("example.com/untagged").await?;
-    online.latest("example.com/untagged").await?;
+    let online = client(&server, &cache, false)?;
+    for (module, version) in [(BASE, "v1.0.0"), (V2, "v2.1.0")] {
+        online.list(module).await?;
+        online.info(module, version).await?;
+        online.declared_path(module, version).await?;
+    }
+    online.list(UNTAGGED).await?;
+    online.latest(UNTAGGED).await?;
 
-    let offline = proxy(true)?;
-    for (module, locked) in [
-        ("example.com/moss", "v1.0.0"),
-        ("example.com/untagged", PSEUDO),
+    let offline = client(&server, &cache, true)?;
+    for (module, locked, listed) in [
+        (BASE, "v1.0.0", &["v1.0.0", "v2.1.0"][..]),
+        (V2, "v2.1.0", &["v1.0.0", "v2.1.0"]),
+        (UNTAGGED, PSEUDO, &[PSEUDO]),
     ] {
-        let scope = CandidateScope::CurrentMajorOnly;
+        let scope = CandidateScope::AllowCrossMajor;
         let releases = releases::releases(&offline, &dep(module, locked), scope, None).await?;
-        assert_eq!(release_versions(&releases), [locked]);
-        assert!(
-            releases
-                .iter()
-                .all(|release| release.published_at.is_some())
-        );
+        assert_eq!(release_versions(&releases), listed);
+        let dated = |release: &Release| release.published_at.is_some();
+        assert!(releases.iter().all(dated), "{releases:?}");
     }
     Ok(())
 }

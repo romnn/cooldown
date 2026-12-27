@@ -235,6 +235,29 @@ impl GoProxy {
         }))
     }
 
+    /// The versions a proxy lists for `module`, or its latest one if it lists none.
+    ///
+    /// Those that Go would not select for a module locked at `current` are left out, so nothing is
+    /// looked up for them.
+    ///
+    /// # Errors
+    ///
+    /// Returns the errors of [`list`](Self::list) and [`latest`](Self::latest).
+    pub(crate) async fn selectable_versions(
+        &self,
+        module: &str,
+        current: &str,
+    ) -> Result<Vec<String>, CoreError> {
+        let mut versions = self.list(module).await?;
+        if versions.is_empty()
+            && let Some(latest) = self.latest(module).await?
+        {
+            versions.push(latest.version);
+        }
+        versions.retain(|version| is_selectable(version, current));
+        Ok(versions)
+    }
+
     /// When `module` was published at `version`, or `None` when no proxy has a readable date.
     ///
     /// # Errors
@@ -292,6 +315,22 @@ impl GoProxy {
     }
 }
 
+/// Whether Go would select `version` for a module locked at `current`.
+///
+/// Mirrors Go's `go get -u`/`@latest` rule for `+incompatible` versions (major ≥ 2 tagged on a
+/// path with no `/vN` suffix and no `go.mod`). The raw GOPROXY `@v/list` returns every such tag,
+/// but Go only *selects* one when the module has not adopted module-style versioning on the line
+/// you are on: a pin already on the `+incompatible` line (github.com/docker/cli
+/// v29.5.2+incompatible) keeps moving within it, while a pin on a compatible, go.mod-bearing
+/// version (k8s.io/client-go v0.36.1) never jumps to a bare `+incompatible` tag (its ancient
+/// v11.0.0+incompatible). This matches what `go list -m -versions` reports, so cooldown only ever
+/// suggests what Go would. The current pin is itself never dropped (a compatible pin is not
+/// `+incompatible`; an incompatible pin keeps the whole line).
+pub(crate) fn is_selectable(version: &str, current: &str) -> bool {
+    semver::is_valid(version)
+        && (semver::is_incompatible(current) || !semver::is_incompatible(version))
+}
+
 /// A proxy's answer about one version, or none where it is not readable.
 /// A failed lookup says nothing about the version, so it stays an error.
 pub(crate) fn readable<T>(answer: Result<Option<T>, CoreError>) -> Result<Option<T>, CoreError> {
@@ -306,15 +345,10 @@ impl PackageRegistry for GoProxy {
     async fn releases(
         &self,
         package: &PackageId,
-        _locked: &Version,
+        locked: &Version,
     ) -> Result<Vec<RawRelease>, CoreError> {
         let module = &package.name;
-        let mut versions = self.list(module).await?;
-        if versions.is_empty()
-            && let Some(latest) = self.latest(module).await?
-        {
-            versions.push(latest.version);
-        }
+        let versions = self.selectable_versions(module, locked.as_str()).await?;
         self.releases_for(module, versions).await
     }
 

@@ -1,4 +1,4 @@
-use crate::proxy::{GoProxy, readable};
+use crate::proxy::{GoProxy, is_selectable, readable};
 use crate::semver;
 use cooldown_core::{
     CandidateScope, CoreError, Dependency, MajorKey, PackageId, PackageRegistry, RawRelease,
@@ -26,22 +26,6 @@ pub(super) fn classify_quality(version: &str) -> ReleaseQuality {
 /// paths).
 pub(super) fn major_key_for_path(path: &str) -> MajorKey {
     MajorKey(semver::split_path_version(path).path_major)
-}
-
-/// Whether Go would select `version` for a module locked at `current`.
-///
-/// Mirrors Go's `go get -u`/`@latest` rule for `+incompatible` versions (major ≥ 2 tagged on a
-/// path with no `/vN` suffix and no `go.mod`). The raw GOPROXY `@v/list` returns every such tag,
-/// but Go only *selects* one when the module has not adopted module-style versioning on the line
-/// you are on: a pin already on the `+incompatible` line (github.com/docker/cli
-/// v29.5.2+incompatible) keeps moving within it, while a pin on a compatible, go.mod-bearing
-/// version (k8s.io/client-go v0.36.1) never jumps to a bare `+incompatible` tag (its ancient
-/// v11.0.0+incompatible). This matches what `go list -m -versions` reports, so cooldown only ever
-/// suggests what Go would. The current pin is itself never dropped (a compatible pin is not
-/// `+incompatible`; an incompatible pin keeps the whole line).
-fn is_selectable(version: &str, current: &str) -> bool {
-    semver::is_valid(version)
-        && (semver::is_incompatible(current) || !semver::is_incompatible(version))
 }
 
 /// Classify a set of source-tagged raw releases into ordered, deduped [`Release`]s: assign quality
@@ -106,20 +90,10 @@ pub(super) async fn releases(
     // never resolve to (k8s.io/client-go lists only its `v0.x` line, not `v1.5.2` or
     // `v11.0.0+incompatible`). Fall back to the proxy's raw `@v/list` (then `@latest`) when Go reports
     // no versions for this module (or its probe failed) so discovery still works.
-    let mut own_versions = match go_versions {
+    let own_versions = match go_versions {
         Some(versions) if !versions.is_empty() => versions.to_vec(),
-        _ => {
-            let mut listed = proxy.list(module).await?;
-            if listed.is_empty()
-                && let Some(latest) = proxy.latest(module).await?
-            {
-                listed.push(latest.version);
-            }
-            listed
-        }
+        _ => proxy.selectable_versions(module, current).await?,
     };
-    // No answer about a tag that Go would not select can change the result.
-    own_versions.retain(|version| is_selectable(version, current));
     let own_path = own_path_releases(proxy, module, current, own_versions).await?;
     // (source_path, raw_release) across the module's own path and discovered higher majors.
     let mut raw: Vec<(String, RawRelease)> = own_path
