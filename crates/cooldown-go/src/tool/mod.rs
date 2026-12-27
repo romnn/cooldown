@@ -268,20 +268,8 @@ impl ToolWrite for GoTool {
         }
     }
 
-    /// What `go` reads beside the module: the directories the build takes other modules from, those
-    /// of its workspace among them, and the workspace file with its checksums.
     async fn external_resolve_roots(&self, project: &Project) -> Result<Vec<Utf8PathBuf>> {
-        let go = self.go.project(&project.root).await?;
-        let beside = go.list_modules().await?.into_iter().filter_map(|module| {
-            let is_directory = module.main || module.is_local_replace();
-            let directory = module.directory.filter(|_| is_directory)?;
-            (directory != project.root).then_some(directory)
-        });
-        let work = go.workspace().into_iter().flat_map(|file| {
-            let checksums = Utf8PathBuf::from(format!("{file}.sum"));
-            [file.to_owned(), checksums]
-        });
-        Ok(beside.chain(work.filter(|file| file.exists())).collect())
+        self.go.beside(&project.root).await
     }
 
     async fn mutation_journal(

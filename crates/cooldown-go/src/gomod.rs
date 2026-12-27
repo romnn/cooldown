@@ -7,6 +7,7 @@
 //! directories may contain spaces inside quotes, and the indirect marker has field-level rules, so
 //! only Go's parser classifies every directive the way the resolver does.
 
+use camino::Utf8Path;
 use cooldown_core::CoreError;
 use serde::Deserialize;
 use std::collections::HashMap;
@@ -68,6 +69,13 @@ impl GoModFacts {
             .map(|rule| &rule.target)
     }
 
+    /// The directories that `replace` rules name.
+    pub(crate) fn replacement_directories(&self) -> impl Iterator<Item = &Utf8Path> {
+        self.replaces
+            .iter()
+            .filter_map(|rule| rule.target.directory())
+    }
+
     /// Whether the same `replace` rule target serves `path` at both versions, so changing the
     /// required version between them leaves the module's source where it was.
     /// Without a replacement the required version itself selects the source, so this is `false`.
@@ -103,9 +111,9 @@ struct RequireJson {
 
 #[derive(Deserialize)]
 #[serde(rename_all = "PascalCase")]
-struct ReplaceJson {
+pub(crate) struct ReplaceJson {
     old: ModuleVersion,
-    new: ModuleVersion,
+    pub(crate) new: ModuleVersion,
 }
 
 /// A module path with an optional version, as `go mod edit -json` prints both sides of a `replace`.
@@ -116,6 +124,14 @@ pub(crate) struct ModuleVersion {
     pub(crate) path: String,
     #[serde(default)]
     pub(crate) version: Option<String>,
+}
+
+impl ModuleVersion {
+    /// The replacement directory, or `None` for a module.
+    pub(crate) fn directory(&self) -> Option<&Utf8Path> {
+        let directory = self.version.is_none();
+        directory.then(|| Utf8Path::new(&self.path))
+    }
 }
 
 /// Reads the facts from the output of `go mod edit -json`.

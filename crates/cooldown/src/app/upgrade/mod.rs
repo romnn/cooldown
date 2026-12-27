@@ -277,21 +277,21 @@ impl UpgradeCtx<'_> {
         }
         .with_source_root(self.source_root);
         let journal = prepared.journal();
-        let outside_project = || {
-            let files = journal.files().iter();
-            files
-                .map(cooldown_core::ProjectMutationFile::path)
-                .filter(|path| path.is_absolute())
-        };
         let unleased = match &self.access {
             ProjectExecution::Source => journal
                 .shared_files()
                 .find(|file| leased.iter().all(|leased| leased != file))
                 .map(ToOwned::to_owned),
-            ProjectExecution::Copy { tree } => outside_project()
-                .find(|path| !path.starts_with(tree))
+            ProjectExecution::Copy { tree } => journal
+                .shared_files()
+                .find(|file| !file.starts_with(tree))
                 .map(ToOwned::to_owned),
-            ProjectExecution::Isolated(_) => outside_project().next().map(ToOwned::to_owned),
+            ProjectExecution::Isolated(_) => journal
+                .files()
+                .iter()
+                .map(cooldown_core::ProjectMutationFile::path)
+                .find(|path| path.is_absolute())
+                .map(ToOwned::to_owned),
         };
         match unleased {
             Some(file) => Err(cooldown_core::CoreError::LockConflict(format!(
@@ -587,6 +587,7 @@ impl Workspace {
         let _dry_copy;
         let dry_pctx;
         let mut dry_roots: Option<(camino::Utf8PathBuf, camino::Utf8PathBuf)> = None;
+        let mut access = ProjectExecution::Source;
         let effective_pctx = if opts.mutates_source() {
             pctx
         } else {
@@ -608,6 +609,9 @@ impl Workspace {
                         single_copy: pctx.single_copy.clone(),
                         generated_members: pctx.generated_members.clone(),
                     };
+                    access = ProjectExecution::Copy {
+                        tree: copy.tree().to_owned(),
+                    };
                     let (scratch, ancestor) = copy.relabel_roots();
                     dry_roots = Some((scratch.to_owned(), ancestor.to_owned()));
                     _dry_copy = copy;
@@ -625,10 +629,6 @@ impl Workspace {
             }
         };
 
-        let access = match &dry_roots {
-            None => ProjectExecution::Source,
-            Some((tree, _)) => ProjectExecution::Copy { tree: tree.clone() },
-        };
         let edge_baseline = acc.edge_baseline(pctx);
         ProjectUpgradeExecutor::new(
             self,

@@ -202,6 +202,11 @@ impl ProjectCopy {
         Self::create(project, &writer.resolve_inputs(), &roots)
     }
 
+    /// The canonical root of everything copied: the project and what is staged beside it.
+    pub(crate) fn tree(&self) -> &camino::Utf8Path {
+        &self.rebase.scratch_root
+    }
+
     /// The scratch tree and what to spell it as in a report: a path under the copy — the
     /// project's own or a staged sibling's (an out-of-tree path dependency) — is the source path
     /// at the same offset from the ancestor, spelled as the run spells the project root when

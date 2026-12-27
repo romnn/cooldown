@@ -597,6 +597,77 @@ async fn releases_skip_cross_major_probe_when_scope_is_current_major_only() {
     assert_eq!(releases[0].version.as_str(), "v1.0.0");
 }
 
+/// A preview's copy has the workspace file and every directory that the module, a sibling or the
+/// workspace names by a relative path, whether or not the build uses it now.
+#[cfg(unix)]
+#[tokio::test]
+async fn what_go_reads_beside_a_module_is_named_by_its_files() -> eyre::Result<()> {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let directory = tempfile::tempdir()?;
+    let base = Utf8PathBuf::from_path_buf(std::fs::canonicalize(directory.path())?)
+        .map_err(|path| eyre::eyre!("non-UTF-8 path {}", path.display()))?;
+    let replace = |to: &str| {
+        format!(r#"{{"Replace": [{{"Old": {{"Path": "example.com/x"}}, "New": {to}}}]}}"#)
+    };
+    for (name, go_mod) in [
+        ("app", replace(r#"{"Path": "../from-app"}"#)),
+        ("sibling", replace(r#"{"Path": "../from-sibling"}"#)),
+        ("from-app", String::new()),
+        ("from-sibling", String::new()),
+        ("from-work", String::new()),
+        ("unrelated", String::new()),
+    ] {
+        std::fs::create_dir(base.join(name))?;
+        std::fs::write(base.join(name).join("go.mod.json"), go_mod)?;
+    }
+    let work = base.join("go.work");
+    std::fs::write(&work, "")?;
+    std::fs::write(base.join("go.work.sum"), "")?;
+    let script = base.join("go");
+    std::fs::write(
+        &script,
+        indoc::formatdoc! {r#"
+            #!/bin/sh
+            case "$*" in
+              "env GOWORK") echo {work} ;;
+              "work edit -json {work}") cat <<'EOF' ;;
+            {{
+              "Use": [{{"DiskPath": "./app"}}, {{"DiskPath": "./sibling"}},
+                      {{"DiskPath": "{base}/unrelated"}}],
+              "Replace": [
+                {{"Old": {{"Path": "example.com/a"}}, "New": {{"Path": "./from-work"}}}},
+                {{"Old": {{"Path": "example.com/b"}}, "New": {{"Path": "./missing"}}}},
+                {{"Old": {{"Path": "example.com/c"}},
+                  "New": {{"Path": "unrelated", "Version": "v1.0.0"}}}}
+              ]
+            }}
+            EOF
+              "mod edit -json") cat go.mod.json ;;
+              *) exit 1 ;;
+            esac
+        "#},
+    )?;
+    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755))?;
+
+    let go = Go::with_program(script.as_str());
+    let beside = go.beside(&base.join("app")).await?;
+
+    assert_eq!(
+        beside,
+        [
+            "go.work.sum",
+            "go.work",
+            "from-app",
+            "from-sibling",
+            "from-work",
+            "sibling"
+        ]
+        .map(|name| base.join(name))
+    );
+    Ok(())
+}
+
 /// Go's effective settings decide which proxy is asked for a module: the one `go env` names, and
 /// none for a module `GONOPROXY` covers, whose path never reaches a proxy.
 #[cfg(unix)]
