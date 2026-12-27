@@ -69,11 +69,16 @@ impl GoTool {
         if let Some(map) = cache.get(&project.root) {
             return Ok(Arc::clone(map));
         }
-        let map = Arc::new(
-            self.go
-                .version_lists(&project.root, self.http.cache_dir())
-                .await?,
-        );
+        let lists = self
+            .go
+            .version_lists(&project.root, self.http.cache_dir())
+            .await;
+        // An incomplete module context can still use the proxy's raw list online.
+        let map = Arc::new(if self.http.options().offline {
+            lists?
+        } else {
+            lists.unwrap_or_default()
+        });
         cache.insert(project.root.clone(), Arc::clone(&map));
         Ok(map)
     }

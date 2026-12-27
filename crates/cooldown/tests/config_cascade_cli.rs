@@ -175,17 +175,43 @@ fn offline_changes_depend_on_the_selected_projects() -> eyre::Result<()> {
     std::fs::create_dir(root.join("orchard"))?;
     std::fs::write(root.join("orchard/requirements.txt"), "")?;
 
+    std::fs::create_dir(root.join("meadow"))?;
+    std::fs::write(
+        root.join("meadow/pyproject.toml"),
+        indoc! {r#"
+            [project]
+            name = "meadow"
+            version = "1.0.0"
+        "#},
+    )?;
+    std::fs::write(root.join("meadow/uv.lock"), "version = 1\n")?;
+    std::fs::write(
+        root.join("cooldown.toml"),
+        indoc! {r#"
+            min-age = "14d"
+
+            [global]
+            offline = true
+        "#},
+    )?;
+    let native = root.join("uv.toml");
+    let original = indoc! {r#"
+        exclude-newer = "1 day"
+    "#};
+    std::fs::write(&native, original)?;
+
     for (command, selection, expected) in [
-        ("upgrade", &["--tool", "go"][..], 2),
-        ("upgrade", &["--tool", "pip,go"], 2),
-        ("fix", &[], 2),
-        ("upgrade", &["--tool", "pip"], 0),
-        ("upgrade", &["--dir", "orchard"], 0),
+        ("upgrade", &["--offline", "--tool", "go"][..], 2),
+        ("upgrade", &["--sync", "--tool", "uv,go"], 2),
+        ("fix", &["--offline"], 2),
+        ("upgrade", &["--offline", "--tool", "pip"], 0),
+        ("upgrade", &["--offline", "--dir", "orchard"], 0),
+        ("sync", &["--tool", "uv"], 0),
     ] {
         let output = cooldown()
             .current_dir(root)
             .env("XDG_CACHE_HOME", root.join("cache"))
-            .args([command, "--offline", "--no-global", "--no-progress"])
+            .args([command, "--no-global", "--no-progress"])
             .args(selection)
             .output()?;
         let stderr = String::from_utf8_lossy(&output.stderr);
@@ -194,6 +220,11 @@ fn offline_changes_depend_on_the_selected_projects() -> eyre::Result<()> {
             Some(expected),
             "{selection:?}: {stderr}"
         );
+        if command == "sync" {
+            assert!(std::fs::read_to_string(&native)?.contains("14 days"));
+        } else {
+            assert_eq!(std::fs::read_to_string(&native)?, original);
+        }
         if expected == 2 {
             assert!(
                 stderr.contains("--offline") && stderr.contains("Go project"),

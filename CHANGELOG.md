@@ -4,6 +4,8 @@
 
 - **Breaking:** **Go uses only local caches with `--offline`.**
   If you select a Go project, `upgrade` and `fix` exit with 2 before changing any project.
+- **Go: a login in `GOPROXY` is no longer written to traces.** v0.2.0 did so; run
+  `cooldown prune --older-than 0d` to delete them.
 - **Breaking:** **`--offline` reports an error when the cache lacks required release data.**
   `check`, `upgrade` and `fix` exit with 4, and `outdated` marks the affected rows as errors.
 - **Go workspace modules still show age findings in `check` when `go mod tidy` fails.**

@@ -62,10 +62,12 @@ Run `cooldown outdated` online first. It saves the version lists that Go reports
 release data that `cooldown` needs. An online `cooldown check` saves dates for locked versions
 only.
 
-- `cooldown check --offline` checks the locked versions. Missing release data makes it exit with 4.
-- `cooldown outdated --offline` uses the saved lists. A missing list or release date shows up
-  as an error on the affected row. Run `cooldown outdated` online again if you change proxies
-  or change an `exclude` or `replace` rule for that module, even in a sibling project.
+A cached answer without a release date means the age is unknown. If a required answer is
+missing from the cache, `cooldown check --offline` exits with 4 and `cooldown outdated --offline`
+shows an error on the affected row.
+
+Run `cooldown outdated` online again if you change proxies or change an `exclude` or `replace`
+rule for that module, even in a sibling project.
 
 Both commands need a suitable Go toolchain already installed and the modules and checksums
 that Go needs in its local cache. Go cannot download missing files or contact a checksum
