@@ -981,14 +981,12 @@ fn widen_manifest(
 /// cannot drift apart silently.
 pub const PREVIEW_PRUNED_DIRS: &[&str] = &[
     ".venv",
-    "venv",
     ".git",
     ".jj",
     ".hg",
     ".svn",
     "__pycache__",
     "node_modules",
-    "target",
     "vendor",
     "testdata",
 ];
