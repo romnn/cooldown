@@ -991,6 +991,64 @@ async fn offline_releases_come_from_the_cached_list() -> eyre::Result<()> {
     Ok(())
 }
 
+/// Offline, an answer that cannot change the result may be missing: the date that a pseudo-version
+/// carries itself, and anything about a tag that Go would not select.
+#[tokio::test]
+async fn an_offline_run_does_without_answers_that_cannot_matter() -> eyre::Result<()> {
+    const PSEUDO: &str = "v0.0.0-20240101000000-aaaaaaaaaaaa";
+    let server = TestServer::new(HashMap::from([
+        (
+            "/example.com/moss/@v/list".to_string(),
+            (200, "v1.0.0\nv2.0.0+incompatible\n"),
+        ),
+        (
+            "/example.com/moss/@v/v1.0.0.info".to_string(),
+            (200, r#"{"Version":"v1.0.0","Time":"2026-01-01T00:00:00Z"}"#),
+        ),
+        ("/example.com/untagged/@v/list".to_string(), (200, "")),
+        (
+            "/example.com/untagged/@latest".to_string(),
+            (200, r#"{"Version":"v0.0.0-20240101000000-aaaaaaaaaaaa"}"#),
+        ),
+    ]));
+    let cache = tempfile::tempdir()?;
+    let proxy = |offline| -> Result<GoProxy> {
+        let options = HttpOptions {
+            offline,
+            ..HttpOptions::default()
+        };
+        let settings = ProxySettings {
+            goproxy: server.base_url.clone(),
+            gonoproxy: String::new(),
+        };
+        Ok(GoProxy::new(
+            SharedHttp::new(cache.path(), options)?,
+            settings,
+        ))
+    };
+    let online = proxy(false)?;
+    online.list("example.com/moss").await?;
+    online.info("example.com/moss", "v1.0.0").await?;
+    online.list("example.com/untagged").await?;
+    online.latest("example.com/untagged").await?;
+
+    let offline = proxy(true)?;
+    for (module, locked) in [
+        ("example.com/moss", "v1.0.0"),
+        ("example.com/untagged", PSEUDO),
+    ] {
+        let scope = CandidateScope::CurrentMajorOnly;
+        let releases = releases::releases(&offline, &dep(module, locked), scope, None).await?;
+        assert_eq!(release_versions(&releases), [locked]);
+        assert!(
+            releases
+                .iter()
+                .all(|release| release.published_at.is_some())
+        );
+    }
+    Ok(())
+}
+
 /// Registry-only discovery with a fresh cache and no native Go version list.
 struct ProxyFixture {
     proxy: GoProxy,

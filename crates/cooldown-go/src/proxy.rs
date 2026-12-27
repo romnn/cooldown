@@ -245,11 +245,17 @@ impl GoProxy {
         module: &str,
         version: &str,
     ) -> Result<Option<Timestamp>, CoreError> {
-        match self.info(module, version).await {
-            Ok(info) => Ok(info.and_then(|info| info.time)),
-            Err(CoreError::Parse(_)) => Ok(None),
-            Err(err) => Err(err),
+        readable(self.date(module, version).await)
+    }
+
+    async fn date(&self, module: &str, version: &str) -> Result<Option<Timestamp>, CoreError> {
+        // Pseudo-versions encode their commit time; trust the embedded value without a network
+        // round-trip.
+        if let Some(time) = semver::pseudo_time(version) {
+            return Ok(Some(time));
         }
+        let info = self.info(module, version).await?;
+        Ok(info.and_then(|info| info.time))
     }
 
     /// Attach publish times to an explicit version list,
@@ -286,6 +292,15 @@ impl GoProxy {
     }
 }
 
+/// A proxy's answer about one version, or none where it is not readable.
+/// A failed lookup says nothing about the version, so it stays an error.
+pub(crate) fn readable<T>(answer: Result<Option<T>, CoreError>) -> Result<Option<T>, CoreError> {
+    match answer {
+        Err(CoreError::Parse(_)) => Ok(None),
+        answer => answer,
+    }
+}
+
 #[async_trait]
 impl PackageRegistry for GoProxy {
     async fn releases(
@@ -309,13 +324,7 @@ impl PackageRegistry for GoProxy {
         version: &Version,
         _artifacts: &[ArtifactId],
     ) -> Result<Option<Timestamp>, CoreError> {
-        // Pseudo-versions encode their commit time; trust the embedded value without a network
-        // round-trip.
-        if let Some(t) = semver::pseudo_time(version.as_str()) {
-            return Ok(Some(t));
-        }
-        let info = self.info(&pkg.name, version.as_str()).await?;
-        Ok(info.and_then(|info| info.time))
+        self.date(&pkg.name, version.as_str()).await
     }
 }
 
