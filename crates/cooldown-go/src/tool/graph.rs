@@ -45,12 +45,17 @@ pub(super) async fn dependencies(
         );
     }
     deps.retain(|dep| dep.direct || scope == DepScope::Graph);
-    // Stable, so where one replacement serves both versions of a module, its own requirement stays.
+    // Stable, so where one replacement serves two versions or modules, the project's own requirement
+    // stays, and it is direct if any of them is.
     deps.sort_by(|a, b| {
         let by_name = a.package.name.cmp(&b.package.name);
         by_name.then_with(|| semver::compare(a.current.as_str(), b.current.as_str()))
     });
-    deps.dedup_by(|dep, kept| dep.package == kept.package && dep.current == kept.current);
+    deps.dedup_by(|dep, kept| {
+        let same = dep.package == kept.package && dep.current == kept.current;
+        kept.direct |= same && dep.direct;
+        same
+    });
     Ok(deps)
 }
 
@@ -341,7 +346,7 @@ mod tests {
 
     /// In a workspace `go list` prints the versions that its modules select together.
     /// Each module keeps the versions its own `go.mod` requires, except where the build takes a
-    /// module from a directory.
+    /// module from a directory. What one fork stands for is listed once.
     /// Every module also has the versions in the build that no `go.mod` requires, and leaves them
     /// in place, whatever its `go` line.
     #[tokio::test]
@@ -350,6 +355,7 @@ mod tests {
             {REQUIRES},
             {{"Path": "example.com/excluded", "Version": "v1.0.0"}},
             {{"Path": "example.com/forked-too", "Version": "v1.0.0"}},
+            {{"Path": "example.com/forked-as-well", "Version": "v1.0.0", "Indirect": true}},
             {{"Path": "example.com/local", "Version": "v1.0.0"}},
             {{"Path": "example.com/sibling", "Version": "v0.0.0"}}
         "#};
@@ -363,6 +369,8 @@ mod tests {
             {"Path": "example.com/other", "Version": "v1.0.0"}
             {"Path": "example.com/unowned", "Version": "v1.5.0"}
             {"Path": "example.com/forked-too", "Version": "v1.1.0",
+             "Replace": {"Path": "example.com/fork-too", "Version": "v1.0.1"}}
+            {"Path": "example.com/forked-as-well", "Version": "v1.0.0",
              "Replace": {"Path": "example.com/fork-too", "Version": "v1.0.1"}}
         "#};
         // Go leaves out the requirement of a version that a module of the workspace excludes, here

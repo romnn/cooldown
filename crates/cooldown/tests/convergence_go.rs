@@ -1146,14 +1146,20 @@ fn every_workspace_module_is_judged_by_its_own_go_mod() {
 
 /// An `upgrade` in a workspace picks among the versions `go` lists there, not all the proxy has.
 /// compress v1.18.1 is retracted, and the sibling `lib` excludes v1.18.0 for the whole workspace
-/// (#473), and in the second case the required version as well, so the workspace's list lacks it.
+/// (#473), and in the other cases the required version as well, so the workspace's list lacks it.
+/// A replacement of that version alone still leaves the next one to choose.
 #[test]
 fn upgrade_in_a_workspace_picks_a_version_go_lists() {
     skip_if_missing!("go");
-    for excluded in ["", "\texclude github.com/klauspost/compress v1.17.10\n"] {
+    let compress = "github.com/klauspost/compress";
+    let exclude = format!("exclude {compress} v1.17.10\n");
+    let replace = format!("\nreplace {compress} v1.17.10 => {compress} v1.17.9\n");
+    for (excluded, replaced) in [("", ""), (&*exclude, ""), (&*exclude, &*replace)] {
         let fixture = Fixture::new();
         fixture.write("go.work", "go 1.21\n\nuse (\n\t./app\n\t./lib\n)\n");
-        write_module(&fixture, "app", "github.com/klauspost/compress", "v1.17.10");
+        write_module(&fixture, "app", compress, "v1.17.10");
+        let own = String::from_utf8(fixture.read_bytes("app/go.mod")).expect("UTF-8 go.mod");
+        fixture.write("app/go.mod", &format!("{own}{replaced}"));
         fixture.write(
             "lib/go.mod",
             &formatdoc! {"
@@ -1161,8 +1167,7 @@ fn upgrade_in_a_workspace_picks_a_version_go_lists() {
 
                 go 1.21
 
-                exclude github.com/klauspost/compress v1.18.0
-
+                exclude {compress} v1.18.0
                 {excluded}"
             },
         );
@@ -1173,8 +1178,8 @@ fn upgrade_in_a_workspace_picks_a_version_go_lists() {
 
         assert!(upgraded.ok(), "{upgraded:#?}");
         let pins = go_mod_pins(&fixture.read_bytes("app/go.mod"));
-        let landed = pins.get("github.com/klauspost/compress");
-        assert_eq!(landed.map(String::as_str), Some("v1.17.11"));
+        let landed = pins.get(compress).map(String::as_str);
+        assert_eq!(landed, Some("v1.17.11"), "{excluded:?} {replaced:?}");
     }
 }
 

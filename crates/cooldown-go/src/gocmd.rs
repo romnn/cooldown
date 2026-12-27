@@ -390,11 +390,17 @@ impl GoProject {
             // The list lacks a requirement of the module that a module of the workspace excludes.
             let facts = gomod::from_json(&self.mod_edit_json().await?)?;
             let listed: HashSet<&str> = modules.iter().map(|it| it.path.as_str()).collect();
-            let dropped = facts.requires.iter().filter(|(path, required)| {
-                let replacement = facts.effective_replacement(path, &required.version);
-                !listed.contains(path.as_str()) && replacement.is_none()
-            });
-            paths.extend(dropped.map(|(path, _)| path.clone()));
+            let dropped = facts
+                .requires
+                .iter()
+                .filter(|(path, _)| !listed.contains(path.as_str()));
+            paths.extend(dropped.filter_map(|(path, required)| {
+                match facts.effective_replacement(path, &required.version) {
+                    // A directory has no versions.
+                    Some(target) => target.version.is_some().then(|| target.path.clone()),
+                    None => Some(path.clone()),
+                }
+            }));
         }
         paths.sort();
         paths.dedup();
@@ -402,7 +408,8 @@ impl GoProject {
             return Ok(HashMap::new());
         }
 
-        let mut args = vec!["list", "-m", "-versions", "-json"];
+        // With `-e`, a module whose versions cannot be listed does not take those of the others along.
+        let mut args = vec!["list", "-m", "-e", "-versions", "-json"];
         let stdout = if self.workspace.is_some() {
             // In a workspace, `go` records the checksums it still needs in `go.work.sum`, never in
             // the module, and it refuses `-modfile`.
