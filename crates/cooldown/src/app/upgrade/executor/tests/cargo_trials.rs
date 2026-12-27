@@ -1504,6 +1504,55 @@ fn upgrade_reconciles_by_moving_the_holding_requirer_down() -> eyre::Result<()> 
     })
 }
 
+/// Reconciling the fresh `child` that the new `parent` floats needs an older `holder`.
+/// With `--package parent`, the `holder` the run found stays as it is, whether it is too fresh
+/// itself or not, and `parent` lands on the newest release that floats nothing (#467).
+#[tokio::test]
+async fn reconciling_moves_no_requirer_that_package_leaves_out() -> eyre::Result<()> {
+    let landed = |parent, child, holder| {
+        [("child", child), ("holder", holder), ("parent", parent)]
+            .map(|(name, version): (&str, &str)| (name.to_string(), version.to_string()))
+            .into()
+    };
+    for fresh_holder in [false, true] {
+        for (package, expected) in [
+            (Vec::new(), landed("1.4.0", "1.0.0", "1.0.0")),
+            (
+                vec![PatternGlob::new("parent")?],
+                landed("1.3.0", "1.1.0", "1.1.0"),
+            ),
+        ] {
+            let holders = vec![release("1.0.0", false), release("1.1.0", fresh_holder)];
+            let CargoFixture {
+                directory: _directory,
+                workspace,
+                project,
+            } = holder_fixture(
+                &[],
+                ("1.1.0", "1.1.0"),
+                Overrides {
+                    floats: &[
+                        ("parent@1.4.0", "child", "1.2.0"),
+                        ("parent@1.3.0", "child", "1.1.0"),
+                    ],
+                    releases: BTreeMap::from([("holder".to_string(), holders)]),
+                    ..Overrides::default()
+                },
+            )?;
+            let opts = RunOpts {
+                package,
+                ..RunOpts::default()
+            };
+
+            let outcome = workspace.upgrade(&opts).await;
+
+            assert_eq!(outcome.exit, Exit::Ok, "{:?}", outcome.errors);
+            assert_eq!(lock(&project)?, expected, "fresh holder: {fresh_holder}");
+        }
+    }
+    Ok(())
+}
+
 /// The room search and its batch fit the same stack as the upgrade trials.
 #[test]
 fn fix_rooms_fit_a_small_thread_stack() -> eyre::Result<()> {
@@ -4422,6 +4471,58 @@ async fn an_allowed_release_a_later_batch_dropped_is_not_reported() -> eyre::Res
             "{:?}",
             rows(&outcome)
         );
+    }
+    Ok(())
+}
+
+/// A too fresh release the lock started with is not introduced by the upgrade, even when `parent`
+/// drops it and the move of `child` that follows brings it back (#467).
+/// A plain `upgrade` repairs it on the way, and one that does not select it leaves it.
+#[tokio::test]
+async fn a_release_a_later_batch_brings_back_holds_nothing() -> eyre::Result<()> {
+    for (package, young) in [
+        (Vec::new(), "1.0.0"),
+        (
+            vec![PatternGlob::new("parent")?, PatternGlob::new("child")?],
+            "1.1.0",
+        ),
+    ] {
+        let releases = vec![release("1.0.0", false), release("1.1.0", true)];
+        let CargoFixture {
+            directory: _directory,
+            workspace,
+            project,
+        } = fixture_with(
+            Resolver::MajorParent {
+                lands: true,
+                pinned: false,
+            },
+            1,
+            false,
+            Vec::new(),
+            Overrides {
+                drops: Some(("parent@2.0.0", "young")),
+                floats: &[("child@1.1.0", "young", "1.1.0")],
+                releases: BTreeMap::from([("young".to_string(), releases)]),
+                ..Overrides::default()
+            },
+        )?;
+        let mut start = lock(&project)?;
+        start.insert("young".to_string(), "1.1.0".to_string());
+        std::fs::write(project.root.join("Cargo.lock"), serde_json::to_vec(&start)?)?;
+        let opts = RunOpts {
+            allow_major: true,
+            transitive: true,
+            package,
+            ..RunOpts::default()
+        };
+
+        let outcome = workspace.upgrade(&opts).await;
+
+        assert_eq!(outcome.exit, Exit::Ok, "{:?}", outcome.errors);
+        let expected = [("child", "1.1.0"), ("parent", "2.0.0"), ("young", young)]
+            .map(|(name, version)| (name.to_string(), version.to_string()));
+        assert_eq!(lock(&project)?, expected.into(), "{:?}", rows(&outcome));
     }
     Ok(())
 }

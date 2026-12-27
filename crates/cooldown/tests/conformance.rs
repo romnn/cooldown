@@ -25,7 +25,7 @@ use cooldown_core::config::builtin_default_layer;
 use cooldown_core::*;
 use indoc::indoc;
 use parking_lot::Mutex;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt::Write as _;
 use std::io::Write as _;
 use std::sync::Arc;
@@ -2701,20 +2701,7 @@ async fn check_flags_fresh_transitive_and_baseline_acknowledges() {
     assert_eq!(out.items[0].status, CheckStatus::Violation);
 
     // With an exact-scope baseline entry → acknowledged, exit 0.
-    let baseline = Baseline {
-        entries: vec![cooldown::app::baseline::AckEntry {
-            tool: "go".into(),
-            project: ".".into(),
-            package: "t".into(),
-            version: "v0.5.0".into(),
-            registry: Some("proxy.example".into()),
-            published_at: None,
-            window_days: Some(7.0),
-            reason: None,
-            until: None,
-        }],
-    };
-    let ws = workspace(make(), baseline);
+    let ws = workspace(make(), acknowledging("t", "v0.5.0"));
     let out = ws.check(&opts()).await;
     assert_eq!(out.exit, Exit::Ok);
     assert_eq!(out.summary.violations, 0);
@@ -6805,6 +6792,129 @@ async fn upgrade_reconcile_discounts_a_hold_from_a_co_violating_requirer() {
         unblocked.to, "v1.0.1",
         "the discount plans the violation its co-violating requirer held"
     );
+}
+
+/// A baseline that acknowledges `name` at `version`.
+fn acknowledging(name: &str, version: &str) -> Baseline {
+    Baseline {
+        entries: vec![cooldown::app::baseline::AckEntry {
+            tool: "go".into(),
+            project: ".".into(),
+            package: name.into(),
+            version: version.into(),
+            registry: Some("proxy.example".into()),
+            published_at: None,
+            window_days: Some(7.0),
+            reason: None,
+            until: None,
+        }],
+    }
+}
+
+/// The version changes that landed, each as name, start and end.
+fn landed(rows: &[UpgradeRow]) -> BTreeSet<(&str, &str, &str)> {
+    rows.iter()
+        .filter_map(UpgradeRow::change)
+        .filter(|item| item.applied)
+        .map(|item| (item.name.as_str(), item.from.as_str(), item.to.as_str()))
+        .collect()
+}
+
+/// A lock with `a`, whose update to v1.0.1 drags `t` from v1.0.0 to the fresh v1.0.2, and with `c`
+/// at the fresh v1.0.2 from the start.
+fn dragging_fixture(root: Utf8PathBuf) -> FakeEco {
+    let fresh = too_fresh_fix_releases(); // v1.0.1 matured, v1.0.2 too fresh
+    let old = rel("v1.0.0", 0, Some("2026-01-01T00:00:00Z"), None);
+    let new = rel(
+        "v1.0.1",
+        1,
+        Some("2026-06-01T00:00:00Z"),
+        Some(UpdateKind::Patch),
+    );
+    // Only the update itself drags `t` in, not the downgrade after it.
+    std::fs::write(root.join("collateral-once"), b"").unwrap();
+    let mut eco = fake(
+        root,
+        vec![dep("a", "v1.0.0", true), dep("c", "v1.0.2", true)],
+        vec![dep("t", "v1.0.0", false)],
+        HashMap::from([
+            ("a".to_string(), vec![old.clone(), new]),
+            ("c".to_string(), fresh.clone()),
+            ("t".to_string(), fresh.clone()),
+        ]),
+        HashMap::from([
+            ("a".to_string(), old),
+            ("c".to_string(), release_named(&fresh, "v1.0.2")),
+            ("t".to_string(), release_named(&fresh, "v1.0.0")),
+        ]),
+    );
+    eco.collateral_on_apply = vec![Change {
+        package: PackageId::new(GO, "t", Some("proxy.example".into())),
+        from: Version::new("v1.0.0"),
+        to: Version::new("v1.0.2"),
+        kind: UpdateKind::Patch,
+        downgrade: false,
+        direct: false,
+        members: Vec::new(),
+    }];
+    pair_the_lock(&eco);
+    eco
+}
+
+/// Reconciling the fresh `t` that an update drags in also repairs `c`, which was too fresh before
+/// the run, unless the baseline acknowledges it or `--package` leaves it out (#467).
+#[tokio::test]
+async fn upgrade_reconcile_leaves_acknowledged_and_unselected_packages_alone() {
+    let updated = [("a", "v1.0.0", "v1.0.1"), ("t", "v1.0.0", "v1.0.1")];
+    let repaired = Some(("c", "v1.0.2", "v1.0.1"));
+    for (case, options, baseline, repair) in [
+        ("plain", opts(), Baseline::default(), repaired),
+        ("acknowledged", opts(), acknowledging("c", "v1.0.2"), None),
+        ("unselected", upgrade_only_a(), Baseline::default(), None),
+    ] {
+        let TmpRoot { guard: _g, root } = tmp_root();
+
+        let out = workspace(dragging_fixture(root), baseline)
+            .upgrade(&options)
+            .await;
+
+        let expected = updated.into_iter().chain(repair).collect();
+        assert_eq!(landed(&out.items), expected, "{case}: {:?}", out.items);
+    }
+}
+
+/// `fix` moves what `check` rejects, and `check` passes what the baseline acknowledges, an exact
+/// pin too (#467).
+#[tokio::test]
+async fn fix_leaves_an_acknowledged_version_in_place() {
+    let TmpRoot { guard: _g, root } = tmp_root();
+    let fresh = too_fresh_fix_releases();
+    let releases = ["c", "d"].map(|name| (name.to_string(), fresh.clone()));
+    let locked = ["c", "d"].map(|name| (name.to_string(), release_named(&fresh, "v1.0.2")));
+    let mut pinned = dep("c", "v1.0.2", true);
+    pinned.pinned = true;
+    let eco = fake(
+        root,
+        vec![pinned, dep("d", "v1.0.2", true)],
+        Vec::new(),
+        HashMap::from(releases),
+        HashMap::from(locked),
+    );
+    pair_the_lock(&eco);
+    let options = RunOpts {
+        strict: true,
+        downgrade_pinned: true,
+        ..opts()
+    };
+    let ws = workspace(eco, acknowledging("c", "v1.0.2"));
+
+    let out = ws.fix(&options).await;
+
+    assert_eq!(landed(&out.items), [("d", "v1.0.2", "v1.0.1")].into());
+    assert!(out.warnings.is_empty(), "{:?}", out.warnings);
+    assert_eq!(out.exit, Exit::Ok);
+    let checked = ws.check(&options).await;
+    assert_eq!(checked.exit, Exit::Ok, "{:?}", checked.items);
 }
 
 #[tokio::test]

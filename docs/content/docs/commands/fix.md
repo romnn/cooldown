@@ -8,6 +8,8 @@ weight: 3
 
 `fix` is the dual of [`upgrade`]({{< ref "upgrade.md" >}}): it **downgrades** each violating dependency to the newest version that has *already* matured past its cooldown, so [`check`]({{< ref "check.md" >}}) passes while the protection holds. It never moves a dependency forward, and it only touches dependencies that are actually in violation.
 
+A version the [baseline]({{< ref "other.md" >}}) acknowledges is no violation, so `fix` does not downgrade it. The package manager can still downgrade it to satisfy what another package requires.
+
 ```sh
 cooldown fix
 ```
@@ -85,9 +87,9 @@ On Cargo an older release can need an older major of a crate the project declare
 
 `fix` is conservative — it reports, rather than forces, the cases where a downgrade would be wrong or impossible:
 
-- **A graph-pinned transitive.** If no lower version satisfies the dependency's requirers and `fix` cannot move them, it reports the pin, naming the requirer whose requirement excludes the newest matured release `fix` could move to, and what stopped `fix`: an exact pin (`--downgrade-pinned` moves it), `--transitive allow`, a requirer with no older matured release that admits it, or Cargo refusing the move. Outside Cargo `fix` does not move requirers. Address the dependency that forces the fresh pin instead of breaking resolution.
+- **A graph-pinned transitive.** If no lower version satisfies the dependency's requirers and `fix` cannot move them, it reports the pin, naming the requirer whose requirement excludes the newest matured release `fix` could move to, and what stopped `fix`: an exact pin (`--downgrade-pinned` moves it), `--transitive allow`, a requirer the baseline acknowledges or one with no older matured release that admits it, or Cargo refusing the move. Outside Cargo `fix` does not move requirers. Address the dependency that forces the fresh pin instead of breaking resolution.
 - **An exact pin.** A pinned violation is left in place with a warning, since a pin is a deliberate choice. Pass `--downgrade-pinned` to downgrade and rewrite it too. On the npm family this includes a pin in one install field beside a range in another (`"devDependencies": { "chalk": "4.1.2" }` beside `"dependencies": { "chalk": "^4.1.0" }`): the downgrade is held as `pin_held`, with a row naming the pin and `--downgrade-pinned`, and fails `fix --strict`. On pnpm a pin beside another workspace member's range stays held even under `--downgrade-pinned`; edit the pin to move it.
-- **No matured fallback.** A violation with no older version to fall back to is reported rather than downgraded to nothing. The warning says why: no older version is known to have matured, every eligible one that has is yanked, or none is eligible (on another major, a prerelease, or past a declared bound). It suggests [`baseline`]({{< ref "other.md" >}}) only for a version the baseline does not acknowledge already.
+- **No matured fallback.** A violation with no older version to fall back to is reported rather than downgraded to nothing. The warning says why: no older version is known to have matured, every eligible one that has is yanked, or none is eligible (on another major, a prerelease, or past a declared bound).
 
 ## Locks the run stales itself
 
