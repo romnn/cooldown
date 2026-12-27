@@ -1133,6 +1133,44 @@ fn upgrade_in_a_workspace_picks_a_version_go_lists() {
     assert_eq!(landed.map(String::as_str), Some("v1.17.11"));
 }
 
+/// `fix` rolls a dependency back that only the project's own `go.mod` requires, past the older
+/// version that is too young as well (#475).
+/// uuid v1.6.0 is of 2024-01-23, v1.5.0 of 2023-12-12, and v1.4.0 of 2023-10-26.
+#[test]
+fn fix_rolls_back_a_dependency_no_other_module_requires() {
+    skip_if_missing!("go");
+    let fixture = Fixture::new();
+    fixture.write(
+        "go.mod",
+        indoc! {"
+            module example.com/app
+
+            go 1.21
+
+            require github.com/google/uuid v1.6.0
+        "},
+    );
+    fixture.write(
+        "app.go",
+        indoc! {r#"
+            package app
+
+            import _ "github.com/google/uuid"
+        "#},
+    );
+    fixture
+        .run_tool("go", &["mod", "tidy"], &[])
+        .expect_success();
+
+    let fixed = fixture.cooldown_json(&["fix", "--freeze", "2023-12-01T00:00:00Z"]);
+
+    assert!(fixed.ok(), "{fixed:#?}");
+    assert_eq!(fixed.warnings_of_kind("held").len(), 0, "{fixed:#?}");
+    let pins = go_mod_pins(&fixture.read_bytes("go.mod"));
+    let landed = pins.get("github.com/google/uuid");
+    assert_eq!(landed.map(String::as_str), Some("v1.4.0"));
+}
+
 /// A held upgrade of a workspace module leaves the workspace's `go.work` as it found it.
 /// The trial's `go get` raises `go.work` to the Go the candidates need before the commit-pin
 /// check refuses them, so the rollback must restore `go.work` along with the module's `go.mod`.

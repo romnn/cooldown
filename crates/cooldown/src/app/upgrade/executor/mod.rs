@@ -47,8 +47,9 @@ use cooldown_core::{
     LockStatus, LockedVersion, MajorKey, MemberRef, NativeAdmissionQuery, NativeAssessment,
     NativeGateQuery, NativeGateRefusal, PackageId, Plan, ProjectMutationJournal,
     ProjectMutationState, Release, ResolveContext, SkipReason, Skipped, Status, TargetFallback,
-    UpdateKind, Version, check_pin_advised, check_step_advised, downgrade_candidates,
-    evaluate_advised, evaluate_ceiling_hold_advised, evaluate_fix_advised, exceeds_max_major,
+    UpdateKind, Version, better_downgrade, check_pin_advised, check_step_advised,
+    downgrade_candidates, evaluate_advised, evaluate_ceiling_hold_advised, evaluate_fix_advised,
+    exceeds_max_major,
 };
 use std::cmp::Ordering;
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -3690,7 +3691,7 @@ impl<'a, 'b> ProjectUpgradeExecutor<'a, 'b> {
             result,
         } in fetched
         {
-            let releases = match result {
+            let mut releases = match result {
                 Ok(releases) => releases,
                 Err(error) => {
                     errors.push(self.project_diag(&error, Some(&dep.package.name)));
@@ -3700,17 +3701,36 @@ impl<'a, 'b> ProjectUpgradeExecutor<'a, 'b> {
             let advised =
                 advisories.and_then(|project| project.classify(self.ctx.reader, &dep, &releases));
             let advisory_ctx = advised.as_ref().map(ClassifiedAdvisories::context);
-            let fix = evaluate_fix_advised(
-                &dep,
-                &releases,
-                advisory_ctx.as_ref(),
-                &self.ctx.pctx.policy.layers,
-                &dep_resolve_ctx(rctx, &dep),
-                self.ws.now(),
-            );
+            let evaluate = |releases: &[Release]| {
+                evaluate_fix_advised(
+                    &dep,
+                    releases,
+                    advisory_ctx.as_ref(),
+                    &self.ctx.pctx.policy.layers,
+                    &dep_resolve_ctx(rctx, &dep),
+                    self.ws.now(),
+                )
+            };
+            let mut fix = evaluate(&releases);
             if fix.current.status == Status::CurrentInCooldown
                 && self.immovable(&dep, authority).is_none()
             {
+                let cutoff = fix.current.window.cutoff(self.ws.now());
+                let layers = &self.ctx.pctx.policy.layers;
+                let ctx = dep_resolve_ctx(rctx, &dep);
+                let wanted = better_downgrade(&dep, &releases, fix.target.as_ref(), layers, &ctx);
+                match self
+                    .ws
+                    .date_older(self.ctx.reader, &dep, &mut releases, &wanted, cutoff, &fctx)
+                    .await
+                {
+                    Ok(true) => fix = evaluate(&releases),
+                    Ok(false) => {}
+                    Err(error) => {
+                        errors.push(self.project_diag(&error, Some(&dep.package.name)));
+                        continue;
+                    }
+                }
                 violations.insert((dep.package.name.clone(), dep.current.as_str().to_string()));
             }
             evaluated.push((dep, releases, fix, advised));

@@ -234,6 +234,20 @@ impl GoProxy {
         }))
     }
 
+    /// When `module` was published at `version`, or `None` when no proxy has a readable date.
+    ///
+    /// # Errors
+    ///
+    /// Returns a transient [`CoreError`] if the `.info` fetch fails transiently.
+    pub(crate) async fn release_date(
+        &self,
+        module: &str,
+        version: &str,
+    ) -> Result<Option<Timestamp>, CoreError> {
+        let info = readable(self.info(module, version).await)?;
+        Ok(info.and_then(|info| info.time))
+    }
+
     /// Attach publish times to an explicit version list,
     /// producing [`RawRelease`]s. The Go adapter uses this to time the version set Go itself
     /// reports (`go list -m -versions`) rather than the raw `@v/list`, so cooldown reasons over the
@@ -249,28 +263,31 @@ impl GoProxy {
         versions: Vec<String>,
     ) -> Result<Vec<RawRelease>, CoreError> {
         // Fetch .info for every version concurrently; the per-host semaphore bounds load.
-        let futs = versions.iter().map(|v| async move {
-            let info = self.info(module, v).await;
-            (v.clone(), info)
-        });
-        let infos = futures::future::join_all(futs).await;
+        let dates = versions
+            .iter()
+            .map(|version| self.release_date(module, version));
+        let dates = futures::future::join_all(dates).await;
+        versions
+            .into_iter()
+            .zip(dates)
+            .map(|(version, published_at)| {
+                Ok(RawRelease {
+                    version: Version::new(version),
+                    published_at: published_at?,
+                    yanked: false, // Go has no version retraction in the proxy metadata
+                    artifacts: Vec::new(),
+                })
+            })
+            .collect()
+    }
+}
 
-        let mut out = Vec::with_capacity(infos.len());
-        for (version, info) in infos {
-            let time = match info {
-                Ok(Some(i)) => i.time,
-                Err(e) if e.is_transient() => return Err(e),
-                // A proxy 404 or a single non-transient `.info` failure → unknown age.
-                Ok(None) | Err(_) => None,
-            };
-            out.push(RawRelease {
-                version: Version::new(version),
-                published_at: time,
-                yanked: false, // Go has no version retraction in the proxy metadata
-                artifacts: Vec::new(),
-            });
-        }
-        Ok(out)
+/// A proxy's answer about one version, or none where it has no readable one.
+/// A transient error is passed on, and any other failure counts as no answer.
+pub(crate) fn readable<T>(answer: Result<Option<T>, CoreError>) -> Result<Option<T>, CoreError> {
+    match answer {
+        Err(err) if !err.is_transient() => Ok(None),
+        answer => answer,
     }
 }
 

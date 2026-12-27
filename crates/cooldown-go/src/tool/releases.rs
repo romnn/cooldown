@@ -1,8 +1,8 @@
-use crate::proxy::GoProxy;
+use crate::proxy::{GoProxy, readable};
 use crate::semver;
 use cooldown_core::{
     CandidateScope, Dependency, MajorKey, PackageId, PackageRegistry, RawRelease, Release,
-    ReleaseOrder, ReleaseQuality, Result, UpdateKind, Version,
+    ReleaseFilter, ReleaseOrder, ReleaseQuality, Result, UpdateKind, Version,
 };
 use std::{cmp::Ordering, time::Duration};
 
@@ -13,10 +13,10 @@ const MAJOR_DISCOVERY_TIMEOUT: Duration = Duration::from_secs(5);
 pub(super) fn classify_quality(version: &str) -> ReleaseQuality {
     if semver::is_pseudo(version) {
         ReleaseQuality::Pseudo
-    } else if semver::is_incompatible(version) {
-        ReleaseQuality::Incompatible
     } else if !semver::prerelease(version).is_empty() {
         ReleaseQuality::Prerelease
+    } else if semver::is_incompatible(version) {
+        ReleaseQuality::Incompatible
     } else {
         ReleaseQuality::Stable
     }
@@ -115,16 +115,7 @@ pub(super) async fn releases(
             listed
         }
     };
-    // For a downgrade (`fix`/`upgrade` rolling a too-fresh pin back), the publish times of the
-    // versions between the graph floor and the current pin must be known, so time down to the floor —
-    // not just the current pin and newer. The floor is the current pin for a graph-held dep (no extra
-    // work) and usually just below it otherwise, so this stays clear of the historical-tag burst the
-    // timing skip in `own_path_releases` avoids.
-    let timing_floor = dep
-        .graph_floor
-        .as_ref()
-        .map_or(current, |floor| floor.as_str());
-    let own_path = own_path_releases(proxy, module, timing_floor, own_versions).await?;
+    let own_path = own_path_releases(proxy, module, current, own_versions).await?;
     // (source_path, raw_release) across the module's own path and discovered higher majors.
     let mut raw: Vec<(String, RawRelease)> = own_path
         .into_iter()
@@ -143,7 +134,7 @@ pub(super) async fn releases(
         }
     }
 
-    let mut raw = drop_foreign_declarations(proxy, dep, timing_floor, raw).await?;
+    let mut raw = drop_foreign_declarations(proxy, dep, current, raw).await?;
 
     // Ensure the current pin is present so the core can locate its order.
     if !raw
@@ -174,8 +165,7 @@ pub(super) async fn releases(
 /// Go refuses such a version ("module declares its path as … but was required as …"), so it can
 /// never land, and planning must pick the newest version that can.
 /// A path change need not be permanent, so every release planning can select is checked: on the
-/// dependency's own path, the versions from `timing_floor` up (the same ones whose publish time is
-/// fetched); on another major's path, all of them.
+/// dependency's own path, the versions from `oldest` up; on another major's path, all of them.
 ///
 /// Nothing is dropped unless the current version's `go.mod` declares the dependency's own path.
 /// A module served under another path, such as a fork a `replace` points at, keeps its upstream's
@@ -184,69 +174,103 @@ pub(super) async fn releases(
 async fn drop_foreign_declarations(
     proxy: &GoProxy,
     dep: &Dependency,
-    timing_floor: &str,
+    oldest: &str,
     raw: Vec<(String, RawRelease)>,
 ) -> Result<Vec<(String, RawRelease)>> {
     let module = dep.package.name.as_str();
     let checked = |path: &str, release: &RawRelease| {
-        let selectable = path != module
-            || semver::compare(release.version.as_str(), timing_floor) != Ordering::Less;
+        let selectable =
+            path != module || semver::compare(release.version.as_str(), oldest) != Ordering::Less;
         selectable && release.version != dep.current
     };
     // An up-to-date module has nothing to check, so it costs no request.
     if !raw.iter().any(|(path, release)| checked(path, release)) {
         return Ok(raw);
     }
-    match proxy.declared_path(module, dep.current.as_str()).await {
-        Ok(declared) if declared.as_deref() == Some(module) => {}
-        Err(err) if err.is_transient() => return Err(err),
-        Ok(_) | Err(_) => return Ok(raw),
+    if !declares_own_path(proxy, dep).await? {
+        return Ok(raw);
     }
     let checks = raw.iter().map(|(path, release)| async move {
-        if !checked(path, release) {
-            return Ok(true);
-        }
-        match proxy.declared_path(path, release.version.as_str()).await {
-            Ok(declared) => Ok(declared.is_none_or(|declared| declared == *path)),
-            Err(err) if err.is_transient() => Err(err),
-            Err(_) => Ok(true),
-        }
+        Ok(checked(path, release) && is_foreign(proxy, path, release.version.as_str()).await?)
     });
-    let keeps = futures::future::join_all(checks).await;
+    let foreign: Vec<Result<bool>> = futures::future::join_all(checks).await;
     let mut kept = Vec::with_capacity(raw.len());
-    for (entry, keep) in raw.into_iter().zip(keeps) {
-        if keep? {
+    for (entry, foreign) in raw.into_iter().zip(foreign) {
+        if !foreign? {
             kept.push(entry);
         }
     }
     Ok(kept)
 }
 
-/// Build the module's own-path [`RawRelease`]s, fetching publish times only for `timing_floor` and
-/// newer.
+/// Whether the `go.mod` of the locked `dep` declares the path it is required under.
+async fn declares_own_path(proxy: &GoProxy, dep: &Dependency) -> Result<bool> {
+    let module = dep.package.name.as_str();
+    let declared = readable(proxy.declared_path(module, dep.current.as_str()).await)?;
+    Ok(declared.as_deref() == Some(module))
+}
+
+/// Whether the `go.mod` of `path` at `version` declares another path.
+async fn is_foreign(proxy: &GoProxy, path: &str, version: &str) -> Result<bool> {
+    let declared = readable(proxy.declared_path(path, version).await)?;
+    Ok(declared.is_some_and(|declared| declared != path))
+}
+
+/// Dates the versions between the graph floor of `dep` and its locked one, newest first, until one
+/// that `wanted` accepts was published by `cutoff`, and returns whether one was.
 ///
-/// `timing_floor` is the graph floor (or the current pin when there is no lower floor): `check` and
-/// `outdated` only look up from the current pin, while `fix`/`upgrade` may roll a too-fresh pin down
-/// to the newest matured version the graph still allows, so the publish times of the
-/// `[floor, current)` window must be known too. Versions older than the floor can never be an upgrade
-/// candidate ([`evaluate`] only considers releases ordered above the current pin), the checked pin,
-/// nor a downgrade target (it would fall below the graph floor), so their publish time is never read.
+/// [`releases`] leaves these without a date, since only a rollback reads them.
+/// Its answer is kept for the whole run, while the floor drops as `fix` moves other modules.
+pub(super) async fn date_older(
+    proxy: &GoProxy,
+    dep: &Dependency,
+    releases: &mut [Release],
+    wanted: &ReleaseFilter<'_>,
+    cutoff: jiff::Timestamp,
+) -> Result<bool> {
+    let module = dep.package.name.as_str();
+    let own_path = major_key_for_path(module);
+    let above_floor = |release: &Release| {
+        dep.graph_floor.as_ref().is_none_or(|floor| {
+            semver::compare(release.version.as_str(), floor.as_str()) != Ordering::Less
+        })
+    };
+    let candidates = releases
+        .iter_mut()
+        .rev()
+        .take_while(|release| above_floor(release))
+        .filter(|release| release.major == own_path && wanted(release));
+    for release in candidates {
+        let version = release.version.as_str();
+        let published = proxy.release_date(module, version).await?;
+        if published.is_none_or(|published| published > cutoff) {
+            continue;
+        }
+        if !declares_own_path(proxy, dep).await? || !is_foreign(proxy, module, version).await? {
+            release.published_at = published;
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// Build the module's own-path [`RawRelease`]s, fetching publish times only for the `current`
+/// version and newer ones, the only candidates of an update.
+///
 /// Fetching `.info` for every historical tag just to discard it is what turned a many-versioned
 /// module — the Azure SDK submodules carry ~100 tags each — into a ~100-request burst per module that
 /// tripped the proxy's rate limit on a cold cache and surfaced as spurious `error` rows. Older
 /// versions are still listed (untimed) so semver ordering and the current pin's position in the
-/// release set stay intact.
-///
-/// [`evaluate`]: cooldown_core::evaluate
+/// release set stay intact, and [`date_older`] dates them for a rollback.
 async fn own_path_releases(
     proxy: &GoProxy,
     module: &str,
-    timing_floor: &str,
+    current: &str,
     versions: Vec<String>,
 ) -> Result<Vec<RawRelease>> {
     let (to_time, untimed): (Vec<String>, Vec<String>) = versions
         .into_iter()
-        .partition(|version| semver::compare(version, timing_floor) != Ordering::Less);
+        .partition(|version| semver::compare(version, current) != Ordering::Less);
     let mut releases = proxy.releases_for(module, to_time).await?;
     releases.extend(untimed.into_iter().map(|version| RawRelease {
         version: Version::new(version),

@@ -588,6 +588,29 @@ impl ReleaseFetcher for FakeEco {
             .cloned()
             .unwrap_or_default())
     }
+    /// Dates every wanted release at the instant the `older-date` marker holds, and records the
+    /// package in `dated-packages`.
+    async fn date_older(
+        &self,
+        dep: &Dependency,
+        releases: &mut [Release],
+        wanted: &ReleaseFilter<'_>,
+        _cutoff: jiff::Timestamp,
+        _fetch: &cooldown_core::FetchContext<'_>,
+    ) -> Result<bool> {
+        let Ok(date) = std::fs::read_to_string(self.root.join("older-date")) else {
+            return Ok(false);
+        };
+        for release in releases.iter_mut().filter(|release| wanted(release)) {
+            release.published_at = Some(ts(&date));
+        }
+        let mut dated = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(self.root.join("dated-packages"))?;
+        writeln!(dated, "{}", dep.package.name)?;
+        Ok(true)
+    }
     async fn locked_release(
         &self,
         dep: &Dependency,
@@ -1754,6 +1777,48 @@ fn too_fresh_fix_releases() -> Vec<Release> {
             Some(UpdateKind::Patch),
         ),
     ]
+}
+
+/// `fix` has older versions dated that the listing left without a date, and only those of a
+/// package that is too young and that it may move (#475).
+#[tokio::test]
+async fn fix_dates_the_older_versions_of_what_it_may_move() {
+    let TmpRoot { guard: _g, root } = tmp_root();
+    std::fs::write(root.join("older-date"), "2026-01-01T00:00:00Z").unwrap();
+    let listed = |locked_at| {
+        vec![
+            rel("v1.0.0", 0, None, None),
+            rel("v1.0.1", 1, Some(locked_at), Some(UpdateKind::Patch)),
+        ]
+    };
+    let (young, old) = ("2026-06-16T00:00:00Z", "2026-02-01T00:00:00Z");
+    let releases = HashMap::from(
+        [("young", young), ("pinned", young), ("old", old)]
+            .map(|(name, locked_at)| (name.to_string(), listed(locked_at))),
+    );
+    let locked = releases
+        .iter()
+        .map(|(name, releases)| (name.clone(), release_named(releases, "v1.0.1")))
+        .collect();
+    let mut pinned = dep("pinned", "v1.0.1", true);
+    pinned.pinned = true;
+    let direct = vec![
+        dep("young", "v1.0.1", true),
+        pinned,
+        dep("old", "v1.0.1", true),
+    ];
+    let eco = fake(root.clone(), direct, Vec::new(), releases, locked);
+
+    let out = workspace(eco, Baseline::default()).fix(&opts()).await;
+
+    let applied: Vec<_> = changes(&out.items)
+        .into_iter()
+        .filter(|item| item.applied)
+        .map(|item| (item.name, item.to))
+        .collect();
+    assert_eq!(applied, [("young".to_string(), "v1.0.0".to_string())]);
+    let dated = std::fs::read_to_string(root.join("dated-packages")).unwrap();
+    assert_eq!(dated, "young\n");
 }
 
 fn release_named(releases: &[Release], version: &str) -> Release {

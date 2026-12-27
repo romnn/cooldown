@@ -9,7 +9,7 @@ use cooldown_core::fs::ManifestFamily;
 use cooldown_core::{
     ArtifactScope, CandidateScope, DepScope, Dependency, Diagnostic, DiagnosticKind, FetchBatch,
     FetchContext, LockReporting, LockStatus, LockVerifyReport, MutationRecovery, PatternGlob,
-    PolicyLayer, PolicyStack, Project, RecoveryDisposition, Release, ReleaseFetcher,
+    PolicyLayer, PolicyStack, Project, RecoveryDisposition, Release, ReleaseFetcher, ReleaseFilter,
     ResolveContext, ResolvedWindow, ToolId, ToolRead, ToolWrite,
 };
 use futures::stream::{self, StreamExt};
@@ -905,9 +905,9 @@ impl AdapterSet {
             .and_then(|adapter| adapter.writer.as_deref())
     }
 
-    /// The registry-fetch port for one tool. Intentionally private to this module: it is reached
-    /// only by [`Workspace`]'s cache-backed fetch methods, so no caller elsewhere can fetch releases
-    /// without going through the release cache — the [`ReleaseFetcher`] never leaves this module.
+    /// The registry-fetch port for one tool. Intentionally private to this module: only
+    /// [`Workspace`] can call the [`ReleaseFetcher`], and it caches release listings and locked
+    /// releases.
     fn release_fetcher(&self, id: ToolId) -> Option<&dyn ReleaseFetcher> {
         self.adapters
             .get(&id)
@@ -1548,6 +1548,28 @@ impl Workspace {
             .await;
         self.log_release_fetch(started);
         results
+    }
+
+    /// Dates older versions among the `releases` of `dep` (see [`ReleaseFetcher::date_older`]).
+    ///
+    /// # Errors
+    ///
+    /// Returns the fetcher's error.
+    pub(crate) async fn date_older(
+        &self,
+        adapter: &dyn ToolRead,
+        dep: &Dependency,
+        releases: &mut [Release],
+        wanted: &ReleaseFilter<'_>,
+        cutoff: jiff::Timestamp,
+        fetch: &FetchContext<'_>,
+    ) -> cooldown_core::Result<bool> {
+        let Some(fetcher) = self.adapters.release_fetcher(adapter.id()) else {
+            return Ok(false);
+        };
+        fetcher
+            .date_older(dep, releases, wanted, cutoff, fetch)
+            .await
     }
 
     /// The releases of `requirer` whose requirements admit `dependency` at `version`, as the

@@ -16,8 +16,8 @@ use camino::Utf8PathBuf;
 use cooldown_core::{
     ApplyAttempt, ApplyObserver, ApplyReport, CandidateScope, Capabilities, DepScope, Dependency,
     FetchContext, LockVerifyReport, NativePolicyLayer, PackageId, Plan, PreparedMutation, Project,
-    ProjectMarker, ProjectMutationJournal, Release, ReleaseFetcher, ResolveInputs, Result, ToolId,
-    ToolRead, ToolWrite, UpdateKind, VerifyReport,
+    ProjectMarker, ProjectMutationJournal, Release, ReleaseFetcher, ReleaseFilter, ResolveInputs,
+    Result, ToolId, ToolRead, ToolWrite, UpdateKind, VerifyReport,
 };
 use cooldown_registry::SharedHttp;
 use std::collections::HashMap;
@@ -222,9 +222,21 @@ impl ReleaseFetcher for GoTool {
         graph::locked_release(self.proxy(fetch.project).await?, dep).await
     }
 
+    async fn date_older(
+        &self,
+        dep: &Dependency,
+        releases: &mut [Release],
+        wanted: &ReleaseFilter<'_>,
+        cutoff: jiff::Timestamp,
+        fetch: &FetchContext<'_>,
+    ) -> Result<bool> {
+        let proxy = self.proxy(fetch.project).await?;
+        releases::date_older(proxy, dep, releases, wanted, cutoff).await
+    }
+
     fn releases_are_project_scoped(&self) -> bool {
         // `releases` resolves candidates from `go list -m -versions` run in the asking module's
-        // root (and uses `dep.graph_floor`), so the answer differs per Go module — each `go.mod` is
+        // root, so the answer differs per Go module — each `go.mod` is
         // its own project. The cache must key by project, not share across modules.
         true
     }

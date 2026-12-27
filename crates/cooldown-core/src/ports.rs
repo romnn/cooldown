@@ -415,14 +415,18 @@ pub trait ToolRead: Send + Sync {
     }
 }
 
+/// Tells which releases of a dependency a caller wants.
+pub type ReleaseFilter<'a> = dyn Fn(&Release) -> bool + Send + Sync + 'a;
+
 /// The registry-fetch port: classified candidate releases and the locked release for a dependency.
 ///
 /// Split out from [`ToolRead`] on purpose. These are the only methods that hit a registry, and the
-/// application layer must route every call through the run-scoped release cache (for single-flight
-/// dedup across a workspace and across `upgrade` fixpoint rounds) and the rate-limited HTTP client.
+/// application layer must route every listing and every locked release through the run-scoped release
+/// cache (for single-flight dedup across a workspace and across `upgrade` fixpoint rounds) and
+/// everything through the rate-limited HTTP client.
 /// To make that non-optional, the use cases are never handed a `dyn ReleaseFetcher`: they hold a
-/// [`ToolRead`] (which cannot fetch) and reach releases only through the cache. "Forgetting to
-/// cache" is then a compile error, not a code-review catch.
+/// [`ToolRead`] (which cannot fetch) and reach releases only through the `Workspace`, which caches
+/// both. "Forgetting to cache" is then a compile error, not a code-review catch.
 ///
 /// Adapters are typically assembled on top of the finer-grained [`PackageRegistry`] port. The trait
 /// is object-safe via [`macro@async_trait`]; implementations must be `Send + Sync`.
@@ -508,6 +512,29 @@ pub trait ReleaseFetcher: Send + Sync {
     /// (e.g. Go's per-module `go list -m -versions`, uv's per-project locked artifact times).
     fn releases_are_project_scoped(&self) -> bool {
         false
+    }
+
+    /// Dates older versions among `releases` that [`releases`](Self::releases) left without a date,
+    /// newest first, until one that `wanted` accepts was published by `cutoff`.
+    /// Returns whether one was.
+    ///
+    /// `fix` asks for this when the locked version of `dep` is too young, with the versions it could
+    /// move to as `wanted`.
+    /// It fills in the caller's copy, so a later round, with another graph, starts afresh.
+    /// Only an adapter that leaves dates out to save requests has any to look up.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`CoreError`] if the registry lookup fails.
+    async fn date_older(
+        &self,
+        _dep: &Dependency,
+        _releases: &mut [Release],
+        _wanted: &ReleaseFilter<'_>,
+        _cutoff: Timestamp,
+        _fetch: &FetchContext<'_>,
+    ) -> Result<bool> {
+        Ok(false)
     }
 
     /// The releases of `requirer` whose own requirements admit `dependency` at `version`, or
