@@ -345,6 +345,8 @@ impl Go {
             .await
             .and_then(|json| gomod::from_json(&json));
         let paths = project.version_paths(facts.as_ref().ok()).await?;
+        // Read before Go answers, so an edit made meanwhile cannot save the answer under rules that
+        // Go did not see.
         let rules = async {
             let mut rules = VersionRules::default();
             rules.module(facts?);
@@ -364,9 +366,10 @@ impl Go {
                 rules.workspace(workspace.replacements);
             }
             Ok::<_, CoreError>((rules, self.proxy_settings(root).await?))
-        };
+        }
+        .await;
         if self.offline {
-            let (rules, proxy) = rules.await?;
+            let (rules, proxy) = rules?;
             let mut lists = HashMap::new();
             for path in paths {
                 if let Some(versions) = crate::versions::read(cache_dir, &rules.key(proxy, &path)?)
@@ -379,7 +382,7 @@ impl Go {
 
         let lists = project.list_versions(&paths).await?;
         // A cache failure must leave Go's answer usable for this run.
-        if let Ok((rules, proxy)) = rules.await {
+        if let Ok((rules, proxy)) = rules {
             for (path, versions) in &lists {
                 if let Ok(key) = rules.key(proxy, path) {
                     let _ = crate::versions::save(cache_dir, &key, versions);
