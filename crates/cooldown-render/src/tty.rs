@@ -3245,7 +3245,7 @@ mod tests {
 
         assert!(report(false, &[]).starts_with("Nothing to fix.\n"));
         assert!(report(true, &[]).starts_with(unlisted));
-        let rows = [UpgradeRow::Change(held)];
+        let rows = [UpgradeRow::Change(Box::new(held))];
         assert!(!report(false, &rows).contains(unlisted));
         let below = report(true, &rows);
         assert!(
