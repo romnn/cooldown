@@ -5,23 +5,6 @@
 
 use cooldown_core::{CoreError, Project, ResolveInputs};
 
-/// Directory names pruned from every selective copy walk. Mirrored by
-/// `cooldown_uv::PREVIEW_PRUNED_DIRS`, which the uv adapter uses to surface in-tree directory
-/// sources the copy would otherwise drop; a test below pins the two lists equal.
-const SKIP_DIRS: &[&str] = &[
-    ".venv",
-    "venv",
-    ".git",
-    ".jj",
-    ".hg",
-    ".svn",
-    "__pycache__",
-    "node_modules",
-    "target",
-    "vendor",
-    "testdata",
-];
-
 /// A project copied into a throwaway temp directory.
 ///
 /// The copy is deleted when this value drops, so resolver mutations never reach the source tree.
@@ -400,7 +383,7 @@ fn should_prune_dir(name: &std::ffi::OsStr, rel: &std::path::Path, inputs: &Reso
     let Some(name) = name.to_str() else {
         return true;
     };
-    if SKIP_DIRS.contains(&name) {
+    if inputs.pruned_directories.contains(&name) {
         return true;
     }
     if rel_is_under_dot_dir(rel) {
@@ -766,14 +749,6 @@ mod tests {
             std::fs::canonicalize(link.as_std_path()).expect("resolve staged link"),
             staged_target.as_std_path(),
         );
-    }
-
-    /// The uv adapter mirrors the prune list to surface in-tree directory sources the selective
-    /// copy would drop; the two lists must stay identical or a newly pruned directory would
-    /// silently reintroduce the vanished-source failure that staging exists to avoid.
-    #[test]
-    fn skip_dirs_match_the_uv_adapters_mirrored_prune_list() {
-        assert_eq!(super::SKIP_DIRS, cooldown_uv::PREVIEW_PRUNED_DIRS);
     }
 
     /// GAP end to end: a lock's in-tree `directory = "vendor/mylib"` source sits under a pruned

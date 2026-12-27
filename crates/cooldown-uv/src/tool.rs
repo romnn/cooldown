@@ -973,26 +973,6 @@ fn widen_manifest(
     Ok(true)
 }
 
-/// Directory names the generic preview copy prunes from its selective tree walk.
-///
-/// Mirrors `SKIP_DIRS` in the application's `project_copy` module: the adapter needs the list to
-/// tell which in-tree directory sources the copy would drop, but it cannot import the binary
-/// crate that owns the walk. A unit test beside `SKIP_DIRS` pins the two lists equal so they
-/// cannot drift apart silently.
-pub const PREVIEW_PRUNED_DIRS: &[&str] = &[
-    ".venv",
-    "venv",
-    ".git",
-    ".jj",
-    ".hg",
-    ".svn",
-    "__pycache__",
-    "node_modules",
-    "target",
-    "vendor",
-    "testdata",
-];
-
 /// Whether the selective preview copy would drop an in-tree directory at `rel`
 /// (project-relative): some path component is a pruned directory name, or the path sits under a
 /// top-level dot directory (which the walk descends only for explicit config path-prefixes no
@@ -1006,7 +986,7 @@ fn preview_copy_prunes(rel: &Utf8Path) -> bool {
     under_dot_dir
         || rel
             .components()
-            .any(|component| PREVIEW_PRUNED_DIRS.contains(&component.as_str()))
+            .any(|component| ResolveInputs::PRUNED_DIRECTORIES.contains(&component.as_str()))
 }
 
 #[async_trait]
