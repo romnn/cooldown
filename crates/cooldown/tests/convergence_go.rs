@@ -1170,6 +1170,13 @@ fn every_workspace_module_is_judged_by_its_own_go_mod() {
 
 fn sibling_workspace() -> Fixture {
     let fixture = Fixture::new();
+    // Seed valid sums before adding the import that only the workspace can resolve.
+    write_module(&fixture, "app", "github.com/google/uuid", "v1.5.0");
+    add_workspace_sibling(&fixture);
+    fixture
+}
+
+fn add_workspace_sibling(fixture: &Fixture) {
     fixture.write(
         "go.work",
         indoc! {"
@@ -1190,8 +1197,6 @@ fn sibling_workspace() -> Fixture {
         "},
     );
     fixture.write("lib/lib.go", "package seedbed");
-    // Seed valid sums before adding the import that only the workspace can resolve.
-    write_module(&fixture, "app", "github.com/google/uuid", "v1.5.0");
     fixture.write(
         "app/sibling.go",
         indoc! {r#"
@@ -1200,7 +1205,6 @@ fn sibling_workspace() -> Fixture {
             import _ "example.com/seedbed"
         "#},
     );
-    fixture
 }
 
 #[test]
@@ -1227,6 +1231,25 @@ fn check_reports_a_young_pin_even_when_tidy_cannot_find_a_sibling() {
     let message = report["errors"][0]["message"].as_str().expect("tidy error");
     assert!(message.contains("go mod tidy -diff"), "{message}");
     assert!(message.contains("example.com/seedbed"), "{message}");
+}
+
+#[test]
+fn outdated_reports_a_failed_tidy_even_when_the_only_import_is_a_sibling() {
+    skip_if_missing!("go");
+    let fixture = Fixture::new();
+    fixture.write(
+        "app/go.mod",
+        indoc! {"
+            module example.com/app
+
+            go 1.21
+        "},
+    );
+    add_workspace_sibling(&fixture);
+    let output = fixture.cooldown(&["outdated", "--no-progress"]);
+    let report = output.stdout_str();
+    assert_eq!(output.status.code(), Some(0), "{report}");
+    assert_eq!(report.matches("ignores go.work").count(), 1, "{report}");
 }
 
 #[test]

@@ -12,24 +12,12 @@ use indoc::formatdoc;
 use std::cmp::Ordering;
 use std::collections::{HashMap, HashSet};
 
-const SIBLING_ADVICE: &str = "If you import an unpublished sibling, add a `replace` for its \
-    directory in this module's go.mod or publish the sibling.";
-
 pub(super) async fn dependencies(
     go: &GoProject,
     registry_of: impl Fn(&str) -> Option<String>,
     scope: DepScope,
 ) -> Result<Vec<Dependency>> {
-    let modules = go.list_modules().await.map_err(|mut error| {
-        if go.workspace().is_some()
-            && let CoreError::Tool { stderr, .. } = &mut error
-        {
-            *stderr = formatdoc! {"
-                {stderr}
-                {SIBLING_ADVICE}"};
-        }
-        error
-    })?;
+    let modules = go.list_modules().await?;
     let facts = gomod::from_json(&go.mod_edit_json().await?)?;
     let output = go.mod_graph().await?;
     let graph = Requirements::read(&output, &facts.path);
@@ -220,7 +208,7 @@ pub(super) async fn verify_lock_current(go: &GoProject) -> Result<LockVerifyRepo
             Err(CoreError::UnverifiedLock(formatdoc! {"
                 Could not verify go.mod and go.sum with `go mod tidy -diff`.
                 `go mod tidy` ignores go.work. The locked versions may be out of date.
-                {SIBLING_ADVICE}
+                If you import an unpublished sibling, add a `replace` for its directory in this module's go.mod or publish the sibling.
                 {error}"}))
         }
         Err(error) => Err(error),

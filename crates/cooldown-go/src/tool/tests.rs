@@ -438,6 +438,9 @@ fn workspace_tool(workspace: &camino::Utf8Path) -> eyre::Result<(GoTool, Project
             case "$*" in
               "env GOWORK") cat "{reported}" ;;
               "work edit -json {work}") cat "{listed}" ;;
+              "list -m -json all")
+                echo "go: proxy unreachable" >&2
+                exit 1 ;;
               "mod tidy -diff")
                 echo "$GOWORK" >> probes
                 if test -f diff; then
@@ -539,6 +542,13 @@ async fn a_workspace_update_accepts_a_tidy_diff_but_stops_on_a_failed_probe() ->
             .to_string()
             .contains("If you import an unpublished sibling")
     );
+
+    let go = tool.go.project(&project.root).await?;
+    let error = graph::dependencies(&go, |_| None, DepScope::Graph)
+        .await
+        .expect_err("go list failed");
+    assert!(error.to_string().contains("go: proxy unreachable"));
+    assert!(!error.to_string().contains("sibling"));
 
     // An update can repair a real diff.
     std::fs::write(project.root.join("diff"), "")?;

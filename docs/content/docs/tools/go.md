@@ -26,12 +26,13 @@ For a module that the `go.work` does not list, such as a `tools` module beside t
 For example, `app` might import a package from an unpublished module in `lib`.
 Even a `replace` in `go.work` is invisible to `tidy`.
 
-If `go mod tidy -diff` fails in a workspace module, read Go's error to see why.
-A network problem can also cause this failure.
+If `go mod tidy -diff` reports an error instead of printing a diff, read Go's message to see why.
+A network problem can also cause this error.
 
 - `check` still reports age findings if Go can list the dependencies. It exits `4` even with
   `--allow-stale-lock` because it could not verify `go.mod` and `go.sum`.
 - `upgrade` and `fix` skip changes to that module and exit `4`. Their dry runs do the same.
+  This also holds back an update that would fix the module.
 - `outdated` reports the problem once for the module and exits `0`.
 
 If the sibling is unpublished, publish it or point `app/go.mod` at its directory.
