@@ -33,6 +33,8 @@
   list was cached.** A locked version the cached list lacks is looked up in the registry, and a
   registry that cannot be reached is an error instead of an unknown age. The files of a PyPI release
   are looked up again after an hour instead of a week.
+- **Go: `outdated --offline` no longer calls a module up to date whose versions are not in the cache.**
+  Its row is an error now, as for the other tools.
 - **`outdated` and `check` say when they found nothing to evaluate,** and name the locks they read.
   `outdated` used to say `All dependencies are up to date` then.
 - **`check` no longer calls a current `uv.lock` stale because it was resolved with another window, or
