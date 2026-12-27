@@ -387,14 +387,19 @@ impl GoProject {
             .map(|module| module.effective_path().to_string())
             .collect();
         if self.workspace.is_some() {
-            // The list lacks a requirement of the module that a module of the workspace excludes.
+            // The list has another version of what the module requires where a sibling requires a
+            // later one, and nothing where one excludes it.
             let facts = gomod::from_json(&self.mod_edit_json().await?)?;
-            let listed: HashSet<&str> = modules.iter().map(|it| it.path.as_str()).collect();
-            let dropped = facts
+            let unpublished: HashSet<&str> = modules
+                .iter()
+                .filter(|module| module.main || module.is_local_replace())
+                .map(|module| module.path.as_str())
+                .collect();
+            let required = facts
                 .requires
                 .iter()
-                .filter(|(path, _)| !listed.contains(path.as_str()));
-            paths.extend(dropped.filter_map(|(path, required)| {
+                .filter(|(path, _)| !unpublished.contains(path.as_str()));
+            paths.extend(required.filter_map(|(path, required)| {
                 match facts.effective_replacement(path, &required.version) {
                     // A directory has no versions.
                     Some(target) => target.version.is_some().then(|| target.path.clone()),

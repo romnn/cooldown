@@ -1,5 +1,5 @@
-//! The parts of a `go.mod` that the Go adapter reads: the `go` directive, every `require` with its
-//! `// indirect` marker, and every `replace` rule.
+//! The parts of a `go.mod` that the Go adapter reads: the module's path, the `go` directive, every
+//! `require` with its `// indirect` marker, and every `replace` rule.
 //!
 //! The facts come from `go mod edit -json`, Go's own parse of the file, rather than from reading the
 //! text here.
@@ -27,9 +27,11 @@ struct ReplaceRule {
     target: ModuleVersion,
 }
 
-/// The `go`, `require` and `replace` directives of a `go.mod`.
+/// The `module`, `go`, `require` and `replace` directives of a `go.mod`.
 #[derive(Default)]
 pub(crate) struct GoModFacts {
+    /// The path of the module itself.
+    pub(crate) path: String,
     /// The `go` directive's version, or `None` when the file has none.
     go_version: Option<String>,
     pub(crate) requires: HashMap<String, Require>,
@@ -80,6 +82,8 @@ impl GoModFacts {
 #[derive(Deserialize)]
 #[serde(rename_all = "PascalCase")]
 struct GoModJson {
+    #[serde(default)]
+    module: Option<ModuleVersion>,
     #[serde(default)]
     go: Option<String>,
     #[serde(default)]
@@ -147,6 +151,7 @@ pub(crate) fn from_json(json: &str) -> Result<GoModFacts, CoreError> {
         })
         .collect();
     Ok(GoModFacts {
+        path: parsed.module.map(|module| module.path).unwrap_or_default(),
         go_version: parsed.go,
         requires,
         replaces,

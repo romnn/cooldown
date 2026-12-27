@@ -466,7 +466,7 @@ async fn the_reported_workspace_is_leased_and_journaled() -> eyre::Result<()> {
         generated_members: cooldown_core::GeneratedMembers::undeclared(),
     };
 
-    // Go resolves `link/../app` as `app` before following symlinks.
+    // A workspace with the module, also behind a `..` that `go` drops with the link before it
     let elsewhere = tempfile::tempdir()?;
     std::os::unix::fs::symlink(elsewhere.path(), workspace.join("link"))?;
     std::fs::write(workspace.join("reported"), format!("{work}\n"))?;
