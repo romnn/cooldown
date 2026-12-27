@@ -1085,6 +1085,17 @@ pub trait ToolWrite: Send + Sync {
     /// Returns the stable tool-family identifier authorized to consume prepared mutations.
     fn mutation_tool(&self) -> ToolId;
 
+    /// Checks prerequisites shared by every candidate before planning a project's changes.
+    ///
+    /// A failure here stops the whole pass, including previews, before candidate isolation.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`CoreError`] if the tool cannot complete a change in this project.
+    async fn check_update(&self, _project: &Project) -> Result<()> {
+        Ok(())
+    }
+
     /// Selects where the resolver trials of a run that changes the source project run.
     fn mutation_execution(&self) -> MutationExecution<'_> {
         MutationExecution::InPlace

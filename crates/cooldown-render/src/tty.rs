@@ -1277,6 +1277,8 @@ fn render_mutation(
     }
     if unlisted {
         let _ = writeln!(out, "Changes to the lock could not be listed.");
+    } else if items.is_empty() && !errors.is_empty() {
+        let _ = writeln!(out, "Could not complete the {verb}.");
     } else if items.is_empty() {
         let _ = writeln!(out, "Nothing to {verb}.");
     }

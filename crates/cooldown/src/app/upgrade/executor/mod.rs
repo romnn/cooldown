@@ -1334,6 +1334,9 @@ impl<'a, 'b> ProjectUpgradeExecutor<'a, 'b> {
             );
         }
         self.ctx.progress.phase("resolving dependency graph");
+        if guard.is_some() && !self.acc.check_update(self.ctx.writer, self.ctx.pctx).await {
+            return ProjectRunStatus::Terminated;
+        }
         let Some(deps) = self.scoped_deps(GraphRead::Initial).await else {
             return ProjectRunStatus::Terminated;
         };

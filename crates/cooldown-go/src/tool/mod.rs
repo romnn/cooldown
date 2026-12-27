@@ -248,6 +248,16 @@ impl ToolWrite for GoTool {
         GO_ID
     }
 
+    async fn check_update(&self, project: &Project) -> Result<()> {
+        let go = self.go.project(&project.root).await?;
+        // A workspace can supply an import that the tidy after every `go get` will miss.
+        // A diff is fine here because the update can repair it.
+        if go.workspace().is_some() {
+            graph::verify_lock_current(&go).await?;
+        }
+        Ok(())
+    }
+
     fn lock_reporting(&self) -> cooldown_core::LockReporting {
         cooldown_core::LockReporting::Unpaired { lock: "go.mod" }
     }

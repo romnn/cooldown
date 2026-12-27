@@ -414,16 +414,10 @@ fn mutation_journal_restore_reverts_import_rewrites_and_removes_created_go_sum()
     Ok(())
 }
 
-/// The workspace `go env GOWORK` reports is both the shared file a run leases and the one the
-/// mutation journal covers, unless it does not list the module or `GOWORK=off` disables it.
 #[cfg(unix)]
-#[tokio::test]
-async fn the_reported_workspace_is_leased_and_journaled() -> eyre::Result<()> {
+fn workspace_tool(workspace: &camino::Utf8Path) -> eyre::Result<(GoTool, Project)> {
     use std::os::unix::fs::PermissionsExt as _;
 
-    let directory = tempfile::tempdir()?;
-    let workspace = Utf8PathBuf::from_path_buf(std::fs::canonicalize(directory.path())?)
-        .map_err(|path| eyre::eyre!("temporary path is not UTF-8: {}", path.display()))?;
     let root = workspace.join("app");
     std::fs::create_dir_all(&root)?;
     std::fs::write(root.join("go.mod"), "module example.com/app\n")?;
@@ -442,20 +436,25 @@ async fn the_reported_workspace_is_leased_and_journaled() -> eyre::Result<()> {
         indoc::formatdoc! {r#"
             #!/bin/sh
             case "$*" in
-              "env GOWORK") cat {reported} ;;
-              "work edit -json {work}") cat {listed} ;;
+              "env GOWORK") cat "{reported}" ;;
+              "work edit -json {work}") cat "{listed}" ;;
+              "mod tidy -diff")
+                echo "$GOWORK" >> probes
+                if test -f diff; then
+                  echo "diff current/go.mod tidy/go.mod"
+                else
+                  echo "go: proxy unreachable" >&2
+                fi
+                exit 1 ;;
               *) exit 1 ;;
             esac
         "#, reported = workspace.join("reported"), listed = workspace.join("listed")},
     )?;
     std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755))?;
-    let cache = tempfile::tempdir()?;
-    let http = SharedHttp::new(cache.path(), HttpOptions::default())?;
+    let http = SharedHttp::new(workspace.as_std_path(), HttpOptions::default())?;
     let tool = GoTool {
-        http,
-        proxy: OnceCell::new(),
         go: Go::with_program(script.as_str()),
-        version_lists: Mutex::new(HashMap::new()),
+        ..GoTool::from_http(http)
     };
     let project = Project {
         manifest: root.join("go.mod"),
@@ -465,6 +464,20 @@ async fn the_reported_workspace_is_leased_and_journaled() -> eyre::Result<()> {
         exclude_newer_package: std::collections::BTreeMap::new(),
         generated_members: cooldown_core::GeneratedMembers::undeclared(),
     };
+
+    Ok((tool, project))
+}
+
+/// The workspace `go env GOWORK` reports is both the shared file a run leases and the one the
+/// mutation journal covers, unless it does not list the module or `GOWORK=off` disables it.
+#[cfg(unix)]
+#[tokio::test]
+async fn the_reported_workspace_is_leased_and_journaled() -> eyre::Result<()> {
+    let directory = tempfile::tempdir()?;
+    let workspace = Utf8PathBuf::from_path_buf(std::fs::canonicalize(directory.path())?)
+        .map_err(|path| eyre::eyre!("temporary path is not UTF-8: {}", path.display()))?;
+    let (tool, project) = workspace_tool(&workspace)?;
+    let work = workspace.join("go.work");
 
     // A workspace with the module, also behind a `..` that `go` drops with the link before it
     let elsewhere = tempfile::tempdir()?;
@@ -497,7 +510,42 @@ async fn the_reported_workspace_is_leased_and_journaled() -> eyre::Result<()> {
         );
         let journal = tool.mutation_journal(&project, &Plan::default()).await?;
         assert_eq!(journal.shared_files().count(), 0);
+        tool.check_update(&project).await?;
     }
+    assert!(!project.root.join("probes").exists());
+    Ok(())
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_workspace_update_accepts_a_tidy_diff_but_stops_on_a_failed_probe() -> eyre::Result<()> {
+    let directory = tempfile::tempdir()?;
+    let workspace = Utf8PathBuf::from_path_buf(std::fs::canonicalize(directory.path())?)
+        .map_err(|path| eyre::eyre!("temporary path is not UTF-8: {}", path.display()))?;
+    let (tool, project) = workspace_tool(&workspace)?;
+    let work = workspace.join("go.work");
+    std::fs::write(workspace.join("reported"), work.as_str())?;
+    std::fs::write(
+        workspace.join("listed"),
+        r#"{"Use":[{"DiskPath":"./app"}]}"#,
+    )?;
+
+    // A network error must not be blamed on a missing sibling.
+    let error = tool.check_update(&project).await.expect_err("tidy failed");
+    assert!(matches!(error, cooldown_core::CoreError::UnverifiedLock(_)));
+    assert!(error.to_string().contains("go: proxy unreachable"));
+    assert!(
+        error
+            .to_string()
+            .contains("If you import an unpublished sibling")
+    );
+
+    // An update can repair a real diff.
+    std::fs::write(project.root.join("diff"), "")?;
+    tool.check_update(&project).await?;
+    let report = tool.verify_lock_current(&project).await?;
+    assert_eq!(report.status, cooldown_core::LockStatus::Stale);
+
     Ok(())
 }
 

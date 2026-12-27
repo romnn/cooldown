@@ -68,12 +68,18 @@ When `check` goes red, there are three ways forward — covered in [Getting star
 - If `--offline` needs a registry answer the cache lacks, `check` reports an `error` and exits with 4 even without `--fail-on-unknown-age`. A cached list that omits the locked version counts as a miss.
 - A package that is **not known to come from the public registry** `cooldown` reads has an unknown age too, since a public package of the same name says nothing about it. The page of each [tool]({{< ref "../tools/_index.md" >}}) says how it tells.
 - A **stale or absent lock** is an error (exit `4`) by default, because gating an out-of-date graph is meaningless. The error names the project whose lock is stale (`Cargo.lock is stale in /repo/incubator; run …`), so in a repository with several lockfiles you know which one to refresh. `--allow-stale-lock` (or `COOLDOWN_ALLOW_STALE_LOCK`) demotes it to a warning and skips dependency evaluation for that project; the stale graph is never treated as checked. Only the tool's own stale-lock verdict counts:
+  - **Go:** a diff from `go mod tidy -diff` for `go.mod` or `go.sum`.
   - **npm:** `npm ci`'s `EUSAGE` refusal of a lock out of sync with `package.json`, or of a missing lock.
   - **pnpm:** the frozen verification's `ERR_PNPM_OUTDATED_LOCKFILE`, `ERR_PNPM_LOCKFILE_CONFIG_MISMATCH`, `ERR_PNPM_NO_LOCKFILE`, or `ERR_PNPM_FROZEN_LOCKFILE_WITH_OUTDATED_LOCKFILE` refusal.
   - **Yarn Berry:** `YN0028` (the lockfile would be modified).
   - **Poetry:** `poetry check --lock`'s refusal of a lock whose content hash no longer matches `pyproject.toml`, or of a missing lock, when it is Poetry's sole error beside nothing but warnings.
 
   Any other verification failure, such as a registry, authentication, or configuration error, is a `tool_failed` error that `--allow-stale-lock` never demotes. Refresh in place with `--lock` when the project must be evaluated.
+
+  In a [Go workspace]({{< ref "../tools/go.md#when-a-module-imports-a-sibling" >}}), `go mod tidy`
+  ignores `go.work`. If it fails but Go can read the workspace graph, `check` still reports age
+  findings for the module's locked versions. The verification error takes precedence over any
+  violations, so the exit code is `4`.
 - A lock whose **currency cannot be established** is reported `lock_unknown`, an error `--allow-stale-lock` does not waive. `check` establishes it for the locks of Cargo, Go, uv, Poetry, npm, pnpm, Bun, Yarn Berry, Yarn Classic, Bundler, Hex, Swift, and Deno, each verified by its own tool; every other lock, pip's `requirements.txt` among them, is always `lock_unknown`. Five of these checks have limits of their own:
   - **[npm]({{< ref "../tools/npm.md" >}}):** verifies a `lockfileVersion` 2 or 3 `package-lock.json` with `npm ci --dry-run`, which needs npm 10.5.1 or newer. A lock its check cannot cover, such as one beside an `npm-shrinkwrap.json`, under a configured `workspace` filter, or with an `overrides` entry naming another source than a registry range, is unknown rather than current.
   - **[Bun]({{< ref "../tools/bun.md" >}}):** verifies a text `bun.lock` with `bun install --frozen-lockfile --dry-run`, which needs a stable Bun 1.4.5 or newer. A lock its check cannot cover, such as one whose cache configuration is disabled, under an enclosing workspace, or whose workspace members or a member's version differ from what the lock recorded, is unknown rather than current.

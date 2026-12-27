@@ -50,7 +50,7 @@ pub struct CheckOutcome {
     pub items: Vec<CheckItem>,
     /// Non-fatal diagnostics (stale lock under `--allow-stale-lock`, yanked pins, stricter-native).
     pub warnings: Vec<Diagnostic>,
-    /// Project-level errors that abort evaluation of that project.
+    /// Project-level errors that fail the gate even when individual pins can be judged.
     pub errors: Vec<Diagnostic>,
     /// The gate verdict as a process exit; see [`Exit`].
     pub exit: Exit,
@@ -105,7 +105,7 @@ impl CheckAccum {
 
 /// The outcome of the fail-closed lock-currency probe: continue evaluating, or skip this project.
 enum LockProbe {
-    /// The lock is current; continue dependency evaluation.
+    /// The locked versions can be judged independently of any recorded verification error.
     Continue,
     /// The stale lock was accepted as a warning; do not inspect a graph Cargo would have to update.
     StaleAllowed,
@@ -717,7 +717,10 @@ impl<'a> CheckRunner<'a> {
             LockProbe::StaleAllowed
         } else {
             self.acc.errors.push(diag);
-            LockProbe::Skip
+            match err {
+                cooldown_core::CoreError::UnverifiedLock(_) => LockProbe::Continue,
+                _ => LockProbe::Skip,
+            }
         }
     }
 

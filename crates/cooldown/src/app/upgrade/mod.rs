@@ -96,6 +96,21 @@ pub(super) struct UpgradeAccum {
 }
 
 impl UpgradeAccum {
+    /// Check the source while it is leased, before a preview can change the tool's workspace.
+    async fn check_update(&mut self, writer: &dyn ToolWrite, pctx: &super::ProjectCtx) -> bool {
+        if let Err(error) = writer.check_update(&pctx.project).await {
+            self.lock_statuses
+                .insert(lock_key(pctx), LockStatus::Unknown);
+            let mut diagnostic = diag_from_error(&error, pctx.tool, pctx.rel_path.as_str(), None)
+                .with_path(pctx.manifest_report_path());
+            diagnostic.message =
+                format!("No dependency changes were planned. {}", diagnostic.message);
+            self.errors.push(diagnostic);
+            return false;
+        }
+        true
+    }
+
     /// Moves what the passes held among the rows and warnings the run reports.
     fn report_holds(&mut self) {
         let held = std::mem::take(&mut self.held).into_values();
@@ -594,6 +609,9 @@ impl Workspace {
             progress.phase("preparing isolated dry-run project");
             let copy = match self.project_read_guard(pctx).await {
                 Ok(_guard) => {
+                    if !acc.check_update(writer, pctx).await {
+                        return;
+                    }
                     super::project_copy::ProjectCopy::for_preview(&pctx.project, writer).await
                 }
                 Err(error) => Err(error),

@@ -259,6 +259,17 @@ impl<'a> OutdatedRunner<'a> {
         } else {
             None
         };
+        // A failed starting lock check rules out the whole project.
+        // Reporting it on every candidate would repeat the same error in JSON.
+        if let Some(pass) = &mut dry_run
+            && !pass.planned
+            && pass.lock_statuses.get(&super::upgrade::lock_key(pctx))
+                == Some(&cooldown_core::LockStatus::Unknown)
+        {
+            self.acc.errors.append(&mut pass.errors);
+            self.acc.warnings.append(&mut pass.warnings);
+            return;
+        }
         let (planned, unsettled) = take_settlement(dry_run.as_mut());
         let judged = self.judge(pctx, &read, deps, planned).await;
 
