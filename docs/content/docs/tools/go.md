@@ -15,8 +15,8 @@ A Go project is a module: `cooldown` reads its `go.mod` and `go.sum`.
 A module that a `go.work` lists is read and changed within that workspace, but judged by its own
 `go.mod`. Where a sibling requires a newer version of the same package, the build has that one, and it
 is reported for the sibling. A version that only dependencies require is reported for every module, and
-`upgrade` and `fix` bring one in only if the policies of all modules allow it. So run cooldown for the
-whole workspace, not only for the module you build.
+`upgrade` and `fix` bring one in only if it is old enough for all of them. So run cooldown for the whole
+workspace, not only for the module you build.
 
 For a module that the `go.work` does not list, such as a `tools` module beside the workspace,
 `cooldown` turns the workspace off.

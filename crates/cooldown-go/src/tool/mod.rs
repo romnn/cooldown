@@ -13,7 +13,7 @@ use crate::mutation;
 use crate::proxy::GoProxy;
 use crate::versions::GoVersions;
 use async_trait::async_trait;
-use camino::Utf8PathBuf;
+use camino::{Utf8Path, Utf8PathBuf};
 use cooldown_core::{
     ApplyAttempt, ApplyObserver, ApplyReport, CandidateScope, Capabilities, CoreError, DepScope,
     Dependency, Diagnostic, DiagnosticKind, FetchContext, LockVerifyReport, NativePolicyLayer,
@@ -227,8 +227,8 @@ impl ToolRead for GoTool {
         graph::dependencies(&self.go.project(&project.root).await?, registry_of, scope).await
     }
 
-    async fn build_partners(&self, project: &Project) -> Result<Vec<Utf8PathBuf>> {
-        self.go.siblings(&project.root).await
+    async fn build_partners(&self, root: &Utf8Path) -> Result<Vec<Utf8PathBuf>> {
+        self.go.siblings(root).await
     }
 
     async fn native_policy(&self, _project: &Project) -> Result<Option<NativePolicyLayer>> {

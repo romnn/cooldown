@@ -897,6 +897,8 @@ pub(super) struct ProjectUpgradeExecutor<'a, 'b> {
     ws: &'a Workspace,
     ctx: UpgradeCtx<'b>,
     project_label: String,
+    /// The other projects of the run that share one build with this one, once a gate asked.
+    build_partners: Option<Vec<&'a ProjectCtx>>,
     mode: PlanMode,
     acc: &'a mut UpgradeAccum,
     lock_refreshed_by_apply: bool,
@@ -1089,6 +1091,7 @@ impl<'a, 'b> ProjectUpgradeExecutor<'a, 'b> {
         ProjectUpgradeExecutor {
             ws,
             project_label: ctx.pctx.rel_path.to_string(),
+            build_partners: None,
             mode,
             ctx,
             acc,
@@ -5682,18 +5685,22 @@ impl<'a, 'b> ProjectUpgradeExecutor<'a, 'b> {
     }
 
     /// The other projects of the run that share one build with this one.
-    async fn build_partners(&self) -> cooldown_core::Result<Vec<&'a ProjectCtx>> {
-        let ws = self.ws;
-        let current = self.ctx.pctx;
-        let same_tool = || (ws.projects().iter()).filter(|other| other.tool == current.tool);
-        // A trial can run in a copy, which has none of the other projects.
-        let source = same_tool().find(|other| other.rel_path == current.rel_path);
-        let source = source.unwrap_or(current);
-        let roots = self.ctx.reader.build_partners(&source.project).await?;
-        let is_partner = |other: &&ProjectCtx| {
-            (other.project.root.canonicalize_utf8()).is_ok_and(|root| roots.contains(&root))
-        };
-        Ok(same_tool().filter(is_partner).collect())
+    async fn build_partners(&mut self) -> cooldown_core::Result<Vec<&'a ProjectCtx>> {
+        if let Some(partners) = &self.build_partners {
+            return Ok(partners.clone());
+        }
+        // A trial can run in a copy, but the partners are those of the original.
+        let reader = self.ctx.reader;
+        let roots = reader.build_partners(self.ctx.source_root).await?;
+        let mut partners = Vec::new();
+        for other in self.ws.projects().iter().filter(|_| !roots.is_empty()) {
+            let root = other.project.root.canonicalize_utf8()?;
+            if other.tool == self.ctx.pctx.tool && roots.contains(&root) {
+                partners.push(other);
+            }
+        }
+        self.build_partners = Some(partners.clone());
+        Ok(partners)
     }
 
     /// Judges the `locked` release of `dep` by itself and by the step that brought it there, and
