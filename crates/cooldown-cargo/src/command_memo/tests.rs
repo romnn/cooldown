@@ -588,6 +588,24 @@ async fn a_resolve_kept_without_output_does_not_serve_a_graph() -> eyre::Result<
     Ok(())
 }
 
+#[tokio::test]
+async fn repetitive_metadata_fits_a_budget_smaller_than_its_stdout() -> eyre::Result<()> {
+    let mut fixture = CommandFixture::staged()?;
+    fixture.outcomes = CommandOutcomes::with_budget(Budget {
+        bytes: 4096,
+        ..Budget::DEFAULT
+    });
+    let script = SCRIPT.replace("printf '{", &format!("printf '{}{{", " ".repeat(16384)));
+    std::fs::write(fixture.fixture.join("fake-cargo"), script)?;
+    for _ in 0..2 {
+        fixture.restore_lock()?;
+        let graph = fixture.commands().metadata(&fixture.project).await?;
+        assert!(graph.roots.contains("app"));
+    }
+    assert_eq!(fixture.invocations()?, 1);
+    Ok(())
+}
+
 /// The least recently used outcome is evicted once the store is over its budget.
 #[tokio::test]
 async fn the_least_recently_used_outcome_is_evicted() -> eyre::Result<()> {

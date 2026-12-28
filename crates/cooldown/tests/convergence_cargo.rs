@@ -2434,6 +2434,59 @@ fn run_staled_fixture(workspace: &str, standalone: &str, member_from_standalone:
     fixture
 }
 
+/// The two locks share a manifest and a ceiling, so the first read of each must serve
+/// both the refresh check and the check of edits to the other project.
+#[test]
+fn upgrade_reads_each_locked_graph_once_before_the_first_project() -> color_eyre::eyre::Result<()> {
+    skip_if_missing!("cargo", Ok(()));
+    let fixture = run_staled_fixture("", "satellite", "../member");
+    fixture.write(
+        "cooldown.toml",
+        indoc! {"
+            [tool.cargo.package.itoa]
+            max-major = 1
+        "},
+    );
+    let result = fixture.cooldown_json_env(
+        &[
+            "upgrade",
+            "--major",
+            "--freeze",
+            FREEZE,
+            "--trace-dir",
+            "records",
+        ],
+        &[("COOLDOWN_NO_TRACE", "false")],
+    );
+    assert!(result.ok(), "{:?}", result.error_messages());
+
+    let trace = std::fs::read_dir(fixture.root().join("records"))?
+        .next()
+        .expect("one upgrade trace")?
+        .path();
+    let mut reads = Vec::new();
+    for record in cooldown::trace::records(&trace)? {
+        let record = record?;
+        if record["spans"]
+            .as_array()
+            .is_some_and(|spans| spans.iter().any(|span| span["name"] == "project"))
+        {
+            break;
+        }
+        let event = &record["event"];
+        if event["kind"] == "command_started"
+            && event["arguments"]
+                .as_array()
+                .is_some_and(|args| args.iter().any(|arg| arg == "--locked"))
+        {
+            reads.push(event["directory"].clone());
+        }
+    }
+    assert_eq!(reads.len(), 2, "{reads:?}");
+    assert_ne!(reads[0], reads[1]);
+    Ok(())
+}
+
 /// Runs `upgrade --major` over a [`run_staled_fixture`] and asserts the run absorbed the
 /// staleness it caused in the standalone project's lock: the run succeeds, the lock is current and
 /// on the workspace's matured `itoa`, the refresh is reported, and the result passes the gate.

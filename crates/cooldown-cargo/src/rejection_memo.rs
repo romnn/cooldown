@@ -1,6 +1,6 @@
 use parking_lot::Mutex;
 use std::collections::btree_map::Entry;
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 
 use camino::{Utf8Component, Utf8Path, Utf8PathBuf};
@@ -566,6 +566,7 @@ fn capture_files(
         .cloned()
         .collect::<Vec<_>>();
     let mut inspected = BTreeSet::new();
+    let mut resolved = HashSet::new();
     let mut contents = BTreeMap::new();
     while let Some(manifest) = manifests.pop() {
         // Manifest aliases can resolve relative dependencies against different parent directories.
@@ -580,6 +581,10 @@ fn capture_files(
         contents.insert(manifest, Some(bytes));
         for reference in references {
             let reference = resolve_reference(&reference)?;
+            // After resolution, only this path determines the tree, manifest and ancestors.
+            if !resolved.insert(reference.clone()) {
+                continue;
+            }
             if reference.is_dir() {
                 let mut discovered = BTreeSet::new();
                 collect_tree(&reference, &mut discovered, &mut visited_directories)?;

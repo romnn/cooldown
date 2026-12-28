@@ -3,7 +3,7 @@
 //! A project can path-depend on a member of another workspace, so its lock also resolves against
 //! manifests that belong to that workspace.
 
-use crate::cargocmd::{Cargo, memoizable_resolver_rejection};
+use crate::cargocmd::{Cargo, RawMeta, memoizable_resolver_rejection};
 use crate::staging::{StagingLayout, reject_custom_lockfile};
 use crate::tool::resolve_conflicted_lock;
 use async_trait::async_trait;
@@ -27,17 +27,23 @@ pub(crate) struct ObservedCargoLock {
 type Manifests = BTreeMap<Utf8PathBuf, Vec<u8>>;
 
 impl ObservedCargoLock {
-    /// Observes `project`'s lock, or returns `None` when it does not resolve as it is.
-    pub(crate) async fn observe(cargo: &Cargo, project: &Project) -> Result<Option<Self>> {
+    /// No edit can break a lock that does not resolve as it is.
+    pub(crate) async fn read(cargo: &Cargo, project: &Project) -> Result<Option<RawMeta>> {
         reject_custom_lockfile(&project.root)?;
-        let metadata = match cargo.staging_metadata(&project.root).await {
-            Ok(metadata) => metadata,
-            Err(CoreError::StaleLock(_)) => return Ok(None),
-            Err(error) if memoizable_resolver_rejection(&error) => return Ok(None),
-            Err(error) => return Err(error),
-        };
-        let layout = StagingLayout::new(project, metadata)?;
-        Ok(Some(ObservedCargoLock {
+        match cargo.locked_metadata(&project.root).await {
+            Ok(raw) => Ok(Some(raw)),
+            Err(CoreError::StaleLock(_)) => Ok(None),
+            Err(err) if memoizable_resolver_rejection(&err) => Ok(None),
+            Err(err) => Err(err),
+        }
+    }
+
+    pub(crate) fn capture(
+        cargo: &Cargo,
+        project: &Project,
+        layout: StagingLayout,
+    ) -> Result<Box<dyn ObservedLock>> {
+        Ok(Box::new(Self {
             cargo: cargo.clone(),
             project: project.clone(),
             resolvable: Mutex::new(vec![layout.manifests(|path| Some(path.to_owned()))?]),
@@ -100,7 +106,7 @@ mod tests {
     use crate::cargocmd::Cargo;
     use camino::Utf8PathBuf;
     use color_eyre::eyre;
-    use cooldown_core::{CoreError, ObservedLock as _, Project};
+    use cooldown_core::{CoreError, ObservedLock, Project};
     use indoc::{formatdoc, indoc};
     use std::os::unix::fs::PermissionsExt as _;
 
@@ -191,7 +197,7 @@ mod tests {
             Ok(())
         }
 
-        async fn observe(&self) -> eyre::Result<Option<ObservedCargoLock>> {
+        async fn observe(&self) -> eyre::Result<Option<Box<dyn ObservedLock>>> {
             let project = Project {
                 root: self.root.join("down"),
                 manifest: self.root.join("down/Cargo.toml"),
@@ -201,7 +207,11 @@ mod tests {
                 generated_members: cooldown_core::GeneratedMembers::undeclared(),
             };
             let cargo = Cargo::with_bin(self.root.join("cargo").as_str());
-            Ok(ObservedCargoLock::observe(&cargo, &project).await?)
+            let Some(raw) = ObservedCargoLock::read(&cargo, &project).await? else {
+                return Ok(None);
+            };
+            let layout = super::StagingLayout::new(&project, Cargo::topology(&raw)?)?;
+            Ok(Some(ObservedCargoLock::capture(&cargo, &project, layout)?))
         }
 
         /// What `down`'s lock answers for a trial in which `up` requires `requirement`.

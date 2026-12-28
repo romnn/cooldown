@@ -17,28 +17,28 @@ use camino::{Utf8Path, Utf8PathBuf};
 use cooldown_core::{CoreError, Project};
 
 use crate::cargocmd::{Cargo, LOCKED_METADATA_ARGS, ResolvedGraph};
-use crate::command_memo::{StagedInputs, StagedTrees};
+use crate::command_memo::{StagedInputs, StagedTrees, compress, decompress};
 use crate::lockstep::LockstepEdges;
 use crate::rejection_memo::{LockSource, MemoOperation, RejectionMemo};
 
 /// The recent locked reads of the run, newest last.
 #[derive(Debug, Default)]
 pub(crate) struct LockedReads {
-    reads: Mutex<VecDeque<LockedRead>>,
+    reads: Mutex<VecDeque<LockedRead<Arc<[u8]>>>>,
 }
 
 #[derive(Debug)]
-struct LockedRead {
+struct LockedRead<T = Arc<str>> {
     /// The directory Cargo ran in, which the graph's paths name.
     root: Utf8PathBuf,
     inputs: StagedInputs,
-    outcome: ReadOutcome,
+    outcome: ReadOutcome<T>,
 }
 
 #[derive(Debug, Clone)]
-enum ReadOutcome {
+enum ReadOutcome<T = Arc<str>> {
     /// Cargo's metadata output.
-    Graph(Arc<str>),
+    Graph(T),
     /// The detail of Cargo's refusal to read a lock that needs updating.
     Stale(String),
 }
@@ -48,12 +48,19 @@ impl LockedReads {
     const CAPACITY: usize = 16;
 
     fn get(&self, root: &Utf8Path, inputs: &StagedInputs) -> Option<ReadOutcome> {
-        self.reads
+        let outcome = self
+            .reads
             .lock()
             .iter()
             .rev()
             .find(|read| read.root == root && &read.inputs == inputs)
-            .map(|read| read.outcome.clone())
+            .map(|read| read.outcome.clone())?;
+        Some(match outcome {
+            ReadOutcome::Graph(bytes) => {
+                ReadOutcome::Graph(String::from_utf8(decompress(&bytes)?).ok()?.into())
+            }
+            ReadOutcome::Stale(detail) => ReadOutcome::Stale(detail),
+        })
     }
 
     /// Forgets every read.
@@ -63,12 +70,25 @@ impl LockedReads {
     }
 
     fn insert(&self, read: LockedRead) {
+        let outcome = match read.outcome {
+            ReadOutcome::Graph(stdout) => {
+                let Some(bytes) = compress(stdout.as_bytes()) else {
+                    return;
+                };
+                ReadOutcome::Graph(bytes.into())
+            }
+            ReadOutcome::Stale(detail) => ReadOutcome::Stale(detail),
+        };
         let mut reads = self.reads.lock();
         reads.retain(|kept| kept.root != read.root || kept.inputs != read.inputs);
         if reads.len() == Self::CAPACITY {
             reads.pop_front();
         }
-        reads.push_back(read);
+        reads.push_back(LockedRead {
+            root: read.root,
+            inputs: read.inputs,
+            outcome,
+        });
     }
 }
 

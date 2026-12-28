@@ -122,7 +122,7 @@ struct CommandKey {
 }
 
 /// The native outcome of one command.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub(crate) struct Outcome {
     /// The command's output; a successful command's stdout is dropped when its caller needs only
     /// the status (see [`Outcome::stdout_kept`]).
@@ -134,7 +134,7 @@ pub(crate) struct Outcome {
 }
 
 /// The `Cargo.lock` a command left behind.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 enum LockAfter {
     /// The lock the command started from.
     Unchanged,
@@ -151,6 +151,17 @@ enum Needs {
     Stdout,
 }
 
+/// Drop the compressor's spare capacity so the budget counts all the bytes we retain.
+pub(crate) fn compress(stdout: &[u8]) -> Option<Vec<u8>> {
+    let bytes = zstd::bulk::compress(stdout, 1).ok()?;
+    Some(bytes.into_boxed_slice().into_vec())
+}
+
+pub(crate) fn decompress(bytes: &[u8]) -> Option<Vec<u8>> {
+    let size = zstd::zstd_safe::get_frame_content_size(bytes).ok()??;
+    zstd::bulk::decompress(bytes, usize::try_from(size).ok()?).ok()
+}
+
 impl CommandOutcomes {
     fn with_budget(budget: Budget) -> Self {
         Self {
@@ -160,6 +171,14 @@ impl CommandOutcomes {
     }
 
     fn get(&self, key: &CommandKey, needs: Needs) -> Option<Arc<Outcome>> {
+        let mut outcome = self.lookup(key, needs)?;
+        if outcome.stdout_kept && outcome.output.status.success() {
+            Arc::make_mut(&mut outcome).output.stdout = decompress(&outcome.output.stdout)?;
+        }
+        Some(outcome)
+    }
+
+    fn lookup(&self, key: &CommandKey, needs: Needs) -> Option<Arc<Outcome>> {
         let mut store = self.store.lock();
         let position = store.entries.iter().position(|recorded| {
             recorded.key == *key && (needs == Needs::Status || recorded.outcome.stdout_kept)
@@ -170,7 +189,14 @@ impl CommandOutcomes {
         Some(outcome)
     }
 
-    fn insert(&self, recorded: Recorded) {
+    fn insert(&self, mut recorded: Recorded) {
+        let outcome = &mut recorded.outcome;
+        if outcome.stdout_kept && outcome.output.status.success() {
+            let Some(bytes) = compress(&outcome.output.stdout) else {
+                return;
+            };
+            Arc::make_mut(outcome).output.stdout = bytes;
+        }
         let mut store = self.store.lock();
         let Store { entries, charged } = &mut *store;
         if let Some(position) = entries.iter().position(|kept| kept.key == recorded.key)

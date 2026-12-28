@@ -729,15 +729,19 @@ impl ToolRead for FakeCargo {
         self.breaks_dependent.is_some()
     }
 
-    async fn observe_lock(
+    async fn lock_at_start(
         &self,
         project: &Project,
-    ) -> cooldown_core::Result<Option<Box<dyn cooldown_core::ObservedLock>>> {
-        let dependent = project.root.ends_with("dependent");
-        Ok(self
+    ) -> cooldown_core::Result<cooldown_core::StartingLock> {
+        let current = Some(cooldown_core::LockInputs::default());
+        let observed = self
             .breaks_dependent
-            .filter(|_| dependent)
-            .map(|(name, version)| Box::new(ObservedDependent(name, version)) as _))
+            .filter(|_| project.root.ends_with("dependent"))
+            .map(|(name, version)| Box::new(ObservedDependent(name, version)) as _);
+        Ok(cooldown_core::StartingLock {
+            current,
+            observed: Ok(observed),
+        })
     }
 }
 

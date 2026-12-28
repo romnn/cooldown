@@ -32,31 +32,6 @@ struct CargoMutationStage {
     recovery_authority: Option<RecoveryAuthority>,
 }
 
-/// The manifests a locked resolve of `project` reads: every local package's, and the root of each
-/// other workspace such a package inherits from; its members' are the root manifest and each
-/// workspace member's, as Cargo selects them.
-///
-/// # Errors
-///
-/// Returns [`CoreError::StaleLock`] when the lock does not resolve as it is, or the error that
-/// keeps Cargo from describing the locked topology.
-pub(crate) async fn lock_input_manifests(cargo: &Cargo, project: &Project) -> Result<LockInputs> {
-    reject_custom_lockfile(&project.root)?;
-    let layout = StagingLayout::new(project, cargo.staging_metadata(&project.root).await?)?;
-    Ok(LockInputs {
-        paths: layout
-            .package_roots
-            .iter()
-            .map(|root| root.join("Cargo.toml"))
-            .collect(),
-        members: layout
-            .output_paths
-            .into_iter()
-            .filter(|path| path.as_str() != "Cargo.lock")
-            .collect(),
-    })
-}
-
 #[derive(Clone)]
 pub(crate) struct StagingLayout {
     common_root: Utf8PathBuf,
@@ -262,6 +237,23 @@ fn validate_staged_inputs(inputs: &ProjectInputSnapshot) -> Result<()> {
 }
 
 impl StagingLayout {
+    pub(crate) fn lock_inputs(&self) -> LockInputs {
+        LockInputs {
+            paths: self
+                .package_roots
+                .iter()
+                .map(|root| root.join("Cargo.toml"))
+                .collect(),
+            members: self
+                .output_paths
+                .iter()
+                .filter(|path| path.as_str() != "Cargo.lock")
+                .cloned()
+                .collect(),
+            ..LockInputs::default()
+        }
+    }
+
     pub(crate) fn new(source: &Project, metadata: StagingMetadata) -> Result<Self> {
         let canonical_source = canonical_utf8(&source.root)?;
         let canonical_workspace = canonical_utf8(&metadata.workspace_root)?;
@@ -1781,7 +1773,8 @@ mod tests {
         package(&root.join("vendor/helper"), "helper")?;
         generate_lock(&root)?;
 
-        let inputs = lock_input_manifests(&Cargo::new(), &project(&root)).await?;
+        let metadata = Cargo::new().staging_metadata(&root).await?;
+        let inputs = StagingLayout::new(&project(&root), metadata)?.lock_inputs();
 
         assert!(
             inputs
@@ -1837,7 +1830,8 @@ mod tests {
         staged(&root).await?;
 
         // The lock resolves against the version the nested workspace gives `shared`.
-        let inputs = lock_input_manifests(&Cargo::new(), &project(&root)).await?;
+        let metadata = Cargo::new().staging_metadata(&root).await?;
+        let inputs = StagingLayout::new(&project(&root), metadata)?.lock_inputs();
         let nested = root.join("nested").join("Cargo.toml");
         assert!(inputs.paths.contains(&nested), "{inputs:?}");
         Ok(())

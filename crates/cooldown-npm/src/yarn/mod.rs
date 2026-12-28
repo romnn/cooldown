@@ -667,10 +667,6 @@ impl ToolRead for YarnTool {
             )))
         }
     }
-
-    async fn lock_inputs(&self, project: &Project) -> Result<cooldown_core::LockInputs> {
-        self.backend_for(project)?.lock_inputs(project).await
-    }
 }
 
 /// Registry lookups depend on the package alone, never on the lock format, so the Classic

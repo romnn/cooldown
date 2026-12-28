@@ -564,7 +564,7 @@ impl ResolvedGraph {
 }
 
 #[derive(serde::Deserialize)]
-struct RawMeta {
+pub(crate) struct RawMeta {
     packages: Vec<RawPkg>,
     workspace_members: Vec<String>,
     #[serde(default)]
@@ -1597,6 +1597,12 @@ impl Cargo {
         Ok(paths)
     }
 
+    pub(crate) async fn locked_metadata(&self, dir: &Utf8Path) -> Result<RawMeta, CoreError> {
+        let stdout = self.locked_metadata_output(dir).await?;
+        serde_json::from_str(&stdout)
+            .map_err(|error| CoreError::LockUnreadable(format!("cargo metadata: {error}")))
+    }
+
     /// Reads the locked package and target topology without allowing Cargo to rewrite the source.
     ///
     /// # Errors
@@ -1607,19 +1613,20 @@ impl Cargo {
         &self,
         dir: &Utf8Path,
     ) -> Result<StagingMetadata, CoreError> {
-        let stdout = self.locked_metadata_output(dir).await?;
-        let raw: RawMeta = serde_json::from_str(&stdout)
-            .map_err(|error| CoreError::LockUnreadable(format!("cargo metadata: {error}")))?;
-        let workspace_root = Utf8PathBuf::from(raw.workspace_root);
+        Self::topology(&self.locked_metadata(dir).await?)
+    }
+
+    pub(crate) fn topology(raw: &RawMeta) -> Result<StagingMetadata, CoreError> {
+        let workspace_root = Utf8PathBuf::from(&raw.workspace_root);
         if !workspace_root.is_absolute() {
             return Err(CoreError::LockUnreadable(
                 "cargo metadata returned a relative or empty workspace root".to_string(),
             ));
         }
-        let members: HashSet<_> = raw.workspace_members.into_iter().collect();
+        let members: HashSet<_> = raw.workspace_members.iter().collect();
         let mut packages = Vec::with_capacity(raw.packages.len());
-        for package in raw.packages {
-            let manifest_path = Utf8PathBuf::from(package.manifest_path);
+        for package in &raw.packages {
+            let manifest_path = Utf8PathBuf::from(&package.manifest_path);
             if !manifest_path.is_absolute() {
                 return Err(CoreError::LockUnreadable(
                     "cargo metadata returned a relative or empty package manifest path".to_string(),
@@ -1627,8 +1634,8 @@ impl Cargo {
             }
             let mut target_paths = package
                 .targets
-                .into_iter()
-                .map(|target| Utf8PathBuf::from(target.src_path))
+                .iter()
+                .map(|target| Utf8PathBuf::from(&target.src_path))
                 .collect::<Vec<_>>();
             if target_paths.iter().any(|path| !path.is_absolute()) {
                 return Err(CoreError::LockUnreadable(format!(
@@ -1638,12 +1645,12 @@ impl Cargo {
             target_paths.sort();
             let workspace_member = members.contains(&package.id);
             packages.push(StagingPackage {
-                id: package.id,
-                name: package.name,
-                version: package.version,
+                id: package.id.clone(),
+                name: package.name.clone(),
+                version: package.version.clone(),
                 manifest_path,
                 target_paths,
-                source: package.source,
+                source: package.source.clone(),
                 workspace_member,
             });
         }
@@ -1684,7 +1691,10 @@ impl Cargo {
     /// Returns [`CoreError::Config`] when a declared generated member names no workspace
     /// member: a declaration that matched nothing would otherwise silently leave a manifest it
     /// was meant to cover — or one that was renamed away — treated as authored.
-    fn build_graph(raw: RawMeta, generated: &GeneratedMembers) -> Result<ResolvedGraph, CoreError> {
+    pub(crate) fn build_graph(
+        raw: RawMeta,
+        generated: &GeneratedMembers,
+    ) -> Result<ResolvedGraph, CoreError> {
         let workspace_root = raw.workspace_root.clone();
         let roots: HashSet<String> = raw.workspace_members.iter().cloned().collect();
         let generated_roots = resolve_generated_roots(&raw, &roots, generated)?;
