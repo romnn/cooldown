@@ -1078,6 +1078,8 @@ mod tests {
             })?;
             let kinds: Vec<_> = events.iter().map(|event| &event["kind"]).collect();
             assert_eq!(kinds, ["artifact_started", "artifact_finished"]);
+            // Without a digest, no other read can pass for this one.
+            assert!(events[0].get("sha256").is_none());
             assert_eq!(events[1]["outcome"]["kind"], "failed");
         }
         Ok(())

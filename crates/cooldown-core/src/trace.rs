@@ -894,39 +894,37 @@ fn artifact_records(
     if !enabled() {
         return;
     }
-    let mut content = Cow::Borrowed(bytes);
-    let mut outcome = outcome;
-    if let ArtifactSource::File { role, .. } = source {
-        if !role.is_recorded_whole() {
+    let content = match source {
+        ArtifactSource::File { role, .. } if !role.is_recorded_whole() => {
             return summarized_artifact(source, bytes);
         }
         // UTF-16 can pass for UTF-8 with NUL characters.
-        let text = std::str::from_utf8(bytes).ok();
-        content = if let Some(text) = text.filter(|text| !text.contains('\0')) {
-            Cow::Owned(crate::redact::url_logins(text).into_bytes())
-        } else {
-            if matches!(outcome, ArtifactOutcome::Complete) {
-                outcome = ArtifactOutcome::Failed {
-                    reason: "the file is no UTF-8 text, so a login in it could go unnoticed",
-                };
-            }
-            Cow::Borrowed(&[])
-        };
-    }
+        ArtifactSource::File { .. } => std::str::from_utf8(bytes)
+            .ok()
+            .filter(|text| !text.contains('\0'))
+            .map(|text| Cow::Owned(crate::redact::url_logins(text).into_bytes())),
+        _ => Some(Cow::Borrowed(bytes)),
+    };
+    let outcome = match (&content, outcome) {
+        (None, ArtifactOutcome::Complete) => ArtifactOutcome::Failed {
+            reason: "the file is no UTF-8 text, so a login in it could go unnoticed",
+        },
+        (_, outcome) => outcome,
+    };
     let artifact = operation_id();
-    let sha256 = hex_sha256(&content);
+    let sha256 = content.as_deref().map(hex_sha256);
     emit_with(
         &Event::ArtifactStarted {
             artifact,
             snapshot,
             source,
-            size: Some(content.len() as u64),
-            sha256: Some(&sha256),
+            size: content.as_ref().map(|content| content.len() as u64),
+            sha256: sha256.as_deref(),
         },
         state_read,
     );
     let mut offset = 0;
-    for chunk in content.chunks(64 * 1024) {
+    for chunk in content.iter().flat_map(|content| content.chunks(64 * 1024)) {
         Event::ArtifactChunk {
             artifact,
             offset,
