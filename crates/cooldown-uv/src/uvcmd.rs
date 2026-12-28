@@ -19,16 +19,6 @@ pub struct Uv {
     offline: bool,
 }
 
-pub(crate) fn push_bound(bounds: &mut Vec<String>, bound: String, markers: &[String]) {
-    if markers.is_empty() {
-        bounds.extend(["-P".into(), bound]);
-    } else {
-        for marker in markers {
-            bounds.extend(["-P".into(), format!("{bound}; {marker}")]);
-        }
-    }
-}
-
 impl Uv {
     pub(crate) fn new(offline: bool) -> Self {
         Self {
@@ -162,12 +152,13 @@ impl Uv {
                 let Some(version) = package.registry_version() else {
                     continue;
                 };
-                let markers = if copies.len() == 1 {
-                    &[][..]
+                if copies.len() == 1 {
+                    args.extend(["-P".into(), format!("{name}=={version}")]);
                 } else {
-                    &package.resolution_markers
-                };
-                push_bound(&mut args, format!("{name}=={version}"), markers);
+                    for marker in &package.resolution_markers {
+                        args.extend(["-P".into(), format!("{name}=={version}; {marker}")]);
+                    }
+                }
             }
         }
         self.run(dir, &args).await

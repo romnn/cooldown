@@ -6,7 +6,7 @@
 use crate::artifact::{candidate_published_at, published_at_for_artifacts};
 use crate::constraints::LocalConstraints;
 use crate::cutoff::{self, cutoff_at, package_cutoffs};
-use crate::lock::{Package, UvLock, alternate_index};
+use crate::lock::{UvLock, alternate_index};
 use crate::manifest;
 use crate::native::{parse_native, uv_table};
 use crate::pypi::{PYPI, PyPi};
@@ -46,7 +46,7 @@ pub struct UvTool {
     http: SharedHttp,
     pypi: PyPi,
     uv: Uv,
-    /// The packages that PyPI does not have as locked, and whose index gave no dates.
+    /// The packages that PyPI does not have as locked, and whose index left releases undated.
     undated: parking_lot::Mutex<BTreeSet<String>>,
 }
 
@@ -82,8 +82,14 @@ impl UvTool {
         }
         let name = &dep.package.name;
         let listing = simple::releases(&self.http, index, name, &dep.current, &[]).await;
-        let mut listed = listing.iter().flatten();
-        if !listed.any(|release| release.published_at.is_some()) {
+        let undated = |release: &RawRelease| {
+            release.published_at.is_none()
+                && version::compare(release.version.as_str(), dep.current.as_str()).is_ge()
+        };
+        if !listing
+            .as_ref()
+            .is_ok_and(|listed| !listed.iter().any(undated))
+        {
             self.undated.lock().insert(name.clone());
         }
         listing.or_else(|err| pypi.map_err(|_| err))
@@ -613,45 +619,51 @@ fn locked_versions(lock: &UvLock) -> std::collections::HashMap<PackageId, String
         .collect()
 }
 
-/// The bounds under which uv may move the packages of `changes`.
+/// The highest version that the copies of each package of `changes` may end on, by their index.
 ///
-/// A local build needs an exact pin, and copies from two indexes have targets of their own.
+/// Naming a package frees all its copies, and uv applies one bound to every fork that it covers.
+/// So a bound has to admit the versions that `lock` holds and no change moves, beside the targets.
+/// It also admits the local builds of its version, which an ordered bound cannot name.
 fn upgrade_bounds(lock: &UvLock, changes: &[Change]) -> Vec<String> {
     let mut args = Vec::new();
-    let mut bounds = BTreeMap::new();
-    for change in changes {
-        let name = change.package.name.as_str();
-        let copies = lock.packages.iter().filter(|p| p.name == name);
-        let target = change.to.as_str();
-        let local = target.contains('+');
-        let elsewhere = |p: &Package| alternate_index(p.source.as_ref()) != change.package.index();
-        if local || copies.clone().any(elsewhere) {
-            let op = if local { "==" } else { "<=" };
-            let markers = lock
-                .find(&change.package, change.from.as_str())
-                .filter(|_| copies.count() > 1)
-                .map_or(&[][..], |p| p.resolution_markers.as_slice());
-            crate::uvcmd::push_bound(&mut args, format!("{name}{op}{target}"), markers);
-            continue;
-        }
-        // uv applies one bound to every fork, so it has to admit the versions that stay put.
-        let moves = |version: &str| {
-            changes
-                .iter()
-                .any(|other| other.package.name == name && other.from.as_str() == version)
-        };
-        let kept = copies
-            .filter_map(|package| package.version.as_deref())
-            .filter(|version| !moves(version));
-        let bound = bounds.entry(name).or_insert(change.to.as_str());
-        for version in kept.chain([change.to.as_str()]) {
+    let names: BTreeSet<_> = changes.iter().map(|change| &change.package.name).collect();
+    for name in names {
+        let changes = changes.iter().filter(|change| change.package.name == *name);
+        let copies = lock.packages.iter().filter(|package| package.name == *name);
+        let kept = copies.clone().filter_map(|copy| {
+            let version = copy.version.as_deref()?;
+            let moves = |change: &Change| {
+                change.package.index() == alternate_index(copy.source.as_ref())
+                    && change.from.as_str() == version
+            };
+            (!changes.clone().any(moves))
+                .then_some((alternate_index(copy.source.as_ref()), version))
+        });
+        let targets = changes
+            .clone()
+            .map(|change| (change.package.index(), change.to.as_str()));
+        let mut bounds = BTreeMap::new();
+        for (index, version) in kept.chain(targets) {
+            let bound = bounds.entry(index).or_insert(version);
             if version::compare(version, bound).is_gt() {
                 *bound = version;
             }
         }
-    }
-    for (name, bound) in bounds {
-        args.extend(["-P".into(), format!("{name}<={bound}")]);
+        for (&index, bound) in &bounds {
+            let public = bound.split_once('+').map_or(*bound, |(public, _)| public);
+            let bound = format!("{name}<={public}");
+            if bounds.len() == 1 {
+                args.extend(["-P".into(), bound]);
+                continue;
+            }
+            for copy in copies.clone() {
+                if alternate_index(copy.source.as_ref()) == index {
+                    for marker in &copy.resolution_markers {
+                        args.extend(["-P".into(), format!("{bound}; {marker}")]);
+                    }
+                }
+            }
+        }
     }
     args
 }
@@ -1670,7 +1682,17 @@ mod tests {
                     {"filename":"ferry-1.1+cpu.zip","upload-time":"2026-01-03T00:00:00Z"}
                 ]}"#,
             ),
-            ("/simple/own/", r#"{"files":[{"filename":"own-1.0.zip"}]}"#),
+            (
+                "/pypi/ferry/1.0/json",
+                r#"{"urls":[{"filename":"ferry-1.0.zip","upload_time_iso_8601":"2026-01-01T00:00:00Z"}]}"#,
+            ),
+            (
+                "/simple/own/",
+                r#"{"files":[
+                    {"filename":"own-0.9.zip","upload-time":"2026-01-02T00:00:00Z"},
+                    {"filename":"own-1.0.zip"}
+                ]}"#,
+            ),
             ("/login/ferry/", "<html>Please sign in</html>"),
             ("/login/own/", "<html>Please sign in</html>"),
         ])?;
@@ -1694,37 +1716,53 @@ mod tests {
                 pinned: false,
                 hold_edges: Vec::new(),
             };
-            let pypi = tool.pypi.releases(&dep.package, &dep.current).await;
-            let releases = tool.index_releases(&index, &dep, pypi).await;
-            let versions = releases.map(|releases| {
-                let versions = releases.iter().map(|release| release.version.to_string());
-                versions.collect::<Vec<_>>()
-            });
-            let date = tool.index_date(&index, &dep, &[]).await;
-            Ok((versions, date.is_some(), tool.release_warnings().len()))
+            let root = Utf8PathBuf::try_from(cache.path().to_path_buf())?;
+            let project = Project::detected(root.clone(), UV_ID, root.join("pyproject.toml"));
+            let fetch = FetchContext {
+                project: &project,
+                artifacts: ArtifactScope::All,
+                batch: None,
+            };
+            let candidates = cooldown_core::CandidateScope::AllowCrossMajor;
+            let versions = tool
+                .releases(&dep, &fetch, candidates)
+                .await
+                .map(|releases| {
+                    let versions = releases.iter().map(|release| release.version.to_string());
+                    versions.collect::<Vec<_>>()
+                });
+            let warned = !tool.release_warnings().is_empty();
+            tool.undated.lock().clear();
+            let dated = tool
+                .locked_release(&dep, &fetch)
+                .await?
+                .published_at
+                .is_some();
+            // An unknown age is never silent either.
+            assert_eq!(dated, tool.release_warnings().is_empty());
+            Ok((versions, dated, warned))
         };
 
         // PyPI has the locked release, so the index is not asked, whatever it would say.
-        assert_eq!(ask("simple", "ferry", "1.0").await?.0?, ["1.0"]);
-        assert_eq!(ask("login", "ferry", "1.0").await?.0?, ["1.0"]);
+        for index in ["simple", "login"] {
+            let (versions, dated, warned) = ask(index, "ferry", "1.0").await?;
+            assert_eq!(versions?, ["1.0"]);
+            assert!(dated && !warned);
+        }
         // PyPI has no CPU build.
-        let (versions, dated, warnings) = ask("simple", "ferry", "1.0+cpu").await?;
+        let (versions, dated, warned) = ask("simple", "ferry", "1.0+cpu").await?;
         assert_eq!(versions?, ["1.0+cpu", "1.1+cpu"]);
-        assert!(dated);
-        assert_eq!(warnings, 0);
+        assert!(dated && !warned);
         // The index cannot be read, so PyPI's answer stands and the package is named.
-        let (versions, dated, warnings) = ask("login", "ferry", "1.0+cpu").await?;
+        let (versions, dated, warned) = ask("login", "ferry", "1.0+cpu").await?;
         assert_eq!(versions?, ["1.0"]);
-        assert!(!dated);
-        assert_eq!(warnings, 1);
-        // PyPI does not know the package.
-        let (versions, _, warnings) = ask("simple", "own", "1.0").await?;
-        assert_eq!(versions?, ["1.0"]);
-        assert_eq!(warnings, 1);
-        std::assert_matches!(
-            ask("login", "own", "1.0").await?.0,
-            Err(CoreError::Parse(_))
-        );
+        assert!(!dated && warned);
+        // PyPI does not know the package, and its index dates only an old release.
+        let (versions, dated, warned) = ask("simple", "own", "1.0").await?;
+        assert_eq!(versions?, ["0.9", "1.0"]);
+        assert!(!dated && warned);
+        let (versions, ..) = ask("login", "own", "1.0").await?;
+        std::assert_matches!(versions, Err(CoreError::Parse(_)));
         Ok(())
     }
 
@@ -1859,12 +1897,12 @@ mod tests {
     }
 
     #[test]
-    fn local_builds_are_pinned_to_their_own_fork_and_matched_by_index() -> eyre::Result<()> {
-        let lock = UvLock::parse(indoc! {r#"
+    fn copies_from_two_indexes_have_a_bound_each() -> eyre::Result<()> {
+        let mut lock = UvLock::parse(indoc! {r#"
             version = 1
             [[package]]
             name = "ferry"
-            version = "1"
+            version = "1+cpu"
             source = { registry = "https://wheels.example/simple" }
             resolution-markers = ["sys_platform == 'linux'"]
             [[package]]
@@ -1873,23 +1911,33 @@ mod tests {
             source = { registry = "https://pypi.org/simple" }
             resolution-markers = ["sys_platform != 'linux'"]
         "#})?;
-        let mut cpu = change("ferry", "1", "2+cpu");
+        let mut cpu = change("ferry", "1+cpu", "2+cpu");
         cpu.package = lock.packages[0].registry_id();
-        let other = change("ferry", "1", "2");
+        let other = change("ferry", "1", "3");
+        let bounds = |changes: &[Change]| upgrade_bounds(&lock, changes);
         assert_eq!(
-            upgrade_bounds(&lock, &[cpu.clone(), other.clone()]),
+            bounds(&[cpu.clone(), other.clone()]),
             [
                 "-P",
-                "ferry==2+cpu; sys_platform == 'linux'",
+                "ferry<=3; sys_platform != 'linux'",
                 "-P",
-                "ferry<=2; sys_platform != 'linux'",
+                "ferry<=2; sys_platform == 'linux'",
             ]
         );
-        let mut selected = lock;
-        selected.packages[0].version = Some("2+cpu".to_owned());
-        assert!(selected.find(&cpu.package, "2+cpu").is_some());
-        assert!(selected.find(&other.package, "2+cpu").is_none());
-        assert_eq!(locked_versions(&selected).len(), 2);
+        // The copy that stays has a bound too, since uv frees both.
+        assert_eq!(
+            bounds(std::slice::from_ref(&cpu)),
+            [
+                "-P",
+                "ferry<=1; sys_platform != 'linux'",
+                "-P",
+                "ferry<=2; sys_platform == 'linux'",
+            ]
+        );
+        lock.packages[0].version = Some("2+cpu".to_owned());
+        assert!(lock.find(&cpu.package, "2+cpu").is_some());
+        assert!(lock.find(&other.package, "2+cpu").is_none());
+        assert_eq!(locked_versions(&lock).len(), 2);
         Ok(())
     }
 
