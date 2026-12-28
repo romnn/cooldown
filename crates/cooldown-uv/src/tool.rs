@@ -474,7 +474,7 @@ impl ReleaseFetcher for UvTool {
     fn release_warnings(&self) -> Vec<Diagnostic> {
         let warning = |index: &String| {
             let message = format!(
-                "cooldown gets no upload dates from {index}, so PyPI answers for its packages"
+                "{index} gives no upload dates for some packages, so PyPI was asked for them"
             );
             Diagnostic::new(DiagnosticKind::UnknownAge, message).with_tool(UV_ID.as_str())
         };
