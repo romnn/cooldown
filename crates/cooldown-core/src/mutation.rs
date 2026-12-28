@@ -286,20 +286,17 @@ impl ProjectMutationState {
     /// [`CoreError::LockConflict`] when `journal` is not a subset of this state.
     pub fn restore_journal(&mut self, journal: &ProjectMutationJournal) -> Result<()> {
         let expected = self.state_for(journal)?;
-        let mut restored = Vec::new();
-        let result = journal.restore_traced(&expected, &mut |preimage| {
-            restored.push(preimage.clone());
-        });
-        for preimage in restored {
-            if let Some(entry) = self
-                .files
-                .iter_mut()
-                .find(|file| file.path == preimage.path)
-            {
-                *entry = preimage;
-            }
+        journal.restore_traced(&expected, &mut |file| self.expect_replacement(file))
+    }
+
+    fn expect_replacement(&mut self, replacement: &ProjectMutationFile) {
+        if let Some(entry) = self
+            .files
+            .iter_mut()
+            .find(|file| file.path == replacement.path)
+        {
+            entry.clone_from(replacement);
         }
-        result
     }
 
     /// Replaces expected contents for every path carried by `other`.
@@ -507,6 +504,14 @@ pub struct BaselineFile {
     contents: Option<Vec<u8>>,
 }
 
+fn read_baseline_file(path: &Utf8Path) -> Result<Option<Vec<u8>>> {
+    match std::fs::read(path) {
+        Ok(bytes) => Ok(Some(bytes)),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(err) => Err(CoreError::Filesystem(format!("{path}: {err}"))),
+    }
+}
+
 impl MutationBaseline {
     /// Reads each project-relative path under `root`, recording an absent file as `None`.
     ///
@@ -536,11 +541,7 @@ impl MutationBaseline {
                 continue;
             }
             let absolute = root.join(path);
-            let contents = match std::fs::read(&absolute) {
-                Ok(bytes) => Some(bytes),
-                Err(err) if err.kind() == std::io::ErrorKind::NotFound => None,
-                Err(err) => return Err(CoreError::Filesystem(format!("{absolute}: {err}"))),
-            };
+            let contents = read_baseline_file(&absolute)?;
             if let Some(bytes) = &contents {
                 crate::trace::artifact(
                     crate::trace::ArtifactSource::File {
@@ -565,6 +566,38 @@ impl MutationBaseline {
     #[must_use]
     pub fn files(&self) -> &[BaselineFile] {
         &self.files
+    }
+
+    /// Rechecks the inputs outside the trial's write set, including files absent at capture.
+    /// The checked install accounts for the trial's own edits inside the write set.
+    ///
+    /// Another trial of the search can own such an input and still have its own edit on disk.
+    /// `journal` holds the file as that trial found it.
+    ///
+    /// # Errors
+    ///
+    /// Returns a conflict for a changed input or a filesystem error if it cannot be read.
+    pub fn validate(
+        &self,
+        trial: &ProjectMutationState,
+        journal: &ProjectMutationJournal,
+    ) -> Result<()> {
+        for input in &self.files {
+            if trial.file(&input.path).is_some() {
+                continue;
+            }
+            let found = match journal.files.iter().find(|file| file.path == input.path) {
+                Some(file) => file.contents.clone(),
+                None => read_baseline_file(&trial.project.path().join(&input.path))?,
+            };
+            if found != input.contents {
+                return Err(CoreError::LockConflict(format!(
+                    "{} changed independently during the upgrade search",
+                    input.path
+                )));
+            }
+        }
+        Ok(())
     }
 
     /// Records `fact` under `name`, replacing an earlier fact of that name.
@@ -877,13 +910,10 @@ impl AcceptedProjectState {
     /// Returns [`CoreError::LockConflict`] when the source no longer matches the preimage.
     /// Returns a filesystem error when a candidate cannot be installed.
     pub fn install(&self, root: &Utf8Path) -> Result<()> {
-        self.validate_source(root)?;
-        let root = self.original.project.path();
-        for (original, candidate) in self.changed_files() {
-            candidate
-                .restore_if_unchanged(root, original)
-                .map_err(|error| error.into_core_error(root.join(&candidate.path).as_std_path()))?;
-        }
+        self.original.validate_project(root)?;
+        self.inputs.validate()?;
+        self.original
+            .transition(&self.original.files, &self.candidate.files, &mut |_| {})?;
         self.validate_candidate(root)
     }
 
@@ -1199,7 +1229,10 @@ impl ProjectMutationJournal {
             transition: crate::trace::Mutation::RollbackStarted,
         }
         .emit();
-        let result = self.restore_if_unchanged_inner(expected, restored);
+        let result = self
+            .project
+            .ensure_same(&expected.project)
+            .and_then(|()| self.transition(&expected.files, &self.files, restored));
         match &result {
             Ok(()) => crate::trace::Event::Mutation {
                 project,
@@ -1217,44 +1250,51 @@ impl ProjectMutationJournal {
         result
     }
 
-    fn restore_if_unchanged_inner(
+    /// Installs a verified state only while the whole write set still matches `expected`.
+    ///
+    /// # Errors
+    ///
+    /// Returns a conflict for a different project, a mismatched write set or independent edits.
+    /// On failure `expected` tracks every replacement that landed so rollback can undo it.
+    pub fn install_if_unchanged(
         &self,
-        expected: &ProjectMutationState,
-        restored: &mut dyn FnMut(&ProjectMutationFile),
+        expected: &mut ProjectMutationState,
+        verified: &ProjectMutationState,
     ) -> Result<()> {
         self.project.ensure_same(&expected.project)?;
+        self.project.ensure_same(&verified.project)?;
+        self.transition(&expected.files.clone(), &verified.files, &mut |file| {
+            expected.expect_replacement(file);
+        })
+    }
+
+    fn transition(
+        &self,
+        expected: &[ProjectMutationFile],
+        target: &[ProjectMutationFile],
+        replaced_file: &mut dyn FnMut(&ProjectMutationFile),
+    ) -> Result<()> {
         self.project.validate_live()?;
         self.validate_shared()?;
         let root = self.project.path();
-        if !matching_write_sets(&self.files, &expected.files) || !valid_mutation_files(&self.files)
+        if !matching_write_sets(&self.files, expected)
+            || !matching_write_sets(&self.files, target)
+            || !valid_mutation_files(&self.files)
         {
             return Err(CoreError::LockConflict(
-                "rollback state does not match the mutation journal write set; left project files untouched"
+                "state does not match the mutation journal write set; left project files untouched"
                     .to_string(),
             ));
         }
-
-        for expected_file in &expected.files {
-            let live = Self::capture_file(root, &expected_file.path)?;
-            if !live.matches(expected_file) {
-                return Err(CoreError::LockConflict(format!(
-                    "{} changed independently while cooldown was verifying a mutation; left project files untouched",
-                    root.join(&expected_file.path)
-                )));
-            }
-        }
-
-        for (file, expected_file) in self.files.iter().zip(&expected.files) {
-            let live = Self::capture_file(root, &expected_file.path)?;
-            if !live.matches(expected_file) {
-                return Err(CoreError::LockConflict(format!(
-                    "{} changed independently during rollback; stopped before replacing it",
-                    root.join(&expected_file.path)
-                )));
+        // Even an untouched manifest may have influenced the verified resolution.
+        validate_state(root, expected, "while cooldown was verifying a mutation")?;
+        for (file, expected_file) in target.iter().zip(expected) {
+            if file.matches(expected_file) {
+                continue;
             }
             let replaced = file.restore_if_unchanged(root, expected_file);
             if !matches!(replaced, Err(crate::fs::DurableWriteError::NotCommitted(_))) {
-                restored(file);
+                replaced_file(file);
             }
             replaced.map_err(|error| error.into_core_error(root.join(&file.path).as_std_path()))?;
         }
@@ -1270,42 +1310,7 @@ impl ProjectMutationJournal {
     /// Returns a [`CoreError`] if the project identity changed or a file cannot
     /// be restored safely.
     pub fn restore(&self) -> Result<()> {
-        let project = self.project.path().as_str();
-        crate::trace::Event::Mutation {
-            project,
-            transition: crate::trace::Mutation::RollbackStarted,
-        }
-        .emit();
-        let result = self.restore_inner();
-        match &result {
-            Ok(()) => crate::trace::Event::Mutation {
-                project,
-                transition: crate::trace::Mutation::RolledBack,
-            }
-            .emit(),
-            Err(err) => crate::trace::Event::Mutation {
-                project,
-                transition: crate::trace::Mutation::RollbackFailed {
-                    reason: &err.to_string(),
-                },
-            }
-            .emit(),
-        }
-        result
-    }
-
-    fn restore_inner(&self) -> Result<()> {
-        self.project.validate_live()?;
-        self.validate_shared()?;
-        if !valid_mutation_files(&self.files) {
-            return Err(CoreError::Filesystem(
-                "mutation journal contains an unsafe or duplicate project path".to_string(),
-            ));
-        }
-        for file in &self.files {
-            file.restore(self.project.path())?;
-        }
-        Ok(())
+        self.restore_if_unchanged(&self.capture_state()?)
     }
 }
 
@@ -1569,29 +1574,6 @@ impl ProjectMutationFile {
         self.path == other.path
             && self.contents == other.contents
             && permissions_equal(self.permissions.as_ref(), other.permissions.as_ref())
-    }
-
-    fn restore(&self, root: &Utf8Path) -> Result<()> {
-        validate_mutation_ancestors(root, &self.path)?;
-        let path = root.join(&self.path);
-        match &self.contents {
-            Some(bytes) => {
-                if let Some(parent) = path.parent() {
-                    std::fs::create_dir_all(parent)?;
-                }
-                crate::fs::atomic_write_with_permissions(
-                    path.as_std_path(),
-                    bytes,
-                    self.permissions.as_ref(),
-                )?;
-            }
-            None => match std::fs::remove_file(&path) {
-                Ok(()) => {}
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-                Err(e) => return Err(e.into()),
-            },
-        }
-        Ok(())
     }
 
     /// Puts this file's bytes back, or removes it when it records the file absent, while the file
@@ -2652,6 +2634,73 @@ mod tests {
         std::fs::rename(&replacement, &path)?;
 
         assert_ne!(original_identity, same_file::Handle::from_path(path)?);
+        Ok(())
+    }
+
+    #[test]
+    fn large_restore_replaces_only_the_two_changed_files() -> eyre::Result<()> {
+        let directory = tempfile::tempdir()?;
+        let root = root(&directory)?;
+        let paths: Vec<_> = (0..540).map(|i| format!("member-{i}.toml")).collect();
+        for path in &paths {
+            std::fs::write(root.join(path), "original")?;
+        }
+        let journal = ProjectMutationJournal::capture(&root, &paths)?;
+        for path in ["member-0.toml", "member-539.toml"] {
+            std::fs::write(root.join(path), "candidate")?;
+        }
+        let expected = journal.capture_state()?;
+        let mut replaced = Vec::new();
+        journal.restore_traced(&expected, &mut |file| replaced.push(file.path.clone()))?;
+        assert_eq!(replaced, ["member-0.toml", "member-539.toml"]);
+        Ok(())
+    }
+
+    #[test]
+    fn install_checks_even_unchanged_paths_before_writing_any_file() -> eyre::Result<()> {
+        let directory = tempfile::tempdir()?;
+        let root = root(&directory)?;
+        let manifest = root.join("Cargo.toml");
+        let lock = root.join("Cargo.lock");
+        std::fs::write(&manifest, "original")?;
+        let journal = ProjectMutationJournal::capture(&root, ["Cargo.lock", "Cargo.toml"])?;
+        let mut baseline = journal.capture_state()?;
+        std::fs::write(&lock, "verified")?;
+        let verified = journal.capture_state()?;
+        journal.restore_if_unchanged(&verified)?;
+        std::fs::write(&manifest, "foreign edit")?;
+        std::assert_matches!(
+            journal.install_if_unchanged(&mut baseline, &verified),
+            Err(CoreError::LockConflict(_))
+        );
+        assert!(!lock.exists());
+        assert_eq!(std::fs::read_to_string(manifest)?, "foreign edit");
+        Ok(())
+    }
+
+    /// A losing trial's own edit is no foreign edit of the winner's inputs, but an edit that this
+    /// trial already found there is.
+    #[test]
+    fn an_input_that_a_later_trial_owns_is_judged_as_that_trial_found_it() -> eyre::Result<()> {
+        let directory = tempfile::tempdir()?;
+        let root = root(&directory)?;
+        let member = root.join("member.json");
+        std::fs::write(root.join("lock"), "original")?;
+        std::fs::write(&member, "original")?;
+        let inputs = MutationBaseline::read(&root, ["member.json"])?;
+        let winner = ProjectMutationJournal::capture(&root, ["lock"])?.capture_state()?;
+
+        let journal = ProjectMutationJournal::capture(&root, ["lock", "member.json"])?;
+        std::fs::write(&member, "edit of the losing trial")?;
+        inputs.validate(&winner, &journal)?;
+
+        std::fs::write(&member, "foreign edit")?;
+        let journal = ProjectMutationJournal::capture(&root, ["lock", "member.json"])?;
+        std::fs::write(&member, "original")?;
+        std::assert_matches!(
+            inputs.validate(&winner, &journal),
+            Err(CoreError::LockConflict(_))
+        );
         Ok(())
     }
 

@@ -892,6 +892,27 @@ pub(crate) struct WorkspacePeer {
     pub(crate) contexts: Vec<String>,
 }
 
+/// The directories of the project's own packages, whose manifests own binding peer contracts.
+///
+/// They are every member directory the lock records ([`NodeLock::member_paths`] — including one
+/// that declares nothing, and npm's root, whose peers the lock deliberately omits), every importer
+/// that declares something, and every local-package target (symlinked `link:` or injected `file:`).
+/// A pure-peer local package can appear in the lock only as the target of its consumers' entries.
+pub(crate) fn local_package_paths<L: NodeLock>(
+    lock: &str,
+    members: &crate::lock::MemberIndex,
+    locals: &HashMap<String, Vec<String>>,
+) -> BTreeSet<String> {
+    L::member_paths(lock)
+        .into_iter()
+        .chain(members.all_paths())
+        .chain(locals.keys().cloned())
+        // The sources validate at their parse boundary, but here lock data reaches the
+        // filesystem, so the workspace containment is checked where it matters.
+        .filter(|path| crate::lock::is_workspace_relative(path))
+        .collect()
+}
+
 /// Reads every workspace member manifest and returns its declared peer requirements with the
 /// contexts they bind in (see [`WorkspacePeer`]).
 /// A member manifest that is missing, unreadable,
@@ -904,25 +925,8 @@ fn workspace_peer_requirements<L: NodeLock>(
     members: &crate::lock::MemberIndex,
 ) -> Vec<WorkspacePeer> {
     let locals = L::local_package_consumers(lock);
-    // Candidate member dirs: every member directory the lock records ([`NodeLock::member_paths`] —
-    // including one that declares nothing, whose `package.json` still owns binding peer contracts,
-    // and npm's root, whose peers the lock deliberately omits), every importer that declares
-    // something, PLUS every local-package target (symlinked `link:` or injected `file:`) — a
-    // pure-peer local package can appear in the lock only as the target of its consumers' entries.
-    let mut paths: Vec<String> = L::member_paths(lock)
-        .into_iter()
-        .chain(members.all_paths())
-        .chain(locals.keys().cloned())
-        .collect();
-    paths.sort();
-    paths.dedup();
     let mut out = Vec::new();
-    for path in paths {
-        // Both path sources validate at their parse boundary, but this is the one place lock
-        // data reaches the filesystem — keep the workspace-containment check where it matters.
-        if !crate::lock::is_workspace_relative(&path) {
-            continue;
-        }
+    for path in local_package_paths::<L>(lock, members, &locals) {
         let Ok(body) = std::fs::read_to_string(root.join(&path).join("package.json")) else {
             continue;
         };

@@ -2120,7 +2120,7 @@ async fn initially_refused_newest_parent_tries_an_older_target() -> eyre::Result
 
 /// Failed parent fallbacks retain the highest sibling target that settled safely.
 #[tokio::test]
-async fn exhausted_parent_fallbacks_replay_the_best_safe_sibling_subset() -> eyre::Result<()> {
+async fn exhausted_parent_fallbacks_keep_the_best_safe_sibling_subset() -> eyre::Result<()> {
     let CargoFixture {
         directory: _directory,
         workspace,
@@ -2155,13 +2155,8 @@ async fn exhausted_parent_fallbacks_replay_the_best_safe_sibling_subset() -> eyr
             .any(|line| line.contains("parent@1.4.0") && line.contains("sibling@1.4.0")),
         "{trials}"
     );
-    // One attempt discovers the safe subset; another installs it after all trials restore.
     assert!(
-        trials
-            .lines()
-            .filter(|line| line.contains("sibling@1.3.0"))
-            .count()
-            >= 2,
+        trials.lines().any(|line| line.contains("sibling@1.3.0")),
         "{trials}"
     );
     assert!(
@@ -2242,7 +2237,7 @@ async fn persistent_blocker_in_two_hundred_candidates_has_bounded_fallback() -> 
         199
     );
     let trials = std::fs::read_to_string(project.root.join("trials"))?;
-    // Initial resolver isolation and final replay are separate from the fallback budget.
+    // Initial resolver isolation is separate from the fallback budget.
     let fallback: Vec<_> = trials
         .lines()
         .filter(|line| {
@@ -2252,7 +2247,7 @@ async fn persistent_blocker_in_two_hundred_candidates_has_bounded_fallback() -> 
         })
         .collect();
     assert_eq!(fallback.len(), 3, "{trials}");
-    assert!(trials.lines().count() <= 6, "{trials}");
+    assert!(trials.lines().count() <= 5, "{trials}");
     Ok(())
 }
 
@@ -2678,7 +2673,7 @@ fn crashes(targets: &[&'static str]) -> Overrides {
 
 /// Every lower-line trial of the held parent fails, as Cargo's crash did in #130: the failure
 /// is reported once for the project, every bounded attempt still runs, and the verified sibling
-/// is replayed and lands beside the parent's original hold.
+/// lands beside the parent's original hold.
 #[tokio::test]
 async fn failed_fallback_trials_are_reported_and_keep_the_verified_set() -> eyre::Result<()> {
     let CargoFixture {
@@ -2718,7 +2713,7 @@ async fn failed_fallback_trials_are_reported_and_keep_the_verified_set() -> eyre
     }
     assert_eq!(
         trials.lines().last(),
-        Some("1.0.0:sibling@1.4.0"),
+        Some("1.0.0:sibling@1.4.0,parent@1.1.0"),
         "{trials}"
     );
     Ok(())
@@ -2828,7 +2823,7 @@ async fn failed_fallback_trials_keep_an_earlier_better_fallback() -> eyre::Resul
         4,
         true,
         Vec::new(),
-        crashes(&["sibling@1.2.0", "sibling@1.1.0"]),
+        crashes(&["parent@1.2.0", "parent@1.1.0"]),
     )?;
     let outcome = workspace.upgrade(&RunOpts::default()).await;
     assert_project_error(&outcome.errors, &outcome.items, CRASH);
@@ -2848,16 +2843,17 @@ async fn failed_fallback_trials_keep_an_earlier_better_fallback() -> eyre::Resul
         ]
     );
     let trials = std::fs::read_to_string(project.root.join("trials"))?;
-    assert_eq!(trials_with(&trials, "sibling@1.2.0"), 1, "{trials}");
-    assert_eq!(trials_with(&trials, "sibling@1.1.0"), 1, "{trials}");
-    // The parent's individual retries build on the kept best rather than on nothing.
-    for parent in ["parent@1.3.0", "parent@1.2.0", "parent@1.1.0"] {
+    assert_eq!(trials_with(&trials, "sibling@1.2.0"), 0, "{trials}");
+    assert_eq!(trials_with(&trials, "sibling@1.1.0"), 0, "{trials}");
+    // Each retry of the last candidate keeps the verified sibling and runs once.
+    for parent in ["parent@1.2.0", "parent@1.1.0"] {
         let retry = format!("1.0.0:sibling@1.3.0,{parent}");
-        assert!(trials.lines().any(|line| line == retry), "{trials}");
+        let runs = trials.lines().filter(|line| *line == retry).count();
+        assert_eq!(runs, 1, "{trials}");
     }
     assert_eq!(
         trials.lines().last(),
-        Some("1.0.0:sibling@1.3.0"),
+        Some("1.0.0:sibling@1.3.0,parent@1.1.0"),
         "{trials}"
     );
     Ok(())
@@ -2900,14 +2896,14 @@ async fn an_independent_fallback_lands_after_failed_trials() -> eyre::Result<()>
     let trials = std::fs::read_to_string(project.root.join("trials"))?;
     assert_eq!(
         trials.lines().last(),
-        Some("1.0.0:parent@1.3.0"),
+        Some("1.0.0:parent@1.3.0,sibling@1.1.0"),
         "{trials}"
     );
     Ok(())
 }
 
 /// With every planned change held and every fallback trial failing, nothing is verified: the
-/// failure is reported once, nothing replays, and nothing lands.
+/// failure is reported once and nothing lands.
 #[tokio::test]
 async fn failed_fallback_trials_with_nothing_verified_land_nothing() -> eyre::Result<()> {
     let CargoFixture {
@@ -2953,18 +2949,15 @@ async fn failed_fallback_trials_with_nothing_verified_land_nothing() -> eyre::Re
         ]
     );
     // The initial trial, then three joint and three individual attempts per candidate, all
-    // failed, and no replay.
+    // failed.
     let trials = std::fs::read_to_string(project.root.join("trials"))?;
     assert_eq!(trials.lines().count(), 10, "{trials}");
     Ok(())
 }
 
-/// A failed fallback trial that leaves a restore conflict still stops the project without a
-/// replay: whether its apply reports recovery evidence it still owns while the rollback itself
-/// succeeds, or the rollback meets the lock it rewrote, which is kept.
+/// A restore conflict stops the search even if the outer rollback succeeds.
 #[tokio::test]
-async fn a_failed_fallback_trial_with_a_restore_conflict_stops_without_a_replay() -> eyre::Result<()>
-{
+async fn a_failed_fallback_trial_with_a_restore_conflict_stops_the_search() -> eyre::Result<()> {
     for failure in [Failure::PendingRecovery, Failure::Drift] {
         let CargoFixture {
             directory: _directory,
@@ -3198,7 +3191,7 @@ async fn fast_mode_lands_less_but_stays_within_policy() -> eyre::Result<()> {
 }
 
 /// `--fast` still lands every candidate that settles: the safe companion of a held parent is
-/// replayed and committed, and nothing is noted when nothing stays held.
+/// committed, and nothing is noted when nothing stays held.
 #[tokio::test]
 async fn fast_mode_commits_the_settled_companions() -> eyre::Result<()> {
     let CargoFixture {

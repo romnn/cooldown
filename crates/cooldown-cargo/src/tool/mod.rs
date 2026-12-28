@@ -5950,8 +5950,7 @@ impl ToolWrite for CargoTool {
     ) -> Result<ProjectMutationJournal> {
         // Capture the lock and every manifest a rewrite could touch (the root, for
         // `[workspace.dependencies]`, plus each declaring member) so a rejected trial rolls back
-        // both the re-lock and any constraint edit. Capturing an unmodified manifest is harmless —
-        // restore only runs on rollback and rewrites identical bytes.
+        // both the re-lock and any constraint edit.
         let mut relative: BTreeSet<Utf8PathBuf> = BTreeSet::new();
         relative.insert(Utf8PathBuf::from("Cargo.lock"));
         relative.insert(Utf8PathBuf::from("Cargo.toml"));

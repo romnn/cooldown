@@ -6,9 +6,8 @@
 //! version.
 //! Cargo retries up to three older adoptable targets on the selected line when remediation cannot
 //! settle the candidate, with companions co-planned and the graph restored before each attempt.
-//! A trial whose violation cannot be cleared is restored and partitioned;
-//! the safe subset is replayed and committed together while unsafe singletons report
-//! `TransitiveInCooldown`.
+//! A trial whose violation cannot be cleared is restored and partitioned.
+//! The run installs the best verified trial and reports why it held the remaining changes.
 //! By default no committed lock has a cooldown violation that the upgrade did not start with.
 //! `fix` is the dual, downgrading too-fresh pins.
 

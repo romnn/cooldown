@@ -4063,3 +4063,97 @@ fn upgrade_holds_a_package_whose_patch_it_would_orphan() -> eyre::Result<()> {
     assert!(detail.contains("ERR_PNPM_UNUSED_PATCH"), "{detail}");
     assert_bare_pnpm_accepts_the_lock(&fixture, "bare pnpm reads the upgraded project")
 }
+
+/// The first resolve can carry the older transitive copy of d3-selection along only while
+/// a held candidate is present.
+/// Trying the current TypeScript line must leave every independent upgrade intact.
+#[test]
+fn upgrade_keeps_every_members_verified_move_beside_a_held_major() -> eyre::Result<()> {
+    skip_if_missing!("pnpm", Ok(()));
+    let fixture = Fixture::pnpm().tag_independent();
+    fixture.write(
+        "package.json",
+        indoc! {r#"
+        {
+          "name": "app",
+          "version": "0.1.0",
+          "private": true,
+          "dependencies": {
+            "@xyflow/react": "13.0.3",
+            "nanoid": "^5.1.5",
+            "react": "^19.0.0",
+            "react-dom": "^19.0.0"
+          },
+          "devDependencies": {
+            "@types/d3-selection": "^3.0.14",
+            "eslint": "^9.0.0",
+            "typescript": "^6.0.2",
+            "typescript-eslint": "^8.72.2"
+          }
+        }
+    "#},
+    );
+    let members = ["one", "two", "three"];
+    for name in members {
+        let manifest = serde_json::json!({
+            "name": name, "private": true, "version": "1.0.0",
+            "dependencies": { "kleur": "^3.0.0" }
+        });
+        fixture.write(&format!("pkgs/{name}/package.json"), &manifest.to_string());
+    }
+    let overrides = indoc! {r#"
+        overrides:
+          "@xyflow/system>@types/d3-selection": 3.0.13
+          "@types/d3-drag>@types/d3-selection": 3.0.13
+          "@types/d3-zoom>@types/d3-selection": 3.0.13
+          "@types/d3-transition>@types/d3-selection": 3.0.13
+          typescript: 6.0.2
+          nanoid: 5.1.5
+    "#};
+    fixture.write(
+        "pnpm-workspace.yaml",
+        &format!("{WORKSPACE_YAML}{overrides}"),
+    );
+    let seed = "2026-12-27T00:00:00Z";
+    seed_lock(&fixture, seed);
+    fixture.write("pnpm-workspace.yaml", WORKSPACE_YAML);
+    seed_lock(&fixture, seed);
+    let starting = pnpm_releases(&fixture.read_bytes("pnpm-lock.yaml"));
+    for version in ["3.0.13", "3.0.14"] {
+        assert!(starting.contains(&("@types/d3-selection".to_string(), version.to_string())));
+    }
+
+    let upgrade =
+        fixture.cooldown_json(&["upgrade", "--major", "--freeze", "2026-12-21T00:00:00Z"]);
+    assert!(upgrade.ok(), "{upgrade:?}");
+    assert!(
+        upgrade.items().iter().any(|item| {
+            item["name"] == "typescript"
+                && item["skipped"]["reason"] == "peer_held"
+                && item["to"]
+                    .as_str()
+                    .is_some_and(|target| target.starts_with("7."))
+        }),
+        "{upgrade:?}"
+    );
+    for name in ["eslint", "nanoid", "kleur"] {
+        assert!(
+            upgrade.applied_names().contains(name),
+            "{name}: {upgrade:?}"
+        );
+    }
+    let landed = upgrade.change_for("kleur").expect("kleur landed");
+    assert!(landed.to.starts_with("4."));
+    for name in members {
+        let manifest: serde_json::Value =
+            serde_json::from_slice(&fixture.read_bytes(&format!("pkgs/{name}/package.json")))?;
+        assert_eq!(
+            manifest
+                .pointer("/dependencies/kleur")
+                .and_then(serde_json::Value::as_str),
+            Some(format!("^{}", landed.to).as_str()),
+            "{name}"
+        );
+    }
+    assert_bare_pnpm_accepts_the_lock(&fixture, "verified workspace")
+}

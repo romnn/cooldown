@@ -955,8 +955,8 @@ impl PreparedMutation {
     /// The read-only files the adapter captured when this operation was prepared
     /// ([`ToolWrite::mutation_baseline`]), shared with every subset derived from it.
     #[must_use]
-    pub fn baseline(&self) -> &MutationBaseline {
-        self.baseline.as_ref()
+    pub fn baseline(&self) -> &Arc<MutationBaseline> {
+        &self.baseline
     }
 
     /// Binds a finished adapter report and postimage to this operation's mutation authority.
@@ -1069,8 +1069,6 @@ pub enum TargetFallback {
     ///
     /// Every held or rejected candidate enters the lower-target retries, and a candidate with no
     /// lower target keeps its original target in them.
-    /// The accepted subset is replayed from the restored baseline even when no candidate has an
-    /// alternative.
     /// `upgrade --fast` skips the lower targets.
     LowerThenCurrentLine,
 }
