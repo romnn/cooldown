@@ -5360,3 +5360,159 @@ fn a_transitive_crossing_cannot_cost_its_requirers_upgrade() {
     );
     assert_eq!(cargo_lock_versions_of("rand", &lock), ["0.8.5"]);
 }
+
+const SCALE_AS_OF: CargoAsOf = CargoAsOf {
+    seed: "2025-02-19T12:00:00Z",
+    run: "2025-03-01T00:00:00Z",
+};
+
+const SCALE_UPGRADES: &[(&str, &str, &str)] = &[
+    ("itoa", "0.4.8", "1.0.14"),
+    ("bitflags", "1.3.2", "2.8.0"),
+    ("cfg-if", "0.1.10", "1.0.0"),
+    ("byteorder", "0.5.3", "1.5.0"),
+    ("hex", "0.3.2", "0.4.3"),
+];
+
+fn large_workspace(members: &[(&str, &str, &str)]) -> Fixture {
+    let fixture = Fixture::cargo(SCALE_AS_OF);
+    let package = |dir: &str, name: &str, dependencies: &str| {
+        let path = Path::new(dir);
+        let manifest = formatdoc! {r#"
+            [package]
+            name = "{name}"
+            version = "0.1.0"
+            edition = "2021"
+
+            [dependencies]
+            {dependencies}
+        "#};
+        fixture
+            .write(path.join("Cargo.toml").to_str().unwrap(), &manifest)
+            .write(path.join("src/lib.rs").to_str().unwrap(), "");
+    };
+    // Each serde release requires exactly its matching serde_derive release.
+    // The seed falls just before the pair's February 20 release.
+    let root = indoc! {r#"
+        serde = "1.0.217"
+        serde_derive = "1.0.217"
+        ryu = "=1.0.18"
+        glint = { path = "glint" }
+
+        [workspace]
+        members = ["tiles/*"]
+        exclude = ["glint", "kiosk"]
+    "#};
+    package(".", "nightglass", root);
+    for (index, &(name, from, _)) in members.iter().enumerate() {
+        let member = format!("tile-{index}");
+        let requirement = format!(r#"{name} = "{from}""#);
+        package(&format!("tiles/{member}"), &member, &requirement);
+    }
+    // Only the non-member glint declares base64, so crossing from 0.21 to 0.22
+    // depends on cooldown reading its wide transitive requirement.
+    package("glint", "glint", r#"base64 = "0""#);
+    let nested = indoc! {r#"
+        tile-0 = { path = "../tiles/tile-0" }
+        memchr = "1.0.2"
+
+        [workspace]
+    "#};
+    package("kiosk", "kiosk", nested);
+    let cargo = |args: &[&str]| {
+        fixture.run_tool("cargo", args, &[]).expect_success();
+    };
+    cargo(&["generate-lockfile"]);
+    cargo(&["generate-lockfile", "--manifest-path", "kiosk/Cargo.toml"]);
+    cargo(&["update", "-p", "base64", "--precise", "0.21.7"]);
+    fixture
+}
+
+/// The nested workspace resolves tile-0 too, so changing its itoa requirement
+/// must update both locks alongside the nested workspace's own upgrade.
+#[test]
+fn large_workspace_lands_every_independent_upgrade() {
+    skip_if_missing!("cargo");
+    let members = SCALE_UPGRADES.repeat(100);
+    let fixture = large_workspace(&members);
+    let before = fixture.read_bytes("Cargo.lock");
+    assert_eq!(cargo_lock_versions_of("base64", &before), ["0.21.7"]);
+
+    let freeze = SCALE_AS_OF.run;
+    let args = ["upgrade", "--major", "--rewrite", "--freeze", freeze];
+    let first = fixture.cooldown_json(&args);
+    assert!(first.ok(), "{first:?}");
+    let lock = fixture.read_bytes("Cargo.lock");
+    let assert_requirement = |path: &str, name: &str, to: &str| {
+        let text = String::from_utf8(fixture.read_bytes(path)).unwrap();
+        let manifest: toml::Value = toml::from_str(&text).unwrap();
+        assert_eq!(
+            manifest["dependencies"][name].as_str(),
+            Some(to),
+            "{path} {name}"
+        );
+    };
+    for (index, &(name, _, to)) in members.iter().enumerate() {
+        assert_requirement(&format!("tiles/tile-{index}/Cargo.toml"), name, to);
+    }
+    for &(name, from, to) in SCALE_UPGRADES {
+        let expected = ChangeVersions::new(from, to);
+        assert_eq!(first.applied_change_for(name), Some(expected), "{name}");
+        assert_eq!(cargo_lock_versions_of(name, &lock), [to], "{name}");
+    }
+    for name in ["serde", "serde_derive"] {
+        assert_requirement("Cargo.toml", name, "1.0.218");
+        let expected = ChangeVersions::new("1.0.217", "1.0.218");
+        assert_eq!(first.applied_change_for(name), Some(expected), "{name}");
+        assert_eq!(cargo_lock_versions_of(name, &lock), ["1.0.218"], "{name}");
+    }
+    // Only the non-member glint declares base64, so the report can prove
+    // the two lock releases separately without pairing them through a member.
+    let releases = first.lock_releases(".");
+    for row in ["-base64 0.21.7", "+base64 0.22.1"] {
+        assert!(
+            releases.iter().any(|release| release == row),
+            "{row}: {releases:?}"
+        );
+    }
+    assert_eq!(cargo_lock_versions_of("base64", &lock), ["0.22.1"]);
+    assert_eq!(cargo_lock_versions_of("ryu", &lock), ["1.0.18"]);
+    let nested = fixture.read_bytes("kiosk/Cargo.lock");
+    assert_eq!(
+        first.applied_change_for("memchr"),
+        Some(ChangeVersions::new("1.0.2", "2.7.4"))
+    );
+    assert_requirement("kiosk/Cargo.toml", "memchr", "2.7.4");
+    assert_eq!(cargo_lock_versions_of("memchr", &nested), ["2.7.4"]);
+    assert_eq!(cargo_lock_versions_of("itoa", &nested), ["1.0.14"]);
+
+    for manifest in ["Cargo.toml", "kiosk/Cargo.toml"] {
+        let metadata = [
+            "metadata",
+            "--locked",
+            "--format-version",
+            "1",
+            "--manifest-path",
+            manifest,
+        ];
+        fixture.run_tool("cargo", &metadata, &[]).expect_success();
+    }
+    let check = fixture.cooldown_json(&["check", "--freeze", freeze]);
+    assert!(check.ok(), "{check:?}");
+    assert!(check.summary_checked() > 0, "{check:?}");
+    assert_eq!(check.summary_violations(), 0);
+
+    let files = support::project_files(fixture.root());
+    let second = fixture.cooldown_json(&args);
+    assert!(second.ok(), "{second:?}");
+    assert_eq!(second.summary_applied(), 0, "{second:?}");
+    assert!(
+        files == support::project_files(fixture.root()),
+        "second upgrade changed files"
+    );
+    for report in [&first, &second] {
+        assert_eq!(report.summary_skipped(), 1, "{report:?}");
+        let detail = report.skip_detail_for("ryu").unwrap_or_default();
+        assert!(detail.contains("pinned to exactly 1.0.18"), "{detail}");
+    }
+}
