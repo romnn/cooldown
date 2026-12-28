@@ -170,9 +170,10 @@ fn fake_pnpm_answering_exclusions(
         &script,
         formatdoc! {r#"
             #!/bin/sh
-            fixture_root="$(dirname "$(dirname "$0")")/$(basename "$PWD")"
+            # The temporary directory of macOS is behind a symbolic link.
+            fixture_root="$(cd "$(dirname "$0")/.." && pwd -P)/$(basename "$PWD")"
             mkdir -p "$fixture_root/.git"
-            if [ "$PWD" = "$fixture_root" ]; then
+            if [ "$(pwd -P)" = "$fixture_root" ]; then
                 echo "$*" >> "$fixture_root/.git/legs.log"
             else
                 case "$*" in
