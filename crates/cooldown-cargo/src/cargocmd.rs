@@ -1150,15 +1150,15 @@ fn req_floor(req: &str) -> Option<String> {
 /// Returns [`CoreError::Config`] naming the first declared name no member carries, beside the
 /// members that exist, so a typo, a renamed crate, or a deleted one is caught in every command
 /// that reads the graph rather than quietly narrowing nothing.
-fn resolve_generated_roots(
+pub(crate) fn resolve_generated_roots(
     raw: &RawMeta,
-    roots: &HashSet<String>,
     generated: &GeneratedMembers,
 ) -> Result<HashSet<String>, CoreError> {
     let mut resolved = HashSet::new();
     if generated.names().is_empty() {
         return Ok(resolved);
     }
+    let roots: HashSet<&String> = raw.workspace_members.iter().collect();
     let members: HashMap<&str, &str> = raw
         .packages
         .iter()
@@ -1691,13 +1691,10 @@ impl Cargo {
     /// Returns [`CoreError::Config`] when a declared generated member names no workspace
     /// member: a declaration that matched nothing would otherwise silently leave a manifest it
     /// was meant to cover — or one that was renamed away — treated as authored.
-    pub(crate) fn build_graph(
-        raw: RawMeta,
-        generated: &GeneratedMembers,
-    ) -> Result<ResolvedGraph, CoreError> {
+    fn build_graph(raw: RawMeta, generated: &GeneratedMembers) -> Result<ResolvedGraph, CoreError> {
         let workspace_root = raw.workspace_root.clone();
         let roots: HashSet<String> = raw.workspace_members.iter().cloned().collect();
-        let generated_roots = resolve_generated_roots(&raw, &roots, generated)?;
+        let generated_roots = resolve_generated_roots(&raw, generated)?;
         let mut packages = HashMap::new();
         let mut candidates = EdgeCandidates::default();
         let mut msrv = MsrvIndex::default();

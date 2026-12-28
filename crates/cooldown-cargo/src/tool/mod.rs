@@ -29,7 +29,7 @@
 use crate::CARGO_ID;
 use crate::cargocmd::{
     Cargo, ConflictParty, PackageKey, RequiredBy, ResolvedGraph, RustVersion, conflict_parties,
-    memoizable_resolver_rejection, seed_resolver_rejection,
+    memoizable_resolver_rejection, resolve_generated_roots, seed_resolver_rejection,
 };
 use crate::command_memo::{CommandOutcomes, MemoizedCargo, StagedTrees};
 use crate::edges;
@@ -711,7 +711,7 @@ impl ToolRead for CargoTool {
             Cargo::topology(&raw).and_then(|metadata| StagingLayout::new(project, metadata));
         // A bad generated-member declaration prevents a refresh, but the lock still gets a say in
         // another project's edits.
-        let current = Cargo::build_graph(raw, &project.generated_members)
+        let current = resolve_generated_roots(&raw, &project.generated_members)
             .ok()
             .map(|_| {
                 layout
