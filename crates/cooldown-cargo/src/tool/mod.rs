@@ -580,6 +580,10 @@ impl ToolRead for CargoTool {
         version::classify_kind(from, to)
     }
 
+    fn release_companions(&self, change: &Change, graph: &[Dependency]) -> Vec<PackageId> {
+        crate::lockstep::release_companions(change, graph)
+    }
+
     fn transitive_upgrade_releases(
         &self,
         project: &Project,

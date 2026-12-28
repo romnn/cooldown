@@ -570,10 +570,12 @@ the in-line release. The retry is bounded and best effort: one attempt with
 every such in-line move on top of what already landed, then one per package when there are
 several. Nothing that already landed is traded away for it.
 
+If the resolver also refuses a security fix on the current line, `upgrade --major` shows
+the fix and its own reason beside the held major.
+
 On Cargo, only the exact security fix gets the shorter window. If Cargo refuses the fix and
 a declared crate in the same release still has to wait, the row names that crate and the UTC
-date when its window ends. Try again then. With `--major`, a held fix on the current line
-gets its own row beside the held major.
+date when its window ends. Try again then.
 
 ## Projects that resolve against each other
 

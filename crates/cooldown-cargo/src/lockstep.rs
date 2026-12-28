@@ -16,7 +16,7 @@
 
 use crate::cargocmd::ResolvedGraph;
 use crate::lockfile::{CargoLock, PackageKey};
-use cooldown_core::GraphHoldKind;
+use cooldown_core::{Change, Dependency, GraphHoldKind, PackageId};
 use parking_lot::Mutex;
 use std::collections::{BTreeSet, HashMap};
 
@@ -163,11 +163,7 @@ impl LockstepEdges {
 ///
 /// Only the graph that produced the verdicts can explain a hold.
 /// The run-wide edges used to retry a resolve can include other projects and trials.
-#[must_use]
-pub fn release_family(
-    change: &cooldown_core::Change,
-    graph: &[cooldown_core::Dependency],
-) -> BTreeSet<String> {
+pub(crate) fn release_companions(change: &Change, graph: &[Dependency]) -> Vec<PackageId> {
     let mut pins = HashMap::<_, BTreeSet<_>>::new();
     for dep in graph.iter().filter(|dep| dep.current == change.from) {
         let child = PackageKey::new(&dep.package.name, dep.current.as_str());
@@ -184,7 +180,14 @@ pub fn release_family(
     let start = PackageKey::new(&change.package.name, change.from.as_str());
     closure([start], &pins, |_| false)
         .into_iter()
-        .map(|node| node.name)
+        .filter(|node| node.name != change.package.name)
+        .map(|node| {
+            PackageId::new(
+                change.package.tool,
+                node.name,
+                change.package.registry.clone(),
+            )
+        })
         .collect()
 }
 

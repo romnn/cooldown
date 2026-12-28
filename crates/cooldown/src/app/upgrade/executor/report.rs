@@ -1,5 +1,5 @@
 use crate::app::{SkippedInfo, UpgradeItem};
-use cooldown_core::{Change, Dependency, SkipReason, Status, WindowSpec};
+use cooldown_core::{Change, Dependency, SkipReason, Status, ToolRead, WindowSpec};
 
 /// Builds the user-facing message for a skipped version change.
 ///
@@ -68,23 +68,20 @@ pub(in crate::app::upgrade) fn plan_item(
 }
 
 /// A declared companion still in cooldown at the exact version of a security fix.
-/// Cargo alone can tell whether a later attempt to move the family will resolve.
+/// The resolver still decides whether the packages can move together.
 pub(super) fn cooling_companion(
+    reader: &dyn ToolRead,
     change: &Change,
     graph: &[Dependency],
     judged: &[crate::app::FetchedRelease<super::Judged>],
     now: jiff::Timestamp,
 ) -> Option<String> {
-    let family = cooldown_cargo::release_family(change, graph);
+    let companions = reader.release_companions(change, graph);
     judged
         .iter()
         .filter_map(|fact| {
             let dep = &fact.dependency;
-            if !dep.direct
-                || dep.current != change.from
-                || dep.package == change.package
-                || !family.contains(&dep.package.name)
-            {
+            if !dep.direct || dep.current != change.from || !companions.contains(&dep.package) {
                 return None;
             }
             let verdict = &fact.result.as_ref().ok()?.verdict;

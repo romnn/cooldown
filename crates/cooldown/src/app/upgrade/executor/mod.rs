@@ -200,7 +200,7 @@ struct PlannedMove {
     /// major, which its requirers moved to.
     /// Empty for a downgrade, whose hold is over only once its release is gone.
     reaches: Vec<Version>,
-    /// A declared crate in the same lockstep release still waiting for its own window.
+    /// A declared package in the same release still waiting for its own window.
     cooling_companion: Option<String>,
 }
 
@@ -606,6 +606,14 @@ enum UpgradeTrialResult {
     Settled(Box<VerifiedTrial>),
     Blocked(TrialBlock),
     Aborted(Vec<BatchOutcome>),
+}
+
+/// What remains for the partition search after trying a group beside the accepted moves.
+enum GroupDecision {
+    Improved,
+    Unchanged,
+    Split,
+    Failed,
 }
 
 /// The files and evidence of one resolution, including any reconciliation and native edits.
@@ -2033,44 +2041,58 @@ impl<'a, 'b> ProjectUpgradeExecutor<'a, 'b> {
             groups.push(retry);
             groups.next_trial(search.accepted())
         }) {
-            let block = match self.try_upgrade_group(&group.changes, search).await? {
-                UpgradeTrialResult::Settled(mut trial) => {
-                    let held = self.trial_holds(&group.group, &mut trial);
-                    match search.consider(trial) {
-                        Ok(improved) => {
-                            if improved {
-                                stale_holds = search.rejected.len();
-                            }
-                            search.rejected.extend(held);
-                            continue;
-                        }
-                        Err(_) if group.group.len() == 1 && !held.is_empty() => {
-                            search.rejected.extend(held);
-                            continue;
-                        }
-                        Err(block) => block,
-                    }
-                }
-                UpgradeTrialResult::Blocked(block) => block,
-                UpgradeTrialResult::Aborted(outcomes) => {
-                    self.settle_failed_trial(&mut search.rollback, outcomes)?;
-                    self.ctx.progress.candidates_decided(&group.group);
-                    continue;
-                }
-            };
-            if group.group.len() > 1 {
-                groups.split(group);
-            } else {
-                self.ctx.progress.candidates_decided(&group.group);
-                search.rejected.extend(
-                    group
-                        .group
-                        .into_iter()
-                        .map(|change| block.clone().reject(change)),
-                );
+            let earlier = search.rejected.len();
+            match self
+                .try_additions(search, &group.changes, &group.group)
+                .await?
+            {
+                GroupDecision::Improved => stale_holds = earlier,
+                GroupDecision::Unchanged => {}
+                GroupDecision::Split => groups.split(group),
+                GroupDecision::Failed => self.ctx.progress.candidates_decided(&group.group),
             }
         }
         ControlFlow::Continue(())
+    }
+
+    /// Try additions beside the accepted moves. Only the candidates in `report`
+    /// own new refusal rows. A failed group must be split before assigning blame.
+    async fn try_additions(
+        &mut self,
+        search: &mut UpgradeSearch,
+        changes: &[Change],
+        report: &[Change],
+    ) -> ControlFlow<BatchOutcome, GroupDecision> {
+        let result = match self.try_upgrade_group(changes, search).await? {
+            UpgradeTrialResult::Settled(mut trial) => {
+                let held = self.trial_holds(report, &mut trial);
+                let result = match search.consider(trial) {
+                    // A specific refusal explains more than losing an accepted move.
+                    Err(_) if report.len() == 1 && !held.is_empty() => Ok(false),
+                    result => result,
+                };
+                if result.is_ok() {
+                    search.rejected.extend(held);
+                }
+                result
+            }
+            UpgradeTrialResult::Blocked(block) => Err(block),
+            UpgradeTrialResult::Aborted(outcomes) => {
+                self.settle_failed_trial(&mut search.rollback, outcomes)?;
+                return ControlFlow::Continue(GroupDecision::Failed);
+            }
+        };
+        ControlFlow::Continue(match result {
+            Ok(true) => GroupDecision::Improved,
+            Ok(false) => GroupDecision::Unchanged,
+            Err(block) => match report {
+                [change] => {
+                    search.rejected.push(block.reject(change.clone()));
+                    GroupDecision::Failed
+                }
+                _ => GroupDecision::Split,
+            },
+        })
     }
 
     /// Restore only when another trial needs the baseline.
@@ -2206,32 +2228,13 @@ impl<'a, 'b> ProjectUpgradeExecutor<'a, 'b> {
             if retry.len() == accepted.len() {
                 continue;
             }
-            // Only a trial of the fix alone beside the accepted moves can explain
-            // its refusal independently of the other alternatives.
-            let fix = match group {
-                [only] if only.package.tool == cooldown_cargo::CARGO_ID => Some(only),
-                _ => None,
-            }
-            .filter(|change| {
-                self.security_by_change
-                    .get(&ChangeKey::of(change))
-                    .is_some_and(|security| security.applied)
-            });
-            let block = match self.try_upgrade_group(&retry, search).await? {
-                UpgradeTrialResult::Settled(mut trial) => {
-                    let held = fix.and_then(|_| self.trial_holds(group, &mut trial).pop());
-                    let result = search.consider(trial);
-                    held.map(|hold| hold.block).or_else(|| result.err())
-                }
-                UpgradeTrialResult::Blocked(block) => Some(block),
-                UpgradeTrialResult::Aborted(outcomes) => {
-                    self.settle_failed_trial(&mut search.rollback, outcomes)?;
-                    None
-                }
+            // A joint refusal cannot tell which alternative failed. Keep the
+            // security fix's own row once it has been tried individually.
+            let report = match group {
+                [only] if self.security_by_change.contains_key(&ChangeKey::of(only)) => group,
+                _ => &[],
             };
-            if let (Some(change), Some(block)) = (fix, block) {
-                search.rejected.push(block.reject(change.clone()));
-            }
+            self.try_additions(search, &retry, report).await?;
             if alternatives
                 .iter()
                 .all(|change| contains_upgrade(search.accepted(), change))
@@ -3050,13 +3053,13 @@ impl<'a, 'b> ProjectUpgradeExecutor<'a, 'b> {
     }
 
     fn remember_cooling_companions(&mut self, judged: &[FetchedRelease<Judged>]) {
-        // A hidden transitive can connect two declared crates. Only a companion
+        // A hidden transitive can connect two declared packages. Only a companion
         // judged in this pass can supply a maturity date.
         for (key, security) in &self.security_by_change {
             if security.applied
                 && let Some(plan) = self.planned_moves.get_mut(key)
-                && plan.change.package.tool == cooldown_cargo::CARGO_ID
                 && let Some(note) = report::cooling_companion(
+                    self.ctx.reader,
                     &plan.change,
                     &self.last_gate_graph,
                     judged,

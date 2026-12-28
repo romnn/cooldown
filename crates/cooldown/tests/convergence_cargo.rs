@@ -5230,3 +5230,63 @@ fn a_transitive_can_cross_only_lines_all_its_requirers_admit() {
         )
         .expect_success();
 }
+
+/// The Windows requirement admits 0.4.7, but Cargo cannot lock it beside the
+/// workspace's exact 0.4.8. The 0.3 copy can still take its newest patch.
+#[test]
+fn a_refused_transitive_major_still_lands_the_newest_current_line_release() {
+    skip_if_missing!("cargo");
+    let fixture = Fixture::cargo(CONFLICT_AS_OF);
+    fixture
+        .write(
+            "Cargo.toml",
+            indoc! {r#"
+                [package]
+                name = "tally"
+                version = "0.1.0"
+                edition = "2021"
+
+                [dependencies]
+                number = { path = "number" }
+                itoa = "=0.4.8"
+            "#},
+        )
+        .write("src/lib.rs", "")
+        .write(
+            "number/Cargo.toml",
+            indoc! {r#"
+                [package]
+                name = "number"
+                version = "0.1.0"
+                edition = "2021"
+
+                [target.'cfg(windows)'.dependencies]
+                digits = { package = "itoa", version = ">=0.3, <0.4.8" }
+            "#},
+        )
+        .write("number/src/lib.rs", "");
+    fixture
+        .run_tool("cargo", &["generate-lockfile"], &[])
+        .expect_success();
+    fixture
+        .run_tool(
+            "cargo",
+            &["update", "-p", "itoa@0.3.4", "--precise", "0.3.1"],
+            &[],
+        )
+        .expect_success();
+
+    let report = fixture.cooldown_json(&["upgrade", "--major", "--freeze", FREEZE]);
+    assert!(report.ok(), "{report:?}");
+    assert!(
+        report.items().iter().any(|row| row["name"] == "itoa"
+            && row["from"] == "0.3.1"
+            && row["to"] == "0.4.7"
+            && row["skipped"]["reason"] == "resolver_conflict"),
+        "{report:?}"
+    );
+    assert_eq!(
+        cargo_lock_versions_of("itoa", &fixture.read_bytes("Cargo.lock")),
+        ["0.3.4", "0.4.8"]
+    );
+}

@@ -531,6 +531,16 @@ impl ToolRead for FakeCargo {
         CARGO
     }
 
+    fn release_companions(&self, change: &Change, graph: &[Dependency]) -> Vec<PackageId> {
+        let cache = tempfile::tempdir().unwrap();
+        let http = cooldown_registry::SharedHttp::new(
+            cache.path(),
+            cooldown_registry::HttpOptions::default(),
+        )
+        .unwrap();
+        cooldown_cargo::CargoTool::from_http(http).release_companions(change, graph)
+    }
+
     fn capabilities(&self) -> Capabilities {
         Capabilities {
             advisory_ecosystem: Some("crates.io"),
