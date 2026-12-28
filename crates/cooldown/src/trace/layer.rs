@@ -1064,6 +1064,27 @@ mod tests {
         Ok(())
     }
 
+    /// The scan for logins reads UTF-8 text, so the contents of any other file stay out.
+    #[test]
+    fn a_manifest_that_is_no_utf8_text_is_recorded_without_its_contents() -> eyre::Result<()> {
+        let utf16 = "password".encode_utf16().flat_map(u16::to_le_bytes);
+        for bytes in [utf16.collect::<Vec<_>>(), b"password\xff".to_vec()] {
+            let events = recorded(Detail::Compact, || {
+                let source = ArtifactSource::File {
+                    path: "/project/file",
+                    role: InputRole::Manifest,
+                };
+                cooldown_core::trace::artifact(source, &bytes);
+            })?;
+            let kinds: Vec<_> = events.iter().map(|event| &event["kind"]).collect();
+            assert_eq!(kinds, ["artifact_started", "artifact_finished"]);
+            // Without a digest, no other read can pass for this one.
+            assert!(events[0].get("sha256").is_none());
+            assert_eq!(events[1]["outcome"]["kind"], "failed");
+        }
+        Ok(())
+    }
+
     /// The recording layer enables the typed target at TRACE, which selects full detail, only for
     /// a full trace.
     #[test]

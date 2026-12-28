@@ -54,6 +54,28 @@ pub fn url_secrets(value: &str) -> String {
     redacted
 }
 
+/// Removes the user information from the URLs in `text`, such as a manifest, and keeps all else,
+/// such as the digest in a URL's fragment.
+///
+/// Quotes and brackets that [`url_secrets`] ends a URL at can be part of a password.
+/// So only whitespace, a double quote or the next URL ends one here, and text that is glued to a
+/// URL and holds an `@` can be lost with a login.
+#[must_use]
+pub fn url_logins(text: &str) -> String {
+    let mut parts = text.split("://");
+    let mut kept = parts.next().unwrap_or_default().to_string();
+    for after_scheme in parts {
+        let end = after_scheme
+            .find(|character: char| character.is_whitespace() || character == '"')
+            .unwrap_or(after_scheme.len());
+        let (url, rest) = after_scheme.split_at(end);
+        kept.push_str("://");
+        kept.push_str(without_login(url));
+        kept.push_str(rest);
+    }
+    kept
+}
+
 /// The crates.io index as a Cargo lock spells its source.
 const CRATES_IO_SOURCE: &str = "registry+https://github.com/rust-lang/crates.io-index";
 
@@ -150,13 +172,8 @@ pub fn host_label(kind: &str, address: &str) -> String {
     }
 }
 
-fn redact_url(url: &str) -> String {
-    let Some(scheme_end) = url.find("://").and_then(|index| index.checked_add(3)) else {
-        return url.to_string();
-    };
-    let Some(after_scheme) = url.get(scheme_end..) else {
-        return url.to_string();
-    };
+/// What follows a URL's scheme, without the user information before its host.
+fn without_login(after_scheme: &str) -> &str {
     // The authority normally ends at the first `/`, `?`, or `#`, but a credential holding an
     // unencoded reserved character pushes its `@` past that boundary, and a naive split would
     // emit the secret verbatim as path, query, or fragment.
@@ -199,7 +216,17 @@ fn redact_url(url: &str) -> String {
             None => break,
         }
     }
-    let kept = after_scheme.get(host_start..).unwrap_or(after_scheme);
+    after_scheme.get(host_start..).unwrap_or(after_scheme)
+}
+
+fn redact_url(url: &str) -> String {
+    let Some(scheme_end) = url.find("://").and_then(|index| index.checked_add(3)) else {
+        return url.to_string();
+    };
+    let Some(after_scheme) = url.get(scheme_end..) else {
+        return url.to_string();
+    };
+    let kept = without_login(after_scheme);
     let boundary = authority_end(kept);
     let authority = kept.get(..boundary).unwrap_or(kept);
     let rest = kept.get(boundary..).unwrap_or_default();
@@ -356,7 +383,33 @@ fn embedded_scheme_start(url: &str) -> Option<usize> {
 
 #[cfg(test)]
 mod tests {
-    use super::{CRATES_IO_SOURCE, source_host_label, source_label, url_secrets};
+    use super::{CRATES_IO_SOURCE, source_host_label, source_label, url_logins, url_secrets};
+
+    /// A file loses the logins of its URLs and nothing else, neither a digest in a fragment nor
+    /// an `@` that belongs to a path or to no URL.
+    #[test]
+    fn a_file_loses_only_the_logins_of_its_urls() {
+        let kept = indoc::indoc! {r#"
+            authors = ["Ferry <ferry@example.com>"] # (https://ferry.example) or a@b.example
+            url = "https://files.example/simple"
+            urls = ['https://files.example,https://files.example/@scope']
+            wheel = { url = "https://files.example:8080/@scope/a.whl?tag=v1#sha256=abc" }
+            git = "https://github.com/ferry/boat.git"
+        "#};
+        assert_eq!(url_logins(kept), kept);
+        for login in [
+            "marlin:demo",
+            "token",
+            "marlin:de/mo",
+            "marlin:(d'e)m]o}",
+            "a:b@c",
+        ] {
+            let secret = kept
+                .replace("files.example", &format!("{login}@files.example"))
+                .replace("github.com", &format!("{login}@github.com"));
+            assert_eq!(url_logins(&secret), kept, "{login}");
+        }
+    }
 
     #[test]
     fn redacts_credentials_queries_and_fragments_without_losing_git_provenance() {

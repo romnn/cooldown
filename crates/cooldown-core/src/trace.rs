@@ -9,6 +9,7 @@
 use crate::fs::hex_sha256;
 use crate::{Dependency, FixVerdict, PinVerdict, Release, ResolveContext, Verdict};
 use serde::Serialize;
+use std::borrow::Cow;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 /// The dedicated tracing target for structured run evidence.
@@ -520,9 +521,10 @@ pub enum Event<'a> {
     ArtifactChunk {
         /// The matching artifact identity.
         artifact: u64,
-        /// The byte offset in the original artifact.
+        /// The byte offset in the recorded content.
         offset: u64,
-        /// Original text or bytes, without a whole-artifact buffer.
+        /// Original text or bytes. A file is recorded as text without the user information of its
+        /// URLs.
         content: Content<'a>,
     },
     /// A complete artifact recorded by its identity alone, without its bytes, in a compact trace.
@@ -538,7 +540,7 @@ pub enum Event<'a> {
     ArtifactFinished {
         /// The matching artifact identity.
         artifact: u64,
-        /// The number of original bytes recorded.
+        /// The number of bytes recorded.
         bytes: u64,
         /// Whether all source bytes were captured coherently.
         outcome: ArtifactOutcome<'a>,
@@ -860,7 +862,7 @@ pub fn summarized_artifact(source: ArtifactSource<'_>, bytes: &[u8]) {
 /// A compact recorder records such a read only when the path's content changed since its last
 /// recording, so the trace grows with the file's states rather than with its reads.
 pub fn state_artifact(source: ArtifactSource<'_>, bytes: &[u8]) {
-    artifact_records(source, bytes, ArtifactOutcome::Complete, true);
+    artifact_records(None, source, bytes, ArtifactOutcome::Complete, true);
 }
 
 /// Emits bytes captured before `outcome` as bounded artifact records.
@@ -868,37 +870,61 @@ pub fn state_artifact(source: ArtifactSource<'_>, bytes: &[u8]) {
 /// The records state the content's hash up front, so a recorder can refer identical content to
 /// an earlier copy.
 pub fn captured_artifact(source: ArtifactSource<'_>, bytes: &[u8], outcome: ArtifactOutcome<'_>) {
-    artifact_records(source, bytes, outcome, false);
+    artifact_records(None, source, bytes, outcome, false);
 }
 
+/// Emits an input of the evidence `snapshot` as [`captured_artifact`] does.
+pub fn snapshot_artifact(
+    snapshot: u64,
+    source: ArtifactSource<'_>,
+    bytes: &[u8],
+    outcome: ArtifactOutcome<'_>,
+) {
+    artifact_records(Some(snapshot), source, bytes, outcome, false);
+}
+
+/// The only place that records the contents of a file: its text without the logins of URLs.
 fn artifact_records(
+    snapshot: Option<u64>,
     source: ArtifactSource<'_>,
     bytes: &[u8],
     outcome: ArtifactOutcome<'_>,
     state_read: bool,
 ) {
-    if let ArtifactSource::File { role, .. } = source
-        && !role.is_recorded_whole()
-    {
-        return summarized_artifact(source, bytes);
-    }
     if !enabled() {
         return;
     }
+    let content = match source {
+        ArtifactSource::File { role, .. } if !role.is_recorded_whole() => {
+            return summarized_artifact(source, bytes);
+        }
+        // UTF-16 can pass for UTF-8 with NUL characters.
+        ArtifactSource::File { .. } => std::str::from_utf8(bytes)
+            .ok()
+            .filter(|text| !text.contains('\0'))
+            .map(|text| Cow::Owned(crate::redact::url_logins(text).into_bytes())),
+        _ => Some(Cow::Borrowed(bytes)),
+    };
+    let outcome = match (&content, outcome) {
+        (None, ArtifactOutcome::Complete) => ArtifactOutcome::Failed {
+            reason: "the file is no UTF-8 text, so a login in it could go unnoticed",
+        },
+        (_, outcome) => outcome,
+    };
     let artifact = operation_id();
-    let sha256 = hex_sha256(bytes);
+    let sha256 = content.as_deref().map(hex_sha256);
     emit_with(
         &Event::ArtifactStarted {
             artifact,
-            snapshot: None,
+            snapshot,
             source,
-            size: Some(bytes.len() as u64),
-            sha256: Some(&sha256),
+            size: content.as_ref().map(|content| content.len() as u64),
+            sha256: sha256.as_deref(),
         },
         state_read,
     );
     let mut offset = 0;
-    for chunk in bytes.chunks(64 * 1024) {
+    for chunk in content.iter().flat_map(|content| content.chunks(64 * 1024)) {
         Event::ArtifactChunk {
             artifact,
             offset,
