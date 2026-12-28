@@ -7753,7 +7753,13 @@ fn an_override_explains_the_version_a_trial_ended_at() -> eyre::Result<()> {
         ("brook@>=2 <3>lake@>=1", "1.0.0", Some("lake")),
         ("stone@1", "1.0.0", Some("stone")),
         ("brook@3>lake@1", "1.0.0", None),
+        ("brook@1.0.0 - 3.0.0>lake@1", "1.0.0", None),
         ("pond>lake@1", "1.0.0", None),
+        (
+            "lake@https://ferry:harbor@quay.example/lake.tgz",
+            "1.0.0",
+            None,
+        ),
         ("brook@2>lake@1", "^1.0.0", None),
         ("brook@2>lake@1", "1.0.1", None),
         ("brook@2>lakes@1", "1.0.0", None),

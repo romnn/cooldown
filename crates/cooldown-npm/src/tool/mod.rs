@@ -2809,8 +2809,9 @@ impl<L: NodeLock> NpmTool<L> {
             }
         }
 
-        report.skipped.extend(rejections);
         name_overrides::<L>(&project.root, &after_content, &mut report.skipped)?;
+        // These changes were rolled back, so the settled lock says nothing about their trial.
+        report.skipped.extend(rejections);
 
         settle_copies::<L>(
             &mut report,
@@ -4088,15 +4089,15 @@ fn multi_version_hold(
     }
 }
 
-/// Adds to each row the project's overrides that ask for the version its package stayed at.
+/// Adds to each row the project's overrides that ask for the version its package stayed at in `lock`.
 fn name_overrides<L: NodeLock>(root: &Utf8Path, lock: &str, rows: &mut [Skipped]) -> Result<()> {
     if rows.is_empty() {
         return Ok(());
     }
     let locked = eligibility::Locked::read(root, lock)?;
-    let bound = Selectors::read::<L>(Some(lock))?;
+    let bindings = L::copy_bindings(lock)?;
     for row in rows {
-        let entries = locked.asking(&row.change, bound.incoming(&row.change));
+        let entries = locked.asking(&row.change, &bindings);
         if !entries.is_empty() {
             let note = format!("{} asks for {}", entries.join(", "), row.change.from);
             let detail = row.detail.take().map(|detail| format!("{detail}. {note}"));

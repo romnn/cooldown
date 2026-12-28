@@ -2,7 +2,7 @@
 
 use super::edges::{PlannedTargets, Selectors};
 use crate::lock::{self, BindingContext, CopyBinding, ImporterEntry, NodeLock};
-use crate::version::{RangeMatch, exact_pin_version, range_match};
+use crate::version::{RangeMatch, exact_pin_version, is_range, range_match};
 use camino::Utf8Path;
 use cooldown_core::{Change, CoreError, MemberRef, Result, SkipReason, Skipped};
 use serde_json::Value;
@@ -266,11 +266,15 @@ impl Locked {
         (!pins.is_empty()).then(|| pins.into_iter().collect::<Vec<_>>().join(", "))
     }
 
-    /// The overrides that ask for the locked version of `change` on one of the `incoming` edges.
+    /// The overrides that ask for the locked version of `change` where `bindings` still have it.
     ///
-    /// The lock omits the request that pnpm compares with a range in a key, so they explain a trial
-    /// that did not move the package, and prove nothing before it.
-    pub(super) fn asking(&self, change: &Change, incoming: &[CopyBinding]) -> Vec<String> {
+    /// A range on the child only makes a key a likely reason: pnpm compares it with the request of
+    /// the dependent, which the lock omits.
+    pub(super) fn asking(&self, change: &Change, bindings: &[CopyBinding]) -> Vec<String> {
+        let (name, from) = (change.package.name.as_str(), change.from.as_str());
+        let edges: Vec<_> = (bindings.iter())
+            .filter(|edge| edge.name == name && edge.version == from && addressed(change, edge))
+            .collect();
         let asking = self.overrides.iter().filter_map(|(key, value)| {
             let (parent, child) = split_override(key);
             let covers = |edge: &CopyBinding| match (parent, &edge.context) {
@@ -278,14 +282,15 @@ impl Locked {
                 (Some(parent), BindingContext::Package { name, version, .. }) => {
                     parent.name == name
                         && (parent.range)
-                            .is_none_or(|range| range_match(range, version) != RangeMatch::Excludes)
+                            .is_none_or(|range| range_match(range, version) == RangeMatch::Matches)
                 }
                 // The lock does not record the name of a workspace package.
                 (Some(_), BindingContext::Importer(_)) => false,
             };
-            let asks = child.name == change.package.name
-                && exact_pin_version(value.as_str()?) == Some(change.from.as_str())
-                && (incoming.iter()).any(|edge| addressed(change, edge) && covers(edge));
+            let asks = child.name == name
+                && child.range.is_none_or(is_range)
+                && exact_pin_version(value.as_str()?) == Some(from)
+                && edges.iter().any(|edge| covers(edge));
             asks.then(|| self.authored.entry("overrides", key, value.as_str()))?
         });
         asking.collect()
@@ -302,11 +307,11 @@ struct Selector<'k> {
 impl<'k> Selector<'k> {
     fn parse(selector: &'k str) -> Self {
         // A scope starts with an `@` of its own.
-        let split = selector.match_indices('@').find(|(at, _)| *at > 0);
-        let parts = split.and_then(|(at, _)| selector.split_at_checked(at));
+        let range = selector.match_indices('@').find(|(at, _)| *at > 0);
+        let split = range.and_then(|(at, _)| Some((selector.get(..at)?, selector.get(at + 1..)?)));
         Self {
-            name: parts.map_or(selector, |(name, _)| name),
-            range: parts.map(|(_, range)| range.trim_start_matches('@')),
+            name: split.map_or(selector, |(name, _)| name),
+            range: split.map(|(_, range)| range),
         }
     }
 }
@@ -314,12 +319,12 @@ impl<'k> Selector<'k> {
 /// Splits a key such as `chalk@4>ansi-styles@4` into parent and child as pnpm does, at the first `>`
 /// that is no part of a range.
 fn split_override(key: &str) -> (Option<Selector<'_>>, Selector<'_>) {
-    let parts = key.match_indices('>').find_map(|(at, _)| {
-        let (parent, child) = key.split_at_checked(at)?;
+    let split = key.match_indices('>').find_map(|(at, _)| {
+        let parent = key.get(..at)?;
         let delimits = !parent.is_empty() && !parent.ends_with([' ', '|', '@']);
-        delimits.then(|| (parent, child.trim_start_matches('>')))
+        delimits.then_some((parent, key.get(at + 1..)?))
     });
-    match parts {
+    match split {
         Some((parent, child)) => (Some(Selector::parse(parent)), Selector::parse(child)),
         None => (None, Selector::parse(key)),
     }
