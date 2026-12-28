@@ -459,6 +459,11 @@ pub trait ReleaseFetcher: Send + Sync {
         candidates: CandidateScope,
     ) -> Result<Vec<Release>>;
 
+    /// Warnings from incomplete release searches, collected once after all projects finish.
+    fn release_warnings(&self) -> Vec<crate::Diagnostic> {
+        Vec::new()
+    }
+
     /// Marks which cached candidate releases of `dep` lie beyond what `project` declares: its
     /// explicit upper bound, and for Cargo its Rust version.
     ///

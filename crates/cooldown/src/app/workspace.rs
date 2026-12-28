@@ -941,6 +941,14 @@ impl Workspace {
         }
     }
 
+    pub(crate) fn release_warnings(&self) -> impl Iterator<Item = Diagnostic> {
+        self.adapters
+            .order
+            .iter()
+            .filter_map(|&id| self.adapters.release_fetcher(id))
+            .flat_map(ReleaseFetcher::release_warnings)
+    }
+
     /// Records which marked directories a detected project's resolve covers.
     ///
     /// Selection reads this: a directory another project resolves belongs to that project, so

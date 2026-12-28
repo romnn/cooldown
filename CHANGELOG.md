@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- **Go keeps looking for other major versions when a proxy request fails or times out.**
+  A warning names the paths it could not check.
 - **`upgrade` keeps verified upgrades even when another candidate stays held.**
   It installs the lock that passed verification without asking the resolver to reproduce it.
 - **Rollbacks leave unchanged files untouched.**

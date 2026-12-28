@@ -16,17 +16,21 @@ use async_trait::async_trait;
 use camino::Utf8PathBuf;
 use cooldown_core::{
     ApplyAttempt, ApplyObserver, ApplyReport, CandidateScope, Capabilities, DepScope, Dependency,
-    FetchContext, LockVerifyReport, NativePolicyLayer, PackageId, Plan, PreparedMutation, Project,
-    ProjectMarker, ProjectMutationJournal, Release, ReleaseFetcher, ReleaseFilter, ResolveInputs,
-    Result, ToolId, ToolRead, ToolWrite, UpdateKind, VerifyReport,
+    Diagnostic, DiagnosticKind, FetchContext, LockVerifyReport, NativePolicyLayer, PackageId, Plan,
+    PreparedMutation, Project, ProjectMarker, ProjectMutationJournal, Release, ReleaseFetcher,
+    ReleaseFilter, ResolveInputs, Result, ToolId, ToolRead, ToolWrite, UpdateKind, VerifyReport,
 };
 use cooldown_registry::SharedHttp;
-use std::collections::HashMap;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Arc;
 use tokio::sync::{Mutex, OnceCell};
 
 /// The [`ToolId`] for the Go adapter.
 pub const GO_ID: ToolId = ToolId("go");
+
+// Two majors can be separate dependencies in the same project.
+// Keep each module path's gaps together across projects and dry runs.
+type UnansweredMajors = parking_lot::Mutex<BTreeMap<String, BTreeSet<String>>>;
 
 /// The Go adapter over the shared HTTP layer.
 pub struct GoTool {
@@ -34,6 +38,7 @@ pub struct GoTool {
     /// The proxies Go's own settings name, read on the first lookup (see [`GoTool::proxy`]).
     proxy: OnceCell<GoProxy>,
     go: Go,
+    unanswered: UnansweredMajors,
     /// Go's authoritative per-module version lists (`go list -m -versions`), cached per project
     /// root, since the `exclude` and `replace` lines in effect there decide what Go lists.
     version_lists: Mutex<HashMap<Utf8PathBuf, Arc<GoVersions>>>,
@@ -47,6 +52,7 @@ impl GoTool {
             go: Go::new(http.options().offline),
             http,
             proxy: OnceCell::new(),
+            unanswered: UnansweredMajors::default(),
             version_lists: Mutex::new(HashMap::new()),
         }
     }
@@ -222,8 +228,37 @@ impl ReleaseFetcher for GoTool {
             dep,
             candidates,
             go_versions,
+            &self.unanswered,
         )
         .await
+    }
+
+    fn release_warnings(&self) -> Vec<Diagnostic> {
+        let searches = self.unanswered.lock();
+        let warning =
+            |message| Diagnostic::new(DiagnosticKind::Transient, message).with_tool(GO_ID.as_str());
+        // The cache keeps no negative answers, so even a warm cache can have many gaps.
+        if self.http.options().offline && !searches.is_empty() {
+            return vec![warning(
+                "some Go major versions could not be checked with --offline. \
+                 Run `cooldown outdated` online to check them"
+                    .to_string(),
+            )];
+        }
+        searches
+            .iter()
+            .map(|(module, missing)| {
+                let paths = missing
+                    .iter()
+                    .map(String::as_str)
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                warning(format!(
+                    "could not list versions for {paths}. Retry when the Go proxy is available"
+                ))
+                .with_package(module)
+            })
+            .collect()
     }
 
     async fn locked_release(&self, dep: &Dependency, fetch: &FetchContext<'_>) -> Result<Release> {

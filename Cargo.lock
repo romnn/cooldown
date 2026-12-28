@@ -549,6 +549,7 @@ dependencies = [
  "futures",
  "indoc",
  "jiff",
+ "parking_lot",
  "regex",
  "serde",
  "serde_json",

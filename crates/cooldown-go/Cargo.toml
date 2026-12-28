@@ -17,6 +17,7 @@ cooldown-adapter-util.workspace = true
 cooldown-core.workspace = true
 cooldown-registry.workspace = true
 indoc.workspace = true
+parking_lot.workspace = true
 jiff.workspace = true
 serde.workspace = true
 serde_json.workspace = true
