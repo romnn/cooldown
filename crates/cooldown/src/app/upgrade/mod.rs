@@ -95,6 +95,24 @@ pub(super) struct UpgradeAccum {
     lock_written: bool,
 }
 
+/// Why `writer` cannot change the project at all, if it cannot.
+/// The caller has leased the project.
+///
+/// A preview asks for the source, since its copy need not be in the same workspace.
+pub(super) async fn update_refusal(
+    writer: &dyn ToolWrite,
+    pctx: &super::ProjectCtx,
+) -> Option<Diagnostic> {
+    let error = writer.check_update(&pctx.project).await.err()?;
+    let mut diagnostic = diag_from_error(&error, pctx.tool, pctx.rel_path.as_str(), None)
+        .with_path(pctx.manifest_report_path());
+    // An interruption is recognized by its message.
+    if matches!(error, cooldown_core::CoreError::UnverifiedLock(_)) {
+        diagnostic.message = format!("No dependency changes were planned. {}", diagnostic.message);
+    }
+    Some(diagnostic)
+}
+
 impl UpgradeAccum {
     /// Moves what the passes held among the rows and warnings the run reports.
     fn report_holds(&mut self) {
@@ -408,10 +426,24 @@ impl Workspace {
         let Some(reader) = self.adapter(pctx.tool) else {
             return acc;
         };
-        if self.mutator(pctx.tool).is_none() {
+        let Some(writer) = self.mutator(pctx.tool) else {
             self.hold_read_only_project(reader, pctx, opts, mode, progress, &mut acc)
                 .await;
             return acc;
+        };
+        // A run that writes asks once it has recovered what an interrupted run left behind.
+        if !opts.mutates_source() {
+            let refusal = match self.project_read_guard(pctx).await {
+                Ok(_guard) => update_refusal(writer, pctx).await,
+                Err(error) => {
+                    let label = pctx.rel_path.as_str();
+                    Some(diag_from_error(&error, pctx.tool, label, None))
+                }
+            };
+            if let Some(diagnostic) = refusal {
+                acc.errors.push(diagnostic);
+                return acc;
+            }
         }
         if current_at_start.contains(pctx) {
             self.run_tracked_project(pctx, opts, mode, &progress, current_at_start, &mut acc)

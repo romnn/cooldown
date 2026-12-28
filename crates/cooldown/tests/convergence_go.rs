@@ -1168,6 +1168,169 @@ fn every_workspace_module_is_judged_by_its_own_go_mod() {
     }
 }
 
+fn sibling_workspace() -> Fixture {
+    let fixture = Fixture::new();
+    // Seed valid sums before adding the import that only the workspace can resolve.
+    write_module(&fixture, "app", "github.com/google/uuid", "v1.5.0");
+    add_workspace_sibling(&fixture);
+    fixture
+}
+
+fn add_workspace_sibling(fixture: &Fixture) {
+    fixture.write(
+        "go.work",
+        indoc! {"
+            go 1.21
+
+            use (
+                ./app
+                ./lib
+            )
+        "},
+    );
+    fixture.write(
+        "lib/go.mod",
+        indoc! {"
+            module example.com/seedbed
+
+            go 1.21
+        "},
+    );
+    fixture.write("lib/lib.go", "package seedbed");
+    fixture.write(
+        "app/sibling.go",
+        indoc! {r#"
+            package app
+
+            import _ "example.com/seedbed"
+        "#},
+    );
+}
+
+#[test]
+fn check_reports_a_young_pin_even_when_tidy_cannot_find_a_sibling() {
+    skip_if_missing!("go");
+    let fixture = sibling_workspace();
+    // uuid v1.5.0 was released on 2023-12-12.
+    let check = [
+        "check",
+        "--freeze",
+        "2023-12-01T00:00:00Z",
+        "--allow-stale-lock",
+        "--json",
+    ];
+    let output = fixture.cooldown(&check);
+    let report: serde_json::Value = serde_json::from_slice(&output.stdout).expect("check report");
+    assert_eq!(output.status.code(), Some(4), "{report:#}");
+    assert_eq!(report["summary"]["violations"], 1, "{report:#}");
+    assert_eq!(report["items"][0]["name"], "github.com/google/uuid");
+    assert!(report["items"][0]["ageDays"].is_number(), "{report:#}");
+    assert_eq!(report["errors"][0]["kind"], "tool_failed");
+    assert_eq!(report["errors"][0]["project"], "app");
+    assert_eq!(report["errors"][0]["path"], "go.mod");
+    let message = report["errors"][0]["message"].as_str().expect("tidy error");
+    assert!(message.contains("go mod tidy -diff"), "{message}");
+    assert!(message.contains("example.com/seedbed"), "{message}");
+}
+
+#[test]
+fn outdated_reports_a_failed_tidy_even_when_the_only_import_is_a_sibling() {
+    skip_if_missing!("go");
+    let fixture = Fixture::new();
+    fixture.write(
+        "app/go.mod",
+        indoc! {"
+            module example.com/app
+
+            go 1.21
+        "},
+    );
+    add_workspace_sibling(&fixture);
+    let output = fixture.cooldown(&["outdated", "--no-progress"]);
+    let report = output.stdout_str();
+    assert_eq!(output.status.code(), Some(0), "{report}");
+    assert_eq!(report.matches("ignores go.work").count(), 1, "{report}");
+}
+
+#[test]
+fn a_workspace_only_import_stops_changes_and_previews_for_the_module() {
+    skip_if_missing!("go");
+    let fixture = sibling_workspace();
+    // A version-specific workspace replacement lets Go read the graph even with a requirement.
+    let require = "-require=example.com/seedbed@v0.0.0";
+    fixture
+        .run_tool("go", &["-C", "app", "mod", "edit", require], &[])
+        .expect_success();
+    let replace = "-replace=example.com/seedbed@v0.0.0=./lib";
+    fixture
+        .run_tool("go", &["work", "edit", replace], &[])
+        .expect_success();
+    let files = ["app/go.mod", "app/go.sum", "app/sibling.go", "go.work"];
+    let before = files.map(|path| fixture.read_bytes(path));
+    // An explicit workspace lists the source module, which a temporary copy cannot join.
+    let work = fixture.root().join("go.work");
+    let env = [("GOWORK", work.to_str().expect("UTF-8 path"))];
+    for (command, code) in [
+        (&["upgrade"][..], 4),
+        (&["upgrade", "--dry-run"], 4),
+        (&["outdated"], 0),
+        (&["fix"], 4),
+        (&["fix", "--dry-run"], 4),
+    ] {
+        let freeze = if command[0] == "fix" {
+            "2023-12-01T00:00:00Z"
+        } else {
+            FREEZE
+        };
+        let output = fixture.cooldown_in_env(
+            None,
+            &[command, &["--freeze", freeze, "--no-progress"]].concat(),
+            &env,
+        );
+        let report = output.stdout_str();
+        assert_eq!(output.status.code(), Some(code), "{command:?} {report}");
+        assert_eq!(report.matches("ignores go.work").count(), 1, "{report}");
+        assert!(
+            report.contains("No dependency changes were planned"),
+            "{report}"
+        );
+        assert!(report.contains("replace"), "{report}");
+        assert!(report.contains("publish the sibling"), "{report}");
+        assert!(report.contains("example.com/seedbed"), "{report}");
+        assert_eq!(files.map(|path| fixture.read_bytes(path)), before);
+    }
+    let outdated = fixture.cooldown_json(&["outdated", "--freeze", FREEZE]);
+    assert!(outdated.items().is_empty(), "{outdated:#?}");
+    assert_eq!(outdated.error_projects(), ["app".to_owned()].into());
+}
+
+#[test]
+fn a_replace_in_the_module_lets_tidy_find_the_sibling() {
+    skip_if_missing!("go");
+    let fixture = sibling_workspace();
+    let replace = "-replace=example.com/seedbed=../lib";
+    fixture
+        .run_tool("go", &["-C", "app", "mod", "edit", replace], &[])
+        .expect_success();
+    fixture
+        .run_tool("go", &["-C", "app", "mod", "tidy"], &[])
+        .expect_success();
+
+    let check = fixture.cooldown_json(&["check", "--freeze", FREEZE]);
+    assert!(check.ok(), "{check:#?}");
+    assert_eq!(check.summary_checked(), 1);
+    let upgraded = fixture.cooldown_json(&["upgrade", "--freeze", FREEZE]);
+    assert!(upgraded.ok(), "{upgraded:#?}");
+    let pins = go_mod_pins(&fixture.read_bytes("app/go.mod"));
+    assert_eq!(
+        pins.get("github.com/google/uuid").map(String::as_str),
+        Some("v1.6.0")
+    );
+    fixture
+        .run_tool("go", &["-C", "app", "mod", "tidy", "-diff"], &[])
+        .expect_success();
+}
+
 /// A preview works on a copy, which also has the directory that a `replace` names (#485).
 #[test]
 fn a_preview_reads_a_module_that_a_replace_takes_from_a_directory() {

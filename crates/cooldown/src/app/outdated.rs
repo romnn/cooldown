@@ -226,6 +226,17 @@ impl<'a> OutdatedRunner<'a> {
             }
         };
 
+        // `upgrade --dry-run` decides what moves, so the rows report its outcomes.
+        // It needs the registry, which `--offline` rules out, so offline rows keep their own
+        // per-package verdicts.
+        let preview = self.ws.mutator(pctx.tool).filter(|_| !self.opts.offline);
+        if let Some(writer) = preview
+            && let Some(diagnostic) = super::upgrade::update_refusal(writer, pctx).await
+        {
+            self.acc.errors.push(diagnostic);
+            return;
+        }
+
         let Some(mut deps) = self.scoped_dependencies(pctx, &read).await else {
             return;
         };
@@ -247,10 +258,7 @@ impl<'a> OutdatedRunner<'a> {
             return;
         }
 
-        // `upgrade --dry-run` decides what moves, so the rows report its outcomes.
-        // It needs the registry, which `--offline` rules out, so offline rows keep their own
-        // per-package verdicts.
-        let mut dry_run = if self.ws.mutator(pctx.tool).is_some() && !self.opts.offline {
+        let mut dry_run = if preview.is_some() {
             Some(
                 self.ws
                     .dry_run_upgrade(pctx, self.opts, self.observed, &read.progress)

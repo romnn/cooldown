@@ -3,6 +3,7 @@ use super::lock_report::{
 };
 use super::{
     Held, Hold, HoldReport, LockedRelease, ProjectExecution, UpgradeAccum, UpgradeCtx, lock_key,
+    update_refusal,
 };
 mod batch;
 mod outcome;
@@ -1334,6 +1335,13 @@ impl<'a, 'b> ProjectUpgradeExecutor<'a, 'b> {
             );
         }
         self.ctx.progress.phase("resolving dependency graph");
+        if guard.is_some()
+            && let Some(diagnostic) = update_refusal(self.ctx.writer, self.ctx.pctx).await
+        {
+            self.record_lock_status(LockStatus::Unknown);
+            self.acc.errors.push(diagnostic);
+            return ProjectRunStatus::Terminated;
+        }
         let Some(deps) = self.scoped_deps(GraphRead::Initial).await else {
             return ProjectRunStatus::Terminated;
         };

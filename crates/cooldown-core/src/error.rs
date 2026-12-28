@@ -176,6 +176,11 @@ pub enum CoreError {
     #[error("stale or absent lock: {0}")]
     StaleLock(String),
 
+    /// The tool failed to verify the lock, but its versions can be read independently.
+    /// Only `check` may use that read to report ages alongside the failure.
+    #[error("{0}")]
+    UnverifiedLock(String),
+
     /// The package manager resolved successfully, but the lock it produced is one cooldown refuses
     /// to commit: a workspace split the resolve introduced, or a move in a member the run excludes.
     /// Candidate isolation treats it like a resolver rejection — the responsible candidate is held
@@ -290,7 +295,7 @@ impl CoreError {
         match self {
             CoreError::NotFound(_) => DiagnosticKind::NotFound,
             CoreError::Transient(_) | CoreError::OfflineMiss(_) => DiagnosticKind::Transient,
-            CoreError::Tool { .. } => DiagnosticKind::ToolFailed,
+            CoreError::Tool { .. } | CoreError::UnverifiedLock(_) => DiagnosticKind::ToolFailed,
             CoreError::ToolSpawn { .. } => DiagnosticKind::ToolSpawnFailed,
             CoreError::Config(_) => DiagnosticKind::Config,
             CoreError::Parse(_) => DiagnosticKind::Parse,

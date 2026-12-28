@@ -4,6 +4,8 @@
 
 - **Breaking:** **`--offline` reports an error when the cache lacks required release data.**
   `check`, `upgrade` and `fix` exit with 4, and `outdated` marks the affected rows as errors.
+- **Go workspace modules still show age findings in `check` when `go mod tidy` fails.**
+  `upgrade`, `fix` and `outdated` explain once per module why they cannot plan changes.
 
 ## v0.2.0
 

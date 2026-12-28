@@ -20,6 +20,29 @@ check all modules of a workspace, not only the one you build.
 For a module that the `go.work` does not list, such as a `tools` module beside the workspace,
 `cooldown` turns the workspace off.
 
+## When a module imports a sibling
+
+`go mod tidy` ignores `go.work`. A module can build in the workspace and still fail to tidy.
+For example, `app` might import a package from an unpublished module in `lib`.
+Even a `replace` in `go.work` is invisible to `tidy`.
+
+If `go mod tidy -diff` reports an error instead of printing a diff, read Go's message to see why.
+A network problem can also cause this error.
+
+- `check` still reports age findings if Go can list the dependencies. It exits `4` even with
+  `--allow-stale-lock` because it could not verify `go.mod` and `go.sum`.
+- `upgrade` and `fix` skip changes to that module and exit `4`. Their dry runs do the same.
+  This also holds back an update that would fix the module.
+- `outdated` reports the problem once for the module and exits `0`.
+
+If the sibling is unpublished, publish it or point `app/go.mod` at its directory.
+For a sibling named `example.com/lib` in `../lib`, run these commands from `app`.
+
+```sh
+go mod edit -replace=example.com/lib=../lib
+go mod tidy
+```
+
 ## Registry
 
 The age of a tagged version comes from the `Time` in the module proxy's `@v/<ver>.info`. That is
