@@ -72,7 +72,8 @@ Five kinds of evidence are recorded without the secrets they can carry:
   so a `GOPROXY` of `https://user:token@proxy.corp/` is recorded as `https://proxy.corp/`, as is
   the URL each HTTP cache entry records.
 - **Files:** the project's manifests and locks are recorded whole, `pnpm-workspace.yaml` included,
-  except that the URLs in them lose their user information. Any other file, such as a `pip.conf`, a
+  except that the URLs in them lose their user information. A login that the file spells with escapes,
+  such as `\u0040` for the `@`, stays. Any other file, such as a `pip.conf`, a
   `.npmrc` or a file in the copy that an `upgrade` resolves in, is recorded by length and digest.
 - **Configuration queries:** the output of the configuration queries of Yarn, npm, pnpm and pip,
   which print registry URLs and tokens, is recorded by length and digest.
@@ -139,7 +140,8 @@ has three kinds of record:
 - `artifact_finished`
 
 Chunks use UTF-8 text where lossless and byte arrays otherwise. Concatenate decoded chunks by
-artifact ID and offset to recover the original bytes. Only a `complete` file artifact establishes
+artifact ID and offset to recover the bytes of a process stream. A file is always recorded as text,
+without the user information of its URLs. Only a `complete` file artifact establishes
 available graph evidence; `missing`, `failed`, and `changed` outcomes never do.
 
 An artifact whose complete content is known up front carries its `sha256`. When a run captures the

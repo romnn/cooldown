@@ -883,8 +883,7 @@ pub fn snapshot_artifact(
     artifact_records(Some(snapshot), source, bytes, outcome, false);
 }
 
-/// The only place that records the contents of a file, so none reaches a trace with the login of
-/// a URL in it.
+/// The only place that records the contents of a file, which it takes the logins of URLs from.
 fn artifact_records(
     snapshot: Option<u64>,
     source: ArtifactSource<'_>,
@@ -900,7 +899,7 @@ fn artifact_records(
             return summarized_artifact(source, bytes);
         }
         ArtifactSource::File { .. } => {
-            Cow::Owned(crate::redact::url_logins(&String::from_utf8_lossy(bytes)).into_bytes())
+            Cow::Owned(crate::redact::text_without_url_logins(bytes).into_bytes())
         }
         _ => Cow::Borrowed(bytes),
     };
