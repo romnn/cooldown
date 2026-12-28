@@ -52,6 +52,8 @@ struct LockedVersion {
     kind: Kind,
     name: String,
     version: String,
+    /// The index or URL a Python package comes from, unless it is PyPI.
+    index: Option<String>,
 }
 
 /// What every binding of one [`LockedVersion`] says of it.
@@ -61,8 +63,6 @@ struct Bound {
     capped: bool,
     /// Each of its conda builds, as [`build_id`] observes it.
     builds: BTreeSet<String>,
-    /// The index or URL a binding takes a Python package from instead of PyPI.
-    index: Option<String>,
 }
 
 /// One conda build as a graph read observes it: its channel, its digest and its upload time in
@@ -233,13 +233,13 @@ impl ToolRead for PixiTool {
                     kind: slot.kind,
                     name: slot.name.clone(),
                     version: binding.version.clone(),
+                    index: (slot.kind == Kind::Pypi && binding.source != lock::PUBLIC_PYPI)
+                        .then(|| binding.source.clone()),
                 })
                 .or_default();
             bound.capped |= binding.capped;
             if slot.kind == Kind::Conda {
                 bound.builds.insert(build_id(binding));
-            } else if binding.source != lock::PUBLIC_PYPI {
-                bound.index = Some(binding.source.clone());
             }
         }
         let mut deps = Vec::new();
@@ -248,6 +248,7 @@ impl ToolRead for PixiTool {
                 kind,
                 name,
                 version: current,
+                index,
             } = locked;
             // A package is direct wherever the manifest declares it, though cooldown lands only
             // what the top-level tables pin.
@@ -259,7 +260,7 @@ impl ToolRead for PixiTool {
             }
             deps.push(Dependency {
                 package: PackageId::new(PIXI_ID, name, Some(registry_of(kind).to_owned()))
-                    .with_index(bound.index.as_deref()),
+                    .with_index(index.as_deref()),
                 // No advisory-database ecosystem maps conda channels (see `capabilities`), so no
                 // package carries an advisory identity.
                 advisory_identity: None,
@@ -497,10 +498,16 @@ mod tests {
                       linux-64:
                       - pypi: https://files.pythonhosted.org/packages/aa/idna-3.6-py3-none-any.whl
                       - pypi: https://quay.example/files/lantern-1.0-py3-none-any.whl
+                      osx-64:
+                      - pypi: https://quay.example/files/idna-3.6-py3-none-any.whl
                 packages:
                 - pypi: https://files.pythonhosted.org/packages/aa/idna-3.6-py3-none-any.whl
                   name: idna
                   version: '3.6'
+                - pypi: https://quay.example/files/idna-3.6-py3-none-any.whl
+                  name: idna
+                  version: '3.6'
+                  index: https://quay.example/simple
                 - pypi: https://quay.example/files/lantern-1.0-py3-none-any.whl
                   name: lantern
                   version: '1.0'
@@ -519,13 +526,8 @@ mod tests {
             .iter()
             .map(|dep| (dep.package.name.as_str(), dep.package.index()))
             .collect();
-        assert_eq!(
-            indexes,
-            [
-                ("idna", None),
-                ("lantern", Some("https://quay.example/simple"))
-            ]
-        );
+        let quay = Some("https://quay.example/simple");
+        assert_eq!(indexes, [("idna", None), ("idna", quay), ("lantern", quay)]);
         Ok(())
     }
 
