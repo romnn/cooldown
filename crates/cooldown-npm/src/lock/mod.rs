@@ -726,8 +726,8 @@ pub struct MemberIndex {
     /// They declare the copy directly, but no edit of their declaration can land a registry
     /// release in its place, so they neither pin nor bound it.
     fixed_copies: HashMap<(String, String), Vec<FixedOwner>>,
-    /// `(name, version)` pairs every registry declaration binding them pins exactly (pnpm, npm,
-    /// Bun, and yarn).
+    /// `(name, version)` pairs every registry declaration binding them pins exactly (npm, Bun,
+    /// and Yarn). pnpm records effective specifiers, so its adapter consults the manifests.
     exact_version: HashSet<(String, String)>,
     /// The names some member declares with a binding no lock evidence proves (Yarn and Bun).
     /// No copy of such a name is credited to any member, and every copy of it counts as direct.
@@ -791,11 +791,6 @@ impl MemberIndex {
             authoritative: true,
             ..Default::default()
         }
-    }
-
-    fn with_exact_versions(mut self, exact: HashSet<(String, String)>) -> Self {
-        self.exact_version = exact;
-        self
     }
 
     fn with_declared_specifiers(mut self, specifiers: HashMap<String, HashSet<String>>) -> Self {
@@ -1165,7 +1160,7 @@ pub struct PeerRequirement {
 
 /// One parsed `pnpm-lock.yaml` document, typed for exactly the fields the pnpm readers consume.
 ///
-/// Every other top-level section (`patchedDependencies:`, `catalogs:`, `settings:`,
+/// Every other top-level section (`overrides:`, `patchedDependencies:`, `catalogs:`, `settings:`,
 /// …) and every unmodeled entry field is deliberately ignored.
 ///
 /// Each reader parses the whole document once per call instead of line-scanning just its own
@@ -1182,7 +1177,6 @@ pub(crate) struct PnpmLockDocument {
     /// name). `None` for a hand-crafted fixture that omits the field.
     #[serde(rename = "lockfileVersion")]
     lockfile_version: Option<LockfileVersion>,
-    overrides: YamlEntries<Tolerant<String>>,
     importers: YamlEntries<Tolerant<PnpmImporter>>,
     packages: YamlEntries<Tolerant<PnpmPackage>>,
     /// Only the keys are consumed ([`PnpmLockDocument::package_and_snapshot_keys`]); the edges
@@ -2412,7 +2406,6 @@ impl NodeLock for Pnpm {
 
     fn member_sources_excluding(content: &str, excluded: &HashSet<String>) -> MemberIndex {
         MemberIndex::version_exact(parse_pnpm_importer_members(content, excluded))
-            .with_exact_versions(parse_pnpm_exact_pins(content, excluded))
             .with_declared_specifiers(parse_pnpm_importer_specifiers(content, excluded))
             .with_importer_entries(parse_pnpm_importer_entries(content, excluded))
     }
@@ -3020,7 +3013,7 @@ const DIRECT_GROUPS: [&str; 4] = [
 /// `specifier`/`version` are the entry's scalar values (`None` when the entry lacks that field).
 /// Entry-level delivery is order-agnostic within the entry, so consumers need no
 /// specifier-before-version assumption.
-/// The four importer parsers share this so the document traversal lives once.
+/// The importer parsers share this so the document traversal lives once.
 fn walk_pnpm_importer_entries(
     content: &str,
     visit: impl FnMut(&str, &str, Option<&str>, Option<&str>),
@@ -3758,58 +3751,6 @@ fn npm_member_declarations(entry: &serde_json::Value) -> BTreeMap<&str, Vec<Opti
         }
     }
     declarations
-}
-
-/// pnpm writes the override into `specifier`, even when the manifest declared a range.
-/// A version selector must cover the pin itself. The lock omits the original request
-/// and the importer's package name, so it cannot establish a parent match.
-fn pnpm_exact_overrides(doc: &PnpmLockDocument) -> HashSet<(&str, &str)> {
-    doc.overrides
-        .entries()
-        .filter_map(|(key, value)| {
-            let specifier = value.known()?.as_str();
-            let version = crate::version::exact_pin_version(specifier)?;
-            let name = match bindings::split_snapshot_key(key) {
-                Some((name, range)) if range_match(range, version) == RangeMatch::Matches => name,
-                Some(_) => return None,
-                None => key,
-            };
-            Some((name, specifier))
-        })
-        .collect()
-}
-
-/// Every importer of a copy must pin it. When both the manifest and an override
-/// pin the same version, the override must be lifted first.
-fn parse_pnpm_exact_pins(content: &str, excluded: &HashSet<String>) -> HashSet<(String, String)> {
-    let Some(doc) = parse_pnpm_document(content) else {
-        return HashSet::new();
-    };
-    let overrides = pnpm_exact_overrides(&doc);
-    let mut pins = HashMap::new();
-    walk_pnpm_document_importers(&doc, |member, name, specifier, version| {
-        let Some(value) = version else {
-            return;
-        };
-        if excluded.contains(member)
-            || value.starts_with("link:")
-            || value.starts_with("file:")
-            || value.starts_with("workspace:")
-        {
-            return;
-        }
-        let version = value.split('(').next().unwrap_or(value);
-        if version.is_empty() {
-            return;
-        }
-        let pinned = specifier
-            .is_some_and(|spec| is_exact_npm_specifier(spec) && !overrides.contains(&(name, spec)));
-        let key = (name.to_string(), version.to_string());
-        *pins.entry(key).or_insert(true) &= pinned;
-    });
-    pins.into_iter()
-        .filter_map(|(key, pinned)| pinned.then_some(key))
-        .collect()
 }
 
 /// Parses `bun.lock`: a JSONC document whose `packages` map values are arrays of the form
@@ -7006,30 +6947,10 @@ mod tests {
         assert!(!is_exact_npm_specifier("v2.x"));
     }
 
-    /// A prefixed or spaced pin counts as exact in both lock formats' pin detection, so a
-    /// dependency every member pins that way is pinned as a whole.
+    /// A prefixed or spaced pin counts as exact in npm's install tree.
     #[test]
     fn prefixed_lock_specifiers_are_exact_pins() {
         for pin in ["v2.11.0", "=v2.11.0", "= v2.11.0"] {
-            let pnpm = formatdoc! {"
-                importers:
-
-                  apps/a:
-                    dependencies:
-                      pinned:
-                        specifier: {pin}
-                        version: 2.11.0
-
-                packages:
-
-                  pinned@2.11.0:
-                    resolution: {{integrity: sha512-x}}
-            "};
-            assert!(
-                parse_pnpm_exact_pins(&pnpm, &HashSet::new())
-                    .contains(&("pinned".to_string(), "2.11.0".to_string())),
-                "{pin}"
-            );
             let npm = serde_json::json!({
                 "lockfileVersion": 3,
                 "packages": {
@@ -7043,92 +6964,6 @@ mod tests {
             assert!(index.is_exact_pinned("pinned", "2.11.0"), "{pin}");
             assert!(!index.is_exact_pinned("loose", "1.0.0"), "{pin}");
         }
-    }
-
-    #[test]
-    fn pnpm_exact_pins_require_every_importer_to_pin() {
-        // `pinned` is pinned exactly by both importers; `loose` is exact in one and a range in the
-        // other, so it could still move — not a pin.
-        let lock = indoc! {"
-            importers:
-
-              apps/a:
-                dependencies:
-                  pinned:
-                    specifier: 2.11.0
-                    version: 2.11.0
-                  loose:
-                    specifier: 1.0.0
-                    version: 1.0.0
-
-              apps/b:
-                dependencies:
-                  pinned:
-                    specifier: 2.11.0
-                    version: 2.11.0
-                  loose:
-                    specifier: ^1.0.0
-                    version: 1.0.0
-
-            packages:
-
-              pinned@2.11.0:
-                resolution: {integrity: sha512-x}
-        "};
-        let pins = parse_pnpm_exact_pins(lock, &HashSet::new());
-        assert!(pins.contains(&("pinned".to_string(), "2.11.0".to_string())));
-        assert!(!pins.contains(&("loose".to_string(), "1.0.0".to_string())));
-    }
-
-    #[test]
-    fn pnpm_exact_pins_distinguish_overrides_from_manifest_pins() {
-        for (selector, value, pinned) in [
-            ("@scope/pkg", "1.0.0", false),
-            ("@scope/pkg@^1", "1.0.0", false),
-            ("@scope/pkg@^2", "1.0.0", true),
-            ("parent>@scope/pkg", "1.0.0", true),
-            ("@scope/pkg", "2.0.0", true),
-            ("@scope/pkg", "^1", true),
-            ("@scope/pkg", "$other", true),
-            ("@scope/pkg", "npm:other@1.0.0", true),
-            ("@scope/pkg", "-", true),
-        ] {
-            let lock = formatdoc! {"
-                overrides:
-                  '{selector}': '{value}'
-                importers:
-                  .:
-                    dependencies:
-                      '@scope/pkg': {{specifier: 1.0.0, version: 1.0.0}}
-            "};
-            let index = Pnpm::member_sources(&lock);
-            assert_eq!(
-                index.is_exact_pinned("@scope/pkg", "1.0.0"),
-                pinned,
-                "{selector} = {value}"
-            );
-        }
-    }
-
-    #[test]
-    fn pnpm_exact_pins_unquote_yaml_scalars() {
-        let lock = indoc! {"
-            importers:
-
-              'apps/a':
-                dependencies:
-                  '@scope/pkg':
-                    specifier: '2.11.0'
-                    version: '2.11.0(react@19.0.0)'
-
-            packages:
-
-              '@scope/pkg@2.11.0':
-                resolution: {integrity: sha512-x}
-        "};
-        let pins = parse_pnpm_exact_pins(lock, &HashSet::new());
-
-        assert!(pins.contains(&("@scope/pkg".to_string(), "2.11.0".to_string())));
     }
 
     /// pnpm's `packages:` section records each resolved package's peer ranges. Scoped (quoted)

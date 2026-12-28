@@ -138,19 +138,41 @@ impl ManifestDirect<'_> {
     }
 }
 
-/// The declared bound of `name` from the manifests of those `members` that `index` lets an edit
-/// move the copy at `version` through ([`MemberIndex::editable_members_for`]).
-///
-/// A row whose every owner binds it through a source of its own, such as a git dependency, has no
-/// registry declaration to bound it, so it has no bound rather than the root manifest's, which
-/// only a row without members falls back to.
-fn editable_declared_bound(
+/// Pin and upper bound for the members whose declarations can move this copy.
+fn editable_constraints<L: NodeLock>(
     root: &Utf8Path,
     index: &MemberIndex,
     members: &[MemberRef],
     name: &str,
     version: &str,
-) -> Result<Option<String>> {
+) -> Result<(bool, Option<String>)> {
+    // pnpm records the result of applying overrides. Only the manifest can
+    // distinguish an authored pin from a range overridden to the same version.
+    if L::ID == crate::lock::Pnpm::ID {
+        let mut pinned = !members.is_empty();
+        let mut ranges = Vec::new();
+        for member in members {
+            let path = manifest::member_manifest(root, &member.path);
+            let declared = manifest::declared_ranges(&path, name)?;
+            pinned &= if declared.is_empty() {
+                index
+                    .entries_of(&member.path)
+                    .get(name)
+                    .and_then(|entry| entry.specifier.as_deref())
+                    .is_some_and(version::is_exact_npm_specifier)
+            } else {
+                declared
+                    .iter()
+                    .all(|spec| version::is_exact_npm_specifier(spec))
+            };
+            ranges.extend(declared);
+        }
+        return Ok((pinned, version::most_restrictive_declared_bound(ranges)));
+    }
+
+    // Only a row without members falls back to the root. A git dependency
+    // with an owner of its own has no registry declaration to bound it.
+    let pinned = index.is_exact_pinned(name, version);
     let editable = index.editable_members_for(name, version);
     let bounding: Vec<MemberRef> = members
         .iter()
@@ -158,9 +180,9 @@ fn editable_declared_bound(
         .cloned()
         .collect();
     if bounding.is_empty() && !members.is_empty() {
-        return Ok(None);
+        return Ok((pinned, None));
     }
-    manifest::declared_bound(root, &bounding, name)
+    Ok((pinned, manifest::declared_bound(root, &bounding, name)?))
 }
 
 /// Resolve each member path to its `package.json` "name", read once per `dependencies()` call. A
@@ -588,9 +610,8 @@ impl<L: NodeLock> ToolRead for NpmTool<L> {
         {
             let name = dep.package.name.as_str();
             let version = dep.current.as_str();
-            dep.pinned = index.is_exact_pinned(name, version);
-            dep.declared_bound =
-                editable_declared_bound(&project.root, &index, &dep.members, name, version)?;
+            (dep.pinned, dep.declared_bound) =
+                editable_constraints::<L>(&project.root, &index, &dep.members, name, version)?;
         }
         Ok(())
     }
@@ -786,11 +807,10 @@ impl<L: NodeLock> ToolRead for NpmTool<L> {
                     path,
                 })
                 .collect();
-            let pinned = member_index.is_exact_pinned(&name, &version);
-            let declared_bound = if is_direct {
-                editable_declared_bound(&project.root, &member_index, &members, &name, &version)?
+            let (pinned, declared_bound) = if is_direct {
+                editable_constraints::<L>(&project.root, &member_index, &members, &name, &version)?
             } else {
-                None
+                (false, None)
             };
             deps.push(Dependency {
                 package: PackageId::new(L::ID, name, registry),

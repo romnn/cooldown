@@ -133,10 +133,13 @@ impl Locked {
             );
         }
 
-        if let Some(entries) = self.pins(incoming, from) {
+        if let Some(entries) = self.pins(incoming, change) {
             return hold(
                 SkipReason::NotEligible,
-                format!("{entries} pins {name} to {from}. Edit the override to move it"),
+                format!(
+                    "{entries} excludes {name}@{}. Edit the override to move it",
+                    change.to
+                ),
             );
         }
         let patch = format!("{name}@{from}");
@@ -219,12 +222,17 @@ impl Locked {
 
     // A parent selector takes precedence over a global one. If selectors overlap
     // and the lock cannot distinguish their effects, let pnpm decide.
-    fn pins(&self, incoming: &[CopyBinding], from: &str) -> Option<String> {
+    fn pins(&self, incoming: &[CopyBinding], change: &Change) -> Option<String> {
         if self.overrides.is_empty() {
             return None;
         }
         let mut pins = BTreeSet::new();
+        let from = change.from.as_str();
         for edge in incoming {
+            // An alias or excluded member can keep its copy when a direct declaration moves.
+            if change.direct && !addressed(change, edge) {
+                continue;
+            }
             let child = format!(">{}", edge.slot);
             let qualified = format!("{}@", edge.slot);
             let scoped = format!(">{qualified}");
@@ -258,7 +266,13 @@ impl Locked {
             }
             let key = selected.unwrap_or(&edge.slot);
             let value = self.overrides.get(key)?.as_str()?;
-            if exact_pin_version(value) != Some(from) {
+            if change.direct {
+                if range_match(value, from) != RangeMatch::Matches
+                    || range_match(value, change.to.as_str()) != RangeMatch::Excludes
+                {
+                    return None;
+                }
+            } else if exact_pin_version(value) != Some(from) {
                 return None;
             }
             pins.insert(self.authored.entry("overrides", key, Some(value))?);

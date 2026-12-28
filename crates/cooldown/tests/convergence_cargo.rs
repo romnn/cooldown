@@ -5466,9 +5466,22 @@ fn large_workspace_lands_every_independent_upgrade() {
         assert_eq!(first.applied_change_for(name), Some(expected), "{name}");
         assert_eq!(cargo_lock_versions_of(name, &lock), ["1.0.218"], "{name}");
     }
+    // Only the non-member glint declares base64, so the report can prove
+    // the two lock releases separately without pairing them through a member.
+    let releases = first.lock_releases(".");
+    for row in ["-base64 0.21.7", "+base64 0.22.1"] {
+        assert!(
+            releases.iter().any(|release| release == row),
+            "{row}: {releases:?}"
+        );
+    }
     assert_eq!(cargo_lock_versions_of("base64", &lock), ["0.22.1"]);
     assert_eq!(cargo_lock_versions_of("ryu", &lock), ["1.0.18"]);
     let nested = fixture.read_bytes("kiosk/Cargo.lock");
+    assert_eq!(
+        first.applied_change_for("memchr"),
+        Some(ChangeVersions::new("1.0.2", "2.7.4"))
+    );
     assert_requirement("kiosk/Cargo.toml", "memchr", "2.7.4");
     assert_eq!(cargo_lock_versions_of("memchr", &nested), ["2.7.4"]);
     assert_eq!(cargo_lock_versions_of("itoa", &nested), ["1.0.14"]);
@@ -5486,6 +5499,7 @@ fn large_workspace_lands_every_independent_upgrade() {
     }
     let check = fixture.cooldown_json(&["check", "--freeze", freeze]);
     assert!(check.ok(), "{check:?}");
+    assert!(check.summary_checked() > 0, "{check:?}");
     assert_eq!(check.summary_violations(), 0);
 
     let files = support::project_files(fixture.root());

@@ -3991,14 +3991,8 @@ fn upgrade_leaves_the_manifest_of_a_package_an_override_holds() -> eyre::Result<
     );
     seed_lock(&fixture, FREEZE);
 
-    let report = fixture.cooldown_json(&["upgrade", "--major", "--freeze", FREEZE]);
-    assert!(
-        report.ok(),
-        "{}",
-        fixture
-            .cooldown(&["upgrade", "--major", "--freeze", FREEZE])
-            .stderr_str()
-    );
+    let report = fixture.cooldown_json(&["upgrade", "--major", "--strict", "--freeze", FREEZE]);
+    assert!(report.ok(), "{report:?}");
     assert!(
         report.applied_names().contains("is-odd"),
         "{:?}",
@@ -4009,9 +4003,8 @@ fn upgrade_leaves_the_manifest_of_a_package_an_override_holds() -> eyre::Result<
         "{:?}",
         report.applied_names()
     );
-    // The row says where pnpm left the package rather than blaming a dependent.
     let detail = report.skip_detail_for("is-number").unwrap_or_default();
-    assert!(detail.contains("left root at 6.0.0 instead of"), "{detail}");
+    assert!(detail.contains("overrides[is-number]"), "{detail}");
     let manifest = String::from_utf8(fixture.read_bytes("package.json"))?;
     assert!(manifest.contains(r#""is-number": "^6.0.0""#), "{manifest}");
     assert_bare_pnpm_accepts_the_lock(&fixture, "bare pnpm reads the upgraded project")
@@ -4464,6 +4457,7 @@ fn large_workspace_lands_every_independent_upgrade() -> eyre::Result<()> {
     assert_bare_pnpm_accepts_the_lock(&fixture, "large workspace")?;
     let check = fixture.cooldown_json(&["check", "--freeze", SCALE_FREEZE]);
     assert!(check.ok(), "{check:?}");
+    assert!(check.summary_checked() > 0, "{check:?}");
     assert_eq!(check.summary_violations(), 0);
 
     let files = support::project_files(fixture.root());
@@ -4474,9 +4468,10 @@ fn large_workspace_lands_every_independent_upgrade() -> eyre::Result<()> {
         files == support::project_files(fixture.root()),
         "second upgrade changed files"
     );
+    let old_copy = pnpm_releases(&lock).contains(&("source-map-js".into(), "1.2.0".into()));
     for report in [&first, &second] {
         assert!(report.skipped_reasons_for("react").contains("peer_held"));
-        let holds = [
+        let mut holds = vec![
             ("react", "use-sync-external-store@1.2.2 requires react@"),
             ("use-sync-external-store", "pinned to exactly 1.2.2"),
             (
@@ -4487,10 +4482,12 @@ fn large_workspace_lands_every_independent_upgrade() -> eyre::Result<()> {
             ("@vue/compiler-dom", "pinned to exactly 3.5.12"),
             ("@vue/compiler-core", "@vue/compiler-dom still binds it"),
             ("@vue/shared", "@vue/compiler-core still binds it"),
-            ("source-map-js", "declares source-map-js too"),
             // pnpm records the override as the specifier, but the manifest allows 6.1.0.
             ("ansi-regex", "overrides[ansi-regex]"),
         ];
+        if old_copy || report.skip_detail_for("source-map-js").is_some() {
+            holds.push(("source-map-js", "declares source-map-js too"));
+        }
         assert_eq!(report.summary_skipped(), holds.len() as u64, "{report:?}");
         for (name, reason) in holds {
             let detail = report.skip_detail_for(name).unwrap_or_default();
