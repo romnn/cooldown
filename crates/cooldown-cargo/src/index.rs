@@ -118,6 +118,9 @@ impl CratesIoIndex {
     }
 
     /// The crate's index lines, each read as `T`.
+    ///
+    /// `Cargo.lock` says that the crate comes from crates.io, so an index that does not know it has
+    /// lost it, and [`CoreError::NotFound`] says so.
     async fn fetch_lines<T: serde::de::DeserializeOwned>(
         &self,
         name: &str,

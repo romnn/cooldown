@@ -114,7 +114,7 @@ impl PackageRegistry for GitHubReleases {
         locked: &Version,
     ) -> Result<Vec<RawRelease>, CoreError> {
         let Some(releases) = self.get_releases(&package.name, locked).await? else {
-            return Err(CoreError::NotFound(package.name.clone()));
+            return Ok(Vec::new());
         };
         Ok(releases
             .into_iter()

@@ -92,7 +92,7 @@ impl PackageRegistry for Hex {
         locked: &Version,
     ) -> Result<Vec<RawRelease>, CoreError> {
         let Some(pkg) = self.get_package(&package.name, locked).await? else {
-            return Err(CoreError::NotFound(package.name.clone()));
+            return Ok(Vec::new());
         };
         Ok(pkg
             .releases

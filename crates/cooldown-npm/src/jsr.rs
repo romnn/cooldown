@@ -83,7 +83,7 @@ impl PackageRegistry for JsrRegistry {
         locked: &Version,
     ) -> Result<Vec<RawRelease>, CoreError> {
         let Some(meta) = self.get_meta(&package.name, locked).await? else {
-            return Err(CoreError::NotFound(package.name.clone()));
+            return Ok(Vec::new());
         };
         Ok(meta
             .versions

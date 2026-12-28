@@ -46,8 +46,9 @@ pub struct UvTool {
     http: SharedHttp,
     pypi: PyPi,
     uv: Uv,
-    /// The packages that PyPI does not have as locked, and whose index left releases undated.
-    undated: parking_lot::Mutex<BTreeSet<String>>,
+    /// The packages that PyPI does not have as locked and whose index does not tell enough, each
+    /// with what is missing.
+    index_gaps: parking_lot::Mutex<BTreeMap<String, String>>,
 }
 
 impl UvTool {
@@ -58,11 +59,11 @@ impl UvTool {
             uv: Uv::new(http.options().offline),
             pypi: PyPi::new(http.clone()),
             http,
-            undated: parking_lot::Mutex::default(),
+            index_gaps: parking_lot::Mutex::default(),
         }
     }
 
-    /// The releases of a package that uv locked from `index`, given the answer of PyPI.
+    /// The releases of a package that uv locked from `index`, given those that PyPI lists.
     ///
     /// PyPI answers for every release that it has, whichever index serves it.
     /// Only the index knows another one, such as a CPU build or a private package.
@@ -70,29 +71,24 @@ impl UvTool {
         &self,
         index: &str,
         dep: &Dependency,
-        pypi: Result<Vec<RawRelease>>,
-    ) -> Result<Vec<RawRelease>> {
-        let locked = |release: &RawRelease| {
-            version::same_version(release.version.as_str(), dep.current.as_str())
-        };
-        match &pypi {
-            Ok(releases) if !releases.iter().any(locked) => {}
-            Err(CoreError::NotFound(_)) => {}
-            _ => return pypi,
+        pypi: Vec<RawRelease>,
+    ) -> Vec<RawRelease> {
+        let current = dep.current.as_str();
+        let locked =
+            |release: &RawRelease| version::same_version(release.version.as_str(), current);
+        if pypi.iter().any(locked) {
+            return pypi;
         }
-        let name = &dep.package.name;
-        let listing = simple::releases(&self.http, index, name, &dep.current, &[]).await;
-        let undated = |release: &RawRelease| {
+        let Some(listed) = self.index_listing(index, dep, &[]).await else {
+            return pypi;
+        };
+        if listed.iter().any(|release| {
             release.published_at.is_none()
-                && version::compare(release.version.as_str(), dep.current.as_str()).is_ge()
-        };
-        if !listing
-            .as_ref()
-            .is_ok_and(|listed| !listed.iter().any(undated))
-        {
-            self.undated.lock().insert(name.clone());
+                && version::compare(release.version.as_str(), current).is_ge()
+        }) {
+            self.undated(dep);
         }
-        listing.or_else(|err| pypi.map_err(|_| err))
+        listed
     }
 
     /// The date that `index` gives the locked `artifacts` of `dep`.
@@ -102,16 +98,46 @@ impl UvTool {
         dep: &Dependency,
         artifacts: &[cooldown_core::ArtifactId],
     ) -> Option<Timestamp> {
-        let name = &dep.package.name;
-        let listing = simple::releases(&self.http, index, name, &dep.current, artifacts).await;
-        let mut listed = listing.iter().flatten();
+        let listed = self.index_listing(index, dep, artifacts).await?;
         let date = listed
+            .iter()
             .find(|release| version::same_version(release.version.as_str(), dep.current.as_str()))
             .and_then(|release| published_at_for_artifacts(&release.artifacts, artifacts));
         if date.is_none() {
-            self.undated.lock().insert(name.clone());
+            self.undated(dep);
         }
         date
+    }
+
+    /// What `index` lists for `dep`, or `None` when cooldown cannot read the index.
+    async fn index_listing(
+        &self,
+        index: &str,
+        dep: &Dependency,
+        artifacts: &[cooldown_core::ArtifactId],
+    ) -> Option<Vec<RawRelease>> {
+        let name = &dep.package.name;
+        match simple::releases(&self.http, index, name, &dep.current, artifacts).await {
+            Ok(listed) => Some(listed),
+            Err(err) => {
+                // A refused login is no transient failure, whatever the client calls it.
+                let cause = match err {
+                    CoreError::Transient(cause) => cause.to_string(),
+                    err => err.to_string(),
+                };
+                self.index_gap(dep, &format!("cooldown cannot read its index ({cause})"));
+                None
+            }
+        }
+    }
+
+    fn undated(&self, dep: &Dependency) {
+        self.index_gap(dep, "its index gives cooldown no upload dates");
+    }
+
+    fn index_gap(&self, dep: &Dependency, gap: &str) {
+        let gap = cooldown_core::redact::url_secrets(gap);
+        self.index_gaps.lock().insert(dep.package.name.clone(), gap);
     }
 }
 
@@ -529,15 +555,13 @@ impl ToolRead for UvTool {
 #[async_trait]
 impl ReleaseFetcher for UvTool {
     fn release_warnings(&self) -> Vec<Diagnostic> {
-        let warning = |name: &String| {
-            let message = format!(
-                "{name}: its index gives cooldown no upload dates, so updates can be missing"
-            );
+        let warning = |(name, gap): (&String, &String)| {
+            let message = format!("updates can be missing, since {gap}");
             Diagnostic::new(DiagnosticKind::UnknownAge, message)
                 .with_tool(UV_ID.as_str())
                 .with_package(name)
         };
-        self.undated.lock().iter().map(warning).collect()
+        self.index_gaps.lock().iter().map(warning).collect()
     }
 
     async fn releases(
@@ -546,10 +570,10 @@ impl ReleaseFetcher for UvTool {
         fetch: &FetchContext<'_>,
         _candidates: cooldown_core::CandidateScope,
     ) -> Result<Vec<Release>> {
-        let pypi = self.pypi.releases(&dep.package, &dep.current).await;
+        let pypi = self.pypi.releases(&dep.package, &dep.current).await?;
         let raw = match dep.package.index() {
-            Some(index) => self.index_releases(index, dep, pypi).await?,
-            None => pypi?,
+            Some(index) => self.index_releases(index, dep, pypi).await,
+            None => pypi,
         };
         Ok(build_releases(dep.current.as_str(), raw, dep, fetch))
     }
@@ -1741,7 +1765,7 @@ mod tests {
                     versions.collect::<Vec<_>>()
                 });
             let warned = !tool.release_warnings().is_empty();
-            tool.undated.lock().clear();
+            tool.index_gaps.lock().clear();
             let dated = tool
                 .locked_release(&dep, &fetch)
                 .await?
@@ -1770,8 +1794,10 @@ mod tests {
         let (versions, dated, warned) = ask("simple", "own", "1.0").await?;
         assert_eq!(versions?, ["0.9", "1.0"]);
         assert!(!dated && warned);
-        let (versions, ..) = ask("login", "own", "1.0").await?;
-        std::assert_matches!(versions, Err(CoreError::Parse(_)));
+        // Nobody tells cooldown the releases of a private package behind a login.
+        let (versions, dated, warned) = ask("login", "own", "1.0").await?;
+        assert_eq!(versions?, [""; 0]);
+        assert!(!dated && warned);
         Ok(())
     }
 

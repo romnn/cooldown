@@ -53,7 +53,7 @@ use cooldown_core::{
     exceeds_max_major,
 };
 use std::cmp::Ordering;
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::ops::ControlFlow;
 use std::sync::Arc;
 
@@ -3202,6 +3202,7 @@ impl<'a, 'b> ProjectUpgradeExecutor<'a, 'b> {
             }
         }
         if self.acc.facts.is_none() {
+            self.warn_of_unknown_ages(&judged);
             return;
         }
         // A row speaks about the starting copy, whichever pass moves it. So the window, the age
@@ -3223,6 +3224,36 @@ impl<'a, 'b> ProjectUpgradeExecutor<'a, 'b> {
             .collect();
         if let Some(facts) = &mut self.acc.facts {
             facts.copies = Some(copies);
+        }
+    }
+
+    /// Names the declared packages that no plan can move, since nothing tells how old their
+    /// releases are, such as those of a registry cooldown does not read.
+    ///
+    /// `outdated` has a row for each of them.
+    fn warn_of_unknown_ages(&mut self, judged: &[FetchedRelease<Judged>]) {
+        let unknown = |fact: &&FetchedRelease<Judged>| {
+            let judged = fact.result.as_ref();
+            fact.dependency.direct
+                && judged.is_ok_and(|judged| judged.verdict.status == Status::UnknownAge)
+        };
+        let names: BTreeSet<_> = judged
+            .iter()
+            .filter(unknown)
+            .map(|fact| fact.dependency.package.name.as_str())
+            .collect();
+        if names.is_empty() {
+            return;
+        }
+        let names = names.into_iter().collect::<Vec<_>>().join(", ");
+        let warning = Diagnostic::new(
+            DiagnosticKind::UnknownAge,
+            format!("packages of unknown age stay where they are: {names}"),
+        )
+        .with_tool(self.ctx.tool_name())
+        .with_project(self.project_label());
+        if !self.acc.warnings.contains(&warning) {
+            self.acc.warnings.push(warning);
         }
     }
 

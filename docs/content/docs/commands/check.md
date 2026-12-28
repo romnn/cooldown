@@ -66,7 +66,7 @@ When `check` goes red, there are three ways forward — covered in [Getting star
 
 - If the release metadata has **no publish time**, `check` reports `unknown-age`. It warns by default and exits with 4 under `--fail-on-unknown-age`.
 - If `--offline` needs a registry answer the cache lacks, `check` reports an `error` and exits with 4 even without `--fail-on-unknown-age`. A cached list that omits the locked version counts as a miss.
-- A package that is **not known to come from the public registry** `cooldown` reads has an unknown age too, since a public package of the same name says nothing about it. The page of each [tool]({{< ref "../tools/_index.md" >}}) says how it tells.
+- A package that is **not known to come from the public registry** `cooldown` reads has an unknown age too, since a public package of the same name says nothing about it. The page of each [tool]({{< ref "../tools/_index.md" >}}) says how it tells. `upgrade` and `fix` leave such a package where it is, and `upgrade` names it in a warning.
 - A **stale or absent lock** is an error (exit `4`) by default, because gating an out-of-date graph is meaningless. The error names the project whose lock is stale (`Cargo.lock is stale in /repo/incubator; run …`), so in a repository with several lockfiles you know which one to refresh. `--allow-stale-lock` (or `COOLDOWN_ALLOW_STALE_LOCK`) demotes it to a warning and skips dependency evaluation for that project; the stale graph is never treated as checked. Only the tool's own stale-lock verdict counts:
   - **Go:** a diff from `go mod tidy -diff` for `go.mod` or `go.sum`.
   - **npm:** `npm ci`'s `EUSAGE` refusal of a lock out of sync with `package.json`, or of a missing lock.

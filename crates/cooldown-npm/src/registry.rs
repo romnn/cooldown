@@ -226,8 +226,8 @@ impl NpmRegistry {
     }
 
     /// Fetches and parses the package document, from a cached copy up to `ttl` old, returning
-    /// `None` on a 404 so callers can decide whether an absent package is a hard error (release
-    /// listing) or simply unknown (publish-time lookup).
+    /// `None` on a 404: the package comes from a registry cooldown does not read, so its releases
+    /// and its age are unknown.
     async fn get_doc(
         &self,
         name: &str,
@@ -372,31 +372,28 @@ impl NpmRegistry {
     /// version the `latest` dist-tag names — one HTTP round-trip for the two package-level facts
     /// adapters need.
     ///
-    /// There are no releases when this registry does not serve a locked artifact, since they are
-    /// another package's then.
+    /// There are no releases when this registry does not know the package, nor when it does not
+    /// serve a locked artifact, since they are another package's then.
     ///
     /// The document is read once per `batch`, so every locked copy of the package in one batch
     /// shares a single fetch.
     ///
     /// # Errors
     ///
-    /// Returns [`CoreError::NotFound`] for an unknown package, or the underlying transport/parse
-    /// error.
+    /// Returns the underlying transport or parse error.
     pub async fn packument(
         &self,
         locked: &Dependency,
         batch: Option<&FetchBatch>,
     ) -> Result<NpmPackument, CoreError> {
         let name = &locked.package.name;
-        let Some(doc) = self.doc_listing(name, &locked.current, batch).await? else {
-            return Err(CoreError::NotFound(name.clone()));
-        };
-        if !doc.serves(&locked.current, &locked.artifacts) {
+        let doc = self.doc_listing(name, &locked.current, batch).await?;
+        let Some(doc) = doc.filter(|doc| doc.serves(&locked.current, &locked.artifacts)) else {
             return Ok(NpmPackument {
                 releases: Vec::new(),
                 latest_tag: None,
             });
-        }
+        };
         let releases = installable_releases(&doc)
             .map(|release| RawRelease {
                 version: Version::new(release.version.to_string()),
