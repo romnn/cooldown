@@ -870,7 +870,10 @@ impl ToolWrite for YarnTool {
             .await
     }
 
-    async fn lock_edge_snapshot(&self, project: &Project) -> Result<Option<Vec<u8>>> {
+    async fn lock_edge_snapshot(
+        &self,
+        project: &Project,
+    ) -> Result<Option<cooldown_core::EdgeSnapshot>> {
         self.backend_for(project)?.lock_edge_snapshot(project).await
     }
 
@@ -879,7 +882,7 @@ impl ToolWrite for YarnTool {
         mutation: &PreparedMutation,
         owned: &mut ProjectMutationState,
         policy: EdgePolicy,
-        before: Option<&[u8]>,
+        before: &cooldown_core::EdgeSnapshot,
         committed: &[EdgeRebind],
     ) -> Result<EdgeNormalizationReport> {
         self.backend(LockFormat::captured(mutation.journal()))

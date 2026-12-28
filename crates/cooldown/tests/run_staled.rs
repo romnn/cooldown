@@ -545,7 +545,7 @@ impl ToolWrite for StalingFake {
     async fn lock_edge_snapshot(
         &self,
         project: &Project,
-    ) -> cooldown_core::Result<Option<Vec<u8>>> {
+    ) -> cooldown_core::Result<Option<cooldown_core::EdgeSnapshot>> {
         if !project.root.join("edges").exists() {
             return Ok(None);
         }
@@ -559,7 +559,10 @@ impl ToolWrite for StalingFake {
                 }],
             )?;
         }
-        Ok(Some(snapshot))
+        Ok(Some(cooldown_core::EdgeSnapshot {
+            lock: snapshot,
+            ..Default::default()
+        }))
     }
 
     /// A `restores-edges` marker puts back the lock the normalization measures from, as
@@ -570,14 +573,12 @@ impl ToolWrite for StalingFake {
         mutation: &cooldown_core::PreparedMutation,
         owned: &mut ProjectMutationState,
         _policy: cooldown_core::EdgePolicy,
-        before: Option<&[u8]>,
+        before: &cooldown_core::EdgeSnapshot,
         _committed: &[cooldown_core::EdgeRebind],
     ) -> cooldown_core::Result<cooldown_core::EdgeNormalizationReport> {
         let (project, _, _) = mutation.parts_for(self)?;
-        if let Some(before) = before
-            && project.root.join("restores-edges").exists()
-        {
-            owned.write_owned(Utf8Path::new(LOCK), before)?;
+        if project.root.join("restores-edges").exists() {
+            owned.write_owned(Utf8Path::new(LOCK), &before.lock)?;
         }
         Ok(cooldown_core::EdgeNormalizationReport {
             incomplete: std::fs::remove_file(project.root.join("incomplete-once")).is_ok(),

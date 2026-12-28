@@ -631,7 +631,14 @@ impl ProjectLock {
             LockTrail::Broken(_) => return None,
         };
         Some(EdgeBaseline {
-            before: first.get(lock)?.clone()?,
+            before: cooldown_core::EdgeSnapshot {
+                lock: first.get(lock)?.clone()?,
+                manifests: first
+                    .iter()
+                    .filter(|(path, _)| path.as_path() != lock)
+                    .map(|(path, bytes)| (path.clone(), bytes.clone()))
+                    .collect(),
+            },
             last: last.clone(),
             committed: self
                 .edges
@@ -657,7 +664,7 @@ impl ProjectLock {
 /// The lock an edge normalization measures from and the committed edge evidence it reconciles,
 /// carried from a project's earlier steps (see [`ProjectLock::edge_baseline`]).
 pub(super) struct EdgeBaseline {
-    pub(super) before: Vec<u8>,
+    pub(super) before: cooldown_core::EdgeSnapshot,
     /// The lock the earlier steps left, which a pass must start from for the baseline to hold.
     pub(super) last: LockBytes,
     pub(super) committed: Vec<EdgeRebind>,

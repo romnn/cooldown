@@ -281,8 +281,9 @@ needs `--major` to reach another major. When the policy holds the step back, the
 held, and its row names the package. A transitive follows the packages that require it to another
 major.
 
-On Cargo, `upgrade --major` can also move a transitive crate on its own when every active
-requirement on that copy allows the new version. For example, `">=0.17, <0.21"` allows a move
+On Cargo, `upgrade --major` first tries transitive updates on their current release lines.
+Once those updates and the direct dependencies have settled, it can also move a transitive
+crate to a new line if every active requirement on that copy allows the new version. For example, `">=0.17, <0.21"` allows a move
 from `0.17` to `0.20` unless another crate requires a narrower range. Run
 `cooldown outdated --transitive` to see which version Cargo can take.
 
@@ -432,8 +433,9 @@ order the report lists them in, and each keeps its number on every row of the re
 numbers say nothing about the sources themselves, and only rows alike in everything else they
 show take their numbers in a random order.
 
-When a crate itself upgrades, `cooldown` follows it if the same dependency entry in both locks
-identifies a unique move from the old version to the new one. The new crate's requirements
+When a crate itself upgrades, `cooldown` follows it if the same requirement identifies a
+unique move from the old version to the new one. For renamed dependencies, it checks each
+workspace member's declarations before and after the upgrade. The new crate's requirements
 decide whether the earlier binding can be restored. If Cargo keeps a different binding,
 the `rebound` row names the new version of the crate.
 
@@ -558,7 +560,7 @@ When `upgrade` holds a cross-major update back, it explains the required action:
 Only a matured release beyond the hold is reported. A fresh release still in cooldown does not
 produce an action that cannot yet be taken. Suppress command tips with `--no-suggestions`.
 
-On Cargo and the npm family, a held cross-major target does not cost the move on the current line.
+For direct dependencies on Cargo and the npm family, a held cross-major target does not cost the move on the current line.
 When the planned major is held or rejected (`peer_held`, `multi_version_held`, `pin_held`, a
 resolver conflict, a transitive it would drag into cooldown), `upgrade --major` still tries the
 newest matured release on the current major line in the same run, the release `--no-major` would
@@ -574,8 +576,9 @@ If the resolver also refuses a security fix on the current line, `upgrade --majo
 the fix and its own reason beside the held major.
 
 On Cargo, only the exact security fix gets the shorter window. If Cargo refuses the fix and
-a declared crate in the same release still has to wait, the row names that crate and the UTC
-date when its window ends. Try again then.
+several declared crates in the same release are still cooling down, the row names the last
+one to mature and gives the date in UTC. A pinned crate needs a change to its requirement,
+so its age does not count toward that date.
 
 ## Projects that resolve against each other
 

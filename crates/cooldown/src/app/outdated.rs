@@ -6,7 +6,7 @@ use super::dependent_locks::ObservedLocks;
 use super::lanes::{LaneAccess, OwnedRun};
 use super::lock::ProjectAccessWriteGuard;
 use super::read::ReadProjectCtx;
-use super::upgrade::{CopyOutcome, Judged, PlannedCopy, UpgradeAccum, upgrade_verdict};
+use super::upgrade::{CopyOutcome, Judged, PlannedCopy, UpgradeAccum, UpgradeJudge};
 use super::{
     Exit, FetchedRelease, LockReportAction, ProjectProgress, RunOpts, Workspace, age_days,
     diag_from_error, lock_report_outcome, render_window, stale_evaluation_skipped,
@@ -484,21 +484,19 @@ impl<'a> OutdatedRunner<'a> {
         // this tool's writer would.
         let opts = super::upgrade::opts_for_writer(self.opts, self.ws.mutator(pctx.tool));
         let advisories = advisory_fetch.record(&mut self.acc.warnings, &mut self.acc.errors);
+        let transitive = read.adapter.transitive_upgrades(&pctx.project);
+        let judge = UpgradeJudge {
+            reader: read.adapter,
+            pctx,
+            opts: &opts,
+            now: self.ws.now(),
+            advisories: advisories.as_ref(),
+            transitive: transitive.as_deref(),
+        };
         for FetchedRelease { dependency, result } in fetched {
             // A copy the plan could not judge keeps what the pass settled for it.
             let outcome = take_copy(&mut plan, &dependency, |_| true).and_then(|copy| copy.outcome);
-            let result = result.map(|releases| Judged {
-                verdict: upgrade_verdict(
-                    read.adapter,
-                    pctx,
-                    &opts,
-                    self.ws.now(),
-                    advisories.as_ref(),
-                    &dependency,
-                    &releases,
-                ),
-                releases,
-            });
+            let result = result.map(|releases| judge.judge(&dependency, releases));
             judged.push(PlannedCopy {
                 fact: FetchedRelease { dependency, result },
                 outcome,

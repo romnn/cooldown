@@ -263,7 +263,7 @@ fn a_later_step_continues_the_trail_and_its_audit_replaces_the_earlier_one() -> 
     let baseline = acc
         .edge_baseline(&pctx)
         .ok_or_else(|| eyre::eyre!("a baseline after the first pass"))?;
-    assert_eq!(baseline.before, b"a");
+    assert_eq!(baseline.before.lock, b"a");
     assert_eq!(baseline.committed, [rebind(EdgeBindingAction::Rebound)]);
 
     // A rerun that undid the rebind audits from the run's first lock and reports nothing
@@ -324,7 +324,7 @@ fn a_pass_gets_the_edge_baseline_only_where_it_continues_the_earlier_steps() -> 
 
     let continued = baseline()?.continued_by(Some(&pass("b")), b"b");
     assert_eq!(
-        continued.map(|baseline| baseline.before),
+        continued.map(|baseline| baseline.before.lock),
         Some(b"a".to_vec())
     );
     // The user edited the lock after the snapshot was read

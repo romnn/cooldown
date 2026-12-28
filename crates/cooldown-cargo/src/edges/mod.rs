@@ -29,7 +29,7 @@ pub(crate) mod preserve;
 mod rewrite;
 mod transaction;
 
-pub(crate) use lock_view::{EdgeBaseline, LockEdgeView};
+pub(crate) use lock_view::LockEdgeView;
 pub(crate) use rewrite::{guard_rewrites, rewrite_lock_text};
 
 use crate::cargocmd::{CRATES_IO_SOURCE, ResolvedGraph};

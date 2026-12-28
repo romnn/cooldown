@@ -10,7 +10,7 @@ use jiff::Timestamp;
 use std::borrow::Cow;
 use std::collections::HashSet;
 
-/// A dependency's candidate releases and the verdict [`upgrade_verdict`] draws from them.
+/// A dependency's candidate releases and the verdict [`UpgradeJudge::judge`] draws from them.
 pub(crate) struct Judged {
     pub(crate) releases: Vec<Release>,
     pub(crate) verdict: Verdict,
@@ -25,39 +25,39 @@ pub(super) fn upgrade_resolve_ctx<'a>(pctx: &'a ProjectCtx, opts: &RunOpts) -> R
     }
 }
 
-/// Judges `dep`'s candidate `releases` exactly as the forward planner does, advised by the
-/// `advisories` snapshot.
-///
-/// `outdated` judges its rows through this one call too, so a row's target is the one `upgrade`
-/// plans for that dependency.
-pub(crate) fn upgrade_verdict(
-    reader: &dyn ToolRead,
-    pctx: &ProjectCtx,
-    opts: &RunOpts,
-    now: jiff::Timestamp,
-    advisories: Option<&ProjectAdvisories>,
-    dep: &Dependency,
-    releases: &[Release],
-) -> Verdict {
-    let advised = advisories.and_then(|project| project.classify(reader, dep, releases));
-    let advisory_ctx = advised.as_ref().map(ClassifiedAdvisories::context);
-    let ctx = upgrade_resolve_ctx(pctx, opts);
-    let admitted = if ctx.allow_major && !dep.direct {
-        reader.transitive_upgrade_releases(&pctx.project, dep, releases)
-    } else {
-        None
-    };
-    evaluate_advised(
-        &upgrade_view(dep),
-        admitted.as_deref().unwrap_or(releases),
-        advisory_ctx.as_ref(),
-        &pctx.policy.layers,
-        &ResolveContext {
-            allow_major: ctx.allow_major && (dep.direct || admitted.is_some()),
-            ..ctx
-        },
-        now,
-    )
+/// One policy and advisory snapshot for the planner and `outdated`.
+pub(crate) struct UpgradeJudge<'a> {
+    pub(crate) reader: &'a dyn ToolRead,
+    pub(crate) pctx: &'a ProjectCtx,
+    pub(crate) opts: &'a RunOpts,
+    pub(crate) now: Timestamp,
+    pub(crate) advisories: Option<&'a ProjectAdvisories>,
+    pub(crate) transitive: Option<&'a cooldown_core::TransitiveUpgrades>,
+}
+
+impl UpgradeJudge<'_> {
+    pub(crate) fn judge(&self, dep: &Dependency, releases: Vec<Release>) -> Judged {
+        let advised = self
+            .advisories
+            .and_then(|project| project.classify(self.reader, dep, &releases));
+        let ctx = upgrade_resolve_ctx(self.pctx, self.opts);
+        let admitted = self
+            .transitive
+            .filter(|_| ctx.allow_major && !dep.direct)
+            .and_then(|filter| filter(dep, &releases));
+        let verdict = evaluate_advised(
+            &upgrade_view(dep),
+            admitted.as_deref().unwrap_or(&releases),
+            advised.as_ref().map(ClassifiedAdvisories::context).as_ref(),
+            &self.pctx.policy.layers,
+            &ResolveContext {
+                allow_major: ctx.allow_major && (dep.direct || admitted.is_some()),
+                ..ctx
+            },
+            self.now,
+        );
+        Judged { releases, verdict }
+    }
 }
 
 /// Limits fallback to three older adoptable targets on the originally selected line.
@@ -187,7 +187,7 @@ pub(crate) const fn candidate_scope(mode: PlanMode) -> DepScope {
     }
 }
 
-/// A rollback can change lines only through an editable direct requirement.
+/// Before requirers settle, only an editable direct requirement can change lines.
 pub(super) fn dep_resolve_ctx<'a>(
     rctx: &ResolveContext<'a>,
     dep: &Dependency,

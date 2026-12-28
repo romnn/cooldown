@@ -99,8 +99,35 @@ struct GeneratedFacts {
     /// The authored members' lock identities — the roots a lock-text walk starts from, since a
     /// source-less lock block can also be an external path package.
     authored_identities: Vec<crate::lockfile::LockPackageId>,
+    /// Member manifests whose declarations distinguish renamed dependencies.
+    manifest_paths: BTreeSet<Utf8PathBuf>,
     /// Advisory only (see [`ToolRead::manifest_notices`]).
     notices: Vec<Diagnostic>,
+}
+
+impl GeneratedFacts {
+    fn trial_edges(
+        &self,
+        project: &Project,
+        journal: &ProjectMutationJournal,
+        before: &CargoLock,
+        after: &CargoLock,
+    ) -> EdgeViews {
+        let current = self.manifests(project);
+        // Only journaled manifests can have changed during the trial.
+        let mut earlier = current.clone();
+        earlier.extend(file_images(journal.files()));
+        edge_baseline(project, before, after, &earlier, &current)
+    }
+
+    fn manifests(&self, project: &Project) -> FileImages {
+        self.manifest_paths
+            .iter()
+            .map(Utf8PathBuf::as_path)
+            .chain([Utf8Path::new("Cargo.toml")])
+            .map(|path| (path.to_owned(), std::fs::read(project.root.join(path)).ok()))
+            .collect()
+    }
 }
 
 /// Constraints from the same metadata read as the dependencies under consideration.
@@ -121,7 +148,7 @@ pub struct CargoTool {
     /// (workspace membership cannot change within a run). A staged copy is a root of its own and
     /// establishes its own.
     generated: tokio::sync::Mutex<HashMap<Utf8PathBuf, Arc<GeneratedFacts>>>,
-    constraints: parking_lot::Mutex<HashMap<Utf8PathBuf, ProjectConstraints>>,
+    constraints: parking_lot::Mutex<HashMap<Utf8PathBuf, Arc<ProjectConstraints>>>,
     /// The `(name, from, to)` moves a precise pin refused on their own during this run.
     ///
     /// Ordinary pin batches route it to its precise pin to avoid repeated bisection.
@@ -397,10 +424,21 @@ fn generated_facts(project: &Project, graph: &ResolvedGraph) -> GeneratedFacts {
         .filter(|root| !graph.generated_roots.contains(*root))
         .filter_map(identity_of)
         .collect();
+    let manifest_paths = graph
+        .roots
+        .iter()
+        .filter_map(|root| graph.packages.get(root))
+        .map(|member| manifest::member_manifest_rel(&member.path))
+        .filter(|path| {
+            path.components()
+                .all(|c| matches!(c, camino::Utf8Component::Normal(_)))
+        })
+        .collect();
     GeneratedFacts {
         members,
         identities,
         authored_identities,
+        manifest_paths,
         notices,
     }
 }
@@ -584,22 +622,23 @@ impl ToolRead for CargoTool {
         crate::lockstep::release_companions(change, graph)
     }
 
-    fn transitive_upgrade_releases(
+    fn transitive_upgrades(
         &self,
         project: &Project,
-        dep: &Dependency,
-        releases: &[Release],
-    ) -> Option<Vec<Release>> {
-        let constraints = self.constraints.lock();
-        let key = PackageKey::new(&dep.package.name, dep.current.as_str());
-        let requirements = constraints.get(&project.root)?.requirements.get(&key)?;
-        let current = version::major_key(dep.current.as_str());
-        let admitted = |release: &&Release| {
-            release.major == current
-                || version::parse(release.version.as_str())
-                    .is_some_and(|candidate| requirements.iter().all(|req| req.matches(&candidate)))
-        };
-        Some(releases.iter().filter(admitted).cloned().collect())
+    ) -> Option<Arc<cooldown_core::TransitiveUpgrades>> {
+        let constraints = self.constraints.lock().get(&project.root)?.clone();
+        Some(Arc::new(move |dep, releases| {
+            let key = PackageKey::new(&dep.package.name, dep.current.as_str());
+            let requirements = constraints.requirements.get(&key)?;
+            let current = version::major_key(dep.current.as_str());
+            let admitted = |release: &&Release| {
+                release.major == current
+                    || version::parse(release.version.as_str()).is_some_and(|candidate| {
+                        requirements.iter().all(|req| req.matches(&candidate))
+                    })
+            };
+            Some(releases.iter().filter(admitted).cloned().collect())
+        }))
     }
 
     fn compare_versions(
@@ -626,7 +665,7 @@ impl ToolRead for CargoTool {
         };
         self.constraints
             .lock()
-            .insert(project.root.clone(), constraints);
+            .insert(project.root.clone(), Arc::new(constraints));
         let reaching = graph.reaching_members_by_node();
         let mut deps = Vec::new();
         for (id, info) in &graph.packages {
@@ -5009,14 +5048,10 @@ impl CargoTool {
         let resolver_versions = resolver_lock.crates_io_locked_versions();
         let needs_graph = needs_apply_graph(&plan.changes, &resolver_versions);
         let followers = self.generated_facts(project, observer).await?;
-        let baseline = before_lock.as_ref().map(|lock| edges::EdgeBaseline {
-            lock,
-            members: &followers.authored_identities,
-        });
-        let preserve_needs_graph = matches!(plan.edge_policy, EdgePolicy::Preserve)
-            && baseline.is_some_and(|before| before.needs_graph(&resolver_lock));
-        let corrective_edges =
-            matches!(plan.edge_policy, EdgePolicy::Canonicalize) || preserve_needs_graph;
+        let baseline = before_lock
+            .as_ref()
+            .map(|lock| followers.trial_edges(project, journal, lock, &resolver_lock));
+        let corrective_edges = correction_needs_graph(plan.edge_policy, baseline.as_ref());
         let graph = if needs_graph || corrective_edges {
             let scope = PinScope {
                 project,
@@ -5038,7 +5073,7 @@ impl CargoTool {
             project,
             owned,
             plan.edge_policy,
-            baseline,
+            baseline.as_ref().map(|pair| &pair.before),
             graph,
             &followers.identities,
             observer,
@@ -5261,6 +5296,61 @@ fn replay_seeded_follows(
     Ok(())
 }
 
+fn manifests(images: &FileImages) -> BTreeMap<Utf8PathBuf, toml_edit::DocumentMut> {
+    images
+        .iter()
+        .filter(|(path, _)| path.file_name() == Some("Cargo.toml"))
+        .filter_map(|(path, contents)| {
+            let text = std::str::from_utf8(contents.as_deref()?).ok()?;
+            Some((path.clone(), text.parse().ok()?))
+        })
+        .collect()
+}
+
+struct EdgeViews {
+    before: edges::LockEdgeView,
+    after: edges::LockEdgeView,
+}
+
+fn correction_needs_graph(policy: EdgePolicy, views: Option<&EdgeViews>) -> bool {
+    match policy {
+        EdgePolicy::None => false,
+        EdgePolicy::Preserve => views.is_some_and(|pair| {
+            edges::preserve::has_potential_restoration(&pair.before, &pair.after)
+        }),
+        EdgePolicy::Canonicalize => true,
+    }
+}
+
+/// Use the report's declaration identities for both the correction and
+/// the audit. Unchanged blocks already identify themselves.
+fn edge_baseline(
+    project: &Project,
+    before: &CargoLock,
+    after: &CargoLock,
+    earlier: &FileImages,
+    current: &FileImages,
+) -> EdgeViews {
+    let mut view = edges::LockEdgeView::from_lock(before);
+    let later = edges::LockEdgeView::from_lock(after);
+    let moves = moves::rebindings(
+        &moves::LockState {
+            lock: before,
+            manifests: &manifests(earlier),
+        },
+        &moves::LockState {
+            lock: after,
+            manifests: &manifests(current),
+        },
+        &project.generated_members,
+    );
+    view.pair(&later, moves.into_keys());
+    EdgeViews {
+        before: view,
+        after: later,
+    }
+}
+
 /// The comparison of two images of `Cargo.lock` and of the manifests captured beside it (see
 /// [`moves::compare`]); a lock captured absent holds no block, and an image that did not capture
 /// the lock compares to nothing.
@@ -5288,16 +5378,6 @@ fn compare_images(
     };
     let (Some(before_lock), Some(after_lock)) = (parse(before)?, parse(after)?) else {
         return Ok(LockComparison::default());
-    };
-    let manifests = |images: &FileImages| -> BTreeMap<Utf8PathBuf, toml_edit::DocumentMut> {
-        images
-            .iter()
-            .filter(|(path, _)| path.file_name() == Some("Cargo.toml"))
-            .filter_map(|(path, contents)| {
-                let text = std::str::from_utf8(contents.as_deref()?).ok()?;
-                Some((path.clone(), text.parse().ok()?))
-            })
-            .collect()
     };
     let (before_manifests, after_manifests) = (manifests(before), manifests(after));
     Ok(moves::compare(
@@ -6123,10 +6203,15 @@ impl ToolWrite for CargoTool {
         edges::enforce::recover_pending(project, authority)
     }
 
-    async fn lock_edge_snapshot(&self, project: &Project) -> Result<Option<Vec<u8>>> {
-        std::fs::read(project.root.join("Cargo.lock"))
-            .map(Some)
-            .map_err(Into::into)
+    async fn lock_edge_snapshot(
+        &self,
+        project: &Project,
+    ) -> Result<Option<cooldown_core::EdgeSnapshot>> {
+        let facts = self.generated_facts(project, None).await?;
+        Ok(Some(cooldown_core::EdgeSnapshot {
+            lock: std::fs::read(project.root.join("Cargo.lock"))?,
+            manifests: facts.manifests(project),
+        }))
     }
 
     /// Final edge-binding enforcement and run-start-to-final audit.
@@ -6135,32 +6220,23 @@ impl ToolWrite for CargoTool {
         mutation: &PreparedMutation,
         owned: &mut ProjectMutationState,
         policy: EdgePolicy,
-        before: Option<&[u8]>,
+        before: &cooldown_core::EdgeSnapshot,
         committed: &[EdgeRebind],
     ) -> Result<EdgeNormalizationReport> {
         let (project, _, journal) = mutation.parts_for(self)?;
-        let before_lock = before
-            .map(|contents| {
-                std::str::from_utf8(contents)
-                    .map_err(|error| {
-                        CoreError::LockUnreadable(format!("Cargo.lock snapshot: {error}"))
-                    })
-                    .and_then(CargoLock::parse)
-            })
-            .transpose()?;
+        let before_lock = std::str::from_utf8(&before.lock)
+            .map_err(|error| CoreError::LockUnreadable(format!("Cargo.lock snapshot: {error}")))
+            .and_then(CargoLock::parse)?;
         let current_lock = read_lock(project)?;
         let generated = self.generated_facts(project, None).await?;
-        let baseline = before_lock.as_ref().map(|lock| edges::EdgeBaseline {
-            lock,
-            members: &generated.authored_identities,
-        });
-        let needs_graph = match policy {
-            EdgePolicy::None => false,
-            EdgePolicy::Preserve => {
-                baseline.is_some_and(|before| before.needs_graph(&current_lock))
-            }
-            EdgePolicy::Canonicalize => true,
-        };
+        let baseline = edge_baseline(
+            project,
+            &before_lock,
+            &current_lock,
+            &before.manifests,
+            &generated.manifests(project),
+        );
+        let needs_graph = correction_needs_graph(policy, Some(&baseline));
         // A metadata failure must remain a project error so requested healing cannot
         // silently become a successful no-op.
         let graph = if needs_graph {
@@ -6173,7 +6249,7 @@ impl ToolWrite for CargoTool {
             project,
             owned,
             policy,
-            baseline,
+            Some(&baseline.before),
             graph,
             &generated.identities,
             None,
@@ -8606,7 +8682,7 @@ mod tests {
                 &mutation,
                 &mut mutation.journal().capture_state()?,
                 EdgePolicy::None,
-                None,
+                &cooldown_core::EdgeSnapshot::default(),
                 &[],
             )
             .await;
@@ -8923,6 +8999,135 @@ mod tests {
             generated_members: cooldown_core::GeneratedMembers::undeclared(),
         };
         Ok((project, tool))
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn renamed_declarations_compete_with_a_wide_requirers_switch() -> eyre::Result<()> {
+        let directory = tempfile::tempdir()?;
+        let root = Utf8Path::from_path(directory.path()).unwrap();
+        let (project, tool) = atomic_fixture(root, "cat metadata.json; exit 0")?;
+        std::fs::write(
+            root.join("Cargo.toml"),
+            indoc! {r#"
+            [package]
+            name = "app"
+            version = "0.1.0"
+            [dependencies]
+            old = { package = "gear", version = "1" }
+            new = { package = "gear", version = "2" }
+            wide = "1"
+        "#},
+        )?;
+        let source = crate::cargocmd::CRATES_IO_SOURCE;
+        std::fs::write(
+            root.join("metadata.json"),
+            formatdoc! {r#"
+            {{
+                "packages":[
+                    {{"id":"gear","name":"gear","version":"2.1.0","source":"{source}","dependencies":[{{"name":"hub","req":"*"}}]}},
+                    {{"id":"hub","name":"hub","version":"2.0.0","source":"{source}"}}
+                ],
+                "workspace_members":[], "workspace_root":"/repo",
+                "resolve":{{"nodes":[
+                    {{"id":"gear","deps":[{{"pkg":"hub"}}]}},
+                    {{"id":"hub","deps":[]}}
+                ]}}
+            }}
+        "#},
+        )?;
+        let image = |minor, wide| {
+            formatdoc! {r#"
+            version = 4
+            [[package]]
+            name = "app"
+            version = "0.1.0"
+            dependencies = ["gear 1.{minor}.0", "gear 2.{minor}.0", "wide"]
+            [[package]]
+            name = "wide"
+            version = "1.0.0"
+            source = "{source}"
+            dependencies = ["gear {wide}.{minor}.0"]
+            [[package]]
+            name = "gear"
+            version = "1.{minor}.0"
+            source = "{source}"
+            dependencies = ["hub 1.0.0"]
+            [[package]]
+            name = "gear"
+            version = "2.{minor}.0"
+            source = "{source}"
+            dependencies = ["hub 2.0.0"]
+            [[package]]
+            name = "hub"
+            version = "1.0.0"
+            source = "{source}"
+            [[package]]
+            name = "hub"
+            version = "2.0.0"
+            source = "{source}"
+        "#}
+        };
+        std::fs::write(root.join("Cargo.lock"), image(0, 1))?;
+        let before = tool.lock_edge_snapshot(&project).await?;
+        let settled = image(1, 2);
+        std::fs::write(root.join("Cargo.lock"), &settled)?;
+        let stage: Box<dyn cooldown_core::IsolatedMutation> = Box::new(UnpublishedStage(project));
+        let mutation =
+            PreparedMutation::prepare_isolated(&tool, &stage.mutation_project(), &Plan::default())
+                .await?;
+        let report = tool
+            .normalize_lock_edges(
+                &mutation,
+                &mut mutation.journal().capture_state()?,
+                EdgePolicy::Preserve,
+                &before.unwrap(),
+                &[],
+            )
+            .await?;
+        assert!(report.incomplete);
+        assert_eq!(report.rebinds, []);
+        assert_eq!(std::fs::read_to_string(root.join("Cargo.lock"))?, settled);
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn release_companions_follow_pins_through_an_undeclared_crate() -> eyre::Result<()> {
+        let directory = tempfile::tempdir()?;
+        let root = Utf8Path::from_path(directory.path()).unwrap();
+        let (project, tool) = atomic_fixture(root, "cat metadata.json; exit 0")?;
+        let source = crate::cargocmd::CRATES_IO_SOURCE;
+        std::fs::write(
+            root.join("metadata.json"),
+            formatdoc! {r#"
+            {{
+                "packages":[
+                    {{"id":"app","name":"app","version":"0.1.0","manifest_path":"/repo/Cargo.toml"}},
+                    {{"id":"kit","name":"kit","version":"1.0.0","source":"{source}","dependencies":[{{"name":"bridge","req":"=1.0.0"}}]}},
+                    {{"id":"bridge","name":"bridge","version":"1.0.0","source":"{source}","dependencies":[{{"name":"core","req":"=1.0.0"}}]}},
+                    {{"id":"core","name":"core","version":"1.0.0","source":"{source}"}}
+                ],
+                "workspace_members":["app"], "workspace_root":"/repo",
+                "resolve":{{"nodes":[
+                    {{"id":"app","deps":[{{"pkg":"core"}},{{"pkg":"kit"}}]}},
+                    {{"id":"kit","deps":[{{"pkg":"bridge"}}]}},
+                    {{"id":"bridge","deps":[{{"pkg":"core"}}]}},
+                    {{"id":"core","deps":[]}}
+                ]}}
+            }}
+        "#},
+        )?;
+        let deps = tool.dependencies(&project, DepScope::Graph).await?;
+        let companions = tool.release_companions(&change("core", "1.0.0", "1.1.0", false), &deps);
+        assert_eq!(
+            companions
+                .iter()
+                .map(|pkg| pkg.name.as_str())
+                .collect::<Vec<_>>(),
+            ["bridge", "kit"]
+        );
+        Ok(())
     }
 
     #[cfg(unix)]

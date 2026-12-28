@@ -3,70 +3,10 @@
 //! observation diff need.
 
 use super::{LockPackageId, PackageKey};
-use crate::lockfile::{CRATES_IO_SOURCE, CargoLock, EntryIndex, entry_source_names};
+use crate::lockfile::{CRATES_IO_SOURCE, CargoLock, entry_source_names};
 use crate::version;
 use cooldown_core::EdgeReason;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
-
-/// The earlier lock and the workspace identities Cargo confirmed for this project.
-#[derive(Clone, Copy)]
-pub(crate) struct EdgeBaseline<'a> {
-    pub(crate) lock: &'a CargoLock,
-    pub(crate) members: &'a [LockPackageId],
-}
-
-impl EdgeBaseline<'_> {
-    /// Follow a dependent only where the same requirement switched from its vanished
-    /// block to a new one and the pairing is unique in both directions.
-    /// Keep target identities untouched so source and coexistence checks still see
-    /// the actual blocks of the earlier lock.
-    pub(super) fn paired(self, lock: &CargoLock, after: &LockEdgeView) -> LockEdgeView {
-        let mut before = LockEdgeView::from_lock(self.lock);
-        let arrivals: BTreeSet<_> = after
-            .qualified
-            .keys()
-            .map(|(id, _)| id)
-            .filter(|id| id.source() == Some(CRATES_IO_SOURCE) && !before.contains_package(id))
-            .collect();
-        if arrivals.is_empty() {
-            return before;
-        }
-        let earlier: BTreeMap<_, _> = EntryIndex::new(self.lock)
-            .single_bindings(self.members)
-            .collect();
-        let mut predecessors = BTreeMap::<_, BTreeSet<_>>::new();
-        let mut successors = BTreeMap::<_, BTreeSet<_>>::new();
-        for (requirement, to) in EntryIndex::new(lock).single_bindings(self.members) {
-            if let Some(from) = earlier.get(&requirement)
-                && from != &to
-                && from.source() == Some(CRATES_IO_SOURCE)
-                && to.source() == Some(CRATES_IO_SOURCE)
-            {
-                predecessors.entry(to.clone()).or_default().insert(from);
-                successors.entry(from).or_default().insert(to);
-            }
-        }
-        for to in arrivals {
-            if let Some(origins) = predecessors.get(to)
-                && origins.len() == 1
-                && let Some(&from) = origins.first()
-                && !after.contains_package(from)
-                && successors
-                    .get(from)
-                    .is_some_and(|targets| targets.len() == 1)
-            {
-                before.predecessors.insert(to.clone(), from.clone());
-            }
-        }
-        before
-    }
-
-    pub(crate) fn needs_graph(self, lock: &CargoLock) -> bool {
-        let after = LockEdgeView::from_lock(lock);
-        let before = self.paired(lock, &after);
-        super::preserve::has_potential_restoration(&before, &after)
-    }
-}
 
 /// One unambiguous edge binding of a lock, as [`LockEdgeView::bindings`] yields it.
 #[derive(Debug, Clone, Copy)]
@@ -195,6 +135,38 @@ fn survey_packages(lock: &CargoLock) -> PackageSurvey<'_> {
 }
 
 impl LockEdgeView {
+    /// Only a one-to-one replacement identifies a moved dependent. Count
+    /// competing bindings even if one end of the move remains in both locks.
+    pub(crate) fn pair(
+        &mut self,
+        after: &Self,
+        moves: impl Iterator<Item = (LockPackageId, LockPackageId)>,
+    ) {
+        let mut origins = BTreeMap::new();
+        let mut departures = BTreeSet::new();
+        let mut split = BTreeSet::new();
+        for (from, to) in moves {
+            if !departures.insert(from.clone()) {
+                split.insert(from.clone());
+            }
+            origins
+                .entry(to)
+                .and_modify(|origin| *origin = None)
+                .or_insert(Some(from));
+        }
+        for (to, origin) in origins {
+            if let Some(from) = origin
+                && from.source() == Some(CRATES_IO_SOURCE)
+                && to.source() == from.source()
+                && !split.contains(&from)
+                && !self.contains_package(&to)
+                && !after.contains_package(&from)
+            {
+                self.predecessors.insert(to, from);
+            }
+        }
+    }
+
     pub(crate) fn from_lock(lock: &CargoLock) -> Self {
         let PackageSurvey {
             crates_io_versions,

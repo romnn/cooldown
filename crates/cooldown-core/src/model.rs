@@ -1606,6 +1606,20 @@ pub enum LockReporting {
 /// [`ToolWrite::compare_lock`](crate::ToolWrite::compare_lock) compares.
 pub type FileImages = std::collections::BTreeMap<Utf8PathBuf, Option<Vec<u8>>>;
 
+/// The releases a transitive copy can consider, including its current line
+/// and only those other releases every active requirement admits. Without
+/// evidence for the copy, the planner stays on its current line.
+pub type TransitiveUpgrades = dyn Fn(&Dependency, &[Release]) -> Option<Vec<Release>> + Send + Sync;
+
+/// The lock and the manifests that identify its edge bindings.
+#[derive(Default)]
+pub struct EdgeSnapshot {
+    /// The original lock bytes, also used to check continuity across steps.
+    pub lock: Vec<u8>,
+    /// Member declarations captured alongside the lock.
+    pub manifests: FileImages,
+}
+
 /// The result of comparing two images of a lock (see
 /// [`ToolWrite::compare_lock`](crate::ToolWrite::compare_lock)).
 ///

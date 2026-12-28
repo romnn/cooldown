@@ -164,17 +164,9 @@ pub trait ToolRead: Send + Sync {
         None
     }
 
-    /// The releases a transitive upgrade may consider across compatibility lines.
-    ///
-    /// Keep the current line for the resolver to judge and include other lines only
-    /// where every active requirement on this copy admits the candidate.
-    /// Without that evidence the planner stays on the current line.
-    fn transitive_upgrade_releases(
-        &self,
-        _project: &Project,
-        _dep: &Dependency,
-        _releases: &[Release],
-    ) -> Option<Vec<Release>> {
+    /// The active requirements of the graph just read. A trial keeps this
+    /// answer with its graph so a later rejected trial cannot change it.
+    fn transitive_upgrades(&self, _project: &Project) -> Option<Arc<crate::TransitiveUpgrades>> {
         None
     }
 
@@ -1543,7 +1535,7 @@ pub trait ToolWrite: Send + Sync {
     ///
     /// Returns a [`CoreError`] if the adapter's edge-bearing lock state cannot be
     /// read.
-    async fn lock_edge_snapshot(&self, _project: &Project) -> Result<Option<Vec<u8>>> {
+    async fn lock_edge_snapshot(&self, _project: &Project) -> Result<Option<crate::EdgeSnapshot>> {
         Ok(None)
     }
 
@@ -1576,7 +1568,7 @@ pub trait ToolWrite: Send + Sync {
         _mutation: &PreparedMutation,
         _owned: &mut ProjectMutationState,
         _policy: crate::EdgePolicy,
-        _before: Option<&[u8]>,
+        _before: &crate::EdgeSnapshot,
         _committed: &[crate::EdgeRebind],
     ) -> Result<crate::EdgeNormalizationReport> {
         Ok(crate::EdgeNormalizationReport::default())

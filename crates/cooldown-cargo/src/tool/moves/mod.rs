@@ -63,6 +63,30 @@ struct Proven<'lock> {
     to: &'lock LockPackageId,
 }
 
+/// All changes of binding proven by the same requirement. A split or
+/// merger can prove several moves without identifying one predecessor.
+pub(super) fn rebindings(
+    before: &LockState<'_>,
+    after: &LockState<'_>,
+    generated: &GeneratedMembers,
+) -> BTreeMap<(LockPackageId, LockPackageId), BTreeSet<MemberRef>> {
+    let before_bound = requirements(before, after, generated);
+    let after_bound = requirements(after, before, generated);
+    let mut rebound: BTreeMap<(LockPackageId, LockPackageId), BTreeSet<MemberRef>> =
+        BTreeMap::new();
+    for (requirement, from) in &before_bound {
+        if let Some(to) = after_bound.get(requirement)
+            && from.target != to.target
+        {
+            rebound
+                .entry((from.target.clone(), to.target.clone()))
+                .or_default()
+                .extend(to.member.clone());
+        }
+    }
+    rebound
+}
+
 /// The comparison of the lock `before` with the lock `after`, its moves sorted by package,
 /// registry and source version.
 ///
@@ -78,33 +102,20 @@ pub(crate) fn compare(
     after: &LockState<'_>,
     generated: &GeneratedMembers,
 ) -> LockComparison {
-    let before_bound = requirements(before, after, generated);
-    let after_bound = requirements(after, before, generated);
-    let mut rebound: BTreeMap<(&LockPackageId, &LockPackageId), BTreeSet<MemberRef>> =
-        BTreeMap::new();
-    for (requirement, from) in &before_bound {
-        if let Some(to) = after_bound.get(requirement)
-            && from.target != to.target
-        {
-            rebound
-                .entry((&from.target, &to.target))
-                .or_default()
-                .extend(to.member.clone());
-        }
-    }
+    let rebound = rebindings(before, after, generated);
     let blocks = |lock: &CargoLock| -> BTreeSet<LockPackageId> {
         lock.package.iter().filter_map(LockPackage::id).collect()
     };
     let (before_blocks, after_blocks) = (blocks(before.lock), blocks(after.lock));
     let label_sources = label_sources(before.lock, after.lock);
     let mut proven: Vec<Proven<'_>> = Vec::new();
-    for ((from, to), members) in rebound {
+    for ((from, to), members) in &rebound {
         // A rebind between two blocks both locks hold is the edge audit's, never a version row:
         // the exact complement of Cargo's binding observation.
         if after_blocks.contains(from) && before_blocks.contains(to) {
             continue;
         }
-        if let Some(moved) = version_move(from, to, members, &label_sources) {
+        if let Some(moved) = version_move(from, to, members.clone(), &label_sources) {
             proven.push(Proven { moved, from, to });
         }
     }
@@ -196,15 +207,31 @@ fn requirements(
     generated: &GeneratedMembers,
 ) -> BTreeMap<Requirement, Bound> {
     let index = EntryIndex::new(state.lock);
+    let mut occurrences: BTreeMap<LockPackageId, usize> = BTreeMap::new();
+    for id in state.lock.package.iter().filter_map(LockPackage::id) {
+        *occurrences.entry(id).or_default() += 1;
+    }
     let mut bound = BTreeMap::new();
-    for ((dependent, name), target) in index.single_bindings(&[]) {
-        bound.insert(
-            Requirement::Entry { dependent, name },
-            Bound {
-                target,
-                member: None,
-            },
-        );
+    for package in &state.lock.package {
+        let Some(dependent) = package.id() else {
+            continue;
+        };
+        if dependent.source().is_none() || occurrences.get(&dependent) != Some(&1) {
+            continue;
+        }
+        for (name, targets) in index.entry_targets(package) {
+            if let [target] = targets.as_slice() {
+                let requirement = Requirement::Entry {
+                    dependent: dependent.clone(),
+                    name: name.to_owned(),
+                };
+                let bound_to = Bound {
+                    target: target.clone(),
+                    member: None,
+                };
+                bound.insert(requirement, bound_to);
+            }
+        }
     }
     let manifests: BTreeMap<&Utf8Path, &DocumentMut> = state
         .manifests

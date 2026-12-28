@@ -1411,7 +1411,7 @@ impl Workspace {
     /// Apply `--package` scoping and the `exclude` policy (excluded members dropped, then deps with no
     /// member left removed), then sort deterministically. Shared by the lock-driven dependency list
     /// and the manifest-constraint list so both reach reports through the same scoping chokepoint.
-    fn scope_dependencies(
+    pub(crate) fn scope_dependencies(
         pctx: &ProjectCtx,
         opts: &RunOpts,
         deps: Vec<Dependency>,

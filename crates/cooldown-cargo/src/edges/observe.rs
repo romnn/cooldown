@@ -42,6 +42,27 @@ fn forced_pairing(before: &[String], vacated: &[String], adopted: &[String]) -> 
             .all(|kept| kept == from || kept == to)
 }
 
+/// A replacement of a target is a version change. Only two distinct
+/// targets present throughout can hide a rebind between them.
+fn possible_rebind(
+    name: &str,
+    before: &LockEdgeView,
+    earlier: &[String],
+    after: &LockEdgeView,
+    later: &[String],
+) -> bool {
+    earlier
+        .iter()
+        .filter_map(|entry| before.dependency_target(name, entry))
+        .filter(|from| after.contains_package(from))
+        .any(|from| {
+            later
+                .iter()
+                .filter_map(|entry| after.dependency_target(name, entry))
+                .any(|to| from != to && before.contains_package(&to))
+        })
+}
+
 /// The rebinds the two locks prove and whether another binding change could not be verified.
 #[derive(Default)]
 pub(super) struct BindingObservation {
@@ -81,16 +102,7 @@ pub(super) fn observe_bindings(before: &LockEdgeView, after: &LockEdgeView) -> B
                             && old.source() == block.source()
                             && !after.contains_package(old)
                             && entries != after_entries
-                            && entries.iter().any(|entry| {
-                                before
-                                    .dependency_target(name, entry)
-                                    .is_some_and(|target| after.contains_package(&target))
-                            })
-                            && after_entries.iter().any(|entry| {
-                                after
-                                    .dependency_target(name, entry)
-                                    .is_some_and(|target| before.contains_package(&target))
-                            })
+                            && possible_rebind(name, before, entries, after, after_entries)
                     });
             }
             continue;
@@ -210,6 +222,17 @@ mod tests {
         let observation = observe_bindings(&before, &after_moved);
         assert_eq!(observation.changes, []);
         assert!(observation.unverifiable);
+
+        let twins = |version: &str, target: &str| {
+            view(
+                &CHURNED_LOCK
+                    .replace("2.3.11", version)
+                    .replace("1.24.0", target)
+                    .replace(r#""itoa","#, &format!(r#""uuid {target}","#)),
+            )
+        };
+        let replaced = observe_bindings(&twins("2.3.11", "1.24.0"), &twins("2.3.12", "1.24.1"));
+        assert!(!replaced.unverifiable);
     }
 
     /// The observation diff must also see edges the policies cannot rewrite: `app` holds `uuid`

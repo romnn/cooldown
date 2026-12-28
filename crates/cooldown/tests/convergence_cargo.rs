@@ -5231,62 +5231,86 @@ fn a_transitive_can_cross_only_lines_all_its_requirers_admit() {
         .expect_success();
 }
 
-/// The Windows requirement admits 0.4.7, but Cargo cannot lock it beside the
-/// workspace's exact 0.4.8. The 0.3 copy can still take its newest patch.
+/// nuid 0.4.1 admits rand >=0.8, but 0.5.0 requires ^0.8.
 #[test]
-fn a_refused_transitive_major_still_lands_the_newest_current_line_release() {
+fn a_transitive_crossing_cannot_cost_its_requirers_upgrade() {
     skip_if_missing!("cargo");
-    let fixture = Fixture::cargo(CONFLICT_AS_OF);
+    let horizon = CargoAsOf {
+        seed: "2024-12-01T00:00:00Z",
+        run: "2025-03-01T00:00:00Z",
+    };
+    let fixture = Fixture::cargo(horizon);
     fixture
         .write(
             "Cargo.toml",
             indoc! {r#"
                 [package]
-                name = "tally"
+                name = "tag-deck"
                 version = "0.1.0"
                 edition = "2021"
-
                 [dependencies]
-                number = { path = "number" }
-                itoa = "=0.4.8"
+                nuid = "0.4"
             "#},
         )
-        .write("src/lib.rs", "")
-        .write(
-            "number/Cargo.toml",
-            indoc! {r#"
-                [package]
-                name = "number"
-                version = "0.1.0"
-                edition = "2021"
-
-                [target.'cfg(windows)'.dependencies]
-                digits = { package = "itoa", version = ">=0.3, <0.4.8" }
-            "#},
-        )
-        .write("number/src/lib.rs", "");
+        .write("src/lib.rs", "");
     fixture
         .run_tool("cargo", &["generate-lockfile"], &[])
         .expect_success();
     fixture
         .run_tool(
             "cargo",
-            &["update", "-p", "itoa@0.3.4", "--precise", "0.3.1"],
+            &["update", "-p", "rand", "--precise", "0.8.4"],
             &[],
         )
         .expect_success();
-
-    let report = fixture.cooldown_json(&["upgrade", "--major", "--freeze", FREEZE]);
-    assert!(report.ok(), "{report:?}");
+    // With nuid held at 0.4.1, rand can take its patch and then cross.
+    let preview = fixture.cooldown_json(&[
+        "outdated",
+        "--transitive",
+        "--freeze",
+        horizon.run,
+        "--package",
+        "rand",
+    ]);
     assert!(
-        report.items().iter().any(|row| row["name"] == "itoa"
-            && row["from"] == "0.3.1"
-            && row["to"] == "0.4.7"
-            && row["skipped"]["reason"] == "resolver_conflict"),
+        preview.items().iter().any(|row| row["name"] == "rand"
+            && row["current"] == "0.8.4"
+            && row["adoptableTarget"] == "0.9.0"),
+        "{preview:?}"
+    );
+    let upgrade = fixture.cooldown_json(&[
+        "upgrade",
+        "--dry-run",
+        "--major",
+        "--freeze",
+        horizon.run,
+        "--package",
+        "rand",
+    ]);
+    let rows: Vec<_> = upgrade
+        .items()
+        .iter()
+        .filter(|row| row["name"] == "rand")
+        .collect();
+    assert_eq!(rows.len(), 1, "{upgrade:?}");
+    assert_eq!(rows[0]["from"], "0.8.4");
+    assert_eq!(rows[0]["to"], "0.9.0");
+    let report = fixture.cooldown_json(&[
+        "upgrade",
+        "--major",
+        "--freeze",
+        horizon.run,
+        "--package",
+        "nuid",
+        "--package",
+        "rand",
+    ]);
+    assert!(report.ok(), "{report:?}");
+    let lock = fixture.read_bytes("Cargo.lock");
+    assert_eq!(
+        cargo_lock_versions_of("nuid", &lock),
+        ["0.5.0"],
         "{report:?}"
     );
-    assert_eq!(
-        cargo_lock_versions_of("itoa", &fixture.read_bytes("Cargo.lock")),
-        ["0.3.4", "0.4.8"]
-    );
+    assert_eq!(cargo_lock_versions_of("rand", &lock), ["0.8.5"]);
 }

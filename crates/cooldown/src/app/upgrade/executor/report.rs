@@ -85,6 +85,9 @@ pub(super) fn cooling_companion(
                 return None;
             }
             let verdict = &fact.result.as_ref().ok()?.verdict;
+            if verdict.status == Status::Held {
+                return None;
+            }
             let candidate = verdict.candidates.iter().find(|candidate| {
                 candidate.version == change.to && candidate.status == Status::InCooldown
             })?;
@@ -96,12 +99,14 @@ pub(super) fn cooling_companion(
                 return None;
             };
             let matures = published.checked_add(age).ok()?;
-            Some(format!(
-                "{} {} matures on {} UTC",
-                dep.package.name,
+            Some((matures, &dep.package.name))
+        })
+        .max()
+        .map(|(matures, name)| {
+            format!(
+                "{name} {} matures on {} UTC",
                 change.to,
                 matures.strftime("%F")
-            ))
+            )
         })
-        .min()
 }
