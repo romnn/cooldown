@@ -4408,17 +4408,13 @@ fn workspace_holds_take_precedence_over_pins_and_major_limits() {
     }
 }
 
-/// is-odd 3 depends on the patched release that only the root used before, so the patch stays in
-/// use wherever the root moves, and the pin alone holds the root.
+/// The run itself ends what two entries seem to hold. is-odd 3 starts to use the patched release,
+/// so the patch stays in use wherever the root moves. The root leaves the copy of ansi-regex
+/// that the override gives strip-ansi.
 #[test]
-fn a_patch_that_the_run_gives_another_user_does_not_explain_a_pin() -> eyre::Result<()> {
+fn an_entry_that_holds_no_more_after_the_run_does_not_explain_a_row() -> eyre::Result<()> {
     skip_if_missing!("pnpm", Ok(()));
     let fixture = Fixture::pnpm().tag_independent();
-    let manifest = serde_json::json!({
-        "name": "dune", "private": true,
-        "dependencies": { "is-number": "6.0.0", "is-odd": "^2.0.0" }
-    });
-    fixture.write("package.json", &manifest.to_string());
     fixture.write(
         "ink.patch",
         indoc! {"
@@ -4435,15 +4431,42 @@ fn a_patch_that_the_run_gives_another_user_does_not_explain_a_pin() -> eyre::Res
         indoc! {"
             patchedDependencies:
               is-number@6.0.0: ink.patch
+            overrides:
+              strip-ansi>ansi-regex: 5.0.0
         "},
     );
-    seed_lock(&fixture, SCALE_FREEZE);
+    fixture.write(
+        "cooldown.toml",
+        indoc! {"
+            [tool.pnpm.package.ansi-regex]
+            max-major = 5
+        "},
+    );
+    // The first lock puts the root on 5.0.0, and the range keeps it there until the upgrade.
+    for ansi_regex in ["5.0.0", "^5.0.0"] {
+        let manifest = serde_json::json!({
+            "name": "dune", "private": true,
+            "dependencies": {
+                "is-number": "6.0.0", "is-odd": "^2.0.0",
+                "ansi-regex": ansi_regex, "strip-ansi": "6.0.1"
+            }
+        });
+        fixture.write("package.json", &manifest.to_string());
+        seed_lock(&fixture, SCALE_FREEZE);
+    }
     let report = fixture.cooldown_json(&["upgrade", "--major", "--freeze", SCALE_FREEZE]);
     assert!(report.ok(), "{report:?}");
-    assert!(report.applied_names().contains("is-odd"), "{report:?}");
-    let detail = report.skip_detail_for("is-number").unwrap_or_default();
-    assert!(detail.contains("pinned to exactly 6.0.0"), "{detail}");
-    assert_bare_pnpm_accepts_the_lock(&fixture, "patched release with two users")
+    for name in ["is-odd", "ansi-regex"] {
+        assert!(report.applied_names().contains(name), "{name}: {report:?}");
+    }
+    for (name, reason) in [
+        ("is-number", "pinned to exactly 6.0.0"),
+        ("ansi-regex", "max-major"),
+    ] {
+        let detail = report.skip_detail_for(name).unwrap_or_default();
+        assert!(detail.contains(reason), "{name}: {detail}");
+    }
+    assert_bare_pnpm_accepts_the_lock(&fixture, "entries that hold no more")
 }
 
 const SCALE_FREEZE: &str = "2025-03-01T00:00:00Z";

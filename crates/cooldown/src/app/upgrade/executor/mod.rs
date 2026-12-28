@@ -1182,7 +1182,6 @@ impl<'a, 'b> ProjectUpgradeExecutor<'a, 'b> {
                             !upgrade_answered(planned, &self.starting_graph, graph)
                         })
             });
-            self.name_project_holds().await;
         }
         // Both reports read the holds that survived the final graph.
         self.settle_copies().await;
@@ -1223,7 +1222,10 @@ impl<'a, 'b> ProjectUpgradeExecutor<'a, 'b> {
     /// cannot lift.
     ///
     /// Only the explanation changes: the adapter's reasons are conservative like those they replace.
-    async fn name_project_holds(&mut self) {
+    async fn name_project_holds(&mut self, graph: &[Dependency]) {
+        // An entry that holds another copy says nothing about a declaration that left it.
+        let declared = graph.iter().filter(|dep| dep.direct);
+        let declared: HashSet<_> = declared.map(LockedRelease::of).collect();
         let mode = self.mode;
         let conservative = |item: &UpgradeItem| {
             let skipped = item.skipped.as_ref();
@@ -1232,7 +1234,7 @@ impl<'a, 'b> ProjectUpgradeExecutor<'a, 'b> {
         let rows = self.acc.items.iter().filter(|item| conservative(item));
         let mut changes: Vec<Change> = rows
             .filter_map(|item| self.planned_moves.get(&ChangeKey::of_item(item)))
-            .filter(|planned| planned.change.direct)
+            .filter(|planned| declared.contains(&planned.release))
             .map(|planned| planned.change.clone())
             .collect();
         let holds = match self.static_holds(&mut changes).await {
@@ -1254,17 +1256,24 @@ impl<'a, 'b> ProjectUpgradeExecutor<'a, 'b> {
         }
     }
 
-    /// The graph the pass leaves, read while it still holds the project.
-    async fn read_left_graph(&self) -> Option<Arc<Vec<Dependency>>> {
-        if !self.acc.items.iter().any(|item| item.applied) {
-            return Some(Arc::clone(&self.starting_graph));
-        }
-        let project = &self.ctx.pctx.project;
-        let graph = self.ctx.reader.dependencies(project, DepScope::Graph).await;
-        if graph.is_err() {
-            tracing::warn!("could not read the graph the pass left, so its holds stay as decided");
-        }
-        graph.ok().map(Arc::new)
+    /// Reads the graph the pass leaves, and explains its holds by it, while it still holds the
+    /// project.
+    async fn read_left_graph(&mut self) {
+        let graph = if self.acc.items.iter().any(|item| item.applied) {
+            let project = &self.ctx.pctx.project;
+            let read = self.ctx.reader.dependencies(project, DepScope::Graph).await;
+            let Ok(graph) = read else {
+                tracing::warn!(
+                    "could not read the graph the pass left, so its holds stay as decided"
+                );
+                return;
+            };
+            Arc::new(graph)
+        } else {
+            Arc::clone(&self.starting_graph)
+        };
+        self.name_project_holds(&graph).await;
+        self.left_graph = Some(graph);
     }
 
     /// The whole graph the pass left, with its build-backend requirements, or `None` after
@@ -1478,7 +1487,7 @@ impl<'a, 'b> ProjectUpgradeExecutor<'a, 'b> {
         if self.finalize().await.is_break() {
             return ProjectRunStatus::Terminated;
         }
-        self.left_graph = self.read_left_graph().await;
+        self.read_left_graph().await;
         ProjectRunStatus::Complete
     }
 
