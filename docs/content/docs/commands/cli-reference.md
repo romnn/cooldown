@@ -75,7 +75,7 @@ See [Exclusions]({{< ref "../configuration/excludes.md" >}}) for the folder, pac
 |---|---|
 | `--sync` | Sync the policy into native config before `outdated`, `upgrade`, `fix` and `check` (no-op under `--dry-run`). |
 | `-n, --dry-run` | Resolve and print the plan; never mutate. `upgrade` and `fix` reject it together with `--offline`, because the preview runs the real resolver. |
-| `--offline` | Use only cached registry answers. If a required answer is missing, `check`, `upgrade` and `fix` exit with 4. `outdated` marks the row as an error and keeps its usual exit rules. Overrides `fresh` in the config. |
+| `--offline` | Use only cached registry answers. If you select a [Go project]({{< ref "../tools/go.md#working-offline" >}}), `upgrade` and `fix` exit with 2 before changing any project. If a required answer is missing, `check`, `upgrade` and `fix` exit with 4. `outdated` marks the row as an error and keeps its usual exit rules. Overrides `fresh` in the config. |
 | `--fresh` | Ignore the HTTP cache and Cargo memos; always hit the registry (alias `--no-cache`; use in CI gates). Decides over an `offline` in the config or the environment. Asking for both at once is an error. |
 | `--no-memo` | Disable Cargo's reuse of rejections and command outcomes for this run while retaining HTTP caching. |
 | `--concurrency <N>` | Registry request fan-out width and per-host in-flight cap (default `16`). |

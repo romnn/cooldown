@@ -292,6 +292,78 @@ fn rc_file_credentials_never_reach_the_trace() -> eyre::Result<()> {
     Ok(())
 }
 
+#[cfg(unix)]
+#[test]
+fn go_settings_stay_out_of_traces_even_on_failure() -> eyre::Result<()> {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let directory = tempfile::tempdir()?;
+    let root = directory.path();
+    std::fs::create_dir(root.join(".git"))?;
+    std::fs::write(root.join("go.mod"), "module example.org/brook\n")?;
+    let go = root.join("go");
+    std::fs::write(
+        &go,
+        indoc! {r#"
+            #!/bin/sh
+            case "$*" in
+              "env -json "*)
+                test "$GOPROXY" = "https://proxy.example" || exit 5
+                test "$GONOPROXY" = "fern.example" || exit 5
+                test "$GOSUMDB" = "sum.golang.org" || exit 5
+                echo '{"GOPROXY":"https://user:pond-login@proxy.example","GONOPROXY":"",'
+                echo '"GOSUMDB":"sum.golang.org https://user:hill-login@mirror.example"}'
+                echo 'grove-login' >&2
+                exit "$QUERY_STATUS" ;;
+              "mod edit -json") echo '{}' ;;
+            esac
+        "#},
+    )?;
+    std::fs::set_permissions(&go, std::fs::Permissions::from_mode(0o755))?;
+    for status in [0, 1] {
+        let config = root.join(status.to_string());
+        let output = Command::new(env!("CARGO_BIN_EXE_cooldown"))
+            .current_dir(root)
+            .env("COOLDOWN_GO", &go)
+            .env("QUERY_STATUS", status.to_string())
+            .env("GOPROXY", "https://proxy.example")
+            .env("GONOPROXY", "fern.example")
+            .env("GOSUMDB", "sum.golang.org")
+            .env("COOLDOWN_NO_TRACE", "false")
+            .env_remove("COOLDOWN_TRACE_DIR")
+            .env("XDG_CONFIG_HOME", &config)
+            .env("XDG_CACHE_HOME", root.join("cache"))
+            .args([
+                "outdated",
+                "--offline",
+                "--full-trace",
+                "--no-progress",
+                "--no-global",
+            ])
+            .output()?;
+        let files = traces(&config)?;
+        let events = records(files.first().ok_or_else(|| eyre::eyre!("missing trace"))?)?;
+        let query = events
+            .iter()
+            .find(|r| {
+                r["event"]["kind"] == "command_started"
+                    && r["event"]["arguments"].to_string().contains("GOSUMDB")
+            })
+            .ok_or_else(|| eyre::eyre!("missing Go settings query: {output:?}"))?;
+        assert!(
+            events
+                .iter()
+                .any(|r| r["event"]["kind"] == "command_finished"
+                    && r["event"]["operation"] == query["event"]["operation"]
+                    && r["event"]["exitCode"] == status)
+        );
+        assert!(!serde_json::to_string(&events)?.contains("-login"));
+        assert!(!String::from_utf8_lossy(&output.stderr).contains("-login"));
+        assert!(!String::from_utf8_lossy(&output.stdout).contains("-login"));
+    }
+    Ok(())
+}
+
 /// A registry token in the effective configuration npm and pnpm list for the advisory
 /// confirmation never reaches the trace: the trace records the listing by its length and digest
 /// alone.

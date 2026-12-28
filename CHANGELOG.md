@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- **Breaking:** **Go uses only local caches with `--offline`.**
+  If you select a Go project, `upgrade` and `fix` exit with 2 before changing any project.
+- **Go: the settings that cooldown asks `go` for are no longer written to traces,** since a proxy can
+  have a login in its URL. Delete the traces of v0.2.0 if yours has one.
 - **Breaking:** **`--offline` reports an error when the cache lacks required release data.**
   `check`, `upgrade` and `fix` exit with 4, and `outdated` marks the affected rows as errors.
 - **Go workspace modules still show age findings in `check` when `go mod tidy` fails.**

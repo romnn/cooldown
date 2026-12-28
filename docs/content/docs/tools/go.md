@@ -56,6 +56,26 @@ one, while an indirect one moves when another module requires a newer version.
 It asks no proxy for a private module, one that `go env GONOPROXY` covers, which defaults to
 `GOPRIVATE`. The age of a tagged version of such a module is unknown, and it has no registry.
 
+## Working offline
+
+Run `cooldown outdated` online first. It saves the version lists that Go reports and the
+release data that `cooldown` needs. An online `cooldown check` saves dates for locked versions
+only.
+
+A cached answer without a release date means the age is unknown. If a required answer is
+missing from the cache, `cooldown check --offline` exits with 4 and `cooldown outdated --offline`
+shows an error on the affected row.
+
+Run `cooldown outdated` online again if you change proxies or change an `exclude` or `replace`
+rule for that module, even in a sibling project.
+
+Both commands need a suitable Go toolchain already installed and the modules and checksums
+that Go needs in its local cache. Go cannot download missing files or contact a checksum
+database. Your checksum settings still apply.
+
+`upgrade --offline` and `fix --offline` exit with 2 before changing any project if the selection
+includes Go. Use `--tool` or `--dir` to select just the other projects.
+
 ## How it is driven
 
 `cooldown` runs `go`, or the program `COOLDOWN_GO` names:

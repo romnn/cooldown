@@ -1,5 +1,5 @@
 //! The parts of a `go.mod` that the Go adapter reads: the module's path, the `go` directive, every
-//! `require` with its `// indirect` marker, and every `replace` rule.
+//! `require` with its `// indirect` marker, and every `exclude` and `replace` rule.
 //!
 //! The facts come from `go mod edit -json`, Go's own parse of the file, rather than from reading the
 //! text here.
@@ -20,15 +20,7 @@ pub(crate) struct Require {
     pub(crate) indirect: bool,
 }
 
-/// One `replace` directive: `path [version] => target`.
-struct ReplaceRule {
-    path: String,
-    /// The replaced version, or `None` when the rule replaces every version.
-    version: Option<String>,
-    target: ModuleVersion,
-}
-
-/// The `module`, `go`, `require` and `replace` directives of a `go.mod`.
+/// The directives that determine the graph and the versions Go lists.
 #[derive(Default)]
 pub(crate) struct GoModFacts {
     /// The path of the module itself.
@@ -36,7 +28,8 @@ pub(crate) struct GoModFacts {
     /// The `go` directive's version, or `None` when the file has none.
     go_version: Option<String>,
     pub(crate) requires: HashMap<String, Require>,
-    replaces: Vec<ReplaceRule>,
+    pub(crate) excludes: Vec<ModuleVersion>,
+    pub(crate) replaces: Vec<ReplaceJson>,
 }
 
 impl GoModFacts {
@@ -62,18 +55,16 @@ impl GoModFacts {
         let rule_for = |wanted: Option<&str>| {
             self.replaces
                 .iter()
-                .find(|rule| rule.path == path && rule.version.as_deref() == wanted)
+                .find(|rule| rule.old.path == path && rule.old.version.as_deref() == wanted)
         };
         rule_for(Some(version))
             .or_else(|| rule_for(None))
-            .map(|rule| &rule.target)
+            .map(|rule| &rule.new)
     }
 
     /// The directories that `replace` rules name.
     pub(crate) fn replacement_directories(&self) -> impl Iterator<Item = &Utf8Path> {
-        self.replaces
-            .iter()
-            .filter_map(|rule| rule.target.directory())
+        self.replaces.iter().filter_map(|rule| rule.new.directory())
     }
 
     /// Whether the same `replace` rule target serves `path` at both versions, so changing the
@@ -98,6 +89,7 @@ struct GoModJson {
     require: Option<Vec<RequireJson>>,
     #[serde(default)]
     replace: Option<Vec<ReplaceJson>>,
+    exclude: Option<Vec<ModuleVersion>>,
 }
 
 #[derive(Deserialize)]
@@ -112,13 +104,13 @@ struct RequireJson {
 #[derive(Deserialize)]
 #[serde(rename_all = "PascalCase")]
 pub(crate) struct ReplaceJson {
-    old: ModuleVersion,
+    pub(crate) old: ModuleVersion,
     pub(crate) new: ModuleVersion,
 }
 
 /// A module path with an optional version, as `go mod edit -json` prints both sides of a `replace`.
 /// A replacement directory has no version.
-#[derive(Deserialize, PartialEq, Eq)]
+#[derive(Deserialize, serde::Serialize, PartialEq, Eq, PartialOrd, Ord)]
 #[serde(rename_all = "PascalCase")]
 pub(crate) struct ModuleVersion {
     pub(crate) path: String,
@@ -156,21 +148,12 @@ pub(crate) fn from_json(json: &str) -> Result<GoModFacts, CoreError> {
             )
         })
         .collect();
-    let replaces = parsed
-        .replace
-        .unwrap_or_default()
-        .into_iter()
-        .map(|replace| ReplaceRule {
-            path: replace.old.path,
-            version: replace.old.version,
-            target: replace.new,
-        })
-        .collect();
     Ok(GoModFacts {
         path: parsed.module.map(|module| module.path).unwrap_or_default(),
         go_version: parsed.go,
         requires,
-        replaces,
+        replaces: parsed.replace.unwrap_or_default(),
+        excludes: parsed.exclude.unwrap_or_default(),
     })
 }
 

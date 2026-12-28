@@ -49,6 +49,9 @@ Every row says what [`upgrade --dry-run`]({{< ref "upgrade.md" >}}) does with th
 
 The dry run plans what `upgrade` plans — the whole resolved graph where `upgrade` works it — so `--transitive` only decides which rows the report lists and counts. That makes `outdated` as slow as `upgrade --dry-run` on the same project. The two agree given the same effective flags; mind that `outdated` defaults to `--major` and `upgrade` does not. Under `--offline` there is no dry run, since it needs the registry: the rows are the per-package verdicts, and a warning says how many adoptable rows went unverified.
 
+For [Go]({{< ref "../tools/go.md#working-offline" >}}), run `cooldown outdated` online first to save
+Go's version lists. A missing list makes the affected row an error.
+
 ## What it shows by default
 
 - **Direct dependencies only** in the table. Add `--transitive` to list indirect dependencies too.

@@ -85,6 +85,10 @@ Registry answers are cached. Two flags control how the cache is used:
 
 A cached version list can be incomplete. It may predate the locked version, or the registry may supply dates separately. For example, Maven and Gradle need each release's POM from Maven Central. Go may need both a version's `.info` file for its date and its `.mod` file for the module path.
 
+For [Go]({{< ref "tools/go.md#working-offline" >}}), `--offline` also prevents downloads of modules,
+checksums and toolchains. Cached version lists can predate a retraction. If the selection
+includes Go, `upgrade` and `fix` exit with 2 before changing any project.
+
 The [advisory feed]({{< ref "configuration/advisories.md" >}}) can loosen the policy, so its cached data counts for less once it is stale: it may still annotate a row, but it never shortens a window — the shorten mode degrades to annotate-only, with a warning. An unreachable feed likewise fails open (the ordinary, stricter window stands) where a registry outage fails closed.
 
 ## Escape hatches are explicit and audited

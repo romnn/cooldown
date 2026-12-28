@@ -456,7 +456,7 @@ fn workspace_tool(workspace: &camino::Utf8Path) -> eyre::Result<(GoTool, Project
     std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755))?;
     let http = SharedHttp::new(workspace.as_std_path(), HttpOptions::default())?;
     let tool = GoTool {
-        go: Go::with_program(script.as_str()),
+        go: Go::new(false).with_program(script.as_str()),
         ..GoTool::from_http(http)
     };
     let project = Project {
@@ -579,6 +579,10 @@ async fn an_edit_saved_during_the_version_lookup_is_kept() -> eyre::Result<()> {
         indoc! {r#"
             #!/bin/sh
             case "$*" in
+              "env GOWORK") ;;
+              "env -json GOPROXY GONOPROXY GOSUMDB")
+                echo '{"GOPROXY":"off","GONOPROXY":"","GOSUMDB":"off"}' ;;
+              "mod edit -json") echo '{}' ;;
               "list -m -json all")
                 echo '{"Path":"example.com/dep","Version":"v1.0.0"}' ;;
               *-modfile=*)
@@ -597,9 +601,9 @@ async fn an_edit_saved_during_the_version_lookup_is_kept() -> eyre::Result<()> {
     )?;
     std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755))?;
 
-    let versions = Go::with_program(script.as_str())
-        .project_in(&root, None)
-        .list_versions()
+    let versions = Go::new(false)
+        .with_program(script.as_str())
+        .version_lists(&root, directory.path())
         .await?;
 
     assert_eq!(
@@ -708,7 +712,7 @@ async fn what_go_reads_beside_a_module_is_named_by_its_files() -> eyre::Result<(
     )?;
     std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755))?;
 
-    let go = Go::with_program(script.as_str());
+    let go = Go::new(false).with_program(script.as_str());
     let beside = go.beside(&base.join("app")).await?;
 
     assert_eq!(
@@ -758,8 +762,8 @@ async fn the_proxies_go_env_names_are_asked_and_none_for_a_private_module() -> e
         formatdoc! {r#"
             #!/bin/sh
             case "$*" in
-              "env -json GOPROXY GONOPROXY")
-                echo '{{"GOPROXY":"{proxy},direct","GONOPROXY":"corp.example/secret/v2"}}' ;;
+              "env -json GOPROXY GONOPROXY GOSUMDB")
+                echo '{{"GOPROXY":"{proxy},direct","GONOPROXY":"corp.example/secret/v2","GOSUMDB":"off"}}' ;;
               "env GOWORK") ;;
               "mod graph")
                 echo 'example.com/app example.com/public@v1.0.0'
@@ -779,7 +783,7 @@ async fn the_proxies_go_env_names_are_asked_and_none_for_a_private_module() -> e
     let tool = GoTool {
         http: SharedHttp::new(cache.path(), HttpOptions::default())?,
         proxy: OnceCell::new(),
-        go: Go::with_program(script.as_str()),
+        go: Go::new(false).with_program(script.as_str()),
         version_lists: Mutex::new(HashMap::new()),
     };
     let project = Project {
@@ -1336,5 +1340,187 @@ async fn an_up_to_date_module_fetches_no_go_mod() -> eyre::Result<()> {
         .await?;
 
     assert_eq!(release_versions(&releases), ["v1.0.0", "v1.2.0"]);
+    Ok(())
+}
+
+#[cfg(unix)]
+fn workspace_go(base: &camino::Utf8Path, proxy: &str) -> eyre::Result<Utf8PathBuf> {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let script = base.join("go");
+    std::fs::write(
+        &script,
+        formatdoc! {r#"
+            #!/bin/sh
+            set -eu
+            if test -f ../offline; then
+              test "$GOTOOLCHAIN" = local
+              test "$GOFLAGS" = -mod=readonly
+              case "$*" in
+                "list -m -json all"|"mod graph"|"mod tidy -diff"|"mod edit -json")
+                  test "$GOWORK" = "$(cd .. && pwd)/go.work"
+                  test "$GOPROXY" = off
+                  test "$GONOPROXY" = none
+                  test "$GOSUMDB" = "mirror.example+key file:///nonexistent" ;;
+                *-versions*) touch ../unexpected; exit 1 ;;
+              esac
+            fi
+            case "$*" in
+              "env GOWORK") echo "$(cd .. && pwd)/go.work" ;;
+              "work edit -json "*) cat ../go.work.json ;;
+              "env -json GOPROXY GONOPROXY GOSUMDB")
+                echo '{{"GOPROXY":"{proxy}","GONOPROXY":"",'
+                echo '"GOSUMDB":"mirror.example+key https://mirror.example"}}' ;;
+              "mod edit -json")
+                test "$GOWORK" = "$(cd .. && pwd)/go.work"
+                cat go.mod.json ;;
+              "mod graph"|"mod tidy -diff") ;;
+              "list -m -json all")
+                test ! -f ../graph-error
+                echo '{{"Path":"example.org/moss","Version":"v1.0.0"}}'
+                echo '{{"Path":"example.org/lichen","Version":"v1.0.0"}}' ;;
+              *-versions*)
+                echo '{{"Path":"example.org/moss","Versions":["v1.0.0","v1.1.0"]}}'
+                echo '{{"Path":"example.org/lichen","Error":{{"Err":"unavailable"}}}}' ;;
+              *) exit 1 ;;
+            esac
+        "#},
+    )?;
+    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755))?;
+    Ok(script)
+}
+
+#[cfg(unix)]
+fn workspace_project(root: Utf8PathBuf) -> Project {
+    Project {
+        manifest: root.join("go.mod"),
+        root,
+        kind: GO_ID,
+        exclude_newer: None,
+        exclude_newer_package: std::collections::BTreeMap::new(),
+        generated_members: cooldown_core::GeneratedMembers::undeclared(),
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn online_version_probes_survive_missing_rules_and_cache_graph_failures() -> eyre::Result<()>
+{
+    let directory = tempfile::tempdir()?;
+    let base = Utf8PathBuf::try_from(directory.path().to_path_buf())?;
+    let root = base.join("pond");
+    std::fs::create_dir(&root)?;
+    std::fs::create_dir(base.join("hill"))?;
+    std::fs::write(root.join("go.mod.json"), "{}")?;
+    std::fs::write(
+        base.join("go.work.json"),
+        r#"{"Use":[{"DiskPath":"./pond"},{"DiskPath":"./hill"}]}"#,
+    )?;
+    let script = workspace_go(&base, "off")?;
+    let cache = tempfile::tempdir()?;
+    let client = || -> Result<GoTool> {
+        let mut tool = GoTool::from_http(SharedHttp::new(cache.path(), HttpOptions::default())?);
+        tool.go = tool.go.with_program(script.as_str());
+        Ok(tool)
+    };
+    let project = workspace_project(root);
+    // The sibling has no readable manifest, so the list belongs to this run alone.
+    let lists = client()?.project_version_lists(&project).await?;
+    assert_eq!(lists["example.org/moss"], ["v1.0.0", "v1.1.0"]);
+    std::fs::write(base.join("hill/go.mod.json"), "{}")?;
+    let replayed = Go::new(true)
+        .with_program(script.as_str())
+        .version_lists(&project.root, cache.path())
+        .await?;
+    assert!(replayed.is_empty());
+
+    let tool = client()?;
+    let failure = base.join("graph-error");
+    std::fs::write(&failure, "")?;
+    assert!(tool.project_version_lists(&project).await?.is_empty());
+    std::fs::remove_file(failure)?;
+    assert!(tool.project_version_lists(&project).await?.is_empty());
+    Ok(())
+}
+
+/// Only Go's filtered list can reproduce its answer, even with the proxy's raw list cached.
+#[cfg(unix)]
+#[tokio::test]
+async fn offline_lists_follow_the_workspace_rules_for_each_module() -> eyre::Result<()> {
+    let module = "example.org/moss";
+    let server = TestServer::new(declaring_routes(
+        module,
+        &[
+            ("v1.0.0", Some(module)),
+            ("v1.1.0", Some(module)),
+            ("v1.2.0", Some(module)),
+        ],
+    ));
+    let directory = tempfile::tempdir()?;
+    let base = Utf8PathBuf::try_from(directory.path().to_path_buf())?;
+    let root = base.join("pond");
+    let sibling = base.join("hill");
+    std::fs::create_dir(&root)?;
+    std::fs::create_dir(&sibling)?;
+    std::fs::write(root.join("go.mod.json"), "{}")?;
+    let rules = sibling.join("go.mod.json");
+    let work = base.join("go.work.json");
+    let members = serde_json::json!([{"DiskPath":"./pond"},{"DiskPath":"./hill"}]);
+    let exclude = serde_json::json!([{"Path":module,"Version":"v1.2.0"}]);
+    let replace =
+        serde_json::json!([{"Old":{"Path":module,"Version":"v1.1.0"},"New":{"Path":"./fork"}}]);
+    std::fs::write(&work, serde_json::json!({"Use":members}).to_string())?;
+    let original = serde_json::json!({"Exclude":exclude,"Replace":replace}).to_string();
+    std::fs::write(&rules, &original)?;
+    let script = workspace_go(&base, &server.base_url)?;
+    let cache = tempfile::tempdir()?;
+    let client = |offline| -> Result<GoTool> {
+        let options = HttpOptions {
+            offline,
+            ..HttpOptions::default()
+        };
+        let mut tool = GoTool::from_http(SharedHttp::new(cache.path(), options)?);
+        tool.go = tool.go.with_program(script.as_str());
+        Ok(tool)
+    };
+    let project = workspace_project(root);
+    let fetch = FetchContext {
+        project: &project,
+        artifacts: cooldown_core::ArtifactScope::Environment,
+        batch: None,
+    };
+    let scope = CandidateScope::CurrentMajorOnly;
+    let locked = dep(module, "v1.0.0");
+    let online = client(false)?;
+    let listed = online.releases(&locked, &fetch, scope).await?;
+    assert_eq!(release_versions(&listed), ["v1.0.0", "v1.1.0"]);
+    online.proxy(&project).await?.list(module).await?;
+
+    std::fs::write(base.join("offline"), "")?;
+    std::fs::write(project.root.join("go.mod.json"), r#"{"Go":"1.23"}"#)?;
+    let offline = client(true)?;
+    assert!(offline.version_command().is_none());
+    offline.verify_lock_current(&project).await?;
+    offline.dependencies(&project, DepScope::Graph).await?;
+    let replayed = offline.releases(&locked, &fetch, scope).await?;
+    assert_eq!(release_versions(&replayed), release_versions(&listed));
+    std::assert_matches!(
+        offline.releases(&dep("example.org/lichen", "v1.0.0"), &fetch, scope).await,
+        Err(CoreError::OfflineMiss(message)) if message.contains("Go version list")
+    );
+
+    for (file, changed) in [
+        (&rules, serde_json::json!({"Replace":replace})),
+        (&rules, serde_json::json!({"Exclude":exclude})),
+        (&work, serde_json::json!({"Use":members,"Replace":replace})),
+    ] {
+        std::fs::write(file, changed.to_string())?;
+        std::assert_matches!(
+            client(true)?.releases(&locked, &fetch, scope).await,
+            Err(CoreError::OfflineMiss(message)) if message.contains("Go version list")
+        );
+        std::fs::write(&rules, &original)?;
+    }
+    assert!(!base.join("unexpected").exists());
     Ok(())
 }

@@ -321,7 +321,9 @@ mod tests {
             "#},
         )?;
         std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755))?;
-        let go = Go::with_program(script.as_str()).project_in(&root, work.map(Utf8Path::new));
+        let go = Go::new(false)
+            .with_program(script.as_str())
+            .project_in(&root, work.map(Utf8Path::new));
         let deps = dependencies(&go, |_| None, DepScope::Graph).await?;
         let pins = deps.into_iter().map(|dep| {
             let direct = dep.direct.then(|| " direct".to_string());
