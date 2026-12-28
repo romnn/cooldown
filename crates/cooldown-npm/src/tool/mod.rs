@@ -20,8 +20,8 @@ use crate::lock::{
 };
 use crate::manifest;
 use crate::native::{
-    EmptyList, NativeAge, NativeSelectors, prune_exclusions, render_yaml_block_list,
-    render_yaml_scalar, render_yaml_string_map, window_minutes,
+    EmptyList, NativeAge, NativeSelectors, extend_yaml_string_map, prune_exclusions,
+    render_yaml_block_list, render_yaml_scalar, window_minutes,
 };
 use crate::nodecmd::NodeCmd;
 use crate::peers::{
@@ -58,7 +58,7 @@ mod eligibility;
 mod pnpm_copy;
 mod settings;
 
-pub(crate) use eligibility::Selectors;
+pub(crate) use edges::Selectors;
 
 struct WholeGraphInputs {
     exact_pins: Vec<(String, String)>,
@@ -2472,23 +2472,11 @@ impl<L: NodeLock> NpmTool<L> {
         // Workspace member manifests are read from disk here — still pre-apply state — because the
         // lock is not authoritative for a local package's peer contracts.
         let lock = journaled_lock::<L>(journal);
-        // Remediation plans are made on the graph left by the trial, independently
-        // of the forward search. Judge their own copies before the peer gate too.
-        let mut remediation;
-        let (attempted, held) = if plan.changes.iter().any(|change| change.downgrade) {
-            remediation = plan.clone();
-            let held = self
-                .static_holds(project, &mut remediation.changes, &plan.excluded_members)
-                .await?;
-            (&remediation, held)
-        } else {
-            (plan, Vec::new())
-        };
-        let evidence = PeerEvidence::gather::<L>(Some(&project.root), lock, attempted);
+        let evidence = PeerEvidence::gather::<L>(Some(&project.root), lock, plan);
         let PeerPartition {
             retained: plan,
             skipped: peer_held,
-        } = partition_peer_held::<L>(attempted, &evidence);
+        } = partition_peer_held::<L>(plan, &evidence);
         // A manager with a native joint resolve (pnpm) re-resolves the whole importer graph
         // jointly (peer verification may reject candidates and re-resolve) and reports the full
         // before/after lock diff, so a candidate can never silently move another package and
@@ -2519,7 +2507,6 @@ impl<L: NodeLock> NpmTool<L> {
             )
             .await?
         };
-        report.skipped.extend(held);
         report.skipped.extend(peer_held);
         hold_wins(&mut report);
         Ok(report)
@@ -3302,8 +3289,6 @@ impl<L: NodeLock> NpmTool<L> {
         })?;
         let settings = self.settings(&project.root).await?;
         let exclusions = minimum_age_repair_exclusions(plan, settings.exclusions()?);
-        let mut overrides = settings.resolution.overrides.clone().unwrap_or_default();
-        overrides.extend(pins);
         let config = saved
             .contents()
             .map(std::str::from_utf8)
@@ -3311,7 +3296,7 @@ impl<L: NodeLock> NpmTool<L> {
             .map_err(|error| CoreError::Config(format!("{native}: {error}")))?
             .unwrap_or_default();
         let temporary =
-            render_yaml_string_map(config, &project.root.join(native), "overrides", &overrides)?;
+            extend_yaml_string_map(config, &project.root.join(native), "overrides", pins)?;
         let args = L::policy_repair_args(window_minutes, &exclusions, true).ok_or_else(|| {
             CoreError::System("pnpm policy repair command is unavailable".to_string())
         })?;
@@ -4621,8 +4606,11 @@ impl<L: NodeLock> ToolWrite for NpmTool<L> {
         if changes.is_empty() || !L::supports_whole_graph_resolve() {
             return Ok(Vec::new());
         }
-        let settings = self.settings(&project.root).await?;
-        eligibility::partition::<L>(&read_lock::<L>(project)?, &settings, changes, excluded)
+        let lock = read_lock::<L>(project)?;
+        let locked = eligibility::Locked::read(&project.root, &lock)?;
+        let allow_unused = !locked.patched_dependencies.is_empty()
+            && self.settings(&project.root).await?.allow_unused_patches;
+        locked.partition::<L>(&lock, allow_unused, changes, excluded)
     }
 
     /// The change that moves a release away from the version an exact patch key names, when the

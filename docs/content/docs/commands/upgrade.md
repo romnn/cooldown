@@ -162,16 +162,18 @@ old or accepted state without treating a rejected resolver trial as source-proje
 
 ## Whole-workspace landings (pnpm)
 
-Before asking pnpm to resolve, `upgrade` checks which copies the project lets it move.
-A skipped row in `upgrade` or `outdated` names the file and entry to edit.
+Before asking pnpm to resolve, cooldown checks the rules recorded in `pnpm-lock.yaml`.
+When one of these rules holds a copy, the skipped row names the entry to edit.
 
-- If any member uses a catalog for that copy, change the range in `catalog` or the named
-  `catalogs` entry in `pnpm-workspace.yaml`. This includes a copy another member declares directly.
-- An exact `overrides` entry pins the version. An entry such as `grove>leaf` applies only to
-  the copy that `grove` requires.
-- Update or remove an exact `patchedDependencies` entry if the upgrade would leave the patch
-  unused. A patch another dependency still uses can stay, as can an unused patch when
-  `allowUnusedPatches` is enabled.
+- **Catalogs.** If every included member declaring the copy uses a catalog, edit its entry
+  in `pnpm-workspace.yaml`. If a member also declares the copy directly, cooldown tries the
+  update unless a catalog range for that copy excludes the target.
+- **Overrides.** An override holds a copy only when every consumer is pinned to the current
+  version. A matching parent entry such as `grove>leaf` takes precedence over `leaf` for that
+  parent. A `$name` reference follows its declaration.
+- **Patches.** Update or remove an exact `patchedDependencies` entry if moving the copy would
+  leave the patch unused. Another consumer can keep it in use. With `allowUnusedPatches`
+  enabled, an unused patch does not block the update.
 
 When a member declares another version of the same package, cooldown leaves the indirect
 copy alone to protect that declaration. If another upgrade takes the copy along, the report

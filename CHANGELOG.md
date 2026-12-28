@@ -6,9 +6,9 @@
   It installs the lock that passed verification without asking the resolver to reproduce it.
 - **Rollbacks leave unchanged files untouched.**
   This saves a write and sync for each unchanged manifest in a large workspace.
-- **pnpm upgrades skip copies held by a catalog, an exact override or a required patch before resolving.**
-  `upgrade` and `outdated` name the entry to edit and show any move another upgrade brings along.
-- **pnpm upgrades ask pnpm for its settings once,** and again only after a settings file changed.
+- **pnpm: `upgrade` and `outdated` name the catalog, override or patch that holds a package,** and no
+  longer try the move in every attempt.
+- **pnpm: `upgrade` asks pnpm for its settings again only after a settings file changed.**
 - **Breaking:** **Go uses only local caches with `--offline`.**
   If you select a Go project, `upgrade` and `fix` exit with 2 before changing any project.
 - **Go: the settings that cooldown asks `go` for are no longer written to traces,** since a proxy can

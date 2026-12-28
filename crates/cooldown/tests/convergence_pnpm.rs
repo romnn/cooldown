@@ -4254,3 +4254,36 @@ fn independent_upgrade_lands_in_every_importer_beside_project_holds() -> eyre::R
     }
     assert_bare_pnpm_accepts_the_lock(&fixture, "verify-importers")
 }
+
+#[test]
+fn an_override_that_follows_a_pin_moves_with_an_authorized_downgrade() -> eyre::Result<()> {
+    skip_if_missing!("pnpm", Ok(()));
+    let fixture = Fixture::pnpm().tag_independent();
+    fixture.write(
+        "package.json",
+        r#"{"name":"birch","private":true,"dependencies":{"chalk":"4.1.2"}}"#,
+    );
+    fixture.write(
+        "pnpm-workspace.yaml",
+        indoc! {"
+        overrides:
+          chalk: $chalk
+    "},
+    );
+    seed_lock(&fixture, CARET_SPELLING_SEED);
+    let fixed = fixture.cooldown_json(&[
+        "fix",
+        "--strict",
+        "--downgrade-pinned",
+        "--freeze",
+        HIDDEN_PIN_FIX_FREEZE,
+    ]);
+    assert!(fixed.ok(), "{fixed:#?}");
+    assert_eq!(
+        importer_version(&fixture.read_bytes("pnpm-lock.yaml"), ".", "chalk").as_deref(),
+        Some("4.1.1"),
+        "{fixed:#?}"
+    );
+    assert_eq!(fixed.skip_detail_for("chalk"), None);
+    assert_bare_pnpm_accepts_the_lock(&fixture, "verify-reference")
+}

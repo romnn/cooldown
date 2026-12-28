@@ -7500,83 +7500,241 @@ async fn confirmed_identities(
 #[tokio::test]
 async fn project_holds_leave_no_request_and_name_the_entry() -> eyre::Result<()> {
     let (_dir, root) = tempdir_root()?;
-    let lock = workspace(
-        &root,
-        &[
-            Importer {
-                path: ".",
-                name: "pond",
-                deps: vec![
-                    ("pebble", "^1", "1.0.0"),
-                    ("shell", "^1", "1.0.0"),
-                    ("tide", "catalog:sea", "1.0.0"),
-                ],
-            },
-            Importer {
-                path: "bank",
-                name: "bank",
-                deps: vec![("tide", "^1", "1.0.0")],
-            },
-        ],
-    )?;
+    // A reduced pnpm 10.34.9 lock, with the packages renamed. Both the override
+    // and the importer specifier record the manifest value despite the listing.
+    let lock = indoc! {"
+        lockfileVersion: '9.0'
+        catalogs:
+          sea:
+            tide: {specifier: ~8.4.38, version: 8.4.49}
+        overrides:
+          pebble: 1.0.0
+        patchedDependencies:
+          shell@6.3.0: {path: fix.patch, hash: abc}
+        importers:
+          .:
+            dependencies:
+              shell: {specifier: ^6, version: 6.3.0(patch_hash=abc)}
+              pebble: {specifier: 1.0.0, version: 1.0.0}
+              tide: {specifier: 'catalog:sea', version: 8.4.49}
+        packages:
+          shell@6.3.0: {}
+          pebble@1.0.0: {}
+          tide@8.4.49: {}
+    "};
     std::fs::write(root.join("pnpm-lock.yaml"), lock)?;
+    std::fs::write(
+        root.join("pnpm-workspace.yaml"),
+        indoc! {"
+        overrides:
+          pebble: 1.1.1
+        catalogs:
+          sea:
+            tide: ~8.4.38
+        patchedDependencies:
+          shell@6.3.0: fix.patch
+    "},
+    )?;
+    std::fs::write(
+        root.join("package.json"),
+        indoc! {r#"
+        {"name":"pond","dependencies":{"pebble":"^1","shell":"^6","tide":"catalog:sea"},
+         "pnpm":{"overrides":{"pebble":"1.0.0"}}}
+    "#},
+    )?;
     let tool = tool_with(&fake_pnpm(
         &root,
         indoc! {r#"
         'config list --json')
-            echo '{"overrides":{"pebble":"1.0.0"},"patched-dependencies":{"shell@1.0.0":"fix.patch"}}'; exit 0 ;;
+            echo '{"overrides":{"pebble":"1.1.1"},"patched-dependencies":false,"trustLockfile":"unknown"}'; exit 0 ;;
     "#},
     )?)?;
     let mut changes = vec![
         change("pebble", "1.0.0", "1.1.0", &[("pond", ".")]),
-        change("shell", "1.0.0", "1.1.0", &[("pond", ".")]),
-        change("tide", "1.0.0", "1.1.0", &[("pond", "."), ("bank", "bank")]),
+        change("shell", "6.3.0", "7.0.0", &[("pond", ".")]),
+        change("tide", "8.4.49", "8.5.35", &[("pond", ".")]),
     ];
     let held = tool
         .static_holds(&project(&root), &mut changes, &[])
         .await?;
     assert_eq!(changes, [] as [Change; 0]);
     assert_eq!(held.len(), 3);
-    for (hold, entry) in held.iter().zip([
-        "overrides[pebble]",
-        "patchedDependencies[shell@1.0.0]",
-        "catalogs.sea.tide",
+    for (hold, (file, entry)) in held.iter().zip([
+        ("package.json", "pnpm.overrides[pebble]"),
+        ("pnpm-workspace.yaml", "patchedDependencies[shell@6.3.0]"),
+        ("pnpm-workspace.yaml", "catalogs.sea.tide"),
     ]) {
         assert_eq!(hold.reason, SkipReason::NotEligible);
         let detail = hold.detail.as_deref().unwrap_or_default();
-        assert!(
-            detail.contains("pnpm-workspace.yaml") && detail.contains(entry),
-            "{detail}"
-        );
+        assert!(detail.contains(file) && detail.contains(entry), "{detail}");
     }
     assert_eq!(legs(&root), [] as [String; 0]);
+    std::fs::write(
+        root.join("package.json"),
+        r#"{"pnpm":{"allowNonAppliedPatches":true}}"#,
+    )?;
+    let mut changes = vec![held[1].change.clone()];
+    assert!(
+        tool.static_holds(&project(&root), &mut changes, &[])
+            .await?
+            .is_empty()
+    );
     Ok(())
 }
 
 #[tokio::test]
-async fn only_older_pnpm_applies_manifest_overrides_missing_from_the_listing() -> eyre::Result<()> {
-    for version in ["9.15.9", "10.34.9", "11.8.0"] {
+async fn only_a_refusing_catalog_blocks_a_mixed_copy() -> eyre::Result<()> {
+    for (range, excluded, blocked) in [
+        ("^1", None, false),
+        ("~1.0", None, true),
+        ("~1.0", Some("garden"), false),
+        ("^1", Some("yard"), true),
+    ] {
         let (_dir, root) = tempdir_root()?;
-        let (_, mut plan) = single_direct_dependency(&root)?;
-        std::fs::write(
-            root.join("package.json"),
-            r#"{"dependencies":{"foo":"^1"},"pnpm":{"overrides":{"foo":"1.0.0"}}}"#,
+        let lock = workspace(
+            &root,
+            &[
+                Importer {
+                    path: "garden",
+                    name: "garden",
+                    deps: vec![("bud", "catalog:", "1.0.0")],
+                },
+                Importer {
+                    path: "yard",
+                    name: "yard",
+                    deps: vec![("bud", "^1", "1.0.0")],
+                },
+            ],
         )?;
+        let header = formatdoc! {"
+            catalogs:
+              default:
+                bud: {{specifier: '{range}', version: 1.0.0}}
+        "};
+        let lock = format!("{header}{lock}");
+        std::fs::write(root.join("pnpm-lock.yaml"), &lock)?;
+        let key = if excluded.is_some() {
+            "catalogs.default.bud"
+        } else {
+            "catalog.bud"
+        };
+        let workspace = if excluded.is_some() {
+            format!("catalogs: {{default: {{bud: '{range}'}}}}")
+        } else {
+            format!("catalog: {{bud: '{range}'}}")
+        };
+        std::fs::write(root.join("pnpm-workspace.yaml"), workspace)?;
+        let mut candidate = change(
+            "bud",
+            "1.0.0",
+            "1.1.0",
+            &[("garden", "garden"), ("yard", "yard")],
+        );
+        candidate
+            .members
+            .retain(|member| Some(member.path.as_str()) != excluded);
+        let mut plan = Plan {
+            changes: vec![candidate],
+            excluded_members: excluded
+                .into_iter()
+                .map(|name| MemberRef {
+                    name: name.into(),
+                    path: name.into(),
+                })
+                .collect(),
+            ..Plan::default()
+        };
         let tool = tool_with(&fake_pnpm(
             &root,
-            &format!("'--version') echo '{version}'; exit 0 ;;"),
+            indoc! {r#"
+            *"update bud@1.1.0"*) cp landed.yaml pnpm-lock.yaml; exit 0 ;;
+        "#},
         )?)?;
-        let skipped = tool
-            .static_holds(&project(&root), &mut plan.changes, &[])
+        let held = tool
+            .static_holds(&project(&root), &mut plan.changes, &plan.excluded_members)
             .await?;
-        if version == "11.8.0" {
-            assert_eq!(skipped.len(), 0, "{skipped:?}");
+        if blocked {
+            assert_eq!(held.len(), 1);
+            assert!(
+                held[0]
+                    .detail
+                    .as_deref()
+                    .is_some_and(|text| text.contains(key)),
+                "{held:?}"
+            );
+            assert_eq!(plan.changes, [] as [Change; 0]);
         } else {
-            assert!(skipped[0].detail.as_deref().is_some_and(
-                |text| text.contains("package.json") && text.contains("overrides[foo]")
-            ));
+            assert_eq!(held.len(), 0, "{held:?}");
+            if excluded.is_none() {
+                let landed = lock.replace("1.0.0", "1.1.0");
+                std::fs::write(root.join("landed.yaml"), landed)?;
+                let report = apply(&tool, &project(&root), plan).await?;
+                assert_eq!(applied_names(&report), ["bud"], "{report:?}");
+            }
         }
     }
+    Ok(())
+}
+
+#[tokio::test]
+async fn every_consumer_must_be_pinned_and_a_patch_must_lose_its_last_user() -> eyre::Result<()> {
+    let (_dir, root) = tempdir_root()?;
+    let lock = indoc! {"
+        lockfileVersion: '9.0'
+        importers:
+          .:
+            dependencies:
+              stone: {specifier: ^1, version: 1.0.0}
+              brook: {specifier: ^2, version: 2.0.0}
+        packages:
+          stone@1.0.0: {}
+          brook@2.0.0: {}
+          lake@1.0.0: {}
+        snapshots:
+          brook@2.0.0:
+            dependencies:
+              stone: 1.0.0
+              lake: 1.0.0
+    "};
+    let patch = "patchedDependencies: {stone@1.0.0: abc, lake@1.0.0: def}";
+    let tool = tool_with(&fake_pnpm(
+        &root,
+        r#"'config list --json') echo '{"allow-unused-patches":true}'; exit 0 ;;"#,
+    )?)?;
+    for (overrides, held) in [
+        ("lake: 1.0.0, brook>lake: ^1.0.0, brook>stone: 1.0.0", false),
+        ("brook@^1>lake: 1.0.0", false),
+        ("brook@^2>lake: 1.0.0", true),
+    ] {
+        let config = formatdoc! {"
+            overrides: {{{overrides}}}
+            {patch}
+        "};
+        std::fs::write(root.join("pnpm-workspace.yaml"), &config)?;
+        std::fs::write(root.join("pnpm-lock.yaml"), format!("{config}{lock}"))?;
+        let mut changes = vec![
+            change("stone", "1.0.0", "1.1.0", &[("app", ".")]),
+            transitive("lake", "1.0.0", "1.1.0"),
+        ];
+        let skipped = tool
+            .static_holds(&project(&root), &mut changes, &[])
+            .await?;
+        assert_eq!(skipped.len(), usize::from(held), "{skipped:?}");
+        if held {
+            assert!(
+                skipped[0]
+                    .detail
+                    .as_deref()
+                    .is_some_and(|text| text.contains("brook@^2>lake"))
+            );
+        }
+    }
+    let tool = tool_with(&fake_pnpm(&root, "")?)?;
+    let mut changes = vec![change("stone", "1.0.0", "1.1.0", &[("app", ".")])];
+    let skipped = tool
+        .static_holds(&project(&root), &mut changes, &[])
+        .await?;
+    assert_eq!(skipped.len(), 0, "{skipped:?}");
     Ok(())
 }
 

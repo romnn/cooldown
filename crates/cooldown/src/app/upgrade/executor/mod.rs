@@ -215,6 +215,7 @@ struct RoomSearch {
 /// One round of `fix` planning: downgrades, unfixable violations, and metadata failures.
 struct FixPlan {
     changes: Vec<Change>,
+    skipped: Vec<UpgradeItem>,
     warnings: Vec<FixWarning>,
     /// The rollbacks that re-enter an advisory, each told as the step of its planned change and
     /// keyed by that change.
@@ -2914,11 +2915,8 @@ impl<'a, 'b> ProjectUpgradeExecutor<'a, 'b> {
         let mut deferred = HashSet::new();
         let mut deferred_copies = Vec::new();
         for (copy, fact) in judged.iter().enumerate() {
-            let FetchedRelease {
-                dependency: dep,
-                result,
-            } = fact;
-            let Judged { releases, verdict } = match result {
+            let dep = &fact.dependency;
+            let Judged { releases, verdict } = match &fact.result {
                 Ok(judged) => judged,
                 Err(error) => {
                     let diagnostic = self.project_diag(error, Some(&dep.package.name));
@@ -3006,10 +3004,13 @@ impl<'a, 'b> ProjectUpgradeExecutor<'a, 'b> {
             planned.push(change);
         }
         sort_planned_changes(&mut planned);
-        if let Err(error) = self.record_static_holds(&mut planned).await {
-            self.record_project_error(&error, None);
-            planned.clear();
-            deferred.clear();
+        match self.static_holds(&mut planned).await {
+            Ok(items) => self.acc.items.extend(items),
+            Err(error) => {
+                self.record_project_error(&error, None);
+                planned.clear();
+                deferred.clear();
+            }
         }
         self.record_first_plan(judged, deferred_copies);
         PlannedUpgrade {
@@ -3018,19 +3019,19 @@ impl<'a, 'b> ProjectUpgradeExecutor<'a, 'b> {
         }
     }
 
-    async fn record_static_holds(
-        &mut self,
+    async fn static_holds(
+        &self,
         planned: &mut Vec<Change>,
-    ) -> cooldown_core::Result<()> {
-        let held = self
+    ) -> cooldown_core::Result<Vec<UpgradeItem>> {
+        let skipped = self
             .ctx
             .writer
             .static_holds(&self.ctx.pctx.project, planned, &self.excluded_members)
             .await?;
-        let mut outcome = BatchOutcome::default();
-        self.add_batch_skips(&mut outcome, held);
-        self.acc.items.append(&mut outcome.items);
-        Ok(())
+        Ok(skipped
+            .into_iter()
+            .map(|skip| self.skip_item(skip))
+            .collect())
     }
 
     /// Keeps a first plan's facts, and the copies it deferred to a follower replan, when
@@ -3495,6 +3496,14 @@ impl<'a, 'b> ProjectUpgradeExecutor<'a, 'b> {
             planned.push(change);
         }
         sort_planned_changes(&mut planned);
+        let skipped = self
+            .static_holds(&mut planned)
+            .await
+            .unwrap_or_else(|error| {
+                errors.push(self.project_diag(&error, None));
+                planned.clear();
+                Vec::new()
+            });
         let held = if graph_held.is_empty() {
             HeldPins::default()
         } else {
@@ -3508,6 +3517,7 @@ impl<'a, 'b> ProjectUpgradeExecutor<'a, 'b> {
         };
         FixPlan {
             changes: planned,
+            skipped,
             warnings,
             notes,
             held,
@@ -3640,19 +3650,32 @@ impl<'a, 'b> ProjectUpgradeExecutor<'a, 'b> {
                     continue;
                 }
             };
-            let planned = self.room_proposals(proposals, &held.graph, &positions);
-            let moves = planned
-                .first()
-                .map(|proposal| {
-                    proposal
-                        .changes
-                        .iter()
-                        .filter(|change| change.package.name != dep.package.name)
-                        .map(|change| format!("{} to {}", change.package.name, change.to))
-                        .collect::<Vec<_>>()
-                        .join(", ")
-                })
-                .unwrap_or_default();
+            let mut planned = Vec::new();
+            let mut blocked = None;
+            // Each room has to land whole. Removing only its held changes would
+            // try a different proposal from the one the graph admitted.
+            for mut proposal in self.room_proposals(proposals, &held.graph, &positions) {
+                match self.static_holds(&mut proposal.changes).await {
+                    Ok(items) if items.is_empty() => planned.push(proposal),
+                    Ok(items) => blocked = items.into_iter().find_map(|item| item.skipped),
+                    Err(error) => round
+                        .errors
+                        .push(self.project_diag(&error, Some(&dep.package.name))),
+                }
+            }
+            let Some(first) = planned.first() else {
+                round
+                    .warnings
+                    .push(warning(blocked.as_ref().map(|skip| skip.message.as_str())));
+                continue;
+            };
+            let moves = first
+                .changes
+                .iter()
+                .filter(|change| change.package.name != dep.package.name)
+                .map(|change| format!("{} to {}", change.package.name, change.to))
+                .collect::<Vec<_>>()
+                .join(", ");
             round.rooms.push(RoomPlan {
                 held: dep.package.name.clone(),
                 proposals: planned,
@@ -3753,6 +3776,7 @@ impl<'a, 'b> ProjectUpgradeExecutor<'a, 'b> {
         for _ in 0..budget {
             let FixPlan {
                 changes,
+                skipped,
                 mut warnings,
                 notes,
                 held,
@@ -3793,6 +3817,7 @@ impl<'a, 'b> ProjectUpgradeExecutor<'a, 'b> {
                 // is in no state for another trial.
                 if failed {
                     warnings.extend(held.unsearched());
+                    self.acc.items.extend(skipped);
                     self.emit_fix_warnings(warnings);
                     return self.merge_batch_outcomes(stalled);
                 }
@@ -3807,6 +3832,7 @@ impl<'a, 'b> ProjectUpgradeExecutor<'a, 'b> {
                     }
                 }
                 if !search.landed {
+                    self.acc.items.extend(skipped);
                     self.emit_fix_warnings(warnings);
                     return self.merge_batch_outcomes(stalled);
                 }
@@ -3825,6 +3851,7 @@ impl<'a, 'b> ProjectUpgradeExecutor<'a, 'b> {
         // the budget is spent.
         let FixPlan {
             changes,
+            skipped,
             mut warnings,
             // This pass deliberately applies nothing, and a note may only publish once its
             // change's landing is verified — see `FixPlan::notes`.
@@ -3833,6 +3860,7 @@ impl<'a, 'b> ProjectUpgradeExecutor<'a, 'b> {
             errors,
         } = self.plan_fix_changes(&deps, authority).await;
         self.acc.errors.extend(errors);
+        self.acc.items.extend(skipped);
         // A graph-held pin may still have a room this pass does not search.
         let pins = changes
             .iter()
@@ -3972,6 +4000,7 @@ impl<'a, 'b> ProjectUpgradeExecutor<'a, 'b> {
             };
             let FixPlan {
                 changes,
+                skipped: _,
                 // The gate over the trial's final graph decides what the upgrade answers for.
                 warnings: _,
                 notes,
@@ -4210,7 +4239,9 @@ impl<'a, 'b> ProjectUpgradeExecutor<'a, 'b> {
         if report.applied.is_empty() {
             // A refused room is told by its held warning, not by skip rows for its parts.
             if !whole {
-                self.add_batch_skips(&mut outcome, report.skipped);
+                outcome
+                    .items
+                    .extend(report.skipped.into_iter().map(|skip| self.skip_item(skip)));
             }
             self.restore_journal_into_outcome(journal, &expected, &mut outcome);
             return outcome;
@@ -4538,7 +4569,9 @@ impl<'a, 'b> ProjectUpgradeExecutor<'a, 'b> {
         // once the batch commits below.
         let collateral = collateral_rows(&report.applied, changes);
         if planned_applied || !whole {
-            self.add_batch_skips(outcome, report.skipped);
+            outcome
+                .items
+                .extend(report.skipped.into_iter().map(|skip| self.skip_item(skip)));
         }
         VerifiedBatchReport {
             applied,
@@ -5055,32 +5088,30 @@ impl<'a, 'b> ProjectUpgradeExecutor<'a, 'b> {
 
     /// Record each held candidate (uv lowered it below its ceiling, or the resolve rejected it) as a
     /// skip, naming the package that blocks it via [`conflict_skip_message`].
-    fn add_batch_skips(&self, outcome: &mut BatchOutcome, skipped: Vec<cooldown_core::Skipped>) {
-        for skipped in skipped {
-            // Self-blame (a ceiling whose capping package the adapter could not name, or a
-            // rejection with nothing to blame) must be dropped on the package identity, before
-            // labeling: a registry suffix on the label ("… from proxy.golang.org") would defeat
-            // [`conflict_skip_message`]'s name-based self check and render "held: conflicts with
-            // <itself>".
-            let offending = skipped
-                .offending
-                .filter(|package| *package != skipped.change.package)
-                .map(|package| package_label(&package));
-            let change = skipped.change;
-            // An adapter-supplied detail (e.g. the dependent's verbatim peer range) beats the
-            // generic per-reason message — it carries facts only the adapter knows.
-            let message = skipped.detail.unwrap_or_else(|| {
-                conflict_skip_message(skipped.reason, offending.as_deref(), &change.package.name)
-            });
-            outcome.items.push(self.change_skip_item(
-                &change,
-                Some(SkippedInfo {
-                    reason: skipped.reason,
-                    message,
-                    offending,
-                }),
-            ));
-        }
+    fn skip_item(&self, skipped: Skipped) -> UpgradeItem {
+        // Self-blame (a ceiling whose capping package the adapter could not name, or a
+        // rejection with nothing to blame) must be dropped on the package identity, before
+        // labeling: a registry suffix on the label ("… from proxy.golang.org") would defeat
+        // [`conflict_skip_message`]'s name-based self check and render "held: conflicts with
+        // <itself>".
+        let offending = skipped
+            .offending
+            .filter(|package| *package != skipped.change.package)
+            .map(|package| package_label(&package));
+        let change = skipped.change;
+        // An adapter-supplied detail (e.g. the dependent's verbatim peer range) beats the
+        // generic per-reason message — it carries facts only the adapter knows.
+        let message = skipped.detail.unwrap_or_else(|| {
+            conflict_skip_message(skipped.reason, offending.as_deref(), &change.package.name)
+        });
+        self.change_skip_item(
+            &change,
+            Some(SkippedInfo {
+                reason: skipped.reason,
+                message,
+                offending,
+            }),
+        )
     }
 
     /// The cooldown gate over a committed batch, whose joint resolve may drag a fresh version into

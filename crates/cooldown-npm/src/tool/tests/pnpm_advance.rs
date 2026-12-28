@@ -41,9 +41,14 @@ struct Advance {
 /// excluded.
 fn advance(plan: &Plan, lock: &str) -> eyre::Result<Advance> {
     let mut plan = plan.clone();
-    let settings = settings::Settings::parse("{}", Pnpm::EFFECTIVE_REGISTRY)?;
-    let verdicts =
-        eligibility::partition::<Pnpm>(lock, &settings, &mut plan.changes, &plan.excluded_members)?;
+    let directory = tempfile::tempdir()?;
+    let root = Utf8Path::from_path(directory.path()).unwrap();
+    let verdicts = eligibility::Locked::read(root, lock)?.partition::<Pnpm>(
+        lock,
+        false,
+        &mut plan.changes,
+        &plan.excluded_members,
+    )?;
     let pins = Selectors::read::<Pnpm>(Some(lock))?.pins(&plan)?;
     Ok(Advance { verdicts, pins })
 }
@@ -711,58 +716,6 @@ fn a_hold_explains_the_binding_of_each_original_dependent() -> eyre::Result<()> 
             && detail.contains("b@1.1.0 still resolves semver 7.5.4")
             && !detail.contains("7.0.0"),
         "{detail}"
-    );
-    Ok(())
-}
-
-#[test]
-fn scoped_pins_and_patches_only_hold_the_bindings_that_would_move() -> eyre::Result<()> {
-    let lock = indoc! {"
-        lockfileVersion: '9.0'
-        importers:
-          .:
-            dependencies:
-              stone: {specifier: ^1, version: 1.0.0}
-              brook: {specifier: ^2, version: 2.0.0}
-        packages:
-          stone@1.0.0: {}
-          brook@2.0.0: {}
-          lake@1.0.0: {}
-        snapshots:
-          brook@2.0.0:
-            dependencies:
-              stone: 1.0.0
-              lake: 1.0.0
-    "};
-    let mut direct = change("stone", "1.0.0", "1.1.0", true);
-    direct.members.push(MemberRef {
-        name: "wave".into(),
-        path: ".".into(),
-    });
-    let indirect = transitive("lake", "1.0.0", "1.1.0");
-    let mut changes = vec![direct, indirect.clone()];
-    let keep = settings::Settings::parse(
-        r#"{"overrides":{"brook>stone":"1.0.0","brook@1>lake":"1.0.0"},"patchedDependencies":{"stone@1.0.0":"stone.patch"}}"#,
-        Pnpm::EFFECTIVE_REGISTRY,
-    )?;
-    assert!(eligibility::partition::<Pnpm>(lock, &keep, &mut changes, &[])?.is_empty());
-    let allowed = settings::Settings::parse(
-        r#"{"allowUnusedPatches":true,"patchedDependencies":{"lake@1.0.0":"shore.patch"}}"#,
-        Pnpm::EFFECTIVE_REGISTRY,
-    )?;
-    assert!(eligibility::partition::<Pnpm>(lock, &allowed, &mut changes, &[])?.is_empty());
-    let locked = settings::Settings::parse(
-        r#"{"overrides":{"brook@^2>lake":"1.0.0"}}"#,
-        Pnpm::EFFECTIVE_REGISTRY,
-    )?;
-    let held = eligibility::partition::<Pnpm>(lock, &locked, &mut changes, &[])?;
-    assert_eq!(held.len(), 1);
-    assert_eq!(held[0].change, indirect);
-    assert!(
-        held[0]
-            .detail
-            .as_deref()
-            .is_some_and(|text| text.contains("brook@^2>lake"))
     );
     Ok(())
 }

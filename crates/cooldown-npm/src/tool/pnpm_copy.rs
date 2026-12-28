@@ -1,6 +1,6 @@
 //! Inputs and output placement for a private pnpm invocation.
 
-use super::settings::Settings;
+use super::settings;
 use crate::lock::{NodeLock, Pnpm, check_pnpm_copy_paths};
 use crate::nodecmd::{EnvOverride, NodeCmd};
 use camino::{Utf8Component, Utf8Path, Utf8PathBuf};
@@ -100,13 +100,10 @@ async fn resolve(
     }
     let probe = Probe::new(source)?;
     let env = probe.environment();
-    let settings = Settings::query(cmd, &probe.root, &env, Pnpm::EFFECTIVE_REGISTRY)
+    let settings = settings::listing(cmd, &probe.root, &env)
         .await
         .map_err(setup)?;
-    let cache = settings
-        .cache_dir
-        .as_ref()
-        .map_err(setup)?
+    let cache = configured_cache(&settings)?
         .as_ref()
         .map(|path| MetadataCache {
             path: source.join(path),
@@ -219,9 +216,13 @@ async fn ensure_verification_recorded(
     cmd: &NodeCmd,
     probe: &Probe,
     cache: &Utf8Path,
-    settings: &Settings,
+    settings: &Value,
 ) -> Result<()> {
-    if settings.resolution.trust_lockfile == Some(true)
+    if settings
+        .get("trustLockfile")
+        .or_else(|| settings.get("trust-lockfile"))
+        .and_then(Value::as_bool)
+        == Some(true)
         || cache.join(super::VERIFICATION_RECORDS).is_file()
         || !read_version(cmd, &probe.root, &probe.environment())
             .await
@@ -974,7 +975,7 @@ struct MetadataCache {
     relative: bool,
 }
 
-pub(super) fn configured_cache(listing: &Value) -> Result<Option<Utf8PathBuf>> {
+fn configured_cache(listing: &Value) -> Result<Option<Utf8PathBuf>> {
     let config = listing
         .as_object()
         .ok_or_else(|| setup("pnpm printed an unreadable resolver configuration"))?;
@@ -1009,18 +1010,14 @@ pub(super) fn configured_cache(listing: &Value) -> Result<Option<Utf8PathBuf>> {
     Ok(cache)
 }
 
-fn has_hooks(root: &Utf8Path, settings: &Settings) -> bool {
+fn has_hooks(root: &Utf8Path, settings: &Value) -> bool {
     if explicitly_ignores_hooks(root) {
         return false;
     }
-    if settings.hooks {
+    if crate::admissions::configures_pnpmfile(settings) {
         return true;
     }
-    !settings
-        .resolution
-        .pnpmfile
-        .as_ref()
-        .is_some_and(Value::is_array)
+    !settings.get("pnpmfile").is_some_and(Value::is_array)
         && [".pnpmfile.mjs", ".pnpmfile.cjs"]
             .iter()
             .any(|name| root.join(name).exists())

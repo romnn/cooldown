@@ -370,40 +370,37 @@ fn continues_block(line: &str) -> bool {
             .is_some_and(|rest| rest.is_empty() || rest.starts_with(char::is_whitespace))
 }
 
-/// Replaces the block of the first top-level `prefix` key in `lines` with `desired`, returning
-/// `(rendered document, replaced block)` — or `None` when the key is absent. Shared by the
-/// block-sequence and string-map setters, whose edits differ only in how `desired` is built.
+/// Both lists and maps can contain interior blank lines and comments.
+/// Replace the entire block so no old entries survive the edit.
 fn replace_top_level_block(
-    lines: &[&str],
-    prefix: &str,
+    content: &str,
+    path: &Utf8Path,
+    key: &str,
     desired: &[String],
-) -> Option<(Vec<String>, Vec<String>)> {
-    let mut out: Vec<String> = Vec::new();
-    let mut existing: Vec<String> = Vec::new();
-    let mut found = false;
-    let mut index = 0;
-    while let Some(&line) = lines.get(index) {
-        if !found && !line.starts_with(char::is_whitespace) && line.starts_with(prefix) {
-            // A top-level key has no indentation; its block is the following indented lines,
-            // interior blank/comment lines included (see [`block_end`]).
-            found = true;
-            let end = block_end(lines, index + 1);
-            existing.extend(
-                lines
-                    .get(index..end)
-                    .into_iter()
-                    .flatten()
-                    .map(|block_line| (*block_line).to_string()),
-            );
-            // Replace the old block in place, or remove it when the desired block is empty.
-            out.extend(desired.iter().cloned());
-            index = end;
-        } else {
-            out.push(line.to_string());
-            index += 1;
+    intended: &serde_json::Value,
+) -> Result<Option<String>> {
+    let prefix = format!("{key}:");
+    let mut lines: Vec<_> = content.lines().collect();
+    let text = if let Some(start) = lines.iter().position(|line| line.starts_with(&prefix)) {
+        let end = block_end(&lines, start + 1);
+        lines.splice(start..end, desired.iter().map(String::as_str));
+        let mut text = lines.join("\n");
+        if content.ends_with('\n') {
+            text.push('\n');
         }
-    }
-    found.then_some((out, existing))
+        text
+    } else {
+        // New keys follow the existing document without disturbing its text.
+        let mut text = content.to_string();
+        if !text.is_empty() && !text.ends_with('\n') {
+            text.push('\n');
+        }
+        text.push_str(&desired.join("\n"));
+        text.push('\n');
+        text
+    };
+    verify_top_level_edit(path, content, &text, key, Some(intended))?;
+    Ok(Some(text))
 }
 
 /// How [`set_yaml_block_list`] writes an empty item list.
@@ -470,28 +467,16 @@ pub(crate) fn render_yaml_block_list(
     empty: EmptyList,
 ) -> Result<Option<String>> {
     let current = top_level_settings(content, path)?.remove(key);
-    let present = current.is_some();
     // An empty list leaves an absent key absent unless it must be written explicitly.
-    let intended = (present || !items.is_empty() || empty == EmptyList::Explicit).then(|| {
-        serde_json::Value::Array(
-            items
-                .iter()
-                .cloned()
-                .map(serde_json::Value::String)
-                .collect(),
-        )
-    });
-    if current == intended {
+    if current.is_none() && items.is_empty() && empty == EmptyList::IfPresent {
         return Ok(None);
     }
-    let prefix = format!("{key}:");
-    let lines: Vec<&str> = content.lines().collect();
-    // An empty desired block leaves an absent key absent; `key: []` keeps it explicitly empty.
+    let intended = serde_json::Value::from(items.to_vec());
+    if current.as_ref() == Some(&intended) {
+        return Ok(None);
+    }
     let desired: Vec<String> = if items.is_empty() {
-        match empty {
-            EmptyList::IfPresent if !present => Vec::new(),
-            EmptyList::IfPresent | EmptyList::Explicit => vec![format!("{key}: []")],
-        }
+        vec![format!("{key}: []")]
     } else {
         std::iter::once(format!("{key}:"))
             .chain(
@@ -504,38 +489,10 @@ pub(crate) fn render_yaml_block_list(
             .collect()
     };
 
-    let replaced = replace_top_level_block(&lines, &prefix, &desired);
-    let found = replaced.is_some();
-    let (out, existing) = replaced.unwrap_or_default();
-
-    let changed = if found {
-        existing != desired
-    } else {
-        !desired.is_empty()
-    };
-    if !changed {
-        return Ok(None);
-    }
-
-    let mut text = if found {
-        out.join("\n")
-    } else {
-        // New keys follow the existing document without disturbing its text.
-        let mut text = content.to_string();
-        if !text.is_empty() && !text.ends_with('\n') {
-            text.push('\n');
-        }
-        text.push_str(&desired.join("\n"));
-        text
-    };
-    if content.ends_with('\n') || !found {
-        text.push('\n');
-    }
-    verify_top_level_edit(path, content, &text, key, intended.as_ref())?;
-    Ok(Some(text))
+    replace_top_level_block(content, path, key, &desired, &intended)
 }
 
-/// The document `content`, the text of the file at `path`, with one top-level YAML string map set
+/// The document `content`, the text of the file at `path`, with one top-level YAML string map extended
 /// while preserving the rest of the document, or `None` when the setting already reads as those
 /// items.
 ///
@@ -547,67 +504,38 @@ pub(crate) fn render_yaml_block_list(
 /// Returns a [`CoreError`] when values cannot be serialized or the document cannot be parsed, and
 /// [`CoreError::Config`] when the line edit would not read back as the intended map beside the
 /// document's other settings ([`verify_top_level_edit`]).
-pub(crate) fn render_yaml_string_map(
+pub(crate) fn extend_yaml_string_map(
     content: &str,
     path: &Utf8Path,
     key: &str,
-    items: &BTreeMap<String, String>,
+    items: impl IntoIterator<Item = (String, String)>,
 ) -> Result<Option<String>> {
-    let intended = (!items.is_empty()).then(|| {
-        serde_json::Value::Object(
-            items
-                .iter()
-                .map(|(item_key, value)| {
-                    (item_key.clone(), serde_json::Value::String(value.clone()))
-                })
-                .collect(),
-        )
-    });
-    if top_level_settings(content, path)?.remove(key) == intended {
-        return Ok(None);
-    }
-    let mut desired = Vec::new();
-    if !items.is_empty() {
-        desired.push(format!("{key}:"));
-        for (item_key, value) in items {
-            let item_key = serde_json::to_string(item_key)
-                .map_err(|error| CoreError::Serialization(error.to_string()))?;
-            let value = serde_json::to_string(value)
-                .map_err(|error| CoreError::Serialization(error.to_string()))?;
-            desired.push(format!("  {item_key}: {value}"));
+    // Preserve the authored selectors, including $ references. pnpm resolves
+    // them against the trial's manifest and applies its own source precedence.
+    let mut map = top_level_settings(content, path)?
+        .remove(key)
+        .unwrap_or_else(|| serde_json::Value::Object(serde_json::Map::new()));
+    let entries = map
+        .as_object_mut()
+        .ok_or_else(|| CoreError::Config(format!("{path}: expected a map for {key}")))?;
+    let mut changed = false;
+    for (selector, value) in items {
+        if entries.get(&selector).is_none_or(|old| old != &value) {
+            entries.insert(selector, value.into());
+            changed = true;
         }
     }
-
-    let prefix = format!("{key}:");
-    let lines: Vec<&str> = content.lines().collect();
-    let replaced = replace_top_level_block(&lines, &prefix, &desired);
-    let found = replaced.is_some();
-    let (out, existing) = replaced.unwrap_or_default();
-
-    let changed = if found {
-        existing != desired
-    } else {
-        !desired.is_empty()
-    };
     if !changed {
         return Ok(None);
     }
-
-    let mut text = if found {
-        out.join("\n")
-    } else {
-        let mut text = content.to_string();
-        if !text.is_empty() && !text.ends_with('\n') {
-            text.push('\n');
-        }
-        text.push_str(&desired.join("\n"));
-        text
-    };
-    if content.ends_with('\n') || !found {
-        text.push('\n');
+    let mut desired = vec![format!("{key}:")];
+    for (item_key, value) in entries {
+        let item_key = serde_json::to_string(item_key)
+            .map_err(|error| CoreError::Serialization(error.to_string()))?;
+        desired.push(format!("  {item_key}: {value}"));
     }
-    verify_top_level_edit(path, content, &text, key, intended.as_ref())?;
-    Ok(Some(text))
+
+    replace_top_level_block(content, path, key, &desired, &map)
 }
 
 #[cfg(test)]
@@ -1302,7 +1230,7 @@ mod tests {
     }
 
     #[test]
-    fn render_yaml_string_map_replaces_only_the_requested_block() -> eyre::Result<()> {
+    fn extend_yaml_string_map_replaces_only_the_requested_block() -> eyre::Result<()> {
         let path = Utf8Path::new("pnpm-workspace.yaml");
         let content = indoc! {r#"
             minimumReleaseAge: 20160
@@ -1317,7 +1245,7 @@ mod tests {
             ("existing".to_string(), "1.1.0".to_string()),
         ]);
 
-        let written = render_yaml_string_map(content, path, "overrides", &items)?
+        let written = extend_yaml_string_map(content, path, "overrides", items.clone())?
             .ok_or_else(|| eyre::eyre!("the overrides change"))?;
         assert!(written.contains(indoc! {r#"
                     overrides:
@@ -1330,7 +1258,7 @@ mod tests {
               - "a""#}));
         assert!(written.contains("# keep me"));
         assert_eq!(
-            render_yaml_string_map(&written, path, "overrides", &items)?,
+            extend_yaml_string_map(&written, path, "overrides", items)?,
             None
         );
         Ok(())
@@ -1340,38 +1268,32 @@ mod tests {
     /// entries merged after the desired block would be duplicate mapping keys, which pnpm rejects
     /// — failing the apply that installed the temporary overrides.
     #[test]
-    fn render_yaml_string_map_replaces_a_block_containing_blank_lines() -> eyre::Result<()> {
+    fn extend_yaml_string_map_replaces_a_block_containing_blank_lines() -> eyre::Result<()> {
         let content = indoc! {r#"
             overrides:
               existing: "1.0.0"
 
-              legacy: "0.9.0"
+              legacy: "$branch"
             packages:
               - "a"
         "#};
         let items = BTreeMap::from([("@scope/pkg".to_string(), "2.0.0".to_string())]);
 
-        let written = render_yaml_string_map(
+        let written = extend_yaml_string_map(
             content,
             Utf8Path::new("pnpm-workspace.yaml"),
             "overrides",
-            &items,
+            items,
         )?
         .ok_or_else(|| eyre::eyre!("the overrides change"))?;
         assert!(
             written.contains(indoc! {r#"
                 overrides:
                   "@scope/pkg": "2.0.0"
+                  "existing": "1.0.0"
+                  "legacy": "$branch"
                 packages:"#}),
             "the whole user block is replaced: {written}"
-        );
-        assert!(
-            !written.contains("legacy"),
-            "no leftover entry after the desired block"
-        );
-        assert!(
-            !written.contains("existing"),
-            "no duplicate overrides content"
         );
         assert!(
             written.contains(indoc! {r#"

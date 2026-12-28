@@ -84,7 +84,7 @@ pub fn declared_ranges(manifest: &Utf8Path, name: &str) -> Result<Vec<String>> {
 }
 
 /// The parsed manifest, or `None` when it does not exist.
-fn read_manifest(manifest: &Utf8Path) -> Result<Option<Value>> {
+pub(crate) fn read_manifest(manifest: &Utf8Path) -> Result<Option<Value>> {
     let content = match std::fs::read_to_string(manifest) {
         Ok(content) => content,
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),

@@ -684,7 +684,7 @@ impl SplitHold {
     }
 }
 
-fn alias_target(version: &str) -> Option<&str> {
+pub(crate) fn alias_target(version: &str) -> Option<&str> {
     let (real, resolved) = version.rsplit_once('@')?;
     (!real.is_empty() && !real.contains(':') && resolved.starts_with(|c: char| c.is_ascii_digit()))
         .then_some(real)
@@ -1001,21 +1001,6 @@ impl MemberIndex {
                     .filter_map(|(_, version)| alias_target(version).map(str::to_owned)),
             )
             .collect()
-    }
-
-    /// One manifest and slot per declared name, including the target of an npm alias.
-    pub(crate) fn pnpm_declarations(&self) -> BTreeMap<&str, (&str, &str)> {
-        let mut declarations = BTreeMap::new();
-        for ((slot, version), paths) in &self.by_version {
-            for name in std::iter::once(slot.as_str()).chain(alias_target(version)) {
-                for path in paths {
-                    let owner = (path.as_str(), slot.as_str());
-                    let first = declarations.entry(name).or_insert(owner);
-                    *first = (*first).min(owner);
-                }
-            }
-        }
-        declarations
     }
 
     /// Every distinct range specifier the workspace's importers declare for `name`, sorted — the
@@ -1538,7 +1523,9 @@ pub(crate) fn check_pnpm_copy_paths(bytes: &[u8]) -> Result<()> {
 /// Parses `pnpm-lock.yaml` into any typed view of it under the one set of parser options every
 /// lock reader shares ([`parse_lock_yaml`]).
 /// An empty or whitespace-only document is a legitimately empty lock and reads as the default.
-fn parse_pnpm_yaml<T: serde::de::DeserializeOwned + Default>(content: &str) -> Result<T> {
+pub(crate) fn parse_pnpm_yaml<T: serde::de::DeserializeOwned + Default>(
+    content: &str,
+) -> Result<T> {
     parse_lock_yaml(content, Pnpm::LOCKFILE)
 }
 
@@ -3476,7 +3463,7 @@ fn is_url_resolution(version: &str) -> bool {
 /// everywhere in the index.
 /// An importer listing one name in two dependency groups keeps the first group's record, so the
 /// map never depends on hash order.
-fn parse_pnpm_importer_entries(
+pub(crate) fn parse_pnpm_importer_entries(
     content: &str,
     excluded: &HashSet<String>,
 ) -> HashMap<String, BTreeMap<String, ImporterEntry>> {
