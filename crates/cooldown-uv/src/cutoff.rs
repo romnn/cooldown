@@ -99,7 +99,7 @@ pub(crate) fn for_package(project: &Project, name: &str) -> Option<String> {
     }
 }
 
-/// The cutoff arguments of a trial resolve, with none for the `undated` packages.
+/// The cutoff arguments of a trial resolve, which switch the cutoff of `undated` packages off.
 pub(crate) fn args(project: &Project, plan: &Plan, undated: &BTreeSet<String>) -> Vec<String> {
     // An upgrade can introduce a package that needs its own window to resolve.
     let mut packages = package_cutoffs(&project.exclude_newer_package);

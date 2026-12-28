@@ -10,7 +10,7 @@ use crate::lock::{Package, UvLock};
 use crate::manifest;
 use crate::native::{parse_native, uv_table};
 use crate::pypi::{PYPI, PyPi};
-use crate::uvcmd::{Bounds, Uv, pins};
+use crate::uvcmd::{Uv, pins};
 use crate::{simple, version};
 use async_trait::async_trait;
 use camino::{Utf8Component, Utf8Path, Utf8PathBuf};
@@ -696,26 +696,60 @@ fn upgrade_bounds(lock: &UvLock, changes: &[Change]) -> Vec<String> {
     args
 }
 
-/// What a trial resolve of `changes` may choose: an upper bound for each package of the plan, and
-/// the locked version of every other package that uv would find no release of under a cutoff.
-fn trial_bounds(project: &Project, lock: &UvLock, changes: &[Change]) -> Bounds {
-    let mut bounds = Bounds {
-        packages: upgrade_bounds(lock, changes),
-        undated: BTreeSet::new(),
-    };
-    for (name, copies) in lock.undated() {
-        if cutoff::for_package(project, name).is_none() {
-            continue;
+/// The resolve that tries a plan.
+struct Trial {
+    args: Vec<String>,
+    /// The packages whose cutoff is off, because uv would find no release of them under one.
+    undated: BTreeSet<String>,
+}
+
+impl Trial {
+    fn new(project: &Project, lock: &UvLock, plan: &Plan) -> Self {
+        let mut args = upgrade_bounds(lock, &plan.changes);
+        let mut undated = BTreeSet::new();
+        for (name, copies) in lock.undated() {
+            if cutoff::for_package(project, name).is_none() {
+                continue;
+            }
+            // Without a cutoff, uv 0.9 would take the newest release of an unplanned package.
+            if !plan
+                .changes
+                .iter()
+                .any(|change| change.package.name == name)
+            {
+                let Some(pins) = pins(lock, &copies) else {
+                    continue;
+                };
+                args.extend(pins);
+            }
+            undated.insert(name.to_string());
         }
-        if !changes.iter().any(|change| change.package.name == name) {
-            let Some(pins) = pins(lock, &copies) else {
+        args.extend(cutoff::args(project, plan, &undated));
+        Self { args, undated }
+    }
+
+    /// Refuses a release that uv chose itself for a package whose cutoff is off, since nothing
+    /// says how old it is.
+    fn verify(&self, before: &UvLock, plan: &Plan, selected: &UvLock) -> Result<()> {
+        for package in &selected.packages {
+            let Some(version) = package.registry_version() else {
                 continue;
             };
-            bounds.packages.extend(pins);
+            let id = package.registry_id();
+            let chosen = !self.undated.contains(&package.name)
+                || before.find(&id, version).is_some()
+                || plan.changes.iter().any(|change| {
+                    change.package == id && version::same_version(change.to.as_str(), version)
+                });
+            if !chosen {
+                return Err(CoreError::UnacceptableResolve(format!(
+                    "uv chose {} {version}, whose index gives no upload dates",
+                    package.name
+                )));
+            }
         }
-        bounds.undated.insert(name.to_string());
+        Ok(())
     }
-    bounds
 }
 
 /// A net version change `apply` derived from the before/after lock diff for a package the plan did not
@@ -786,9 +820,10 @@ impl UvTool {
         &self,
         project: &Project,
         plan: &Plan,
-        bounds: &Bounds,
+        before: &UvLock,
         state: &mut ProjectMutationState,
     ) -> Result<UvLock> {
+        let trial = Trial::new(project, before, plan);
         let upgrade = plan.changes.iter().any(|change| !change.downgrade);
         let local = LocalConstraints::read(&project.manifest)?;
         let widenable = |change: &Change| {
@@ -810,7 +845,7 @@ impl UvTool {
                 widen_declarations(project, state, floor)?;
             }
         }
-        let resolve = || self.uv.lock_resolve(project, bounds, plan);
+        let resolve = || self.uv.lock_resolve(&project.root, &trial.args);
         let mut selected = Self::lock_once(state, resolve()).await?;
 
         if upgrade && matches!(plan.rewrite, RewriteMode::Auto) {
@@ -835,6 +870,7 @@ impl UvTool {
             }
         }
 
+        trial.verify(before, plan, &selected)?;
         let settled =
             Self::lock_once(state, self.uv.lock_selected(&project.root, &selected)).await?;
         crate::moves::require_same_releases(&selected, &settled)?;
@@ -977,11 +1013,10 @@ impl UvTool {
         };
 
         let before = locked_versions(&lock);
-        let bounds = trial_bounds(project, &lock, &lock_plan.changes);
         // A refusal of either resolve reaches the caller, which restores the journal
         // and isolates the candidates uv could not lock.
         let after_lock = self
-            .whole_graph_resolve(project, &lock_plan, &bounds, state)
+            .whole_graph_resolve(project, &lock_plan, &lock, state)
             .await?;
         let after = locked_versions(&after_lock);
         let local = LocalConstraints::read(&project.manifest)?;
@@ -1685,7 +1720,7 @@ mod tests {
                 std::fs::read_to_string(root.join("commands.log"))?,
                 formatdoc! {"
                     lock -P httpx<={to} --exclude-newer 7 days
-                    lock -P httpx=={to}
+                    lock -P httpx==={to}
                 "}
             );
         }
@@ -1907,7 +1942,7 @@ mod tests {
             indoc! {"
             lock
             lock
-            lock -P httpx==0.27.0; python_full_version < '3.11' -P httpx==0.28.1; python_full_version >= '3.11'
+            lock -P httpx===0.27.0; python_full_version < '3.11' -P httpx===0.28.1; python_full_version >= '3.11'
         "}
         );
         Ok(())
@@ -1957,8 +1992,8 @@ mod tests {
         Ok(())
     }
 
-    /// A package without upload times resolves without a cutoff, and only between its bounds: the
-    /// target if the plan moves it, and otherwise the locked version of every copy.
+    /// A package without upload times resolves without a cutoff: up to the target if the plan moves
+    /// it, and otherwise at exactly the locked version of each copy.
     #[test]
     fn a_package_without_upload_times_is_bounded_instead_of_cut_off() -> eyre::Result<()> {
         let content = indoc! {r#"
@@ -1996,6 +2031,11 @@ mod tests {
             source = { registry = "https://quay.example/simple" }
             wheels = [{ url = "https://x/forked-2-py3-none-any.whl" }]
             [[package]]
+            name = "folder"
+            version = "1"
+            source = { registry = "../wheels" }
+            wheels = [{ path = "folder-1-py3-none-any.whl" }]
+            [[package]]
             name = "lantern"
             version = "1"
             source = { registry = "https://quay.example/simple" }
@@ -2003,35 +2043,59 @@ mod tests {
         "#};
         let mut project = Project::detected(".".into(), UV_ID, "pyproject.toml".into());
         project.exclude_newer = Some("7 days".into());
-        let bounds = |project: &Project, content: &str| -> eyre::Result<_> {
-            let bounds = trial_bounds(
-                project,
-                &UvLock::parse(content)?,
-                &[change("lantern", "1", "3")],
-            );
-            Ok((bounds.packages, Vec::from_iter(bounds.undated)))
+        let mut target = change("lantern", "1", "3");
+        target.package = target
+            .package
+            .with_index(Some("https://quay.example/simple"));
+        let plan = Plan {
+            changes: vec![target],
+            ..Plan::default()
+        };
+        let trial = |project: &Project, content: &str| -> eyre::Result<Trial> {
+            Ok(Trial::new(project, &UvLock::parse(content)?, &plan))
         };
 
-        // Nothing tells the copies of `forked` apart, so no bound could replace its cutoff.
-        let (packages, undated) = bounds(&project, content)?;
+        // Nothing tells the copies of `forked` apart, so no pin could replace its cutoff.
+        let dated = trial(&project, content)?;
         assert_eq!(
-            packages,
+            dated.undated.iter().collect::<Vec<_>>(),
+            ["ferry", "lantern"]
+        );
+        assert_eq!(
+            dated.args,
             [
                 "-P",
                 "lantern<=3",
                 "-P",
-                "ferry==1; sys_platform == 'linux'",
+                "ferry===1; sys_platform == 'linux'",
                 "-P",
-                "ferry==2; sys_platform != 'linux'",
+                "ferry===2; sys_platform != 'linux'",
+                "--exclude-newer",
+                "7 days",
+                "--exclude-newer-package",
+                "ferry=false",
+                "--exclude-newer-package",
+                "lantern=false",
             ]
         );
-        assert_eq!(undated, ["ferry", "lantern"]);
 
-        // An older lock records no upload times at all, and without a cutoff nothing is missing.
+        // uv may land the target, and nothing else that the lock did not have.
+        let before = UvLock::parse(content)?;
+        let after = |version: &str| {
+            let locked = "name = \"lantern\"\nversion = \"1\"";
+            let moved = format!("name = \"lantern\"\nversion = \"{version}\"");
+            UvLock::parse(&content.replace(locked, &moved))
+        };
+        for (version, accepted) in [("1", true), ("3", true), ("2", false), ("1+quay", false)] {
+            let verdict = dated.verify(&before, &plan, &after(version)?);
+            assert_eq!(verdict.is_ok(), accepted, "{version}: {verdict:?}");
+        }
+
+        // An older lock can miss upload times, and without a cutoff nothing is missing.
         let older = content.replace("revision = 3", "revision = 2");
-        assert_eq!(bounds(&project, &older)?.1, Vec::<String>::new());
+        assert!(trial(&project, &older)?.undated.is_empty());
         project.exclude_newer = None;
-        assert_eq!(bounds(&project, content)?.1, Vec::<String>::new());
+        assert!(trial(&project, content)?.undated.is_empty());
         Ok(())
     }
 

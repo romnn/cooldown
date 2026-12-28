@@ -204,11 +204,15 @@ impl Package {
         self.version.as_deref()
     }
 
+    /// Whether an index serves this release without any upload time.
+    ///
+    /// A local folder is no such index: uv applies no cutoff to its files.
     fn undated(&self) -> bool {
+        let served = (self.source.as_ref())
+            .and_then(|source| source.registry.as_deref())
+            .is_some_and(|index| index.starts_with("http"));
         let mut files = self.sdist.iter().chain(&self.wheels).peekable();
-        self.registry_version().is_some()
-            && files.peek().is_some()
-            && files.all(|file| file.upload_time.is_none())
+        served && files.peek().is_some() && files.all(|file| file.upload_time.is_none())
     }
 
     /// Yields every declared direct dependency name: normal + dev-group + optional-extra.
@@ -295,7 +299,9 @@ fn parse_time(s: Option<&str>) -> Option<Timestamp> {
     s.and_then(|x| x.parse::<Timestamp>().ok())
 }
 
-/// The first `uv.lock` revision that records an upload time wherever the index gives one.
+/// From this revision on, every `uv.lock` has the upload times that the index gives.
+///
+/// Some locks of revision 2 have them too, but not all under this name.
 const DATED_REVISION: u32 = 3;
 
 #[derive(Debug, serde::Deserialize)]
@@ -352,7 +358,7 @@ pub struct UvLock {
     pub members: Vec<String>,
     /// Whether the lock declares `conflicts`: extras or groups that cannot be installed together.
     pub declares_conflicts: bool,
-    /// Whether a file without an upload time comes from an index that gives none.
+    /// Whether the lock has every upload time that the index gave.
     records_dates: bool,
 }
 
@@ -386,9 +392,9 @@ impl UvLock {
         copies
     }
 
-    /// The locked copies of each package whose index gives no upload times for one of them.
+    /// The locked copies of each package that has a copy without upload times.
     ///
-    /// Under a cutoff, uv finds no release of such a package, not even the locked one.
+    /// Under a cutoff, uv finds no release for that copy, not even the locked one.
     pub(crate) fn undated(&self) -> BTreeMap<&str, Vec<&Package>> {
         let mut copies = self.copies();
         copies.retain(|_, copies| self.records_dates && copies.iter().any(|copy| copy.undated()));

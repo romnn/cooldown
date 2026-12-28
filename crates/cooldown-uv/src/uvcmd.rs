@@ -1,11 +1,10 @@
 //! Thin wrappers around the project's own `uv` binary (resolution/apply engine only).
 
-use crate::cutoff;
 use crate::lock::{Package, UvLock};
 use camino::Utf8Path;
 use cooldown_adapter_util::{resolve_program, supervised_output};
-use cooldown_core::{CoreError, Plan, Project, ToolTermination, VerifyReport, failure_detail};
-use std::collections::{BTreeSet, HashSet};
+use cooldown_core::{CoreError, ToolTermination, VerifyReport, failure_detail};
+use std::collections::HashSet;
 use tokio::process::Command;
 
 /// A handle to the project's own `uv` binary, used only as the resolution/apply engine.
@@ -17,16 +16,6 @@ use tokio::process::Command;
 pub struct Uv {
     pub(crate) bin: String,
     offline: bool,
-}
-
-/// What a trial resolve may choose for the packages it names.
-pub(crate) struct Bounds {
-    /// The `-P` arguments.
-    pub(crate) packages: Vec<String>,
-    /// The packages that resolve without a cutoff, since uv would find no release of them under
-    /// one.
-    /// `packages` bounds each of them instead.
-    pub(crate) undated: BTreeSet<String>,
 }
 
 /// The `-P` arguments that keep the `copies` of one package in `lock` at their versions.
@@ -49,7 +38,8 @@ pub(crate) fn pins(lock: &UvLock, copies: &[&Package]) -> Option<Vec<String>> {
         let Some(version) = package.registry_version() else {
             continue;
         };
-        let pin = format!("{}=={version}", package.name);
+        // `==1.0` would admit `1.0+cpu` as well.
+        let pin = format!("{}==={version}", package.name);
         if copies.len() == 1 {
             args.extend(["-P".into(), pin]);
         } else {
@@ -149,14 +139,12 @@ impl Uv {
     /// Upper bounds leave room for a requirement that still needs widening.
     pub(crate) async fn lock_resolve(
         &self,
-        project: &Project,
-        bounds: &Bounds,
-        plan: &Plan,
+        dir: &Utf8Path,
+        trial: &[String],
     ) -> Result<(), CoreError> {
         let mut args = vec!["lock".to_string()];
-        args.extend_from_slice(&bounds.packages);
-        args.extend(cutoff::args(project, plan, &bounds.undated));
-        self.run(&project.root, &args).await
+        args.extend_from_slice(trial);
+        self.run(dir, &args).await
     }
 
     /// Ask uv to keep the selected versions under its own settings.

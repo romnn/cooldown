@@ -1584,9 +1584,34 @@ fn upgrade_uses_each_locked_index_and_keeps_the_local_version() {
     assert!(upgrade.applied_names().contains("idna"), "{upgrade:#?}");
 }
 
-/// An index that offers `lantern` 1.0.0 and 1.1.0 without upload dates.
+const LANTERN: [&str; 3] = ["1.0.0", "1.0.0+quay", "1.1.0"];
+
+/// An index that offers each [`LANTERN`] without an upload date.
 fn serve_undated_lantern() -> std::io::Result<String> {
     use std::io::{BufRead as _, Write as _};
+
+    let wheel = |version| format!("lantern-{version}-py3-none-any.whl");
+    let mut routes = std::collections::BTreeMap::new();
+    for version in LANTERN {
+        routes.insert(
+            format!("/files/{}.metadata", wheel(version)),
+            format!("Metadata-Version: 2.1\nName: lantern\nVersion: {version}\n"),
+        );
+    }
+    let files = LANTERN.map(|version| {
+        serde_json::json!({
+            "filename": wheel(version),
+            "url": format!("/files/{}", wheel(version)),
+            "hashes": {"sha256": "0".repeat(64)},
+            "core-metadata": true,
+        })
+    });
+    let page = serde_json::json!({
+        "meta": {"api-version": "1.0"},
+        "name": "lantern",
+        "files": files,
+    });
+    routes.insert("/simple/lantern/".into(), page.to_string());
 
     let listener = std::net::TcpListener::bind("127.0.0.1:0")?;
     let base = format!("http://{}", listener.local_addr()?);
@@ -1597,32 +1622,13 @@ fn serve_undated_lantern() -> std::io::Result<String> {
                 .map_while(Result::ok);
             let head: Vec<_> = request.take_while(|line| !line.is_empty()).collect();
             let path = head.first().and_then(|line| line.split(' ').nth(1));
-            let body = match path.unwrap_or_default() {
-                "/simple/lantern/" => {
-                    let file = |version| {
-                        let name = format!("lantern-{version}-py3-none-any.whl");
-                        serde_json::json!({
-                            "filename": name,
-                            "url": format!("/files/{name}"),
-                            "hashes": {"sha256": "0".repeat(64)},
-                            "core-metadata": true,
-                        })
-                    };
-                    serde_json::json!({
-                        "meta": {"api-version": "1.0"},
-                        "name": "lantern",
-                        "files": [file("1.0.0"), file("1.1.0")],
-                    })
-                    .to_string()
-                }
-                path => {
-                    let version = path.split('-').nth(1).unwrap_or_default();
-                    format!("Metadata-Version: 2.1\nName: lantern\nVersion: {version}\n")
-                }
+            let (status, body) = match path.and_then(|path| routes.get(path)) {
+                Some(body) => ("200 OK", body.as_str()),
+                None => ("404 Not Found", ""),
             };
             let _ = write!(
                 stream,
-                "HTTP/1.1 200 OK\r\ncontent-type: application/vnd.pypi.simple.v1+json\r\n\
+                "HTTP/1.1 {status}\r\ncontent-type: application/vnd.pypi.simple.v1+json\r\n\
                  content-length: {}\r\nconnection: close\r\n\r\n{body}",
                 body.len()
             );
@@ -1631,13 +1637,13 @@ fn serve_undated_lantern() -> std::io::Result<String> {
     Ok(base)
 }
 
-/// uv finds no release without an upload date under a cutoff. The package stays at its locked
-/// version, and the others move.
+/// uv finds no release without an upload date under a cutoff. The package keeps exactly its locked
+/// build, and the others move.
 #[test]
 fn an_index_without_upload_dates_blocks_no_other_upgrade() -> std::io::Result<()> {
     skip_if_missing!("uv", Ok(()));
     let base = serve_undated_lantern()?;
-    let fixture = Fixture::new().tag_independent();
+    let fixture = Fixture::new();
     fixture.write(
         "pyproject.toml",
         &formatdoc! {r#"
@@ -1662,7 +1668,7 @@ fn an_index_without_upload_dates_blocks_no_other_upgrade() -> std::io::Result<()
     fixture
         .run_tool(
             "uv",
-            &["lock", "-P", "lantern==1.0.0", "-P", "packaging==23.0"],
+            &["lock", "-P", "lantern===1.0.0", "-P", "packaging==23.0"],
             &env,
         )
         .expect_success();
