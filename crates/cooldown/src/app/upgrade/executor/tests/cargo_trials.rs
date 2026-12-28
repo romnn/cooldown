@@ -2549,6 +2549,57 @@ async fn outdated_keeps_a_transitive_crossing_when_reaching_members_change() -> 
     Ok(())
 }
 
+/// The first pass lands the fix, and the crossing starts from it.
+#[tokio::test]
+async fn outdated_keeps_the_security_note_of_a_copy_that_crosses_after_its_fix() -> eyre::Result<()>
+{
+    let mut layer = PolicyLayer::new(Origin::Cli);
+    layer.advisories = Some(cooldown_core::AdvisoryPolicy {
+        enabled: Some(true),
+        ..Default::default()
+    });
+    let CargoFixture {
+        directory: _directory,
+        workspace,
+        ..
+    } = fixture_with(
+        Resolver::Scripted { held: &[] },
+        1,
+        false,
+        Vec::new(),
+        Overrides {
+            crossings: &["child"],
+            followers: &[("child", "parent")],
+            releases: BTreeMap::from([(
+                "child".to_owned(),
+                ["1.0.0", "1.1.0", "2.0.0"]
+                    .map(|version| release(version, false))
+                    .to_vec(),
+            )]),
+            layers: vec![layer],
+            ..Overrides::default()
+        },
+    )?;
+    let outdated = workspace
+        .with_advisory_source(Arc::new(ChildFix))
+        .outdated(&RunOpts {
+            allow_major: true,
+            transitive: true,
+            ..RunOpts::default()
+        })
+        .await;
+    assert_eq!(
+        verdict_of(&outdated, "child"),
+        (OutdatedStatus::Adoptable, Some("2.0.0".to_string()))
+    );
+    let child = outdated.items.iter().find(|item| item.name == "child");
+    assert!(
+        child.is_some_and(|item| item.security.is_some()),
+        "{child:?}"
+    );
+    Ok(())
+}
+
 #[tokio::test]
 async fn a_failed_lookup_of_a_new_transitive_copy_is_reported_once() -> eyre::Result<()> {
     let CargoFixture {

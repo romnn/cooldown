@@ -1863,20 +1863,6 @@ impl<'a, 'b> ProjectUpgradeExecutor<'a, 'b> {
         if changes.is_empty() {
             return ControlFlow::Continue(());
         }
-        // `outdated` shows the window and the age of the version that the crossing aims at.
-        for (copy, fact) in judged.into_iter().enumerate() {
-            if Self::crossing(&fact).is_some()
-                && let Some(origin) = self.origin_of(&fact.dependency, copy)
-                && let Some(copies) = self
-                    .acc
-                    .facts
-                    .as_mut()
-                    .and_then(|facts| facts.copies.as_mut())
-                && let Some(planned) = copies.get_mut(origin)
-            {
-                planned.fact.result = fact.result;
-            }
-        }
         Box::pin(self.run_lock_upgrades(changes, state)).await
     }
 
@@ -2977,6 +2963,17 @@ impl<'a, 'b> ProjectUpgradeExecutor<'a, 'b> {
             .then(|| (dep.package.name.clone(), dep.current.to_string()))
     }
 
+    fn upgrade_judge(&self, allow_transitive_major: bool) -> UpgradeJudge<'_> {
+        UpgradeJudge {
+            reader: self.ctx.reader,
+            pctx: self.ctx.pctx,
+            opts: self.ctx.opts,
+            now: self.ws.now(),
+            advisories: self.advisories.as_deref(),
+            allow_transitive_major,
+        }
+    }
+
     /// Each pass judges the releases against the requirements of its own graph.
     async fn judge_upgrade_releases(
         &self,
@@ -2988,14 +2985,7 @@ impl<'a, 'b> ProjectUpgradeExecutor<'a, 'b> {
             deps.len()
         ));
         let fctx = Workspace::fetch_context(self.ctx.pctx, self.ctx.opts);
-        let judge = UpgradeJudge {
-            reader: self.ctx.reader,
-            pctx: self.ctx.pctx,
-            opts: self.ctx.opts,
-            now: self.ws.now(),
-            advisories: self.advisories.as_deref(),
-            allow_transitive_major,
-        };
+        let judge = self.upgrade_judge(allow_transitive_major);
         self.ws
             .fetch_candidate_releases(
                 self.ctx.reader,
@@ -3161,14 +3151,23 @@ impl<'a, 'b> ProjectUpgradeExecutor<'a, 'b> {
                 );
             }
         }
+        if self.acc.facts.is_none() {
+            return;
+        }
+        // A row speaks about the starting copy, whichever pass moves it. So its window, its age
+        // and its advisories are judged from there, on every line that its requirers admit.
+        let judge = self.upgrade_judge(true);
+        let copies = judged
+            .into_iter()
+            .map(|FetchedRelease { dependency, result }| PlannedCopy {
+                fact: FetchedRelease {
+                    result: result.map(|judged| judge.judge(&dependency, judged.releases)),
+                    dependency,
+                },
+                outcome: None,
+            })
+            .collect();
         if let Some(facts) = &mut self.acc.facts {
-            let copies = judged
-                .into_iter()
-                .map(|fact| PlannedCopy {
-                    fact,
-                    outcome: None,
-                })
-                .collect();
             facts.copies = Some(copies);
         }
     }

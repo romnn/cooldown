@@ -5276,9 +5276,8 @@ fn a_transitive_crossing_cannot_cost_its_requirers_upgrade() {
     let row = row.unwrap_or_else(|| panic!("{preview:?}"));
     assert_eq!(row["current"], "0.8.4", "{preview:?}");
     assert_eq!(row["adoptableTarget"], "0.9.0", "{preview:?}");
-    // The age belongs to 0.9.0, published on 2025-01-27, and not to the patch before it.
-    let age = row["candidateAgeDays"].as_f64().unwrap();
-    assert!((30.0..40.0).contains(&age), "{preview:?}");
+    // The version that matures next is on the line that the crossing reaches.
+    assert_eq!(row["cooldownVersion"], "0.9.1", "{preview:?}");
     let upgrade = fixture.cooldown_json(&[
         "upgrade",
         "--dry-run",
