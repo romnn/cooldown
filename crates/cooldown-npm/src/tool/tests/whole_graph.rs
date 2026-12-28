@@ -7684,10 +7684,24 @@ async fn every_consumer_must_be_pinned_and_a_patch_must_lose_its_last_user() -> 
         &root,
         r#"'config list --json') echo '{"allow-unused-patches":true}'; exit 0 ;;"#,
     )?)?;
-    for (overrides, held) in [
-        ("lake: 1.0.0, brook>lake: ^1.0.0, brook>stone: 1.0.0", false),
-        ("brook@^1>lake: 1.0.0", false),
-        ("brook@^2>lake: 1.0.0", true),
+    for (overrides, holds) in [
+        ("lake: 1.0.0, brook>lake: ^1.0.0, brook>stone: 1.0.0", None),
+        ("brook@^1>lake: 1.0.0", None),
+        ("brook@^2>lake: 1.0.0", Some("[brook@^2>lake]")),
+        ("lake@1: 1.0.0", Some("[lake@1]")),
+        (
+            "brook@>=2 <3>lake@>=1: 1.0.0",
+            Some("[brook@>=2 <3>lake@>=1]"),
+        ),
+        // The lock does not say whether the request overlaps this range.
+        ("lake@<1: 1.0.0", None),
+        ("brook>lake@<1: 1.0.0", None),
+        // A key with a parent decides alone, and another parent says nothing.
+        (
+            "brook>lake: 1.0.0, lake@<1: 1.0.0, pond>lake@<1: 1.0.0",
+            Some("[brook>lake]"),
+        ),
+        ("lake: 1.0.0, lake@1: 1.0.0", None),
     ] {
         let config = formatdoc! {"
             overrides: {{{overrides}}}
@@ -7702,14 +7716,17 @@ async fn every_consumer_must_be_pinned_and_a_patch_must_lose_its_last_user() -> 
         let skipped = tool
             .static_holds(&project(&root), &mut changes, &[])
             .await?;
-        assert_eq!(skipped.len(), usize::from(held), "{skipped:?}");
-        if held {
-            assert!(
-                skipped[0]
-                    .detail
-                    .as_deref()
-                    .is_some_and(|text| text.contains("brook@^2>lake"))
-            );
+        let details: Vec<_> = skipped
+            .iter()
+            .filter_map(|skip| skip.detail.as_deref())
+            .collect();
+        assert_eq!(
+            details.len(),
+            usize::from(holds.is_some()),
+            "{overrides}: {details:?}"
+        );
+        if let Some(key) = holds {
+            assert!(details[0].contains(key), "{overrides}: {details:?}");
         }
     }
     let tool = tool_with(&fake_pnpm(&root, "")?)?;

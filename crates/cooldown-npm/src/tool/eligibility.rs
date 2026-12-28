@@ -217,53 +217,94 @@ impl Locked {
             .map(|key| (key, reason))
     }
 
-    // A parent selector takes precedence over a global one. If selectors overlap
-    // and the lock cannot distinguish their effects, let pnpm decide.
+    // pnpm prefers a key with a parent, and of several that apply the most specific one.
+    // Only a single one is judged here, and pnpm decides the rest in a trial.
     fn pins(&self, incoming: &[CopyBinding], from: &str) -> Option<String> {
         if self.overrides.is_empty() {
             return None;
         }
         let mut pins = BTreeSet::new();
         for edge in incoming {
-            let child = format!(">{}", edge.slot);
-            let qualified = format!("{}@", edge.slot);
-            let scoped = format!(">{qualified}");
-            let mut selected = None;
+            let (mut scoped, mut global) = (Vec::new(), Vec::new());
             for key in self.overrides.keys() {
-                // The lock omits the request range needed to decide whether
-                // a range-qualified child selector shadows the plain entry.
-                if key.starts_with(&qualified) || key.contains(&scoped) {
-                    return None;
-                }
-                let Some(parent) = key.strip_suffix(&child) else {
+                let selector = OverrideKey::parse(key);
+                if selector.child.name != edge.slot {
                     continue;
-                };
-                let BindingContext::Package { name, version, .. } = &edge.context else {
-                    return None;
-                };
-                if parent != name {
-                    let Some(range) = parent.strip_prefix(name).and_then(|s| s.strip_prefix('@'))
-                    else {
-                        continue;
+                }
+                let mut applies = true;
+                if let Some(parent) = &selector.parent {
+                    // A workspace package can match a parent by a name the lock does not record.
+                    let BindingContext::Package { name, version, .. } = &edge.context else {
+                        return None;
                     };
-                    match range_match(range, version) {
-                        RangeMatch::Excludes => continue,
-                        RangeMatch::Unknown => return None,
-                        RangeMatch::Matches => {}
+                    let range = parent.range.map(|range| range_match(range, version));
+                    if parent.name != name || range == Some(RangeMatch::Excludes) {
+                        continue;
                     }
+                    applies = range != Some(RangeMatch::Unknown);
                 }
-                if selected.replace(key).is_some() {
-                    return None;
-                }
+                // The lock omits the request that pnpm compares with the range of the child.
+                // But the request admits the locked version, or the key itself has replaced it, so
+                // a range that admits this version overlaps it.
+                let range = selector.child.range;
+                applies &=
+                    range.is_none_or(|range| range_match(range, from) == RangeMatch::Matches);
+                let keys = if selector.parent.is_some() {
+                    &mut scoped
+                } else {
+                    &mut global
+                };
+                keys.push(applies.then_some(key));
             }
-            let key = selected.unwrap_or(&edge.slot);
-            let value = self.overrides.get(key)?.as_str()?;
+            let keys = if scoped.is_empty() { global } else { scoped };
+            let [Some(key)] = keys.as_slice() else {
+                return None;
+            };
+            let value = self.overrides.get(*key)?.as_str()?;
             if exact_pin_version(value) != Some(from) {
                 return None;
             }
             pins.insert(self.authored.entry("overrides", key, Some(value))?);
         }
         (!pins.is_empty()).then(|| pins.into_iter().collect::<Vec<_>>().join(", "))
+    }
+}
+
+/// A key of pnpm's `overrides`, such as `chalk@4>ansi-styles@4`.
+struct OverrideKey<'k> {
+    parent: Option<PackageSelector<'k>>,
+    child: PackageSelector<'k>,
+}
+
+struct PackageSelector<'k> {
+    name: &'k str,
+    range: Option<&'k str>,
+}
+
+impl<'k> OverrideKey<'k> {
+    /// Splits `key` as pnpm does, at the first `>` that is no part of a range.
+    fn parse(key: &'k str) -> Self {
+        let parts = key.match_indices('>').find_map(|(at, _)| {
+            let parent = key.get(..at)?;
+            let delimits = !parent.is_empty() && !parent.ends_with([' ', '|', '@']);
+            delimits.then_some((parent, key.get(at + 1..)?))
+        });
+        Self {
+            parent: parts.map(|(parent, _)| PackageSelector::parse(parent)),
+            child: PackageSelector::parse(parts.map_or(key, |(_, child)| child)),
+        }
+    }
+}
+
+impl<'k> PackageSelector<'k> {
+    fn parse(selector: &'k str) -> Self {
+        // The `@` of a scope comes first.
+        let at = selector.match_indices('@').find(|(at, _)| *at > 0);
+        let parts = at.and_then(|(at, _)| Some((selector.get(..at)?, selector.get(at + 1..)?)));
+        Self {
+            name: parts.map_or(selector, |(name, _)| name),
+            range: parts.map(|(_, range)| range),
+        }
     }
 }
 
