@@ -2564,7 +2564,7 @@ async fn outdated_keeps_the_security_note_of_a_copy_that_crosses_after_its_fix()
         ..
     } = fixture_with(
         Resolver::Scripted { held: &[] },
-        1,
+        0,
         false,
         Vec::new(),
         Overrides {

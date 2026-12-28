@@ -3154,17 +3154,21 @@ impl<'a, 'b> ProjectUpgradeExecutor<'a, 'b> {
         if self.acc.facts.is_none() {
             return;
         }
-        // A row speaks about the starting copy, whichever pass moves it. So its window, its age
-        // and its advisories are judged from there, on every line that its requirers admit.
+        // A row speaks about the starting copy, whichever pass moves it. So the window, the age
+        // and the advisories of a copy that can cross are judged from there, on every line that
+        // its requirers admit.
         let judge = self.upgrade_judge(true);
         let copies = judged
             .into_iter()
-            .map(|FetchedRelease { dependency, result }| PlannedCopy {
-                fact: FetchedRelease {
-                    result: result.map(|judged| judge.judge(&dependency, judged.releases)),
-                    dependency,
-                },
-                outcome: None,
+            .map(|mut fact| {
+                let dep = &fact.dependency;
+                if !dep.direct && !dep.hold_edges.is_empty() {
+                    fact.result = fact.result.map(|judged| judge.judge(dep, judged.releases));
+                }
+                PlannedCopy {
+                    fact,
+                    outcome: None,
+                }
             })
             .collect();
         if let Some(facts) = &mut self.acc.facts {
