@@ -1,10 +1,10 @@
 //! Release files from the Simple Repository API of the index uv locked.
 
-use crate::PyPi;
 use crate::artifact::{artifact_id_from_filename, newest_or_none, offers_every};
 use crate::{artifact, version};
 use cooldown_adapter_util::pep503_normalize;
 use cooldown_core::{ArtifactId, CoreError, RawArtifact, RawRelease, Result, Version};
+use cooldown_registry::SharedHttp;
 use html5gum::{Token, Tokenizer};
 use percent_encoding::percent_decode_str;
 use std::collections::BTreeMap;
@@ -100,45 +100,44 @@ fn parse(name: &str, body: &str) -> Result<Vec<RawRelease>> {
     Ok(releases.into_values().collect())
 }
 
-impl PyPi {
-    pub(crate) async fn simple(
-        &self,
-        index: &str,
-        name: &str,
-        locked: &Version,
-        required: &[ArtifactId],
-    ) -> Result<Vec<RawRelease>> {
-        let name = pep503_normalize(name);
-        let unsupported = || {
-            CoreError::Config(format!(
-                "{name}: cooldown cannot read a flat index or local folder. Use a Simple API index"
-            ))
-        };
-        let mut url = Url::parse(index).map_err(|_| unsupported())?;
-        let path = camino::Utf8Path::new(url.path());
-        let flat = path
-            .extension()
-            .is_some_and(|ext| ext.eq_ignore_ascii_case("html"));
-        if flat || !matches!(url.scheme(), "http" | "https") {
-            return Err(unsupported());
-        }
-        let base = url.path().trim_end_matches('/');
-        url.set_path(&format!("{base}/{name}/"));
-        let lists = |releases: &Vec<RawRelease>| {
-            releases.iter().any(|release| {
-                version::same_version(release.version.as_str(), locked.as_str())
-                    && offers_every(&release.artifacts, required)
-            })
-        };
-        let http = self.http.with_accept(ACCEPT);
-        let parse = |body: &str| parse(&name, body);
-        let releases = http.get_listing(url.as_str(), parse, lists).await?;
-        releases.ok_or_else(|| {
-            CoreError::NotFound(format!(
-                "{name} at {url}. Check the index in uv.lock. Flat indexes are unsupported"
-            ))
-        })
+/// The releases of `name` that `index` lists, read without uv's login.
+pub(crate) async fn releases(
+    http: &SharedHttp,
+    index: &str,
+    name: &str,
+    locked: &Version,
+    required: &[ArtifactId],
+) -> Result<Vec<RawRelease>> {
+    let name = pep503_normalize(name);
+    let unsupported = || {
+        CoreError::Config(format!(
+            "{name}: cooldown cannot read a flat index or local folder. Use a Simple API index"
+        ))
+    };
+    let mut url = Url::parse(index).map_err(|_| unsupported())?;
+    let path = camino::Utf8Path::new(url.path());
+    let flat = path
+        .extension()
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("html"));
+    if flat || !matches!(url.scheme(), "http" | "https") {
+        return Err(unsupported());
     }
+    let base = url.path().trim_end_matches('/');
+    url.set_path(&format!("{base}/{name}/"));
+    let lists = |releases: &Vec<RawRelease>| {
+        releases.iter().any(|release| {
+            version::same_version(release.version.as_str(), locked.as_str())
+                && offers_every(&release.artifacts, required)
+        })
+    };
+    let http = http.with_accept(ACCEPT);
+    let parse = |body: &str| parse(&name, body);
+    let releases = http.get_listing(url.as_str(), parse, lists).await?;
+    releases.ok_or_else(|| {
+        CoreError::NotFound(format!(
+            "{name} at {url}. Check the index in uv.lock. Flat indexes are unsupported"
+        ))
+    })
 }
 
 #[cfg(test)]

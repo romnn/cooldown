@@ -1,17 +1,17 @@
 //! The Python/uv [`Tool`](cooldown_core::Tool): detection, the resolved graph +
-//! per-file upload times from `uv.lock`, the locked index as the publish-time fallback,
+//! per-file upload times from `uv.lock`, `PyPI` as the publish-time fallback,
 //! native `[tool.uv]` cooldown config, and `uv`-driven resolution/apply.
 //! The core owns the verdict; uv only resolves/applies a window.
 
-use crate::artifact::candidate_published_at;
+use crate::artifact::{candidate_published_at, published_at_for_artifacts};
 use crate::constraints::LocalConstraints;
 use crate::cutoff::{self, cutoff_at, package_cutoffs};
-use crate::lock::UvLock;
+use crate::lock::{Package, UvLock, alternate_index};
 use crate::manifest;
 use crate::native::{parse_native, uv_table};
 use crate::pypi::{PYPI, PyPi};
 use crate::uvcmd::Uv;
-use crate::version;
+use crate::{simple, version};
 use async_trait::async_trait;
 use camino::{Utf8Component, Utf8Path, Utf8PathBuf};
 use cooldown_adapter_util::{
@@ -28,7 +28,7 @@ use cooldown_core::{
 };
 use cooldown_registry::SharedHttp;
 use jiff::Timestamp;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 use std::sync::Arc;
 
@@ -43,8 +43,11 @@ pub const UV_ID: ToolId = ToolId("uv");
 /// to re-resolve and apply a chosen window. The verdict itself is the core's;
 /// uv only resolves and applies.
 pub struct UvTool {
+    http: SharedHttp,
     pypi: PyPi,
     uv: Uv,
+    /// The packages that PyPI does not have as locked, and whose index gave no dates.
+    undated: parking_lot::Mutex<BTreeSet<String>>,
 }
 
 impl UvTool {
@@ -53,8 +56,56 @@ impl UvTool {
     pub fn from_http(http: SharedHttp) -> Self {
         Self {
             uv: Uv::new(http.options().offline),
-            pypi: PyPi::new(http),
+            pypi: PyPi::new(http.clone()),
+            http,
+            undated: parking_lot::Mutex::default(),
         }
+    }
+
+    /// The releases of a package that uv locked from `index`, given the answer of PyPI.
+    ///
+    /// PyPI answers for every release that it has, whichever index serves it.
+    /// Only the index knows another one, such as a CPU build or a private package.
+    async fn index_releases(
+        &self,
+        index: &str,
+        dep: &Dependency,
+        pypi: Result<Vec<RawRelease>>,
+    ) -> Result<Vec<RawRelease>> {
+        let locked = |release: &RawRelease| {
+            version::same_version(release.version.as_str(), dep.current.as_str())
+        };
+        match &pypi {
+            Ok(releases) if !releases.iter().any(locked) => {}
+            Err(CoreError::NotFound(_)) => {}
+            _ => return pypi,
+        }
+        let name = &dep.package.name;
+        let listing = simple::releases(&self.http, index, name, &dep.current, &[]).await;
+        let mut listed = listing.iter().flatten();
+        if !listed.any(|release| release.published_at.is_some()) {
+            self.undated.lock().insert(name.clone());
+        }
+        listing.or_else(|err| pypi.map_err(|_| err))
+    }
+
+    /// The date that `index` gives the locked `artifacts` of `dep`.
+    async fn index_date(
+        &self,
+        index: &str,
+        dep: &Dependency,
+        artifacts: &[cooldown_core::ArtifactId],
+    ) -> Option<Timestamp> {
+        let name = &dep.package.name;
+        let listing = simple::releases(&self.http, index, name, &dep.current, artifacts).await;
+        let mut listed = listing.iter().flatten();
+        let date = listed
+            .find(|release| version::same_version(release.version.as_str(), dep.current.as_str()))
+            .and_then(|release| published_at_for_artifacts(&release.artifacts, artifacts));
+        if date.is_none() {
+            self.undated.lock().insert(name.clone());
+        }
+        date
     }
 }
 
@@ -474,13 +525,13 @@ impl ReleaseFetcher for UvTool {
     fn release_warnings(&self) -> Vec<Diagnostic> {
         let warning = |name: &String| {
             let message = format!(
-                "{name}: neither its index nor PyPI dates the locked version, so updates can be missing"
+                "{name}: its index gives cooldown no upload dates, so updates can be missing"
             );
             Diagnostic::new(DiagnosticKind::UnknownAge, message)
                 .with_tool(UV_ID.as_str())
                 .with_package(name)
         };
-        self.pypi.undated.lock().iter().map(warning).collect()
+        self.undated.lock().iter().map(warning).collect()
     }
 
     async fn releases(
@@ -489,7 +540,11 @@ impl ReleaseFetcher for UvTool {
         fetch: &FetchContext<'_>,
         _candidates: cooldown_core::CandidateScope,
     ) -> Result<Vec<Release>> {
-        let raw = self.pypi.releases(&dep.package, &dep.current).await?;
+        let pypi = self.pypi.releases(&dep.package, &dep.current).await;
+        let raw = match dep.package.index() {
+            Some(index) => self.index_releases(index, dep, pypi).await?,
+            None => pypi?,
+        };
         Ok(build_releases(dep.current.as_str(), raw, dep, fetch))
     }
 
@@ -510,32 +565,26 @@ impl ReleaseFetcher for UvTool {
     }
 
     async fn locked_release(&self, dep: &Dependency, fetch: &FetchContext<'_>) -> Result<Release> {
-        // Prefer the lock's recorded per-file upload time; fall back to the same index.
-        let from_lock = batch_lock(fetch).and_then(|lock| {
-            lock.find(&dep.package, dep.current.as_str())
-                .and_then(|package| {
-                    let selected = match fetch.artifacts {
-                        ArtifactScope::Environment => dep.artifacts.as_slice(),
-                        ArtifactScope::All => &[],
-                    };
-                    package.published_at_for_artifacts(selected)
-                })
-        });
-        let time = match from_lock {
-            Some(t) => Some(t),
-            None => {
-                self.pypi
-                    .published_at(
-                        &dep.package,
-                        &dep.current,
-                        match fetch.artifacts {
-                            ArtifactScope::Environment => &dep.artifacts,
-                            ArtifactScope::All => &[],
-                        },
-                    )
-                    .await?
-            }
+        let selected: &[_] = match fetch.artifacts {
+            ArtifactScope::Environment => &dep.artifacts,
+            ArtifactScope::All => &[],
         };
+        // Prefer the lock's recorded per-file upload time; fall back to PyPI, then to the index.
+        let mut time = batch_lock(fetch).and_then(|lock| {
+            lock.find(&dep.package, dep.current.as_str())
+                .and_then(|package| package.published_at_for_artifacts(selected))
+        });
+        if time.is_none() {
+            let pypi = &self.pypi;
+            time = pypi
+                .published_at(&dep.package, &dep.current, selected)
+                .await?;
+        }
+        if time.is_none()
+            && let Some(index) = dep.package.index()
+        {
+            time = self.index_date(index, dep, selected).await;
+        }
         Ok(Release {
             version: dep.current.clone(),
             order: ReleaseOrder(Vec::new()),
@@ -564,7 +613,9 @@ fn locked_versions(lock: &UvLock) -> std::collections::HashMap<PackageId, String
         .collect()
 }
 
-/// A local build needs an exact pin. Scope index-specific targets to their own forks.
+/// The bounds under which uv may move the packages of `changes`.
+///
+/// A local build needs an exact pin, and copies from two indexes have targets of their own.
 fn upgrade_bounds(lock: &UvLock, changes: &[Change]) -> Vec<String> {
     let mut args = Vec::new();
     let mut bounds = BTreeMap::new();
@@ -573,11 +624,8 @@ fn upgrade_bounds(lock: &UvLock, changes: &[Change]) -> Vec<String> {
         let copies = lock.packages.iter().filter(|p| p.name == name);
         let target = change.to.as_str();
         let local = target.contains('+');
-        if local
-            || copies
-                .clone()
-                .any(|p| crate::lock::alternate_index(p.source.as_ref()).is_some())
-        {
+        let elsewhere = |p: &Package| alternate_index(p.source.as_ref()) != change.package.index();
+        if local || copies.clone().any(elsewhere) {
             let op = if local { "==" } else { "<=" };
             let markers = lock
                 .find(&change.package, change.from.as_str())
@@ -586,7 +634,7 @@ fn upgrade_bounds(lock: &UvLock, changes: &[Change]) -> Vec<String> {
             crate::uvcmd::push_bound(&mut args, format!("{name}{op}{target}"), markers);
             continue;
         }
-        // A common PyPI bound must admit the versions of forks that stay put.
+        // uv applies one bound to every fork, so it has to admit the versions that stay put.
         let moves = |version: &str| {
             changes
                 .iter()
@@ -1579,6 +1627,104 @@ mod tests {
                 "}
             );
         }
+        Ok(())
+    }
+
+    /// Serves PyPI and another index, and answers 404 for every page that is not in `pages`.
+    fn serve(pages: Vec<(&'static str, &'static str)>) -> eyre::Result<String> {
+        use std::io::{BufRead as _, Write as _};
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0")?;
+        let base = format!("http://{}", listener.local_addr()?);
+        std::thread::spawn(move || {
+            for mut stream in listener.incoming().flatten() {
+                let request = std::io::BufReader::new(&stream)
+                    .lines()
+                    .map_while(Result::ok);
+                let head: Vec<_> = request.take_while(|line| !line.is_empty()).collect();
+                let path = head.first().and_then(|line| line.split(' ').nth(1));
+                let page = pages.iter().find(|(page, _)| Some(*page) == path);
+                let (status, body) =
+                    page.map_or(("404 Not Found", ""), |(_, body)| ("200 OK", body));
+                let length = body.len();
+                let _ = write!(
+                    stream,
+                    "HTTP/1.1 {status}\r\ncontent-length: {length}\r\nconnection: close\r\n\r\n{body}"
+                );
+            }
+        });
+        Ok(base)
+    }
+
+    #[tokio::test]
+    async fn only_a_release_that_pypi_does_not_have_is_read_from_its_index() -> eyre::Result<()> {
+        let base = serve(vec![
+            (
+                "/pypi/ferry/json",
+                r#"{"releases":{"1.0":[{"filename":"ferry-1.0.zip","upload_time_iso_8601":"2026-01-01T00:00:00Z"}]}}"#,
+            ),
+            (
+                "/simple/ferry/",
+                r#"{"files":[
+                    {"filename":"ferry-1.0+cpu.zip","upload-time":"2026-01-02T00:00:00Z"},
+                    {"filename":"ferry-1.1+cpu.zip","upload-time":"2026-01-03T00:00:00Z"}
+                ]}"#,
+            ),
+            ("/simple/own/", r#"{"files":[{"filename":"own-1.0.zip"}]}"#),
+            ("/login/ferry/", "<html>Please sign in</html>"),
+            ("/login/own/", "<html>Please sign in</html>"),
+        ])?;
+        let ask = async |index: &str, name, locked| -> eyre::Result<_> {
+            let cache = tempfile::tempdir()?;
+            let http = SharedHttp::new(cache.path(), cooldown_registry::HttpOptions::default())?;
+            let mut tool = UvTool::from_http(http);
+            tool.pypi.base.clone_from(&base);
+            let index = format!("{base}/{index}");
+            let dep = Dependency {
+                package: PackageId::new(UV_ID, name, None).with_index(Some(&index)),
+                advisory_identity: None,
+                current: Version::new(locked),
+                current_quality: ReleaseQuality::Stable,
+                direct: true,
+                artifacts: Vec::new(),
+                graph_floor: None,
+                graph_ceiling: None,
+                declared_bound: None,
+                members: Vec::new(),
+                pinned: false,
+                hold_edges: Vec::new(),
+            };
+            let pypi = tool.pypi.releases(&dep.package, &dep.current).await;
+            let releases = tool.index_releases(&index, &dep, pypi).await;
+            let versions = releases.map(|releases| {
+                let versions = releases.iter().map(|release| release.version.to_string());
+                versions.collect::<Vec<_>>()
+            });
+            let date = tool.index_date(&index, &dep, &[]).await;
+            Ok((versions, date.is_some(), tool.release_warnings().len()))
+        };
+
+        // PyPI has the locked release, so the index is not asked, whatever it would say.
+        assert_eq!(ask("simple", "ferry", "1.0").await?.0?, ["1.0"]);
+        assert_eq!(ask("login", "ferry", "1.0").await?.0?, ["1.0"]);
+        // PyPI has no CPU build.
+        let (versions, dated, warnings) = ask("simple", "ferry", "1.0+cpu").await?;
+        assert_eq!(versions?, ["1.0+cpu", "1.1+cpu"]);
+        assert!(dated);
+        assert_eq!(warnings, 0);
+        // The index cannot be read, so PyPI's answer stands and the package is named.
+        let (versions, dated, warnings) = ask("login", "ferry", "1.0+cpu").await?;
+        assert_eq!(versions?, ["1.0"]);
+        assert!(!dated);
+        assert_eq!(warnings, 1);
+        // PyPI does not know the package.
+        let (versions, _, warnings) = ask("simple", "own", "1.0").await?;
+        assert_eq!(versions?, ["1.0"]);
+        assert_eq!(warnings, 1);
+        std::assert_matches!(
+            ask("login", "own", "1.0").await?.0,
+            Err(CoreError::Parse(_))
+        );
         Ok(())
     }
 

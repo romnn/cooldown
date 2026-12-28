@@ -1,5 +1,6 @@
 //! `uv.lock` parsing. Modern uv.lock (revision ≥ 3) records an `upload-time` per wheel/sdist, so
-//! the lock itself usually supplies the publish instant for the locked files.
+//! the lock itself usually supplies the publish instant — `PyPI` is only a fallback for older locks,
+//! non-registry sources, and indexes that omit the field.
 
 use crate::artifact::{artifact_id_from_url, newest_or_none, published_at_for_artifacts};
 use camino::{Utf8Path, Utf8PathBuf};
@@ -46,7 +47,7 @@ pub struct Source {
 impl Source {
     /// Returns `true` if the package was resolved from a package registry.
     ///
-    /// Only registry packages have a registry publish time, so this gates
+    /// Only registry packages have a meaningful PyPI publish time, so this gates
     /// which dependencies the adapter considers for a cooldown verdict.
     #[must_use]
     pub fn is_registry(&self) -> bool {
