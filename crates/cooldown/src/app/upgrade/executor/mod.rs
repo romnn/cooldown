@@ -3227,17 +3227,20 @@ impl<'a, 'b> ProjectUpgradeExecutor<'a, 'b> {
         }
     }
 
-    /// Names the declared packages that the plan leaves out because nothing tells how old a release
-    /// of them is, such as those of a registry cooldown does not read.
+    /// Names the declared packages that the plan leaves out because no registry lists the locked
+    /// version for cooldown, such as those of a private one.
     ///
     /// `outdated` has a row for each of them.
     fn warn_of_unknown_ages(&mut self, judged: &[FetchedRelease<Judged>]) {
         let copies: BTreeSet<_> = judged
             .iter()
             .filter(|fact| {
-                let judged = fact.result.as_ref();
-                fact.dependency.direct
-                    && judged.is_ok_and(|judged| judged.verdict.status == Status::UnknownAge)
+                // An undated newer release is a candidate, and says nothing about the locked one.
+                let unknown = |judged: &Judged| {
+                    judged.verdict.status == Status::UnknownAge
+                        && judged.verdict.candidates.is_empty()
+                };
+                fact.dependency.direct && fact.result.as_ref().is_ok_and(unknown)
             })
             .map(|fact| {
                 let dep = &fact.dependency;

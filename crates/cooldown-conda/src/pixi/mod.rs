@@ -295,10 +295,15 @@ impl ReleaseFetcher for PixiTool {
             // The client reads conda-forge only, which may have another package of that name.
             return Ok(vec![locked_release(dep, locked_age(&dep.artifacts))]);
         }
-        let raw: Vec<RawRelease> = self
+        let listed = self
             .registry(dep)
             .releases(&dep.package, &dep.current)
-            .await?;
+            .await;
+        let raw: Vec<RawRelease> = match listed {
+            // The lock can name another index than PyPI, which the dependency does not say.
+            Err(CoreError::NotFound(_)) if registry != Some(CONDA) => Vec::new(),
+            listed => listed?,
+        };
         let versions = versions_of(registry);
         let mut releases = build_registry_releases(dep.current.as_str(), raw, versions);
         if registry == Some(CONDA) {

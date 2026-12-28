@@ -77,14 +77,10 @@ impl UvTool {
         let locked =
             |release: &RawRelease| version::same_version(release.version.as_str(), current);
         let pypi = match pypi {
+            Ok(releases) if releases.iter().any(locked) => return Ok(releases),
             Err(CoreError::NotFound(_)) => None,
             pypi => Some(pypi?),
         };
-        if let Some(releases) = &pypi
-            && releases.iter().any(locked)
-        {
-            return Ok(releases.clone());
-        }
         let name = &dep.package.name;
         let err = match simple::releases(&self.http, index, name, &dep.current, &[]).await {
             Ok(listed) => {
@@ -96,16 +92,12 @@ impl UvTool {
                 }
                 return Ok(listed);
             }
+            // Nothing but the index knows a private package, so its outage is no answer.
+            Err(err) if pypi.is_none() && err.is_transient() => return Err(err),
             Err(err) => err,
         };
         self.index_gap(dep, &unread(&err));
-        match pypi {
-            Some(releases) => Ok(releases),
-            // A private package. An outage is no answer, but an index that never answers cooldown
-            // leaves the age unknown.
-            None if err.is_transient() => Err(err),
-            None => Ok(Vec::new()),
-        }
+        Ok(pypi.unwrap_or_default())
     }
 
     /// The date that `index` gives the locked `artifacts` of `dep`.
