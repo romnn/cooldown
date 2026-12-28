@@ -1206,8 +1206,8 @@ fn an_upgrade_respects_the_policies_of_the_other_workspace_modules() {
     let after = fixture.cooldown_json(&["check"]);
     assert!(after.ok(), "{after:#?}");
 
-    // Without that policy the same upgrade lands.
-    std::fs::remove_file(fixture.root().join("docs/cooldown.toml")).expect("remove the policy");
+    // With a workspace of its own, `docs` does not build with that version.
+    fixture.write("docs/go.work", "go 1.21\n\nuse .\n");
     let upgraded = fixture.cooldown_json(&upgrade);
     assert_eq!(
         upgraded.applied_names(),

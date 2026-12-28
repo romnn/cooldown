@@ -5692,13 +5692,16 @@ impl<'a, 'b> ProjectUpgradeExecutor<'a, 'b> {
         // A trial can run in a copy, but the partners are those of the original.
         let reader = self.ctx.reader;
         let roots = reader.build_partners(self.ctx.source_root).await?;
-        let mut partners = Vec::new();
-        for other in self.ws.projects().iter().filter(|_| !roots.is_empty()) {
-            let root = other.project.root.canonicalize_utf8()?;
-            if other.tool == self.ctx.pctx.tool && roots.contains(&root) {
-                partners.push(other);
-            }
-        }
+        let current = self.ctx.pctx;
+        let is_partner = |other: &&ProjectCtx| {
+            // Without the advisories a policy asks for, its verdict could be too strict.
+            let has_advisories = advisory_fetch_policy(current).is_some();
+            other.tool == current.tool
+                && (has_advisories || advisory_fetch_policy(other).is_none())
+                && (other.project.root.canonicalize_utf8()).is_ok_and(|root| roots.contains(&root))
+        };
+        let projects = self.ws.projects().iter().filter(|_| !roots.is_empty());
+        let partners: Vec<_> = projects.filter(is_partner).collect();
         self.build_partners = Some(partners.clone());
         Ok(partners)
     }

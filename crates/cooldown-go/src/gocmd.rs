@@ -333,14 +333,25 @@ impl Go {
         }))
     }
 
-    /// The canonical directories of the other modules in the workspace of the module at `root`.
+    /// The canonical directories of the other modules that build in the workspace of the module at
+    /// `root`.
     pub(crate) async fn siblings(&self, root: &Utf8Path) -> Result<Vec<Utf8PathBuf>, CoreError> {
         let Some(workspace) = self.workspace(root).await? else {
             return Ok(Vec::new());
         };
         let directory = workspace.file.parent().unwrap_or(&workspace.file);
-        (workspace.siblings.iter())
-            .map(|named| Ok(resolved(directory, named).canonicalize_utf8()?))
+        // Go takes the nearest file, so a sibling can have a workspace of its own.
+        let elsewhere = |sibling: &Utf8PathBuf| {
+            let mut above = sibling.ancestors().take_while(|above| *above != directory);
+            above.any(|above| above.join("go.work").is_file())
+        };
+        let siblings = workspace
+            .siblings
+            .iter()
+            .map(|named| resolved(directory, named));
+        siblings
+            .filter(|sibling| !elsewhere(sibling))
+            .map(|sibling| Ok(sibling.canonicalize_utf8()?))
             .collect()
     }
 
