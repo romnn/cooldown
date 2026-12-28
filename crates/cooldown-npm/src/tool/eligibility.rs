@@ -2,7 +2,7 @@
 
 use super::edges::{PlannedTargets, Selectors};
 use crate::lock::{self, BindingContext, CopyBinding, ImporterEntry, NodeLock};
-use crate::version::{RangeMatch, exact_pin_version, is_range, range_match};
+use crate::version::{RangeMatch, exact_pin_version, range_match};
 use camino::Utf8Path;
 use cooldown_core::{Change, CoreError, MemberRef, Result, SkipReason, Skipped};
 use serde_json::Value;
@@ -265,69 +265,43 @@ impl Locked {
         }
         (!pins.is_empty()).then(|| pins.into_iter().collect::<Vec<_>>().join(", "))
     }
+}
 
-    /// The overrides that ask for the locked version of `change` where `bindings` still have it.
-    ///
-    /// A range on the child only makes a key a likely reason: pnpm compares it with the request of
-    /// the dependent, which the lock omits.
-    pub(super) fn asking(&self, change: &Change, bindings: &[CopyBinding]) -> Vec<String> {
-        let (name, from) = (change.package.name.as_str(), change.from.as_str());
-        let edges: Vec<_> = (bindings.iter())
-            .filter(|edge| edge.name == name && edge.version == from && addressed(change, edge))
-            .collect();
-        let asking = self.overrides.iter().filter_map(|(key, value)| {
-            let (parent, child) = split_override(key);
-            let covers = |edge: &CopyBinding| match (parent, &edge.context) {
-                (None, _) => true,
-                (Some(parent), BindingContext::Package { name, version, .. }) => {
-                    parent.name == name
-                        && (parent.range)
-                            .is_none_or(|range| range_match(range, version) == RangeMatch::Matches)
-                }
-                // The lock does not record the name of a workspace package.
-                (Some(_), BindingContext::Importer(_)) => false,
-            };
-            let asks = child.name == name
-                && child.range.is_none_or(is_range)
-                && exact_pin_version(value.as_str()?) == Some(from)
-                && edges.iter().any(|edge| covers(edge));
-            asks.then(|| self.authored.entry("overrides", key, value.as_str()))?
+/// Adds to each row of a trial that an override asks for the version its package stayed at.
+///
+/// The settled `lock` does not say which override pnpm applied to which dependent, so the row claims
+/// no more than that.
+pub(super) fn note_overrides(lock: &str, rows: &mut [Skipped]) {
+    // A note is not worth failing a resolve that landed.
+    let Ok(Locked { overrides, .. }) = lock::parse_pnpm_yaml(lock) else {
+        return;
+    };
+    for row in rows {
+        let (name, from) = (&row.change.package.name, row.change.from.as_str());
+        let asks = overrides.iter().any(|(key, value)| {
+            overridden(key) == name && value.as_str().and_then(exact_pin_version) == Some(from)
         });
-        asking.collect()
-    }
-}
-
-/// One side of an override key: a package name and the range behind it, if any.
-#[derive(Clone, Copy)]
-struct Selector<'k> {
-    name: &'k str,
-    range: Option<&'k str>,
-}
-
-impl<'k> Selector<'k> {
-    fn parse(selector: &'k str) -> Self {
-        // A scope starts with an `@` of its own.
-        let range = selector.match_indices('@').find(|(at, _)| *at > 0);
-        let split = range.and_then(|(at, _)| Some((selector.get(..at)?, selector.get(at + 1..)?)));
-        Self {
-            name: split.map_or(selector, |(name, _)| name),
-            range: split.map(|(_, range)| range),
+        if asks {
+            let note = format!("An override of the project asks for {name} {from}");
+            let detail = row.detail.take().map(|detail| format!("{detail}. {note}"));
+            row.detail = Some(detail.unwrap_or(note));
         }
     }
 }
 
-/// Splits a key such as `chalk@4>ansi-styles@4` into parent and child as pnpm does, at the first `>`
-/// that is no part of a range.
-fn split_override(key: &str) -> (Option<Selector<'_>>, Selector<'_>) {
-    let split = key.match_indices('>').find_map(|(at, _)| {
+/// The package that an override key such as `chalk@4>ansi-styles@4` is about.
+///
+/// As in pnpm, the first `>` that is no part of a range ends the parent.
+fn overridden(key: &str) -> &str {
+    let child = key.match_indices('>').find_map(|(at, _)| {
         let parent = key.get(..at)?;
         let delimits = !parent.is_empty() && !parent.ends_with([' ', '|', '@']);
-        delimits.then_some((parent, key.get(at + 1..)?))
+        delimits.then(|| key.get(at + 1..))?
     });
-    match split {
-        Some((parent, child)) => (Some(Selector::parse(parent)), Selector::parse(child)),
-        None => (None, Selector::parse(key)),
-    }
+    let child = child.unwrap_or(key);
+    // A scope starts with an `@` of its own.
+    let range = child.match_indices('@').find(|(at, _)| *at > 0);
+    range.and_then(|(at, _)| child.get(..at)).unwrap_or(child)
 }
 
 #[derive(Default)]

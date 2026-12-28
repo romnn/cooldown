@@ -2809,8 +2809,7 @@ impl<L: NodeLock> NpmTool<L> {
             }
         }
 
-        name_overrides::<L>(&project.root, &after_content, &mut report.skipped)?;
-        // These changes were rolled back, so the settled lock says nothing about their trial.
+        eligibility::note_overrides(&after_content, &mut report.skipped);
         report.skipped.extend(rejections);
 
         settle_copies::<L>(
@@ -4087,24 +4086,6 @@ fn multi_version_hold(
             format!("{lines} and {reason}; each importer is kept on its own line — {action}")
         }),
     }
-}
-
-/// Adds to each row the project's overrides that ask for the version its package stayed at in `lock`.
-fn name_overrides<L: NodeLock>(root: &Utf8Path, lock: &str, rows: &mut [Skipped]) -> Result<()> {
-    if rows.is_empty() {
-        return Ok(());
-    }
-    let locked = eligibility::Locked::read(root, lock)?;
-    let bindings = L::copy_bindings(lock)?;
-    for row in rows {
-        let entries = locked.asking(&row.change, &bindings);
-        if !entries.is_empty() {
-            let note = format!("{} asks for {}", entries.join(", "), row.change.from);
-            let detail = row.detail.take().map(|detail| format!("{detail}. {note}"));
-            row.detail = Some(detail.unwrap_or(note));
-        }
-    }
-    Ok(())
 }
 
 /// The held verdict for a candidate the joint resolve left short of its target.

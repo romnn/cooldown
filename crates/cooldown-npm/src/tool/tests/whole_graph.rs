@@ -7721,76 +7721,36 @@ async fn every_consumer_must_be_pinned_and_a_patch_must_lose_its_last_user() -> 
     Ok(())
 }
 
-/// After a trial, an override that asks for the version a package stayed at explains its row,
+/// After a trial, a row mentions an override that asks for the version the package stayed at,
 /// whatever form its key has.
 #[test]
-fn an_override_explains_the_version_a_trial_ended_at() -> eyre::Result<()> {
-    let (_dir, root) = tempdir_root()?;
-    let settled = indoc! {"
-        lockfileVersion: '9.0'
-        importers:
-          .:
-            dependencies:
-              brook: {specifier: ^2, version: 2.0.0}
-              stone: {specifier: ^1, version: 1.0.0}
-        packages:
-          brook@2.0.0: {}
-          lake@1.0.0: {}
-          lake@1.1.0: {}
-          pond@1.0.0: {}
-          stone@1.0.0: {}
-        snapshots:
-          brook@2.0.0:
-            dependencies: {lake: 1.0.0, pond: 1.0.0}
-          pond@1.0.0:
-            dependencies: {lake: 1.1.0}
-    "};
-    for (key, value, explains) in [
-        ("lake", "1.0.0", Some("lake")),
-        ("lake@1", "1.0.0", Some("lake")),
-        ("brook>lake", "1.0.0", Some("lake")),
-        ("brook@2>lake@1", "1.0.0", Some("lake")),
-        ("brook@>=2 <3>lake@>=1", "1.0.0", Some("lake")),
-        ("stone@1", "1.0.0", Some("stone")),
-        ("brook@3>lake@1", "1.0.0", None),
-        ("brook@1.0.0 - 3.0.0>lake@1", "1.0.0", None),
-        ("pond>lake@1", "1.0.0", None),
-        (
-            "lake@https://ferry:harbor@quay.example/lake.tgz",
-            "1.0.0",
-            None,
-        ),
-        ("brook@2>lake@1", "^1.0.0", None),
-        ("brook@2>lake@1", "1.0.1", None),
-        ("brook@2>lakes@1", "1.0.0", None),
-        ("lake@1>brook", "1.0.0", None),
+fn a_row_mentions_an_override_that_asks_for_the_old_version() {
+    for (key, value, asks) in [
+        ("@glen/lake", "1.0.0", true),
+        ("@glen/lake@1", "1.0.0", true),
+        ("brook>@glen/lake", "1.0.0", true),
+        ("@glen/brook@2>@glen/lake@1", "1.0.0", true),
+        ("brook@>=2 <3>@glen/lake@>=1", "1.0.0", true),
+        ("@glen/lake@1", "^1.0.0", false),
+        ("@glen/lake@1", "1.0.1", false),
+        ("@glen/lakes@1", "1.0.0", false),
+        ("@glen/lake@1>brook", "1.0.0", false),
     ] {
-        let overrides = serde_json::json!({ "overrides": { key: value } }).to_string();
-        std::fs::write(root.join("pnpm-workspace.yaml"), &overrides)?;
-        let lock = format!("overrides: {{'{key}': {value}}}\n{settled}");
-        let mut rows = [
-            transitive("lake", "1.0.0", "1.1.0"),
-            change("stone", "1.0.0", "1.1.0", &[("app", ".")]),
-        ]
-        .map(|change| Skipped {
-            change,
+        let lock = format!("lockfileVersion: '9.0'\noverrides: {{'{key}': {value}}}\n");
+        let mut rows = [Skipped {
+            change: transitive("@glen/lake", "1.0.0", "1.1.0"),
             reason: SkipReason::ResolverConflict,
             offending: None,
-            detail: Some("the trial did not land it".to_string()),
-        });
-        name_overrides::<Pnpm>(&root, &lock, &mut rows)?;
-        for row in rows {
-            let expected = if explains == Some(row.change.package.name.as_str()) {
-                format!(
-                    "the trial did not land it. pnpm-workspace.yaml overrides[{key}] asks for 1.0.0"
-                )
-            } else {
-                "the trial did not land it".to_string()
-            };
-            assert_eq!(row.detail, Some(expected), "{key}: {value}");
-        }
+            detail: Some("it did not land".to_string()),
+        }];
+        eligibility::note_overrides(&lock, &mut rows);
+        let expected = if asks {
+            "it did not land. An override of the project asks for @glen/lake 1.0.0"
+        } else {
+            "it did not land"
+        };
+        assert_eq!(rows[0].detail.as_deref(), Some(expected), "{key}: {value}");
     }
-    Ok(())
 }
 
 #[tokio::test]
