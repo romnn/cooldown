@@ -267,10 +267,10 @@ impl Locked {
     }
 }
 
-/// Adds to each row of a trial that an override asks for the version its package stayed at.
+/// Adds to each row of a trial that the settled `lock` has an override for its starting version.
 ///
-/// The settled `lock` does not say which override pnpm applied to which dependent, so the row claims
-/// no more than that.
+/// The lock does not say which override pnpm applied to which dependent, so the row claims no more
+/// than that.
 pub(super) fn note_overrides(lock: &str, rows: &mut [Skipped]) {
     // A note is not worth failing a resolve that landed.
     let Ok(Locked { overrides, .. }) = lock::parse_pnpm_yaml(lock) else {
@@ -281,10 +281,9 @@ pub(super) fn note_overrides(lock: &str, rows: &mut [Skipped]) {
         let asks = overrides.iter().any(|(key, value)| {
             overridden(key) == name && value.as_str().and_then(exact_pin_version) == Some(from)
         });
-        if asks {
-            let note = format!("An override of the project asks for {name} {from}");
-            let detail = row.detail.take().map(|detail| format!("{detail}. {note}"));
-            row.detail = Some(detail.unwrap_or(note));
+        if asks && let Some(detail) = row.detail.take() {
+            let note = format!("pnpm-lock.yaml has an override that asks for {name} {from}");
+            row.detail = Some(format!("{detail}. {note}"));
         }
     }
 }
@@ -295,8 +294,10 @@ pub(super) fn note_overrides(lock: &str, rows: &mut [Skipped]) {
 fn overridden(key: &str) -> &str {
     let child = key.match_indices('>').find_map(|(at, _)| {
         let parent = key.get(..at)?;
-        let delimits = !parent.is_empty() && !parent.ends_with([' ', '|', '@']);
-        delimits.then(|| key.get(at + 1..))?
+        if parent.is_empty() || parent.ends_with([' ', '|', '@']) {
+            return None;
+        }
+        key.get(at + 1..)
     });
     let child = child.unwrap_or(key);
     // A scope starts with an `@` of its own.

@@ -7721,8 +7721,6 @@ async fn every_consumer_must_be_pinned_and_a_patch_must_lose_its_last_user() -> 
     Ok(())
 }
 
-/// After a trial, a row mentions an override that asks for the version the package stayed at,
-/// whatever form its key has.
 #[test]
 fn a_row_mentions_an_override_that_asks_for_the_old_version() {
     for (key, value, asks) in [
@@ -7745,7 +7743,7 @@ fn a_row_mentions_an_override_that_asks_for_the_old_version() {
         }];
         eligibility::note_overrides(&lock, &mut rows);
         let expected = if asks {
-            "it did not land. An override of the project asks for @glen/lake 1.0.0"
+            "it did not land. pnpm-lock.yaml has an override that asks for @glen/lake 1.0.0"
         } else {
             "it did not land"
         };
