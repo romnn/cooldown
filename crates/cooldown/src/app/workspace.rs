@@ -1558,7 +1558,8 @@ impl Workspace {
         results
     }
 
-    /// Dates older versions among the `releases` of `dep` (see [`ReleaseFetcher::date_older`]).
+    /// Completes the older versions among the `releases` of `dep` (see
+    /// [`ReleaseFetcher::date_older`]).
     ///
     /// # Errors
     ///
@@ -1567,7 +1568,7 @@ impl Workspace {
         &self,
         adapter: &dyn ToolRead,
         dep: &Dependency,
-        releases: &mut [Release],
+        releases: &mut Vec<Release>,
         wanted: &ReleaseFilter<'_>,
         matured: &ReleaseFilter<'_>,
         fetch: &FetchContext<'_>,

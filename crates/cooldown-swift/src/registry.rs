@@ -66,21 +66,36 @@ impl GitHubReleases {
         GITHUB.to_string()
     }
 
-    /// Fetches the releases of `owner/repo`, the newest first, up to the page that has `locked`.
+    /// Every release of `package`, the newest first.
+    pub(crate) async fn every_release(
+        &self,
+        package: &PackageId,
+    ) -> Result<Vec<RawRelease>, CoreError> {
+        let releases = self.get_releases(&package.name, None).await?;
+        Ok(raw_releases(releases))
+    }
+
+    /// Fetches the releases of `owner/repo`, the newest first, up to the page that has `locked`, or
+    /// all of them without one.
     async fn get_releases(
         &self,
         repo: &str,
-        locked: &Version,
+        locked: Option<&Version>,
     ) -> Result<Option<Vec<GhRelease>>, CoreError> {
-        let first_page = &format!(
+        let listing = &format!(
             "{}/repos/{repo}/releases?per_page={PAGE_SIZE}",
             self.base.trim_end_matches('/')
         );
+        // The cache tells a complete listing from one that may end early by the URL of its first page.
+        let complete = format!("{listing}&page=1");
+        let first_page = locked.map_or(&complete, |_| listing);
         let failed = |error: serde_json::Error| CoreError::Parse(format!("{repo}: {error}"));
         let parse = &|body: &str| serde_json::from_str::<Vec<GhRelease>>(body).map_err(failed);
-        let lists = &|releases: &Vec<GhRelease>| {
-            let mut releases = releases.iter();
-            releases.any(|rel| version::strip_tag_prefix(&rel.tag_name) == locked.as_str())
+        let has_locked = |releases: &[GhRelease]| {
+            locked.is_some_and(|locked| {
+                let mut releases = releases.iter();
+                releases.any(|rel| version::strip_tag_prefix(&rel.tag_name) == locked.as_str())
+            })
         };
         // Tags and dates are kept, but no release notes, and no drafts, which GitHub shows to a
         // token that may edit them.
@@ -88,11 +103,11 @@ impl GitHubReleases {
             let mut releases = parse(body)?;
             let full = releases.len() == PAGE_SIZE;
             releases.retain(|rel| !rel.draft);
-            let more = full && !lists(&releases);
+            let more = full && !has_locked(&releases);
             let items = releases.iter().map(serde_json::to_value);
             Ok(Page {
                 items: items.collect::<Result<_, _>>().map_err(failed)?,
-                next: more.then(|| format!("{first_page}&page={}", number + 1)),
+                next: more.then(|| format!("{listing}&page={}", number + 1)),
             })
         };
         let fetch = |ttl| async move {
@@ -100,10 +115,31 @@ impl GitHubReleases {
             let response = self.http.get_pages(first_page, token, ttl, read_page);
             Listing::read(first_page, &response.await?, parse)
         };
+        let lists = |releases: &Vec<GhRelease>| locked.is_none() || has_locked(releases);
         self.http
             .listing_with(first_page, ttl::LISTING, fetch, lists)
             .await
     }
+}
+
+fn raw_releases(releases: Option<Vec<GhRelease>>) -> Vec<RawRelease> {
+    releases
+        .unwrap_or_default()
+        .into_iter()
+        .map(|rel| {
+            let vers = version::strip_tag_prefix(&rel.tag_name).to_string();
+            let published_at = rel
+                .published_at
+                .as_deref()
+                .and_then(|s| s.parse::<Timestamp>().ok());
+            RawRelease {
+                version: Version::new(vers),
+                published_at,
+                yanked: false,
+                artifacts: Vec::new(),
+            }
+        })
+        .collect()
 }
 
 #[async_trait]
@@ -113,25 +149,8 @@ impl PackageRegistry for GitHubReleases {
         package: &PackageId,
         locked: &Version,
     ) -> Result<Vec<RawRelease>, CoreError> {
-        let Some(releases) = self.get_releases(&package.name, locked).await? else {
-            return Ok(Vec::new());
-        };
-        Ok(releases
-            .into_iter()
-            .map(|rel| {
-                let vers = version::strip_tag_prefix(&rel.tag_name).to_string();
-                let published_at = rel
-                    .published_at
-                    .as_deref()
-                    .and_then(|s| s.parse::<Timestamp>().ok());
-                RawRelease {
-                    version: Version::new(vers),
-                    published_at,
-                    yanked: false,
-                    artifacts: Vec::new(),
-                }
-            })
-            .collect())
+        let releases = self.get_releases(&package.name, Some(locked)).await?;
+        Ok(raw_releases(releases))
     }
 
     async fn published_at(
@@ -140,7 +159,7 @@ impl PackageRegistry for GitHubReleases {
         version: &Version,
         _artifacts: &[ArtifactId],
     ) -> Result<Option<Timestamp>, CoreError> {
-        let Some(releases) = self.get_releases(&pkg.name, version).await? else {
+        let Some(releases) = self.get_releases(&pkg.name, Some(version)).await? else {
             return Ok(None);
         };
         Ok(releases
@@ -277,6 +296,12 @@ mod tests {
             versions,
             [3, 2, 1].into_iter().flat_map(every).collect::<Vec<_>>()
         );
+
+        // A rollback can need any of them, and asks for them once.
+        for pages in [vec![1, 2, 3, 4], vec![]] {
+            assert_eq!(github.every_release(&demo).await?.len(), 3 * 99);
+            assert_eq!(asked(), pages);
+        }
 
         // A draft, and a version without a release
         for unpublished in ["3.0.99", "0.9.0"] {

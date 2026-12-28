@@ -530,14 +530,13 @@ pub trait ReleaseFetcher: Send + Sync {
         false
     }
 
-    /// Dates older versions among `releases` that [`releases`](Self::releases) left without a date,
-    /// newest first, until one that `wanted` accepts has `matured`.
-    /// Returns whether one has.
+    /// Adds to `releases` what [`releases`](Self::releases) left out of older versions to save
+    /// requests, and returns whether that can change the answer.
     ///
-    /// `fix` asks for this when the locked version of `dep` is too young, with the versions it could
-    /// move to as `wanted`, and asks `matured` about one with its date.
+    /// `fix` asks for this when the locked version of `dep` is too young.
+    /// An adapter that left out only dates looks them up, newest first, until a version that
+    /// `wanted` accepts, one that `fix` could move to, has `matured`.
     /// It fills in the caller's copy, so a later round, with another graph, starts afresh.
-    /// Only an adapter that leaves dates out to save requests has any to look up.
     ///
     /// # Errors
     ///
@@ -545,7 +544,7 @@ pub trait ReleaseFetcher: Send + Sync {
     async fn date_older(
         &self,
         _dep: &Dependency,
-        _releases: &mut [Release],
+        _releases: &mut Vec<Release>,
         _wanted: &ReleaseFilter<'_>,
         _matured: &ReleaseFilter<'_>,
         _fetch: &FetchContext<'_>,

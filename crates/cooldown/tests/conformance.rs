@@ -593,7 +593,7 @@ impl ReleaseFetcher for FakeEco {
     async fn date_older(
         &self,
         dep: &Dependency,
-        releases: &mut [Release],
+        releases: &mut Vec<Release>,
         wanted: &ReleaseFilter<'_>,
         _matured: &ReleaseFilter<'_>,
         _fetch: &cooldown_core::FetchContext<'_>,
