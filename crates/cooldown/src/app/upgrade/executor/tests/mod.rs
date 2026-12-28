@@ -65,11 +65,20 @@ fn compact_durations_keep_their_unit_under_a_day() {
     assert_eq!(compact_duration(duration(-5)), "0s");
 }
 
-/// A forward move an exact manifest pin or a `max-major` holds stays a deliberate, strict-clean
-/// choice, while a downgrade it holds leaves the cooldown violation, so a strict `fix` is
-/// incomplete.
+/// A forward move that a declaration or a policy holds stays a deliberate, strict-clean choice,
+/// while a held downgrade leaves the cooldown violation, so a strict `fix` is incomplete.
 #[test]
-fn a_pin_or_ceiling_hold_fails_only_a_strict_fix() {
+fn a_deliberate_hold_fails_only_a_strict_fix() {
+    let deliberate = [
+        SkipReason::NeedsMajor,
+        SkipReason::DeclaredBoundHeld,
+        SkipReason::DistTagHeld,
+        SkipReason::RustVersionHeld,
+        SkipReason::MultiVersionHeld,
+        SkipReason::NotEligible,
+        SkipReason::PinHeld,
+        SkipReason::MaxMajorHeld,
+    ];
     let upgrade = PlanMode::Upgrade {
         transitive: TransitiveGate::Enforce,
     };
@@ -78,11 +87,13 @@ fn a_pin_or_ceiling_hold_fails_only_a_strict_fix() {
             transitive: TransitiveGate::Enforce,
             downgrade_pinned,
         };
-        assert!(!conservative_hold(SkipReason::PinHeld, fix));
-        assert!(!conservative_hold(SkipReason::MaxMajorHeld, fix));
+        for reason in deliberate {
+            assert!(!conservative_hold(reason, fix), "{reason:?}");
+        }
     }
-    assert!(conservative_hold(SkipReason::PinHeld, upgrade));
-    assert!(conservative_hold(SkipReason::MaxMajorHeld, upgrade));
+    for reason in deliberate {
+        assert!(conservative_hold(reason, upgrade), "{reason:?}");
+    }
 }
 
 #[test]

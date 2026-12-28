@@ -5775,29 +5775,24 @@ impl<'a, 'b> ProjectUpgradeExecutor<'a, 'b> {
 
 /// Whether a hold for `reason` is conservative-correct under `mode` rather than a failed move,
 /// so it never makes a `--strict` run incomplete.
+///
+/// An `upgrade` that a policy or the project's own declaration holds leaves the matured older
+/// version in place, and failing for it would leave a project with such a declaration unable to
+/// ever pass.
+/// A hold of a `fix` leaves the violation in the graph, whatever its reason.
 fn conservative_hold(reason: SkipReason, mode: PlanMode) -> bool {
-    // Deliberate policy holds are conservative-correct, not failed upgrades.
-    matches!(
-        reason,
-        SkipReason::NeedsMajor
-            | SkipReason::DeclaredBoundHeld
-            | SkipReason::DistTagHeld
-            | SkipReason::RustVersionHeld
-            | SkipReason::MultiVersionHeld
-    )
-    // `NotEligible` says cooldown has no editable requirement to act on (a transitive-only
-    // or path/git dep, an unscopable override, a pnpm catalog-managed pin). Under forward
-    // `upgrade` the dep merely stays on its already-matured older version — conservative-
-    // correct, and permanently so: failing `--strict` would make e.g. a catalog-using repo
-    // unable to ever pass, with no cooldown-side remedy. Under `fix` the same hold leaves a
-    // live cooldown violation in the graph, so it still fails strict, consistent with fix's
-    // other unfixable-hold paths (graph-held, no matured older release).
-    || (reason == SkipReason::NotEligible && matches!(mode, PlanMode::Upgrade { .. }))
-    // An exact manifest pin or a configured `max-major` holding a forward move is the author's own
-    // choice, so an `upgrade` leaves the matured older version in place; holding a `fix` downgrade
-    // leaves the violation, and the run is incomplete until the pin or the ceiling is edited.
-    || (matches!(reason, SkipReason::PinHeld | SkipReason::MaxMajorHeld)
-        && matches!(mode, PlanMode::Upgrade { .. }))
+    matches!(mode, PlanMode::Upgrade { .. })
+        && matches!(
+            reason,
+            SkipReason::NeedsMajor
+                | SkipReason::DeclaredBoundHeld
+                | SkipReason::DistTagHeld
+                | SkipReason::RustVersionHeld
+                | SkipReason::MultiVersionHeld
+                | SkipReason::NotEligible
+                | SkipReason::PinHeld
+                | SkipReason::MaxMajorHeld
+        )
 }
 
 /// The skip message for a direct dependency an authored exact pin holds below `target`: the pin,

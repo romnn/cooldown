@@ -4275,8 +4275,14 @@ async fn a_fix_withholds_a_held_downgrade_that_moves_only_in_part() -> eyre::Res
             ("bough", "1.1.0"),
         ],
     )?;
-    let outcome = fixture.workspace.fix(&RunOpts::default()).await;
+    let strict = RunOpts {
+        strict: true,
+        ..RunOpts::default()
+    };
+    let outcome = fixture.workspace.fix(&strict).await;
     assert!(outcome.errors.is_empty(), "{:?}", outcome.errors);
+    // The held copy is still too young.
+    assert_ne!(outcome.exit, Exit::Ok);
     assert_eq!(locked(&fixture, "sprig#partial")?.as_deref(), Some("1.0.0"));
     assert_eq!(
         rows(&outcome.items),

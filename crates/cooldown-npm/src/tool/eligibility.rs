@@ -127,7 +127,7 @@ impl Locked {
             return hold(
                 SkipReason::MultiVersionHeld,
                 format!(
-                    "{path} declares {name} on another line through {}. cooldown does not move the indirect copy on its own",
+                    "{path} declares {name} too, through {}. cooldown does not move an indirect copy of a declared package on its own",
                     owner.slot
                 ),
             );

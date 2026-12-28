@@ -10,6 +10,8 @@
   cooldown skips those requests and can still try a version the catalog allows.
 - **cooldown reuses successful pnpm settings queries for the same project during a run.**
   It asks again when the project settings files change.
+- **Breaking:** **`fix --strict` fails for every package that stays too young,** also when a catalog,
+  a declared range or another copy of the package holds it.
 - **Breaking:** **Go uses only local caches with `--offline`.**
   If you select a Go project, `upgrade` and `fix` exit with 2 before changing any project.
 - **Go: the settings that cooldown asks `go` for are no longer written to traces,** since a proxy can
