@@ -4408,6 +4408,44 @@ fn workspace_holds_take_precedence_over_pins_and_major_limits() {
     }
 }
 
+/// is-odd 3 depends on the patched release that only the root used before, so the patch stays in
+/// use wherever the root moves, and the pin alone holds the root.
+#[test]
+fn a_patch_that_the_run_gives_another_user_does_not_explain_a_pin() -> eyre::Result<()> {
+    skip_if_missing!("pnpm", Ok(()));
+    let fixture = Fixture::pnpm().tag_independent();
+    let manifest = serde_json::json!({
+        "name": "dune", "private": true,
+        "dependencies": { "is-number": "6.0.0", "is-odd": "^2.0.0" }
+    });
+    fixture.write("package.json", &manifest.to_string());
+    fixture.write(
+        "ink.patch",
+        indoc! {"
+            diff --git a/index.js b/index.js
+            --- a/index.js
+            +++ b/index.js
+            @@ -1 +1,2 @@
+             /*!
+            +
+        "},
+    );
+    fixture.write(
+        "pnpm-workspace.yaml",
+        indoc! {"
+            patchedDependencies:
+              is-number@6.0.0: ink.patch
+        "},
+    );
+    seed_lock(&fixture, SCALE_FREEZE);
+    let report = fixture.cooldown_json(&["upgrade", "--major", "--freeze", SCALE_FREEZE]);
+    assert!(report.ok(), "{report:?}");
+    assert!(report.applied_names().contains("is-odd"), "{report:?}");
+    let detail = report.skip_detail_for("is-number").unwrap_or_default();
+    assert!(detail.contains("pinned to exactly 6.0.0"), "{detail}");
+    assert_bare_pnpm_accepts_the_lock(&fixture, "patched release with two users")
+}
+
 const SCALE_FREEZE: &str = "2025-03-01T00:00:00Z";
 const SCALE_UPGRADES: &[(&str, &str, &str)] = &[
     ("kleur", "3.0.3", "4.1.5"),

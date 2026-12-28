@@ -1182,6 +1182,7 @@ impl<'a, 'b> ProjectUpgradeExecutor<'a, 'b> {
                             !upgrade_answered(planned, &self.starting_graph, graph)
                         })
             });
+            self.name_project_holds().await;
         }
         // Both reports read the holds that survived the final graph.
         self.settle_copies().await;
@@ -1216,6 +1217,41 @@ impl<'a, 'b> ProjectUpgradeExecutor<'a, 'b> {
             brought_in: std::mem::take(&mut self.brought_in),
             left: graph.map(|graph| graph.iter().map(LockedRelease::of).collect()),
         });
+    }
+
+    /// Lets the project's own configuration explain the holds that a flag or a looser requirement
+    /// cannot lift.
+    ///
+    /// Only the explanation changes: the adapter's reasons are conservative like those they replace.
+    async fn name_project_holds(&mut self) {
+        let mode = self.mode;
+        let conservative = |item: &UpgradeItem| {
+            let skipped = item.skipped.as_ref();
+            skipped.is_some_and(|skipped| conservative_hold(skipped.reason, mode))
+        };
+        let rows = self.acc.items.iter().filter(|item| conservative(item));
+        let mut changes: Vec<Change> = rows
+            .filter_map(|item| self.planned_moves.get(&ChangeKey::of_item(item)))
+            .filter(|planned| planned.change.direct)
+            .map(|planned| planned.change.clone())
+            .collect();
+        let holds = match self.static_holds(&mut changes).await {
+            Ok(holds) => holds,
+            Err(error) => {
+                self.acc.warnings.push(self.project_diag(&error, None));
+                return;
+            }
+        };
+        let holds: HashMap<_, _> = holds
+            .into_iter()
+            .map(|hold| (ChangeKey::of(&hold.change), hold.block))
+            .collect();
+        let rows = self.acc.items.iter_mut();
+        for item in rows.filter(|item| conservative(item)) {
+            if let Some(TrialBlock::Held(info)) = holds.get(&ChangeKey::of_item(item)) {
+                item.skipped = Some(info.clone());
+            }
+        }
     }
 
     /// The graph the pass leaves, read while it still holds the project.
@@ -1835,7 +1871,7 @@ impl<'a, 'b> ProjectUpgradeExecutor<'a, 'b> {
             return flow;
         }
         let judged = self.judge_upgrade_releases(followers, false).await;
-        let changes = self.plan_moves(judged.iter().enumerate()).await;
+        let changes = self.plan_moves(judged.iter().enumerate());
         Box::pin(self.apply_upgrade_changes(changes, state)).await
     }
 
@@ -1859,11 +1895,12 @@ impl<'a, 'b> ProjectUpgradeExecutor<'a, 'b> {
             return ControlFlow::Continue(());
         }
         let judged = self.judge_upgrade_releases(deps, true).await;
-        let crossings = judged
-            .iter()
-            .enumerate()
-            .filter(|(_, fact)| fact.result.is_err() || Self::crossing(fact).is_some());
-        let changes = self.plan_moves(crossings).await;
+        let changes = self.plan_moves(
+            judged
+                .iter()
+                .enumerate()
+                .filter(|(_, fact)| fact.result.is_err() || Self::crossing(fact).is_some()),
+        );
         if changes.is_empty() {
             return ControlFlow::Continue(());
         }
@@ -3018,7 +3055,7 @@ impl<'a, 'b> ProjectUpgradeExecutor<'a, 'b> {
                     && fact.result.is_ok()
                     && leaving.contains(&(dep.package.name.clone(), dep.current.to_string()))
             });
-        let changes = self.plan_moves(ready).await;
+        let changes = self.plan_moves(ready);
         let (deferred_copies, deferred): (Vec<_>, HashSet<_>) = followers
             .into_iter()
             .map(|(copy, fact)| {
@@ -3031,13 +3068,12 @@ impl<'a, 'b> ProjectUpgradeExecutor<'a, 'b> {
         PlannedUpgrade { changes, deferred }
     }
 
-    async fn plan_moves<'c>(
+    fn plan_moves<'c>(
         &mut self,
         judged: impl IntoIterator<Item = (usize, &'c FetchedRelease<Judged>)>,
     ) -> Vec<Change> {
         let rctx = upgrade_resolve_ctx(self.ctx.pctx, self.ctx.opts);
         let advisories = self.advisories.clone();
-        let first_hold = self.acc.items.len();
         let mut planned = Vec::new();
         for (copy, fact) in judged {
             let dep = &fact.dependency;
@@ -3086,35 +3122,8 @@ impl<'a, 'b> ProjectUpgradeExecutor<'a, 'b> {
             self.trace_tried(&change, dep, copy);
             planned.push(change);
         }
-
-        self.name_project_holds(first_hold).await;
         sort_planned_changes(&mut planned);
         planned
-    }
-
-    /// Lets a hold of the project's own configuration explain the rows from `first` on, which
-    /// would otherwise recommend a flag or a manifest edit that cannot lift it.
-    async fn name_project_holds(&mut self, first: usize) {
-        let rows = self.acc.items.iter().skip(first);
-        let mut held: Vec<Change> = rows
-            .filter_map(|row| self.planned_moves.get(&ChangeKey::of_item(row)))
-            .map(|plan| plan.change.clone())
-            .collect();
-        match self.static_holds(&mut held).await {
-            Ok(holds) => {
-                for hold in holds {
-                    let TrialBlock::Held(info) = hold.block else {
-                        continue;
-                    };
-                    let key = ChangeKey::of(&hold.change);
-                    let rows = self.acc.items.iter_mut().skip(first);
-                    for row in rows.filter(|row| ChangeKey::of_item(row) == key) {
-                        row.skipped = Some(info.clone());
-                    }
-                }
-            }
-            Err(error) => self.acc.warnings.push(self.project_diag(&error, None)),
-        }
     }
 
     /// Judge the current-line targets against the same lock as the primary requests.
