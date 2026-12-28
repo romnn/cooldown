@@ -12,8 +12,9 @@
   It asks again when the project settings files change.
 - **Breaking:** **`fix --strict` fails for every package that stays too young,** also when a catalog,
   a declared range or another copy of the package holds it.
-- **uv: a lock passes `uv lock --check` after `upgrade` and `fix`,** in every project where uv has no
-  cutoff of its own or another one than cooldown.
+- **uv: a lock that `upgrade` or `fix` rewrote passes `uv lock --check` under the project's own
+  settings.** Before, uv called it stale in every project without the same cutoff.
+- **`--offline` keeps uv offline too.** A cache miss during lock verification is an error.
 - **Breaking:** **uv: `check` fails for a lock that uv itself calls stale.** Earlier versions left such
   locks behind and accepted them. Run `uv lock` once in the project.
 - **uv upgrades respect the window that a package pattern gives a dependency.**

@@ -967,16 +967,17 @@ fn package_exemption_reaches_uv_through_sync_and_cooldown_commands() {
 
     // Without the exemption, sync drops the entry it owns and the pin is too fresh again.
     fixture.write("cooldown.toml", FROZEN_POLICY);
+    // Check before sync changes uv's own settings and invalidates the lock.
+    check_lock(&fixture);
+    let refused = fixture.cooldown_json(&["check", "--tool", "uv"]);
+    assert_eq!(refused.summary_violations(), 1, "{refused:?}");
+    assert!(refused.error_kinds().is_empty(), "{refused:?}");
+
     fixture.cooldown(&["sync", "--tool", "uv"]).expect_success();
     let uv_toml = String::from_utf8_lossy(&fixture.read_bytes("uv.toml")).into_owned();
     assert!(
         !uv_toml.contains("exclude-newer-package"),
         "sync must remove the entry it wrote: {uv_toml}"
-    );
-    let refused = fixture.cooldown_json(&["check", "--tool", "uv"]);
-    assert!(
-        !refused.ok(),
-        "check must refuse the pin once the exemption is gone"
     );
 }
 
@@ -1075,6 +1076,68 @@ fn a_package_pattern_admits_a_release_after_the_default_freeze() {
         "3.7"
     );
     check_lock(&fixture);
+}
+
+#[cfg(unix)]
+#[test]
+fn zero_age_and_latest_reach_uv_as_exemptions() {
+    use std::os::unix::fs::PermissionsExt as _;
+    skip_if_missing!("uv");
+    for rule in [r#"min-age = "0d""#, "latest = true"] {
+        let fixture = Fixture::new();
+        fixture.write("pyproject.toml", CLIENT);
+        fixture.write(
+            "cooldown.toml",
+            &formatdoc! {r#"
+                freeze = "2024-01-01"
+                [package."idn*"]
+                {rule}
+            "#},
+        );
+        fixture
+            .run_tool("uv", &["lock", "-P", "idna==3.6"], &[])
+            .expect_success();
+        fixture.write(
+            "record-uv",
+            indoc! {r#"
+                #!/bin/sh
+                echo "$*" >> commands
+                exec uv "$@"
+            "#},
+        );
+        let script = fixture.root().join("record-uv");
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let report =
+            fixture.cooldown_json_env(&["upgrade"], &[("COOLDOWN_UV", script.to_str().unwrap())]);
+        assert!(report.applied_names().contains("idna"), "{report:?}");
+        let commands = String::from_utf8(fixture.read_bytes("commands")).unwrap();
+        assert!(
+            commands.contains("--exclude-newer-package idna=false"),
+            "{commands}"
+        );
+        check_lock(&fixture);
+    }
+}
+
+#[test]
+fn an_offline_check_reports_a_cache_miss_when_uv_must_resolve() {
+    skip_if_missing!("uv");
+    let fixture = Fixture::new();
+    fixture.write("pyproject.toml", CLIENT);
+    fixture
+        .run_tool("uv", &["lock", "--exclude-newer", "2024-01-01"], &[])
+        .expect_success();
+    fixture.write("uv.toml", r#"exclude-newer = "2024-05-01""#);
+    let check = fixture.cooldown_json_env(&["check", "--offline"], &[("UV_NO_CACHE", "1")]);
+    assert!(check.error_kinds().contains("tool_failed"), "{check:?}");
+    assert!(
+        check
+            .error_messages()
+            .iter()
+            .any(|message| message.contains("cache")),
+        "{check:?}"
+    );
+    assert!(!check.error_kinds().contains("stale_lock"));
 }
 
 #[test]
@@ -1193,12 +1256,20 @@ fn a_new_transitive_stays_within_the_freeze() {
     );
     assert_eq!(fixture.read_bytes("uv.lock"), before);
 
-    // Pinning only httpx would let uv pick an anyio newer than the freeze.
-    fixture.write("cooldown.toml", r#"freeze = "2024-05-01""#);
+    // The exact rule must reach uv before anyio has ever appeared in the lock.
+    // The default alone would choose 4.3.0 and the gate would reject the upgrade.
+    fixture.write(
+        "cooldown.toml",
+        indoc! {r#"
+        freeze = "2024-05-01"
+        [package.anyio]
+        freeze = "2024-01-15"
+    "#},
+    );
     let report = fixture.cooldown_json(&upgrade);
     let pins = toml_lock_pins(&fixture.read_bytes("uv.lock"));
     assert_eq!(pins["httpx"], "0.27.0", "{report:?}");
-    assert_eq!(pins["anyio"], "4.3.0");
+    assert_eq!(pins["anyio"], "4.2.0");
     check_lock(&fixture);
 }
 

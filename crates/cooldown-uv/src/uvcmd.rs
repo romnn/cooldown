@@ -1,11 +1,11 @@
 //! Thin wrappers around the project's own `uv` binary (resolution/apply engine only).
 
-use crate::cutoff::Cutoffs;
+use crate::cutoff;
 use crate::lock::UvLock;
 use camino::Utf8Path;
 use cooldown_adapter_util::{resolve_program, supervised_output};
-use cooldown_core::{CoreError, ToolTermination, VerifyReport, failure_detail};
-use std::collections::BTreeMap;
+use cooldown_core::{CoreError, Plan, Project, ToolTermination, VerifyReport, failure_detail};
+use std::collections::{BTreeMap, HashSet};
 use tokio::process::Command;
 
 /// A handle to the project's own `uv` binary, used only as the resolution/apply engine.
@@ -15,36 +15,16 @@ use tokio::process::Command;
 /// the cooldown verdict itself is computed in [`cooldown_core`], not here.
 #[derive(Clone)]
 pub struct Uv {
-    bin: String,
-}
-
-impl Default for Uv {
-    fn default() -> Self {
-        Uv {
-            bin: std::env::var("COOLDOWN_UV").unwrap_or_else(|_| "uv".to_string()),
-        }
-    }
+    pub(crate) bin: String,
+    offline: bool,
 }
 
 impl Uv {
-    /// The executable selected for this driver, including any explicit override.
-    #[must_use]
-    pub fn program(&self) -> &str {
-        &self.bin
-    }
-
-    /// Creates a handle to the `uv` binary, honouring the `COOLDOWN_UV` override.
-    #[must_use]
-    pub fn new() -> Self {
-        Self::default()
-    }
-
-    /// A handle to exactly `bin`, so a hermetic test can drive a scripted fake without the
-    /// process-global `COOLDOWN_UV` override, which parallel tests cannot share.
-    /// Unix-gated with its only consumers, which need a shell to run the fake.
-    #[cfg(all(test, unix))]
-    pub(crate) fn with_program(bin: impl Into<String>) -> Self {
-        Uv { bin: bin.into() }
+    pub(crate) fn new(offline: bool) -> Self {
+        Self {
+            bin: std::env::var("COOLDOWN_UV").unwrap_or_else(|_| "uv".to_string()),
+            offline,
+        }
     }
 
     async fn output(
@@ -53,9 +33,11 @@ impl Uv {
         args: &[&str],
     ) -> Result<std::process::Output, CoreError> {
         let mut command = Command::new(resolve_program(&self.bin));
-        command.args(args).current_dir(dir.as_std_path());
+        let offline = self.offline.then_some("--offline");
+        command.args(offline).args(args).current_dir(dir);
         supervised_output(&mut command, &self.bin, || {
             std::iter::once(self.bin.as_str())
+                .chain(offline)
                 .chain(args.iter().copied())
                 .collect::<Vec<_>>()
                 .join(" ")
@@ -93,10 +75,7 @@ impl Uv {
             return Ok(true);
         }
         let stderr = String::from_utf8_lossy(&out.stderr);
-        if stderr.contains("needs to be updated")
-            || stderr.contains("--check")
-            || stderr.contains("--locked")
-        {
+        if stderr.contains("needs to be updated") {
             Ok(false)
         } else {
             Err(CoreError::Tool {
@@ -107,30 +86,19 @@ impl Uv {
         }
     }
 
-    /// Re-locks the project under cooldown's window, letting uv settle every conflict itself.
-    ///
-    /// Each package of `bounds` moves to the newest version up to its bound that the graph allows,
-    /// as `uv lock --upgrade-package <name><=<bound>`.
-    /// Every other package keeps its locked version unless that version no longer fits: one that
-    /// moves needs another, or the package is newer than its cutoff and must mature down.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`CoreError::ToolSpawn`] if `uv` cannot be spawned, or [`CoreError::Tool`] if it
-    /// exits non-zero (e.g. the declared requirements are unsatisfiable under the cutoff).
-    pub async fn lock_resolve(
+    /// Upper bounds leave room for a requirement that still needs widening.
+    pub(crate) async fn lock_resolve(
         &self,
-        dir: &Utf8Path,
+        project: &Project,
         bounds: &BTreeMap<&str, &str>,
-        cutoffs: &Cutoffs,
+        plan: &Plan,
     ) -> Result<(), CoreError> {
         let mut args = vec!["lock".to_string()];
         for (name, bound) in bounds {
-            args.push("--upgrade-package".to_string());
-            args.push(format!("{name}<={bound}"));
+            args.extend(["-P".into(), format!("{name}<={bound}")]);
         }
-        args.extend(cutoffs.args());
-        self.run(dir, &args).await
+        args.extend(cutoff::args(project, plan));
+        self.run(&project.root, &args).await
     }
 
     /// Ask uv to keep the selected versions under its own settings.
@@ -151,19 +119,28 @@ impl Uv {
                 .or_insert_with(Vec::new)
                 .push(package);
         }
+        // With -P, the Windows command line fits well over a thousand typical package pins.
         let mut args = vec!["lock".to_string()];
         for (name, copies) in packages {
+            if copies.len() > 1 {
+                // Each fork in the lock can identify at most one copy.
+                let mut forks: HashSet<_> = selected.resolution.forks.iter().collect();
+                if copies.iter().any(|package| {
+                    let markers = &package.resolution_markers;
+                    markers.is_empty() || markers.iter().any(|marker| !forks.remove(marker))
+                }) {
+                    continue;
+                }
+            }
             for package in &copies {
                 let Some(version) = package.registry_version() else {
                     continue;
                 };
                 if copies.len() == 1 {
-                    args.push("--upgrade-package".to_string());
-                    args.push(format!("{name}=={version}"));
+                    args.extend(["-P".into(), format!("{name}=={version}")]);
                 } else {
                     for marker in &package.resolution_markers {
-                        args.push("--upgrade-package".to_string());
-                        args.push(format!("{name}=={version}; {marker}"));
+                        args.extend(["-P".into(), format!("{name}=={version}; {marker}")]);
                     }
                 }
             }

@@ -329,13 +329,9 @@ impl WindowSpec {
 /// Formats a [`WindowSpec`] as a tool-facing `exclude-newer`-style cutoff value, or `None` when the
 /// spec excludes nothing.
 ///
-/// This is the single renderer for the resolver cutoff cooldown hands to publish-time-aware tools
-/// (uv's `--exclude-newer` / native `uv.toml`): both the per-project resolution window and `sync`'s
-/// native write go through it, so they never disagree. An age becomes a *relative* span ("14 days",
-/// "36 hours", "90 seconds"; singular "1 day") so the tool re-evaluates it against the current "now"
-/// on each check and a re-check stays stable across runs — an absolute cutoff would drift every run
-/// and report the lock perpetually stale. A freeze becomes its absolute RFC3339 instant. A
-/// zero/negative age and [`WindowSpec::Latest`] exclude nothing, so they map to `None`.
+/// `sync` writes ages as relative spans so a policy like "14 days" stays
+/// stable on disk. A freeze keeps its RFC 3339 instant.
+/// A zero or negative age and [`WindowSpec::Latest`] exclude nothing.
 ///
 /// # Examples
 ///

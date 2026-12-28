@@ -222,17 +222,8 @@ async fn assemble_ctx(
     let strict_native = compute_strict_native(&layers, assembly.invocation);
     let rel_path = scan_relative_project(&project.root, assembly.scan_root);
 
-    // The resolution window the project's resolver should honor, as a uv `exclude-newer` value. Tools
-    // that accept a publish-time cutoff (uv) pass this so the lock resolves against cooldown's own
-    // window rather than the tool's or environment's default — which may be shorter, silently
-    // weakening the supply-chain delay. An age window becomes a *relative* span ("14 days") so the
-    // persisted value stays stable across runs (no per-run churn in the file); a freeze becomes its
-    // absolute instant. The default-window query resolves a locked pin no package selector names,
-    // except a glob matching the empty name such as `*` (per-kind windows are not
-    // expressible as one resolver cutoff; per-package windows travel separately, below), and the
-    // effective duration (`now - cutoff`) folds in any floor.
-    // It and the per-package windows resolve for the registry every package of the tool carries,
-    // the same one `sync` writes for.
+    // Resolve the default against an unnamed pin. A glob like `*` still matches.
+    // Exact package windows travel separately, as do the cutoffs of planned changes.
     let registry = assembly
         .adapters
         .writer(tool)

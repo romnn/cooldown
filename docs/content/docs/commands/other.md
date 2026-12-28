@@ -339,7 +339,8 @@ uv has no table entry for a glob such as `[package."types-*"]` or a per-kind win
 
 A nested project's own `[tool.uv]` table can shadow the repository's `uv.toml`.
 `sync` leaves that table alone.
-The [uv commands]({{< ref "../tools/uv.md" >}}) leave the lock with the settings uv reads for that project.
+A lock that [`upgrade` or `fix` rewrites]({{< ref "../tools/uv.md" >}}) passes `uv lock --check`
+under the project's own settings.
 
 ### Cargo
 

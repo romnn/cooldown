@@ -206,14 +206,9 @@ fn config_declares_index(path: &Utf8Path) -> bool {
 /// table. A missing file is clean; one that exists but cannot be read or parsed counts as
 /// routing, since the table it may hold is unseen.
 fn pyproject_declares_index(path: &Utf8Path) -> bool {
-    match cooldown_toml_util::read_toml_file::<toml::Value>(path, "pyproject.toml") {
-        Ok(None) => false,
-        Ok(Some(value)) => value
-            .get("tool")
-            .and_then(|tool| tool.get("uv"))
-            .is_some_and(declares_index_keys),
-        Err(_) => true,
-    }
+    crate::native::uv_table(path)
+        .map(|table| table.as_ref().is_some_and(declares_index_keys))
+        .unwrap_or(true)
 }
 
 #[cfg(test)]

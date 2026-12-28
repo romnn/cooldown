@@ -401,10 +401,9 @@ pub(super) fn effective_hold(
     }
 }
 
-/// The newest publish instant `window` admits at `now`, or `None` when an `allow` rule exempts
-/// the package from every window.
+/// An exemption admits even releases whose index supplies no publish date.
 pub(super) fn admitting_cutoff(window: &ResolvedWindow, now: Timestamp) -> Option<Timestamp> {
-    (!window.exempt).then(|| window.cutoff(now))
+    (!window.is_exemption(now)).then(|| window.cutoff(now))
 }
 
 /// Builds a `fix` change that matures one dependency back to its selected target.

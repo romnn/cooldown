@@ -26,6 +26,7 @@ repository's `uv.toml` as `exclude-newer` and `exclude-newer-package`.
 
 - **`check`** runs `uv lock --check` with your usual uv configuration and environment.
   If uv reports a stale lock, run `uv lock` in that project.
+  With `--offline`, uv uses its local cache and reports an error if it lacks data to check the lock.
   You can judge a current lock under a different cooldown window with `--min-age` or `--freeze`.
 - **`upgrade` and `fix`** ask uv to choose versions under cooldown's policy, including the
   window that admitted each planned change.
