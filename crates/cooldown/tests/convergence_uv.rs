@@ -1174,6 +1174,17 @@ fn a_plain_member_manifest_keeps_the_nested_project_independent_in_previews() {
         .expect_success();
 }
 
+const GIT_CLIENT: &str = indoc! {r#"
+    [project]
+    name = "client"
+    version = "0.1.0"
+    requires-python = ">=3.12"
+    dependencies = ["idna", "sampleproject"]
+
+    [tool.uv.sources]
+    sampleproject = { git = "https://github.com/pypa/sampleproject" }
+"#};
+
 #[test]
 fn a_cold_uv_cache_is_an_offline_error_even_when_cooldown_knows_the_releases() {
     skip_if_missing!("uv");
@@ -1185,6 +1196,10 @@ fn a_cold_uv_cache_is_an_offline_error_even_when_cooldown_knows_the_releases() {
     ] {
         let fixture = Fixture::new();
         fixture.write("pyproject.toml", CLIENT);
+        if command == "check" {
+            // uv words a missing Git checkout differently from a missing registry answer.
+            fixture.write("pyproject.toml", GIT_CLIENT);
+        }
         fixture
             .run_tool("uv", &["lock", "-P", pin], &[])
             .expect_success();

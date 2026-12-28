@@ -34,7 +34,12 @@ impl Uv {
     ) -> Result<std::process::Output, CoreError> {
         let mut command = Command::new(resolve_program(&self.bin));
         let offline = self.offline.then_some("--offline");
-        command.args(offline).args(args).current_dir(dir);
+        command
+            .args(offline)
+            .args(args)
+            .current_dir(dir)
+            // uv breaks a long message in the middle of the sentences matched below.
+            .env("UV_NO_WRAP", "1");
         let out = supervised_output(&mut command, &self.bin, || {
             std::iter::once(self.bin.as_str())
                 .chain(offline)
@@ -46,9 +51,10 @@ impl Uv {
         if !out.status.success() {
             // uv also reports a missing index entry as an unsatisfiable graph.
             // Its hint distinguishes that miss from an actual version conflict.
-            let stderr = String::from_utf8_lossy(&out.stderr);
-            if stderr.contains("Packages were unavailable because the network was disabled")
-                || stderr.contains("Network connectivity is disabled")
+            // A missing Git checkout names the disabled network in the middle of a sentence.
+            let stderr = String::from_utf8_lossy(&out.stderr).to_ascii_lowercase();
+            if stderr.contains("packages were unavailable because the network was disabled")
+                || stderr.contains("network connectivity is disabled")
             {
                 return Err(CoreError::OfflineMiss(format!(
                     "uv: {}",
