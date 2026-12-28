@@ -20,8 +20,9 @@ index in `uv.lock` instead. The policy key `[registry.pypi]` applies to every uv
 
 cooldown reads the Simple API of such an index, as JSON or HTML and without uv's login. It warns
 about a package whose index it cannot read or that gives no upload dates. uv finds no release of such a package under a
-cutoff, so `upgrade` and `fix` keep it at its locked version while the other packages move. If
-conflicting extras lock several versions of it, the other packages cannot move either.
+cutoff, so `upgrade` and `fix` keep it at exactly its locked version, unless PyPI has the dates and
+the package gets an upgrade itself. If conflicting extras lock several versions of it, no package of
+the project can move.
 
 uv's native cooldown is `exclude-newer`.
 [`cooldown sync`]({{< ref "../commands/other.md#uv" >}}) writes the resolved policy into the

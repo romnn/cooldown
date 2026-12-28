@@ -1682,9 +1682,7 @@ fn an_index_without_upload_dates_blocks_no_other_upgrade() -> std::io::Result<()
     fixture
         .run_tool("uv", &["lock", "--check"], &env)
         .expect_success();
-    let lock = String::from_utf8(fixture.read_bytes("uv.lock")).unwrap();
-    let lock = cooldown_uv::lock::UvLock::parse(&lock).unwrap();
-    let lantern = lock.packages.iter().find(|p| p.name == "lantern").unwrap();
-    assert_eq!(lantern.version.as_deref(), Some("1.0.0"));
+    let pins = support::toml_lock_pins(&fixture.read_bytes("uv.lock"));
+    assert_eq!(pins["lantern"], "1.0.0");
     Ok(())
 }

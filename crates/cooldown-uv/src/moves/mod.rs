@@ -211,17 +211,11 @@ impl<'lock> Image<'lock> {
     /// It does so as well for a holder that lists one requirement twice, since neither entry is
     /// then that requirement's alone.
     fn read(lock: &'lock UvLock) -> Result<Self> {
-        let mut by_name: BTreeMap<&str, Vec<&Package>> = BTreeMap::new();
         let mut identities = BTreeSet::new();
-        for package in &lock.packages {
-            if !identities.insert(Identity::of(package)) {
-                return Err(unreadable("a package is locked twice"));
-            }
-            by_name
-                .entry(package.name.as_str())
-                .or_default()
-                .push(package);
+        if !(lock.packages.iter()).all(|package| identities.insert(Identity::of(package))) {
+            return Err(unreadable("a package is locked twice"));
         }
+        let by_name = lock.copies();
 
         let mut requirements = BTreeMap::new();
         for package in &lock.packages {

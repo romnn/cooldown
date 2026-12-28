@@ -2029,10 +2029,8 @@ mod tests {
         }
     }
 
-    fn undated_trial(cutoff: Option<&str>, lock: &str, plan: &Plan) -> eyre::Result<Vec<String>> {
-        let mut project = Project::detected(".".into(), UV_ID, "pyproject.toml".into());
-        project.exclude_newer = cutoff.map(str::to_owned);
-        Ok(trial_args(&project, &UvLock::parse(lock)?, plan))
+    fn undated_trial(project: &Project, lock: &str, plan: &Plan) -> eyre::Result<String> {
+        Ok(trial_args(project, &UvLock::parse(lock)?, plan).join(" "))
     }
 
     /// Packages without upload times resolve without a cutoff, at their locked builds or up to the
@@ -2040,12 +2038,13 @@ mod tests {
     #[test]
     fn a_package_without_upload_times_is_bounded_instead_of_cut_off() -> eyre::Result<()> {
         let mut plan = undated_trial_plan();
-        let week = Some("7 days");
+        let mut project = Project::detected(".".into(), UV_ID, "pyproject.toml".into());
+        project.exclude_newer = Some("7 days".into());
 
         // Nothing tells the copies of `forked` apart, so no pin could replace its cutoff.
-        let args = undated_trial(week, UNDATED_LOCK, &plan)?;
+        let args = undated_trial(&project, UNDATED_LOCK, &plan)?;
         assert_eq!(
-            args.join(" "),
+            args,
             "-P lantern<=3 \
              -P ferry===1; sys_platform == 'linux' -P ferry===2; sys_platform != 'linux' \
              --exclude-newer 7 days \
@@ -2056,36 +2055,34 @@ mod tests {
         let undated = r#"url = "https://x/ferry-1-py3-none-any.whl""#;
         let dated = format!(r#"{undated}, upload-time = "2024-01-01T00:00:00Z""#);
         let mixed = UNDATED_LOCK.replace(undated, &dated);
-        assert_eq!(undated_trial(week, &mixed, &plan)?, args);
-        let mut both = plan.clone();
-        both.changes.push(change("ferry", "1", "3"));
-        let args = undated_trial(week, &mixed, &both)?.join(" ");
+        assert_eq!(undated_trial(&project, &mixed, &plan)?, args);
+        plan.changes.push(change("ferry", "1", "3"));
+        let args = undated_trial(&project, &mixed, &plan)?;
         assert!(
             !args.contains("ferry=false") && !args.contains("ferry==="),
             "{args}"
         );
+        plan.changes.pop();
 
-        // The policy can switch a cutoff off itself.
-        plan.changes = vec![change("ferry", "1", "3")];
-        plan.target_cutoffs = vec![cooldown_core::TargetCutoff {
-            package: plan.changes[0].package.clone(),
-            from: plan.changes[0].from.clone(),
-            to: plan.changes[0].to.clone(),
-            cutoff: None,
-        }];
-        plan.evaluated_at = Some(Timestamp::UNIX_EPOCH);
-        let args = undated_trial(week, UNDATED_LOCK, &plan)?.join(" ");
+        // An older lock can miss upload times.
+        let older = UNDATED_LOCK.replace("revision = 3", "revision = 2");
+        let args = undated_trial(&project, &older, &plan)?;
+        assert!(!args.contains("=false") && !args.contains("==="), "{args}");
+
+        // Where the policy switched the cutoff off itself, uv may choose any version.
+        let exempt = cooldown_core::WindowSpec::Latest;
+        project.exclude_newer_package.insert("ferry".into(), exempt);
+        let args = undated_trial(&project, UNDATED_LOCK, &plan)?;
         assert!(
             args.contains("ferry=false") && !args.contains("ferry==="),
             "{args}"
         );
-
-        // An older lock can miss upload times, and without a cutoff nothing is missing.
-        let older = UNDATED_LOCK.replace("revision = 3", "revision = 2");
-        for (cutoff, lock) in [(week, older.as_str()), (None, UNDATED_LOCK)] {
-            let args = undated_trial(cutoff, lock, &undated_trial_plan())?.join(" ");
-            assert!(!args.contains("=false") && !args.contains("==="), "{args}");
-        }
+        project.exclude_newer = None;
+        let args = undated_trial(&project, UNDATED_LOCK, &plan)?;
+        assert!(
+            !args.contains("lantern=false") && !args.contains("==="),
+            "{args}"
+        );
         Ok(())
     }
 
