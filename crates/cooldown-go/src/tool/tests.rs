@@ -854,8 +854,8 @@ async fn an_unanswered_major_does_not_hide_a_later_release() -> eyre::Result<()>
     )?;
     let scope = CandidateScope::AllowCrossMajor;
     let v4 = "example.com/sedge/v4";
-    // Go can list both paths in one project. The same gap affects the upward
-    // search from v1 and the downward search from v4.
+    // Go can list both paths in one project.
+    // The same gap affects the upward search from v1 and the downward search from v4.
     for locked in [
         dep(module, "v1.0.0"),
         dep(v4, "v4.0.0"),
@@ -864,17 +864,47 @@ async fn an_unanswered_major_does_not_hide_a_later_release() -> eyre::Result<()>
         let releases = proxied.releases(&locked, scope).await?;
         assert_eq!(release_versions(&releases), ["v1.0.0", "v4.0.0"]);
     }
-    let warnings = proxied.tool.release_warnings();
-    let modules: Vec<_> = warnings
-        .iter()
-        .map(|warning| warning.package.as_deref())
-        .collect();
-    assert_eq!(modules, [Some(module), Some(v4)]);
-    assert!(
-        warnings
-            .iter()
-            .all(|warning| warning.message.contains("example.com/sedge/v2")),
-        "{warnings:?}"
+    let gaps = proxied.unanswered.lock();
+    assert_eq!(gaps.len(), 2);
+    for name in [module, v4] {
+        assert_eq!(gaps[name].stopped_at, None);
+        assert_eq!(
+            gaps[name].paths,
+            BTreeSet::from(["example.com/sedge/v2".to_string()])
+        );
+    }
+    Ok(())
+}
+
+/// The listener never replies.
+/// A pseudo-version needs no request for its date, so only the guesses advance the clock.
+#[tokio::test(start_paused = true)]
+async fn major_guesses_share_ten_seconds_across_both_directions() -> eyre::Result<()> {
+    let listener = TcpListener::bind("127.0.0.1:0")?;
+    let cache = tempfile::tempdir()?;
+    let proxy = client(&format!("http://{}", listener.local_addr()?), &cache, false)?;
+    let module = "example.com/elm/v2";
+    let pin = "v2.0.0-20240101000000-aaaaaaaaaaaa";
+    let unanswered = UnansweredMajors::default();
+    let start = tokio::time::Instant::now();
+    let listed = releases::releases(
+        &proxy,
+        &dep(module, pin),
+        CandidateScope::AllowCrossMajor,
+        Some(&[pin.to_string()]),
+        &unanswered,
+    )
+    .await?;
+    assert_eq!(start.elapsed(), Duration::from_secs(10));
+    assert_eq!(release_versions(&listed), [pin]);
+    let gaps = unanswered.lock();
+    assert_eq!(
+        gaps[module].stopped_at.as_deref(),
+        Some("example.com/elm/v3")
+    );
+    assert_eq!(
+        gaps[module].paths,
+        BTreeSet::from(["example.com/elm", "example.com/elm/v3"].map(str::to_string))
     );
     Ok(())
 }
@@ -988,14 +1018,14 @@ async fn releases_discover_lower_major_paths_for_cross_major_downgrade() {
     assert_eq!(v1.major.0, "");
 }
 
-/// A client of `server` over the HTTP cache in `cache`.
-fn client(server: &TestServer, cache: &tempfile::TempDir, offline: bool) -> Result<GoProxy> {
+/// A client of `url` over the HTTP cache in `cache`.
+fn client(url: &str, cache: &tempfile::TempDir, offline: bool) -> Result<GoProxy> {
     let options = HttpOptions {
         offline,
         ..HttpOptions::default()
     };
     let settings = ProxySettings {
-        goproxy: server.base_url.clone(),
+        goproxy: url.to_string(),
         gonoproxy: String::new(),
     };
     Ok(GoProxy::new(
@@ -1015,8 +1045,8 @@ async fn offline_releases_come_from_the_cached_list() -> eyre::Result<()> {
         &[("v1.0.0", own), ("v1.1.0", own), ("v1.2.0", own)],
     ));
     let cache = tempfile::tempdir()?;
-    let online = client(&server, &cache, false)?;
-    let offline = client(&server, &cache, true)?;
+    let online = client(&server.base_url, &cache, false)?;
+    let offline = client(&server.base_url, &cache, true)?;
     let scope = CandidateScope::AllowCrossMajor;
     let locked = dep(module, "v1.1.0");
     let unanswered = UnansweredMajors::default();
@@ -1084,7 +1114,7 @@ async fn an_offline_run_does_without_answers_that_cannot_matter() -> eyre::Resul
     routes.insert(format!("/{UNTAGGED}/@latest"), (200, latest));
     let server = TestServer::new(routes);
     let cache = tempfile::tempdir()?;
-    let online = client(&server, &cache, false)?;
+    let online = client(&server.base_url, &cache, false)?;
     for (module, version) in [(BASE, "v1.0.0"), (V4, "v4.1.0")] {
         online.list(module).await?;
         online.info(module, version).await?;
@@ -1093,7 +1123,7 @@ async fn an_offline_run_does_without_answers_that_cannot_matter() -> eyre::Resul
     online.list(UNTAGGED).await?;
     online.latest(UNTAGGED).await?;
 
-    let offline = client(&server, &cache, true)?;
+    let offline = client(&server.base_url, &cache, true)?;
     let native = ["v1.0.0", "v2.0.0+incompatible"].map(str::to_string);
     for (module, locked, native, listed) in [
         (BASE, "v1.0.0", None, &["v1.0.0", "v4.1.0"][..]),
@@ -1119,8 +1149,8 @@ async fn an_offline_run_does_without_answers_that_cannot_matter() -> eyre::Resul
 
 /// Registry-only discovery with a fresh cache and no native Go version list.
 struct ProxyFixture {
-    tool: GoTool,
-    project: Project,
+    proxy: GoProxy,
+    unanswered: UnansweredMajors,
     #[expect(
         dead_code,
         reason = "dropping the guard deletes the HTTP cache directory"
@@ -1133,23 +1163,15 @@ impl ProxyFixture {
         let cache = tempfile::tempdir()?;
         let http = SharedHttp::new(cache.path(), options)?;
         let proxy = GoProxy::new(
-            http.clone(),
+            http,
             ProxySettings {
                 goproxy: server.base_url.clone(),
                 gonoproxy: String::new(),
             },
         );
-        let project = workspace_project(Utf8PathBuf::try_from(cache.path().to_path_buf())?);
-        // An empty batch sends the real fetcher to the proxy without invoking Go.
-        let lists = HashMap::from([(project.root.clone(), Arc::new(GoVersions::new()))]);
-        let tool = GoTool {
-            proxy: OnceCell::new_with(Some(proxy)),
-            version_lists: Mutex::new(lists),
-            ..GoTool::from_http(http)
-        };
         Ok(Self {
-            tool,
-            project,
+            proxy,
+            unanswered: UnansweredMajors::default(),
             cache,
         })
     }
@@ -1159,12 +1181,7 @@ impl ProxyFixture {
         dependency: &Dependency,
         scope: CandidateScope,
     ) -> Result<Vec<Release>> {
-        let fetch = FetchContext {
-            project: &self.project,
-            artifacts: cooldown_core::ArtifactScope::Environment,
-            batch: None,
-        };
-        self.tool.releases(dependency, &fetch, scope).await
+        releases::releases(&self.proxy, dependency, scope, None, &self.unanswered).await
     }
 }
 
@@ -1317,7 +1334,7 @@ async fn older_versions_are_dated_down_to_the_first_usable_one() -> eyre::Result
         dep.graph_floor = floor.map(Version::new);
         let mut releases = listed.clone();
 
-        let proxy = proxied.tool.proxy(&proxied.project).await?;
+        let proxy = &proxied.proxy;
         let dated = releases::date_older(proxy, &dep, &mut releases, &wanted, &matured).await?;
 
         assert_eq!(dated, found.is_some(), "floor {floor:?}");
@@ -1426,6 +1443,7 @@ fn workspace_go(base: &camino::Utf8Path, proxy: &str) -> eyre::Result<Utf8PathBu
     Ok(script)
 }
 
+#[cfg(unix)]
 fn workspace_project(root: Utf8PathBuf) -> Project {
     Project {
         manifest: root.join("go.mod"),

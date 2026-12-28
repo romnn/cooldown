@@ -30,7 +30,13 @@ pub const GO_ID: ToolId = ToolId("go");
 
 // Two majors can be separate dependencies in the same project.
 // Keep each module path's gaps together across projects and dry runs.
-type UnansweredMajors = parking_lot::Mutex<BTreeMap<String, BTreeSet<String>>>;
+type UnansweredMajors = parking_lot::Mutex<BTreeMap<String, MajorGaps>>;
+
+#[derive(Default)]
+struct MajorGaps {
+    paths: BTreeSet<String>,
+    stopped_at: Option<String>,
+}
 
 /// The Go adapter over the shared HTTP layer.
 pub struct GoTool {
@@ -247,16 +253,23 @@ impl ReleaseFetcher for GoTool {
         }
         searches
             .iter()
-            .map(|(module, missing)| {
-                let paths = missing
-                    .iter()
-                    .map(String::as_str)
-                    .collect::<Vec<_>>()
-                    .join(", ");
-                warning(format!(
-                    "could not list versions for {paths}. Retry when the Go proxy is available"
-                ))
-                .with_package(module)
+            .map(|(module, gaps)| {
+                let mut message = String::new();
+                if !gaps.paths.is_empty() {
+                    let paths = gaps
+                        .paths
+                        .iter()
+                        .map(String::as_str)
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                    message = format!("could not list versions for {paths}. ");
+                }
+                if let Some(path) = &gaps.stopped_at {
+                    let seconds = releases::MAJOR_SEARCH_TIMEOUT.as_secs();
+                    message = format!("{message}The major version search stopped at {path} after {seconds} seconds. ");
+                }
+                message.push_str("Retry when the Go proxy is available");
+                warning(message).with_package(module)
             })
             .collect()
     }

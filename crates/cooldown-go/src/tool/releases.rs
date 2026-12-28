@@ -7,7 +7,8 @@ use cooldown_core::{
 };
 use std::{cmp::Ordering, time::Duration};
 
-const MAJOR_DISCOVERY_TIMEOUT: Duration = Duration::from_secs(5);
+const MAJOR_PROBE_TIMEOUT: Duration = Duration::from_secs(5);
+pub(super) const MAJOR_SEARCH_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Classify a version string into a [`ReleaseQuality`].
 #[must_use]
@@ -314,8 +315,13 @@ enum MajorListing {
 }
 
 /// A guess about another major must not consume the full registry request timeout.
-async fn list_major_discovery_path(proxy: &GoProxy, path: &str) -> Result<MajorListing> {
-    match tokio::time::timeout(MAJOR_DISCOVERY_TIMEOUT, proxy.list(path)).await {
+async fn list_major_discovery_path(
+    proxy: &GoProxy,
+    path: &str,
+    remaining: Duration,
+) -> Result<MajorListing> {
+    let timeout = remaining.min(MAJOR_PROBE_TIMEOUT);
+    match tokio::time::timeout(timeout, proxy.list(path)).await {
         Ok(Ok(list)) if list.is_empty() => Ok(MajorListing::Absent),
         Ok(Ok(list)) => Ok(MajorListing::Found(list)),
         Ok(Err(err @ (CoreError::Transient(_) | CoreError::OfflineMiss(_)))) => {
@@ -326,7 +332,7 @@ async fn list_major_discovery_path(proxy: &GoProxy, path: &str) -> Result<MajorL
         Err(_) => {
             tracing::debug!(
                 %path,
-                timeout_ms = MAJOR_DISCOVERY_TIMEOUT.as_millis(),
+                timeout_ms = timeout.as_millis(),
                 "major-path discovery probe timed out"
             );
             Ok(MajorListing::Unanswered)
@@ -335,7 +341,8 @@ async fn list_major_discovery_path(proxy: &GoProxy, path: &str) -> Result<MajorL
 }
 
 /// Check every lower major for `fix --major`, then up to eight higher majors.
-/// Only two consecutive confirmed gaps end the upward search early.
+/// Two consecutive confirmed gaps end the upward search early.
+/// Both directions share a time limit for guesses, excluding dates of known releases.
 async fn discover_major_paths(
     proxy: &GoProxy,
     dep: &Dependency,
@@ -352,6 +359,7 @@ async fn discover_major_paths(
     };
     let lower = (1..current_major).rev();
     let higher = (current_major..=u32::MAX).skip(1).take(8);
+    let mut remaining = MAJOR_SEARCH_TIMEOUT;
     let mut previous_absent = false;
     for major in lower.chain(higher) {
         // Only gopkg.in gives v1 its own suffix.
@@ -360,7 +368,10 @@ async fn discover_major_paths(
         } else {
             semver::major_path(&prefix, major)
         };
-        match list_major_discovery_path(proxy, &path).await? {
+        let start = tokio::time::Instant::now();
+        let listing = list_major_discovery_path(proxy, &path, remaining).await?;
+        remaining = remaining.saturating_sub(start.elapsed());
+        previous_absent = match listing {
             MajorListing::Found(versions) => {
                 for release in proxy
                     .releases_for(&path, versions, dep.current.as_str())
@@ -368,21 +379,24 @@ async fn discover_major_paths(
                 {
                     raw.push((path.clone(), release));
                 }
+                false
             }
             MajorListing::Absent if previous_absent => break,
-            MajorListing::Absent => {
-                previous_absent = major > current_major;
-                continue;
-            }
+            MajorListing::Absent => major > current_major,
             MajorListing::Unanswered => {
-                unanswered
-                    .lock()
-                    .entry(module.clone())
+                let mut gaps = unanswered.lock();
+                gaps.entry(module.clone())
                     .or_default()
-                    .insert(path);
+                    .paths
+                    .insert(path.clone());
+                false
             }
+        };
+        if remaining.is_zero() {
+            let mut gaps = unanswered.lock();
+            gaps.entry(module.clone()).or_default().stopped_at = Some(path);
+            break;
         }
-        previous_absent = false;
     }
     Ok(())
 }
