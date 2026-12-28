@@ -133,6 +133,48 @@ fn survey_packages(lock: &CargoLock) -> PackageSurvey<'_> {
 }
 
 impl LockEdgeView {
+    fn absent_from<'a>(&'a self, other: &'a Self) -> impl Iterator<Item = &'a LockPackageId> {
+        self.blocks
+            .values()
+            .flatten()
+            .filter(|id| !other.contains_package(id))
+    }
+
+    /// Cargo locks one version per compatibility line of a package from one source.
+    /// After matching those lines, only a lone departure and arrival can be paired.
+    pub(super) fn predecessors<'a>(
+        &'a self,
+        after: &'a Self,
+    ) -> BTreeMap<&'a LockPackageId, &'a LockPackageId> {
+        let mut copies: BTreeMap<_, (Vec<_>, Vec<_>)> = BTreeMap::new();
+        for old in self.absent_from(after) {
+            let key = (&old.name, old.source());
+            copies.entry(key).or_default().0.push(old);
+        }
+        for new in after.absent_from(self) {
+            let key = (&new.name, new.source());
+            copies.entry(key).or_default().1.push(new);
+        }
+        let mut paired = BTreeMap::new();
+        for (mut gone, mut new) in copies.into_values() {
+            gone.retain(|old| {
+                let line = version::major_key(&old.version);
+                let Some(i) = new
+                    .iter()
+                    .position(|id| version::major_key(&id.version) == line)
+                else {
+                    return true;
+                };
+                paired.insert(new.swap_remove(i), *old);
+                false
+            });
+            if let ([old], [next]) = (gone.as_slice(), new.as_slice()) {
+                paired.insert(*next, *old);
+            }
+        }
+        paired
+    }
+
     pub(crate) fn from_lock(lock: &CargoLock) -> Self {
         let PackageSurvey {
             crates_io_versions,

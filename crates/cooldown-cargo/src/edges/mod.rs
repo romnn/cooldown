@@ -52,8 +52,7 @@ pub(crate) struct EdgeRewrite {
     pub(crate) to: String,
 }
 
-/// A binding that differs between two locks for a `[[package]]` block present in both — the raw
-/// observation the report surfaces when no policy corrected it.
+/// A binding that changed for a dependent identified in both locks.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct BindingChange {
     /// The dependent package whose edge moved.

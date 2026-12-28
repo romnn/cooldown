@@ -17,7 +17,7 @@ mod run_staled;
 
 pub(super) use self::run_staled::{lock_report_path, tools_with_several_projects};
 
-pub(super) use self::executor::{CopyOutcome, Judged, PlannedCopy, upgrade_verdict};
+pub(super) use self::executor::{CopyOutcome, Judged, PlannedCopy, UpgradeJudge};
 use self::executor::{PlanMode, ProjectRunStatus, ProjectUpgradeExecutor, candidate_scope};
 use self::lock_report::{EdgeBaseline, LockTrail, ProjectLock, fix_loss_warnings};
 use self::run_staled::{CurrentAtStart, ProjectPass, TurnLock, refresh_gate, run_pass};

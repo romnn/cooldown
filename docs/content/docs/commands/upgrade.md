@@ -281,6 +281,12 @@ needs `--major` to reach another major. When the policy holds the step back, the
 held, and its row names the package. A transitive follows the packages that require it to another
 major.
 
+On Cargo, `upgrade --major` first tries transitive updates on their current release lines.
+Once those updates and the direct dependencies have settled, it can also move a transitive
+crate to a new line if every active requirement on that copy allows the new version. For example, `">=0.17, <0.21"` allows a move
+from `0.17` to `0.20` unless another crate requires a narrower range. Run
+`cooldown outdated --transitive` to see which version Cargo can take.
+
 ## Held candidates
 
 A candidate the whole-graph resolve could not land is reported `skipped`, and its **Reason** says
@@ -395,7 +401,8 @@ and `cargo metadata --locked` accepts either binding. `--cargo-edge-policy` deci
 
 - **`preserve`** (default) — restore an addressable, unambiguous crates.io edge the re-resolve
   rebound between two still-coexisting versions when its earlier binding still satisfies the
-  active requirement.
+  active requirement. If the earlier copy was replaced, `cooldown` can restore the binding
+  to its successor on the same release line.
 - **`canonicalize`** — `cooldown`'s owned normalization: bind each addressable, unambiguous crates.io
   edge to the **highest** locked version satisfying the dependent's active requirement, preferring
   candidates whose declared `rust-version` is workspace-compatible and falling back to the
@@ -426,9 +433,15 @@ order the report lists them in, and each keeps its number on every row of the re
 numbers say nothing about the sources themselves, and only rows alike in everything else they
 show take their numbers in a random order.
 
-Observation excludes package-set changes, which are not attributable binding-only moves:
+When a crate itself upgrades, `cooldown` first matches versions from the same source
+on the same release line. If only one old and one new version remain for that crate
+and source, it pairs those too. The new version's requirements decide whether the
+earlier binding can be restored. If Cargo keeps a different binding, the `rebound`
+row names the new version of the crate.
 
-- a dependent whose own lock identity changed
+Some changes cannot be reported as a rebind:
+
+- a dependent whose old and new versions cannot be paired with certainty
 - an unpaired entry that appeared or vanished
 - renamed entries of one dependent whose moves could pair in more than one way
 - an endpoint that did not coexist in both snapshots
@@ -440,7 +453,8 @@ policy cannot verify them, and the run is incomplete under `--strict`. This incl
 only respelled with its source, as it does once a second source locks the same version: the lock
 alone cannot tell that from a move, so such a run warns and fails `--strict` under these policies
 even though no binding changed. The same warning covers a changed entry that names no single
-package block, such as a Git dependency entry that matches two commits. The report is audited from the
+package block, such as a Git dependency entry that matches two commits, or a possible rebind
+when the dependent's old and new versions cannot be paired. The report is audited from the
 run-start and final locks, so a temporary held attempt
 that a later batch resolves does not fail `--strict`, and a correction later overwritten does not
 remain `applied`. Across passes and reruns, each later pass that starts from the lock the
@@ -546,7 +560,7 @@ When `upgrade` holds a cross-major update back, it explains the required action:
 Only a matured release beyond the hold is reported. A fresh release still in cooldown does not
 produce an action that cannot yet be taken. Suppress command tips with `--no-suggestions`.
 
-On Cargo and the npm family, a held cross-major target does not cost the move on the current line.
+For direct dependencies on Cargo and the npm family, a held cross-major target does not cost the move on the current line.
 When the planned major is held or rejected (`peer_held`, `multi_version_held`, `pin_held`, a
 resolver conflict, a transitive it would drag into cooldown), `upgrade --major` still tries the
 newest matured release on the current major line in the same run, the release `--no-major` would
@@ -557,6 +571,14 @@ editable requirement to move, so it is not retried; a `pin_held` major is, since
 the in-line release. The retry is bounded and best effort: one attempt with
 every such in-line move on top of what already landed, then one per package when there are
 several. Nothing that already landed is traded away for it.
+
+If the resolver also refuses a security fix on the current line, `upgrade --major` shows
+the fix and its own reason beside the held major.
+
+On Cargo, only the exact security fix gets the shorter window. If Cargo refuses the fix and
+several declared crates in the same release are still cooling down, the row names the last
+one to mature and gives the date in UTC. A pinned crate needs a change to its requirement,
+so its age does not count toward that date.
 
 ## Projects that resolve against each other
 

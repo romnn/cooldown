@@ -55,7 +55,7 @@ pub struct ResolvedGraph {
     /// names one. Keyed by the same `(name, version)` as [`graph_ceilings`](Self::graph_ceilings).
     pub ceiling_requirers: HashMap<(String, String), Vec<String>>,
     /// The attributed constraint edges per resolved `(crate, version)` node: for each node, every
-    /// active non-root requirer whose requirement contributes a floor on it and every requirer
+    /// active non-root requirer, even without a nameable floor, and every requirer
     /// whose exact `=` pin caps it, with the requirer's own resolved name and version. The
     /// collapsed [`graph_floors`](Self::graph_floors)/[`graph_ceilings`](Self::graph_ceilings)
     /// stay authoritative for the gate; this attribution exists so `fix` planning can discount
@@ -178,6 +178,10 @@ pub struct PkgInfo {
 }
 
 impl PkgInfo {
+    fn lock_id(&self) -> LockPackageId {
+        LockPackageId::from_metadata(&self.name, &self.version, self.source.as_deref())
+    }
+
     /// Returns `true` when this package was resolved from the crates.io registry.
     ///
     /// Only crates.io packages have publish times in the sparse index, so this
@@ -383,9 +387,7 @@ impl ResolvedGraph {
         self.authored_roots()
             .filter_map(|root| self.packages.get(root))
             .find(|info| info.name == member.name && info.path == member.path)
-            .map(|info| {
-                LockPackageId::from_metadata(&info.name, &info.version, info.source.as_deref())
-            })
+            .map(PkgInfo::lock_id)
     }
 
     /// Resolve a graph node id to its workspace-member `(name, path)`, or `None` for a node that is
@@ -671,19 +673,6 @@ struct ExactEdge {
     requirement: String,
 }
 
-/// One lower-bound requirement, as a *candidate* floor edge: the requirer's package id and the
-/// dependency name and floor version its requirement demands.
-/// Resolved against the activated graph before it floors anything, for the same activation reasons
-/// as [`ExactEdge`].
-struct FloorEdge {
-    requirer: String,
-    dependency: String,
-    /// The full declared requirement, kept beside the extracted `floor` so the resolved join can
-    /// attach the floor only to nodes the requirement admits.
-    requirement: String,
-    floor: String,
-}
-
 /// Accumulates the per-dependency edge candidates [`build_graph`](Cargo::build_graph) harvests
 /// from each package's declarations, before the activated-graph joins distill them into
 /// constraints.
@@ -692,13 +681,6 @@ struct EdgeCandidates {
     exact_pins: HashSet<(String, String)>,
     /// Every non-dev `=x.y.z` requirement, as a candidate list — not the final ceiling set.
     exact_edges: Vec<ExactEdge>,
-    /// Every non-root, non-dev requirement with a parseable lower bound.
-    /// Like `exact_edges`, this is a candidate list resolved against the activated graph later: a
-    /// requirement behind a disabled feature or non-matching `target` is not a real edge and
-    /// demands no floor.
-    /// Root requirements are intentionally excluded because they are direct project constraints
-    /// cooldown may rewrite, not structural third-party graph floors.
-    floor_edges: Vec<FloorEdge>,
     declared_bound_edges: Vec<DeclaredBoundEdge>,
     declared_requirement_edges: Vec<DeclaredEdge>,
 }
@@ -742,17 +724,6 @@ impl EdgeCandidates {
                     });
                 }
             }
-            if !is_dev
-                && !is_root
-                && let Some(floor) = req_floor(&dep.req)
-            {
-                self.floor_edges.push(FloorEdge {
-                    requirer: p.id.clone(),
-                    dependency: dep.name.clone(),
-                    requirement: dep.req.clone(),
-                    floor,
-                });
-            }
             // A member's dev-dependency bound is as deliberate as its normal one, and dev deps
             // are resolved and upgradeable — the same reasoning that keeps dev pins in
             // `exact_pins` above.
@@ -770,7 +741,7 @@ impl EdgeCandidates {
                     upper,
                 });
             }
-            // A non-member's dev dependency gets the same treatment as in the exact/floor edges
+            // A non-member's dev dependency gets the same treatment as in the exact edges
             // above: it is not in the resolved build graph, yet its requirement would join by
             // *name* onto the crate's one active normal edge and veto edge rewrites the real
             // requirement admits. A member's dev requirement stays, mirroring the dev-pin and
@@ -793,13 +764,6 @@ impl EdgeCandidates {
 struct ResolvedCeilings {
     ceilings: HashSet<(String, String)>,
     requirers: HashMap<(String, String), Vec<String>>,
-    edges: HashMap<(String, String), Vec<cooldown_core::GraphHoldEdge>>,
-}
-
-/// The activated floors [`resolved_graph_floors`] distills from the candidates: the collapsed
-/// per-node maximum floor beside the attributed floor edges behind it.
-struct ResolvedFloors {
-    floors: HashMap<(String, String), String>,
     edges: HashMap<(String, String), Vec<cooldown_core::GraphHoldEdge>>,
 }
 
@@ -1014,34 +978,33 @@ fn resolved_declared_bounds(
         .collect()
 }
 
+#[derive(Default)]
+struct ResolvedRequirements {
+    declared: HashMap<LockPackageId, Vec<DeclaredRequirement>>,
+    floors: HashMap<(String, String), String>,
+    edges: HashMap<(String, String), Vec<cooldown_core::GraphHoldEdge>>,
+}
+
 fn resolved_declared_requirements(
     candidates: Vec<DeclaredEdge>,
     active_edges: &NamedPackageEdges,
     packages: &HashMap<String, PkgInfo>,
     renames: &RenameIndex,
-) -> HashMap<LockPackageId, Vec<DeclaredRequirement>> {
-    let mut resolved: HashMap<LockPackageId, Vec<DeclaredRequirement>> = HashMap::new();
+    roots: &HashSet<String>,
+) -> ResolvedRequirements {
+    let mut resolved = ResolvedRequirements::default();
     for candidate in candidates {
         let Some(dependent) = packages.get(&candidate.requirer) else {
             continue;
         };
+        // An edge we cannot join contributes no requirement here, so Cargo judges it in the trial.
         for target in joined_targets(&candidate, active_edges, packages, renames) {
             let requirement = DeclaredRequirement {
                 dependency: target.name.clone(),
-                resolved: LockPackageId::from_metadata(
-                    &target.name,
-                    &target.version,
-                    target.source.as_deref(),
-                ),
+                resolved: target.lock_id(),
                 requirement: candidate.requirement.clone(),
             };
-            let requirements = resolved
-                .entry(LockPackageId::from_metadata(
-                    &dependent.name,
-                    &dependent.version,
-                    dependent.source.as_deref(),
-                ))
-                .or_default();
+            let requirements = resolved.declared.entry(dependent.lock_id()).or_default();
             if !requirements.iter().any(|existing| {
                 existing.dependency == requirement.dependency
                     && existing.resolved == requirement.resolved
@@ -1049,120 +1012,41 @@ fn resolved_declared_requirements(
             }) {
                 requirements.push(requirement);
             }
+            // Members can rewrite their own requirements. Only third-party
+            // requirements constrain the graph independently of the project.
+            if roots.contains(&candidate.requirer) {
+                continue;
+            }
+            let key = (target.name.clone(), target.version.clone());
+            let floor = req_floor(&candidate.requirement);
+            if let Some(minimum) = &floor {
+                resolved
+                    .floors
+                    .entry(key.clone())
+                    .and_modify(|current| {
+                        if crate::version::compare(minimum, current).is_gt() {
+                            current.clone_from(minimum);
+                        }
+                    })
+                    .or_insert_with(|| minimum.clone());
+            }
+            resolved
+                .edges
+                .entry(key)
+                .or_default()
+                .push(cooldown_core::GraphHoldEdge {
+                    requirer: dependent.name.clone(),
+                    requirer_version: cooldown_core::Version::new(dependent.version.clone()),
+                    requirement: candidate.requirement.clone(),
+                    bound: floor.map(cooldown_core::Version::new),
+                    kind: cooldown_core::GraphHoldKind::Floor,
+                });
         }
     }
     resolved
 }
 
-/// Walks each active requirer edge to the depended node of the candidate's name that the
-/// candidate's requirement admits and records the highest lower bound demanded of it, per resolved
-/// `(name, version)` node.
-fn resolved_graph_floors(
-    floor_edges: Vec<FloorEdge>,
-    edges: &HashMap<String, Vec<String>>,
-    packages: &HashMap<String, PkgInfo>,
-) -> ResolvedFloors {
-    let mut graph_floors: HashMap<(String, String), String> = HashMap::new();
-    let mut attributed: HashMap<(String, String), Vec<cooldown_core::GraphHoldEdge>> =
-        HashMap::new();
-    for candidate in floor_edges {
-        let Some(dep_ids) = edges.get(&candidate.requirer) else {
-            continue;
-        };
-        let Some(requirer_info) = packages.get(&candidate.requirer) else {
-            continue;
-        };
-        for id in dep_ids {
-            let Some(info) = packages.get(id) else {
-                continue;
-            };
-            if info.name != candidate.dependency {
-                continue;
-            }
-            // A renamed multi-major dependency resolves several same-name nodes into one
-            // requirer's dep ids (`syn 1` beside `syn 2`). Joining by name alone would let the
-            // max-wins merge below push the new major's floor onto the old major's node — a floor
-            // above that node's own version, which [`req_floor`]'s contract rules out. A floor
-            // attaches only to the node its requirement admits.
-            if !crate::version::version_in_range(&candidate.requirement, &info.version) {
-                continue;
-            }
-            let key = (info.name.clone(), info.version.clone());
-            graph_floors
-                .entry(key.clone())
-                .and_modify(|current| {
-                    if crate::version::compare(&candidate.floor, current).is_gt() {
-                        current.clone_from(&candidate.floor);
-                    }
-                })
-                .or_insert_with(|| candidate.floor.clone());
-            attributed
-                .entry(key)
-                .or_default()
-                .push(cooldown_core::GraphHoldEdge {
-                    requirer: requirer_info.name.clone(),
-                    requirer_version: cooldown_core::Version::new(requirer_info.version.clone()),
-                    requirement: candidate.requirement.clone(),
-                    bound: cooldown_core::Version::new(candidate.floor.clone()),
-                    kind: cooldown_core::GraphHoldKind::Floor,
-                });
-        }
-    }
-    ResolvedFloors {
-        floors: graph_floors,
-        edges: attributed,
-    }
-}
-
-/// The per-node graph constraints [`resolved_graph_constraints`] distills from the candidate
-/// edges: the collapsed ceilings and floors [`ResolvedGraph`] gates with, plus the merged
-/// attributed hold edges behind them.
-struct GraphConstraints {
-    graph_ceilings: HashSet<(String, String)>,
-    ceiling_requirers: HashMap<(String, String), Vec<String>>,
-    graph_floors: HashMap<(String, String), String>,
-    hold_edges: HashMap<(String, String), Vec<cooldown_core::GraphHoldEdge>>,
-}
-
-/// Joins the exact-pin and floor candidates against the activated graph and merges their
-/// attributed edges into one per-node hold-edge index.
-///
-/// A `=x.y.z` requirement caps a node only when its edge is actually in the resolved graph: an
-/// inactive (optional/target-gated) pin is declared but absent from `resolve.nodes`, so it
-/// contributes no ceiling — the consumer would otherwise over-hold a freely upgradable crate. A
-/// non-root requirement floors a node only at the version its edge actually resolved to, the same
-/// active-edge intersection.
-fn resolved_graph_constraints(
-    exact_edges: Vec<ExactEdge>,
-    floor_edges: Vec<FloorEdge>,
-    roots: &HashSet<String>,
-    edges: &HashMap<String, Vec<String>>,
-    packages: &HashMap<String, PkgInfo>,
-) -> GraphConstraints {
-    let ResolvedCeilings {
-        ceilings: graph_ceilings,
-        requirers: ceiling_requirers,
-        edges: ceiling_hold_edges,
-    } = resolved_graph_ceilings(exact_edges, roots, edges, packages);
-    let ResolvedFloors {
-        floors: graph_floors,
-        edges: floor_hold_edges,
-    } = resolved_graph_floors(floor_edges, edges, packages);
-    let mut hold_edges = floor_hold_edges;
-    for (key, mut ceiling_edges) in ceiling_hold_edges {
-        hold_edges
-            .entry(key)
-            .or_default()
-            .append(&mut ceiling_edges);
-    }
-    GraphConstraints {
-        graph_ceilings,
-        ceiling_requirers,
-        graph_floors,
-        hold_edges,
-    }
-}
-
+/// A pin behind an inactive feature has no resolve edge and caps nothing.
 fn resolved_graph_ceilings(
     candidates: Vec<ExactEdge>,
     roots: &HashSet<String>,
@@ -1208,7 +1092,7 @@ fn resolved_graph_ceilings(
                             requirer_info.version.clone(),
                         ),
                         requirement: candidate.requirement,
-                        bound,
+                        bound: Some(bound),
                         kind: cooldown_core::GraphHoldKind::Ceiling,
                     });
             }
@@ -1831,18 +1715,11 @@ impl Cargo {
             by_package: edges,
             named: active_edges,
         } = resolved_edges(raw.resolve);
-        let GraphConstraints {
-            graph_ceilings,
-            ceiling_requirers,
-            graph_floors,
-            hold_edges,
-        } = resolved_graph_constraints(
-            candidates.exact_edges,
-            candidates.floor_edges,
-            &roots,
-            &edges,
-            &packages,
-        );
+        let ResolvedCeilings {
+            ceilings: graph_ceilings,
+            requirers: ceiling_requirers,
+            edges: ceilings,
+        } = resolved_graph_ceilings(candidates.exact_edges, &roots, &edges, &packages);
         // Indexed from the requirement candidates rather than the bound candidates: only the
         // former list every edge-owning declaration (see [`RenameIndex::from_declarations`]).
         let renames = RenameIndex::from_declarations(&candidates.declared_requirement_edges);
@@ -1852,12 +1729,20 @@ impl Cargo {
             &packages,
             &renames,
         );
-        let declared_requirements = resolved_declared_requirements(
+        let ResolvedRequirements {
+            declared: declared_requirements,
+            floors: graph_floors,
+            edges: mut hold_edges,
+        } = resolved_declared_requirements(
             candidates.declared_requirement_edges,
             &active_edges,
             &packages,
             &renames,
+            &roots,
         );
+        for (key, edges) in ceilings {
+            hold_edges.entry(key).or_default().extend(edges);
+        }
         Ok(ResolvedGraph {
             workspace_root: workspace_root.into(),
             packages,
@@ -3502,7 +3387,7 @@ mod tests {
         assert_eq!(quote_edges.len(), 1);
         assert_eq!(quote_edges[0].requirer, "syn");
         assert_eq!(quote_edges[0].requirer_version.as_str(), "2.0.50");
-        assert_eq!(quote_edges[0].bound.as_str(), "1.0.0");
+        assert_eq!(quote_edges[0].bound.as_ref().unwrap().as_str(), "1.0.0");
         assert_eq!(quote_edges[0].kind, cooldown_core::GraphHoldKind::Floor);
 
         // An exact pin bounds from both sides, so it contributes a floor edge (its lower bound)
@@ -3512,7 +3397,7 @@ mod tests {
         assert!(serde_edges.iter().all(|edge| {
             edge.requirer == "syn"
                 && edge.requirer_version.as_str() == "2.0.50"
-                && edge.bound.as_str() == "1.0.200"
+                && edge.bound.as_ref().is_some_and(|v| v.as_str() == "1.0.200")
         }));
         assert!(
             serde_edges
@@ -3611,7 +3496,7 @@ mod tests {
                 "workspace_root": "",
                 "resolve": {"nodes": [
                     {"id": "root", "deps": [{"pkg": "renamer"}]},
-                    {"id": "renamer", "deps": [{"pkg": "syn-1"}, {"pkg": "syn-2"}]},
+                    {"id": "renamer", "deps": [{"name": "syn", "pkg": "syn-1"}, {"name": "syn2", "pkg": "syn-2"}]},
                     {"id": "syn-1", "deps": []},
                     {"id": "syn-2", "deps": []}
                 ]}

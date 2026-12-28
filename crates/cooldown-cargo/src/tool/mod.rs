@@ -576,6 +576,18 @@ impl ToolRead for CargoTool {
         version::classify_kind(from, to)
     }
 
+    fn release_companions(&self, change: &Change, graph: &[Dependency]) -> Vec<PackageId> {
+        crate::lockstep::release_companions(change, graph)
+    }
+
+    fn requirers_admit(&self, dep: &Dependency, version: &Version) -> bool {
+        !dep.hold_edges.is_empty()
+            && dep
+                .hold_edges
+                .iter()
+                .all(|edge| version::version_in_range(&edge.requirement, version.as_str()))
+    }
+
     fn compare_versions(
         &self,
         _package: &PackageId,
@@ -8898,6 +8910,118 @@ mod tests {
             generated_members: cooldown_core::GeneratedMembers::undeclared(),
         };
         Ok((project, tool))
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn the_audit_follows_two_dependents_on_their_own_lines() -> eyre::Result<()> {
+        let directory = tempfile::tempdir()?;
+        let root = Utf8Path::from_path(directory.path()).unwrap();
+        let (project, tool) = atomic_fixture(root, "cat metadata.json; exit 0")?;
+        let source = crate::cargocmd::CRATES_IO_SOURCE;
+        let lock = |minor, first, second| {
+            formatdoc! {r#"
+            version = 4
+            [[package]]
+            name = "app"
+            version = "0.1.0"
+            dependencies = ["driver"]
+            [[package]]
+            name = "driver"
+            version = "1.0.0"
+            source = "{source}"
+            dependencies = ["gear 1.{minor}.0", "gear 2.{minor}.0"]
+            [[package]]
+            name = "gear"
+            version = "1.{minor}.0"
+            source = "{source}"
+            dependencies = ["hub {first}.0.0"]
+            [[package]]
+            name = "gear"
+            version = "2.{minor}.0"
+            source = "{source}"
+            dependencies = ["hub {second}.0.0"]
+            [[package]]
+            name = "hub"
+            version = "1.0.0"
+            source = "{source}"
+            [[package]]
+            name = "hub"
+            version = "2.0.0"
+            source = "{source}"
+        "#}
+        };
+        std::fs::write(root.join("Cargo.lock"), lock(0, 1, 2))?;
+        let before = tool.lock_edge_snapshot(&project).await?;
+        std::fs::write(root.join("Cargo.lock"), lock(1, 2, 1))?;
+        let stage: Box<dyn cooldown_core::IsolatedMutation> = Box::new(UnpublishedStage(project));
+        let mutation =
+            PreparedMutation::prepare_isolated(&tool, &stage.mutation_project(), &Plan::default())
+                .await?;
+        let report = tool
+            .normalize_lock_edges(
+                &mutation,
+                &mut mutation.journal().capture_state()?,
+                EdgePolicy::None,
+                before.as_deref(),
+                &[],
+            )
+            .await?;
+        let moves: Vec<_> = report
+            .rebinds
+            .iter()
+            .map(|edge| {
+                (
+                    edge.dependent_version.as_str(),
+                    edge.from.as_str(),
+                    edge.to.as_str(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            moves,
+            [("1.1.0", "1.0.0", "2.0.0"), ("2.1.0", "2.0.0", "1.0.0")]
+        );
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn release_companions_follow_pins_through_an_undeclared_crate() -> eyre::Result<()> {
+        let directory = tempfile::tempdir()?;
+        let root = Utf8Path::from_path(directory.path()).unwrap();
+        let (project, tool) = atomic_fixture(root, "cat metadata.json; exit 0")?;
+        let source = crate::cargocmd::CRATES_IO_SOURCE;
+        std::fs::write(
+            root.join("metadata.json"),
+            formatdoc! {r#"
+            {{
+                "packages":[
+                    {{"id":"app","name":"app","version":"0.1.0","manifest_path":"/repo/Cargo.toml"}},
+                    {{"id":"kit","name":"kit","version":"1.0.0","source":"{source}","dependencies":[{{"name":"bridge","req":"=1.0.0"}}]}},
+                    {{"id":"bridge","name":"bridge","version":"1.0.0","source":"{source}","dependencies":[{{"name":"core","req":"=1.0.0"}}]}},
+                    {{"id":"core","name":"core","version":"1.0.0","source":"{source}"}}
+                ],
+                "workspace_members":["app"], "workspace_root":"/repo",
+                "resolve":{{"nodes":[
+                    {{"id":"app","deps":[{{"pkg":"core"}},{{"pkg":"kit"}}]}},
+                    {{"id":"kit","deps":[{{"pkg":"bridge"}}]}},
+                    {{"id":"bridge","deps":[{{"pkg":"core"}}]}},
+                    {{"id":"core","deps":[]}}
+                ]}}
+            }}
+        "#},
+        )?;
+        let deps = tool.dependencies(&project, DepScope::Graph).await?;
+        let companions = tool.release_companions(&change("core", "1.0.0", "1.1.0", false), &deps);
+        assert_eq!(
+            companions
+                .iter()
+                .map(|pkg| pkg.name.as_str())
+                .collect::<Vec<_>>(),
+            ["bridge", "kit"]
+        );
+        Ok(())
     }
 
     #[cfg(unix)]

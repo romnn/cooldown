@@ -5161,3 +5161,156 @@ fn sync_warns_when_cargo_ignores_publish_ages() {
         synced.warning_messages()
     );
 }
+
+#[test]
+fn a_transitive_can_cross_only_lines_all_its_requirers_admit() {
+    skip_if_missing!("cargo");
+    let fixture = Fixture::cargo(CONFLICT_AS_OF);
+    fixture
+        .write(
+            "Cargo.toml",
+            indoc! {r#"
+                [package]
+                name = "counter-board"
+                version = "0.1.0"
+                edition = "2021"
+
+                [dependencies]
+                counters = { path = "counters" }
+                labels = { path = "labels" }
+                itoa = "=1.0.10"
+            "#},
+        )
+        .write("src/lib.rs", "");
+    for (name, requirement) in [("counters", "0"), ("labels", ">=0.3, <0.4.8")] {
+        fixture
+            .write(
+                Path::new(name).join("Cargo.toml").to_str().unwrap(),
+                &formatdoc! {r#"
+                [package]
+                name = "{name}"
+                version = "0.1.0"
+                edition = "2021"
+
+                [dependencies]
+                digits = {{ package = "itoa", version = "{requirement}" }}
+            "#},
+            )
+            .write(Path::new(name).join("src/lib.rs").to_str().unwrap(), "");
+    }
+    fixture
+        .run_tool("cargo", &["generate-lockfile"], &[])
+        .expect_success();
+    fixture
+        .run_tool(
+            "cargo",
+            &["update", "-p", "itoa@0.4.7", "--precise", "0.3.4"],
+            &[],
+        )
+        .expect_success();
+
+    let outdated = fixture.cooldown_json(&["outdated", "--transitive", "--freeze", FREEZE]);
+    assert!(
+        outdated.items().iter().any(|row| row["name"] == "itoa"
+            && row["current"] == "0.3.4"
+            && row["adoptableTarget"] == "0.4.7"),
+        "{outdated:?}"
+    );
+    let upgrade = fixture.cooldown_json(&["upgrade", "--major", "--freeze", FREEZE]);
+    assert!(upgrade.ok(), "{upgrade:?}");
+    assert_eq!(
+        cargo_lock_versions_of("itoa", &fixture.read_bytes("Cargo.lock")),
+        ["0.4.7", "1.0.10"]
+    );
+    fixture
+        .run_tool(
+            "cargo",
+            &["metadata", "--locked", "--format-version", "1"],
+            &[],
+        )
+        .expect_success();
+}
+
+/// nuid 0.4.1 admits rand >=0.8, but 0.5.0 requires ^0.8.
+#[test]
+fn a_transitive_crossing_cannot_cost_its_requirers_upgrade() {
+    skip_if_missing!("cargo");
+    let horizon = CargoAsOf {
+        seed: "2024-12-01T00:00:00Z",
+        run: "2025-03-01T00:00:00Z",
+    };
+    let fixture = Fixture::cargo(horizon);
+    fixture
+        .write(
+            "Cargo.toml",
+            indoc! {r#"
+                [package]
+                name = "tag-deck"
+                version = "0.1.0"
+                edition = "2021"
+                [dependencies]
+                nuid = "0.4"
+            "#},
+        )
+        .write("src/lib.rs", "");
+    fixture
+        .run_tool("cargo", &["generate-lockfile"], &[])
+        .expect_success();
+    fixture
+        .run_tool(
+            "cargo",
+            &["update", "-p", "rand", "--precise", "0.8.4"],
+            &[],
+        )
+        .expect_success();
+    // With nuid held at 0.4.1, rand can take its patch and then cross.
+    let preview = fixture.cooldown_json(&[
+        "outdated",
+        "--transitive",
+        "--freeze",
+        horizon.run,
+        "--package",
+        "rand",
+    ]);
+    let row = preview.items().iter().find(|row| row["name"] == "rand");
+    let row = row.unwrap_or_else(|| panic!("{preview:?}"));
+    assert_eq!(row["current"], "0.8.4", "{preview:?}");
+    assert_eq!(row["adoptableTarget"], "0.9.0", "{preview:?}");
+    // The version that matures next is on the line that the crossing reaches.
+    assert_eq!(row["cooldownVersion"], "0.9.1", "{preview:?}");
+    let upgrade = fixture.cooldown_json(&[
+        "upgrade",
+        "--dry-run",
+        "--major",
+        "--freeze",
+        horizon.run,
+        "--package",
+        "rand",
+    ]);
+    let rows: Vec<_> = upgrade
+        .items()
+        .iter()
+        .filter(|row| row["name"] == "rand")
+        .collect();
+    assert_eq!(rows.len(), 1, "{upgrade:?}");
+    assert_eq!(rows[0]["from"], "0.8.4");
+    assert_eq!(rows[0]["to"], "0.9.0");
+    let report = fixture.cooldown_json(&[
+        "upgrade",
+        "--major",
+        "--freeze",
+        horizon.run,
+        "--package",
+        "nuid",
+        "--package",
+        "rand",
+    ]);
+    assert!(report.ok(), "{report:?}");
+    let lock = fixture.read_bytes("Cargo.lock");
+    assert_eq!(
+        cargo_lock_versions_of("nuid", &lock),
+        ["0.5.0"],
+        "{report:?}"
+    );
+    assert_eq!(cargo_lock_versions_of("rand", &lock), ["0.8.5"]);
+}

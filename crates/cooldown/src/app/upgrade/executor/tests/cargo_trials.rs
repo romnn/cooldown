@@ -107,6 +107,9 @@ enum Failure {
 }
 
 struct FakeCargo {
+    crossings: &'static [&'static str],
+    followers: &'static [(&'static str, &'static str)],
+    pinned: &'static [&'static str],
     resolver: Resolver,
     releases: BTreeMap<String, Vec<Release>>,
     edge_rebinds_on_apply: Vec<EdgeRebind>,
@@ -220,7 +223,7 @@ fn hold(name: &str, version: &str, bound: &str, exact: bool) -> GraphHoldEdge {
         requirer: name.to_string(),
         requirer_version: Version::new(version),
         requirement: format!("{}{bound}", if exact { "=" } else { "^" }),
-        bound: Version::new(bound),
+        bound: Some(Version::new(bound)),
         kind: if exact {
             GraphHoldKind::Ceiling
         } else {
@@ -531,8 +534,26 @@ impl ToolRead for FakeCargo {
         CARGO
     }
 
+    fn release_companions(&self, change: &Change, _graph: &[Dependency]) -> Vec<PackageId> {
+        if matches!(self.resolver, Resolver::SnapshotFamily { .. })
+            && change.package.name == "child"
+        {
+            return ["parent", "sibling"]
+                .map(|name| dependency(name, "1.0.0").package)
+                .into();
+        }
+        Vec::new()
+    }
+
+    fn requirers_admit(&self, dep: &Dependency, _version: &Version) -> bool {
+        self.crossings.contains(&dep.package.name.as_str()) && dep.graph_ceiling.is_none()
+    }
+
     fn capabilities(&self) -> Capabilities {
-        Capabilities::default()
+        Capabilities {
+            advisory_ecosystem: Some("crates.io"),
+            ..Capabilities::default()
+        }
     }
 
     fn project_marker(&self) -> ProjectMarker {
@@ -608,6 +629,19 @@ impl ToolRead for FakeCargo {
                 let exact = pinned && parent == "1.0.0";
                 dep.graph_ceiling = exact.then(|| Version::new(version));
                 dep.hold_edges = vec![hold("parent", parent, "1.0.0", exact)];
+                if let Some(anchor) = versions.get("anchor") {
+                    dep.hold_edges.push(GraphHoldEdge {
+                        requirement: "*".to_string(),
+                        bound: None,
+                        ..hold("anchor", anchor, "1.0.0", false)
+                    });
+                }
+            } else if name == "leaf" {
+                for requirer in ["child", "sibling"] {
+                    if versions[requirer] == "1.0.0" {
+                        dep.hold_edges.push(hold(requirer, "1.0.0", "1.0.0", false));
+                    }
+                }
             } else if name == "child"
                 && let Resolver::DroppedPinner { pinned_child } = self.resolver
             {
@@ -630,6 +664,21 @@ impl ToolRead for FakeCargo {
                     let floor = if holder == "1.1.0" { "1.1.0" } else { "1.0.0" };
                     dep.graph_floor = Some(Version::new(floor));
                     dep.hold_edges = vec![hold("holder", holder, floor, false)];
+                }
+            }
+            dep.pinned |= self.pinned.contains(&name.as_str());
+            for &(child, parent) in self.followers {
+                if child == name {
+                    dep.direct = false;
+                    if versions[parent] != "1.0.0" {
+                        dep.members.push(cooldown_core::MemberRef {
+                            name: "extra".into(),
+                            path: "extra".into(),
+                        });
+                    }
+                    let exact = parent == "sibling" && versions[parent] == "1.0.0";
+                    dep.graph_ceiling = exact.then(|| dep.current.clone());
+                    dep.hold_edges = vec![hold(parent, &versions[parent], "1.0.0", exact)];
                 }
             }
             if scope == DepScope::Graph || dep.direct {
@@ -1006,9 +1055,13 @@ fn fixture_adapter(
     } else {
         vec![release("1.0.0", false), release("1.1.0", false)]
     };
+    let fresh_minor = || vec![release("1.0.0", false), release("1.1.0", true)];
     let mut fake = FakeCargo {
         resolver,
         edge_rebinds_on_apply,
+        crossings: &[],
+        followers: &[],
+        pinned: &[],
         failures: Vec::new(),
         unavailable_releases: &[],
         unreadable_with: None,
@@ -1017,14 +1070,8 @@ fn fixture_adapter(
         breaks_dependent: None,
         releases: BTreeMap::from([
             ("parent".to_string(), parents),
-            (
-                "child".to_string(),
-                vec![release("1.0.0", false), release("1.1.0", true)],
-            ),
-            (
-                "holder".to_string(),
-                vec![release("1.0.0", false), release("1.1.0", true)],
-            ),
+            ("child".to_string(), fresh_minor()),
+            ("holder".to_string(), fresh_minor()),
             ("sibling".to_string(), siblings),
         ]),
     };
@@ -1148,6 +1195,9 @@ fn fixture_with_edges(
 /// What a fixture changes in its default fake Cargo, registry, and policy.
 #[derive(Default)]
 struct Overrides {
+    crossings: &'static [&'static str],
+    followers: &'static [(&'static str, &'static str)],
+    pinned: &'static [&'static str],
     /// The `name@target`s whose trials fail, and how.
     trials: Vec<(&'static str, Failure)>,
     /// The packages whose releases the registry cannot serve.
@@ -1226,6 +1276,9 @@ fn fixture_with(
     let initial = initial_lock(resolver, newest, sibling);
     std::fs::write(root.join("Cargo.lock"), serde_json::to_vec(&initial)?)?;
     let mut fake = FakeCargo {
+        crossings: overrides.crossings,
+        followers: overrides.followers,
+        pinned: overrides.pinned,
         failures: overrides.trials,
         unavailable_releases: overrides.unavailable,
         unreadable_with: overrides.unreadable_with,
@@ -2352,6 +2405,236 @@ async fn a_hold_coupled_to_a_planned_sibling_is_retried_alone() -> eyre::Result<
             .lines()
             .any(|line| line.contains("sibling@1.3.0") && !line.contains("parent@")),
         "{trials}"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_refused_crossing_keeps_the_older_compatible_patch() -> eyre::Result<()> {
+    let CargoFixture {
+        directory: _directory,
+        workspace,
+        project,
+    } = fixture_with(
+        Resolver::Scripted {
+            held: &["child@2.0.0", "child@1.2.0"],
+        },
+        0,
+        false,
+        Vec::new(),
+        Overrides {
+            crossings: &["child"],
+            followers: &[("child", "parent")],
+            releases: BTreeMap::from([(
+                "child".to_owned(),
+                ["1.0.0", "1.1.0", "1.2.0", "2.0.0"]
+                    .map(|v| release(v, false))
+                    .into(),
+            )]),
+            ..Overrides::default()
+        },
+    )?;
+    let outcome = workspace
+        .upgrade(&RunOpts {
+            allow_major: true,
+            ..RunOpts::default()
+        })
+        .await;
+    assert_eq!(outcome.exit, Exit::Ok, "{:?}", outcome.errors);
+    assert_eq!(lock(&project)?["child"], "1.1.0");
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_deferred_copy_keeps_its_patch_when_its_crossing_is_refused() -> eyre::Result<()> {
+    let CargoFixture {
+        directory: _directory,
+        workspace,
+        project,
+    } = fixture_with(
+        Resolver::Scripted {
+            held: &["parent@2.0.0"],
+        },
+        0,
+        true,
+        Vec::new(),
+        Overrides {
+            crossings: &["parent"],
+            followers: &[("parent", "sibling")],
+            releases: BTreeMap::from([
+                (
+                    "sibling".to_owned(),
+                    vec![release("1.0.0", false), release("2.0.0", false)],
+                ),
+                (
+                    "parent".to_owned(),
+                    ["1.0.0", "1.1.0", "2.0.0"]
+                        .map(|v| release(v, false))
+                        .into(),
+                ),
+            ]),
+            ..Overrides::default()
+        },
+    )?;
+    let outcome = workspace
+        .upgrade(&RunOpts {
+            allow_major: true,
+            ..RunOpts::default()
+        })
+        .await;
+    assert_eq!(outcome.exit, Exit::Ok, "{:?}", outcome.errors);
+    assert_eq!(lock(&project)?["sibling"], "2.0.0");
+    assert_eq!(lock(&project)?["parent"], "1.1.0");
+    Ok(())
+}
+
+fn child_crossing(
+    floats: &'static [(&'static str, &'static str, &'static str)],
+) -> eyre::Result<CargoFixture> {
+    fixture_with(
+        Resolver::Scripted { held: &[] },
+        1,
+        false,
+        Vec::new(),
+        Overrides {
+            crossings: &["child"],
+            followers: &[("child", "parent")],
+            floats,
+            releases: BTreeMap::from([(
+                "child".to_owned(),
+                vec![release("1.0.0", false), release("2.0.0", false)],
+            )]),
+            ..Overrides::default()
+        },
+    )
+}
+
+#[tokio::test]
+async fn a_crossing_cannot_undo_an_earlier_upgrade() -> eyre::Result<()> {
+    let CargoFixture {
+        directory: _directory,
+        workspace,
+        project,
+    } = child_crossing(&[("child@2.0.0", "parent", "1.0.0")])?;
+    let outcome = workspace
+        .upgrade(&RunOpts {
+            allow_major: true,
+            ..RunOpts::default()
+        })
+        .await;
+    assert_eq!(outcome.exit, Exit::Ok, "{:?}", outcome.errors);
+    assert_eq!(lock(&project)?["parent"], "1.1.0");
+    assert_eq!(lock(&project)?["child"], "1.0.0");
+    Ok(())
+}
+
+#[tokio::test]
+async fn outdated_keeps_a_transitive_crossing_when_reaching_members_change() -> eyre::Result<()> {
+    let CargoFixture {
+        directory: _directory,
+        workspace,
+        ..
+    } = child_crossing(&[])?;
+    let outdated = workspace
+        .outdated(&RunOpts {
+            allow_major: true,
+            transitive: true,
+            ..RunOpts::default()
+        })
+        .await;
+    assert_eq!(
+        verdict_of(&outdated, "child"),
+        (OutdatedStatus::Adoptable, Some("2.0.0".to_string()))
+    );
+    Ok(())
+}
+
+/// The first pass lands the fix, and the crossing starts from it.
+#[tokio::test]
+async fn outdated_keeps_the_security_note_of_a_copy_that_crosses_after_its_fix() -> eyre::Result<()>
+{
+    let mut layer = PolicyLayer::new(Origin::Cli);
+    layer.advisories = Some(cooldown_core::AdvisoryPolicy {
+        enabled: Some(true),
+        ..Default::default()
+    });
+    let CargoFixture {
+        directory: _directory,
+        workspace,
+        ..
+    } = fixture_with(
+        Resolver::Scripted { held: &[] },
+        0,
+        false,
+        Vec::new(),
+        Overrides {
+            crossings: &["child"],
+            followers: &[("child", "parent")],
+            releases: BTreeMap::from([(
+                "child".to_owned(),
+                ["1.0.0", "1.1.0", "2.0.0"]
+                    .map(|version| release(version, false))
+                    .to_vec(),
+            )]),
+            layers: vec![layer],
+            ..Overrides::default()
+        },
+    )?;
+    let outdated = workspace
+        .with_advisory_source(Arc::new(ChildFix))
+        .outdated(&RunOpts {
+            allow_major: true,
+            transitive: true,
+            ..RunOpts::default()
+        })
+        .await;
+    assert_eq!(
+        verdict_of(&outdated, "child"),
+        (OutdatedStatus::Adoptable, Some("2.0.0".to_string()))
+    );
+    let child = outdated.items.iter().find(|item| item.name == "child");
+    assert!(
+        child.is_some_and(|item| item.security.is_some()),
+        "{child:?}"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_failed_lookup_of_a_new_transitive_copy_is_reported_once() -> eyre::Result<()> {
+    let CargoFixture {
+        directory: _directory,
+        workspace,
+        project,
+    } = fixture_with(
+        Resolver::Scripted { held: &[] },
+        1,
+        false,
+        Vec::new(),
+        Overrides {
+            crossings: &["holder"],
+            followers: &[("holder", "parent")],
+            floats: &[("parent@1.1.0", "holder", "1.0.0")],
+            unavailable: &["holder"],
+            ..Overrides::default()
+        },
+    )?;
+    let outcome = workspace
+        .upgrade(&RunOpts {
+            allow_major: true,
+            ..RunOpts::default()
+        })
+        .await;
+    assert_eq!(lock(&project)?["parent"], "1.1.0");
+    assert_eq!(
+        outcome
+            .errors
+            .iter()
+            .filter(|e| e.package.as_deref() == Some("holder"))
+            .count(),
+        1,
+        "{:?}",
+        outcome.errors
     );
     Ok(())
 }
@@ -4520,17 +4803,12 @@ async fn a_release_a_later_batch_brings_back_holds_nothing() -> eyre::Result<()>
     Ok(())
 }
 
-/// A move the first pass landed is no landing for `outdated` once a follower pass drops the
-/// package from the lock, though `upgrade` still reports the first pass's row: only the lock the
-/// dry run left proves one (#173).
-/// The fake drops the declared sibling to stand in for a transitive the follower's move orphans,
-/// which Cargo's lock diff reports no row for.
 #[tokio::test]
-async fn a_landing_a_later_pass_dropped_is_not_adoptable() -> eyre::Result<()> {
+async fn a_follower_can_drop_the_last_requirement_on_an_upgraded_leaf() -> eyre::Result<()> {
     let CargoFixture {
         directory: _directory,
         workspace,
-        project: _,
+        project,
     } = fixture_with(
         Resolver::MajorParent {
             lands: true,
@@ -4540,39 +4818,86 @@ async fn a_landing_a_later_pass_dropped_is_not_adoptable() -> eyre::Result<()> {
         true,
         Vec::new(),
         Overrides {
-            drops: Some(("child@1.1.0", "sibling")),
+            drops: Some(("child@1.1.0", "leaf")),
+            releases: BTreeMap::from([(
+                "leaf".to_string(),
+                vec![release("1.0.0", false), release("1.1.0", false)],
+            )]),
             ..Overrides::default()
         },
     )?;
+    let mut start = lock(&project)?;
+    start.insert("leaf".to_string(), "1.0.0".to_string());
+    std::fs::write(project.root.join("Cargo.lock"), serde_json::to_vec(&start)?)?;
     let opts = RunOpts {
         allow_major: true,
         transitive: true,
         ..RunOpts::default()
     };
-
     let outdated = workspace.outdated(&opts).await;
-    let upgrade = workspace.upgrade(&dry_run(&opts)).await;
-
-    assert_eq!(
-        rows(&upgrade),
-        [
-            row("child", "1.0.0", "1.1.0", None),
-            row("parent", "1.0.0", "2.0.0", None),
-            row("sibling", "1.0.0", "1.1.0", None),
-        ]
+    let upgrade = workspace.upgrade(&opts).await;
+    assert_eq!(upgrade.exit, Exit::Ok, "{:?}", upgrade.errors);
+    let versions = lock(&project)?;
+    assert_eq!(versions["sibling"], "1.1.0");
+    assert_eq!(versions["parent"], "2.0.0");
+    assert_eq!(versions["child"], "1.1.0");
+    assert!(!versions.contains_key("leaf"));
+    let trials = std::fs::read_to_string(project.root.join("trials"))?;
+    assert!(
+        trials
+            .lines()
+            .any(|trial| trial.contains("leaf@1.1.0") && trial.contains("sibling@1.1.0")),
+        "{trials}"
     );
     assert_eq!(
-        verdict_of(&outdated, "parent"),
-        (OutdatedStatus::Adoptable, Some("2.0.0".to_string()))
+        verdict_of(&outdated, "leaf"),
+        (OutdatedStatus::Blocked, Some("1.1.0".to_string()))
     );
     assert_eq!(
         verdict_of(&outdated, "child"),
         (OutdatedStatus::Adoptable, Some("1.1.0".to_string()))
     );
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_wildcard_does_not_prevent_deferral_to_a_leaving_parent() -> eyre::Result<()> {
+    let CargoFixture {
+        directory: _directory,
+        workspace,
+        project,
+    } = fixture_with(
+        Resolver::MajorParent {
+            lands: true,
+            pinned: false,
+        },
+        1,
+        false,
+        Vec::new(),
+        Overrides {
+            releases: BTreeMap::from([("anchor".to_string(), vec![release("1.0.0", false)])]),
+            ..Overrides::default()
+        },
+    )?;
+    let mut start = lock(&project)?;
+    start.insert("anchor".to_string(), "1.0.0".to_string());
+    std::fs::write(project.root.join("Cargo.lock"), serde_json::to_vec(&start)?)?;
+    let outcome = workspace
+        .upgrade(&RunOpts {
+            allow_major: true,
+            ..RunOpts::default()
+        })
+        .await;
+    assert_eq!(outcome.exit, Exit::Ok, "{:?}", outcome.errors);
+    let trials = std::fs::read_to_string(project.root.join("trials"))?;
     assert_eq!(
-        verdict_of(&outdated, "sibling"),
-        (OutdatedStatus::Blocked, Some("1.1.0".to_string()))
+        trials.lines().next(),
+        Some("1.0.0:parent@2.0.0"),
+        "{trials}"
     );
+    let versions = lock(&project)?;
+    assert_eq!(versions["parent"], "2.0.0");
+    assert_eq!(versions["child"], "1.1.0");
     Ok(())
 }
 
@@ -4720,5 +5045,132 @@ async fn an_unavailable_registry_entry_keeps_the_other_rows_settled() -> eyre::R
         "{:?}",
         outdated.warnings
     );
+    Ok(())
+}
+
+struct ChildFix;
+
+#[async_trait]
+impl cooldown_core::AdvisorySource for ChildFix {
+    fn id(&self) -> cooldown_core::AdvisorySourceId {
+        cooldown_core::AdvisorySourceId("osv")
+    }
+
+    async fn advisories(
+        &self,
+        _ecosystem: &str,
+        _packages: &[String],
+    ) -> cooldown_core::Result<cooldown_core::AdvisoryFetch> {
+        Ok(cooldown_core::AdvisoryFetch {
+            packages: vec![cooldown_core::PackageAdvisories {
+                package: "child".to_owned(),
+                advisories: vec![cooldown_core::RawAdvisory {
+                    id: "GHSA-example".to_owned(),
+                    aliases: Vec::new(),
+                    severity: cooldown_core::AdvisorySeverity::High,
+                    withdrawn: false,
+                    summary: String::new(),
+                    ranges: Vec::new(),
+                    affected_versions: vec!["1.0.0".to_owned()],
+                    fixes: vec!["1.1.0".to_owned()],
+                }],
+            }],
+            stale: false,
+        })
+    }
+}
+
+/// The companion with the last maturity date decides the wait unless it is pinned.
+/// Only the child earns the shorter window, even when a major is tried first.
+#[tokio::test]
+async fn a_held_fix_names_the_cooling_sibling_and_its_maturity() -> eyre::Result<()> {
+    let mut layer = PolicyLayer::new(Origin::Cli);
+    layer.advisories = Some(cooldown_core::AdvisoryPolicy {
+        enabled: Some(true),
+        mode: Some(cooldown_core::AdvisoryMode::Shorten),
+        ..Default::default()
+    });
+    for pinned in [true, false] {
+        let mut parent = release("1.1.0", true);
+        parent.published_at = Some(timestamp(if pinned {
+            "2026-06-17T00:00:00Z"
+        } else {
+            "2026-06-15T00:00:00Z"
+        }));
+        let CargoFixture {
+            directory: _directory,
+            workspace,
+            project,
+        } = fixture_with(
+            Resolver::SnapshotFamily {
+                pinned_child: false,
+                fresh_sibling: true,
+                undeclared_parent: false,
+            },
+            2,
+            true,
+            Vec::new(),
+            Overrides {
+                pinned: if pinned { &["parent"] } else { &[] },
+                releases: BTreeMap::from([
+                    ("parent".to_owned(), vec![release("1.0.0", false), parent]),
+                    (
+                        "child".to_owned(),
+                        vec![
+                            release("1.0.0", false),
+                            release("1.1.0", true),
+                            release("2.0.0", false),
+                        ],
+                    ),
+                ]),
+                layers: vec![layer.clone()],
+                ..Overrides::default()
+            },
+        )?;
+        let workspace = workspace.with_advisory_source(Arc::new(ChildFix));
+        let before = lock(&project)?;
+        for (allow_major, transitive_mode) in [
+            (true, TransitiveGate::Hide),
+            (false, TransitiveGate::Enforce),
+        ] {
+            let outcome = workspace
+                .upgrade(&RunOpts {
+                    allow_major,
+                    transitive_mode,
+                    ..RunOpts::default()
+                })
+                .await;
+            assert_eq!(lock(&project)?, before);
+            let held: Vec<_> = outcome
+                .items
+                .iter()
+                .filter_map(UpgradeRow::change)
+                .filter(|item| item.name == "child" && item.skipped.is_some())
+                .collect();
+            assert_eq!(
+                held.iter().any(|item| item.to == "2.0.0"
+                    && item
+                        .skipped
+                        .as_ref()
+                        .is_some_and(|s| s.reason == SkipReason::ResolverConflict)),
+                allow_major,
+                "{held:?}"
+            );
+            let fix = held
+                .iter()
+                .find(|item| item.to == "1.1.0")
+                .unwrap_or_else(|| panic!("{held:?}"));
+            assert!(
+                fix.security
+                    .as_ref()
+                    .is_some_and(|security| security.applied)
+            );
+            let message = &fix.skipped.as_ref().unwrap().message;
+            assert!(
+                message.contains("sibling 1.1.0 matures on 2026-06-23"),
+                "{message}"
+            );
+        }
+    }
     Ok(())
 }

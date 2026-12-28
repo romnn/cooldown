@@ -56,6 +56,25 @@ impl Provenance {
         self.origin.insert(key, origin);
     }
 
+    /// A crossing after a patch continues the copy whose own first move landed.
+    /// A collateral landing or two competing copies prove no such origin.
+    pub(super) fn landed_origin(&self, dep: &Dependency, items: &[UpgradeItem]) -> Option<usize> {
+        let mut landed = items.iter().filter(|row| {
+            row.applied
+                && !row.direct
+                && !row.downgrade
+                && row.edge.is_none()
+                && row.name == dep.package.name
+                && row.registry == dep.package.registry
+                && row.to == dep.current.as_str()
+        });
+        let only = landed.next()?;
+        if landed.next().is_some() {
+            return None;
+        }
+        self.origin.get(&ChangeKey::of_item(only)).copied()
+    }
+
     /// Records that the pass failed for the first-plan copy `origin` where it read it.
     pub(super) fn failed(&mut self, origin: usize, error: Diagnostic) {
         self.failures.entry(origin).or_insert(error);

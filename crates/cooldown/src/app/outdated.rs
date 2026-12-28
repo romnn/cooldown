@@ -6,7 +6,7 @@ use super::dependent_locks::ObservedLocks;
 use super::lanes::{LaneAccess, OwnedRun};
 use super::lock::ProjectAccessWriteGuard;
 use super::read::ReadProjectCtx;
-use super::upgrade::{CopyOutcome, Judged, PlannedCopy, UpgradeAccum, upgrade_verdict};
+use super::upgrade::{CopyOutcome, Judged, PlannedCopy, UpgradeAccum, UpgradeJudge};
 use super::{
     Exit, FetchedRelease, LockReportAction, ProjectProgress, RunOpts, Workspace, age_days,
     diag_from_error, lock_report_outcome, render_window, stale_evaluation_skipped,
@@ -484,21 +484,18 @@ impl<'a> OutdatedRunner<'a> {
         // this tool's writer would.
         let opts = super::upgrade::opts_for_writer(self.opts, self.ws.mutator(pctx.tool));
         let advisories = advisory_fetch.record(&mut self.acc.warnings, &mut self.acc.errors);
+        let judge = UpgradeJudge {
+            reader: read.adapter,
+            pctx,
+            opts: &opts,
+            now: self.ws.now(),
+            advisories: advisories.as_ref(),
+            allow_transitive_major: true,
+        };
         for FetchedRelease { dependency, result } in fetched {
             // A copy the plan could not judge keeps what the pass settled for it.
             let outcome = take_copy(&mut plan, &dependency, |_| true).and_then(|copy| copy.outcome);
-            let result = result.map(|releases| Judged {
-                verdict: upgrade_verdict(
-                    read.adapter,
-                    pctx,
-                    &opts,
-                    self.ws.now(),
-                    advisories.as_ref(),
-                    &dependency,
-                    &releases,
-                ),
-                releases,
-            });
+            let result = result.map(|releases| judge.judge(&dependency, releases));
             judged.push(PlannedCopy {
                 fact: FetchedRelease { dependency, result },
                 outcome,
@@ -681,8 +678,8 @@ impl<'a> OutdatedRunner<'a> {
             .and_then(|candidate| candidate.published_at)
             .map(|published| age_days(published, self.ws.now()));
 
-        // The planner judges a transitive row within its major, as `upgrade` moves it, while
-        // Latest names the newest version under the run's own major setting.
+        // Latest includes newer lines even when the active requirements of a
+        // transitive rule them out for the upgrade plan.
         let newest = if dep.direct || !self.opts.allow_major {
             verdict.latest.clone()
         } else {
@@ -909,9 +906,9 @@ fn take_copy(
     wanted: impl Fn(&PlannedCopy) -> bool,
 ) -> Option<PlannedCopy> {
     let copies = plan.get_mut(&(dep.package.clone(), dep.current.clone(), dep.direct))?;
-    let at = copies
-        .iter()
-        .position(|copy| copy.fact.dependency.members == dep.members && wanted(copy))?;
+    let at = copies.iter().position(|copy| {
+        (!dep.direct || copy.fact.dependency.members == dep.members) && wanted(copy)
+    })?;
     Some(copies.swap_remove(at))
 }
 

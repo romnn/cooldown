@@ -164,6 +164,17 @@ pub trait ToolRead: Send + Sync {
         None
     }
 
+    /// Whether this copy's attributed requirers admit a release on another line.
+    fn requirers_admit(&self, _dep: &Dependency, _version: &Version) -> bool {
+        false
+    }
+
+    /// Other packages tied to this copy by the same release in the resolved graph.
+    /// The report can explain why a companion must wait without changing its window.
+    fn release_companions(&self, _change: &Change, _graph: &[Dependency]) -> Vec<PackageId> {
+        Vec::new()
+    }
+
     /// Orders two versions of `package` by its native version semantics, or `None` when the adapter
     /// cannot.
     ///

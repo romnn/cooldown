@@ -672,7 +672,7 @@ impl ToolRead for FakeNode {
                     requirer: "dom".to_string(),
                     requirer_version: Version::new(dom),
                     requirement: "1.1.0".to_string(),
-                    bound: Version::new("1.1.0"),
+                    bound: Some(Version::new("1.1.0")),
                     kind: GraphHoldKind::Ceiling,
                 }];
             }
@@ -2635,6 +2635,44 @@ async fn security_provenance_follows_each_target() -> eyre::Result<()> {
     assert_eq!(
         fixes("2.0.0"),
         Some(vec!["GHSA-inline".to_string(), "GHSA-major".to_string()])
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_refused_current_line_fix_keeps_its_own_advisory_and_reason() -> eyre::Result<()> {
+    let mut fake = dom_and_safe(
+        TargetFallback::CurrentLine,
+        Script {
+            holds: vec![
+                peer_held_dom(),
+                Hold {
+                    target: "dom@1.1.0",
+                    reason: SkipReason::ResolverConflict,
+                    offending: None,
+                    detail: None,
+                },
+            ],
+            ..Script::default()
+        },
+        true,
+    );
+    fake.advisory_ecosystem = Some("npm");
+    let fixture = fixture(fake, &[("dom", "1.0.0")])?;
+    let outcome = fixture.workspace.upgrade(&major()).await;
+    let held = outcome
+        .items
+        .iter()
+        .filter_map(UpgradeRow::change)
+        .find(|item| item.to == "1.1.0")
+        .ok_or_else(|| eyre::eyre!("missing current-line fix: {:?}", outcome.items))?;
+    assert_eq!(
+        held.skipped.as_ref().map(|skip| skip.reason),
+        Some(SkipReason::ResolverConflict)
+    );
+    assert_eq!(
+        held.security.as_ref().map(|info| info.fixes.as_slice()),
+        Some(["GHSA-inline".to_string()].as_slice())
     );
     Ok(())
 }

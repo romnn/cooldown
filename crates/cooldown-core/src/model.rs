@@ -460,7 +460,8 @@ pub struct GraphHoldEdge {
     /// The bound this edge imposes on the dependency's resolved node: for a floor edge, the lowest
     /// version the requirement admits; for a ceiling edge (an exact `=` pin), the pinned version,
     /// which adapters guarantee equals the dependency's resolved version.
-    pub bound: Version,
+    /// A requirement without a nameable minimum still identifies a requirer.
+    pub bound: Option<Version>,
     /// Which direction the bound constrains.
     pub kind: GraphHoldKind,
 }

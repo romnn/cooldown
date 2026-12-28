@@ -10,7 +10,7 @@ use jiff::Timestamp;
 use std::borrow::Cow;
 use std::collections::HashSet;
 
-/// A dependency's candidate releases and the verdict [`upgrade_verdict`] draws from them.
+/// A dependency's candidate releases and the verdict [`UpgradeJudge::judge`] draws from them.
 pub(crate) struct Judged {
     pub(crate) releases: Vec<Release>,
     pub(crate) verdict: Verdict,
@@ -25,30 +25,43 @@ pub(super) fn upgrade_resolve_ctx<'a>(pctx: &'a ProjectCtx, opts: &RunOpts) -> R
     }
 }
 
-/// Judges `dep`'s candidate `releases` exactly as the forward planner does, advised by the
-/// `advisories` snapshot.
-///
-/// `outdated` judges its rows through this one call too, so a row's target is the one `upgrade`
-/// plans for that dependency.
-pub(crate) fn upgrade_verdict(
-    reader: &dyn ToolRead,
-    pctx: &ProjectCtx,
-    opts: &RunOpts,
-    now: jiff::Timestamp,
-    advisories: Option<&ProjectAdvisories>,
-    dep: &Dependency,
-    releases: &[Release],
-) -> Verdict {
-    let advised = advisories.and_then(|project| project.classify(reader, dep, releases));
-    let advisory_ctx = advised.as_ref().map(ClassifiedAdvisories::context);
-    evaluate_advised(
-        &upgrade_view(dep),
-        releases,
-        advisory_ctx.as_ref(),
-        &pctx.policy.layers,
-        &dep_resolve_ctx(&upgrade_resolve_ctx(pctx, opts), dep),
-        now,
-    )
+/// One policy and advisory snapshot for the planner and `outdated`.
+pub(crate) struct UpgradeJudge<'a> {
+    pub(crate) reader: &'a dyn ToolRead,
+    pub(crate) pctx: &'a ProjectCtx,
+    pub(crate) opts: &'a RunOpts,
+    pub(crate) now: Timestamp,
+    pub(crate) advisories: Option<&'a ProjectAdvisories>,
+    pub(crate) allow_transitive_major: bool,
+}
+
+impl UpgradeJudge<'_> {
+    pub(crate) fn judge(&self, dep: &Dependency, releases: Vec<Release>) -> Judged {
+        let advised = self
+            .advisories
+            .and_then(|project| project.classify(self.reader, dep, &releases));
+        let mut ctx = upgrade_resolve_ctx(self.pctx, self.opts);
+        let mut candidates = Cow::Borrowed(releases.as_slice());
+        if !dep.direct {
+            ctx.allow_major &= self.allow_transitive_major && !dep.hold_edges.is_empty();
+            if ctx.allow_major
+                && let Some(current) = releases.iter().find(|r| r.version == dep.current)
+            {
+                candidates.to_mut().retain(|r| {
+                    r.major == current.major || self.reader.requirers_admit(dep, &r.version)
+                });
+            }
+        }
+        let verdict = evaluate_advised(
+            &upgrade_view(dep),
+            &candidates,
+            advised.as_ref().map(ClassifiedAdvisories::context).as_ref(),
+            &self.pctx.policy.layers,
+            &ctx,
+            self.now,
+        );
+        Judged { releases, verdict }
+    }
 }
 
 /// Limits fallback to three older adoptable targets on the originally selected line.
@@ -124,7 +137,8 @@ pub(super) fn crosses_line(releases: &[Release], from: &Version, to: &Version) -
 }
 
 /// Closes `leaving`, the nodes planned onto another compatibility line, over the undeclared nodes
-/// every attributed requirer of which is itself leaving its line.
+/// whose requirers with a bound are all leaving their lines.
+/// A range without a floor can admit a later crossing but does not decide deferral.
 ///
 /// Such a node is not planned beside its requirers: their successors decide its version, which
 /// the planner cannot see, so an in-line target planned for it could contradict them and hold
@@ -139,7 +153,7 @@ pub(super) fn line_leaving_nodes(
     loop {
         let followers: Vec<_> = deps
             .iter()
-            .filter(|dep| !dep.direct && !dep.hold_edges.is_empty())
+            .filter(|dep| !dep.direct)
             .map(|dep| {
                 (
                     dep,
@@ -147,8 +161,14 @@ pub(super) fn line_leaving_nodes(
                 )
             })
             .filter(|(dep, node)| {
+                let mut bounded = dep
+                    .hold_edges
+                    .iter()
+                    .filter(|edge| edge.bound.is_some())
+                    .peekable();
                 !leaving.contains(node)
-                    && dep.hold_edges.iter().all(|edge| {
+                    && bounded.peek().is_some()
+                    && bounded.all(|edge| {
                         leaving.contains(&(
                             edge.requirer.clone(),
                             edge.requirer_version.as_str().to_string(),
@@ -168,9 +188,9 @@ pub(super) fn line_leaving_nodes(
 ///
 /// Both directions walk the resolved graph by default. Resolvers only promote the minimum a
 /// requirement forces, so a matured in-range release of a *transitive* can sit unadopted forever
-/// (a security patch no direct pin drags); `upgrade` therefore plans transitives too, advancing
-/// each within its major line, and `fix` downgrades too-fresh ones. `--transitive hide` narrows
-/// either direction to direct dependencies.
+/// (a security patch no direct pin drags); `upgrade` therefore plans transitives too,
+/// and `fix` downgrades too-fresh ones. `--transitive hide` narrows either direction to direct
+/// dependencies.
 pub(crate) const fn candidate_scope(mode: PlanMode) -> DepScope {
     match mode.transitive_mode() {
         TransitiveGate::Hide => DepScope::Direct,
@@ -178,10 +198,7 @@ pub(crate) const fn candidate_scope(mode: PlanMode) -> DepScope {
     }
 }
 
-/// Narrows cross-major resolution to dependencies with an editable direct requirement.
-///
-/// An indirect dependency cannot move across a major boundary on its own, but it can still adopt a
-/// newer matured version within its current major.
+/// Before requirers settle, only an editable direct requirement can change lines.
 pub(super) fn dep_resolve_ctx<'a>(
     rctx: &ResolveContext<'a>,
     dep: &Dependency,
@@ -311,9 +328,10 @@ impl EffectiveHold {
     /// floor ordered highest in `releases`, a bound absent from them ranking lowest.
     pub(super) fn strictest_holder(&self, releases: &[Release]) -> Option<&GraphHoldEdge> {
         let order = |edge: &GraphHoldEdge| {
+            let bound = edge.bound.as_ref()?;
             releases
                 .iter()
-                .find(|release| release.version == edge.bound)
+                .find(|release| &release.version == bound)
                 .map(|release| release.order.clone())
         };
         self.kept
@@ -369,20 +387,21 @@ pub(super) fn effective_hold(
             kept: kept_edges,
         };
     }
-    let held_at_current = kept_edges
-        .iter()
-        .any(|edge| matches!(edge.kind, GraphHoldKind::Floor) && edge.bound == dep.current);
+    let held_at_current = kept_edges.iter().any(|edge| {
+        matches!(edge.kind, GraphHoldKind::Floor) && edge.bound.as_ref() == Some(&dep.current)
+    });
     let effective_floor = if held_at_current {
         Some(dep.current.clone())
     } else {
         kept_edges
             .iter()
             .filter(|edge| matches!(edge.kind, GraphHoldKind::Floor))
-            .filter_map(|edge| {
+            .filter_map(|edge| edge.bound.as_ref())
+            .filter_map(|bound| {
                 releases
                     .iter()
-                    .find(|release| release.version == edge.bound)
-                    .map(|release| (release.order.clone(), edge.bound.clone()))
+                    .find(|release| &release.version == bound)
+                    .map(|release| (release.order.clone(), bound.clone()))
             })
             .max_by(|(a, _), (b, _)| a.cmp(b))
             .map(|(_, bound)| bound)

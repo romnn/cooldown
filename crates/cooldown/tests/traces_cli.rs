@@ -281,12 +281,8 @@ fn rc_file_credentials_never_reach_the_trace() -> eyre::Result<()> {
     for record in &events {
         assert!(!record.to_string().contains(TOKEN), "{record}");
     }
-    let npmrc = npmrc.to_string_lossy();
     assert!(
-        events.iter().any(|record| {
-            record["event"]["kind"] == "artifact_summary"
-                && record["event"]["source"]["path"] == *npmrc
-        }),
+        summarizes(&events, &npmrc),
         "the .npmrc is recorded by its digest"
     );
     Ok(())
