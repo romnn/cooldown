@@ -1485,8 +1485,13 @@ mod tests {
         )?;
         std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755))?;
         let cache = tempfile::tempdir()?;
-        let http = SharedHttp::new(cache.path(), cooldown_registry::HttpOptions::default())?;
+        let options = cooldown_registry::HttpOptions {
+            offline: true,
+            ..Default::default()
+        };
+        let http = SharedHttp::new(cache.path(), options)?;
         let mut tool = UvTool::from_http(http);
+        tool.uv = Uv::new(false);
         tool.uv.bin = script.to_string();
         let project = Project::detected(root.clone(), UV_ID, root.join("pyproject.toml"));
         Ok(ScriptedUv {

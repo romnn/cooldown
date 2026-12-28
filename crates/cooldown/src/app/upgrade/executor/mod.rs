@@ -745,6 +745,7 @@ type LockedPins = HashMap<PackageId, Vec<LockedPin>>;
 
 /// One locked version, as the start of a step an upgrade makes.
 struct LockedPin {
+    package: PackageId,
     version: Version,
     major: MajorKey,
     direct: bool,
@@ -5428,13 +5429,7 @@ impl<'a, 'b> ProjectUpgradeExecutor<'a, 'b> {
         // The gate is the first pass to see a re-locked graph, and the reconcile planner that
         // follows reads the same snapshot, so covering the new pins here covers both.
         self.top_up_advisories(&deps).await;
-        let graph_releases = deps
-            .iter()
-            .map(|dep| LockedRelease {
-                package: declaration_id(dep),
-                version: dep.current.clone(),
-            })
-            .collect();
+        let graph_releases: HashSet<LockedRelease> = deps.iter().map(LockedRelease::of).collect();
         let rctx = Workspace::resolve_ctx(self.ctx.pctx, self.ctx.opts);
         let fctx = Workspace::fetch_context(self.ctx.pctx, self.ctx.opts);
         let fetched = self
@@ -5477,6 +5472,7 @@ impl<'a, 'b> ProjectUpgradeExecutor<'a, 'b> {
                 .entry(declaration_id(&dep))
                 .or_default()
                 .push(LockedPin {
+                    package: dep.package.clone(),
                     version: locked.version,
                     major: locked.major,
                     direct: dep.direct,
@@ -5574,8 +5570,7 @@ impl<'a, 'b> ProjectUpgradeExecutor<'a, 'b> {
         advisory: Option<&cooldown_core::AdvisoryContext<'_>>,
         rctx: &ResolveContext<'_>,
     ) -> StepVerdict {
-        let declaration = declaration_id(dep);
-        let Some(starting) = self.starting_pins.get(&declaration) else {
+        let Some(starting) = self.starting_pins.get(&declaration_id(dep)) else {
             return StepVerdict::default();
         };
         let reader = self.ctx.reader;
@@ -5598,7 +5593,7 @@ impl<'a, 'b> ProjectUpgradeExecutor<'a, 'b> {
             .max_by(|a, b| compare(&a.version, &b.version).unwrap_or(Ordering::Equal))
             .filter(|from| {
                 !graph.contains(&LockedRelease {
-                    package: declaration,
+                    package: from.package.clone(),
                     version: from.version.clone(),
                 })
             })
