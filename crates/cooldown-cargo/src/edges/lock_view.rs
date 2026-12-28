@@ -135,6 +135,37 @@ fn survey_packages(lock: &CargoLock) -> PackageSurvey<'_> {
 }
 
 impl LockEdgeView {
+    pub(super) fn changed_bindings<'a>(
+        &'a self,
+        after: &'a Self,
+        new: &'a LockPackageId,
+        dependency: &'a str,
+        later: &'a [String],
+    ) -> impl Iterator<Item = &'a [String]> {
+        self.qualified
+            .iter()
+            .filter_map(move |((old, name), earlier)| {
+                (name == dependency
+                    && old.name == new.name
+                    && old.source() == new.source()
+                    && earlier != later
+                    && !after.contains_package(old))
+                .then_some(earlier.as_slice())
+            })
+    }
+
+    /// Only a changed binding of a replaced dependent needs declaration evidence.
+    pub(crate) fn needs_pairing(&self, after: &Self) -> bool {
+        after.qualified.iter().any(|((new, dependency), later)| {
+            new.source() == Some(CRATES_IO_SOURCE)
+                && !self.contains_package(new)
+                && self
+                    .changed_bindings(after, new, dependency, later)
+                    .next()
+                    .is_some()
+        })
+    }
+
     /// Only a one-to-one replacement identifies a moved dependent. Count
     /// competing bindings even if one end of the move remains in both locks.
     pub(crate) fn pair(

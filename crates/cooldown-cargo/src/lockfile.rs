@@ -385,7 +385,7 @@ impl<'lock> EntryIndex<'lock> {
     /// The blocks `dependent`'s dependency entries select, by crate name, for each name whose
     /// every entry selects exactly one block.
     ///
-    /// A name with an entry that selects no block or several is left out, so one resolved entry
+    /// A name with an entry that selects no block or several has no targets, so one resolved entry
     /// beside an ambiguous sibling never reads as the name's only entry.
     pub(crate) fn entry_targets<'dependent>(
         &self,
@@ -409,7 +409,7 @@ impl<'lock> EntryIndex<'lock> {
         }
         targets
             .into_iter()
-            .filter_map(|(name, targets)| Some((name, targets?)))
+            .map(|(name, targets)| (name, targets.unwrap_or_default()))
             .collect()
     }
 }

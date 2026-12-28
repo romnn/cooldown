@@ -106,20 +106,6 @@ struct GeneratedFacts {
 }
 
 impl GeneratedFacts {
-    fn trial_edges(
-        &self,
-        project: &Project,
-        journal: &ProjectMutationJournal,
-        before: &CargoLock,
-        after: &CargoLock,
-    ) -> EdgeViews {
-        let current = self.manifests(project);
-        // Only journaled manifests can have changed during the trial.
-        let mut earlier = current.clone();
-        earlier.extend(file_images(journal.files()));
-        edge_baseline(project, before, after, &earlier, &current)
-    }
-
     fn manifests(&self, project: &Project) -> FileImages {
         self.manifest_paths
             .iter()
@@ -5032,7 +5018,7 @@ impl CargoTool {
         let followers = self.generated_facts(project, observer).await?;
         let baseline = before_lock
             .as_ref()
-            .map(|lock| followers.trial_edges(project, journal, lock, &resolver_lock));
+            .map(|lock| trial_edges(project, plan, journal, owned, lock, &resolver_lock));
         let corrective_edges = correction_needs_graph(plan.edge_policy, baseline.as_ref());
         let graph = if needs_graph || corrective_edges {
             let scope = PinScope {
@@ -5276,12 +5262,27 @@ fn replay_seeded_follows(
 }
 
 fn manifests(images: &FileImages) -> BTreeMap<Utf8PathBuf, toml_edit::DocumentMut> {
+    parse_manifests(
+        images
+            .iter()
+            .map(|(path, bytes)| (path.as_path(), bytes.as_deref())),
+    )
+}
+
+fn journal_manifests(
+    files: &[ProjectMutationFile],
+) -> BTreeMap<Utf8PathBuf, toml_edit::DocumentMut> {
+    parse_manifests(files.iter().map(|file| (file.path(), file.contents())))
+}
+
+fn parse_manifests<'a>(
+    images: impl Iterator<Item = (&'a Utf8Path, Option<&'a [u8]>)>,
+) -> BTreeMap<Utf8PathBuf, toml_edit::DocumentMut> {
     images
-        .iter()
         .filter(|(path, _)| path.file_name() == Some("Cargo.toml"))
         .filter_map(|(path, contents)| {
-            let text = std::str::from_utf8(contents.as_deref()?).ok()?;
-            Some((path.clone(), text.parse().ok()?))
+            let text = std::str::from_utf8(contents?).ok()?;
+            Some((path.to_owned(), text.parse().ok()?))
         })
         .collect()
 }
@@ -5301,29 +5302,58 @@ fn correction_needs_graph(policy: EdgePolicy, views: Option<&EdgeViews>) -> bool
     }
 }
 
+fn trial_edges(
+    project: &Project,
+    plan: &Plan,
+    journal: &ProjectMutationJournal,
+    owned: &ProjectMutationState,
+    before: &CargoLock,
+    after: &CargoLock,
+) -> EdgeViews {
+    edge_baseline(before, after, || {
+        // The journal and owned state cover every manifest this trial can edit.
+        // All others share the same captured bytes and parsed declarations.
+        let journaled: BTreeSet<_> = journal
+            .files()
+            .iter()
+            .map(ProjectMutationFile::path)
+            .collect();
+        let shared = parse_manifests(
+            plan.initial_lock_snapshot
+                .iter()
+                .flat_map(|images| images.iter())
+                .filter(|(path, _)| !journaled.contains(path.as_path()))
+                .map(|(path, bytes)| (path.as_path(), bytes.as_deref())),
+        );
+        let old = journal_manifests(journal.files());
+        let new = journal_manifests(owned.files());
+        moves::rebindings(
+            &moves::LockState::new(before, shared.iter().chain(&old)),
+            &moves::LockState::new(after, shared.iter().chain(&new)),
+            &project.generated_members,
+        )
+    })
+}
+
 /// Use the report's declaration identities for both the correction and
 /// the audit. Unchanged blocks already identify themselves.
 fn edge_baseline(
-    project: &Project,
     before: &CargoLock,
     after: &CargoLock,
-    earlier: &FileImages,
-    current: &FileImages,
+    declarations: impl FnOnce() -> moves::Rebindings,
 ) -> EdgeViews {
     let mut view = edges::LockEdgeView::from_lock(before);
     let later = edges::LockEdgeView::from_lock(after);
-    let moves = moves::rebindings(
-        &moves::LockState {
-            lock: before,
-            manifests: &manifests(earlier),
-        },
-        &moves::LockState {
-            lock: after,
-            manifests: &manifests(current),
-        },
-        &project.generated_members,
-    );
-    view.pair(&later, moves.into_keys());
+    if view.needs_pairing(&later) {
+        let evidence = declarations();
+        view.pair(
+            &later,
+            evidence
+                .moves
+                .into_keys()
+                .filter(|(from, _)| !evidence.unassigned.contains(&from.name)),
+        );
+    }
     EdgeViews {
         before: view,
         after: later,
@@ -5362,14 +5392,8 @@ fn compare_images(
     };
     let (before_manifests, after_manifests) = (manifests(before), manifests(after));
     Ok(moves::compare(
-        &moves::LockState {
-            lock: &before_lock,
-            manifests: &before_manifests,
-        },
-        &moves::LockState {
-            lock: &after_lock,
-            manifests: &after_manifests,
-        },
+        &moves::LockState::new(&before_lock, &before_manifests),
+        &moves::LockState::new(&after_lock, &after_manifests),
         generated,
     ))
 }
@@ -6208,13 +6232,13 @@ impl ToolWrite for CargoTool {
             .ok_or_else(|| CoreError::LockUnreadable("Cargo.lock missing from snapshot".into()))?;
         let current_lock = read_lock(project)?;
         let generated = self.generated_facts(project, None).await?;
-        let baseline = edge_baseline(
-            project,
-            &before_lock,
-            &current_lock,
-            before,
-            &generated.manifests(project),
-        );
+        let baseline = edge_baseline(&before_lock, &current_lock, || {
+            moves::rebindings(
+                &moves::LockState::new(&before_lock, &manifests(before)),
+                &moves::LockState::new(&current_lock, &manifests(&generated.manifests(project))),
+                &project.generated_members,
+            )
+        });
         let needs_graph = correction_needs_graph(policy, Some(&baseline));
         // A metadata failure must remain a project error so requested healing cannot
         // silently become a successful no-op.
@@ -8986,12 +9010,80 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn renamed_declarations_compete_with_a_wide_requirers_switch() -> eyre::Result<()> {
+        competing_bindings(false).await
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn two_third_party_bindings_preclude_a_unique_predecessor() -> eyre::Result<()> {
+        competing_bindings(true).await
+    }
+
+    #[cfg(unix)]
+    fn competing_lock(third_party: bool, minor: u8, wide: u8) -> String {
+        let source = crate::cargocmd::CRATES_IO_SOURCE;
+        let driver = if third_party {
+            formatdoc! {r#"
+            dependencies = ["driver", "wide"]
+            [[package]]
+            name = "driver"
+            version = "1.0.0"
+            source = "{source}"
+            dependencies = ["gear 1.{minor}.0", "gear 2.{minor}.0"]
+        "#}
+        } else {
+            format!(r#"dependencies = ["gear 1.{minor}.0", "gear 2.{minor}.0", "wide"]"#)
+        };
+        formatdoc! {r#"
+        version = 4
+        [[package]]
+        name = "app"
+        version = "0.1.0"
+        {driver}
+        [[package]]
+        name = "wide"
+        version = "1.0.0"
+        source = "{source}"
+        dependencies = ["gear {wide}.{minor}.0"]
+        [[package]]
+        name = "gear"
+        version = "1.{minor}.0"
+        source = "{source}"
+        dependencies = ["hub 1.0.0"]
+        [[package]]
+        name = "gear"
+        version = "2.{minor}.0"
+        source = "{source}"
+        dependencies = ["hub 2.0.0"]
+        [[package]]
+        name = "hub"
+        version = "1.0.0"
+        source = "{source}"
+        [[package]]
+        name = "hub"
+        version = "2.0.0"
+        source = "{source}"
+    "#}
+    }
+
+    #[cfg(unix)]
+    async fn competing_bindings(third_party: bool) -> eyre::Result<()> {
         let directory = tempfile::tempdir()?;
         let root = Utf8Path::from_path(directory.path()).unwrap();
         let (project, tool) = atomic_fixture(root, "cat metadata.json; exit 0")?;
         std::fs::write(
             root.join("Cargo.toml"),
-            indoc! {r#"
+            if third_party {
+                indoc! {r#"
+                [package]
+                name = "app"
+                version = "0.1.0"
+                [dependencies]
+                driver = "1"
+                wide = "1"
+            "#}
+            } else {
+                indoc! {r#"
             [package]
             name = "app"
             version = "0.1.0"
@@ -8999,7 +9091,8 @@ mod tests {
             old = { package = "gear", version = "1" }
             new = { package = "gear", version = "2" }
             wide = "1"
-        "#},
+        "#}
+            },
         )?;
         let source = crate::cargocmd::CRATES_IO_SOURCE;
         std::fs::write(
@@ -9018,41 +9111,9 @@ mod tests {
             }}
         "#},
         )?;
-        let image = |minor, wide| {
-            formatdoc! {r#"
-            version = 4
-            [[package]]
-            name = "app"
-            version = "0.1.0"
-            dependencies = ["gear 1.{minor}.0", "gear 2.{minor}.0", "wide"]
-            [[package]]
-            name = "wide"
-            version = "1.0.0"
-            source = "{source}"
-            dependencies = ["gear {wide}.{minor}.0"]
-            [[package]]
-            name = "gear"
-            version = "1.{minor}.0"
-            source = "{source}"
-            dependencies = ["hub 1.0.0"]
-            [[package]]
-            name = "gear"
-            version = "2.{minor}.0"
-            source = "{source}"
-            dependencies = ["hub 2.0.0"]
-            [[package]]
-            name = "hub"
-            version = "1.0.0"
-            source = "{source}"
-            [[package]]
-            name = "hub"
-            version = "2.0.0"
-            source = "{source}"
-        "#}
-        };
-        std::fs::write(root.join("Cargo.lock"), image(0, 1))?;
+        std::fs::write(root.join("Cargo.lock"), competing_lock(third_party, 0, 1))?;
         let before = tool.lock_edge_snapshot(&project).await?;
-        let settled = image(1, 2);
+        let settled = competing_lock(third_party, 1, 2);
         std::fs::write(root.join("Cargo.lock"), &settled)?;
         let stage: Box<dyn cooldown_core::IsolatedMutation> = Box::new(UnpublishedStage(project));
         let mutation =

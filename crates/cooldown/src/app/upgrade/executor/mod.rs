@@ -106,6 +106,13 @@ impl AttestedHolds {
     }
 }
 
+/// The changes an upgrade plans now, and the nodes it plans once their requirers have settled.
+struct PlannedUpgrade {
+    changes: Vec<Change>,
+    /// The undeclared nodes every requirer of which leaves its line in `changes`.
+    deferred: HashSet<(String, String)>,
+}
+
 /// Whether the executor moves dependencies *forward* (`upgrade`) or *backward* to a compliant
 /// version (`fix`). The trial/rollback/verify machinery is shared; only planning differs.
 #[derive(Clone, Copy)]
@@ -615,6 +622,20 @@ impl VerifiedTrial {
     fn settled(&self, change: &Change) -> bool {
         contains_upgrade(&self.landed, change) || contains_upgrade(&self.superseded, change)
     }
+
+    /// An installed move is already in the trial's starting lock. The final graph,
+    /// after reconciliation, must still contain it or its own next upgrade.
+    fn keeps(&self, change: &Change) -> bool {
+        self.settled(change)
+            || (self.state.landed.contains(change)
+                && (target_reached(&self.graph, change)
+                    || self.landed.iter().any(|next| {
+                        !change.direct
+                            && !next.direct
+                            && change.package == next.package
+                            && change.to == next.from
+                    })))
+    }
 }
 
 #[derive(Clone)]
@@ -682,7 +703,8 @@ impl UpgradeSearch {
     /// A superseded copy has left the graph, so there is no move left to preserve.
     fn consider(&mut self, mut trial: Box<VerifiedTrial>) -> Result<bool, TrialBlock> {
         let accepted = self.accepted();
-        if let Some(lost) = accepted.iter().find(|change| !trial.settled(change)) {
+        let mut obligations = self.baseline.landed.iter().chain(accepted);
+        if let Some(lost) = obligations.find(|change| !trial.keeps(change)) {
             return Err(TrialBlock::Held(SkippedInfo {
                 reason: SkipReason::ResolverConflict,
                 message: format!(
@@ -758,6 +780,8 @@ struct JudgedGraph {
 /// The evolving per-project state during upgrade trials.
 #[derive(Clone)]
 struct TrialState {
+    /// Installed moves need protection in later searches, but must not be requested again.
+    landed: Arc<Vec<Change>>,
     /// In-cooldown, non-baselined pins present before the next trial.
     baseline_violations: HashSet<BaselineViolation>,
     /// Those of them that the transitive mode leaves in place (see [`GraphGate::waived`]).
@@ -1377,7 +1401,10 @@ impl<'a, 'b> ProjectUpgradeExecutor<'a, 'b> {
             return ProjectRunStatus::Terminated;
         };
         let mutation = match self.mode {
-            PlanMode::Upgrade { .. } => self.run_upgrade(deps, &mut state).await,
+            PlanMode::Upgrade { .. } => match self.run_upgrade(deps, &mut state).await {
+                ControlFlow::Continue(()) => self.upgrade_crossings(&mut state).await,
+                stopped @ ControlFlow::Break(_) => stopped,
+            },
             PlanMode::Fix {
                 transitive,
                 downgrade_pinned,
@@ -1665,6 +1692,7 @@ impl<'a, 'b> ProjectUpgradeExecutor<'a, 'b> {
             self.starting_violations.clone_from(&baseline_violations);
         }
         Some(TrialState {
+            landed: Arc::default(),
             baseline_violations,
             waived_violations: gate.waived,
             allowed_crossings: gate.ceiling_crossings.clone(),
@@ -1764,64 +1792,63 @@ impl<'a, 'b> ProjectUpgradeExecutor<'a, 'b> {
     /// re-lock produced: downgrade any too-fresh transitive a forward move floated up, so a single
     /// `upgrade` ends gate-clean — no separate `fix` needed.
     async fn run_upgrade(&mut self, deps: Vec<Dependency>, state: &mut TrialState) -> MutationFlow {
-        let judged = self
-            .judge_upgrade_releases(deps.clone(), GraphRead::Initial)
-            .await;
-        let leaving = Self::line_leaving(&deps, &judged);
-        let follows = |dep: &Dependency| {
-            !dep.direct && leaving.contains(&(dep.package.name.clone(), dep.current.to_string()))
-        };
-        let (deferred, ready): (Vec<_>, Vec<_>) = judged
-            .iter()
-            .enumerate()
-            .partition(|(_, fact)| follows(&fact.dependency));
-        let changes = self.plan_upgrade_changes(ready);
-        let followers = !deferred.is_empty();
-        self.provenance
-            .await_replan(deferred.into_iter().map(|(i, _)| i).collect());
-        self.record_first_plan(judged);
+        let PlannedUpgrade { changes, deferred } = self.plan_upgrade_changes(&deps).await;
         // Each pass's trials are heap-pinned, so the two passes do not share one stack frame.
-        Box::pin(self.apply_upgrade_changes(changes, state)).await?;
-
-        // A transitive may cross only after its requirers have settled. The first
-        // pass has already tried every non-follower on its current line.
-        let crossings = self.ctx.opts.allow_major
-            && candidate_scope(self.mode) == DepScope::Graph
-            && self.ctx.writer.supports_transitive_advance();
-        let mut deps = if followers {
-            let Some(deps) = self.scoped_deps(GraphRead::Replan).await else {
-                return ControlFlow::Continue(());
-            };
-            self.provenance.replanned();
-            deps
-        } else if crossings {
-            Workspace::scope_dependencies(
-                self.ctx.pctx,
-                self.ctx.opts,
-                self.last_gate_graph.to_vec(),
-            )
-            .deps
-        } else {
-            return ControlFlow::Continue(());
+        let flow = Box::pin(self.apply_upgrade_changes(changes, state)).await;
+        if flow.is_break() || deferred.is_empty() {
+            return flow;
+        }
+        // The requirers that were carrying these nodes off their line have settled.
+        // A node still at its version was kept by their successors or left behind by a move that
+        // did not land, and plans on its own now.
+        let Some(deps) = self.scoped_deps(GraphRead::Replan).await else {
+            return flow;
         };
-        deps.retain(|dep| {
-            follows(dep)
-                || (crossings
-                    && !dep.direct
-                    && !dep.hold_edges.is_empty()
-                    && dep.graph_ceiling.is_none())
-        });
+        self.provenance.replanned();
+        let followers: Vec<_> = deps
+            .into_iter()
+            .filter(|dep| {
+                deferred.contains(&(dep.package.name.clone(), dep.current.as_str().to_string()))
+            })
+            .collect();
+        if followers.is_empty() {
+            return flow;
+        }
+        let judged = self.judge_upgrade_releases(followers, false).await;
+        let changes = self.plan_moves(judged.iter().enumerate());
+        Box::pin(self.apply_upgrade_changes(changes, state)).await
+    }
+
+    /// Requirers must settle first. A crossing can replace a patch of the same copy,
+    /// but cannot cost an upgrade already installed by either pass.
+    async fn upgrade_crossings(&mut self, state: &mut TrialState) -> MutationFlow {
+        if !self.ctx.opts.allow_major
+            || candidate_scope(self.mode) != DepScope::Graph
+            || !self.ctx.writer.supports_transitive_advance()
+        {
+            return ControlFlow::Continue(());
+        }
+        let mut deps = Workspace::scope_dependencies(
+            self.ctx.pctx,
+            self.ctx.opts,
+            self.last_gate_graph.to_vec(),
+        )
+        .deps;
+        deps.retain(|dep| !dep.direct && !dep.hold_edges.is_empty() && dep.graph_ceiling.is_none());
         if deps.is_empty() {
             return ControlFlow::Continue(());
         }
-        let judged = self.judge_upgrade_releases(deps, GraphRead::Replan).await;
-        let changes = self.plan_upgrade_changes(
+        let judged = self.judge_upgrade_releases(deps, true).await;
+        let changes = self.plan_moves(
             judged
                 .iter()
                 .enumerate()
-                .filter(|(_, fact)| follows(&fact.dependency) || Self::crossing(fact).is_some()),
+                .filter(|(_, fact)| fact.result.is_err() || Self::crossing(fact).is_some()),
         );
-        Box::pin(self.apply_upgrade_changes(changes, state)).await
+        if changes.is_empty() {
+            return ControlFlow::Continue(());
+        }
+        Box::pin(self.run_lock_upgrades(changes, state)).await
     }
 
     /// Applies planned changes: manifest-only build-backend floors in their own batch, then the
@@ -1963,6 +1990,7 @@ impl<'a, 'b> ProjectUpgradeExecutor<'a, 'b> {
                         self.retain_lock(&winner.files);
                         self.last_gate_graph = winner.graph;
                         *state = winner.state;
+                        Arc::make_mut(&mut state.landed).extend(winner.landed);
                         winner.outcomes
                     }
                     Err(error) => {
@@ -1992,25 +2020,26 @@ impl<'a, 'b> ProjectUpgradeExecutor<'a, 'b> {
         search: &mut UpgradeSearch,
     ) -> ControlFlow<BatchOutcome> {
         if !changes.is_empty() {
-            match self.try_upgrade_group(changes, search).await? {
+            let result = match self.try_upgrade_group(changes, search).await? {
                 UpgradeTrialResult::Settled(mut trial) => {
+                    let holds = self.trial_holds(changes, &mut trial);
                     search
-                        .rejected
-                        .extend(self.trial_holds(changes, &mut trial));
-                    search.best = Some(trial);
+                        .consider(trial)
+                        .map(|_| search.rejected.extend(holds))
                 }
                 UpgradeTrialResult::Aborted(outcomes) => {
                     return ControlFlow::Break(
                         self.settle_aborted_trial(&mut search.rollback, outcomes),
                     );
                 }
-                UpgradeTrialResult::Blocked(block) => {
-                    if let [change] = changes {
-                        search.rejected.push(block.reject(change.clone()));
-                    } else {
-                        self.select_safe_upgrade_changes(changes.to_vec(), search)
-                            .await?;
-                    }
+                UpgradeTrialResult::Blocked(block) => Err(block),
+            };
+            if let Err(block) = result {
+                if let [change] = changes {
+                    search.rejected.push(block.reject(change.clone()));
+                } else {
+                    self.select_safe_upgrade_changes(changes.to_vec(), search)
+                        .await?;
                 }
             }
         }
@@ -2923,7 +2952,7 @@ impl<'a, 'b> ProjectUpgradeExecutor<'a, 'b> {
     async fn judge_upgrade_releases(
         &self,
         deps: Vec<Dependency>,
-        pass: GraphRead,
+        allow_transitive_major: bool,
     ) -> Vec<FetchedRelease<Judged>> {
         self.ctx.progress.phase(format!(
             "fetching metadata for {} upgrade candidates",
@@ -2936,7 +2965,7 @@ impl<'a, 'b> ProjectUpgradeExecutor<'a, 'b> {
             opts: self.ctx.opts,
             now: self.ws.now(),
             advisories: self.advisories.as_deref(),
-            allow_transitive_major: pass == GraphRead::Replan,
+            allow_transitive_major,
         };
         self.ws
             .fetch_candidate_releases(
@@ -2956,7 +2985,30 @@ impl<'a, 'b> ProjectUpgradeExecutor<'a, 'b> {
             .collect()
     }
 
-    fn plan_upgrade_changes<'c>(
+    async fn plan_upgrade_changes(&mut self, deps: &[Dependency]) -> PlannedUpgrade {
+        let judged = self.judge_upgrade_releases(deps.to_vec(), false).await;
+        let leaving = Self::line_leaving(deps, &judged);
+        let (followers, ready): (Vec<_>, Vec<_>) =
+            judged.iter().enumerate().partition(|(_, fact)| {
+                let dep = &fact.dependency;
+                !dep.direct
+                    && fact.result.is_ok()
+                    && leaving.contains(&(dep.package.name.clone(), dep.current.to_string()))
+            });
+        let changes = self.plan_moves(ready);
+        let (deferred_copies, deferred): (Vec<_>, HashSet<_>) = followers
+            .into_iter()
+            .map(|(copy, fact)| {
+                let dep = &fact.dependency;
+                (copy, (dep.package.name.clone(), dep.current.to_string()))
+            })
+            .unzip();
+        self.provenance.await_replan(deferred_copies);
+        self.record_first_plan(judged);
+        PlannedUpgrade { changes, deferred }
+    }
+
+    fn plan_moves<'c>(
         &mut self,
         judged: impl IntoIterator<Item = (usize, &'c FetchedRelease<Judged>)>,
     ) -> Vec<Change> {
@@ -2972,7 +3024,9 @@ impl<'a, 'b> ProjectUpgradeExecutor<'a, 'b> {
                     if let Some(origin) = self.origin_of(dep, copy) {
                         self.provenance.failed(origin, diagnostic.clone());
                     }
-                    self.acc.errors.push(diagnostic);
+                    if !self.acc.errors.contains(&diagnostic) {
+                        self.acc.errors.push(diagnostic);
+                    }
                     continue;
                 }
             };
@@ -3104,7 +3158,7 @@ impl<'a, 'b> ProjectUpgradeExecutor<'a, 'b> {
                     first.package == dep.package
                         && first.current == dep.current
                         && first.direct == dep.direct
-                        && first.members == dep.members
+                        && (!dep.direct || first.members == dep.members)
                 })
                 .or_else(|| self.provenance.landed_origin(dep, &self.acc.items)),
         }
@@ -5821,7 +5875,7 @@ fn same_upgrade_candidate(change: &Change, original: &Change) -> bool {
     change.package == original.package
         && change.from == original.from
         && change.direct == original.direct
-        && change.members == original.members
+        && (!change.direct || change.members == original.members)
 }
 
 fn landed_upgrade_changes(

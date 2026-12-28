@@ -95,14 +95,10 @@ pub(super) fn observe_bindings(before: &LockEdgeView, after: &LockEdgeView) -> B
             // A new block alone cannot identify its predecessor. Warn only if a
             // binding between surviving targets could have changed.
             if !before.contains_package(earlier) {
-                observation.unverifiable |=
-                    before.qualified.iter().any(|((old, name), entries)| {
-                        name == dependency
-                            && old.name == block.name
-                            && old.source() == block.source()
-                            && !after.contains_package(old)
-                            && entries != after_entries
-                            && possible_rebind(name, before, entries, after, after_entries)
+                observation.unverifiable |= before
+                    .changed_bindings(after, block, dependency, after_entries)
+                    .any(|entries| {
+                        possible_rebind(dependency, before, entries, after, after_entries)
                     });
             }
             continue;

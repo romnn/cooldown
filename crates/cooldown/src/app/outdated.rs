@@ -906,9 +906,9 @@ fn take_copy(
     wanted: impl Fn(&PlannedCopy) -> bool,
 ) -> Option<PlannedCopy> {
     let copies = plan.get_mut(&(dep.package.clone(), dep.current.clone(), dep.direct))?;
-    let at = copies
-        .iter()
-        .position(|copy| copy.fact.dependency.members == dep.members && wanted(copy))?;
+    let at = copies.iter().position(|copy| {
+        (!dep.direct || copy.fact.dependency.members == dep.members) && wanted(copy)
+    })?;
     Some(copies.swap_remove(at))
 }
 

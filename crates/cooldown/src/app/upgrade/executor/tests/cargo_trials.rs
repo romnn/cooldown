@@ -657,6 +657,12 @@ impl ToolRead for FakeCargo {
             for &(child, parent) in self.followers {
                 if child == name {
                     dep.direct = false;
+                    if versions[parent] != "1.0.0" {
+                        dep.members.push(cooldown_core::MemberRef {
+                            name: "extra".into(),
+                            path: "extra".into(),
+                        });
+                    }
                     let exact = parent == "sibling" && versions[parent] == "1.0.0";
                     dep.graph_ceiling = exact.then(|| dep.current.clone());
                     dep.hold_edges = vec![hold(parent, &versions[parent], "1.0.0", exact)];
@@ -2430,7 +2436,7 @@ async fn a_refused_crossing_keeps_the_older_compatible_patch() -> eyre::Result<(
 }
 
 #[tokio::test]
-async fn a_deferred_crossing_cannot_defer_its_own_follower_again() -> eyre::Result<()> {
+async fn a_deferred_copy_keeps_its_patch_when_its_crossing_is_refused() -> eyre::Result<()> {
     let CargoFixture {
         directory: _directory,
         workspace,
@@ -2444,16 +2450,19 @@ async fn a_deferred_crossing_cannot_defer_its_own_follower_again() -> eyre::Resu
         Vec::new(),
         Overrides {
             crossings: &["parent"],
-            followers: &[("child", "parent"), ("parent", "sibling")],
-            releases: BTreeMap::from(["child", "parent", "sibling"].map(|name| {
+            followers: &[("parent", "sibling")],
+            releases: BTreeMap::from([
                 (
-                    name.to_owned(),
-                    vec![
-                        release("1.0.0", false),
-                        release(if name == "child" { "1.1.0" } else { "2.0.0" }, false),
-                    ],
-                )
-            })),
+                    "sibling".to_owned(),
+                    vec![release("1.0.0", false), release("2.0.0", false)],
+                ),
+                (
+                    "parent".to_owned(),
+                    ["1.0.0", "1.1.0", "2.0.0"]
+                        .map(|v| release(v, false))
+                        .into(),
+                ),
+            ]),
             ..Overrides::default()
         },
     )?;
@@ -2464,7 +2473,108 @@ async fn a_deferred_crossing_cannot_defer_its_own_follower_again() -> eyre::Resu
         })
         .await;
     assert_eq!(outcome.exit, Exit::Ok, "{:?}", outcome.errors);
-    assert_eq!(lock(&project)?["child"], "1.1.0");
+    assert_eq!(lock(&project)?["sibling"], "2.0.0");
+    assert_eq!(lock(&project)?["parent"], "1.1.0");
+    Ok(())
+}
+
+fn child_crossing(
+    floats: &'static [(&'static str, &'static str, &'static str)],
+) -> eyre::Result<CargoFixture> {
+    fixture_with(
+        Resolver::Scripted { held: &[] },
+        1,
+        false,
+        Vec::new(),
+        Overrides {
+            crossings: &["child"],
+            followers: &[("child", "parent")],
+            floats,
+            releases: BTreeMap::from([(
+                "child".to_owned(),
+                vec![release("1.0.0", false), release("2.0.0", false)],
+            )]),
+            ..Overrides::default()
+        },
+    )
+}
+
+#[tokio::test]
+async fn a_crossing_cannot_undo_an_earlier_upgrade() -> eyre::Result<()> {
+    let CargoFixture {
+        directory: _directory,
+        workspace,
+        project,
+    } = child_crossing(&[("child@2.0.0", "parent", "1.0.0")])?;
+    let outcome = workspace
+        .upgrade(&RunOpts {
+            allow_major: true,
+            ..RunOpts::default()
+        })
+        .await;
+    assert_eq!(outcome.exit, Exit::Ok, "{:?}", outcome.errors);
+    assert_eq!(lock(&project)?["parent"], "1.1.0");
+    assert_eq!(lock(&project)?["child"], "1.0.0");
+    Ok(())
+}
+
+#[tokio::test]
+async fn outdated_keeps_a_transitive_crossing_when_reaching_members_change() -> eyre::Result<()> {
+    let CargoFixture {
+        directory: _directory,
+        workspace,
+        ..
+    } = child_crossing(&[])?;
+    let outdated = workspace
+        .outdated(&RunOpts {
+            allow_major: true,
+            transitive: true,
+            ..RunOpts::default()
+        })
+        .await;
+    assert_eq!(
+        verdict_of(&outdated, "child"),
+        (OutdatedStatus::Adoptable, Some("2.0.0".to_string()))
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_failed_lookup_of_a_new_transitive_copy_is_reported_once() -> eyre::Result<()> {
+    let CargoFixture {
+        directory: _directory,
+        workspace,
+        project,
+    } = fixture_with(
+        Resolver::Scripted { held: &[] },
+        1,
+        false,
+        Vec::new(),
+        Overrides {
+            crossings: &["holder"],
+            followers: &[("holder", "parent")],
+            floats: &[("parent@1.1.0", "holder", "1.0.0")],
+            unavailable: &["holder"],
+            ..Overrides::default()
+        },
+    )?;
+    let outcome = workspace
+        .upgrade(&RunOpts {
+            allow_major: true,
+            ..RunOpts::default()
+        })
+        .await;
+    assert_eq!(lock(&project)?["parent"], "1.1.0");
+    assert_eq!(
+        outcome
+            .errors
+            .iter()
+            .filter(|e| e.package.as_deref() == Some("holder"))
+            .count(),
+        1,
+        "{:?}",
+        outcome.errors
+    );
     Ok(())
 }
 
@@ -4632,13 +4742,8 @@ async fn a_release_a_later_batch_brings_back_holds_nothing() -> eyre::Result<()>
     Ok(())
 }
 
-/// A move the first pass landed is no landing for `outdated` once a follower pass drops the
-/// package from the lock, though `upgrade` still reports the first pass's row: only the lock the
-/// dry run left proves one (#173).
-/// The fake drops the declared sibling to stand in for a transitive the follower's move orphans,
-/// which Cargo's lock diff reports no row for.
 #[tokio::test]
-async fn a_landing_a_later_pass_dropped_is_not_adoptable() -> eyre::Result<()> {
+async fn a_follower_cannot_drop_an_earlier_landing() -> eyre::Result<()> {
     let CargoFixture {
         directory: _directory,
         workspace,
@@ -4668,7 +4773,12 @@ async fn a_landing_a_later_pass_dropped_is_not_adoptable() -> eyre::Result<()> {
     assert_eq!(
         rows(&upgrade),
         [
-            row("child", "1.0.0", "1.1.0", None),
+            row(
+                "child",
+                "1.0.0",
+                "1.1.0",
+                Some(SkipReason::ResolverConflict)
+            ),
             row("parent", "1.0.0", "2.0.0", None),
             row("sibling", "1.0.0", "1.1.0", None),
         ]
@@ -4679,11 +4789,11 @@ async fn a_landing_a_later_pass_dropped_is_not_adoptable() -> eyre::Result<()> {
     );
     assert_eq!(
         verdict_of(&outdated, "child"),
-        (OutdatedStatus::Adoptable, Some("1.1.0".to_string()))
+        (OutdatedStatus::Blocked, Some("1.1.0".to_string()))
     );
     assert_eq!(
         verdict_of(&outdated, "sibling"),
-        (OutdatedStatus::Blocked, Some("1.1.0".to_string()))
+        (OutdatedStatus::Adoptable, Some("1.1.0".to_string()))
     );
     Ok(())
 }
