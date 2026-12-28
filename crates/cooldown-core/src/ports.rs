@@ -263,6 +263,20 @@ pub trait ToolRead: Send + Sync {
     /// Returns a [`CoreError`] if the lock cannot be read or parsed.
     async fn unjudged(&self, project: &Project) -> Result<Vec<UnjudgedPackage>>;
 
+    /// The canonical root directories of the other projects that share one build with `project`, as
+    /// the modules of a Go workspace do.
+    ///
+    /// `dependencies` lists a version that none of them requires itself for each of them, with a
+    /// [`graph_ceiling`](Dependency::graph_ceiling).
+    /// So a change of one project can bring in a version that the policy of another one forbids.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`CoreError`] if the projects cannot be read.
+    async fn build_partners(&self, _project: &Project) -> Result<Vec<Utf8PathBuf>> {
+        Ok(Vec::new())
+    }
+
     /// The adapter's configured version-only invocation, when it has a native driver.
     fn version_command(&self) -> Option<crate::trace::ToolVersionCommand> {
         None

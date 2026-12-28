@@ -1172,6 +1172,50 @@ fn every_workspace_module_is_judged_by_its_own_go_mod() {
     }
 }
 
+/// A version that only a dependency requires belongs to every module of the workspace. So an upgrade
+/// of one module must not bring in a version that the policy of another one forbids (#498).
+#[test]
+fn an_upgrade_respects_the_policies_of_the_other_workspace_modules() {
+    skip_if_missing!("go");
+    let (cobra, md2man) = ("github.com/spf13/cobra", "github.com/cpuguy83/go-md2man/v2");
+    let fixture = Fixture::new();
+    fixture.write("go.work", "go 1.21\n\nuse (\n\t./app\n\t./docs\n)\n");
+    write_module(&fixture, "app", cobra, "v1.7.0");
+    write_module(&fixture, "docs", md2man, "v2.0.2");
+    fixture.write("cooldown.toml", r#"freeze = "2026-01-01""#);
+    let policy = formatdoc! {r#"
+        [package."{md2man}"]
+        freeze = "2024-01-01"
+    "#};
+    fixture.write("docs/cooldown.toml", &policy);
+    let before = fixture.cooldown_json(&["check"]);
+    assert!(before.ok(), "{before:#?}");
+
+    // The newest cobra needs go-md2man v2.0.6 of 2024.
+    let upgrade = ["upgrade", "--package", cobra];
+    for run in [&[&upgrade[..], &["--dry-run"]].concat()[..], &upgrade] {
+        let held = fixture.cooldown_json(run);
+        assert!(held.ok() && held.applied_names().is_empty(), "{held:#?}");
+        let row = held.items().iter().find(|row| row["name"] == cobra);
+        assert_eq!(
+            row.expect("a row")["skipped"]["offending"],
+            md2man,
+            "{held:#?}"
+        );
+    }
+    let after = fixture.cooldown_json(&["check"]);
+    assert!(after.ok(), "{after:#?}");
+
+    // Without that policy the same upgrade lands.
+    std::fs::remove_file(fixture.root().join("docs/cooldown.toml")).expect("remove the policy");
+    let upgraded = fixture.cooldown_json(&upgrade);
+    assert_eq!(
+        upgraded.applied_names(),
+        [cobra.to_string()].into(),
+        "{upgraded:#?}"
+    );
+}
+
 fn sibling_workspace() -> Fixture {
     let fixture = Fixture::new();
     // Seed valid sums before adding the import that only the workspace can resolve.

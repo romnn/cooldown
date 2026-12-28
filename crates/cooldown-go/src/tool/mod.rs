@@ -227,6 +227,10 @@ impl ToolRead for GoTool {
         graph::dependencies(&self.go.project(&project.root).await?, registry_of, scope).await
     }
 
+    async fn build_partners(&self, project: &Project) -> Result<Vec<Utf8PathBuf>> {
+        self.go.siblings(&project.root).await
+    }
+
     async fn native_policy(&self, _project: &Project) -> Result<Option<NativePolicyLayer>> {
         Ok(None) // Go has no native cooldown config.
     }

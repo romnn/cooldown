@@ -32,6 +32,7 @@ use self::transitive_gate::{
     package_label,
 };
 pub(super) use self::transitive_gate::{unauthorized_crossings, violation_identity};
+use crate::app::ProjectCtx;
 use crate::app::advisories::{
     AdvisoryPackages, ClassifiedAdvisories, ProjectAdvisories, advisory_fetch_policy,
 };
@@ -3771,7 +3772,7 @@ impl<'a, 'b> ProjectUpgradeExecutor<'a, 'b> {
             .starting_pins
             .get(&declaration_id(dep))
             .is_some_and(|pins| pins.iter().any(|pin| pin.version == dep.current));
-        if self.is_acknowledged(dep) {
+        if self.is_acknowledged(dep, self.project_label()) {
             Some(room::Immovable::Acknowledged)
         } else if locked_before_the_run
             && !Workspace::package_in_scope(self.ctx.opts, &dep.package.name)
@@ -3786,11 +3787,11 @@ impl<'a, 'b> ProjectUpgradeExecutor<'a, 'b> {
         }
     }
 
-    /// Whether the baseline acknowledges the locked version of `dep`.
-    fn is_acknowledged(&self, dep: &Dependency) -> bool {
+    /// Whether the baseline acknowledges the locked version of `dep` in `project`.
+    fn is_acknowledged(&self, dep: &Dependency, project: &str) -> bool {
         self.ws.baseline.is_acknowledged(
             self.ctx.tool_name(),
-            self.project_label(),
+            project,
             &dep.package.name,
             dep.current.as_str(),
             dep.package.registry.as_deref(),
@@ -5626,6 +5627,7 @@ impl<'a, 'b> ProjectUpgradeExecutor<'a, 'b> {
                 version: dep.current.clone(),
             })
             .collect();
+        let partners = self.build_partners().await?;
         let rctx = Workspace::resolve_ctx(self.ctx.pctx, self.ctx.opts);
         let fctx = Workspace::fetch_context(self.ctx.pctx, self.ctx.opts);
         let fetched = self
@@ -5651,7 +5653,8 @@ impl<'a, 'b> ProjectUpgradeExecutor<'a, 'b> {
         } in fetched
         {
             let locked = result?;
-            let judged = self.judge_locked(&dep, &locked, &graph_releases, &rctx, &mut gate);
+            let judged =
+                self.judge_locked(&dep, &locked, &graph_releases, &rctx, &partners, &mut gate);
             if collect_pins {
                 if let Some(published_at) = judged.published_at {
                     self.published_times.insert(
@@ -5678,16 +5681,34 @@ impl<'a, 'b> ProjectUpgradeExecutor<'a, 'b> {
         Ok(gate)
     }
 
+    /// The other projects of the run that share one build with this one.
+    async fn build_partners(&self) -> cooldown_core::Result<Vec<&'a ProjectCtx>> {
+        let ws = self.ws;
+        let current = self.ctx.pctx;
+        let same_tool = || (ws.projects().iter()).filter(|other| other.tool == current.tool);
+        // A trial can run in a copy, which has none of the other projects.
+        let source = same_tool().find(|other| other.rel_path == current.rel_path);
+        let source = source.unwrap_or(current);
+        let roots = self.ctx.reader.build_partners(&source.project).await?;
+        let is_partner = |other: &&ProjectCtx| {
+            (other.project.root.canonicalize_utf8()).is_ok_and(|root| roots.contains(&root))
+        };
+        Ok(same_tool().filter(is_partner).collect())
+    }
+
     /// Judges the `locked` release of `dep` by itself and by the step that brought it there, and
     /// adds what the policy holds against it to `gate`.
     ///
     /// `graph` holds every version locked now.
+    /// A version that belongs to the whole build also has to suit the policies of the `partners`,
+    /// since the next `check` judges it for each of them.
     fn judge_locked(
         &mut self,
         dep: &Dependency,
         locked: &Release,
         graph: &HashSet<LockedRelease>,
         rctx: &ResolveContext<'_>,
+        partners: &[&ProjectCtx],
         gate: &mut GraphGate,
     ) -> JudgedPin {
         // Advised with the same feed data the planner used: under the shorten mode a freshly
@@ -5725,11 +5746,20 @@ impl<'a, 'b> ProjectUpgradeExecutor<'a, 'b> {
             .young
             .as_ref()
             .or((pin.status == Status::CurrentInCooldown).then_some(&pin));
-        let acknowledged = too_young.is_some() && self.is_acknowledged(dep);
+        let acknowledged = too_young.is_some() && self.is_acknowledged(dep, self.project_label());
         self.record_advisory_evidence(dep, locked, &pin, advisory_ctx.as_ref());
-        if let Some(verdict) = too_young
-            && !acknowledged
-        {
+        let mut shared = partners.iter().filter(|_| dep.graph_ceiling.is_some());
+        let refused_by_partner = shared.find_map(|partner| {
+            let rctx = Workspace::resolve_ctx(partner, self.ctx.opts);
+            let layers = &partner.policy.layers;
+            let advisory = advisory_ctx.as_ref();
+            let pin = check_pin_advised(dep, locked, advisory, layers, &rctx, self.ws.now());
+            let refused = pin.status == Status::CurrentInCooldown
+                && !self.is_acknowledged(dep, partner.rel_path.as_str());
+            refused.then_some(pin)
+        });
+        let refused = too_young.filter(|_| !acknowledged);
+        if let Some(verdict) = refused.or(refused_by_partner.as_ref()) {
             let in_scope = Workspace::package_in_scope(self.ctx.opts, &dep.package.name);
             insert_graph_violation(&mut gate.violations, dep, in_scope);
             if !dep.direct && self.transitive_mode() != TransitiveGate::Enforce {
