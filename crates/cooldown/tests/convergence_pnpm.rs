@@ -4356,3 +4356,146 @@ fn a_mixed_catalog_bound_allows_the_current_line_as_the_only_upgrade() -> eyre::
     }
     assert_bare_pnpm_accepts_the_lock(&fixture, "verify-importers")
 }
+
+const SCALE_FREEZE: &str = "2025-03-01T00:00:00Z";
+const SCALE_UPGRADES: &[(&str, &str, &str)] = &[
+    ("kleur", "3.0.3", "4.1.5"),
+    ("picocolors", "0.2.1", "1.1.1"),
+    ("camelcase", "6.3.0", "8.0.0"),
+    ("nanoid", "4.0.2", "5.1.2"),
+    ("p-try", "2.2.0", "3.0.0"),
+    ("is-stream", "3.0.0", "4.0.1"),
+    ("is-unicode-supported", "1.3.0", "2.1.0"),
+    ("ansi-styles", "5.2.0", "6.2.1"),
+    ("has-flag", "4.0.0", "5.0.1"),
+];
+
+fn large_workspace(members: &[(&str, &str, &str)]) -> Fixture {
+    let fixture = Fixture::pnpm().tag_independent();
+    let root = serde_json::json!({
+        "name": "starchart", "private": true,
+        "dependencies": {
+            "@vue/compiler-dom": "3.5.12",
+            "react": "^18.2.0",
+            "use-sync-external-store": "1.2.2",
+            "ansi-regex": "^6.0.1",
+            "escape-string-regexp": "^4.0.0",
+            "yocto-queue": "catalog:"
+        }
+    });
+    fixture.write("package.json", &root.to_string());
+    for (index, &(name, from, _)) in members.iter().enumerate() {
+        let manifest = serde_json::json!({
+            "name": format!("quartz-{index}"),
+            "private": true,
+            "dependencies": { (name): format!("^{from}"), "source-map-js": "^1.2.1" }
+        });
+        let path = format!("stones/quartz-{index}/package.json");
+        fixture.write(&path, &manifest.to_string());
+    }
+    let patch = indoc! {"
+        diff --git a/index.js b/index.js
+        --- a/index.js
+        +++ b/index.js
+        @@ -1 +1,2 @@
+         'use strict';
+        +
+    "};
+    fixture.write("ink.patch", patch);
+    let workspace = indoc! {"
+        packages: ['stones/*']
+        catalog:
+          yocto-queue: 0.1.0
+        patchedDependencies:
+          escape-string-regexp@4.0.0: ink.patch
+        overrides:
+          ansi-regex: 6.0.1
+    "};
+    // compiler-dom pins compiler-core, whose ^1.2.0 can resolve either copy.
+    // Re-resolving it can drop the older copy even when the compiler itself stays put.
+    let seed = formatdoc! {r#"
+        {workspace}
+          "@vue/compiler-core>source-map-js": 1.2.0
+          react: 18.2.0
+    "#};
+    fixture.write("pnpm-workspace.yaml", &seed);
+    seed_lock(&fixture, SCALE_FREEZE);
+    fixture.write("pnpm-workspace.yaml", workspace);
+    seed_lock(&fixture, SCALE_FREEZE);
+    fixture
+}
+
+/// A held compiler and a peer that allows React 18 but excludes 19 must leave every
+/// independent major upgrade intact across the workspace.
+#[test]
+fn large_workspace_lands_every_independent_upgrade() -> eyre::Result<()> {
+    skip_if_missing!("pnpm", Ok(()));
+    let members = SCALE_UPGRADES.repeat(12);
+    let fixture = large_workspace(&members);
+    let releases = pnpm_releases(&fixture.read_bytes("pnpm-lock.yaml"));
+    for version in ["1.2.0", "1.2.1"] {
+        assert!(releases.contains(&("source-map-js".into(), version.into())));
+    }
+
+    let args = ["upgrade", "--major", "--freeze", SCALE_FREEZE];
+    let first = fixture.cooldown_json(&args);
+    assert!(first.ok(), "{first:?}");
+    let lock = fixture.read_bytes("pnpm-lock.yaml");
+    for (index, &(name, _, to)) in members.iter().enumerate() {
+        let member = format!("stones/quartz-{index}");
+        let bytes = fixture.read_bytes(&format!("{member}/package.json"));
+        let manifest: serde_json::Value = serde_json::from_slice(&bytes)?;
+        let version = importer_version(&lock, &member, name);
+        assert_eq!(manifest["dependencies"][name], format!("^{to}"), "{member}");
+        assert_eq!(version.as_deref(), Some(to), "{member} {name}");
+    }
+    for &(name, from, to) in SCALE_UPGRADES {
+        let expected = ChangeVersions::new(from, to);
+        assert_eq!(first.applied_change_for(name), Some(expected), "{name}");
+    }
+    // The existing caret already admits the newest React 18 release.
+    let root: serde_json::Value = serde_json::from_slice(&fixture.read_bytes("package.json"))?;
+    assert_eq!(root["dependencies"]["react"], "^18.2.0");
+    let react = importer_version(&lock, ".", "react");
+    assert_eq!(react.as_deref(), Some("18.3.1"));
+    let fallback = ChangeVersions::new("18.2.0", "18.3.1");
+    assert_eq!(first.applied_change_for("react"), Some(fallback));
+
+    assert_bare_pnpm_accepts_the_lock(&fixture, "large workspace")?;
+    let check = fixture.cooldown_json(&["check", "--freeze", SCALE_FREEZE]);
+    assert!(check.ok(), "{check:?}");
+    assert_eq!(check.summary_violations(), 0);
+
+    let files = support::project_files(fixture.root());
+    let second = fixture.cooldown_json(&args);
+    assert!(second.ok(), "{second:?}");
+    assert_eq!(second.summary_applied(), 0, "{second:?}");
+    assert!(
+        files == support::project_files(fixture.root()),
+        "second upgrade changed files"
+    );
+    for report in [&first, &second] {
+        assert!(report.skipped_reasons_for("react").contains("peer_held"));
+        let holds = [
+            ("react", "use-sync-external-store@1.2.2 requires react@"),
+            ("use-sync-external-store", "pinned to exactly 1.2.2"),
+            (
+                "escape-string-regexp",
+                "patchedDependencies[escape-string-regexp@4.0.0]",
+            ),
+            ("yocto-queue", "catalog.yocto-queue"),
+            ("@vue/compiler-dom", "pinned to exactly 3.5.12"),
+            ("@vue/compiler-core", "@vue/compiler-dom still binds it"),
+            ("@vue/shared", "@vue/compiler-core still binds it"),
+            ("source-map-js", "declares source-map-js too"),
+            // pnpm records the override as the specifier, but the manifest allows 6.1.0.
+            ("ansi-regex", "overrides[ansi-regex]"),
+        ];
+        assert_eq!(report.summary_skipped(), holds.len() as u64, "{report:?}");
+        for (name, reason) in holds {
+            let detail = report.skip_detail_for(name).unwrap_or_default();
+            assert!(detail.contains(reason), "{name}: {detail}");
+        }
+    }
+    Ok(())
+}
