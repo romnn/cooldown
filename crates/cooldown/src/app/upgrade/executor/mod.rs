@@ -1863,6 +1863,20 @@ impl<'a, 'b> ProjectUpgradeExecutor<'a, 'b> {
         if changes.is_empty() {
             return ControlFlow::Continue(());
         }
+        // `outdated` shows the window and the age of the version that the crossing aims at.
+        for (copy, fact) in judged.into_iter().enumerate() {
+            if Self::crossing(&fact).is_some()
+                && let Some(origin) = self.origin_of(&fact.dependency, copy)
+                && let Some(copies) = self
+                    .acc
+                    .facts
+                    .as_mut()
+                    .and_then(|facts| facts.copies.as_mut())
+                && let Some(planned) = copies.get_mut(origin)
+            {
+                planned.fact.result = fact.result;
+            }
+        }
         Box::pin(self.run_lock_upgrades(changes, state)).await
     }
 

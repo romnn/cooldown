@@ -5272,12 +5272,13 @@ fn a_transitive_crossing_cannot_cost_its_requirers_upgrade() {
         "--package",
         "rand",
     ]);
-    assert!(
-        preview.items().iter().any(|row| row["name"] == "rand"
-            && row["current"] == "0.8.4"
-            && row["adoptableTarget"] == "0.9.0"),
-        "{preview:?}"
-    );
+    let row = preview.items().iter().find(|row| row["name"] == "rand");
+    let row = row.unwrap_or_else(|| panic!("{preview:?}"));
+    assert_eq!(row["current"], "0.8.4", "{preview:?}");
+    assert_eq!(row["adoptableTarget"], "0.9.0", "{preview:?}");
+    // The age belongs to 0.9.0, published on 2025-01-27, and not to the patch before it.
+    let age = row["candidateAgeDays"].as_f64().unwrap();
+    assert!((30.0..40.0).contains(&age), "{preview:?}");
     let upgrade = fixture.cooldown_json(&[
         "upgrade",
         "--dry-run",
