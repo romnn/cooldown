@@ -622,39 +622,39 @@ impl GoProject {
     /// `go.mod`) correctly keeps its `+incompatible` line. Sourcing candidates from here is what
     /// makes cooldown "only suggest what Go would".
     async fn list_versions(&self, paths: &[String]) -> Result<GoVersions, CoreError> {
-        if paths.is_empty() {
-            return Ok(HashMap::new());
-        }
-
-        // With `-e`, a module whose versions cannot be listed does not take those of the others along.
-        let mut args = vec!["list", "-m", "-e", "-versions", "-json"];
-        let stdout = if self.workspace.is_some() {
-            // In a workspace, `go` records the checksums it still needs in `go.work.sum`, never in
-            // the module, and it refuses `-modfile`.
-            args.extend(paths.iter().map(String::as_str));
-            self.run(&args).await?
-        } else {
-            // Determining which versions Go would select means fetching each module's go.mod, which
-            // can require go.sum entries the lock does not yet carry — so it needs `-mod=mod`, which
-            // writes those (benign, additive) entries. To keep this a pure read, point `go` at a
-            // throwaway copy of the lock via `-modfile` (its checksum file is the sibling `.sum`);
-            // the real go.mod and go.sum are never touched. The copy lives in the module's root so
-            // relative `replace` paths still resolve, and a Drop guard removes it on every exit path.
-            let temp = TempModfile::create(&self.root)?;
-            let modfile_arg = format!("-modfile={}", temp.modfile_name);
-            args.extend(["-mod=mod", &modfile_arg]);
-            args.extend(paths.iter().map(String::as_str));
-            self.run(&args).await?
-        };
-
         let mut out = HashMap::new();
-        let de = serde_json::Deserializer::from_str(&stdout);
-        for value in de.into_iter::<ModuleJson>() {
-            let module = value.map_err(|e| {
-                CoreError::LockUnreadable(format!("go list -m -versions -json: {e}"))
-            })?;
-            if module.error.is_none() {
-                out.insert(module.path, module.versions.unwrap_or_default());
+        // Windows allows no more than 32,767 characters for a command.
+        for paths in paths.chunks(200) {
+            // With `-e`, a module whose versions cannot be listed does not take those of the others
+            // along.
+            let mut args = vec!["list", "-m", "-e", "-versions", "-json"];
+            let stdout = if self.workspace.is_some() {
+                // In a workspace, `go` records the checksums it still needs in `go.work.sum`, never
+                // in the module, and it refuses `-modfile`.
+                args.extend(paths.iter().map(String::as_str));
+                self.run(&args).await?
+            } else {
+                // Determining which versions Go would select means fetching each module's go.mod,
+                // which can require go.sum entries the lock does not yet carry — so it needs
+                // `-mod=mod`, which writes those (benign, additive) entries. To keep this a pure
+                // read, point `go` at a throwaway copy of the lock via `-modfile` (its checksum file
+                // is the sibling `.sum`); the real go.mod and go.sum are never touched. The copy
+                // lives in the module's root so relative `replace` paths still resolve, and a Drop
+                // guard removes it on every exit path.
+                let temp = TempModfile::create(&self.root)?;
+                let modfile_arg = format!("-modfile={}", temp.modfile_name);
+                args.extend(["-mod=mod", &modfile_arg]);
+                args.extend(paths.iter().map(String::as_str));
+                self.run(&args).await?
+            };
+            let de = serde_json::Deserializer::from_str(&stdout);
+            for value in de.into_iter::<ModuleJson>() {
+                let module = value.map_err(|e| {
+                    CoreError::LockUnreadable(format!("go list -m -versions -json: {e}"))
+                })?;
+                if module.error.is_none() {
+                    out.insert(module.path, module.versions.unwrap_or_default());
+                }
             }
         }
         Ok(out)

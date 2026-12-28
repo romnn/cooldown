@@ -90,20 +90,11 @@ pub(super) async fn releases(
 
     // Only Go's own list decides about the module's own path: that of a proxy also has the versions
     // that their author retracted, and pre-module and `+incompatible` tags that Go never selects.
-    let own_versions = match go_versions {
-        // Go lists only tags, so the newest commit of a module without any is asked for apart.
-        Some([]) => {
-            let latest = proxy.latest(module).await?.map(|latest| latest.version);
-            Vec::from_iter(latest.filter(|version| semver::is_pseudo(version)))
-        }
-        Some(versions) => versions.to_vec(),
-        None => {
-            let mut gaps = unanswered.lock();
-            let gaps = gaps.entry(module.clone()).or_default();
-            gaps.paths.insert(module.clone());
-            Vec::new()
-        }
-    };
+    if go_versions.is_none() {
+        let mut gaps = unanswered.lock();
+        gaps.entry(module.clone()).or_default().unlisted = true;
+    }
+    let own_versions = go_versions.unwrap_or_default().to_vec();
     let own_path = own_path_releases(proxy, module, current, own_versions).await?;
     // Each release keeps the path it came from so its major and declaration agree.
     let mut raw: Vec<(String, RawRelease)> = own_path

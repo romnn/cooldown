@@ -1039,27 +1039,19 @@ fn client(url: &str, cache: &tempfile::TempDir, offline: bool) -> Result<GoProxy
 async fn the_list_of_a_proxy_offers_no_version_that_go_does_not_name() -> eyre::Result<()> {
     let module = "example.com/fern";
     let own = Some(module);
-    let mut routes = declaring_routes(module, &[("v1.0.0", own), ("v1.1.0", own)]);
-    let latest = r#"{"Version":"v1.1.0","Time":"2026-01-01T00:00:00Z"}"#;
-    routes.insert(format!("/{module}/@latest"), (200, latest));
-    let server = TestServer::new(routes);
+    let server = TestServer::new(declaring_routes(
+        module,
+        &[("v1.0.0", own), ("v1.1.0", own)],
+    ));
     let fixture = ProxyFixture::new(&server, HttpOptions::default())?;
-
     let locked = dep(module, "v1.0.0");
-    for (native, asked) in [(Some(&[][..]), false), (None, true)] {
-        let releases = releases::releases(
-            &fixture.proxy,
-            &locked,
-            CandidateScope::CurrentMajorOnly,
-            native,
-            &fixture.unanswered,
-        );
-        assert_eq!(release_versions(&releases.await?), ["v1.0.0"]);
-        let gaps = fixture.unanswered.lock();
-        let reported = gaps
-            .get(module)
-            .is_some_and(|gaps| gaps.paths.contains(module));
-        assert_eq!(reported, asked, "{native:?}");
+    for (native, unlisted) in [(Some(&[][..]), false), (None, true)] {
+        let scope = CandidateScope::CurrentMajorOnly;
+        let (proxy, gaps) = (&fixture.proxy, &fixture.unanswered);
+        let releases = releases::releases(proxy, &locked, scope, native, gaps).await?;
+        assert_eq!(release_versions(&releases), ["v1.0.0"]);
+        let reported = gaps.lock().get(module).is_some_and(|gaps| gaps.unlisted);
+        assert_eq!(reported, unlisted, "{native:?}");
     }
     Ok(())
 }
@@ -1477,7 +1469,10 @@ fn workspace_go(base: &camino::Utf8Path, proxy: &str) -> eyre::Result<Utf8PathBu
               "list -m -json all")
                 test ! -f ../graph-error
                 echo '{{"Path":"example.org/moss","Version":"v1.0.0"}}'
-                echo '{{"Path":"example.org/lichen","Version":"v1.0.0"}}' ;;
+                echo '{{"Path":"example.org/lichen","Version":"v1.0.0"}}'
+                test ! -f ../added || echo '{{"Path":"example.org/reed","Version":"v1.0.0"}}' ;;
+              *-versions*example.org/reed)
+                echo '{{"Path":"example.org/reed","Versions":["v1.0.0"]}}' ;;
               *-versions*)
                 echo '{{"Path":"example.org/moss","Versions":["v1.0.0","v1.1.0"]}}'
                 echo '{{"Path":"example.org/lichen","Error":{{"Err":"unavailable"}}}}' ;;
@@ -1523,8 +1518,15 @@ async fn online_version_probes_survive_missing_rules_and_keep_graph_failures() -
     };
     let project = workspace_project(root);
     // The sibling has no readable manifest, so the list belongs to this run alone.
-    let lists = client()?.project_version_lists(&project).await?;
-    assert_eq!(lists["example.org/moss"], ["v1.0.0", "v1.1.0"]);
+    let tool = client()?;
+    let (moss, lichen, reed) = ("example.org/moss", "example.org/lichen", "example.org/reed");
+    let versions = Some(vec!["v1.0.0".to_string(), "v1.1.0".to_string()]);
+    assert_eq!(tool.listed_versions(&project, moss).await?, versions);
+    assert_eq!(tool.listed_versions(&project, lichen).await?, None);
+    // A trial can bring in a module that the first question did not cover.
+    std::fs::write(base.join("added"), "")?;
+    let versions = Some(vec!["v1.0.0".to_string()]);
+    assert_eq!(tool.listed_versions(&project, reed).await?, versions);
     std::fs::write(base.join("hill/go.mod.json"), "{}")?;
     let replayed = Go::new(true)
         .with_program(script.as_str())
@@ -1535,10 +1537,10 @@ async fn online_version_probes_survive_missing_rules_and_keep_graph_failures() -
     let tool = client()?;
     let failure = base.join("graph-error");
     std::fs::write(&failure, "")?;
-    assert!(tool.project_version_lists(&project).await.is_err());
+    assert!(tool.listed_versions(&project, moss).await.is_err());
     // The other modules of the project get the same answer without another attempt.
     std::fs::remove_file(failure)?;
-    assert!(tool.project_version_lists(&project).await.is_err());
+    assert!(tool.listed_versions(&project, lichen).await.is_err());
     Ok(())
 }
 
