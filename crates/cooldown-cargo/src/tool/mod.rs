@@ -130,12 +130,6 @@ impl GeneratedFacts {
     }
 }
 
-/// Constraints from the same metadata read as the dependencies under consideration.
-struct ProjectConstraints {
-    rust_versions: Vec<RustVersion>,
-    requirements: HashMap<PackageKey, Vec<semver::VersionReq>>,
-}
-
 /// The Rust/Cargo implementation of the [`Tool`](cooldown_core::Tool) port.
 ///
 /// Pairs the crates.io sparse-index client ([`CratesIoIndex`]) with a [`Cargo`]
@@ -148,7 +142,9 @@ pub struct CargoTool {
     /// (workspace membership cannot change within a run). A staged copy is a root of its own and
     /// establishes its own.
     generated: tokio::sync::Mutex<HashMap<Utf8PathBuf, Arc<GeneratedFacts>>>,
-    constraints: parking_lot::Mutex<HashMap<Utf8PathBuf, Arc<ProjectConstraints>>>,
+    /// The Rust versions the resolver of each project root heeds ([`msrv::heeded`]), established by
+    /// the dependency read whose rows the releases are then classified for.
+    rust_versions: parking_lot::Mutex<HashMap<Utf8PathBuf, Vec<RustVersion>>>,
     /// The `(name, from, to)` moves a precise pin refused on their own during this run.
     ///
     /// Ordinary pin batches route it to its precise pin to avoid repeated bisection.
@@ -235,7 +231,7 @@ impl CargoTool {
             index,
             cargo: Cargo::new(),
             generated: tokio::sync::Mutex::new(HashMap::new()),
-            constraints: parking_lot::Mutex::new(HashMap::new()),
+            rust_versions: parking_lot::Mutex::new(HashMap::new()),
             refused_alone: parking_lot::Mutex::new(HashSet::new()),
             refusal_constraints: parking_lot::Mutex::new(HashMap::new()),
             lockstep: LockstepEdges::default(),
@@ -622,23 +618,12 @@ impl ToolRead for CargoTool {
         crate::lockstep::release_companions(change, graph)
     }
 
-    fn transitive_upgrades(
-        &self,
-        project: &Project,
-    ) -> Option<Arc<cooldown_core::TransitiveUpgrades>> {
-        let constraints = self.constraints.lock().get(&project.root)?.clone();
-        Some(Arc::new(move |dep, releases| {
-            let key = PackageKey::new(&dep.package.name, dep.current.as_str());
-            let requirements = constraints.requirements.get(&key)?;
-            let current = version::major_key(dep.current.as_str());
-            let admitted = |release: &&Release| {
-                release.major == current
-                    || version::parse(release.version.as_str()).is_some_and(|candidate| {
-                        requirements.iter().all(|req| req.matches(&candidate))
-                    })
-            };
-            Some(releases.iter().filter(admitted).cloned().collect())
-        }))
+    fn requirers_admit(&self, dep: &Dependency, version: &Version) -> bool {
+        !dep.hold_edges.is_empty()
+            && dep
+                .hold_edges
+                .iter()
+                .all(|edge| version::version_in_range(&edge.requirement, version.as_str()))
     }
 
     fn compare_versions(
@@ -659,13 +644,10 @@ impl ToolRead for CargoTool {
         edges::enforce::ensure_no_pending(project)?;
         let graph = self.locked_reader().graph(project).await?;
         self.remember_generated_facts(project, &graph).await?;
-        let constraints = ProjectConstraints {
-            rust_versions: msrv::heeded(project, &graph, &CargoEnvironment::current())?,
-            requirements: graph.transitive_requirements(),
-        };
-        self.constraints
+        let heeded = msrv::heeded(project, &graph, &CargoEnvironment::current())?;
+        self.rust_versions
             .lock()
-            .insert(project.root.clone(), Arc::new(constraints));
+            .insert(project.root.clone(), heeded);
         let reaching = graph.reaching_members_by_node();
         let mut deps = Vec::new();
         for (id, info) in &graph.packages {
@@ -796,10 +778,10 @@ impl ReleaseFetcher for CargoTool {
     }
 
     fn classify_for_project(&self, dep: &Dependency, project: &Project, releases: &mut [Release]) {
-        let constraints = self.constraints.lock();
-        let heeded = constraints
+        let rust_versions = self.rust_versions.lock();
+        let heeded = rust_versions
             .get(&project.root)
-            .map(|project| project.rust_versions.as_slice())
+            .map(Vec::as_slice)
             .unwrap_or_default();
         msrv::keep_unsupported(heeded, &dep.current, releases);
         if let Some(requirement) = dep.declared_bound.as_deref() {
@@ -5229,12 +5211,9 @@ impl CargoTool {
         let initial = plan
             .initial_lock_snapshot
             .as_deref()
-            .map(|bytes| {
-                let text = std::str::from_utf8(bytes)
-                    .map_err(|err| CoreError::LockUnreadable(err.to_string()))?;
-                CargoLock::parse(text)
-            })
-            .transpose()?;
+            .map(captured_lock)
+            .transpose()?
+            .flatten();
         let before = initial.as_ref().or(before);
         // Authored direct intent comes from Cargo's resolved edges, including renamed and
         // workspace-inherited declarations, after generated projections and edge policy settle.
@@ -5351,6 +5330,18 @@ fn edge_baseline(
     }
 }
 
+fn captured_lock(images: &FileImages) -> Result<Option<CargoLock>> {
+    images
+        .get(Utf8Path::new("Cargo.lock"))
+        .map(|captured| match captured {
+            Some(bytes) => std::str::from_utf8(bytes)
+                .map_err(|err| CoreError::LockUnreadable(format!("Cargo.lock: {err}")))
+                .and_then(CargoLock::parse),
+            None => Ok(CargoLock::default()),
+        })
+        .transpose()
+}
+
 /// The comparison of two images of `Cargo.lock` and of the manifests captured beside it (see
 /// [`moves::compare`]); a lock captured absent holds no block, and an image that did not capture
 /// the lock compares to nothing.
@@ -5365,18 +5356,8 @@ fn compare_images(
     after: &FileImages,
     generated: &GeneratedMembers,
 ) -> Result<LockComparison> {
-    let parse = |images: &FileImages| {
-        images
-            .get(Utf8Path::new("Cargo.lock"))
-            .map(|captured| match captured {
-                Some(bytes) => std::str::from_utf8(bytes)
-                    .map_err(|err| CoreError::LockUnreadable(format!("Cargo.lock: {err}")))
-                    .and_then(CargoLock::parse),
-                None => Ok(CargoLock::default()),
-            })
-            .transpose()
-    };
-    let (Some(before_lock), Some(after_lock)) = (parse(before)?, parse(after)?) else {
+    let (Some(before_lock), Some(after_lock)) = (captured_lock(before)?, captured_lock(after)?)
+    else {
         return Ok(LockComparison::default());
     };
     let (before_manifests, after_manifests) = (manifests(before), manifests(after));
@@ -6203,15 +6184,14 @@ impl ToolWrite for CargoTool {
         edges::enforce::recover_pending(project, authority)
     }
 
-    async fn lock_edge_snapshot(
-        &self,
-        project: &Project,
-    ) -> Result<Option<cooldown_core::EdgeSnapshot>> {
+    async fn lock_edge_snapshot(&self, project: &Project) -> Result<Option<FileImages>> {
         let facts = self.generated_facts(project, None).await?;
-        Ok(Some(cooldown_core::EdgeSnapshot {
-            lock: std::fs::read(project.root.join("Cargo.lock"))?,
-            manifests: facts.manifests(project),
-        }))
+        let mut images = facts.manifests(project);
+        images.insert(
+            "Cargo.lock".into(),
+            Some(std::fs::read(project.root.join("Cargo.lock"))?),
+        );
+        Ok(Some(images))
     }
 
     /// Final edge-binding enforcement and run-start-to-final audit.
@@ -6220,20 +6200,19 @@ impl ToolWrite for CargoTool {
         mutation: &PreparedMutation,
         owned: &mut ProjectMutationState,
         policy: EdgePolicy,
-        before: &cooldown_core::EdgeSnapshot,
+        before: &FileImages,
         committed: &[EdgeRebind],
     ) -> Result<EdgeNormalizationReport> {
         let (project, _, journal) = mutation.parts_for(self)?;
-        let before_lock = std::str::from_utf8(&before.lock)
-            .map_err(|error| CoreError::LockUnreadable(format!("Cargo.lock snapshot: {error}")))
-            .and_then(CargoLock::parse)?;
+        let before_lock = captured_lock(before)?
+            .ok_or_else(|| CoreError::LockUnreadable("Cargo.lock missing from snapshot".into()))?;
         let current_lock = read_lock(project)?;
         let generated = self.generated_facts(project, None).await?;
         let baseline = edge_baseline(
             project,
             &before_lock,
             &current_lock,
-            &before.manifests,
+            before,
             &generated.manifests(project),
         );
         let needs_graph = correction_needs_graph(policy, Some(&baseline));
@@ -6837,7 +6816,10 @@ mod tests {
         ));
         let plan = Plan {
             single_copy: policy,
-            initial_lock_snapshot: Some(Arc::from(initial.as_bytes())),
+            initial_lock_snapshot: Some(Arc::new(FileImages::from([(
+                "Cargo.lock".into(),
+                Some(initial.as_bytes().to_vec()),
+            )]))),
             ..Plan::default()
         };
         tool.guard_after_resolve(&project, Some(&before), &after, Some(graph), &plan, None)
@@ -8682,7 +8664,7 @@ mod tests {
                 &mutation,
                 &mut mutation.journal().capture_state()?,
                 EdgePolicy::None,
-                &cooldown_core::EdgeSnapshot::default(),
+                &FileImages::default(),
                 &[],
             )
             .await;

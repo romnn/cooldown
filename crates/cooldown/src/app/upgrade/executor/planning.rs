@@ -32,7 +32,7 @@ pub(crate) struct UpgradeJudge<'a> {
     pub(crate) opts: &'a RunOpts,
     pub(crate) now: Timestamp,
     pub(crate) advisories: Option<&'a ProjectAdvisories>,
-    pub(crate) transitive: Option<&'a cooldown_core::TransitiveUpgrades>,
+    pub(crate) allow_transitive_major: bool,
 }
 
 impl UpgradeJudge<'_> {
@@ -40,20 +40,24 @@ impl UpgradeJudge<'_> {
         let advised = self
             .advisories
             .and_then(|project| project.classify(self.reader, dep, &releases));
-        let ctx = upgrade_resolve_ctx(self.pctx, self.opts);
-        let admitted = self
-            .transitive
-            .filter(|_| ctx.allow_major && !dep.direct)
-            .and_then(|filter| filter(dep, &releases));
+        let mut ctx = upgrade_resolve_ctx(self.pctx, self.opts);
+        let mut candidates = Cow::Borrowed(releases.as_slice());
+        if !dep.direct {
+            ctx.allow_major &= self.allow_transitive_major && !dep.hold_edges.is_empty();
+            if ctx.allow_major
+                && let Some(current) = releases.iter().find(|r| r.version == dep.current)
+            {
+                candidates.to_mut().retain(|r| {
+                    r.major == current.major || self.reader.requirers_admit(dep, &r.version)
+                });
+            }
+        }
         let verdict = evaluate_advised(
             &upgrade_view(dep),
-            admitted.as_deref().unwrap_or(&releases),
+            &candidates,
             advised.as_ref().map(ClassifiedAdvisories::context).as_ref(),
             &self.pctx.policy.layers,
-            &ResolveContext {
-                allow_major: ctx.allow_major && (dep.direct || admitted.is_some()),
-                ..ctx
-            },
+            &ctx,
             self.now,
         );
         Judged { releases, verdict }
@@ -317,9 +321,10 @@ impl EffectiveHold {
     /// floor ordered highest in `releases`, a bound absent from them ranking lowest.
     pub(super) fn strictest_holder(&self, releases: &[Release]) -> Option<&GraphHoldEdge> {
         let order = |edge: &GraphHoldEdge| {
+            let bound = edge.bound.as_ref()?;
             releases
                 .iter()
-                .find(|release| release.version == edge.bound)
+                .find(|release| &release.version == bound)
                 .map(|release| release.order.clone())
         };
         self.kept
@@ -375,20 +380,21 @@ pub(super) fn effective_hold(
             kept: kept_edges,
         };
     }
-    let held_at_current = kept_edges
-        .iter()
-        .any(|edge| matches!(edge.kind, GraphHoldKind::Floor) && edge.bound == dep.current);
+    let held_at_current = kept_edges.iter().any(|edge| {
+        matches!(edge.kind, GraphHoldKind::Floor) && edge.bound.as_ref() == Some(&dep.current)
+    });
     let effective_floor = if held_at_current {
         Some(dep.current.clone())
     } else {
         kept_edges
             .iter()
             .filter(|edge| matches!(edge.kind, GraphHoldKind::Floor))
-            .filter_map(|edge| {
+            .filter_map(|edge| edge.bound.as_ref())
+            .filter_map(|bound| {
                 releases
                     .iter()
-                    .find(|release| release.version == edge.bound)
-                    .map(|release| (release.order.clone(), edge.bound.clone()))
+                    .find(|release| &release.version == bound)
+                    .map(|release| (release.order.clone(), bound.clone()))
             })
             .max_by(|(a, _), (b, _)| a.cmp(b))
             .map(|(_, bound)| bound)

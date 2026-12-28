@@ -601,17 +601,10 @@ enum UpgradeTrialResult {
     Aborted(Vec<BatchOutcome>),
 }
 
-/// The active requirements belong to the same resolution as the locked copies.
-#[derive(Clone, Default)]
-struct TrialGraph {
-    deps: Arc<Vec<Dependency>>,
-    transitive: Option<Arc<cooldown_core::TransitiveUpgrades>>,
-}
-
 /// The files and evidence of one resolution, including any reconciliation and native edits.
 struct VerifiedTrial {
     files: ProjectMutationState,
-    graph: TrialGraph,
+    graph: Arc<Vec<Dependency>>,
     state: TrialState,
     outcomes: Vec<BatchOutcome>,
     landed: Vec<Change>,
@@ -674,7 +667,7 @@ struct FallbackTargets {
 struct UpgradeSearch {
     plan: Vec<Change>,
     baseline: TrialState,
-    graph: TrialGraph,
+    graph: Arc<Vec<Dependency>>,
     rollback: TrialRollback,
     best: Option<Box<VerifiedTrial>>,
     rejected: Vec<RejectedUpgrade>,
@@ -876,11 +869,8 @@ pub(super) struct ProjectUpgradeExecutor<'a, 'b> {
     mode: PlanMode,
     acc: &'a mut UpgradeAccum,
     lock_refreshed_by_apply: bool,
-    /// Adapter-owned edge state before the run's first mutation of this project's lock, which
-    /// the final edge normalization measures from.
-    initial_edge_snapshot: Option<cooldown_core::EdgeSnapshot>,
-    /// Run-level lock baseline shared with duplicate guards.
-    initial_duplicate_snapshot: Option<std::sync::Arc<[u8]>>,
+    /// The duplicate guards and the final edge audit share the run's starting files.
+    initial_lock_snapshot: Option<Arc<cooldown_core::FileImages>>,
     /// Correction provenance from committed batches, pending validation against the final lock.
     committed_edge_rebinds: Vec<cooldown_core::EdgeRebind>,
     /// Packages whose only requirement is a manifest constraint with no lock entry (a build backend).
@@ -945,7 +935,7 @@ pub(super) struct ProjectUpgradeExecutor<'a, 'b> {
     /// *dependency* (identity, spelling) behind a committed change's landing version to
     /// re-classify its advisories against a full release list; the gate already materialized
     /// exactly that set, so it is kept instead of re-reading the graph.
-    last_gate_graph: TrialGraph,
+    last_gate_graph: Arc<Vec<Dependency>>,
     /// The graph the pass began with.
     starting_graph: Arc<Vec<Dependency>>,
     /// The locked versions an upgrade began with, which every step it makes starts from.
@@ -1069,8 +1059,7 @@ impl<'a, 'b> ProjectUpgradeExecutor<'a, 'b> {
             ctx,
             acc,
             lock_refreshed_by_apply: false,
-            initial_edge_snapshot: None,
-            initial_duplicate_snapshot: None,
+            initial_lock_snapshot: None,
             committed_edge_rebinds: Vec::new(),
             manifest_only: HashSet::new(),
             excluded_members: Vec::new(),
@@ -1081,7 +1070,7 @@ impl<'a, 'b> ProjectUpgradeExecutor<'a, 'b> {
             fallback_changes: HashMap::new(),
             pin_security: HashMap::new(),
             pin_affected: HashMap::new(),
-            last_gate_graph: TrialGraph::default(),
+            last_gate_graph: Arc::default(),
             starting_graph: Arc::default(),
             starting_pins: HashMap::new(),
             starting_violations: HashSet::new(),
@@ -1409,14 +1398,7 @@ impl<'a, 'b> ProjectUpgradeExecutor<'a, 'b> {
 
         // The final pass reconciles run-level observation with committed correction evidence, so
         // temporary batch limitations and overwritten corrections cannot survive in the report.
-        // A writer without an edge snapshot has no edge bindings to audit.
-        if let Some(snapshot) = self.initial_edge_snapshot.take()
-            && self.normalize_edges(snapshot).await.is_break()
-        {
-            return ProjectRunStatus::Terminated;
-        }
-
-        if self.finalize().await.is_break() {
+        if self.normalize_edges().await.is_break() || self.finalize().await.is_break() {
             return ProjectRunStatus::Terminated;
         }
         self.left_graph = self.read_left_graph().await;
@@ -1426,13 +1408,12 @@ impl<'a, 'b> ProjectUpgradeExecutor<'a, 'b> {
     /// Reads the writer's edge snapshot, which the duplicate guards share and the final edge
     /// normalization measures from.
     async fn read_edge_snapshot(&mut self) -> cooldown_core::Result<()> {
-        let snapshot = self
+        self.initial_lock_snapshot = self
             .ctx
             .writer
             .lock_edge_snapshot(&self.ctx.pctx.project)
-            .await?;
-        self.initial_duplicate_snapshot = snapshot.as_ref().map(|s| Arc::from(s.lock.as_slice()));
-        self.initial_edge_snapshot = snapshot;
+            .await?
+            .map(Arc::new);
         Ok(())
     }
 
@@ -1451,7 +1432,11 @@ impl<'a, 'b> ProjectUpgradeExecutor<'a, 'b> {
     /// keeps its rows only while those are the lock's first and last images.
     ///
     /// [`EdgeBaseline::continued_by`]: super::lock_report::EdgeBaseline::continued_by
-    async fn normalize_edges(&mut self, snapshot: cooldown_core::EdgeSnapshot) -> MutationFlow {
+    async fn normalize_edges(&mut self) -> MutationFlow {
+        // A writer without an edge snapshot has no edge bindings to audit.
+        let Some(snapshot) = self.initial_lock_snapshot.take() else {
+            return ControlFlow::Continue(());
+        };
         let plan = Plan {
             edge_policy: self.ctx.pctx.edge_policy,
             evaluated_at: Some(self.ws.now()),
@@ -1470,10 +1455,9 @@ impl<'a, 'b> ProjectUpgradeExecutor<'a, 'b> {
         };
         self.observe_lock(mutation.journal()).await;
         let (before, mut committed) = match self.ctx.edge_baseline.take() {
-            None => (snapshot, Vec::new()),
+            None => (Arc::unwrap_or_clone(snapshot), Vec::new()),
             Some(baseline) => {
-                let Some(baseline) = baseline.continued_by(self.lock.as_deref(), &snapshot.lock)
-                else {
+                let Some(baseline) = baseline.continued_by(self.lock.as_deref(), &snapshot) else {
                     self.acc.strict_incomplete |= matches!(
                         self.ctx.pctx.edge_policy,
                         EdgePolicy::Preserve | EdgePolicy::Canonicalize
@@ -1530,7 +1514,7 @@ impl<'a, 'b> ProjectUpgradeExecutor<'a, 'b> {
                     }
                 }
                 if let Some(lock) = &mut self.lock {
-                    lock.audit_edges(Some(before.lock), owned.files(), rebinds, report.incomplete);
+                    lock.audit_edges(before, owned.files(), rebinds, report.incomplete);
                 }
                 ControlFlow::Continue(())
             }
@@ -1674,7 +1658,7 @@ impl<'a, 'b> ProjectUpgradeExecutor<'a, 'b> {
                 return None;
             }
         };
-        self.starting_graph = Arc::clone(&self.last_gate_graph.deps);
+        self.starting_graph = Arc::clone(&self.last_gate_graph);
         let baseline_violations: HashSet<_> = gate.violations.into_keys().collect();
         if matches!(self.mode, PlanMode::Upgrade { .. }) {
             self.starting_pins = gate.locked;
@@ -1780,7 +1764,9 @@ impl<'a, 'b> ProjectUpgradeExecutor<'a, 'b> {
     /// re-lock produced: downgrade any too-fresh transitive a forward move floated up, so a single
     /// `upgrade` ends gate-clean — no separate `fix` needed.
     async fn run_upgrade(&mut self, deps: Vec<Dependency>, state: &mut TrialState) -> MutationFlow {
-        let judged = self.judge_upgrade_releases(deps.clone(), None).await;
+        let judged = self
+            .judge_upgrade_releases(deps.clone(), GraphRead::Initial)
+            .await;
         let leaving = Self::line_leaving(&deps, &judged);
         let follows = |dep: &Dependency| {
             !dep.direct && leaving.contains(&(dep.package.name.clone(), dep.current.to_string()))
@@ -1799,27 +1785,36 @@ impl<'a, 'b> ProjectUpgradeExecutor<'a, 'b> {
 
         // A transitive may cross only after its requirers have settled. The first
         // pass has already tried every non-follower on its current line.
-        let transitive = self.last_gate_graph.transitive.clone();
+        let crossings = self.ctx.opts.allow_major
+            && candidate_scope(self.mode) == DepScope::Graph
+            && self.ctx.writer.supports_transitive_advance();
         let mut deps = if followers {
             let Some(deps) = self.scoped_deps(GraphRead::Replan).await else {
                 return ControlFlow::Continue(());
             };
             self.provenance.replanned();
             deps
-        } else if transitive.is_some() {
+        } else if crossings {
             Workspace::scope_dependencies(
                 self.ctx.pctx,
                 self.ctx.opts,
-                self.last_gate_graph.deps.to_vec(),
+                self.last_gate_graph.to_vec(),
             )
             .deps
         } else {
             return ControlFlow::Continue(());
         };
-        deps.retain(|dep| !dep.direct && (transitive.is_some() || follows(dep)));
-        let judged = self
-            .judge_upgrade_releases(deps, transitive.as_deref())
-            .await;
+        deps.retain(|dep| {
+            follows(dep)
+                || (crossings
+                    && !dep.direct
+                    && !dep.hold_edges.is_empty()
+                    && dep.graph_ceiling.is_none())
+        });
+        if deps.is_empty() {
+            return ControlFlow::Continue(());
+        }
+        let judged = self.judge_upgrade_releases(deps, GraphRead::Replan).await;
         let changes = self.plan_upgrade_changes(
             judged
                 .iter()
@@ -2379,7 +2374,7 @@ impl<'a, 'b> ProjectUpgradeExecutor<'a, 'b> {
             ));
             return UpgradeTrialResult::Aborted(vec![outcome]);
         };
-        let landed = landed_upgrade_changes(changes, &outcomes, &self.last_gate_graph.deps);
+        let landed = landed_upgrade_changes(changes, &outcomes, &self.last_gate_graph);
         let superseded = changes
             .iter()
             .filter(|change| superseded_upgrade(change, &outcomes))
@@ -2420,7 +2415,7 @@ impl<'a, 'b> ProjectUpgradeExecutor<'a, 'b> {
                     })
                     .unwrap_or_else(|| SkippedInfo {
                         reason: SkipReason::ResolverConflict,
-                        message: unreached_target_detail(change, &trial.graph.deps),
+                        message: unreached_target_detail(change, &trial.graph),
                         offending: None,
                     });
                 Some(TrialBlock::Held(skip).reject(reported))
@@ -2518,10 +2513,9 @@ impl<'a, 'b> ProjectUpgradeExecutor<'a, 'b> {
                 let named = |dep: &&Dependency| dep.package.name == refused.name;
                 let package = self
                     .last_gate_graph
-                    .deps
                     .iter()
                     .find(|dep| named(dep) && dep.current == refused.version)
-                    .or_else(|| self.last_gate_graph.deps.iter().find(named))
+                    .or_else(|| self.last_gate_graph.iter().find(named))
                     .map_or_else(
                         || PackageId::new(tool, refused.name.clone(), None),
                         |dep| dep.package.clone(),
@@ -2929,7 +2923,7 @@ impl<'a, 'b> ProjectUpgradeExecutor<'a, 'b> {
     async fn judge_upgrade_releases(
         &self,
         deps: Vec<Dependency>,
-        transitive: Option<&cooldown_core::TransitiveUpgrades>,
+        pass: GraphRead,
     ) -> Vec<FetchedRelease<Judged>> {
         self.ctx.progress.phase(format!(
             "fetching metadata for {} upgrade candidates",
@@ -2942,7 +2936,7 @@ impl<'a, 'b> ProjectUpgradeExecutor<'a, 'b> {
             opts: self.ctx.opts,
             now: self.ws.now(),
             advisories: self.advisories.as_deref(),
-            transitive,
+            allow_transitive_major: pass == GraphRead::Replan,
         };
         self.ws
             .fetch_candidate_releases(
@@ -3078,7 +3072,7 @@ impl<'a, 'b> ProjectUpgradeExecutor<'a, 'b> {
                 plan.cooling_companion = report::cooling_companion(
                     self.ctx.reader,
                     &plan.change,
-                    &self.last_gate_graph.deps,
+                    &self.last_gate_graph,
                     &judged,
                     self.ws.now(),
                 );
@@ -3413,7 +3407,7 @@ impl<'a, 'b> ProjectUpgradeExecutor<'a, 'b> {
         let mut evaluated = Vec::new();
         let mut violations: HashSet<(String, String)> = HashSet::new();
         for FetchedRelease {
-            dependency: dep,
+            dependency: mut dep,
             result,
         } in fetched
         {
@@ -3468,6 +3462,8 @@ impl<'a, 'b> ProjectUpgradeExecutor<'a, 'b> {
                 }
                 violations.insert((dep.package.name.clone(), dep.current.as_str().to_string()));
             }
+            // Only concrete bounds can hold a fix or require making room for it.
+            dep.hold_edges.retain(|edge| edge.bound.is_some());
             evaluated.push((dep, releases, fix, advised));
         }
         (evaluated, violations)
@@ -4526,10 +4522,7 @@ impl<'a, 'b> ProjectUpgradeExecutor<'a, 'b> {
                 every_name: self.ctx.opts.fail_on_new_duplicate,
             },
             allow_direct_splits: matches!(self.mode, PlanMode::Fix { .. }),
-            initial_lock_snapshot: self
-                .initial_duplicate_snapshot
-                .as_ref()
-                .map(std::sync::Arc::clone),
+            initial_lock_snapshot: self.initial_lock_snapshot.clone(),
             fast: search == TargetSearch::Fast,
         }
     }
@@ -4862,7 +4855,6 @@ impl<'a, 'b> ProjectUpgradeExecutor<'a, 'b> {
         if self.lock.is_none()
             && self
                 .last_gate_graph
-                .deps
                 .iter()
                 .any(|dep| dep.package == change.package && dep.current == change.from)
         {
@@ -4945,7 +4937,6 @@ impl<'a, 'b> ProjectUpgradeExecutor<'a, 'b> {
             .filter(|change| !change.downgrade && self.abandons_a_fix(change))
             .filter_map(|change| {
                 self.last_gate_graph
-                    .deps
                     .iter()
                     .find(|dep| dep.package == change.package && dep.current == change.to)
                     .cloned()
@@ -5479,17 +5470,7 @@ impl<'a, 'b> ProjectUpgradeExecutor<'a, 'b> {
                 });
             graph.push(dep);
         }
-        self.last_gate_graph = TrialGraph {
-            deps: Arc::new(graph),
-            transitive: if self.ctx.opts.allow_major
-                && matches!(self.mode, PlanMode::Upgrade { .. })
-                && candidate_scope(self.mode) == DepScope::Graph
-            {
-                self.ctx.reader.transitive_upgrades(&self.ctx.pctx.project)
-            } else {
-                None
-            },
-        };
+        self.last_gate_graph = Arc::new(graph);
         Ok(gate)
     }
 

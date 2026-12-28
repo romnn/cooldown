@@ -672,7 +672,7 @@ impl ToolRead for FakeNode {
                     requirer: "dom".to_string(),
                     requirer_version: Version::new(dom),
                     requirement: "1.1.0".to_string(),
-                    bound: Version::new("1.1.0"),
+                    bound: Some(Version::new("1.1.0")),
                     kind: GraphHoldKind::Ceiling,
                 }];
             }

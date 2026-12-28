@@ -299,8 +299,9 @@ enum Next {
 /// Whether the locked requirement behind `edge` admits `version`, judged by its bound among the
 /// dependency's `releases`; `None` when the bound or the version is not among them.
 fn edge_admits(edge: &GraphHoldEdge, releases: &[Release], version: &Version) -> Option<bool> {
+    let bound = edge.bound.as_ref()?;
     match edge.kind {
-        GraphHoldKind::Ceiling => Some(edge.bound == *version),
+        GraphHoldKind::Ceiling => Some(bound == version),
         GraphHoldKind::Floor => {
             let order = |version: &Version| {
                 releases
@@ -308,7 +309,7 @@ fn edge_admits(edge: &GraphHoldEdge, releases: &[Release], version: &Version) ->
                     .find(|release| release.version == *version)
                     .map(|release| &release.order)
             };
-            Some(order(version)? >= order(&edge.bound)?)
+            Some(order(version)? >= order(bound)?)
         }
     }
 }

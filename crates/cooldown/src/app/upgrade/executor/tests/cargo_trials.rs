@@ -223,7 +223,7 @@ fn hold(name: &str, version: &str, bound: &str, exact: bool) -> GraphHoldEdge {
         requirer: name.to_string(),
         requirer_version: Version::new(version),
         requirement: format!("{}{bound}", if exact { "=" } else { "^" }),
-        bound: Version::new(bound),
+        bound: Some(Version::new(bound)),
         kind: if exact {
             GraphHoldKind::Ceiling
         } else {
@@ -545,18 +545,8 @@ impl ToolRead for FakeCargo {
         Vec::new()
     }
 
-    fn transitive_upgrades(
-        &self,
-        _project: &Project,
-    ) -> Option<Arc<cooldown_core::TransitiveUpgrades>> {
-        let crossings = self.crossings;
-        if crossings.is_empty() {
-            return None;
-        }
-        Some(Arc::new(move |dep, releases| {
-            (crossings.contains(&dep.package.name.as_str()) && dep.graph_ceiling.is_none())
-                .then(|| releases.to_vec())
-        }))
+    fn requirers_admit(&self, dep: &Dependency, _version: &Version) -> bool {
+        self.crossings.contains(&dep.package.name.as_str()) && dep.graph_ceiling.is_none()
     }
 
     fn capabilities(&self) -> Capabilities {
@@ -816,14 +806,14 @@ impl ToolWrite for FakeCargo {
     async fn lock_edge_snapshot(
         &self,
         project: &Project,
-    ) -> cooldown_core::Result<Option<cooldown_core::EdgeSnapshot>> {
+    ) -> cooldown_core::Result<Option<cooldown_core::FileImages>> {
         if self.edge_rebinds_on_apply.is_empty() {
             Ok(None)
         } else {
-            Ok(Some(cooldown_core::EdgeSnapshot {
-                lock: std::fs::read(project.root.join("Cargo.lock"))?,
-                ..Default::default()
-            }))
+            Ok(Some(cooldown_core::FileImages::from([(
+                "Cargo.lock".into(),
+                Some(std::fs::read(project.root.join("Cargo.lock"))?),
+            )])))
         }
     }
 
@@ -2418,6 +2408,7 @@ async fn a_refused_crossing_keeps_the_older_compatible_patch() -> eyre::Result<(
         Vec::new(),
         Overrides {
             crossings: &["child"],
+            followers: &[("child", "parent")],
             releases: BTreeMap::from([(
                 "child".to_owned(),
                 ["1.0.0", "1.1.0", "1.2.0", "2.0.0"]

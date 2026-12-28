@@ -96,7 +96,7 @@ fn floor_edge(
         requirer: requirer.to_string(),
         requirer_version: Version::new(requirer_version),
         requirement: requirement.to_string(),
-        bound: Version::new(bound),
+        bound: Some(Version::new(bound)),
         kind: GraphHoldKind::Floor,
     }
 }
@@ -725,17 +725,17 @@ impl ToolWrite for FakeEco {
 
     /// A fake whose root holds an `edge.snapshot` marker has edge bindings, kept in its lock, so
     /// its snapshot is the lock as it stands.
-    async fn lock_edge_snapshot(&self, p: &Project) -> Result<Option<cooldown_core::EdgeSnapshot>> {
+    async fn lock_edge_snapshot(&self, p: &Project) -> Result<Option<cooldown_core::FileImages>> {
         if !p.root.join("edge.snapshot").exists() {
             return Ok(None);
         }
         match std::fs::read(p.root.join("fake.lock")) {
-            Ok(contents) => Ok(Some(cooldown_core::EdgeSnapshot {
-                lock: contents,
-                ..Default::default()
-            })),
+            Ok(contents) => Ok(Some(cooldown_core::FileImages::from([(
+                "fake.lock".into(),
+                Some(contents),
+            )]))),
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                Ok(Some(cooldown_core::EdgeSnapshot::default()))
+                Ok(Some(cooldown_core::FileImages::default()))
             }
             Err(error) => Err(error.into()),
         }
@@ -1037,7 +1037,7 @@ impl ToolWrite for FakeEco {
         mutation: &PreparedMutation,
         owned: &mut cooldown_core::ProjectMutationState,
         _policy: EdgePolicy,
-        _before: &cooldown_core::EdgeSnapshot,
+        _before: &cooldown_core::FileImages,
         committed: &[EdgeRebind],
     ) -> Result<cooldown_core::EdgeNormalizationReport> {
         let (project, _, _) = mutation.parts_for(self)?;

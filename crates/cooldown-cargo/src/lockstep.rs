@@ -237,7 +237,7 @@ mod tests {
                     requirer: (*requirer).to_owned(),
                     requirer_version: Version::new(*requirer_version),
                     requirement: format!("={version}"),
-                    bound: Version::new(*version),
+                    bound: Some(Version::new(*version)),
                     kind: GraphHoldKind::Ceiling,
                 });
         }

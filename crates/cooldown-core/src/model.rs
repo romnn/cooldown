@@ -460,7 +460,8 @@ pub struct GraphHoldEdge {
     /// The bound this edge imposes on the dependency's resolved node: for a floor edge, the lowest
     /// version the requirement admits; for a ceiling edge (an exact `=` pin), the pinned version,
     /// which adapters guarantee equals the dependency's resolved version.
-    pub bound: Version,
+    /// A requirement without a nameable minimum still identifies a requirer.
+    pub bound: Option<Version>,
     /// Which direction the bound constrains.
     pub kind: GraphHoldKind,
 }
@@ -1189,8 +1190,8 @@ pub struct Plan {
     ///
     /// Cargo compares new duplicate lines and copy counts against this fixed baseline across
     /// remediation batches; each batch's journal remains the rollback and version-diff baseline.
-    /// The format matches [`ToolWrite::lock_edge_snapshot`](crate::ToolWrite::lock_edge_snapshot).
-    pub initial_lock_snapshot: Option<std::sync::Arc<[u8]>>,
+    /// The images come from [`ToolWrite::lock_edge_snapshot`](crate::ToolWrite::lock_edge_snapshot).
+    pub initial_lock_snapshot: Option<std::sync::Arc<FileImages>>,
     /// Whether the adapter may shorten its search for the changes' targets (`upgrade --fast`).
     ///
     /// A shortened search may land fewer of the changes, never a different or unverified one:
@@ -1605,20 +1606,6 @@ pub enum LockReporting {
 /// absent: the images of a lock and of the manifests captured beside it that
 /// [`ToolWrite::compare_lock`](crate::ToolWrite::compare_lock) compares.
 pub type FileImages = std::collections::BTreeMap<Utf8PathBuf, Option<Vec<u8>>>;
-
-/// The releases a transitive copy can consider, including its current line
-/// and only those other releases every active requirement admits. Without
-/// evidence for the copy, the planner stays on its current line.
-pub type TransitiveUpgrades = dyn Fn(&Dependency, &[Release]) -> Option<Vec<Release>> + Send + Sync;
-
-/// The lock and the manifests that identify its edge bindings.
-#[derive(Default)]
-pub struct EdgeSnapshot {
-    /// The original lock bytes, also used to check continuity across steps.
-    pub lock: Vec<u8>,
-    /// Member declarations captured alongside the lock.
-    pub manifests: FileImages,
-}
 
 /// The result of comparing two images of a lock (see
 /// [`ToolWrite::compare_lock`](crate::ToolWrite::compare_lock)).

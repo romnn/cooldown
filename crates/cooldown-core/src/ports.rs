@@ -164,10 +164,9 @@ pub trait ToolRead: Send + Sync {
         None
     }
 
-    /// The active requirements of the graph just read. A trial keeps this
-    /// answer with its graph so a later rejected trial cannot change it.
-    fn transitive_upgrades(&self, _project: &Project) -> Option<Arc<crate::TransitiveUpgrades>> {
-        None
+    /// Whether this copy's attributed requirers admit a release on another line.
+    fn requirers_admit(&self, _dep: &Dependency, _version: &Version) -> bool {
+        false
     }
 
     /// Other packages tied to this copy by the same release in the resolved graph.
@@ -1524,7 +1523,7 @@ pub trait ToolWrite: Send + Sync {
         Ok(MutationRecovery::settled(RecoveryDisposition::Unchanged))
     }
 
-    /// Captures the adapter-owned lock state needed to report edge bindings across a whole run.
+    /// Captures the lock and the manifests needed to report edge bindings across a whole run.
     ///
     /// The application treats a returned snapshot as evidence that
     /// [`normalize_lock_edges`](ToolWrite::normalize_lock_edges) can produce an authoritative final
@@ -1535,7 +1534,7 @@ pub trait ToolWrite: Send + Sync {
     ///
     /// Returns a [`CoreError`] if the adapter's edge-bearing lock state cannot be
     /// read.
-    async fn lock_edge_snapshot(&self, _project: &Project) -> Result<Option<crate::EdgeSnapshot>> {
+    async fn lock_edge_snapshot(&self, _project: &Project) -> Result<Option<FileImages>> {
         Ok(None)
     }
 
@@ -1568,7 +1567,7 @@ pub trait ToolWrite: Send + Sync {
         _mutation: &PreparedMutation,
         _owned: &mut ProjectMutationState,
         _policy: crate::EdgePolicy,
-        _before: &crate::EdgeSnapshot,
+        _before: &FileImages,
         _committed: &[crate::EdgeRebind],
     ) -> Result<crate::EdgeNormalizationReport> {
         Ok(crate::EdgeNormalizationReport::default())

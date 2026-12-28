@@ -594,7 +594,7 @@ fn hold_edge(
         requirer: requirer.to_string(),
         requirer_version: Version::new(requirer_version),
         requirement: format!("^{bound}"),
-        bound: Version::new(bound),
+        bound: Some(Version::new(bound)),
         kind,
     }
 }

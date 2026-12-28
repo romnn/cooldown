@@ -908,7 +908,7 @@ impl ToolRead for HexTool {
                         requirer: edge.requirer.clone(),
                         requirer_version: Version::new(edge.requirer_version.clone()),
                         requirement: edge.requirement.clone(),
-                        bound: Version::new(pin.version.clone()),
+                        bound: Some(Version::new(pin.version.clone())),
                         kind: GraphHoldKind::Ceiling,
                     })
                     .collect()

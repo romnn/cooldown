@@ -484,14 +484,13 @@ impl<'a> OutdatedRunner<'a> {
         // this tool's writer would.
         let opts = super::upgrade::opts_for_writer(self.opts, self.ws.mutator(pctx.tool));
         let advisories = advisory_fetch.record(&mut self.acc.warnings, &mut self.acc.errors);
-        let transitive = read.adapter.transitive_upgrades(&pctx.project);
         let judge = UpgradeJudge {
             reader: read.adapter,
             pctx,
             opts: &opts,
             now: self.ws.now(),
             advisories: advisories.as_ref(),
-            transitive: transitive.as_deref(),
+            allow_transitive_major: true,
         };
         for FetchedRelease { dependency, result } in fetched {
             // A copy the plan could not judge keeps what the pass settled for it.
