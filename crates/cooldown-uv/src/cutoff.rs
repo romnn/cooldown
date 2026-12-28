@@ -7,7 +7,7 @@
 use crate::native::normalize_name;
 use cooldown_core::{Plan, Project, WindowSpec, window_exclude_newer};
 use jiff::Timestamp;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 
 /// One package's resolution cutoff, as uv's `exclude-newer-package` spells it.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -99,8 +99,8 @@ pub(crate) fn for_package(project: &Project, name: &str) -> Option<String> {
     }
 }
 
-/// The cutoff arguments of a trial resolve, which switch the cutoff of `undated` packages off.
-pub(crate) fn args(project: &Project, plan: &Plan, undated: &BTreeSet<String>) -> Vec<String> {
+/// The packages of a trial resolve of `plan` whose cutoff is not the project's.
+pub(crate) fn of_trial(project: &Project, plan: &Plan) -> BTreeMap<String, PackageCutoff> {
     // An upgrade can introduce a package that needs its own window to resolve.
     let mut packages = package_cutoffs(&project.exclude_newer_package);
     // A retry keeps the original plan's cutoffs, including targets it left out.
@@ -134,9 +134,11 @@ pub(crate) fn args(project: &Project, plan: &Plan, undated: &BTreeSet<String>) -
             );
         }
     }
-    for name in undated {
-        packages.insert(name.clone(), PackageCutoff::Disabled);
-    }
+    packages
+}
+
+/// The cutoff arguments of a resolve in which `packages` have their own cutoff.
+pub(crate) fn args(project: &Project, packages: &BTreeMap<String, PackageCutoff>) -> Vec<String> {
     let mut args = Vec::new();
     if let Some(default) = &project.exclude_newer {
         args.extend(["--exclude-newer".into(), default.clone()]);
@@ -155,7 +157,7 @@ mod tests {
     use super::{PackageCutoff, package_cutoffs};
     use cooldown_core::WindowSpec;
     use jiff::SignedDuration;
-    use std::collections::{BTreeMap, BTreeSet};
+    use std::collections::BTreeMap;
 
     fn days(count: i64) -> WindowSpec {
         WindowSpec::MinAge(SignedDuration::from_hours(24 * count))
@@ -234,11 +236,7 @@ mod tests {
             ),
         ]);
         assert_eq!(
-            super::args(
-                &project,
-                &Plan::default(),
-                &BTreeSet::from(["stamp".into()])
-            ),
+            super::args(&project, &super::of_trial(&project, &Plan::default())),
             [
                 "--exclude-newer",
                 "14 days",
@@ -248,8 +246,6 @@ mod tests {
                 "paper=2024-01-01T00:00:00Z",
                 "--exclude-newer-package",
                 "quill=false",
-                "--exclude-newer-package",
-                "stamp=false",
             ]
         );
         assert_eq!(

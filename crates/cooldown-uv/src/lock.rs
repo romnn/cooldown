@@ -207,10 +207,10 @@ impl Package {
     /// Whether an index serves this release without any upload time.
     ///
     /// A local folder is no such index: uv applies no cutoff to its files.
-    fn undated(&self) -> bool {
+    pub(crate) fn undated(&self) -> bool {
         let served = (self.source.as_ref())
             .and_then(|source| source.registry.as_deref())
-            .is_some_and(|index| index.starts_with("http"));
+            .is_some_and(|index| index.starts_with("https://") || index.starts_with("http://"));
         let mut files = self.sdist.iter().chain(&self.wheels).peekable();
         served && files.peek().is_some() && files.all(|file| file.upload_time.is_none())
     }

@@ -5,7 +5,7 @@
 
 use crate::artifact::{candidate_published_at, published_at_for_artifacts};
 use crate::constraints::LocalConstraints;
-use crate::cutoff::{self, cutoff_at, package_cutoffs};
+use crate::cutoff::{self, PackageCutoff, cutoff_at, package_cutoffs};
 use crate::lock::{Package, UvLock};
 use crate::manifest;
 use crate::native::{parse_native, uv_table};
@@ -706,9 +706,14 @@ struct Trial {
 impl Trial {
     fn new(project: &Project, lock: &UvLock, plan: &Plan) -> Self {
         let mut args = upgrade_bounds(lock, &plan.changes);
+        let mut cutoffs = cutoff::of_trial(project, plan);
         let mut undated = BTreeSet::new();
         for (name, copies) in lock.undated() {
-            if cutoff::for_package(project, name).is_none() {
+            let exempt = match cutoffs.get(name) {
+                Some(cutoff) => *cutoff == PackageCutoff::Disabled,
+                None => project.exclude_newer.is_none(),
+            };
+            if exempt {
                 continue;
             }
             // Without a cutoff, uv 0.9 would take the newest release of an unplanned package.
@@ -722,28 +727,29 @@ impl Trial {
                 };
                 args.extend(pins);
             }
+            cutoffs.insert(name.to_string(), PackageCutoff::Disabled);
             undated.insert(name.to_string());
         }
-        args.extend(cutoff::args(project, plan, &undated));
+        args.extend(cutoff::args(project, &cutoffs));
         Self { args, undated }
     }
 
-    /// Refuses a release that uv chose itself for a package whose cutoff is off, since nothing
-    /// says how old it is.
+    /// Refuses a release without upload times that uv chose itself because the trial had switched
+    /// its cutoff off.
     fn verify(&self, before: &UvLock, plan: &Plan, selected: &UvLock) -> Result<()> {
         for package in &selected.packages {
             let Some(version) = package.registry_version() else {
                 continue;
             };
             let id = package.registry_id();
-            let chosen = !self.undated.contains(&package.name)
+            let chosen = !(self.undated.contains(&package.name) && package.undated())
                 || before.find(&id, version).is_some()
                 || plan.changes.iter().any(|change| {
                     change.package == id && version::same_version(change.to.as_str(), version)
                 });
             if !chosen {
                 return Err(CoreError::UnacceptableResolve(format!(
-                    "uv chose {} {version}, whose index gives no upload dates",
+                    "uv chose {} {version}, which has no upload date",
                     package.name
                 )));
             }
@@ -1992,71 +1998,77 @@ mod tests {
         Ok(())
     }
 
-    /// A package without upload times resolves without a cutoff: up to the target if the plan moves
-    /// it, and otherwise at exactly the locked version of each copy.
-    #[test]
-    fn a_package_without_upload_times_is_bounded_instead_of_cut_off() -> eyre::Result<()> {
-        let content = indoc! {r#"
-            version = 1
-            revision = 3
-            resolution-markers = ["sys_platform == 'linux'", "sys_platform != 'linux'"]
-            [[package]]
-            name = "dated"
-            version = "1"
-            source = { registry = "https://pypi.org/simple" }
-            wheels = [
-                { url = "https://x/dated-1-py3-none-any.whl", upload-time = "2024-01-01T00:00:00Z" },
-                { url = "https://x/dated-1-py2-none-any.whl" },
-            ]
-            [[package]]
-            name = "ferry"
-            version = "1"
-            source = { registry = "https://quay.example/simple" }
-            resolution-markers = ["sys_platform == 'linux'"]
-            wheels = [{ url = "https://x/ferry-1-py3-none-any.whl" }]
-            [[package]]
-            name = "ferry"
-            version = "2"
-            source = { registry = "https://quay.example/simple" }
-            resolution-markers = ["sys_platform != 'linux'"]
-            wheels = [{ url = "https://x/ferry-2-py3-none-any.whl" }]
-            [[package]]
-            name = "forked"
-            version = "1"
-            source = { registry = "https://quay.example/simple" }
-            wheels = [{ url = "https://x/forked-1-py3-none-any.whl" }]
-            [[package]]
-            name = "forked"
-            version = "2"
-            source = { registry = "https://quay.example/simple" }
-            wheels = [{ url = "https://x/forked-2-py3-none-any.whl" }]
-            [[package]]
-            name = "folder"
-            version = "1"
-            source = { registry = "../wheels" }
-            wheels = [{ path = "folder-1-py3-none-any.whl" }]
-            [[package]]
-            name = "lantern"
-            version = "1"
-            source = { registry = "https://quay.example/simple" }
-            sdist = { url = "https://x/lantern-1.tar.gz" }
-        "#};
-        let mut project = Project::detected(".".into(), UV_ID, "pyproject.toml".into());
-        project.exclude_newer = Some("7 days".into());
+    const UNDATED_LOCK: &str = indoc! {r#"
+        version = 1
+        revision = 3
+        resolution-markers = ["sys_platform == 'linux'", "sys_platform != 'linux'"]
+        [[package]]
+        name = "dated"
+        version = "1"
+        source = { registry = "https://pypi.org/simple" }
+        wheels = [
+            { url = "https://x/dated-1-py3-none-any.whl", upload-time = "2024-01-01T00:00:00Z" },
+            { url = "https://x/dated-1-py2-none-any.whl" },
+        ]
+        [[package]]
+        name = "ferry"
+        version = "1"
+        source = { registry = "https://quay.example/simple" }
+        resolution-markers = ["sys_platform == 'linux'"]
+        wheels = [{ url = "https://x/ferry-1-py3-none-any.whl" }]
+        [[package]]
+        name = "ferry"
+        version = "2"
+        source = { registry = "https://quay.example/simple" }
+        resolution-markers = ["sys_platform != 'linux'"]
+        wheels = [{ url = "https://x/ferry-2-py3-none-any.whl" }]
+        [[package]]
+        name = "forked"
+        version = "1"
+        source = { registry = "https://quay.example/simple" }
+        wheels = [{ url = "https://x/forked-1-py3-none-any.whl" }]
+        [[package]]
+        name = "forked"
+        version = "2"
+        source = { registry = "https://quay.example/simple" }
+        wheels = [{ url = "https://x/forked-2-py3-none-any.whl" }]
+        [[package]]
+        name = "folder"
+        version = "1"
+        source = { registry = "../wheels" }
+        wheels = [{ path = "folder-1-py3-none-any.whl" }]
+        [[package]]
+        name = "lantern"
+        version = "1"
+        source = { registry = "https://quay.example/simple" }
+        sdist = { url = "https://x/lantern-1.tar.gz" }
+    "#};
+
+    fn undated_trial_plan() -> Plan {
         let mut target = change("lantern", "1", "3");
         target.package = target
             .package
             .with_index(Some("https://quay.example/simple"));
-        let plan = Plan {
+        Plan {
             changes: vec![target],
             ..Plan::default()
-        };
-        let trial = |project: &Project, content: &str| -> eyre::Result<Trial> {
-            Ok(Trial::new(project, &UvLock::parse(content)?, &plan))
-        };
+        }
+    }
+
+    fn undated_trial(cutoff: Option<&str>, lock: &str, plan: &Plan) -> eyre::Result<Trial> {
+        let mut project = Project::detected(".".into(), UV_ID, "pyproject.toml".into());
+        project.exclude_newer = cutoff.map(str::to_owned);
+        Ok(Trial::new(&project, &UvLock::parse(lock)?, plan))
+    }
+
+    /// A package without upload times resolves without a cutoff: up to the target if the plan moves
+    /// it, and otherwise at exactly the locked version of each copy.
+    #[test]
+    fn a_package_without_upload_times_is_bounded_instead_of_cut_off() -> eyre::Result<()> {
+        let mut plan = undated_trial_plan();
 
         // Nothing tells the copies of `forked` apart, so no pin could replace its cutoff.
-        let dated = trial(&project, content)?;
+        let dated = undated_trial(Some("7 days"), UNDATED_LOCK, &plan)?;
         assert_eq!(
             dated.undated.iter().collect::<Vec<_>>(),
             ["ferry", "lantern"]
@@ -2079,23 +2091,53 @@ mod tests {
             ]
         );
 
-        // uv may land the target, and nothing else that the lock did not have.
-        let before = UvLock::parse(content)?;
+        // The policy itself switched this cutoff off.
+        plan.target_cutoffs = vec![cooldown_core::TargetCutoff {
+            package: plan.changes[0].package.clone(),
+            from: plan.changes[0].from.clone(),
+            to: plan.changes[0].to.clone(),
+            cutoff: None,
+        }];
+        plan.evaluated_at = Some(Timestamp::UNIX_EPOCH);
+        let exempt = undated_trial(Some("7 days"), UNDATED_LOCK, &plan)?;
+        assert_eq!(exempt.undated.iter().collect::<Vec<_>>(), ["ferry"]);
+        assert_eq!(exempt.args, dated.args);
+
+        // An older lock can miss upload times, and without a cutoff nothing is missing.
+        let older = UNDATED_LOCK.replace("revision = 3", "revision = 2");
+        assert!(
+            undated_trial(Some("7 days"), &older, &plan)?
+                .undated
+                .is_empty()
+        );
+        assert!(undated_trial(None, UNDATED_LOCK, &plan)?.undated.is_empty());
+        Ok(())
+    }
+
+    /// uv may land the target of a package whose cutoff the trial switched off, and nothing else that
+    /// the lock did not have.
+    #[test]
+    fn a_trial_takes_no_undated_release_that_uv_chose() -> eyre::Result<()> {
+        let plan = undated_trial_plan();
+        let trial = undated_trial(Some("7 days"), UNDATED_LOCK, &plan)?;
+        let before = UvLock::parse(UNDATED_LOCK)?;
         let after = |version: &str| {
             let locked = "name = \"lantern\"\nversion = \"1\"";
             let moved = format!("name = \"lantern\"\nversion = \"{version}\"");
-            UvLock::parse(&content.replace(locked, &moved))
+            UvLock::parse(&UNDATED_LOCK.replace(locked, &moved))
         };
         for (version, accepted) in [("1", true), ("3", true), ("2", false), ("1+quay", false)] {
-            let verdict = dated.verify(&before, &plan, &after(version)?);
+            let verdict = trial.verify(&before, &plan, &after(version)?);
             assert_eq!(verdict.is_ok(), accepted, "{version}: {verdict:?}");
         }
-
-        // An older lock can miss upload times, and without a cutoff nothing is missing.
-        let older = content.replace("revision = 3", "revision = 2");
-        assert!(trial(&project, &older)?.undated.is_empty());
-        project.exclude_newer = None;
-        assert!(trial(&project, content)?.undated.is_empty());
+        // A date lets the graph check judge the release.
+        let mut after = after("2")?;
+        for package in &mut after.packages {
+            for file in package.sdist.iter_mut().chain(&mut package.wheels) {
+                file.upload_time = Some("2024-01-01T00:00:00Z".into());
+            }
+        }
+        trial.verify(&before, &plan, &after)?;
         Ok(())
     }
 
