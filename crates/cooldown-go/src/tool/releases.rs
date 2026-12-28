@@ -88,21 +88,20 @@ pub(super) async fn releases(
     let module = &dep.package.name;
     let current = dep.current.as_str();
 
-    // The module's own-path version set: prefer what Go itself reports (`go list -m -versions`),
-    // which already omits the ancient pre-module and `+incompatible` tags a module-aware module would
-    // never resolve to (k8s.io/client-go lists only its `v0.x` line, not `v1.5.2` or
-    // `v11.0.0+incompatible`). Fall back to the proxy's raw `@v/list` (then `@latest`) when Go reports
-    // no versions for this module (or its probe failed) so discovery still works.
+    // Only Go's own list decides about the module's own path: that of a proxy also has the versions
+    // that their author retracted, and pre-module and `+incompatible` tags that Go never selects.
     let own_versions = match go_versions {
-        Some(versions) if !versions.is_empty() => versions.to_vec(),
-        _ => {
-            let mut listed = proxy.list(module).await?;
-            if listed.is_empty()
-                && let Some(latest) = proxy.latest(module).await?
-            {
-                listed.push(latest.version);
-            }
-            without_retracted(proxy, module, listed).await?
+        // Go lists only tags, so the newest commit of a module without any is asked for apart.
+        Some([]) => {
+            let latest = proxy.latest(module).await?.map(|latest| latest.version);
+            Vec::from_iter(latest.filter(|version| semver::is_pseudo(version)))
+        }
+        Some(versions) => versions.to_vec(),
+        None => {
+            let mut gaps = unanswered.lock();
+            let gaps = gaps.entry(module.clone()).or_default();
+            gaps.paths.insert(module.clone());
+            Vec::new()
         }
     };
     let own_path = own_path_releases(proxy, module, current, own_versions).await?;
@@ -136,34 +135,6 @@ pub(super) async fn releases(
     }
 
     Ok(build_releases(current, raw))
-}
-
-/// `versions`, which the proxy lists for `path`, without those that the module's author retracted.
-///
-/// Go leaves these out of its own list, which can differ from this one in nothing else for a module
-/// with a `go.mod`.
-async fn without_retracted(
-    proxy: &GoProxy,
-    path: &str,
-    mut versions: Vec<String>,
-) -> Result<Vec<String>> {
-    // As in Go, the newest version decides, and a release or a version with a `go.mod` comes first.
-    let rank = |version: &str| {
-        let released = semver::prerelease(version).is_empty();
-        (!semver::is_incompatible(version), released)
-    };
-    let newest = versions
-        .iter()
-        .filter(|version| semver::is_valid(version) && !semver::is_pseudo(version))
-        .max_by(|a, b| (rank(a).cmp(&rank(b))).then_with(|| semver::compare(a, b)));
-    let Some(newest) = newest else {
-        return Ok(versions);
-    };
-    if let Some(go_mod) = proxy.go_mod(path, newest).await? {
-        let retracted = crate::gomod::retractions(&go_mod);
-        versions.retain(|version| !retracted.iter().any(|range| range.covers(version)));
-    }
-    Ok(versions)
 }
 
 /// `raw` without the releases whose `go.mod` declares a module path other than the one they are
@@ -349,8 +320,7 @@ async fn list_major_discovery_path(
     remaining: Duration,
 ) -> Result<MajorListing> {
     let timeout = remaining.min(MAJOR_PROBE_TIMEOUT);
-    let list = async { without_retracted(proxy, path, proxy.list(path).await?).await };
-    match tokio::time::timeout(timeout, list).await {
+    match tokio::time::timeout(timeout, proxy.list(path)).await {
         Ok(Ok(list)) if list.is_empty() => Ok(MajorListing::Absent),
         Ok(Ok(list)) => Ok(MajorListing::Found(list)),
         Ok(Err(err @ (CoreError::Transient(_) | CoreError::OfflineMiss(_)))) => {

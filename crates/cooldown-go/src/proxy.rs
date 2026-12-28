@@ -203,21 +203,11 @@ impl GoProxy {
         module: &str,
         version: &str,
     ) -> Result<Option<String>, CoreError> {
-        let content = self.go_mod(module, version).await?;
-        let declared = content
-            .as_deref()
-            .and_then(crate::gomod::declared_module_path);
-        Ok(declared.map(str::to_string))
-    }
-
-    /// The `go.mod` of `module` at `version`, or `None` when no proxy serves it.
-    pub(crate) async fn go_mod(
-        &self,
-        module: &str,
-        version: &str,
-    ) -> Result<Option<String>, CoreError> {
         let file = format!("@v/{}.mod", Self::escape(version));
-        self.get_first(module, &file, ttl::IMMUTABLE).await
+        let Some(body) = self.get_first(module, &file, ttl::IMMUTABLE).await? else {
+            return Ok(None);
+        };
+        Ok(crate::gomod::declared_module_path(&body).map(str::to_string))
     }
 
     /// Fetches `@latest`: the proxy's notion of the module's latest version.

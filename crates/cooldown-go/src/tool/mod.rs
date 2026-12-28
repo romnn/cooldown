@@ -15,10 +15,11 @@ use crate::versions::GoVersions;
 use async_trait::async_trait;
 use camino::Utf8PathBuf;
 use cooldown_core::{
-    ApplyAttempt, ApplyObserver, ApplyReport, CandidateScope, Capabilities, DepScope, Dependency,
-    Diagnostic, DiagnosticKind, FetchContext, LockVerifyReport, NativePolicyLayer, PackageId, Plan,
-    PreparedMutation, Project, ProjectMarker, ProjectMutationJournal, Release, ReleaseFetcher,
-    ReleaseFilter, ResolveInputs, Result, ToolId, ToolRead, ToolWrite, UpdateKind, VerifyReport,
+    ApplyAttempt, ApplyObserver, ApplyReport, CandidateScope, Capabilities, CoreError, DepScope,
+    Dependency, Diagnostic, DiagnosticKind, FetchContext, LockVerifyReport, NativePolicyLayer,
+    PackageId, Plan, PreparedMutation, Project, ProjectMarker, ProjectMutationJournal, Release,
+    ReleaseFetcher, ReleaseFilter, ResolveInputs, Result, ToolId, ToolRead, ToolWrite, UpdateKind,
+    VerifyReport,
 };
 use cooldown_registry::SharedHttp;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -48,7 +49,8 @@ pub struct GoTool {
     unanswered: UnansweredMajors,
     /// Go's authoritative per-module version lists (`go list -m -versions`), cached per project
     /// root, since the `exclude` and `replace` lines in effect there decide what Go lists.
-    version_lists: Mutex<HashMap<Utf8PathBuf, Arc<GoVersions>>>,
+    /// A failure is kept as its message, so that it does not repeat for each module.
+    version_lists: Mutex<HashMap<Utf8PathBuf, std::result::Result<Arc<GoVersions>, String>>>,
 }
 
 impl GoTool {
@@ -79,21 +81,19 @@ impl GoTool {
     /// One batch covers all release queries in the same project.
     async fn project_version_lists(&self, project: &Project) -> Result<Arc<GoVersions>> {
         let mut cache = self.version_lists.lock().await;
-        if let Some(map) = cache.get(&project.root) {
-            return Ok(Arc::clone(map));
+        if !cache.contains_key(&project.root) {
+            let lists = self.go.version_lists(&project.root, self.http.cache_dir());
+            let lists = lists.await.map(Arc::new).map_err(|err| match err {
+                CoreError::LockUnreadable(message) => message,
+                err => err.to_string(),
+            });
+            cache.insert(project.root.clone(), lists);
         }
-        let lists = self
-            .go
-            .version_lists(&project.root, self.http.cache_dir())
-            .await;
-        // An incomplete module context can still use the proxy's raw list online.
-        let map = Arc::new(if self.http.options().offline {
-            lists?
-        } else {
-            lists.unwrap_or_default()
-        });
-        cache.insert(project.root.clone(), Arc::clone(&map));
-        Ok(map)
+        match cache.get(&project.root) {
+            Some(Ok(lists)) => Ok(Arc::clone(lists)),
+            Some(Err(message)) => Err(CoreError::LockUnreadable(message.clone())),
+            None => Ok(Arc::default()),
+        }
     }
 }
 
@@ -225,7 +225,7 @@ impl ReleaseFetcher for GoTool {
         let version_lists = self.project_version_lists(fetch.project).await?;
         let go_versions = version_lists.get(&dep.package.name).map(Vec::as_slice);
         if self.http.options().offline && go_versions.is_none() {
-            return Err(cooldown_core::CoreError::OfflineMiss(format!(
+            return Err(CoreError::OfflineMiss(format!(
                 "Go version list for {}",
                 dep.package.name
             )));
