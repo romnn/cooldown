@@ -1996,9 +1996,10 @@ pub trait PackageRegistry: Send + Sync {
     /// A cached listing that lacks it was fetched before it was published, so the registry is asked
     /// again rather than the listing trusted.
     ///
-    /// A package the registry does not know has no releases, just as its pin has no publish time:
-    /// it can come from a registry cooldown does not read.
-    /// It is an error only where the lock itself names this registry.
+    /// A package the registry does not know is [`CoreError::NotFound`] where the lock says that it
+    /// comes from there.
+    /// Where the lock cannot tell, the package has no releases, as its pin has no publish time: it
+    /// can come from a registry cooldown does not read.
     ///
     /// # Errors
     ///

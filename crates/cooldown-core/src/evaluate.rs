@@ -776,7 +776,7 @@ fn evaluate_filtered<'r>(
         return Evaluated::from(Verdict {
             status: Status::UnknownAge,
             adoptable_target: None,
-            latest: Some(dep.current.clone()),
+            latest: None,
             candidates: Vec::new(),
             held_reason: None,
         });

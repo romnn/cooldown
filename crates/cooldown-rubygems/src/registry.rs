@@ -75,7 +75,7 @@ impl PackageRegistry for RubyGems {
         locked: &Version,
     ) -> Result<Vec<RawRelease>, CoreError> {
         let Some(versions) = self.get_versions(&package.name, locked).await? else {
-            return Ok(Vec::new());
+            return Err(CoreError::NotFound(package.name.clone()));
         };
         Ok(versions
             .into_iter()

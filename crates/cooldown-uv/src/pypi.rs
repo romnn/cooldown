@@ -211,7 +211,7 @@ impl PackageRegistry for PyPi {
             versions.any(|listed| same_version(listed, locked.as_str()))
         };
         let Some(parsed) = self.http.get_listing(&url, parse, lists).await? else {
-            return Ok(Vec::new());
+            return Err(CoreError::NotFound(package.name.clone()));
         };
         Ok(parsed
             .releases

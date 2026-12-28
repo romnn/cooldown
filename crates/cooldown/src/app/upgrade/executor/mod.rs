@@ -3227,28 +3227,30 @@ impl<'a, 'b> ProjectUpgradeExecutor<'a, 'b> {
         }
     }
 
-    /// Names the declared packages that no plan can move, since nothing tells how old their
-    /// releases are, such as those of a registry cooldown does not read.
+    /// Names the declared packages that the plan leaves out because nothing tells how old a release
+    /// of them is, such as those of a registry cooldown does not read.
     ///
     /// `outdated` has a row for each of them.
     fn warn_of_unknown_ages(&mut self, judged: &[FetchedRelease<Judged>]) {
-        let unknown = |fact: &&FetchedRelease<Judged>| {
-            let judged = fact.result.as_ref();
-            fact.dependency.direct
-                && judged.is_ok_and(|judged| judged.verdict.status == Status::UnknownAge)
-        };
-        let names: BTreeSet<_> = judged
+        let copies: BTreeSet<_> = judged
             .iter()
-            .filter(unknown)
-            .map(|fact| fact.dependency.package.name.as_str())
+            .filter(|fact| {
+                let judged = fact.result.as_ref();
+                fact.dependency.direct
+                    && judged.is_ok_and(|judged| judged.verdict.status == Status::UnknownAge)
+            })
+            .map(|fact| {
+                let dep = &fact.dependency;
+                format!("{} {}", dep.package.name, dep.current)
+            })
             .collect();
-        if names.is_empty() {
+        if copies.is_empty() {
             return;
         }
-        let names = names.into_iter().collect::<Vec<_>>().join(", ");
+        let copies = copies.into_iter().collect::<Vec<_>>().join(", ");
         let warning = Diagnostic::new(
             DiagnosticKind::UnknownAge,
-            format!("packages of unknown age stay where they are: {names}"),
+            format!("no upgrade is planned for packages of unknown age: {copies}"),
         )
         .with_tool(self.ctx.tool_name())
         .with_project(self.project_label());
@@ -3571,6 +3573,29 @@ impl<'a, 'b> ProjectUpgradeExecutor<'a, 'b> {
                 self.ctx.opts.fanout(),
             )
             .await;
+        // No listed release can be told older than a locked version that is missing there. Its own
+        // date can still be known, as from the lock, and `check` judges it by that.
+        let (listed, unlisted): (Vec<_>, Vec<_>) = fetched.into_iter().partition(|fact| {
+            let locked = |release: &Release| release.version == fact.dependency.current;
+            let releases = fact.result.as_ref();
+            releases.map_or(true, |releases| releases.iter().any(locked))
+        });
+        let locked = self
+            .ws
+            .fetch_locked_releases(
+                self.ctx.reader,
+                unlisted.into_iter().map(|fact| fact.dependency).collect(),
+                &fctx,
+                self.ctx.progress,
+                self.ctx.opts.fanout(),
+            )
+            .await;
+        let fetched = listed
+            .into_iter()
+            .chain(locked.into_iter().map(|fact| FetchedRelease {
+                result: fact.result.map(|locked| vec![locked]),
+                dependency: fact.dependency,
+            }));
         let mut evaluated = Vec::new();
         let mut violations: HashSet<(String, String)> = HashSet::new();
         for FetchedRelease {

@@ -144,7 +144,7 @@ impl PackageRegistry for Conda {
         let is_locked = |file: &CondaFile| file.version.as_deref() == Some(locked.as_str());
         let lists = |doc: &PackageDoc| doc.files.iter().any(is_locked);
         let Some(doc) = self.get_doc(&package.name, lists).await? else {
-            return Ok(Vec::new());
+            return Err(CoreError::NotFound(package.name.clone()));
         };
         let mut versions: BTreeMap<&str, Vec<&CondaFile>> = BTreeMap::new();
         for file in &doc.files {

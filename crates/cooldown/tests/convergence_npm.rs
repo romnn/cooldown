@@ -873,7 +873,7 @@ fn upgrade_leaves_a_package_of_another_registry_alone() {
     let warnings = report.warnings_of_kind("unknown_age");
     assert_eq!(warnings.len(), 1, "{report:?}");
     assert!(
-        warnings[0].message.ends_with(": @jsr/std__path"),
+        warnings[0].message.ends_with(": @jsr/std__path 1.0.8"),
         "{warnings:?}"
     );
 }

@@ -27,6 +27,7 @@
 - **uv upgrades respect the window that a package pattern gives a dependency.**
 - **`upgrade` and `fix` succeed for a project with a package from a registry that cooldown does not
   read.** They exited with 4 on every run. The package stays where it is, and `upgrade` names it.
+- **`fix` reports a package that is too young even if no release list has its locked version.**
 - **uv upgrades packages that PyPI does not have, such as PyTorch CPU builds.**
   Their versions and dates come from the index in `uv.lock`.
 - **Breaking:** **Go uses only local caches with `--offline`.**
