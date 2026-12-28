@@ -52,6 +52,6 @@ pub use ports::{
     NativeAssessment, NativeEdit, NativeGateQuery, NativeGateRefusal, NativePolicyLayer,
     NativeRule, ObservedLock, PackageRegistry, PreparedMutation, RawArtifact, RawRelease,
     RawWindow, RecoveryDisposition, ReleaseFetcher, ReleaseFilter, ResolveInputs, ResolvedPolicy,
-    SyncAdmissionScope, SyncReport, SyncScope, TargetFallback, Tool, ToolRead, ToolWrite,
-    debug_assert_sorted, normalize_native,
+    StartingLock, SyncAdmissionScope, SyncReport, SyncScope, TargetFallback, Tool, ToolRead,
+    ToolWrite, debug_assert_sorted, normalize_native,
 };

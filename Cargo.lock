@@ -484,6 +484,7 @@ dependencies = [
  "toml",
  "toml_edit",
  "tracing",
+ "zstd",
 ]
 
 [[package]]

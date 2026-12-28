@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- **`upgrade` and `fix` take less time in large Cargo workspaces.**
 - **Cargo can upgrade a transitive crate across release lines when all its dependents allow it.**
   See the target with `outdated --transitive` and take it with `upgrade --major`.
 - **Cargo keeps or reports a crate's binding to a dependency even when the crate itself upgrades.**

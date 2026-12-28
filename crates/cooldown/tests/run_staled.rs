@@ -337,28 +337,30 @@ impl ToolRead for StalingFake {
         true
     }
 
-    async fn observe_lock(
+    async fn lock_at_start(
         &self,
         project: &Project,
-    ) -> cooldown_core::Result<Option<Box<dyn cooldown_core::ObservedLock>>> {
-        let observed = self.script.observed;
-        let observed = observed.filter(|(name, _)| project.root.ends_with(name));
-        Ok(observed.map(|(_, verdict)| Box::new(ObservedFake(verdict)) as _))
-    }
-
-    async fn lock_inputs(
-        &self,
-        project: &Project,
-    ) -> cooldown_core::Result<cooldown_core::LockInputs> {
-        let paths = match &self.staling {
-            Staling::ConflictOnApply {
-                conflicts, input, ..
-            } if *conflicts == project.root => vec![project.manifest.clone(), input.clone()],
-            _ => vec![project.manifest.clone()],
-        };
-        Ok(cooldown_core::LockInputs {
-            paths,
-            members: vec![Utf8PathBuf::from("fake.toml")],
+    ) -> cooldown_core::Result<cooldown_core::StartingLock> {
+        let mut current = (self.verify_lock_current(project).await?.status == LockStatus::Current)
+            .then(cooldown_core::LockInputs::default);
+        if let Some(lock) = &mut current {
+            let paths = match &self.staling {
+                Staling::ConflictOnApply {
+                    conflicts, input, ..
+                } if *conflicts == project.root => vec![project.manifest.clone(), input.clone()],
+                _ => vec![project.manifest.clone()],
+            };
+            lock.paths = paths;
+            lock.members = vec![Utf8PathBuf::from("fake.toml")];
+        }
+        let observed = self
+            .script
+            .observed
+            .filter(|(name, _)| project.root.ends_with(name))
+            .map(|(_, verdict)| Box::new(ObservedFake(verdict)) as _);
+        Ok(cooldown_core::StartingLock {
+            current,
+            observed: Ok(observed),
         })
     }
 }

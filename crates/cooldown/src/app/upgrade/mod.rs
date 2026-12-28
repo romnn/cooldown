@@ -15,7 +15,7 @@ mod executor;
 mod lock_report;
 mod run_staled;
 
-pub(super) use self::run_staled::{lock_report_path, tools_with_several_projects};
+pub(super) use self::run_staled::lock_report_path;
 
 pub(super) use self::executor::{CopyOutcome, Judged, PlannedCopy, UpgradeJudge};
 use self::executor::{PlanMode, ProjectRunStatus, ProjectUpgradeExecutor, candidate_scope};
@@ -372,9 +372,7 @@ impl Workspace {
         // One project can stale another's lock by rewriting a manifest it resolves against;
         // knowing which locks were current before anything moved tells the run which staleness
         // it caused (see `run_staled`).
-        let mut current_at_start = self.locks_current_at_start(opts).await;
-        let (observed, warnings) = self.observe_locks(opts).await;
-        current_at_start.observed = observed;
+        let (current_at_start, warnings) = self.locks_current_at_start(opts).await;
         let mut current_at_start = Arc::new(current_at_start);
         // A source mutation holds an exclusive lease, which decides how far the tools' lanes may
         // overlap (see `LaneAccess`); a dry run mutates a copy under a shared one.

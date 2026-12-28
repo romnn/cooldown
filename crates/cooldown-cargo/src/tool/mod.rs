@@ -29,7 +29,7 @@
 use crate::CARGO_ID;
 use crate::cargocmd::{
     Cargo, ConflictParty, PackageKey, RequiredBy, ResolvedGraph, RustVersion, conflict_parties,
-    memoizable_resolver_rejection, seed_resolver_rejection,
+    memoizable_resolver_rejection, resolve_generated_roots, seed_resolver_rejection,
 };
 use crate::command_memo::{CommandOutcomes, MemoizedCargo, StagedTrees};
 use crate::edges;
@@ -42,11 +42,13 @@ use crate::lockfile::{
 use crate::manifest;
 use crate::msrv;
 use crate::native::native_policy_layer;
+use crate::observed_lock::ObservedCargoLock;
 use crate::publish_age::CargoEnvironment;
 use crate::rejection_memo::{
     DiagnosticOrigin, MemoKey, MemoMetadataMode, MemoOperation, MemoRejection, PinRejections,
     RejectionDetail, RejectionEffect, RejectionMemo, SplitHeal, TargetReach,
 };
+use crate::staging::StagingLayout;
 use crate::version;
 use async_trait::async_trait;
 use camino::{Utf8Path, Utf8PathBuf};
@@ -58,8 +60,9 @@ use cooldown_core::{
     LockStatus, LockVerifyReport, MemberRef, MutationExecution, NativePolicyLayer, PackageId,
     PackageRegistry, Plan, PreparedMutation, Project, ProjectMutationFile, ProjectMutationJournal,
     ProjectMutationState, Release, ReleaseFetcher, ReleaseOrder, ReleaseQuality, ResolvedPolicy,
-    Result, RewriteMode, SkipReason, Skipped, SyncReport, SyncScope, TargetFallback, ToolId,
-    ToolRead, ToolWrite, UnjudgedPackage, UpdateKind, VerifyReport, Version, fs::RecoveryAuthority,
+    Result, RewriteMode, SkipReason, Skipped, StartingLock, SyncReport, SyncScope, TargetFallback,
+    ToolId, ToolRead, ToolWrite, UnjudgedPackage, UpdateKind, VerifyReport, Version,
+    fs::RecoveryAuthority,
 };
 use cooldown_registry::SharedHttp;
 use sha2::{Digest as _, Sha256};
@@ -693,22 +696,33 @@ impl ToolRead for CargoTool {
         }
     }
 
-    async fn lock_inputs(&self, project: &Project) -> Result<cooldown_core::LockInputs> {
-        edges::enforce::ensure_no_pending(project)?;
-        crate::staging::lock_input_manifests(&self.cargo, project).await
-    }
-
     fn locks_read_other_projects(&self) -> bool {
         true
     }
 
-    async fn observe_lock(
-        &self,
-        project: &Project,
-    ) -> Result<Option<Box<dyn cooldown_core::ObservedLock>>> {
-        let observed =
-            crate::observed_lock::ObservedCargoLock::observe(&self.cargo, project).await?;
-        Ok(observed.map(|lock| Box::new(lock) as Box<dyn cooldown_core::ObservedLock>))
+    async fn lock_at_start(&self, project: &Project) -> Result<StartingLock> {
+        let Some(raw) = ObservedCargoLock::read(&self.cargo, project).await? else {
+            return Ok(StartingLock {
+                current: None,
+                observed: Ok(None),
+            });
+        };
+        let layout =
+            Cargo::topology(&raw).and_then(|metadata| StagingLayout::new(project, metadata));
+        // A bad generated-member declaration prevents a refresh, but the lock still gets a say in
+        // another project's edits.
+        let current = resolve_generated_roots(&raw, &project.generated_members)
+            .ok()
+            .map(|_| {
+                layout
+                    .as_ref()
+                    .map(StagingLayout::lock_inputs)
+                    .unwrap_or_default()
+            });
+        let observed = layout
+            .and_then(|layout| ObservedCargoLock::capture(&self.cargo, project, layout))
+            .map(Some);
+        Ok(StartingLock { current, observed })
     }
 }
 

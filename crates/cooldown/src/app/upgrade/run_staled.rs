@@ -44,8 +44,8 @@ use crate::app::{
 use camino::{Utf8Path, Utf8PathBuf};
 use cooldown_core::{
     BaselineViolation, CoreError, DepScope, Diagnostic, DiagnosticKind, LockReporting, LockStatus,
-    LockVerifyReport, ProjectInputSnapshot, ProjectMutationJournal, ProjectMutationState, ToolId,
-    ToolWrite, exceeds_max_major,
+    LockVerifyReport, ProjectInputSnapshot, ProjectMutationJournal, ProjectMutationState,
+    StartingLock, ToolId, ToolRead, ToolWrite, exceeds_max_major,
 };
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
@@ -278,9 +278,7 @@ fn resolver_refusal(err: &CoreError) -> bool {
 
 /// The tools with at least two projects among `tools`: a lone project cannot be staled by
 /// another one.
-pub(in crate::app) fn tools_with_several_projects(
-    tools: impl Iterator<Item = ToolId>,
-) -> HashSet<ToolId> {
+fn tools_with_several_projects(tools: impl Iterator<Item = ToolId>) -> HashSet<ToolId> {
     let mut counts: HashMap<ToolId, usize> = HashMap::new();
     for tool in tools {
         *counts.entry(tool).or_default() += 1;
@@ -308,58 +306,115 @@ pub(super) fn refresh_gate(mode: PlanMode) -> Option<PlanMode> {
 }
 
 impl Workspace {
-    /// The in-scope projects whose lock is current before the run mutates anything.
-    ///
-    /// Only a source mutation can stale a lock, and only a project that shares its tool with
-    /// another in-scope project and whose adapter can refresh a lock is probed.
-    /// A probe that fails leaves the project untracked, so it keeps the ordinary handling.
-    pub(super) async fn locks_current_at_start(&self, opts: &RunOpts) -> CurrentAtStart {
-        if !opts.mutates_source() {
-            return CurrentAtStart::default();
+    pub(crate) async fn observe_locks(&self, opts: &RunOpts) -> (ObservedLocks, Vec<Diagnostic>) {
+        let (start, warnings) = self.read_starting_locks(opts, HashSet::new()).await;
+        (start.observed, warnings)
+    }
+
+    /// Only a source mutation can stale another in-scope lock that the tool can refresh.
+    pub(super) async fn locks_current_at_start(
+        &self,
+        opts: &RunOpts,
+    ) -> (CurrentAtStart, Vec<Diagnostic>) {
+        let mut track = HashSet::new();
+        if opts.mutates_source() {
+            let shared =
+                tools_with_several_projects(self.scoped_projects(opts).map(|pctx| pctx.tool));
+            for pctx in self.scoped_projects(opts) {
+                if shared.contains(&pctx.tool)
+                    && self
+                        .mutator(pctx.tool)
+                        .is_some_and(ToolWrite::supports_lock_refresh)
+                {
+                    track.insert(ProjectKey::of(pctx));
+                }
+            }
         }
-        let shared = tools_with_several_projects(self.scoped_projects(opts).map(|pctx| pctx.tool));
-        let eligible = |pctx: &ProjectCtx| {
-            shared.contains(&pctx.tool)
-                && self
-                    .mutator(pctx.tool)
-                    .is_some_and(ToolWrite::supports_lock_refresh)
-        };
-        if !self.scoped_projects(opts).any(eligible) {
-            return CurrentAtStart::default();
+        if !track.is_empty() {
+            opts.progress.phase("checking which locks are current");
         }
-        opts.progress.phase("checking which locks are current");
-        let eligible = &eligible;
+        self.read_starting_locks(opts, track).await
+    }
+
+    /// A lock outside the selection can still veto an edit, even in a dry run.
+    /// Read the union once before any lane writes, under each project's shared lease.
+    async fn read_starting_locks(
+        &self,
+        opts: &RunOpts,
+        track: HashSet<ProjectKey>,
+    ) -> (CurrentAtStart, Vec<Diagnostic>) {
+        let in_scope: HashSet<_> = self.scoped_projects(opts).map(|pctx| pctx.tool).collect();
+        let several = tools_with_several_projects(self.projects().iter().map(|pctx| pctx.tool));
+        let eligible = self.projects().iter().filter(|pctx| {
+            track.contains(&ProjectKey::of(pctx))
+                || (in_scope.contains(&pctx.tool)
+                    && several.contains(&pctx.tool)
+                    && self
+                        .adapter(pctx.tool)
+                        .is_some_and(ToolRead::locks_read_other_projects))
+        });
         let run = self.owned_run(opts);
-        let current = self
-            .lanes_over(
-                self.scoped_projects(opts).filter(|pctx| eligible(pctx)),
-                opts,
-                LaneAccess::Shared,
-            )
+        let reads = self
+            .lanes_over(eligible, opts, LaneAccess::Shared)
             .run(|pctx| {
+                let tracked = track.contains(&ProjectKey::of(pctx));
                 let (run, pctx) = (Arc::clone(&run), pctx.clone());
                 async move {
                     let OwnedRun { workspace, opts } = &*run;
-                    let LockProbe::Report(report) = workspace.probe_lock(&pctx).await else {
-                        return None;
+                    let reader = workspace.adapter(pctx.tool)?;
+                    let read = match workspace.project_read_guard(&pctx).await {
+                        Ok(_guard) => reader.lock_at_start(&pctx.project).await,
+                        Err(err) => Err(err),
                     };
-                    if report.status != LockStatus::Current {
-                        return None;
-                    }
-                    let (inputs, members) = workspace.lock_input_snapshot(&pctx).await;
-                    let tracked = TrackedLock {
-                        inputs,
-                        members,
-                        ceilings: workspace.ceiling_evidence(&pctx, opts).await,
-                        failed: false,
+                    let StartingLock { current, observed } =
+                        read.unwrap_or_else(|err| StartingLock {
+                            current: None,
+                            observed: Err(err),
+                        });
+                    let lock = if let Some(inputs) = current.filter(|_| tracked) {
+                        Some(workspace.track_lock(&pctx, opts, inputs).await)
+                    } else {
+                        None
                     };
-                    Some((ProjectKey::of(&pctx), tracked))
+                    let observation = if reader.locks_read_other_projects() {
+                        observed
+                    } else {
+                        Ok(None)
+                    };
+                    Some((pctx, lock, observation))
                 }
             })
             .await;
-        CurrentAtStart {
-            projects: current.into_iter().flatten().collect(),
-            ..CurrentAtStart::default()
+        let mut projects = HashMap::new();
+        let mut observations = Vec::new();
+        for (pctx, tracked, observed) in reads.into_iter().flatten() {
+            if let Some(lock) = tracked {
+                projects.insert(ProjectKey::of(&pctx), lock);
+            }
+            observations.push((pctx, observed));
+        }
+        let (observed, warnings) = self.observed_locks(observations.into_iter());
+        (CurrentAtStart { projects, observed }, warnings)
+    }
+
+    async fn track_lock(
+        &self,
+        pctx: &ProjectCtx,
+        opts: &RunOpts,
+        lock: cooldown_core::LockInputs,
+    ) -> TrackedLock {
+        // Missing input evidence still leaves a current lock eligible for stale-lock refresh.
+        let (inputs, members) = ProjectInputSnapshot::capture(&lock.paths)
+            .map(|inputs| (inputs, lock.members))
+            .inspect_err(
+                |err| tracing::debug!(%err, project = %pctx.rel_path, "lock inputs not captured"),
+            )
+            .unwrap_or_default();
+        TrackedLock {
+            inputs,
+            members,
+            ceilings: self.ceiling_evidence(pctx, opts).await,
+            failed: false,
         }
     }
 
@@ -386,33 +441,6 @@ impl Workspace {
                 }
             }
         }
-    }
-
-    /// Captures the inputs `pctx`'s current lock resolves against, with its own member manifests
-    /// among them; empty when the adapter cannot name or the run cannot read them, which leaves
-    /// the lock to the stale-lock probe alone.
-    async fn lock_input_snapshot(
-        &self,
-        pctx: &ProjectCtx,
-    ) -> (ProjectInputSnapshot, Vec<Utf8PathBuf>) {
-        let Some(reader) = self.adapter(pctx.tool) else {
-            return Default::default();
-        };
-        let inputs = match self.project_read_guard(pctx).await {
-            Ok(_guard) => reader.lock_inputs(&pctx.project).await,
-            Err(err) => Err(err),
-        };
-        inputs
-            .and_then(|inputs| {
-                Ok((
-                    ProjectInputSnapshot::capture(&inputs.paths)?,
-                    inputs.members,
-                ))
-            })
-            .unwrap_or_else(|err| {
-                tracing::debug!(%err, project = %pctx.rel_path, "lock inputs not captured");
-                Default::default()
-            })
     }
 
     /// What `pctx`'s lock holds outside its configured `max-major` ceilings now.

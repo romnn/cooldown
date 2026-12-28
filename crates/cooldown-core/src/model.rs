@@ -1578,7 +1578,7 @@ pub struct LockVerifyReport {
 }
 
 /// The files outside a project's lock that a current lock resolves against (see
-/// [`ToolRead::lock_inputs`](crate::ToolRead::lock_inputs)).
+/// [`ToolRead::lock_at_start`](crate::ToolRead::lock_at_start)).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct LockInputs {
     /// Every such file, as absolute paths: the project's own manifests and those it reads through

@@ -370,42 +370,25 @@ pub trait ToolRead: Send + Sync {
     /// [`LockVerifyReport`].
     async fn verify_lock_current(&self, project: &Project) -> Result<LockVerifyReport>;
 
-    /// The files outside the lock that a current lock resolves against, as absolute paths:
-    /// manifests the project reads through path dependencies as well as its own.
-    ///
-    /// A mutating run snapshots them for every lock current at its start, so a lock that later
-    /// stops resolving can be traced to an edit the run made to one of them (see
-    /// [`ToolWrite::refresh_conflicted_lock`]).
-    /// Adapters that cannot name them return none, which leaves such a lock to the ordinary
-    /// failure.
-    /// The run also reads the project's own member manifests among them when it refreshes the
-    /// lock, as the evidence a member's declarations pair the refreshed lock's moves by.
-    ///
-    /// # Errors
-    ///
-    /// Returns a [`CoreError`] when the lock cannot be read.
-    async fn lock_inputs(&self, _project: &Project) -> Result<LockInputs> {
-        Ok(LockInputs::default())
-    }
-
     /// Whether one project's lock can resolve against another project's manifests, so an edit
     /// there can break it.
     ///
-    /// The application [observes](ToolRead::observe_lock) the locks of such a tool alone.
+    /// The application [observes](ToolRead::lock_at_start) the locks of such a tool alone.
     fn locks_read_other_projects(&self) -> bool {
         false
     }
 
-    /// Observes `project`'s lock, so that an edit of another project's files can later be checked
-    /// against it.
-    ///
-    /// Returns `None` for a lock that does not resolve as it is, since no edit breaks it.
+    /// Reads the lock before the run edits any project.
     ///
     /// # Errors
     ///
-    /// Returns a [`CoreError`] when the lock cannot be read.
-    async fn observe_lock(&self, _project: &Project) -> Result<Option<Box<dyn ObservedLock>>> {
-        Ok(None)
+    /// Returns a [`CoreError`] when the probe fails.
+    async fn lock_at_start(&self, project: &Project) -> Result<StartingLock> {
+        let report = self.verify_lock_current(project).await?;
+        Ok(StartingLock {
+            current: (report.status == crate::LockStatus::Current).then(LockInputs::default),
+            observed: Ok(None),
+        })
     }
 
     /// Confirms that the inputs the last [`verify_lock_current`](ToolRead::verify_lock_current)
@@ -691,6 +674,14 @@ pub trait IsolatedMutation: Send + Sync {
     ///
     /// Returns a [`CoreError`] if the source changed or publication cannot complete safely.
     async fn publish(&self, accepted: &AcceptedProjectState) -> Result<AcceptedPublication>;
+}
+
+/// A failed observation need not invalidate proof that the lock is current.
+pub struct StartingLock {
+    /// A current lock and the inputs the tool can identify.
+    pub current: Option<LockInputs>,
+    /// The lock other projects must respect, or the failure to report to the user.
+    pub observed: Result<Option<Box<dyn ObservedLock>>>,
 }
 
 /// A lock that resolved when it was observed, which other projects' edits have to keep resolvable.
@@ -1381,7 +1372,7 @@ pub trait ToolWrite: Send + Sync {
         Ok(None)
     }
 
-    /// Re-resolves a lock that edits this run made to its [inputs](ToolRead::lock_inputs) left
+    /// Re-resolves a lock that edits this run made to its [inputs](LockInputs) left
     /// unresolvable, rather than merely stale: the package manager cannot satisfy the new
     /// requirements without moving locked packages that the ordinary
     /// [`refresh_lock`](ToolWrite::refresh_lock) keeps where they are.
