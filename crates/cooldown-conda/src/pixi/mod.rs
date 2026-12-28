@@ -61,6 +61,8 @@ struct Bound {
     capped: bool,
     /// Each of its conda builds, as [`build_id`] observes it.
     builds: BTreeSet<String>,
+    /// The index or URL a binding takes a Python package from instead of PyPI.
+    index: Option<String>,
 }
 
 /// One conda build as a graph read observes it: its channel, its digest and its upload time in
@@ -236,6 +238,8 @@ impl ToolRead for PixiTool {
             bound.capped |= binding.capped;
             if slot.kind == Kind::Conda {
                 bound.builds.insert(build_id(binding));
+            } else if binding.source != lock::PUBLIC_PYPI {
+                bound.index = Some(binding.source.clone());
             }
         }
         let mut deps = Vec::new();
@@ -254,7 +258,8 @@ impl ToolRead for PixiTool {
                 continue;
             }
             deps.push(Dependency {
-                package: PackageId::new(PIXI_ID, name, Some(registry_of(kind).to_owned())),
+                package: PackageId::new(PIXI_ID, name, Some(registry_of(kind).to_owned()))
+                    .with_index(bound.index.as_deref()),
                 // No advisory-database ecosystem maps conda channels (see `capabilities`), so no
                 // package carries an advisory identity.
                 advisory_identity: None,
@@ -300,8 +305,8 @@ impl ReleaseFetcher for PixiTool {
             .releases(&dep.package, &dep.current)
             .await;
         let raw: Vec<RawRelease> = match listed {
-            // The lock can name another index than PyPI, which the dependency does not say.
-            Err(CoreError::NotFound(_)) if registry != Some(CONDA) => Vec::new(),
+            // Another index can have a private package, which PyPI does not know.
+            Err(CoreError::NotFound(_)) if dep.package.index().is_some() => Vec::new(),
             listed => listed?,
         };
         let versions = versions_of(registry);
@@ -473,6 +478,54 @@ mod tests {
         assert_eq!(locked_age(&dated), Some(newer));
         let undated = observed(&[binding("a", Some(newer)), binding("b", None)]);
         assert_eq!(locked_age(&undated), None);
+        Ok(())
+    }
+
+    /// Only the lock tells a private package of another index from one that PyPI lost.
+    #[tokio::test]
+    async fn a_python_package_says_which_index_it_comes_from() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let root = Utf8Path::from_path(dir.path())
+            .ok_or_else(|| CoreError::PathEncoding("non-UTF-8 temporary directory".into()))?;
+        std::fs::write(
+            root.join(LOCKFILE),
+            indoc::indoc! {"
+                version: 7
+                environments:
+                  default:
+                    packages:
+                      linux-64:
+                      - pypi: https://files.pythonhosted.org/packages/aa/idna-3.6-py3-none-any.whl
+                      - pypi: https://quay.example/files/lantern-1.0-py3-none-any.whl
+                packages:
+                - pypi: https://files.pythonhosted.org/packages/aa/idna-3.6-py3-none-any.whl
+                  name: idna
+                  version: '3.6'
+                - pypi: https://quay.example/files/lantern-1.0-py3-none-any.whl
+                  name: lantern
+                  version: '1.0'
+                  index: https://quay.example/simple
+            "},
+        )?;
+        let http = SharedHttp::new(
+            root.join("cache"),
+            cooldown_registry::HttpOptions::default(),
+        )?;
+        let tool = PixiTool::from_http(http);
+        let project = Project::detected(root.to_owned(), PIXI_ID, root.join(LOCKFILE));
+
+        let deps = tool.dependencies(&project, DepScope::Graph).await?;
+        let indexes: Vec<_> = deps
+            .iter()
+            .map(|dep| (dep.package.name.as_str(), dep.package.index()))
+            .collect();
+        assert_eq!(
+            indexes,
+            [
+                ("idna", None),
+                ("lantern", Some("https://quay.example/simple"))
+            ]
+        );
         Ok(())
     }
 
