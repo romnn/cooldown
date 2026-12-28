@@ -43,9 +43,9 @@ use crate::app::{
 };
 use camino::{Utf8Path, Utf8PathBuf};
 use cooldown_core::{
-    BaselineViolation, CoreError, DepScope, Dependency, Diagnostic, DiagnosticKind, LockReporting,
-    LockStatus, LockVerifyReport, ProjectInputSnapshot, ProjectMutationJournal,
-    ProjectMutationState, StartingLock, ToolId, ToolRead, ToolWrite, exceeds_max_major,
+    BaselineViolation, CoreError, DepScope, Diagnostic, DiagnosticKind, LockReporting, LockStatus,
+    LockVerifyReport, ProjectInputSnapshot, ProjectMutationJournal, ProjectMutationState,
+    StartingLock, ToolId, ToolRead, ToolWrite, exceeds_max_major,
 };
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
@@ -366,13 +366,11 @@ impl Workspace {
                         Ok(_guard) => reader.lock_at_start(&pctx.project).await,
                         Err(err) => Err(err),
                     };
-                    let StartingLock { current, observed } = read.unwrap_or_else(|err| {
-                        tracing::debug!(%err, project = %pctx.rel_path, "lock probe failed");
-                        StartingLock {
+                    let StartingLock { current, observed } =
+                        read.unwrap_or_else(|err| StartingLock {
                             current: None,
                             observed: Err(err),
-                        }
-                    });
+                        });
                     let lock = if let Some(inputs) = current.filter(|_| tracked) {
                         Some(workspace.track_lock(&pctx, opts, inputs).await)
                     } else {
@@ -415,7 +413,7 @@ impl Workspace {
         TrackedLock {
             inputs,
             members,
-            ceilings: self.ceiling_evidence(pctx, opts, lock.dependencies).await,
+            ceilings: self.ceiling_evidence(pctx, opts).await,
             failed: false,
         }
     }
@@ -446,12 +444,7 @@ impl Workspace {
     }
 
     /// What `pctx`'s lock holds outside its configured `max-major` ceilings now.
-    async fn ceiling_evidence(
-        &self,
-        pctx: &ProjectCtx,
-        opts: &RunOpts,
-        dependencies: Option<Vec<Dependency>>,
-    ) -> CeilingEvidence {
+    async fn ceiling_evidence(&self, pctx: &ProjectCtx, opts: &RunOpts) -> CeilingEvidence {
         let configured = pctx
             .policy
             .layers
@@ -461,10 +454,7 @@ impl Workspace {
         if !configured {
             return CeilingEvidence::NotConfigured;
         }
-        match self
-            .locked_ceiling_crossings(pctx, opts, dependencies)
-            .await
-        {
+        match self.locked_ceiling_crossings(pctx, opts).await {
             Ok(crossings) => CeilingEvidence::Captured(crossings),
             Err(err) => CeilingEvidence::Unavailable {
                 kind: err.diagnostic_kind(),
@@ -479,14 +469,11 @@ impl Workspace {
         &self,
         pctx: &ProjectCtx,
         opts: &RunOpts,
-        dependencies: Option<Vec<Dependency>>,
     ) -> cooldown_core::Result<HashSet<BaselineViolation>> {
         let reader = self
             .adapter(pctx.tool)
             .ok_or_else(|| CoreError::System(format!("no adapter for {}", pctx.tool.as_str())))?;
-        let deps = if let Some(deps) = dependencies {
-            deps
-        } else {
+        let deps = {
             let _guard = self.project_read_guard(pctx).await?;
             reader.dependencies(&pctx.project, DepScope::Graph).await?
         };
@@ -538,7 +525,7 @@ impl Workspace {
                 ),
             ),
             CeilingEvidence::Captured(before) => {
-                match self.locked_ceiling_crossings(pctx, opts, None).await {
+                match self.locked_ceiling_crossings(pctx, opts).await {
                     Ok(after) => {
                         let crossed = unauthorized_crossings(&after, before);
                         if crossed.is_empty() {

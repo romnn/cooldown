@@ -306,57 +306,6 @@ impl CargoTool {
         Ok(facts)
     }
 
-    fn graph_dependencies(graph: &ResolvedGraph, scope: DepScope) -> Vec<Dependency> {
-        let reaching = graph.reaching_members_by_node();
-        let mut deps = Vec::new();
-        for (id, info) in &graph.packages {
-            if graph.roots.contains(id) || !info.is_crates_io() {
-                continue; // skip workspace members and non-crates.io sources
-            }
-            let direct = graph.is_direct(id);
-            if scope == DepScope::Direct && !direct {
-                continue;
-            }
-            // The demanded minimum across this node's active non-root requirers, read from the
-            // resolved graph. A re-resolve picks the newest version each requirer's range admits, so a
-            // transitive node can float far above this floor; recording it lets `fix`/reconcile mature
-            // a too-fresh node back down to the newest release still at or above the floor.
-            let graph_floor = graph
-                .graph_floor(&info.name, &info.version)
-                .map(|floor| Version::new(floor.to_string()));
-            // A workspace member's own exact pin is `pinned` (held, with a repin target shown); the
-            // ceiling is reserved for *transitive* caps a requirer imposes that the project cannot
-            // repin away, so it is only set when the node is not already pinned.
-            let pinned = graph.is_exact_pinned(&info.name, &info.version);
-            deps.push(Dependency {
-                package: PackageId::new(CARGO_ID, info.name.clone(), Some(CRATES_IO.to_string())),
-                // Non-crates.io sources are skipped above, so every dependency here is provably
-                // the crate OSV's `crates.io` ecosystem describes.
-                advisory_identity: Some(info.name.clone()),
-                current: Version::new(info.version.clone()),
-                current_quality: classify_quality(&info.version),
-                direct,
-                artifacts: Vec::new(),
-                graph_floor,
-                graph_ceiling: (!pinned && graph.is_graph_capped(&info.name, &info.version))
-                    .then(|| Version::new(info.version.clone())),
-                declared_bound: graph
-                    .declared_bound(&info.name, &info.version)
-                    .map(str::to_string),
-                // Direct deps are attributed to their declarers; a transitive dep is attributed to
-                // the members that reach it through the graph (rendered as "via …").
-                members: if direct {
-                    graph.direct_members(id)
-                } else {
-                    reaching.get(id.as_str()).cloned().unwrap_or_default()
-                },
-                pinned,
-                hold_edges: graph.node_hold_edges(&info.name, &info.version).to_vec(),
-            });
-        }
-        deps
-    }
-
     /// Creates an tool backed by the shared HTTP layer, building the index for you.
     ///
     /// Convenience constructor equivalent to `CargoTool::new(CratesIoIndex::new(http))`.
@@ -664,7 +613,54 @@ impl ToolRead for CargoTool {
         self.rust_versions
             .lock()
             .insert(project.root.clone(), heeded);
-        Ok(Self::graph_dependencies(&graph, scope))
+        let reaching = graph.reaching_members_by_node();
+        let mut deps = Vec::new();
+        for (id, info) in &graph.packages {
+            if graph.roots.contains(id) || !info.is_crates_io() {
+                continue; // skip workspace members and non-crates.io sources
+            }
+            let direct = graph.is_direct(id);
+            if scope == DepScope::Direct && !direct {
+                continue;
+            }
+            // The demanded minimum across this node's active non-root requirers, read from the
+            // resolved graph. A re-resolve picks the newest version each requirer's range admits, so a
+            // transitive node can float far above this floor; recording it lets `fix`/reconcile mature
+            // a too-fresh node back down to the newest release still at or above the floor.
+            let graph_floor = graph
+                .graph_floor(&info.name, &info.version)
+                .map(|floor| Version::new(floor.to_string()));
+            // A workspace member's own exact pin is `pinned` (held, with a repin target shown); the
+            // ceiling is reserved for *transitive* caps a requirer imposes that the project cannot
+            // repin away, so it is only set when the node is not already pinned.
+            let pinned = graph.is_exact_pinned(&info.name, &info.version);
+            deps.push(Dependency {
+                package: PackageId::new(CARGO_ID, info.name.clone(), Some(CRATES_IO.to_string())),
+                // Non-crates.io sources are skipped above, so every dependency here is provably
+                // the crate OSV's `crates.io` ecosystem describes.
+                advisory_identity: Some(info.name.clone()),
+                current: Version::new(info.version.clone()),
+                current_quality: classify_quality(&info.version),
+                direct,
+                artifacts: Vec::new(),
+                graph_floor,
+                graph_ceiling: (!pinned && graph.is_graph_capped(&info.name, &info.version))
+                    .then(|| Version::new(info.version.clone())),
+                declared_bound: graph
+                    .declared_bound(&info.name, &info.version)
+                    .map(str::to_string),
+                // Direct deps are attributed to their declarers; a transitive dep is attributed to
+                // the members that reach it through the graph (rendered as "via …").
+                members: if direct {
+                    graph.direct_members(id)
+                } else {
+                    reaching.get(id.as_str()).cloned().unwrap_or_default()
+                },
+                pinned,
+                hold_edges: graph.node_hold_edges(&info.name, &info.version).to_vec(),
+            });
+        }
+        Ok(deps)
     }
 
     async fn manifest_notices(&self, project: &Project) -> Result<Vec<Diagnostic>> {
@@ -713,21 +709,16 @@ impl ToolRead for CargoTool {
         };
         let layout =
             Cargo::topology(&raw).and_then(|metadata| StagingLayout::new(project, metadata));
-        // A pending recovery or a bad generated-member declaration prevents a refresh,
-        // but the lock still gets a say in another project's edits.
-        let current = edges::enforce::ensure_no_pending(project)
-            .and_then(|()| Cargo::build_graph(raw, &project.generated_members))
-            .map(|graph| {
-                self.lockstep.record(&graph);
-                let mut inputs = layout
+        // A bad generated-member declaration prevents a refresh, but the lock still gets a say in
+        // another project's edits.
+        let current = Cargo::build_graph(raw, &project.generated_members)
+            .ok()
+            .map(|_| {
+                layout
                     .as_ref()
                     .map(StagingLayout::lock_inputs)
-                    .unwrap_or_default();
-                inputs.dependencies = Some(Self::graph_dependencies(&graph, DepScope::Graph));
-                inputs
-            })
-            .inspect_err(|err| tracing::debug!(%err, "lock probe failed"))
-            .ok();
+                    .unwrap_or_default()
+            });
         let observed = layout
             .and_then(|layout| ObservedCargoLock::capture(&self.cargo, project, layout))
             .map(Some);

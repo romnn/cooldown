@@ -250,7 +250,6 @@ impl StagingLayout {
                 .filter(|path| path.as_str() != "Cargo.lock")
                 .cloned()
                 .collect(),
-            ..LockInputs::default()
         }
     }
 

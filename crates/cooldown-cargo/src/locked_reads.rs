@@ -24,23 +24,29 @@ use crate::rejection_memo::{LockSource, MemoOperation, RejectionMemo};
 /// The recent locked reads of the run, newest last.
 #[derive(Debug, Default)]
 pub(crate) struct LockedReads {
-    reads: Mutex<VecDeque<LockedRead<Arc<[u8]>>>>,
+    reads: Mutex<VecDeque<LockedRead>>,
 }
 
 #[derive(Debug)]
-struct LockedRead<T = Arc<str>> {
+struct LockedRead {
     /// The directory Cargo ran in, which the graph's paths name.
     root: Utf8PathBuf,
     inputs: StagedInputs,
-    outcome: ReadOutcome<T>,
+    outcome: ReadOutcome,
 }
 
 #[derive(Debug, Clone)]
-enum ReadOutcome<T = Arc<str>> {
-    /// Cargo's metadata output.
-    Graph(T),
+enum ReadOutcome {
+    /// Cargo's metadata output, compressed.
+    Graph(Arc<[u8]>),
     /// The detail of Cargo's refusal to read a lock that needs updating.
     Stale(String),
+}
+
+impl ReadOutcome {
+    fn graph(stdout: &str) -> Option<Self> {
+        Some(Self::Graph(compress(stdout.as_bytes())?.into()))
+    }
 }
 
 impl LockedReads {
@@ -48,19 +54,12 @@ impl LockedReads {
     const CAPACITY: usize = 16;
 
     fn get(&self, root: &Utf8Path, inputs: &StagedInputs) -> Option<ReadOutcome> {
-        let outcome = self
-            .reads
+        self.reads
             .lock()
             .iter()
             .rev()
             .find(|read| read.root == root && &read.inputs == inputs)
-            .map(|read| read.outcome.clone())?;
-        Some(match outcome {
-            ReadOutcome::Graph(bytes) => {
-                ReadOutcome::Graph(String::from_utf8(decompress(&bytes)?).ok()?.into())
-            }
-            ReadOutcome::Stale(detail) => ReadOutcome::Stale(detail),
-        })
+            .map(|read| read.outcome.clone())
     }
 
     /// Forgets every read.
@@ -70,25 +69,12 @@ impl LockedReads {
     }
 
     fn insert(&self, read: LockedRead) {
-        let outcome = match read.outcome {
-            ReadOutcome::Graph(stdout) => {
-                let Some(bytes) = compress(stdout.as_bytes()) else {
-                    return;
-                };
-                ReadOutcome::Graph(bytes.into())
-            }
-            ReadOutcome::Stale(detail) => ReadOutcome::Stale(detail),
-        };
         let mut reads = self.reads.lock();
         reads.retain(|kept| kept.root != read.root || kept.inputs != read.inputs);
         if reads.len() == Self::CAPACITY {
             reads.pop_front();
         }
-        reads.push_back(LockedRead {
-            root: read.root,
-            inputs: read.inputs,
-            outcome,
-        });
+        reads.push_back(read);
     }
 }
 
@@ -116,10 +102,14 @@ impl LockedReader<'_> {
         if let Some(inputs) = &inputs
             && let Some(outcome) = self.reads.get(&project.root, inputs)
         {
-            return match outcome {
-                ReadOutcome::Graph(stdout) => self.parse(project, &stdout),
-                ReadOutcome::Stale(detail) => Err(CoreError::StaleLock(detail)),
-            };
+            match outcome {
+                ReadOutcome::Graph(bytes) => {
+                    if let Some(stdout) = decompress(&bytes) {
+                        return self.parse(project, &String::from_utf8_lossy(&stdout));
+                    }
+                }
+                ReadOutcome::Stale(detail) => return Err(CoreError::StaleLock(detail)),
+            }
         }
         let read = self.cargo.locked_metadata_output(&project.root).await;
         // An input that changed while Cargo ran may have been read in its new state, so the
@@ -128,7 +118,7 @@ impl LockedReader<'_> {
             && self.inputs(project).as_ref() == Some(&inputs)
         {
             let outcome = match &read {
-                Ok(stdout) => Some(ReadOutcome::Graph(Arc::from(stdout.as_str()))),
+                Ok(stdout) => ReadOutcome::graph(stdout),
                 Err(CoreError::StaleLock(detail)) => Some(ReadOutcome::Stale(detail.clone())),
                 Err(_) => None,
             };
@@ -154,11 +144,13 @@ impl LockedReader<'_> {
     ///
     /// The caller vouches that a locked read of these inputs would succeed with this output now.
     pub(crate) fn keep_settled(&self, project: &Project, inputs: StagedInputs, stdout: &str) {
-        self.reads.insert(LockedRead {
-            root: project.root.clone(),
-            inputs,
-            outcome: ReadOutcome::Graph(Arc::from(stdout)),
-        });
+        if let Some(outcome) = ReadOutcome::graph(stdout) {
+            self.reads.insert(LockedRead {
+                root: project.root.clone(),
+                inputs,
+                outcome,
+            });
+        }
     }
 
     /// The inputs of a locked read of `project`, or `None` when its outcome is not reusable.

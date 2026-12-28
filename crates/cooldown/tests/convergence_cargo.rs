@@ -2434,19 +2434,12 @@ fn run_staled_fixture(workspace: &str, standalone: &str, member_from_standalone:
     fixture
 }
 
-/// The two locks share a manifest and a ceiling, so the first read of each must serve
-/// both the refresh check and the check of edits to the other project.
+/// The two locks share a manifest, so one read of each serves both the refresh check and the
+/// check of edits to the other project.
 #[test]
 fn upgrade_reads_each_locked_graph_once_before_the_first_project() -> color_eyre::eyre::Result<()> {
     skip_if_missing!("cargo", Ok(()));
     let fixture = run_staled_fixture("", "satellite", "../member");
-    fixture.write(
-        "cooldown.toml",
-        indoc! {"
-            [tool.cargo.package.itoa]
-            max-major = 1
-        "},
-    );
     let result = fixture.cooldown_json_env(
         &[
             "upgrade",
