@@ -19,10 +19,10 @@ locked version, such as the PyTorch build `2.6.0+cpu` or a private package, cool
 index in `uv.lock` instead. The policy key `[registry.pypi]` applies to every uv index.
 
 cooldown reads the Simple API of such an index, as JSON or HTML and without uv's login. It warns
-about a package whose index it cannot read or that gives no upload dates. uv finds no release of such a package under a
-cutoff, so `upgrade` and `fix` keep it at exactly its locked version, unless PyPI has the dates and
-the package gets an upgrade itself. If conflicting extras lock several versions of it, no package of
-the project can move.
+about a package whose index it cannot read or that gives no upload dates. uv finds no release of
+such a package under a cutoff, so `upgrade` and `fix` keep it at exactly its locked version, unless
+PyPI has the dates and they plan a change of the package itself. If conflicting extras lock several
+versions of it, no package of the project can move.
 
 uv's native cooldown is `exclude-newer`.
 [`cooldown sync`]({{< ref "../commands/other.md#uv" >}}) writes the resolved policy into the
