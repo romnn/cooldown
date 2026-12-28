@@ -1504,7 +1504,7 @@ fn a_change_of_index_does_not_bypass_the_major_gate() {
     assert!(permitted.applied_names().contains("idna"), "{permitted:#?}");
 }
 
-fn torch_project(envs: &[(&str, &str)]) -> Fixture {
+fn torch_project() -> Fixture {
     let fixture = Fixture::new();
     fixture.write(
         "pyproject.toml",
@@ -1543,7 +1543,7 @@ fn torch_project(envs: &[(&str, &str)]) -> Fixture {
                 "-P",
                 "idna==3.5",
             ],
-            envs,
+            &[],
         )
         .expect_success();
     fixture
@@ -1553,7 +1553,7 @@ fn torch_project(envs: &[(&str, &str)]) -> Fixture {
 #[test]
 fn upgrade_uses_each_locked_index_and_keeps_the_local_version() {
     skip_if_missing!("uv");
-    let fixture = torch_project(&[]);
+    let fixture = torch_project();
     // PyPI had 2.8.0 in August. The CPU index published its build in October.
     let freeze = "2025-09-01T00:00:00Z";
     let outdated = fixture.cooldown_json(&["outdated", "--freeze", freeze, "--major"]);
@@ -1582,62 +1582,4 @@ fn upgrade_uses_each_locked_index_and_keeps_the_local_version() {
         );
     }
     assert!(upgrade.applied_names().contains("idna"), "{upgrade:#?}");
-}
-
-#[test]
-fn an_undated_listing_warns_and_a_failed_lookup_still_allows_the_pypi_upgrade() {
-    skip_if_missing!("uv");
-    let user = tempfile::tempdir().unwrap();
-    let cache = tempfile::tempdir().unwrap();
-    let envs = [
-        ("XDG_CACHE_HOME", cache.path().to_str().unwrap()),
-        ("XDG_CONFIG_HOME", user.path().to_str().unwrap()),
-    ];
-    let fixture = torch_project(&envs);
-    let listing = |body: &str| {
-        cooldown_registry::cache::write_entry(
-            &cache.path().join("cooldown"),
-            "https://download.pytorch.org/whl/cpu/torch/",
-            &cooldown_registry::CacheEntry {
-                fetched_at: jiff::Timestamp::now().to_string(),
-                etag: None,
-                status: 200,
-                body: body.into(),
-                request_body: None,
-                last_modified: None,
-            },
-        )
-        .unwrap();
-    };
-    listing(r#"{"files":[{"filename":"torch-2.6.0+cpu-py3-none-any.whl"}]}"#);
-    let output = fixture.cooldown_in_env(None, &["outdated", "--freeze", FREEZE, "--json"], &envs);
-    let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
-    assert!(
-        report["warnings"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|w| w["package"] == "torch" && w["kind"] == "unknown_age"),
-        "{report:#}"
-    );
-    listing("<html>Please sign in</html>");
-    let output = fixture.cooldown_in_env(
-        None,
-        &["upgrade", "--freeze", FREEZE, "--major", "--json"],
-        &envs,
-    );
-    let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
-    assert_eq!(output.status.code(), Some(4), "{report:#}");
-    assert!(
-        report["errors"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|e| e["package"] == "torch"),
-        "{report:#}"
-    );
-    assert_ne!(
-        toml_lock_pins(&fixture.read_bytes("uv.lock"))["idna"],
-        "3.5"
-    );
 }

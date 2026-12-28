@@ -44,6 +44,7 @@ pub fn is_pypi_index(index_url: &str) -> bool {
 pub struct PyPi {
     pub(crate) http: SharedHttp,
     base: String,
+    /// The indexes that gave no dated releases, so that PyPI answered for their packages.
     pub(crate) undated: Arc<parking_lot::Mutex<BTreeSet<String>>>,
 }
 
@@ -191,33 +192,42 @@ impl PyPi {
         let release = self.http.get_listing(&url, parse, lists).await?;
         Ok(release.map(|release| release.urls))
     }
-}
 
-#[async_trait]
-impl PackageRegistry for PyPi {
-    async fn releases(
+    /// The releases from `index`, which uv locked `package` from, if it dates them.
+    ///
+    /// PyPI answers for any other index, such as a mirror that needs uv's login.
+    /// If PyPI cannot either, the answer of the index stands.
+    async fn index_releases(
         &self,
+        index: &str,
         package: &PackageId,
         locked: &Version,
+        artifacts: &[ArtifactId],
     ) -> Result<Vec<RawRelease>, CoreError> {
-        if let Some(index) = package.index() {
-            return self.simple(index, &package.name, locked, &[]).await;
+        let listing = self.simple(index, &package.name, locked, artifacts).await;
+        let mut files = listing.iter().flatten().flat_map(|r| &r.artifacts);
+        if files.any(|file| file.published_at.is_some()) {
+            return listing;
         }
-        let url = format!(
-            "{}/pypi/{}/json",
-            self.base.trim_end_matches('/'),
-            package.name
-        );
+        self.undated.lock().insert(index.to_owned());
+        self.pypi_releases(&package.name, locked).await.or(listing)
+    }
+
+    async fn pypi_releases(
+        &self,
+        name: &str,
+        locked: &Version,
+    ) -> Result<Vec<RawRelease>, CoreError> {
+        let url = format!("{}/pypi/{name}/json", self.base.trim_end_matches('/'));
         let parse = |body: &str| {
-            serde_json::from_str(body)
-                .map_err(|e| CoreError::Parse(format!("{}: {e}", package.name)))
+            serde_json::from_str(body).map_err(|e| CoreError::Parse(format!("{name}: {e}")))
         };
         let lists = |listing: &AllJson| {
             let mut versions = listing.releases.keys();
             versions.any(|listed| same_version(listed, locked.as_str()))
         };
         let Some(parsed) = self.http.get_listing(&url, parse, lists).await? else {
-            return Err(CoreError::NotFound(package.name.clone()));
+            return Err(CoreError::NotFound(name.to_owned()));
         };
         Ok(parsed
             .releases
@@ -238,6 +248,20 @@ impl PackageRegistry for PyPi {
             })
             .collect())
     }
+}
+
+#[async_trait]
+impl PackageRegistry for PyPi {
+    async fn releases(
+        &self,
+        package: &PackageId,
+        locked: &Version,
+    ) -> Result<Vec<RawRelease>, CoreError> {
+        match package.index() {
+            Some(index) => self.index_releases(index, package, locked, &[]).await,
+            None => self.pypi_releases(&package.name, locked).await,
+        }
+    }
 
     async fn published_at(
         &self,
@@ -246,7 +270,7 @@ impl PackageRegistry for PyPi {
         artifacts: &[ArtifactId],
     ) -> Result<Option<Timestamp>, CoreError> {
         if let Some(index) = pkg.index() {
-            let releases = self.simple(index, &pkg.name, version, artifacts).await?;
+            let releases = self.index_releases(index, pkg, version, artifacts).await?;
             return Ok(releases
                 .iter()
                 .find(|release| same_version(release.version.as_str(), version.as_str()))
@@ -268,35 +292,47 @@ impl PackageRegistry for PyPi {
 mod tests {
     use super::*;
 
-    /// A cached document answers for a version it lists under any spelling, and for a release whose
-    /// locked files it names; otherwise PyPI, unreachable here, is asked.
-    #[tokio::test]
-    async fn a_version_or_file_the_cached_copy_lacks_is_looked_up() -> Result<(), CoreError> {
-        let cache = tempfile::tempdir()?;
-        let pypi = PyPi {
-            http: SharedHttp::new(cache.path(), cooldown_registry::HttpOptions::default())?,
-            undated: Arc::default(),
-            base: "http://127.0.0.1:1".to_string(),
-        };
-        let file =
-            r#"{"filename":"demo-1.0.tar.gz","upload_time_iso_8601":"2026-01-01T00:00:00Z"}"#;
-        for (path, body) in [
-            ("demo", format!(r#"{{"releases":{{"1.0":[{file}]}}}}"#)),
-            ("demo/1.0", format!(r#"{{"urls":[{file}]}}"#)),
-        ] {
+    const HOST: &str = "http://127.0.0.1:1";
+    const FILE: &str =
+        r#"{"filename":"demo-1.0.tar.gz","upload_time_iso_8601":"2026-01-01T00:00:00Z"}"#;
+
+    /// A client whose PyPI is unreachable and answers only with the cached `pages`.
+    fn cached(cache: &std::path::Path, pages: &[(&str, u16, String)]) -> Result<PyPi, CoreError> {
+        for (path, status, body) in pages {
             cooldown_registry::cache::write_entry(
-                cache.path(),
-                &format!("http://127.0.0.1:1/pypi/{path}/json"),
+                cache,
+                &format!("{HOST}/{path}"),
                 &cooldown_registry::CacheEntry {
                     fetched_at: Timestamp::now().to_string(),
                     etag: None,
-                    status: 200,
-                    body,
+                    status: *status,
+                    body: body.clone(),
                     request_body: None,
                     last_modified: None,
                 },
             )?;
         }
+        Ok(PyPi {
+            http: SharedHttp::new(cache, cooldown_registry::HttpOptions::default())?,
+            undated: Arc::default(),
+            base: HOST.to_string(),
+        })
+    }
+
+    /// A cached document answers for a version it lists under any spelling, and for a release whose
+    /// locked files it names; otherwise PyPI, unreachable here, is asked.
+    #[tokio::test]
+    async fn a_version_or_file_the_cached_copy_lacks_is_looked_up() -> Result<(), CoreError> {
+        let cache = tempfile::tempdir()?;
+        let pages = [
+            (
+                "pypi/demo/json",
+                200,
+                format!(r#"{{"releases":{{"1.0":[{FILE}]}}}}"#),
+            ),
+            ("pypi/demo/1.0/json", 200, format!(r#"{{"urls":[{FILE}]}}"#)),
+        ];
+        let pypi = cached(cache.path(), &pages)?;
         let demo = PackageId::new(crate::tool::UV_ID, "demo", None);
         let locked = Version::new("1.0");
         let sdist = artifact_id_from_filename("demo-1.0.tar.gz");
@@ -316,6 +352,47 @@ mod tests {
             pypi.published_at(&demo, &locked, &[sdist, wheel]).await,
             Err(CoreError::Transient(_))
         );
+        Ok(())
+    }
+
+    /// A mirror that needs a login, or gives no dates, serves the releases of PyPI.
+    #[tokio::test]
+    async fn pypi_answers_for_an_index_without_dated_releases() -> Result<(), CoreError> {
+        let sign_in = "<html>Please sign in</html>";
+        let undated = r#"{"files":[{"filename":"demo-1.0.tar.gz"}]}"#;
+        for listing in [sign_in, undated] {
+            let cache = tempfile::tempdir()?;
+            let pages = [
+                ("simple/demo/", 200, listing.to_owned()),
+                ("simple/own/", 200, listing.replace("demo", "own")),
+                (
+                    "pypi/demo/json",
+                    200,
+                    format!(r#"{{"releases":{{"1.0":[{FILE}]}}}}"#),
+                ),
+                ("pypi/own/json", 404, String::new()),
+            ];
+            let pypi = cached(cache.path(), &pages)?;
+            let index = format!("{HOST}/simple");
+            let package =
+                |name| PackageId::new(crate::tool::UV_ID, name, None).with_index(Some(&index));
+            let locked = Version::new("1.0");
+            let date = "2026-01-01T00:00:00Z".parse().ok();
+
+            let releases = pypi.releases(&package("demo"), &locked).await?;
+            assert_eq!(releases[0].published_at, date);
+            assert_eq!(
+                pypi.published_at(&package("demo"), &locked, &[]).await?,
+                date
+            );
+            assert!(pypi.undated.lock().contains(&index));
+
+            // PyPI does not know this one, so what the index answered stands.
+            match pypi.releases(&package("own"), &locked).await {
+                Ok(releases) => assert_eq!(releases[0].published_at, None),
+                Err(err) => std::assert_matches!(err, CoreError::Parse(_)),
+            }
+        }
         Ok(())
     }
 }

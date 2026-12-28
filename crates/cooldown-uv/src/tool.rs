@@ -472,13 +472,11 @@ impl ToolRead for UvTool {
 #[async_trait]
 impl ReleaseFetcher for UvTool {
     fn release_warnings(&self) -> Vec<Diagnostic> {
-        let warning = |name: &String| {
+        let warning = |index: &String| {
             let message = format!(
-                "{name}: the index in uv.lock reports no upload dates. Use an index that publishes upload times"
+                "cooldown gets no upload dates from {index}, so PyPI answers for its packages"
             );
-            Diagnostic::new(DiagnosticKind::UnknownAge, message)
-                .with_tool(UV_ID.as_str())
-                .with_package(name)
+            Diagnostic::new(DiagnosticKind::UnknownAge, message).with_tool(UV_ID.as_str())
         };
         self.pypi.undated.lock().iter().map(warning).collect()
     }

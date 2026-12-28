@@ -132,16 +132,12 @@ impl PyPi {
         };
         let http = self.http.with_accept(ACCEPT);
         let parse = |body: &str| parse(&name, body);
-        let Some(releases) = http.get_listing(url.as_str(), parse, lists).await? else {
-            return Err(CoreError::NotFound(format!(
+        let releases = http.get_listing(url.as_str(), parse, lists).await?;
+        releases.ok_or_else(|| {
+            CoreError::NotFound(format!(
                 "{name} at {url}. Check the index in uv.lock. Flat indexes are unsupported"
-            )));
-        };
-        let mut files = releases.iter().flat_map(|r| &r.artifacts);
-        if files.all(|file| file.published_at.is_none()) {
-            self.undated.lock().insert(name);
-        }
-        Ok(releases)
+            ))
+        })
     }
 }
 
