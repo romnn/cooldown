@@ -62,12 +62,12 @@ It asks no proxy for a private module, one that `go env GONOPROXY` covers, which
 The search checks up to eight higher majors and stops early if two paths in a row have no
 listed versions. `fix --major` can also roll back to an older module path.
 
-For each module, `cooldown` waits up to five seconds per path and ten seconds in total
-for lists of other major versions. A failed request or a timeout leaves the search open
+For each module, `cooldown` waits up to five seconds for one path, and up to ten seconds each for
+the newer and the older major versions. A failed request or a timeout does not end the search
 while there is time left. Versions already found stay available.
 
-A warning names the paths that got no answer and says where the search stopped if it ran
-out of time. Retry when the proxy is available to see versions you may have missed.
+A warning names the paths that got no answer and says if the time ran out before every path was
+checked. Retry when the proxy is available to see versions you may have missed.
 
 ## Working offline
 

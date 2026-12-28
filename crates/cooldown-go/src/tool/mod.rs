@@ -35,7 +35,8 @@ type UnansweredMajors = parking_lot::Mutex<BTreeMap<String, MajorGaps>>;
 #[derive(Default)]
 struct MajorGaps {
     paths: BTreeSet<String>,
-    stopped_at: Option<String>,
+    /// The time ran out before every major was asked for.
+    out_of_time: bool,
 }
 
 /// The Go adapter over the shared HTTP layer.
@@ -254,22 +255,21 @@ impl ReleaseFetcher for GoTool {
         searches
             .iter()
             .map(|(module, gaps)| {
-                let mut message = String::new();
+                let mut found = Vec::new();
                 if !gaps.paths.is_empty() {
-                    let paths = gaps
-                        .paths
-                        .iter()
-                        .map(String::as_str)
-                        .collect::<Vec<_>>()
-                        .join(", ");
-                    message = format!("could not list versions for {paths}. ");
+                    let paths: Vec<_> = gaps.paths.iter().map(String::as_str).collect();
+                    found.push(format!("could not list versions for {}", paths.join(", ")));
                 }
-                if let Some(path) = &gaps.stopped_at {
-                    let seconds = releases::MAJOR_SEARCH_TIMEOUT.as_secs();
-                    message = format!("{message}The major version search stopped at {path} after {seconds} seconds. ");
+                if gaps.out_of_time {
+                    found.push(
+                        "ran out of time before every other major version was checked".into(),
+                    );
                 }
-                message.push_str("Retry when the Go proxy is available");
-                warning(message).with_package(module)
+                warning(format!(
+                    "{}. Retry when the Go proxy is available",
+                    found.join(" and ")
+                ))
+                .with_package(module)
             })
             .collect()
     }

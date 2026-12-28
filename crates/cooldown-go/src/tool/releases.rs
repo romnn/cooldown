@@ -8,7 +8,7 @@ use cooldown_core::{
 use std::{cmp::Ordering, time::Duration};
 
 const MAJOR_PROBE_TIMEOUT: Duration = Duration::from_secs(5);
-pub(super) const MAJOR_SEARCH_TIMEOUT: Duration = Duration::from_secs(10);
+const MAJOR_SEARCH_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Classify a version string into a [`ReleaseQuality`].
 #[must_use]
@@ -342,7 +342,9 @@ async fn list_major_discovery_path(
 
 /// Check every lower major for `fix --major`, then up to eight higher majors.
 /// Two consecutive confirmed gaps end the upward search early.
-/// Both directions share a time limit for guesses, excluding dates of known releases.
+/// Each direction has its own time limit for guesses, so a proxy that hangs on older majors
+/// cannot hide a newer one.
+/// The dates of known releases do not count towards it.
 async fn discover_major_paths(
     proxy: &GoProxy,
     dep: &Dependency,
@@ -357,45 +359,44 @@ async fn discover_major_paths(
     else {
         return Ok(());
     };
-    let lower = (1..current_major).rev();
-    let higher = (current_major..=u32::MAX).skip(1).take(8);
-    let mut remaining = MAJOR_SEARCH_TIMEOUT;
-    let mut previous_absent = false;
-    for major in lower.chain(higher) {
-        // Only gopkg.in gives v1 its own suffix.
-        let path = if major == 1 && !prefix.starts_with("gopkg.in/") {
-            prefix.clone()
-        } else {
-            semver::major_path(&prefix, major)
-        };
-        let start = tokio::time::Instant::now();
-        let listing = list_major_discovery_path(proxy, &path, remaining).await?;
-        remaining = remaining.saturating_sub(start.elapsed());
-        previous_absent = match listing {
-            MajorListing::Found(versions) => {
-                for release in proxy
-                    .releases_for(&path, versions, dep.current.as_str())
-                    .await?
-                {
-                    raw.push((path.clone(), release));
-                }
-                false
-            }
-            MajorListing::Absent if previous_absent => break,
-            MajorListing::Absent => major > current_major,
-            MajorListing::Unanswered => {
+    let lower: Vec<u32> = (1..current_major).rev().collect();
+    let higher = (current_major..=u32::MAX).skip(1).take(8).collect();
+    for majors in [lower, higher] {
+        let mut remaining = MAJOR_SEARCH_TIMEOUT;
+        let mut previous_absent = false;
+        for major in majors {
+            if remaining.is_zero() {
                 let mut gaps = unanswered.lock();
-                gaps.entry(module.clone())
-                    .or_default()
-                    .paths
-                    .insert(path.clone());
-                false
+                gaps.entry(module.clone()).or_default().out_of_time = true;
+                break;
             }
-        };
-        if remaining.is_zero() {
-            let mut gaps = unanswered.lock();
-            gaps.entry(module.clone()).or_default().stopped_at = Some(path);
-            break;
+            // Only gopkg.in gives v1 its own suffix.
+            let path = if major == 1 && !prefix.starts_with("gopkg.in/") {
+                prefix.clone()
+            } else {
+                semver::major_path(&prefix, major)
+            };
+            let start = tokio::time::Instant::now();
+            let listing = list_major_discovery_path(proxy, &path, remaining).await?;
+            remaining = remaining.saturating_sub(start.elapsed());
+            previous_absent = match listing {
+                MajorListing::Found(versions) => {
+                    for release in proxy
+                        .releases_for(&path, versions, dep.current.as_str())
+                        .await?
+                    {
+                        raw.push((path.clone(), release));
+                    }
+                    false
+                }
+                MajorListing::Absent if previous_absent => break,
+                MajorListing::Absent => major > current_major,
+                MajorListing::Unanswered => {
+                    let mut gaps = unanswered.lock();
+                    gaps.entry(module.clone()).or_default().paths.insert(path);
+                    false
+                }
+            };
         }
     }
     Ok(())

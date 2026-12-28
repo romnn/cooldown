@@ -2,8 +2,6 @@
 
 ## Unreleased
 
-- **Go keeps looking for other major versions when a proxy request fails or times out.**
-  A warning names the paths it could not check.
 - **`upgrade` keeps verified upgrades even when another candidate stays held.**
   It installs the lock that passed verification without asking the resolver to reproduce it.
 - **Rollbacks leave unchanged files untouched.**
@@ -22,6 +20,8 @@
   `check`, `upgrade` and `fix` exit with 4, and `outdated` marks the affected rows as errors.
 - **Go workspace modules still show age findings in `check` when `go mod tidy` fails.**
   `upgrade`, `fix` and `outdated` explain once per module why they cannot plan changes.
+- **Go keeps looking for other major versions when a proxy request fails or times out.**
+  A warning names the paths it could not check.
 
 ## v0.2.0
 

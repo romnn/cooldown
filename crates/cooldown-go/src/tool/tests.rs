@@ -867,7 +867,7 @@ async fn an_unanswered_major_does_not_hide_a_later_release() -> eyre::Result<()>
     let gaps = proxied.unanswered.lock();
     assert_eq!(gaps.len(), 2);
     for name in [module, v4] {
-        assert_eq!(gaps[name].stopped_at, None);
+        assert!(!gaps[name].out_of_time);
         assert_eq!(
             gaps[name].paths,
             BTreeSet::from(["example.com/sedge/v2".to_string()])
@@ -879,12 +879,12 @@ async fn an_unanswered_major_does_not_hide_a_later_release() -> eyre::Result<()>
 /// The listener never replies.
 /// A pseudo-version needs no request for its date, so only the guesses advance the clock.
 #[tokio::test(start_paused = true)]
-async fn major_guesses_share_ten_seconds_across_both_directions() -> eyre::Result<()> {
+async fn older_majors_that_hang_leave_newer_ones_their_ten_seconds() -> eyre::Result<()> {
     let listener = TcpListener::bind("127.0.0.1:0")?;
     let cache = tempfile::tempdir()?;
     let proxy = client(&format!("http://{}", listener.local_addr()?), &cache, false)?;
-    let module = "example.com/elm/v2";
-    let pin = "v2.0.0-20240101000000-aaaaaaaaaaaa";
+    let module = "example.com/elm/v3";
+    let pin = "v3.0.0-20240101000000-aaaaaaaaaaaa";
     let unanswered = UnansweredMajors::default();
     let start = tokio::time::Instant::now();
     let listed = releases::releases(
@@ -895,17 +895,12 @@ async fn major_guesses_share_ten_seconds_across_both_directions() -> eyre::Resul
         &unanswered,
     )
     .await?;
-    assert_eq!(start.elapsed(), Duration::from_secs(10));
+    assert_eq!(start.elapsed(), Duration::from_secs(20));
     assert_eq!(release_versions(&listed), [pin]);
     let gaps = unanswered.lock();
-    assert_eq!(
-        gaps[module].stopped_at.as_deref(),
-        Some("example.com/elm/v3")
-    );
-    assert_eq!(
-        gaps[module].paths,
-        BTreeSet::from(["example.com/elm", "example.com/elm/v3"].map(str::to_string))
-    );
+    assert!(gaps[module].out_of_time);
+    let asked = ["elm", "elm/v2", "elm/v4", "elm/v5"].map(|path| format!("example.com/{path}"));
+    assert_eq!(gaps[module].paths, BTreeSet::from(asked));
     Ok(())
 }
 
