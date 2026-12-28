@@ -7684,24 +7684,10 @@ async fn every_consumer_must_be_pinned_and_a_patch_must_lose_its_last_user() -> 
         &root,
         r#"'config list --json') echo '{"allow-unused-patches":true}'; exit 0 ;;"#,
     )?)?;
-    for (overrides, holds) in [
-        ("lake: 1.0.0, brook>lake: ^1.0.0, brook>stone: 1.0.0", None),
-        ("brook@^1>lake: 1.0.0", None),
-        ("brook@^2>lake: 1.0.0", Some("[brook@^2>lake]")),
-        ("lake@1: 1.0.0", Some("[lake@1]")),
-        (
-            "brook@>=2 <3>lake@>=1: 1.0.0",
-            Some("[brook@>=2 <3>lake@>=1]"),
-        ),
-        // The lock does not say whether the request overlaps this range.
-        ("lake@<1: 1.0.0", None),
-        ("brook>lake@<1: 1.0.0", None),
-        // A key with a parent decides alone, and another parent says nothing.
-        (
-            "brook>lake: 1.0.0, lake@<1: 1.0.0, pond>lake@<1: 1.0.0",
-            Some("[brook>lake]"),
-        ),
-        ("lake: 1.0.0, lake@1: 1.0.0", None),
+    for (overrides, held) in [
+        ("lake: 1.0.0, brook>lake: ^1.0.0, brook>stone: 1.0.0", false),
+        ("brook@^1>lake: 1.0.0", false),
+        ("brook@^2>lake: 1.0.0", true),
     ] {
         let config = formatdoc! {"
             overrides: {{{overrides}}}
@@ -7716,17 +7702,14 @@ async fn every_consumer_must_be_pinned_and_a_patch_must_lose_its_last_user() -> 
         let skipped = tool
             .static_holds(&project(&root), &mut changes, &[])
             .await?;
-        let details: Vec<_> = skipped
-            .iter()
-            .filter_map(|skip| skip.detail.as_deref())
-            .collect();
-        assert_eq!(
-            details.len(),
-            usize::from(holds.is_some()),
-            "{overrides}: {details:?}"
-        );
-        if let Some(key) = holds {
-            assert!(details[0].contains(key), "{overrides}: {details:?}");
+        assert_eq!(skipped.len(), usize::from(held), "{skipped:?}");
+        if held {
+            assert!(
+                skipped[0]
+                    .detail
+                    .as_deref()
+                    .is_some_and(|text| text.contains("brook@^2>lake"))
+            );
         }
     }
     let tool = tool_with(&fake_pnpm(&root, "")?)?;
@@ -7735,6 +7718,49 @@ async fn every_consumer_must_be_pinned_and_a_patch_must_lose_its_last_user() -> 
         .static_holds(&project(&root), &mut changes, &[])
         .await?;
     assert_eq!(skipped.len(), 0, "{skipped:?}");
+    Ok(())
+}
+
+/// After a trial, an override that asks for the version a package stayed at explains it, whatever
+/// form its key has.
+#[test]
+fn an_override_explains_the_version_a_trial_ended_at() -> eyre::Result<()> {
+    let (_dir, root) = tempdir_root()?;
+    let change = transitive("lake", "1.0.0", "1.1.0");
+    let mut shortfall = Shortfall {
+        settled: Some("1.0.0".to_string()),
+        holder: Some("brook".to_string()),
+        ..Shortfall::default()
+    };
+    for (key, value, explains) in [
+        ("lake", "1.0.0", true),
+        ("lake@1", "1.0.0", true),
+        ("brook>lake", "1.0.0", true),
+        ("brook@2>lake@1", "1.0.0", true),
+        ("brook@>=2 <3>lake@>=1", "1.0.0", true),
+        ("brook@2>lake@1", "^1.0.0", false),
+        ("brook@2>lake@1", "1.0.1", false),
+        ("pond@2>lake@1", "1.0.0", false),
+        ("brook@2>lakes@1", "1.0.0", false),
+        ("lake@1>brook", "1.0.0", false),
+    ] {
+        let overrides = serde_json::json!({ "overrides": { key: value } }).to_string();
+        std::fs::write(root.join("pnpm-workspace.yaml"), &overrides)?;
+        let locked = eligibility::Locked::read(&root, &overrides)?;
+        let entry = format!("pnpm-workspace.yaml overrides[{key}]");
+        let expected = if explains { vec![entry] } else { Vec::new() };
+        assert_eq!(
+            locked.keepers(&change, &shortfall),
+            expected,
+            "{key}: {value}"
+        );
+    }
+    // The trial moved the package, so the override did not keep it.
+    let overrides = serde_json::json!({ "overrides": { "lake": "1.0.0" } }).to_string();
+    std::fs::write(root.join("pnpm-workspace.yaml"), &overrides)?;
+    shortfall.settled = Some("1.0.5".to_string());
+    let keepers = eligibility::Locked::read(&root, &overrides)?.keepers(&change, &shortfall);
+    assert_eq!(keepers, Vec::<String>::new());
     Ok(())
 }
 
