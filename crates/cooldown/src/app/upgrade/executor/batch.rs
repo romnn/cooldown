@@ -11,6 +11,7 @@ use std::collections::{HashMap, HashSet};
 /// The report produced by one native resolver batch.
 #[derive(Default)]
 pub(super) struct BatchReport {
+    pub(super) baseline: Option<std::sync::Arc<cooldown_core::MutationBaseline>>,
     pub(super) items: Vec<UpgradeItem>,
     /// Per-batch edge evidence retained only until the final adapter audit.
     pub(super) edge_rebinds: Vec<EdgeRebind>,

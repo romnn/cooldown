@@ -224,6 +224,10 @@ struct Script {
 /// How a trial carrying a scripted target fails.
 #[derive(Clone, Copy)]
 enum Failure {
+    Interrupt,
+    EditPeer,
+    #[cfg(unix)]
+    ReadOnlyMember,
     /// The resolver prints a conflict and then aborts, as Cargo did in #130.
     Crash,
     /// The apply reports recovery evidence it still owns, leaving the project as it found it.
@@ -470,6 +474,26 @@ impl FakeNode {
         });
         match failure {
             None => Ok(()),
+            Some(Failure::Interrupt) => {
+                cooldown_core::interrupt::request();
+                Ok(())
+            }
+            Some(Failure::EditPeer) => {
+                std::fs::write(project.root.join("peer.json"), EDITED_MANIFEST)?;
+                Ok(())
+            }
+            #[cfg(unix)]
+            Some(Failure::ReadOnlyMember) => {
+                use std::os::unix::fs::PermissionsExt;
+                let member = &self.shared.as_ref().expect("member manifest").path;
+                // The losing trial leaves the member unchanged, but install cannot replace it.
+                std::fs::write(member, "original")?;
+                std::fs::set_permissions(
+                    member.parent().expect("member"),
+                    std::fs::Permissions::from_mode(0o500),
+                )?;
+                Ok(())
+            }
             Some(Failure::Crash) => Err(CoreError::Tool {
                 tool: "fakenode".to_string(),
                 termination: ToolTermination::Signal(6),
@@ -492,18 +516,27 @@ impl FakeNode {
 
     /// The row of the scripted partial float, when the batch landed a planned move of its trigger
     /// and neither plans nor withholds the floated copy's move.
-    fn partial_float_row(&self, mutation: &PreparedMutation, applied: &[Change]) -> Option<Change> {
+    fn partial_float_row(
+        &self,
+        mutation: &PreparedMutation,
+        applied: &[Change],
+        versions: &mut BTreeMap<String, String>,
+    ) -> Option<Change> {
         let PartialFloat { trigger, copy } = self.script.partial_float.as_ref()?;
         let (_, plan, _) = mutation.parts_for(self).ok()?;
         let triggered = applied
             .iter()
             .any(|row| row.package.name == *trigger && plan.changes.contains(row));
+        if !triggered {
+            return None;
+        }
+        versions.insert(format!("{}#partial", copy.name), copy.to.to_string());
         let judged = plan
             .changes
             .iter()
             .chain(mutation.withheld())
             .any(|change| copy.matches(change));
-        (triggered && !judged).then(|| Change {
+        (!judged).then(|| Change {
             package: package(copy.name),
             from: Version::new(copy.from),
             to: Version::new(copy.to),
@@ -766,6 +799,14 @@ impl ToolWrite for FakeNode {
         Ok(journal)
     }
 
+    async fn mutation_baseline(
+        &self,
+        project: &Project,
+        _plan: &Plan,
+    ) -> cooldown_core::Result<cooldown_core::MutationBaseline> {
+        cooldown_core::MutationBaseline::read(&project.root, [MANIFEST, "peer.json"])
+    }
+
     fn accepts_native_admissions(&self, _project: &Project) -> bool {
         self.native.is_some()
     }
@@ -1002,7 +1043,7 @@ impl ToolWrite for FakeNode {
         if let Some(displacement) = &self.script.displacement {
             displacement.settle(&starting, &mut versions, &mut report);
         }
-        if let Some(row) = self.partial_float_row(mutation, &report.applied) {
+        if let Some(row) = self.partial_float_row(mutation, &report.applied, &mut versions) {
             report.applied.push(row);
         }
         if let Some(Coupled { left, right }) = &self.script.coupled
@@ -1344,6 +1385,56 @@ async fn a_lock_probe_failure_after_an_apply_is_reported() -> eyre::Result<()> {
     );
     // The apply's lock is kept.
     assert_eq!(locked(&fixture, "safe")?.as_deref(), Some("1.1.0"));
+    Ok(())
+}
+
+#[tokio::test]
+async fn coupled_lower_targets_land_beside_the_first_partial_winner() -> eyre::Result<()> {
+    let releases = [
+        ("1.0.0", false),
+        ("1.1.0", false),
+        ("1.2.0", false),
+        ("1.3.0", false),
+    ];
+    let fake = FakeNode::new(
+        TargetFallback::LowerThenCurrentLine,
+        Script {
+            holds: [
+                "left@1.3.0",
+                "right@1.3.0",
+                "safe@1.3.0",
+                "left@1.2.0",
+                "right@1.2.0",
+            ]
+            .into_iter()
+            .map(|target| Hold {
+                target,
+                reason: SkipReason::ResolverConflict,
+                offending: None,
+                detail: None,
+            })
+            .collect(),
+            coupled: Some(Coupled {
+                left: "left",
+                right: "right",
+            }),
+            ..Script::default()
+        },
+    )
+    .with_releases("left", &releases)
+    .with_releases("right", &releases)
+    .with_releases("safe", &releases);
+    let fixture = fixture(
+        fake,
+        &[("left", "1.0.0"), ("right", "1.0.0"), ("safe", "1.0.0")],
+    )?;
+    let outcome = fixture.workspace.upgrade(&RunOpts::default()).await;
+    assert_eq!(outcome.exit, Exit::Ok, "{:?}", outcome.errors);
+    assert_eq!(locked(&fixture, "safe")?.as_deref(), Some("1.2.0"));
+    for name in ["left", "right"] {
+        assert_eq!(locked(&fixture, name)?.as_deref(), Some("1.1.0"));
+    }
+    assert_eq!(fixture.fake.trials().len(), 3);
     Ok(())
 }
 
@@ -1701,6 +1792,82 @@ async fn a_move_that_needs_a_held_request_survives_a_worse_trial() -> eyre::Resu
         ])
     );
     Ok(())
+}
+
+/// The first trial lands only `safe`, and the last trial holds both requests.
+fn losing_retry(failure: Failure) -> FakeNode {
+    dom_and_safe(
+        TargetFallback::CurrentLine,
+        Script {
+            holds: vec![
+                peer_held_dom(),
+                Hold {
+                    target: "dom@1.1.0",
+                    ..peer_held_dom()
+                },
+            ],
+            requires: Some(("safe@1.1.0", "dom@2.0.0")),
+            failures: vec![("dom@1.1.0", failure)],
+            ..Script::default()
+        },
+        true,
+    )
+}
+
+async fn assert_aborted_install(fixture: &NodeFixture, reason: &str) -> eyre::Result<()> {
+    let path = fixture.project.root.join(LOCKFILE);
+    let before = std::fs::read(&path)?;
+    let outcome = fixture.workspace.upgrade(&major()).await;
+    assert_ne!(outcome.exit, Exit::Ok);
+    assert_project_error(&outcome.errors, &outcome.items, reason);
+    assert_eq!(fixture.fake.trials().len(), 2);
+    assert_eq!(std::fs::read(path)?, before);
+    assert!(rows(&outcome.items).iter().all(|row| !row.applied));
+    Ok(())
+}
+
+#[tokio::test]
+async fn an_interruption_in_the_last_losing_trial_aborts_install() -> eyre::Result<()> {
+    let fixture = fixture(
+        losing_retry(Failure::Interrupt),
+        &[("dom", "1.0.0"), ("safe", "1.0.0")],
+    )?;
+    assert_aborted_install(&fixture, "interrupted by a signal").await
+}
+
+#[tokio::test]
+async fn a_changed_peer_contract_outside_the_journal_prevents_install() -> eyre::Result<()> {
+    let fixture = fixture(
+        losing_retry(Failure::EditPeer),
+        &[("dom", "1.0.0"), ("safe", "1.0.0")],
+    )?;
+    let peer = fixture.project.root.join("peer.json");
+    std::fs::write(&peer, "{}")?;
+    assert_aborted_install(&fixture, "peer.json").await?;
+    assert_eq!(std::fs::read_to_string(peer)?, EDITED_MANIFEST);
+    Ok(())
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn an_install_that_fails_on_the_second_replacement_restores_the_lock() -> eyre::Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    let directory = tempfile::tempdir()?;
+    let root = Utf8PathBuf::from_path_buf(directory.path().canonicalize()?).expect("UTF-8");
+    let member = root.join(MANIFEST);
+    std::fs::write(&member, "original")?;
+    std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o500))?;
+    let privileged = std::fs::write(root.join("probe"), "").is_ok();
+    std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700))?;
+    if privileged {
+        return Ok(());
+    }
+    let fake = losing_retry(Failure::ReadOnlyMember).with_shared_file(member.clone(), true);
+    let fixture = fixture(fake, &[("dom", "1.0.0"), ("safe", "1.0.0")])?;
+    let result = assert_aborted_install(&fixture, "Permission denied").await;
+    std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700))?;
+    assert_eq!(std::fs::read_to_string(member)?, "original");
+    result
 }
 
 #[tokio::test]
@@ -2755,54 +2922,83 @@ async fn a_candidate_that_displaces_an_accepted_move_is_held_naming_it() -> eyre
 
 #[tokio::test]
 async fn a_held_copy_keeps_its_hold_when_a_sibling_moves_it_partly() -> eyre::Result<()> {
-    let held = |to| HeldCopy {
-        name: "dom",
-        from: "1.0.0",
-        to,
-    };
-    let fake = FakeNode::new(
-        TargetFallback::CurrentLine,
-        Script {
-            held_copies: vec![held("2.0.0"), held("1.9.0")],
-            partial_float: Some(PartialFloat {
-                trigger: "dom",
-                copy: held("2.0.0"),
-            }),
-            ..Script::default()
-        },
-    )
-    .with_releases(
-        "dom",
-        &[
-            ("1.0.0", false),
-            ("1.5.0", false),
-            ("1.9.0", false),
-            ("2.0.0", false),
-        ],
-    );
-    let fixture = fixture(fake, &[("dom", "1.0.0"), ("dom#newer", "1.5.0")])?;
-
-    let outcome = fixture.workspace.upgrade(&major()).await;
-
-    assert_eq!(outcome.exit, Exit::Ok, "{:?}", outcome.errors);
-    assert_eq!(locked(&fixture, "dom")?.as_deref(), Some("1.0.0"));
-    assert_eq!(locked(&fixture, "dom#newer")?.as_deref(), Some("2.0.0"));
-    // The sibling's landing commits, and the older copy keeps its own hold with no applied row
-    // standing in for it.
-    assert_eq!(
-        rows(&outcome.items),
-        sorted(vec![
-            applied("dom", "1.5.0", "2.0.0"),
-            skipped(
+    for whole in [false, true] {
+        let copy = HeldCopy {
+            name: "dom",
+            from: "1.0.0",
+            to: "2.1.0",
+        };
+        let fake = FakeNode::new(
+            TargetFallback::CurrentLine,
+            Script {
+                holds: vec![Hold {
+                    target: "sibling@2.0.0",
+                    ..peer_held_dom()
+                }],
+                held_copies: vec![HeldCopy { ..copy }],
+                partial_float: (!whole).then_some(PartialFloat {
+                    trigger: "sibling",
+                    copy,
+                }),
+                float: Some(Float {
+                    trigger: "sibling",
+                    floated: "dom",
+                    from: "1.0.0",
+                    to: if whole { "2.1.0" } else { "2.0.0" },
+                }),
+                ..Script::default()
+            },
+        )
+        .with_releases(
+            "dom",
+            &[("1.0.0", false), ("2.0.0", false), ("2.1.0", false)],
+        )
+        .with_releases(
+            "sibling",
+            &[("1.0.0", false), ("1.1.0", false), ("2.0.0", false)],
+        );
+        let fixture = fixture(fake, &[("dom", "1.0.0"), ("sibling", "1.0.0")])?;
+        assert_eq!(
+            outdated_verdict(&fixture, "dom").await?,
+            (
+                if whole {
+                    OutdatedStatus::Adoptable
+                } else {
+                    OutdatedStatus::Blocked
+                },
+                Some("2.1.0".to_string())
+            ),
+            "whole = {whole}"
+        );
+        let outcome = fixture.workspace.upgrade(&major()).await;
+        assert_eq!(outcome.exit, Exit::Ok, "{:?}", outcome.errors);
+        assert_eq!(locked(&fixture, "sibling")?.as_deref(), Some("1.1.0"));
+        assert_eq!(
+            locked(&fixture, "dom")?.as_deref(),
+            Some(if whole { "2.1.0" } else { "2.0.0" })
+        );
+        if !whole {
+            assert_eq!(locked(&fixture, "dom#partial")?.as_deref(), Some("2.1.0"));
+        }
+        let rows = rows(&outcome.items);
+        assert_eq!(
+            rows.contains(&applied("dom", "1.0.0", "2.1.0")),
+            whole,
+            "{rows:?}"
+        );
+        assert_eq!(
+            rows.contains(&skipped(
                 "dom",
                 "1.0.0",
-                "2.0.0",
+                "2.1.0",
                 SkipReason::GraphCeilingHeld,
                 "held: conflicts with keeper"
-            ),
-        ])
-    );
-    assert_eq!(fixture.fake.trials().len(), 2);
+            )),
+            !whole,
+            "{rows:?}"
+        );
+        assert_eq!(fixture.fake.trials().len(), 4);
+    }
     Ok(())
 }
 

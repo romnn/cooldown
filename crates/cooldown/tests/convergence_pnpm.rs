@@ -4126,6 +4126,16 @@ fn upgrade_keeps_every_members_verified_move_beside_a_held_major() -> eyre::Resu
     let upgrade =
         fixture.cooldown_json(&["upgrade", "--major", "--freeze", "2026-12-21T00:00:00Z"]);
     assert!(upgrade.ok(), "{upgrade:?}");
+    assert!(
+        upgrade.items().iter().any(|item| {
+            item["name"] == "typescript"
+                && item["skipped"]["reason"] == "peer_held"
+                && item["to"]
+                    .as_str()
+                    .is_some_and(|target| target.starts_with("7."))
+        }),
+        "{upgrade:?}"
+    );
     for name in ["eslint", "nanoid", "kleur"] {
         assert!(
             upgrade.applied_names().contains(name),

@@ -955,8 +955,8 @@ impl PreparedMutation {
     /// The read-only files the adapter captured when this operation was prepared
     /// ([`ToolWrite::mutation_baseline`]), shared with every subset derived from it.
     #[must_use]
-    pub fn baseline(&self) -> &MutationBaseline {
-        self.baseline.as_ref()
+    pub fn baseline(&self) -> &Arc<MutationBaseline> {
+        &self.baseline
     }
 
     /// Binds a finished adapter report and postimage to this operation's mutation authority.

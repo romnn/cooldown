@@ -2823,7 +2823,7 @@ async fn failed_fallback_trials_keep_an_earlier_better_fallback() -> eyre::Resul
         4,
         true,
         Vec::new(),
-        crashes(&["sibling@1.2.0", "sibling@1.1.0"]),
+        crashes(&["parent@1.2.0", "parent@1.1.0"]),
     )?;
     let outcome = workspace.upgrade(&RunOpts::default()).await;
     assert_project_error(&outcome.errors, &outcome.items, CRASH);
@@ -2843,9 +2843,14 @@ async fn failed_fallback_trials_keep_an_earlier_better_fallback() -> eyre::Resul
         ]
     );
     let trials = std::fs::read_to_string(project.root.join("trials"))?;
-    assert_eq!(trials_with(&trials, "sibling@1.2.0"), 1, "{trials}");
-    assert_eq!(trials_with(&trials, "sibling@1.1.0"), 1, "{trials}");
-    // The parent's individual retries build on the kept best rather than on nothing.
+    assert_eq!(trials_with(&trials, "sibling@1.2.0"), 0, "{trials}");
+    assert_eq!(trials_with(&trials, "sibling@1.1.0"), 0, "{trials}");
+    // Both the joint and the individual retries keep the verified sibling.
+    assert_eq!(
+        trials.lines().nth(2),
+        Some("1.0.0:sibling@1.3.0,parent@1.2.0"),
+        "{trials}"
+    );
     for parent in ["parent@1.3.0", "parent@1.2.0", "parent@1.1.0"] {
         let retry = format!("1.0.0:sibling@1.3.0,{parent}");
         assert!(trials.lines().any(|line| line == retry), "{trials}");

@@ -286,20 +286,17 @@ impl ProjectMutationState {
     /// [`CoreError::LockConflict`] when `journal` is not a subset of this state.
     pub fn restore_journal(&mut self, journal: &ProjectMutationJournal) -> Result<()> {
         let expected = self.state_for(journal)?;
-        let mut restored = Vec::new();
-        let result = journal.restore_traced(&expected, &mut |preimage| {
-            restored.push(preimage.clone());
-        });
-        for preimage in restored {
-            if let Some(entry) = self
-                .files
-                .iter_mut()
-                .find(|file| file.path == preimage.path)
-            {
-                *entry = preimage;
-            }
+        journal.restore_traced(&expected, &mut |file| self.expect_replacement(file))
+    }
+
+    fn expect_replacement(&mut self, replacement: &ProjectMutationFile) {
+        if let Some(entry) = self
+            .files
+            .iter_mut()
+            .find(|file| file.path == replacement.path)
+        {
+            entry.clone_from(replacement);
         }
-        result
     }
 
     /// Replaces expected contents for every path carried by `other`.
@@ -507,6 +504,14 @@ pub struct BaselineFile {
     contents: Option<Vec<u8>>,
 }
 
+fn read_baseline_file(path: &Utf8Path) -> Result<Option<Vec<u8>>> {
+    match std::fs::read(path) {
+        Ok(bytes) => Ok(Some(bytes)),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(err) => Err(CoreError::Filesystem(format!("{path}: {err}"))),
+    }
+}
+
 impl MutationBaseline {
     /// Reads each project-relative path under `root`, recording an absent file as `None`.
     ///
@@ -536,11 +541,7 @@ impl MutationBaseline {
                 continue;
             }
             let absolute = root.join(path);
-            let contents = match std::fs::read(&absolute) {
-                Ok(bytes) => Some(bytes),
-                Err(err) if err.kind() == std::io::ErrorKind::NotFound => None,
-                Err(err) => return Err(CoreError::Filesystem(format!("{absolute}: {err}"))),
-            };
+            let contents = read_baseline_file(&absolute)?;
             if let Some(bytes) = &contents {
                 crate::trace::artifact(
                     crate::trace::ArtifactSource::File {
@@ -565,6 +566,29 @@ impl MutationBaseline {
     #[must_use]
     pub fn files(&self) -> &[BaselineFile] {
         &self.files
+    }
+
+    /// Rechecks the inputs outside the trial's write set, including files absent at capture.
+    /// The checked install accounts for the trial's own edits inside the write set.
+    ///
+    /// # Errors
+    ///
+    /// Returns a conflict for a changed input or a filesystem error if it cannot be read.
+    pub fn validate(&self, trial: &ProjectMutationState) -> Result<()> {
+        for input in &self.files {
+            if trial.file(&input.path).is_some() {
+                continue;
+            }
+            let path = trial.project.path().join(&input.path);
+            let live = read_baseline_file(&path)?;
+            if live != input.contents {
+                return Err(CoreError::LockConflict(format!(
+                    "{} changed independently during the upgrade search",
+                    input.path
+                )));
+            }
+        }
+        Ok(())
     }
 
     /// Records `fact` under `name`, replacing an earlier fact of that name.
@@ -1222,15 +1246,17 @@ impl ProjectMutationJournal {
     /// # Errors
     ///
     /// Returns a conflict for a different project, a mismatched write set or independent edits.
-    /// A filesystem error can leave some replacements in place.
+    /// On failure `expected` tracks every replacement that landed so rollback can undo it.
     pub fn install_if_unchanged(
         &self,
-        expected: &ProjectMutationState,
+        expected: &mut ProjectMutationState,
         verified: &ProjectMutationState,
     ) -> Result<()> {
         self.project.ensure_same(&expected.project)?;
         self.project.ensure_same(&verified.project)?;
-        self.transition(&expected.files, &verified.files, &mut |_| {})
+        self.transition(&expected.files.clone(), &verified.files, &mut |file| {
+            expected.expect_replacement(file);
+        })
     }
 
     fn transition(
@@ -2629,13 +2655,13 @@ mod tests {
         let lock = root.join("Cargo.lock");
         std::fs::write(&manifest, "original")?;
         let journal = ProjectMutationJournal::capture(&root, ["Cargo.lock", "Cargo.toml"])?;
-        let baseline = journal.capture_state()?;
+        let mut baseline = journal.capture_state()?;
         std::fs::write(&lock, "verified")?;
         let verified = journal.capture_state()?;
         journal.restore_if_unchanged(&verified)?;
         std::fs::write(&manifest, "foreign edit")?;
         std::assert_matches!(
-            journal.install_if_unchanged(&baseline, &verified),
+            journal.install_if_unchanged(&mut baseline, &verified),
             Err(CoreError::LockConflict(_))
         );
         assert!(!lock.exists());
