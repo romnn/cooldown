@@ -735,6 +735,11 @@ struct GraphGate {
     pins: Vec<JudgedPin>,
 }
 
+/// A declaration keeps its starting versions even if the resolver changes indexes.
+fn declaration_id(dep: &Dependency) -> PackageId {
+    dep.package.clone().with_index(None)
+}
+
 /// The locked versions of a graph, by package.
 type LockedPins = HashMap<PackageId, Vec<LockedPin>>;
 
@@ -3573,7 +3578,7 @@ impl<'a, 'b> ProjectUpgradeExecutor<'a, 'b> {
         // the whole graph.
         let locked_before_the_run = self
             .starting_pins
-            .get(&dep.package)
+            .get(&declaration_id(dep))
             .is_some_and(|pins| pins.iter().any(|pin| pin.version == dep.current));
         if self.is_acknowledged(dep) {
             Some(room::Immovable::Acknowledged)
@@ -5423,7 +5428,13 @@ impl<'a, 'b> ProjectUpgradeExecutor<'a, 'b> {
         // The gate is the first pass to see a re-locked graph, and the reconcile planner that
         // follows reads the same snapshot, so covering the new pins here covers both.
         self.top_up_advisories(&deps).await;
-        let graph_releases: HashSet<LockedRelease> = deps.iter().map(LockedRelease::of).collect();
+        let graph_releases = deps
+            .iter()
+            .map(|dep| LockedRelease {
+                package: declaration_id(dep),
+                version: dep.current.clone(),
+            })
+            .collect();
         let rctx = Workspace::resolve_ctx(self.ctx.pctx, self.ctx.opts);
         let fctx = Workspace::fetch_context(self.ctx.pctx, self.ctx.opts);
         let fetched = self
@@ -5463,7 +5474,7 @@ impl<'a, 'b> ProjectUpgradeExecutor<'a, 'b> {
                 gate.pins.push(judged);
             }
             gate.locked
-                .entry(dep.package.clone())
+                .entry(declaration_id(&dep))
                 .or_default()
                 .push(LockedPin {
                     version: locked.version,
@@ -5563,7 +5574,8 @@ impl<'a, 'b> ProjectUpgradeExecutor<'a, 'b> {
         advisory: Option<&cooldown_core::AdvisoryContext<'_>>,
         rctx: &ResolveContext<'_>,
     ) -> StepVerdict {
-        let Some(starting) = self.starting_pins.get(&dep.package) else {
+        let declaration = declaration_id(dep);
+        let Some(starting) = self.starting_pins.get(&declaration) else {
             return StepVerdict::default();
         };
         let reader = self.ctx.reader;
@@ -5586,7 +5598,7 @@ impl<'a, 'b> ProjectUpgradeExecutor<'a, 'b> {
             .max_by(|a, b| compare(&a.version, &b.version).unwrap_or(Ordering::Equal))
             .filter(|from| {
                 !graph.contains(&LockedRelease {
-                    package: dep.package.clone(),
+                    package: declaration,
                     version: from.version.clone(),
                 })
             })

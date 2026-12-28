@@ -491,7 +491,7 @@ impl UvLock {
 
     pub(crate) fn find(&self, id: &PackageId, version: &str) -> Option<&Package> {
         self.packages.iter().find(|p| {
-            cooldown_adapter_util::pep503_normalize(&p.name) == id.name
+            p.name == id.name
                 && alternate_index(p.source.as_ref()) == id.index()
                 && p.registry_version()
                     .is_some_and(|v| crate::version::same_version(v, version))

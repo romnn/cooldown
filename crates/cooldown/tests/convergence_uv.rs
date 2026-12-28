@@ -1451,6 +1451,59 @@ fn upgrade_rewrites_a_requirement_in_the_member_that_declares_it() {
     assert!(check.ok(), "{check:#?}");
 }
 
+/// A sibling can change both the index and the major of a declared dependency.
+#[cfg(unix)]
+#[test]
+fn a_change_of_index_does_not_bypass_the_major_gate() {
+    use std::os::unix::fs::PermissionsExt as _;
+    skip_if_missing!("uv");
+    let fixture = Fixture::new();
+    fixture.write(
+        "pyproject.toml",
+        &CLIENT.replace(r#""idna>=3.6""#, r#""idna>=3.6", "packaging>=23""#),
+    );
+    fixture.write(".python-version", PYTHON_VERSION);
+    let resolve = |idna, packaging| {
+        fixture
+            .run_tool("uv", &["lock", "-P", idna, "-P", packaging], &[])
+            .expect_success();
+        String::from_utf8(fixture.read_bytes("uv.lock")).unwrap()
+    };
+    let before = resolve("idna==3.6", "packaging==23.0");
+    let after = resolve("idna==3.7", "packaging==24.0");
+    // The resolver moves packaging to a different index when idna moves.
+    fixture.write("uv.lock", &before);
+    let (prefix, tail) = after.rsplit_once(r#"name = "packaging""#).unwrap();
+    let tail = tail.replacen(
+        "https://pypi.org/simple",
+        "https://wheels.example/simple",
+        1,
+    );
+    fixture.write(
+        "selected.lock",
+        &format!(r#"{prefix}name = "packaging"{tail}"#),
+    );
+    fixture.write(
+        "resolve",
+        indoc! {r#"
+            #!/bin/sh
+            [ "$2" = --check ] || cp selected.lock uv.lock
+        "#},
+    );
+    let script = fixture.root().join("resolve");
+    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let env = [("COOLDOWN_UV", script.to_str().unwrap())];
+    let args = ["upgrade", "--package", "idna", "--freeze", "2024-05-01"];
+    let held = fixture.cooldown_json_env(&args, &env);
+    assert!(
+        held.skipped_reasons_for("idna").contains("needs_major"),
+        "{held:#?}"
+    );
+    assert_eq!(fixture.read_bytes("uv.lock"), before.as_bytes());
+    let permitted = fixture.cooldown_json_env(&[&args[..], &["--major"]].concat(), &env);
+    assert!(permitted.applied_names().contains("idna"), "{permitted:#?}");
+}
+
 fn torch_project(envs: &[(&str, &str)]) -> Fixture {
     let fixture = Fixture::new();
     fixture.write(
@@ -1501,22 +1554,19 @@ fn torch_project(envs: &[(&str, &str)]) -> Fixture {
 fn upgrade_uses_each_locked_index_and_keeps_the_local_version() {
     skip_if_missing!("uv");
     let fixture = torch_project(&[]);
-    let outdated = fixture.cooldown_json(&["outdated", "--freeze", FREEZE, "--major"]);
-    let upgrade = fixture.cooldown_json(&["upgrade", "--freeze", FREEZE, "--major", "--rewrite"]);
+    // PyPI had 2.8.0 in August. The CPU index published its build in October.
+    let freeze = "2025-09-01T00:00:00Z";
+    let outdated = fixture.cooldown_json(&["outdated", "--freeze", freeze, "--major"]);
+    let upgrade = fixture.cooldown_json(&["upgrade", "--freeze", freeze, "--major", "--rewrite"]);
     check_lock(&fixture);
     let lock = String::from_utf8(fixture.read_bytes("uv.lock")).unwrap();
     let lock = cooldown_uv::lock::UvLock::parse(&lock).unwrap();
     let manifest = String::from_utf8(fixture.read_bytes("pyproject.toml")).unwrap();
-    for (from, suffix) in [("2.6.0", ""), ("2.6.0+cpu", "+cpu")] {
-        let row = applied_rows(&upgrade, "torch")
-            .find(|row| row["from"] == from)
-            .unwrap_or_else(|| panic!("{upgrade:#?}"));
-        let target = row["to"].as_str().unwrap();
-        let public = target.strip_suffix(suffix).unwrap();
-        assert!(!public.contains('+'));
+    assert!(manifest.contains(r#""torch>=2.7.1""#), "{manifest}");
+    for (from, target) in [("2.6.0", "2.8.0"), ("2.6.0+cpu", "2.7.1+cpu")] {
         assert!(
-            manifest.contains(&format!(r#""torch>={public}""#)),
-            "{manifest}"
+            applied_rows(&upgrade, "torch").any(|row| row["from"] == from && row["to"] == target),
+            "{upgrade:#?}"
         );
         assert!(
             lock.packages

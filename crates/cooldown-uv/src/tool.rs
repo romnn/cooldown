@@ -687,9 +687,17 @@ impl UvTool {
                     .excluding(&change.package.name, change.to.as_str())
                     .is_none()
         };
+        // A shared requirement must admit the lowest target, whichever copy uv resolves first.
+        let mut floors = BTreeMap::new();
+        for change in plan.changes.iter().filter(|change| widenable(change)) {
+            let floor = floors.entry(&change.package.name).or_insert(change);
+            if version::compare(change.to.as_str(), floor.to.as_str()).is_lt() {
+                *floor = change;
+            }
+        }
         if matches!(plan.rewrite, RewriteMode::Always) {
-            for change in plan.changes.iter().filter(|change| widenable(change)) {
-                widen_declarations(project, state, change)?;
+            for floor in floors.values() {
+                widen_declarations(project, state, floor)?;
             }
         }
         let resolve = || self.uv.lock_resolve(project, bounds, plan);
@@ -700,13 +708,14 @@ impl UvTool {
             // requirement caps them, then re-resolve. A candidate still short after a no-op widen round
             // is blocked by another package (a real conflict), so widening stops and the diff reports it.
             for _ in 0..plan.changes.len() {
+                let after = locked_versions(&selected);
                 let mut widened_any = false;
                 for change in plan.changes.iter().filter(|change| widenable(change)) {
-                    if selected.find(&change.package, change.to.as_str()).is_some() {
-                        continue;
-                    }
-                    if widen_declarations(project, state, change)? {
-                        widened_any = true;
+                    let reached = after.get(&change.package).is_some_and(|current| {
+                        version::compare(current, change.to.as_str()).is_ge()
+                    });
+                    if !reached && let Some(floor) = floors.remove(&change.package.name) {
+                        widened_any |= widen_declarations(project, state, floor)?;
                     }
                 }
                 if !widened_any {
@@ -1570,6 +1579,64 @@ mod tests {
 
     #[cfg(unix)]
     #[tokio::test]
+    async fn an_overshoot_needs_no_widening_and_does_not_count_as_the_target() -> eyre::Result<()> {
+        let scripted = scripted_uv()?;
+        let root = &scripted.project.root;
+        let manifest = MANIFEST.replace(",<0.28", "");
+        std::fs::write(&scripted.project.manifest, &manifest)?;
+        std::fs::write(
+            root.join("locked.toml"),
+            STARTING_LOCK.replace("0.27.0", "0.29.0"),
+        )?;
+        let attempt = apply_httpx(&scripted, RewriteMode::Auto).await?;
+        assert_eq!(
+            std::fs::read_to_string(&scripted.project.manifest)?,
+            manifest
+        );
+        assert_eq!(attempt.report?.skipped.len(), 1);
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_shared_requirement_admits_both_planned_builds() -> eyre::Result<()> {
+        let scripted = scripted_uv()?;
+        let root = &scripted.project.root;
+        let lock = |cpu, public| {
+            formatdoc! {r#"
+                version = 1
+                [[package]]
+                name = "httpx"
+                version = "{cpu}"
+                source = {{ registry = "https://wheels.example/simple" }}
+                [[package]]
+                name = "httpx"
+                version = "{public}"
+                source = {{ registry = "https://pypi.org/simple" }}
+            "#}
+        };
+        std::fs::write(root.join("uv.lock"), lock("0.27.0+cpu", "0.27.0"))?;
+        std::fs::write(root.join("locked.toml"), lock("0.28.0+cpu", "0.29.0"))?;
+        let mut cpu = change("httpx", "0.27.0+cpu", "0.28.0+cpu");
+        cpu.package = cpu
+            .package
+            .with_index(Some("https://wheels.example/simple"));
+        let plan = Plan {
+            changes: vec![cpu, change("httpx", "0.27.0", "0.29.0")],
+            rewrite: RewriteMode::Always,
+            ..Plan::default()
+        };
+        let mutation = PreparedMutation::prepare(&scripted.tool, &scripted.project, &plan).await?;
+        scripted.tool.apply(&mutation).await?;
+        assert_eq!(
+            std::fs::read_to_string(&scripted.project.manifest)?,
+            MANIFEST.replace(">=0.27,<0.28", ">=0.28.0")
+        );
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
     async fn a_partial_or_shared_marker_cannot_pin_either_copy() -> eyre::Result<()> {
         let scripted = scripted_uv()?;
         let root = &scripted.project.root;
@@ -1824,7 +1891,7 @@ mod tests {
                 revision = 3
 
                 [[package]]
-                name = "Requests"
+                name = "requests"
                 version = "{version}"
                 source = {{ registry = "{index}" }}
             "#})
@@ -1835,7 +1902,7 @@ mod tests {
         );
 
         // The public release, spelled alike or as PEP 440 equal
-        assert!(locks_pypi_release(&lock(public, "2.0")?, "requests", "2.0"));
+        assert!(locks_pypi_release(&lock(public, "2.0")?, "Requests", "2.0"));
         assert!(locks_pypi_release(
             &lock(public, "2.0")?,
             "requests",
