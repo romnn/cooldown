@@ -14,6 +14,7 @@
   This saves a write and sync for each unchanged manifest in a large workspace.
 - **For pnpm, `upgrade` and `outdated` name the catalog, override or patch that blocks an update.**
   cooldown skips those requests and can still try a version the catalog allows.
+- **When a pnpm override pins a direct dependency, `upgrade` now tells you which override to edit.**
 - **cooldown reuses successful pnpm settings queries for the same project during a run.**
   It asks again when the project settings files change.
 - **Breaking:** **`fix --strict` fails for every package that stays too young,** also when a catalog,

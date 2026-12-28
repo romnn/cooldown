@@ -774,11 +774,11 @@ pub enum FixedBinding {
     SelfAlias,
 }
 
-/// One importer's record of one direct dependency in `pnpm-lock.yaml`: the declared range and the
-/// version it resolved to (peer suffix stripped).
+/// One importer's record of one direct dependency in `pnpm-lock.yaml`: the effective specifier and
+/// the version it resolved to (peer suffix stripped).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ImporterEntry {
-    /// The `specifier:` line — the manifest's declared range, verbatim; `None` when the lock omits it.
+    /// pnpm records the override here when it replaces the manifest requirement.
     pub specifier: Option<String>,
     /// The resolved `version:`.
     pub version: String,
@@ -1165,7 +1165,7 @@ pub struct PeerRequirement {
 
 /// One parsed `pnpm-lock.yaml` document, typed for exactly the fields the pnpm readers consume.
 ///
-/// Every other top-level section (`overrides:`, `patchedDependencies:`, `catalogs:`, `settings:`,
+/// Every other top-level section (`patchedDependencies:`, `catalogs:`, `settings:`,
 /// …) and every unmodeled entry field is deliberately ignored.
 ///
 /// Each reader parses the whole document once per call instead of line-scanning just its own
@@ -1182,6 +1182,7 @@ pub(crate) struct PnpmLockDocument {
     /// name). `None` for a hand-crafted fixture that omits the field.
     #[serde(rename = "lockfileVersion")]
     lockfile_version: Option<LockfileVersion>,
+    overrides: YamlEntries<Tolerant<String>>,
     importers: YamlEntries<Tolerant<PnpmImporter>>,
     packages: YamlEntries<Tolerant<PnpmPackage>>,
     /// Only the keys are consumed ([`PnpmLockDocument::package_and_snapshot_keys`]); the edges
@@ -3759,36 +3760,55 @@ fn npm_member_declarations(entry: &serde_json::Value) -> BTreeMap<&str, Vec<Opti
     declarations
 }
 
-/// The `(name, version)` pairs every declaring importer (outside `excluded`) pins exactly in
-/// `pnpm-lock.yaml`.
-/// The importer records both the `specifier:` (the declared range) and the resolved `version:`; a
-/// `(name, version)` is exact-pinned only when *every* importer that declares it used an exact
-/// specifier (otherwise some importer's range could still move it).
+/// pnpm writes the override into `specifier`, even when the manifest declared a range.
+/// A version selector must cover the pin itself. The lock omits the original request
+/// and the importer's package name, so it cannot establish a parent match.
+fn pnpm_exact_overrides(doc: &PnpmLockDocument) -> HashSet<(&str, &str)> {
+    doc.overrides
+        .entries()
+        .filter_map(|(key, value)| {
+            let specifier = value.known()?.as_str();
+            let version = crate::version::exact_pin_version(specifier)?;
+            let name = match bindings::split_snapshot_key(key) {
+                Some((name, range)) if range_match(range, version) == RangeMatch::Matches => name,
+                Some(_) => return None,
+                None => key,
+            };
+            Some((name, specifier))
+        })
+        .collect()
+}
+
+/// Every importer of a copy must pin it. When both the manifest and an override
+/// pin the same version, the override must be lifted first.
 fn parse_pnpm_exact_pins(content: &str, excluded: &HashSet<String>) -> HashSet<(String, String)> {
-    let mut total: HashMap<(String, String), usize> = HashMap::new();
-    let mut exact: HashMap<(String, String), usize> = HashMap::new();
-    walk_pnpm_importer_entries_excluding(content, excluded, |_member, name, specifier, version| {
+    let Some(doc) = parse_pnpm_document(content) else {
+        return HashSet::new();
+    };
+    let overrides = pnpm_exact_overrides(&doc);
+    let mut pins = HashMap::new();
+    walk_pnpm_document_importers(&doc, |member, name, specifier, version| {
         let Some(value) = version else {
             return;
         };
-        if !value.starts_with("link:")
-            && !value.starts_with("file:")
-            && !value.starts_with("workspace:")
+        if excluded.contains(member)
+            || value.starts_with("link:")
+            || value.starts_with("file:")
+            || value.starts_with("workspace:")
         {
-            let version = value.split('(').next().unwrap_or(value);
-            if !version.is_empty() {
-                let key = (name.to_string(), version.to_string());
-                *total.entry(key.clone()).or_insert(0) += 1;
-                if specifier.is_some_and(is_exact_npm_specifier) {
-                    *exact.entry(key).or_insert(0) += 1;
-                }
-            }
+            return;
         }
+        let version = value.split('(').next().unwrap_or(value);
+        if version.is_empty() {
+            return;
+        }
+        let pinned = specifier
+            .is_some_and(|spec| is_exact_npm_specifier(spec) && !overrides.contains(&(name, spec)));
+        let key = (name.to_string(), version.to_string());
+        *pins.entry(key).or_insert(true) &= pinned;
     });
-    total
-        .into_iter()
-        .filter(|(key, count)| exact.get(key) == Some(count))
-        .map(|(key, _)| key)
+    pins.into_iter()
+        .filter_map(|(key, pinned)| pinned.then_some(key))
         .collect()
 }
 
@@ -7058,6 +7078,36 @@ mod tests {
         let pins = parse_pnpm_exact_pins(lock, &HashSet::new());
         assert!(pins.contains(&("pinned".to_string(), "2.11.0".to_string())));
         assert!(!pins.contains(&("loose".to_string(), "1.0.0".to_string())));
+    }
+
+    #[test]
+    fn pnpm_exact_pins_distinguish_overrides_from_manifest_pins() {
+        for (selector, value, pinned) in [
+            ("@scope/pkg", "1.0.0", false),
+            ("@scope/pkg@^1", "1.0.0", false),
+            ("@scope/pkg@^2", "1.0.0", true),
+            ("parent>@scope/pkg", "1.0.0", true),
+            ("@scope/pkg", "2.0.0", true),
+            ("@scope/pkg", "^1", true),
+            ("@scope/pkg", "$other", true),
+            ("@scope/pkg", "npm:other@1.0.0", true),
+            ("@scope/pkg", "-", true),
+        ] {
+            let lock = formatdoc! {"
+                overrides:
+                  '{selector}': '{value}'
+                importers:
+                  .:
+                    dependencies:
+                      '@scope/pkg': {{specifier: 1.0.0, version: 1.0.0}}
+            "};
+            let index = Pnpm::member_sources(&lock);
+            assert_eq!(
+                index.is_exact_pinned("@scope/pkg", "1.0.0"),
+                pinned,
+                "{selector} = {value}"
+            );
+        }
     }
 
     #[test]
