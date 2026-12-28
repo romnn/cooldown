@@ -190,9 +190,13 @@ pub(crate) fn alternate_index(source: Option<&Source>) -> Option<&str> {
 }
 
 impl Package {
+    pub(crate) fn alternate_index(&self) -> Option<&str> {
+        alternate_index(self.source.as_ref())
+    }
+
     pub(crate) fn registry_id(&self) -> PackageId {
         PackageId::new(crate::UV_ID, &self.name, Some(crate::pypi::PYPI.to_owned()))
-            .with_index(alternate_index(self.source.as_ref()))
+            .with_index(self.alternate_index())
     }
 
     pub(crate) fn registry_version(&self) -> Option<&str> {
@@ -493,7 +497,7 @@ impl UvLock {
     pub(crate) fn find(&self, id: &PackageId, version: &str) -> Option<&Package> {
         self.packages.iter().find(|p| {
             p.name == id.name
-                && alternate_index(p.source.as_ref()) == id.index()
+                && p.alternate_index() == id.index()
                 && p.registry_version()
                     .is_some_and(|v| crate::version::same_version(v, version))
         })

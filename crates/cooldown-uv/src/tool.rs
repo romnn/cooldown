@@ -6,7 +6,7 @@
 use crate::artifact::{candidate_published_at, published_at_for_artifacts};
 use crate::constraints::LocalConstraints;
 use crate::cutoff::{self, cutoff_at, package_cutoffs};
-use crate::lock::{UvLock, alternate_index};
+use crate::lock::{Package, UvLock};
 use crate::manifest;
 use crate::native::{parse_native, uv_table};
 use crate::pypi::{PYPI, PyPi};
@@ -28,7 +28,7 @@ use cooldown_core::{
 };
 use cooldown_registry::SharedHttp;
 use jiff::Timestamp;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::path::Path;
 use std::sync::Arc;
 
@@ -621,46 +621,55 @@ fn locked_versions(lock: &UvLock) -> std::collections::HashMap<PackageId, String
 
 /// The highest version that the copies of each package of `changes` may end on, by their index.
 ///
-/// Naming a package frees all its copies, and uv applies one bound to every fork that it covers.
+/// Naming a package frees all its copies, and uv applies a bound to every fork that it covers.
 /// So a bound has to admit the versions that `lock` holds and no change moves, beside the targets.
-/// It also admits the local builds of its version, which an ordered bound cannot name.
+/// All indexes share one bound if the markers cannot tell their copies apart, as under extras that
+/// conflict.
+/// A bound also admits the local builds of its version, which an ordered one cannot name.
 fn upgrade_bounds(lock: &UvLock, changes: &[Change]) -> Vec<String> {
     let mut args = Vec::new();
     let names: BTreeSet<_> = changes.iter().map(|change| &change.package.name).collect();
     for name in names {
         let changes = changes.iter().filter(|change| change.package.name == *name);
         let copies = lock.packages.iter().filter(|package| package.name == *name);
+        let mut seen = HashSet::new();
+        let distinct = copies.clone().all(|copy| {
+            let markers = &copy.resolution_markers;
+            !markers.is_empty() && markers.iter().all(|marker| seen.insert(marker))
+        });
+        let moves = |copy: &Package, version: &str| {
+            let mut changes = changes.clone();
+            changes.any(|change| {
+                change.package.index() == copy.alternate_index() && change.from.as_str() == version
+            })
+        };
         let kept = copies.clone().filter_map(|copy| {
             let version = copy.version.as_deref()?;
-            let moves = |change: &Change| {
-                change.package.index() == alternate_index(copy.source.as_ref())
-                    && change.from.as_str() == version
-            };
-            (!changes.clone().any(moves))
-                .then_some((alternate_index(copy.source.as_ref()), version))
+            (!moves(copy, version)).then_some((copy.alternate_index(), version))
         });
         let targets = changes
             .clone()
             .map(|change| (change.package.index(), change.to.as_str()));
         let mut bounds = BTreeMap::new();
         for (index, version) in kept.chain(targets) {
-            let bound = bounds.entry(index).or_insert(version);
+            let bound = bounds.entry(index.filter(|_| distinct)).or_insert(version);
             if version::compare(version, bound).is_gt() {
                 *bound = version;
             }
         }
-        for (&index, bound) in &bounds {
+        for (&group, bound) in &bounds {
             let public = bound.split_once('+').map_or(*bound, |(public, _)| public);
             let bound = format!("{name}<={public}");
             if bounds.len() == 1 {
                 args.extend(["-P".into(), bound]);
                 continue;
             }
-            for copy in copies.clone() {
-                if alternate_index(copy.source.as_ref()) == index {
-                    for marker in &copy.resolution_markers {
-                        args.extend(["-P".into(), format!("{bound}; {marker}")]);
-                    }
+            for copy in copies
+                .clone()
+                .filter(|copy| copy.alternate_index() == group)
+            {
+                for marker in &copy.resolution_markers {
+                    args.extend(["-P".into(), format!("{bound}; {marker}")]);
                 }
             }
         }
@@ -1933,6 +1942,12 @@ mod tests {
                 "-P",
                 "ferry<=2; sys_platform == 'linux'",
             ]
+        );
+        // Copies under conflicting extras can have the same marker.
+        lock.packages[1].resolution_markers = lock.packages[0].resolution_markers.clone();
+        assert_eq!(
+            upgrade_bounds(&lock, std::slice::from_ref(&other)),
+            ["-P", "ferry<=3"]
         );
         lock.packages[0].version = Some("2+cpu".to_owned());
         assert!(lock.find(&cpu.package, "2+cpu").is_some());
