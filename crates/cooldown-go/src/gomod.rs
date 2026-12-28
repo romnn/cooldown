@@ -202,7 +202,6 @@ pub(crate) fn declared_module_path(content: &str) -> Option<&str> {
 }
 
 /// The versions from `low` to `high`, which a module's author withdrew.
-#[derive(Debug, PartialEq, Eq)]
 pub(crate) struct Retraction {
     low: String,
     high: String,
@@ -214,28 +213,45 @@ impl Retraction {
     }
 }
 
-/// The `retract` directives of the `go.mod` text `content`.
+/// The `retract` directives of the `go.mod` text `content`, read as leniently as Go reads those of a
+/// dependency.
 pub(crate) fn retractions(content: &str) -> Vec<Retraction> {
     let mut retractions = Vec::new();
     let mut in_block = false;
     for line in content.lines() {
         let line = line.split_once("//").map_or(line, |(code, _)| code).trim();
-        let versions = match line.strip_prefix("retract") {
-            _ if in_block => line,
-            Some(versions) if versions.starts_with([' ', '\t', '(', '[']) => versions.trim(),
-            _ => continue,
+        let argument = if in_block {
+            line
+        } else if let Some(argument) = line.strip_prefix("retract")
+            && argument.starts_with([' ', '\t', '(', '['])
+        {
+            argument.trim()
+        } else {
+            continue;
         };
-        match versions {
-            "" => {}
+        match argument {
             "(" => in_block = true,
             ")" => in_block = false,
-            versions => {
-                let range = versions.trim_matches(['[', ']']);
-                let (low, high) = range.split_once(',').unwrap_or((range, range));
-                retractions.push(Retraction {
-                    low: low.trim().to_owned(),
-                    high: high.trim().to_owned(),
-                });
+            _ => {
+                let mut versions = argument
+                    .split([' ', '\t', '[', ',', ']'])
+                    .map(|version| version.trim_matches(['"', '`']))
+                    .filter(|version| !version.is_empty());
+                let low = versions.next();
+                let high = if argument.starts_with('[') {
+                    versions.next()
+                } else {
+                    low
+                };
+                if let (Some(low), Some(high)) = (low, high)
+                    && semver::is_valid(low)
+                    && semver::is_valid(high)
+                {
+                    retractions.push(Retraction {
+                        low: low.to_owned(),
+                        high: high.to_owned(),
+                    });
+                }
             }
         }
     }
@@ -267,30 +283,27 @@ mod tests {
 
     #[test]
     fn retractions_are_read_in_every_form() {
-        let go_mod = indoc! {"
+        let retractions = retractions(indoc! {r#"
             module example.com/fern // retract v0.1.0
             require (
-            \tretract.example/moss v1.0.0
+                retract.example/moss v1.0.0
             )
             retract v1.1.0 // broken
             retract [v1.3.0, v1.4.9]
+            retract [latest, v1.2.0]
             retract (
-            \t// lost data
-            \tv1.6.0
-            \t[ v1.8.0 , v1.8.5 ]
+                // lost data
+                "v1.6.0"
+                [ v1.8.0 , "v1.8.5" ]
             )
             exclude example.com/moss v2.0.0
-        "};
+        "#});
         let retracted = [
             "v0.1.0", "v1.0.0", "v1.1.0", "v1.2.0", "v1.3.0", "v1.4.5", "v1.4.9", "v1.5.0",
             "v1.6.0", "v1.7.0", "v1.8.0", "v1.8.5", "v1.8.6", "v2.0.0",
         ]
         .into_iter()
-        .filter(|version| {
-            retractions(go_mod)
-                .iter()
-                .any(|range| range.covers(version))
-        });
+        .filter(|version| retractions.iter().any(|range| range.covers(version)));
         assert_eq!(
             retracted.collect::<Vec<_>>(),
             [

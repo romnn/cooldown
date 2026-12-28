@@ -102,7 +102,7 @@ pub(super) async fn releases(
             {
                 listed.push(latest.version);
             }
-            listed
+            without_retracted(proxy, module, listed).await?
         }
     };
     let own_path = own_path_releases(proxy, module, current, own_versions).await?;
@@ -116,7 +116,6 @@ pub(super) async fn releases(
         discover_major_paths(proxy, dep, unanswered, &mut raw).await?;
     }
 
-    mark_retracted(proxy, dep, &mut raw).await?;
     let mut raw = drop_foreign_declarations(proxy, dep, current, raw).await?;
 
     // Ensure the current pin is present so the core can locate its order.
@@ -139,36 +138,32 @@ pub(super) async fn releases(
     Ok(build_releases(current, raw))
 }
 
-/// Marks the versions of each path that its newest version retracts, as Go does.
+/// `versions`, which the proxy lists for `path`, without those that the module's author retracted.
 ///
-/// Go leaves them out of its own list, but a proxy's list has them.
-async fn mark_retracted(
+/// Go leaves these out of its own list, which can differ from this one in nothing else for a module
+/// with a `go.mod`.
+async fn without_retracted(
     proxy: &GoProxy,
-    dep: &Dependency,
-    raw: &mut [(String, RawRelease)],
-) -> Result<()> {
-    for listed in raw.chunk_by_mut(|(path, _), (next, _)| path == next) {
-        // Go takes a prerelease as the newest version only where there is no release.
-        let newest = listed.iter().max_by(|(_, a), (_, b)| {
-            let (a, b) = (a.version.as_str(), b.version.as_str());
-            let released = |version| semver::prerelease(version).is_empty();
-            (released(a).cmp(&released(b))).then_with(|| semver::compare(a, b))
-        });
-        let Some((path, newest)) = newest else {
-            continue;
-        };
-        // An up-to-date module has no candidate that could be retracted.
-        if newest.version == dep.current {
-            continue;
-        }
-        let go_mod = proxy.go_mod(path, newest.version.as_str()).await?;
-        let retractions = crate::gomod::retractions(&go_mod.unwrap_or_default());
-        for (_, release) in listed {
-            release.yanked = release.version != dep.current
-                && (retractions.iter()).any(|range| range.covers(release.version.as_str()));
-        }
+    path: &str,
+    mut versions: Vec<String>,
+) -> Result<Vec<String>> {
+    // As in Go, the newest version decides, and a release or a version with a `go.mod` comes first.
+    let rank = |version: &str| {
+        let released = semver::prerelease(version).is_empty();
+        (!semver::is_incompatible(version), released)
+    };
+    let newest = versions
+        .iter()
+        .filter(|version| semver::is_valid(version) && !semver::is_pseudo(version))
+        .max_by(|a, b| (rank(a).cmp(&rank(b))).then_with(|| semver::compare(a, b)));
+    let Some(newest) = newest else {
+        return Ok(versions);
+    };
+    if let Some(go_mod) = proxy.go_mod(path, newest).await? {
+        let retracted = crate::gomod::retractions(&go_mod);
+        versions.retain(|version| !retracted.iter().any(|range| range.covers(version)));
     }
-    Ok(())
+    Ok(versions)
 }
 
 /// `raw` without the releases whose `go.mod` declares a module path other than the one they are
@@ -354,7 +349,8 @@ async fn list_major_discovery_path(
     remaining: Duration,
 ) -> Result<MajorListing> {
     let timeout = remaining.min(MAJOR_PROBE_TIMEOUT);
-    match tokio::time::timeout(timeout, proxy.list(path)).await {
+    let list = async { without_retracted(proxy, path, proxy.list(path).await?).await };
+    match tokio::time::timeout(timeout, list).await {
         Ok(Ok(list)) if list.is_empty() => Ok(MajorListing::Absent),
         Ok(Ok(list)) => Ok(MajorListing::Found(list)),
         Ok(Err(err @ (CoreError::Transient(_) | CoreError::OfflineMiss(_)))) => {

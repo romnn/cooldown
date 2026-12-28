@@ -1057,15 +1057,27 @@ async fn a_retracted_version_is_no_candidate() -> eyre::Result<()> {
     }
     let server = TestServer::new(routes);
     let fixture = ProxyFixture::new(&server, HttpOptions::default())?;
+    let scope = CandidateScope::AllowCrossMajor;
+    let locked = dep(own, "v1.0.0");
 
-    let releases = fixture
-        .releases(&dep(own, "v1.0.0"), CandidateScope::AllowCrossMajor)
-        .await?;
-    let kept = releases.iter().filter(|release| !release.yanked);
+    let raw = fixture.releases(&locked, scope).await?;
     assert_eq!(
-        kept.map(|release| release.version.as_str())
-            .collect::<Vec<_>>(),
+        release_versions(&raw),
         ["v1.0.0", "v1.3.0-rc.1", "v2.0.0", "v2.3.0-rc.1"]
+    );
+
+    // Go knows better which versions are retracted, so its own list stays as it is.
+    let native = ["v1.0.0", "v1.1.0", "v1.2.0"].map(str::to_string);
+    let listed = releases::releases(
+        &fixture.proxy,
+        &locked,
+        scope,
+        Some(&native),
+        &fixture.unanswered,
+    );
+    assert_eq!(
+        release_versions(&listed.await?),
+        ["v1.0.0", "v1.1.0", "v1.2.0", "v2.0.0", "v2.3.0-rc.1"]
     );
     Ok(())
 }
@@ -1094,17 +1106,17 @@ async fn offline_releases_come_from_the_cached_list() -> eyre::Result<()> {
         Err(CoreError::OfflineMiss(url)) if url.ends_with("@v/list")
     );
     online.list(module).await?;
+    std::assert_matches!(
+        candidates().await,
+        Err(CoreError::OfflineMiss(url)) if url.ends_with("v1.2.0.mod")
+    );
+    online.go_mod(module, "v1.2.0").await?;
     online.info(module, "v1.1.0").await?;
     std::assert_matches!(
         candidates().await,
         Err(CoreError::OfflineMiss(url)) if url.ends_with("v1.2.0.info")
     );
     online.info(module, "v1.2.0").await?;
-    std::assert_matches!(
-        candidates().await,
-        Err(CoreError::OfflineMiss(url)) if url.ends_with("v1.2.0.mod")
-    );
-    online.go_mod(module, "v1.2.0").await?;
     std::assert_matches!(
         candidates().await,
         Err(CoreError::OfflineMiss(url)) if url.ends_with("v1.1.0.mod")
@@ -1410,8 +1422,8 @@ async fn a_module_whose_current_version_declares_another_path_keeps_every_releas
     Ok(())
 }
 
-/// An up-to-date module has no other release to check, so the path check fetches nothing: the
-/// current version's `.mod` answers 500, which would fail the call if it were requested.
+/// A module that is up to date in Go's own list has no other release to check, so this fetches
+/// nothing: the current version's `.mod` answers 500, which would fail the call if it were requested.
 #[tokio::test]
 async fn an_up_to_date_module_fetches_no_go_mod() -> eyre::Result<()> {
     let mut routes = declaring_routes("example.com/mod", &[("v1.0.0", None), ("v1.2.0", None)]);
@@ -1422,12 +1434,15 @@ async fn an_up_to_date_module_fetches_no_go_mod() -> eyre::Result<()> {
     let server = TestServer::new(routes);
     let proxied = ProxyFixture::new(&server, HttpOptions::default())?;
 
-    let releases = proxied
-        .releases(
-            &dep("example.com/mod", "v1.2.0"),
-            CandidateScope::CurrentMajorOnly,
-        )
-        .await?;
+    let native = ["v1.0.0", "v1.2.0"].map(str::to_string);
+    let releases = releases::releases(
+        &proxied.proxy,
+        &dep("example.com/mod", "v1.2.0"),
+        CandidateScope::CurrentMajorOnly,
+        Some(&native),
+        &proxied.unanswered,
+    )
+    .await?;
 
     assert_eq!(release_versions(&releases), ["v1.0.0", "v1.2.0"]);
     Ok(())
