@@ -547,6 +547,9 @@ pub struct UpgradeEdgeInfo {
 #[derive(Debug, Clone, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct UpgradeItem {
+    /// Distinguishes copies that share the same public registry label in report provenance.
+    #[serde(skip)]
+    pub index: Option<String>,
     /// The package name (tool-native identifier).
     pub name: String,
     /// The tool the package belongs to, e.g. `"go"`, `"cargo"`, or `"uv"`.

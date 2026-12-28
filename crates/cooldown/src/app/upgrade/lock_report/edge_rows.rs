@@ -57,6 +57,7 @@ impl EdgeRow<'_> {
     fn unlabelled_item(&self) -> UpgradeItem {
         let EdgeRow { pctx, kind, rebind } = self;
         UpgradeItem {
+            index: None,
             name: rebind.dependency.name.clone(),
             tool: pctx.tool.as_str().to_string(),
             project: pctx.rel_path.to_string(),

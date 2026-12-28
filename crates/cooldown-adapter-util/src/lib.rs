@@ -7,7 +7,6 @@ mod scratch;
 pub mod tree;
 pub use driver::{
     Driver, confidential_output, program_on_path, resolve_program, supervised_output,
-    url_redacted_output,
 };
 pub use scratch::{canonical_path, lexically_normal, outside_project};
 

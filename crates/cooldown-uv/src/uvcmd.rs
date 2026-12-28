@@ -3,7 +3,7 @@
 use crate::cutoff;
 use crate::lock::UvLock;
 use camino::Utf8Path;
-use cooldown_adapter_util::{resolve_program, url_redacted_output};
+use cooldown_adapter_util::{resolve_program, supervised_output};
 use cooldown_core::{CoreError, Plan, Project, ToolTermination, VerifyReport, failure_detail};
 use std::collections::{BTreeMap, HashSet};
 use tokio::process::Command;
@@ -17,6 +17,16 @@ use tokio::process::Command;
 pub struct Uv {
     pub(crate) bin: String,
     offline: bool,
+}
+
+pub(crate) fn push_bound(bounds: &mut Vec<String>, bound: String, markers: &[String]) {
+    if markers.is_empty() {
+        bounds.extend(["-P".into(), bound]);
+    } else {
+        for marker in markers {
+            bounds.extend(["-P".into(), format!("{bound}; {marker}")]);
+        }
+    }
 }
 
 impl Uv {
@@ -40,7 +50,7 @@ impl Uv {
             .current_dir(dir)
             // uv breaks a long message in the middle of the sentences matched below.
             .env("UV_NO_WRAP", "1");
-        let out = url_redacted_output(&mut command, &self.bin, || {
+        let out = supervised_output(&mut command, &self.bin, || {
             std::iter::once(self.bin.as_str())
                 .chain(offline)
                 .chain(args.iter().copied())
@@ -108,17 +118,12 @@ impl Uv {
     pub(crate) async fn lock_resolve(
         &self,
         project: &Project,
-        bounds: &BTreeMap<&str, &str>,
+        bounds: &[String],
         plan: &Plan,
-        retained: &HashSet<&str>,
     ) -> Result<(), CoreError> {
         let mut args = vec!["lock".to_string()];
-        for (name, bound) in bounds {
-            // PEP 440 ordered comparisons take the public version and admit its local builds.
-            let public = bound.split_once('+').map_or(*bound, |(public, _)| public);
-            args.extend(["-P".into(), format!("{name}<={public}")]);
-        }
-        args.extend(cutoff::args(project, plan, retained));
+        args.extend_from_slice(bounds);
+        args.extend(cutoff::args(project, plan));
         self.run(&project.root, &args).await
     }
 
@@ -157,13 +162,12 @@ impl Uv {
                 let Some(version) = package.registry_version() else {
                     continue;
                 };
-                if copies.len() == 1 {
-                    args.extend(["-P".into(), format!("{name}=={version}")]);
+                let markers = if copies.len() == 1 {
+                    &[][..]
                 } else {
-                    for marker in &package.resolution_markers {
-                        args.extend(["-P".into(), format!("{name}=={version}; {marker}")]);
-                    }
-                }
+                    &package.resolution_markers
+                };
+                push_bound(&mut args, format!("{name}=={version}"), markers);
             }
         }
         self.run(dir, &args).await

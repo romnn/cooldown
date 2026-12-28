@@ -12,7 +12,8 @@ use cooldown_core::{
 };
 use cooldown_registry::{SharedHttp, ttl};
 use jiff::Timestamp;
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
+use std::sync::Arc;
 
 const DEFAULT_BASE: &str = "https://pypi.org";
 
@@ -41,8 +42,9 @@ pub fn is_pypi_index(index_url: &str) -> bool {
 /// [PyPI JSON API]: https://docs.pypi.org/api/json/
 #[derive(Clone)]
 pub struct PyPi {
-    http: SharedHttp,
+    pub(crate) http: SharedHttp,
     base: String,
+    pub(crate) undated: Arc<parking_lot::Mutex<BTreeSet<String>>>,
 }
 
 #[derive(serde::Deserialize)]
@@ -116,6 +118,7 @@ impl PyPi {
     pub fn new(http: SharedHttp) -> Self {
         PyPi {
             http,
+            undated: Arc::default(),
             base: DEFAULT_BASE.to_string(),
         }
     }
@@ -198,7 +201,7 @@ impl PackageRegistry for PyPi {
         locked: &Version,
     ) -> Result<Vec<RawRelease>, CoreError> {
         if let Some(index) = package.index() {
-            return crate::simple::releases(&self.http, index, &package.name, locked, &[]).await;
+            return self.simple(index, &package.name, locked, &[]).await;
         }
         let url = format!(
             "{}/pypi/{}/json",
@@ -243,8 +246,7 @@ impl PackageRegistry for PyPi {
         artifacts: &[ArtifactId],
     ) -> Result<Option<Timestamp>, CoreError> {
         if let Some(index) = pkg.index() {
-            let releases =
-                crate::simple::releases(&self.http, index, &pkg.name, version, artifacts).await?;
+            let releases = self.simple(index, &pkg.name, version, artifacts).await?;
             return Ok(releases
                 .iter()
                 .find(|release| same_version(release.version.as_str(), version.as_str()))
@@ -273,6 +275,7 @@ mod tests {
         let cache = tempfile::tempdir()?;
         let pypi = PyPi {
             http: SharedHttp::new(cache.path(), cooldown_registry::HttpOptions::default())?,
+            undated: Arc::default(),
             base: "http://127.0.0.1:1".to_string(),
         };
         let file =

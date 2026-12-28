@@ -781,11 +781,14 @@ fn evaluate_filtered<'r>(
             held_reason: None,
         });
     };
+    let current_order = current.order.clone();
+    let current_major = current.major.clone();
+
     // A requirer may pin this dependency exactly (`==`), capping it below newer releases; candidates
     // ordered above that ceiling are excluded (the upgrade-direction mirror of `graph_floor`). A
     // ceiling below the current version is not a real upper bound — the graph resolved past it — so
     // it is ignored, leaving a legal upgrade free rather than wrongly holding the dependency.
-    let ceiling_order = graph_ceiling_order(dep, releases).filter(|order| **order >= current.order);
+    let ceiling_order = graph_ceiling_order(dep, releases).filter(|order| **order >= current_order);
     let max_major = active_max_major(current, dep, layers, ctx, filters.max_major);
     // The dist-tag cap applies only while the current pin sits at or below the tag: a pin already
     // beyond it (a project deliberately riding a `next` line) deactivates the ceiling entirely, so
@@ -805,7 +808,7 @@ fn evaluate_filtered<'r>(
         .filter(|release| {
             log.passes(
                 release,
-                eligibility_rejection(release, dep, &current.major, ctx.allow_major, now),
+                eligibility_rejection(release, dep, &current_major, ctx.allow_major, now),
             )
         })
         .collect();
@@ -823,7 +826,7 @@ fn evaluate_filtered<'r>(
         .copied()
         .filter(|release| {
             use crate::trace::ReleaseFilter;
-            let reason = if release.order <= current.order {
+            let reason = if release.order <= current_order {
                 Some(ReleaseFilter::CurrentOrOlder)
             } else if ceiling_order.is_some_and(|ceiling| release.order > *ceiling) {
                 Some(ReleaseFilter::GraphCeiling)
@@ -843,7 +846,7 @@ fn evaluate_filtered<'r>(
         let held_reason = empty_candidate_held_reason(
             dep,
             &eligible,
-            &current.order,
+            &current_order,
             ceiling_order,
             max_major.as_ref(),
             latest_tagged,
@@ -852,8 +855,6 @@ fn evaluate_filtered<'r>(
         return log.evaluated(Verdict {
             status: if held_reason.is_some() {
                 Status::Held
-            } else if releases.iter().all(|r| r.published_at.is_none()) {
-                Status::UnknownAge
             } else {
                 Status::UpToDate
             },

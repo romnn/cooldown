@@ -1466,6 +1466,7 @@ mod tests {
 
     fn edge_item(registry: &str) -> UpgradeItem {
         UpgradeItem {
+            index: None,
             name: "dep".to_string(),
             tool: "cargo".to_string(),
             project: ".".to_string(),
@@ -1814,6 +1815,7 @@ mod tests {
                     .with_path("/tmp/copy/Cargo.toml"),
             );
             let item = crate::app::UpgradeItem {
+                index: None,
                 name: "left-pad".into(),
                 tool: "pnpm".into(),
                 project: ".".into(),

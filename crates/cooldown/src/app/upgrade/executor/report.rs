@@ -48,6 +48,7 @@ pub(in crate::app::upgrade) fn plan_item(
     skipped: Option<SkippedInfo>,
 ) -> UpgradeItem {
     UpgradeItem {
+        index: change.package.index().map(str::to_owned),
         name: change.package.name.clone(),
         tool: tool.to_string(),
         project: project.to_string(),

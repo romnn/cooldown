@@ -200,16 +200,7 @@ pub struct PackageId {
     pub registry: Option<String>,
     // Two indexes can share a policy label without sharing releases or cached dates.
     #[serde(skip)]
-    index: Option<Index>,
-}
-
-#[derive(Clone, PartialEq, Eq, Hash)]
-struct Index(std::sync::Arc<str>);
-
-impl fmt::Debug for Index {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str("<private index>")
-    }
+    index: Option<String>,
 }
 
 impl PackageId {
@@ -236,17 +227,15 @@ impl PackageId {
 
     /// Distinguishes a locked index from others under the same registry label.
     #[must_use]
-    pub fn with_index(mut self, index: &str) -> Self {
-        self.index = Some(Index(index.into()));
+    pub fn with_index(mut self, index: Option<&str>) -> Self {
+        self.index = index.map(str::to_owned);
         self
     }
 
     /// The adapter's release source when the registry label alone cannot identify it.
-    ///
-    /// The source can contain credentials and must stay out of reports and traces.
     #[must_use]
     pub fn index(&self) -> Option<&str> {
-        self.index.as_ref().map(|index| index.0.as_ref())
+        self.index.as_deref()
     }
 }
 

@@ -25,7 +25,7 @@
 //! source and archive hashes, is a release that departed or arrived, whether or not a move ends at
 //! it.
 
-use crate::lock::{Dep, Package, Source, UvLock};
+use crate::lock::{Dep, Package, Source, UvLock, alternate_index};
 use crate::pypi::PYPI;
 use crate::tool::UV_ID;
 use crate::version;
@@ -68,6 +68,11 @@ impl<'lock> Sourced<'lock> {
             source,
             archives,
         }
+    }
+
+    fn package_id(&self) -> PackageId {
+        PackageId::new(UV_ID, self.name, label(self.source))
+            .with_index(alternate_index(self.source))
     }
 
     /// The registry index this package comes from, if it is a registry release.
@@ -483,7 +488,7 @@ pub(crate) fn compare(before: &UvLock, after: &UvLock) -> Result<LockComparison>
             continue;
         };
         let moved = LockMove {
-            package: PackageId::new(UV_ID, from.name, Some(PYPI.to_owned())),
+            package: from.package_id(),
             from: Version::new(from_version),
             to: Version::new(to_version),
             kind,
@@ -524,7 +529,7 @@ fn releases<'lock>(
         .filter(|package| !recorded.contains(&Release::of(package)))
         .filter_map(|package| {
             Some(LockRelease {
-                package: PackageId::new(UV_ID, package.name, label(package.source)),
+                package: package.package_id(),
                 version: Version::new(package.version?),
                 moves: proven
                     .iter()

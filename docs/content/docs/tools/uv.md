@@ -20,9 +20,9 @@ CPU index. The policy key `[registry.pypi]` still applies to every uv index.
 
 For a locked version, cooldown uses the file dates in the lock when available.
 For indexes other than PyPI it reads the Simple API in JSON or HTML.
-If the index omits upload dates, `outdated` reports an unknown age and `upgrade` explains
-why it skipped the package. If the index times out or returns a login page, check that
-the package listing is accessible and retry with `--fresh`.
+If the index omits upload dates, cooldown warns about the package. uv can refuse to
+resolve the project under a cutoff when files lack dates. If a listing times out or
+returns a login page, cooldown reports a lookup error. Check access and retry with `--fresh`.
 
 Only uv can use its saved login. cooldown needs read access to the listing without that
 login. uv may also need its own cache or access to the index to resolve the project.

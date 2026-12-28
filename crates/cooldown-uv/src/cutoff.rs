@@ -7,7 +7,7 @@
 use crate::native::normalize_name;
 use cooldown_core::{Plan, Project, WindowSpec, window_exclude_newer};
 use jiff::Timestamp;
-use std::collections::{BTreeMap, HashSet};
+use std::collections::BTreeMap;
 
 /// One package's resolution cutoff, as uv's `exclude-newer-package` spells it.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -99,7 +99,7 @@ pub(crate) fn for_package(project: &Project, name: &str) -> Option<String> {
     }
 }
 
-pub(crate) fn args(project: &Project, plan: &Plan, retained: &HashSet<&str>) -> Vec<String> {
+pub(crate) fn args(project: &Project, plan: &Plan) -> Vec<String> {
     // An upgrade can introduce a package that needs its own window to resolve.
     let mut packages = package_cutoffs(&project.exclude_newer_package);
     // A retry keeps the original plan's cutoffs, including targets it left out.
@@ -132,9 +132,6 @@ pub(crate) fn args(project: &Project, plan: &Plan, retained: &HashSet<&str>) -> 
                 }),
             );
         }
-    }
-    for &name in retained {
-        packages.insert(name.to_owned(), PackageCutoff::Disabled);
     }
     let mut args = Vec::new();
     if let Some(default) = &project.exclude_newer {
@@ -233,7 +230,7 @@ mod tests {
             ),
         ]);
         assert_eq!(
-            super::args(&project, &Plan::default(), &super::HashSet::new()),
+            super::args(&project, &Plan::default()),
             [
                 "--exclude-newer",
                 "14 days",

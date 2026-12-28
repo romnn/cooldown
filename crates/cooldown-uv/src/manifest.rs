@@ -173,10 +173,13 @@ fn bump_requirement(requirement: &str, target: &str) -> Option<String> {
 /// specifier widens to `>=target`, the least-surprising default that actually admits the target;
 /// `==`/`===` pins never reach here (they are held and skipped before apply).
 fn bump_specifier(specifier: &str, target: &str) -> String {
-    // Unlike the cargo/npm rewriters, `target` is NOT stripped of a `+…` suffix: in PEP 440 a `+local`
-    // segment is a *local version identifier* (significant, unlike semver build metadata), and PyPI
-    // rejects local versions — so a registry-resolved target never carries one to begin with.
     let specifier = specifier.trim();
+    // PEP 440 permits local builds only in exact pins and exclusions.
+    let target = if specifier.starts_with("==") && !specifier.contains(',') {
+        target
+    } else {
+        target.split_once('+').map_or(target, |(public, _)| public)
+    };
     if specifier.contains(',') || specifier.starts_with('<') || specifier.starts_with("!=") {
         return format!(">={target}");
     }
@@ -195,6 +198,20 @@ fn bump_specifier(specifier: &str, target: &str) -> String {
 mod tests {
     use super::*;
     use indoc::indoc;
+
+    #[test]
+    fn only_exact_pins_keep_a_local_build() {
+        for (requirement, expected) in [
+            ("torch>=2", "torch>=2.15.0"),
+            ("torch~=2.6", "torch~=2.15.0"),
+            ("torch==2.6.0+cpu", "torch==2.15.0+cpu"),
+        ] {
+            assert_eq!(
+                bump_requirement(requirement, "2.15.0+cpu").as_deref(),
+                Some(expected)
+            );
+        }
+    }
 
     #[test]
     fn bump_requirement_preserves_name_extras_and_marker() {

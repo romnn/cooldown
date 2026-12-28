@@ -1451,10 +1451,7 @@ fn upgrade_rewrites_a_requirement_in_the_member_that_declares_it() {
     assert!(check.ok(), "{check:#?}");
 }
 
-/// Only the CPU index offers these local versions. A PyPI package shares the trial.
-#[test]
-fn upgrade_uses_each_locked_index_and_keeps_the_local_version() {
-    skip_if_missing!("uv");
+fn torch_project(envs: &[(&str, &str)]) -> Fixture {
     let fixture = Fixture::new();
     fixture.write(
         "pyproject.toml",
@@ -1466,10 +1463,13 @@ fn upgrade_uses_each_locked_index_and_keeps_the_local_version() {
         dependencies = ["torch>=2.6", "idna>=3.5"]
 
         [tool.uv]
-        environments = ["sys_platform == 'linux' and platform_machine == 'x86_64'"]
+        environments = [
+            "sys_platform == 'linux' and platform_machine == 'x86_64'",
+            "sys_platform == 'win32' and platform_machine == 'AMD64'",
+        ]
 
         [tool.uv.sources]
-        torch = { index = "wheels" }
+        torch = [{ index = "wheels", marker = "sys_platform == 'linux'" }]
 
         [[tool.uv.index]]
         name = "wheels"
@@ -1481,80 +1481,113 @@ fn upgrade_uses_each_locked_index_and_keeps_the_local_version() {
     fixture
         .run_tool(
             "uv",
-            &["lock", "-P", "torch==2.6.0+cpu", "-P", "idna==3.5"],
-            &[],
+            &[
+                "lock",
+                "-P",
+                "torch==2.6.0+cpu; sys_platform == 'linux'",
+                "-P",
+                "torch==2.6.0; sys_platform == 'win32'",
+                "-P",
+                "idna==3.5",
+            ],
+            envs,
         )
         .expect_success();
+    fixture
+}
+
+/// Only the CPU index offers these local versions. A PyPI package shares the trial.
+#[test]
+fn upgrade_uses_each_locked_index_and_keeps_the_local_version() {
+    skip_if_missing!("uv");
+    let fixture = torch_project(&[]);
     let outdated = fixture.cooldown_json(&["outdated", "--freeze", FREEZE, "--major"]);
-    let upgrade = fixture.cooldown_json(&["upgrade", "--freeze", FREEZE, "--major"]);
+    let upgrade = fixture.cooldown_json(&["upgrade", "--freeze", FREEZE, "--major", "--rewrite"]);
     check_lock(&fixture);
-    let landed = toml_lock_pins(&fixture.read_bytes("uv.lock"));
-    assert!(landed["torch"].ends_with("+cpu"));
-    for name in ["torch", "idna"] {
-        assert!(upgrade.applied_names().contains(name), "{upgrade:#?}");
+    let lock = String::from_utf8(fixture.read_bytes("uv.lock")).unwrap();
+    let lock = cooldown_uv::lock::UvLock::parse(&lock).unwrap();
+    let manifest = String::from_utf8(fixture.read_bytes("pyproject.toml")).unwrap();
+    for (from, suffix) in [("2.6.0", ""), ("2.6.0+cpu", "+cpu")] {
+        let row = applied_rows(&upgrade, "torch")
+            .find(|row| row["from"] == from)
+            .unwrap_or_else(|| panic!("{upgrade:#?}"));
+        let target = row["to"].as_str().unwrap();
+        let public = target.strip_suffix(suffix).unwrap();
+        assert!(!public.contains('+'));
         assert!(
-            outdated.items().iter().any(|row| row["name"] == name
-                && row["registry"] == "pypi"
-                && row["adoptableTarget"] == landed[name]),
+            manifest.contains(&format!(r#""torch>={public}""#)),
+            "{manifest}"
+        );
+        assert!(
+            lock.packages
+                .iter()
+                .any(|p| p.name == "torch" && p.version.as_deref() == Some(target))
+        );
+        assert!(
+            outdated.items().iter().any(|r| r["name"] == "torch"
+                && r["registry"] == "pypi"
+                && r["current"] == from
+                && r["adoptableTarget"] == target),
             "{outdated:#?}"
         );
     }
+    assert!(upgrade.applied_names().contains("idna"), "{upgrade:#?}");
 }
 
-/// uv's cutoff excludes even the installed wheel when its index omits upload times.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn an_undated_index_does_not_block_a_pypi_upgrade() {
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
-
+#[test]
+fn an_undated_listing_warns_and_a_failed_lookup_still_allows_the_pypi_upgrade() {
     skip_if_missing!("uv");
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let address = listener.local_addr().unwrap();
-    let index = tokio::spawn(async move {
-        while let Ok((mut stream, _)) = listener.accept().await {
-            if stream.read(&mut [0; 4096]).await.is_ok() {
-                let response = indoc! {r#"
-                    HTTP/1.1 200 OK
-                    Content-Type: text/html
-                    Connection: close
-
-                    <a href="https://files.pythonhosted.org/packages/ea/65/9c7a31be86861d43da3d4f8661f677b38120320540773a04979ad6fa9ecd/idna-3.5-py3-none-any.whl">idna-3.5-py3-none-any.whl</a>
-                "#};
-                let _ = stream
-                    .write_all(response.replace('\n', "\r\n").as_bytes())
-                    .await;
-            }
-        }
-    });
-    let fixture = Fixture::new();
-    fixture.write(
-        "pyproject.toml",
-        &formatdoc! {r#"
-        [project]
-        name = "sand-bridge"
-        version = "1.0"
-        requires-python = "==3.12.*"
-        dependencies = ["idna>=3.5", "packaging>=23"]
-        [tool.uv.sources]
-        idna = {{ index = "pier" }}
-        [[tool.uv.index]]
-        name = "pier"
-        url = "http://{address}/simple"
-        explicit = true
-    "#},
-    );
-    fixture.write(".python-version", PYTHON_VERSION);
-    fixture
-        .run_tool("uv", &["lock", "-P", "packaging==23.0"], &[])
-        .expect_success();
-    let landed = fixture.cooldown_json(&["upgrade", "--freeze", FREEZE, "--major"]);
-    index.abort();
-    let _ = index.await;
+    let user = tempfile::tempdir().unwrap();
+    let cache = tempfile::tempdir().unwrap();
+    let envs = [
+        ("XDG_CACHE_HOME", cache.path().to_str().unwrap()),
+        ("XDG_CONFIG_HOME", user.path().to_str().unwrap()),
+    ];
+    let fixture = torch_project(&envs);
+    let listing = |body: &str| {
+        cooldown_registry::cache::write_entry(
+            &cache.path().join("cooldown"),
+            "https://download.pytorch.org/whl/cpu/torch/",
+            &cooldown_registry::CacheEntry {
+                fetched_at: jiff::Timestamp::now().to_string(),
+                etag: None,
+                status: 200,
+                body: body.into(),
+                request_body: None,
+                last_modified: None,
+            },
+        )
+        .unwrap();
+    };
+    listing(r#"{"files":[{"filename":"torch-2.6.0+cpu-py3-none-any.whl"}]}"#);
+    let output = fixture.cooldown_in_env(None, &["outdated", "--freeze", FREEZE, "--json"], &envs);
+    let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
     assert!(
-        landed
-            .skip_detail_for("idna")
-            .is_some_and(|detail| detail.contains("unknown age")),
-        "{landed:#?}"
+        report["warnings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|w| w["package"] == "torch" && w["kind"] == "unknown_age"),
+        "{report:#}"
     );
-    assert!(landed.applied_names().contains("packaging"), "{landed:#?}");
-    check_lock(&fixture);
+    listing("<html>Please sign in</html>");
+    let output = fixture.cooldown_in_env(
+        None,
+        &["upgrade", "--freeze", FREEZE, "--major", "--json"],
+        &envs,
+    );
+    let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(output.status.code(), Some(4), "{report:#}");
+    assert!(
+        report["errors"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|e| e["package"] == "torch"),
+        "{report:#}"
+    );
+    assert_ne!(
+        toml_lock_pins(&fixture.read_bytes("uv.lock"))["idna"],
+        "3.5"
+    );
 }

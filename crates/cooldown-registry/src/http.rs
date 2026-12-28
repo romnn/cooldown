@@ -136,6 +136,7 @@ impl HttpResponse {
 /// Construct it with [`Self::new`] and fetch through [`Self::get`].
 #[derive(Clone)]
 pub struct SharedHttp {
+    accept: Option<&'static str>,
     inner: Arc<Inner>,
 }
 
@@ -312,6 +313,14 @@ fn redirects_with_a_credential() -> reqwest::redirect::Policy {
 }
 
 impl SharedHttp {
+    /// Shares the cache and connections while requesting a particular representation.
+    #[must_use]
+    pub fn with_accept(&self, accept: &'static str) -> Self {
+        let mut client = self.clone();
+        client.accept = Some(accept);
+        client
+    }
+
     /// Builds a client rooted at `cache_dir` with the given [`HttpOptions`].
     ///
     /// # Errors
@@ -333,6 +342,7 @@ impl SharedHttp {
         let client = client(reqwest::redirect::Policy::default())?;
         let cache_lease = crate::cache::protect_from_prune(&cache_dir);
         Ok(SharedHttp {
+            accept: None,
             inner: Arc::new(Inner {
                 client,
                 credentialed_client,
@@ -392,49 +402,10 @@ impl SharedHttp {
     /// 5xx past the retry budget, naming the URL and the last status.
     pub async fn get(&self, url: &str, ttl: Duration) -> Result<HttpResponse, CoreError> {
         let get = RequestKind::Get {
-            accept: None,
             require_body: false,
             require_date: false,
         };
         let (response, _) = self.request(url, url, ttl, get, false).await?;
-        Ok(response)
-    }
-
-    /// Requests one of the formats in `accept` from an index that can return signed links.
-    ///
-    /// Only the origin and a digest of the response reach the trace.
-    ///
-    /// # Errors
-    ///
-    /// Returns the same errors as [`Self::get`].
-    pub async fn get_index(
-        &self,
-        url: &reqwest::Url,
-        accept: &str,
-        ttl: Duration,
-    ) -> Result<HttpResponse, CoreError> {
-        let get = RequestKind::Get {
-            accept: Some(accept),
-            require_body: true,
-            require_date: false,
-        };
-        let origin = url.origin().ascii_serialization();
-        let Delivered {
-            response,
-            network_status,
-        } = self
-            .request_inner(url.as_str(), &origin, url.as_str(), ttl, get)
-            .await?;
-        cooldown_core::trace::summarized_artifact(
-            cooldown_core::trace::ArtifactSource::Http {
-                key: &origin,
-                status: response.status,
-                from_cache: response.from_cache,
-                stale: response.stale,
-                network_status,
-            },
-            response.body.as_bytes(),
-        );
         Ok(response)
     }
 
@@ -486,7 +457,6 @@ impl SharedHttp {
     /// still yields a blank body and no usable cached copy remains.
     pub async fn get_document(&self, url: &str, ttl: Duration) -> Result<HttpResponse, CoreError> {
         let get = RequestKind::Get {
-            accept: None,
             require_body: true,
             require_date: false,
         };
@@ -506,7 +476,6 @@ impl SharedHttp {
     /// Returns the errors of [`get_document`](Self::get_document).
     pub async fn get_dated(&self, url: &str, ttl: Duration) -> Result<HttpResponse, CoreError> {
         let get = RequestKind::Get {
-            accept: None,
             require_body: true,
             require_date: true,
         };
@@ -531,7 +500,6 @@ impl SharedHttp {
         let defer =
             cooldown_core::trace::Detail::current() == Some(cooldown_core::trace::Detail::Compact);
         let get = RequestKind::Get {
-            accept: None,
             require_body: false,
             require_date: false,
         };
@@ -826,11 +794,7 @@ impl SharedHttp {
                 .header(reqwest::header::CONTENT_TYPE, "application/json")
                 .body(body.to_string()),
         };
-        if let RequestKind::Get {
-            accept: Some(accept),
-            ..
-        } = request
-        {
+        if let Some(accept) = self.accept {
             outgoing = outgoing.header(reqwest::header::ACCEPT, accept);
         }
         if request.uses_etag()
@@ -988,7 +952,6 @@ enum RequestKind<'a> {
     /// [`SharedHttp::get_document`]), and `require_date` one fetched for its `Last-Modified`
     /// (see [`SharedHttp::get_dated`]).
     Get {
-        accept: Option<&'a str>,
         require_body: bool,
         require_date: bool,
     },

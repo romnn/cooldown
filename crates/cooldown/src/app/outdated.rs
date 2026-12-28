@@ -449,7 +449,7 @@ impl<'a> OutdatedRunner<'a> {
         let mut judged = Vec::with_capacity(deps.len());
         let mut unjudged = Vec::new();
         for dep in deps {
-            match take_copy(&mut plan, &dep) {
+            match take_copy(&mut plan, &dep, |copy| copy.fact.result.is_ok()) {
                 Some(PlannedCopy { fact, outcome }) => judged.push(PlannedCopy {
                     fact: FetchedRelease {
                         dependency: dep,
@@ -485,6 +485,8 @@ impl<'a> OutdatedRunner<'a> {
         let opts = super::upgrade::opts_for_writer(self.opts, self.ws.mutator(pctx.tool));
         let advisories = advisory_fetch.record(&mut self.acc.warnings, &mut self.acc.errors);
         for FetchedRelease { dependency, result } in fetched {
+            // A copy the plan could not judge keeps what the pass settled for it.
+            let outcome = take_copy(&mut plan, &dependency, |_| true).and_then(|copy| copy.outcome);
             let result = result.map(|releases| Judged {
                 verdict: upgrade_verdict(
                     read.adapter,
@@ -499,7 +501,7 @@ impl<'a> OutdatedRunner<'a> {
             });
             judged.push(PlannedCopy {
                 fact: FetchedRelease { dependency, result },
-                outcome: None,
+                outcome,
             });
         }
         judged
@@ -899,12 +901,17 @@ fn take_settlement(dry_run: Option<&mut UpgradeAccum>) -> (Vec<PlannedCopy>, Cop
     (copies, unsettled)
 }
 
-/// A row takes its own copy's verdict or failure, so an unavailable index is not queried again.
-fn take_copy(plan: &mut PlannedCopies, dep: &Dependency) -> Option<PlannedCopy> {
+/// Takes the copy with `dep`'s own declaration that `wanted` accepts, so a row matches one copy
+/// at most and never another copy's outcome.
+fn take_copy(
+    plan: &mut PlannedCopies,
+    dep: &Dependency,
+    wanted: impl Fn(&PlannedCopy) -> bool,
+) -> Option<PlannedCopy> {
     let copies = plan.get_mut(&(dep.package.clone(), dep.current.clone(), dep.direct))?;
     let at = copies
         .iter()
-        .position(|copy| copy.fact.dependency.members == dep.members)?;
+        .position(|copy| copy.fact.dependency.members == dep.members && wanted(copy))?;
     Some(copies.swap_remove(at))
 }
 

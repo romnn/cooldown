@@ -26,6 +26,7 @@ use cooldown_core::{Change, MemberRef, PackageId};
 pub(crate) struct ChangeKey {
     name: String,
     registry: Option<String>,
+    index: Option<String>,
     from: String,
     to: String,
     /// Sorted and deduplicated, so the order an adapter lists members in never splits a change.
@@ -42,6 +43,7 @@ struct MemberKey {
 struct KeyParts<'a> {
     name: &'a str,
     registry: Option<&'a str>,
+    index: Option<&'a str>,
     from: &'a str,
     to: &'a str,
     direct: bool,
@@ -53,6 +55,7 @@ impl ChangeKey {
         Self::from_parts(&KeyParts {
             name: &change.package.name,
             registry: change.package.registry.as_deref(),
+            index: change.package.index(),
             from: change.from.as_str(),
             to: change.to.as_str(),
             direct: change.direct,
@@ -65,6 +68,7 @@ impl ChangeKey {
         Self::from_parts(&KeyParts {
             name: &item.name,
             registry: item.registry.as_deref(),
+            index: item.index.as_deref(),
             from: &item.from,
             to: &item.to,
             direct: item.direct,
@@ -84,6 +88,7 @@ impl ChangeKey {
     pub(crate) fn reported_as(mut self, package: &PackageId) -> Self {
         self.name.clone_from(&package.name);
         self.registry.clone_from(&package.registry);
+        self.index = package.index().map(str::to_owned);
         self
     }
 
@@ -105,6 +110,7 @@ impl ChangeKey {
         ChangeKey {
             name: parts.name.to_string(),
             registry: parts.registry.map(str::to_string),
+            index: parts.index.map(str::to_string),
             from: parts.from.to_string(),
             to: parts.to.to_string(),
             members,

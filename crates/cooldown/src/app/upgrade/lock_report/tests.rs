@@ -342,6 +342,7 @@ fn a_pass_gets_the_edge_baseline_only_where_it_continues_the_earlier_steps() -> 
 /// An applied row of `name` for the `cargo` project at `.`.
 fn applied(name: &str) -> UpgradeItem {
     UpgradeItem {
+        index: None,
         name: name.to_owned(),
         applied: true,
         skipped: None,
@@ -671,6 +672,7 @@ fn change(from: &str, to: &str) -> Change {
 /// A held pass row of `foo` from `from` to `to`.
 fn held(from: &str, to: &str) -> UpgradeItem {
     UpgradeItem {
+        index: None,
         name: "foo".to_owned(),
         tool: CARGO.as_str().to_owned(),
         project: ".".to_owned(),
@@ -932,6 +934,7 @@ fn a_step_pairs_the_ends_the_comparison_could_not() {
         ..LockComparison::default()
     };
     let step = UpgradeItem {
+        index: None,
         downgrade: true,
         ..applied_move("0.2.19", "0.2.6")
     };
@@ -976,6 +979,7 @@ fn a_step_pairs_only_its_exact_unambiguous_ends() {
 /// The applied row of a pass's move of `foo` from `from` to `to`.
 fn applied_move(from: &str, to: &str) -> UpgradeItem {
     UpgradeItem {
+        index: None,
         applied: true,
         skipped: None,
         ..held(from, to)

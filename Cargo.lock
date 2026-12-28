@@ -740,6 +740,7 @@ dependencies = [
  "html5gum",
  "indoc",
  "jiff",
+ "parking_lot",
  "pep440_rs",
  "percent-encoding",
  "serde",
