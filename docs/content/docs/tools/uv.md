@@ -22,19 +22,19 @@ repository's `uv.toml` as `exclude-newer` and `exclude-newer-package`.
 
 ## How it is driven
 
-`cooldown` runs `uv`, or the program `COOLDOWN_UV` names. Every re-lock and install passes the
-project's resolved policy as `--exclude-newer` and `--exclude-newer-package` arguments, whatever
-the configuration files say:
+`cooldown` runs `uv`, or the program `COOLDOWN_UV` names.
 
-- **`check`:** proves with `uv lock --check` that the lock matches what the project declares. It
-  passes the cutoffs the lock records, so a lock made with another window is current too, and
-  `cooldown` judges the ages in it. A cutoff that only your uv configuration sets still makes the lock
-  stale, as it does for uv itself, and `uv lock` settles that.
-- **`upgrade` and `fix`:** re-lock with `uv lock`, naming each planned package with
-  `--upgrade-package`, so uv moves others only where a planned one needs it. A requirement is
-  rewritten in the manifest that declares it, a workspace member's included, unless the member is
-  outside the project's directory.
-- **`--build`:** runs `uv sync`.
+- **`check`** runs `uv lock --check` with your usual uv configuration and environment.
+  If uv reports a stale lock, run `uv lock` in that project.
+  You can judge a current lock under a different cooldown window with `--min-age` or `--freeze`.
+- **`upgrade` and `fix`** ask uv to choose versions under cooldown's policy, including the
+  window that admitted each planned change.
+  They then ask uv to lock those versions with your usual settings and check the resulting graph.
+  If uv cannot keep the selected versions, `cooldown` restores the files and reports the conflict.
+- **`--build`** runs `uv sync --locked` so the install cannot change the verified lock.
+
+A requirement is rewritten in the manifest that declares it, including a workspace member's
+manifest unless that member is outside the project's directory.
 
 uv and Poetry both own `pyproject.toml`, so at one root they take turns under `upgrade`, `fix` and
 `--lock`; see [Several ecosystems at once]({{< ref "_index.md#several-ecosystems-at-once" >}}).

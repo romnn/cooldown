@@ -3,7 +3,6 @@
 //! non-registry sources, and indexes that omit the field.
 
 use crate::artifact::{artifact_id_from_url, newest_or_none, published_at_for_artifacts};
-use crate::cutoff::{Cutoffs, RecordedOptions};
 use camino::{Utf8Path, Utf8PathBuf};
 use cooldown_core::{ArtifactId, CoreError, RawArtifact, UnjudgedPackage};
 use jiff::Timestamp;
@@ -184,6 +183,11 @@ pub struct Package {
 }
 
 impl Package {
+    pub(crate) fn registry_version(&self) -> Option<&str> {
+        self.source.as_ref()?.registry.as_ref()?;
+        self.version.as_deref()
+    }
+
     /// Yields every declared direct dependency name: normal + dev-group + optional-extra.
     pub fn all_direct_dep_names(&self) -> impl Iterator<Item = &str> {
         self.dependencies
@@ -282,8 +286,6 @@ struct UvLockToml {
     conflicts: Vec<serde::de::IgnoredAny>,
     #[serde(default)]
     manifest: Manifest,
-    #[serde(default)]
-    options: RecordedOptions,
 }
 
 /// The context a lock was resolved for, which uv simplifies every marker it records against.
@@ -322,8 +324,6 @@ pub struct UvLock {
     pub members: Vec<String>,
     /// Whether the lock declares `conflicts`: extras or groups that cannot be installed together.
     pub declares_conflicts: bool,
-    /// The resolution cutoffs the lock was made with, which uv records.
-    pub cutoffs: Cutoffs,
 }
 
 impl UvLock {
@@ -362,7 +362,6 @@ impl UvLock {
             },
             members: raw.manifest.members,
             declares_conflicts: !raw.conflicts.is_empty(),
-            cutoffs: Cutoffs::recorded(&raw.options),
         })
     }
 

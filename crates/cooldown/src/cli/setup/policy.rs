@@ -232,8 +232,7 @@ async fn assemble_ctx(
     // expressible as one resolver cutoff; per-package windows travel separately, below), and the
     // effective duration (`now - cutoff`) folds in any floor.
     // It and the per-package windows resolve for the registry every package of the tool carries,
-    // the same one `sync` writes for, so a bare `uv lock` under the synced config records the
-    // cutoffs cooldown's own lock check passes.
+    // the same one `sync` writes for.
     let registry = assembly
         .adapters
         .writer(tool)
@@ -246,15 +245,9 @@ async fn assemble_ctx(
         kind: ResolveKind::CurrentPin,
     };
     let window = resolve(&layers, &query, assembly.now).window;
-    // Fold any binding floor into a single effective [`WindowSpec`], then render it once via the
-    // shared formatter — an age becomes a *relative* span (the *persisted* value stays stable across
-    // runs, with no per-run churn in the file); a freeze is its absolute instant. The relative span
-    // still resolves to `now - window` each run, so once a dependency matures past the window
-    // `uv lock --check` correctly reports the lock needs updating — the intended signal to re-lock,
-    // not a guarantee the verdict never changes. `effective_spec` folds the floor into *every* arm —
-    // exactly as `ResolvedWindow::cutoff` clamps — so a floor-protected window is never handed to uv
-    // weaker than cooldown's own gate enforces, even when an `allow` rule yields `Latest`/`Freeze`
-    // with a residual floor still binding.
+    // Fold the floor into every window, even an exemption with a binding floor.
+    // uv uses this cutoff only to choose versions.
+    // The final lock and its currency check use the settings uv discovers.
     let effective = window.effective_spec(assembly.now);
     // A real window renders to its span/instant. A true opt-out (`Latest`/zero age, no binding floor)
     // yields `None`; pass `now` so the uv command's `--exclude-newer` overrides any repo `uv.toml` or

@@ -76,6 +76,19 @@ impl<'lock> Sourced<'lock> {
     }
 }
 
+/// Check every source and version, including forks that share a package name.
+pub(crate) fn require_same_releases(selected: &UvLock, settled: &UvLock) -> Result<()> {
+    let before: BTreeSet<_> = selected.packages.iter().map(Sourced::of).collect();
+    let after: BTreeSet<_> = settled.packages.iter().map(Sourced::of).collect();
+    if let Some(package) = before.symmetric_difference(&after).next() {
+        return Err(CoreError::UnacceptableResolve(format!(
+            "uv changed the selected releases of {} under the project's own settings",
+            package.name
+        )));
+    }
+    Ok(())
+}
+
 /// A locked package as uv tells it apart from the others: by name, by version under PEP 440
 /// equality, so `1.0` is `1.0.0`, and by source.
 #[derive(PartialEq, Eq, PartialOrd, Ord)]

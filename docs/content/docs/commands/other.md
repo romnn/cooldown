@@ -297,7 +297,7 @@ when the lock is regenerated.
 For uv, `sync` writes two keys of the repository-root `uv.toml`:
 
 - **`exclude-newer`:** the default window.
-- **`exclude-newer-package`:** an entry for every package-level rule that applies to uv
+- **`exclude-newer-package`:** an entry for each exact package name that applies to uv
   (`[tool.uv.package."…"]` or an unqualified `[package."…"]`).
 
 For example:
@@ -325,24 +325,21 @@ Each value takes one of three forms:
 
 `cooldown` owns the `exclude-newer-package` table: every sync rewrites it from the policy, so removing
 a package rule removes its entry again.
-Run `cooldown sync` (or pass `--sync`) after changing package rules: uv merges the command-line
-overrides below into the table key by key, so an entry left in `uv.toml` for a rule that no longer
-exists still applies until the next sync removes it.
-Only exact names in their normalized PyPI spelling (`types-pyyaml`, not `Types_PyYAML`) are
-written, since those are the names the gate matches against `uv.lock`; glob rules such as
-`[package."types-*"]` have no `exclude-newer-package` form, stay enforced by the gate alone, and are
-reported as a `config` warning, as are a package rule's per-kind windows.
+Run `cooldown sync` or pass `--sync` after changing package rules.
+An entry left in `uv.toml` still applies until the next sync removes it.
 
-The re-locks of `fix` and `upgrade` and the `uv sync` of `--build` pass the project's resolved policy
-the same way, as `--exclude-newer` and `--exclude-newer-package <name>=<cutoff>` arguments.
-For a project the repository `uv.toml` governs, whose policy is the repository's own (no nearer
-`cooldown.toml` changes it), the lock `cooldown` writes is therefore the lock a plain `uv lock`
-produces under the synced file.
+Changing uv's settings can make an existing lock stale.
+If `--sync` changes the settings and no dependency moves, run `uv lock` to refresh the lock
+and `cooldown check` to check the ages.
 
-uv reads only the nearest configuration file, so a project below the repository root whose
-`pyproject.toml` has its own `[tool.uv]` table ignores the repository `uv.toml`.
-`cooldown`'s own commands still pin the policy for such a project on the command line, but a plain
-`uv lock` there follows that project's `[tool.uv]` table, which `sync` does not write.
+Only exact names in their normalized PyPI spelling (`types-pyyaml`) are written.
+uv has no table entry for a glob such as `[package."types-*"]` or a per-kind window.
+`sync` reports these as `config` warnings.
+`upgrade` and `fix` still use the window that admitted each planned change.
+
+A nested project's own `[tool.uv]` table can shadow the repository's `uv.toml`.
+`sync` leaves that table alone.
+The [uv commands]({{< ref "../tools/uv.md" >}}) leave the lock with the settings uv reads for that project.
 
 ### Cargo
 

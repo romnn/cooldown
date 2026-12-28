@@ -420,8 +420,6 @@ mod tests {
     /// Every uv package is a `pypi` package, so a `pypi` floor binds the resolver cutoffs cooldown
     /// passes to uv, the default and a named package's shorter window alike, just as it binds the
     /// windows `sync` writes.
-    /// A bare `uv lock` under the synced config then records the cutoffs cooldown's own lock check
-    /// passes.
     #[tokio::test]
     async fn a_registry_floor_binds_the_resolver_cutoffs() -> color_eyre::eyre::Result<()> {
         let tempdir = tempfile::tempdir()?;
