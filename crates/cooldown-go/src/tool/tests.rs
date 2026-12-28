@@ -1029,6 +1029,47 @@ fn client(url: &str, cache: &tempfile::TempDir, offline: bool) -> Result<GoProxy
     ))
 }
 
+/// A proxy also lists the versions that the newest one retracts. Go never selects them, on the
+/// module's own path or another major's.
+#[tokio::test]
+async fn a_retracted_version_is_no_candidate() -> eyre::Result<()> {
+    let (own, next) = ("example.com/fern", "example.com/fern/v2");
+    let mut routes = HashMap::new();
+    for (path, listed) in [
+        (own, ["v1.0.0", "v1.1.0", "v1.2.0", "v1.3.0-rc.1"]),
+        (next, ["v2.0.0", "v2.1.0", "v2.2.0", "v2.3.0-rc.1"]),
+    ] {
+        routes.extend(declaring_routes(
+            path,
+            &listed.map(|version| (version, Some(path))),
+        ));
+        // Go reads the newest release here, not the prerelease, and it can retract itself.
+        let [_, retracted, newest, _] = listed;
+        routes.insert(
+            format!("/{path}/@v/{newest}.mod"),
+            (
+                200,
+                leak(format!(
+                    "module {path}\n\nretract [{retracted}, {newest}]\n"
+                )),
+            ),
+        );
+    }
+    let server = TestServer::new(routes);
+    let fixture = ProxyFixture::new(&server, HttpOptions::default())?;
+
+    let releases = fixture
+        .releases(&dep(own, "v1.0.0"), CandidateScope::AllowCrossMajor)
+        .await?;
+    let kept = releases.iter().filter(|release| !release.yanked);
+    assert_eq!(
+        kept.map(|release| release.version.as_str())
+            .collect::<Vec<_>>(),
+        ["v1.0.0", "v1.3.0-rc.1", "v2.0.0", "v2.3.0-rc.1"]
+    );
+    Ok(())
+}
+
 /// An offline run needs the module's own list, dates and declarations.
 /// An uncached answer for another major leaves a gap but keeps the known releases.
 #[tokio::test]
@@ -1061,14 +1102,15 @@ async fn offline_releases_come_from_the_cached_list() -> eyre::Result<()> {
     online.info(module, "v1.2.0").await?;
     std::assert_matches!(
         candidates().await,
-        Err(CoreError::OfflineMiss(url)) if url.ends_with("v1.1.0.mod")
-    );
-    online.declared_path(module, "v1.1.0").await?;
-    std::assert_matches!(
-        candidates().await,
         Err(CoreError::OfflineMiss(url)) if url.ends_with("v1.2.0.mod")
     );
+    online.go_mod(module, "v1.2.0").await?;
+    std::assert_matches!(
+        candidates().await,
+        Err(CoreError::OfflineMiss(url)) if url.ends_with("v1.1.0.mod")
+    );
 
+    online.go_mod(module, "v1.1.0").await?;
     let warmed =
         releases::releases(&online, &locked, scope, None, &UnansweredMajors::default()).await?;
     let mut listed = candidates().await?;

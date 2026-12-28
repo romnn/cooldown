@@ -116,6 +116,7 @@ pub(super) async fn releases(
         discover_major_paths(proxy, dep, unanswered, &mut raw).await?;
     }
 
+    mark_retracted(proxy, dep, &mut raw).await?;
     let mut raw = drop_foreign_declarations(proxy, dep, current, raw).await?;
 
     // Ensure the current pin is present so the core can locate its order.
@@ -136,6 +137,38 @@ pub(super) async fn releases(
     }
 
     Ok(build_releases(current, raw))
+}
+
+/// Marks the versions of each path that its newest version retracts, as Go does.
+///
+/// Go leaves them out of its own list, but a proxy's list has them.
+async fn mark_retracted(
+    proxy: &GoProxy,
+    dep: &Dependency,
+    raw: &mut [(String, RawRelease)],
+) -> Result<()> {
+    for listed in raw.chunk_by_mut(|(path, _), (next, _)| path == next) {
+        // Go takes a prerelease as the newest version only where there is no release.
+        let newest = listed.iter().max_by(|(_, a), (_, b)| {
+            let (a, b) = (a.version.as_str(), b.version.as_str());
+            let released = |version| semver::prerelease(version).is_empty();
+            (released(a).cmp(&released(b))).then_with(|| semver::compare(a, b))
+        });
+        let Some((path, newest)) = newest else {
+            continue;
+        };
+        // An up-to-date module has no candidate that could be retracted.
+        if newest.version == dep.current {
+            continue;
+        }
+        let go_mod = proxy.go_mod(path, newest.version.as_str()).await?;
+        let retractions = crate::gomod::retractions(&go_mod.unwrap_or_default());
+        for (_, release) in listed {
+            release.yanked = release.version != dep.current
+                && (retractions.iter()).any(|range| range.covers(release.version.as_str()));
+        }
+    }
+    Ok(())
 }
 
 /// `raw` without the releases whose `go.mod` declares a module path other than the one they are

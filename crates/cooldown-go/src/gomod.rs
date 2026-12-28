@@ -7,6 +7,7 @@
 //! directories may contain spaces inside quotes, and the indirect marker has field-level rules, so
 //! only Go's parser classifies every directive the way the resolver does.
 
+use crate::semver;
 use camino::Utf8Path;
 use cooldown_core::CoreError;
 use serde::Deserialize;
@@ -200,6 +201,47 @@ pub(crate) fn declared_module_path(content: &str) -> Option<&str> {
     declared
 }
 
+/// The versions from `low` to `high`, which a module's author withdrew.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct Retraction {
+    low: String,
+    high: String,
+}
+
+impl Retraction {
+    pub(crate) fn covers(&self, version: &str) -> bool {
+        semver::compare(version, &self.low).is_ge() && semver::compare(version, &self.high).is_le()
+    }
+}
+
+/// The `retract` directives of the `go.mod` text `content`.
+pub(crate) fn retractions(content: &str) -> Vec<Retraction> {
+    let mut retractions = Vec::new();
+    let mut in_block = false;
+    for line in content.lines() {
+        let line = line.split_once("//").map_or(line, |(code, _)| code).trim();
+        let versions = match line.strip_prefix("retract") {
+            _ if in_block => line,
+            Some(versions) if versions.starts_with([' ', '\t', '(', '[']) => versions.trim(),
+            _ => continue,
+        };
+        match versions {
+            "" => {}
+            "(" => in_block = true,
+            ")" => in_block = false,
+            versions => {
+                let range = versions.trim_matches(['[', ']']);
+                let (low, high) = range.split_once(',').unwrap_or((range, range));
+                retractions.push(Retraction {
+                    low: low.trim().to_owned(),
+                    high: high.trim().to_owned(),
+                });
+            }
+        }
+    }
+    retractions
+}
+
 /// Whether the Go language version `version` (`1.21`, `1.21.3`, `1.21rc1`) is at least `1.<minor>`.
 /// A version that does not parse is treated as older.
 fn language_at_least(version: &str, minor: u32) -> bool {
@@ -222,6 +264,40 @@ fn language_at_least(version: &str, minor: u32) -> bool {
 mod tests {
     use super::*;
     use indoc::{formatdoc, indoc};
+
+    #[test]
+    fn retractions_are_read_in_every_form() {
+        let go_mod = indoc! {"
+            module example.com/fern // retract v0.1.0
+            require (
+            \tretract.example/moss v1.0.0
+            )
+            retract v1.1.0 // broken
+            retract [v1.3.0, v1.4.9]
+            retract (
+            \t// lost data
+            \tv1.6.0
+            \t[ v1.8.0 , v1.8.5 ]
+            )
+            exclude example.com/moss v2.0.0
+        "};
+        let retracted = [
+            "v0.1.0", "v1.0.0", "v1.1.0", "v1.2.0", "v1.3.0", "v1.4.5", "v1.4.9", "v1.5.0",
+            "v1.6.0", "v1.7.0", "v1.8.0", "v1.8.5", "v1.8.6", "v2.0.0",
+        ]
+        .into_iter()
+        .filter(|version| {
+            retractions(go_mod)
+                .iter()
+                .any(|range| range.covers(version))
+        });
+        assert_eq!(
+            retracted.collect::<Vec<_>>(),
+            [
+                "v1.1.0", "v1.3.0", "v1.4.5", "v1.4.9", "v1.6.0", "v1.8.0", "v1.8.5"
+            ]
+        );
+    }
 
     const PINNED: &str = "v0.0.0-20240101000000-aaaaaaaaaaaa";
     const OTHER_COMMIT: &str = "v0.0.0-20250101000000-bbbbbbbbbbbb";
