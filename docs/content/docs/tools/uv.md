@@ -21,10 +21,9 @@ CPU index. The policy key `[registry.pypi]` still applies to every uv index.
 For a locked version, cooldown uses the file dates in the lock when available.
 For indexes other than PyPI it reads the Simple API in JSON or HTML, without uv's login.
 
-If an index gives no upload dates for a package, cooldown asks PyPI instead, and a warning names
-the index. So a mirror of PyPI can need a login. A private package that PyPI does not know gets
-an error or has no known age. uv itself can refuse to resolve a project under a cutoff when files
-lack dates.
+PyPI dates the releases that another index does not date, and answers alone for an index that
+cooldown cannot read. So a mirror of PyPI can need a login. If neither dates a package, cooldown
+warns about it. uv itself can refuse to resolve a project under a cutoff when files lack dates.
 
 uv's native cooldown is `exclude-newer`.
 [`cooldown sync`]({{< ref "../commands/other.md#uv" >}}) writes the resolved policy into the
