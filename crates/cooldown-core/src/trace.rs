@@ -883,7 +883,7 @@ pub fn snapshot_artifact(
     artifact_records(Some(snapshot), source, bytes, outcome, false);
 }
 
-/// The only place that records the contents of a file, which it takes the logins of URLs from.
+/// The only place that records the contents of a file: its text without the logins of URLs.
 fn artifact_records(
     snapshot: Option<u64>,
     source: ArtifactSource<'_>,
@@ -894,15 +894,25 @@ fn artifact_records(
     if !enabled() {
         return;
     }
-    let content = match source {
-        ArtifactSource::File { role, .. } if !role.is_recorded_whole() => {
+    let mut content = Cow::Borrowed(bytes);
+    let mut outcome = outcome;
+    if let ArtifactSource::File { role, .. } = source {
+        if !role.is_recorded_whole() {
             return summarized_artifact(source, bytes);
         }
-        ArtifactSource::File { .. } => {
-            Cow::Owned(crate::redact::text_without_url_logins(bytes).into_bytes())
-        }
-        _ => Cow::Borrowed(bytes),
-    };
+        // UTF-16 can pass for UTF-8 with NUL characters.
+        let text = std::str::from_utf8(bytes).ok();
+        content = if let Some(text) = text.filter(|text| !text.contains('\0')) {
+            Cow::Owned(crate::redact::url_logins(text).into_bytes())
+        } else {
+            if matches!(outcome, ArtifactOutcome::Complete) {
+                outcome = ArtifactOutcome::Failed {
+                    reason: "the file is no UTF-8 text, so a login in it could go unnoticed",
+                };
+            }
+            Cow::Borrowed(&[])
+        };
+    }
     let artifact = operation_id();
     let sha256 = hex_sha256(&content);
     emit_with(

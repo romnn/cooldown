@@ -54,18 +54,14 @@ pub fn url_secrets(value: &str) -> String {
     redacted
 }
 
-/// The text of `file`, such as a manifest, without the user information of its URLs.
-///
-/// All else stays, such as the digest in a URL's fragment.
-/// Bytes that are no UTF-8 become replacement characters.
+/// Removes the user information from the URLs in `text`, such as a manifest, and keeps all else,
+/// such as the digest in a URL's fragment.
 ///
 /// Quotes and brackets that [`url_secrets`] ends a URL at can be part of a password.
 /// So only whitespace, a double quote or the next URL ends one here, and text that is glued to a
 /// URL and holds an `@` can be lost with a login.
 #[must_use]
-pub fn text_without_url_logins(file: &[u8]) -> String {
-    // Without its NULs, UTF-16 has the same letters as UTF-8.
-    let text = String::from_utf8_lossy(file).replace('\0', "");
+pub fn url_logins(text: &str) -> String {
     let mut parts = text.split("://");
     let mut kept = parts.next().unwrap_or_default().to_string();
     for after_scheme in parts {
@@ -387,9 +383,7 @@ fn embedded_scheme_start(url: &str) -> Option<usize> {
 
 #[cfg(test)]
 mod tests {
-    use super::{
-        CRATES_IO_SOURCE, source_host_label, source_label, text_without_url_logins, url_secrets,
-    };
+    use super::{CRATES_IO_SOURCE, source_host_label, source_label, url_logins, url_secrets};
 
     /// A file loses the logins of its URLs and nothing else, neither a digest in a fragment nor
     /// an `@` that belongs to a path or to no URL.
@@ -402,7 +396,7 @@ mod tests {
             wheel = { url = "https://files.example:8080/@scope/a.whl?tag=v1#sha256=abc" }
             git = "https://github.com/ferry/boat.git"
         "#};
-        assert_eq!(text_without_url_logins(kept.as_bytes()), kept);
+        assert_eq!(url_logins(kept), kept);
         for login in [
             "marlin:demo",
             "token",
@@ -413,10 +407,7 @@ mod tests {
             let secret = kept
                 .replace("files.example", &format!("{login}@files.example"))
                 .replace("github.com", &format!("{login}@github.com"));
-            let utf16: Vec<_> = secret.encode_utf16().flat_map(u16::to_le_bytes).collect();
-            for file in [secret.as_bytes(), &utf16] {
-                assert_eq!(text_without_url_logins(file), kept, "{login}");
-            }
+            assert_eq!(url_logins(&secret), kept, "{login}");
         }
     }
 
