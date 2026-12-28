@@ -629,6 +629,19 @@ impl ToolRead for FakeCargo {
                 let exact = pinned && parent == "1.0.0";
                 dep.graph_ceiling = exact.then(|| Version::new(version));
                 dep.hold_edges = vec![hold("parent", parent, "1.0.0", exact)];
+                if let Some(anchor) = versions.get("anchor") {
+                    dep.hold_edges.push(GraphHoldEdge {
+                        requirement: "*".to_string(),
+                        bound: None,
+                        ..hold("anchor", anchor, "1.0.0", false)
+                    });
+                }
+            } else if name == "leaf" {
+                for requirer in ["child", "sibling"] {
+                    if versions[requirer] == "1.0.0" {
+                        dep.hold_edges.push(hold(requirer, "1.0.0", "1.0.0", false));
+                    }
+                }
             } else if name == "child"
                 && let Resolver::DroppedPinner { pinned_child } = self.resolver
             {
@@ -812,14 +825,11 @@ impl ToolWrite for FakeCargo {
     async fn lock_edge_snapshot(
         &self,
         project: &Project,
-    ) -> cooldown_core::Result<Option<cooldown_core::FileImages>> {
+    ) -> cooldown_core::Result<Option<Vec<u8>>> {
         if self.edge_rebinds_on_apply.is_empty() {
             Ok(None)
         } else {
-            Ok(Some(cooldown_core::FileImages::from([(
-                "Cargo.lock".into(),
-                Some(std::fs::read(project.root.join("Cargo.lock"))?),
-            )])))
+            Ok(Some(std::fs::read(project.root.join("Cargo.lock"))?))
         }
     }
 
@@ -4743,11 +4753,11 @@ async fn a_release_a_later_batch_brings_back_holds_nothing() -> eyre::Result<()>
 }
 
 #[tokio::test]
-async fn a_follower_cannot_drop_an_earlier_landing() -> eyre::Result<()> {
+async fn a_follower_can_drop_the_last_requirement_on_an_upgraded_leaf() -> eyre::Result<()> {
     let CargoFixture {
         directory: _directory,
         workspace,
-        project: _,
+        project,
     } = fixture_with(
         Resolver::MajorParent {
             lands: true,
@@ -4757,44 +4767,86 @@ async fn a_follower_cannot_drop_an_earlier_landing() -> eyre::Result<()> {
         true,
         Vec::new(),
         Overrides {
-            drops: Some(("child@1.1.0", "sibling")),
+            drops: Some(("child@1.1.0", "leaf")),
+            releases: BTreeMap::from([(
+                "leaf".to_string(),
+                vec![release("1.0.0", false), release("1.1.0", false)],
+            )]),
             ..Overrides::default()
         },
     )?;
+    let mut start = lock(&project)?;
+    start.insert("leaf".to_string(), "1.0.0".to_string());
+    std::fs::write(project.root.join("Cargo.lock"), serde_json::to_vec(&start)?)?;
     let opts = RunOpts {
         allow_major: true,
         transitive: true,
         ..RunOpts::default()
     };
-
     let outdated = workspace.outdated(&opts).await;
-    let upgrade = workspace.upgrade(&dry_run(&opts)).await;
-
-    assert_eq!(
-        rows(&upgrade),
-        [
-            row(
-                "child",
-                "1.0.0",
-                "1.1.0",
-                Some(SkipReason::ResolverConflict)
-            ),
-            row("parent", "1.0.0", "2.0.0", None),
-            row("sibling", "1.0.0", "1.1.0", None),
-        ]
+    let upgrade = workspace.upgrade(&opts).await;
+    assert_eq!(upgrade.exit, Exit::Ok, "{:?}", upgrade.errors);
+    let versions = lock(&project)?;
+    assert_eq!(versions["sibling"], "1.1.0");
+    assert_eq!(versions["parent"], "2.0.0");
+    assert_eq!(versions["child"], "1.1.0");
+    assert!(!versions.contains_key("leaf"));
+    let trials = std::fs::read_to_string(project.root.join("trials"))?;
+    assert!(
+        trials
+            .lines()
+            .any(|trial| trial.contains("leaf@1.1.0") && trial.contains("sibling@1.1.0")),
+        "{trials}"
     );
     assert_eq!(
-        verdict_of(&outdated, "parent"),
-        (OutdatedStatus::Adoptable, Some("2.0.0".to_string()))
-    );
-    assert_eq!(
-        verdict_of(&outdated, "child"),
+        verdict_of(&outdated, "leaf"),
         (OutdatedStatus::Blocked, Some("1.1.0".to_string()))
     );
     assert_eq!(
-        verdict_of(&outdated, "sibling"),
+        verdict_of(&outdated, "child"),
         (OutdatedStatus::Adoptable, Some("1.1.0".to_string()))
     );
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_wildcard_does_not_prevent_deferral_to_a_leaving_parent() -> eyre::Result<()> {
+    let CargoFixture {
+        directory: _directory,
+        workspace,
+        project,
+    } = fixture_with(
+        Resolver::MajorParent {
+            lands: true,
+            pinned: false,
+        },
+        1,
+        false,
+        Vec::new(),
+        Overrides {
+            releases: BTreeMap::from([("anchor".to_string(), vec![release("1.0.0", false)])]),
+            ..Overrides::default()
+        },
+    )?;
+    let mut start = lock(&project)?;
+    start.insert("anchor".to_string(), "1.0.0".to_string());
+    std::fs::write(project.root.join("Cargo.lock"), serde_json::to_vec(&start)?)?;
+    let outcome = workspace
+        .upgrade(&RunOpts {
+            allow_major: true,
+            ..RunOpts::default()
+        })
+        .await;
+    assert_eq!(outcome.exit, Exit::Ok, "{:?}", outcome.errors);
+    let trials = std::fs::read_to_string(project.root.join("trials"))?;
+    assert_eq!(
+        trials.lines().next(),
+        Some("1.0.0:parent@2.0.0"),
+        "{trials}"
+    );
+    let versions = lock(&project)?;
+    assert_eq!(versions["parent"], "2.0.0");
+    assert_eq!(versions["child"], "1.1.0");
     Ok(())
 }
 

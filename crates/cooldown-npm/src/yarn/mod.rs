@@ -46,12 +46,12 @@ use camino::{Utf8Path, Utf8PathBuf};
 use cooldown_core::fs::{ManifestFamily, ProjectCoordination};
 use cooldown_core::{
     ApplyAttempt, ApplyObserver, ApplyReport, CandidateScope, Capabilities, CoreError, Declaration,
-    DepScope, Dependency, Diagnostic, FetchContext, LockStatus, LockVerifyReport, MemberRef,
-    MutationBaseline, MutationExecution, MutationRecovery, NativePolicyLayer, NestedOwnership,
-    PackageId, Plan, PreparedMutation, Project, ProjectMarker, ProjectMutationJournal,
-    ProjectMutationState, Release, ReleaseFetcher, ResolveInputs, ResolvedPolicy, Result,
-    SyncReport, SyncScope, TargetFallback, Tool, ToolId, ToolRead, ToolWrite, UnjudgedPackage,
-    UpdateKind, VerifyReport,
+    DepScope, Dependency, Diagnostic, EdgeNormalizationReport, EdgePolicy, EdgeRebind,
+    FetchContext, LockStatus, LockVerifyReport, MemberRef, MutationBaseline, MutationExecution,
+    MutationRecovery, NativePolicyLayer, NestedOwnership, PackageId, Plan, PreparedMutation,
+    Project, ProjectMarker, ProjectMutationJournal, ProjectMutationState, Release, ReleaseFetcher,
+    ResolveInputs, ResolvedPolicy, Result, SyncReport, SyncScope, TargetFallback, Tool, ToolId,
+    ToolRead, ToolWrite, UnjudgedPackage, UpdateKind, VerifyReport,
 };
 use cooldown_registry::SharedHttp;
 use indoc::formatdoc;
@@ -867,6 +867,23 @@ impl ToolWrite for YarnTool {
     ) -> Result<MutationRecovery> {
         self.backend_for(project)?
             .recover_pending_mutation(project, coordination)
+            .await
+    }
+
+    async fn lock_edge_snapshot(&self, project: &Project) -> Result<Option<Vec<u8>>> {
+        self.backend_for(project)?.lock_edge_snapshot(project).await
+    }
+
+    async fn normalize_lock_edges(
+        &self,
+        mutation: &PreparedMutation,
+        owned: &mut ProjectMutationState,
+        policy: EdgePolicy,
+        before: Option<&[u8]>,
+        committed: &[EdgeRebind],
+    ) -> Result<EdgeNormalizationReport> {
+        self.backend(LockFormat::captured(mutation.journal()))
+            .normalize_lock_edges(mutation, owned, policy, before, committed)
             .await
     }
 

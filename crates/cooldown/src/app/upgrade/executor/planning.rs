@@ -137,7 +137,8 @@ pub(super) fn crosses_line(releases: &[Release], from: &Version, to: &Version) -
 }
 
 /// Closes `leaving`, the nodes planned onto another compatibility line, over the undeclared nodes
-/// every attributed requirer of which is itself leaving its line.
+/// whose requirers with a bound are all leaving their lines.
+/// A range without a floor can admit a later crossing but does not decide deferral.
 ///
 /// Such a node is not planned beside its requirers: their successors decide its version, which
 /// the planner cannot see, so an in-line target planned for it could contradict them and hold
@@ -152,7 +153,7 @@ pub(super) fn line_leaving_nodes(
     loop {
         let followers: Vec<_> = deps
             .iter()
-            .filter(|dep| !dep.direct && !dep.hold_edges.is_empty())
+            .filter(|dep| !dep.direct)
             .map(|dep| {
                 (
                     dep,
@@ -160,8 +161,14 @@ pub(super) fn line_leaving_nodes(
                 )
             })
             .filter(|(dep, node)| {
+                let mut bounded = dep
+                    .hold_edges
+                    .iter()
+                    .filter(|edge| edge.bound.is_some())
+                    .peekable();
                 !leaving.contains(node)
-                    && dep.hold_edges.iter().all(|edge| {
+                    && bounded.peek().is_some()
+                    && bounded.all(|edge| {
                         leaving.contains(&(
                             edge.requirer.clone(),
                             edge.requirer_version.as_str().to_string(),

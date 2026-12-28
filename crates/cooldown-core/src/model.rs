@@ -1190,8 +1190,8 @@ pub struct Plan {
     ///
     /// Cargo compares new duplicate lines and copy counts against this fixed baseline across
     /// remediation batches; each batch's journal remains the rollback and version-diff baseline.
-    /// The images come from [`ToolWrite::lock_edge_snapshot`](crate::ToolWrite::lock_edge_snapshot).
-    pub initial_lock_snapshot: Option<std::sync::Arc<FileImages>>,
+    /// The format matches [`ToolWrite::lock_edge_snapshot`](crate::ToolWrite::lock_edge_snapshot).
+    pub initial_lock_snapshot: Option<std::sync::Arc<[u8]>>,
     /// Whether the adapter may shorten its search for the changes' targets (`upgrade --fast`).
     ///
     /// A shortened search may land fewer of the changes, never a different or unverified one:

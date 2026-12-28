@@ -22,9 +22,14 @@ fn potential_restorations<'a>(
     before: &'a LockEdgeView,
     after: &'a LockEdgeView,
 ) -> impl Iterator<Item = EdgeRewrite> + 'a {
-    after.bindings().filter_map(|binding| {
+    let predecessors = before.predecessors(after);
+    after.bindings().filter_map(move |binding| {
         let name = binding.dependency;
-        let earlier = before.binding(binding.dependent, name)?;
+        let dependent = predecessors
+            .get(binding.dependent)
+            .copied()
+            .unwrap_or(binding.dependent);
+        let earlier = before.binding(dependent, name)?;
         if earlier == binding.bound
             || before.dependency_source(name, earlier).as_deref() != Some(CRATES_IO_SOURCE)
             || after.dependency_source(name, binding.bound).as_deref() != Some(CRATES_IO_SOURCE)

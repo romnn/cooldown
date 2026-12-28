@@ -433,11 +433,11 @@ order the report lists them in, and each keeps its number on every row of the re
 numbers say nothing about the sources themselves, and only rows alike in everything else they
 show take their numbers in a random order.
 
-When a crate itself upgrades, `cooldown` follows it if the same requirement identifies a
-unique move from the old version to the new one. For renamed dependencies, it checks each
-workspace member's declarations before and after the upgrade. The new crate's requirements
-decide whether the earlier binding can be restored. If Cargo keeps a different binding,
-the `rebound` row names the new version of the crate.
+When a crate itself upgrades, `cooldown` first matches versions from the same source
+on the same release line. If only one old and one new version remain for that crate
+and source, it pairs those too. The new version's requirements decide whether the
+earlier binding can be restored. If Cargo keeps a different binding, the `rebound`
+row names the new version of the crate.
 
 Some changes cannot be reported as a rebind:
 

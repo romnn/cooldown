@@ -27,22 +27,7 @@ use toml_edit::DocumentMut;
 /// project-relative paths.
 pub(crate) struct LockState<'image> {
     pub(crate) lock: &'image CargoLock,
-    pub(crate) manifests: BTreeMap<&'image Utf8Path, &'image DocumentMut>,
-}
-
-impl<'image> LockState<'image> {
-    pub(super) fn new(
-        lock: &'image CargoLock,
-        docs: impl IntoIterator<Item = (&'image Utf8PathBuf, &'image DocumentMut)>,
-    ) -> Self {
-        Self {
-            lock,
-            manifests: docs
-                .into_iter()
-                .map(|(path, doc)| (path.as_path(), doc))
-                .collect(),
-        }
-    }
+    pub(crate) manifests: &'image BTreeMap<Utf8PathBuf, DocumentMut>,
 }
 
 /// One requirement as both images identify it: what holds it, and which of the holder's
@@ -78,40 +63,6 @@ struct Proven<'lock> {
     to: &'lock LockPackageId,
 }
 
-pub(super) struct Rebindings {
-    pub(super) moves: BTreeMap<(LockPackageId, LockPackageId), BTreeSet<MemberRef>>,
-    /// An unidentified requirement might be a competing predecessor or successor.
-    pub(super) unassigned: BTreeSet<String>,
-}
-
-/// All changes of binding proven by the same requirement. A split or
-/// merger can prove several moves without identifying one predecessor.
-pub(super) fn rebindings(
-    before: &LockState<'_>,
-    after: &LockState<'_>,
-    generated: &GeneratedMembers,
-) -> Rebindings {
-    let mut unassigned = BTreeSet::new();
-    let before_bound = requirements(before, after, generated, &mut unassigned);
-    let after_bound = requirements(after, before, generated, &mut unassigned);
-    let mut rebound: BTreeMap<(LockPackageId, LockPackageId), BTreeSet<MemberRef>> =
-        BTreeMap::new();
-    for (requirement, from) in &before_bound {
-        if let Some(to) = after_bound.get(requirement)
-            && from.target != to.target
-        {
-            rebound
-                .entry((from.target.clone(), to.target.clone()))
-                .or_default()
-                .extend(to.member.clone());
-        }
-    }
-    Rebindings {
-        moves: rebound,
-        unassigned,
-    }
-}
-
 /// The comparison of the lock `before` with the lock `after`, its moves sorted by package,
 /// registry and source version.
 ///
@@ -127,20 +78,33 @@ pub(crate) fn compare(
     after: &LockState<'_>,
     generated: &GeneratedMembers,
 ) -> LockComparison {
-    let rebound = rebindings(before, after, generated).moves;
+    let before_bound = requirements(before, after, generated);
+    let after_bound = requirements(after, before, generated);
+    let mut rebound: BTreeMap<(&LockPackageId, &LockPackageId), BTreeSet<MemberRef>> =
+        BTreeMap::new();
+    for (requirement, from) in &before_bound {
+        if let Some(to) = after_bound.get(requirement)
+            && from.target != to.target
+        {
+            rebound
+                .entry((&from.target, &to.target))
+                .or_default()
+                .extend(to.member.clone());
+        }
+    }
     let blocks = |lock: &CargoLock| -> BTreeSet<LockPackageId> {
         lock.package.iter().filter_map(LockPackage::id).collect()
     };
     let (before_blocks, after_blocks) = (blocks(before.lock), blocks(after.lock));
     let label_sources = label_sources(before.lock, after.lock);
     let mut proven: Vec<Proven<'_>> = Vec::new();
-    for ((from, to), members) in &rebound {
+    for ((from, to), members) in rebound {
         // A rebind between two blocks both locks hold is the edge audit's, never a version row:
         // the exact complement of Cargo's binding observation.
         if after_blocks.contains(from) && before_blocks.contains(to) {
             continue;
         }
-        if let Some(moved) = version_move(from, to, members.clone(), &label_sources) {
+        if let Some(moved) = version_move(from, to, members, &label_sources) {
             proven.push(Proven { moved, from, to });
         }
     }
@@ -230,7 +194,6 @@ fn requirements(
     state: &LockState<'_>,
     other: &LockState<'_>,
     generated: &GeneratedMembers,
-    unassigned: &mut BTreeSet<String>,
 ) -> BTreeMap<Requirement, Bound> {
     let index = EntryIndex::new(state.lock);
     let mut occurrences: BTreeMap<LockPackageId, usize> = BTreeMap::new();
@@ -238,51 +201,37 @@ fn requirements(
         *occurrences.entry(id).or_default() += 1;
     }
     let mut bound = BTreeMap::new();
-    let manifests = state
-        .manifests
-        .iter()
-        .filter(|(path, _)| other.manifests.contains_key(*path))
-        .map(|(&path, &doc)| (path, doc))
-        .collect();
-    let workspace = state.manifests.get(Utf8Path::new("Cargo.toml")).copied();
-    let mut assigned: BTreeMap<_, BTreeSet<_>> = BTreeMap::new();
-    for (member, requirement, binding) in declared::declared_bindings(
-        state.lock, &index, &manifests, workspace, generated, unassigned,
-    ) {
-        assigned
-            .entry(member)
-            .or_default()
-            .insert(binding.target.clone());
-        bound.insert(requirement, binding);
-    }
     for package in &state.lock.package {
-        let dependent = package.id().filter(|id| occurrences.get(id) == Some(&1));
+        let Some(dependent) = package.id() else {
+            continue;
+        };
+        if dependent.source().is_none() || occurrences.get(&dependent) != Some(&1) {
+            continue;
+        }
         for (name, targets) in index.entry_targets(package) {
-            match (&dependent, targets.as_slice()) {
-                (Some(id), [target]) if id.source().is_some() => {
-                    let requirement = Requirement::Entry {
-                        dependent: id.clone(),
-                        name: name.to_owned(),
-                    };
-                    bound.insert(
-                        requirement,
-                        Bound {
-                            target: target.clone(),
-                            member: None,
-                        },
-                    );
-                }
-                (Some(id), [_, ..])
-                    if id.source().is_none()
-                        && assigned.get(package.name.as_str()).is_some_and(|known| {
-                            targets.iter().all(|target| known.contains(target))
-                        }) => {}
-                _ => {
-                    unassigned.insert(name.to_owned());
-                }
+            if let [target] = targets.as_slice() {
+                let requirement = Requirement::Entry {
+                    dependent: dependent.clone(),
+                    name: name.to_owned(),
+                };
+                let bound_to = Bound {
+                    target: target.clone(),
+                    member: None,
+                };
+                bound.insert(requirement, bound_to);
             }
         }
     }
+    let manifests: BTreeMap<&Utf8Path, &DocumentMut> = state
+        .manifests
+        .iter()
+        .filter(|(path, _)| other.manifests.contains_key(*path))
+        .map(|(path, doc)| (path.as_path(), doc))
+        .collect();
+    let workspace = state.manifests.get(Utf8Path::new("Cargo.toml"));
+    bound.extend(declared::declared_bindings(
+        state.lock, &index, &manifests, workspace, generated,
+    ));
     bound
 }
 

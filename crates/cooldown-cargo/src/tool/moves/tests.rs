@@ -64,8 +64,14 @@ fn compare_with(
     generated: &GeneratedMembers,
 ) -> eyre::Result<LockComparison> {
     Ok(compare(
-        &LockState::new(&lock(before)?, before_manifests),
-        &LockState::new(&lock(after)?, after_manifests),
+        &LockState {
+            lock: &lock(before)?,
+            manifests: before_manifests,
+        },
+        &LockState {
+            lock: &lock(after)?,
+            manifests: after_manifests,
+        },
         generated,
     ))
 }

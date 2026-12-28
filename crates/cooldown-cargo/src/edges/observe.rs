@@ -88,17 +88,23 @@ pub(super) struct BindingObservation {
 /// unverifiable.
 pub(super) fn observe_bindings(before: &LockEdgeView, after: &LockEdgeView) -> BindingObservation {
     let mut observation = BindingObservation::default();
+    let predecessors = before.predecessors(after);
     for ((block, dependency), after_entries) in &after.qualified {
-        let earlier = before.identity(block);
+        let earlier = predecessors.get(block).copied().unwrap_or(block);
         let Some(before_entries) = before.qualified.get(&(earlier.clone(), dependency.clone()))
         else {
             // A new block alone cannot identify its predecessor. Warn only if a
             // binding between surviving targets could have changed.
             if !before.contains_package(earlier) {
-                observation.unverifiable |= before
-                    .changed_bindings(after, block, dependency, after_entries)
-                    .any(|entries| {
-                        possible_rebind(dependency, before, entries, after, after_entries)
+                observation.unverifiable |=
+                    before.qualified.iter().any(|((old, name), entries)| {
+                        name == dependency
+                            && old.name == block.name
+                            && old.source() == block.source()
+                            && entries != after_entries
+                            && !after.contains_package(old)
+                            && !predecessors.values().any(|paired| *paired == old)
+                            && possible_rebind(name, before, entries, after, after_entries)
                     });
             }
             continue;
@@ -178,7 +184,7 @@ mod tests {
     }
 
     #[test]
-    fn binding_changes_need_evidence_to_follow_a_moved_dependent() {
+    fn binding_changes_follow_a_single_crossing() {
         let before = view(CHURNED_LOCK);
         let after_text = CHURNED_LOCK.replace(
             indoc! {r#"
@@ -205,29 +211,23 @@ mod tests {
             }]
         );
 
-        // Without evidence connecting the two versions, no row can say which binding moved.
-        let moved_dependent = after_text.replace(
-            indoc! {r#"
-                name = "diesel"
-                version = "2.3.11""#},
-            indoc! {r#"
-                name = "diesel"
-                version = "2.3.12""#},
-        );
-        let after_moved = view(&moved_dependent);
+        let moved = after_text.replace("2.3.11", "3.0.0");
+        let after_moved = view(&moved);
         let observation = observe_bindings(&before, &after_moved);
-        assert_eq!(observation.changes, []);
-        assert!(observation.unverifiable);
+        assert_eq!(observation.changes[0].dependent, key("diesel", "3.0.0"));
+        assert!(!observation.unverifiable);
 
-        let twins = |version: &str, target: &str| {
-            view(
-                &CHURNED_LOCK
-                    .replace("2.3.11", version)
-                    .replace("1.24.0", target)
-                    .replace(r#""itoa","#, &format!(r#""uuid {target}","#)),
-            )
-        };
-        let replaced = observe_bindings(&twins("2.3.11", "1.24.0"), &twins("2.3.12", "1.24.1"));
+        let split = formatdoc! {r#"
+            {moved}
+            [[package]]
+            name = "diesel"
+            version = "4.0.0"
+            source = "{source}"
+        "#, source = crate::cargocmd::CRATES_IO_SOURCE};
+        let ambiguous = observe_bindings(&before, &view(&split));
+        assert_eq!(ambiguous.changes, []);
+        assert!(ambiguous.unverifiable);
+        let replaced = observe_bindings(&before, &view(&split.replace("1.24.0", "1.24.1")));
         assert!(!replaced.unverifiable);
     }
 

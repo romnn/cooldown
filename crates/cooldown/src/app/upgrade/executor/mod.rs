@@ -622,20 +622,6 @@ impl VerifiedTrial {
     fn settled(&self, change: &Change) -> bool {
         contains_upgrade(&self.landed, change) || contains_upgrade(&self.superseded, change)
     }
-
-    /// An installed move is already in the trial's starting lock. The final graph,
-    /// after reconciliation, must still contain it or its own next upgrade.
-    fn keeps(&self, change: &Change) -> bool {
-        self.settled(change)
-            || (self.state.landed.contains(change)
-                && (target_reached(&self.graph, change)
-                    || self.landed.iter().any(|next| {
-                        !change.direct
-                            && !next.direct
-                            && change.package == next.package
-                            && change.to == next.from
-                    })))
-    }
 }
 
 #[derive(Clone)]
@@ -701,10 +687,25 @@ impl UpgradeSearch {
 
     /// Keep a verified resolution until another preserves its moves and adds one.
     /// A superseded copy has left the graph, so there is no move left to preserve.
-    fn consider(&mut self, mut trial: Box<VerifiedTrial>) -> Result<bool, TrialBlock> {
+    fn consider(
+        &mut self,
+        mut trial: Box<VerifiedTrial>,
+        planned: &HashMap<ChangeKey, PlannedMove>,
+    ) -> Result<bool, TrialBlock> {
         let accepted = self.accepted();
-        let mut obligations = self.baseline.landed.iter().chain(accepted);
-        if let Some(lost) = obligations.find(|change| !trial.keeps(change)) {
+        // Earlier passes have already written their moves. The final graph can
+        // still answer an upgrade if the last requirer of that copy left.
+        let lost = accepted
+            .iter()
+            .find(|change| !trial.settled(change))
+            .or_else(|| {
+                self.baseline.landed.iter().find(|change| {
+                    !planned
+                        .get(&ChangeKey::of(change))
+                        .is_some_and(|earlier| upgrade_answered(earlier, &self.graph, &trial.graph))
+                })
+            });
+        if let Some(lost) = lost {
             return Err(TrialBlock::Held(SkippedInfo {
                 reason: SkipReason::ResolverConflict,
                 message: format!(
@@ -893,8 +894,11 @@ pub(super) struct ProjectUpgradeExecutor<'a, 'b> {
     mode: PlanMode,
     acc: &'a mut UpgradeAccum,
     lock_refreshed_by_apply: bool,
-    /// The duplicate guards and the final edge audit share the run's starting files.
-    initial_lock_snapshot: Option<Arc<cooldown_core::FileImages>>,
+    /// Adapter-owned edge state before the run's first mutation of this project's lock, which
+    /// the final edge normalization measures from.
+    initial_edge_snapshot: Option<Vec<u8>>,
+    /// Run-level lock baseline shared with duplicate guards.
+    initial_duplicate_snapshot: Option<std::sync::Arc<[u8]>>,
     /// Correction provenance from committed batches, pending validation against the final lock.
     committed_edge_rebinds: Vec<cooldown_core::EdgeRebind>,
     /// Packages whose only requirement is a manifest constraint with no lock entry (a build backend).
@@ -1083,7 +1087,8 @@ impl<'a, 'b> ProjectUpgradeExecutor<'a, 'b> {
             ctx,
             acc,
             lock_refreshed_by_apply: false,
-            initial_lock_snapshot: None,
+            initial_edge_snapshot: None,
+            initial_duplicate_snapshot: None,
             committed_edge_rebinds: Vec::new(),
             manifest_only: HashSet::new(),
             excluded_members: Vec::new(),
@@ -1401,10 +1406,7 @@ impl<'a, 'b> ProjectUpgradeExecutor<'a, 'b> {
             return ProjectRunStatus::Terminated;
         };
         let mutation = match self.mode {
-            PlanMode::Upgrade { .. } => match self.run_upgrade(deps, &mut state).await {
-                ControlFlow::Continue(()) => self.upgrade_crossings(&mut state).await,
-                stopped @ ControlFlow::Break(_) => stopped,
-            },
+            PlanMode::Upgrade { .. } => self.run_upgrade(deps, &mut state).await,
             PlanMode::Fix {
                 transitive,
                 downgrade_pinned,
@@ -1425,7 +1427,14 @@ impl<'a, 'b> ProjectUpgradeExecutor<'a, 'b> {
 
         // The final pass reconciles run-level observation with committed correction evidence, so
         // temporary batch limitations and overwritten corrections cannot survive in the report.
-        if self.normalize_edges().await.is_break() || self.finalize().await.is_break() {
+        // A writer without an edge snapshot has no edge bindings to audit.
+        if let Some(snapshot) = self.initial_edge_snapshot.take()
+            && self.normalize_edges(snapshot).await.is_break()
+        {
+            return ProjectRunStatus::Terminated;
+        }
+
+        if self.finalize().await.is_break() {
             return ProjectRunStatus::Terminated;
         }
         self.left_graph = self.read_left_graph().await;
@@ -1435,12 +1444,13 @@ impl<'a, 'b> ProjectUpgradeExecutor<'a, 'b> {
     /// Reads the writer's edge snapshot, which the duplicate guards share and the final edge
     /// normalization measures from.
     async fn read_edge_snapshot(&mut self) -> cooldown_core::Result<()> {
-        self.initial_lock_snapshot = self
+        let snapshot = self
             .ctx
             .writer
             .lock_edge_snapshot(&self.ctx.pctx.project)
-            .await?
-            .map(Arc::new);
+            .await?;
+        self.initial_duplicate_snapshot = snapshot.as_deref().map(std::sync::Arc::from);
+        self.initial_edge_snapshot = snapshot;
         Ok(())
     }
 
@@ -1459,11 +1469,7 @@ impl<'a, 'b> ProjectUpgradeExecutor<'a, 'b> {
     /// keeps its rows only while those are the lock's first and last images.
     ///
     /// [`EdgeBaseline::continued_by`]: super::lock_report::EdgeBaseline::continued_by
-    async fn normalize_edges(&mut self) -> MutationFlow {
-        // A writer without an edge snapshot has no edge bindings to audit.
-        let Some(snapshot) = self.initial_lock_snapshot.take() else {
-            return ControlFlow::Continue(());
-        };
+    async fn normalize_edges(&mut self, snapshot: Vec<u8>) -> MutationFlow {
         let plan = Plan {
             edge_policy: self.ctx.pctx.edge_policy,
             evaluated_at: Some(self.ws.now()),
@@ -1482,7 +1488,7 @@ impl<'a, 'b> ProjectUpgradeExecutor<'a, 'b> {
         };
         self.observe_lock(mutation.journal()).await;
         let (before, mut committed) = match self.ctx.edge_baseline.take() {
-            None => (Arc::unwrap_or_clone(snapshot), Vec::new()),
+            None => (snapshot, Vec::new()),
             Some(baseline) => {
                 let Some(baseline) = baseline.continued_by(self.lock.as_deref(), &snapshot) else {
                     self.acc.strict_incomplete |= matches!(
@@ -1517,7 +1523,7 @@ impl<'a, 'b> ProjectUpgradeExecutor<'a, 'b> {
                 &mutation,
                 &mut owned,
                 self.ctx.pctx.edge_policy,
-                &before,
+                Some(&before),
                 &committed,
             )
             .await;
@@ -1541,7 +1547,7 @@ impl<'a, 'b> ProjectUpgradeExecutor<'a, 'b> {
                     }
                 }
                 if let Some(lock) = &mut self.lock {
-                    lock.audit_edges(before, owned.files(), rebinds, report.incomplete);
+                    lock.audit_edges(Some(before), owned.files(), rebinds, report.incomplete);
                 }
                 ControlFlow::Continue(())
             }
@@ -1792,6 +1798,15 @@ impl<'a, 'b> ProjectUpgradeExecutor<'a, 'b> {
     /// re-lock produced: downgrade any too-fresh transitive a forward move floated up, so a single
     /// `upgrade` ends gate-clean — no separate `fix` needed.
     async fn run_upgrade(&mut self, deps: Vec<Dependency>, state: &mut TrialState) -> MutationFlow {
+        self.upgrade_with_followers(deps, state).await?;
+        self.upgrade_crossings(state).await
+    }
+
+    async fn upgrade_with_followers(
+        &mut self,
+        deps: Vec<Dependency>,
+        state: &mut TrialState,
+    ) -> MutationFlow {
         let PlannedUpgrade { changes, deferred } = self.plan_upgrade_changes(&deps).await;
         // Each pass's trials are heap-pinned, so the two passes do not share one stack frame.
         let flow = Box::pin(self.apply_upgrade_changes(changes, state)).await;
@@ -1903,7 +1918,7 @@ impl<'a, 'b> ProjectUpgradeExecutor<'a, 'b> {
         let mut search = UpgradeSearch {
             plan,
             baseline: state.clone(),
-            graph: self.last_gate_graph.clone(),
+            graph: Arc::clone(&self.last_gate_graph),
             rollback: TrialRollback::default(),
             best: None,
             rejected,
@@ -2024,7 +2039,7 @@ impl<'a, 'b> ProjectUpgradeExecutor<'a, 'b> {
                 UpgradeTrialResult::Settled(mut trial) => {
                     let holds = self.trial_holds(changes, &mut trial);
                     search
-                        .consider(trial)
+                        .consider(trial, &self.planned_moves)
                         .map(|_| search.rejected.extend(holds))
                 }
                 UpgradeTrialResult::Aborted(outcomes) => {
@@ -2111,7 +2126,7 @@ impl<'a, 'b> ProjectUpgradeExecutor<'a, 'b> {
         ControlFlow::Continue(match self.try_upgrade_group(changes, search).await? {
             UpgradeTrialResult::Settled(mut trial) => {
                 let held = self.trial_holds(additions, &mut trial);
-                match search.consider(trial) {
+                match search.consider(trial, &self.planned_moves) {
                     Ok(improved) => {
                         search.rejected.extend(held);
                         Ok(improved)
@@ -2141,7 +2156,7 @@ impl<'a, 'b> ProjectUpgradeExecutor<'a, 'b> {
         if let Err(error) = self.restore_trial(&mut search.rollback) {
             return ControlFlow::Break(self.trial_conflict(&error));
         }
-        self.last_gate_graph = search.graph.clone();
+        self.last_gate_graph = Arc::clone(&search.graph);
         ControlFlow::Continue(Box::pin(self.run_upgrade_trial(changes, search)).await)
     }
 
@@ -2211,7 +2226,7 @@ impl<'a, 'b> ProjectUpgradeExecutor<'a, 'b> {
                         if individual.is_none() {
                             attested.record(attempt, &required, &trial.landed, &trial.outcomes);
                         }
-                        if matches!(search.consider(trial), Ok(true))
+                        if matches!(search.consider(trial, &self.planned_moves), Ok(true))
                             && let Some(best) = &search.best
                         {
                             search.rejected.retain(|item| {
@@ -2411,7 +2426,7 @@ impl<'a, 'b> ProjectUpgradeExecutor<'a, 'b> {
             .collect();
         UpgradeTrialResult::Settled(Box::new(VerifiedTrial {
             files: files.clone(),
-            graph: self.last_gate_graph.clone(),
+            graph: Arc::clone(&self.last_gate_graph),
             state,
             outcomes,
             landed,
@@ -4576,7 +4591,10 @@ impl<'a, 'b> ProjectUpgradeExecutor<'a, 'b> {
                 every_name: self.ctx.opts.fail_on_new_duplicate,
             },
             allow_direct_splits: matches!(self.mode, PlanMode::Fix { .. }),
-            initial_lock_snapshot: self.initial_lock_snapshot.clone(),
+            initial_lock_snapshot: self
+                .initial_duplicate_snapshot
+                .as_ref()
+                .map(std::sync::Arc::clone),
             fast: search == TargetSearch::Fast,
         }
     }
@@ -6047,7 +6065,7 @@ fn verify_applied_targets(
     verified
 }
 
-/// Whether the `graph` a pass left answers a held upgrade, so that no part of it is still open.
+/// Whether the `graph` a pass left answers an upgrade, so that no part of it is still open.
 ///
 /// The release has to be gone, and no copy that arrived in its place may be short of the target:
 /// the package is there, went past it, or left the graph.

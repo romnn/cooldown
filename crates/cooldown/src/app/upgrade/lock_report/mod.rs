@@ -567,13 +567,13 @@ impl ProjectLock {
     /// as `left` holds it, replacing any earlier audit.
     pub(super) fn audit_edges(
         &mut self,
-        mut from: FileImages,
+        from: LockBytes,
         left: &[ProjectMutationFile],
         rebinds: Vec<EdgeRebind>,
         incomplete: bool,
     ) {
         self.edges = Some(EdgeAudit {
-            from: from.remove(Utf8Path::new(self.lock)).flatten(),
+            from,
             to: captured_lock(left, self.lock)
                 .and_then(ProjectMutationFile::contents)
                 .map(<[u8]>::to_vec),
@@ -630,10 +630,8 @@ impl ProjectLock {
             LockTrail::Closed { first, last } => (first, last.get(lock)?),
             LockTrail::Broken(_) => return None,
         };
-        first.get(lock)?.as_ref()?;
         Some(EdgeBaseline {
-            lock: self.lock,
-            before: first.clone(),
+            before: first.get(lock)?.clone()?,
             last: last.clone(),
             committed: self
                 .edges
@@ -642,13 +640,24 @@ impl ProjectLock {
                 .unwrap_or_default(),
         })
     }
+
+    /// Whether the pass this is the evidence of started from `last`: its first step found it, or,
+    /// for a pass whose steps no trail follows, `snapshot`, the lock it read when it began, is it.
+    fn starts_from(&self, last: &LockBytes, snapshot: &[u8]) -> bool {
+        match &self.trail {
+            Some(LockTrail::Owned { first, .. }) => {
+                first.get(Utf8Path::new(self.lock)) == Some(last)
+            }
+            Some(LockTrail::Closed { .. } | LockTrail::Broken(_)) => false,
+            None => last.as_deref() == Some(snapshot),
+        }
+    }
 }
 
 /// The lock an edge normalization measures from and the committed edge evidence it reconciles,
 /// carried from a project's earlier steps (see [`ProjectLock::edge_baseline`]).
 pub(super) struct EdgeBaseline {
-    lock: &'static str,
-    pub(super) before: FileImages,
+    pub(super) before: Vec<u8>,
     /// The lock the earlier steps left, which a pass must start from for the baseline to hold.
     pub(super) last: LockBytes,
     pub(super) committed: Vec<EdgeRebind>,
@@ -661,17 +670,12 @@ impl EdgeBaseline {
     /// A pass that started from another lock, such as one the user edited between two of the
     /// run's steps, gets none: the pre-run bindings no longer describe the lock it changes, and
     /// restoring them would overwrite the user's edit.
-    pub(super) fn continued_by(
-        self,
-        pass: Option<&ProjectLock>,
-        snapshot: &FileImages,
-    ) -> Option<Self> {
-        let found = match pass.and_then(|pass| pass.trail.as_ref()) {
-            Some(LockTrail::Owned { first, .. }) => first,
-            Some(LockTrail::Closed { .. } | LockTrail::Broken(_)) => return None,
-            None => snapshot,
+    pub(super) fn continued_by(self, pass: Option<&ProjectLock>, snapshot: &[u8]) -> Option<Self> {
+        let continues = match pass {
+            Some(pass) => pass.starts_from(&self.last, snapshot),
+            None => self.last.as_deref() == Some(snapshot),
         };
-        (found.get(Utf8Path::new(self.lock)) == Some(&self.last)).then_some(self)
+        continues.then_some(self)
     }
 }
 

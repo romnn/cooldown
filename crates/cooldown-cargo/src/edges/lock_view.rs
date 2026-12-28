@@ -3,7 +3,7 @@
 //! observation diff need.
 
 use super::{LockPackageId, PackageKey};
-use crate::lockfile::{CRATES_IO_SOURCE, CargoLock, entry_source_names};
+use crate::lockfile::{CargoLock, entry_source_names};
 use crate::version;
 use cooldown_core::EdgeReason;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -32,8 +32,6 @@ fn remainder_source(remainder: &str) -> Option<&str> {
 
 /// The edge bindings of one parsed lock, plus the reference structure the safety guards need.
 pub(crate) struct LockEdgeView {
-    /// Only a view paired with a later lock knows the earlier identities of moved dependents.
-    predecessors: BTreeMap<LockPackageId, LockPackageId>,
     /// The unambiguous version-qualified bindings: `(dependent, dependency name)` → bound version.
     /// Entries carrying a `(source)` suffix, dependents holding *several* qualified entries of one
     /// dependency name (renamed multi-version deps — the entry↔requirement mapping is ambiguous)
@@ -135,67 +133,46 @@ fn survey_packages(lock: &CargoLock) -> PackageSurvey<'_> {
 }
 
 impl LockEdgeView {
-    pub(super) fn changed_bindings<'a>(
+    fn absent_from<'a>(&'a self, other: &'a Self) -> impl Iterator<Item = &'a LockPackageId> {
+        self.blocks
+            .values()
+            .flatten()
+            .filter(|id| !other.contains_package(id))
+    }
+
+    /// Cargo locks one version per compatibility line of a package from one source.
+    /// After matching those lines, only a lone departure and arrival can be paired.
+    pub(super) fn predecessors<'a>(
         &'a self,
         after: &'a Self,
-        new: &'a LockPackageId,
-        dependency: &'a str,
-        later: &'a [String],
-    ) -> impl Iterator<Item = &'a [String]> {
-        self.qualified
-            .iter()
-            .filter_map(move |((old, name), earlier)| {
-                (name == dependency
-                    && old.name == new.name
-                    && old.source() == new.source()
-                    && earlier != later
-                    && !after.contains_package(old))
-                .then_some(earlier.as_slice())
-            })
-    }
-
-    /// Only a changed binding of a replaced dependent needs declaration evidence.
-    pub(crate) fn needs_pairing(&self, after: &Self) -> bool {
-        after.qualified.iter().any(|((new, dependency), later)| {
-            new.source() == Some(CRATES_IO_SOURCE)
-                && !self.contains_package(new)
-                && self
-                    .changed_bindings(after, new, dependency, later)
-                    .next()
-                    .is_some()
-        })
-    }
-
-    /// Only a one-to-one replacement identifies a moved dependent. Count
-    /// competing bindings even if one end of the move remains in both locks.
-    pub(crate) fn pair(
-        &mut self,
-        after: &Self,
-        moves: impl Iterator<Item = (LockPackageId, LockPackageId)>,
-    ) {
-        let mut origins = BTreeMap::new();
-        let mut departures = BTreeSet::new();
-        let mut split = BTreeSet::new();
-        for (from, to) in moves {
-            if !departures.insert(from.clone()) {
-                split.insert(from.clone());
-            }
-            origins
-                .entry(to)
-                .and_modify(|origin| *origin = None)
-                .or_insert(Some(from));
+    ) -> BTreeMap<&'a LockPackageId, &'a LockPackageId> {
+        let mut copies: BTreeMap<_, (Vec<_>, Vec<_>)> = BTreeMap::new();
+        for old in self.absent_from(after) {
+            let key = (&old.name, old.source());
+            copies.entry(key).or_default().0.push(old);
         }
-        for (to, origin) in origins {
-            if let Some(from) = origin
-                && from.source() == Some(CRATES_IO_SOURCE)
-                && to.source() == from.source()
-                && !split.contains(&from)
-                && !self.contains_package(&to)
-                && !after.contains_package(&from)
-            {
-                self.predecessors.insert(to, from);
+        for new in after.absent_from(self) {
+            let key = (&new.name, new.source());
+            copies.entry(key).or_default().1.push(new);
+        }
+        let mut paired = BTreeMap::new();
+        for (mut gone, mut new) in copies.into_values() {
+            gone.retain(|old| {
+                let line = version::major_key(&old.version);
+                let Some(i) = new
+                    .iter()
+                    .position(|id| version::major_key(&id.version) == line)
+                else {
+                    return true;
+                };
+                paired.insert(new.swap_remove(i), *old);
+                false
+            });
+            if let ([old], [next]) = (gone.as_slice(), new.as_slice()) {
+                paired.insert(*next, *old);
             }
         }
+        paired
     }
 
     pub(crate) fn from_lock(lock: &CargoLock) -> Self {
@@ -266,7 +243,6 @@ impl LockEdgeView {
             });
         }
         LockEdgeView {
-            predecessors: BTreeMap::new(),
             bindings,
             qualified,
             unaddressable,
@@ -287,14 +263,10 @@ impl LockEdgeView {
             })
     }
 
-    pub(super) fn identity<'a>(&'a self, dependent: &'a LockPackageId) -> &'a LockPackageId {
-        self.predecessors.get(dependent).unwrap_or(dependent)
-    }
-
     /// The binding of `dependent`'s edge to `dependency`, when unambiguous.
     pub(crate) fn binding(&self, dependent: &LockPackageId, dependency: &str) -> Option<&str> {
         self.bindings
-            .get(&(self.identity(dependent).clone(), dependency.to_string()))
+            .get(&(dependent.clone(), dependency.to_string()))
             .map(String::as_str)
     }
 

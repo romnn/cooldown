@@ -1523,7 +1523,7 @@ pub trait ToolWrite: Send + Sync {
         Ok(MutationRecovery::settled(RecoveryDisposition::Unchanged))
     }
 
-    /// Captures the lock and the manifests needed to report edge bindings across a whole run.
+    /// Captures the adapter-owned lock state needed to report edge bindings across a whole run.
     ///
     /// The application treats a returned snapshot as evidence that
     /// [`normalize_lock_edges`](ToolWrite::normalize_lock_edges) can produce an authoritative final
@@ -1534,7 +1534,7 @@ pub trait ToolWrite: Send + Sync {
     ///
     /// Returns a [`CoreError`] if the adapter's edge-bearing lock state cannot be
     /// read.
-    async fn lock_edge_snapshot(&self, _project: &Project) -> Result<Option<FileImages>> {
+    async fn lock_edge_snapshot(&self, _project: &Project) -> Result<Option<Vec<u8>>> {
         Ok(None)
     }
 
@@ -1567,7 +1567,7 @@ pub trait ToolWrite: Send + Sync {
         _mutation: &PreparedMutation,
         _owned: &mut ProjectMutationState,
         _policy: crate::EdgePolicy,
-        _before: &FileImages,
+        _before: Option<&[u8]>,
         _committed: &[crate::EdgeRebind],
     ) -> Result<crate::EdgeNormalizationReport> {
         Ok(crate::EdgeNormalizationReport::default())

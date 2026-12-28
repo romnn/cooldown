@@ -11,7 +11,7 @@ use crate::manifest;
 use crate::version;
 use camino::Utf8Path;
 use cooldown_core::{GeneratedMembers, MemberRef};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use toml_edit::{DocumentMut, Item};
 
 /// The binding in `lock` of every registry declaration of each member manifest in `manifests`,
@@ -25,14 +25,13 @@ use toml_edit::{DocumentMut, Item};
 /// Its requirement is identified by the manifest, the dependency table and key, and the package
 /// the key names, so a key renamed onto another package is another requirement.
 /// A declaration of one of the `generated` members has no authored member.
-pub(super) fn declared_bindings<'lock>(
-    lock: &'lock CargoLock,
+pub(super) fn declared_bindings(
+    lock: &CargoLock,
     index: &EntryIndex<'_>,
     manifests: &BTreeMap<&Utf8Path, &DocumentMut>,
     workspace: Option<&DocumentMut>,
     generated: &GeneratedMembers,
-    unassigned: &mut BTreeSet<String>,
-) -> Vec<(&'lock str, Requirement, Bound)> {
+) -> Vec<(Requirement, Bound)> {
     let mut bindings = Vec::new();
     for (path, doc) in manifests {
         let Some(name) = doc
@@ -78,7 +77,6 @@ pub(super) fn declared_bindings<'lock>(
                     && version::version_in_range(&declaration.requirement, &candidate.version)
             });
             let (Some(target), None) = (selected.next(), selected.next()) else {
-                unassigned.insert(declaration.package);
                 continue;
             };
             let requirement = Requirement::Declared {
@@ -88,7 +86,6 @@ pub(super) fn declared_bindings<'lock>(
                 package: declaration.package,
             };
             bindings.push((
-                member.name.as_str(),
                 requirement,
                 Bound {
                     target: target.clone(),
