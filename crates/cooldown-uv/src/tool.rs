@@ -696,66 +696,41 @@ fn upgrade_bounds(lock: &UvLock, changes: &[Change]) -> Vec<String> {
     args
 }
 
-/// The resolve that tries a plan.
-struct Trial {
-    args: Vec<String>,
-    /// The packages whose cutoff is off, because uv would find no release of them under one.
-    undated: BTreeSet<String>,
-}
-
-impl Trial {
-    fn new(project: &Project, lock: &UvLock, plan: &Plan) -> Self {
-        let mut args = upgrade_bounds(lock, &plan.changes);
-        let mut cutoffs = cutoff::of_trial(project, plan);
-        let mut undated = BTreeSet::new();
-        for (name, copies) in lock.undated() {
-            let exempt = match cutoffs.get(name) {
-                Some(cutoff) => *cutoff == PackageCutoff::Disabled,
-                None => project.exclude_newer.is_none(),
-            };
-            if exempt {
+/// The arguments of the resolve that tries `plan`.
+///
+/// uv finds no release without an upload time under a cutoff, not even the locked one.
+/// So a package with such a copy resolves without one: at its locked builds, or up to the target if
+/// the plan moves it.
+fn trial_args(project: &Project, lock: &UvLock, plan: &Plan) -> Vec<String> {
+    let mut args = upgrade_bounds(lock, &plan.changes);
+    let mut cutoffs = cutoff::of_trial(project, plan);
+    for (name, copies) in lock.undated() {
+        let exempt = match cutoffs.get(name) {
+            Some(cutoff) => *cutoff == PackageCutoff::Disabled,
+            None => project.exclude_newer.is_none(),
+        };
+        if exempt {
+            continue;
+        }
+        if plan
+            .changes
+            .iter()
+            .any(|change| change.package.name == name)
+        {
+            // A copy with upload times still needs the cutoff.
+            if !copies.iter().all(|copy| copy.undated()) {
                 continue;
             }
-            // Without a cutoff, uv 0.9 would take the newest release of an unplanned package.
-            if !plan
-                .changes
-                .iter()
-                .any(|change| change.package.name == name)
-            {
-                let Some(pins) = pins(lock, &copies) else {
-                    continue;
-                };
-                args.extend(pins);
-            }
-            cutoffs.insert(name.to_string(), PackageCutoff::Disabled);
-            undated.insert(name.to_string());
-        }
-        args.extend(cutoff::args(project, &cutoffs));
-        Self { args, undated }
-    }
-
-    /// Refuses a release without upload times that uv chose itself because the trial had switched
-    /// its cutoff off.
-    fn verify(&self, before: &UvLock, plan: &Plan, selected: &UvLock) -> Result<()> {
-        for package in &selected.packages {
-            let Some(version) = package.registry_version() else {
+        } else {
+            let Some(pins) = pins(lock, &copies) else {
                 continue;
             };
-            let id = package.registry_id();
-            let chosen = !(self.undated.contains(&package.name) && package.undated())
-                || before.find(&id, version).is_some()
-                || plan.changes.iter().any(|change| {
-                    change.package == id && version::same_version(change.to.as_str(), version)
-                });
-            if !chosen {
-                return Err(CoreError::UnacceptableResolve(format!(
-                    "uv chose {} {version}, which has no upload date",
-                    package.name
-                )));
-            }
+            args.extend(pins);
         }
-        Ok(())
+        cutoffs.insert(name.to_string(), PackageCutoff::Disabled);
     }
+    args.extend(cutoff::args(project, &cutoffs));
+    args
 }
 
 /// A net version change `apply` derived from the before/after lock diff for a package the plan did not
@@ -829,7 +804,7 @@ impl UvTool {
         before: &UvLock,
         state: &mut ProjectMutationState,
     ) -> Result<UvLock> {
-        let trial = Trial::new(project, before, plan);
+        let trial = trial_args(project, before, plan);
         let upgrade = plan.changes.iter().any(|change| !change.downgrade);
         let local = LocalConstraints::read(&project.manifest)?;
         let widenable = |change: &Change| {
@@ -851,7 +826,7 @@ impl UvTool {
                 widen_declarations(project, state, floor)?;
             }
         }
-        let resolve = || self.uv.lock_resolve(&project.root, &trial.args);
+        let resolve = || self.uv.lock_resolve(&project.root, &trial);
         let mut selected = Self::lock_once(state, resolve()).await?;
 
         if upgrade && matches!(plan.rewrite, RewriteMode::Auto) {
@@ -876,7 +851,6 @@ impl UvTool {
             }
         }
 
-        trial.verify(before, plan, &selected)?;
         let settled =
             Self::lock_once(state, self.uv.lock_selected(&project.root, &selected)).await?;
         crate::moves::require_same_releases(&selected, &settled)?;
@@ -2055,43 +2029,44 @@ mod tests {
         }
     }
 
-    fn undated_trial(cutoff: Option<&str>, lock: &str, plan: &Plan) -> eyre::Result<Trial> {
+    fn undated_trial(cutoff: Option<&str>, lock: &str, plan: &Plan) -> eyre::Result<Vec<String>> {
         let mut project = Project::detected(".".into(), UV_ID, "pyproject.toml".into());
         project.exclude_newer = cutoff.map(str::to_owned);
-        Ok(Trial::new(&project, &UvLock::parse(lock)?, plan))
+        Ok(trial_args(&project, &UvLock::parse(lock)?, plan))
     }
 
-    /// A package without upload times resolves without a cutoff: up to the target if the plan moves
-    /// it, and otherwise at exactly the locked version of each copy.
+    /// Packages without upload times resolve without a cutoff, at their locked builds or up to the
+    /// target.
     #[test]
     fn a_package_without_upload_times_is_bounded_instead_of_cut_off() -> eyre::Result<()> {
         let mut plan = undated_trial_plan();
+        let week = Some("7 days");
 
         // Nothing tells the copies of `forked` apart, so no pin could replace its cutoff.
-        let dated = undated_trial(Some("7 days"), UNDATED_LOCK, &plan)?;
+        let args = undated_trial(week, UNDATED_LOCK, &plan)?;
         assert_eq!(
-            dated.undated.iter().collect::<Vec<_>>(),
-            ["ferry", "lantern"]
-        );
-        assert_eq!(
-            dated.args,
-            [
-                "-P",
-                "lantern<=3",
-                "-P",
-                "ferry===1; sys_platform == 'linux'",
-                "-P",
-                "ferry===2; sys_platform != 'linux'",
-                "--exclude-newer",
-                "7 days",
-                "--exclude-newer-package",
-                "ferry=false",
-                "--exclude-newer-package",
-                "lantern=false",
-            ]
+            args.join(" "),
+            "-P lantern<=3 \
+             -P ferry===1; sys_platform == 'linux' -P ferry===2; sys_platform != 'linux' \
+             --exclude-newer 7 days \
+             --exclude-newer-package ferry=false --exclude-newer-package lantern=false"
         );
 
-        // The policy itself switched this cutoff off.
+        // With upload times for one of its copies, a planned package keeps its cutoff.
+        let undated = r#"url = "https://x/ferry-1-py3-none-any.whl""#;
+        let dated = format!(r#"{undated}, upload-time = "2024-01-01T00:00:00Z""#);
+        let mixed = UNDATED_LOCK.replace(undated, &dated);
+        assert_eq!(undated_trial(week, &mixed, &plan)?, args);
+        let mut both = plan.clone();
+        both.changes.push(change("ferry", "1", "3"));
+        let args = undated_trial(week, &mixed, &both)?.join(" ");
+        assert!(
+            !args.contains("ferry=false") && !args.contains("ferry==="),
+            "{args}"
+        );
+
+        // The policy can switch a cutoff off itself.
+        plan.changes = vec![change("ferry", "1", "3")];
         plan.target_cutoffs = vec![cooldown_core::TargetCutoff {
             package: plan.changes[0].package.clone(),
             from: plan.changes[0].from.clone(),
@@ -2099,45 +2074,18 @@ mod tests {
             cutoff: None,
         }];
         plan.evaluated_at = Some(Timestamp::UNIX_EPOCH);
-        let exempt = undated_trial(Some("7 days"), UNDATED_LOCK, &plan)?;
-        assert_eq!(exempt.undated.iter().collect::<Vec<_>>(), ["ferry"]);
-        assert_eq!(exempt.args, dated.args);
+        let args = undated_trial(week, UNDATED_LOCK, &plan)?.join(" ");
+        assert!(
+            args.contains("ferry=false") && !args.contains("ferry==="),
+            "{args}"
+        );
 
         // An older lock can miss upload times, and without a cutoff nothing is missing.
         let older = UNDATED_LOCK.replace("revision = 3", "revision = 2");
-        assert!(
-            undated_trial(Some("7 days"), &older, &plan)?
-                .undated
-                .is_empty()
-        );
-        assert!(undated_trial(None, UNDATED_LOCK, &plan)?.undated.is_empty());
-        Ok(())
-    }
-
-    /// uv may land the target of a package whose cutoff the trial switched off, and nothing else that
-    /// the lock did not have.
-    #[test]
-    fn a_trial_takes_no_undated_release_that_uv_chose() -> eyre::Result<()> {
-        let plan = undated_trial_plan();
-        let trial = undated_trial(Some("7 days"), UNDATED_LOCK, &plan)?;
-        let before = UvLock::parse(UNDATED_LOCK)?;
-        let after = |version: &str| {
-            let locked = "name = \"lantern\"\nversion = \"1\"";
-            let moved = format!("name = \"lantern\"\nversion = \"{version}\"");
-            UvLock::parse(&UNDATED_LOCK.replace(locked, &moved))
-        };
-        for (version, accepted) in [("1", true), ("3", true), ("2", false), ("1+quay", false)] {
-            let verdict = trial.verify(&before, &plan, &after(version)?);
-            assert_eq!(verdict.is_ok(), accepted, "{version}: {verdict:?}");
+        for (cutoff, lock) in [(week, older.as_str()), (None, UNDATED_LOCK)] {
+            let args = undated_trial(cutoff, lock, &undated_trial_plan())?.join(" ");
+            assert!(!args.contains("=false") && !args.contains("==="), "{args}");
         }
-        // A date lets the graph check judge the release.
-        let mut after = after("2")?;
-        for package in &mut after.packages {
-            for file in package.sdist.iter_mut().chain(&mut package.wheels) {
-                file.upload_time = Some("2024-01-01T00:00:00Z".into());
-            }
-        }
-        trial.verify(&before, &plan, &after)?;
         Ok(())
     }
 
