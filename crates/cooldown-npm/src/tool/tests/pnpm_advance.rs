@@ -32,16 +32,24 @@ fn plan(changes: Vec<Change>) -> Plan {
 
 /// What a plan's transitive candidates get against a pre-apply lock ([`advance`]).
 struct Advance {
-    verdicts: HashMap<AdvanceKey, TransitiveAdvance>,
-    /// The temporary override entries ([`transitive_override_pins`]).
+    verdicts: Vec<Skipped>,
+    /// The temporary override entries ([`Selectors::pins`]).
     pins: Vec<(String, String)>,
 }
 
 /// The verdicts and override pins `plan` gets against the pre-apply `lock`, with no importer
 /// excluded.
 fn advance(plan: &Plan, lock: &str) -> eyre::Result<Advance> {
-    let verdicts = transitive_advance_verdicts::<Pnpm>(plan, Some(lock), &HashSet::new())?;
-    let pins = transitive_override_pins(plan, &verdicts);
+    let mut plan = plan.clone();
+    let directory = tempfile::tempdir()?;
+    let root = Utf8Path::from_path(directory.path()).unwrap();
+    let verdicts = eligibility::Locked::read(root, lock)?.partition::<Pnpm>(
+        lock,
+        false,
+        &mut plan.changes,
+        &plan.excluded_members,
+    )?;
+    let pins = Selectors::read::<Pnpm>(Some(lock))?.pins(&plan)?;
     Ok(Advance { verdicts, pins })
 }
 
@@ -50,13 +58,10 @@ fn pin(key: &str, target: &str) -> (String, String) {
 }
 
 /// The hold detail of `change`'s verdict, `None` when it was handed to the resolver.
-fn hold_detail(
-    verdicts: &HashMap<AdvanceKey, TransitiveAdvance>,
-    change: &Change,
-) -> Option<String> {
-    let hold = verdicts.get(&advance_key(change))?.hold_skip(change)?;
+fn hold_detail(verdicts: &[Skipped], change: &Change) -> Option<String> {
+    let hold = verdicts.iter().find(|hold| &hold.change == change)?;
     assert_eq!(hold.reason, SkipReason::MultiVersionHeld, "{hold:?}");
-    hold.detail
+    hold.detail.clone()
 }
 
 /// The issue's `ansi-regex` shape: `strip-ansi` 7.2.0 binds the 6.2.2 copy through `^6.2.2`, and
@@ -460,11 +465,13 @@ fn an_excluded_importer_declaring_the_name_holds_every_copy() -> eyre::Result<()
     "};
     let foo = transitive("foo", "1.0.0", "1.1.0");
     let plan = plan(vec![foo.clone()]);
-    let excluded = HashSet::from(["pkgs/legacy".to_string()]);
-
-    let verdicts = transitive_advance_verdicts::<Pnpm>(&plan, Some(lock), &excluded)?;
-
-    assert_eq!(transitive_override_pins(&plan, &verdicts), []);
+    let mut plan = plan;
+    plan.excluded_members.push(MemberRef {
+        name: "legacy".into(),
+        path: "pkgs/legacy".into(),
+    });
+    let Advance { verdicts, pins } = advance(&plan, lock)?;
+    assert_eq!(pins, []);
     let detail = hold_detail(&verdicts, &foo).unwrap_or_default();
     assert!(
         detail.contains("an importer the run excludes declares it"),
@@ -546,14 +553,11 @@ const SAME_LINE_REVERTED: &str = indoc! {"
 #[test]
 fn a_reverted_advance_names_where_its_own_copy_settled() -> eyre::Result<()> {
     let higher = transitive("semver", "7.5.4", "7.6.2");
-    let plan = plan(vec![transitive("semver", "7.3.8", "7.6.2"), higher.clone()]);
-    let Advance { verdicts, .. } = advance(&plan, SAME_LINE_REVERTED)?;
     let ledger = CopyLedger::read(Some(SAME_LINE_REVERTED), SAME_LINE_REVERTED)?;
     let members = crate::lock::MemberIndex::default();
 
     let verdict = settled_verdict(
         &higher,
-        &verdicts,
         &ledger,
         &MemberLocks {
             before: &members,
@@ -691,14 +695,11 @@ const SPLIT_AFTER: &str = indoc! {"
 #[test]
 fn a_hold_explains_the_binding_of_each_original_dependent() -> eyre::Result<()> {
     let shared = transitive("semver", "7.3.8", "7.6.2");
-    let plan = plan(vec![shared.clone()]);
-    let Advance { verdicts, .. } = advance(&plan, SPLIT_BEFORE)?;
     let ledger = CopyLedger::read(Some(SPLIT_BEFORE), SPLIT_AFTER)?;
     let members = crate::lock::MemberIndex::default();
 
     let verdict = settled_verdict(
         &shared,
-        &verdicts,
         &ledger,
         &MemberLocks {
             before: &members,
@@ -716,5 +717,33 @@ fn a_hold_explains_the_binding_of_each_original_dependent() -> eyre::Result<()> 
             && !detail.contains("7.0.0"),
         "{detail}"
     );
+    Ok(())
+}
+
+#[test]
+fn no_selector_is_issued_without_a_safe_scope() -> eyre::Result<()> {
+    let lock = ANSI_REGEX.replace("ansi-regex: 6.2.2", "moss: 1.0.0");
+    let Advance { verdicts, pins } = advance(
+        &plan(vec![
+            transitive("ansi-regex", "6.2.2", "6.5.0"),
+            transitive("moss", "unknown", "1.1.0"),
+        ]),
+        &lock,
+    )?;
+    assert!(pins.is_empty(), "{pins:?}");
+    assert_eq!(verdicts.len(), 2);
+    assert_eq!(verdicts[0].reason, SkipReason::MultiVersionHeld);
+    assert_eq!(verdicts[1].reason, SkipReason::NotEligible);
+    for (hold, reason) in verdicts
+        .iter()
+        .zip(["no dependent", "no safe override scope"])
+    {
+        assert!(
+            hold.detail
+                .as_deref()
+                .is_some_and(|text| text.contains(reason)),
+            "{hold:?}"
+        );
+    }
     Ok(())
 }

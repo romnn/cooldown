@@ -20,8 +20,8 @@ use crate::lock::{
 };
 use crate::manifest;
 use crate::native::{
-    ConfigStringList, EmptyList, Minutes, NativeAge, NativeSelectors, prune_exclusions,
-    render_yaml_block_list, render_yaml_scalar, render_yaml_string_map, window_minutes,
+    EmptyList, NativeAge, NativeSelectors, extend_yaml_string_map, prune_exclusions,
+    render_yaml_block_list, render_yaml_scalar, window_minutes,
 };
 use crate::nodecmd::NodeCmd;
 use crate::peers::{
@@ -50,14 +50,15 @@ use cooldown_core::{
     VerifyReport, Version, redact,
 };
 use cooldown_registry::SharedHttp;
-use serde::de::DeserializeOwned;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::marker::PhantomData;
 
 mod edges;
+mod eligibility;
 mod pnpm_copy;
+mod settings;
 
-use edges::CopyEdges;
+pub(crate) use edges::Selectors;
 
 struct WholeGraphInputs {
     exact_pins: Vec<(String, String)>,
@@ -219,11 +220,7 @@ fn pnpm_location_filter(path: &str) -> String {
 pub struct NpmTool<L> {
     registry: NpmRegistry,
     cmd: NodeCmd,
-    /// The effective configuration listing per project root, queried from the manager binary
-    /// once per run when advisory identities need confirming or a native gate may be skipped
-    /// (`None` cached for a failed query, so a broken binary is asked once, not once per gate
-    /// pass).
-    effective_config: tokio::sync::Mutex<HashMap<Utf8PathBuf, Option<String>>>,
+    settings: settings::SettingsCache,
     /// The manager's version per project root, queried once for the release-age window it applies
     /// when nothing configures one.
     manager_version: tokio::sync::Mutex<HashMap<Utf8PathBuf, String>>,
@@ -244,7 +241,7 @@ impl<L: NodeLock> NpmTool<L> {
         NpmTool {
             registry,
             cmd: NodeCmd::new(L::BIN),
-            effective_config: tokio::sync::Mutex::new(HashMap::new()),
+            settings: settings::SettingsCache::default(),
             manager_version: tokio::sync::Mutex::new(HashMap::new()),
             verification_caches: tokio::sync::Mutex::new(HashMap::new()),
             _lock: PhantomData,
@@ -255,56 +252,6 @@ impl<L: NodeLock> NpmTool<L> {
     #[must_use]
     pub fn from_http(http: SharedHttp) -> Self {
         NpmTool::new(NpmRegistry::new(http))
-    }
-
-    /// The manager's effective registry overrides for `root`, asked of the binary once and memoized
-    /// — including a failed query, which yields `None` (withhold everything) rather than a retry
-    /// per gate pass.
-    /// A manager with no such query ([`EffectiveRegistryQuery::Unavailable`]) is never spawned and
-    /// confirms nothing.
-    async fn effective_overrides(
-        &self,
-        root: &Utf8Path,
-    ) -> Option<crate::npmrc::RegistryOverrides> {
-        if L::EFFECTIVE_REGISTRY == EffectiveRegistryQuery::Unavailable {
-            return None;
-        }
-        let listing = self.effective_config(root).await?;
-        crate::npmrc::overrides_from_effective_config(&listing, L::EFFECTIVE_REGISTRY)
-    }
-
-    /// The manager's effective configuration for `root` as `config list --json` prints it, asked
-    /// of the binary once and memoized, a failed query as `None`.
-    async fn effective_config(&self, root: &Utf8Path) -> Option<String> {
-        let mut cache = self.effective_config.lock().await;
-        if let Some(cached) = cache.get(root) {
-            return cached.clone();
-        }
-        let queried = self.probe_effective_config(root).await;
-        cache.insert(root.to_owned(), queried.clone());
-        queried
-    }
-
-    /// [`Self::effective_config`] for a speculative probe, which reads the manager afresh and
-    /// records nothing: the routing the writer proves origins by is read when the writer needs it,
-    /// as without the probe, so neither a failed nor an outdated probe can stand in for it.
-    ///
-    /// npm runs with the settings that keep its cache and logs out of the project, as the lock
-    /// probe does, so a project `.npmrc` cannot make the query write there.
-    /// They leave the registry routing the listing reports alone.
-    ///
-    /// The trace records the listing by its length and digest alone, since pnpm prints a
-    /// registry's `_authToken` in it.
-    async fn probe_effective_config(&self, root: &Utf8Path) -> Option<String> {
-        let args = ["config", "list", "--json"];
-        if L::ID == crate::lock::Npm::ID {
-            let scratch = self.verify_scratch("npm-verify").ok()?;
-            let npm =
-                crate::npm_ci::Isolated::new(&self.cmd, root, &scratch, self.registry.offline());
-            return npm.confidential_stdout(&args).await.ok();
-        }
-        let args: Vec<String> = args.iter().map(ToString::to_string).collect();
-        self.cmd.confidential_stdout(root, &args, &[]).await.ok()
     }
 
     /// The directory `name` under cooldown's cache that a lock probe keeps the manager's cache,
@@ -2525,26 +2472,11 @@ impl<L: NodeLock> NpmTool<L> {
         // Workspace member manifests are read from disk here — still pre-apply state — because the
         // lock is not authoritative for a local package's peer contracts.
         let lock = journaled_lock::<L>(journal);
-        // A transitive candidate the advance pass holds never reaches the joint resolve, so it is
-        // split off first: the peer gate then neither holds it for a contract its copy never moves
-        // against, nor lets it exempt or blame anything, and the landing report cannot credit it
-        // with another copy's move.
-        let TransitivePartition {
-            attempted,
-            held: transitive_held,
-        } = if L::supports_whole_graph_resolve() {
-            transitive_partition::<L>(plan, lock)?
-        } else {
-            TransitivePartition {
-                attempted: plan.clone(),
-                held: Vec::new(),
-            }
-        };
-        let evidence = PeerEvidence::gather::<L>(Some(&project.root), lock, &attempted);
+        let evidence = PeerEvidence::gather::<L>(Some(&project.root), lock, plan);
         let PeerPartition {
             retained: plan,
             skipped: peer_held,
-        } = partition_peer_held::<L>(&attempted, &evidence);
+        } = partition_peer_held::<L>(plan, &evidence);
         // A manager with a native joint resolve (pnpm) re-resolves the whole importer graph
         // jointly (peer verification may reject candidates and re-resolve) and reports the full
         // before/after lock diff, so a candidate can never silently move another package and
@@ -2560,10 +2492,7 @@ impl<L: NodeLock> NpmTool<L> {
                 journal,
                 &evidence,
                 &protected_pins,
-                Unresolved {
-                    held: transitive_held,
-                    withheld: mutation.withheld(),
-                },
+                mutation.withheld(),
                 state,
             )
             .await?
@@ -2752,8 +2681,6 @@ impl<L: NodeLock> NpmTool<L> {
     /// The diff is read per copy and incoming edge ([`CopyLedger`]), so a change without declaring
     /// members lands only when its own copy moved to the target, and a move of a copy that is not
     /// the name's newest surfaces too.
-    /// `unresolved` are the candidates judged against the settled lock without being resolved:
-    /// the ones the advance pass held, and the ones the caller withheld.
     /// A resolver failure after the repair retry marks the conflicting candidates held.
     /// The accepted result is
     /// post-verified against the pre-apply peer contracts *between workspace-declared packages in
@@ -2774,13 +2701,11 @@ impl<L: NodeLock> NpmTool<L> {
         journal: &ProjectMutationJournal,
         evidence: &PeerEvidence,
         protected_pins: &ProtectedPins,
-        mut unresolved: Unresolved<'_>,
+        withheld: &[Change],
         state: &mut ProjectMutationState,
     ) -> Result<ApplyReport> {
         let mut report = ApplyReport::default();
         if plan.changes.is_empty() {
-            // Nothing resolves, so the lock stays as it was and every hold stands.
-            report.skipped.extend(unresolved.held);
             return Ok(report);
         }
         let workspace = &evidence.workspace;
@@ -2790,27 +2715,8 @@ impl<L: NodeLock> NpmTool<L> {
         // Everything derived from the starting graph reads this one copy, so it all sees exactly
         // the lock the resolve starts from without another disk read.
         let before_content = journaled_lock::<L>(journal);
-        // A `catalog:`-managed candidate can never land through the joint update: its version pin
-        // lives in pnpm-workspace.yaml's catalog definition, which cooldown does not edit — the
-        // manifest widen refuses protocol specifiers, and `pnpm update <name>@<target> --no-save`
-        // re-resolves the importer back to the catalog pin. Left in the plan it would be reported
-        // as a resolver conflict on every future run, so it is held up front with a truthful
-        // not-eligible row instead. Transitive same-name candidates stay: the advance verdicts
-        // below own them.
-        // Judged with the run's excluded importers left out: their plain-range declarations are not
-        // the run's to land, so they must not talk an included catalog-only candidate out of the
-        // hold.
         let excluded = excluded_paths(plan);
-        let (plan, catalog_holds) = catalog_partition::<L>(plan, before_content, &excluded);
-        report.skipped.extend(catalog_holds);
-        if plan.changes.is_empty() {
-            // Nothing left to resolve; the catalog holds and the advance holds are the whole
-            // report.
-            report.skipped.extend(unresolved.held);
-            return Ok(report);
-        }
-        let plan = &plan;
-        let advance = transitive_advance_verdicts::<L>(plan, before_content, &excluded)?;
+        let advance = Selectors::read::<L>(before_content)?;
 
         // pnpm's `minimumReleaseAge` is a *rolling* age, so the cutoff is realized against the
         // current instant.
@@ -2884,11 +2790,9 @@ impl<L: NodeLock> NpmTool<L> {
             if rejected(change) {
                 continue;
             }
-            match settled_verdict(change, &advance, &ledger, &members) {
+            match settled_verdict(change, &ledger, &members) {
                 Settled::Applied => report.applied.push(change.clone()),
                 Settled::Held(row) => report.skipped.push(*row),
-                // Judged with the holds `apply_with_runner` split off before the resolve.
-                Settled::AdvanceHeld(row) => unresolved.held.push(*row),
                 Settled::Unmoved => {}
                 Settled::Superseded => report.superseded.push(change.clone()),
                 Settled::Short(_) if multi_version.contains(name) => {
@@ -2910,7 +2814,7 @@ impl<L: NodeLock> NpmTool<L> {
         settle_copies::<L>(
             &mut report,
             &ledger,
-            unresolved,
+            withheld,
             before_content,
             &after_content,
         )?;
@@ -3160,7 +3064,7 @@ impl<L: NodeLock> NpmTool<L> {
         project: &Project,
         plan: &Plan,
         multi_version: &HashSet<String>,
-        advance: &HashMap<AdvanceKey, TransitiveAdvance>,
+        advance: &Selectors,
         window_minutes: Option<i64>,
         state: &mut ProjectMutationState,
     ) -> Result<AuthorizedPins> {
@@ -3186,7 +3090,7 @@ impl<L: NodeLock> NpmTool<L> {
             // diff reports it held.
             // No post-resolve re-widen loop is needed.
         }
-        let transitive = transitive_override_pins(plan, advance);
+        let transitive = advance.pins(plan)?;
         if !transitive.is_empty() {
             self.resolve_with_temporary_overrides(project, plan, transitive, window_minutes, state)
                 .await?;
@@ -3303,7 +3207,8 @@ impl<L: NodeLock> NpmTool<L> {
     ///
     /// # Errors
     ///
-    /// See [`Self::effective_minimum_age_exclusions`].
+    /// A failed settings query is a local environment error, so candidate isolation
+    /// cannot hold every candidate over a configuration it could not read.
     async fn joint_update_exclusions(
         &self,
         project: &Project,
@@ -3312,26 +3217,8 @@ impl<L: NodeLock> NpmTool<L> {
         if L::NATIVE_MIN_AGE_FILE.is_none() {
             return Ok(Vec::new());
         }
-        let configured = self.effective_minimum_age_exclusions(project).await?;
+        let configured = self.settings(&project.root).await?.exclusions()?;
         Ok(crate::exclusions::grant_pins(pins, configured))
-    }
-
-    /// pnpm's effective `minimumReleaseAgeExclude` rules, in order, as pnpm reads them.
-    ///
-    /// # Errors
-    ///
-    /// A failed configuration query is a [`CoreError::System`] error, never a resolver verdict, so
-    /// candidate isolation does not hold every candidate over a configuration it could not read.
-    async fn effective_minimum_age_exclusions(&self, project: &Project) -> Result<Vec<String>> {
-        let configured = self
-            .configured_value::<ConfigStringList>(project, "minimumReleaseAgeExclude")
-            .await
-            .map_err(|err| {
-                CoreError::System(format!(
-                    "could not read pnpm's effective minimumReleaseAgeExclude: {err}"
-                ))
-            })?;
-        Ok(crate::exclusions::configured_rules(configured))
     }
 
     /// Replays the plan through the override engine from the restored baseline.
@@ -3344,7 +3231,7 @@ impl<L: NodeLock> NpmTool<L> {
         project: &Project,
         plan: &Plan,
         multi_version: &HashSet<String>,
-        advance: &HashMap<AdvanceKey, TransitiveAdvance>,
+        advance: &Selectors,
         window_minutes: Option<i64>,
         state: &mut ProjectMutationState,
     ) -> Result<AuthorizedPins> {
@@ -3356,7 +3243,7 @@ impl<L: NodeLock> NpmTool<L> {
             ..
         } = Self::prepare_whole_graph_inputs(project, plan, multi_version, state)?;
         let mut pins = qualified_direct_override_pins(exact_pins);
-        pins.extend(transitive_override_pins(plan, advance));
+        pins.extend(advance.pins(plan)?);
         if pins.is_empty() {
             return Ok(authorized);
         }
@@ -3400,12 +3287,8 @@ impl<L: NodeLock> NpmTool<L> {
                 "{native} is not in the mutation write set; left it untouched"
             ))
         })?;
-        let configured_exclusions = self.effective_minimum_age_exclusions(project).await?;
-        let exclusions = minimum_age_repair_exclusions(plan, configured_exclusions);
-        let mut overrides = self
-            .configured_value::<BTreeMap<String, String>>(project, "overrides")
-            .await?;
-        overrides.extend(pins);
+        let settings = self.settings(&project.root).await?;
+        let exclusions = minimum_age_repair_exclusions(plan, settings.exclusions()?);
         let config = saved
             .contents()
             .map(std::str::from_utf8)
@@ -3413,7 +3296,7 @@ impl<L: NodeLock> NpmTool<L> {
             .map_err(|error| CoreError::Config(format!("{native}: {error}")))?
             .unwrap_or_default();
         let temporary =
-            render_yaml_string_map(config, &project.root.join(native), "overrides", &overrides)?;
+            extend_yaml_string_map(config, &project.root.join(native), "overrides", pins)?;
         let args = L::policy_repair_args(window_minutes, &exclusions, true).ok_or_else(|| {
             CoreError::System("pnpm policy repair command is unavailable".to_string())
         })?;
@@ -3449,12 +3332,14 @@ impl<L: NodeLock> NpmTool<L> {
         &self,
         project: &Project,
     ) -> Result<Option<crate::admissions::NativeFloor>> {
-        let minutes = match self
-            .configured_value::<Option<Minutes>>(project, "minimumReleaseAge")
-            .await?
-        {
-            Some(Minutes(minutes)) => minutes,
-            None => crate::admissions::builtin_minimum_release_age(
+        let minutes = match self.settings(&project.root).await?.gate.minutes {
+            Listed::Set(minutes) => minutes,
+            Listed::Unreadable => {
+                return Err(CoreError::Config(
+                    "unreadable pnpm minimumReleaseAge".into(),
+                ));
+            }
+            Listed::Unset => crate::admissions::builtin_minimum_release_age(
                 &self.manager_version(&project.root).await?,
             ),
         };
@@ -3653,7 +3538,7 @@ impl<L: NodeLock> NpmTool<L> {
     }
 
     /// The warnings for settings above the settings file that keep bare pnpm here from applying
-    /// the `minutes` window and the `intended` exclusions sync writes, judged by one fresh read
+    /// the `minutes` window and the `intended` exclusions sync writes, judged by the current value
     /// of pnpm's effective gate ([`override_warnings`]).
     ///
     /// A read that fails leaves the gate unverified, so it claims nothing either way.
@@ -3668,14 +3553,11 @@ impl<L: NodeLock> NpmTool<L> {
         policy: &ResolvedPolicy,
         judge_admissions: bool,
     ) -> Vec<Diagnostic> {
-        let Some(effective) = self
-            .probe_effective_config(&project.root)
-            .await
-            .and_then(|listing| crate::admissions::EffectiveGate::from_listing(&listing))
-        else {
+        let Ok(settings) = self.settings(&project.root).await else {
             return Vec::new();
         };
-        let mut warnings = override_warnings(files, minutes, intended, &effective);
+        let effective = &settings.gate;
+        let mut warnings = override_warnings(files, minutes, intended, effective);
         if judge_admissions
             && let Some(admitted) = &policy.admitted_versions
             && let Some(warning) = self
@@ -3685,7 +3567,7 @@ impl<L: NodeLock> NpmTool<L> {
                         floor: crate::admissions::NativeFloor::new(minutes),
                         rules: intended,
                     },
-                    &effective,
+                    effective,
                     admitted,
                     policy.admission_bound,
                 )
@@ -3766,9 +3648,9 @@ impl<L: NodeLock> NpmTool<L> {
     async fn pnpmfile_may_load(&self, project: &Project) -> bool {
         default_pnpmfile_present(project)
             || self
-                .effective_config(&project.root)
+                .settings(&project.root)
                 .await
-                .is_none_or(|listing| crate::admissions::configures_pnpmfile(&listing))
+                .map_or(true, |settings| settings.hooks)
     }
 
     /// Runs pnpm's frozen verification of `project`'s lock from `expected` and returns its
@@ -3890,291 +3772,6 @@ impl<L: NodeLock> NpmTool<L> {
         cache.insert(root.to_owned(), version.clone());
         Ok(version)
     }
-
-    async fn configured_value<T>(&self, project: &Project, key: &str) -> Result<T>
-    where
-        T: DeserializeOwned + Default,
-    {
-        let args = vec![
-            "config".to_string(),
-            "get".to_string(),
-            key.to_string(),
-            "--json".to_string(),
-        ];
-        let output = self.cmd.stdout(&project.root, &args).await?;
-        let value = output.trim();
-        if value.is_empty() || value == "null" || value == "undefined" {
-            return Ok(T::default());
-        }
-        serde_json::from_str(value)
-            .map_err(|error| CoreError::Serialization(format!("pnpm {key}: {error}")))
-    }
-}
-
-/// One transitive candidate's advance verdict, decided against the pre-apply lock.
-///
-/// The engine-level capability ([`cooldown_core::ToolWrite::supports_transitive_advance`]) is
-/// unconditional, so every per-candidate limit must surface here as a truthful skip row instead of
-/// silently narrowing the attempted set: a planned candidate the resolver was never asked to move
-/// must not masquerade as a resolver conflict — or vanish behind the report's newest-copy
-/// projection, whose per-name reduction cannot attribute a multi-copy collapse.
-pub(crate) enum TransitiveAdvance {
-    /// Advance through these temporary override keys, each pinned to the candidate's target: the
-    /// major-line key (`name@^major-line`) for a name with one copy, or the parent selectors that
-    /// reach only this copy for a name with several ([`CopyEdges::selectors`]).
-    Pin(Vec<String>),
-    /// An importer declares the name (at another line — the same line would be one direct dep):
-    /// the targeted update and its peer unification own the name, and a graph-wide override would
-    /// drag the declared copy along with this one.
-    DeclaredElsewhere,
-    /// The name resolves to several graph copies and no override reaches this one alone, so it is
-    /// held on its own line rather than moving another copy with it.
-    MultiLine {
-        /// Every registry version the name resolves to.
-        lines: Vec<String>,
-        /// Why no override reaches this copy alone.
-        blocker: String,
-    },
-    /// No safe override scope can be derived from the current version, so there is nothing to
-    /// qualify the pin with.
-    Unscopable,
-}
-
-impl TransitiveAdvance {
-    /// The truthful skip row for a non-[`Pin`](Self::Pin) verdict; `None` when the candidate was
-    /// genuinely handed to the resolver.
-    fn hold_skip(&self, change: &Change) -> Option<Skipped> {
-        let (reason, detail) = match self {
-            TransitiveAdvance::Pin(_) => return None,
-            TransitiveAdvance::DeclaredElsewhere => (
-                SkipReason::MultiVersionHeld,
-                format!(
-                    "importers declare {} at another line; this undeclared copy is kept on its own line",
-                    change.package.name
-                ),
-            ),
-            TransitiveAdvance::MultiLine { lines, blocker } => (
-                SkipReason::MultiVersionHeld,
-                format!(
-                    "resolved at multiple versions across the graph ({}) and {blocker}, so no \
-                     override moves the {} copy alone; each copy is kept on its own line",
-                    lines.join(", "),
-                    change.from
-                ),
-            ),
-            TransitiveAdvance::Unscopable => (
-                SkipReason::NotEligible,
-                format!("no safe override scope can be derived from {}", change.from),
-            ),
-        };
-        Some(Skipped {
-            change: change.clone(),
-            reason,
-            offending: None,
-            detail: Some(detail),
-        })
-    }
-}
-
-/// The per-candidate advance key: a change's `(name, from)` line. Two planned changes can share it
-/// only by sharing the whole line, so the verdict is well-defined per key.
-pub(crate) type AdvanceKey = (String, String);
-
-/// The names the importers the run manages declare — the set a transitive-advance override must not
-/// reach ([`TransitiveAdvance::DeclaredElsewhere`]).
-/// Excluded importers' declarations are left out: they are not the run's to hold a transitive copy
-/// for, and a qualified override that reaches one anyway fails the batch through
-/// [`report_excluded_moves`] rather than being forestalled by a hold on every in-scope copy.
-fn managed_importer_declarations<L: NodeLock>(
-    content: Option<&str>,
-    excluded: &HashSet<String>,
-) -> HashSet<String> {
-    content
-        .map(|content| L::member_sources_excluding(content, excluded).declared_names())
-        .unwrap_or_default()
-}
-
-fn advance_key(change: &Change) -> AdvanceKey {
-    (
-        change.package.name.clone(),
-        change.from.as_str().to_string(),
-    )
-}
-
-/// Per-candidate transitive-advance verdicts against the pre-apply lock: which candidates ride the
-/// temporary-override leg, and why each of the rest must be held (importer-owned name, a copy no
-/// override reaches alone, no safe override scope).
-///
-/// An absent pre-apply lock has no version lines; a present but unparsable one is an error.
-fn transitive_advance_verdicts<L: NodeLock>(
-    plan: &Plan,
-    before_content: Option<&str>,
-    excluded: &HashSet<String>,
-) -> Result<HashMap<AdvanceKey, TransitiveAdvance>> {
-    let version_lines = before_content
-        .map(resolved_version_lines::<L>)
-        .transpose()?
-        .unwrap_or_default();
-    let edges = before_content
-        .map(L::copy_bindings)
-        .transpose()?
-        .map(CopyEdges::new)
-        .unwrap_or_default();
-    Ok(classify_transitive_advance(
-        plan,
-        &AdvanceEvidence {
-            managed_declared: managed_importer_declarations::<L>(before_content, excluded),
-            declared: before_content
-                .map(|content| L::member_sources(content).declared_names())
-                .unwrap_or_default(),
-            version_lines,
-            edges,
-        },
-    ))
-}
-
-/// What the pre-apply lock says about the transitive candidates' copies.
-#[derive(Default)]
-struct AdvanceEvidence {
-    /// The names the importers the run manages declare ([`managed_importer_declarations`]).
-    managed_declared: HashSet<String>,
-    /// The names any importer declares, excluded ones included.
-    declared: HashSet<String>,
-    /// Every registry version each name resolves to ([`resolved_version_lines`]).
-    version_lines: HashMap<String, BTreeSet<String>>,
-    /// The edges into each copy.
-    edges: CopyEdges,
-}
-
-/// Classifies every transitive (non-direct) candidate against the pre-apply lock: which are
-/// advanced through a temporary override, and why each of the rest is held.
-/// Computed once before the resolve: peer-rejection rounds shrink the plan, and a verdict depends
-/// only on the pre-apply lock and the plan's own targets, never on the surviving candidate set.
-/// A dependent rejected in a round still matches its selector at its current version.
-///
-/// A name with one copy advances through its major-line key, which can only reach that copy.
-/// A name with several copies advances through the parent selectors of its own copy's dependents
-/// ([`CopyEdges::selectors`]): a major-line key matches every request whose range intersects it,
-/// so a request spanning lines (`^7.0.0 || ^8.0.0`) would pull another copy's edge onto the
-/// target.
-/// A workspace manifest declaring the name could match a parent selector by its own name and
-/// version, which the lock does not record, so an importer the run excludes declaring the name
-/// holds every copy too.
-fn classify_transitive_advance(
-    plan: &Plan,
-    evidence: &AdvanceEvidence,
-) -> HashMap<AdvanceKey, TransitiveAdvance> {
-    let planned = edges::planned_targets(&plan.changes);
-    let mut verdicts = HashMap::new();
-    for change in plan.changes.iter().filter(|change| !change.direct) {
-        let name = &change.package.name;
-        let lines = evidence
-            .version_lines
-            .get(name)
-            .filter(|lines| lines.len() > 1);
-        let verdict = if evidence.managed_declared.contains(name) {
-            TransitiveAdvance::DeclaredElsewhere
-        } else if let Some(lines) = lines {
-            let selectors = if evidence.declared.contains(name) {
-                Err("an importer the run excludes declares it".to_string())
-            } else {
-                evidence.edges.selectors(change, &planned)
-            };
-            match selectors {
-                Ok(selectors) => TransitiveAdvance::Pin(selectors),
-                Err(blocker) => TransitiveAdvance::MultiLine {
-                    lines: lines.iter().cloned().collect(),
-                    blocker,
-                },
-            }
-        } else {
-            match major_line_qualifier(change.from.as_str()) {
-                Some(qualifier) => TransitiveAdvance::Pin(vec![format!("{name}@{qualifier}")]),
-                None => TransitiveAdvance::Unscopable,
-            }
-        };
-        verdicts.insert(advance_key(change), verdict);
-    }
-    verdicts
-}
-
-/// The temporary override entries for the plan's advanceable transitive candidates: each key of a
-/// [`TransitiveAdvance::Pin`] verdict pinned to the candidate's exact matured target.
-/// A major-line key (`name@^3.0.0`, `name@^0.11.0`) addresses only the candidate's own version
-/// line, and a parent selector only its own copy's dependents, so a same-name copy elsewhere
-/// stays untouched.
-fn transitive_override_pins(
-    plan: &Plan,
-    advance: &HashMap<AdvanceKey, TransitiveAdvance>,
-) -> Vec<(String, String)> {
-    let mut pins: Vec<(String, String)> = plan
-        .changes
-        .iter()
-        .filter(|change| !change.direct)
-        .filter_map(|change| match advance.get(&advance_key(change))? {
-            TransitiveAdvance::Pin(keys) => Some(
-                keys.iter()
-                    .map(|key| (key.clone(), change.to.as_str().to_string()))
-                    .collect::<Vec<_>>(),
-            ),
-            TransitiveAdvance::DeclaredElsewhere
-            | TransitiveAdvance::MultiLine { .. }
-            | TransitiveAdvance::Unscopable => None,
-        })
-        .flatten()
-        .collect();
-    pins.sort();
-    pins.dedup();
-    pins
-}
-
-/// The candidates a whole-graph resolve judges against the settled lock without resolving them.
-#[derive(Default)]
-struct Unresolved<'a> {
-    /// The hold row of each transitive candidate the advance pass held before the resolve
-    /// ([`transitive_partition`]).
-    held: Vec<Skipped>,
-    /// The changes the caller left out of this resolve ([`PreparedMutation::withheld`]), which
-    /// get no row of their own ([`withhold_partial_moves`]).
-    withheld: &'a [Change],
-}
-
-/// A plan split by the transitive-advance verdicts ([`transitive_partition`]).
-struct TransitivePartition {
-    /// The plan without the held transitive candidates; every other plan setting passes through.
-    attempted: Plan,
-    /// The truthful hold row of each transitive candidate the advance pass holds.
-    held: Vec<Skipped>,
-}
-
-/// Splits off the transitive candidates whose advance verdict holds them
-/// ([`TransitiveAdvance::hold_skip`]), judged against the pre-apply `lock`.
-/// Whether a verdict holds depends only on that lock and the change itself (the plan's other
-/// targets only widen a pinned candidate's selectors), so splitting before any other partition
-/// matches what the joint resolve would decide for the change.
-fn transitive_partition<L: NodeLock>(
-    plan: &Plan,
-    lock: Option<&str>,
-) -> Result<TransitivePartition> {
-    let advance = transitive_advance_verdicts::<L>(plan, lock, &excluded_paths(plan))?;
-    let mut attempted = Vec::with_capacity(plan.changes.len());
-    let mut hold_rows = Vec::new();
-    for change in &plan.changes {
-        match advance
-            .get(&advance_key(change))
-            .and_then(|verdict| verdict.hold_skip(change))
-        {
-            Some(row) => hold_rows.push(row),
-            None => attempted.push(change.clone()),
-        }
-    }
-    Ok(TransitivePartition {
-        attempted: Plan {
-            changes: attempted,
-            ..plan.clone()
-        },
-        held: hold_rows,
-    })
 }
 
 /// The per-importer resolved versions of the locks before and after a resolve.
@@ -4194,9 +3791,6 @@ enum Settled {
     Superseded,
     /// The change is held for the reason the row gives.
     Held(Box<Skipped>),
-    /// A transitive candidate the advance pass held, which the resolver was never handed; the row
-    /// is its hold, still to be judged against the settled lock ([`settle_copies`]).
-    AdvanceHeld(Box<Skipped>),
     /// The change fell short of its target, for the ordinary hold to explain.
     Short(Shortfall),
 }
@@ -4204,7 +3798,7 @@ enum Settled {
 /// A change that fell short of its target, as its hold row explains it ([`shortfall_hold`]).
 #[derive(Debug, Default)]
 struct Shortfall {
-    /// Whether the change rode a transitive advance ([`TransitiveAdvance::Pin`]).
+    /// Whether the change rode a transitive advance.
     advanced: bool,
     /// The version the change's own copy settled at, when its edges agree on one
     /// ([`CopyLanding::settled`]).
@@ -4215,24 +3809,13 @@ struct Shortfall {
 
 /// Judges one planned change against the settled lock.
 ///
-/// A transitive candidate the advance pass held (importer-owned name, a copy no override reaches
-/// alone, no override scope) keeps its hold row.
 /// A change with declaring members is judged at each member's own binding ([`reached`],
 /// [`members_moved`]).
 /// Without members, only the copy's own edges prove a landing ([`CopyLedger::landing`]): the
 /// name's newest copy or version set would credit another copy's move, or a copy added for other
 /// dependents.
-fn settled_verdict(
-    change: &Change,
-    advance: &HashMap<AdvanceKey, TransitiveAdvance>,
-    ledger: &CopyLedger,
-    members: &MemberLocks<'_>,
-) -> Settled {
-    let verdict = advance.get(&advance_key(change));
-    if let Some(hold) = verdict.and_then(|verdict| verdict.hold_skip(change)) {
-        return Settled::AdvanceHeld(Box::new(hold));
-    }
-    let advanced = matches!(verdict, Some(TransitiveAdvance::Pin(_)));
+fn settled_verdict(change: &Change, ledger: &CopyLedger, members: &MemberLocks<'_>) -> Settled {
+    let advanced = !change.direct;
     if change.members.is_empty() {
         let landing = ledger.landing(change);
         if landing.replaced() {
@@ -4260,8 +3843,8 @@ fn settled_verdict(
     }
 }
 
-/// Completes a whole-graph report from the resolve's edges ([`CopyLedger`]): settles the advance
-/// holds, adds the collateral rows, and keeps each withheld change's own move from reading as its
+/// Completes a whole-graph report from the resolve's edges ([`CopyLedger`]): adds the
+/// collateral rows, and keeps each withheld change's own move from reading as its
 /// landing ([`withhold_partial_moves`]).
 ///
 /// [`NpmTool::apply_with_runner`] does the same for each held change ([`hold_wins`]) once every
@@ -4276,32 +3859,10 @@ fn settled_verdict(
 fn settle_copies<L: NodeLock>(
     report: &mut ApplyReport,
     ledger: &CopyLedger,
-    unresolved: Unresolved<'_>,
+    withheld: &[Change],
     before: Option<&str>,
     after: &str,
 ) -> Result<()> {
-    let Unresolved {
-        held: advance_held,
-        withheld,
-    } = unresolved;
-    // Holding a transitive candidate keeps it out of the resolve but does not freeze its copy:
-    // pnpm updating the declared copy of the same name re-resolves an undeclared copy within its
-    // own range too.
-    // A hold without declaring members is applied where the edges prove its copy replaced, and
-    // superseded where the copy left the lock.
-    // Every other hold keeps its row.
-    for hold in advance_held {
-        let landing = ledger.landing(&hold.change);
-        let undeclared = hold.change.members.is_empty();
-        if undeclared && landing.replaced() {
-            report.applied.push(hold.change);
-        } else if undeclared && landing.left_the_lock() {
-            report.superseded.push(hold.change);
-        } else {
-            report.skipped.push(hold);
-        }
-    }
-
     // Every edge move the applied rows above do not already state is surfaced as its own
     // collateral applied row — including a *held* candidate's copy the resolve still moved (whose
     // skip row alone would hide that real move), and a copy that is not the name's newest.
@@ -4417,83 +3978,6 @@ fn hold_wins(report: &mut ApplyReport) {
     } = report;
     for hold in skipped.iter().filter(|hold| memberless_key(&hold.change)) {
         take_own_move(applied, &hold.change);
-    }
-}
-
-/// [`partition_catalog_managed`] against the pre-apply lock, with the run's excluded importers left
-/// out of both the catalog evidence and the managed index.
-fn catalog_partition<L: NodeLock>(
-    plan: &Plan,
-    before_content: Option<&str>,
-    excluded: &HashSet<String>,
-) -> (Plan, Vec<Skipped>) {
-    let catalog_managed = before_content
-        .map(|content| L::catalog_managed_names(content, excluded))
-        .unwrap_or_default();
-    let managed_index =
-        before_content.map(|content| L::member_sources_excluding(content, excluded));
-    partition_catalog_managed(plan, &catalog_managed, managed_index.as_ref())
-}
-
-/// Splits the plan's `catalog:`-managed **direct** candidates into truthful up-front holds,
-/// returning the remaining plan and their skip rows.
-///
-/// Only direct candidates are held here: a transitive candidate that merely shares a
-/// catalog-managed name is importer-declared, so the transitive-advance verdicts already hold it
-/// on their own line ([`TransitiveAdvance::DeclaredElsewhere`]).
-fn partition_catalog_managed(
-    plan: &Plan,
-    catalog_managed: &HashSet<String>,
-    index: Option<&MemberIndex>,
-) -> (Plan, Vec<Skipped>) {
-    // A line whose every declaring importer uses a `catalog:` specifier is catalog-managed even
-    // when a sibling line declares the name with a plain range: the sibling can still land, and
-    // this line gets its truthful row instead of an eternal resolver conflict.
-    let line_is_catalog = |change: &Change| {
-        !change.members.is_empty()
-            && index.is_some_and(|index| {
-                change.members.iter().all(|member| {
-                    index
-                        .entries_of(&member.path)
-                        .get(change.package.name.as_str())
-                        .and_then(|entry| entry.specifier.as_deref())
-                        .is_some_and(|specifier| specifier.starts_with("catalog:"))
-                })
-            })
-    };
-    let mut retained = Vec::with_capacity(plan.changes.len());
-    let mut skips = Vec::new();
-    for change in &plan.changes {
-        let name = change.package.name.as_str();
-        if change.direct && (catalog_managed.contains(name) || line_is_catalog(change)) {
-            skips.push(catalog_managed_hold(change));
-        } else {
-            retained.push(change.clone());
-        }
-    }
-    (
-        Plan {
-            changes: retained,
-            ..plan.clone()
-        },
-        skips,
-    )
-}
-
-/// The truthful hold for a candidate whose every declaring importer manages it through a pnpm
-/// catalog: there is no editable version requirement for cooldown to retarget — the pin lives in
-/// `pnpm-workspace.yaml`'s catalog definition, which cooldown does not edit — so the row says so
-/// instead of masquerading as a resolver conflict.
-fn catalog_managed_hold(change: &Change) -> Skipped {
-    Skipped {
-        change: change.clone(),
-        reason: SkipReason::NotEligible,
-        offending: Some(change.package.clone()),
-        detail: Some(format!(
-            "{} is catalog-managed (a `catalog:` specifier); cooldown does not edit catalog \
-             definitions — update the catalog entry in pnpm-workspace.yaml to move it",
-            change.package.name
-        )),
     }
 }
 
@@ -4982,7 +4466,7 @@ pub(crate) struct HeldSplits {
 ///
 /// Only declared (direct) changes decide a split.
 /// A transitive change is never exact-pinned through an importer: its own advance verdict
-/// ([`TransitiveAdvance`]) either scopes it to its major line or holds it, and holds it whenever an
+/// either scopes it to its own copy or holds it, and holds it whenever an
 /// importer declares the name.
 /// Counting its target, or judging it against the importers' ranges, would let an undeclared copy
 /// on another line hold a declared change that lands on its own.
@@ -5113,8 +4597,26 @@ impl<L: NodeLock> ToolWrite for NpmTool<L> {
         L::ID
     }
 
+    async fn static_holds(
+        &self,
+        project: &Project,
+        changes: &mut Vec<Change>,
+        excluded: &[MemberRef],
+    ) -> Result<Vec<Skipped>> {
+        if changes.is_empty() || !L::supports_whole_graph_resolve() {
+            return Ok(Vec::new());
+        }
+        let lock = read_lock::<L>(project)?;
+        let locked = eligibility::Locked::read(&project.root, &lock)?;
+        let allow_unused = !locked.patched_dependencies.is_empty()
+            && self.settings(&project.root).await?.allow_unused_patches;
+        locked.partition::<L>(&lock, allow_unused, changes, excluded)
+    }
+
     /// The change that moves a release away from the version an exact patch key names, when the
     /// resolve failed because that patch went unused and one change alone does so.
+    /// Another consumer can keep the patch in use at planning time, then disappear
+    /// when a sibling moves in the same resolve.
     fn named_culprit(&self, error: &CoreError, changes: &[Change]) -> Option<usize> {
         let CoreError::Tool { stderr, .. } = error else {
             return None;
@@ -5328,14 +4830,7 @@ impl<L: NodeLock> ToolWrite for NpmTool<L> {
             Ok(effective) if effective.is_none_or(|effective| effective <= written) => {}
             Ok(_) | Err(_) => return every,
         }
-        // The probe leaves a failed configuration query out of the cache, so a write that reads
-        // the configuration again judges routing by what it reads then.
-        let pnpmfile = default_pnpmfile_present(project)
-            || self
-                .probe_effective_config(&project.root)
-                .await
-                .is_none_or(|listing| crate::admissions::configures_pnpmfile(&listing));
-        if pnpmfile {
+        if self.pnpmfile_may_load(project).await {
             return every;
         }
         let Ok(native) = NativeAge::read(&project.root.join(file)) else {

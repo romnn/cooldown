@@ -223,21 +223,6 @@ pub trait NodeLock: Send + Sync + 'static {
         HashMap::new()
     }
 
-    /// The dependency names whose *every* declaring importer outside `excluded` manages them
-    /// through a pnpm catalog (a `catalog:` / `catalog:<name>` specifier).
-    /// Their version pins live in `pnpm-workspace.yaml`'s catalog definitions, which cooldown does
-    /// not edit: the manifest widen refuses protocol specifiers and `pnpm update <name>@<target>`
-    /// re-resolves the importer back to the catalog pin, so the apply engine holds these
-    /// candidates up front with a truthful skip instead of letting them surface as an eternal
-    /// resolver conflict.
-    /// An excluded importer's plain-range declaration is not the run's to land, so it must not talk
-    /// an included catalog-only candidate out of that hold.
-    /// Default: empty (only pnpm has catalogs).
-    #[must_use]
-    fn catalog_managed_names(_content: &str, _excluded: &HashSet<String>) -> HashSet<String> {
-        HashSet::new()
-    }
-
     /// Every requirement edge between resolved packages, keyed by the required `(name, version)`
     /// and listing the dependents as `name@version` — what names the package whose own
     /// requirement pulled a second copy of a name into the graph.
@@ -699,6 +684,12 @@ impl SplitHold {
     }
 }
 
+pub(crate) fn alias_target(version: &str) -> Option<&str> {
+    let (real, resolved) = version.rsplit_once('@')?;
+    (!real.is_empty() && !real.contains(':') && resolved.starts_with(|c: char| c.is_ascii_digit()))
+        .then_some(real)
+}
+
 /// Maps a resolved dependency to the workspace member packages that declare it.
 ///
 /// pnpm records the resolved version per importer, so its entries are keyed exactly by
@@ -1004,13 +995,11 @@ impl MemberIndex {
             // alias-declared copy exactly like a same-name declaration, so it joins the set the
             // transitive-advance engine stays clear of. The digit check keeps git/URL resolutions
             // (which also embed `@`) from minting phantom names.
-            .chain(self.by_version.keys().filter_map(|(_, version)| {
-                let (real, resolved) = version.rsplit_once('@')?;
-                (!real.is_empty()
-                    && !real.contains(':')
-                    && resolved.starts_with(|c: char| c.is_ascii_digit()))
-                .then(|| real.to_string())
-            }))
+            .chain(
+                self.by_version
+                    .keys()
+                    .filter_map(|(_, version)| alias_target(version).map(str::to_owned)),
+            )
             .collect()
     }
 
@@ -1534,7 +1523,9 @@ pub(crate) fn check_pnpm_copy_paths(bytes: &[u8]) -> Result<()> {
 /// Parses `pnpm-lock.yaml` into any typed view of it under the one set of parser options every
 /// lock reader shares ([`parse_lock_yaml`]).
 /// An empty or whitespace-only document is a legitimately empty lock and reads as the default.
-fn parse_pnpm_yaml<T: serde::de::DeserializeOwned + Default>(content: &str) -> Result<T> {
+pub(crate) fn parse_pnpm_yaml<T: serde::de::DeserializeOwned + Default>(
+    content: &str,
+) -> Result<T> {
     parse_lock_yaml(content, Pnpm::LOCKFILE)
 }
 
@@ -2427,10 +2418,6 @@ impl NodeLock for Pnpm {
 
     fn peer_requirements(content: &str) -> Vec<PeerRequirement> {
         parse_pnpm_peer_requirements(content)
-    }
-
-    fn catalog_managed_names(content: &str, excluded: &HashSet<String>) -> HashSet<String> {
-        parse_pnpm_catalog_only_names(content, excluded)
     }
 
     fn member_paths(content: &str) -> HashSet<String> {
@@ -3476,7 +3463,7 @@ fn is_url_resolution(version: &str) -> bool {
 /// everywhere in the index.
 /// An importer listing one name in two dependency groups keeps the first group's record, so the
 /// map never depends on hash order.
-fn parse_pnpm_importer_entries(
+pub(crate) fn parse_pnpm_importer_entries(
     content: &str,
     excluded: &HashSet<String>,
 ) -> HashMap<String, BTreeMap<String, ImporterEntry>> {
@@ -3545,37 +3532,6 @@ fn parse_pnpm_importer_specifiers(
         }
     });
     map
-}
-
-/// The dependency names every declaring importer manages through a pnpm catalog (`catalog:` /
-/// `catalog:<name>` specifier), read from the lock's `importers:` section (the lock copies each
-/// manifest's verbatim specifier).
-///
-/// A name any importer outside `excluded` also declares with a non-catalog specifier is left out:
-/// the joint update can still land that importer's copy, so the candidate keeps the normal resolve
-/// path.
-/// Only the registry-candidate protocol needs this: a `workspace:`-declared dependency resolves to
-/// a `link:`/`file:` version, which the resolved-package readers already skip, so it never becomes
-/// an upgrade candidate in the first place.
-fn parse_pnpm_catalog_only_names(content: &str, excluded: &HashSet<String>) -> HashSet<String> {
-    let mut catalog: HashSet<String> = HashSet::new();
-    let mut otherwise: HashSet<String> = HashSet::new();
-    walk_pnpm_importer_entries_excluding(
-        content,
-        excluded,
-        |_member, name, specifier, _version| {
-            let Some(specifier) = specifier else {
-                return;
-            };
-            if specifier.starts_with("catalog:") {
-                catalog.insert(name.to_string());
-            } else {
-                otherwise.insert(name.to_string());
-            }
-        },
-    );
-    catalog.retain(|name| !otherwise.contains(name));
-    catalog
 }
 
 fn pnpm_lock_consistency_error(content: &str) -> Option<String> {
@@ -5401,50 +5357,6 @@ mod tests {
         "};
         assert_eq!(parse_pnpm_peer_requirements(lock), []);
         assert!(parse_pnpm_importer_members(lock, &HashSet::new()).is_empty());
-    }
-
-    /// Only names *every* declaring importer manages through the catalog count as
-    /// catalog-managed; a name one importer declares with a plain range keeps the normal resolve
-    /// path, since that importer's copy can still land.
-    #[test]
-    fn catalog_managed_names_require_every_declaring_importer_to_use_the_catalog() {
-        let lock = indoc! {"
-            lockfileVersion: '9.0'
-
-            importers:
-
-              .:
-                dependencies:
-                  react:
-                    specifier: 'catalog:'
-                    version: 18.3.1
-                  chalk:
-                    specifier: 'catalog:legacy'
-                    version: 4.1.2
-
-              apps/web:
-                dependencies:
-                  chalk:
-                    specifier: ^4.0.0
-                    version: 4.1.2
-
-            packages:
-
-              react@18.3.1:
-                resolution: {integrity: sha512-x}
-              chalk@4.1.2:
-                resolution: {integrity: sha512-y}
-        "};
-        let names = parse_pnpm_catalog_only_names(lock, &HashSet::new());
-        assert!(names.contains("react"), "catalog-only name detected");
-        assert!(
-            !names.contains("chalk"),
-            "a plain-range declaration keeps the name off the catalog hold"
-        );
-        // With `apps/web` excluded its plain range is not the run's to land, so the root's
-        // catalog-only `chalk` gets its truthful hold instead of an eternal resolver conflict.
-        let excluded = HashSet::from(["apps/web".to_string()]);
-        assert!(parse_pnpm_catalog_only_names(lock, &excluded).contains("chalk"));
     }
 
     #[test]

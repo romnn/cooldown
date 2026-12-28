@@ -162,6 +162,27 @@ old or accepted state without treating a rejected resolver trial as source-proje
 
 ## Whole-workspace landings (pnpm)
 
+Before asking pnpm to resolve, cooldown checks the rules recorded in `pnpm-lock.yaml`.
+When one of these rules holds a copy, the skipped row names the entry to edit.
+
+- **Catalogs.** If every included member declaring the copy uses a catalog, edit its entry
+  in `pnpm-workspace.yaml`. If a member also declares the copy directly, cooldown tries the
+  update unless a catalog range for that copy excludes the target. When a range rules out
+  a major upgrade, cooldown can still try a mature release on the current line.
+- **Overrides.** An override holds a copy only when every consumer is pinned to the current
+  version. A matching parent entry such as `grove>leaf` takes precedence over `leaf` for that
+  parent. A `$name` reference follows its declaration.
+- **Patches.** Update or remove an exact `patchedDependencies` entry if moving the copy would
+  leave the patch unused. Another consumer can keep it in use. With `allowUnusedPatches`
+  enabled, an unused patch does not block the update.
+
+When a member declares another version of the same package, cooldown leaves the indirect
+copy alone. If another upgrade moves some consumers to the target while the old copy is
+still needed, the lock comparison shows their move and the copy stays held. A replacement
+counts as applied when the old copy disappears and every remaining consumer of that copy
+moves to the target. If all consumers drop the dependency, both `upgrade` and
+`outdated --transitive` drop the hold.
+
 pnpm re-resolves the whole importer graph jointly, and an exact pin is a request for *every*
 importer that declares the package. pnpm can land it in some importers and leave one behind (a
 subtree whose peers bind the old copy), which would split a package the workspace resolved at a

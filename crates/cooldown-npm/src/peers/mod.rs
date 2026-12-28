@@ -552,7 +552,7 @@ fn attribute_peer_violation(
 
 /// The immutable inputs one whole-graph apply hands its peer-verified resolve loop: the plan to
 /// land, the pre-apply journal each round restores to, the multi-version names the resolve must not
-/// pin, the per-candidate transitive-advance verdicts, the transitive age floor, the
+/// pin, the selector bindings, the transitive age floor, the
 /// workspace-manifest peer contracts the lock is not authoritative for, and the exact manifest pins
 /// it must leave in place.
 #[derive(Clone, Copy)]
@@ -560,8 +560,7 @@ pub(crate) struct JointResolve<'a> {
     pub(crate) plan: &'a Plan,
     pub(crate) journal: &'a ProjectMutationJournal,
     pub(crate) multi_version: &'a HashSet<String>,
-    pub(crate) advance:
-        &'a std::collections::HashMap<crate::tool::AdvanceKey, crate::tool::TransitiveAdvance>,
+    pub(crate) advance: &'a crate::tool::Selectors,
     pub(crate) window_minutes: Option<i64>,
     pub(crate) workspace: &'a [WorkspacePeer],
     /// The baseline exact manifest pins every round's settled lock must leave in place.

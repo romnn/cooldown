@@ -214,7 +214,9 @@ struct RoomSearch {
 
 /// One round of `fix` planning: downgrades, unfixable violations, and metadata failures.
 struct FixPlan {
+    plan: Vec<Change>,
     changes: Vec<Change>,
+    rejected: Vec<RejectedUpgrade>,
     warnings: Vec<FixWarning>,
     /// The rollbacks that re-enter an advisory, each told as the step of its planned change and
     /// keyed by that change.
@@ -229,7 +231,7 @@ struct FixPlan {
     /// Keyed by [`ChangeKey`] — source version included — because two coexisting
     /// copies of one package can converge on the same rollback target while only one of them
     /// re-enters the advisory.
-    notes: Vec<(ChangeKey, String)>,
+    notes: HashMap<ChangeKey, String>,
     /// The pins the resolved graph holds, whose rooms a round searches only once its changes
     /// land nothing.
     held: HeldPins,
@@ -1110,8 +1112,7 @@ impl<'a, 'b> ProjectUpgradeExecutor<'a, 'b> {
         // Keep the executor's async state out of project orchestration and tracing wrappers.
         Box::pin(async move {
             let status = self.run_inner().await;
-            self.settle_copies().await;
-            self.settle_holds();
+            self.settle_pass().await;
             self.report_lock();
             status
         })
@@ -1144,19 +1145,23 @@ impl<'a, 'b> ProjectUpgradeExecutor<'a, 'b> {
     /// answered a hold after it was decided.
     ///
     /// A pass that broke off or could not read that graph keeps all of its holds.
-    fn settle_holds(&mut self) {
-        let graph = self.left_graph.take();
-        let rows = self.acc.items.extract_if(.., |item| item.skipped.is_some());
-        let mut held: Vec<UpgradeItem> = rows.collect();
-        if let Some(graph) = &graph {
-            held.retain(|item| {
-                let planned = self.planned_moves.get(&ChangeKey::of_item(item));
-                item.downgrade
-                    || planned.is_none_or(|planned| {
-                        !upgrade_answered(planned, &self.starting_graph, graph)
-                    })
+    async fn settle_pass(&mut self) {
+        if let Some(graph) = &self.left_graph {
+            self.acc.items.retain(|item| {
+                item.skipped.is_none()
+                    || item.downgrade
+                    || self
+                        .planned_moves
+                        .get(&ChangeKey::of_item(item))
+                        .is_none_or(|planned| {
+                            !upgrade_answered(planned, &self.starting_graph, graph)
+                        })
             });
         }
+        // Both reports read the holds that survived the final graph.
+        self.settle_copies().await;
+        let rows = self.acc.items.extract_if(.., |item| item.skipped.is_some());
+        let held: Vec<_> = rows.collect();
         self.note_fast_holds(&held);
         let mut holds = std::mem::take(&mut self.held_warnings);
         holds.extend(held.into_iter().map(|item| {
@@ -1170,6 +1175,7 @@ impl<'a, 'b> ProjectUpgradeExecutor<'a, 'b> {
                 report: HoldReport::Row(Box::new(item)),
             }
         }));
+        let graph = self.left_graph.take();
         let held = self.acc.held.entry(lock_key(self.ctx.pctx)).or_default();
         held.then(Held {
             holds,
@@ -1813,10 +1819,6 @@ impl<'a, 'b> ProjectUpgradeExecutor<'a, 'b> {
                 return ControlFlow::Break(conflict);
             }
         }
-        if lock_changes.is_empty() {
-            return ControlFlow::Continue(());
-        }
-
         self.run_lock_upgrades(lock_changes, state).await
     }
 
@@ -1826,22 +1828,31 @@ impl<'a, 'b> ProjectUpgradeExecutor<'a, 'b> {
     /// Only the best verified trial contributes changes to the report.
     async fn run_lock_upgrades(
         &mut self,
-        lock_changes: Vec<Change>,
+        plan: Vec<Change>,
         state: &mut TrialState,
     ) -> MutationFlow {
+        // A held copy can still move partly in any trial, including reconciliation.
+        // Keep it in the plan the writer observes, outside the candidates it tries.
+        let (candidates, rejected) = match self.partition_upgrades(&plan).await {
+            Ok(partition) => partition,
+            Err(error) => {
+                self.record_project_error(&error, None);
+                return ControlFlow::Break(MutationTerminated);
+            }
+        };
         self.ctx
             .progress
-            .candidates(&lock_changes, "checking upgrade policy");
+            .candidates(&candidates, "checking upgrade policy");
         let mut search = UpgradeSearch {
-            plan: lock_changes.clone(),
+            plan,
             baseline: state.clone(),
             graph: Arc::clone(&self.last_gate_graph),
             rollback: TrialRollback::default(),
             best: None,
-            rejected: Vec::new(),
+            rejected,
         };
-        let result = self.search_upgrade_trials(lock_changes, &mut search).await;
-        self.finish_upgrade_search(search, result, state)
+        let result = self.search_upgrade_trials(&candidates, &mut search).await;
+        self.finish_upgrade_search(search, result, state, &candidates)
     }
 
     /// Names the planned candidates that stayed held under `--fast`, which a run without it may
@@ -1907,6 +1918,7 @@ impl<'a, 'b> ProjectUpgradeExecutor<'a, 'b> {
         mut search: UpgradeSearch,
         result: ControlFlow<BatchOutcome>,
         state: &mut TrialState,
+        candidates: &[Change],
     ) -> MutationFlow {
         self.last_gate_graph = search.graph;
         let outcomes = match (result, search.best) {
@@ -1934,40 +1946,42 @@ impl<'a, 'b> ProjectUpgradeExecutor<'a, 'b> {
         let conflict = outcomes.iter().any(BatchOutcome::has_restore_conflict);
         let flow = self.merge_batch_outcomes(outcomes);
         if !conflict {
-            self.record_rejected_upgrade_changes(search.rejected);
+            self.record_rejections(search.rejected);
         }
         // Fallback changes target versions, but progress owns the original planned keys.
-        self.ctx.progress.candidates_decided(&search.plan);
+        self.ctx.progress.candidates_decided(candidates);
         if flow.is_continue() {
-            self.searched.extend(search.plan.iter().map(ChangeKey::of));
+            self.searched.extend(candidates.iter().map(ChangeKey::of));
         }
         flow
     }
 
     async fn search_upgrade_trials(
         &mut self,
-        changes: Vec<Change>,
+        changes: &[Change],
         search: &mut UpgradeSearch,
     ) -> ControlFlow<BatchOutcome> {
-        match self.try_upgrade_group(&changes, search).await? {
-            UpgradeTrialResult::Settled(mut trial) => {
-                search.rejected = self.trial_holds(&changes, &mut trial);
-                search.best = Some(trial);
-            }
-            UpgradeTrialResult::Aborted(outcomes) => {
-                return ControlFlow::Break(
-                    self.settle_aborted_trial(&mut search.rollback, outcomes),
-                );
-            }
-            UpgradeTrialResult::Blocked(block) if changes.len() == 1 => {
-                search.rejected.extend(
-                    changes
-                        .into_iter()
-                        .map(|change| block.clone().reject(change)),
-                );
-            }
-            UpgradeTrialResult::Blocked(_) => {
-                self.select_safe_upgrade_changes(changes, search).await?;
+        if !changes.is_empty() {
+            match self.try_upgrade_group(changes, search).await? {
+                UpgradeTrialResult::Settled(mut trial) => {
+                    search
+                        .rejected
+                        .extend(self.trial_holds(changes, &mut trial));
+                    search.best = Some(trial);
+                }
+                UpgradeTrialResult::Aborted(outcomes) => {
+                    return ControlFlow::Break(
+                        self.settle_aborted_trial(&mut search.rollback, outcomes),
+                    );
+                }
+                UpgradeTrialResult::Blocked(block) => {
+                    if let [change] = changes {
+                        search.rejected.push(block.reject(change.clone()));
+                    } else {
+                        self.select_safe_upgrade_changes(changes.to_vec(), search)
+                            .await?;
+                    }
+                }
             }
         }
         let fallback = self.ctx.writer.target_fallback();
@@ -2687,7 +2701,7 @@ impl<'a, 'b> ProjectUpgradeExecutor<'a, 'b> {
 
     /// Reports each rejected candidate as held, with the same strict verdict its skip row would
     /// carry from a committed batch (see [`conservative_hold`]).
-    fn record_rejected_upgrade_changes(&mut self, rejected: Vec<RejectedUpgrade>) {
+    fn record_rejections(&mut self, rejected: Vec<RejectedUpgrade>) {
         for RejectedUpgrade { change, block } in rejected {
             match block {
                 TrialBlock::Held(skip) => self.record_change_skip(&change, Some(skip)),
@@ -2914,11 +2928,8 @@ impl<'a, 'b> ProjectUpgradeExecutor<'a, 'b> {
         let mut deferred = HashSet::new();
         let mut deferred_copies = Vec::new();
         for (copy, fact) in judged.iter().enumerate() {
-            let FetchedRelease {
-                dependency: dep,
-                result,
-            } = fact;
-            let Judged { releases, verdict } = match result {
+            let dep = &fact.dependency;
+            let Judged { releases, verdict } = match &fact.result {
                 Ok(judged) => judged,
                 Err(error) => {
                     let diagnostic = self.project_diag(error, Some(&dep.package.name));
@@ -3011,6 +3022,56 @@ impl<'a, 'b> ProjectUpgradeExecutor<'a, 'b> {
             changes: planned,
             deferred,
         }
+    }
+
+    /// Judge the current-line targets against the same lock as the primary requests.
+    /// Only a primary rejection earns a row.
+    async fn partition_upgrades(
+        &mut self,
+        plan: &[Change],
+    ) -> cooldown_core::Result<(Vec<Change>, Vec<RejectedUpgrade>)> {
+        let mut candidates = plan.to_vec();
+        let mut alternatives = HashMap::new();
+        candidates.extend(plan.iter().filter_map(|change| {
+            let key = ChangeKey::of(change);
+            let target = self.fallback_changes.get(&key)?.current_line.as_ref()?;
+            alternatives.insert(ChangeKey::of(target), key);
+            Some(target.clone())
+        }));
+        let mut rejected = self.static_holds(&mut candidates).await?;
+        if !alternatives.is_empty() {
+            candidates.retain(|change| !alternatives.contains_key(&ChangeKey::of(change)));
+            rejected.retain(|item| {
+                let key = ChangeKey::of(&item.change);
+                let Some(targets) = alternatives
+                    .get(&key)
+                    .and_then(|k| self.fallback_changes.get_mut(k))
+                else {
+                    return true;
+                };
+                targets.current_line = None;
+                false
+            });
+        }
+        Ok((candidates, rejected))
+    }
+
+    async fn static_holds(
+        &self,
+        planned: &mut Vec<Change>,
+    ) -> cooldown_core::Result<Vec<RejectedUpgrade>> {
+        let skipped = self
+            .ctx
+            .writer
+            .static_holds(&self.ctx.pctx.project, planned, &self.excluded_members)
+            .await?;
+        Ok(skipped
+            .into_iter()
+            .map(|skip| {
+                let (change, info) = Self::skip_info(skip);
+                TrialBlock::Held(info).reject(change)
+            })
+            .collect())
     }
 
     /// Keeps a first plan's facts, and the copies it deferred to a follower replan, when
@@ -3422,7 +3483,7 @@ impl<'a, 'b> ProjectUpgradeExecutor<'a, 'b> {
         let advisories = self.advisories.clone();
         let mut planned = Vec::new();
         let mut warnings = Vec::new();
-        let mut notes = Vec::new();
+        let mut notes = HashMap::new();
         let mut errors = Vec::new();
         let (evaluated, violations) = self
             .evaluate_fix_candidates(deps, authority, &rctx, advisories.as_deref(), &mut errors)
@@ -3475,6 +3536,15 @@ impl<'a, 'b> ProjectUpgradeExecutor<'a, 'b> {
             planned.push(change);
         }
         sort_planned_changes(&mut planned);
+        let plan = planned.clone();
+        let rejected = self
+            .static_holds(&mut planned)
+            .await
+            .unwrap_or_else(|error| {
+                errors.push(self.project_diag(&error, None));
+                planned.clear();
+                Vec::new()
+            });
         let held = if graph_held.is_empty() {
             HeldPins::default()
         } else {
@@ -3487,7 +3557,9 @@ impl<'a, 'b> ProjectUpgradeExecutor<'a, 'b> {
             }
         };
         FixPlan {
+            plan,
             changes: planned,
+            rejected,
             warnings,
             notes,
             held,
@@ -3620,19 +3692,33 @@ impl<'a, 'b> ProjectUpgradeExecutor<'a, 'b> {
                     continue;
                 }
             };
-            let planned = self.room_proposals(proposals, &held.graph, &positions);
-            let moves = planned
-                .first()
-                .map(|proposal| {
-                    proposal
-                        .changes
-                        .iter()
-                        .filter(|change| change.package.name != dep.package.name)
-                        .map(|change| format!("{} to {}", change.package.name, change.to))
-                        .collect::<Vec<_>>()
-                        .join(", ")
-                })
-                .unwrap_or_default();
+            let mut planned = Vec::new();
+            let mut blocked = None;
+            // Each room has to land whole. Removing only its held changes would
+            // try a different proposal from the one the graph admitted.
+            for mut proposal in self.room_proposals(proposals, &held.graph, &positions) {
+                match self.static_holds(&mut proposal.changes).await {
+                    Ok(items) if items.is_empty() => planned.push(proposal),
+                    Ok(items) => blocked = items.into_iter().next().map(|item| item.block),
+                    Err(error) => round
+                        .errors
+                        .push(self.project_diag(&error, Some(&dep.package.name))),
+                }
+            }
+            let Some(first) = planned.first() else {
+                round.warnings.push(warning(match &blocked {
+                    Some(TrialBlock::Held(skip)) => Some(&skip.message),
+                    _ => None,
+                }));
+                continue;
+            };
+            let moves = first
+                .changes
+                .iter()
+                .filter(|change| change.package.name != dep.package.name)
+                .map(|change| format!("{} to {}", change.package.name, change.to))
+                .collect::<Vec<_>>()
+                .join(", ");
             round.rooms.push(RoomPlan {
                 held: dep.package.name.clone(),
                 proposals: planned,
@@ -3731,27 +3817,17 @@ impl<'a, 'b> ProjectUpgradeExecutor<'a, 'b> {
             trial: &[],
         };
         for _ in 0..budget {
-            let FixPlan {
-                changes,
-                mut warnings,
-                notes,
-                held,
-                errors,
-            } = self.plan_fix_changes(&deps, authority).await;
-            self.acc.errors.extend(errors);
+            let mut fix = self.plan_fix_changes(&deps, authority).await;
+            self.acc.errors.append(&mut fix.errors);
             let mut applied = 0;
-            let mut failed = false;
             let mut stalled = None;
-            if !changes.is_empty() {
+            if !fix.changes.is_empty() {
                 self.ctx
                     .progress
-                    .candidates(&changes, "checking cooldown fixes");
-                let decided = changes.clone();
-                let notes = notes.into_iter().collect();
-                let mut outcome = Box::pin(self.apply_fix_round(changes, notes, state)).await;
-                self.ctx.progress.candidates_decided(&decided);
+                    .candidates(&fix.changes, "checking cooldown fixes");
+                let mut outcome = Box::pin(self.apply_fix_round(&fix, state)).await;
+                self.ctx.progress.candidates_decided(&fix.changes);
                 applied = outcome.applied_count();
-                failed = outcome.errored_count() > 0;
                 Self::advance_trial_state(&outcome, state);
                 let ended = outcome.has_restore_conflict() || cooldown_core::interrupt::requested();
                 if applied > 0 {
@@ -3759,9 +3835,7 @@ impl<'a, 'b> ProjectUpgradeExecutor<'a, 'b> {
                     outcome.take_holds();
                 }
                 if applied > 0 || ended {
-                    if let ControlFlow::Break(conflict) = self.merge_batch_outcome(outcome) {
-                        return ControlFlow::Break(conflict);
-                    }
+                    self.merge_batch_outcome(outcome)?;
                 } else {
                     // So does the round after a room that lands.
                     stalled = Some(outcome);
@@ -3771,23 +3845,24 @@ impl<'a, 'b> ProjectUpgradeExecutor<'a, 'b> {
                 // Rooms are searched only once a round's own changes landed nothing and failed
                 // nothing: a later round may free a held pin, and a failed one says the project
                 // is in no state for another trial.
-                if failed {
-                    warnings.extend(held.unsearched());
-                    self.emit_fix_warnings(warnings);
-                    return self.merge_batch_outcomes(stalled);
-                }
-                let round = Box::pin(self.plan_rooms(held, authority, limits)).await;
-                self.acc.errors.extend(round.errors);
-                warnings.extend(round.warnings);
-                let search = Box::pin(self.make_room(round.rooms, &[], state, None)).await;
-                warnings.extend(search.warnings);
-                for outcome in search.outcomes {
-                    if let ControlFlow::Break(conflict) = self.merge_batch_outcome(outcome) {
-                        return ControlFlow::Break(conflict);
+                let landed = if stalled.as_ref().is_some_and(|o| o.errored_count() > 0) {
+                    fix.warnings.extend(fix.held.unsearched());
+                    false
+                } else {
+                    let round = Box::pin(self.plan_rooms(fix.held, authority, limits)).await;
+                    self.acc.errors.extend(round.errors);
+                    fix.warnings.extend(round.warnings);
+                    let search =
+                        Box::pin(self.make_room(round.rooms, &fix.plan, state, None)).await;
+                    fix.warnings.extend(search.warnings);
+                    for outcome in search.outcomes {
+                        self.merge_batch_outcome(outcome)?;
                     }
-                }
-                if !search.landed {
-                    self.emit_fix_warnings(warnings);
+                    search.landed
+                };
+                if !landed {
+                    self.record_rejections(fix.rejected);
+                    self.emit_fix_warnings(fix.warnings);
                     return self.merge_batch_outcomes(stalled);
                 }
             }
@@ -3803,32 +3878,27 @@ impl<'a, 'b> ProjectUpgradeExecutor<'a, 'b> {
         // while the very next `check` fails. One plan-only pass turns them into warnings (each
         // marking the run incomplete); its still-plannable changes are deliberately not applied —
         // the budget is spent.
-        let FixPlan {
-            changes,
-            mut warnings,
-            // This pass deliberately applies nothing, and a note may only publish once its
-            // change's landing is verified — see `FixPlan::notes`.
-            notes: _,
-            held,
-            errors,
-        } = self.plan_fix_changes(&deps, authority).await;
-        self.acc.errors.extend(errors);
+        // This pass applies nothing, so none of its advisory notes can be published.
+        let mut fix = self.plan_fix_changes(&deps, authority).await;
+        self.acc.errors.extend(fix.errors);
+        self.record_rejections(fix.rejected);
         // A graph-held pin may still have a room this pass does not search.
-        let pins = changes
+        let pins = fix
+            .changes
             .iter()
             .filter_map(|change| self.planned_moves.get(&ChangeKey::of(change)))
             .map(|planned| planned.release.clone())
-            .chain(held.releases());
+            .chain(fix.held.releases());
         for release in pins {
             let (name, from) = (&release.package.name, &release.version);
-            warnings.push(FixWarning {
+            fix.warnings.push(FixWarning {
                 message: format!(
                     "{name}@{from} is still younger than its cooldown after {budget} fix rounds; rerun fix"
                 ),
                 release,
             });
         }
-        self.emit_fix_warnings(warnings);
+        self.emit_fix_warnings(fix.warnings);
         ControlFlow::Continue(())
     }
 
@@ -3839,18 +3909,13 @@ impl<'a, 'b> ProjectUpgradeExecutor<'a, 'b> {
     /// round was planned on, and the one that lands is the round's result.
     /// What it left out is planned again on the graph it leaves, if that still needs it, so only a
     /// round that lands nothing holds its changes.
-    async fn apply_fix_round(
-        &mut self,
-        changes: Vec<Change>,
-        notes: HashMap<ChangeKey, String>,
-        state: &TrialState,
-    ) -> BatchOutcome {
+    async fn apply_fix_round(&mut self, fix: &FixPlan, state: &TrialState) -> BatchOutcome {
         let ends_round = |outcome: &BatchOutcome| {
             outcome.applied_count() > 0
                 || outcome.errored_count() > 0
                 || outcome.has_restore_conflict()
         };
-        let mut round = self.apply_fix_batch(changes.clone(), &notes, state).await;
+        let mut round = self.apply_fix_batch(&fix.changes, fix, state, None).await;
         if ends_round(&round) {
             return round;
         }
@@ -3858,8 +3923,8 @@ impl<'a, 'b> ProjectUpgradeExecutor<'a, 'b> {
             return round;
         };
         let mut holds = round.take_holds();
-        for attempt in smaller_fix_rounds(&changes) {
-            let mut outcome = self.apply_fix_batch(attempt.clone(), &notes, state).await;
+        for attempt in smaller_fix_rounds(&fix.changes) {
+            let mut outcome = self.apply_fix_batch(&attempt, fix, state, None).await;
             if ends_round(&outcome) {
                 return outcome;
             }
@@ -3878,7 +3943,7 @@ impl<'a, 'b> ProjectUpgradeExecutor<'a, 'b> {
                 }
             }
         }
-        for change in &changes {
+        for change in &fix.changes {
             let held = holds.remove(&ChangeKey::of(change));
             let held = held.unwrap_or_else(|| refusal.clone());
             round.items.push(self.change_skip_item(change, Some(held)));
@@ -3888,19 +3953,20 @@ impl<'a, 'b> ProjectUpgradeExecutor<'a, 'b> {
 
     async fn apply_fix_batch(
         &mut self,
-        changes: Vec<Change>,
-        notes: &HashMap<ChangeKey, String>,
+        changes: &[Change],
+        fix: &FixPlan,
         state: &TrialState,
+        rollback: Option<&mut TrialRollback>,
     ) -> BatchOutcome {
         let provenance = BatchProvenance {
-            notes: notes.clone(),
+            notes: fix.notes.clone(),
             made_room_for: None,
         };
         self.apply_batch_with_rollback(
-            changes,
-            &[],
+            changes.to_vec(),
+            &fix.plan,
             state,
-            None,
+            rollback,
             provenance,
             TargetSearch::Exhaustive,
         )
@@ -3928,9 +3994,6 @@ impl<'a, 'b> ProjectUpgradeExecutor<'a, 'b> {
         withheld: &[Change],
     ) -> Vec<BatchOutcome> {
         let mut outcomes = Vec::new();
-        if !state.reconcile_needed {
-            return outcomes;
-        }
         state.reconcile_needed = false;
         let authority = FixAuthority {
             transitive: TransitiveGate::Enforce,
@@ -3950,35 +4013,20 @@ impl<'a, 'b> ProjectUpgradeExecutor<'a, 'b> {
                     return outcomes;
                 }
             };
-            let FixPlan {
-                changes,
-                // The gate over the trial's final graph decides what the upgrade answers for.
-                warnings: _,
-                notes,
-                held,
-                errors,
-            } = self.plan_fix_changes(&deps, authority).await;
-            if !errors.is_empty() {
+            // The gate over the trial's final graph decides what the upgrade answers for.
+            let mut fix = self.plan_fix_changes(&deps, authority).await;
+            fix.plan.extend_from_slice(withheld);
+            if !fix.errors.is_empty() {
                 let mut outcome = BatchOutcome::default();
-                outcome.errors = errors;
+                outcome.errors = fix.errors;
                 outcome.strict_incomplete = true;
                 outcomes.push(outcome);
                 return outcomes;
             }
             let mut applied = 0;
-            if !changes.is_empty() {
+            if !fix.changes.is_empty() {
                 let outcome = self
-                    .apply_batch_with_rollback(
-                        changes,
-                        withheld,
-                        state,
-                        Some(&mut *rollback),
-                        BatchProvenance {
-                            notes: notes.into_iter().collect(),
-                            made_room_for: None,
-                        },
-                        TargetSearch::Exhaustive,
-                    )
+                    .apply_fix_batch(&fix.changes, &fix, state, Some(rollback))
                     .await;
                 applied = outcome.applied_count();
                 let failed = outcome.errored_count() > 0 || outcome.has_restore_conflict();
@@ -3999,14 +4047,14 @@ impl<'a, 'b> ProjectUpgradeExecutor<'a, 'b> {
                     rooms_for: Some(&introduced),
                     trial: withheld,
                 };
-                let round = Box::pin(self.plan_rooms(held, authority, limits)).await;
+                let round = Box::pin(self.plan_rooms(fix.held, authority, limits)).await;
                 if !round.errors.is_empty() {
                     let mut outcome = BatchOutcome::default();
                     outcome.errors = round.errors;
                     outcomes.push(outcome);
                     return outcomes;
                 }
-                let search = self.make_room(round.rooms, withheld, state, Some(&mut *rollback));
+                let search = self.make_room(round.rooms, &fix.plan, state, Some(&mut *rollback));
                 let search = Box::pin(search).await;
                 outcomes.extend(search.outcomes);
                 if !search.landed {
@@ -4181,20 +4229,6 @@ impl<'a, 'b> ProjectUpgradeExecutor<'a, 'b> {
         // errors: rendering them as skips would hide a real defect behind "the resolver rejected
         // this change" and a `0 errors` summary.
         self.add_recovery_errors(&mut outcome, mutation.rejected);
-        if let Err(error) = validate_edge_rebinds(&report.edge_rebinds) {
-            self.restore_journal_into_outcome(journal, &expected, &mut outcome);
-            self.add_change_errors(&mut outcome, &error, &changes);
-            return outcome;
-        }
-        let whole = provenance.made_room_for.is_some();
-        if report.applied.is_empty() {
-            // A refused room is told by its held warning, not by skip rows for its parts.
-            if !whole {
-                self.add_batch_skips(&mut outcome, report.skipped);
-            }
-            self.restore_journal_into_outcome(journal, &expected, &mut outcome);
-            return outcome;
-        }
         let report = match self.verify_apply_report(report, &changes).await {
             Ok(report) => report,
             Err(error) => {
@@ -4204,6 +4238,7 @@ impl<'a, 'b> ProjectUpgradeExecutor<'a, 'b> {
             }
         };
 
+        let whole = provenance.made_room_for.is_some();
         let report = self.classify_batch_report(report, &changes, whole, &mut outcome);
         if !report.planned_applied {
             // No requested target landed, or a room did not land whole: roll any resolver movement
@@ -4518,7 +4553,10 @@ impl<'a, 'b> ProjectUpgradeExecutor<'a, 'b> {
         // once the batch commits below.
         let collateral = collateral_rows(&report.applied, changes);
         if planned_applied || !whole {
-            self.add_batch_skips(outcome, report.skipped);
+            outcome.items.extend(report.skipped.into_iter().map(|skip| {
+                let (change, info) = Self::skip_info(skip);
+                self.change_skip_item(&change, Some(info))
+            }));
         }
         VerifiedBatchReport {
             applied,
@@ -4983,6 +5021,10 @@ impl<'a, 'b> ProjectUpgradeExecutor<'a, 'b> {
         report: ApplyReport,
         planned: &[Change],
     ) -> cooldown_core::Result<ApplyReport> {
+        validate_edge_rebinds(&report.edge_rebinds)?;
+        if report.applied.is_empty() {
+            return Ok(report);
+        }
         let mut deps = self
             .ctx
             .reader
@@ -5033,34 +5075,31 @@ impl<'a, 'b> ProjectUpgradeExecutor<'a, 'b> {
         Ok(report)
     }
 
-    /// Record each held candidate (uv lowered it below its ceiling, or the resolve rejected it) as a
-    /// skip, naming the package that blocks it via [`conflict_skip_message`].
-    fn add_batch_skips(&self, outcome: &mut BatchOutcome, skipped: Vec<cooldown_core::Skipped>) {
-        for skipped in skipped {
-            // Self-blame (a ceiling whose capping package the adapter could not name, or a
-            // rejection with nothing to blame) must be dropped on the package identity, before
-            // labeling: a registry suffix on the label ("… from proxy.golang.org") would defeat
-            // [`conflict_skip_message`]'s name-based self check and render "held: conflicts with
-            // <itself>".
-            let offending = skipped
-                .offending
-                .filter(|package| *package != skipped.change.package)
-                .map(|package| package_label(&package));
-            let change = skipped.change;
-            // An adapter-supplied detail (e.g. the dependent's verbatim peer range) beats the
-            // generic per-reason message — it carries facts only the adapter knows.
-            let message = skipped.detail.unwrap_or_else(|| {
-                conflict_skip_message(skipped.reason, offending.as_deref(), &change.package.name)
-            });
-            outcome.items.push(self.change_skip_item(
-                &change,
-                Some(SkippedInfo {
-                    reason: skipped.reason,
-                    message,
-                    offending,
-                }),
-            ));
-        }
+    /// Use the same explanation for a project constraint and a hold from a resolver trial.
+    fn skip_info(skipped: Skipped) -> (Change, SkippedInfo) {
+        // Self-blame (a ceiling whose capping package the adapter could not name, or a
+        // rejection with nothing to blame) must be dropped on the package identity, before
+        // labeling: a registry suffix on the label ("… from proxy.golang.org") would defeat
+        // [`conflict_skip_message`]'s name-based self check and render "held: conflicts with
+        // <itself>".
+        let offending = skipped
+            .offending
+            .filter(|package| *package != skipped.change.package)
+            .map(|package| package_label(&package));
+        let change = skipped.change;
+        // An adapter-supplied detail (e.g. the dependent's verbatim peer range) beats the
+        // generic per-reason message — it carries facts only the adapter knows.
+        let message = skipped.detail.unwrap_or_else(|| {
+            conflict_skip_message(skipped.reason, offending.as_deref(), &change.package.name)
+        });
+        (
+            change,
+            SkippedInfo {
+                reason: skipped.reason,
+                message,
+                offending,
+            },
+        )
     }
 
     /// The cooldown gate over a committed batch, whose joint resolve may drag a fresh version into
@@ -5736,29 +5775,24 @@ impl<'a, 'b> ProjectUpgradeExecutor<'a, 'b> {
 
 /// Whether a hold for `reason` is conservative-correct under `mode` rather than a failed move,
 /// so it never makes a `--strict` run incomplete.
+///
+/// An `upgrade` that a policy or the project's own declaration holds leaves the matured older
+/// version in place, and failing for it would leave a project with such a declaration unable to
+/// ever pass.
+/// A hold of a `fix` leaves the violation in the graph, whatever its reason.
 fn conservative_hold(reason: SkipReason, mode: PlanMode) -> bool {
-    // Deliberate policy holds are conservative-correct, not failed upgrades.
-    matches!(
-        reason,
-        SkipReason::NeedsMajor
-            | SkipReason::DeclaredBoundHeld
-            | SkipReason::DistTagHeld
-            | SkipReason::RustVersionHeld
-            | SkipReason::MultiVersionHeld
-    )
-    // `NotEligible` says cooldown has no editable requirement to act on (a transitive-only
-    // or path/git dep, an unscopable override, a pnpm catalog-managed pin). Under forward
-    // `upgrade` the dep merely stays on its already-matured older version — conservative-
-    // correct, and permanently so: failing `--strict` would make e.g. a catalog-using repo
-    // unable to ever pass, with no cooldown-side remedy. Under `fix` the same hold leaves a
-    // live cooldown violation in the graph, so it still fails strict, consistent with fix's
-    // other unfixable-hold paths (graph-held, no matured older release).
-    || (reason == SkipReason::NotEligible && matches!(mode, PlanMode::Upgrade { .. }))
-    // An exact manifest pin or a configured `max-major` holding a forward move is the author's own
-    // choice, so an `upgrade` leaves the matured older version in place; holding a `fix` downgrade
-    // leaves the violation, and the run is incomplete until the pin or the ceiling is edited.
-    || (matches!(reason, SkipReason::PinHeld | SkipReason::MaxMajorHeld)
-        && matches!(mode, PlanMode::Upgrade { .. }))
+    matches!(mode, PlanMode::Upgrade { .. })
+        && matches!(
+            reason,
+            SkipReason::NeedsMajor
+                | SkipReason::DeclaredBoundHeld
+                | SkipReason::DistTagHeld
+                | SkipReason::RustVersionHeld
+                | SkipReason::MultiVersionHeld
+                | SkipReason::NotEligible
+                | SkipReason::PinHeld
+                | SkipReason::MaxMajorHeld
+        )
 }
 
 /// The skip message for a direct dependency an authored exact pin holds below `target`: the pin,

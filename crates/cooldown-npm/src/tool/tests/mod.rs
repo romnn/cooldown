@@ -1105,24 +1105,12 @@ fn pnpm_sync_tool_proving(
 }
 
 /// A sync tool for `root` whose lock holds every `versions` entry from the configured
-/// registry, and whose scripted pnpm 11 answers `config list` with the shell `routing` and
-/// sets no window of its own.
+/// registry, and whose scripted pnpm 11 answers `config list` with the shell `routing`.
 #[cfg(unix)]
 fn pnpm_sync_tool_routed(
     root: &Utf8Path,
     versions: &[(&str, &str)],
     routing: &str,
-) -> eyre::Result<(tempfile::TempDir, NpmTool<Pnpm>)> {
-    pnpm_sync_tool_scripted(root, versions, routing, "echo 'undefined'; exit 0")
-}
-
-/// Like [`pnpm_sync_tool_routed`], with the shell `config_get` answering every `config get`.
-#[cfg(unix)]
-fn pnpm_sync_tool_scripted(
-    root: &Utf8Path,
-    versions: &[(&str, &str)],
-    routing: &str,
-    config_get: &str,
 ) -> eyre::Result<(tempfile::TempDir, NpmTool<Pnpm>)> {
     use std::fmt::Write as _;
     use std::os::unix::fs::PermissionsExt as _;
@@ -1148,8 +1136,6 @@ fn pnpm_sync_tool_scripted(
             case "$*" in
               *"config list"*)
                 {routing} ;;
-              *"config get"*)
-                {config_get} ;;
               *"--version"*)
                 echo '11.8.0'; exit 0 ;;
             esac
@@ -1316,25 +1302,11 @@ fn sync_tempdir() -> eyre::Result<(tempfile::TempDir, Utf8PathBuf)> {
 
 /// A sync tool for `root` whose lock holds `foo@1.0.0` (ten days old), `young@1.0.0` (one
 /// day old) and `stale@1.0.0`, whose file lists the exact entry of `stale`, and whose
-/// scripted pnpm answers every `config get` with the shell `config_get`.
+/// scripted pnpm answers the settings query with `listing`.
 #[cfg(unix)]
 fn bound_fixture(
     root: &Utf8Path,
-    config_get: &str,
-) -> eyre::Result<(tempfile::TempDir, NpmTool<Pnpm>)> {
-    bound_fixture_listing(
-        root,
-        r#"echo '{"registry":"https://registry.npmjs.org/"}'; exit 0"#,
-        config_get,
-    )
-}
-
-/// Like [`bound_fixture`], with the shell `routing` answering every `config list`.
-#[cfg(unix)]
-fn bound_fixture_listing(
-    root: &Utf8Path,
-    routing: &str,
-    config_get: &str,
+    listing: &str,
 ) -> eyre::Result<(tempfile::TempDir, NpmTool<Pnpm>)> {
     std::fs::write(
         root.join("pnpm-workspace.yaml"),
@@ -1345,11 +1317,10 @@ fn bound_fixture_listing(
               - "stale@1.0.0"
         "#},
     )?;
-    pnpm_sync_tool_scripted(
+    pnpm_sync_tool_routed(
         root,
         &[("foo", "1.0.0"), ("young", "1.0.0"), ("stale", "1.0.0")],
-        routing,
-        config_get,
+        listing,
     )
 }
 
@@ -1406,7 +1377,8 @@ fn written_entries(
 #[tokio::test]
 async fn a_bounded_sync_keeps_the_entries_when_pnpms_window_outgrows_the_bound() -> eyre::Result<()>
 {
-    let fourteen_days = "echo 20160; exit 0";
+    let fourteen_days =
+        r#"echo '{"registry":"https://registry.npmjs.org/","minimumReleaseAge":20160}'; exit 0"#;
 
     // Full evaluation: pnpm's longer window makes the ten-day-old pin young, so it is granted.
     let (_full_dir, full_root) = sync_tempdir()?;
@@ -1419,7 +1391,16 @@ async fn a_bounded_sync_keeps_the_entries_when_pnpms_window_outgrows_the_bound()
             true,
         )
         .await?;
-    assert!(sync_warnings(&report).is_empty(), "{report:?}");
+    assert!(
+        matches!(
+            sync_warnings(&report),
+            [Diagnostic {
+                kind: DiagnosticKind::StricterNative,
+                ..
+            }]
+        ),
+        "{report:?}"
+    );
     tool.write_native(
         &pnpm_sync_project(&full_root),
         &ten_day_pin_policy(false),
@@ -1456,7 +1437,10 @@ async fn a_bounded_sync_keeps_the_entries_when_pnpms_window_outgrows_the_bound()
 
     // Bounded evaluation whose bound holds: it syncs as the full evaluation does.
     let (_held_dir, held_root) = sync_tempdir()?;
-    let (_cache, tool) = bound_fixture(&held_root, "echo 10080; exit 0")?;
+    let (_cache, tool) = bound_fixture(
+        &held_root,
+        r#"echo '{"registry":"https://registry.npmjs.org/","minimumReleaseAge":10080}'; exit 0"#,
+    )?;
     let report = tool
         .write_native(
             &pnpm_sync_project(&held_root),
@@ -1466,7 +1450,10 @@ async fn a_bounded_sync_keeps_the_entries_when_pnpms_window_outgrows_the_bound()
         .await?;
     let held = written_entries(&held_root.join("pnpm-workspace.yaml"), &report)?;
     let (_control_dir, control_root) = sync_tempdir()?;
-    let (_cache, tool) = bound_fixture(&control_root, "echo 10080; exit 0")?;
+    let (_cache, tool) = bound_fixture(
+        &control_root,
+        r#"echo '{"registry":"https://registry.npmjs.org/","minimumReleaseAge":10080}'; exit 0"#,
+    )?;
     let report = tool
         .write_native(
             &pnpm_sync_project(&control_root),
@@ -1532,10 +1519,15 @@ async fn a_bounded_override_warning_names_no_version_past_the_bound() -> eyre::R
     let (_dir, root) = sync_tempdir()?;
     // pnpm's window is the written seven days at the write and fourteen days in the listing
     // after it.
-    let (_cache, tool) = bound_fixture_listing(
+    let (_cache, tool) = bound_fixture(
         &root,
-        r#"echo '{"registry":"https://registry.npmjs.org/","minimumReleaseAge":20160,"minimumReleaseAgeExclude":["young@1.0.0"]}'; exit 0"#,
-        "echo 10080; exit 0",
+        indoc! {r#"
+            if grep -q 'stale@' pnpm-workspace.yaml; then
+              echo '{"registry":"https://registry.npmjs.org/","minimumReleaseAge":10080}'
+            else
+              echo '{"registry":"https://registry.npmjs.org/","minimumReleaseAge":20160,"minimumReleaseAgeExclude":["young@1.0.0"]}'
+            fi
+            exit 0"#},
     )?;
 
     let report = tool
@@ -1573,13 +1565,12 @@ async fn a_failed_scope_probe_does_not_decide_the_writers_routing() -> eyre::Res
         "#},
     )?;
     // The first `config list` fails and every later one succeeds.
-    let (_cache, tool) = pnpm_sync_tool_scripted(
+    let (_cache, tool) = pnpm_sync_tool_routed(
         &root,
         &[("foo", "1.0.0"), ("young", "1.0.0"), ("stale", "1.0.0")],
         indoc! {r#"
             if [ -f "$0.listed" ]; then echo '{"registry":"https://registry.npmjs.org/"}'; exit 0; fi
             touch "$0.listed"; exit 1"#},
-        "echo 10080; exit 0",
     )?;
     let project = pnpm_sync_project(&root);
     let policy = ten_day_pin_policy(false);
@@ -1604,7 +1595,7 @@ async fn the_admission_scope_falls_back_to_every_version() -> eyre::Result<()> {
     let fourteen_days = Some(cooldown_core::WindowSpec::MinAge(
         jiff::SignedDuration::from_hours(24 * 14),
     ));
-    let undefined = "echo 'undefined'; exit 0";
+    let undefined = "echo '{}'; exit 0";
     let cases = [
         (
             "freeze",
@@ -1642,7 +1633,7 @@ async fn the_admission_scope_falls_back_to_every_version() -> eyre::Result<()> {
         (
             "stricter floor",
             fourteen_days.clone(),
-            "echo 20161; exit 0",
+            r#"echo '{"registry":"https://registry.npmjs.org/","minimumReleaseAge":20161}'; exit 0"#,
             false,
             false,
         ),
@@ -1650,12 +1641,12 @@ async fn the_admission_scope_falls_back_to_every_version() -> eyre::Result<()> {
         (
             "equal floor",
             fourteen_days,
-            "echo 20160; exit 0",
+            r#"echo '{"registry":"https://registry.npmjs.org/","minimumReleaseAge":20160}'; exit 0"#,
             false,
             true,
         ),
     ];
-    for (case, window, config_get, pnpmfile, bounded) in cases {
+    for (case, window, listing, pnpmfile, bounded) in cases {
         let directory = tempfile::tempdir()?;
         let root = Utf8PathBuf::from_path_buf(directory.path().to_owned())
             .map_err(|path| eyre::eyre!("temporary path is not UTF-8: {}", path.display()))?;
@@ -1669,12 +1660,7 @@ async fn the_admission_scope_falls_back_to_every_version() -> eyre::Result<()> {
         if pnpmfile {
             std::fs::write(root.join(".pnpmfile.cjs"), "module.exports = {}\n")?;
         }
-        let (_cache, tool) = pnpm_sync_tool_scripted(
-            &root,
-            &[("foo", "1.0.0")],
-            r#"echo '{"registry":"https://registry.npmjs.org/"}'; exit 0"#,
-            config_get,
-        )?;
+        let (_cache, tool) = pnpm_sync_tool_routed(&root, &[("foo", "1.0.0")], listing)?;
         let policy = ResolvedPolicy {
             default_window: window,
             ..pnpm_sync_policy(&[], Some(&[]))
@@ -2056,9 +2042,7 @@ async fn write_native_warns_about_an_admission_a_higher_setting_overrides() -> e
     let (_cache, tool) = pnpm_sync_tool_routed(
         &root,
         &[("aged", "1.0.0")],
-        indoc! {r#"
-            echo '{"registry":"https://registry.npmjs.org/","minimumReleaseAge":43200}'; exit 0 ;;
-            *"config get minimumReleaseAge "*|*"config get minimumReleaseAge") echo 43200; exit 0"#},
+        r#"echo '{"registry":"https://registry.npmjs.org/","minimumReleaseAge":43200}'; exit 0"#,
     )?;
     let project = pnpm_sync_project(&root);
 
@@ -2114,10 +2098,7 @@ async fn write_native_keeps_a_grant_a_longer_effective_window_needs() -> eyre::R
     let (_cache, tool) = pnpm_sync_tool_routed(
         &root,
         &[("next", "16.4.6")],
-        indoc! {r#"
-            echo '{"registry":"https://registry.npmjs.org/"}'; exit 0 ;;
-            *"config get minimumReleaseAge "*) echo 20160; exit 0 ;;
-            *"config get minimumReleaseAgeExclude"*) echo '["next@16.4.6"]'; exit 0"#},
+        r#"echo '{"registry":"https://registry.npmjs.org/","minimumReleaseAge":20160,"minimumReleaseAgeExclude":["next@16.4.6"]}'; exit 0"#,
     )?;
 
     let report = tool
@@ -2153,11 +2134,10 @@ async fn write_native_warns_about_settings_that_override_the_written_gate() -> e
             minimumReleaseAgeExclude: []
         "},
     )?;
-    let (_cache, tool) = pnpm_sync_tool_scripted(
+    let (_cache, tool) = pnpm_sync_tool_routed(
         &root,
         &[],
         r#"echo '{"minimumReleaseAge":0,"minimumReleaseAgeExclude":["other"],"minimumReleaseAgeStrict":false}'; exit 0"#,
-        "echo 'undefined'; exit 0",
     )?;
 
     let report = tool
@@ -2201,11 +2181,10 @@ async fn write_native_judges_the_list_beside_an_unreadable_window() -> eyre::Res
             minimumReleaseAgeExclude: []
         "},
     )?;
-    let (_cache, tool) = pnpm_sync_tool_scripted(
+    let (_cache, tool) = pnpm_sync_tool_routed(
         &root,
         &[],
         r#"echo '{"minimumReleaseAge":0.5,"minimumReleaseAgeExclude":["other"]}'; exit 0"#,
-        "echo 'undefined'; exit 0",
     )?;
 
     let report = tool
@@ -2234,11 +2213,10 @@ async fn write_native_judges_the_list_beside_an_unreadable_window() -> eyre::Res
 async fn write_native_warns_about_an_inherited_exclusion_list() -> eyre::Result<()> {
     let (_dir, root) = sync_tempdir()?;
     std::fs::write(root.join("pnpm-workspace.yaml"), "packages: []\n")?;
-    let (_cache, tool) = pnpm_sync_tool_scripted(
+    let (_cache, tool) = pnpm_sync_tool_routed(
         &root,
         &[],
         r#"echo '{"minimumReleaseAge":20160,"minimumReleaseAgeExclude":["foo"]}'; exit 0"#,
-        "echo 'undefined'; exit 0",
     )?;
 
     let report = tool
@@ -2282,11 +2260,10 @@ async fn a_dry_run_warns_only_about_an_override_the_old_file_proves() -> eyre::R
                 minimumReleaseAge: 10080
             "},
         )?;
-        let (_cache, tool) = pnpm_sync_tool_scripted(
+        let (_cache, tool) = pnpm_sync_tool_routed(
             &root,
             &[],
             &format!(r#"echo '{{"minimumReleaseAge":{listed}}}'; exit 0"#),
-            "echo 'undefined'; exit 0",
         )?;
 
         let report = tool
@@ -2338,7 +2315,7 @@ async fn write_native_writes_nothing_when_one_edit_is_refused() -> eyre::Result<
     Ok(())
 }
 
-/// pnpm reports a quoted window through `config get` as text, which sync reads as the minutes
+/// pnpm reports a quoted window through `config list` as text, which sync reads as the minutes
 /// it holds: a young admitted version of proven origin still earns its exact entry.
 #[cfg(unix)]
 #[tokio::test]
@@ -2360,9 +2337,7 @@ async fn write_native_grants_under_a_window_pnpm_reports_as_text() -> eyre::Resu
     let (_cache, tool) = pnpm_sync_tool_routed(
         &root,
         &[("young", "1.0.0")],
-        indoc! {r#"
-            echo '{"registry":"https://registry.npmjs.org/"}'; exit 0 ;;
-            *"config get minimumReleaseAge "*) echo '"10080"'; exit 0"#},
+        r#"echo '{"registry":"https://registry.npmjs.org/","minimumReleaseAge":"10080"}'; exit 0"#,
     )?;
 
     let report = tool
@@ -2402,9 +2377,7 @@ async fn write_native_keeps_exact_entries_when_the_window_query_fails() -> eyre:
     let (_cache, tool) = pnpm_sync_tool_routed(
         &root,
         &[("kept", "1.0.0"), ("young", "1.0.0")],
-        indoc! {r#"
-            echo '{"registry":"https://registry.npmjs.org/"}'; exit 0 ;;
-            *"config get minimumReleaseAge "*) echo 'config unreadable' >&2; exit 1"#},
+        r#"echo '{"registry":"https://registry.npmjs.org/","minimumReleaseAge":0.5}'; exit 0"#,
     )?;
 
     let report = tool
@@ -2456,7 +2429,7 @@ async fn write_native_writes_through_a_linked_settings_file() -> eyre::Result<()
     Ok(())
 }
 
-/// The same failure proves no origin, so an upgrade's assessment grants no admitted version,
+/// A listing without a registry proves no origin, so an upgrade's assessment grants no admitted version,
 /// while a version pnpm refused in the starting lock is granted on pnpm's verdict alone and
 /// the exact entry for a version the lock no longer holds is pruned, neither of which needs
 /// an origin.
@@ -2478,7 +2451,7 @@ async fn the_routing_failure_grants_only_what_pnpm_refused_at_the_start() -> eyr
     let (_cache, tool) = pnpm_sync_tool_routed(
         &root,
         &[("young", "1.0.0"), ("held", "1.0.0"), ("migrated", "1.0.0")],
-        "echo 'registry unreachable' >&2; exit 1",
+        r#"echo '{"minimumReleaseAge":20160}'; exit 0"#,
     )?;
     let now: jiff::Timestamp = "2026-11-20T00:00:00Z".parse()?;
     let a_day_ago = Some(now.checked_sub(jiff::SignedDuration::from_hours(24))?);
@@ -3637,7 +3610,6 @@ async fn confirmation_withholds_identities_the_effective_registry_reroutes() {
         "the effective scope routing vetoes what the lock granted"
     );
 
-    // A failing query is asked once (memoized) and withholds everything.
     let script = effective_config_script(&root, "exit 1");
     let mut failing = tool();
     failing.cmd = crate::nodecmd::NodeCmd::with_bin(script.as_str());
@@ -4075,45 +4047,6 @@ fn change(name: &str, from: &str, to: &str) -> Change {
     }
 }
 
-/// A direct catalog-managed candidate is held up front with a truthful not-eligible row
-/// (never a resolver conflict), while a transitive same-name candidate stays in the plan for
-/// the advance verdicts and unrelated candidates keep the resolve path.
-#[test]
-fn catalog_managed_candidates_are_held_not_eligible_with_catalog_detail() {
-    let transitive_copy = transitive("react", "17.0.2", "17.0.3");
-    let plan = Plan {
-        changes: vec![
-            change("react", "18.3.1", "19.0.0"),
-            change("lodash", "4.17.20", "4.17.21"),
-            transitive_copy,
-        ],
-        ..Plan::default()
-    };
-    let catalog_managed = HashSet::from(["react".to_string()]);
-
-    let (retained, skips) = partition_catalog_managed(&plan, &catalog_managed, None);
-
-    let retained_names: Vec<(&str, bool)> = retained
-        .changes
-        .iter()
-        .map(|change| (change.package.name.as_str(), change.direct))
-        .collect();
-    assert_eq!(
-        retained_names,
-        vec![("lodash", true), ("react", false)],
-        "only the direct catalog copy is held"
-    );
-    assert_eq!(skips.len(), 1);
-    let skip = &skips[0];
-    assert_eq!(skip.reason, SkipReason::NotEligible);
-    assert_eq!(skip.change.package.name, "react");
-    assert_eq!(skip.change.to.as_str(), "19.0.0");
-    let detail = skip.detail.as_deref().expect("a non-empty detail");
-    assert_ne!(detail, "");
-    assert!(detail.contains("catalog-managed"), "{detail}");
-    assert!(detail.contains("pnpm-workspace.yaml"), "{detail}");
-}
-
 /// A shortfall names no requirement as its cause, since the lock records none: it is a resolver
 /// conflict that blames no package and says what the copy's own edges show, or only that the
 /// target did not land when they show nothing.
@@ -4148,87 +4081,6 @@ fn a_shortfall_reports_what_its_edges_show_and_blames_no_package() {
         unseen.detail.as_deref(),
         Some("the transitive advance did not land: the trial did not land 3.5.0")
     );
-}
-
-#[test]
-fn transitive_advance_pins_the_major_line_and_holds_every_ineligible_candidate() {
-    let deep = transitive("dompurify", "3.4.8", "3.4.12");
-    let zero_major = transitive("proto-lite", "0.11.14", "0.11.16");
-    // Declared by an importer (a direct `react@19` beside this transitive copy): the
-    // targeted-update path owns the name, and a graph-wide override would drag the declared
-    // copy — held, with a row saying so.
-    let declared_elsewhere = transitive("react", "18.2.0", "18.3.1");
-    // Two resolved copies of one undeclared name, and no edge into this one to address it
-    // by: held on its own line rather than moved through a key that reaches the other copy.
-    let duplicated = transitive("entities", "4.5.0", "4.5.3");
-    // No parsable major line: nothing safe to scope an override to.
-    let unscopable = transitive("weird", "not-semver", "1.0.0");
-    let direct = change("chalk", "5.0.0", "5.3.0");
-    let plan = Plan {
-        changes: vec![
-            deep,
-            zero_major,
-            declared_elsewhere.clone(),
-            duplicated.clone(),
-            unscopable.clone(),
-            direct,
-        ],
-        ..Plan::default()
-    };
-    let evidence = AdvanceEvidence {
-        managed_declared: HashSet::from(["react".to_string()]),
-        declared: HashSet::from(["react".to_string()]),
-        version_lines: HashMap::from([(
-            "entities".to_string(),
-            BTreeSet::from(["4.5.0".to_string(), "5.0.2".to_string()]),
-        )]),
-        edges: CopyEdges::default(),
-    };
-
-    let advance = classify_transitive_advance(&plan, &evidence);
-    let pins = transitive_override_pins(&plan, &advance);
-
-    assert_eq!(
-        pins,
-        vec![
-            ("dompurify@^3.0.0".to_string(), "3.4.12".to_string()),
-            ("proto-lite@^0.11.0".to_string(), "0.11.16".to_string()),
-        ],
-        "only eligible non-direct candidates are pinned, each on its own major line"
-    );
-    // Every ineligible candidate carries a truthful hold row — never a generic resolver
-    // conflict for a move the resolver was not asked to make.
-    let hold = |change: &Change| {
-        advance
-            .get(&advance_key(change))
-            .and_then(|verdict| verdict.hold_skip(change))
-            .expect("ineligible candidate holds")
-    };
-    let declared_hold = hold(&declared_elsewhere);
-    assert_eq!(declared_hold.reason, SkipReason::MultiVersionHeld);
-    assert!(
-        declared_hold
-            .detail
-            .as_deref()
-            .is_some_and(|detail| detail.contains("importers declare react")),
-    );
-    let duplicated_hold = hold(&duplicated);
-    assert_eq!(duplicated_hold.reason, SkipReason::MultiVersionHeld);
-    assert!(
-        duplicated_hold
-            .detail
-            .as_deref()
-            .is_some_and(|detail| detail.contains("4.5.0, 5.0.2")
-                && detail.contains("no dependent in the lock binds the 4.5.0 copy")),
-    );
-    let unscopable_hold = hold(&unscopable);
-    assert_eq!(unscopable_hold.reason, SkipReason::NotEligible);
-    // A pinned candidate has no hold row: it was genuinely handed to the resolver.
-    let pinned_key = ("dompurify".to_string(), "3.4.8".to_string());
-    assert!(matches!(
-        advance.get(&pinned_key),
-        Some(TransitiveAdvance::Pin(_))
-    ));
 }
 
 /// pnpm's unused-patch refusal names the change that moves away from the patched release,
@@ -4712,8 +4564,6 @@ fn write_floated_lock_fixture(root: &Utf8Path, float: Float) -> eyre::Result<Utf
             case "$*" in
               *"config list"*)
                 echo '{}'; exit 0 ;;
-              *"config get"*)
-                echo 'null'; exit 0 ;;
               *"update "*)
                 echo update >> "$fixture_root/legs.log"
                 cp "$fixture_root/floated.yaml" pnpm-lock.yaml; exit 0 ;;
@@ -4823,7 +4673,7 @@ async fn repairs_floated_lock(float: Float) -> eyre::Result<()> {
             &journal,
             &evidence,
             &ProtectedPins::default(),
-            Unresolved::default(),
+            &[],
             &mut journal.state_for(&journal)?,
         )
         .await?;
@@ -4897,8 +4747,6 @@ async fn an_interrupted_override_resolve_restores_the_workspace_config() -> eyre
             case "$*" in
               *"config list"*)
                 echo '{}'; exit 0 ;;
-              *"config get"*)
-                echo 'null'; exit 0 ;;
               *"update "*)
                 cp "$fixture_root/floated.yaml" pnpm-lock.yaml; exit 0 ;;
               *"--resolution-only"*)
@@ -4928,7 +4776,7 @@ async fn an_interrupted_override_resolve_restores_the_workspace_config() -> eyre
         &journal,
         &evidence,
         &protected_pins,
-        Unresolved::default(),
+        &[],
         &mut state,
     );
     tokio::pin!(apply);
@@ -5000,8 +4848,6 @@ async fn an_edit_to_the_temporary_workspace_config_is_kept() -> eyre::Result<()>
             case "$*" in
               *"config list"*)
                 echo '{}'; exit 0 ;;
-              *"config get"*)
-                echo 'null'; exit 0 ;;
               *"update "*)
                 cp "$fixture_root/floated.yaml" pnpm-lock.yaml; exit 0 ;;
               *"--resolution-only"*)
@@ -5032,7 +4878,7 @@ async fn an_edit_to_the_temporary_workspace_config_is_kept() -> eyre::Result<()>
             &journal,
             &evidence,
             &ProtectedPins::default(),
-            Unresolved::default(),
+            &[],
             &mut journal.state_for(&journal)?,
         )
         .await;
@@ -5071,8 +4917,6 @@ async fn a_refused_update_that_wrote_the_lock_is_repaired_from_the_starting_lock
             case "$*" in
               *"config list"*)
                 echo '{}'; exit 0 ;;
-              *"config get"*)
-                echo 'null'; exit 0 ;;
               *"update "*)
                 cp "$fixture_root/floated.yaml" pnpm-lock.yaml
                 echo '[ERR_PNPM_MINIMUM_RELEASE_AGE_VIOLATION] lock rejected' >&2; exit 1 ;;
@@ -5105,7 +4949,7 @@ async fn a_refused_update_that_wrote_the_lock_is_repaired_from_the_starting_lock
             &journal,
             &evidence,
             &ProtectedPins::default(),
-            Unresolved::default(),
+            &[],
             &mut journal.state_for(&journal)?,
         )
         .await?;
@@ -5181,8 +5025,6 @@ async fn whole_graph_apply_fails_closed_when_the_resolve_writes_an_unparsable_lo
             case "$*" in
               *"config list"*)
                 echo '{}'; exit 0 ;;
-              *"config get"*)
-                echo 'null'; exit 0 ;;
               *)
                 cp "$fixture_root/malformed.yaml" pnpm-lock.yaml; exit 0 ;;
             esac
@@ -5206,7 +5048,7 @@ async fn whole_graph_apply_fails_closed_when_the_resolve_writes_an_unparsable_lo
             &journal,
             &evidence,
             &ProtectedPins::default(),
-            Unresolved::default(),
+            &[],
             &mut journal.state_for(&journal)?,
         )
         .await

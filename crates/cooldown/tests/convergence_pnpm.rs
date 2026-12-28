@@ -4017,8 +4017,8 @@ fn upgrade_leaves_the_manifest_of_a_package_an_override_holds() -> eyre::Result<
     assert_bare_pnpm_accepts_the_lock(&fixture, "bare pnpm reads the upgraded project")
 }
 
-/// An upgrade that would leave a `patchedDependencies` entry unused is held with pnpm's own
-/// refusal, and the other candidates land beside it.
+/// An upgrade that would leave a `patchedDependencies` entry unused names the entry
+/// to edit, and the other candidates land beside it.
 #[test]
 fn upgrade_holds_a_package_whose_patch_it_would_orphan() -> eyre::Result<()> {
     skip_if_missing!("pnpm", Ok(()));
@@ -4060,7 +4060,10 @@ fn upgrade_holds_a_package_whose_patch_it_would_orphan() -> eyre::Result<()> {
         report.applied_names()
     );
     let detail = report.skip_detail_for("is-odd").unwrap_or_default();
-    assert!(detail.contains("ERR_PNPM_UNUSED_PATCH"), "{detail}");
+    assert!(
+        detail.contains("patchedDependencies[is-odd@2.0.0]"),
+        "{detail}"
+    );
     assert_bare_pnpm_accepts_the_lock(&fixture, "bare pnpm reads the upgraded project")
 }
 
@@ -4126,14 +4129,13 @@ fn upgrade_keeps_every_members_verified_move_beside_a_held_major() -> eyre::Resu
     let upgrade =
         fixture.cooldown_json(&["upgrade", "--major", "--freeze", "2026-12-21T00:00:00Z"]);
     assert!(upgrade.ok(), "{upgrade:?}");
+    assert_typescript_fallback(&fixture, &upgrade);
     assert!(
-        upgrade.items().iter().any(|item| {
-            item["name"] == "typescript"
-                && item["skipped"]["reason"] == "peer_held"
-                && item["to"]
-                    .as_str()
-                    .is_some_and(|target| target.starts_with("7."))
-        }),
+        upgrade
+            .items()
+            .iter()
+            .filter_map(|row| row["skipped"]["message"].as_str())
+            .all(|message| !message.contains("resolver")),
         "{upgrade:?}"
     );
     for name in ["eslint", "nanoid", "kleur"] {
@@ -4156,4 +4158,201 @@ fn upgrade_keeps_every_members_verified_move_beside_a_held_major() -> eyre::Resu
         );
     }
     assert_bare_pnpm_accepts_the_lock(&fixture, "verified workspace")
+}
+
+fn assert_typescript_fallback(fixture: &Fixture, upgrade: &support::Envelope) {
+    assert!(
+        upgrade.items().iter().any(|item| {
+            item.get("name").and_then(serde_json::Value::as_str) == Some("typescript")
+                && item
+                    .pointer("/skipped/reason")
+                    .and_then(serde_json::Value::as_str)
+                    == Some("peer_held")
+                && item
+                    .get("to")
+                    .and_then(serde_json::Value::as_str)
+                    .is_some_and(|target| target.starts_with("7."))
+        }),
+        "{upgrade:?}"
+    );
+    let current = upgrade
+        .applied_change_for("typescript")
+        .expect("TypeScript landed on its current line");
+    assert_eq!(current.from, "6.0.2");
+    assert!(
+        current.to.starts_with("6.0.") && current.to != current.from,
+        "{upgrade:?}"
+    );
+    assert_eq!(
+        importer_version(&fixture.read_bytes("pnpm-lock.yaml"), ".", "typescript"),
+        Some(current.to)
+    );
+}
+
+/// Three members and the root share a major upgrade.
+/// The root and the last member also share one copy through different declarations.
+#[test]
+fn independent_upgrade_lands_in_every_importer_beside_project_holds() -> eyre::Result<()> {
+    skip_if_missing!("pnpm", Ok(()));
+    let fixture = Fixture::pnpm().tag_independent();
+    fixture.write(
+        "pnpm-workspace.yaml",
+        indoc! {"
+        packages: ['buds/*']
+        catalog:
+          yocto-queue: 0.1.0
+        catalogs:
+          summer:
+            camelcase: 6.3.0
+        overrides:
+          ansi-regex: 5.0.0
+          color-convert>color-name: 1.1.3
+        patchedDependencies:
+          escape-string-regexp@4.0.0: fern.patch
+    "},
+    );
+    fixture.write(
+        "fern.patch",
+        indoc! {"
+        diff --git a/index.js b/index.js
+        --- a/index.js
+        +++ b/index.js
+        @@ -1 +1,2 @@
+         'use strict';
+        +
+    "},
+    );
+    fixture.write(
+        "package.json",
+        indoc! {r#"
+        {
+          "name": "iris",
+          "private": true,
+          "dependencies": {
+            "picocolors": "^0.2.1",
+            "yocto-queue": "catalog:",
+            "camelcase": "catalog:summer",
+            "strip-ansi": "6.0.1",
+            "color-convert": "2.0.1",
+            "escape-string-regexp": "^4.0.0"
+          }
+        }
+    "#},
+    );
+    for (name, spec) in [
+        ("clover", "catalog:"),
+        ("reed", "catalog:"),
+        ("rush", "^0.1.0"),
+    ] {
+        let manifest = serde_json::json!({
+            "name": name,
+            "dependencies": {"picocolors": "^0.2.1", "yocto-queue": spec}
+        });
+        fixture.write(&format!("buds/{name}/package.json"), &manifest.to_string());
+    }
+    seed_lock(&fixture, FREEZE);
+    let report = fixture.cooldown_json(&["upgrade", "--major", "--freeze", FREEZE]);
+    assert!(report.ok(), "{report:?}");
+    assert_pnpm_lock_current(&report);
+    let after = fixture.read_bytes("pnpm-lock.yaml");
+    for importer in [".", "buds/clover", "buds/reed", "buds/rush"] {
+        let landed = importer_version(&after, importer, "picocolors");
+        assert!(
+            landed
+                .as_deref()
+                .is_some_and(|version| version.starts_with("1.")),
+            "{importer}: {landed:?}, {report:?}"
+        );
+    }
+    for (name, entry) in [
+        ("yocto-queue", "catalog.yocto-queue"),
+        ("camelcase", "catalogs.summer.camelcase"),
+        (
+            "escape-string-regexp",
+            "patchedDependencies[escape-string-regexp@4.0.0]",
+        ),
+        ("ansi-regex", "overrides[ansi-regex]"),
+        ("color-name", "overrides[color-convert>color-name]"),
+    ] {
+        let detail = report.skip_detail_for(name).unwrap_or_default();
+        assert!(
+            detail.contains("pnpm-workspace.yaml") && detail.contains(entry),
+            "{name}: {report:?}"
+        );
+    }
+    assert_bare_pnpm_accepts_the_lock(&fixture, "verify-importers")
+}
+
+#[test]
+fn an_override_that_follows_a_pin_moves_with_an_authorized_downgrade() -> eyre::Result<()> {
+    skip_if_missing!("pnpm", Ok(()));
+    let fixture = Fixture::pnpm().tag_independent();
+    fixture.write(
+        "package.json",
+        r#"{"name":"birch","private":true,"dependencies":{"chalk":"4.1.2"}}"#,
+    );
+    fixture.write(
+        "pnpm-workspace.yaml",
+        indoc! {"
+        overrides:
+          chalk: $chalk
+    "},
+    );
+    seed_lock(&fixture, CARET_SPELLING_SEED);
+    let fixed = fixture.cooldown_json(&[
+        "fix",
+        "--strict",
+        "--downgrade-pinned",
+        "--freeze",
+        HIDDEN_PIN_FIX_FREEZE,
+    ]);
+    assert!(fixed.ok(), "{fixed:#?}");
+    assert_eq!(
+        importer_version(&fixture.read_bytes("pnpm-lock.yaml"), ".", "chalk").as_deref(),
+        Some("4.1.1"),
+        "{fixed:#?}"
+    );
+    assert_eq!(fixed.skip_detail_for("chalk"), None);
+    assert_bare_pnpm_accepts_the_lock(&fixture, "verify-reference")
+}
+
+#[test]
+fn a_mixed_catalog_bound_allows_the_current_line_as_the_only_upgrade() -> eyre::Result<()> {
+    skip_if_missing!("pnpm", Ok(()));
+    let fixture = Fixture::pnpm().tag_independent();
+    fixture.write(
+        "pnpm-workspace.yaml",
+        indoc! {"
+        packages: ['grove']
+        catalog:
+          nanoid: ^3.1.0
+    "},
+    );
+    fixture.write(
+        "package.json",
+        r#"{"name":"aspen","private":true,"dependencies":{"nanoid":"catalog:"}}"#,
+    );
+    fixture.write(
+        "grove/package.json",
+        r#"{"name":"grove","dependencies":{"nanoid":"^3.1.0"}}"#,
+    );
+    seed_lock(&fixture, CARET_SPELLING_SEED);
+    let report = fixture.cooldown_json(&["upgrade", "--major", "--freeze", FREEZE]);
+    assert!(report.ok(), "{report:?}");
+    assert!(
+        report
+            .skipped_reasons_for("nanoid")
+            .contains("declared_bound_held"),
+        "{report:?}"
+    );
+    let landed = report
+        .applied_change_for("nanoid")
+        .expect("current-line upgrade");
+    assert_eq!(landed.to, "3.3.7", "{report:?}");
+    let lock = fixture.read_bytes("pnpm-lock.yaml");
+    for importer in [".", "grove"] {
+        let version = importer_version(&lock, importer, "nanoid");
+        assert_eq!(version.as_ref(), Some(&landed.to), "{importer}: {report:?}");
+    }
+    assert_bare_pnpm_accepts_the_lock(&fixture, "verify-importers")
 }
