@@ -28,7 +28,7 @@ use cooldown_core::{
 };
 use cooldown_registry::SharedHttp;
 use jiff::Timestamp;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::path::Path;
 use std::sync::Arc;
 
@@ -679,19 +679,16 @@ impl UvTool {
         }
         let bounds = upgrade_bounds(before, &plan.changes);
         // uv's cutoff excludes even the installed version on an undated index.
-        // Let uv keep those pins. A new pin needs dates for the graph gate.
-        let retained: std::collections::HashSet<_> = before
-            .packages
-            .iter()
-            .filter(|pkg| {
-                pkg.alternate_index().is_some() && !bounds.contains_key(pkg.name.as_str())
-            })
-            .filter(|pkg| {
-                pkg.newest_upload_time().is_none()
-                    && cutoff::for_package(project, &pkg.name).is_some()
-            })
-            .map(|pkg| pkg.name.as_str())
-            .collect();
+        let mut retained = HashSet::new();
+        for pkg in &before.packages {
+            if pkg.alternate_index().is_some()
+                && !bounds.contains_key(pkg.name.as_str())
+                && pkg.newest_upload_time().is_none()
+                && cutoff::for_package(project, &pkg.name).is_some()
+            {
+                retained.insert(pkg.name.as_str());
+            }
+        }
         let resolve = || self.uv.lock_resolve(project, &bounds, plan, &retained);
         let mut selected = Self::lock_once(state, resolve()).await?;
 
@@ -720,6 +717,8 @@ impl UvTool {
             }
         }
 
+        // The graph gate rejects young pins but accepts unknown ages. Disabling a cutoff
+        // to retain a pin must never admit a different undated release.
         if let Some(changed) = selected.packages.iter().find(|pkg| {
             retained.contains(pkg.name.as_str())
                 && !before.contains_release(pkg)
@@ -730,11 +729,8 @@ impl UvTool {
                 changed.name
             )));
         }
-        let settled = Self::lock_once(
-            state,
-            self.uv.lock_selected(&project.root, &selected, before),
-        )
-        .await?;
+        let settled =
+            Self::lock_once(state, self.uv.lock_selected(&project.root, &selected)).await?;
         crate::moves::require_same_releases(&selected, &settled)?;
         if !self.uv.verify_check(&project.root).await? {
             return Err(CoreError::UnacceptableResolve(
@@ -1616,11 +1612,7 @@ mod tests {
         selected.packages.push(second);
         for markers in [vec![], vec![marker], vec![other]] {
             selected.packages[1].resolution_markers = markers;
-            scripted
-                .tool
-                .uv
-                .lock_selected(root, &selected, &selected)
-                .await?;
+            scripted.tool.uv.lock_selected(root, &selected).await?;
         }
         assert_eq!(
             std::fs::read_to_string(root.join("commands.log"))?,

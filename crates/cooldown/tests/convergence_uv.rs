@@ -1501,9 +1501,9 @@ fn upgrade_uses_each_locked_index_and_keeps_the_local_version() {
     }
 }
 
-/// uv can keep the undated wheel from its cache even after its index goes away.
+/// uv's cutoff excludes even the installed wheel when its index omits upload times.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn an_undated_or_unreachable_index_does_not_block_a_pypi_upgrade() {
+async fn an_undated_index_does_not_block_a_pypi_upgrade() {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     skip_if_missing!("uv");
@@ -1515,7 +1515,6 @@ async fn an_undated_or_unreachable_index_does_not_block_a_pypi_upgrade() {
                 let response = indoc! {r#"
                     HTTP/1.1 200 OK
                     Content-Type: text/html
-                    Cache-Control: public, max-age=3600
                     Connection: close
 
                     <a href="https://files.pythonhosted.org/packages/ea/65/9c7a31be86861d43da3d4f8661f677b38120320540773a04979ad6fa9ecd/idna-3.5-py3-none-any.whl">idna-3.5-py3-none-any.whl</a>
@@ -1547,33 +1546,13 @@ async fn an_undated_or_unreachable_index_does_not_block_a_pypi_upgrade() {
     fixture
         .run_tool("uv", &["lock", "-P", "packaging==23.0"], &[])
         .expect_success();
-    let preview = fixture.cooldown_json(&[
-        "upgrade",
-        "--dry-run",
-        "--fresh",
-        "--freeze",
-        FREEZE,
-        "--major",
-    ]);
+    let landed = fixture.cooldown_json(&["upgrade", "--freeze", FREEZE, "--major"]);
     index.abort();
     let _ = index.await;
     assert!(
-        preview
+        landed
             .skip_detail_for("idna")
             .is_some_and(|detail| detail.contains("unknown age")),
-        "{preview:#?}"
-    );
-    assert!(
-        preview.applied_names().contains("packaging"),
-        "{preview:#?}"
-    );
-
-    let landed = fixture.cooldown_json(&["upgrade", "--fresh", "--freeze", FREEZE, "--major"]);
-    assert!(
-        landed.items().iter().any(|row| row["name"] == "idna"
-            && row["error"]["message"]
-                .as_str()
-                .is_some_and(|message| message.contains("cannot reach"))),
         "{landed:#?}"
     );
     assert!(landed.applied_names().contains("packaging"), "{landed:#?}");

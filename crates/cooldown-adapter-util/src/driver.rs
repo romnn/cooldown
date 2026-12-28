@@ -72,6 +72,20 @@ pub async fn supervised_output(
     observed_output(command, tool, invocation, InvocationKind::Native).await
 }
 
+/// Runs a command whose diagnostics can include signed download URLs. Removes URL secrets
+/// before either the caller or the trace sees the output.
+///
+/// # Errors
+///
+/// Returns the same errors as [`supervised_output`].
+pub async fn url_redacted_output(
+    command: &mut Command,
+    tool: &str,
+    invocation: impl FnOnce() -> String,
+) -> Result<std::process::Output> {
+    observed_output(command, tool, invocation, InvocationKind::RedactUrls).await
+}
+
 /// Runs `command` as [`supervised_output`] does, but records only the length and digest of what
 /// it prints, for a command whose output can hold a credential, such as a configuration query
 /// that prints a registry URL with a password in it.
@@ -90,6 +104,7 @@ pub async fn confidential_output(
 #[derive(Clone, Copy)]
 enum InvocationKind {
     Native,
+    RedactUrls,
     Confidential,
     VersionQuery,
 }
@@ -226,9 +241,11 @@ async fn supervised_output_inner(
         .stderr(std::process::Stdio::piped())
         .kill_on_drop(true);
     let mut child = match kind {
-        InvocationKind::Native | InvocationKind::Confidential => command
-            .spawn()
-            .map(|child| Box::new(child) as Box<dyn process_wrap::tokio::ChildWrapper>),
+        InvocationKind::Native | InvocationKind::RedactUrls | InvocationKind::Confidential => {
+            command
+                .spawn()
+                .map(|child| Box::new(child) as Box<dyn process_wrap::tokio::ChildWrapper>)
+        }
         InvocationKind::VersionQuery => spawn_version_query(command),
     }
     .map_err(spawn_error)?;
@@ -238,7 +255,6 @@ async fn supervised_output_inner(
     });
     let stdout = child.stdout().take();
     let stderr = child.stderr().take();
-    let summarized = matches!(kind, InvocationKind::Confidential);
     let operation = observation
         .as_ref()
         .map(|observation| observation.operation);
@@ -253,12 +269,12 @@ async fn supervised_output_inner(
         read_output(
             stdout,
             operation.map(|operation| cooldown_core::trace::ArtifactSource::Stdout { operation }),
-            summarized,
+            kind,
         ),
         read_output(
             stderr,
             operation.map(|operation| cooldown_core::trace::ArtifactSource::Stderr { operation }),
-            summarized,
+            kind,
         ),
     )
     .map(|(status, stdout, stderr)| std::process::Output {
@@ -370,18 +386,23 @@ struct OutputCapture<'s> {
     dispatch: tracing::Dispatch,
     /// The artifact a full trace streams chunks into.
     streamed: Option<u64>,
-    /// Whether the stream is recorded by its length and digest alone, whatever the detail.
-    summarized: bool,
+    kind: InvocationKind,
     output: Vec<u8>,
     completed: bool,
 }
 
 impl<'s> OutputCapture<'s> {
-    fn start(source: Option<cooldown_core::trace::ArtifactSource<'s>>, summarized: bool) -> Self {
+    fn start(
+        source: Option<cooldown_core::trace::ArtifactSource<'s>>,
+        kind: InvocationKind,
+    ) -> Self {
         let detail = cooldown_core::trace::Detail::current();
         let source = source.filter(|_| detail.is_some());
         let streamed = source
-            .filter(|_| !summarized && detail == Some(cooldown_core::trace::Detail::Full))
+            .filter(|_| {
+                matches!(kind, InvocationKind::Native | InvocationKind::VersionQuery)
+                    && detail == Some(cooldown_core::trace::Detail::Full)
+            })
             .map(|source| {
                 let artifact = cooldown_core::trace::operation_id();
                 cooldown_core::trace::Event::ArtifactStarted {
@@ -398,7 +419,7 @@ impl<'s> OutputCapture<'s> {
             source,
             dispatch: tracing::dispatcher::get_default(tracing::Dispatch::clone),
             streamed,
-            summarized,
+            kind,
             output: Vec::new(),
             completed: false,
         }
@@ -418,6 +439,12 @@ impl<'s> OutputCapture<'s> {
 
     /// Records the stream's end and returns everything it carried.
     fn finish(&mut self, outcome: cooldown_core::trace::ArtifactOutcome<'_>) -> Vec<u8> {
+        // A signed URL can span reads. Redact it once, including on failure or cancellation.
+        if matches!(self.kind, InvocationKind::RedactUrls) {
+            self.output =
+                cooldown_core::redact::url_secrets(&String::from_utf8_lossy(&self.output))
+                    .into_bytes();
+        }
         tracing::dispatcher::with_default(&self.dispatch, || match (self.streamed, self.source) {
             (Some(artifact), _) => cooldown_core::trace::Event::ArtifactFinished {
                 artifact,
@@ -425,7 +452,7 @@ impl<'s> OutputCapture<'s> {
                 outcome,
             }
             .emit(),
-            (None, Some(source)) if self.summarized => {
+            (None, Some(source)) if matches!(self.kind, InvocationKind::Confidential) => {
                 if matches!(outcome, cooldown_core::trace::ArtifactOutcome::Complete) {
                     cooldown_core::trace::summarized_artifact(source, &self.output);
                 }
@@ -453,10 +480,10 @@ impl Drop for OutputCapture<'_> {
 async fn read_output<R: tokio::io::AsyncRead + Unpin>(
     stream: Option<R>,
     source: Option<cooldown_core::trace::ArtifactSource<'_>>,
-    summarized: bool,
+    kind: InvocationKind,
 ) -> std::io::Result<Vec<u8>> {
     use tokio::io::AsyncReadExt as _;
-    let mut capture = OutputCapture::start(source, summarized);
+    let mut capture = OutputCapture::start(source, kind);
     if let Some(mut stream) = stream {
         let mut buffer = vec![0; 64 * 1024];
         loop {
@@ -637,7 +664,7 @@ impl Driver {
                 termination: ToolTermination::from_exit_status(out.status),
                 stderr: "its output is withheld, since it can hold a credential".to_owned(),
             }),
-            InvocationKind::Native | InvocationKind::VersionQuery => Err(self.failure(&out)),
+            _ => Err(self.failure(&out)),
         }
     }
 
@@ -824,6 +851,8 @@ mod tests {
             }
         }
 
+        use super::super::InvocationKind;
+
         const STDOUT: ArtifactSource<'static> = ArtifactSource::Stdout { operation: 7 };
 
         /// A compact trace records a stream once it ends, with the hash that lets identical output
@@ -836,7 +865,8 @@ mod tests {
                 let _subscriber = observed.install(detail);
                 let (mut native, stream) = tokio::io::duplex(1024);
                 let reading = tokio::spawn(async move {
-                    super::super::read_output(Some(stream), Some(STDOUT), false).await
+                    super::super::read_output(Some(stream), Some(STDOUT), InvocationKind::Native)
+                        .await
                 });
                 native.write_all(b"first line\n").await?;
                 // Let the reader take the first chunk while the stream stays open.
@@ -970,7 +1000,12 @@ mod tests {
                         .await?;
                     stream
                 };
-                let output = super::super::read_output(Some(stream), Some(STDOUT), true).await?;
+                let output = super::super::read_output(
+                    Some(stream),
+                    Some(STDOUT),
+                    InvocationKind::Confidential,
+                )
+                .await?;
                 assert_eq!(output, b"\"https://user:token@registry.example\"\n");
                 assert_eq!(observed.kinds(), ["artifact_summary"]);
                 assert!(!format!("{:?}", observed.events()).contains("token"));
@@ -989,7 +1024,7 @@ mod tests {
             native.write_all(b"partial").await?;
             let cancelled = tokio::time::timeout(
                 std::time::Duration::from_millis(100),
-                super::super::read_output(Some(stream), Some(STDOUT), false),
+                super::super::read_output(Some(stream), Some(STDOUT), InvocationKind::Native),
             )
             .await;
             assert!(cancelled.is_err(), "the read waits for more output");
@@ -1022,7 +1057,7 @@ mod tests {
             let (mut native, stream) = tokio::io::duplex(1024);
             native.write_all(b"partial").await?;
             let mut reading = Box::pin(
-                super::super::read_output(Some(stream), Some(STDOUT), false)
+                super::super::read_output(Some(stream), Some(STDOUT), InvocationKind::Native)
                     .with_subscriber(run.dispatch(Detail::Compact)),
             );
             // Poll the read under the run's subscriber until it waits for more output.

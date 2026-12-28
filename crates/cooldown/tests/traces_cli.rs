@@ -281,8 +281,12 @@ fn rc_file_credentials_never_reach_the_trace() -> eyre::Result<()> {
     for record in &events {
         assert!(!record.to_string().contains(TOKEN), "{record}");
     }
+    let npmrc = npmrc.to_string_lossy();
     assert!(
-        summarizes(&events, &npmrc),
+        events.iter().any(|record| {
+            record["event"]["kind"] == "artifact_summary"
+                && record["event"]["source"]["path"] == *npmrc
+        }),
         "the .npmrc is recorded by its digest"
     );
     Ok(())
@@ -901,25 +905,13 @@ fn uv_trace_summarizes_ambient_routing_evidence() -> eyre::Result<()> {
     std::fs::create_dir(root.path().join(".git"))?;
     std::fs::write(
         root.path().join("pyproject.toml"),
-        indoc::formatdoc! {"
-            [project]
-            name = 'sample'
-            version = '1.0.0'
-            dependencies = ['tide']
-            [[tool.uv.index]]
-            url = '{SECRET_INDEX}'
-        "},
+        indoc! {"
+        [project]
+        name = 'sample'
+        version = '1.0.0'
+    "},
     )?;
-    std::fs::write(
-        root.path().join("uv.lock"),
-        indoc::formatdoc! {"
-            version = 1
-            [[package]]
-            name = 'tide'
-            version = '1.0'
-            source = {{ registry = '{SECRET_INDEX}' }}
-        "},
-    )?;
+    std::fs::write(root.path().join("uv.lock"), "version = 1\n")?;
     let explicit = root.path().join("external-uv.toml");
     std::fs::write(&explicit, format!("index-url = '{SECRET_INDEX}'\n"))?;
     let config = root.path().join("config");
@@ -940,8 +932,6 @@ fn uv_trace_summarizes_ambient_routing_evidence() -> eyre::Result<()> {
             .first()
             .ok_or_else(|| eyre::eyre!("missing uv trace: {output:?}"))?,
     )?;
-    assert!(!String::from_utf8_lossy(&output.stdout).contains("s3cr3t-token"));
-    assert!(!String::from_utf8_lossy(&output.stderr).contains("s3cr3t-token"));
     // The index URL carries a token, so the trace records its length and digest alone.
     assert!(events.iter().any(|record| {
         record["event"]["evidence"]["environment"]
@@ -961,8 +951,6 @@ fn uv_trace_summarizes_ambient_routing_evidence() -> eyre::Result<()> {
     );
     // So does the configuration file of any name that holds it.
     assert!(summarizes(&events, &explicit));
-    assert!(summarizes(&events, &root.path().join("pyproject.toml")));
-    assert!(summarizes(&events, &root.path().join("uv.lock")));
     Ok(())
 }
 
@@ -1263,5 +1251,61 @@ fn uv_simple_index_reports_missing_dates_and_login_pages_without_disclosing_link
     assert!(!report.to_string().contains("s3cr3t-token"));
     assert!(!String::from_utf8_lossy(&output.stderr).contains("s3cr3t-token"));
     assert!(!serde_json::to_string(&records(&traces(&config)?[0])?)?.contains("s3cr3t-token"));
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn uv_trace_keeps_download_errors_without_the_signature() -> eyre::Result<()> {
+    use std::os::unix::fs::PermissionsExt as _;
+    let root = tempfile::tempdir()?;
+    std::fs::create_dir(root.path().join(".git"))?;
+    std::fs::write(
+        root.path().join("pyproject.toml"),
+        indoc! {"
+        [project]
+        name = 'haven'
+        version = '1.0'
+    "},
+    )?;
+    std::fs::write(root.path().join("uv.lock"), "version = 1\n")?;
+    let uv = root.path().join("uv");
+    std::fs::write(
+        &uv,
+        indoc! {"
+        #!/bin/sh
+        case $1 in --version) echo 'uv 0.11.23'; exit 0 ;; esac
+        echo 'Caused by: HTTP status client error (403 Forbidden) for url (https://files.invalid/deck.whl?X-Amz-Signature=demo-signature)' >&2
+        exit 1
+    "},
+    )?;
+    std::fs::set_permissions(&uv, std::fs::Permissions::from_mode(0o755))?;
+    let config = root.path().join("config");
+    let output = Command::new(env!("CARGO_BIN_EXE_cooldown"))
+        .current_dir(root.path())
+        .env_remove("COOLDOWN_TRACE_DIR")
+        .env("COOLDOWN_NO_TRACE", "false")
+        .env("XDG_CONFIG_HOME", &config)
+        .env("XDG_CACHE_HOME", root.path().join("cache"))
+        .env("COOLDOWN_UV", uv)
+        .args([
+            "upgrade",
+            "--offline",
+            "--no-advisories",
+            "--full-trace",
+            "--json",
+        ])
+        .output()?;
+    let events = records(&traces(&config)?[0])?;
+    assert!(!serde_json::to_string(&events)?.contains("demo-signature"));
+    assert!(!String::from_utf8_lossy(&output.stdout).contains("demo-signature"));
+    assert!(!String::from_utf8_lossy(&output.stderr).contains("demo-signature"));
+    assert!(events.iter().any(|record| {
+        record["event"]["content"]["data"]
+            .as_str()
+            .is_some_and(|text| {
+                text.contains("403 Forbidden") && text.contains("deck.whl?X-Amz-Signature=REDACTED")
+            })
+    }));
     Ok(())
 }

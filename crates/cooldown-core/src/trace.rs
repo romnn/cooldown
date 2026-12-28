@@ -860,7 +860,7 @@ pub fn summarized_artifact(source: ArtifactSource<'_>, bytes: &[u8]) {
 /// A compact recorder records such a read only when the path's content changed since its last
 /// recording, so the trace grows with the file's states rather than with its reads.
 pub fn state_artifact(source: ArtifactSource<'_>, bytes: &[u8]) {
-    artifact_records(source, bytes, ArtifactOutcome::Complete, true, None);
+    artifact_records(source, bytes, ArtifactOutcome::Complete, true);
 }
 
 /// Emits bytes captured before `outcome` as bounded artifact records.
@@ -868,23 +868,7 @@ pub fn state_artifact(source: ArtifactSource<'_>, bytes: &[u8]) {
 /// The records state the content's hash up front, so a recorder can refer identical content to
 /// an earlier copy.
 pub fn captured_artifact(source: ArtifactSource<'_>, bytes: &[u8], outcome: ArtifactOutcome<'_>) {
-    artifact_records(source, bytes, outcome, false, None);
-}
-
-/// uv can also put index credentials in files that normally carry public project data.
-#[must_use]
-pub fn may_contain_index_url(path: &camino::Utf8Path) -> bool {
-    matches!(path.file_name(), Some("pyproject.toml" | "uv.lock"))
-}
-
-/// Checks the whole file before emitting a snapshot. A URL may span two trace chunks.
-pub fn snapshot_file(
-    snapshot: u64,
-    source: ArtifactSource<'_>,
-    bytes: &[u8],
-    outcome: ArtifactOutcome<'_>,
-) {
-    artifact_records(source, bytes, outcome, false, Some(snapshot));
+    artifact_records(source, bytes, outcome, false);
 }
 
 fn artifact_records(
@@ -892,24 +876,21 @@ fn artifact_records(
     bytes: &[u8],
     outcome: ArtifactOutcome<'_>,
     state_read: bool,
-    snapshot: Option<u64>,
 ) {
-    if !enabled() {
-        return;
-    }
-    if let ArtifactSource::File { path, role } = source
-        && (!role.is_recorded_whole()
-            || (may_contain_index_url(camino::Utf8Path::new(path))
-                && bytes.iter().any(|byte| matches!(byte, b'@' | b'?' | b'\\'))))
+    if let ArtifactSource::File { role, .. } = source
+        && !role.is_recorded_whole()
     {
         return summarized_artifact(source, bytes);
+    }
+    if !enabled() {
+        return;
     }
     let artifact = operation_id();
     let sha256 = hex_sha256(bytes);
     emit_with(
         &Event::ArtifactStarted {
             artifact,
-            snapshot,
+            snapshot: None,
             source,
             size: Some(bytes.len() as u64),
             sha256: Some(&sha256),
