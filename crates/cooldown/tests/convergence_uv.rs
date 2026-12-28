@@ -1120,24 +1120,109 @@ fn zero_age_and_latest_reach_uv_as_exemptions() {
 }
 
 #[test]
-fn an_offline_check_reports_a_cache_miss_when_uv_must_resolve() {
+fn a_plain_member_manifest_keeps_the_nested_project_independent_in_previews() {
     skip_if_missing!("uv");
     let fixture = Fixture::new();
-    fixture.write("pyproject.toml", CLIENT);
-    fixture
-        .run_tool("uv", &["lock", "--exclude-newer", "2024-01-01"], &[])
-        .expect_success();
-    fixture.write("uv.toml", r#"exclude-newer = "2024-05-01""#);
-    let check = fixture.cooldown_json_env(&["check", "--offline"], &[("UV_NO_CACHE", "1")]);
-    assert!(check.error_kinds().contains("tool_failed"), "{check:?}");
-    assert!(
-        check
-            .error_messages()
-            .iter()
-            .any(|message| message.contains("cache")),
-        "{check:?}"
+    fixture.write(
+        "pyproject.toml",
+        indoc! {r#"
+            [tool.uv.workspace]
+            members = ["studio", "studio/*"]
+        "#},
     );
-    assert!(!check.error_kinds().contains("stale_lock"));
+    // The outer glob also matches the nested project. uv stops looking for a
+    // workspace at this manifest, even though it has no uv settings.
+    fixture.write(
+        "studio/pyproject.toml",
+        indoc! {r#"
+            [project]
+            name = "ochre-palette"
+            version = "1.0"
+            requires-python = ">=3.10"
+        "#},
+    );
+    fixture.write("studio/ink/pyproject.toml", CLIENT);
+    let dir = "studio/ink";
+    fixture
+        .run_tool("uv", &["lock", "--directory", dir, "-P", "idna==3.6"], &[])
+        .expect_success();
+    let before = fixture.read_bytes("studio/ink/uv.lock");
+    let freeze = "2024-05-01";
+    let outdated = fixture.cooldown_json_in(Some(dir), &["outdated", "--freeze", freeze]);
+    assert!(
+        outdated.outdated_with_status("adoptable").contains("idna"),
+        "{outdated:?}"
+    );
+    let preview =
+        fixture.cooldown_json_in(Some(dir), &["upgrade", "--freeze", freeze, "--dry-run"]);
+    assert_eq!(fixture.read_bytes("studio/ink/uv.lock"), before);
+    let upgrade = fixture.cooldown_json_in(Some(dir), &["upgrade", "--freeze", freeze]);
+    for report in [&preview, &upgrade] {
+        assert_eq!(
+            report.applied_change_for("idna").unwrap().to,
+            "3.7",
+            "{report:?}"
+        );
+    }
+    assert_eq!(outdated.first_item().unwrap()["adoptableTarget"], "3.7");
+    assert_eq!(
+        toml_lock_pins(&fixture.read_bytes("studio/ink/uv.lock"))["idna"],
+        "3.7"
+    );
+    fixture
+        .run_tool("uv", &["lock", "--directory", dir, "--check"], &[])
+        .expect_success();
+}
+
+#[test]
+fn a_cold_uv_cache_is_an_offline_error_even_when_cooldown_knows_the_releases() {
+    skip_if_missing!("uv");
+    // Warm cooldown's registry cache. Each offline invocation gets an empty uv cache.
+    for (command, pin, freeze) in [
+        ("upgrade", "idna==3.6", "2024-05-01"),
+        ("fix", "idna==3.7", "2024-01-01"),
+        ("check", "idna==3.6", "2024-05-01"),
+    ] {
+        let fixture = Fixture::new();
+        fixture.write("pyproject.toml", CLIENT);
+        fixture
+            .run_tool("uv", &["lock", "-P", pin], &[])
+            .expect_success();
+        fixture
+            .cooldown(&["outdated", "--freeze", freeze])
+            .expect_success();
+        if command == "check" {
+            // A changed cutoff makes even the currency check resolve.
+            fixture.write("uv.toml", r#"exclude-newer = "2024-05-01""#);
+        }
+        let before = fixture.read_bytes("uv.lock");
+        let run = fixture.cooldown_in_env(
+            None,
+            &[command, "--freeze", freeze, "--offline", "--json"],
+            &[("UV_NO_CACHE", "1")],
+        );
+        assert_eq!(
+            run.status.code(),
+            Some(4),
+            "{command}: {}",
+            run.stdout_str()
+        );
+        let report: serde_json::Value = serde_json::from_slice(&run.stdout).unwrap();
+        let error = if command == "check" {
+            &report["errors"][0]
+        } else {
+            &report["items"][0]["error"]
+        };
+        assert_eq!(error["kind"], "transient", "{report}");
+        assert!(
+            error["message"]
+                .as_str()
+                .unwrap()
+                .contains("offline cache miss: uv"),
+            "{report}"
+        );
+        assert_eq!(fixture.read_bytes("uv.lock"), before);
+    }
 }
 
 #[test]

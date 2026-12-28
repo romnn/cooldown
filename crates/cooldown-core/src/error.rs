@@ -265,6 +265,7 @@ impl CoreError {
     pub fn is_local_environment_failure(&self) -> bool {
         match self {
             CoreError::ToolSpawn { .. }
+            | CoreError::OfflineMiss(_)
             | CoreError::Filesystem(_)
             | CoreError::LockUnreadable(_)
             | CoreError::PathEncoding(_)

@@ -1228,8 +1228,7 @@ mod tests {
 
     #[cfg(unix)]
     #[tokio::test]
-    async fn uv_preview_keeps_the_nearest_linked_config() -> color_eyre::eyre::Result<()> {
-        use cooldown_core::ToolWrite as _;
+    async fn uv_preview_copies_linked_and_malformed_files() -> color_eyre::eyre::Result<()> {
         let repo = tempfile::tempdir()?;
         let base = camino::Utf8Path::from_path(repo.path()).unwrap();
         let root = base.join("studio/app");
@@ -1239,8 +1238,7 @@ mod tests {
         std::fs::write(base.join("pyproject.toml"), "invalid [")?;
         let settings = r#"exclude-newer = "2024-01-01""#;
         std::fs::write(base.join("settings"), settings)?;
-        let config = base.join("studio/uv.toml");
-        std::os::unix::fs::symlink("../settings", &config)?;
+        std::os::unix::fs::symlink("../settings", base.join("studio/uv.toml"))?;
         let project = Project::detected(
             root.clone(),
             cooldown_uv::UV_ID,
@@ -1250,16 +1248,14 @@ mod tests {
             repo.path(),
             cooldown_registry::HttpOptions::default(),
         )?);
-        assert_eq!(tool.external_resolve_roots(&project).await?, [config]);
         let copy = ProjectCopy::for_preview(&project, &tool).await?;
         assert_eq!(
             std::fs::read_to_string(copy.project.root.join("../uv.toml"))?,
             settings
         );
-        std::fs::write(&project.manifest, "[tool.uv]")?;
         assert_eq!(
-            tool.external_resolve_roots(&project).await?,
-            Vec::<camino::Utf8PathBuf>::new()
+            std::fs::read_to_string(copy.project.root.join("../../pyproject.toml"))?,
+            "invalid ["
         );
         Ok(())
     }

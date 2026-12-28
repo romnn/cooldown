@@ -1051,19 +1051,17 @@ impl ToolWrite for UvTool {
             return Ok(Vec::new());
         };
         let mut roots = std::collections::BTreeSet::new();
-        // uv stops at the nearest config. A plain project manifest does not end the search.
+        // A plain manifest can end uv's workspace search even when it supplies no settings.
+        // Give uv the ancestor files as found. The walk already copies regular project files.
         for dir in project.root.ancestors() {
-            let mut config = dir.join("uv.toml");
-            if !config.is_file() {
-                config = dir.join("pyproject.toml");
-                if uv_table(&config)?.is_none() {
-                    continue;
+            for path in [dir.join("uv.toml"), dir.join("pyproject.toml")] {
+                if (dir != project.root || path.is_symlink())
+                    && path.is_file()
+                    && std::fs::File::open(&path).is_ok()
+                {
+                    roots.insert(path);
                 }
             }
-            if dir != project.root || config.is_symlink() {
-                roots.insert(config);
-            }
-            break;
         }
         for package in &lock.packages {
             let Some(source) = &package.source else {

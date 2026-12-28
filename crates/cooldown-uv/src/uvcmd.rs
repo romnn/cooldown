@@ -35,14 +35,28 @@ impl Uv {
         let mut command = Command::new(resolve_program(&self.bin));
         let offline = self.offline.then_some("--offline");
         command.args(offline).args(args).current_dir(dir);
-        supervised_output(&mut command, &self.bin, || {
+        let out = supervised_output(&mut command, &self.bin, || {
             std::iter::once(self.bin.as_str())
                 .chain(offline)
                 .chain(args.iter().copied())
                 .collect::<Vec<_>>()
                 .join(" ")
         })
-        .await
+        .await?;
+        if !out.status.success() {
+            // uv also reports a missing index entry as an unsatisfiable graph.
+            // Its hint distinguishes that miss from an actual version conflict.
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            if stderr.contains("Packages were unavailable because the network was disabled")
+                || stderr.contains("Network connectivity is disabled")
+            {
+                return Err(CoreError::OfflineMiss(format!(
+                    "uv: {}",
+                    failure_detail(&out)
+                )));
+            }
+        }
+        Ok(out)
     }
 
     async fn run(&self, dir: &Utf8Path, args: &[String]) -> Result<(), CoreError> {
@@ -66,9 +80,7 @@ impl Uv {
     ///
     /// # Errors
     ///
-    /// Returns [`CoreError::ToolSpawn`] if `uv` cannot be spawned, or [`CoreError::Tool`] if it
-    /// exits non-zero for a reason *other* than a stale lock (so a genuine failure is never
-    /// silently reported as "stale").
+    /// A cache miss or any failure other than a stale lock is an error.
     pub async fn verify_check(&self, dir: &Utf8Path) -> Result<bool, CoreError> {
         let out = self.output(dir, &["lock", "--check"]).await?;
         if out.status.success() {
@@ -150,14 +162,10 @@ impl Uv {
 
     /// Runs `uv sync --locked`, the opt-in install/build verification step.
     ///
-    /// The exit status is folded into the returned [`VerifyReport`]: a failed
-    /// sync is a *report* with `ok: false`, not an error, so the build outcome
-    /// can be surfaced to the user.
-    ///
     /// # Errors
     ///
-    /// Returns [`CoreError::ToolSpawn`] only if `uv` cannot be spawned at all; a non-zero
-    /// `uv sync` exit is reported via the [`VerifyReport`] instead.
+    /// Returns an error if uv cannot start or needs uncached data while offline.
+    /// Other build failures reach the user through the verification report.
     pub async fn sync(&self, dir: &Utf8Path) -> Result<VerifyReport, CoreError> {
         let out = self.output(dir, &["sync", "--locked"]).await?;
         Ok(VerifyReport {
