@@ -4,7 +4,7 @@
 
 use crate::artifact::{artifact_id_from_url, newest_or_none, published_at_for_artifacts};
 use camino::{Utf8Path, Utf8PathBuf};
-use cooldown_core::{ArtifactId, CoreError, RawArtifact, UnjudgedPackage};
+use cooldown_core::{ArtifactId, CoreError, PackageId, RawArtifact, UnjudgedPackage};
 use jiff::Timestamp;
 use std::collections::HashMap;
 
@@ -182,7 +182,23 @@ pub struct Package {
     pub wheels: Vec<File>,
 }
 
+pub(crate) fn alternate_index(source: Option<&Source>) -> Option<&str> {
+    source?
+        .registry
+        .as_deref()
+        .filter(|url| !crate::pypi::is_pypi_index(url))
+}
+
 impl Package {
+    pub(crate) fn alternate_index(&self) -> Option<&str> {
+        alternate_index(self.source.as_ref())
+    }
+
+    pub(crate) fn registry_id(&self) -> PackageId {
+        PackageId::new(crate::UV_ID, &self.name, Some(crate::pypi::PYPI.to_owned()))
+            .with_index(self.alternate_index())
+    }
+
     pub(crate) fn registry_version(&self) -> Option<&str> {
         self.source.as_ref()?.registry.as_ref()?;
         self.version.as_deref()
@@ -478,14 +494,13 @@ impl UvLock {
             .collect()
     }
 
-    /// Finds the package resolved at exactly `name` and `version`, if present.
-    ///
-    /// `uv.lock` holds a single entry per name, so a version mismatch yields `None`.
-    #[must_use]
-    pub fn find(&self, name: &str, version: &str) -> Option<&Package> {
-        self.packages
-            .iter()
-            .find(|p| p.name == name && p.version.as_deref() == Some(version))
+    pub(crate) fn find(&self, id: &PackageId, version: &str) -> Option<&Package> {
+        self.packages.iter().find(|p| {
+            p.name == id.name
+                && p.alternate_index() == id.index()
+                && p.registry_version()
+                    .is_some_and(|v| crate::version::same_version(v, version))
+        })
     }
 }
 
@@ -619,7 +634,9 @@ mod tests {
     #[test]
     fn newest_upload_time_picks_latest() {
         let lock = UvLock::parse(SAMPLE).unwrap();
-        let req = lock.find("requests", "2.34.2").unwrap();
+        let req = lock
+            .find(&PackageId::new(crate::UV_ID, "requests", None), "2.34.2")
+            .unwrap();
         // Newest of the sdist (19:25:27) and wheel (19:25:26).
         assert_eq!(
             req.newest_upload_time().unwrap().to_string(),
@@ -630,7 +647,9 @@ mod tests {
     #[test]
     fn artifact_ids_normalize_wheels_and_sdist() {
         let lock = UvLock::parse(SAMPLE).unwrap();
-        let req = lock.find("requests", "2.34.2").unwrap();
+        let req = lock
+            .find(&PackageId::new(crate::UV_ID, "requests", None), "2.34.2")
+            .unwrap();
         let mut artifacts = req.artifact_ids();
         artifacts.sort_by(|a, b| a.0.cmp(&b.0));
         assert_eq!(
@@ -722,7 +741,9 @@ mod tests {
             sdist = { url = "https://x/requests-2.34.2.tar.gz", upload-time = "2026-05-14T19:25:27.735Z" }
         "#})
         .unwrap();
-        let req = lock.find("requests", "2.34.2").unwrap();
+        let req = lock
+            .find(&PackageId::new(crate::UV_ID, "requests", None), "2.34.2")
+            .unwrap();
         assert_eq!(
             req.artifact_ids()
                 .into_iter()

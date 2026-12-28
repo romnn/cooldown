@@ -42,7 +42,7 @@ pub fn is_pypi_index(index_url: &str) -> bool {
 #[derive(Clone)]
 pub struct PyPi {
     http: SharedHttp,
-    base: String,
+    pub(crate) base: String,
 }
 
 #[derive(serde::Deserialize)]

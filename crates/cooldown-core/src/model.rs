@@ -196,9 +196,11 @@ pub struct PackageId {
     pub tool: ToolId,
     /// The package name as it appears in the tool's index.
     pub name: String,
-    /// The registry/index the package resolves from (e.g. `crates.io`), or `None` when it is not
-    /// known to be one cooldown reads.
+    /// Registry label used by policy selectors and reports.
     pub registry: Option<String>,
+    // Two indexes can share a policy label without sharing releases or cached dates.
+    #[serde(skip)]
+    index: Option<String>,
 }
 
 impl PackageId {
@@ -219,7 +221,21 @@ impl PackageId {
             tool,
             name: name.into(),
             registry,
+            index: None,
         }
+    }
+
+    /// Distinguishes a locked index from others under the same registry label.
+    #[must_use]
+    pub fn with_index(mut self, index: Option<&str>) -> Self {
+        self.index = index.map(str::to_owned);
+        self
+    }
+
+    /// The adapter's release source when the registry label alone cannot identify it.
+    #[must_use]
+    pub fn index(&self) -> Option<&str> {
+        self.index.as_deref()
     }
 }
 

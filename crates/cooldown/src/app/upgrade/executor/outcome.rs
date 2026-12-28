@@ -130,8 +130,9 @@ pub(super) fn settle(
         let rows = traced.get(&index).map(Vec::as_slice).unwrap_or_default();
         let landing = rows.iter().find(|row| {
             // A Go move onto another major lands under that major's module path.
-            let destination =
-                PackageId::new(dep.package.tool, row.name.clone(), row.registry.clone());
+            let mut destination = dep.package.clone();
+            destination.name.clone_from(&row.name);
+            destination.registry.clone_from(&row.registry);
             row.applied
                 && !row.downgrade
                 && graph.is_some_and(|graph| {
@@ -215,7 +216,7 @@ fn copy_landed(
 
 #[cfg(test)]
 mod tests {
-    use super::{CopyOutcome, PlannedCopy, Provenance, settle};
+    use super::{ChangeKey, CopyOutcome, PlannedCopy, Provenance, settle};
     use crate::app::upgrade::executor::planning::Judged;
     use crate::app::{FetchedRelease, SkippedInfo, UpgradeItem};
     use cooldown_core::{
@@ -302,6 +303,7 @@ mod tests {
     /// The row reporting `change`, applied unless `held`, carrying `members` as its own.
     fn row(change: &Change, members: &[&str], held: bool) -> UpgradeItem {
         UpgradeItem {
+            index: change.package.index().map(str::to_owned),
             name: change.package.name.clone(),
             tool: "npm".to_string(),
             project: ".".to_string(),
@@ -353,6 +355,22 @@ mod tests {
             .into_iter()
             .map(|copy| copy.outcome.unwrap_or(CopyOutcome::Undecided))
             .collect()
+    }
+
+    #[test]
+    fn provenance_distinguishes_identical_moves_from_two_indexes() {
+        let mut provenance = Provenance::default();
+        for (origin, index) in [None, Some("https://wheels.example/simple")]
+            .into_iter()
+            .enumerate()
+        {
+            let mut tried = change(&node("ferry", "1", false, &[]), "ferry", "2");
+            tried.package = tried.package.with_index(index);
+            provenance.tried(&tried, origin, &tried.package);
+            let item = row(&tried, &[], false);
+            assert_eq!(provenance.origin[&ChangeKey::of_item(&item)], origin);
+        }
+        assert_eq!(provenance.origin.len(), 2);
     }
 
     /// A planned move lands a declared copy only once every declaring member binds its target and

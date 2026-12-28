@@ -1111,6 +1111,7 @@ pub(super) fn lock_rows(comparison: &LockComparison, evidence: &RowEvidence<'_>)
         let name = &moved.package.name;
         let (from, to) = (&moved.from, &moved.to);
         let mut row = UpgradeItem {
+            index: moved.package.index().map(str::to_owned),
             name: name.clone(),
             tool: tool.as_str().to_string(),
             project: project.to_string(),

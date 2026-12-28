@@ -15,6 +15,7 @@ mod moves;
 mod native;
 pub mod pypi;
 pub mod requirement;
+mod simple;
 pub mod tool;
 pub mod uvcmd;
 pub mod version;

@@ -3,7 +3,7 @@ use jiff::Timestamp;
 use std::borrow::Cow;
 
 pub(crate) fn artifact_id_from_filename(filename: &str) -> ArtifactId {
-    if is_sdist(filename) {
+    if sdist_stem(filename).is_some() {
         return ArtifactId("sdist".to_string());
     }
     if let Some(id) = wheel_id(filename) {
@@ -82,10 +82,10 @@ pub(crate) fn offers_every(artifacts: &[RawArtifact], selected: &[ArtifactId]) -
         .all(|id| artifacts.iter().any(|artifact| &artifact.id == id))
 }
 
-fn is_sdist(filename: &str) -> bool {
+pub(crate) fn sdist_stem(filename: &str) -> Option<&str> {
     [".tar.gz", ".tgz", ".zip", ".tar.bz2", ".tar.xz", ".tar.zst"]
         .iter()
-        .any(|ext| filename.ends_with(ext))
+        .find_map(|ext| filename.strip_suffix(ext))
 }
 
 fn wheel_id(filename: &str) -> Option<String> {

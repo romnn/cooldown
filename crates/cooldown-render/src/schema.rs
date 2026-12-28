@@ -1360,6 +1360,7 @@ mod tests {
 
     fn upgrade_version_item() -> UpgradeItem {
         UpgradeItem {
+            index: None,
             name: "serde".to_string(),
             tool: "cargo".to_string(),
             project: ".".to_string(),
@@ -1381,6 +1382,7 @@ mod tests {
 
     fn upgrade_edge_item() -> UpgradeItem {
         UpgradeItem {
+            index: None,
             name: "serde".to_string(),
             tool: "cargo".to_string(),
             project: ".".to_string(),

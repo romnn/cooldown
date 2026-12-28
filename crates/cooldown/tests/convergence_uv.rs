@@ -1450,3 +1450,136 @@ fn upgrade_rewrites_a_requirement_in_the_member_that_declares_it() {
     let check = fixture.cooldown_json(&["check", "--freeze", FREEZE]);
     assert!(check.ok(), "{check:#?}");
 }
+
+/// A sibling can change both the index and the major of a declared dependency.
+#[cfg(unix)]
+#[test]
+fn a_change_of_index_does_not_bypass_the_major_gate() {
+    use std::os::unix::fs::PermissionsExt as _;
+    skip_if_missing!("uv");
+    let fixture = Fixture::new();
+    fixture.write(
+        "pyproject.toml",
+        &CLIENT.replace(r#""idna>=3.6""#, r#""idna>=3.6", "packaging>=23""#),
+    );
+    fixture.write(".python-version", PYTHON_VERSION);
+    let resolve = |idna, packaging| {
+        fixture
+            .run_tool("uv", &["lock", "-P", idna, "-P", packaging], &[])
+            .expect_success();
+        String::from_utf8(fixture.read_bytes("uv.lock")).unwrap()
+    };
+    let before = resolve("idna==3.6", "packaging==23.0");
+    let after = resolve("idna==3.7", "packaging==24.0");
+    // The resolver moves packaging to a different index when idna moves.
+    fixture.write("uv.lock", &before);
+    let (prefix, tail) = after.rsplit_once(r#"name = "packaging""#).unwrap();
+    let tail = tail.replacen(
+        "https://pypi.org/simple",
+        "https://wheels.example/simple",
+        1,
+    );
+    fixture.write(
+        "selected.lock",
+        &format!(r#"{prefix}name = "packaging"{tail}"#),
+    );
+    fixture.write(
+        "resolve",
+        indoc! {r#"
+            #!/bin/sh
+            [ "$2" = --check ] || cp selected.lock uv.lock
+        "#},
+    );
+    let script = fixture.root().join("resolve");
+    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let env = [("COOLDOWN_UV", script.to_str().unwrap())];
+    let args = ["upgrade", "--package", "idna", "--freeze", "2024-05-01"];
+    let held = fixture.cooldown_json_env(&args, &env);
+    assert!(
+        held.skipped_reasons_for("idna").contains("needs_major"),
+        "{held:#?}"
+    );
+    assert_eq!(fixture.read_bytes("uv.lock"), before.as_bytes());
+    let permitted = fixture.cooldown_json_env(&[&args[..], &["--major"]].concat(), &env);
+    assert!(permitted.applied_names().contains("idna"), "{permitted:#?}");
+}
+
+fn torch_project() -> Fixture {
+    let fixture = Fixture::new();
+    fixture.write(
+        "pyproject.toml",
+        indoc! {r#"
+        [project]
+        name = "moon-ferry"
+        version = "0.1.0"
+        requires-python = "==3.12.*"
+        dependencies = ["torch>=2.6", "idna>=3.5"]
+
+        [tool.uv]
+        environments = [
+            "sys_platform == 'linux' and platform_machine == 'x86_64'",
+            "sys_platform == 'win32' and platform_machine == 'AMD64'",
+        ]
+
+        [tool.uv.sources]
+        torch = [{ index = "wheels", marker = "sys_platform == 'linux'" }]
+
+        [[tool.uv.index]]
+        name = "wheels"
+        url = "https://download.pytorch.org/whl/cpu"
+        explicit = true
+    "#},
+    );
+    fixture.write(".python-version", PYTHON_VERSION);
+    fixture
+        .run_tool(
+            "uv",
+            &[
+                "lock",
+                "-P",
+                "torch==2.6.0+cpu; sys_platform == 'linux'",
+                "-P",
+                "torch==2.6.0; sys_platform == 'win32'",
+                "-P",
+                "idna==3.5",
+            ],
+            &[],
+        )
+        .expect_success();
+    fixture
+}
+
+/// Only the CPU index offers these local versions. A PyPI package shares the trial.
+#[test]
+fn upgrade_uses_each_locked_index_and_keeps_the_local_version() {
+    skip_if_missing!("uv");
+    let fixture = torch_project();
+    // PyPI had 2.8.0 in August. The CPU index published its build in October.
+    let freeze = "2025-09-01T00:00:00Z";
+    let outdated = fixture.cooldown_json(&["outdated", "--freeze", freeze, "--major"]);
+    let upgrade = fixture.cooldown_json(&["upgrade", "--freeze", freeze, "--major", "--rewrite"]);
+    check_lock(&fixture);
+    let lock = String::from_utf8(fixture.read_bytes("uv.lock")).unwrap();
+    let lock = cooldown_uv::lock::UvLock::parse(&lock).unwrap();
+    let manifest = String::from_utf8(fixture.read_bytes("pyproject.toml")).unwrap();
+    assert!(manifest.contains(r#""torch>=2.7.1""#), "{manifest}");
+    for (from, target) in [("2.6.0", "2.8.0"), ("2.6.0+cpu", "2.7.1+cpu")] {
+        assert!(
+            applied_rows(&upgrade, "torch").any(|row| row["from"] == from && row["to"] == target),
+            "{upgrade:#?}"
+        );
+        assert!(
+            lock.packages
+                .iter()
+                .any(|p| p.name == "torch" && p.version.as_deref() == Some(target))
+        );
+        assert!(
+            outdated.items().iter().any(|r| r["name"] == "torch"
+                && r["registry"] == "pypi"
+                && r["current"] == from
+                && r["adoptableTarget"] == target),
+            "{outdated:#?}"
+        );
+    }
+    assert!(upgrade.applied_names().contains("idna"), "{upgrade:#?}");
+}

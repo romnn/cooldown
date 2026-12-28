@@ -1210,6 +1210,7 @@ fn planned_changes_landed_rejects_a_sibling_copy_move_to_the_target() {
 
 fn applied_item(name: &str, from: &str, to: &str, downgrade: bool) -> UpgradeItem {
     UpgradeItem {
+        index: None,
         name: name.to_string(),
         tool: "cargo".to_string(),
         project: ".".to_string(),

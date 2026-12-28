@@ -108,13 +108,11 @@ impl Uv {
     pub(crate) async fn lock_resolve(
         &self,
         project: &Project,
-        bounds: &BTreeMap<&str, &str>,
+        bounds: &[String],
         plan: &Plan,
     ) -> Result<(), CoreError> {
         let mut args = vec!["lock".to_string()];
-        for (name, bound) in bounds {
-            args.extend(["-P".into(), format!("{name}<={bound}")]);
-        }
+        args.extend_from_slice(bounds);
         args.extend(cutoff::args(project, plan));
         self.run(&project.root, &args).await
     }

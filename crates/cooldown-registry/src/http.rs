@@ -136,6 +136,7 @@ impl HttpResponse {
 /// Construct it with [`Self::new`] and fetch through [`Self::get`].
 #[derive(Clone)]
 pub struct SharedHttp {
+    accept: Option<&'static str>,
     inner: Arc<Inner>,
 }
 
@@ -312,6 +313,14 @@ fn redirects_with_a_credential() -> reqwest::redirect::Policy {
 }
 
 impl SharedHttp {
+    /// Shares the cache and connections while requesting a particular representation.
+    #[must_use]
+    pub fn with_accept(&self, accept: &'static str) -> Self {
+        let mut client = self.clone();
+        client.accept = Some(accept);
+        client
+    }
+
     /// Builds a client rooted at `cache_dir` with the given [`HttpOptions`].
     ///
     /// # Errors
@@ -333,6 +342,7 @@ impl SharedHttp {
         let client = client(reqwest::redirect::Policy::default())?;
         let cache_lease = crate::cache::protect_from_prune(&cache_dir);
         Ok(SharedHttp {
+            accept: None,
             inner: Arc::new(Inner {
                 client,
                 credentialed_client,
@@ -784,6 +794,9 @@ impl SharedHttp {
                 .header(reqwest::header::CONTENT_TYPE, "application/json")
                 .body(body.to_string()),
         };
+        if let Some(accept) = self.accept {
+            outgoing = outgoing.header(reqwest::header::ACCEPT, accept);
+        }
         if request.uses_etag()
             && let Some(etag) = etag
         {

@@ -1735,6 +1735,7 @@ mod tests {
     /// and the lock kept `kept`, so the row's `from` is the transient binding.
     fn restored_edge_item(name: &str, transient: &str, kept: &str, dependent: &str) -> UpgradeItem {
         UpgradeItem {
+            index: None,
             applied: true,
             skipped: None,
             edge: Some(crate::UpgradeEdgeInfo {
@@ -2858,6 +2859,7 @@ mod tests {
         project: &str,
     ) -> UpgradeItem {
         UpgradeItem {
+            index: None,
             name: name.into(),
             tool: "cargo".into(),
             project: project.into(),
@@ -2925,6 +2927,7 @@ mod tests {
 
     fn applied_item(name: &str, from: &str, to: &str, downgrade: bool) -> UpgradeItem {
         UpgradeItem {
+            index: None,
             name: name.into(),
             tool: "cargo".into(),
             project: ".".into(),
