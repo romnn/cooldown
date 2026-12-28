@@ -119,11 +119,7 @@ mod tests {
 
     fn change(from: &str, direct: bool, members: &[(&str, &str)]) -> Change {
         Change {
-            package: PackageId {
-                tool: ToolId("cargo"),
-                name: "widget".to_string(),
-                registry: None,
-            },
+            package: PackageId::new(ToolId("cargo"), "widget", None),
             from: Version::new(from),
             to: Version::new("2.0.0"),
             kind: UpdateKind::Minor,

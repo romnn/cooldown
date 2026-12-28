@@ -79,17 +79,21 @@ fn summarize_file(path: &Utf8Path, role: InputRole) {
 fn capture_file(snapshot: u64, path: &Utf8Path, role: InputRole) {
     let artifact = cooldown_core::trace::operation_id();
     let declared = std::fs::metadata(path);
-    Event::ArtifactStarted {
-        artifact,
-        snapshot: Some(snapshot),
-        source: ArtifactSource::File {
-            path: path.as_str(),
-            role,
-        },
-        size: declared.as_ref().ok().map(std::fs::Metadata::len),
-        sha256: None,
+    let source = ArtifactSource::File {
+        path: path.as_str(),
+        role,
+    };
+    let mut buffered = cooldown_core::trace::may_contain_index_url(path).then(Vec::new);
+    if buffered.is_none() {
+        Event::ArtifactStarted {
+            artifact,
+            snapshot: Some(snapshot),
+            source,
+            size: declared.as_ref().ok().map(std::fs::Metadata::len),
+            sha256: None,
+        }
+        .emit();
     }
-    .emit();
     let mut bytes = 0;
     let captured = (|| -> std::io::Result<bool> {
         if !declared?.is_file() {
@@ -109,12 +113,16 @@ fn capture_file(snapshot: u64, path: &Utf8Path, role: InputRole) {
                     break;
                 }
                 if let Some(chunk) = buffer.get(..count) {
-                    Event::ArtifactChunk {
-                        artifact,
-                        offset: bytes,
-                        content: Content::from_bytes(chunk),
+                    if let Some(contents) = &mut buffered {
+                        contents.extend_from_slice(chunk);
+                    } else {
+                        Event::ArtifactChunk {
+                            artifact,
+                            offset: bytes,
+                            content: Content::from_bytes(chunk),
+                        }
+                        .emit();
                     }
-                    .emit();
                     bytes += u64::try_from(count).unwrap_or(u64::MAX);
                 }
             }
@@ -136,6 +144,9 @@ fn capture_file(snapshot: u64, path: &Utf8Path, role: InputRole) {
             reason: reason.as_deref().unwrap_or("input capture failed"),
         },
     };
+    if let Some(contents) = buffered {
+        return cooldown_core::trace::snapshot_file(snapshot, source, &contents, outcome);
+    }
     Event::ArtifactFinished {
         artifact,
         bytes,

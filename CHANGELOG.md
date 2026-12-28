@@ -18,6 +18,8 @@
 - **Breaking:** **uv: `check` fails for a lock that uv itself calls stale.** Earlier versions left such
   locks behind and accepted them. Run `uv lock` once in the project.
 - **uv upgrades respect the window that a package pattern gives a dependency.**
+- **uv upgrades packages from the index in `uv.lock`, including PyTorch CPU builds.**
+  `upgrade` and `outdated` report when the index gives no upload dates.
 - **Breaking:** **Go uses only local caches with `--offline`.**
   If you select a Go project, `upgrade` and `fix` exit with 2 before changing any project.
 - **Go: the settings that cooldown asks `go` for are no longer written to traces,** since a proxy can

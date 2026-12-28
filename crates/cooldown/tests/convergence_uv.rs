@@ -1450,3 +1450,132 @@ fn upgrade_rewrites_a_requirement_in_the_member_that_declares_it() {
     let check = fixture.cooldown_json(&["check", "--freeze", FREEZE]);
     assert!(check.ok(), "{check:#?}");
 }
+
+/// Only the CPU index offers these local versions. A PyPI package shares the trial.
+#[test]
+fn upgrade_uses_each_locked_index_and_keeps_the_local_version() {
+    skip_if_missing!("uv");
+    let fixture = Fixture::new();
+    fixture.write(
+        "pyproject.toml",
+        indoc! {r#"
+        [project]
+        name = "moon-ferry"
+        version = "0.1.0"
+        requires-python = "==3.12.*"
+        dependencies = ["torch>=2.6", "idna>=3.5"]
+
+        [tool.uv]
+        environments = ["sys_platform == 'linux' and platform_machine == 'x86_64'"]
+
+        [tool.uv.sources]
+        torch = { index = "wheels" }
+
+        [[tool.uv.index]]
+        name = "wheels"
+        url = "https://download.pytorch.org/whl/cpu"
+        explicit = true
+    "#},
+    );
+    fixture.write(".python-version", PYTHON_VERSION);
+    fixture
+        .run_tool(
+            "uv",
+            &["lock", "-P", "torch==2.6.0+cpu", "-P", "idna==3.5"],
+            &[],
+        )
+        .expect_success();
+    let outdated = fixture.cooldown_json(&["outdated", "--freeze", FREEZE, "--major"]);
+    let upgrade = fixture.cooldown_json(&["upgrade", "--freeze", FREEZE, "--major"]);
+    check_lock(&fixture);
+    let landed = toml_lock_pins(&fixture.read_bytes("uv.lock"));
+    assert!(landed["torch"].ends_with("+cpu"));
+    for name in ["torch", "idna"] {
+        assert!(upgrade.applied_names().contains(name), "{upgrade:#?}");
+        assert!(
+            outdated.items().iter().any(|row| row["name"] == name
+                && row["registry"] == "pypi"
+                && row["adoptableTarget"] == landed[name]),
+            "{outdated:#?}"
+        );
+    }
+}
+
+/// uv can keep the undated wheel from its cache even after its index goes away.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_undated_or_unreachable_index_does_not_block_a_pypi_upgrade() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    skip_if_missing!("uv");
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let index = tokio::spawn(async move {
+        while let Ok((mut stream, _)) = listener.accept().await {
+            if stream.read(&mut [0; 4096]).await.is_ok() {
+                let response = indoc! {r#"
+                    HTTP/1.1 200 OK
+                    Content-Type: text/html
+                    Cache-Control: public, max-age=3600
+                    Connection: close
+
+                    <a href="https://files.pythonhosted.org/packages/ea/65/9c7a31be86861d43da3d4f8661f677b38120320540773a04979ad6fa9ecd/idna-3.5-py3-none-any.whl">idna-3.5-py3-none-any.whl</a>
+                "#};
+                let _ = stream
+                    .write_all(response.replace('\n', "\r\n").as_bytes())
+                    .await;
+            }
+        }
+    });
+    let fixture = Fixture::new();
+    fixture.write(
+        "pyproject.toml",
+        &formatdoc! {r#"
+        [project]
+        name = "sand-bridge"
+        version = "1.0"
+        requires-python = "==3.12.*"
+        dependencies = ["idna>=3.5", "packaging>=23"]
+        [tool.uv.sources]
+        idna = {{ index = "pier" }}
+        [[tool.uv.index]]
+        name = "pier"
+        url = "http://{address}/simple"
+        explicit = true
+    "#},
+    );
+    fixture.write(".python-version", PYTHON_VERSION);
+    fixture
+        .run_tool("uv", &["lock", "-P", "packaging==23.0"], &[])
+        .expect_success();
+    let preview = fixture.cooldown_json(&[
+        "upgrade",
+        "--dry-run",
+        "--fresh",
+        "--freeze",
+        FREEZE,
+        "--major",
+    ]);
+    index.abort();
+    let _ = index.await;
+    assert!(
+        preview
+            .skip_detail_for("idna")
+            .is_some_and(|detail| detail.contains("unknown age")),
+        "{preview:#?}"
+    );
+    assert!(
+        preview.applied_names().contains("packaging"),
+        "{preview:#?}"
+    );
+
+    let landed = fixture.cooldown_json(&["upgrade", "--fresh", "--freeze", FREEZE, "--major"]);
+    assert!(
+        landed.items().iter().any(|row| row["name"] == "idna"
+            && row["error"]["message"]
+                .as_str()
+                .is_some_and(|message| message.contains("cannot reach"))),
+        "{landed:#?}"
+    );
+    assert!(landed.applied_names().contains("packaging"), "{landed:#?}");
+    check_lock(&fixture);
+}

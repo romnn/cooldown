@@ -281,12 +281,8 @@ fn rc_file_credentials_never_reach_the_trace() -> eyre::Result<()> {
     for record in &events {
         assert!(!record.to_string().contains(TOKEN), "{record}");
     }
-    let npmrc = npmrc.to_string_lossy();
     assert!(
-        events.iter().any(|record| {
-            record["event"]["kind"] == "artifact_summary"
-                && record["event"]["source"]["path"] == *npmrc
-        }),
+        summarizes(&events, &npmrc),
         "the .npmrc is recorded by its digest"
     );
     Ok(())
@@ -905,13 +901,25 @@ fn uv_trace_summarizes_ambient_routing_evidence() -> eyre::Result<()> {
     std::fs::create_dir(root.path().join(".git"))?;
     std::fs::write(
         root.path().join("pyproject.toml"),
-        indoc! {"
-        [project]
-        name = 'sample'
-        version = '1.0.0'
-    "},
+        indoc::formatdoc! {"
+            [project]
+            name = 'sample'
+            version = '1.0.0'
+            dependencies = ['tide']
+            [[tool.uv.index]]
+            url = '{SECRET_INDEX}'
+        "},
     )?;
-    std::fs::write(root.path().join("uv.lock"), "version = 1\n")?;
+    std::fs::write(
+        root.path().join("uv.lock"),
+        indoc::formatdoc! {"
+            version = 1
+            [[package]]
+            name = 'tide'
+            version = '1.0'
+            source = {{ registry = '{SECRET_INDEX}' }}
+        "},
+    )?;
     let explicit = root.path().join("external-uv.toml");
     std::fs::write(&explicit, format!("index-url = '{SECRET_INDEX}'\n"))?;
     let config = root.path().join("config");
@@ -932,6 +940,8 @@ fn uv_trace_summarizes_ambient_routing_evidence() -> eyre::Result<()> {
             .first()
             .ok_or_else(|| eyre::eyre!("missing uv trace: {output:?}"))?,
     )?;
+    assert!(!String::from_utf8_lossy(&output.stdout).contains("s3cr3t-token"));
+    assert!(!String::from_utf8_lossy(&output.stderr).contains("s3cr3t-token"));
     // The index URL carries a token, so the trace records its length and digest alone.
     assert!(events.iter().any(|record| {
         record["event"]["evidence"]["environment"]
@@ -951,6 +961,8 @@ fn uv_trace_summarizes_ambient_routing_evidence() -> eyre::Result<()> {
     );
     // So does the configuration file of any name that holds it.
     assert!(summarizes(&events, &explicit));
+    assert!(summarizes(&events, &root.path().join("pyproject.toml")));
+    assert!(summarizes(&events, &root.path().join("uv.lock")));
     Ok(())
 }
 
@@ -1151,5 +1163,105 @@ fn automatic_sync_failure_keeps_its_structured_diagnostics() -> eyre::Result<()>
                 .iter()
                 .any(|item| item["error"]["message"].is_string()))
     );
+    Ok(())
+}
+
+#[test]
+fn uv_simple_index_reports_missing_dates_and_login_pages_without_disclosing_links()
+-> eyre::Result<()> {
+    let root = tempfile::tempdir()?;
+    std::fs::create_dir(root.path().join(".git"))?;
+    std::fs::write(
+        root.path().join("pyproject.toml"),
+        indoc! {"
+        [project]
+        name = 'harbor'
+        version = '1'
+        dependencies = ['sky-stamp', 'sea-ink', 'fog']
+    "},
+    )?;
+    std::fs::write(
+        root.path().join("uv.lock"),
+        indoc! {"
+        version = 1
+        [[package]]
+        name = 'harbor'
+        version = '1'
+        source = { virtual = '.' }
+        dependencies = [{name='sky-stamp'}, {name='sea-ink'}, {name='fog'}]
+        [[package]]
+        name = 'sky-stamp'
+        version = '1.0'
+        source = { registry = 'https://jetty.invalid/simple/' }
+        [[package]]
+        name = 'sea-ink'
+        version = '1.0'
+        source = { registry = 'https://jetty.invalid/simple' }
+        [[package]]
+        name = 'fog'
+        version = '1.0'
+        source = { registry = 'https://jetty.invalid/simple' }
+    "},
+    )?;
+    for (name, body) in [
+        (
+            "sky-stamp",
+            indoc! {r#"
+            {"files":[
+              {"filename":"sky_stamp-1.0.tar.gz","upload-time":"2020-01-01T00:00:00Z"},
+              {"filename":"sky_stamp-1.1+blue-py3-none-any.whl","upload-time":"2020-01-02T00:00:00Z","url":"https://jetty.invalid/file?token=s3cr3t-token"},
+              {"filename":"sky_stamp-1.2.tar.gz","upload-time":"2020-01-03T00:00:00Z","yanked":""}
+            ]}
+        "#},
+        ),
+        (
+            "sea-ink",
+            r#"{"files":[{"filename":"sea_ink-1.0.tar.gz"}]}"#,
+        ),
+        ("fog", "<html><form>Sign in with s3cr3t-token</form></html>"),
+    ] {
+        cooldown_registry::cache::write_entry(
+            &root.path().join("cache").join("cooldown"),
+            &format!("https://jetty.invalid/simple/{name}/"),
+            &cooldown_registry::cache::CacheEntry {
+                fetched_at: jiff::Timestamp::now().to_string(),
+                etag: None,
+                status: 200,
+                body: body.into(),
+                request_body: None,
+                last_modified: None,
+            },
+        )?;
+    }
+    let config = root.path().join("config");
+    let output = run(
+        root.path(),
+        &config,
+        &[
+            "outdated",
+            "--offline",
+            "--json",
+            "--no-advisories",
+            "--full-trace",
+        ],
+    )?;
+    let report: Value =
+        serde_json::from_slice(&output.stdout).unwrap_or_else(|_| panic!("{output:?}"));
+    let rows = report["items"]
+        .as_array()
+        .unwrap_or_else(|| panic!("{report}"));
+    let row = |name: &str| {
+        rows.iter()
+            .find(|row| row["name"] == name)
+            .unwrap_or_else(|| panic!("{report}"))
+    };
+    assert_eq!(row("sky-stamp")["adoptableTarget"], "1.1+blue", "{report}");
+    assert_eq!(row("sky-stamp")["registry"], "pypi");
+    assert_eq!(row("sea-ink")["status"], "unknown_age");
+    assert_eq!(row("fog")["status"], "error");
+    assert!(row("fog").to_string().contains("login"));
+    assert!(!report.to_string().contains("s3cr3t-token"));
+    assert!(!String::from_utf8_lossy(&output.stderr).contains("s3cr3t-token"));
+    assert!(!serde_json::to_string(&records(&traces(&config)?[0])?)?.contains("s3cr3t-token"));
     Ok(())
 }

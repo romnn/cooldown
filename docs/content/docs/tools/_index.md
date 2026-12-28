@@ -14,7 +14,7 @@ commands and config. Every package manager is its own `--tool`, with a page of i
 |---|---|---|---|
 | Rust | [`cargo`]({{< ref "cargo.md" >}}) | crates.io | `Cargo.toml` / `Cargo.lock` |
 | Go | [`go`]({{< ref "go.md" >}}) | GOPROXY | `go.mod` / `go.sum` |
-| Python (uv) | [`uv`]({{< ref "uv.md" >}}) | PyPI | `pyproject.toml` / `uv.lock` |
+| Python (uv) | [`uv`]({{< ref "uv.md" >}}) | Index in `uv.lock` | `pyproject.toml` / `uv.lock` |
 | Python (pip) | [`pip`]({{< ref "pip.md" >}}) | PyPI | `requirements.txt` |
 | Python (Poetry) | [`poetry`]({{< ref "poetry.md" >}}) | PyPI | `pyproject.toml` / `poetry.lock` |
 | Python (conda) | [`conda`]({{< ref "conda.md" >}}) | anaconda.org (+ PyPI) | `conda-lock.yml` |

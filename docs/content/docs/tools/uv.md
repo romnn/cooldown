@@ -14,7 +14,18 @@ A uv project is a `pyproject.toml` with its `uv.lock`.
 
 ## Registry
 
-Every package is judged by its PyPI release, whichever index serves it.
+cooldown reads versions and upload dates from the index recorded for each package in
+`uv.lock`. For example, a PyTorch CPU build such as `2.6.0+cpu` gets its dates from the
+CPU index. The policy key `[registry.pypi]` still applies to every uv index.
+
+For a locked version, cooldown uses the file dates in the lock when available.
+For indexes other than PyPI it reads the Simple API in JSON or HTML.
+If the index omits upload dates, `outdated` reports an unknown age and `upgrade` explains
+why it skipped the package. If the index times out or returns a login page, check that
+the package listing is accessible and retry with `--fresh`.
+
+Only uv can use its saved login. cooldown needs read access to the listing without that
+login. uv may also need its own cache or access to the index to resolve the project.
 
 uv's native cooldown is `exclude-newer`.
 [`cooldown sync`]({{< ref "../commands/other.md#uv" >}}) writes the resolved policy into the

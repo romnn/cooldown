@@ -203,7 +203,7 @@ pub(crate) async fn lift(
     let blocker = lock
         .packages
         .iter()
-        .find(|package| package.name == ceiling.blocker)?;
+        .find(|package| package.name == ceiling.blocker && from_pypi(package))?;
     let blocker_version = ceiling.blocker_version.as_deref()?;
     let locked = version::parse(blocker_version)?;
     let mut newer: Vec<RawRelease> = registry

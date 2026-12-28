@@ -431,16 +431,15 @@ pub(super) fn target_package(
 ) -> PackageId {
     let suffix = &target_major.0;
     let is_path_major = |key: &str| key.starts_with('/') || key.starts_with('.');
-    let name = if current_major.0 != target_major.0
+    let mut target = package.clone();
+    if current_major.0 != target_major.0
         && (is_path_major(&current_major.0) || is_path_major(suffix))
     {
         let prefix = package
             .name
             .strip_suffix(&current_major.0)
             .unwrap_or(&package.name);
-        format!("{prefix}{suffix}")
-    } else {
-        package.name.clone()
-    };
-    PackageId::new(package.tool, name, package.registry.clone())
+        target.name = format!("{prefix}{suffix}");
+    }
+    target
 }

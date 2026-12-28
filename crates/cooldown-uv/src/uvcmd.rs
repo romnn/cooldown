@@ -3,8 +3,8 @@
 use crate::cutoff;
 use crate::lock::UvLock;
 use camino::Utf8Path;
-use cooldown_adapter_util::{resolve_program, supervised_output};
-use cooldown_core::{CoreError, Plan, Project, ToolTermination, VerifyReport, failure_detail};
+use cooldown_adapter_util::{confidential_output, resolve_program};
+use cooldown_core::{CoreError, Plan, Project, ToolTermination, VerifyReport};
 use std::collections::{BTreeMap, HashSet};
 use tokio::process::Command;
 
@@ -17,6 +17,10 @@ use tokio::process::Command;
 pub struct Uv {
     pub(crate) bin: String,
     offline: bool,
+}
+
+fn failure_detail(out: &std::process::Output) -> String {
+    cooldown_core::redact::url_secrets(&cooldown_core::failure_detail(out))
 }
 
 impl Uv {
@@ -40,7 +44,7 @@ impl Uv {
             .current_dir(dir)
             // uv breaks a long message in the middle of the sentences matched below.
             .env("UV_NO_WRAP", "1");
-        let out = supervised_output(&mut command, &self.bin, || {
+        let out = confidential_output(&mut command, &self.bin, || {
             std::iter::once(self.bin.as_str())
                 .chain(offline)
                 .chain(args.iter().copied())
@@ -110,12 +114,15 @@ impl Uv {
         project: &Project,
         bounds: &BTreeMap<&str, &str>,
         plan: &Plan,
+        retained: &HashSet<&str>,
     ) -> Result<(), CoreError> {
         let mut args = vec!["lock".to_string()];
         for (name, bound) in bounds {
-            args.extend(["-P".into(), format!("{name}<={bound}")]);
+            // PEP 440 ordered comparisons take the public version and admit its local builds.
+            let public = bound.split_once('+').map_or(*bound, |(public, _)| public);
+            args.extend(["-P".into(), format!("{name}<={public}")]);
         }
-        args.extend(cutoff::args(project, plan));
+        args.extend(cutoff::args(project, plan, retained));
         self.run(&project.root, &args).await
     }
 
@@ -129,6 +136,7 @@ impl Uv {
         &self,
         dir: &Utf8Path,
         selected: &UvLock,
+        before: &UvLock,
     ) -> Result<(), CoreError> {
         let mut packages = BTreeMap::new();
         for package in &selected.packages {
@@ -154,6 +162,11 @@ impl Uv {
                 let Some(version) = package.registry_version() else {
                     continue;
                 };
+                // -P forces a registry refresh. Let uv reuse its cache for an unchanged
+                // alternate source and verify the full selection after settlement.
+                if package.alternate_index().is_some() && before.contains_release(package) {
+                    continue;
+                }
                 if copies.len() == 1 {
                     args.extend(["-P".into(), format!("{name}=={version}")]);
                 } else {

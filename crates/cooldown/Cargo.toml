@@ -70,7 +70,7 @@ async-trait.workspace = true
 jiff.workspace = true
 camino.workspace = true
 futures.workspace = true
-tokio = { workspace = true, features = ["rt", "macros"] }
+tokio = { workspace = true, features = ["rt", "macros", "net", "io-util"] }
 strum.workspace = true
 
 [target.'cfg(unix)'.dev-dependencies]

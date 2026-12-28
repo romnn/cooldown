@@ -1,5 +1,5 @@
 //! The Python/uv [`Tool`](cooldown_core::Tool): detection, the resolved graph +
-//! per-file upload times from `uv.lock`, `PyPI` as the publish-time fallback,
+//! per-file upload times from `uv.lock`, releases from its indexes,
 //! native `[tool.uv]` cooldown config, and `uv`-driven resolution/apply.
 //! The core owns the verdict; uv only resolves/applies a window.
 
@@ -38,7 +38,7 @@ pub const UV_ID: ToolId = ToolId("uv");
 /// The Python/uv implementation of the [`Tool`](cooldown_core::Tool) port.
 ///
 /// It detects `uv.lock` projects, reads the resolved graph and per-file upload
-/// times from the lock (falling back to [`PyPi`] for the publish instant), parses
+/// times from the lock and releases from each package's index, parses
 /// `[tool.uv]` cooldown config as a native policy layer, and drives the `uv` CLI
 /// to re-resolve and apply a chosen window. The verdict itself is the core's;
 /// uv only resolves and applies.
@@ -373,8 +373,12 @@ impl ToolRead for UvTool {
                 .filter(|url| crate::pypi::is_pypi_index(url))
                 .filter(|_| !index_rerouted)
                 .map(|_| cooldown_adapter_util::pep503_normalize(&pkg.name));
+            let mut package = PackageId::new(UV_ID, pkg.name.clone(), Some(PYPI.to_string()));
+            if let Some(index) = pkg.alternate_index() {
+                package = package.with_index(index);
+            }
             deps.push(Dependency {
-                package: PackageId::new(UV_ID, pkg.name.clone(), Some(PYPI.to_string())),
+                package,
                 advisory_identity,
                 current: Version::new(version.clone()),
                 current_quality: classify_quality(version),
@@ -498,31 +502,35 @@ impl ReleaseFetcher for UvTool {
     }
 
     async fn locked_release(&self, dep: &Dependency, fetch: &FetchContext<'_>) -> Result<Release> {
-        // Prefer the lock's recorded per-file upload time; fall back to PyPI.
+        let selected = match fetch.artifacts {
+            ArtifactScope::Environment => dep.artifacts.as_slice(),
+            ArtifactScope::All => &[],
+        };
+        let index = dep.package.index();
         let from_lock = batch_lock(fetch).and_then(|lock| {
-            lock.find(&dep.package.name, dep.current.as_str())
-                .and_then(|package| {
-                    let selected = match fetch.artifacts {
-                        ArtifactScope::Environment => dep.artifacts.as_slice(),
-                        ArtifactScope::All => &[],
-                    };
-                    package.published_at_for_artifacts(selected)
+            lock.packages
+                .iter()
+                .find(|pkg| {
+                    pkg.name == dep.package.name
+                        && pkg.registry_version() == Some(dep.current.as_str())
+                        && pkg.alternate_index() == index
                 })
+                .and_then(|package| package.published_at_for_artifacts(selected))
         });
         let time = match from_lock {
-            Some(t) => Some(t),
-            None => {
-                self.pypi
-                    .published_at(
-                        &dep.package,
-                        &dep.current,
-                        match fetch.artifacts {
-                            ArtifactScope::Environment => &dep.artifacts,
-                            ArtifactScope::All => &[],
-                        },
-                    )
-                    .await?
-            }
+            Some(time) => Some(time),
+            None => match self
+                .pypi
+                .published_at(&dep.package, &dep.current, selected)
+                .await
+            {
+                // An unavailable index leaves this pin undated. The graph gate still has to
+                // judge its siblings, and the candidate lookup reports the failure on its row.
+                Err(error) if index.is_some() && !matches!(error, CoreError::OfflineMiss(_)) => {
+                    None
+                }
+                result => result?,
+            },
         };
         Ok(Release {
             version: dep.current.clone(),
@@ -653,7 +661,7 @@ impl UvTool {
         &self,
         project: &Project,
         plan: &Plan,
-        bounds: &BTreeMap<&str, &str>,
+        before: &UvLock,
         state: &mut ProjectMutationState,
     ) -> Result<UvLock> {
         let upgrade = plan.changes.iter().any(|change| !change.downgrade);
@@ -669,7 +677,22 @@ impl UvTool {
                 widen_declarations(project, state, change)?;
             }
         }
-        let resolve = || self.uv.lock_resolve(project, bounds, plan);
+        let bounds = upgrade_bounds(before, &plan.changes);
+        // uv's cutoff excludes even the installed version on an undated index.
+        // Let uv keep those pins. A new pin needs dates for the graph gate.
+        let retained: std::collections::HashSet<_> = before
+            .packages
+            .iter()
+            .filter(|pkg| {
+                pkg.alternate_index().is_some() && !bounds.contains_key(pkg.name.as_str())
+            })
+            .filter(|pkg| {
+                pkg.newest_upload_time().is_none()
+                    && cutoff::for_package(project, &pkg.name).is_some()
+            })
+            .map(|pkg| pkg.name.as_str())
+            .collect();
+        let resolve = || self.uv.lock_resolve(project, &bounds, plan, &retained);
         let mut selected = Self::lock_once(state, resolve()).await?;
 
         if upgrade && matches!(plan.rewrite, RewriteMode::Auto) {
@@ -697,8 +720,21 @@ impl UvTool {
             }
         }
 
-        let settled =
-            Self::lock_once(state, self.uv.lock_selected(&project.root, &selected)).await?;
+        if let Some(changed) = selected.packages.iter().find(|pkg| {
+            retained.contains(pkg.name.as_str())
+                && !before.contains_release(pkg)
+                && pkg.newest_upload_time().is_none()
+        }) {
+            return Err(CoreError::UnacceptableResolve(format!(
+                "uv moved {} outside its cutoff without a verified upload time",
+                changed.name
+            )));
+        }
+        let settled = Self::lock_once(
+            state,
+            self.uv.lock_selected(&project.root, &selected, before),
+        )
+        .await?;
         crate::moves::require_same_releases(&selected, &settled)?;
         if !self.uv.verify_check(&project.root).await? {
             return Err(CoreError::UnacceptableResolve(
@@ -839,11 +875,10 @@ impl UvTool {
         };
 
         let before = locked_versions(&lock);
-        let bounds = upgrade_bounds(&lock, &lock_plan.changes);
         // A refusal of either resolve reaches the caller, which restores the journal
         // and isolates the candidates uv could not lock.
         let after_lock = self
-            .whole_graph_resolve(project, &lock_plan, &bounds, state)
+            .whole_graph_resolve(project, &lock_plan, &lock, state)
             .await?;
         let after = locked_versions(&after_lock);
         let local = LocalConstraints::read(&project.manifest)?;
@@ -1581,7 +1616,11 @@ mod tests {
         selected.packages.push(second);
         for markers in [vec![], vec![marker], vec![other]] {
             selected.packages[1].resolution_markers = markers;
-            scripted.tool.uv.lock_selected(root, &selected).await?;
+            scripted
+                .tool
+                .uv
+                .lock_selected(root, &selected, &selected)
+                .await?;
         }
         assert_eq!(
             std::fs::read_to_string(root.join("commands.log"))?,

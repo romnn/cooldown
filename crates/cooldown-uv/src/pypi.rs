@@ -1,4 +1,4 @@
-//! The `PyPI` JSON-API [`PackageRegistry`]: the full version list and per-file upload times
+//! Python indexes for [`PackageRegistry`]. The `PyPI` JSON API gives per-file upload times
 //! (`upload_time_iso_8601`). A release has several files (wheels per platform + an sdist), each
 //! with its own time; the release time is the newest, but `None` if any file lacks one.
 
@@ -32,7 +32,7 @@ pub fn is_pypi_index(index_url: &str) -> bool {
         || url.eq_ignore_ascii_case("https://pypi.python.org/simple")
 }
 
-/// A client for the [PyPI JSON API], implementing [`PackageRegistry`].
+/// Reads the [PyPI JSON API] or the Simple API of a different locked index.
 ///
 /// It fetches the full version list and, per release, the newest per-file upload
 /// time (PyPI's PEP 700 `upload_time_iso_8601`). HTTP is shared and cached via
@@ -197,6 +197,9 @@ impl PackageRegistry for PyPi {
         package: &PackageId,
         locked: &Version,
     ) -> Result<Vec<RawRelease>, CoreError> {
+        if let Some(index) = package.index() {
+            return crate::simple::releases(&self.http, index, &package.name, locked, &[]).await;
+        }
         let url = format!(
             "{}/pypi/{}/json",
             self.base.trim_end_matches('/'),
@@ -239,6 +242,14 @@ impl PackageRegistry for PyPi {
         version: &Version,
         artifacts: &[ArtifactId],
     ) -> Result<Option<Timestamp>, CoreError> {
+        if let Some(index) = pkg.index() {
+            let releases =
+                crate::simple::releases(&self.http, index, &pkg.name, version, artifacts).await?;
+            return Ok(releases
+                .iter()
+                .find(|release| same_version(release.version.as_str(), version.as_str()))
+                .and_then(|release| published_at_for_artifacts(&release.artifacts, artifacts)));
+        }
         let Some(files) = self.files(&pkg.name, version, artifacts).await? else {
             return Ok(None);
         };

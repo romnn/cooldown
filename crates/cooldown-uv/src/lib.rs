@@ -1,5 +1,5 @@
 //! The Python/uv tool adapter: it reads the `uv.lock` graph and per-file upload times itself
-//! (falling back to `PyPI` / PEP 700), computes verdicts in the core, and drives `uv` only to
+//! and reads releases from each locked index, computes verdicts in the core, and drives `uv` only to
 //! re-resolve/apply a chosen window. `[tool.uv]` `exclude-newer`/`exclude-newer-package` is read as
 //! a native config layer.
 
@@ -15,6 +15,7 @@ mod moves;
 mod native;
 pub mod pypi;
 pub mod requirement;
+mod simple;
 pub mod tool;
 pub mod uvcmd;
 pub mod version;

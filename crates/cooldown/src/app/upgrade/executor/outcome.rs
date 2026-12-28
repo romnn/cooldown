@@ -111,8 +111,9 @@ pub(super) fn settle(
         let rows = traced.get(&index).map(Vec::as_slice).unwrap_or_default();
         let landing = rows.iter().find(|row| {
             // A Go move onto another major lands under that major's module path.
-            let destination =
-                PackageId::new(dep.package.tool, row.name.clone(), row.registry.clone());
+            let mut destination = dep.package.clone();
+            destination.name.clone_from(&row.name);
+            destination.registry.clone_from(&row.registry);
             row.applied
                 && !row.downgrade
                 && graph.is_some_and(|graph| {

@@ -1,6 +1,5 @@
 //! `uv.lock` parsing. Modern uv.lock (revision ≥ 3) records an `upload-time` per wheel/sdist, so
-//! the lock itself usually supplies the publish instant — `PyPI` is only a fallback for older locks,
-//! non-registry sources, and indexes that omit the field.
+//! the lock itself usually supplies the publish instant for the locked files.
 
 use crate::artifact::{artifact_id_from_url, newest_or_none, published_at_for_artifacts};
 use camino::{Utf8Path, Utf8PathBuf};
@@ -47,7 +46,7 @@ pub struct Source {
 impl Source {
     /// Returns `true` if the package was resolved from a package registry.
     ///
-    /// Only registry packages have a meaningful PyPI publish time, so this gates
+    /// Only registry packages have a registry publish time, so this gates
     /// which dependencies the adapter considers for a cooldown verdict.
     #[must_use]
     pub fn is_registry(&self) -> bool {
@@ -183,6 +182,14 @@ pub struct Package {
 }
 
 impl Package {
+    pub(crate) fn alternate_index(&self) -> Option<&str> {
+        self.source
+            .as_ref()?
+            .registry
+            .as_deref()
+            .filter(|url| !crate::pypi::is_pypi_index(url))
+    }
+
     pub(crate) fn registry_version(&self) -> Option<&str> {
         self.source.as_ref()?.registry.as_ref()?;
         self.version.as_deref()
@@ -352,7 +359,7 @@ impl UvLock {
     /// TOML (malformed syntax or a shape that does not match the expected schema).
     pub fn parse(content: &str) -> Result<Self, CoreError> {
         let raw: UvLockToml = toml::from_str(content)
-            .map_err(|e| CoreError::LockUnreadable(format!("uv.lock: {e}")))?;
+            .map_err(|e| CoreError::LockUnreadable(format!("uv.lock: {}", e.message())))?;
         Ok(UvLock {
             packages: raw.package,
             resolution: Resolution {
@@ -476,6 +483,14 @@ impl UvLock {
                     .map(|specifier| (name, specifier))
             })
             .collect()
+    }
+
+    pub(crate) fn contains_release(&self, package: &Package) -> bool {
+        self.packages.iter().any(|locked| {
+            locked.name == package.name
+                && locked.version == package.version
+                && locked.source == package.source
+        })
     }
 
     /// Finds the package resolved at exactly `name` and `version`, if present.

@@ -117,6 +117,8 @@ libc = "0.2"
 landlock = "0.4.7"
 rustix = { version = "1", features = ["process"] }
 pep440_rs = "0.7"
+html5gum = "0.9"
+percent-encoding = "2"
 rattler_conda_version = "0.4"
 futures = "0.3"
 comfy-table = "8.0.0"

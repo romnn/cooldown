@@ -2919,6 +2919,47 @@ impl<'a, 'b> ProjectUpgradeExecutor<'a, 'b> {
             .collect()
     }
 
+    fn upgrade_verdict_for<'f>(
+        &mut self,
+        fact: &'f FetchedRelease<Judged>,
+        copy: usize,
+    ) -> Option<&'f Judged> {
+        let dep = &fact.dependency;
+        let judged @ Judged { releases, verdict } = match &fact.result {
+            Ok(judged) => judged,
+            Err(error) => {
+                let diagnostic = self.project_diag(error, Some(&dep.package.name));
+                if let Some(origin) = self.origin_of(dep, copy) {
+                    self.provenance.failed(origin, diagnostic.clone());
+                }
+                self.acc
+                    .items
+                    .push(self.change_error_item(&unjudged_change(dep, None), diagnostic));
+                return None;
+            }
+        };
+        if verdict.status == Status::UnknownAge && !releases.is_empty() {
+            let message = if releases
+                .iter()
+                .any(|release| release.version == dep.current)
+            {
+                "unknown age. Use an index that publishes upload times for the release files"
+            } else {
+                "unknown age. Check that the registry lists the locked version"
+            };
+            self.record_change_skip(
+                &unjudged_change(dep, verdict.candidates.last()),
+                Some(SkippedInfo {
+                    reason: SkipReason::NotEligible,
+                    message: message.into(),
+                    offending: None,
+                }),
+            );
+            return None;
+        }
+        Some(judged)
+    }
+
     async fn plan_upgrade_changes(&mut self, deps: &[Dependency]) -> PlannedUpgrade {
         let judged = self.judge_upgrade_releases(deps).await;
         let rctx = upgrade_resolve_ctx(self.ctx.pctx, self.ctx.opts);
@@ -2929,16 +2970,8 @@ impl<'a, 'b> ProjectUpgradeExecutor<'a, 'b> {
         let mut deferred_copies = Vec::new();
         for (copy, fact) in judged.iter().enumerate() {
             let dep = &fact.dependency;
-            let Judged { releases, verdict } = match &fact.result {
-                Ok(judged) => judged,
-                Err(error) => {
-                    let diagnostic = self.project_diag(error, Some(&dep.package.name));
-                    if let Some(origin) = self.origin_of(dep, copy) {
-                        self.provenance.failed(origin, diagnostic.clone());
-                    }
-                    self.acc.errors.push(diagnostic);
-                    continue;
-                }
+            let Some(Judged { releases, verdict }) = self.upgrade_verdict_for(fact, copy) else {
+                continue;
             };
             // Its requirers' successors decide the version of a node they all carry off its line.
             let node = (dep.package.name.clone(), dep.current.as_str().to_string());
@@ -5770,6 +5803,23 @@ impl<'a, 'b> ProjectUpgradeExecutor<'a, 'b> {
     fn record_change_skip(&mut self, change: &Change, skipped: Option<SkippedInfo>) {
         let item = self.change_skip_item(change, skipped);
         self.acc.items.push(item);
+    }
+}
+
+/// A lookup without a candidate reports the unchanged pin in both version columns.
+/// The report requires a kind even for a non-move.
+fn unjudged_change(dep: &Dependency, candidate: Option<&Candidate>) -> Change {
+    Change {
+        package: dep.package.clone(),
+        from: dep.current.clone(),
+        to: candidate.map_or_else(
+            || dep.current.clone(),
+            |candidate| candidate.version.clone(),
+        ),
+        kind: candidate.map_or(UpdateKind::Minor, |candidate| candidate.kind),
+        downgrade: false,
+        direct: dep.direct,
+        members: dep.members.clone(),
     }
 }
 
