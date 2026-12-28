@@ -407,7 +407,7 @@ mod tests {
                         path,
                         role: InputRole::Manifest,
                     },
-                    b"trace output",
+                    &bytes,
                 );
             }
             cooldown_core::trace::artifact(ArtifactSource::Stdout { operation: 42 }, &bytes);

@@ -1080,7 +1080,12 @@ fn a_manifest_is_traced_without_the_logins_of_its_urls() -> eyre::Result<()> {
             .iter()
             .filter_map(|record| record["event"]["content"]["data"].as_str())
             .collect();
-        assert!(!recorded.contains("cooldown-trace"), "{detail}");
+        let leaks = |text: &str| text.contains(PASSWORD);
+        assert!(!leaks(&recorded), "{detail}");
+        assert!(
+            !events.iter().any(|record| leaks(&record.to_string())),
+            "{detail}"
+        );
         assert!(recorded.contains(&manifest("")), "{detail}");
     }
     Ok(())

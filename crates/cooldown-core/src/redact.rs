@@ -12,23 +12,6 @@ const REDACTED: &str = "REDACTED";
 /// Query values survive only for the Git provenance keys `branch`, `tag`, and `rev`.
 #[must_use]
 pub fn url_secrets(value: &str) -> String {
-    map_urls(value, redact_url)
-}
-
-/// Removes the user information from the URLs embedded in `text`, such as a file, and keeps all
-/// else, such as the digest in a URL's fragment.
-#[must_use]
-pub fn url_logins(text: &str) -> String {
-    map_urls(text, |url| {
-        let Some((scheme, after_scheme)) = url.split_once("://") else {
-            return url.to_string();
-        };
-        format!("{scheme}://{}", without_login(after_scheme))
-    })
-}
-
-/// Replaces each URL embedded in `value` with what `redact` makes of it.
-fn map_urls(value: &str, redact: impl Fn(&str) -> String) -> String {
     let mut remaining = value;
     let mut redacted = String::with_capacity(value.len());
     while let Some(start) = remaining.find("://") {
@@ -64,11 +47,33 @@ fn map_urls(value: &str, redact: impl Fn(&str) -> String) -> String {
             break;
         };
         redacted.push_str(remaining.get(..url_start).unwrap_or_default());
-        redacted.push_str(&redact(url));
+        redacted.push_str(&redact_url(url));
         remaining = url_tail.get(url_end..).unwrap_or_default();
     }
     redacted.push_str(remaining);
     redacted
+}
+
+/// Removes the user information from the URLs in `text`, such as a manifest, and keeps all else,
+/// such as the digest in a URL's fragment.
+///
+/// Quotes and brackets that [`url_secrets`] ends a URL at can be part of a password.
+/// So only whitespace, a double quote or the next URL ends one here, and text that is glued to a
+/// URL and holds an `@` can be lost with a login.
+#[must_use]
+pub fn url_logins(text: &str) -> String {
+    let mut parts = text.split("://");
+    let mut kept = parts.next().unwrap_or_default().to_string();
+    for after_scheme in parts {
+        let end = after_scheme
+            .find(|character: char| character.is_whitespace() || character == '"')
+            .unwrap_or(after_scheme.len());
+        let (url, rest) = after_scheme.split_at(end);
+        kept.push_str("://");
+        kept.push_str(without_login(url));
+        kept.push_str(rest);
+    }
+    kept
 }
 
 /// The crates.io index as a Cargo lock spells its source.
@@ -385,16 +390,25 @@ mod tests {
     #[test]
     fn a_file_loses_only_the_logins_of_its_urls() {
         let kept = indoc::indoc! {r#"
-            authors = ["Ferry <ferry@example.com>"]
+            authors = ["Ferry <ferry@example.com>"] # (https://ferry.example) or a@b.example
             url = "https://files.example/simple"
+            urls = ['https://files.example,https://files.example/@scope']
             wheel = { url = "https://files.example:8080/@scope/a.whl?tag=v1#sha256=abc" }
             git = "https://github.com/ferry/boat.git"
         "#};
         assert_eq!(url_logins(kept), kept);
-        let secret = kept
-            .replace("files.example", "marlin:demo/pass@files.example")
-            .replace("github.com", "token@github.com");
-        assert_eq!(url_logins(&secret), kept);
+        for login in [
+            "marlin:demo",
+            "token",
+            "marlin:de/mo",
+            "marlin:(d'e)m]o}",
+            "a:b@c",
+        ] {
+            let secret = kept
+                .replace("files.example", &format!("{login}@files.example"))
+                .replace("github.com", &format!("{login}@github.com"));
+            assert_eq!(url_logins(&secret), kept, "{login}");
+        }
     }
 
     #[test]

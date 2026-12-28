@@ -523,7 +523,8 @@ pub enum Event<'a> {
         artifact: u64,
         /// The byte offset in the recorded content.
         offset: u64,
-        /// The original text or bytes, except that a file's URLs lack their user information.
+        /// Original text or bytes. A file is recorded as text without the user information of its
+        /// URLs.
         content: Content<'a>,
     },
     /// A complete artifact recorded by its identity alone, without its bytes, in a compact trace.
@@ -539,7 +540,7 @@ pub enum Event<'a> {
     ArtifactFinished {
         /// The matching artifact identity.
         artifact: u64,
-        /// The number of original bytes captured.
+        /// The number of bytes recorded.
         bytes: u64,
         /// Whether all source bytes were captured coherently.
         outcome: ArtifactOutcome<'a>,
@@ -894,29 +895,24 @@ fn artifact_records(
     if !enabled() {
         return;
     }
-    let mut content = Cow::Borrowed(bytes);
-    if let ArtifactSource::File { role, .. } = source {
-        // Manifests and locks are text. Anything else cannot be searched for logins.
-        let Some(text) = std::str::from_utf8(bytes)
-            .ok()
-            .filter(|_| role.is_recorded_whole())
-        else {
+    let content = match source {
+        ArtifactSource::File { role, .. } if !role.is_recorded_whole() => {
             return summarized_artifact(source, bytes);
-        };
-        content = Cow::Owned(crate::redact::url_logins(text).into_bytes());
-    }
+        }
+        ArtifactSource::File { .. } => {
+            Cow::Owned(crate::redact::url_logins(&String::from_utf8_lossy(bytes)).into_bytes())
+        }
+        _ => Cow::Borrowed(bytes),
+    };
     let artifact = operation_id();
-    // An incomplete capture never stands for the content, and none may refer to it.
-    let complete = matches!(outcome, ArtifactOutcome::Complete);
-    let sha256 = complete.then(|| hex_sha256(bytes));
-    let length = bytes.len() as u64;
+    let sha256 = hex_sha256(&content);
     emit_with(
         &Event::ArtifactStarted {
             artifact,
             snapshot,
             source,
-            size: complete.then_some(length),
-            sha256: sha256.as_deref(),
+            size: Some(content.len() as u64),
+            sha256: Some(&sha256),
         },
         state_read,
     );
@@ -932,7 +928,7 @@ fn artifact_records(
     }
     Event::ArtifactFinished {
         artifact,
-        bytes: length,
+        bytes: offset,
         outcome,
     }
     .emit();
