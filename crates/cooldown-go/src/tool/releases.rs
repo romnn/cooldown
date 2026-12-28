@@ -1,12 +1,14 @@
+use super::UnansweredMajors;
 use crate::proxy::{GoProxy, is_selectable, readable};
 use crate::semver;
 use cooldown_core::{
-    CandidateScope, CoreError, Dependency, MajorKey, PackageId, PackageRegistry, RawRelease,
-    Release, ReleaseFilter, ReleaseOrder, ReleaseQuality, Result, UpdateKind, Version,
+    CandidateScope, CoreError, Dependency, MajorKey, RawRelease, Release, ReleaseFilter,
+    ReleaseOrder, ReleaseQuality, Result, UpdateKind, Version,
 };
 use std::{cmp::Ordering, time::Duration};
 
-const MAJOR_DISCOVERY_TIMEOUT: Duration = Duration::from_secs(5);
+const MAJOR_PROBE_TIMEOUT: Duration = Duration::from_secs(5);
+const MAJOR_SEARCH_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Classify a version string into a [`ReleaseQuality`].
 #[must_use]
@@ -81,6 +83,7 @@ pub(super) async fn releases(
     dep: &Dependency,
     candidates: CandidateScope,
     go_versions: Option<&[String]>,
+    unanswered: &UnansweredMajors,
 ) -> Result<Vec<Release>> {
     let module = &dep.package.name;
     let current = dep.current.as_str();
@@ -103,22 +106,14 @@ pub(super) async fn releases(
         }
     };
     let own_path = own_path_releases(proxy, module, current, own_versions).await?;
-    // (source_path, raw_release) across the module's own path and discovered higher majors.
+    // Each release keeps the path it came from so its major and declaration agree.
     let mut raw: Vec<(String, RawRelease)> = own_path
         .into_iter()
         .map(|release| (module.clone(), release))
         .collect();
     // The other majors of a private module are private too, whether or not `GONOPROXY` names them.
     if candidates == CandidateScope::AllowCrossMajor && !proxy.is_unproxied(module) {
-        let mut cross_paths = discover_major_paths(proxy, module).await?;
-        // Lower majors too, so `fix --major` can cross a major boundary downward.
-        cross_paths.extend(discover_lower_major_paths(proxy, module).await?);
-        for path in cross_paths {
-            let package = PackageId::new(super::GO_ID, path.clone(), dep.package.registry.clone());
-            for release in proxy.releases(&package, &dep.current).await? {
-                raw.push((path.clone(), release));
-            }
-        }
+        discover_major_paths(proxy, dep, unanswered, &mut raw).await?;
     }
 
     let mut raw = drop_foreign_declarations(proxy, dep, current, raw).await?;
@@ -313,81 +308,96 @@ fn path_current_major(module: &str) -> Option<ModulePathMajor> {
     })
 }
 
-/// Discover higher major-version module paths (`prefix/v2`, `/v3`, …) for cross-major *upgrade*
-/// candidates. Walks up from the current major, stopping after two consecutive misses (or `+8`).
-async fn discover_major_paths(proxy: &GoProxy, module: &str) -> Result<Vec<String>> {
-    let Some(ModulePathMajor {
-        prefix,
-        current_major,
-    }) = path_current_major(module)
-    else {
-        return Ok(Vec::new());
-    };
-    let mut found = Vec::new();
-    let mut misses = 0;
-    let mut next_major = current_major + 1;
-    while misses < 2 && next_major <= current_major + 8 {
-        let path = semver::major_path(&prefix, next_major);
-        match list_major_discovery_path(proxy, &path).await? {
-            Some(list) if !list.is_empty() => {
-                found.push(path);
-                misses = 0;
-            }
-            _ => misses += 1,
-        }
-        next_major += 1;
-    }
-    Ok(found)
+enum MajorListing {
+    Found(Vec<String>),
+    Absent,
+    Unanswered,
 }
 
-/// Discover lower major-version module paths (`prefix/v2`, …, the base `prefix` for v1) so a `fix`
-/// downgrade can roll a too-fresh pin back across a major boundary (`/v3` → `/v2`, or `/v2` → the v1
-/// base path). The range is bounded by the current major, and a v0/v1 module has no lower path, so
-/// this is a no-op for the common case and only probes the rare v2+ module.
-async fn discover_lower_major_paths(proxy: &GoProxy, module: &str) -> Result<Vec<String>> {
-    let Some(ModulePathMajor {
-        prefix,
-        current_major,
-    }) = path_current_major(module)
-    else {
-        return Ok(Vec::new());
-    };
-    let mut found = Vec::new();
-    for major in (1..current_major).rev() {
-        // Go's v1 lives at the base path (`example.com/foo`) with no `/v1` suffix — except gopkg.in,
-        // whose v1 is `gopkg.in/pkg.v1`, which `major_path` builds (it only special-cases the base).
-        let path = if major == 1 && !prefix.starts_with("gopkg.in/") {
-            prefix.clone()
-        } else {
-            semver::major_path(&prefix, major)
-        };
-        match list_major_discovery_path(proxy, &path).await? {
-            Some(list) if !list.is_empty() => found.push(path),
-            _ => {}
-        }
-    }
-    Ok(found)
-}
-
-async fn list_major_discovery_path(proxy: &GoProxy, path: &str) -> Result<Option<Vec<String>>> {
-    // Major-path discovery is speculative: cooldown does not know whether `vN+1` exists. A genuine
-    // absence, a transient failure and an answer that is not cached under `--offline` all mean "do
-    // not include this path", so these probes should not be allowed to consume the full registry
-    // request timeout.
-    match tokio::time::timeout(MAJOR_DISCOVERY_TIMEOUT, proxy.list(path)).await {
-        Ok(Ok(list)) => Ok(Some(list)),
+/// A guess about another major must not consume the full registry request timeout.
+async fn list_major_discovery_path(
+    proxy: &GoProxy,
+    path: &str,
+    remaining: Duration,
+) -> Result<MajorListing> {
+    let timeout = remaining.min(MAJOR_PROBE_TIMEOUT);
+    match tokio::time::timeout(timeout, proxy.list(path)).await {
+        Ok(Ok(list)) if list.is_empty() => Ok(MajorListing::Absent),
+        Ok(Ok(list)) => Ok(MajorListing::Found(list)),
         Ok(Err(err @ (CoreError::Transient(_) | CoreError::OfflineMiss(_)))) => {
-            tracing::debug!(%path, %err, "major-path discovery probe got no answer; treating as absent");
-            Ok(None)
+            tracing::debug!(%path, %err, "major-path discovery probe got no answer");
+            Ok(MajorListing::Unanswered)
         }
         Ok(Err(err)) => Err(err),
         Err(_) => {
             tracing::debug!(
                 %path,
-                timeout_ms = MAJOR_DISCOVERY_TIMEOUT.as_millis(),
-                "major-path discovery probe timed out; treating as absent"
+                timeout_ms = timeout.as_millis(),
+                "major-path discovery probe timed out"
             );
-            Ok(None)
+            Ok(MajorListing::Unanswered)
         }
     }
+}
+
+/// Check every lower major for `fix --major`, then up to eight higher majors.
+/// Two consecutive confirmed gaps end the upward search early.
+/// Each direction has its own time limit for guesses, so a proxy that hangs on older majors
+/// cannot hide a newer one.
+/// The dates of known releases do not count towards it.
+async fn discover_major_paths(
+    proxy: &GoProxy,
+    dep: &Dependency,
+    unanswered: &UnansweredMajors,
+    raw: &mut Vec<(String, RawRelease)>,
+) -> Result<()> {
+    let module = &dep.package.name;
+    let Some(ModulePathMajor {
+        prefix,
+        current_major,
+    }) = path_current_major(module)
+    else {
+        return Ok(());
+    };
+    let lower: Vec<u32> = (1..current_major).rev().collect();
+    let higher = (current_major..=u32::MAX).skip(1).take(8).collect();
+    for majors in [lower, higher] {
+        let mut remaining = MAJOR_SEARCH_TIMEOUT;
+        let mut previous_absent = false;
+        for major in majors {
+            if remaining.is_zero() {
+                let mut gaps = unanswered.lock();
+                gaps.entry(module.clone()).or_default().out_of_time = true;
+                break;
+            }
+            // Only gopkg.in gives v1 its own suffix.
+            let path = if major == 1 && !prefix.starts_with("gopkg.in/") {
+                prefix.clone()
+            } else {
+                semver::major_path(&prefix, major)
+            };
+            let start = tokio::time::Instant::now();
+            let listing = list_major_discovery_path(proxy, &path, remaining).await?;
+            remaining = remaining.saturating_sub(start.elapsed());
+            previous_absent = match listing {
+                MajorListing::Found(versions) => {
+                    for release in proxy
+                        .releases_for(&path, versions, dep.current.as_str())
+                        .await?
+                    {
+                        raw.push((path.clone(), release));
+                    }
+                    false
+                }
+                MajorListing::Absent if previous_absent => break,
+                MajorListing::Absent => major > current_major,
+                MajorListing::Unanswered => {
+                    let mut gaps = unanswered.lock();
+                    gaps.entry(module.clone()).or_default().paths.insert(path);
+                    false
+                }
+            };
+        }
+    }
+    Ok(())
 }

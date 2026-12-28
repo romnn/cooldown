@@ -781,10 +781,8 @@ async fn the_proxies_go_env_names_are_asked_and_none_for_a_private_module() -> e
     std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755))?;
     let cache = tempfile::tempdir()?;
     let tool = GoTool {
-        http: SharedHttp::new(cache.path(), HttpOptions::default())?,
-        proxy: OnceCell::new(),
         go: Go::new(false).with_program(script.as_str()),
-        version_lists: Mutex::new(HashMap::new()),
+        ..GoTool::from_http(SharedHttp::new(cache.path(), HttpOptions::default())?)
     };
     let project = Project {
         manifest: root.join("go.mod"),
@@ -832,43 +830,78 @@ async fn the_proxies_go_env_names_are_asked_and_none_for_a_private_module() -> e
     Ok(())
 }
 
+/// A missing v3 between an unanswered v2 and a real v4 is only one confirmed gap.
+/// The two gaps after v4 end the search before v7.
 #[tokio::test]
-async fn releases_skip_cross_major_when_probe_fails_transiently() {
-    // A transient failure on a next-major discovery probe is indistinguishable from "no such major"
-    // for discovery, so it degrades to a miss: the dependency keeps its already-computed
-    // current-major release set instead of erroring the whole fetch.
-    let routes = HashMap::from([
-        ("/example.com/mod/@v/list".to_string(), (200, "v1.0.0\n")),
-        (
-            "/example.com/mod/@v/v1.0.0.info".to_string(),
-            (200, r#"{"Version":"v1.0.0","Time":"2026-01-01T00:00:00Z"}"#),
-        ),
-        (
-            "/example.com/mod/v2/@v/list".to_string(),
-            (500, "cross-major probe fails transiently"),
-        ),
-    ]);
+async fn an_unanswered_major_does_not_hide_a_later_release() -> eyre::Result<()> {
+    let module = "example.com/sedge";
+    let mut routes = declaring_routes(module, &[("v1.0.0", Some(module))]);
+    routes.insert(format!("/{module}/v2/@v/list"), (500, "try again"));
+    for (path, version) in [
+        ("example.com/sedge/v4", "v4.0.0"),
+        ("example.com/sedge/v7", "v7.0.0"),
+    ] {
+        routes.extend(declaring_routes(path, &[(version, Some(path))]));
+    }
     let server = TestServer::new(routes);
-    // Exercise discovery's transient classification without spending the HTTP client's retry
-    // budget on the fixture's deliberate 500 response.
+    // Exercise discovery without spending the HTTP retry budget on the deliberate 500.
     let proxied = ProxyFixture::new(
         &server,
         HttpOptions {
-            retry_for: std::time::Duration::ZERO,
+            retry_for: Duration::ZERO,
             ..HttpOptions::default()
         },
-    )
-    .expect("proxy fixture");
+    )?;
+    let scope = CandidateScope::AllowCrossMajor;
+    let v4 = "example.com/sedge/v4";
+    // Go can list both paths in one project.
+    // The same gap affects the upward search from v1 and the downward search from v4.
+    for locked in [
+        dep(module, "v1.0.0"),
+        dep(v4, "v4.0.0"),
+        dep(module, "v1.0.0"),
+    ] {
+        let releases = proxied.releases(&locked, scope).await?;
+        assert_eq!(release_versions(&releases), ["v1.0.0", "v4.0.0"]);
+    }
+    let gaps = proxied.unanswered.lock();
+    assert_eq!(gaps.len(), 2);
+    for name in [module, v4] {
+        assert!(!gaps[name].out_of_time);
+        assert_eq!(
+            gaps[name].paths,
+            BTreeSet::from(["example.com/sedge/v2".to_string()])
+        );
+    }
+    Ok(())
+}
 
-    let releases = proxied
-        .releases(
-            &dep("example.com/mod", "v1.0.0"),
-            CandidateScope::AllowCrossMajor,
-        )
-        .await
-        .expect("transient cross-major probe must degrade to no newer major");
-    assert_eq!(releases.len(), 1);
-    assert_eq!(releases[0].version.as_str(), "v1.0.0");
+/// The listener never replies.
+/// A pseudo-version needs no request for its date, so only the guesses advance the clock.
+#[tokio::test(start_paused = true)]
+async fn older_majors_that_hang_leave_newer_ones_their_ten_seconds() -> eyre::Result<()> {
+    let listener = TcpListener::bind("127.0.0.1:0")?;
+    let cache = tempfile::tempdir()?;
+    let proxy = client(&format!("http://{}", listener.local_addr()?), &cache, false)?;
+    let module = "example.com/elm/v3";
+    let pin = "v3.0.0-20240101000000-aaaaaaaaaaaa";
+    let unanswered = UnansweredMajors::default();
+    let start = tokio::time::Instant::now();
+    let listed = releases::releases(
+        &proxy,
+        &dep(module, pin),
+        CandidateScope::AllowCrossMajor,
+        Some(&[pin.to_string()]),
+        &unanswered,
+    )
+    .await?;
+    assert_eq!(start.elapsed(), Duration::from_secs(20));
+    assert_eq!(release_versions(&listed), [pin]);
+    let gaps = unanswered.lock();
+    assert!(gaps[module].out_of_time);
+    let asked = ["elm", "elm/v2", "elm/v4", "elm/v5"].map(|path| format!("example.com/{path}"));
+    assert_eq!(gaps[module].paths, BTreeSet::from(asked));
+    Ok(())
 }
 
 #[tokio::test]
@@ -980,14 +1013,14 @@ async fn releases_discover_lower_major_paths_for_cross_major_downgrade() {
     assert_eq!(v1.major.0, "");
 }
 
-/// A client of `server` over the HTTP cache in `cache`.
-fn client(server: &TestServer, cache: &tempfile::TempDir, offline: bool) -> Result<GoProxy> {
+/// A client of `url` over the HTTP cache in `cache`.
+fn client(url: &str, cache: &tempfile::TempDir, offline: bool) -> Result<GoProxy> {
     let options = HttpOptions {
         offline,
         ..HttpOptions::default()
     };
     let settings = ProxySettings {
-        goproxy: server.base_url.clone(),
+        goproxy: url.to_string(),
         gonoproxy: String::new(),
     };
     Ok(GoProxy::new(
@@ -997,7 +1030,7 @@ fn client(server: &TestServer, cache: &tempfile::TempDir, offline: bool) -> Resu
 }
 
 /// An offline run needs the module's own list, dates and declarations.
-/// A probe for a next major is speculative, so its uncached 404 can be skipped.
+/// An uncached answer for another major leaves a gap but keeps the known releases.
 #[tokio::test]
 async fn offline_releases_come_from_the_cached_list() -> eyre::Result<()> {
     let module = "example.com/fern";
@@ -1007,11 +1040,12 @@ async fn offline_releases_come_from_the_cached_list() -> eyre::Result<()> {
         &[("v1.0.0", own), ("v1.1.0", own), ("v1.2.0", own)],
     ));
     let cache = tempfile::tempdir()?;
-    let online = client(&server, &cache, false)?;
-    let offline = client(&server, &cache, true)?;
+    let online = client(&server.base_url, &cache, false)?;
+    let offline = client(&server.base_url, &cache, true)?;
     let scope = CandidateScope::AllowCrossMajor;
     let locked = dep(module, "v1.1.0");
-    let candidates = async || releases::releases(&offline, &locked, scope, None).await;
+    let unanswered = UnansweredMajors::default();
+    let candidates = async || releases::releases(&offline, &locked, scope, None, &unanswered).await;
 
     // Warm one answer at a time so each failure identifies the missing file.
     std::assert_matches!(
@@ -1035,7 +1069,8 @@ async fn offline_releases_come_from_the_cached_list() -> eyre::Result<()> {
         Err(CoreError::OfflineMiss(url)) if url.ends_with("v1.2.0.mod")
     );
 
-    let warmed = releases::releases(&online, &locked, scope, None).await?;
+    let warmed =
+        releases::releases(&online, &locked, scope, None, &UnansweredMajors::default()).await?;
     let mut listed = candidates().await?;
     assert_eq!(release_versions(&warmed), ["v1.0.0", "v1.1.0", "v1.2.0"]);
     assert_eq!(release_versions(&listed), release_versions(&warmed));
@@ -1049,7 +1084,7 @@ async fn offline_releases_come_from_the_cached_list() -> eyre::Result<()> {
 
     // A pin newer than the cached list needs its own lookup.
     std::assert_matches!(
-        releases::releases(&offline, &dep(module, "v1.3.0"), scope, None).await,
+        releases::releases(&offline, &dep(module, "v1.3.0"), scope, None, &unanswered).await,
         Err(CoreError::OfflineMiss(url)) if url.ends_with("v1.3.0.info")
     );
     Ok(())
@@ -1057,24 +1092,25 @@ async fn offline_releases_come_from_the_cached_list() -> eyre::Result<()> {
 
 /// Offline, an answer that cannot change the result may be missing: the date that a pseudo-version
 /// carries itself, and anything about a tag that Go would not select.
+/// The cache has v4 but no listings for v2 or v3 in between.
 #[tokio::test]
 async fn an_offline_run_does_without_answers_that_cannot_matter() -> eyre::Result<()> {
     const BASE: &str = "example.com/moss";
-    const V2: &str = "example.com/moss/v2";
+    const V4: &str = "example.com/moss/v4";
     const UNTAGGED: &str = "example.com/untagged";
     const PSEUDO: &str = "v0.0.0-20240101000000-aaaaaaaaaaaa";
     let mut routes = declaring_routes(
         BASE,
         &[("v1.0.0", Some(BASE)), ("v2.0.0+incompatible", None)],
     );
-    routes.extend(declaring_routes(V2, &[("v2.1.0", Some(V2))]));
+    routes.extend(declaring_routes(V4, &[("v4.1.0", Some(V4))]));
     routes.insert(format!("/{UNTAGGED}/@v/list"), (200, ""));
     let latest = leak(format!(r#"{{"Version":"{PSEUDO}"}}"#));
     routes.insert(format!("/{UNTAGGED}/@latest"), (200, latest));
     let server = TestServer::new(routes);
     let cache = tempfile::tempdir()?;
-    let online = client(&server, &cache, false)?;
-    for (module, version) in [(BASE, "v1.0.0"), (V2, "v2.1.0")] {
+    let online = client(&server.base_url, &cache, false)?;
+    for (module, version) in [(BASE, "v1.0.0"), (V4, "v4.1.0")] {
         online.list(module).await?;
         online.info(module, version).await?;
         online.declared_path(module, version).await?;
@@ -1082,16 +1118,23 @@ async fn an_offline_run_does_without_answers_that_cannot_matter() -> eyre::Resul
     online.list(UNTAGGED).await?;
     online.latest(UNTAGGED).await?;
 
-    let offline = client(&server, &cache, true)?;
+    let offline = client(&server.base_url, &cache, true)?;
     let native = ["v1.0.0", "v2.0.0+incompatible"].map(str::to_string);
     for (module, locked, native, listed) in [
-        (BASE, "v1.0.0", None, &["v1.0.0", "v2.1.0"][..]),
-        (BASE, "v1.0.0", Some(&native[..]), &["v1.0.0", "v2.1.0"]),
-        (V2, "v2.1.0", None, &["v1.0.0", "v2.1.0"]),
+        (BASE, "v1.0.0", None, &["v1.0.0", "v4.1.0"][..]),
+        (BASE, "v1.0.0", Some(&native[..]), &["v1.0.0", "v4.1.0"]),
+        (V4, "v4.1.0", None, &["v1.0.0", "v4.1.0"]),
         (UNTAGGED, PSEUDO, None, &[PSEUDO]),
     ] {
         let scope = CandidateScope::AllowCrossMajor;
-        let releases = releases::releases(&offline, &dep(module, locked), scope, native).await?;
+        let releases = releases::releases(
+            &offline,
+            &dep(module, locked),
+            scope,
+            native,
+            &UnansweredMajors::default(),
+        )
+        .await?;
         assert_eq!(release_versions(&releases), listed);
         let dated = |release: &Release| release.published_at.is_some();
         assert!(releases.iter().all(dated), "{releases:?}");
@@ -1102,6 +1145,7 @@ async fn an_offline_run_does_without_answers_that_cannot_matter() -> eyre::Resul
 /// Registry-only discovery with a fresh cache and no native Go version list.
 struct ProxyFixture {
     proxy: GoProxy,
+    unanswered: UnansweredMajors,
     #[expect(
         dead_code,
         reason = "dropping the guard deletes the HTTP cache directory"
@@ -1120,7 +1164,11 @@ impl ProxyFixture {
                 gonoproxy: String::new(),
             },
         );
-        Ok(Self { proxy, cache })
+        Ok(Self {
+            proxy,
+            unanswered: UnansweredMajors::default(),
+            cache,
+        })
     }
 
     async fn releases(
@@ -1128,7 +1176,7 @@ impl ProxyFixture {
         dependency: &Dependency,
         scope: CandidateScope,
     ) -> Result<Vec<Release>> {
-        super::releases::releases(&self.proxy, dependency, scope, None).await
+        releases::releases(&self.proxy, dependency, scope, None, &self.unanswered).await
     }
 }
 

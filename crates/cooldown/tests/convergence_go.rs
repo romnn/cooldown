@@ -1563,6 +1563,7 @@ fn offline_go_reads_reuse_the_online_preview() {
     skip_if_missing!("go");
     let fixture = Fixture::new();
     write_module(&fixture, "briar", "github.com/spf13/pflag", "v1.0.5");
+    write_module(&fixture, "rush", "github.com/google/uuid", "v1.5.0");
     let sum = fixture.read_bytes("briar/go.sum");
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     listener.set_nonblocking(true).unwrap();
@@ -1608,9 +1609,25 @@ fn offline_go_reads_reuse_the_online_preview() {
         "--all",
         "--offline",
     ]);
-    assert_eq!(online.items().len(), 1);
+    assert_eq!(online.items().len(), 2);
+    // When the second proxy has no listing, the first proxy's failure leaves a gap.
+    let warnings = online.warnings_of_kind("transient");
+    assert_eq!(warnings.len(), 2, "{online:#?}");
+    for module in ["github.com/google/uuid", "github.com/spf13/pflag"] {
+        assert!(
+            warnings.iter().any(|warning| {
+                warning.package.as_deref() == Some(module)
+                    && warning.message.contains(&format!("{module}/v"))
+            }),
+            "{warnings:?}"
+        );
+    }
+    let warnings = offline.warnings_of_kind("transient");
+    assert_eq!(warnings.len(), 1, "{offline:#?}");
+    assert!(warnings[0].package.is_none());
+    assert!(warnings[0].message.contains("--offline"));
     assert_eq!(offline.items(), online.items());
     let checked = run(&["check", "--offline", "--freeze", "2025-02-01T00:00:00Z"]);
-    assert_eq!(checked.summary_checked(), 1);
+    assert_eq!(checked.summary_checked(), 2);
     assert_eq!(fixture.read_bytes("briar/go.sum"), sum);
 }

@@ -56,6 +56,19 @@ one, while an indirect one moves when another module requires a newer version.
 It asks no proxy for a private module, one that `go env GONOPROXY` covers, which defaults to
 `GOPRIVATE`. The age of a tagged version of such a module is unknown, and it has no registry.
 
+## Finding other major versions
+
+`outdated` and `upgrade --major` look for newer module paths such as `/v2` and `/v3`.
+The search checks up to eight higher majors and stops early if two paths in a row have no
+listed versions. `fix --major` can also roll back to an older module path.
+
+For each module, `cooldown` waits up to five seconds for one path, and up to ten seconds each for
+the newer and the older major versions. A failed request or a timeout does not end the search
+while there is time left. Versions already found stay available.
+
+A warning names the paths that got no answer and says if the time ran out before every path was
+checked. Retry when the proxy is available to see versions you may have missed.
+
 ## Working offline
 
 Run `cooldown outdated` online first. It saves the version lists that Go reports and the
@@ -65,6 +78,10 @@ only.
 A cached answer without a release date means the age is unknown. If a required answer is
 missing from the cache, `cooldown check --offline` exits with 4 and `cooldown outdated --offline`
 shows an error on the affected row.
+
+If the cache lacks a list for another major version, `outdated --offline` still shows the
+versions it found. It warns once for the whole run because even a recent online check leaves
+no cached answer for paths the proxy could not find.
 
 Run `cooldown outdated` online again if you change proxies or change an `exclude` or `replace`
 rule for that module, even in a sibling project.

@@ -115,7 +115,7 @@ pub(crate) fn old_import_path(change: &Change) -> Option<String> {
     // The old import path is the one for `from`'s major (`new_path` already encodes `to`'s major); v1
     // lives at the base path — except on gopkg.in, which encodes *every* major in the path (v0/v1
     // import as `prefix.v0`/`prefix.v1`, never the bare prefix; the same carve-out
-    // `discover_lower_major_paths` makes). A move that does not change the path (same major, or a
+    // `discover_major_paths` makes). A move that does not change the path (same major, or a
     // base↔base patch) has nothing to rewrite.
     let from_major = semver::major(change.from.as_str());
     let n: u32 = from_major.trim_start_matches('v').parse().ok()?;

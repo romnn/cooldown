@@ -26,6 +26,7 @@ fn command_warnings(ctx: &CommandContext<'_>, warnings: &[Diagnostic]) -> Vec<Di
         .iter()
         .chain(warnings)
         .cloned()
+        .chain(ctx.ws.release_warnings())
         .collect()
 }
 
