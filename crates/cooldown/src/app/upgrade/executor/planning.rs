@@ -41,12 +41,21 @@ pub(crate) fn upgrade_verdict(
 ) -> Verdict {
     let advised = advisories.and_then(|project| project.classify(reader, dep, releases));
     let advisory_ctx = advised.as_ref().map(ClassifiedAdvisories::context);
+    let ctx = upgrade_resolve_ctx(pctx, opts);
+    let admitted = if ctx.allow_major && !dep.direct {
+        reader.transitive_upgrade_releases(&pctx.project, dep, releases)
+    } else {
+        None
+    };
     evaluate_advised(
         &upgrade_view(dep),
-        releases,
+        admitted.as_deref().unwrap_or(releases),
         advisory_ctx.as_ref(),
         &pctx.policy.layers,
-        &dep_resolve_ctx(&upgrade_resolve_ctx(pctx, opts), dep),
+        &ResolveContext {
+            allow_major: ctx.allow_major && (dep.direct || admitted.is_some()),
+            ..ctx
+        },
         now,
     )
 }
@@ -168,9 +177,9 @@ pub(super) fn line_leaving_nodes(
 ///
 /// Both directions walk the resolved graph by default. Resolvers only promote the minimum a
 /// requirement forces, so a matured in-range release of a *transitive* can sit unadopted forever
-/// (a security patch no direct pin drags); `upgrade` therefore plans transitives too, advancing
-/// each within its major line, and `fix` downgrades too-fresh ones. `--transitive hide` narrows
-/// either direction to direct dependencies.
+/// (a security patch no direct pin drags); `upgrade` therefore plans transitives too,
+/// and `fix` downgrades too-fresh ones. `--transitive hide` narrows either direction to direct
+/// dependencies.
 pub(crate) const fn candidate_scope(mode: PlanMode) -> DepScope {
     match mode.transitive_mode() {
         TransitiveGate::Hide => DepScope::Direct,
@@ -178,10 +187,7 @@ pub(crate) const fn candidate_scope(mode: PlanMode) -> DepScope {
     }
 }
 
-/// Narrows cross-major resolution to dependencies with an editable direct requirement.
-///
-/// An indirect dependency cannot move across a major boundary on its own, but it can still adopt a
-/// newer matured version within its current major.
+/// A rollback can change lines only through an editable direct requirement.
 pub(super) fn dep_resolve_ctx<'a>(
     rctx: &ResolveContext<'a>,
     dep: &Dependency,

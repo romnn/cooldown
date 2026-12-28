@@ -1234,6 +1234,7 @@ fn applied_item(name: &str, from: &str, to: &str, downgrade: bool) -> UpgradeIte
 #[test]
 fn a_held_upgrade_is_answered_once_no_arrived_copy_is_short_of_its_target() {
     let planned = PlannedMove {
+        cooling_companion: None,
         change: Change {
             direct: false,
             ..change("leaf", "1.0.0", "1.2.0")
@@ -1274,6 +1275,7 @@ fn a_held_upgrade_is_answered_once_no_arrived_copy_is_short_of_its_target() {
 #[test]
 fn a_held_upgrade_onto_another_path_is_answered_there() {
     let planned = PlannedMove {
+        cooling_companion: None,
         change: change("leaf/v2", "v1.0.0", "v2.3.0"),
         release: LockedRelease::of(&dep("leaf", "v1.0.0")),
         reaches: vec![Version::new("v2.3.0")],
@@ -1301,6 +1303,7 @@ fn a_held_upgrade_onto_another_path_is_answered_there() {
 fn a_held_declared_upgrade_is_answered_by_each_member() {
     let [app, tool] = ["app", "tool"].map(|name| member(name, name));
     let planned = PlannedMove {
+        cooling_companion: None,
         change: Change {
             members: vec![app.clone(), tool.clone()],
             ..change("leaf", "1.0.0", "2.0.0")

@@ -164,6 +164,20 @@ pub trait ToolRead: Send + Sync {
         None
     }
 
+    /// The releases a transitive upgrade may consider across compatibility lines.
+    ///
+    /// Keep the current line for the resolver to judge and include other lines only
+    /// where every active requirement on this copy admits the candidate.
+    /// Without that evidence the planner stays on the current line.
+    fn transitive_upgrade_releases(
+        &self,
+        _project: &Project,
+        _dep: &Dependency,
+        _releases: &[Release],
+    ) -> Option<Vec<Release>> {
+        None
+    }
+
     /// Orders two versions of `package` by its native version semantics, or `None` when the adapter
     /// cannot.
     ///

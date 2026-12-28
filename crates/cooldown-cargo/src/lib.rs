@@ -214,6 +214,7 @@ pub fn recover_interrupted_mutation(
 }
 
 pub use index::CratesIoIndex;
+pub use lockstep::release_family;
 pub use tool::CargoTool;
 
 #[cfg(test)]

@@ -5,153 +5,64 @@
 //! range (diesel's `uuid = ">=0.7, <2.0"`) admits several locked versions and preference order
 //! happens to land on a different one than last time.
 //!
-//! A binding change that reflects a *planned* move is never restored, structurally.
-//! A same-major move replaces the old version in the lock, so the existence guard skips its absent
-//! earlier target.
-//! A cross-major move only lands after the manifest requirement was widened, so the requirement
-//! guard rejects its earlier target.
-//! What remains is exactly the gratuitous rebinding between versions that both still exist and
-//! still satisfy the declared range.
+//! A planned move can replace the earlier target or widen the manifest requirement.
+//! Restore only a surviving target or its same-line successor that the new requirement admits.
 
 use super::{EdgeRewrite, LockEdgeView, RequirementIndex};
+use crate::cargocmd::CRATES_IO_SOURCE;
 use crate::version;
 
-/// Whether the lock pair contains an addressable crates.io rebind that might need restoration.
-///
-/// This source-only preflight deliberately does not decide whether the earlier target still
-/// satisfies the declared requirement; metadata is fetched only after a potential move exists.
-/// Beside the both-versions-coexist churn shape, it also admits the vanished-target shape
-/// [`line_successor`] restores: the earlier binding is gone from the later lock while the edge
-/// landed on a different release line that still coexists with the vanished line's successor.
+/// Fetch metadata only when the lock pair has a possible restoration.
 pub(crate) fn has_potential_restoration(before: &LockEdgeView, after: &LockEdgeView) -> bool {
-    after.bindings().any(|binding| {
-        let Some(earlier) = before.binding(binding.dependent, binding.dependency) else {
-            return false;
-        };
+    potential_restorations(before, after).next().is_some()
+}
+
+/// The lock proves the source of each endpoint, which a version requirement alone cannot do.
+fn potential_restorations<'a>(
+    before: &'a LockEdgeView,
+    after: &'a LockEdgeView,
+) -> impl Iterator<Item = EdgeRewrite> + 'a {
+    after.bindings().filter_map(|binding| {
+        let name = binding.dependency;
+        let earlier = before.binding(binding.dependent, name)?;
         if earlier == binding.bound
-            || after
-                .dependency_source(binding.dependency, binding.bound)
-                .as_deref()
-                != Some(crate::cargocmd::CRATES_IO_SOURCE)
+            || before.dependency_source(name, earlier).as_deref() != Some(CRATES_IO_SOURCE)
+            || after.dependency_source(name, binding.bound).as_deref() != Some(CRATES_IO_SOURCE)
         {
-            return false;
+            return None;
         }
-        if after
-            .dependency_source(binding.dependency, earlier)
-            .as_deref()
-            == Some(crate::cargocmd::CRATES_IO_SOURCE)
-        {
-            return true;
-        }
-        line_successor(before, after, binding.dependency, earlier, binding.bound).is_some()
+        let to = if after.dependency_source(name, earlier).as_deref() == Some(CRATES_IO_SOURCE) {
+            earlier.to_string()
+        } else {
+            // A downgrade can replace uuid 1.25 with 1.24 while Cargo moves a
+            // wide edge to 0.8. The replacement still preserves the earlier line.
+            let line = version::major_key(earlier);
+            if version::major_key(binding.bound) == line {
+                return None;
+            }
+            after
+                .crates_io_versions(name)
+                .find(|candidate| version::major_key(candidate) == line)?
+                .to_string()
+        };
+        Some(EdgeRewrite {
+            dependent: binding.dependent.clone(),
+            dependency: name.to_string(),
+            from: binding.bound.to_string(),
+            to,
+        })
     })
 }
 
-/// The same-line successor of a vanished binding target, when the edge crossed release lines.
-///
-/// `earlier` (the before-lock binding) must have been a crates.io version and be absent from
-/// `after`; the successor is the crates.io version in `after` on `earlier`'s compatibility line
-/// ([`version::major_key`]), of which Cargo locks at most one, while `bound` (the post-apply
-/// binding) sits on a different line.
-fn line_successor(
-    before: &LockEdgeView,
-    after: &LockEdgeView,
-    dependency: &str,
-    earlier: &str,
-    bound: &str,
-) -> Option<String> {
-    if before.dependency_source(dependency, earlier).as_deref()
-        != Some(crate::cargocmd::CRATES_IO_SOURCE)
-    {
-        return None;
-    }
-    let earlier_line = version::major_key(earlier);
-    if version::major_key(bound) == earlier_line {
-        // The edge stayed on the vanished target's own line: that is the planned move landing,
-        // not a cross-line collapse.
-        return None;
-    }
-    after
-        .crates_io_versions(dependency)
-        .find(|candidate| version::major_key(candidate) == earlier_line)
-        .map(str::to_string)
-}
-
-/// The corrective rewrites that restore churned bindings of `after` back to their `before` state.
-///
-/// Ambiguous pairs are already absent from the views.
-/// The orphan guard is applied by the caller via [`guard_rewrites`](super::guard_rewrites).
+/// Check against the post-apply declaration, since the dependent itself may have moved.
+/// The caller applies the orphan guard via [`guard_rewrites`](super::guard_rewrites).
 pub(crate) fn restorations(
     before: &LockEdgeView,
     after: &LockEdgeView,
     requirements: &RequirementIndex<'_>,
 ) -> Vec<EdgeRewrite> {
-    after
-        .bindings()
-        .filter_map(|binding| {
-            let earlier = before.binding(binding.dependent, binding.dependency)?;
-            if earlier == binding.bound {
-                return None;
-            }
-            // Preserve never crosses package sources.
-            // The metadata requirement does not encode the source constraint, so both the
-            // resolver-produced and restored endpoints must be positively identified as crates.io
-            // packages by the lock itself.
-            if after
-                .dependency_source(binding.dependency, binding.bound)
-                .as_deref()
-                != Some(crate::cargocmd::CRATES_IO_SOURCE)
-            {
-                return None;
-            }
-            // The pre-apply binding must still be a locked crates.io version — a vanished version
-            // means the slot legitimately moved (a planned or collateral version change), not
-            // churn. But the slot's move does not license a *line* change: when several versions
-            // of the name still coexist, cargo's incremental resolver can land the dependent's
-            // edge on a different release line than the vanished target's replacement (diesel's
-            // `uuid >=0.7, <2` rebound from the vanished `1.25.0` onto the surviving `0.8.2`
-            // while `1.24.0` took the slot). Rebinding to the same-line successor keeps
-            // the downgrade line-continuous; the requirement guard below still applies.
-            if after
-                .dependency_source(binding.dependency, earlier)
-                .as_deref()
-                != Some(crate::cargocmd::CRATES_IO_SOURCE)
-            {
-                let successor =
-                    line_successor(before, after, binding.dependency, earlier, binding.bound)?;
-                if !requirements.admits(
-                    binding.dependent,
-                    binding.dependency,
-                    binding.bound,
-                    &successor,
-                ) {
-                    return None;
-                }
-                return Some(EdgeRewrite {
-                    dependent: binding.dependent.clone(),
-                    dependency: binding.dependency.to_string(),
-                    from: binding.bound.to_string(),
-                    to: successor,
-                });
-            }
-            // And it must still satisfy every requirement the dependent declares (post-widen
-            // metadata): a cross-major planned move changed the requirement, and restoring the old
-            // binding would violate it.
-            if !requirements.admits(
-                binding.dependent,
-                binding.dependency,
-                binding.bound,
-                earlier,
-            ) {
-                return None;
-            }
-            Some(EdgeRewrite {
-                dependent: binding.dependent.clone(),
-                dependency: binding.dependency.to_string(),
-                from: binding.bound.to_string(),
-                to: earlier.to_string(),
-            })
-        })
+    potential_restorations(before, after)
+        .filter(|edge| requirements.admits(&edge.dependent, &edge.dependency, &edge.from, &edge.to))
         .collect()
 }
 

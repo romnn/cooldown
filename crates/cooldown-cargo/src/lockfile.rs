@@ -382,6 +382,37 @@ impl<'lock> EntryIndex<'lock> {
         }
     }
 
+    /// One target per identifiable requirement, keyed by its holder and crate name.
+    /// A source-less holder needs independent evidence of its workspace identity.
+    pub(crate) fn single_bindings(
+        &self,
+        members: &[LockPackageId],
+    ) -> impl Iterator<Item = ((LockPackageId, String), LockPackageId)> {
+        let mut occurrences = BTreeMap::new();
+        for id in self.lock.package.iter().filter_map(LockPackage::id) {
+            *occurrences.entry(id).or_insert(0) += 1;
+        }
+        self.lock
+            .package
+            .iter()
+            .filter_map(move |package| {
+                let holder = package.id()?;
+                (occurrences.get(&holder) == Some(&1)
+                    && (holder.source().is_some() || members.contains(&holder)))
+                .then_some((holder, package))
+            })
+            .flat_map(|(holder, package)| {
+                self.entry_targets(package)
+                    .into_iter()
+                    .filter_map(move |(name, targets)| {
+                        let [only] = targets.as_slice() else {
+                            return None;
+                        };
+                        Some(((holder.clone(), name.to_owned()), only.clone()))
+                    })
+            })
+    }
+
     /// The blocks `dependent`'s dependency entries select, by crate name, for each name whose
     /// every entry selects exactly one block.
     ///

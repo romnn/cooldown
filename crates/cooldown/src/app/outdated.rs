@@ -681,8 +681,8 @@ impl<'a> OutdatedRunner<'a> {
             .and_then(|candidate| candidate.published_at)
             .map(|published| age_days(published, self.ws.now()));
 
-        // The planner judges a transitive row within its major, as `upgrade` moves it, while
-        // Latest names the newest version under the run's own major setting.
+        // Latest includes newer lines even when the active requirements of a
+        // transitive rule them out for the upgrade plan.
         let newest = if dep.direct || !self.opts.allow_major {
             verdict.latest.clone()
         } else {

@@ -178,6 +178,10 @@ pub struct PkgInfo {
 }
 
 impl PkgInfo {
+    fn lock_id(&self) -> LockPackageId {
+        LockPackageId::from_metadata(&self.name, &self.version, self.source.as_deref())
+    }
+
     /// Returns `true` when this package was resolved from the crates.io registry.
     ///
     /// Only crates.io packages have publish times in the sparse index, so this
@@ -204,6 +208,48 @@ impl ResolvedGraph {
         self.authored_roots()
             .filter_map(|r| self.edges.get(r))
             .any(|deps| deps.iter().any(|d| d == id))
+    }
+
+    /// Requirements on each crates.io copy, excluding the generated mirrors.
+    /// One unresolved incoming edge leaves the copy without permission to cross lines.
+    pub(crate) fn transitive_requirements(&self) -> HashMap<PackageKey, Vec<semver::VersionReq>> {
+        let mut incoming = HashMap::<PackageKey, Vec<semver::VersionReq>>::new();
+        let mut unknown = HashSet::new();
+        for (id, targets) in &self.edges {
+            if self.roots.contains(id) {
+                continue;
+            }
+            let declarations = self
+                .packages
+                .get(id)
+                .and_then(|pkg| self.declared_requirements.get(&pkg.lock_id()));
+            for target in targets
+                .iter()
+                .filter_map(|id| self.packages.get(id))
+                .filter(|pkg| pkg.is_crates_io())
+            {
+                let key = PackageKey::new(&target.name, &target.version);
+                let resolved = target.lock_id();
+                let mut matched = false;
+                for edge in declarations
+                    .into_iter()
+                    .flatten()
+                    .filter(|edge| edge.resolved == resolved)
+                {
+                    let Ok(req) = semver::VersionReq::parse(&edge.requirement) else {
+                        matched = false;
+                        break;
+                    };
+                    incoming.entry(key.clone()).or_default().push(req);
+                    matched = true;
+                }
+                if !matched {
+                    unknown.insert(key);
+                }
+            }
+        }
+        incoming.retain(|key, _| !unknown.contains(key));
+        incoming
     }
 
     /// The generated members as report references, sorted by name for stable output.
@@ -383,9 +429,7 @@ impl ResolvedGraph {
         self.authored_roots()
             .filter_map(|root| self.packages.get(root))
             .find(|info| info.name == member.name && info.path == member.path)
-            .map(|info| {
-                LockPackageId::from_metadata(&info.name, &info.version, info.source.as_deref())
-            })
+            .map(PkgInfo::lock_id)
     }
 
     /// Resolve a graph node id to its workspace-member `(name, path)`, or `None` for a node that is
@@ -1028,20 +1072,10 @@ fn resolved_declared_requirements(
         for target in joined_targets(&candidate, active_edges, packages, renames) {
             let requirement = DeclaredRequirement {
                 dependency: target.name.clone(),
-                resolved: LockPackageId::from_metadata(
-                    &target.name,
-                    &target.version,
-                    target.source.as_deref(),
-                ),
+                resolved: target.lock_id(),
                 requirement: candidate.requirement.clone(),
             };
-            let requirements = resolved
-                .entry(LockPackageId::from_metadata(
-                    &dependent.name,
-                    &dependent.version,
-                    dependent.source.as_deref(),
-                ))
-                .or_default();
+            let requirements = resolved.entry(dependent.lock_id()).or_default();
             if !requirements.iter().any(|existing| {
                 existing.dependency == requirement.dependency
                     && existing.resolved == requirement.resolved

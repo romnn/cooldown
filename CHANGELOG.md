@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- **Cargo can upgrade a transitive crate across release lines when all its dependents allow it.**
+  See the target with `outdated --transitive` and take it with `upgrade --major`.
+- **Cargo keeps or reports a crate's binding to a dependency even when the crate itself upgrades.**
+- **A held Cargo security fix shows when another crate in the same release finishes cooling down.**
+  With `--major`, the report also shows a held fix on the current line.
 - **`upgrade` keeps verified upgrades even when another candidate stays held.**
   It installs the lock that passed verification without asking the resolver to reproduce it.
 - **Rollbacks leave unchanged files untouched.**

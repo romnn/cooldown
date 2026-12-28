@@ -60,7 +60,7 @@ pub(crate) async fn enforce(
     project: &Project,
     owned: &mut ProjectMutationState,
     policy: EdgePolicy,
-    before: Option<&CargoLock>,
+    before: Option<super::EdgeBaseline<'_>>,
     graph: Option<ResolvedGraph>,
     generated: &[super::LockPackageId],
     observer: Option<&dyn ApplyObserver>,
@@ -69,7 +69,7 @@ pub(crate) async fn enforce(
     let resolver_text = std::fs::read_to_string(&lock_path)?;
     let resolver_lock = CargoLock::parse(&resolver_text)?;
     let resolver_view = LockEdgeView::from_lock(&resolver_lock);
-    let before_view = before.map(LockEdgeView::from_lock);
+    let before_view = before.map(|baseline| baseline.paired(&resolver_lock, &resolver_view));
 
     let proposed = match (policy, graph.as_ref()) {
         // Without metadata there are no declared requirements to validate a rewrite against.

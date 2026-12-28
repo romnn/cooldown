@@ -49,8 +49,7 @@ pub(super) struct BindingObservation {
     pub(super) unverifiable: bool,
 }
 
-/// Bindings that moved between `before` and `after` for `[[package]]` blocks present in both locks
-/// under the same `(name, version, source)` identity.
+/// Bindings that moved for a dependent identified in both locks, including a proven upgrade.
 ///
 /// The comparison uses per-block qualified-entry multisets verbatim, including source suffixes.
 /// It therefore observes rebinds among entries too ambiguous to rewrite and keeps twin blocks with
@@ -63,14 +62,37 @@ pub(super) struct BindingObservation {
 /// another source locks the same version, and the binding stays where it was.
 ///
 /// A rebind needs one identifiable block at each end, and both blocks must coexist throughout.
-/// A re-resolve that replaces the dependent or a target block is covered by the lock comparison.
+/// A re-resolve that replaces a target block is covered by the lock comparison.
 /// A change with unresolved endpoints or unpairable coexisting targets leaves the observation
 /// unverifiable.
 pub(super) fn observe_bindings(before: &LockEdgeView, after: &LockEdgeView) -> BindingObservation {
     let mut observation = BindingObservation::default();
     for ((block, dependency), after_entries) in &after.qualified {
-        let Some(before_entries) = before.qualified.get(&(block.clone(), dependency.clone()))
+        let earlier = before.identity(block);
+        let Some(before_entries) = before.qualified.get(&(earlier.clone(), dependency.clone()))
         else {
+            // A new block alone cannot identify its predecessor. Warn only if a
+            // binding between surviving targets could have changed.
+            if !before.contains_package(earlier) {
+                observation.unverifiable |=
+                    before.qualified.iter().any(|((old, name), entries)| {
+                        name == dependency
+                            && old.name == block.name
+                            && old.source() == block.source()
+                            && !after.contains_package(old)
+                            && entries != after_entries
+                            && entries.iter().any(|entry| {
+                                before
+                                    .dependency_target(name, entry)
+                                    .is_some_and(|target| after.contains_package(&target))
+                            })
+                            && after_entries.iter().any(|entry| {
+                                after
+                                    .dependency_target(name, entry)
+                                    .is_some_and(|target| before.contains_package(&target))
+                            })
+                    });
+            }
             continue;
         };
         if before_entries == after_entries {
@@ -148,7 +170,7 @@ mod tests {
     }
 
     #[test]
-    fn binding_changes_report_moves_and_skip_changed_dependents() {
+    fn binding_changes_need_evidence_to_follow_a_moved_dependent() {
         let before = view(CHURNED_LOCK);
         let after_text = CHURNED_LOCK.replace(
             indoc! {r#"
@@ -175,7 +197,7 @@ mod tests {
             }]
         );
 
-        // A dependent whose own version changed is not compared: its list was re-resolved.
+        // Without evidence connecting the two versions, no row can say which binding moved.
         let moved_dependent = after_text.replace(
             indoc! {r#"
                 name = "diesel"
@@ -185,7 +207,9 @@ mod tests {
                 version = "2.3.12""#},
         );
         let after_moved = view(&moved_dependent);
-        assert_eq!(observe_bindings(&before, &after_moved).changes, []);
+        let observation = observe_bindings(&before, &after_moved);
+        assert_eq!(observation.changes, []);
+        assert!(observation.unverifiable);
     }
 
     /// The observation diff must also see edges the policies cannot rewrite: `app` holds `uuid`

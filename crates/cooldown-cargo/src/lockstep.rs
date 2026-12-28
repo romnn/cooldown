@@ -159,6 +159,35 @@ impl LockstepEdges {
     }
 }
 
+/// Crates connected to this copy by exact pins within one release.
+///
+/// Only the graph that produced the verdicts can explain a hold.
+/// The run-wide edges used to retry a resolve can include other projects and trials.
+#[must_use]
+pub fn release_family(
+    change: &cooldown_core::Change,
+    graph: &[cooldown_core::Dependency],
+) -> BTreeSet<String> {
+    let mut pins = HashMap::<_, BTreeSet<_>>::new();
+    for dep in graph.iter().filter(|dep| dep.current == change.from) {
+        let child = PackageKey::new(&dep.package.name, dep.current.as_str());
+        for edge in &dep.hold_edges {
+            if edge.kind == GraphHoldKind::Ceiling && edge.requirer_version == change.from {
+                let parent = PackageKey::new(&edge.requirer, edge.requirer_version.as_str());
+                pins.entry(parent.clone())
+                    .or_default()
+                    .insert(child.clone());
+                pins.entry(child.clone()).or_default().insert(parent);
+            }
+        }
+    }
+    let start = PackageKey::new(&change.package.name, change.from.as_str());
+    closure([start], &pins, |_| false)
+        .into_iter()
+        .map(|node| node.name)
+        .collect()
+}
+
 /// `start` and every node reachable from it along `edges`, without following edges out of a
 /// node `stop` names.
 fn closure(

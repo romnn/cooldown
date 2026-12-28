@@ -500,3 +500,74 @@ fn config_file_edge_policy_is_honored_without_a_flag() {
         upgrade.edge_rows()
     );
 }
+
+#[test]
+fn an_upgraded_dependent_keeps_its_binding_or_reports_the_rebind() {
+    skip_if_missing!("cargo");
+    let horizon = CargoAsOf {
+        seed: "2026-11-25T00:00:00Z",
+        run: "2026-12-10T00:00:00Z",
+    };
+    for (policy, action, expected) in [
+        ("none", "rebound", "0.59.0"),
+        ("preserve", "restored", "0.61.2"),
+    ] {
+        let fixture = Fixture::cargo(horizon);
+        fixture
+            .write(
+                "Cargo.toml",
+                indoc! {r#"
+                    [package]
+                    name = "swatch-reader"
+                    version = "0.1.0"
+                    edition = "2021"
+
+                    [dependencies]
+                    palette = { package = "anstyle-query", version = "1.1.5" }
+                    windows-sys = "0.61.2"
+                    previous = { package = "windows-sys", version = "0.59" }
+                "#},
+            )
+            .write("src/lib.rs", "");
+        fixture
+            .run_tool("cargo", &["generate-lockfile"], &[])
+            .expect_success();
+        let binding = || {
+            edge_binding(
+                &fixture.read_bytes("Cargo.lock"),
+                "anstyle-query",
+                "windows-sys",
+            )
+        };
+        assert_eq!(binding().as_deref(), Some("0.61.2"));
+        let report = fixture.cooldown_json(&[
+            "upgrade",
+            "--freeze",
+            horizon.run,
+            "--cargo-edge-policy",
+            policy,
+        ]);
+        assert_eq!(
+            report.applied_change_for("anstyle-query").unwrap().to,
+            "1.1.6"
+        );
+        assert_eq!(binding().as_deref(), Some(expected));
+        assert!(
+            report
+                .edge_rows()
+                .iter()
+                .any(|row| row.dependent == "anstyle-query"
+                    && row.dependency == "windows-sys"
+                    && row.action == action
+                    && row.to == expected),
+            "{report:?}"
+        );
+        fixture
+            .run_tool(
+                "cargo",
+                &["metadata", "--locked", "--format-version", "1"],
+                &[],
+            )
+            .expect_success();
+    }
+}

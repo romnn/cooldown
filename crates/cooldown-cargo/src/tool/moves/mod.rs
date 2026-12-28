@@ -196,31 +196,15 @@ fn requirements(
     generated: &GeneratedMembers,
 ) -> BTreeMap<Requirement, Bound> {
     let index = EntryIndex::new(state.lock);
-    let mut occurrences: BTreeMap<LockPackageId, usize> = BTreeMap::new();
-    for id in state.lock.package.iter().filter_map(LockPackage::id) {
-        *occurrences.entry(id).or_default() += 1;
-    }
     let mut bound = BTreeMap::new();
-    for package in &state.lock.package {
-        let Some(dependent) = package.id() else {
-            continue;
-        };
-        if dependent.source().is_none() || occurrences.get(&dependent) != Some(&1) {
-            continue;
-        }
-        for (name, targets) in index.entry_targets(package) {
-            if let [target] = targets.as_slice() {
-                let requirement = Requirement::Entry {
-                    dependent: dependent.clone(),
-                    name: name.to_owned(),
-                };
-                let bound_to = Bound {
-                    target: target.clone(),
-                    member: None,
-                };
-                bound.insert(requirement, bound_to);
-            }
-        }
+    for ((dependent, name), target) in index.single_bindings(&[]) {
+        bound.insert(
+            Requirement::Entry { dependent, name },
+            Bound {
+                target,
+                member: None,
+            },
+        );
     }
     let manifests: BTreeMap<&Utf8Path, &DocumentMut> = state
         .manifests

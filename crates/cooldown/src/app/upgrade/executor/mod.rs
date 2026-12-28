@@ -122,7 +122,7 @@ pub(super) enum PlanMode {
     /// only forces the minimum it needs, so a matured transitive can sit unadopted forever).
     Upgrade {
         /// How transitive deps are handled (`--transitive <mode>`): `Enforce` and `Allow` advance
-        /// them within their major line, `Hide` narrows planning to direct deps.
+        /// them, `Hide` narrows planning to direct deps.
         transitive: TransitiveGate,
     },
     /// `fix`: downgrade deps whose locked version is too fresh to the newest matured older version.
@@ -200,6 +200,8 @@ struct PlannedMove {
     /// major, which its requirers moved to.
     /// Empty for a downgrade, whose hold is over only once its release is gone.
     reaches: Vec<Version>,
+    /// A declared crate in the same lockstep release still waiting for its own window.
+    cooling_companion: Option<String>,
 }
 
 /// What trying a round's rooms came to.
@@ -1164,8 +1166,17 @@ impl<'a, 'b> ProjectUpgradeExecutor<'a, 'b> {
         let held: Vec<_> = rows.collect();
         self.note_fast_holds(&held);
         let mut holds = std::mem::take(&mut self.held_warnings);
-        holds.extend(held.into_iter().map(|item| {
+        holds.extend(held.into_iter().map(|mut item| {
             let planned = self.planned_moves.get(&ChangeKey::of_item(&item));
+            if let Some(note) = planned.and_then(|plan| plan.cooling_companion.as_ref())
+                && let Some(skip) = &mut item.skipped
+                && matches!(
+                    skip.reason,
+                    SkipReason::ResolverConflict | SkipReason::GraphCeilingHeld
+                )
+            {
+                skip.message = format!("{} · in the same release, {note}", skip.message);
+            }
             let reason = item.skipped.as_ref().map(|skipped| skipped.reason);
             Hold {
                 release: planned
@@ -2179,20 +2190,15 @@ impl<'a, 'b> ProjectUpgradeExecutor<'a, 'b> {
         search: &mut UpgradeSearch,
     ) -> ControlFlow<BatchOutcome> {
         let alternatives = self.current_line_alternatives(&search.rejected);
-        let passes = std::iter::once(None).chain(
-            (alternatives.len() > 1)
-                .then_some(0..alternatives.len())
-                .into_iter()
-                .flatten()
-                .map(Some),
-        );
-        for individual in passes {
+        let individual = alternatives
+            .iter()
+            .filter(|_| alternatives.len() > 1)
+            .map(std::slice::from_ref);
+        for group in std::iter::once(alternatives.as_slice()).chain(individual) {
             let accepted = search.accepted();
             let mut retry = accepted.to_vec();
-            for (index, change) in alternatives.iter().enumerate() {
-                if individual.is_none_or(|selected| selected == index)
-                    && !contains_upgrade(accepted, change)
-                {
+            for change in group {
+                if !contains_upgrade(accepted, change) {
                     self.observe_fallback(change);
                     retry.push(change.clone());
                 }
@@ -2200,14 +2206,31 @@ impl<'a, 'b> ProjectUpgradeExecutor<'a, 'b> {
             if retry.len() == accepted.len() {
                 continue;
             }
-            match self.try_upgrade_group(&retry, search).await? {
-                UpgradeTrialResult::Settled(trial) => {
-                    let _ = search.consider(trial);
+            // Only a trial of the fix alone beside the accepted moves can explain
+            // its refusal independently of the other alternatives.
+            let fix = match group {
+                [only] if only.package.tool == cooldown_cargo::CARGO_ID => Some(only),
+                _ => None,
+            }
+            .filter(|change| {
+                self.security_by_change
+                    .get(&ChangeKey::of(change))
+                    .is_some_and(|security| security.applied)
+            });
+            let block = match self.try_upgrade_group(&retry, search).await? {
+                UpgradeTrialResult::Settled(mut trial) => {
+                    let held = fix.and_then(|_| self.trial_holds(group, &mut trial).pop());
+                    let result = search.consider(trial);
+                    held.map(|hold| hold.block).or_else(|| result.err())
                 }
-                UpgradeTrialResult::Blocked(_) => {}
+                UpgradeTrialResult::Blocked(block) => Some(block),
                 UpgradeTrialResult::Aborted(outcomes) => {
                     self.settle_failed_trial(&mut search.rollback, outcomes)?;
+                    None
                 }
+            };
+            if let (Some(change), Some(block)) = (fix, block) {
+                search.rejected.push(block.reject(change.clone()));
             }
             if alternatives
                 .iter()
@@ -2860,13 +2883,12 @@ impl<'a, 'b> ProjectUpgradeExecutor<'a, 'b> {
     /// closed over the undeclared nodes that follow them (see [`line_leaving_nodes`]).
     ///
     /// The moves are the ones [`plan_upgrade_changes`](Self::plan_upgrade_changes) plans.
-    /// Its deferral skips only undeclared nodes, which never cross a line: their targets stay on
-    /// their current major.
+    /// Only followers defer to their requirers, so a transitive can lead a move of its own.
     fn line_leaving(
         deps: &[Dependency],
         judged: &[FetchedRelease<Judged>],
     ) -> HashSet<(String, String)> {
-        let crossing = judged
+        let crossing: HashSet<_> = judged
             .iter()
             .filter_map(|fetched| {
                 let dep = &fetched.dependency;
@@ -2879,7 +2901,9 @@ impl<'a, 'b> ProjectUpgradeExecutor<'a, 'b> {
                     .then(|| (dep.package.name.clone(), dep.current.as_str().to_string()))
             })
             .collect();
-        line_leaving_nodes(deps, crossing)
+        let mut followers = line_leaving_nodes(deps, crossing.clone());
+        followers.retain(|node| !crossing.contains(node));
+        followers
     }
 
     /// Fetches each dependency's releases and judges them once, so that one verdict decides its
@@ -3016,11 +3040,31 @@ impl<'a, 'b> ProjectUpgradeExecutor<'a, 'b> {
             self.trace_tried(&change, dep, copy);
             planned.push(change);
         }
+        self.remember_cooling_companions(&judged);
         sort_planned_changes(&mut planned);
         self.record_first_plan(judged, deferred_copies);
         PlannedUpgrade {
             changes: planned,
             deferred,
+        }
+    }
+
+    fn remember_cooling_companions(&mut self, judged: &[FetchedRelease<Judged>]) {
+        // A hidden transitive can connect two declared crates. Only a companion
+        // judged in this pass can supply a maturity date.
+        for (key, security) in &self.security_by_change {
+            if security.applied
+                && let Some(plan) = self.planned_moves.get_mut(key)
+                && plan.change.package.tool == cooldown_cargo::CARGO_ID
+                && let Some(note) = report::cooling_companion(
+                    &plan.change,
+                    &self.last_gate_graph,
+                    judged,
+                    self.ws.now(),
+                )
+            {
+                plan.cooling_companion = Some(note);
+            }
         }
     }
 
@@ -3135,6 +3179,7 @@ impl<'a, 'b> ProjectUpgradeExecutor<'a, 'b> {
             change: change.clone(),
             release: LockedRelease::of(dep),
             reaches,
+            cooling_companion: None,
         };
         let key = ChangeKey::of(change);
         // A held Go move onto another major reports the module path the graph still requires.
@@ -3177,7 +3222,7 @@ impl<'a, 'b> ProjectUpgradeExecutor<'a, 'b> {
     ) {
         let probe_ctx = ResolveContext {
             allow_major: dep.direct,
-            ..dep_resolve_ctx(rctx, dep)
+            ..*rctx
         };
         // Advised like the planner: a security fix matured only under the shortened window must
         // still surface as a ceiling hold while the ceiling hides it.
@@ -6010,6 +6055,7 @@ fn upgrade_answered(planned: &PlannedMove, starting: &[Dependency], graph: &[Dep
         change,
         release: LockedRelease { package, version },
         reaches,
+        ..
     } = planned;
     let answered_for = |member: Option<&MemberRef>| {
         let is_its_copy = |dep: &&Dependency| {

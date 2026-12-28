@@ -1,5 +1,5 @@
 use crate::app::{SkippedInfo, UpgradeItem};
-use cooldown_core::{Change, SkipReason};
+use cooldown_core::{Change, Dependency, SkipReason, Status, WindowSpec};
 
 /// Builds the user-facing message for a skipped version change.
 ///
@@ -65,4 +65,46 @@ pub(in crate::app::upgrade) fn plan_item(
         security: None,
         made_room_for: None,
     }
+}
+
+/// A declared companion still in cooldown at the exact version of a security fix.
+/// Cargo alone can tell whether a later attempt to move the family will resolve.
+pub(super) fn cooling_companion(
+    change: &Change,
+    graph: &[Dependency],
+    judged: &[crate::app::FetchedRelease<super::Judged>],
+    now: jiff::Timestamp,
+) -> Option<String> {
+    let family = cooldown_cargo::release_family(change, graph);
+    judged
+        .iter()
+        .filter_map(|fact| {
+            let dep = &fact.dependency;
+            if !dep.direct
+                || dep.current != change.from
+                || dep.package == change.package
+                || !family.contains(&dep.package.name)
+            {
+                return None;
+            }
+            let verdict = &fact.result.as_ref().ok()?.verdict;
+            let candidate = verdict.candidates.iter().find(|candidate| {
+                candidate.version == change.to && candidate.status == Status::InCooldown
+            })?;
+            let published = candidate.published_at?;
+            if matches!(candidate.window.spec, WindowSpec::Freeze(date) if published > date) {
+                return None;
+            }
+            let WindowSpec::MinAge(age) = candidate.window.effective_spec(now) else {
+                return None;
+            };
+            let matures = published.checked_add(age).ok()?;
+            Some(format!(
+                "{} {} matures on {} UTC",
+                dep.package.name,
+                change.to,
+                matures.strftime("%F")
+            ))
+        })
+        .min()
 }

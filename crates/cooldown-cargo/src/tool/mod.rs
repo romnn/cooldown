@@ -103,6 +103,12 @@ struct GeneratedFacts {
     notices: Vec<Diagnostic>,
 }
 
+/// Constraints from the same metadata read as the dependencies under consideration.
+struct ProjectConstraints {
+    rust_versions: Vec<RustVersion>,
+    requirements: HashMap<PackageKey, Vec<semver::VersionReq>>,
+}
+
 /// The Rust/Cargo implementation of the [`Tool`](cooldown_core::Tool) port.
 ///
 /// Pairs the crates.io sparse-index client ([`CratesIoIndex`]) with a [`Cargo`]
@@ -115,9 +121,7 @@ pub struct CargoTool {
     /// (workspace membership cannot change within a run). A staged copy is a root of its own and
     /// establishes its own.
     generated: tokio::sync::Mutex<HashMap<Utf8PathBuf, Arc<GeneratedFacts>>>,
-    /// The Rust versions the resolver of each project root heeds ([`msrv::heeded`]), established by
-    /// the dependency read whose rows the releases are then classified for.
-    rust_versions: parking_lot::Mutex<HashMap<Utf8PathBuf, Vec<RustVersion>>>,
+    constraints: parking_lot::Mutex<HashMap<Utf8PathBuf, ProjectConstraints>>,
     /// The `(name, from, to)` moves a precise pin refused on their own during this run.
     ///
     /// Ordinary pin batches route it to its precise pin to avoid repeated bisection.
@@ -204,7 +208,7 @@ impl CargoTool {
             index,
             cargo: Cargo::new(),
             generated: tokio::sync::Mutex::new(HashMap::new()),
-            rust_versions: parking_lot::Mutex::new(HashMap::new()),
+            constraints: parking_lot::Mutex::new(HashMap::new()),
             refused_alone: parking_lot::Mutex::new(HashSet::new()),
             refusal_constraints: parking_lot::Mutex::new(HashMap::new()),
             lockstep: LockstepEdges::default(),
@@ -576,6 +580,24 @@ impl ToolRead for CargoTool {
         version::classify_kind(from, to)
     }
 
+    fn transitive_upgrade_releases(
+        &self,
+        project: &Project,
+        dep: &Dependency,
+        releases: &[Release],
+    ) -> Option<Vec<Release>> {
+        let constraints = self.constraints.lock();
+        let key = PackageKey::new(&dep.package.name, dep.current.as_str());
+        let requirements = constraints.get(&project.root)?.requirements.get(&key)?;
+        let current = version::major_key(dep.current.as_str());
+        let admitted = |release: &&Release| {
+            release.major == current
+                || version::parse(release.version.as_str())
+                    .is_some_and(|candidate| requirements.iter().all(|req| req.matches(&candidate)))
+        };
+        Some(releases.iter().filter(admitted).cloned().collect())
+    }
+
     fn compare_versions(
         &self,
         _package: &PackageId,
@@ -594,10 +616,13 @@ impl ToolRead for CargoTool {
         edges::enforce::ensure_no_pending(project)?;
         let graph = self.locked_reader().graph(project).await?;
         self.remember_generated_facts(project, &graph).await?;
-        let heeded = msrv::heeded(project, &graph, &CargoEnvironment::current())?;
-        self.rust_versions
+        let constraints = ProjectConstraints {
+            rust_versions: msrv::heeded(project, &graph, &CargoEnvironment::current())?,
+            requirements: graph.transitive_requirements(),
+        };
+        self.constraints
             .lock()
-            .insert(project.root.clone(), heeded);
+            .insert(project.root.clone(), constraints);
         let reaching = graph.reaching_members_by_node();
         let mut deps = Vec::new();
         for (id, info) in &graph.packages {
@@ -728,10 +753,10 @@ impl ReleaseFetcher for CargoTool {
     }
 
     fn classify_for_project(&self, dep: &Dependency, project: &Project, releases: &mut [Release]) {
-        let rust_versions = self.rust_versions.lock();
-        let heeded = rust_versions
+        let constraints = self.constraints.lock();
+        let heeded = constraints
             .get(&project.root)
-            .map(Vec::as_slice)
+            .map(|project| project.rust_versions.as_slice())
             .unwrap_or_default();
         msrv::keep_unsupported(heeded, &dep.current, releases);
         if let Some(requirement) = dep.declared_bound.as_deref() {
@@ -4979,13 +5004,13 @@ impl CargoTool {
         // correction.
         let resolver_versions = resolver_lock.crates_io_locked_versions();
         let needs_graph = needs_apply_graph(&plan.changes, &resolver_versions);
+        let followers = self.generated_facts(project, observer).await?;
+        let baseline = before_lock.as_ref().map(|lock| edges::EdgeBaseline {
+            lock,
+            members: &followers.authored_identities,
+        });
         let preserve_needs_graph = matches!(plan.edge_policy, EdgePolicy::Preserve)
-            && before_lock.as_ref().is_some_and(|before_lock| {
-                edges::preserve::has_potential_restoration(
-                    &edges::LockEdgeView::from_lock(before_lock),
-                    &edges::LockEdgeView::from_lock(&resolver_lock),
-                )
-            });
+            && baseline.is_some_and(|before| before.needs_graph(&resolver_lock));
         let corrective_edges =
             matches!(plan.edge_policy, EdgePolicy::Canonicalize) || preserve_needs_graph;
         let graph = if needs_graph || corrective_edges {
@@ -5009,9 +5034,9 @@ impl CargoTool {
             project,
             owned,
             plan.edge_policy,
-            before_lock.as_ref(),
+            baseline,
             graph,
-            &self.generated_facts(project, observer).await?.identities,
+            &followers.identities,
             observer,
         )
         .await?;
@@ -5052,7 +5077,6 @@ impl CargoTool {
             &mut report,
         )?;
         report.edge_rebinds = edge_rebinds;
-        let followers = self.generated_facts(project, observer).await?;
         report.followed_manifests = followed_manifests(project, &followers.members, journal)?;
         Ok(report)
     }
@@ -6121,34 +6145,31 @@ impl ToolWrite for CargoTool {
             })
             .transpose()?;
         let current_lock = read_lock(project)?;
-        let graph = match policy {
-            EdgePolicy::None => None,
-            EdgePolicy::Preserve => {
-                let needs_graph = before_lock.as_ref().is_some_and(|before_lock| {
-                    edges::preserve::has_potential_restoration(
-                        &edges::LockEdgeView::from_lock(before_lock),
-                        &edges::LockEdgeView::from_lock(&current_lock),
-                    )
-                });
-                if needs_graph {
-                    Some(run_cargo(owned, self.commands(journal).fresh_metadata(project)).await??)
-                } else {
-                    None
-                }
-            }
-            // A metadata failure must remain a project error; otherwise requested canonical
-            // healing would degrade to a successful no-op.
-            EdgePolicy::Canonicalize => {
-                Some(run_cargo(owned, self.commands(journal).fresh_metadata(project)).await??)
-            }
-        };
         let generated = self.generated_facts(project, None).await?;
+        let baseline = before_lock.as_ref().map(|lock| edges::EdgeBaseline {
+            lock,
+            members: &generated.authored_identities,
+        });
+        let needs_graph = match policy {
+            EdgePolicy::None => false,
+            EdgePolicy::Preserve => {
+                baseline.is_some_and(|before| before.needs_graph(&current_lock))
+            }
+            EdgePolicy::Canonicalize => true,
+        };
+        // A metadata failure must remain a project error so requested healing cannot
+        // silently become a successful no-op.
+        let graph = if needs_graph {
+            Some(run_cargo(owned, self.commands(journal).fresh_metadata(project)).await??)
+        } else {
+            None
+        };
         let mut result = edges::enforce::enforce(
             self.locked_reader(),
             project,
             owned,
             policy,
-            before_lock.as_ref(),
+            baseline,
             graph,
             &generated.identities,
             None,

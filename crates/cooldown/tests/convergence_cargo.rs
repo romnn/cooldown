@@ -5161,3 +5161,72 @@ fn sync_warns_when_cargo_ignores_publish_ages() {
         synced.warning_messages()
     );
 }
+
+#[test]
+fn a_transitive_can_cross_only_lines_all_its_requirers_admit() {
+    skip_if_missing!("cargo");
+    let fixture = Fixture::cargo(CONFLICT_AS_OF);
+    fixture
+        .write(
+            "Cargo.toml",
+            indoc! {r#"
+                [package]
+                name = "counter-board"
+                version = "0.1.0"
+                edition = "2021"
+
+                [dependencies]
+                counters = { path = "counters" }
+                labels = { path = "labels" }
+                itoa = "=1.0.10"
+            "#},
+        )
+        .write("src/lib.rs", "");
+    for (name, requirement) in [("counters", "0"), ("labels", ">=0.3, <0.4.8")] {
+        fixture
+            .write(
+                Path::new(name).join("Cargo.toml").to_str().unwrap(),
+                &formatdoc! {r#"
+                [package]
+                name = "{name}"
+                version = "0.1.0"
+                edition = "2021"
+
+                [dependencies]
+                digits = {{ package = "itoa", version = "{requirement}" }}
+            "#},
+            )
+            .write(Path::new(name).join("src/lib.rs").to_str().unwrap(), "");
+    }
+    fixture
+        .run_tool("cargo", &["generate-lockfile"], &[])
+        .expect_success();
+    fixture
+        .run_tool(
+            "cargo",
+            &["update", "-p", "itoa@0.4.7", "--precise", "0.3.4"],
+            &[],
+        )
+        .expect_success();
+
+    let outdated = fixture.cooldown_json(&["outdated", "--transitive", "--freeze", FREEZE]);
+    assert!(
+        outdated.items().iter().any(|row| row["name"] == "itoa"
+            && row["current"] == "0.3.4"
+            && row["adoptableTarget"] == "0.4.7"),
+        "{outdated:?}"
+    );
+    let upgrade = fixture.cooldown_json(&["upgrade", "--major", "--freeze", FREEZE]);
+    assert!(upgrade.ok(), "{upgrade:?}");
+    assert_eq!(
+        cargo_lock_versions_of("itoa", &fixture.read_bytes("Cargo.lock")),
+        ["0.4.7", "1.0.10"]
+    );
+    fixture
+        .run_tool(
+            "cargo",
+            &["metadata", "--locked", "--format-version", "1"],
+            &[],
+        )
+        .expect_success();
+}

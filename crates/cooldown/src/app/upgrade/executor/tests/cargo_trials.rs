@@ -532,7 +532,10 @@ impl ToolRead for FakeCargo {
     }
 
     fn capabilities(&self) -> Capabilities {
-        Capabilities::default()
+        Capabilities {
+            advisory_ecosystem: Some("crates.io"),
+            ..Capabilities::default()
+        }
     }
 
     fn project_marker(&self) -> ProjectMarker {
@@ -4720,5 +4723,120 @@ async fn an_unavailable_registry_entry_keeps_the_other_rows_settled() -> eyre::R
         "{:?}",
         outdated.warnings
     );
+    Ok(())
+}
+
+struct ChildFix;
+
+#[async_trait]
+impl cooldown_core::AdvisorySource for ChildFix {
+    fn id(&self) -> cooldown_core::AdvisorySourceId {
+        cooldown_core::AdvisorySourceId("osv")
+    }
+
+    async fn advisories(
+        &self,
+        _ecosystem: &str,
+        _packages: &[String],
+    ) -> cooldown_core::Result<cooldown_core::AdvisoryFetch> {
+        Ok(cooldown_core::AdvisoryFetch {
+            packages: vec![cooldown_core::PackageAdvisories {
+                package: "child".to_owned(),
+                advisories: vec![cooldown_core::RawAdvisory {
+                    id: "GHSA-example".to_owned(),
+                    aliases: Vec::new(),
+                    severity: cooldown_core::AdvisorySeverity::High,
+                    withdrawn: false,
+                    summary: String::new(),
+                    ranges: Vec::new(),
+                    affected_versions: vec!["1.0.0".to_owned()],
+                    fixes: vec!["1.1.0".to_owned()],
+                }],
+            }],
+            stale: false,
+        })
+    }
+}
+
+/// The declared sibling pins the fix through an undeclared parent.
+/// Only the child earns the shorter window, even when a major is tried first.
+#[tokio::test]
+async fn a_held_fix_names_the_cooling_sibling_and_its_maturity() -> eyre::Result<()> {
+    let mut layer = PolicyLayer::new(Origin::Cli);
+    layer.advisories = Some(cooldown_core::AdvisoryPolicy {
+        enabled: Some(true),
+        mode: Some(cooldown_core::AdvisoryMode::Shorten),
+        ..Default::default()
+    });
+    let CargoFixture {
+        directory: _directory,
+        workspace,
+        project,
+    } = fixture_with(
+        Resolver::SnapshotFamily {
+            pinned_child: false,
+            fresh_sibling: true,
+            undeclared_parent: true,
+        },
+        2,
+        true,
+        Vec::new(),
+        Overrides {
+            releases: BTreeMap::from([(
+                "child".to_owned(),
+                vec![
+                    release("1.0.0", false),
+                    release("1.1.0", true),
+                    release("2.0.0", false),
+                ],
+            )]),
+            layers: vec![layer],
+            ..Default::default()
+        },
+    )?;
+    let workspace = workspace.with_advisory_source(Arc::new(ChildFix));
+    let before = lock(&project)?;
+    for (allow_major, transitive_mode) in [
+        (true, TransitiveGate::Hide),
+        (false, TransitiveGate::Enforce),
+    ] {
+        let outcome = workspace
+            .upgrade(&RunOpts {
+                allow_major,
+                transitive_mode,
+                ..RunOpts::default()
+            })
+            .await;
+        assert_eq!(lock(&project)?, before);
+        let held: Vec<_> = outcome
+            .items
+            .iter()
+            .filter_map(UpgradeRow::change)
+            .filter(|item| item.name == "child" && item.skipped.is_some())
+            .collect();
+        assert_eq!(
+            held.iter().any(|item| item.to == "2.0.0"
+                && item
+                    .skipped
+                    .as_ref()
+                    .is_some_and(|s| s.reason == SkipReason::ResolverConflict)),
+            allow_major,
+            "{held:?}"
+        );
+        let fix = held
+            .iter()
+            .find(|item| item.to == "1.1.0")
+            .unwrap_or_else(|| panic!("{held:?}"));
+        assert!(
+            fix.security
+                .as_ref()
+                .is_some_and(|security| security.applied)
+        );
+        let message = &fix.skipped.as_ref().unwrap().message;
+        assert!(
+            message.matches("sibling 1.1.0").count() == 1 && message.contains("2026-06-23"),
+            "{message}"
+        );
+    }
     Ok(())
 }
