@@ -71,9 +71,9 @@ Five kinds of evidence are recorded without the secrets they can carry:
 - **Registry URLs:** a registry request records its URL and cache key without user information,
   so a `GOPROXY` of `https://user:token@proxy.corp/` is recorded as `https://proxy.corp/`, as is
   the URL each HTTP cache entry records.
-- **Files:** the project's manifests and locks are recorded whole, `pnpm-workspace.yaml` included. Any
-  other file, such as a `pip.conf`, a `.npmrc` or a file in the copy that an `upgrade` resolves in, is
-  recorded by length and digest.
+- **Files:** the project's manifests and locks are recorded whole, `pnpm-workspace.yaml` included,
+  except that the URLs in them lose their user information. Any other file, such as a `pip.conf`, a
+  `.npmrc` or a file in the copy that an `upgrade` resolves in, is recorded by length and digest.
 - **Configuration queries:** the output of the configuration queries of Yarn, npm, pnpm and pip,
   which print registry URLs and tokens, is recorded by length and digest.
 

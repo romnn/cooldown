@@ -1,7 +1,7 @@
 //! Default diagnostic recording, isolated storage, and result-preserving failure behavior.
 
 use color_eyre::eyre;
-use indoc::indoc;
+use indoc::{formatdoc, indoc};
 use serde_json::Value;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
@@ -1032,6 +1032,56 @@ fn configuration_file_credentials_never_reach_the_trace() -> eyre::Result<()> {
                 .any(|record| record["event"]["content"]["data"] == *marker),
             "{tool}: the lock is recorded whole"
         );
+    }
+    Ok(())
+}
+
+/// The login in an index URL of a manifest never reaches a trace, wherever the 64 KiB records of
+/// the file split it, while the rest of the file does.
+#[test]
+fn a_manifest_is_traced_without_the_logins_of_its_urls() -> eyre::Result<()> {
+    const PASSWORD: &str = "cooldown-trace-secret";
+    // The first record ends within the login.
+    let filler = "#".repeat(64 * 1024 - 45);
+    let manifest = |login: &str| {
+        formatdoc! {"
+            {filler}
+            [[tool.uv.index]]
+            url = 'https://{login}127.0.0.1:1/simple'
+
+            [project]
+            name = 'sample'
+            version = '1.0.0'
+        "}
+    };
+    for detail in ["", "--full-trace"] {
+        let root = tempfile::tempdir()?;
+        std::fs::create_dir(root.path().join(".git"))?;
+        std::fs::write(
+            root.path().join("pyproject.toml"),
+            manifest(&format!("marlin:{PASSWORD}@")),
+        )?;
+        std::fs::write(root.path().join("uv.lock"), "version = 1\n")?;
+        let config = root.path().join("config");
+        let mut arguments = vec!["outdated", "--offline", "--no-advisories", "--no-progress"];
+        arguments.extend(Some(detail).filter(|detail| !detail.is_empty()));
+        Command::new(env!("CARGO_BIN_EXE_cooldown"))
+            .current_dir(root.path())
+            .env_remove("COOLDOWN_TRACE_DIR")
+            .env("COOLDOWN_NO_TRACE", "false")
+            .env("XDG_CONFIG_HOME", &config)
+            .env("XDG_CACHE_HOME", root.path().join("cache"))
+            .args(arguments)
+            .output()?;
+
+        let files = traces(&config)?;
+        let events = records(files.first().ok_or_else(|| eyre::eyre!("no trace"))?)?;
+        let recorded: String = events
+            .iter()
+            .filter_map(|record| record["event"]["content"]["data"].as_str())
+            .collect();
+        assert!(!recorded.contains("cooldown-trace"), "{detail}");
+        assert!(recorded.contains(&manifest("")), "{detail}");
     }
     Ok(())
 }

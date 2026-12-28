@@ -12,6 +12,23 @@ const REDACTED: &str = "REDACTED";
 /// Query values survive only for the Git provenance keys `branch`, `tag`, and `rev`.
 #[must_use]
 pub fn url_secrets(value: &str) -> String {
+    map_urls(value, redact_url)
+}
+
+/// Removes the user information from the URLs embedded in `text`, such as a file, and keeps all
+/// else, such as the digest in a URL's fragment.
+#[must_use]
+pub fn url_logins(text: &str) -> String {
+    map_urls(text, |url| {
+        let Some((scheme, after_scheme)) = url.split_once("://") else {
+            return url.to_string();
+        };
+        format!("{scheme}://{}", without_login(after_scheme))
+    })
+}
+
+/// Replaces each URL embedded in `value` with what `redact` makes of it.
+fn map_urls(value: &str, redact: impl Fn(&str) -> String) -> String {
     let mut remaining = value;
     let mut redacted = String::with_capacity(value.len());
     while let Some(start) = remaining.find("://") {
@@ -47,7 +64,7 @@ pub fn url_secrets(value: &str) -> String {
             break;
         };
         redacted.push_str(remaining.get(..url_start).unwrap_or_default());
-        redacted.push_str(&redact_url(url));
+        redacted.push_str(&redact(url));
         remaining = url_tail.get(url_end..).unwrap_or_default();
     }
     redacted.push_str(remaining);
@@ -150,13 +167,8 @@ pub fn host_label(kind: &str, address: &str) -> String {
     }
 }
 
-fn redact_url(url: &str) -> String {
-    let Some(scheme_end) = url.find("://").and_then(|index| index.checked_add(3)) else {
-        return url.to_string();
-    };
-    let Some(after_scheme) = url.get(scheme_end..) else {
-        return url.to_string();
-    };
+/// What follows a URL's scheme, without the user information before its host.
+fn without_login(after_scheme: &str) -> &str {
     // The authority normally ends at the first `/`, `?`, or `#`, but a credential holding an
     // unencoded reserved character pushes its `@` past that boundary, and a naive split would
     // emit the secret verbatim as path, query, or fragment.
@@ -199,7 +211,17 @@ fn redact_url(url: &str) -> String {
             None => break,
         }
     }
-    let kept = after_scheme.get(host_start..).unwrap_or(after_scheme);
+    after_scheme.get(host_start..).unwrap_or(after_scheme)
+}
+
+fn redact_url(url: &str) -> String {
+    let Some(scheme_end) = url.find("://").and_then(|index| index.checked_add(3)) else {
+        return url.to_string();
+    };
+    let Some(after_scheme) = url.get(scheme_end..) else {
+        return url.to_string();
+    };
+    let kept = without_login(after_scheme);
     let boundary = authority_end(kept);
     let authority = kept.get(..boundary).unwrap_or(kept);
     let rest = kept.get(boundary..).unwrap_or_default();
@@ -356,7 +378,24 @@ fn embedded_scheme_start(url: &str) -> Option<usize> {
 
 #[cfg(test)]
 mod tests {
-    use super::{CRATES_IO_SOURCE, source_host_label, source_label, url_secrets};
+    use super::{CRATES_IO_SOURCE, source_host_label, source_label, url_logins, url_secrets};
+
+    /// A file loses the logins of its URLs and nothing else, neither a digest in a fragment nor
+    /// an `@` that belongs to a path or to no URL.
+    #[test]
+    fn a_file_loses_only_the_logins_of_its_urls() {
+        let kept = indoc::indoc! {r#"
+            authors = ["Ferry <ferry@example.com>"]
+            url = "https://files.example/simple"
+            wheel = { url = "https://files.example:8080/@scope/a.whl?tag=v1#sha256=abc" }
+            git = "https://github.com/ferry/boat.git"
+        "#};
+        assert_eq!(url_logins(kept), kept);
+        let secret = kept
+            .replace("files.example", "marlin:demo/pass@files.example")
+            .replace("github.com", "token@github.com");
+        assert_eq!(url_logins(&secret), kept);
+    }
 
     #[test]
     fn redacts_credentials_queries_and_fragments_without_losing_git_provenance() {
