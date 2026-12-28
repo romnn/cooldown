@@ -12,6 +12,12 @@
   It asks again when the project settings files change.
 - **Breaking:** **`fix --strict` fails for every package that stays too young,** also when a catalog,
   a declared range or another copy of the package holds it.
+- **uv: a lock that `upgrade` or `fix` rewrote passes `uv lock --check` under the project's own
+  settings.** Before, uv called it stale in every project without the same cutoff.
+- **`--offline` keeps uv offline too.** A cache miss during lock verification is an error.
+- **Breaking:** **uv: `check` fails for a lock that uv itself calls stale.** Earlier versions left such
+  locks behind and accepted them. Run `uv lock` once in the project.
+- **uv upgrades respect the window that a package pattern gives a dependency.**
 - **Breaking:** **Go uses only local caches with `--offline`.**
   If you select a Go project, `upgrade` and `fix` exit with 2 before changing any project.
 - **Go: the settings that cooldown asks `go` for are no longer written to traces,** since a proxy can

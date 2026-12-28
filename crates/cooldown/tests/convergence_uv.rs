@@ -5,11 +5,9 @@
 //!
 //! # Determinism
 //!
-//! The cooldown window is relative ("14 days") and would drift over time, making exact-version
-//! assertions flaky. Every test instead pins the resolution clock with `--freeze <FREEZE>` — an
-//! absolute exclude-newer cutoff handed straight to uv — so uv replays PyPI's immutable release
-//! history and reproduces the same resolve forever. The assertions check INVARIANTS (convergence,
-//! no-silent-change, cross-command agreement), never hard-coded versions.
+//! Absolute cutoffs select releases from PyPI history.
+//! The seed cutoff belongs to the fixture alone, so let uv drop it before the test.
+//! Each project starts with a lock its own settings accept.
 //!
 //! # The conflict
 //!
@@ -70,12 +68,17 @@ const PYPROJECT: &str = indoc! {r#"
     ]
 "#};
 
-/// Seed a uv.lock by resolving the fixture at `cutoff`, so the starting state is itself
-/// reproducible from PyPI history. uv records the cutoff in the lock, so cooldown's freshness check
-/// (`uv lock --check --exclude-newer <cutoff>`) must use the same instant to consider it current.
+/// Seed at a fixed date, then let the pinned uv keep those versions under the project's settings.
 fn seed_lock(fixture: &Fixture, cutoff: &str) {
     fixture
-        .run_tool("uv", &["lock"], &[("UV_EXCLUDE_NEWER", cutoff)])
+        .run_tool("uv", &["lock", "--exclude-newer", cutoff], &[])
+        .expect_success();
+    fixture.run_tool("uv", &["lock"], &[]).expect_success();
+}
+
+fn check_lock(fixture: &Fixture) {
+    fixture
+        .run_tool("uv", &["lock", "--check"], &[])
         .expect_success();
 }
 
@@ -208,6 +211,7 @@ fn upgrade_moves_only_the_planned_packages() {
     let all = fixture.cooldown_json(&["upgrade", "--freeze", FREEZE]);
     assert!(all.ok(), "{all:?}");
     assert_eq!(moved(&fixture), ["click", "idna"]);
+    check_lock(&fixture);
 }
 
 #[test]
@@ -296,6 +300,8 @@ fn upgrade_advances_a_matured_transitive_no_direct_pin_drags() {
     skip_if_missing!("uv");
     let fixture = Fixture::new();
     fixture.write("pyproject.toml", TRANSITIVE_ADVANCE_PYPROJECT);
+    // uv would also admit certifi 2025.1.31 under this project's own cutoff.
+    fixture.write("uv.toml", r#"exclude-newer = "2025-02-01T00:00:00Z""#);
     fixture.write(".python-version", PYTHON_VERSION);
     seed_lock(&fixture, TRANSITIVE_ADVANCE_SEED);
     let pins_before = toml_lock_pins(&fixture.read_bytes("uv.lock"));
@@ -321,6 +327,7 @@ fn upgrade_advances_a_matured_transitive_no_direct_pin_drags() {
         !report.applied_names().contains("requests"),
         "the exact-pinned parent must not move"
     );
+    check_lock(&fixture);
     let pins_after = toml_lock_pins(&fixture.read_bytes("uv.lock"));
     assert_eq!(
         pins_after.get("certifi").map(String::as_str),
@@ -565,6 +572,7 @@ fn fix_matures_too_fresh_deps_and_is_idempotent() {
         fixed.summary_applied()
     );
     assert_eq!(fixed.summary_errors(), 0, "fix should not error");
+    check_lock(&fixture);
 
     // check now passes: nothing in the lock is younger than the freeze cutoff.
     let check = fixture.cooldown_json(&["check", "--freeze", FREEZE]);
@@ -768,6 +776,12 @@ fn upgrade_moves_a_member_declared_dependency() {
         .change_for("certifi")
         .expect("certifi should be in the report");
     assert_ne!(from, to, "certifi must move to a newer matured version");
+    check_lock(&fixture);
+    // Without --major, certifi stays on the 2024 line.
+    assert_eq!(
+        toml_lock_pins(&fixture.read_bytes("uv.lock"))["certifi"],
+        "2024.12.14"
+    );
     // The lock lists the member among its workspace members, so the row names it by its path.
     assert_eq!(
         member_paths(&upgrade, "certifi"),
@@ -902,7 +916,7 @@ const EXEMPTION_PYPROJECT: &str = indoc! {r#"
 
 /// A package-level exemption reaches uv's own per-package cutoff through `sync`: written into the
 /// repo `uv.toml`, it lets a plain `uv lock` resolve the exempted pin, and cooldown's own
-/// `uv lock --check`, which passes the same override, accepts exactly that lock.
+/// `uv lock --check` accepts exactly that lock.
 /// Removing the exemption removes the synced entry again and the gate refuses the pin.
 #[test]
 fn package_exemption_reaches_uv_through_sync_and_cooldown_commands() {
@@ -953,16 +967,17 @@ fn package_exemption_reaches_uv_through_sync_and_cooldown_commands() {
 
     // Without the exemption, sync drops the entry it owns and the pin is too fresh again.
     fixture.write("cooldown.toml", FROZEN_POLICY);
+    // Check before sync changes uv's own settings and invalidates the lock.
+    check_lock(&fixture);
+    let refused = fixture.cooldown_json(&["check", "--tool", "uv"]);
+    assert_eq!(refused.summary_violations(), 1, "{refused:?}");
+    assert!(refused.error_kinds().is_empty(), "{refused:?}");
+
     fixture.cooldown(&["sync", "--tool", "uv"]).expect_success();
     let uv_toml = String::from_utf8_lossy(&fixture.read_bytes("uv.toml")).into_owned();
     assert!(
         !uv_toml.contains("exclude-newer-package"),
         "sync must remove the entry it wrote: {uv_toml}"
-    );
-    let refused = fixture.cooldown_json(&["check", "--tool", "uv"]);
-    assert!(
-        !refused.ok(),
-        "check must refuse the pin once the exemption is gone"
     );
 }
 
@@ -982,8 +997,8 @@ const SHADOWING_PYPROJECT: &str = indoc! {r#"
 "#};
 
 /// A project below the repo root with its own `[tool.uv]` table ignores the synced repo `uv.toml`,
-/// so only the overrides cooldown passes on the command line carry the exemption: `upgrade` must
-/// re-resolve to the exempted release the gate admits, and `check` must accept the lock it produced.
+/// so the exemption applies only while choosing versions.
+/// The resulting lock has to pass uv's own check without that exemption.
 #[test]
 fn package_exemption_reaches_uv_in_a_project_that_shadows_the_repo_config() {
     skip_if_missing!("uv");
@@ -1012,7 +1027,7 @@ fn package_exemption_reaches_uv_in_a_project_that_shadows_the_repo_config() {
             .contains("exclude-newer-package = { certifi = false }")
     );
 
-    // The exemption makes 2026.6.17 adoptable, and uv only resolves it with the override.
+    // The exemption makes 2026.6.17 adoptable under cooldown's freeze.
     let upgraded = fixture.cooldown_json(&["upgrade", "--tool", "uv"]);
     assert_eq!(upgraded.summary_errors(), 0, "upgrade must not fail");
     assert!(upgraded.applied_names().contains("certifi"));
@@ -1023,13 +1038,342 @@ fn package_exemption_reaches_uv_in_a_project_that_shadows_the_repo_config() {
         Some("2026.6.17")
     );
 
+    fixture
+        .run_tool("uv", &["lock", "--directory", "app", "--check"], &[])
+        .expect_success();
     let check = fixture.cooldown_json(&["check", "--tool", "uv"]);
     assert!(check.ok(), "check must accept the lock upgrade produced");
     assert_eq!(check.summary_violations(), 0);
 }
 
-/// A plain `uv lock` records no window, and the lock is current all the same: cooldown judges the
-/// ages in it, and only a change to what the project declares makes it stale.
+const CLIENT: &str = indoc! {r#"
+    [project]
+    name = "azure-quill"
+    version = "1.0"
+    requires-python = ">=3.10"
+    dependencies = ["idna>=3.6"]
+"#};
+
+#[test]
+fn a_package_pattern_admits_a_release_after_the_default_freeze() {
+    skip_if_missing!("uv");
+    let fixture = Fixture::new();
+    fixture.write("pyproject.toml", CLIENT);
+    fixture.write(
+        "cooldown.toml",
+        indoc! {r#"
+            freeze = "2024-01-01"
+            [package."idn*"]
+            freeze = "2024-05-01"
+        "#},
+    );
+    seed_lock(&fixture, "2024-01-01T00:00:00Z");
+
+    let report = fixture.cooldown_json(&["upgrade", "--package", "idna"]);
+    assert!(report.applied_names().contains("idna"), "{report:?}");
+    assert_eq!(
+        toml_lock_pins(&fixture.read_bytes("uv.lock"))["idna"],
+        "3.7"
+    );
+    check_lock(&fixture);
+}
+
+#[cfg(unix)]
+#[test]
+fn zero_age_and_latest_reach_uv_as_exemptions() {
+    use std::os::unix::fs::PermissionsExt as _;
+    skip_if_missing!("uv");
+    for rule in [r#"min-age = "0d""#, "latest = true"] {
+        let fixture = Fixture::new();
+        fixture.write("pyproject.toml", CLIENT);
+        fixture.write(
+            "cooldown.toml",
+            &formatdoc! {r#"
+                freeze = "2024-01-01"
+                [package."idn*"]
+                {rule}
+            "#},
+        );
+        fixture
+            .run_tool("uv", &["lock", "-P", "idna==3.6"], &[])
+            .expect_success();
+        fixture.write(
+            "record-uv",
+            indoc! {r#"
+                #!/bin/sh
+                echo "$*" >> commands
+                exec uv "$@"
+            "#},
+        );
+        let script = fixture.root().join("record-uv");
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let report =
+            fixture.cooldown_json_env(&["upgrade"], &[("COOLDOWN_UV", script.to_str().unwrap())]);
+        assert!(report.applied_names().contains("idna"), "{report:?}");
+        let commands = String::from_utf8(fixture.read_bytes("commands")).unwrap();
+        assert!(
+            commands.contains("--exclude-newer-package idna=false"),
+            "{commands}"
+        );
+        check_lock(&fixture);
+    }
+}
+
+#[test]
+fn a_plain_member_manifest_keeps_the_nested_project_independent_in_previews() {
+    skip_if_missing!("uv");
+    let fixture = Fixture::new();
+    fixture.write(
+        "pyproject.toml",
+        indoc! {r#"
+            [tool.uv.workspace]
+            members = ["studio", "studio/*"]
+        "#},
+    );
+    // The outer glob also matches the nested project. uv stops looking for a
+    // workspace at this manifest, even though it has no uv settings.
+    fixture.write(
+        "studio/pyproject.toml",
+        indoc! {r#"
+            [project]
+            name = "ochre-palette"
+            version = "1.0"
+            requires-python = ">=3.10"
+        "#},
+    );
+    fixture.write("studio/ink/pyproject.toml", CLIENT);
+    let dir = "studio/ink";
+    fixture
+        .run_tool("uv", &["lock", "--directory", dir, "-P", "idna==3.6"], &[])
+        .expect_success();
+    let before = fixture.read_bytes("studio/ink/uv.lock");
+    let freeze = "2024-05-01";
+    let outdated = fixture.cooldown_json_in(Some(dir), &["outdated", "--freeze", freeze]);
+    assert!(
+        outdated.outdated_with_status("adoptable").contains("idna"),
+        "{outdated:?}"
+    );
+    let preview =
+        fixture.cooldown_json_in(Some(dir), &["upgrade", "--freeze", freeze, "--dry-run"]);
+    assert_eq!(fixture.read_bytes("studio/ink/uv.lock"), before);
+    let upgrade = fixture.cooldown_json_in(Some(dir), &["upgrade", "--freeze", freeze]);
+    for report in [&preview, &upgrade] {
+        assert_eq!(
+            report.applied_change_for("idna").unwrap().to,
+            "3.7",
+            "{report:?}"
+        );
+    }
+    assert_eq!(outdated.first_item().unwrap()["adoptableTarget"], "3.7");
+    assert_eq!(
+        toml_lock_pins(&fixture.read_bytes("studio/ink/uv.lock"))["idna"],
+        "3.7"
+    );
+    fixture
+        .run_tool("uv", &["lock", "--directory", dir, "--check"], &[])
+        .expect_success();
+}
+
+const GIT_CLIENT: &str = indoc! {r#"
+    [project]
+    name = "client"
+    version = "0.1.0"
+    requires-python = ">=3.12"
+    dependencies = ["idna", "sampleproject"]
+
+    [tool.uv.sources]
+    sampleproject = { git = "https://github.com/pypa/sampleproject" }
+"#};
+
+#[test]
+fn a_cold_uv_cache_is_an_offline_error_even_when_cooldown_knows_the_releases() {
+    skip_if_missing!("uv");
+    // Warm cooldown's registry cache. Each offline invocation gets an empty uv cache.
+    for (command, pin, freeze) in [
+        ("upgrade", "idna==3.6", "2024-05-01"),
+        ("fix", "idna==3.7", "2024-01-01"),
+        ("check", "idna==3.6", "2024-05-01"),
+    ] {
+        let fixture = Fixture::new();
+        fixture.write("pyproject.toml", CLIENT);
+        if command == "check" {
+            // uv words a missing Git checkout differently from a missing registry answer.
+            fixture.write("pyproject.toml", GIT_CLIENT);
+        }
+        fixture
+            .run_tool("uv", &["lock", "-P", pin], &[])
+            .expect_success();
+        fixture
+            .cooldown(&["outdated", "--freeze", freeze])
+            .expect_success();
+        if command == "check" {
+            // A changed cutoff makes even the currency check resolve.
+            fixture.write("uv.toml", r#"exclude-newer = "2024-05-01""#);
+        }
+        let before = fixture.read_bytes("uv.lock");
+        let run = fixture.cooldown_in_env(
+            None,
+            &[command, "--freeze", freeze, "--offline", "--json"],
+            &[("UV_NO_CACHE", "1")],
+        );
+        assert_eq!(
+            run.status.code(),
+            Some(4),
+            "{command}: {}",
+            run.stdout_str()
+        );
+        let report: serde_json::Value = serde_json::from_slice(&run.stdout).unwrap();
+        let error = if command == "check" {
+            &report["errors"][0]
+        } else {
+            &report["items"][0]["error"]
+        };
+        assert_eq!(error["kind"], "transient", "{report}");
+        assert!(
+            error["message"]
+                .as_str()
+                .unwrap()
+                .contains("offline cache miss: uv"),
+            "{report}"
+        );
+        assert_eq!(fixture.read_bytes("uv.lock"), before);
+    }
+}
+
+#[test]
+fn a_shadowed_repo_rule_stays_out_of_the_nested_lock() {
+    skip_if_missing!("uv");
+    let fixture = Fixture::new();
+    fixture.write(
+        "cooldown.toml",
+        indoc! {r#"
+            freeze = "2024-05-01"
+            [package."violet-ink"]
+            min-age = "2d"
+        "#},
+    );
+    fixture.write(
+        "desk/pyproject.toml",
+        &formatdoc! {r#"
+            {CLIENT}
+            [tool.uv]
+            exclude-newer = "14 days"
+        "#},
+    );
+    fixture
+        .run_tool(
+            "uv",
+            &["lock", "--directory", "desk", "-P", "idna==3.6"],
+            &[],
+        )
+        .expect_success();
+    let check = || {
+        fixture
+            .run_tool("uv", &["lock", "--directory", "desk", "--check"], &[])
+            .expect_success()
+    };
+    check();
+    let report = fixture.cooldown_json(&["upgrade", "--sync"]);
+    assert!(report.applied_names().contains("idna"), "{report:?}");
+    assert!(String::from_utf8_lossy(&fixture.read_bytes("uv.toml")).contains("violet-ink"));
+    assert_eq!(
+        toml_lock_pins(&fixture.read_bytes("desk/uv.lock"))["idna"],
+        "3.7"
+    );
+    check();
+}
+
+#[test]
+fn a_stricter_uv_environment_refuses_the_upgrade_and_restores_the_project() {
+    skip_if_missing!("uv");
+    let fixture = Fixture::new();
+    fixture.write("ink/pyproject.toml", CLIENT);
+    let env = [("UV_EXCLUDE_NEWER", "2024-01-01T00:00:00Z")];
+    fixture
+        .run_tool("uv", &["lock", "--directory", "ink"], &env)
+        .expect_success();
+    let before = fixture.read_bytes("ink/uv.lock");
+
+    // Only the environment that selected this cutoff considers the lock current.
+    let stale = fixture.cooldown_json(&["check"]);
+    assert!(stale.error_kinds().contains("stale_lock"), "{stale:?}");
+    let report =
+        fixture.cooldown_json_env(&["upgrade", "--freeze", "2024-05-01", "--rewrite"], &env);
+    assert!(report.ok(), "{report:?}");
+    assert!(
+        report
+            .skip_detail_for("idna")
+            .is_some_and(|detail| detail.contains("3.7")),
+        "{report:?}"
+    );
+    assert_eq!(fixture.read_bytes("ink/uv.lock"), before);
+    assert_eq!(fixture.read_bytes("ink/pyproject.toml"), CLIENT.as_bytes());
+    fixture
+        .run_tool("uv", &["lock", "--directory", "ink", "--check"], &env)
+        .expect_success();
+
+    // A preview must see the same restriction when it comes from a parent file.
+    fixture.write("uv.toml", r#"exclude-newer = "2024-01-01T00:00:00Z""#);
+    let preview = fixture.cooldown_json(&["upgrade", "--freeze", "2024-05-01", "--dry-run"]);
+    assert!(
+        preview.held_conflict_names().contains("idna"),
+        "{preview:?}"
+    );
+}
+
+#[test]
+fn a_new_transitive_stays_within_the_freeze() {
+    skip_if_missing!("uv");
+    let fixture = Fixture::new();
+    fixture.write(
+        "pyproject.toml",
+        &CLIENT.replace("idna>=3.6", "httpx>=0.13"),
+    );
+    seed_lock(&fixture, "2020-12-01T00:00:00Z");
+    let before = fixture.read_bytes("uv.lock");
+    assert!(!toml_lock_pins(&before).contains_key("anyio"));
+    let upgrade = ["upgrade", "--major", "--package", "httpx"];
+
+    // The new httpx needs anyio, which did not exist at its own cutoff.
+    // The graph gate must see it even though only httpx was requested.
+    fixture.write(
+        "cooldown.toml",
+        indoc! {r#"
+            freeze = "2024-05-01"
+            [package."anyi*"]
+            freeze = "2015-01-01"
+        "#},
+    );
+    let held = fixture.cooldown_json(&upgrade);
+    assert!(
+        held.skipped_reasons_for("httpx")
+            .contains("transitive_in_cooldown"),
+        "{held:?}"
+    );
+    assert!(
+        held.skip_detail_for("httpx")
+            .is_some_and(|detail| detail.contains("anyio"))
+    );
+    assert_eq!(fixture.read_bytes("uv.lock"), before);
+
+    // The exact rule must reach uv before anyio has ever appeared in the lock.
+    // The default alone would choose 4.3.0 and the gate would reject the upgrade.
+    fixture.write(
+        "cooldown.toml",
+        indoc! {r#"
+        freeze = "2024-05-01"
+        [package.anyio]
+        freeze = "2024-01-15"
+    "#},
+    );
+    let report = fixture.cooldown_json(&upgrade);
+    let pins = toml_lock_pins(&fixture.read_bytes("uv.lock"));
+    assert_eq!(pins["httpx"], "0.27.0", "{report:?}");
+    assert_eq!(pins["anyio"], "4.2.0");
+    check_lock(&fixture);
+}
+
+/// A lock current for uv can be judged under different cooldown windows.
 #[test]
 fn check_judges_a_lock_that_was_resolved_without_a_window() {
     skip_if_missing!("uv");

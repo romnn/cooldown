@@ -93,19 +93,23 @@ impl ProjectCopy {
                 .unwrap_or_else(|| path.to_owned())
         };
         let canonical_root = canonical(&project.root);
-        // A file root the adapter names inside the project is staged at the path it names, its
-        // content read through any link, as a resolver reading that path sees it, so it stays
-        // out of the canonical staging below.
-        let mut in_tree = Vec::new();
-        let mut canonical_roots = Vec::new();
-        for root in external_roots {
-            match in_tree_file(root, &project.root) {
-                Some(rel) => in_tree.push((root, rel)),
-                None => canonical_roots.push(canonical(root)),
-            }
-        }
-        let external_roots = canonical_roots;
-        let external_roots = external_roots.as_slice();
+        // A resolver opens a file by the name it found, even for a symlink.
+        // Canonicalize its directory only, keeping in-tree paths through linked directories too.
+        let roots: Vec<_> = external_roots
+            .iter()
+            .map(|root| {
+                if let Some(rel) = in_tree_file(root, &project.root) {
+                    canonical_root.join(rel)
+                } else if root.is_file()
+                    && let (Some(parent), Some(name)) = (root.parent(), root.file_name())
+                {
+                    canonical(parent).join(name)
+                } else {
+                    canonical(root)
+                }
+            })
+            .collect();
+        let external_roots = roots.as_slice();
         // Without external roots — or when they share no prefix with the project — the project
         // root itself anchors the rebase: nothing extra is staged, but the walk still needs the
         // mapping to recreate an in-tree symlink whose canonical target is also in-tree at that
@@ -155,15 +159,6 @@ impl ProjectCopy {
         let project_dest = rebase
             .rebase(&canonical_root)
             .unwrap_or_else(|| rebase.scratch_root.clone());
-        // Before the walk, so a link the walk would recreate at the same path finds the file
-        // there.
-        for (root, rel) in in_tree {
-            let dest = project_dest.join(rel);
-            if let Some(parent) = dest.parent() {
-                std::fs::create_dir_all(parent)?;
-            }
-            std::fs::copy(root, dest)?;
-        }
         copy_project_tree(
             project.root.as_std_path(),
             project_dest.as_std_path(),
@@ -1229,6 +1224,40 @@ mod tests {
             staged.is_file(),
             "the root is staged beside the project: {staged}"
         );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn uv_preview_copies_linked_and_malformed_files() -> color_eyre::eyre::Result<()> {
+        let repo = tempfile::tempdir()?;
+        let base = camino::Utf8Path::from_path(repo.path()).unwrap();
+        let root = base.join("studio/app");
+        std::fs::create_dir_all(&root)?;
+        std::fs::write(root.join("uv.lock"), "version = 1")?;
+        std::fs::write(root.join("pyproject.toml"), "[project]")?;
+        std::fs::write(base.join("pyproject.toml"), "invalid [")?;
+        let settings = r#"exclude-newer = "2024-01-01""#;
+        std::fs::write(base.join("settings"), settings)?;
+        std::os::unix::fs::symlink("../settings", base.join("studio/uv.toml"))?;
+        let project = Project::detected(
+            root.clone(),
+            cooldown_uv::UV_ID,
+            root.join("pyproject.toml"),
+        );
+        let tool = cooldown_uv::UvTool::from_http(cooldown_registry::SharedHttp::new(
+            repo.path(),
+            cooldown_registry::HttpOptions::default(),
+        )?);
+        let copy = ProjectCopy::for_preview(&project, &tool).await?;
+        assert_eq!(
+            std::fs::read_to_string(copy.project.root.join("../uv.toml"))?,
+            settings
+        );
+        assert_eq!(
+            std::fs::read_to_string(copy.project.root.join("../../pyproject.toml"))?,
+            "invalid ["
+        );
+        Ok(())
     }
 
     /// A link to a directory fails the preview as it fails Maven's own copy, rather than leaving

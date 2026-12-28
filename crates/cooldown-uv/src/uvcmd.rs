@@ -1,10 +1,11 @@
 //! Thin wrappers around the project's own `uv` binary (resolution/apply engine only).
 
-use crate::cutoff::Cutoffs;
+use crate::cutoff;
+use crate::lock::UvLock;
 use camino::Utf8Path;
 use cooldown_adapter_util::{resolve_program, supervised_output};
-use cooldown_core::{CoreError, ToolTermination, VerifyReport, failure_detail};
-use std::collections::BTreeMap;
+use cooldown_core::{CoreError, Plan, Project, ToolTermination, VerifyReport, failure_detail};
+use std::collections::{BTreeMap, HashSet};
 use tokio::process::Command;
 
 /// A handle to the project's own `uv` binary, used only as the resolution/apply engine.
@@ -14,82 +15,59 @@ use tokio::process::Command;
 /// the cooldown verdict itself is computed in [`cooldown_core`], not here.
 #[derive(Clone)]
 pub struct Uv {
-    bin: String,
-}
-
-impl Default for Uv {
-    fn default() -> Self {
-        Uv {
-            bin: std::env::var("COOLDOWN_UV").unwrap_or_else(|_| "uv".to_string()),
-        }
-    }
+    pub(crate) bin: String,
+    offline: bool,
 }
 
 impl Uv {
-    /// The executable selected for this driver, including any explicit override.
-    #[must_use]
-    pub fn program(&self) -> &str {
-        &self.bin
+    pub(crate) fn new(offline: bool) -> Self {
+        Self {
+            bin: std::env::var("COOLDOWN_UV").unwrap_or_else(|_| "uv".to_string()),
+            offline,
+        }
     }
 
-    /// Creates a handle to the `uv` binary, honouring the `COOLDOWN_UV` override.
-    #[must_use]
-    pub fn new() -> Self {
-        Self::default()
-    }
-
-    /// A handle to exactly `bin`, so a hermetic test can drive a scripted fake without the
-    /// process-global `COOLDOWN_UV` override, which parallel tests cannot share.
-    /// Unix-gated with its only consumers, which need a shell to run the fake.
-    #[cfg(all(test, unix))]
-    pub(crate) fn with_program(bin: impl Into<String>) -> Self {
-        Uv { bin: bin.into() }
-    }
-
-    /// Spawns `uv` with `args`, pinning the resolution cutoffs. `cutoffs` is a *required* argument —
-    /// not a default — so no uv invocation can be added without consciously deciding its window. The
-    /// single chokepoint every uv command flows through, so the type system guarantees cooldown's
-    /// window is never silently forgotten.
-    ///
-    /// The cutoffs are appended as `--exclude-newer` / `--exclude-newer-package` arguments, the
-    /// highest-precedence source, so the lock honors cooldown's policy regardless of the developer's
-    /// environment or `~/.config/uv/uv.toml`, which may set a shorter (weaker) window or no
-    /// exemption for a package the policy exempts.
-    /// A relative span keeps the *persisted* value stable across runs (no per-run churn in the lock).
-    ///
-    /// A default cutoff also sets `UV_EXCLUDE_NEWER` (overriding the inherited env, `~/.config/uv`,
-    /// and any pyproject value, since env beats config).
-    /// No default (a `Latest`/opt-out window) *clears* the inherited `UV_EXCLUDE_NEWER` rather than
-    /// letting the developer's ambient value silently apply a cutoff the policy disclaimed — uv then
-    /// falls back to its config (the repo's own `uv.toml`), never the developer's shell.
     async fn output(
         &self,
         dir: &Utf8Path,
         args: &[&str],
-        cutoffs: &Cutoffs,
     ) -> Result<std::process::Output, CoreError> {
-        let cutoff_args = cutoffs.args();
         let mut command = Command::new(resolve_program(&self.bin));
+        let offline = self.offline.then_some("--offline");
         command
+            .args(offline)
             .args(args)
-            .args(&cutoff_args)
-            .current_dir(dir.as_std_path());
-        match cutoffs.default_cutoff() {
-            Some(cutoff) => command.env("UV_EXCLUDE_NEWER", cutoff),
-            None => command.env_remove("UV_EXCLUDE_NEWER"),
-        };
-        supervised_output(&mut command, &self.bin, || {
+            .current_dir(dir)
+            // uv breaks a long message in the middle of the sentences matched below.
+            .env("UV_NO_WRAP", "1");
+        let out = supervised_output(&mut command, &self.bin, || {
             std::iter::once(self.bin.as_str())
+                .chain(offline)
                 .chain(args.iter().copied())
-                .chain(cutoff_args.iter().map(String::as_str))
                 .collect::<Vec<_>>()
                 .join(" ")
         })
-        .await
+        .await?;
+        if !out.status.success() {
+            // uv also reports a missing index entry as an unsatisfiable graph.
+            // Its hint distinguishes that miss from an actual version conflict.
+            // A missing Git checkout names the disabled network in the middle of a sentence.
+            let stderr = String::from_utf8_lossy(&out.stderr).to_ascii_lowercase();
+            if stderr.contains("packages were unavailable because the network was disabled")
+                || stderr.contains("network connectivity is disabled")
+            {
+                return Err(CoreError::OfflineMiss(format!(
+                    "uv: {}",
+                    failure_detail(&out)
+                )));
+            }
+        }
+        Ok(out)
     }
 
-    async fn run(&self, dir: &Utf8Path, args: &[&str], cutoffs: &Cutoffs) -> Result<(), CoreError> {
-        let out = self.output(dir, args, cutoffs).await?;
+    async fn run(&self, dir: &Utf8Path, args: &[String]) -> Result<(), CoreError> {
+        let args: Vec<_> = args.iter().map(String::as_str).collect();
+        let out = self.output(dir, &args).await?;
         if out.status.success() {
             Ok(())
         } else {
@@ -101,29 +79,21 @@ impl Uv {
         }
     }
 
-    /// Reports whether `uv.lock` is current relative to `pyproject.toml`.
+    /// Reports whether `uv.lock` is current under the project's own uv settings.
     ///
     /// Runs `uv lock --check`: exit 0 means clean (`true`), and the known
     /// "stale lock" exit means `false`.
     ///
-    /// uv also calls a lock stale that was resolved with other cutoffs than the ones it is given.
-    /// Pass the ones the lock records, so that only what the project declares decides.
-    ///
     /// # Errors
     ///
-    /// Returns [`CoreError::ToolSpawn`] if `uv` cannot be spawned, or [`CoreError::Tool`] if it
-    /// exits non-zero for a reason *other* than a stale lock (so a genuine failure is never
-    /// silently reported as "stale").
-    pub async fn verify_check(&self, dir: &Utf8Path, cutoffs: &Cutoffs) -> Result<bool, CoreError> {
-        let out = self.output(dir, &["lock", "--check"], cutoffs).await?;
+    /// A cache miss or any failure other than a stale lock is an error.
+    pub async fn verify_check(&self, dir: &Utf8Path) -> Result<bool, CoreError> {
+        let out = self.output(dir, &["lock", "--check"]).await?;
         if out.status.success() {
             return Ok(true);
         }
         let stderr = String::from_utf8_lossy(&out.stderr);
-        if stderr.contains("needs to be updated")
-            || stderr.contains("--check")
-            || stderr.contains("--locked")
-        {
+        if stderr.contains("needs to be updated") {
             Ok(false)
         } else {
             Err(CoreError::Tool {
@@ -134,44 +104,76 @@ impl Uv {
         }
     }
 
-    /// Re-locks the project under cooldown's window, letting uv settle every conflict itself.
-    ///
-    /// Each package of `bounds` moves to the newest version up to its bound that the graph allows,
-    /// as `uv lock --upgrade-package <name><=<bound>`.
-    /// Every other package keeps its locked version unless that version no longer fits: one that
-    /// moves needs another, or the package is newer than its cutoff and must mature down.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`CoreError::ToolSpawn`] if `uv` cannot be spawned, or [`CoreError::Tool`] if it
-    /// exits non-zero (e.g. the declared requirements are unsatisfiable under the cutoff).
-    pub async fn lock_resolve(
+    /// Upper bounds leave room for a requirement that still needs widening.
+    pub(crate) async fn lock_resolve(
         &self,
-        dir: &Utf8Path,
+        project: &Project,
         bounds: &BTreeMap<&str, &str>,
-        cutoffs: &Cutoffs,
+        plan: &Plan,
     ) -> Result<(), CoreError> {
         let mut args = vec!["lock".to_string()];
         for (name, bound) in bounds {
-            args.push("--upgrade-package".to_string());
-            args.push(format!("{name}<={bound}"));
+            args.extend(["-P".into(), format!("{name}<={bound}")]);
         }
-        let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
-        self.run(dir, &arg_refs, cutoffs).await
+        args.extend(cutoff::args(project, plan));
+        self.run(&project.root, &args).await
     }
 
-    /// Runs `uv sync`, the opt-in install/build verification step.
+    /// Ask uv to keep the selected versions under its own settings.
     ///
-    /// The exit status is folded into the returned [`VerifyReport`]: a failed
-    /// sync is a *report* with `ok: false`, not an error, so the build outcome
-    /// can be surfaced to the user.
+    /// uv 0.9 can discard every preference when the cutoff changes.
+    /// For multiple versions, scope each pin to the forks uv recorded.
+    /// Conflicting extras can leave no marker to pin by, so the caller also compares
+    /// the complete result before accepting it.
+    pub(crate) async fn lock_selected(
+        &self,
+        dir: &Utf8Path,
+        selected: &UvLock,
+    ) -> Result<(), CoreError> {
+        let mut packages = BTreeMap::new();
+        for package in &selected.packages {
+            packages
+                .entry(&package.name)
+                .or_insert_with(Vec::new)
+                .push(package);
+        }
+        // With -P, the Windows command line fits well over a thousand typical package pins.
+        let mut args = vec!["lock".to_string()];
+        for (name, copies) in packages {
+            if copies.len() > 1 {
+                // Each fork in the lock can identify at most one copy.
+                let mut forks: HashSet<_> = selected.resolution.forks.iter().collect();
+                if copies.iter().any(|package| {
+                    let markers = &package.resolution_markers;
+                    markers.is_empty() || markers.iter().any(|marker| !forks.remove(marker))
+                }) {
+                    continue;
+                }
+            }
+            for package in &copies {
+                let Some(version) = package.registry_version() else {
+                    continue;
+                };
+                if copies.len() == 1 {
+                    args.extend(["-P".into(), format!("{name}=={version}")]);
+                } else {
+                    for marker in &package.resolution_markers {
+                        args.extend(["-P".into(), format!("{name}=={version}; {marker}")]);
+                    }
+                }
+            }
+        }
+        self.run(dir, &args).await
+    }
+
+    /// Runs `uv sync --locked`, the opt-in install/build verification step.
     ///
     /// # Errors
     ///
-    /// Returns [`CoreError::ToolSpawn`] only if `uv` cannot be spawned at all; a non-zero
-    /// `uv sync` exit is reported via the [`VerifyReport`] instead.
-    pub async fn sync(&self, dir: &Utf8Path, cutoffs: &Cutoffs) -> Result<VerifyReport, CoreError> {
-        let out = self.output(dir, &["sync"], cutoffs).await?;
+    /// Returns an error if uv cannot start or needs uncached data while offline.
+    /// Other build failures reach the user through the verification report.
+    pub async fn sync(&self, dir: &Utf8Path) -> Result<VerifyReport, CoreError> {
+        let out = self.output(dir, &["sync", "--locked"]).await?;
         Ok(VerifyReport {
             ok: out.status.success(),
             detail: if out.status.success() {

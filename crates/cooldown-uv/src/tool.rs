@@ -5,10 +5,10 @@
 
 use crate::artifact::candidate_published_at;
 use crate::constraints::LocalConstraints;
-use crate::cutoff::{Cutoffs, package_cutoffs};
+use crate::cutoff::{self, cutoff_at, package_cutoffs};
 use crate::lock::UvLock;
 use crate::manifest;
-use crate::native::parse_native;
+use crate::native::{parse_native, uv_table};
 use crate::pypi::{PYPI, PyPi};
 use crate::uvcmd::Uv;
 use crate::version;
@@ -48,19 +48,13 @@ pub struct UvTool {
 }
 
 impl UvTool {
-    /// Creates the adapter from a configured [`PyPi`] client.
-    #[must_use]
-    pub fn new(pypi: PyPi) -> Self {
-        UvTool {
-            pypi,
-            uv: Uv::new(),
-        }
-    }
-
-    /// Creates the adapter from a shared HTTP client, building the [`PyPi`] client.
+    /// The registry and every uv command share the run's network policy.
     #[must_use]
     pub fn from_http(http: SharedHttp) -> Self {
-        UvTool::new(PyPi::new(http))
+        Self {
+            uv: Uv::new(http.options().offline),
+            pypi: PyPi::new(http),
+        }
     }
 }
 
@@ -115,6 +109,18 @@ fn read_lock(project: &Project) -> Result<UvLock> {
     UvLock::parse(&content)
 }
 
+/// Use the journal's bytes both before the trial and after each successful uv write.
+fn mutation_lock(state: &ProjectMutationState) -> Result<UvLock> {
+    let bytes = state
+        .file(Utf8Path::new("uv.lock"))
+        .and_then(ProjectMutationFile::contents)
+        .ok_or_else(|| CoreError::LockUnreadable("uv.lock is missing".into()))?;
+    UvLock::parse(
+        std::str::from_utf8(bytes)
+            .map_err(|err| CoreError::LockUnreadable(format!("uv.lock: {err}")))?,
+    )
+}
+
 /// The lock of the project `fetch` reads, parsed once per batch, or `None` when it cannot be read.
 fn batch_lock(fetch: &FetchContext<'_>) -> Option<Arc<UvLock>> {
     let read = || read_lock(fetch.project).ok().map(Arc::new);
@@ -158,15 +164,9 @@ fn project_member(project: &Project, lock: &UvLock) -> Result<Vec<MemberRef>> {
 /// Whether the manifest routes resolution through a custom index or location (`[[tool.uv.index]]`,
 /// `tool.uv.index-url`/`extra-index-url`/`find-links`/`no-index`).
 fn manifest_declares_custom_index(manifest: &Utf8Path) -> Result<bool> {
-    let Some(value) =
-        cooldown_toml_util::read_toml_file::<toml::Value>(manifest, "pyproject.toml")?
-    else {
-        return Ok(false);
-    };
-    let Some(uv) = value.get("tool").and_then(|tool| tool.get("uv")) else {
-        return Ok(false);
-    };
-    Ok(crate::ambient::declares_index_keys(uv))
+    Ok(uv_table(manifest)?
+        .as_ref()
+        .is_some_and(crate::ambient::declares_index_keys))
 }
 
 /// The `[project].name` declared in a `pyproject.toml`, or `None` when absent.
@@ -187,7 +187,7 @@ fn project_name(manifest: &Utf8Path) -> Result<Option<String>> {
 impl ToolRead for UvTool {
     fn version_command(&self) -> Option<cooldown_core::trace::ToolVersionCommand> {
         Some(cooldown_core::trace::ToolVersionCommand {
-            program: self.uv.program().to_string(),
+            program: self.uv.bin.clone(),
             arguments: vec!["--version".into()],
         })
     }
@@ -460,20 +460,12 @@ impl ToolRead for UvTool {
     }
 
     async fn verify_lock_current(&self, project: &Project) -> Result<LockVerifyReport> {
-        // uv itself reports a lock it cannot read.
-        let cutoffs = read_lock(project)
-            .map(|lock| lock.cutoffs)
-            .unwrap_or_default();
-        match self.uv.verify_check(&project.root, &cutoffs).await {
-            // The stale detail names the project so a repository with several uv locks says which
-            // one to refresh (the diagnostic's own path field is not printed on the TTY).
-            Ok(ok) => Ok(verify_current_report(
-                ok,
-                "uv.lock is current",
-                &format!("uv.lock is stale in {}; run `uv lock`", project.root),
-            )),
-            Err(e) => Err(e),
-        }
+        // Name the project because the TTY omits the diagnostic's path.
+        Ok(verify_current_report(
+            self.uv.verify_check(&project.root).await?,
+            "uv.lock is current",
+            &format!("uv.lock is stale in {}; run `uv lock`", project.root),
+        ))
     }
 }
 
@@ -556,16 +548,7 @@ impl ReleaseFetcher for UvTool {
 fn locked_versions(lock: &UvLock) -> std::collections::HashMap<String, String> {
     lock.packages
         .iter()
-        .filter(|pkg| {
-            pkg.source
-                .as_ref()
-                .is_some_and(crate::lock::Source::is_registry)
-        })
-        .filter_map(|pkg| {
-            pkg.version
-                .clone()
-                .map(|version| (pkg.name.clone(), version))
-        })
+        .filter_map(|pkg| Some((pkg.name.clone(), pkg.registry_version()?.to_owned())))
         .collect()
 }
 
@@ -653,7 +636,7 @@ fn collateral_changes(
 }
 
 impl UvTool {
-    /// Moves the planned candidates in one resolve of the whole graph under cooldown's window,
+    /// Chooses versions under cooldown's window and locks them under uv's own settings,
     /// honoring [`RewriteMode`] for their declared requirements.
     ///
     /// Widening runs only for the planned candidates whose declared `pyproject` requirement would
@@ -670,8 +653,9 @@ impl UvTool {
         &self,
         project: &Project,
         plan: &Plan,
+        bounds: &BTreeMap<&str, &str>,
         state: &mut ProjectMutationState,
-    ) -> Result<()> {
+    ) -> Result<UvLock> {
         let upgrade = plan.changes.iter().any(|change| !change.downgrade);
         let local = LocalConstraints::read(&project.manifest)?;
         let widenable = |change: &Change| {
@@ -685,16 +669,15 @@ impl UvTool {
                 widen_declarations(project, state, change)?;
             }
         }
-        let lock = read_lock(project)?;
-        let bounds = upgrade_bounds(&lock, &plan.changes);
-        self.lock_once(project, &bounds, state).await?;
+        let resolve = || self.uv.lock_resolve(project, bounds, plan);
+        let mut selected = Self::lock_once(state, resolve()).await?;
 
         if upgrade && matches!(plan.rewrite, RewriteMode::Auto) {
             // Widen only the candidates uv could not raise to their target because their own declared
             // requirement caps them, then re-resolve. A candidate still short after a no-op widen round
             // is blocked by another package (a real conflict), so widening stops and the diff reports it.
             for _ in 0..plan.changes.len() {
-                let after = locked_versions(&read_lock(project)?);
+                let after = locked_versions(&selected);
                 let mut widened_any = false;
                 for change in plan.changes.iter().filter(|change| widenable(change)) {
                     let reached = after.get(&change.package.name).is_some_and(|current| {
@@ -710,10 +693,20 @@ impl UvTool {
                 if !widened_any {
                     break;
                 }
-                self.lock_once(project, &bounds, state).await?;
+                selected = Self::lock_once(state, resolve()).await?;
             }
         }
-        Ok(())
+
+        let settled =
+            Self::lock_once(state, self.uv.lock_selected(&project.root, &selected)).await?;
+        crate::moves::require_same_releases(&selected, &settled)?;
+        if !self.uv.verify_check(&project.root).await? {
+            return Err(CoreError::UnacceptableResolve(
+                "uv lock --check rejected the selected versions under the project's own settings"
+                    .into(),
+            ));
+        }
+        Ok(settled)
     }
 
     /// The held row of a candidate the resolve left short of its target: the project's own
@@ -742,11 +735,10 @@ impl UvTool {
         };
         let lift = crate::ceiling::lift(lock, &ceiling, held, target, &self.pypi).await;
         // The lifting release is the blocker's, so it is dated against the blocker's own cutoff.
-        let cutoffs = Cutoffs::for_project(project);
         let detail = ceiling.detail(
             held,
             lift.as_ref(),
-            cutoffs.for_package(&ceiling.blocker),
+            cutoff::for_package(project, &ceiling.blocker).as_deref(),
             jiff::Timestamp::now(),
         );
         Skipped {
@@ -764,19 +756,13 @@ impl UvTool {
     /// Runs one `uv lock` in the project, which writes `uv.lock` alone, so the lock it leaves is
     /// the only change `state` takes for the apply's own.
     async fn lock_once(
-        &self,
-        project: &Project,
-        bounds: &BTreeMap<&str, &str>,
         state: &mut ProjectMutationState,
-    ) -> Result<()> {
-        let cutoffs = Cutoffs::for_project(project);
+        command: impl Future<Output = Result<()>>,
+    ) -> Result<UvLock> {
         state
-            .run_native(
-                &[Utf8Path::new("uv.lock")],
-                self.uv.lock_resolve(&project.root, bounds, &cutoffs),
-                Result::is_ok,
-            )
-            .await?
+            .run_native(&[Utf8Path::new("uv.lock")], command, Result::is_ok)
+            .await??;
+        mutation_lock(state)
     }
 
     /// Lands `plan` in `project` from `state`, the prepared `journal`'s state, which it leaves
@@ -786,7 +772,6 @@ impl UvTool {
         &self,
         project: &Project,
         plan: &Plan,
-        journal: &ProjectMutationJournal,
         state: &mut ProjectMutationState,
     ) -> Result<ApplyReport> {
         let mut report = ApplyReport::default();
@@ -800,7 +785,8 @@ impl UvTool {
         // lock resolve below. A name that is both a build requirement and a locked package is treated
         // as the locked dependency (matching `manifest_constraints`, which omits it).
         let build_names = crate::build_requires::build_require_names(&project.manifest)?;
-        let locked_now: std::collections::HashSet<String> = read_lock(project)?
+        let lock = mutation_lock(state)?;
+        let locked_now: std::collections::HashSet<String> = lock
             .packages
             .iter()
             .map(|pkg| crate::native::normalize_name(&pkg.name))
@@ -852,33 +838,13 @@ impl UvTool {
             ..plan.clone()
         };
 
-        // The pre-apply lock, taken from the journal (`mutation_journal` captured `uv.lock` before the
-        // re-resolve). The whole-graph resolve emits one consistent lock; the report is the diff of this
-        // snapshot against the result, so *every* net version change is surfaced. A missing/unparsable
-        // snapshot leaves `before` empty, so a package that moved is still reported (never silent).
-        let before = journal
-            .files()
-            .iter()
-            .find(|file| file.path() == Utf8Path::new("uv.lock"))
-            .and_then(cooldown_core::ProjectMutationFile::contents)
-            .and_then(|bytes| std::str::from_utf8(bytes).ok())
-            .and_then(|content| UvLock::parse(content).ok())
-            .map(|lock| locked_versions(&lock))
-            .unwrap_or_default();
-
-        // One resolve settles every candidate and conflict together, so a second identical run finds
-        // nothing to move.
-        match self.whole_graph_resolve(project, &lock_plan, state).await {
-            Ok(()) => {}
-            Err(err) if err.is_tool_spawn_failure() => return Err(err),
-            // The whole resolve is unsatisfiable (no consistent lock under the window). Propagate so
-            // the caller's `apply_resilient` can isolate the offending candidate(s) and apply the rest,
-            // instead of holding every candidate. The caller restores the journal, so no partial lock
-            // is kept.
-            Err(err) => return Err(err),
-        }
-
-        let after_lock = read_lock(project)?;
+        let before = locked_versions(&lock);
+        let bounds = upgrade_bounds(&lock, &lock_plan.changes);
+        // A refusal of either resolve reaches the caller, which restores the journal
+        // and isolates the candidates uv could not lock.
+        let after_lock = self
+            .whole_graph_resolve(project, &lock_plan, &bounds, state)
+            .await?;
         let after = locked_versions(&after_lock);
         let local = LocalConstraints::read(&project.manifest)?;
 
@@ -1085,6 +1051,18 @@ impl ToolWrite for UvTool {
             return Ok(Vec::new());
         };
         let mut roots = std::collections::BTreeSet::new();
+        // A plain manifest can end uv's workspace search even when it supplies no settings.
+        // Give uv the ancestor files as found. The walk already copies regular project files.
+        for dir in project.root.ancestors() {
+            for path in [dir.join("uv.toml"), dir.join("pyproject.toml")] {
+                if (dir != project.root || path.is_symlink())
+                    && path.is_file()
+                    && std::fs::File::open(&path).is_ok()
+                {
+                    roots.insert(path);
+                }
+            }
+        }
         for package in &lock.packages {
             let Some(source) = &package.source else {
                 continue;
@@ -1150,7 +1128,7 @@ impl ToolWrite for UvTool {
 
     async fn apply(&self, mutation: &PreparedMutation) -> Result<ApplyReport> {
         let (project, plan, journal) = mutation.parts_for(self)?;
-        self.apply_from(project, plan, journal, &mut journal.state_for(journal)?)
+        self.apply_from(project, plan, &mut journal.state_for(journal)?)
             .await
     }
 
@@ -1167,14 +1145,12 @@ impl ToolWrite for UvTool {
         // An edit to a file a command writes, made while that command runs, cannot be told apart
         // from the command's write.
         let mut state = journal.state_for(journal)?;
-        let report = self.apply_from(project, plan, journal, &mut state).await;
+        let report = self.apply_from(project, plan, &mut state).await;
         mutation.finished_attempt(report, &state)
     }
 
     async fn build(&self, project: &Project) -> Result<VerifyReport> {
-        self.uv
-            .sync(&project.root, &Cutoffs::for_project(project))
-            .await
+        self.uv.sync(&project.root).await
     }
 
     // uv's native cooldown config is synced repo-scoped (`SyncScope::Repo`), not per-project, so
@@ -1187,8 +1163,7 @@ impl ToolWrite for UvTool {
     // Creating such a table or a per-project `uv.toml` would also shadow the repo `uv.toml` and with
     // it any index or source settings the project inherits.
     // uv reads only the nearest config file, so a project that has its own `[tool.uv]` table ignores
-    // the repo `uv.toml`; cooldown still pins its window on every uv command it runs
-    // (`--exclude-newer`, `--exclude-newer-package`, `UV_EXCLUDE_NEWER`), whatever the files say.
+    // the repo `uv.toml` when it settles and checks the lock.
 
     fn sync_scope(&self) -> SyncScope {
         SyncScope::Repo
@@ -1323,25 +1298,6 @@ fn exclude_newer_warning(value: &str, written: &str, now: Timestamp) -> Option<D
              uv.toml{effect}"
         ),
     ))
-}
-
-/// The instant before which `cutoff` admits releases at `now`: an RFC 3339 instant as it is, or
-/// a relative span back from `now`.
-fn cutoff_at(cutoff: &str, now: Timestamp) -> Option<Timestamp> {
-    if let Ok(instant) = cutoff.parse::<Timestamp>() {
-        return Some(instant);
-    }
-    // The shared parser drops the sub-second units that uv keeps, so a span with any is left
-    // unread rather than compared inexactly.
-    let precise: jiff::Span = cutoff.trim().parse().ok()?;
-    if precise.get_milliseconds() != 0
-        || precise.get_microseconds() != 0
-        || precise.get_nanoseconds() != 0
-    {
-        return None;
-    }
-    let span = cooldown_core::duration::parse_duration(cutoff).ok()?;
-    now.checked_sub(span).ok()
 }
 
 /// Whether the absolute config `file` that `UV_CONFIG_FILE` names is the `synced` uv.toml.
@@ -1503,6 +1459,11 @@ mod tests {
             indoc! {r#"
                 #!/bin/sh
                 [ "$1" = lock ] || exit 1
+                if [ "$2" = --check ]; then
+                    [ -f stale ] || exit 0
+                    echo "The lockfile needs to be updated" >&2
+                    exit 1
+                fi
                 run=$(( $(cat locks.count 2>/dev/null || echo 0) + 1 ))
                 echo "$run" > locks.count
                 echo "$*" >> commands.log
@@ -1514,10 +1475,8 @@ mod tests {
         std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755))?;
         let cache = tempfile::tempdir()?;
         let http = SharedHttp::new(cache.path(), cooldown_registry::HttpOptions::default())?;
-        let tool = UvTool {
-            uv: Uv::with_program(script.as_str()),
-            ..UvTool::from_http(http)
-        };
+        let mut tool = UvTool::from_http(http);
+        tool.uv.bin = script.to_string();
         let project = Project::detected(root.clone(), UV_ID, root.join("pyproject.toml"));
         Ok(ScriptedUv {
             directory,
@@ -1569,17 +1528,26 @@ mod tests {
     #[tokio::test]
     async fn uv_is_asked_to_move_only_the_planned_packages() -> eyre::Result<()> {
         for (to, downgrade) in [("0.28.1", false), ("0.26.0", true)] {
-            let scripted = scripted_uv()?;
+            let mut scripted = scripted_uv()?;
+            scripted.project.exclude_newer = Some("7 days".into());
             let root = &scripted.project.root;
             std::fs::write(
                 root.join("locked.toml"),
                 STARTING_LOCK.replace("0.27.0", to),
             )?;
+            let target = Change {
+                downgrade,
+                ..change("httpx", "0.27.0", to)
+            };
             let plan = Plan {
-                changes: vec![Change {
-                    downgrade,
-                    ..change("httpx", "0.27.0", to)
+                evaluated_at: Some("2024-06-08T00:00:00Z".parse()?),
+                target_cutoffs: vec![cooldown_core::TargetCutoff {
+                    package: target.package.clone(),
+                    from: target.from.clone(),
+                    to: target.to.clone(),
+                    cutoff: Some("2024-06-01T00:00:00Z".parse()?),
                 }],
+                changes: vec![target],
                 ..Plan::default()
             };
 
@@ -1589,7 +1557,82 @@ mod tests {
 
             assert_eq!(
                 std::fs::read_to_string(root.join("commands.log"))?,
-                format!("lock --upgrade-package httpx<={to}\n")
+                formatdoc! {"
+                    lock -P httpx<={to} --exclude-newer 7 days
+                    lock -P httpx=={to}
+                "}
+            );
+        }
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_partial_or_shared_marker_cannot_pin_either_copy() -> eyre::Result<()> {
+        let scripted = scripted_uv()?;
+        let root = &scripted.project.root;
+        let mut selected = UvLock::parse(STARTING_LOCK)?;
+        let marker = "python_full_version < '3.11'".to_string();
+        let other = "python_full_version >= '3.11'".to_string();
+        selected.resolution.forks = vec![marker.clone(), other.clone()];
+        let mut second = selected.packages[0].clone();
+        second.version = Some("0.28.1".into());
+        selected.packages[0].resolution_markers.push(marker.clone());
+        selected.packages.push(second);
+        for markers in [vec![], vec![marker], vec![other]] {
+            selected.packages[1].resolution_markers = markers;
+            scripted.tool.uv.lock_selected(root, &selected).await?;
+        }
+        assert_eq!(
+            std::fs::read_to_string(root.join("commands.log"))?,
+            indoc! {"
+            lock
+            lock
+            lock -P httpx==0.27.0; python_full_version < '3.11' -P httpx==0.28.1; python_full_version >= '3.11'
+        "}
+        );
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_changed_release_or_a_stale_final_lock_rolls_back_both_files() -> eyre::Result<()> {
+        for (file, contents, reason) in [
+            (
+                "meddle.sh",
+                r#"if [ "$run" = 2 ]; then sed 's/0.28.1/0.28.0/' locked.toml > uv.lock; fi"#,
+                "changed the selected releases",
+            ),
+            ("stale", "", "uv lock --check rejected"),
+        ] {
+            let scripted = scripted_uv()?;
+            let root = &scripted.project.root;
+            std::fs::write(root.join(file), contents)?;
+            let Finished {
+                mutation,
+                report,
+                postimage,
+            } = apply_httpx(&scripted, RewriteMode::Always).await?;
+            assert!(
+                matches!(report, Err(CoreError::UnacceptableResolve(ref detail)) if detail.contains(reason)),
+                "{report:?}"
+            );
+            assert_ne!(
+                std::fs::read_to_string(root.join("pyproject.toml"))?,
+                MANIFEST
+            );
+            assert_ne!(
+                std::fs::read_to_string(root.join("uv.lock"))?,
+                STARTING_LOCK
+            );
+            mutation.journal().restore_if_unchanged(&postimage)?;
+            assert_eq!(
+                std::fs::read_to_string(root.join("pyproject.toml"))?,
+                MANIFEST
+            );
+            assert_eq!(
+                std::fs::read_to_string(root.join("uv.lock"))?,
+                STARTING_LOCK
             );
         }
         Ok(())

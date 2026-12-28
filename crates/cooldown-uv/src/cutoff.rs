@@ -1,15 +1,12 @@
 //! cooldown's resolution windows in uv's own spelling.
 //!
-//! A project resolves against a default cutoff (`exclude-newer`) plus per-package cutoffs
-//! (`exclude-newer-package`).
-//! The arguments of every uv command cooldown runs and the table `sync` writes share one rendering
-//! ([`PackageCutoff`]), so for the same policy a lock cooldown produces records the same resolver
-//! options a plain `uv lock` under the synced config does.
-//! uv compares a recorded span structurally (`"5 days"` matches `"P5D"` but not `"120 hours"`), so
-//! the rendering must be identical on both paths, not merely equivalent.
+//! Only the trial resolve uses these arguments.
+//! uv records every cutoff in the lock, so the final resolve and check take their settings
+//! from uv itself.
 
 use crate::native::normalize_name;
-use cooldown_core::{Project, WindowSpec, window_exclude_newer};
+use cooldown_core::{Plan, Project, WindowSpec, window_exclude_newer};
+use jiff::Timestamp;
 use std::collections::BTreeMap;
 
 /// One package's resolution cutoff, as uv's `exclude-newer-package` spells it.
@@ -75,125 +72,84 @@ fn is_normalized_name(name: &str) -> bool {
         && normalize_name(name) == name
 }
 
-/// The cutoffs in a `uv.lock`'s `[options]` table.
-#[derive(Debug, Default, serde::Deserialize)]
-#[serde(default)]
-pub(crate) struct RecordedOptions {
-    /// The default cutoff's instant, a placeholder beside a span.
-    #[serde(rename = "exclude-newer")]
-    instant: Option<String>,
-    /// The default cutoff's span (`P14D`), when it is relative.
-    #[serde(rename = "exclude-newer-span")]
-    span: Option<String>,
-    #[serde(rename = "exclude-newer-package")]
-    packages: BTreeMap<String, RecordedCutoff>,
+/// The instant before which `cutoff` admits releases at `now`: an RFC 3339 instant as it is, or
+/// a relative span back from `now`.
+pub(crate) fn cutoff_at(cutoff: &str, now: Timestamp) -> Option<Timestamp> {
+    if let Ok(instant) = cutoff.parse::<Timestamp>() {
+        return Some(instant);
+    }
+    // The shared parser drops the sub-second units that uv keeps, so a span with any is left
+    // unread rather than compared inexactly.
+    let precise: jiff::Span = cutoff.trim().parse().ok()?;
+    if precise.get_milliseconds() != 0
+        || precise.get_microseconds() != 0
+        || precise.get_nanoseconds() != 0
+    {
+        return None;
+    }
+    let span = cooldown_core::duration::parse_duration(cutoff).ok()?;
+    now.checked_sub(span).ok()
 }
 
-/// One entry of a lock's `exclude-newer-package` table.
-#[derive(Debug, serde::Deserialize)]
-#[serde(untagged)]
-enum RecordedCutoff {
-    Instant(String),
-    /// A relative cutoff, beside a placeholder instant.
-    Span {
-        span: String,
-    },
-    /// The package resolved without a cutoff, which uv records as `false`.
-    Disabled(#[expect(dead_code, reason = "uv records no other value than `false`")] bool),
+/// Keep the policy spelling for diagnostics. A trial instant alone looks like a freeze.
+pub(crate) fn for_package(project: &Project, name: &str) -> Option<String> {
+    match project.exclude_newer_package.get(name) {
+        Some(window) => window_exclude_newer(window),
+        None => project.exclude_newer.clone(),
+    }
 }
 
-/// The resolution cutoffs one uv invocation pins.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct Cutoffs {
-    /// The default cutoff (`--exclude-newer`); `None` passes none.
-    default: Option<String>,
-    /// The per-package cutoffs (`--exclude-newer-package`), keyed by normalized package name.
-    packages: BTreeMap<String, PackageCutoff>,
-}
-
-impl Cutoffs {
-    /// The cutoffs of a project whose policy cooldown has resolved.
-    #[must_use]
-    pub fn for_project(project: &Project) -> Self {
-        Cutoffs {
-            default: project.exclude_newer.clone(),
-            packages: package_cutoffs(&project.exclude_newer_package),
+pub(crate) fn args(project: &Project, plan: &Plan) -> Vec<String> {
+    // An upgrade can introduce a package that needs its own window to resolve.
+    let mut packages = package_cutoffs(&project.exclude_newer_package);
+    // A retry keeps the original plan's cutoffs, including targets it left out.
+    // uv has one cutoff per name, so it must admit every fork we still ask for.
+    // The graph gate judges each version uv actually chose.
+    let mut targets = BTreeMap::new();
+    for target in &plan.target_cutoffs {
+        if plan.changes.iter().any(|change| {
+            change.package == target.package && change.from == target.from && change.to == target.to
+        }) {
+            let cutoff = targets.entry(&target.package.name).or_insert(target.cutoff);
+            *cutoff = match (*cutoff, target.cutoff) {
+                (Some(a), Some(b)) => Some(a.max(b)),
+                _ => None,
+            };
         }
     }
-
-    /// The cutoffs a lock's `[options]` table records.
-    pub(crate) fn recorded(options: &RecordedOptions) -> Self {
-        Cutoffs {
-            default: options.span.clone().or_else(|| options.instant.clone()),
-            packages: options
-                .packages
-                .iter()
-                .map(|(name, cutoff)| {
-                    let cutoff = match cutoff {
-                        RecordedCutoff::Instant(cutoff) | RecordedCutoff::Span { span: cutoff } => {
-                            PackageCutoff::Cutoff(cutoff.clone())
-                        }
-                        RecordedCutoff::Disabled(_) => PackageCutoff::Disabled,
-                    };
-                    (name.clone(), cutoff)
-                })
-                .collect(),
+    for (name, cutoff) in targets {
+        // A redundant override can make uv 0.9 forget the locked preferences.
+        let current = for_package(project, name);
+        if current
+            .as_deref()
+            .and_then(|value| cutoff_at(value, plan.evaluated_at?))
+            != cutoff
+        {
+            packages.insert(
+                name.clone(),
+                cutoff.map_or(PackageCutoff::Disabled, |instant| {
+                    PackageCutoff::Cutoff(instant.to_string())
+                }),
+            );
         }
     }
-
-    /// Cutoffs with only a default and no per-package entries.
-    #[must_use]
-    pub fn uniform(default: Option<&str>) -> Self {
-        Cutoffs {
-            default: default.map(str::to_string),
-            packages: BTreeMap::new(),
-        }
+    let mut args = Vec::new();
+    if let Some(default) = &project.exclude_newer {
+        args.extend(["--exclude-newer".into(), default.clone()]);
     }
-
-    /// The default cutoff, as `--exclude-newer` and `UV_EXCLUDE_NEWER` carry it.
-    #[must_use]
-    pub fn default_cutoff(&self) -> Option<&str> {
-        self.default.as_deref()
+    for (package, cutoff) in packages {
+        args.extend([
+            "--exclude-newer-package".into(),
+            format!("{package}={}", cutoff.as_arg()),
+        ]);
     }
-
-    /// The cutoff that governs `package`: its own entry, else the default.
-    ///
-    /// `None` means the package resolves without a cutoff.
-    #[must_use]
-    pub fn for_package(&self, package: &str) -> Option<&str> {
-        match self.packages.get(package) {
-            Some(PackageCutoff::Cutoff(cutoff)) => Some(cutoff),
-            Some(PackageCutoff::Disabled) => None,
-            None => self.default_cutoff(),
-        }
-    }
-
-    /// The `--exclude-newer` and `--exclude-newer-package` arguments pinning these cutoffs.
-    ///
-    /// Every per-package entry is passed explicitly, so it overrides an entry for the same package
-    /// that uv would otherwise inherit from its own config files; uv merges the command-line entries
-    /// into the configured table key by key.
-    #[must_use]
-    pub fn args(&self) -> Vec<String> {
-        let mut args = Vec::new();
-        if let Some(default) = &self.default {
-            args.push("--exclude-newer".to_string());
-            args.push(default.clone());
-        }
-        for (package, cutoff) in &self.packages {
-            args.push("--exclude-newer-package".to_string());
-            args.push(format!("{package}={}", cutoff.as_arg()));
-        }
-        args
-    }
+    args
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{Cutoffs, PackageCutoff, package_cutoffs};
-    use crate::lock::UvLock;
+    use super::{PackageCutoff, package_cutoffs};
     use cooldown_core::WindowSpec;
-    use indoc::indoc;
     use jiff::SignedDuration;
     use std::collections::BTreeMap;
 
@@ -258,88 +214,42 @@ mod tests {
         assert_eq!(names, ["types-pyyaml", "zope-interface2"]);
     }
 
-    /// Every uv command pins the default and each package explicitly, in a stable order.
     #[test]
-    fn args_pass_the_default_and_every_package_entry() {
-        let cutoffs = Cutoffs {
-            default: Some("14 days".to_string()),
-            packages: BTreeMap::from([
-                ("onnxruntime".to_string(), PackageCutoff::Disabled),
-                ("numpy".to_string(), PackageCutoff::Cutoff("30 days".into())),
-            ]),
-        };
+    fn trial_arguments_keep_relative_absolute_and_disabled_windows() {
+        use crate::UV_ID;
+        use cooldown_core::{Plan, Project};
 
+        let mut project = Project::detected(".".into(), UV_ID, "pyproject.toml".into());
+        project.exclude_newer = Some("14 days".into());
+        project.exclude_newer_package = BTreeMap::from([
+            ("ink".into(), days(30)),
+            ("quill".into(), WindowSpec::Latest),
+            (
+                "paper".into(),
+                WindowSpec::Freeze("2024-01-01T00:00:00Z".parse().unwrap()),
+            ),
+        ]);
         assert_eq!(
-            cutoffs.args(),
+            super::args(&project, &Plan::default()),
             [
                 "--exclude-newer",
                 "14 days",
                 "--exclude-newer-package",
-                "numpy=30 days",
+                "ink=30 days",
                 "--exclude-newer-package",
-                "onnxruntime=false",
+                "paper=2024-01-01T00:00:00Z",
+                "--exclude-newer-package",
+                "quill=false",
             ]
         );
-        assert_eq!(Cutoffs::uniform(None).args(), [] as [String; 0]);
-    }
-
-    /// A span is what uv compares, and the instant beside it only fills the field for older uv
-    /// versions.
-    #[test]
-    fn a_lock_records_the_cutoffs_it_was_resolved_with() -> color_eyre::eyre::Result<()> {
-        let relative = UvLock::parse(indoc! {r#"
-            version = 1
-
-            [options]
-            exclude-newer = "0001-01-01T00:00:00Z"
-            exclude-newer-span = "P14D"
-
-            [options.exclude-newer-package]
-            numpy = { timestamp = "0001-01-01T00:00:00Z", span = "P30D" }
-            onnxruntime = false
-            six = "2020-01-01T00:00:00Z"
-        "#})?;
         assert_eq!(
-            relative.cutoffs.args(),
-            [
-                "--exclude-newer",
-                "P14D",
-                "--exclude-newer-package",
-                "numpy=P30D",
-                "--exclude-newer-package",
-                "onnxruntime=false",
-                "--exclude-newer-package",
-                "six=2020-01-01T00:00:00Z",
-            ]
+            super::for_package(&project, "ink").as_deref(),
+            Some("30 days")
         );
-
-        let fixed = UvLock::parse(indoc! {r#"
-            version = 1
-
-            [options]
-            exclude-newer = "2025-06-01T00:00:00Z"
-        "#})?;
+        assert_eq!(super::for_package(&project, "quill"), None);
         assert_eq!(
-            fixed.cutoffs.args(),
-            ["--exclude-newer", "2025-06-01T00:00:00Z"]
+            super::for_package(&project, "pen").as_deref(),
+            Some("14 days")
         );
-        assert_eq!(UvLock::parse("version = 1\n")?.cutoffs, Cutoffs::default());
-        Ok(())
-    }
-
-    /// A package's own entry wins over the default, and a disabled entry means no cutoff.
-    #[test]
-    fn for_package_prefers_the_package_entry() {
-        let cutoffs = Cutoffs {
-            default: Some("14 days".to_string()),
-            packages: BTreeMap::from([
-                ("onnxruntime".to_string(), PackageCutoff::Disabled),
-                ("numpy".to_string(), PackageCutoff::Cutoff("30 days".into())),
-            ]),
-        };
-
-        assert_eq!(cutoffs.for_package("numpy"), Some("30 days"));
-        assert_eq!(cutoffs.for_package("onnxruntime"), None);
-        assert_eq!(cutoffs.for_package("httpx"), Some("14 days"));
     }
 }

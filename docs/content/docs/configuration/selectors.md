@@ -276,9 +276,10 @@ left alone, and `cooldown` can still move that copy within its own plan. When a 
 in the same run changed a manifest it resolves against, and the refresh would cross the ceiling,
 that project fails with an error.
 
-A package rule that applies to uv also reaches uv's own per-package cutoff: `cooldown sync` writes
-it into `exclude-newer-package`, and `cooldown` passes it to every uv command it runs (see
-[`sync`]({{< ref "../commands/other.md" >}}#uv)).
+For uv, `upgrade` and `fix` use the window that admitted each planned change, even when a
+package pattern selected it.
+[`cooldown sync`]({{< ref "../commands/other.md" >}}#uv) writes only exact package names into
+`exclude-newer-package`.
 
 ## Choosing a level
 

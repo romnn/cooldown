@@ -99,12 +99,14 @@ pub(crate) fn normalize_name(name: &str) -> String {
     out.trim_end_matches('-').to_string()
 }
 
+pub(crate) fn uv_table(manifest: &Utf8Path) -> Result<Option<toml::Value>> {
+    Ok(read_toml_file::<toml::Value>(manifest, "pyproject.toml")?
+        .and_then(|mut doc| doc.get_mut("tool")?.as_table_mut()?.remove("uv")))
+}
+
 /// Parse `[tool.uv] exclude-newer` / `exclude-newer-package` into native rules.
 pub(crate) fn parse_native(manifest: &Utf8Path) -> Result<Option<NativePolicyLayer>> {
-    let Some(value) = read_toml_file::<toml::Value>(manifest, "pyproject.toml")? else {
-        return Ok(None);
-    };
-    let Some(uv) = value.get("tool").and_then(|tool| tool.get("uv")) else {
+    let Some(uv) = uv_table(manifest)? else {
         return Ok(None);
     };
     let mut rules = Vec::new();
