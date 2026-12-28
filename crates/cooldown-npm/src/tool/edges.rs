@@ -57,8 +57,13 @@ impl CopyEdges {
         edges
     }
 
-    /// The parent-selector override keys that move exactly `change`'s copy, one per dependent
-    /// package version, or why no set of selectors reaches that copy alone.
+    pub(super) fn incoming(&self, change: &Change) -> &[CopyBinding] {
+        self.into_copy
+            .get(&(change.package.name.clone(), change.from.as_str().to_owned()))
+            .map_or(&[], Vec::as_slice)
+    }
+
+    /// Can parent selectors reach this copy alone?
     ///
     /// A selector names its parent by version, so it also matches every record of that parent a
     /// version cannot tell apart: another peer context of the same version, and a parent
@@ -66,23 +71,13 @@ impl CopyEdges {
     /// record.
     /// Each such record must bind the planned copy too, or the selector would move another copy's
     /// edge.
-    ///
-    /// A dependent with its own planned move (`planned`) is matched at its target as well, so the
-    /// requirement still reaches the copy when the dependent moves in the same resolve.
-    /// A target another copy's selector could match too is left out: one already recorded with a
-    /// requirement of another copy, or one another version of the dependent, binding another copy,
-    /// moves to as well.
-    pub(super) fn selectors(
-        &self,
-        change: &Change,
-        planned: &PlannedTargets,
-    ) -> Result<Vec<String>, String> {
+    pub(super) fn check_scope(&self, change: &Change) -> Result<(), String> {
         let name = change.package.name.as_str();
         let from = change.from.as_str();
-        let Some(edges) = self.into_copy.get(&(name.to_string(), from.to_string())) else {
+        let edges = self.incoming(change);
+        if edges.is_empty() {
             return Err(format!("no dependent in the lock binds the {from} copy"));
-        };
-        let mut selectors = BTreeSet::new();
+        }
         for edge in edges {
             let (parent, parent_version) = match &edge.context {
                 BindingContext::Importer(path) => {
@@ -101,11 +96,7 @@ impl CopyEdges {
                     "{parent} {parent_version} has no registry version to select it by"
                 ));
             }
-            let requirements = self
-                .by_parent_slot
-                .get(&(parent.clone(), name.to_string()))
-                .map(Vec::as_slice)
-                .unwrap_or_default();
+            let requirements = self.requirements(parent, name);
             if let Some(other) = requirements.iter().find(|requirement| {
                 (requirement.parent_version == *parent_version
                     || !is_registry_version(&requirement.parent_version))
@@ -117,6 +108,35 @@ impl CopyEdges {
                     other.parent_version, other.bound
                 ));
             }
+        }
+        Ok(())
+    }
+
+    fn requirements(&self, parent: &str, name: &str) -> &[Requirement] {
+        self.by_parent_slot
+            .get(&(parent.to_owned(), name.to_owned()))
+            .map_or(&[], Vec::as_slice)
+    }
+
+    /// A dependent with its own planned move (`planned`) is matched at its target as well, so the
+    /// requirement still reaches the copy when the dependent moves in the same resolve.
+    /// A target another copy's selector could match too is left out: one already recorded with a
+    /// requirement of another copy, or one another version of the dependent, binding another copy,
+    /// moves to as well.
+    pub(super) fn selectors(&self, change: &Change, planned: &PlannedTargets) -> Vec<String> {
+        let name = change.package.name.as_str();
+        let from = change.from.as_str();
+        let mut selectors = BTreeSet::new();
+        for edge in self.incoming(change) {
+            let BindingContext::Package {
+                name: parent,
+                version: parent_version,
+                ..
+            } = &edge.context
+            else {
+                continue;
+            };
+            let requirements = self.requirements(parent, name);
             let mut versions = vec![parent_version.clone()];
             let targets = planned
                 .get(&(parent.clone(), parent_version.clone()))
@@ -139,7 +159,7 @@ impl CopyEdges {
             }
             selectors.insert(format!("{parent}@{}>{name}", versions.join(" || ")));
         }
-        Ok(selectors.into_iter().collect())
+        selectors.into_iter().collect()
     }
 }
 

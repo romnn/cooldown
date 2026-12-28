@@ -121,7 +121,7 @@ impl NativeAge {
 }
 
 /// A `minimumReleaseAge` minute count as pnpm reads it, wherever cooldown reads one: from
-/// pnpm-workspace.yaml, `pnpm config get` or `pnpm config list`.
+/// pnpm-workspace.yaml or `pnpm config list`.
 ///
 /// pnpm accepts an integer or text holding one, such as a quoted `minimumReleaseAge: "10080"`,
 /// and reports the text as written.

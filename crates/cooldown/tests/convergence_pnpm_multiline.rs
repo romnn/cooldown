@@ -447,7 +447,7 @@ fn semver_copies(lock: &[u8]) -> std::collections::BTreeSet<String> {
 /// The undeclared copy's own move must not hold the declared copy's in-range upgrade: the two
 /// lines are decided separately, so the declared `semver` lands.
 /// pnpm's update of the declared name re-resolves the undeclared v6 copy within its own range too,
-/// which lands that copy's own target, so both moves are reported applied.
+/// so the lock diff reports that collateral move alongside the requested one.
 #[test]
 fn an_undeclared_copy_on_another_line_does_not_hold_the_declared_upgrade() {
     let fixture = Fixture::pnpm().tag_independent();
@@ -484,6 +484,7 @@ fn an_undeclared_copy_on_another_line_does_not_hold_the_declared_upgrade() {
         "the declared copy must land, report: {:?}",
         upgrade.items()
     );
+    assert_eq!(upgrade.skip_detail_for("semver"), None);
     // The undeclared copy advanced within its own line, to its own planned target.
     assert_eq!(
         semver_copies(&after),

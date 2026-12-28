@@ -1,5 +1,6 @@
 //! Inputs and output placement for a private pnpm invocation.
 
+use super::settings::Settings;
 use crate::lock::{NodeLock, Pnpm, check_pnpm_copy_paths};
 use crate::nodecmd::{EnvOverride, NodeCmd};
 use camino::{Utf8Component, Utf8Path, Utf8PathBuf};
@@ -29,6 +30,14 @@ const CONFIG_FILES: &[&str] = &[
     ".nvmrc",
     ".corepack.env",
 ];
+
+pub(super) fn settings_files() -> impl Iterator<Item = &'static str> {
+    MANIFESTS
+        .iter()
+        .chain(CONFIG_FILES)
+        .copied()
+        .filter(|name| *name != LOCKFILE)
+}
 
 pub(super) async fn run(
     cmd: &NodeCmd,
@@ -91,13 +100,19 @@ async fn resolve(
     }
     let probe = Probe::new(source)?;
     let env = probe.environment();
-    let query = ["config", "list", "--json"].map(str::to_owned);
-    let listing = cmd
-        .confidential_stdout(&probe.root, &query, &env)
+    let settings = Settings::query(cmd, &probe.root, &env, Pnpm::EFFECTIVE_REGISTRY)
         .await
         .map_err(setup)?;
-    let cache = configured_cache(source, &listing)?;
-    let hooks = has_hooks(source, &listing);
+    let cache = settings
+        .cache_dir
+        .as_ref()
+        .map_err(setup)?
+        .as_ref()
+        .map(|path| MetadataCache {
+            path: source.join(path),
+            relative: path.is_relative(),
+        });
+    let hooks = has_hooks(source, &settings);
     let shared_cache = cache.as_ref().map(|cache| cache.path.as_path());
     // Hooks copy the whole tree, so their members need no version probe.
     let members = if hooks {
@@ -107,7 +122,7 @@ async fn resolve(
     };
     let mut copy = Copy::new(source, expected, hooks, shared_cache, members)?;
     probe.validate(source)?;
-    if has_hooks(&copy.root, &listing) != hooks {
+    if has_hooks(&copy.root, &settings) != hooks {
         return Err(CoreError::LockConflict(
             "pnpmfile hooks changed during resolver setup".to_owned(),
         ));
@@ -160,7 +175,7 @@ async fn resolve(
         && !hooks
         && let Some(cache) = verification_cache
     {
-        ensure_verification_recorded(cmd, &probe, cache).await?;
+        ensure_verification_recorded(cmd, &probe, cache, &settings).await?;
     }
     Ok(Resolved {
         probe,
@@ -204,19 +219,14 @@ async fn ensure_verification_recorded(
     cmd: &NodeCmd,
     probe: &Probe,
     cache: &Utf8Path,
+    settings: &Settings,
 ) -> Result<()> {
-    if cache.join(super::VERIFICATION_RECORDS).is_file()
+    if settings.resolution.trust_lockfile == Some(true)
+        || cache.join(super::VERIFICATION_RECORDS).is_file()
         || !read_version(cmd, &probe.root, &probe.environment())
             .await
             .is_ok_and(|version| crate::admissions::records_verifications(&version))
     {
-        return Ok(());
-    }
-    let args = ["config", "get", "trustLockfile", "--json"].map(str::to_owned);
-    let trust = cmd
-        .confidential_stdout(&probe.root, &args, &probe.environment())
-        .await?;
-    if trust.trim() == "true" {
         return Ok(());
     }
     Err(CoreError::System(
@@ -291,9 +301,8 @@ impl Probe {
     }
 
     fn paths(source: &Utf8Path) -> Vec<Utf8PathBuf> {
-        MANIFESTS
-            .iter()
-            .chain(CONFIG_FILES)
+        settings_files()
+            .chain([LOCKFILE])
             .map(|name| source.join(name))
             .filter(|path| path.is_file())
             .collect()
@@ -965,9 +974,10 @@ struct MetadataCache {
     relative: bool,
 }
 
-fn configured_cache(source: &Utf8Path, listing: &str) -> Result<Option<MetadataCache>> {
-    let config: serde_json::Map<String, Value> = serde_json::from_str(listing)
-        .map_err(|_| setup("pnpm printed an unreadable resolver configuration"))?;
+pub(super) fn configured_cache(listing: &Value) -> Result<Option<Utf8PathBuf>> {
+    let config = listing
+        .as_object()
+        .ok_or_else(|| setup("pnpm printed an unreadable resolver configuration"))?;
     let mut cache = None;
     for (key, value) in config {
         match key.replace('-', "").to_ascii_lowercase().as_str() {
@@ -990,10 +1000,7 @@ fn configured_cache(source: &Utf8Path, listing: &str) -> Result<Option<MetadataC
             }
             "cachedir" => {
                 if let Some(path) = value.as_str().map(Utf8Path::new) {
-                    cache = Some(MetadataCache {
-                        path: source.join(path),
-                        relative: path.is_relative(),
-                    });
+                    cache = Some(path.to_owned());
                 }
             }
             _ => {}
@@ -1002,20 +1009,18 @@ fn configured_cache(source: &Utf8Path, listing: &str) -> Result<Option<MetadataC
     Ok(cache)
 }
 
-pub(super) fn has_hooks(root: &Utf8Path, listing: &str) -> bool {
+fn has_hooks(root: &Utf8Path, settings: &Settings) -> bool {
     if explicitly_ignores_hooks(root) {
         return false;
     }
-    if crate::admissions::configures_pnpmfile(listing) {
+    if settings.hooks {
         return true;
     }
-    let explicit =
-        serde_json::from_str::<serde_json::Map<String, Value>>(listing).is_ok_and(|config| {
-            config
-                .iter()
-                .any(|(key, value)| key.eq_ignore_ascii_case("pnpmfile") && value.is_array())
-        });
-    !explicit
+    !settings
+        .resolution
+        .pnpmfile
+        .as_ref()
+        .is_some_and(Value::is_array)
         && [".pnpmfile.mjs", ".pnpmfile.cjs"]
             .iter()
             .any(|name| root.join(name).exists())

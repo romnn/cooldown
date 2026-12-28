@@ -177,10 +177,9 @@ impl RegistryOverrides {
 /// unreadable value) reroutes everything, where a vetoing manager's absent key merely means "no
 /// override".
 pub(crate) fn overrides_from_effective_config(
-    json: &str,
+    value: &serde_json::Value,
     query: EffectiveRegistryQuery,
 ) -> Option<RegistryOverrides> {
-    let value: serde_json::Value = serde_json::from_str(json).ok()?;
     let object = value.as_object()?;
     let mut layer = LayerOverrides::default();
     for (key, value) in object {
@@ -359,6 +358,13 @@ pub(crate) fn is_npmjs_registry(url: &str) -> bool {
 mod tests {
     use super::*;
     use indoc::indoc;
+
+    fn overrides_from_effective_config(
+        json: &str,
+        query: EffectiveRegistryQuery,
+    ) -> Option<RegistryOverrides> {
+        super::overrides_from_effective_config(&serde_json::from_str(json).ok()?, query)
+    }
 
     fn overrides(content: &str) -> RegistryOverrides {
         RegistryOverrides::merge([LayerOverrides::parse(content)])

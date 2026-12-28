@@ -162,6 +162,21 @@ old or accepted state without treating a rejected resolver trial as source-proje
 
 ## Whole-workspace landings (pnpm)
 
+Before asking pnpm to resolve, `upgrade` checks which copies the project lets it move.
+A skipped row in `upgrade` or `outdated` names the file and entry to edit.
+
+- If any member uses a catalog for that copy, change the range in `catalog` or the named
+  `catalogs` entry in `pnpm-workspace.yaml`. This includes a copy another member declares directly.
+- An exact `overrides` entry pins the version. An entry such as `grove>leaf` applies only to
+  the copy that `grove` requires.
+- Update or remove an exact `patchedDependencies` entry if the upgrade would leave the patch
+  unused. A patch another dependency still uses can stay, as can an unused patch when
+  `allowUnusedPatches` is enabled.
+
+When a member declares another version of the same package, cooldown leaves the indirect
+copy alone to protect that declaration. If another upgrade takes the copy along, the report
+shows the move that landed and drops the hold once the old copy is gone.
+
 pnpm re-resolves the whole importer graph jointly, and an exact pin is a request for *every*
 importer that declares the package. pnpm can land it in some importers and leave one behind (a
 subtree whose peers bind the old copy), which would split a package the workspace resolved at a

@@ -32,16 +32,19 @@ fn plan(changes: Vec<Change>) -> Plan {
 
 /// What a plan's transitive candidates get against a pre-apply lock ([`advance`]).
 struct Advance {
-    verdicts: HashMap<AdvanceKey, TransitiveAdvance>,
-    /// The temporary override entries ([`transitive_override_pins`]).
+    verdicts: Vec<Skipped>,
+    /// The temporary override entries ([`Selectors::pins`]).
     pins: Vec<(String, String)>,
 }
 
 /// The verdicts and override pins `plan` gets against the pre-apply `lock`, with no importer
 /// excluded.
 fn advance(plan: &Plan, lock: &str) -> eyre::Result<Advance> {
-    let verdicts = transitive_advance_verdicts::<Pnpm>(plan, Some(lock), &HashSet::new())?;
-    let pins = transitive_override_pins(plan, &verdicts);
+    let mut plan = plan.clone();
+    let settings = settings::Settings::parse("{}", Pnpm::EFFECTIVE_REGISTRY)?;
+    let verdicts =
+        eligibility::partition::<Pnpm>(lock, &settings, &mut plan.changes, &plan.excluded_members)?;
+    let pins = Selectors::read::<Pnpm>(Some(lock))?.pins(&plan)?;
     Ok(Advance { verdicts, pins })
 }
 
@@ -50,13 +53,10 @@ fn pin(key: &str, target: &str) -> (String, String) {
 }
 
 /// The hold detail of `change`'s verdict, `None` when it was handed to the resolver.
-fn hold_detail(
-    verdicts: &HashMap<AdvanceKey, TransitiveAdvance>,
-    change: &Change,
-) -> Option<String> {
-    let hold = verdicts.get(&advance_key(change))?.hold_skip(change)?;
+fn hold_detail(verdicts: &[Skipped], change: &Change) -> Option<String> {
+    let hold = verdicts.iter().find(|hold| &hold.change == change)?;
     assert_eq!(hold.reason, SkipReason::MultiVersionHeld, "{hold:?}");
-    hold.detail
+    hold.detail.clone()
 }
 
 /// The issue's `ansi-regex` shape: `strip-ansi` 7.2.0 binds the 6.2.2 copy through `^6.2.2`, and
@@ -460,11 +460,13 @@ fn an_excluded_importer_declaring_the_name_holds_every_copy() -> eyre::Result<()
     "};
     let foo = transitive("foo", "1.0.0", "1.1.0");
     let plan = plan(vec![foo.clone()]);
-    let excluded = HashSet::from(["pkgs/legacy".to_string()]);
-
-    let verdicts = transitive_advance_verdicts::<Pnpm>(&plan, Some(lock), &excluded)?;
-
-    assert_eq!(transitive_override_pins(&plan, &verdicts), []);
+    let mut plan = plan;
+    plan.excluded_members.push(MemberRef {
+        name: "legacy".into(),
+        path: "pkgs/legacy".into(),
+    });
+    let Advance { verdicts, pins } = advance(&plan, lock)?;
+    assert_eq!(pins, []);
     let detail = hold_detail(&verdicts, &foo).unwrap_or_default();
     assert!(
         detail.contains("an importer the run excludes declares it"),
@@ -546,14 +548,11 @@ const SAME_LINE_REVERTED: &str = indoc! {"
 #[test]
 fn a_reverted_advance_names_where_its_own_copy_settled() -> eyre::Result<()> {
     let higher = transitive("semver", "7.5.4", "7.6.2");
-    let plan = plan(vec![transitive("semver", "7.3.8", "7.6.2"), higher.clone()]);
-    let Advance { verdicts, .. } = advance(&plan, SAME_LINE_REVERTED)?;
     let ledger = CopyLedger::read(Some(SAME_LINE_REVERTED), SAME_LINE_REVERTED)?;
     let members = crate::lock::MemberIndex::default();
 
     let verdict = settled_verdict(
         &higher,
-        &verdicts,
         &ledger,
         &MemberLocks {
             before: &members,
@@ -691,14 +690,11 @@ const SPLIT_AFTER: &str = indoc! {"
 #[test]
 fn a_hold_explains_the_binding_of_each_original_dependent() -> eyre::Result<()> {
     let shared = transitive("semver", "7.3.8", "7.6.2");
-    let plan = plan(vec![shared.clone()]);
-    let Advance { verdicts, .. } = advance(&plan, SPLIT_BEFORE)?;
     let ledger = CopyLedger::read(Some(SPLIT_BEFORE), SPLIT_AFTER)?;
     let members = crate::lock::MemberIndex::default();
 
     let verdict = settled_verdict(
         &shared,
-        &verdicts,
         &ledger,
         &MemberLocks {
             before: &members,
@@ -715,6 +711,58 @@ fn a_hold_explains_the_binding_of_each_original_dependent() -> eyre::Result<()> 
             && detail.contains("b@1.1.0 still resolves semver 7.5.4")
             && !detail.contains("7.0.0"),
         "{detail}"
+    );
+    Ok(())
+}
+
+#[test]
+fn scoped_pins_and_patches_only_hold_the_bindings_that_would_move() -> eyre::Result<()> {
+    let lock = indoc! {"
+        lockfileVersion: '9.0'
+        importers:
+          .:
+            dependencies:
+              stone: {specifier: ^1, version: 1.0.0}
+              brook: {specifier: ^2, version: 2.0.0}
+        packages:
+          stone@1.0.0: {}
+          brook@2.0.0: {}
+          lake@1.0.0: {}
+        snapshots:
+          brook@2.0.0:
+            dependencies:
+              stone: 1.0.0
+              lake: 1.0.0
+    "};
+    let mut direct = change("stone", "1.0.0", "1.1.0", true);
+    direct.members.push(MemberRef {
+        name: "wave".into(),
+        path: ".".into(),
+    });
+    let indirect = transitive("lake", "1.0.0", "1.1.0");
+    let mut changes = vec![direct, indirect.clone()];
+    let keep = settings::Settings::parse(
+        r#"{"overrides":{"brook>stone":"1.0.0","brook@1>lake":"1.0.0"},"patchedDependencies":{"stone@1.0.0":"stone.patch"}}"#,
+        Pnpm::EFFECTIVE_REGISTRY,
+    )?;
+    assert!(eligibility::partition::<Pnpm>(lock, &keep, &mut changes, &[])?.is_empty());
+    let allowed = settings::Settings::parse(
+        r#"{"allowUnusedPatches":true,"patchedDependencies":{"lake@1.0.0":"shore.patch"}}"#,
+        Pnpm::EFFECTIVE_REGISTRY,
+    )?;
+    assert!(eligibility::partition::<Pnpm>(lock, &allowed, &mut changes, &[])?.is_empty());
+    let locked = settings::Settings::parse(
+        r#"{"overrides":{"brook@^2>lake":"1.0.0"}}"#,
+        Pnpm::EFFECTIVE_REGISTRY,
+    )?;
+    let held = eligibility::partition::<Pnpm>(lock, &locked, &mut changes, &[])?;
+    assert_eq!(held.len(), 1);
+    assert_eq!(held[0].change, indirect);
+    assert!(
+        held[0]
+            .detail
+            .as_deref()
+            .is_some_and(|text| text.contains("brook@^2>lake"))
     );
     Ok(())
 }

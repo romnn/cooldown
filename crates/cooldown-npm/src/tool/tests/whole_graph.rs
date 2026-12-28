@@ -143,8 +143,8 @@ fn moved(
     lock
 }
 
-/// A scripted `pnpm` that logs every invocation to `legs.log`, answers `config get` with an
-/// empty exclusion list or `null`, and otherwise runs `body` (a `case "$*"` arm list).
+/// A scripted `pnpm` that logs every invocation, reports empty settings by default,
+/// and runs `body` (a `case "$*"` arm list).
 /// An unmatched invocation fails.
 fn fake_pnpm(root: &Utf8Path, body: &str) -> eyre::Result<Utf8PathBuf> {
     fake_pnpm_with_exclusions(root, body, &[])
@@ -155,7 +155,7 @@ fn fake_pnpm_with_exclusions(
     body: &str,
     exclusions: &[&str],
 ) -> eyre::Result<Utf8PathBuf> {
-    let exclusions = serde_json::to_string(exclusions)?;
+    let exclusions = serde_json::json!({"minimumReleaseAgeExclude":exclusions});
     fake_pnpm_answering_exclusions(root, body, &format!("echo '{exclusions}'; exit 0"))
 }
 
@@ -176,7 +176,7 @@ fn fake_pnpm_answering_exclusions(
                 echo "$*" >> "$fixture_root/.git/legs.log"
             else
                 case "$*" in
-                  'config list --json'|'--version'|'config get '*) ;;
+                  'config list --json'|'--version') ;;
                   *) echo "$*" >> "$fixture_root/.git/legs.log" ;;
                 esac
             fi
@@ -188,15 +188,11 @@ fn fake_pnpm_answering_exclusions(
                 esac
             done
             case "$*" in
-              *"config get minimumReleaseAgeExclude"*)
-                {exclusion_answer} ;;
             {body}
               'config list --json')
-                echo '{{}}'; exit 0 ;;
+                {exclusion_answer} ;;
               '--version')
                 echo '11.28.1'; exit 0 ;;
-              *"config get"*)
-                echo 'null'; exit 0 ;;
             esac
             echo "unexpected args: $*" >&2; exit 1
         "#},
@@ -300,6 +296,19 @@ struct UndeclaredCopy {
 }
 
 impl UndeclaredCopy {
+    async fn resolve(&self) -> eyre::Result<(Vec<Skipped>, ApplyReport)> {
+        let mut plan = self.plan();
+        let project = project(&self.root);
+        let held = self
+            .tool
+            .static_holds(&project, &mut plan.changes, &[])
+            .await?;
+        assert_eq!(plan.changes, std::slice::from_ref(&self.declared));
+        assert_eq!(held[0].change, self.undeclared);
+        let report = apply(&self.tool, &project, plan).await?;
+        Ok((held, report))
+    }
+
     fn plan(&self) -> Plan {
         Plan {
             changes: vec![self.declared.clone(), self.undeclared.clone()],
@@ -383,26 +392,6 @@ fn undeclared_copy(layout: &CopyLayout) -> eyre::Result<UndeclaredCopy> {
     })
 }
 
-/// Asserts the declared copy landed alone and the undeclared copy carries exactly its own
-/// importer-owned hold row.
-fn assert_undeclared_copy_held(fixture: &UndeclaredCopy, report: &ApplyReport) {
-    assert_eq!(report.applied, vec![fixture.declared.clone()], "{report:?}");
-    let rows: Vec<&Skipped> = report
-        .skipped
-        .iter()
-        .filter(|skip| skip.change == fixture.undeclared)
-        .collect();
-    assert_eq!(rows.len(), 1, "{report:?}");
-    assert_eq!(rows[0].reason, SkipReason::MultiVersionHeld);
-    assert!(
-        rows[0]
-            .detail
-            .as_deref()
-            .is_some_and(|detail| detail.contains("importers declare globals")),
-        "{report:?}"
-    );
-}
-
 /// An undeclared copy on another line of a name the root declares keeps its own hold: it neither
 /// holds the declared copy's in-range upgrade, nor is credited with that copy's move, nor is
 /// peer-held for a contract its copy never moves against.
@@ -411,9 +400,16 @@ async fn an_undeclared_copy_on_another_line_leaves_the_declared_upgrade_alone() 
 {
     let fixture = undeclared_copy(&issue_layout("16.4.0"))?;
 
-    let report = apply(&fixture.tool, &project(&fixture.root), fixture.plan()).await?;
+    let (held, report) = fixture.resolve().await?;
 
-    assert_undeclared_copy_held(&fixture, &report);
+    assert_eq!(report.applied, std::slice::from_ref(&fixture.declared));
+    assert_eq!(held[0].reason, SkipReason::MultiVersionHeld);
+    assert!(
+        held[0]
+            .detail
+            .as_deref()
+            .is_some_and(|text| text.contains("package.json"))
+    );
     assert!(
         report
             .skipped
@@ -430,7 +426,7 @@ async fn an_undeclared_copy_on_another_line_leaves_the_declared_upgrade_alone() 
 async fn an_undeclared_copy_the_declared_update_moves_is_reported_applied() -> eyre::Result<()> {
     let fixture = undeclared_copy(&issue_layout("16.5.0"))?;
 
-    let report = apply(&fixture.tool, &project(&fixture.root), fixture.plan()).await?;
+    let (_, report) = fixture.resolve().await?;
 
     assert_eq!(
         report.applied,
@@ -448,8 +444,7 @@ async fn an_undeclared_copy_the_declared_update_moves_is_reported_applied() -> e
 }
 
 /// When the undeclared copy is the name's newest line, the name-level diff records its move as an
-/// anonymous collateral row; crediting the planned advance replaces that row instead of
-/// reporting the move twice.
+/// anonymous collateral row, exactly once.
 #[tokio::test]
 async fn a_landed_undeclared_copy_on_the_newest_line_is_reported_once() -> eyre::Result<()> {
     let fixture = undeclared_copy(&CopyLayout {
@@ -462,41 +457,13 @@ async fn a_landed_undeclared_copy_on_the_newest_line_is_reported_once() -> eyre:
         peer: None,
     })?;
 
-    let report = apply(&fixture.tool, &project(&fixture.root), fixture.plan()).await?;
+    let (_, report) = fixture.resolve().await?;
 
     assert_eq!(
         report.applied,
         vec![fixture.declared.clone(), fixture.undeclared.clone()],
         "{report:?}"
     );
-    Ok(())
-}
-
-/// The joint resolve's report judges a held transitive candidate by its hold before any landing
-/// check, so a caller that hands it in is never told another copy's move landed it.
-#[tokio::test]
-async fn the_joint_resolve_report_never_credits_a_held_transitive_copy() -> eyre::Result<()> {
-    let fixture = undeclared_copy(&issue_layout("16.4.0"))?;
-    let project = project(&fixture.root);
-    let plan = fixture.plan();
-    let journal = fixture.tool.mutation_journal(&project, &plan).await?;
-    let evidence =
-        PeerEvidence::gather::<Pnpm>(Some(&fixture.root), journaled_lock::<Pnpm>(&journal), &plan);
-
-    let report = fixture
-        .tool
-        .apply_whole_graph(
-            &project,
-            &plan,
-            &journal,
-            &evidence,
-            &ProtectedPins::default(),
-            Unresolved::default(),
-            &mut journal.state_for(&journal)?,
-        )
-        .await?;
-
-    assert_undeclared_copy_held(&fixture, &report);
     Ok(())
 }
 
@@ -562,6 +529,10 @@ async fn the_old_copy_move_is_reported_beside_the_declared_upgrade() -> eyre::Re
         ..Plan::default()
     };
 
+    let mut plan = plan;
+    let skipped = tool
+        .static_holds(&project(&root), &mut plan.changes, &[])
+        .await?;
     let report = apply(&tool, &project(&root), plan).await?;
 
     // The declared moves land, with the move the undeclared copy did make.
@@ -588,7 +559,7 @@ async fn the_old_copy_move_is_reported_beside_the_declared_upgrade() -> eyre::Re
         "{report:?}"
     );
     // The undeclared copy keeps its own hold, and every edge pairs.
-    let [hold] = report.skipped.as_slice() else {
+    let [hold] = skipped.as_slice() else {
         panic!("only the undeclared copy is held: {report:?}");
     };
     assert_eq!(hold.change, undeclared);
@@ -715,9 +686,9 @@ async fn a_transitive_its_parent_dropped_is_superseded() -> eyre::Result<()> {
 }
 
 /// The same holds for a transitive the resolve was never handed, held because the root declares
-/// another copy of it: once its copy is gone, no hold can keep it anywhere.
+/// another copy of it. Only requested moves can be superseded in the trial.
 #[tokio::test]
-async fn a_held_undeclared_copy_that_left_the_lock_is_superseded() -> eyre::Result<()> {
+async fn an_unrequested_copy_that_left_the_lock_is_absent_from_the_trial() -> eyre::Result<()> {
     let fixture = undeclared_copy(&issue_layout("16.5.0"))?;
     let settled = read(&fixture.root, "settled.yaml")?;
     let (header, _) = settled
@@ -731,13 +702,9 @@ async fn a_held_undeclared_copy_that_left_the_lock_is_superseded() -> eyre::Resu
         format!("{header}snapshots:\n  parent@1.1.0: {{}}\n"),
     )?;
 
-    let report = apply(&fixture.tool, &project(&fixture.root), fixture.plan()).await?;
+    let (_, report) = fixture.resolve().await?;
 
-    assert_eq!(
-        report.superseded,
-        vec![fixture.undeclared.clone()],
-        "{report:?}"
-    );
+    assert!(report.superseded.is_empty(), "{report:?}");
     assert!(
         report
             .skipped
@@ -1201,7 +1168,7 @@ async fn a_failed_exclusion_query_fails_the_apply_before_the_update() -> eyre::R
 
     assert!(error.is_local_environment_failure(), "{error:?}");
     assert!(
-        error.to_string().contains("minimumReleaseAgeExclude"),
+        error.to_string().contains("effective configuration"),
         "{error}"
     );
     assert_eq!(legs(&root), [] as [String; 0]);
@@ -1248,7 +1215,7 @@ async fn a_failed_exclusion_query_fails_the_repair_leg_before_the_install() -> e
 
     assert!(error.is_local_environment_failure(), "{error:?}");
     assert!(
-        error.to_string().contains("minimumReleaseAgeExclude"),
+        error.to_string().contains("effective configuration"),
         "{error}"
     );
     assert_eq!(legs(&root), [] as [String; 0]);
@@ -1274,7 +1241,10 @@ async fn a_scalar_exclusion_setting_keeps_pnpms_per_character_reading() -> eyre:
                   *"update "*)
                     exit 0 ;;
             "#},
-            &format!("echo '{}'; exit 0", serde_json::to_string(scalar)?),
+            &format!(
+                "echo '{}'; exit 0",
+                serde_json::json!({"minimumReleaseAgeExclude":scalar})
+            ),
         )?;
         let tool = tool_with(&script)?;
 
@@ -1356,13 +1326,12 @@ async fn assert_young_native_exclusions_with(
     let (_dir, root) = tempdir_root()?;
     let lock = write_young_pin_lock(&root, direct)?;
     let native_before = write_native_rules(&root, rules.before)?;
+    let listing = serde_json::json!({"registry":"https://registry.npmjs.org/","minimumReleaseAge":10080,"minimumReleaseAgeExclude":effective_exclusions});
     let script = fake_pnpm_with_exclusions(
         &root,
-        indoc! {r#"
+        &formatdoc! {r#"
                   *"config list"*)
-                    echo '{"registry":"https://registry.npmjs.org/"}'; exit 0 ;;
-                  *"config get minimumReleaseAge"*)
-                    echo 10080; exit 0 ;;
+                    echo '{listing}'; exit 0 ;;
                   *"--frozen-lockfile"*)
                     grep -q 'foo@1.1.0' pnpm-workspace.yaml || exit 1
                     exit 0 ;;
@@ -1532,10 +1501,8 @@ async fn a_pass_recorded_elsewhere_is_not_trusted() -> eyre::Result<()> {
         let script = fake_pnpm_with_exclusions(
             &root,
             &formatdoc! {r#"
-                  *"config get minimumReleaseAge "*)
-                    echo 1440; exit 0 ;;
-                  *"config get trustLockfile"*)
-                    echo '{trust}'; exit 0 ;;
+                  *"config list"*)
+                    echo '{{"minimumReleaseAge":1440,"trustLockfile":{trust}}}'; exit 0 ;;
                   *"--version"*)
                     echo '{version}'; exit 0 ;;
                   *"--frozen-lockfile"*)
@@ -1581,8 +1548,6 @@ async fn a_lock_known_to_be_mature_runs_no_verification() -> eyre::Result<()> {
             &formatdoc! {r#"
                 *"config list"*)
                     {routing_answer} ;;
-                *"config get minimumReleaseAge "*)
-                    echo 1440; exit 0 ;;
                 *"--frozen-lockfile"*)
                     {RECORDS_AND_PASSES} ;;
             "#},
@@ -1665,6 +1630,8 @@ async fn a_pnpmfile_that_may_be_loaded_always_runs_the_verification() -> eyre::R
         (None, public, "0", false),
     ];
     for (file, routing, window, verifies) in cases {
+        let mut routing: serde_json::Value = serde_json::from_str(routing)?;
+        routing["minimumReleaseAge"] = serde_json::from_str(window)?;
         let (_dir, root) = tempdir_root()?;
         single_direct_dependency(&root)?;
         if let Some(file) = file {
@@ -1675,8 +1642,6 @@ async fn a_pnpmfile_that_may_be_loaded_always_runs_the_verification() -> eyre::R
             &formatdoc! {r#"
                   *"config list"*)
                     echo '{routing}'; exit 0 ;;
-                  *"config get minimumReleaseAge "*)
-                    echo {window}; exit 0 ;;
                   *"--frozen-lockfile"*)
                     {RECORDS_AND_PASSES} ;;
             "#},
@@ -1796,9 +1761,7 @@ async fn only_a_first_match_pnpm_loses_its_shadowed_rules() -> eyre::Result<()> 
             &root,
             &formatdoc! {r#"
                   *"config list"*)
-                    echo '{{"registry":"https://registry.npmjs.org/"}}'; exit 0 ;;
-                  *"config get minimumReleaseAge "*)
-                    echo 10080; exit 0 ;;
+                    echo '{{"registry":"https://registry.npmjs.org/","minimumReleaseAge":10080}}'; exit 0 ;;
                   *"--version"*)
                     {version} ;;
             "#},
@@ -1986,9 +1949,7 @@ async fn no_window_runs_no_verification() -> eyre::Result<()> {
             &root,
             &formatdoc! {r#"
                   *"config list"*)
-                    echo '{{"registry":"https://registry.npmjs.org/"}}'; exit 0 ;;
-                  *"config get minimumReleaseAge "*)
-                    echo '{window}'; exit 0 ;;
+                    echo '{{"registry":"https://registry.npmjs.org/","minimumReleaseAge":{window}}}'; exit 0 ;;
                   *"--version"*)
                     echo '{version}'; exit 0 ;;
             "#},
@@ -2023,8 +1984,6 @@ async fn a_verification_publishes_only_a_passing_lock() -> eyre::Result<()> {
         let script = fake_pnpm_with_exclusions(
             &root,
             &formatdoc! {r#"
-                  *"config get minimumReleaseAge "*)
-                    echo 1440; exit 0 ;;
                   *"--frozen-lockfile"*)
                     echo '# verified' >> pnpm-lock.yaml; {verdict} ;;
             "#},
@@ -2344,9 +2303,7 @@ async fn the_effective_window_decides_the_floor() -> eyre::Result<()> {
             &root,
             &formatdoc! {r#"
                   *"config list"*)
-                    echo '{{"registry":"https://registry.npmjs.org/"}}'; exit 0 ;;
-                  *"config get minimumReleaseAge"*)
-                    echo '{minutes}'; exit 0 ;;
+                    echo '{{"registry":"https://registry.npmjs.org/","minimumReleaseAge":{minutes}}}'; exit 0 ;;
             "#},
             &[],
         )?;
@@ -2650,7 +2607,7 @@ fn legs(root: &Utf8Path) -> Vec<String> {
     std::fs::read_to_string(root.join(".git/legs.log"))
         .unwrap_or_default()
         .lines()
-        .filter(|line| !line.starts_with("config get "))
+        .filter(|line| !line.starts_with("config list "))
         .map(str::to_string)
         .collect()
 }
@@ -6967,14 +6924,18 @@ async fn a_catalog_line_is_held_while_the_plain_range_line_lands() -> eyre::Resu
         ..Plan::default()
     };
 
+    let mut plan = plan;
+    let held = tool
+        .static_holds(&project(&root), &mut plan.changes, &[])
+        .await?;
     let report = apply(&tool, &project(&root), plan).await?;
 
     let [applied] = report.applied.as_slice() else {
         panic!("{:?}", report.applied);
     };
     assert_eq!(applied.from.as_str(), "18.3.1");
-    let [held] = report.skipped.as_slice() else {
-        panic!("{:?}", report.skipped);
+    let [held] = held.as_slice() else {
+        panic!("{held:?}");
     };
     assert_eq!(held.change.from.as_str(), "18.2.0");
     assert_eq!(held.reason, SkipReason::NotEligible);
@@ -7143,13 +7104,12 @@ fn excluded_declarations_do_not_hold_a_transitive_copy() -> eyre::Result<()> {
             },
         ],
     )?;
-    let everyone = managed_importer_declarations::<Pnpm>(Some(&lock), &HashSet::new());
+    let everyone = Pnpm::member_sources(&lock).declared_names();
     assert!(everyone.contains("foo") && everyone.contains("bar"));
     let excluded = HashSet::from(["legacy".to_string()]);
-    let managed = managed_importer_declarations::<Pnpm>(Some(&lock), &excluded);
+    let managed = Pnpm::member_sources_excluding(&lock, &excluded).declared_names();
     assert!(managed.contains("bar"));
     assert!(!managed.contains("foo"));
-    assert!(managed_importer_declarations::<Pnpm>(None, &excluded).is_empty());
     Ok(())
 }
 
@@ -7535,4 +7495,123 @@ async fn confirmed_identities(
     let mut deps = vec![granted("lodash"), granted("@corp/api")];
     tool.confirm_advisory_identities(project, &mut deps).await;
     Ok(deps.into_iter().map(|dep| dep.advisory_identity).collect())
+}
+
+#[tokio::test]
+async fn project_holds_leave_no_request_and_name_the_entry() -> eyre::Result<()> {
+    let (_dir, root) = tempdir_root()?;
+    let lock = workspace(
+        &root,
+        &[
+            Importer {
+                path: ".",
+                name: "pond",
+                deps: vec![
+                    ("pebble", "^1", "1.0.0"),
+                    ("shell", "^1", "1.0.0"),
+                    ("tide", "catalog:sea", "1.0.0"),
+                ],
+            },
+            Importer {
+                path: "bank",
+                name: "bank",
+                deps: vec![("tide", "^1", "1.0.0")],
+            },
+        ],
+    )?;
+    std::fs::write(root.join("pnpm-lock.yaml"), lock)?;
+    let tool = tool_with(&fake_pnpm(
+        &root,
+        indoc! {r#"
+        'config list --json')
+            echo '{"overrides":{"pebble":"1.0.0"},"patched-dependencies":{"shell@1.0.0":"fix.patch"}}'; exit 0 ;;
+    "#},
+    )?)?;
+    let mut changes = vec![
+        change("pebble", "1.0.0", "1.1.0", &[("pond", ".")]),
+        change("shell", "1.0.0", "1.1.0", &[("pond", ".")]),
+        change("tide", "1.0.0", "1.1.0", &[("pond", "."), ("bank", "bank")]),
+    ];
+    let held = tool
+        .static_holds(&project(&root), &mut changes, &[])
+        .await?;
+    assert_eq!(changes, [] as [Change; 0]);
+    assert_eq!(held.len(), 3);
+    for (hold, entry) in held.iter().zip([
+        "overrides[pebble]",
+        "patchedDependencies[shell@1.0.0]",
+        "catalogs.sea.tide",
+    ]) {
+        assert_eq!(hold.reason, SkipReason::NotEligible);
+        let detail = hold.detail.as_deref().unwrap_or_default();
+        assert!(
+            detail.contains("pnpm-workspace.yaml") && detail.contains(entry),
+            "{detail}"
+        );
+    }
+    assert_eq!(legs(&root), [] as [String; 0]);
+    Ok(())
+}
+
+#[tokio::test]
+async fn only_older_pnpm_applies_manifest_overrides_missing_from_the_listing() -> eyre::Result<()> {
+    for version in ["9.15.9", "10.34.9", "11.8.0"] {
+        let (_dir, root) = tempdir_root()?;
+        let (_, mut plan) = single_direct_dependency(&root)?;
+        std::fs::write(
+            root.join("package.json"),
+            r#"{"dependencies":{"foo":"^1"},"pnpm":{"overrides":{"foo":"1.0.0"}}}"#,
+        )?;
+        let tool = tool_with(&fake_pnpm(
+            &root,
+            &format!("'--version') echo '{version}'; exit 0 ;;"),
+        )?)?;
+        let skipped = tool
+            .static_holds(&project(&root), &mut plan.changes, &[])
+            .await?;
+        if version == "11.8.0" {
+            assert_eq!(skipped.len(), 0, "{skipped:?}");
+        } else {
+            assert!(skipped[0].detail.as_deref().is_some_and(
+                |text| text.contains("package.json") && text.contains("overrides[foo]")
+            ));
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn one_listing_per_root_and_settings_content_including_native_writes() -> eyre::Result<()> {
+    let (_dir, root) = tempdir_root()?;
+    let (_, plan) = single_direct_dependency(&root)?;
+    let script = fake_pnpm(
+        &root,
+        indoc! {r#"
+        'config list --json')
+            if grep -q minimumReleaseAge pnpm-workspace.yaml; then
+              echo '{"minimum-release-age":60}'
+            else
+              echo '{"minimum-release-age":20}'
+            fi
+            exit 0 ;;
+    "#},
+    )?;
+    let tool = tool_with(&script)?;
+    let project = project(&root);
+    let mut changes = plan.changes;
+    tool.static_holds(&project, &mut changes, &[]).await?;
+    tool.joint_update_exclusions(&project, &[]).await?;
+    assert_eq!(tool.settings(&root).await?.gate.minutes, Listed::Set(20));
+    let calls = || read(&root, ".git/legs.log").map(|log| log.lines().count());
+    assert_eq!(calls()?, 1);
+    let mut state = gate_state(&project)?;
+    let path = Utf8Path::new("pnpm-workspace.yaml");
+    state.write_owned(path, b"minimumReleaseAge: 60")?;
+    assert_eq!(tool.settings(&root).await?.gate.minutes, Listed::Set(60));
+    assert_eq!(calls()?, 2);
+    let (_other_dir, other) = tempdir_root()?;
+    single_direct_dependency(&other)?;
+    assert_eq!(tool.settings(&other).await?.gate.minutes, Listed::Set(20));
+    assert_eq!(read(&other, ".git/legs.log")?.lines().count(), 1);
+    Ok(())
 }

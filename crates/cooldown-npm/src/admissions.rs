@@ -75,7 +75,7 @@ impl NativeFloor {
 
 /// The `minimumReleaseAge` pnpm `version` applies when no configuration sets one, in minutes.
 ///
-/// pnpm 11 gates every resolve by a day unless configured otherwise, and its `config get`
+/// pnpm 11 gates every resolve by a day unless configured otherwise, and its `config list`
 /// reports nothing for that built-in default (`minimum-release-age` in pnpm's defaults).
 /// Earlier releases apply none.
 /// An unreadable version is read as pnpm 11, the release cooldown is tested against.
@@ -493,8 +493,8 @@ pub(crate) fn all_mature(
 /// loads too.
 ///
 /// A listing that cannot be read may name one.
-pub(crate) fn configures_pnpmfile(listing: &str) -> bool {
-    let Ok(serde_json::Value::Object(config)) = serde_json::from_str(listing) else {
+pub(crate) fn configures_pnpmfile(listing: &serde_json::Value) -> bool {
+    let serde_json::Value::Object(config) = listing else {
         return true;
     };
     config.iter().any(|(key, value)| {
@@ -529,8 +529,8 @@ impl EffectiveGate {
     /// Reads the settings from `listing`, under pnpm 11's spelling or pnpm 10's.
     ///
     /// Returns `None` when the listing is no JSON object.
-    pub(crate) fn from_listing(listing: &str) -> Option<Self> {
-        let serde_json::Value::Object(config) = serde_json::from_str(listing).ok()? else {
+    pub(crate) fn from_listing(listing: serde_json::Value) -> Option<Self> {
+        let serde_json::Value::Object(config) = listing else {
             return None;
         };
         let mut gate = EffectiveGate {
@@ -969,7 +969,10 @@ mod tests {
             "not json",
         ];
         for listing in loads {
-            assert!(configures_pnpmfile(listing), "{listing}");
+            assert!(
+                configures_pnpmfile(&serde_json::from_str(listing).unwrap_or_default()),
+                "{listing}"
+            );
         }
         let none = [
             r#"{"registry":"https://registry.npmjs.org/"}"#,
@@ -977,7 +980,10 @@ mod tests {
             r#"{"configDependencies":{"@corp/patches":"1.0.0+sha512-a"}}"#,
         ];
         for listing in none {
-            assert!(!configures_pnpmfile(listing), "{listing}");
+            assert!(
+                !configures_pnpmfile(&serde_json::from_str(listing).unwrap_or_default()),
+                "{listing}"
+            );
         }
     }
 
@@ -1097,7 +1103,7 @@ mod tests {
         let entries = <crate::lock::Pnpm as crate::lock::NodeLock>::parse(lock)?;
         // pnpm 11 reports a workspace `registries:` map as its own object.
         let effective = overrides_from_effective_config(
-            r#"{"registry":"https://registry.npmjs.org/","registries":{"default":"https://registry.npmjs.org/","@corp":"https://npm.corp.example/"}}"#,
+            &serde_json::json!({"registry":"https://registry.npmjs.org/","registries":{"default":"https://registry.npmjs.org/","@corp":"https://npm.corp.example/"}}),
             EffectiveRegistryQuery::Proves,
         );
 
@@ -1205,7 +1211,8 @@ mod tests {
             r#"{"minimumReleaseAge":60,"minimumReleaseAgeExclude":["a"],"minimumReleaseAgeStrict":false}"#,
             r#"{"minimum-release-age":60,"minimum-release-age-exclude":["a"],"minimum-release-age-strict":false}"#,
         ] {
-            let gate = EffectiveGate::from_listing(listing).expect("a readable listing");
+            let gate = EffectiveGate::from_listing(serde_json::from_str(listing).unwrap())
+                .expect("a readable listing");
             assert_eq!(gate.minutes, Listed::Set(60), "{listing}");
             assert_eq!(gate.rules, Listed::Set(vec!["a".to_string()]), "{listing}");
             assert!(gate.relaxed, "{listing}");
@@ -1219,7 +1226,8 @@ mod tests {
             r#"{"minimumReleaseAge":"10080"}"#,
             r#"{"minimumReleaseAge":" 10080 "}"#,
         ] {
-            let gate = EffectiveGate::from_listing(listing).expect("a readable listing");
+            let gate = EffectiveGate::from_listing(serde_json::from_str(listing).unwrap())
+                .expect("a readable listing");
             assert_eq!(gate.minutes, Listed::Set(10080), "{listing}");
         }
     }

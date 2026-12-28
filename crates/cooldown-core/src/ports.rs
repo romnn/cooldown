@@ -1094,6 +1094,23 @@ pub trait ToolWrite: Send + Sync {
         Ok(())
     }
 
+    /// Removes changes the project prevents the writer from requesting, before any trial.
+    ///
+    /// The caller reports the returned holds against the final graph.
+    /// A resolve can still move a held copy as a consequence of another request.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`CoreError`] when the project's constraints cannot be read.
+    async fn static_holds(
+        &self,
+        _project: &Project,
+        _changes: &mut Vec<Change>,
+        _excluded: &[crate::MemberRef],
+    ) -> Result<Vec<crate::Skipped>> {
+        Ok(Vec::new())
+    }
+
     /// Selects where the resolver trials of a run that changes the source project run.
     fn mutation_execution(&self) -> MutationExecution<'_> {
         MutationExecution::InPlace

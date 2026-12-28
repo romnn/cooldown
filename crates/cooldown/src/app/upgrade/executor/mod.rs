@@ -3006,11 +3006,31 @@ impl<'a, 'b> ProjectUpgradeExecutor<'a, 'b> {
             planned.push(change);
         }
         sort_planned_changes(&mut planned);
+        if let Err(error) = self.record_static_holds(&mut planned).await {
+            self.record_project_error(&error, None);
+            planned.clear();
+            deferred.clear();
+        }
         self.record_first_plan(judged, deferred_copies);
         PlannedUpgrade {
             changes: planned,
             deferred,
         }
+    }
+
+    async fn record_static_holds(
+        &mut self,
+        planned: &mut Vec<Change>,
+    ) -> cooldown_core::Result<()> {
+        let held = self
+            .ctx
+            .writer
+            .static_holds(&self.ctx.pctx.project, planned, &self.excluded_members)
+            .await?;
+        let mut outcome = BatchOutcome::default();
+        self.add_batch_skips(&mut outcome, held);
+        self.acc.items.append(&mut outcome.items);
+        Ok(())
     }
 
     /// Keeps a first plan's facts, and the copies it deferred to a follower replan, when

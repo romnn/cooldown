@@ -193,6 +193,7 @@ struct Coupled {
 /// How the fake resolver reacts to a plan.
 #[derive(Default)]
 struct Script {
+    unrequested: Option<HeldCopy>,
     holds: Vec<Hold>,
     held_copies: Vec<HeldCopy>,
     displacement: Option<Displacement>,
@@ -770,6 +771,28 @@ impl ReleaseFetcher for FakeNode {
 impl ToolWrite for FakeNode {
     fn mutation_tool(&self) -> ToolId {
         NODE
+    }
+
+    async fn static_holds(
+        &self,
+        _project: &Project,
+        changes: &mut Vec<Change>,
+        _excluded: &[MemberRef],
+    ) -> cooldown_core::Result<Vec<Skipped>> {
+        Ok(changes
+            .extract_if(.., |change| {
+                self.script
+                    .unrequested
+                    .as_ref()
+                    .is_some_and(|copy| copy.matches(change))
+            })
+            .map(|change| Skipped {
+                change,
+                reason: SkipReason::MultiVersionHeld,
+                offending: None,
+                detail: Some("declared on another line".into()),
+            })
+            .collect())
     }
 
     fn target_fallback(&self) -> TargetFallback {
@@ -4012,5 +4035,66 @@ async fn a_declared_copy_moved_onto_a_locked_major_needs_the_flag() -> eyre::Res
             ),
         ]
     );
+    Ok(())
+}
+
+#[tokio::test]
+async fn an_unrequested_copy_costs_no_trial_and_can_still_float() -> eyre::Result<()> {
+    for companion in [false, true] {
+        let fake = FakeNode::new(
+            TargetFallback::CurrentLine,
+            Script {
+                unrequested: Some(HeldCopy {
+                    name: "sprig",
+                    from: "1.0.0",
+                    to: "1.1.0",
+                }),
+                float: Some(Float {
+                    trigger: "bough",
+                    floated: "sprig",
+                    from: "1.0.0",
+                    to: "1.1.0",
+                }),
+                ..Script::default()
+            },
+        )
+        .with_transitive_advance()
+        .with_releases("sprig", &[("1.0.0", false), ("1.1.0", false)])
+        .with_releases("bough", &[("1.0.0", false), ("1.1.0", false)]);
+        let mut fake = fake;
+        fake.undeclared = &["sprig"];
+        let mut initial = vec![("sprig", "1.0.0"), ("sprig#declared", "1.1.0")];
+        if companion {
+            initial.push(("bough", "1.0.0"));
+        }
+        let fixture = fixture(fake, &initial)?;
+        let outcome = fixture.workspace.upgrade(&RunOpts::default()).await;
+        assert!(outcome.errors.is_empty(), "{:?}", outcome.errors);
+        if companion {
+            assert_eq!(
+                fixture.fake.trials(),
+                [vec!["bough@1.1.0", "float:sprig@1.1.0"]]
+            );
+            assert_eq!(
+                rows(&outcome.items),
+                sorted(vec![
+                    applied("sprig", "1.0.0", "1.1.0"),
+                    applied("bough", "1.0.0", "1.1.0")
+                ])
+            );
+        } else {
+            assert_eq!(fixture.fake.trials(), [] as [Vec<String>; 0]);
+            assert_eq!(
+                rows(&outcome.items),
+                [skipped(
+                    "sprig",
+                    "1.0.0",
+                    "1.1.0",
+                    SkipReason::MultiVersionHeld,
+                    "declared on another line"
+                )]
+            );
+        }
+    }
     Ok(())
 }
