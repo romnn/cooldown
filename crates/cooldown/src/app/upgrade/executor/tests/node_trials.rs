@@ -106,6 +106,17 @@ struct Hold {
     detail: Option<&'static str>,
 }
 
+impl Hold {
+    fn skipped(&self, change: &Change) -> Skipped {
+        Skipped {
+            change: change.clone(),
+            reason: self.reason,
+            offending: self.offending.map(package),
+            detail: self.detail.map(str::to_string),
+        }
+    }
+}
+
 /// A companion whose landing floats another locked package, the way a joint resolve moves a
 /// shared dependency the plan does not land itself (absent from the plan, or held in it).
 /// Each float is logged into its trial as `float:<name>@<version>`.
@@ -193,7 +204,7 @@ struct Coupled {
 /// How the fake resolver reacts to a plan.
 #[derive(Default)]
 struct Script {
-    unrequested: Option<HeldCopy>,
+    unrequested: Vec<Hold>,
     holds: Vec<Hold>,
     held_copies: Vec<HeldCopy>,
     displacement: Option<Displacement>,
@@ -420,12 +431,7 @@ impl FakeNode {
             });
         }
         if let Some(hold) = self.script.holds.iter().find(|hold| hold.target == target) {
-            return Some(Skipped {
-                change: change.clone(),
-                reason: hold.reason,
-                offending: hold.offending.map(package),
-                detail: hold.detail.map(str::to_string),
-            });
+            return Some(hold.skipped(change));
         }
         if let Some((dependent, companion)) = self.script.requires
             && target == dependent
@@ -779,20 +785,21 @@ impl ToolWrite for FakeNode {
         changes: &mut Vec<Change>,
         _excluded: &[MemberRef],
     ) -> cooldown_core::Result<Vec<Skipped>> {
-        Ok(changes
-            .extract_if(.., |change| {
-                self.script
-                    .unrequested
-                    .as_ref()
-                    .is_some_and(|copy| copy.matches(change))
-            })
-            .map(|change| Skipped {
-                change,
-                reason: SkipReason::MultiVersionHeld,
-                offending: None,
-                detail: Some("declared on another line".into()),
-            })
-            .collect())
+        let mut skipped = Vec::new();
+        changes.retain(|change| {
+            let target = format!("{}@{}", change.package.name, change.to);
+            let Some(hold) = self
+                .script
+                .unrequested
+                .iter()
+                .find(|hold| hold.target == target)
+            else {
+                return true;
+            };
+            skipped.push(hold.skipped(change));
+            false
+        });
+        Ok(skipped)
     }
 
     fn target_fallback(&self) -> TargetFallback {
@@ -4087,6 +4094,15 @@ async fn an_unrequested_copy_costs_no_trial_and_can_still_float() -> eyre::Resul
     Ok(())
 }
 
+fn sprig_hold(target: &'static str) -> Hold {
+    Hold {
+        target,
+        reason: SkipReason::MultiVersionHeld,
+        offending: None,
+        detail: Some("declared on another line"),
+    }
+}
+
 fn held_sprig() -> HeldCopy {
     HeldCopy {
         name: "sprig",
@@ -4099,7 +4115,7 @@ fn with_held_sprig(script: Script) -> FakeNode {
     let mut fake = FakeNode::new(
         TargetFallback::CurrentLine,
         Script {
-            unrequested: Some(held_sprig()),
+            unrequested: vec![sprig_hold("sprig@1.1.0")],
             ..script
         },
     )
@@ -4188,6 +4204,92 @@ async fn a_removed_copy_no_longer_blames_the_other_declaration() -> eyre::Result
     assert_eq!(
         rows(&outcome.items),
         vec![applied("bough", "1.0.0", "1.1.0")]
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_bound_that_also_excludes_the_current_line_starts_no_trial() -> eyre::Result<()> {
+    let unrequested = ["linden@2.0.0", "linden@1.1.0"].map(|target| Hold {
+        target,
+        reason: SkipReason::DeclaredBoundHeld,
+        offending: None,
+        detail: Some("catalog.linden"),
+    });
+    let fake = FakeNode::new(
+        TargetFallback::CurrentLine,
+        Script {
+            unrequested: unrequested.into(),
+            ..Script::default()
+        },
+    )
+    .with_releases(
+        "linden",
+        &[("1.0.0", false), ("1.1.0", false), ("2.0.0", false)],
+    );
+    let fixture = fixture(fake, &[("linden", "1.0.0")])?;
+    let outcome = fixture.workspace.upgrade(&major()).await;
+    assert_eq!(fixture.fake.trials(), [] as [Vec<String>; 0]);
+    assert_eq!(
+        rows(&outcome.items),
+        [skipped(
+            "linden",
+            "1.0.0",
+            "2.0.0",
+            SkipReason::DeclaredBoundHeld,
+            "catalog.linden"
+        )]
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_fix_withholds_a_held_downgrade_that_moves_only_in_part() -> eyre::Result<()> {
+    let mut fake = FakeNode::new(
+        TargetFallback::CurrentLine,
+        Script {
+            unrequested: vec![sprig_hold("sprig@1.0.0")],
+            partial_float: Some(PartialFloat {
+                trigger: "bough",
+                copy: HeldCopy {
+                    name: "sprig",
+                    from: "1.1.0",
+                    to: "1.0.0",
+                },
+            }),
+            ..Script::default()
+        },
+    )
+    .with_transitive_advance()
+    .with_releases("bough", &[("1.0.0", false), ("1.1.0", true)])
+    .with_releases(
+        "sprig",
+        &[("1.0.0", false), ("1.1.0", true), ("2.0.0", false)],
+    );
+    fake.undeclared = &["sprig", "sprig#partial"];
+    let fixture = fixture(
+        fake,
+        &[
+            ("sprig", "1.1.0"),
+            ("sprig#declared", "2.0.0"),
+            ("bough", "1.1.0"),
+        ],
+    )?;
+    let outcome = fixture.workspace.fix(&RunOpts::default()).await;
+    assert!(outcome.errors.is_empty(), "{:?}", outcome.errors);
+    assert_eq!(locked(&fixture, "sprig#partial")?.as_deref(), Some("1.0.0"));
+    assert_eq!(
+        rows(&outcome.items),
+        sorted(vec![
+            applied("bough", "1.1.0", "1.0.0"),
+            skipped(
+                "sprig",
+                "1.1.0",
+                "1.0.0",
+                SkipReason::MultiVersionHeld,
+                "declared on another line"
+            )
+        ])
     );
     Ok(())
 }

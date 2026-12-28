@@ -7083,36 +7083,6 @@ async fn excluded_importers_neither_pin_nor_bound_managed_rows() -> eyre::Result
     Ok(())
 }
 
-/// A transitive copy of a name only an excluded importer declares is not "declared elsewhere":
-/// the excluded declaration is not the run's, so the copy keeps the override leg instead of
-/// being held on its own line.
-#[test]
-fn excluded_declarations_do_not_hold_a_transitive_copy() -> eyre::Result<()> {
-    let (_dir, root) = tempdir_root()?;
-    let lock = workspace(
-        &root,
-        &[
-            Importer {
-                path: "app",
-                name: "app",
-                deps: vec![("bar", "^1.0.0", "1.0.0")],
-            },
-            Importer {
-                path: "legacy",
-                name: "legacy",
-                deps: vec![("foo", "^2.0.0", "2.1.0")],
-            },
-        ],
-    )?;
-    let everyone = Pnpm::member_sources(&lock).declared_names();
-    assert!(everyone.contains("foo") && everyone.contains("bar"));
-    let excluded = HashSet::from(["legacy".to_string()]);
-    let managed = Pnpm::member_sources_excluding(&lock, &excluded).declared_names();
-    assert!(managed.contains("bar"));
-    assert!(!managed.contains("foo"));
-    Ok(())
-}
-
 /// A settlement that re-declares an excluded importer's dependency — its `specifier:` changes,
 /// which pnpm never does on its own — is refused: that is a stale excluded importer refreshed or
 /// an override that reached it, not a unification within the declared range.
@@ -7500,8 +7470,8 @@ async fn confirmed_identities(
 #[tokio::test]
 async fn project_holds_leave_no_request_and_name_the_entry() -> eyre::Result<()> {
     let (_dir, root) = tempdir_root()?;
-    // A reduced pnpm 10.34.9 lock, with the packages renamed. Both the override
-    // and the importer specifier record the manifest value despite the listing.
+    // A reduced pnpm 10.34.9 lock, with the packages renamed. The lock records
+    // the manifest override despite the conflicting workspace setting.
     let lock = indoc! {"
         lockfileVersion: '9.0'
         catalogs:
@@ -7515,12 +7485,18 @@ async fn project_holds_leave_no_request_and_name_the_entry() -> eyre::Result<()>
           .:
             dependencies:
               shell: {specifier: ^6, version: 6.3.0(patch_hash=abc)}
-              pebble: {specifier: 1.0.0, version: 1.0.0}
+              bank: {specifier: ^1, version: 1.0.0}
               tide: {specifier: 'catalog:sea', version: 8.4.49}
         packages:
           shell@6.3.0: {}
           pebble@1.0.0: {}
+          bank@1.0.0: {}
           tide@8.4.49: {}
+        snapshots:
+          bank@1.0.0:
+            dependencies:
+              pebble: 1.0.0
+          pebble@1.0.0: {}
     "};
     std::fs::write(root.join("pnpm-lock.yaml"), lock)?;
     std::fs::write(
@@ -7538,7 +7514,7 @@ async fn project_holds_leave_no_request_and_name_the_entry() -> eyre::Result<()>
     std::fs::write(
         root.join("package.json"),
         indoc! {r#"
-        {"name":"pond","dependencies":{"pebble":"^1","shell":"^6","tide":"catalog:sea"},
+        {"name":"pond","dependencies":{"bank":"^1","shell":"^6","tide":"catalog:sea"},
          "pnpm":{"overrides":{"pebble":"1.0.0"}}}
     "#},
     )?;
@@ -7550,7 +7526,7 @@ async fn project_holds_leave_no_request_and_name_the_entry() -> eyre::Result<()>
     "#},
     )?)?;
     let mut changes = vec![
-        change("pebble", "1.0.0", "1.1.0", &[("pond", ".")]),
+        transitive("pebble", "1.0.0", "1.1.0"),
         change("shell", "6.3.0", "7.0.0", &[("pond", ".")]),
         change("tide", "8.4.49", "8.5.35", &[("pond", ".")]),
     ];
@@ -7655,6 +7631,12 @@ async fn only_a_refusing_catalog_blocks_a_mixed_copy() -> eyre::Result<()> {
             .await?;
         if blocked {
             assert_eq!(held.len(), 1);
+            let reason = if excluded.is_some() {
+                SkipReason::NotEligible
+            } else {
+                SkipReason::DeclaredBoundHeld
+            };
+            assert_eq!(held[0].reason, reason);
             assert!(
                 held[0]
                     .detail

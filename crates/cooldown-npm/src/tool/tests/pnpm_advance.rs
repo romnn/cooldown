@@ -719,3 +719,31 @@ fn a_hold_explains_the_binding_of_each_original_dependent() -> eyre::Result<()> 
     );
     Ok(())
 }
+
+#[test]
+fn no_selector_is_issued_without_a_safe_scope() -> eyre::Result<()> {
+    let lock = ANSI_REGEX.replace("ansi-regex: 6.2.2", "moss: 1.0.0");
+    let Advance { verdicts, pins } = advance(
+        &plan(vec![
+            transitive("ansi-regex", "6.2.2", "6.5.0"),
+            transitive("moss", "unknown", "1.1.0"),
+        ]),
+        &lock,
+    )?;
+    assert!(pins.is_empty(), "{pins:?}");
+    assert_eq!(verdicts.len(), 2);
+    assert_eq!(verdicts[0].reason, SkipReason::MultiVersionHeld);
+    assert_eq!(verdicts[1].reason, SkipReason::NotEligible);
+    for (hold, reason) in verdicts
+        .iter()
+        .zip(["no dependent", "no safe override scope"])
+    {
+        assert!(
+            hold.detail
+                .as_deref()
+                .is_some_and(|text| text.contains(reason)),
+            "{hold:?}"
+        );
+    }
+    Ok(())
+}

@@ -6,12 +6,10 @@
   It installs the lock that passed verification without asking the resolver to reproduce it.
 - **Rollbacks leave unchanged files untouched.**
   This saves a write and sync for each unchanged manifest in a large workspace.
-- **pnpm: `upgrade` and `outdated` name the catalog, override or patch that holds a package,** and no
-  longer try the move in every attempt.
-- **pnpm: a partial move of a held copy no longer counts as an applied upgrade.**
-  `outdated --transitive` drops the hold when the last dependency on that copy disappears.
-- **cooldown reuses successful pnpm settings queries during a run** for the same project root
-  and unchanged project settings files.
+- **For pnpm, `upgrade` and `outdated` name the catalog, override or patch that blocks an update.**
+  cooldown skips those requests and can still try a version the catalog allows.
+- **cooldown reuses successful pnpm settings queries for the same project during a run.**
+  It asks again when the project settings files change.
 - **Breaking:** **Go uses only local caches with `--offline`.**
   If you select a Go project, `upgrade` and `fix` exit with 2 before changing any project.
 - **Go: the settings that cooldown asks `go` for are no longer written to traces,** since a proxy can

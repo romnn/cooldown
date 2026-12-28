@@ -3610,7 +3610,6 @@ async fn confirmation_withholds_identities_the_effective_registry_reroutes() {
         "the effective scope routing vetoes what the lock granted"
     );
 
-    // A failing query is asked once (memoized) and withholds everything.
     let script = effective_config_script(&root, "exit 1");
     let mut failing = tool();
     failing.cmd = crate::nodecmd::NodeCmd::with_bin(script.as_str());

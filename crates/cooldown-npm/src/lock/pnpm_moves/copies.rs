@@ -210,10 +210,13 @@ impl CopyLanding {
             && self.unpaired.is_empty()
     }
 
-    /// Whether the copy was replaced: some edge moved to exactly the target, and every other edge
-    /// either did too or no longer requires the name.
+    /// A new consumer can keep the old copy even when all its original consumers moved
+    /// to the target or dropped their requirement.
     pub(crate) fn replaced(&self) -> bool {
-        !self.reached.is_empty() && self.behind.is_empty() && self.unpaired.is_empty()
+        !self.remains
+            && !self.reached.is_empty()
+            && self.behind.is_empty()
+            && self.unpaired.is_empty()
     }
 
     /// Whether the edges explain a copy the resolve did not replace in more detail than an
@@ -748,9 +751,15 @@ pub(crate) mod tests {
         };
         let ledger = ledger(&lock("1.0.0", "1.1.0"), &lock("1.1.0", "1.2.0"))?;
 
-        for (from, to) in [("1.0.0", "1.1.0"), ("1.1.0", "1.2.0")] {
-            assert!(ledger.landing(&transitive("leaf", from, to)).replaced());
-        }
+        assert!(
+            ledger
+                .landing(&transitive("leaf", "1.0.0", "1.1.0"))
+                .replaced()
+        );
+        // p@2 moved its edge, but p@1 now needs the very version it left.
+        let rebound = ledger.landing(&transitive("leaf", "1.1.0", "1.2.0"));
+        assert_eq!(rebound.reached, BTreeSet::from(["p@2.0.0".into()]));
+        assert!(!rebound.replaced(), "{rebound:?}");
         assert!(
             !ledger
                 .landing(&transitive("leaf", "1.0.0", "1.2.0"))

@@ -95,7 +95,7 @@ impl Locked {
         let from = change.from.as_str();
         let incoming = selectors.incoming(change);
         if change.direct {
-            if let Some(catalog) = self.catalog(change, owners) {
+            if let Some((catalog, reason)) = self.catalog(change, owners) {
                 let default = self
                     .authored
                     .workspace
@@ -106,12 +106,17 @@ impl Locked {
                 } else {
                     format!("catalogs.{catalog}.{name}")
                 };
-                return hold(
-                    SkipReason::NotEligible,
+                let detail = if reason == SkipReason::DeclaredBoundHeld {
+                    format!(
+                        "{entry} in pnpm-workspace.yaml excludes {name}@{}",
+                        change.to
+                    )
+                } else {
                     format!(
                         "{name} is catalog-managed. Edit {entry} in pnpm-workspace.yaml to move it"
-                    ),
-                );
+                    )
+                };
+                return hold(reason, detail);
             }
         } else if let Some(owner) = owners
             .iter()
@@ -122,7 +127,7 @@ impl Locked {
             return hold(
                 SkipReason::MultiVersionHeld,
                 format!(
-                    "importers declare {name} at another line through {} in {path}. A temporary override could also move that declaration",
+                    "{path} declares {name} on another line through {}. cooldown does not move the indirect copy on its own",
                     owner.slot
                 ),
             );
@@ -135,6 +140,7 @@ impl Locked {
             );
         }
         let patch = format!("{name}@{from}");
+        // The lock cannot predict a new consumer of this patch arriving in the same resolve.
         if patch_required
             && let Some(record) = self.patched_dependencies.get(&patch)
             && !incoming.is_empty()
@@ -175,7 +181,11 @@ impl Locked {
         )
     }
 
-    fn catalog<'a>(&self, change: &Change, owners: &[Declaration<'a>]) -> Option<&'a str> {
+    fn catalog<'a>(
+        &self,
+        change: &Change,
+        owners: &[Declaration<'a>],
+    ) -> Option<(&'a str, SkipReason)> {
         let name = &change.package.name;
         let sources: BTreeSet<_> = owners
             .iter()
@@ -183,6 +193,11 @@ impl Locked {
             .map(|d| d.entry.specifier.as_deref()?.strip_prefix("catalog:"))
             .collect();
         let mixed = sources.contains(&None);
+        let reason = if mixed {
+            SkipReason::DeclaredBoundHeld
+        } else {
+            SkipReason::NotEligible
+        };
         sources
             .into_iter()
             .flatten()
@@ -199,6 +214,7 @@ impl Locked {
                     || range
                         .is_some_and(|r| range_match(r, change.to.as_str()) == RangeMatch::Excludes)
             })
+            .map(|key| (key, reason))
     }
 
     // A parent selector takes precedence over a global one. If selectors overlap

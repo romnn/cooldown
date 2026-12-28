@@ -4315,3 +4315,44 @@ fn an_override_that_follows_a_pin_moves_with_an_authorized_downgrade() -> eyre::
     assert_eq!(fixed.skip_detail_for("chalk"), None);
     assert_bare_pnpm_accepts_the_lock(&fixture, "verify-reference")
 }
+
+#[test]
+fn a_mixed_catalog_bound_allows_the_current_line_as_the_only_upgrade() -> eyre::Result<()> {
+    skip_if_missing!("pnpm", Ok(()));
+    let fixture = Fixture::pnpm().tag_independent();
+    fixture.write(
+        "pnpm-workspace.yaml",
+        indoc! {"
+        packages: ['grove']
+        catalog:
+          nanoid: ^3.1.0
+    "},
+    );
+    fixture.write(
+        "package.json",
+        r#"{"name":"aspen","private":true,"dependencies":{"nanoid":"catalog:"}}"#,
+    );
+    fixture.write(
+        "grove/package.json",
+        r#"{"name":"grove","dependencies":{"nanoid":"^3.1.0"}}"#,
+    );
+    seed_lock(&fixture, CARET_SPELLING_SEED);
+    let report = fixture.cooldown_json(&["upgrade", "--major", "--freeze", FREEZE]);
+    assert!(report.ok(), "{report:?}");
+    assert!(
+        report
+            .skipped_reasons_for("nanoid")
+            .contains("declared_bound_held"),
+        "{report:?}"
+    );
+    let landed = report
+        .applied_change_for("nanoid")
+        .expect("current-line upgrade");
+    assert_eq!(landed.to, "3.3.7", "{report:?}");
+    let lock = fixture.read_bytes("pnpm-lock.yaml");
+    for importer in [".", "grove"] {
+        let version = importer_version(&lock, importer, "nanoid");
+        assert_eq!(version.as_ref(), Some(&landed.to), "{importer}: {report:?}");
+    }
+    assert_bare_pnpm_accepts_the_lock(&fixture, "verify-importers")
+}
