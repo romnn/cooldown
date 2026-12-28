@@ -6,7 +6,7 @@ use crate::artifact::{artifact_id_from_url, newest_or_none, published_at_for_art
 use camino::{Utf8Path, Utf8PathBuf};
 use cooldown_core::{ArtifactId, CoreError, PackageId, RawArtifact, UnjudgedPackage};
 use jiff::Timestamp;
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 
 /// The `[package.source]` table — where uv resolved a package from.
 ///
@@ -204,6 +204,13 @@ impl Package {
         self.version.as_deref()
     }
 
+    fn undated(&self) -> bool {
+        let mut files = self.sdist.iter().chain(&self.wheels).peekable();
+        self.registry_version().is_some()
+            && files.peek().is_some()
+            && files.all(|file| file.upload_time.is_none())
+    }
+
     /// Yields every declared direct dependency name: normal + dev-group + optional-extra.
     pub fn all_direct_dep_names(&self) -> impl Iterator<Item = &str> {
         self.dependencies
@@ -288,8 +295,13 @@ fn parse_time(s: Option<&str>) -> Option<Timestamp> {
     s.and_then(|x| x.parse::<Timestamp>().ok())
 }
 
+/// The first `uv.lock` revision that records an upload time wherever the index gives one.
+const DATED_REVISION: u32 = 3;
+
 #[derive(Debug, serde::Deserialize)]
 struct UvLockToml {
+    #[serde(default)]
+    revision: u32,
     #[serde(default)]
     package: Vec<Package>,
     #[serde(default, rename = "requires-python")]
@@ -340,6 +352,8 @@ pub struct UvLock {
     pub members: Vec<String>,
     /// Whether the lock declares `conflicts`: extras or groups that cannot be installed together.
     pub declares_conflicts: bool,
+    /// Whether a file without an upload time comes from an index that gives none.
+    records_dates: bool,
 }
 
 impl UvLock {
@@ -360,6 +374,27 @@ impl UvLock {
             .collect()
     }
 
+    /// The locked copies of each package.
+    pub(crate) fn copies(&self) -> BTreeMap<&str, Vec<&Package>> {
+        let mut copies: BTreeMap<_, Vec<_>> = BTreeMap::new();
+        for package in &self.packages {
+            copies
+                .entry(package.name.as_str())
+                .or_default()
+                .push(package);
+        }
+        copies
+    }
+
+    /// The locked copies of each package whose index gives no upload times for one of them.
+    ///
+    /// Under a cutoff, uv finds no release of such a package, not even the locked one.
+    pub(crate) fn undated(&self) -> BTreeMap<&str, Vec<&Package>> {
+        let mut copies = self.copies();
+        copies.retain(|_, copies| self.records_dates && copies.iter().any(|copy| copy.undated()));
+        copies
+    }
+
     /// Parses the TOML contents of a `uv.lock` file.
     ///
     /// # Errors
@@ -378,6 +413,7 @@ impl UvLock {
             },
             members: raw.manifest.members,
             declares_conflicts: !raw.conflicts.is_empty(),
+            records_dates: raw.revision >= DATED_REVISION,
         })
     }
 

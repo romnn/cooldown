@@ -10,7 +10,7 @@ use crate::lock::{Package, UvLock};
 use crate::manifest;
 use crate::native::{parse_native, uv_table};
 use crate::pypi::{PYPI, PyPi};
-use crate::uvcmd::Uv;
+use crate::uvcmd::{Bounds, Uv, pins};
 use crate::{simple, version};
 use async_trait::async_trait;
 use camino::{Utf8Component, Utf8Path, Utf8PathBuf};
@@ -696,6 +696,28 @@ fn upgrade_bounds(lock: &UvLock, changes: &[Change]) -> Vec<String> {
     args
 }
 
+/// What a trial resolve of `changes` may choose: an upper bound for each package of the plan, and
+/// the locked version of every other package that uv would find no release of under a cutoff.
+fn trial_bounds(project: &Project, lock: &UvLock, changes: &[Change]) -> Bounds {
+    let mut bounds = Bounds {
+        packages: upgrade_bounds(lock, changes),
+        undated: BTreeSet::new(),
+    };
+    for (name, copies) in lock.undated() {
+        if cutoff::for_package(project, name).is_none() {
+            continue;
+        }
+        if !changes.iter().any(|change| change.package.name == name) {
+            let Some(pins) = pins(lock, &copies) else {
+                continue;
+            };
+            bounds.packages.extend(pins);
+        }
+        bounds.undated.insert(name.to_string());
+    }
+    bounds
+}
+
 /// A net version change `apply` derived from the before/after lock diff for a package the plan did not
 /// itself name — collateral movement the whole-graph re-resolve forced. Reported so no package's
 /// version change is ever silent: a forced downgrade of a non-candidate (e.g. `typer` regressing
@@ -764,7 +786,7 @@ impl UvTool {
         &self,
         project: &Project,
         plan: &Plan,
-        bounds: &[String],
+        bounds: &Bounds,
         state: &mut ProjectMutationState,
     ) -> Result<UvLock> {
         let upgrade = plan.changes.iter().any(|change| !change.downgrade);
@@ -955,7 +977,7 @@ impl UvTool {
         };
 
         let before = locked_versions(&lock);
-        let bounds = upgrade_bounds(&lock, &lock_plan.changes);
+        let bounds = trial_bounds(project, &lock, &lock_plan.changes);
         // A refusal of either resolve reaches the caller, which restores the journal
         // and isolates the candidates uv could not lock.
         let after_lock = self
@@ -1932,6 +1954,84 @@ mod tests {
                 STARTING_LOCK
             );
         }
+        Ok(())
+    }
+
+    /// A package without upload times resolves without a cutoff, and only between its bounds: the
+    /// target if the plan moves it, and otherwise the locked version of every copy.
+    #[test]
+    fn a_package_without_upload_times_is_bounded_instead_of_cut_off() -> eyre::Result<()> {
+        let content = indoc! {r#"
+            version = 1
+            revision = 3
+            resolution-markers = ["sys_platform == 'linux'", "sys_platform != 'linux'"]
+            [[package]]
+            name = "dated"
+            version = "1"
+            source = { registry = "https://pypi.org/simple" }
+            wheels = [
+                { url = "https://x/dated-1-py3-none-any.whl", upload-time = "2024-01-01T00:00:00Z" },
+                { url = "https://x/dated-1-py2-none-any.whl" },
+            ]
+            [[package]]
+            name = "ferry"
+            version = "1"
+            source = { registry = "https://quay.example/simple" }
+            resolution-markers = ["sys_platform == 'linux'"]
+            wheels = [{ url = "https://x/ferry-1-py3-none-any.whl" }]
+            [[package]]
+            name = "ferry"
+            version = "2"
+            source = { registry = "https://quay.example/simple" }
+            resolution-markers = ["sys_platform != 'linux'"]
+            wheels = [{ url = "https://x/ferry-2-py3-none-any.whl" }]
+            [[package]]
+            name = "forked"
+            version = "1"
+            source = { registry = "https://quay.example/simple" }
+            wheels = [{ url = "https://x/forked-1-py3-none-any.whl" }]
+            [[package]]
+            name = "forked"
+            version = "2"
+            source = { registry = "https://quay.example/simple" }
+            wheels = [{ url = "https://x/forked-2-py3-none-any.whl" }]
+            [[package]]
+            name = "lantern"
+            version = "1"
+            source = { registry = "https://quay.example/simple" }
+            sdist = { url = "https://x/lantern-1.tar.gz" }
+        "#};
+        let mut project = Project::detected(".".into(), UV_ID, "pyproject.toml".into());
+        project.exclude_newer = Some("7 days".into());
+        let bounds = |project: &Project, content: &str| -> eyre::Result<_> {
+            let bounds = trial_bounds(
+                project,
+                &UvLock::parse(content)?,
+                &[change("lantern", "1", "3")],
+            );
+            Ok((bounds.packages, Vec::from_iter(bounds.undated)))
+        };
+
+        // Nothing tells the copies of `forked` apart, so no bound could replace its cutoff.
+        let (packages, undated) = bounds(&project, content)?;
+        assert_eq!(
+            packages,
+            [
+                "-P",
+                "lantern<=3",
+                "-P",
+                "ferry==1; sys_platform == 'linux'",
+                "-P",
+                "ferry==2; sys_platform != 'linux'",
+            ]
+        );
+        assert_eq!(undated, ["ferry", "lantern"]);
+
+        // An older lock records no upload times at all, and without a cutoff nothing is missing.
+        let older = content.replace("revision = 3", "revision = 2");
+        assert_eq!(bounds(&project, &older)?.1, Vec::<String>::new());
+        project.exclude_newer = None;
+        assert_eq!(bounds(&project, content)?.1, Vec::<String>::new());
         Ok(())
     }
 

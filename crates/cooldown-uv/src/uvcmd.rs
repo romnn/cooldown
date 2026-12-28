@@ -1,11 +1,11 @@
 //! Thin wrappers around the project's own `uv` binary (resolution/apply engine only).
 
 use crate::cutoff;
-use crate::lock::UvLock;
+use crate::lock::{Package, UvLock};
 use camino::Utf8Path;
 use cooldown_adapter_util::{resolve_program, supervised_output};
 use cooldown_core::{CoreError, Plan, Project, ToolTermination, VerifyReport, failure_detail};
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeSet, HashSet};
 use tokio::process::Command;
 
 /// A handle to the project's own `uv` binary, used only as the resolution/apply engine.
@@ -17,6 +17,48 @@ use tokio::process::Command;
 pub struct Uv {
     pub(crate) bin: String,
     offline: bool,
+}
+
+/// What a trial resolve may choose for the packages it names.
+pub(crate) struct Bounds {
+    /// The `-P` arguments.
+    pub(crate) packages: Vec<String>,
+    /// The packages that resolve without a cutoff, since uv would find no release of them under
+    /// one.
+    /// `packages` bounds each of them instead.
+    pub(crate) undated: BTreeSet<String>,
+}
+
+/// The `-P` arguments that keep the `copies` of one package in `lock` at their versions.
+///
+/// Several copies are told apart by the forks uv recorded for them.
+/// `None` when these do not suffice, as under extras that conflict.
+pub(crate) fn pins(lock: &UvLock, copies: &[&Package]) -> Option<Vec<String>> {
+    if copies.len() > 1 {
+        // Each fork in the lock can identify at most one copy.
+        let mut forks: HashSet<_> = lock.resolution.forks.iter().collect();
+        if copies.iter().any(|package| {
+            let markers = &package.resolution_markers;
+            markers.is_empty() || markers.iter().any(|marker| !forks.remove(marker))
+        }) {
+            return None;
+        }
+    }
+    let mut args = Vec::new();
+    for package in copies {
+        let Some(version) = package.registry_version() else {
+            continue;
+        };
+        let pin = format!("{}=={version}", package.name);
+        if copies.len() == 1 {
+            args.extend(["-P".into(), pin]);
+        } else {
+            for marker in &package.resolution_markers {
+                args.extend(["-P".into(), format!("{pin}; {marker}")]);
+            }
+        }
+    }
+    Some(args)
 }
 
 impl Uv {
@@ -108,58 +150,29 @@ impl Uv {
     pub(crate) async fn lock_resolve(
         &self,
         project: &Project,
-        bounds: &[String],
+        bounds: &Bounds,
         plan: &Plan,
     ) -> Result<(), CoreError> {
         let mut args = vec!["lock".to_string()];
-        args.extend_from_slice(bounds);
-        args.extend(cutoff::args(project, plan));
+        args.extend_from_slice(&bounds.packages);
+        args.extend(cutoff::args(project, plan, &bounds.undated));
         self.run(&project.root, &args).await
     }
 
     /// Ask uv to keep the selected versions under its own settings.
     ///
     /// uv 0.9 can discard every preference when the cutoff changes.
-    /// For multiple versions, scope each pin to the forks uv recorded.
-    /// Conflicting extras can leave no marker to pin by, so the caller also compares
-    /// the complete result before accepting it.
+    /// Not every package has [`pins`], so the caller also compares the complete result before
+    /// accepting it.
     pub(crate) async fn lock_selected(
         &self,
         dir: &Utf8Path,
         selected: &UvLock,
     ) -> Result<(), CoreError> {
-        let mut packages = BTreeMap::new();
-        for package in &selected.packages {
-            packages
-                .entry(&package.name)
-                .or_insert_with(Vec::new)
-                .push(package);
-        }
         // With -P, the Windows command line fits well over a thousand typical package pins.
         let mut args = vec!["lock".to_string()];
-        for (name, copies) in packages {
-            if copies.len() > 1 {
-                // Each fork in the lock can identify at most one copy.
-                let mut forks: HashSet<_> = selected.resolution.forks.iter().collect();
-                if copies.iter().any(|package| {
-                    let markers = &package.resolution_markers;
-                    markers.is_empty() || markers.iter().any(|marker| !forks.remove(marker))
-                }) {
-                    continue;
-                }
-            }
-            for package in &copies {
-                let Some(version) = package.registry_version() else {
-                    continue;
-                };
-                if copies.len() == 1 {
-                    args.extend(["-P".into(), format!("{name}=={version}")]);
-                } else {
-                    for marker in &package.resolution_markers {
-                        args.extend(["-P".into(), format!("{name}=={version}; {marker}")]);
-                    }
-                }
-            }
+        for copies in selected.copies().values() {
+            args.extend(pins(selected, copies).unwrap_or_default());
         }
         self.run(dir, &args).await
     }

@@ -7,7 +7,7 @@
 use crate::native::normalize_name;
 use cooldown_core::{Plan, Project, WindowSpec, window_exclude_newer};
 use jiff::Timestamp;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 /// One package's resolution cutoff, as uv's `exclude-newer-package` spells it.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -99,7 +99,8 @@ pub(crate) fn for_package(project: &Project, name: &str) -> Option<String> {
     }
 }
 
-pub(crate) fn args(project: &Project, plan: &Plan) -> Vec<String> {
+/// The cutoff arguments of a trial resolve, with none for the `undated` packages.
+pub(crate) fn args(project: &Project, plan: &Plan, undated: &BTreeSet<String>) -> Vec<String> {
     // An upgrade can introduce a package that needs its own window to resolve.
     let mut packages = package_cutoffs(&project.exclude_newer_package);
     // A retry keeps the original plan's cutoffs, including targets it left out.
@@ -133,6 +134,9 @@ pub(crate) fn args(project: &Project, plan: &Plan) -> Vec<String> {
             );
         }
     }
+    for name in undated {
+        packages.insert(name.clone(), PackageCutoff::Disabled);
+    }
     let mut args = Vec::new();
     if let Some(default) = &project.exclude_newer {
         args.extend(["--exclude-newer".into(), default.clone()]);
@@ -151,7 +155,7 @@ mod tests {
     use super::{PackageCutoff, package_cutoffs};
     use cooldown_core::WindowSpec;
     use jiff::SignedDuration;
-    use std::collections::BTreeMap;
+    use std::collections::{BTreeMap, BTreeSet};
 
     fn days(count: i64) -> WindowSpec {
         WindowSpec::MinAge(SignedDuration::from_hours(24 * count))
@@ -230,7 +234,11 @@ mod tests {
             ),
         ]);
         assert_eq!(
-            super::args(&project, &Plan::default()),
+            super::args(
+                &project,
+                &Plan::default(),
+                &BTreeSet::from(["stamp".into()])
+            ),
             [
                 "--exclude-newer",
                 "14 days",
@@ -240,6 +248,8 @@ mod tests {
                 "paper=2024-01-01T00:00:00Z",
                 "--exclude-newer-package",
                 "quill=false",
+                "--exclude-newer-package",
+                "stamp=false",
             ]
         );
         assert_eq!(

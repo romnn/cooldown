@@ -1583,3 +1583,102 @@ fn upgrade_uses_each_locked_index_and_keeps_the_local_version() {
     }
     assert!(upgrade.applied_names().contains("idna"), "{upgrade:#?}");
 }
+
+/// An index that offers `lantern` 1.0.0 and 1.1.0 without upload dates.
+fn serve_undated_lantern() -> std::io::Result<String> {
+    use std::io::{BufRead as _, Write as _};
+
+    let listener = std::net::TcpListener::bind("127.0.0.1:0")?;
+    let base = format!("http://{}", listener.local_addr()?);
+    std::thread::spawn(move || {
+        for mut stream in listener.incoming().flatten() {
+            let request = std::io::BufReader::new(&stream)
+                .lines()
+                .map_while(Result::ok);
+            let head: Vec<_> = request.take_while(|line| !line.is_empty()).collect();
+            let path = head.first().and_then(|line| line.split(' ').nth(1));
+            let body = match path.unwrap_or_default() {
+                "/simple/lantern/" => {
+                    let file = |version| {
+                        let name = format!("lantern-{version}-py3-none-any.whl");
+                        serde_json::json!({
+                            "filename": name,
+                            "url": format!("/files/{name}"),
+                            "hashes": {"sha256": "0".repeat(64)},
+                            "core-metadata": true,
+                        })
+                    };
+                    serde_json::json!({
+                        "meta": {"api-version": "1.0"},
+                        "name": "lantern",
+                        "files": [file("1.0.0"), file("1.1.0")],
+                    })
+                    .to_string()
+                }
+                path => {
+                    let version = path.split('-').nth(1).unwrap_or_default();
+                    format!("Metadata-Version: 2.1\nName: lantern\nVersion: {version}\n")
+                }
+            };
+            let _ = write!(
+                stream,
+                "HTTP/1.1 200 OK\r\ncontent-type: application/vnd.pypi.simple.v1+json\r\n\
+                 content-length: {}\r\nconnection: close\r\n\r\n{body}",
+                body.len()
+            );
+        }
+    });
+    Ok(base)
+}
+
+/// uv finds no release without an upload date under a cutoff. The package stays at its locked
+/// version, and the others move.
+#[test]
+fn an_index_without_upload_dates_blocks_no_other_upgrade() -> std::io::Result<()> {
+    skip_if_missing!("uv", Ok(()));
+    let base = serve_undated_lantern()?;
+    let fixture = Fixture::new().tag_independent();
+    fixture.write(
+        "pyproject.toml",
+        &formatdoc! {r#"
+            [project]
+            name = "harbor"
+            version = "0.1.0"
+            requires-python = ">=3.11"
+            dependencies = ["lantern>=1.0", "packaging>=23"]
+
+            [[tool.uv.index]]
+            name = "quay"
+            url = "{base}/simple"
+            explicit = true
+
+            [tool.uv.sources]
+            lantern = {{ index = "quay" }}
+        "#},
+    );
+    // A cutoff in the user's own uv settings would make uv itself refuse the project.
+    let config = tempfile::tempdir()?;
+    let env = [("XDG_CONFIG_HOME", config.path().to_str().unwrap())];
+    fixture
+        .run_tool(
+            "uv",
+            &["lock", "-P", "lantern==1.0.0", "-P", "packaging==23.0"],
+            &env,
+        )
+        .expect_success();
+
+    let report = fixture.cooldown_json_env(
+        &["upgrade", "--major", "--freeze", "2025-09-01T00:00:00Z"],
+        &env,
+    );
+
+    assert_eq!(report.applied_names(), ["packaging".to_string()].into());
+    fixture
+        .run_tool("uv", &["lock", "--check"], &env)
+        .expect_success();
+    let lock = String::from_utf8(fixture.read_bytes("uv.lock")).unwrap();
+    let lock = cooldown_uv::lock::UvLock::parse(&lock).unwrap();
+    let lantern = lock.packages.iter().find(|p| p.name == "lantern").unwrap();
+    assert_eq!(lantern.version.as_deref(), Some("1.0.0"));
+    Ok(())
+}
