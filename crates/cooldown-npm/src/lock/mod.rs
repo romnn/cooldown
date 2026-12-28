@@ -726,8 +726,8 @@ pub struct MemberIndex {
     /// They declare the copy directly, but no edit of their declaration can land a registry
     /// release in its place, so they neither pin nor bound it.
     fixed_copies: HashMap<(String, String), Vec<FixedOwner>>,
-    /// `(name, version)` pairs every registry declaration binding them pins exactly (npm, Bun,
-    /// and Yarn). pnpm records effective specifiers, so its adapter consults the manifests.
+    /// `(name, version)` pairs every registry declaration binding them pins exactly (pnpm, npm,
+    /// Bun, and yarn).
     exact_version: HashSet<(String, String)>,
     /// The names some member declares with a binding no lock evidence proves (Yarn and Bun).
     /// No copy of such a name is credited to any member, and every copy of it counts as direct.
@@ -774,11 +774,11 @@ pub enum FixedBinding {
     SelfAlias,
 }
 
-/// One importer's record of one direct dependency in `pnpm-lock.yaml`: the effective specifier and
-/// the version it resolved to (peer suffix stripped).
+/// One importer's record of one direct dependency in `pnpm-lock.yaml`: the declared range and the
+/// version it resolved to (peer suffix stripped).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ImporterEntry {
-    /// pnpm records the override here when it replaces the manifest requirement.
+    /// The `specifier:` line — the manifest's declared range, verbatim; `None` when the lock omits it.
     pub specifier: Option<String>,
     /// The resolved `version:`.
     pub version: String,
@@ -791,6 +791,11 @@ impl MemberIndex {
             authoritative: true,
             ..Default::default()
         }
+    }
+
+    fn with_exact_versions(mut self, exact: HashSet<(String, String)>) -> Self {
+        self.exact_version = exact;
+        self
     }
 
     fn with_declared_specifiers(mut self, specifiers: HashMap<String, HashSet<String>>) -> Self {
@@ -2406,6 +2411,7 @@ impl NodeLock for Pnpm {
 
     fn member_sources_excluding(content: &str, excluded: &HashSet<String>) -> MemberIndex {
         MemberIndex::version_exact(parse_pnpm_importer_members(content, excluded))
+            .with_exact_versions(parse_pnpm_exact_pins(content, excluded))
             .with_declared_specifiers(parse_pnpm_importer_specifiers(content, excluded))
             .with_importer_entries(parse_pnpm_importer_entries(content, excluded))
     }
@@ -3013,7 +3019,7 @@ const DIRECT_GROUPS: [&str; 4] = [
 /// `specifier`/`version` are the entry's scalar values (`None` when the entry lacks that field).
 /// Entry-level delivery is order-agnostic within the entry, so consumers need no
 /// specifier-before-version assumption.
-/// The importer parsers share this so the document traversal lives once.
+/// The four importer parsers share this so the document traversal lives once.
 fn walk_pnpm_importer_entries(
     content: &str,
     visit: impl FnMut(&str, &str, Option<&str>, Option<&str>),
@@ -3751,6 +3757,39 @@ fn npm_member_declarations(entry: &serde_json::Value) -> BTreeMap<&str, Vec<Opti
         }
     }
     declarations
+}
+
+/// The `(name, version)` pairs every declaring importer (outside `excluded`) pins exactly in
+/// `pnpm-lock.yaml`.
+/// The importer records both the `specifier:` (the declared range) and the resolved `version:`; a
+/// `(name, version)` is exact-pinned only when *every* importer that declares it used an exact
+/// specifier (otherwise some importer's range could still move it).
+fn parse_pnpm_exact_pins(content: &str, excluded: &HashSet<String>) -> HashSet<(String, String)> {
+    let mut total: HashMap<(String, String), usize> = HashMap::new();
+    let mut exact: HashMap<(String, String), usize> = HashMap::new();
+    walk_pnpm_importer_entries_excluding(content, excluded, |_member, name, specifier, version| {
+        let Some(value) = version else {
+            return;
+        };
+        if !value.starts_with("link:")
+            && !value.starts_with("file:")
+            && !value.starts_with("workspace:")
+        {
+            let version = value.split('(').next().unwrap_or(value);
+            if !version.is_empty() {
+                let key = (name.to_string(), version.to_string());
+                *total.entry(key.clone()).or_insert(0) += 1;
+                if specifier.is_some_and(is_exact_npm_specifier) {
+                    *exact.entry(key).or_insert(0) += 1;
+                }
+            }
+        }
+    });
+    total
+        .into_iter()
+        .filter(|(key, count)| exact.get(key) == Some(count))
+        .map(|(key, _)| key)
+        .collect()
 }
 
 /// Parses `bun.lock`: a JSONC document whose `packages` map values are arrays of the form
@@ -6947,10 +6986,30 @@ mod tests {
         assert!(!is_exact_npm_specifier("v2.x"));
     }
 
-    /// A prefixed or spaced pin counts as exact in npm's install tree.
+    /// A prefixed or spaced pin counts as exact in both lock formats' pin detection, so a
+    /// dependency every member pins that way is pinned as a whole.
     #[test]
     fn prefixed_lock_specifiers_are_exact_pins() {
         for pin in ["v2.11.0", "=v2.11.0", "= v2.11.0"] {
+            let pnpm = formatdoc! {"
+                importers:
+
+                  apps/a:
+                    dependencies:
+                      pinned:
+                        specifier: {pin}
+                        version: 2.11.0
+
+                packages:
+
+                  pinned@2.11.0:
+                    resolution: {{integrity: sha512-x}}
+            "};
+            assert!(
+                parse_pnpm_exact_pins(&pnpm, &HashSet::new())
+                    .contains(&("pinned".to_string(), "2.11.0".to_string())),
+                "{pin}"
+            );
             let npm = serde_json::json!({
                 "lockfileVersion": 3,
                 "packages": {
@@ -6964,6 +7023,62 @@ mod tests {
             assert!(index.is_exact_pinned("pinned", "2.11.0"), "{pin}");
             assert!(!index.is_exact_pinned("loose", "1.0.0"), "{pin}");
         }
+    }
+
+    #[test]
+    fn pnpm_exact_pins_require_every_importer_to_pin() {
+        // `pinned` is pinned exactly by both importers; `loose` is exact in one and a range in the
+        // other, so it could still move — not a pin.
+        let lock = indoc! {"
+            importers:
+
+              apps/a:
+                dependencies:
+                  pinned:
+                    specifier: 2.11.0
+                    version: 2.11.0
+                  loose:
+                    specifier: 1.0.0
+                    version: 1.0.0
+
+              apps/b:
+                dependencies:
+                  pinned:
+                    specifier: 2.11.0
+                    version: 2.11.0
+                  loose:
+                    specifier: ^1.0.0
+                    version: 1.0.0
+
+            packages:
+
+              pinned@2.11.0:
+                resolution: {integrity: sha512-x}
+        "};
+        let pins = parse_pnpm_exact_pins(lock, &HashSet::new());
+        assert!(pins.contains(&("pinned".to_string(), "2.11.0".to_string())));
+        assert!(!pins.contains(&("loose".to_string(), "1.0.0".to_string())));
+    }
+
+    #[test]
+    fn pnpm_exact_pins_unquote_yaml_scalars() {
+        let lock = indoc! {"
+            importers:
+
+              'apps/a':
+                dependencies:
+                  '@scope/pkg':
+                    specifier: '2.11.0'
+                    version: '2.11.0(react@19.0.0)'
+
+            packages:
+
+              '@scope/pkg@2.11.0':
+                resolution: {integrity: sha512-x}
+        "};
+        let pins = parse_pnpm_exact_pins(lock, &HashSet::new());
+
+        assert!(pins.contains(&("@scope/pkg".to_string(), "2.11.0".to_string())));
     }
 
     /// pnpm's `packages:` section records each resolved package's peer ranges. Scoped (quoted)

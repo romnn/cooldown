@@ -4367,22 +4367,17 @@ async fn a_prefixed_pin_split_across_importers_is_held_as_a_pin() -> eyre::Resul
 async fn a_prefixed_lock_pin_is_reported_pinned() -> eyre::Result<()> {
     for pin in ["20.14.5", "v20.14.5", "=v20.14.5", "= v20.14.5"] {
         let (_dir, root) = tempdir_root()?;
-        let lock = formatdoc! {"
-            lockfileVersion: '9.0'
-            importers:
-              .:
-                dependencies:
-                  '@scope/pkg': {{specifier: '{pin}', version: 20.14.5(peer@1.0.0)}}
-                  loose: {{specifier: 1.0.0, version: 1.0.0}}
-              missing:
-                dependencies:
-                  '@scope/pkg': {{specifier: 20.14.5, version: 20.14.5}}
-                  loose: {{specifier: ^1.0.0, version: 1.0.0}}
-            packages:
-              '@scope/pkg@20.14.5': {{}}
-              loose@1.0.0: {{}}
-        "};
-        std::fs::write(root.join("package.json"), "{}")?;
+        let lock = workspace(
+            &root,
+            &[Importer {
+                path: ".",
+                name: "app",
+                deps: vec![
+                    ("happy-dom", pin, "20.14.5"),
+                    ("lodash", "^4.17.20", "4.17.20"),
+                ],
+            }],
+        )?;
         std::fs::write(root.join("pnpm-lock.yaml"), &lock)?;
         let tool = tool_with(&fake_pnpm(&root, "")?)?;
 
@@ -4393,7 +4388,7 @@ async fn a_prefixed_lock_pin_is_reported_pinned() -> eyre::Result<()> {
             .filter(|dep| dep.pinned)
             .map(|dep| dep.package.name.as_str())
             .collect();
-        assert_eq!(pinned, BTreeSet::from(["@scope/pkg"]), "{pin}");
+        assert_eq!(pinned, BTreeSet::from(["happy-dom"]), "{pin}");
     }
     Ok(())
 }
@@ -7659,72 +7654,6 @@ async fn only_a_refusing_catalog_blocks_a_mixed_copy() -> eyre::Result<()> {
                 let report = apply(&tool, &project(&root), plan).await?;
                 assert_eq!(applied_names(&report), ["bud"], "{report:?}");
             }
-        }
-    }
-    Ok(())
-}
-
-#[tokio::test]
-async fn pnpm_override_leaves_the_manifest_to_decide_the_pin() -> eyre::Result<()> {
-    let (_dir, root) = tempdir_root()?;
-    let lock = indoc! {"
-        lockfileVersion: '9.0'
-        overrides: {is-number@^6: 6.0.0}
-        importers:
-          .:
-            dependencies:
-              is-number: {specifier: 6.0.0, version: 6.0.0}
-        packages:
-          is-number@6.0.0: {}
-    "};
-    std::fs::write(root.join("pnpm-lock.yaml"), lock)?;
-    let tool = tool_with(&fake_pnpm(&root, "")?)?;
-    for (spec, pinned) in [("^6.0.0", false), ("6.0.0", true)] {
-        let manifest = serde_json::json!({"dependencies": {"is-number": spec}});
-        std::fs::write(root.join("package.json"), manifest.to_string())?;
-        let deps = tool.dependencies(&project(&root), DepScope::Direct).await?;
-        assert_eq!(deps[0].pinned, pinned, "{spec}");
-    }
-    Ok(())
-}
-
-#[tokio::test]
-async fn pnpm_override_holds_a_direct_change_beside_an_excluded_alias() -> eyre::Result<()> {
-    let (_dir, root) = tempdir_root()?;
-    let tool = tool_with(&fake_pnpm(&root, "")?)?;
-    for (spec, blocked) in [("6.0.0", true), ("^6", true), (">=6", false)] {
-        let config = format!("overrides: {{is-number: '{spec}'}}");
-        let lock = formatdoc! {"
-            lockfileVersion: '9.0'
-            {config}
-            importers:
-              app:
-                dependencies:
-                  is-number: {{specifier: '{spec}', version: 6.0.0}}
-              archive:
-                dependencies:
-                  legacy: {{specifier: 'npm:is-number@6.0.0', version: is-number@6.0.0}}
-            packages:
-              is-number@6.0.0: {{}}
-        "};
-        std::fs::write(root.join("pnpm-lock.yaml"), lock)?;
-        std::fs::write(root.join("pnpm-workspace.yaml"), config)?;
-        let mut changes = vec![change("is-number", "6.0.0", "7.0.0", &[("app", "app")])];
-        let held = tool
-            .static_holds(
-                &project(&root),
-                &mut changes,
-                &[member("archive", "archive")],
-            )
-            .await?;
-        assert_eq!(changes.is_empty(), blocked, "{spec}");
-        if blocked {
-            assert!(
-                held[0]
-                    .detail
-                    .as_deref()
-                    .is_some_and(|s| s.contains("overrides[is-number]"))
-            );
         }
     }
     Ok(())

@@ -1835,7 +1835,7 @@ impl<'a, 'b> ProjectUpgradeExecutor<'a, 'b> {
             return flow;
         }
         let judged = self.judge_upgrade_releases(followers, false).await;
-        let changes = self.plan_moves(judged.iter().enumerate());
+        let changes = self.plan_moves(judged.iter().enumerate()).await;
         Box::pin(self.apply_upgrade_changes(changes, state)).await
     }
 
@@ -1859,12 +1859,11 @@ impl<'a, 'b> ProjectUpgradeExecutor<'a, 'b> {
             return ControlFlow::Continue(());
         }
         let judged = self.judge_upgrade_releases(deps, true).await;
-        let changes = self.plan_moves(
-            judged
-                .iter()
-                .enumerate()
-                .filter(|(_, fact)| fact.result.is_err() || Self::crossing(fact).is_some()),
-        );
+        let crossings = judged
+            .iter()
+            .enumerate()
+            .filter(|(_, fact)| fact.result.is_err() || Self::crossing(fact).is_some());
+        let changes = self.plan_moves(crossings).await;
         if changes.is_empty() {
             return ControlFlow::Continue(());
         }
@@ -3019,7 +3018,7 @@ impl<'a, 'b> ProjectUpgradeExecutor<'a, 'b> {
                     && fact.result.is_ok()
                     && leaving.contains(&(dep.package.name.clone(), dep.current.to_string()))
             });
-        let changes = self.plan_moves(ready);
+        let changes = self.plan_moves(ready).await;
         let (deferred_copies, deferred): (Vec<_>, HashSet<_>) = followers
             .into_iter()
             .map(|(copy, fact)| {
@@ -3032,12 +3031,13 @@ impl<'a, 'b> ProjectUpgradeExecutor<'a, 'b> {
         PlannedUpgrade { changes, deferred }
     }
 
-    fn plan_moves<'c>(
+    async fn plan_moves<'c>(
         &mut self,
         judged: impl IntoIterator<Item = (usize, &'c FetchedRelease<Judged>)>,
     ) -> Vec<Change> {
         let rctx = upgrade_resolve_ctx(self.ctx.pctx, self.ctx.opts);
         let advisories = self.advisories.clone();
+        let first_hold = self.acc.items.len();
         let mut planned = Vec::new();
         for (copy, fact) in judged {
             let dep = &fact.dependency;
@@ -3086,8 +3086,35 @@ impl<'a, 'b> ProjectUpgradeExecutor<'a, 'b> {
             self.trace_tried(&change, dep, copy);
             planned.push(change);
         }
+
+        self.name_project_holds(first_hold).await;
         sort_planned_changes(&mut planned);
         planned
+    }
+
+    /// Lets a hold of the project's own configuration explain the rows from `first` on, which
+    /// would otherwise recommend a flag or a manifest edit that cannot lift it.
+    async fn name_project_holds(&mut self, first: usize) {
+        let rows = self.acc.items.iter().skip(first);
+        let mut held: Vec<Change> = rows
+            .filter_map(|row| self.planned_moves.get(&ChangeKey::of_item(row)))
+            .map(|plan| plan.change.clone())
+            .collect();
+        match self.static_holds(&mut held).await {
+            Ok(holds) => {
+                for hold in holds {
+                    let TrialBlock::Held(info) = hold.block else {
+                        continue;
+                    };
+                    let key = ChangeKey::of(&hold.change);
+                    let rows = self.acc.items.iter_mut().skip(first);
+                    for row in rows.filter(|row| ChangeKey::of_item(row) == key) {
+                        row.skipped = Some(info.clone());
+                    }
+                }
+            }
+            Err(error) => self.acc.warnings.push(self.project_diag(&error, None)),
+        }
     }
 
     /// Judge the current-line targets against the same lock as the primary requests.

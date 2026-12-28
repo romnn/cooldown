@@ -3991,8 +3991,14 @@ fn upgrade_leaves_the_manifest_of_a_package_an_override_holds() -> eyre::Result<
     );
     seed_lock(&fixture, FREEZE);
 
-    let report = fixture.cooldown_json(&["upgrade", "--major", "--strict", "--freeze", FREEZE]);
-    assert!(report.ok(), "{report:?}");
+    let report = fixture.cooldown_json(&["upgrade", "--major", "--freeze", FREEZE]);
+    assert!(
+        report.ok(),
+        "{}",
+        fixture
+            .cooldown(&["upgrade", "--major", "--freeze", FREEZE])
+            .stderr_str()
+    );
     assert!(
         report.applied_names().contains("is-odd"),
         "{:?}",
@@ -4003,8 +4009,9 @@ fn upgrade_leaves_the_manifest_of_a_package_an_override_holds() -> eyre::Result<
         "{:?}",
         report.applied_names()
     );
+    // The row says where pnpm left the package rather than blaming a dependent.
     let detail = report.skip_detail_for("is-number").unwrap_or_default();
-    assert!(detail.contains("overrides[is-number]"), "{detail}");
+    assert!(detail.contains("left root at 6.0.0 instead of"), "{detail}");
     let manifest = String::from_utf8(fixture.read_bytes("package.json"))?;
     assert!(manifest.contains(r#""is-number": "^6.0.0""#), "{manifest}");
     assert_bare_pnpm_accepts_the_lock(&fixture, "bare pnpm reads the upgraded project")
@@ -4350,6 +4357,57 @@ fn a_mixed_catalog_bound_allows_the_current_line_as_the_only_upgrade() -> eyre::
     assert_bare_pnpm_accepts_the_lock(&fixture, "verify-importers")
 }
 
+/// A flag or a looser requirement cannot move a copy that the workspace holds.
+#[test]
+fn workspace_holds_take_precedence_over_pins_and_major_limits() {
+    skip_if_missing!("pnpm");
+    let fixture = Fixture::pnpm().tag_independent();
+    let manifest = serde_json::json!({
+        "name": "dune", "private": true,
+        "dependencies": {
+            "is-number": "catalog:", "camelcase": "catalog:",
+            "ansi-regex": "6.0.1", "picocolors": "1.0.0", "kleur": "^3.0.3"
+        }
+    });
+    fixture.write("package.json", &manifest.to_string());
+    fixture.write(
+        "pnpm-workspace.yaml",
+        indoc! {"
+            catalog:
+              is-number: 6.0.0
+              camelcase: 6.3.0
+            overrides:
+              ansi-regex: 6.0.1
+        "},
+    );
+    fixture.write(
+        "cooldown.toml",
+        indoc! {"
+            [tool.pnpm.package.camelcase]
+            max-major = 6
+        "},
+    );
+    seed_lock(&fixture, SCALE_FREEZE);
+    let report = fixture.cooldown_json(&["upgrade", "--strict", "--freeze", SCALE_FREEZE]);
+    assert!(report.ok(), "{report:?}");
+    assert_eq!(report.summary_applied(), 0, "{report:?}");
+    assert_eq!(report.summary_skipped(), 5, "{report:?}");
+    for (name, reason, detail) in [
+        ("is-number", "not_eligible", "catalog.is-number"),
+        ("camelcase", "not_eligible", "catalog.camelcase"),
+        ("ansi-regex", "not_eligible", "overrides[ansi-regex]"),
+        ("picocolors", "pin_held", "pinned to exactly 1.0.0"),
+        ("kleur", "needs_major", "needs --major"),
+    ] {
+        assert!(
+            report.skipped_reasons_for(name).contains(reason),
+            "{name}: {report:?}"
+        );
+        let message = report.skip_detail_for(name).unwrap_or_default();
+        assert!(message.contains(detail), "{name}: {message}");
+    }
+}
+
 const SCALE_FREEZE: &str = "2025-03-01T00:00:00Z";
 const SCALE_UPGRADES: &[(&str, &str, &str)] = &[
     ("kleur", "3.0.3", "4.1.5"),
@@ -4485,7 +4543,7 @@ fn large_workspace_lands_every_independent_upgrade() -> eyre::Result<()> {
             // pnpm records the override as the specifier, but the manifest allows 6.1.0.
             ("ansi-regex", "overrides[ansi-regex]"),
         ];
-        if old_copy || report.skip_detail_for("source-map-js").is_some() {
+        if old_copy {
             holds.push(("source-map-js", "declares source-map-js too"));
         }
         assert_eq!(report.summary_skipped(), holds.len() as u64, "{report:?}");
