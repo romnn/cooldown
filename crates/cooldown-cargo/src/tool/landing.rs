@@ -1,8 +1,7 @@
 //! Warm starts of an apply from where an earlier apply of the run left the whole-graph resolve.
 //!
-//! The upgrade executor tries one project several times from the same restored baseline: the
-//! initial trial, lower-target fallbacks that keep every accepted change, and a final replay of
-//! the accepted set.
+//! The upgrade executor starts every trial from the same baseline.
+//! Fallbacks request the accepted changes again alongside alternative targets.
 //! Each trial's whole-graph resolve would otherwise land the accepted changes again from scratch,
 //! at the cost of hundreds of Cargo resolves in a large workspace.
 //! A landing records where an earlier resolve ended, so a later apply from the same inputs whose

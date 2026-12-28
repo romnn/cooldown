@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- **`upgrade` keeps verified upgrades even when another candidate stays held.**
+  It installs the lock that passed verification without asking the resolver to reproduce it.
+- **Rollbacks leave unchanged files untouched.**
+  This saves a write and sync for each unchanged manifest in a large workspace.
 - **Breaking:** **Go uses only local caches with `--offline`.**
   If you select a Go project, `upgrade` and `fix` exit with 2 before changing any project.
 - **Go: the settings that cooldown asks `go` for are no longer written to traces,** since a proxy can

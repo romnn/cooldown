@@ -598,34 +598,40 @@ enum GraphRead {
     Replan,
 }
 
-/// One trial's verdict over a candidate group: committed outcomes to keep, what rejects the group,
-/// or an error that aborts recovery entirely.
 enum UpgradeTrialResult {
-    Settled(Vec<BatchOutcome>),
+    Settled(Box<VerifiedTrial>),
     Blocked(TrialBlock),
     Aborted(Vec<BatchOutcome>),
 }
 
-/// What rejects a trial whose changes all landed.
+/// The files and evidence of one resolution, including any reconciliation and native edits.
+struct VerifiedTrial {
+    files: ProjectMutationState,
+    graph: Arc<Vec<Dependency>>,
+    state: TrialState,
+    outcomes: Vec<BatchOutcome>,
+    landed: Vec<Change>,
+    superseded: Vec<Change>,
+    holds: HashMap<ChangeKey, SkippedInfo>,
+}
+
+impl VerifiedTrial {
+    fn settled(&self, change: &Change) -> bool {
+        contains_upgrade(&self.landed, change) || contains_upgrade(&self.superseded, change)
+    }
+}
+
 #[derive(Clone)]
 enum TrialBlock {
-    /// Its graph violates the policy.
     Policy(PolicyResidual),
-    /// It leaves another project's lock unresolvable, as the skip says.
-    OtherLock(SkippedInfo),
+    Held(SkippedInfo),
 }
 
 impl TrialBlock {
-    /// `change` as held by this block.
     fn reject(self, change: Change) -> RejectedUpgrade {
-        let (residual, skipped) = match self {
-            TrialBlock::Policy(residual) => (residual, None),
-            TrialBlock::OtherLock(skipped) => (PolicyResidual::default(), Some(skipped)),
-        };
         RejectedUpgrade {
             change,
-            residual,
-            skipped,
+            block: self,
         }
     }
 }
@@ -651,8 +657,7 @@ impl PolicyResidual {
 /// A held candidate with the policy violations or native resolver explanation from its trial.
 struct RejectedUpgrade {
     change: Change,
-    residual: PolicyResidual,
-    skipped: Option<SkippedInfo>,
+    block: TrialBlock,
 }
 
 /// The alternative targets of one planned change, in the order they are retried.
@@ -668,54 +673,42 @@ struct UpgradeFallback {
     alternatives: Vec<Change>,
 }
 
-/// The best trial of a lower-line fallback pass so far: what it landed, how many of those
-/// landings lie beyond the pass's required set, and the changes it superseded, which settle their
-/// candidates as its landings do.
-struct FallbackPick {
-    landed: Vec<Change>,
-    new: usize,
-    superseded: Vec<Change>,
+struct UpgradeSearch {
+    baseline: TrialState,
+    graph: Arc<Vec<Dependency>>,
+    rollback: TrialRollback,
+    best: Option<Box<VerifiedTrial>>,
+    rejected: Vec<RejectedUpgrade>,
 }
 
-impl FallbackPick {
-    /// Takes a trial of `retry` that `landed` its changes, as its committed `outcomes` report,
-    /// when it keeps every `required` change and lands more beyond them than the best so far.
-    ///
-    /// Only landings beyond `required` score, so an accepted target is never exchanged for a
-    /// lower candidate, even when the resolver reports a safe subset.
-    fn consider(
-        &mut self,
-        required: &[Change],
-        retry: &[Change],
-        landed: Vec<Change>,
-        outcomes: &[BatchOutcome],
-    ) {
-        let new = landed
-            .iter()
-            .filter(|change| !contains_upgrade(required, change))
-            .count();
-        if lost_move(required, &landed, outcomes).is_none() && new > self.new {
-            self.superseded = retry
-                .iter()
-                .filter(|change| superseded_upgrade(change, outcomes))
-                .cloned()
-                .collect();
-            self.landed = landed;
-            self.new = new;
-        }
+impl UpgradeSearch {
+    fn accepted(&self) -> &[Change] {
+        self.best.as_ref().map_or(&[], |trial| &trial.landed)
     }
-}
 
-/// The outcome of isolating a policy-blocked batch into safe and unsafe candidates.
-enum UpgradeSelectionResult {
-    Selected {
-        accepted: Vec<Change>,
-        rejected: Vec<RejectedUpgrade>,
-    },
-    Aborted {
-        outcome: BatchOutcome,
-        rejected: Vec<RejectedUpgrade>,
-    },
+    /// Keep a verified resolution until another preserves its moves and adds one.
+    /// A superseded copy has left the graph, so there is no move left to preserve.
+    fn consider(&mut self, trial: Box<VerifiedTrial>) -> Result<bool, TrialBlock> {
+        let accepted = self.accepted();
+        if let Some(lost) = accepted.iter().find(|change| !trial.settled(change)) {
+            return Err(TrialBlock::Held(SkippedInfo {
+                reason: SkipReason::ResolverConflict,
+                message: format!(
+                    "its trial did not keep the accepted move of {} {} → {}",
+                    lost.package.name, lost.from, lost.to
+                ),
+                offending: Some(lost.package.name.clone()),
+            }));
+        }
+        let improved = trial
+            .landed
+            .iter()
+            .any(|change| !contains_upgrade(accepted, change));
+        if improved || self.best.is_none() {
+            self.best = Some(trial);
+        }
+        Ok(improved)
+    }
 }
 
 /// What one residual-gate pass found in the locked graph.
@@ -844,6 +837,23 @@ impl TrialRollback {
         }
     }
 
+    fn install(
+        self,
+        mut files: ProjectMutationState,
+    ) -> cooldown_core::Result<ProjectMutationState> {
+        let Self::Captured { journal, expected } = self else {
+            return Err(cooldown_core::CoreError::System(
+                "cannot install a trial without its journal".to_string(),
+            ));
+        };
+        // A later trial may have touched more paths, which the winner left at their baseline.
+        if files.files().len() < journal.files().len() {
+            files.extend_missing(journal.state_for(&journal)?)?;
+        }
+        journal.install_if_unchanged(&expected, &files)?;
+        Ok(files)
+    }
+
     /// The state the trial's files are expected in: what its batches left, or the preimage once
     /// it was restored.
     fn expected(&self) -> Option<&ProjectMutationState> {
@@ -903,7 +913,7 @@ pub(super) struct ProjectUpgradeExecutor<'a, 'b> {
     /// The alternative targets of each planned change, as the writer's [`TargetFallback`] selects
     /// them.
     ///
-    /// Alternatives reuse the original planning evidence across isolation and replay trials.
+    /// Alternatives reuse the original planning evidence across trials.
     /// They are only ever read from here: they come from the graph the planner read, never from a
     /// trial that already moved it.
     fallback_changes: HashMap<ChangeKey, FallbackTargets>,
@@ -1813,13 +1823,8 @@ impl<'a, 'b> ProjectUpgradeExecutor<'a, 'b> {
 
     /// Applies the lock batch, isolating candidates when the joint result violates cooldown policy.
     ///
-    /// The complete batch is tried first; fully landed outcomes commit as-is.
-    /// Resolver-held candidates enter bounded target fallback on top of the landed subset.
-    /// A policy residual restores the fixed pre-lock baseline and — for more than one candidate —
-    /// partitions the batch to find a deterministic verified subset, which is then replayed jointly
-    /// from that same baseline; only the replay commits.
-    /// Errors abort recovery and restore the baseline: an infrastructure failure must surface as an
-    /// error, never as a cooldown skip.
+    /// Every trial starts at the same baseline so a failed alternative cannot affect the next.
+    /// Only the best verified trial contributes changes to the report.
     async fn run_lock_upgrades(
         &mut self,
         lock_changes: Vec<Change>,
@@ -1902,399 +1907,153 @@ impl<'a, 'b> ProjectUpgradeExecutor<'a, 'b> {
         lock_changes: Vec<Change>,
         state: &mut TrialState,
     ) -> MutationFlow {
-        let baseline_before_lock = state.clone();
-        let mut rollback = TrialRollback::default();
-        let initial = self
-            .try_upgrade_group(lock_changes.clone(), &[], state, &mut rollback)
-            .await;
-        match initial {
-            UpgradeTrialResult::Settled(outcomes) => {
-                return self
-                    .finish_settled_upgrade_trial(
-                        lock_changes,
-                        outcomes,
-                        &baseline_before_lock,
-                        state,
-                        &mut rollback,
-                    )
-                    .await;
+        let mut search = UpgradeSearch {
+            baseline: state.clone(),
+            graph: Arc::clone(&self.last_gate_graph),
+            rollback: TrialRollback::default(),
+            best: None,
+            rejected: Vec::new(),
+        };
+        let result = self.search_upgrade_trials(lock_changes, &mut search).await;
+        self.last_gate_graph = search.graph;
+        if let ControlFlow::Break(outcome) = result {
+            if !outcome.has_restore_conflict() {
+                self.record_rejected_upgrade_changes(search.rejected);
+            }
+            return self.merge_batch_outcome(outcome);
+        }
+        if let Some(winner) = search.best {
+            let files = match search.rollback.install(winner.files) {
+                Ok(files) => files,
+                Err(error) => return self.merge_batch_outcome(self.trial_conflict(&error)),
+            };
+            self.retain_lock(&files);
+            self.last_gate_graph = winner.graph;
+            *state = winner.state;
+            self.merge_batch_outcomes(winner.outcomes)?;
+        } else if let Err(error) = self.restore_trial(&mut search.rollback) {
+            return self.merge_batch_outcome(self.trial_conflict(&error));
+        }
+        self.record_rejected_upgrade_changes(search.rejected);
+        ControlFlow::Continue(())
+    }
+
+    async fn search_upgrade_trials(
+        &mut self,
+        changes: Vec<Change>,
+        search: &mut UpgradeSearch,
+    ) -> ControlFlow<BatchOutcome> {
+        match self.try_upgrade_group(&changes, search).await? {
+            UpgradeTrialResult::Settled(mut trial) => {
+                search.rejected = self.trial_holds(&changes, &mut trial);
+                search.best = Some(trial);
             }
             UpgradeTrialResult::Aborted(outcomes) => {
-                let outcome = self.settle_aborted_trial(
-                    &mut rollback,
-                    &baseline_before_lock,
-                    state,
-                    outcomes,
+                return ControlFlow::Break(
+                    self.settle_aborted_trial(&mut search.rollback, outcomes),
                 );
-                return self.merge_batch_outcome(outcome);
             }
-            UpgradeTrialResult::Blocked(block) => {
-                let mut outcome = BatchOutcome::default();
-                if !self.restore_upgrade_trial(
-                    &mut rollback,
-                    &baseline_before_lock,
-                    state,
-                    &mut outcome,
-                ) {
-                    return self.merge_batch_outcome(outcome);
-                }
-                if lock_changes.len() == 1 {
-                    let rejected = lock_changes
+            UpgradeTrialResult::Blocked(block) if changes.len() == 1 => {
+                search.rejected.extend(
+                    changes
                         .into_iter()
-                        .map(|change| block.clone().reject(change))
-                        .collect();
-                    let selection = self
-                        .select_upgrade_fallbacks(
-                            Vec::new(),
-                            rejected,
-                            &baseline_before_lock,
-                            state,
-                            &mut rollback,
-                        )
-                        .await;
-                    return self
-                        .commit_upgrade_selection(
-                            selection,
-                            &baseline_before_lock,
-                            state,
-                            &mut rollback,
-                        )
-                        .await;
-                }
+                        .map(|change| block.clone().reject(change)),
+                );
+            }
+            UpgradeTrialResult::Blocked(_) => {
+                self.select_safe_upgrade_changes(changes, search).await?;
             }
         }
-
-        self.recover_policy_blocked_upgrade(
-            lock_changes,
-            &baseline_before_lock,
-            state,
-            &mut rollback,
-        )
-        .await
-    }
-
-    async fn finish_settled_upgrade_trial(
-        &mut self,
-        lock_changes: Vec<Change>,
-        outcomes: Vec<BatchOutcome>,
-        baseline: &TrialState,
-        state: &mut TrialState,
-        rollback: &mut TrialRollback,
-    ) -> MutationFlow {
-        let accepted = landed_upgrade_changes(&lock_changes, &outcomes, &self.last_gate_graph);
-        let held: Vec<_> = lock_changes
-            .iter()
-            .filter(|change| {
-                !accepted
-                    .iter()
-                    .any(|item| ChangeKey::of(item) == ChangeKey::of(change))
-                    && !superseded_upgrade(change, &outcomes)
-            })
-            .cloned()
-            .collect();
         let fallback = self.ctx.writer.target_fallback();
-        if fallback != TargetFallback::None && !held.is_empty() {
-            let rejected: Vec<_> = held
-                .into_iter()
-                .map(|change| RejectedUpgrade {
-                    skipped: held_upgrade_info(&change, &outcomes),
-                    change,
-                    residual: PolicyResidual::default(),
-                })
-                .collect();
-            // Without a current-line alternative to try, the settled trial already is the
-            // outcome: committing it unchanged keeps every row, strict verdict, and resolver run
-            // exactly as a writer without fallback would produce them.
-            if fallback == TargetFallback::CurrentLine
-                && self.current_line_alternatives(&rejected).is_empty()
-            {
-                self.ctx.progress.candidates_decided(&lock_changes);
-                return self.merge_batch_outcomes(outcomes);
-            }
-            let mut outcome = BatchOutcome::default();
-            if !self.restore_upgrade_trial(rollback, baseline, state, &mut outcome) {
-                return self.merge_batch_outcome(outcome);
-            }
-            let selection = self
-                .select_upgrade_fallbacks(accepted, rejected, baseline, state, rollback)
-                .await;
-            return self
-                .commit_upgrade_selection(selection, baseline, state, rollback)
-                .await;
+        if fallback == TargetFallback::LowerThenCurrentLine && !self.ctx.opts.fast {
+            self.select_lower_line_fallbacks(search).await?;
         }
-        self.ctx.progress.candidates_decided(&lock_changes);
-        self.merge_batch_outcomes(outcomes)
-    }
-
-    /// Isolates a policy-blocked multi-candidate batch, then commits its safe subset via one joint
-    /// replay. With no safe candidate every rejection is reported held; a selection abort retains
-    /// earlier settled rejections beside the failing trial's errors unless rollback leaves the
-    /// project state indeterminate.
-    async fn recover_policy_blocked_upgrade(
-        &mut self,
-        lock_changes: Vec<Change>,
-        baseline: &TrialState,
-        state: &mut TrialState,
-        rollback: &mut TrialRollback,
-    ) -> MutationFlow {
-        let selection = self
-            .select_safe_upgrade_changes(lock_changes, baseline, state, rollback)
-            .await;
-        let selection = match selection {
-            UpgradeSelectionResult::Selected { accepted, rejected } => {
-                self.select_upgrade_fallbacks(accepted, rejected, baseline, state, rollback)
-                    .await
-            }
-            aborted @ UpgradeSelectionResult::Aborted { .. } => aborted,
-        };
-        self.commit_upgrade_selection(selection, baseline, state, rollback)
-            .await
-    }
-
-    async fn commit_upgrade_selection(
-        &mut self,
-        selection: UpgradeSelectionResult,
-        baseline: &TrialState,
-        state: &mut TrialState,
-        rollback: &mut TrialRollback,
-    ) -> MutationFlow {
-        match selection {
-            UpgradeSelectionResult::Selected { accepted, rejected } if accepted.is_empty() => {
-                self.record_rejected_upgrade_changes(rejected);
-                ControlFlow::Continue(())
-            }
-            UpgradeSelectionResult::Selected { accepted, rejected } => {
-                self.replay_selected_upgrade_changes(accepted, rejected, baseline, state, rollback)
-                    .await
-            }
-            UpgradeSelectionResult::Aborted { outcome, rejected } => {
-                if !outcome.has_restore_conflict() {
-                    self.record_rejected_upgrade_changes(rejected);
-                }
-                self.merge_batch_outcome(outcome)
-            }
+        if fallback != TargetFallback::None {
+            self.select_current_line_fallbacks(search).await?;
         }
+        ControlFlow::Continue(())
     }
 
-    /// Partitions a policy-blocked batch into a deterministic verified subset and rejected
-    /// singletons — delta-debugging partitioning over `accepted + group` trials, like
-    /// `apply_resilient`, with the tool's whole pipeline (apply, reconcile, residual gate) as the
-    /// oracle.
-    ///
-    /// In the full Cargo search, a resolver hold can become stale as the verified subset grows.
+    /// A resolver hold can become stale as the verified subset grows.
     /// Reconsider it with those companions before trying lower versions.
     async fn select_safe_upgrade_changes(
         &mut self,
-        lock_changes: Vec<Change>,
-        baseline: &TrialState,
-        state: &mut TrialState,
-        rollback: &mut TrialRollback,
-    ) -> UpgradeSelectionResult {
-        // Selection trials always start from the same pre-lock graph and include every previously
-        // accepted candidate. A later whole-graph resolve therefore cannot silently displace an
-        // earlier target; only the final joint replay contributes rows to the report.
-        let mut accepted = Vec::new();
-        let mut rejected: Vec<RejectedUpgrade> = Vec::new();
-        let mut search = PartitionSearch::new(lock_changes);
+        changes: Vec<Change>,
+        search: &mut UpgradeSearch,
+    ) -> ControlFlow<BatchOutcome> {
+        let mut groups = PartitionSearch::new(changes);
         let retry_held_targets = !self.ctx.opts.fast
             && self.ctx.writer.target_fallback() == TargetFallback::LowerThenCurrentLine;
         let mut stale_holds = 0;
-        while let Some(trial) = search.next_trial(&accepted).or_else(|| {
+        while let Some(group) = groups.next_trial(search.accepted()).or_else(|| {
             if !retry_held_targets || stale_holds == 0 {
                 return None;
             }
-            let earlier_holds = std::mem::take(&mut stale_holds);
-            let retry: Vec<Change> = rejected
-                .extract_if(..earlier_holds, |hold| {
-                    hold.residual.is_empty()
-                        && hold.skipped.as_ref().is_none_or(|skip| {
-                            matches!(
-                                skip.reason,
-                                SkipReason::ResolverConflict | SkipReason::GraphCeilingHeld
-                            )
-                        })
+            let earlier = std::mem::take(&mut stale_holds);
+            let retry = search
+                .rejected
+                .extract_if(..earlier, |hold| {
+                    matches!(&hold.block, TrialBlock::Held(skip) if matches!(
+                        skip.reason, SkipReason::ResolverConflict | SkipReason::GraphCeilingHeld
+                    ))
                 })
                 .map(|hold| hold.change)
                 .collect();
-            search.push(retry);
-            search.next_trial(&accepted)
+            groups.push(retry);
+            groups.next_trial(search.accepted())
         }) {
-            let result = self
-                .try_upgrade_group(trial.changes.clone(), &[], state, rollback)
-                .await;
-            match result {
-                UpgradeTrialResult::Settled(outcomes) => {
-                    let landed =
-                        landed_upgrade_changes(&trial.changes, &outcomes, &self.last_gate_graph);
-                    let lost = lost_move(&accepted, &landed, &outcomes);
-                    let preserves_accepted = lost.is_none();
-                    let mut outcome = BatchOutcome::default();
-                    if !self.restore_upgrade_trial(rollback, baseline, state, &mut outcome) {
-                        return UpgradeSelectionResult::Aborted { outcome, rejected };
-                    }
-                    if !preserves_accepted && trial.group.len() > 1 {
-                        search.split(trial);
-                        continue;
-                    }
-                    if preserves_accepted
-                        && trial
-                            .group
-                            .iter()
-                            .any(|change| contains_upgrade(&landed, change))
-                    {
-                        // Only the holds from earlier trials missed these newly verified targets.
-                        stale_holds = rejected.len();
-                    }
-                    for change in trial.group {
-                        let settled = preserves_accepted
-                            && (contains_upgrade(&landed, &change)
-                                || superseded_upgrade(&change, &outcomes));
-                        if !settled {
-                            rejected.push(RejectedUpgrade {
-                                skipped: held_or_displacing(&change, &landed, lost, &outcomes),
-                                change,
-                                residual: PolicyResidual::default(),
-                            });
+            let block = match self.try_upgrade_group(&group.changes, search).await? {
+                UpgradeTrialResult::Settled(mut trial) => {
+                    let held = self.trial_holds(&group.group, &mut trial);
+                    match search.consider(trial) {
+                        Ok(improved) => {
+                            if improved {
+                                stale_holds = search.rejected.len();
+                            }
+                            search.rejected.extend(held);
+                            continue;
                         }
-                    }
-                    if preserves_accepted {
-                        accepted = landed;
-                    }
-                }
-                UpgradeTrialResult::Blocked(block) => {
-                    let mut outcome = BatchOutcome::default();
-                    if !self.restore_upgrade_trial(rollback, baseline, state, &mut outcome) {
-                        return UpgradeSelectionResult::Aborted { outcome, rejected };
-                    }
-                    if trial.group.len() > 1 {
-                        search.split(trial);
-                    } else {
-                        self.ctx.progress.candidates_decided(&trial.group);
-                        let held = trial.group.into_iter();
-                        rejected.extend(held.map(|change| block.clone().reject(change)));
+                        Err(_) if group.group.len() == 1 && !held.is_empty() => {
+                            search.rejected.extend(held);
+                            continue;
+                        }
+                        Err(block) => block,
                     }
                 }
+                UpgradeTrialResult::Blocked(block) => block,
                 UpgradeTrialResult::Aborted(outcomes) => {
-                    // The candidates earlier settled trials accepted still replay; this group
-                    // leaves the selection with its failure reported once.
-                    if let ControlFlow::Break(outcome) =
-                        self.settle_failed_trial(rollback, baseline, state, outcomes)
-                    {
-                        return UpgradeSelectionResult::Aborted { outcome, rejected };
-                    }
-                    self.ctx.progress.candidates_decided(&trial.group);
+                    self.settle_failed_trial(&mut search.rollback, outcomes)?;
+                    self.ctx.progress.candidates_decided(&group.group);
+                    continue;
                 }
+            };
+            if group.group.len() > 1 {
+                groups.split(group);
+            } else {
+                self.ctx.progress.candidates_decided(&group.group);
+                search.rejected.extend(
+                    group
+                        .group
+                        .into_iter()
+                        .map(|change| block.clone().reject(change)),
+                );
             }
         }
-
-        UpgradeSelectionResult::Selected { accepted, rejected }
+        ControlFlow::Continue(())
     }
 
-    /// Replays the accepted candidates jointly from the restored baseline — the only trial whose
-    /// outcomes reach the report and the committed lock.
-    ///
-    /// The accepted set's final composition always equals the last settled selection trial, so the
-    /// replay normally settles too. A replay that blocks or loses an accepted target (the registry
-    /// moved between trials) fails closed: the baseline is restored and the accepted candidates report as held rather
-    /// than committing a lock no trial verified.
-    ///
-    /// A rejected candidate is reported held only while its own target stays unlanded: one the
-    /// committed replay verifiably moved onto that target, from the same version and in every
-    /// member that declares it, reports only its applied row (see [`landed_as_collateral`]).
-    async fn replay_selected_upgrade_changes(
-        &mut self,
-        accepted: Vec<Change>,
-        rejected: Vec<RejectedUpgrade>,
-        baseline: &TrialState,
-        state: &mut TrialState,
-        rollback: &mut TrialRollback,
-    ) -> MutationFlow {
-        self.ctx
-            .progress
-            .phase("replaying verified candidates from baseline");
-        // The rejected candidates are withheld from the replay, so a writer that reports moves
-        // per copy never states a partial move of a rejected candidate's copy as the exact move
-        // `landed_as_collateral` would credit below.
-        let withheld: Vec<Change> = rejected.iter().map(|item| item.change.clone()).collect();
-        match self
-            .try_upgrade_group(accepted.clone(), &withheld, state, rollback)
-            .await
-        {
-            UpgradeTrialResult::Settled(outcomes) => {
-                let landed = landed_upgrade_changes(&accepted, &outcomes, &self.last_gate_graph);
-                if lost_move(&accepted, &landed, &outcomes).is_some() {
-                    let mut outcome = BatchOutcome::default();
-                    if !self.restore_upgrade_trial(rollback, baseline, state, &mut outcome) {
-                        return self.merge_batch_outcome(outcome);
-                    }
-                    self.ctx.progress.candidates_decided(&accepted);
-                    let mut held = rejected;
-                    held.extend(accepted.into_iter().map(|change| RejectedUpgrade {
-                        skipped: held_upgrade_info(&change, &outcomes),
-                        change,
-                        residual: PolicyResidual::default(),
-                    }));
-                    self.record_rejected_upgrade_changes(held);
-                    return ControlFlow::Continue(());
-                }
-                self.ctx.progress.candidates_decided(&accepted);
-                // A retried sibling can float a rejected candidate onto its own target as
-                // collateral; the replay's committed rows then report it applied, and a held row
-                // for the same move would contradict them.
-                let rejected: Vec<_> = rejected
-                    .into_iter()
-                    .filter(|item| {
-                        !landed_as_collateral(&item.change, &outcomes, &self.last_gate_graph)
-                    })
-                    .collect();
-                if let ControlFlow::Break(conflict) = self.merge_batch_outcomes(outcomes) {
-                    return ControlFlow::Break(conflict);
-                }
-                self.record_rejected_upgrade_changes(rejected);
-                ControlFlow::Continue(())
-            }
-            UpgradeTrialResult::Blocked(block) => {
-                let mut outcome = BatchOutcome::default();
-                if !self.restore_upgrade_trial(rollback, baseline, state, &mut outcome) {
-                    return self.merge_batch_outcome(outcome);
-                }
-                self.ctx.progress.candidates_decided(&accepted);
-                let held = accepted
-                    .into_iter()
-                    .map(|change| block.clone().reject(change));
-                self.record_rejected_upgrade_changes(held.chain(rejected).collect());
-                ControlFlow::Continue(())
-            }
-            UpgradeTrialResult::Aborted(outcomes) => {
-                let outcome = self.settle_aborted_trial(rollback, baseline, state, outcomes);
-                let flow = self.merge_batch_outcome(outcome);
-                if flow.is_break() {
-                    return flow;
-                }
-                self.record_rejected_upgrade_changes(rejected);
-                ControlFlow::Continue(())
-            }
-        }
-    }
-
-    /// Runs one policy trial: applies `changes` as one resolver batch, reconciles the floated
-    /// transitives, then judges the violations the upgrade introduced.
-    ///
-    /// Every mutation is captured into `rollback` (first snapshot per path), so the caller can
-    /// restore the pre-trial worktree no matter how far the trial got. A settled trial's outcomes
-    /// stay unmerged — the caller decides whether this trial is the one that commits — and an
-    /// aborted trial retains all outcomes until the caller knows whether restoring the outer
-    /// baseline succeeded.
+    /// Restore only when another trial needs the baseline.
     #[tracing::instrument(skip_all, fields(project = %self.ctx.pctx.rel_path, tool = %self.ctx.pctx.tool))]
     async fn try_upgrade_group(
         &mut self,
-        changes: Vec<Change>,
-        withheld: &[Change],
-        state: &mut TrialState,
-        rollback: &mut TrialRollback,
-    ) -> UpgradeTrialResult {
-        self.try_upgrade_group_once(changes, withheld, state, rollback)
-            .await
+        changes: &[Change],
+        search: &mut UpgradeSearch,
+    ) -> ControlFlow<BatchOutcome, UpgradeTrialResult> {
+        if let Err(error) = self.restore_trial(&mut search.rollback) {
+            return ControlFlow::Break(self.trial_conflict(&error));
+        }
+        self.last_gate_graph = Arc::clone(&search.graph);
+        ControlFlow::Continue(Box::pin(self.run_upgrade_trial(changes, search)).await)
     }
 
     /// The lower-line trial `attempt` of a fallback pass: `required` plus, for every candidate the
@@ -2339,59 +2098,13 @@ impl<'a, 'b> ProjectUpgradeExecutor<'a, 'b> {
         .emit();
     }
 
-    /// Retries the rejected candidates' alternative targets on top of the accepted set, as the
-    /// writer's [`TargetFallback`] selects them.
-    ///
-    /// Every trial starts from the restored pre-lock baseline and keeps every accepted target,
-    /// so a fallback can only add to what lands.
-    #[tracing::instrument(skip_all, fields(project = %self.ctx.pctx.rel_path, tool = %self.ctx.pctx.tool))]
-    async fn select_upgrade_fallbacks(
-        &mut self,
-        accepted: Vec<Change>,
-        rejected: Vec<RejectedUpgrade>,
-        baseline: &TrialState,
-        state: &mut TrialState,
-        rollback: &mut TrialRollback,
-    ) -> UpgradeSelectionResult {
-        match self.ctx.writer.target_fallback() {
-            TargetFallback::None => UpgradeSelectionResult::Selected { accepted, rejected },
-            TargetFallback::CurrentLine => {
-                self.select_current_line_fallbacks(accepted, rejected, baseline, state, rollback)
-                    .await
-            }
-            TargetFallback::LowerThenCurrentLine => {
-                let lower = self
-                    .select_lower_line_fallbacks(accepted, rejected, baseline, state, rollback)
-                    .await;
-                match lower {
-                    UpgradeSelectionResult::Selected { accepted, rejected } => {
-                        self.select_current_line_fallbacks(
-                            accepted, rejected, baseline, state, rollback,
-                        )
-                        .await
-                    }
-                    aborted @ UpgradeSelectionResult::Aborted { .. } => aborted,
-                }
-            }
-        }
-    }
-
     #[tracing::instrument(skip_all, fields(project = %self.ctx.pctx.rel_path, tool = %self.ctx.pctx.tool))]
     async fn select_lower_line_fallbacks(
         &mut self,
-        mut accepted: Vec<Change>,
-        mut rejected: Vec<RejectedUpgrade>,
-        baseline: &TrialState,
-        state: &mut TrialState,
-        rollback: &mut TrialRollback,
-    ) -> UpgradeSelectionResult {
-        // `--fast` skips the older-version trials, which can only add to what lands; the replay
-        // that commits the accepted set runs either way, exactly as when no candidate has an
-        // older target.
-        if rejected.is_empty() || self.ctx.opts.fast {
-            return UpgradeSelectionResult::Selected { accepted, rejected };
-        }
-        let candidates: Vec<UpgradeFallback> = rejected
+        search: &mut UpgradeSearch,
+    ) -> ControlFlow<BatchOutcome> {
+        let candidates: Vec<UpgradeFallback> = search
+            .rejected
             .iter()
             .map(|item| UpgradeFallback {
                 original: item.change.clone(),
@@ -2402,10 +2115,8 @@ impl<'a, 'b> ProjectUpgradeExecutor<'a, 'b> {
                     .unwrap_or_default(),
             })
             .collect();
-        // Retry only rejected candidates. Joint substitutions preserve coupled exact families;
-        // individual substitutions salvage independent candidates if the joint family cannot land.
-        // The budget excludes initial isolation and the final replay: at most 3 + 3 * |R| trials.
-        // An individual retry the writer attested it would refuse is left out.
+        // Coupled families may need to move together.
+        // Three attempts jointly and three per candidate bound the search when the family fails.
         let mut attested = AttestedHolds::default();
         for individual in std::iter::once(None).chain(
             (candidates.len() > 1)
@@ -2414,13 +2125,8 @@ impl<'a, 'b> ProjectUpgradeExecutor<'a, 'b> {
                 .flatten()
                 .map(Some),
         ) {
-            let required = accepted.clone();
+            let required = search.accepted().to_vec();
             let required_keys: HashSet<ChangeKey> = required.iter().map(ChangeKey::of).collect();
-            let mut best = FallbackPick {
-                landed: accepted.clone(),
-                new: 0,
-                superseded: Vec::new(),
-            };
             for attempt in 0..3 {
                 if individual
                     .and_then(|selected| candidates.get(selected))
@@ -2431,38 +2137,38 @@ impl<'a, 'b> ProjectUpgradeExecutor<'a, 'b> {
                 {
                     continue;
                 }
-                let Some(retry) =
-                    self.fallback_retry(&candidates, individual, &required, &rejected, attempt)
-                else {
+                let Some(retry) = self.fallback_retry(
+                    &candidates,
+                    individual,
+                    &required,
+                    &search.rejected,
+                    attempt,
+                ) else {
                     continue;
                 };
-                let result = self
-                    .try_upgrade_group_once(retry.clone(), &[], state, rollback)
-                    .await;
-                match result {
-                    UpgradeTrialResult::Settled(outcomes) => {
-                        let landed =
-                            landed_upgrade_changes(&retry, &outcomes, &self.last_gate_graph);
+                match self.try_upgrade_group(&retry, search).await? {
+                    UpgradeTrialResult::Settled(trial) => {
                         if individual.is_none() {
-                            attested.record(attempt, &required_keys, &landed, &outcomes);
+                            attested.record(
+                                attempt,
+                                &required_keys,
+                                &trial.landed,
+                                &trial.outcomes,
+                            );
                         }
-                        best.consider(&required, &retry, landed, &outcomes);
+                        let _ = search.consider(trial);
                     }
                     UpgradeTrialResult::Blocked(_) => {}
                     UpgradeTrialResult::Aborted(outcomes) => {
-                        match self.settle_failed_trial(rollback, baseline, state, outcomes) {
-                            ControlFlow::Continue(()) => continue,
-                            ControlFlow::Break(outcome) => {
-                                return UpgradeSelectionResult::Aborted { outcome, rejected };
-                            }
-                        }
+                        self.settle_failed_trial(&mut search.rollback, outcomes)?;
                     }
                 }
-                let mut outcome = BatchOutcome::default();
-                if !self.restore_upgrade_trial(rollback, baseline, state, &mut outcome) {
-                    return UpgradeSelectionResult::Aborted { outcome, rejected };
-                }
-                if best.new
+                let added = search
+                    .accepted()
+                    .iter()
+                    .filter(|change| !required_keys.contains(&ChangeKey::of(change)))
+                    .count();
+                if added
                     == if individual.is_some() {
                         1
                     } else {
@@ -2472,40 +2178,30 @@ impl<'a, 'b> ProjectUpgradeExecutor<'a, 'b> {
                     break;
                 }
             }
-            accepted = best.landed;
-            rejected.retain(|item| {
-                !accepted
-                    .iter()
-                    .chain(&best.superseded)
-                    .any(|change| same_upgrade_candidate(change, &item.change))
-            });
-            if rejected.is_empty() {
+            if let Some(best) = &search.best {
+                search.rejected.retain(|item| {
+                    !best
+                        .landed
+                        .iter()
+                        .chain(&best.superseded)
+                        .any(|change| same_upgrade_candidate(change, &item.change))
+                });
+            }
+            if search.rejected.is_empty() {
                 break;
             }
         }
-        UpgradeSelectionResult::Selected { accepted, rejected }
+        ControlFlow::Continue(())
     }
 
-    /// Retries the current-line alternatives of rejected cross-major candidates on top of the
-    /// accepted set: once jointly, so coupled in-line moves land together, then each alone when
-    /// there are several, so one that cannot land does not sink the rest.
-    ///
-    /// That bounds the selection at `1 + R` trials for `R` rejected candidates with an
-    /// alternative; the final replay of the accepted set is one more.
-    /// A rejected original stays in `rejected` even when its alternative lands, so the report
-    /// keeps the major target held with its original reason beside the applied in-line row.
-    /// A rejected candidate without an alternative is never re-pushed: retrying a target the
-    /// resolver already refused could only fail the trial its siblings depend on.
+    /// Try coupled moves together before trying independent moves alone.
+    /// A successful in-line move leaves the original major hold and its reason intact.
     #[tracing::instrument(skip_all, fields(project = %self.ctx.pctx.rel_path, tool = %self.ctx.pctx.tool))]
     async fn select_current_line_fallbacks(
         &mut self,
-        mut accepted: Vec<Change>,
-        rejected: Vec<RejectedUpgrade>,
-        baseline: &TrialState,
-        state: &mut TrialState,
-        rollback: &mut TrialRollback,
-    ) -> UpgradeSelectionResult {
-        let alternatives = self.current_line_alternatives(&rejected);
+        search: &mut UpgradeSearch,
+    ) -> ControlFlow<BatchOutcome> {
+        let alternatives = self.current_line_alternatives(&search.rejected);
         let passes = std::iter::once(None).chain(
             (alternatives.len() > 1)
                 .then_some(0..alternatives.len())
@@ -2514,65 +2210,36 @@ impl<'a, 'b> ProjectUpgradeExecutor<'a, 'b> {
                 .map(Some),
         );
         for individual in passes {
-            let mut retry = accepted.clone();
-            retry.extend(
-                alternatives
-                    .iter()
-                    .enumerate()
-                    .filter(|(index, _)| individual.is_none_or(|selected| selected == *index))
-                    .map(|(_, alternative)| alternative)
-                    .filter(|alternative| !contains_upgrade(&accepted, alternative))
-                    .cloned(),
-            );
+            let accepted = search.accepted();
+            let mut retry = accepted.to_vec();
+            for (index, change) in alternatives.iter().enumerate() {
+                if individual.is_none_or(|selected| selected == index)
+                    && !contains_upgrade(accepted, change)
+                {
+                    self.observe_fallback(change);
+                    retry.push(change.clone());
+                }
+            }
             if retry.len() == accepted.len() {
                 continue;
             }
-            for change in retry
-                .iter()
-                .filter(|change| !contains_upgrade(&accepted, change))
-            {
-                self.observe_fallback(change);
-            }
-            let result = self
-                .try_upgrade_group_once(retry.clone(), &[], state, rollback)
-                .await;
-            let mut improved = None;
-            match result {
-                UpgradeTrialResult::Settled(outcomes) => {
-                    let landed = landed_upgrade_changes(&retry, &outcomes, &self.last_gate_graph);
-                    if lost_move(&accepted, &landed, &outcomes).is_none()
-                        && landed
-                            .iter()
-                            .any(|change| !contains_upgrade(&accepted, change))
-                    {
-                        improved = Some(landed);
-                    }
+            match self.try_upgrade_group(&retry, search).await? {
+                UpgradeTrialResult::Settled(trial) => {
+                    let _ = search.consider(trial);
                 }
                 UpgradeTrialResult::Blocked(_) => {}
                 UpgradeTrialResult::Aborted(outcomes) => {
-                    match self.settle_failed_trial(rollback, baseline, state, outcomes) {
-                        ControlFlow::Continue(()) => continue,
-                        ControlFlow::Break(outcome) => {
-                            return UpgradeSelectionResult::Aborted { outcome, rejected };
-                        }
-                    }
+                    self.settle_failed_trial(&mut search.rollback, outcomes)?;
                 }
-            }
-            let mut outcome = BatchOutcome::default();
-            if !self.restore_upgrade_trial(rollback, baseline, state, &mut outcome) {
-                return UpgradeSelectionResult::Aborted { outcome, rejected };
-            }
-            if let Some(landed) = improved {
-                accepted = landed;
             }
             if alternatives
                 .iter()
-                .all(|alternative| contains_upgrade(&accepted, alternative))
+                .all(|change| contains_upgrade(search.accepted(), change))
             {
                 break;
             }
         }
-        UpgradeSelectionResult::Selected { accepted, rejected }
+        ControlFlow::Continue(())
     }
 
     /// The current-line alternative of each rejected candidate that has one, from the baseline
@@ -2586,9 +2253,7 @@ impl<'a, 'b> ProjectUpgradeExecutor<'a, 'b> {
         rejected
             .iter()
             .filter(|item| {
-                item.skipped
-                    .as_ref()
-                    .is_none_or(|skipped| skipped.reason != SkipReason::NotEligible)
+                !matches!(&item.block, TrialBlock::Held(skip) if skip.reason == SkipReason::NotEligible)
             })
             .filter_map(|item| {
                 self.fallback_changes
@@ -2598,57 +2263,42 @@ impl<'a, 'b> ProjectUpgradeExecutor<'a, 'b> {
             .collect()
     }
 
-    /// Runs a candidate landing and its transitive remediation before rejecting the graph.
-    fn try_upgrade_group_once(
-        &mut self,
-        changes: Vec<Change>,
-        withheld: &[Change],
-        state: &mut TrialState,
-        rollback: &mut TrialRollback,
-    ) -> impl std::future::Future<Output = UpgradeTrialResult> {
-        // A trial is polled beneath fallback and reconciliation scopes; own its state once.
-        Box::pin(self.run_upgrade_trial(changes, withheld, state, rollback))
-    }
-
-    #[tracing::instrument(name = "try_upgrade_group_once", skip_all, fields(project = %self.ctx.pctx.rel_path, tool = %self.ctx.pctx.tool))]
+    #[tracing::instrument(skip_all, fields(project = %self.ctx.pctx.rel_path, tool = %self.ctx.pctx.tool))]
     async fn run_upgrade_trial(
         &mut self,
-        changes: Vec<Change>,
-        withheld: &[Change],
-        state: &mut TrialState,
-        rollback: &mut TrialRollback,
+        changes: &[Change],
+        search: &mut UpgradeSearch,
     ) -> UpgradeTrialResult {
         let mut pending = Vec::new();
-        // A reconciling resolve can still move a copy forward, so its batches withhold every
-        // change this trial plans or withholds: none of their rows may stand in for those moves.
-        let observed: Vec<Change> = changes.iter().chain(withheld).cloned().collect();
-        let search = if self.ctx.opts.fast {
+        let mut state = search.baseline.clone();
+        let rollback = &mut search.rollback;
+        let targets = if self.ctx.opts.fast {
             TargetSearch::Fast
         } else {
             TargetSearch::Exhaustive
         };
         let lock_outcome = self
             .apply_batch_with_rollback(
-                changes,
-                withheld,
-                state,
+                changes.to_vec(),
+                &[],
+                &state,
                 Some(rollback),
                 BatchProvenance::default(),
-                search,
+                targets,
             )
             .await;
         // Skip reconciliation when the lock upgrade made no clean forward progress: nothing floated
         // up, and a broken re-lock probe must not be re-hit.
         let upgraded_cleanly =
             lock_outcome.applied_count() > 0 && lock_outcome.errored_count() == 0;
-        Self::advance_trial_state(&lock_outcome, state);
+        Self::advance_trial_state(&lock_outcome, &mut state);
         let lock_committed = lock_outcome.is_committed();
         pending.push(lock_outcome);
         if pending.iter().any(|outcome| outcome.errored_count() > 0) {
             return UpgradeTrialResult::Aborted(pending);
         }
         if !lock_committed {
-            return UpgradeTrialResult::Settled(pending);
+            return self.verified_trial(changes, rollback, state, pending);
         }
         // Only the default mode downgrades what the update made too young. In the others the residual
         // below holds an update that leaves a declared package so.
@@ -2656,7 +2306,10 @@ impl<'a, 'b> ProjectUpgradeExecutor<'a, 'b> {
             && upgraded_cleanly
             && state.reconcile_needed
         {
-            pending.extend(self.reconcile_to_fixpoint(state, rollback, &observed).await);
+            pending.extend(
+                self.reconcile_to_fixpoint(&mut state, rollback, changes)
+                    .await,
+            );
         }
         if pending.iter().any(|outcome| outcome.errored_count() > 0) {
             return UpgradeTrialResult::Aborted(pending);
@@ -2677,7 +2330,7 @@ impl<'a, 'b> ProjectUpgradeExecutor<'a, 'b> {
             return UpgradeTrialResult::Blocked(TrialBlock::Policy(residual));
         }
         match self.settled_trial_block(rollback).await {
-            Ok(None) => UpgradeTrialResult::Settled(pending),
+            Ok(None) => self.verified_trial(changes, rollback, state, pending),
             Ok(Some(block)) => UpgradeTrialResult::Blocked(block),
             Err(error) => {
                 let mut outcome = BatchOutcome::default();
@@ -2687,6 +2340,76 @@ impl<'a, 'b> ProjectUpgradeExecutor<'a, 'b> {
                 UpgradeTrialResult::Aborted(pending)
             }
         }
+    }
+
+    fn verified_trial(
+        &self,
+        changes: &[Change],
+        rollback: &TrialRollback,
+        state: TrialState,
+        mut outcomes: Vec<BatchOutcome>,
+    ) -> UpgradeTrialResult {
+        let Some(files) = rollback.expected() else {
+            let mut outcome = BatchOutcome::default();
+            outcome.errors.push(self.project_diag(
+                &cooldown_core::CoreError::System(
+                    "verified trial has no captured files".to_string(),
+                ),
+                None,
+            ));
+            return UpgradeTrialResult::Aborted(vec![outcome]);
+        };
+        let landed = landed_upgrade_changes(changes, &outcomes, &self.last_gate_graph);
+        let superseded = changes
+            .iter()
+            .filter(|change| superseded_upgrade(change, &outcomes))
+            .cloned()
+            .collect();
+        // The search reports the original request's hold, even when a winning fallback
+        // also held a lower target for the same package.
+        // Reconciliation has its own rows, which stay with their batches.
+        let holds = outcomes
+            .first_mut()
+            .map(|batch| batch.take_holds())
+            .unwrap_or_default();
+        UpgradeTrialResult::Settled(Box::new(VerifiedTrial {
+            holds,
+            files: files.clone(),
+            graph: Arc::clone(&self.last_gate_graph),
+            state,
+            outcomes,
+            landed,
+            superseded,
+        }))
+    }
+
+    fn trial_holds(&self, group: &[Change], trial: &mut VerifiedTrial) -> Vec<RejectedUpgrade> {
+        group
+            .iter()
+            .filter_map(|change| {
+                if trial.settled(change) {
+                    return None;
+                }
+                let key = ChangeKey::of(change);
+                let mut reported = change.clone();
+                let skip = trial
+                    .holds
+                    .remove(&key)
+                    .or_else(|| {
+                        // A cross-major Go hold names the module still in the lock.
+                        let original = &self.planned_moves.get(&key)?.release.package;
+                        let skip = trial.holds.remove(&key.reported_as(original))?;
+                        reported.package.clone_from(original);
+                        Some(skip)
+                    })
+                    .unwrap_or_else(|| SkippedInfo {
+                        reason: SkipReason::ResolverConflict,
+                        message: unreached_target_detail(change, &trial.graph),
+                        offending: None,
+                    });
+                Some(TrialBlock::Held(skip).reject(reported))
+            })
+            .collect()
     }
 
     /// What rejects a trial that would commit, judged on its settled bytes: a version the writer's
@@ -2704,7 +2427,7 @@ impl<'a, 'b> ProjectUpgradeExecutor<'a, 'b> {
                 ..PolicyResidual::default()
             })));
         }
-        Ok(self.other_lock_refusal().await?.map(TrialBlock::OtherLock))
+        Ok(self.other_lock_refusal().await?.map(TrialBlock::Held))
     }
 
     /// How the project's files, as the pass has them now, leave another project's lock
@@ -2996,66 +2719,39 @@ impl<'a, 'b> ProjectUpgradeExecutor<'a, 'b> {
     /// Reports each rejected candidate as held, with the same strict verdict its skip row would
     /// carry from a committed batch (see [`conservative_hold`]).
     fn record_rejected_upgrade_changes(&mut self, rejected: Vec<RejectedUpgrade>) {
-        for rejected_upgrade in rejected {
-            if rejected_upgrade.residual.is_empty() {
-                let skipped = rejected_upgrade.skipped.unwrap_or_else(|| SkippedInfo {
-                    reason: SkipReason::ResolverConflict,
-                    message: SkipReason::ResolverConflict.message().to_string(),
-                    offending: None,
-                });
-                self.record_change_skip(&rejected_upgrade.change, Some(skipped));
-                continue;
+        for RejectedUpgrade { change, block } in rejected {
+            match block {
+                TrialBlock::Held(skip) => self.record_change_skip(&change, Some(skip)),
+                TrialBlock::Policy(residual) => {
+                    self.record_unreconciled_skips(std::slice::from_ref(&change), &residual);
+                }
             }
-            self.record_unreconciled_skips(
-                std::slice::from_ref(&rejected_upgrade.change),
-                &rejected_upgrade.residual,
-            );
         }
     }
 
-    /// Restores the fixed pre-lock worktree snapshot and executor baseline after a trial.
-    ///
-    /// A restore failure leaves the worktree in no known state, so it is pushed as an error and
-    /// the caller must stop recovering instead of running further trials.
-    fn restore_upgrade_trial(
-        &mut self,
-        snapshot: &mut TrialRollback,
-        baseline: &TrialState,
-        state: &mut TrialState,
-        outcome: &mut BatchOutcome,
-    ) -> bool {
-        match snapshot.restore() {
-            Ok(()) => {
-                if let Some(restored) = snapshot.expected() {
-                    self.retain_lock(restored);
-                }
-                state.clone_from(baseline);
-                true
-            }
-            Err(error) => {
-                outcome.errors.push(self.restore_conflict_diag(&error));
-                outcome.mark_restore_conflict();
-                false
-            }
+    fn trial_conflict(&self, error: &cooldown_core::CoreError) -> BatchOutcome {
+        let mut outcome = BatchOutcome::default();
+        outcome.errors.push(self.restore_conflict_diag(error));
+        outcome.mark_restore_conflict();
+        outcome
+    }
+
+    fn restore_trial(&mut self, snapshot: &mut TrialRollback) -> cooldown_core::Result<()> {
+        snapshot.restore()?;
+        if let Some(restored) = snapshot.expected() {
+            self.retain_lock(restored);
         }
+        Ok(())
     }
 
     /// Resolves an aborted trial without claiming which mutations survived a restore conflict.
     fn settle_aborted_trial(
         &mut self,
         snapshot: &mut TrialRollback,
-        baseline: &TrialState,
-        state: &mut TrialState,
         outcomes: Vec<BatchOutcome>,
     ) -> BatchOutcome {
-        match snapshot.restore() {
-            Ok(()) => {
-                if let Some(restored) = snapshot.expected() {
-                    self.retain_lock(restored);
-                }
-                state.clone_from(baseline);
-                trial_errors(outcomes)
-            }
+        match self.restore_trial(snapshot) {
+            Ok(()) => trial_errors(outcomes),
             Err(error) => {
                 let mut outcome = indeterminate_trial(outcomes);
                 outcome.errors.push(self.restore_conflict_diag(&error));
@@ -3064,26 +2760,13 @@ impl<'a, 'b> ProjectUpgradeExecutor<'a, 'b> {
         }
     }
 
-    /// Settles a failed selection or fallback trial, reporting its failure once the project is
-    /// back on its baseline, so the caller's search goes on without the changes the trial added.
-    ///
-    /// The trial was a speculative addition to a set earlier trials verified, so its failure
-    /// says nothing about the changes of other trials (#130, #146): the failure is reported as a
-    /// project error, never on the rows of changes the trial did not decide, and the verified set
-    /// still replays, since that replay has to land every verified target before anything
-    /// commits.
-    /// A restore conflict, from the outer rollback or one the trial's own apply reported while
-    /// that rollback still succeeded, leaves no known state to search or replay from, so its
-    /// outcome breaks the selection instead, and so does an interruption, which ends the run once
-    /// the trial is restored.
+    /// A failed addition leaves the earlier winner valid unless ownership was lost or the run stopped.
     fn settle_failed_trial(
         &mut self,
         snapshot: &mut TrialRollback,
-        baseline: &TrialState,
-        state: &mut TrialState,
         outcomes: Vec<BatchOutcome>,
     ) -> ControlFlow<BatchOutcome> {
-        let outcome = self.settle_aborted_trial(snapshot, baseline, state, outcomes);
+        let outcome = self.settle_aborted_trial(snapshot, outcomes);
         if outcome.has_restore_conflict() || cooldown_core::interrupt::requested() {
             return ControlFlow::Break(outcome);
         }
@@ -4266,7 +3949,7 @@ impl<'a, 'b> ProjectUpgradeExecutor<'a, 'b> {
     /// violations alone would stop after one round and leave the now-plannable violation fresh, for
     /// the final residual gate to then roll the whole batch back.
     ///
-    /// Every round withholds `withheld` from the writer: the trial's own planned and withheld
+    /// Every round withholds `withheld` from the writer: the trial's own planned
     /// changes, which a reconciling resolve can still move partly forward.
     #[tracing::instrument(skip_all, fields(project = %self.ctx.pctx.rel_path, tool = %self.ctx.pctx.tool))]
     async fn reconcile_to_fixpoint(
@@ -6081,20 +5764,6 @@ impl<'a, 'b> ProjectUpgradeExecutor<'a, 'b> {
     }
 }
 
-fn held_upgrade_info(change: &Change, outcomes: &[BatchOutcome]) -> Option<SkippedInfo> {
-    let key = ChangeKey::of(change);
-    outcomes
-        .iter()
-        .flat_map(|outcome| &outcome.items)
-        .find_map(|item| {
-            if !item.applied && item.edge.is_none() && ChangeKey::of_item(item) == key {
-                item.skipped.clone()
-            } else {
-                None
-            }
-        })
-}
-
 /// Whether a hold for `reason` is conservative-correct under `mode` rather than a failed move,
 /// so it never makes a `--strict` run incomplete.
 fn conservative_hold(reason: SkipReason, mode: PlanMode) -> bool {
@@ -6179,41 +5848,6 @@ fn landed_upgrade_changes(
         .collect()
 }
 
-/// The first `accepted` change that a trial which `landed` its changes, as its committed `outcomes`
-/// report, did not keep: it did not land again, and no other move
-/// [superseded](superseded_upgrade) it and left it nothing to keep.
-fn lost_move<'a>(
-    accepted: &'a [Change],
-    landed: &[Change],
-    outcomes: &[BatchOutcome],
-) -> Option<&'a Change> {
-    accepted
-        .iter()
-        .find(|change| !contains_upgrade(landed, change) && !superseded_upgrade(change, outcomes))
-}
-
-/// Why a trial that `landed` its changes did not settle `change`: the hold its `outcomes` report,
-/// or, for a change that landed, the accepted move the trial `lost`.
-fn held_or_displacing(
-    change: &Change,
-    landed: &[Change],
-    lost: Option<&Change>,
-    outcomes: &[BatchOutcome],
-) -> Option<SkippedInfo> {
-    let displacing = || {
-        let lost = lost.filter(|_| contains_upgrade(landed, change))?;
-        Some(SkippedInfo {
-            reason: SkipReason::ResolverConflict,
-            message: format!(
-                "its trial did not keep the accepted move of {} {} → {}",
-                lost.package.name, lost.from, lost.to
-            ),
-            offending: Some(lost.package.name.clone()),
-        })
-    };
-    held_upgrade_info(change, outcomes).or_else(displacing)
-}
-
 /// Whether a committed batch of `outcomes` attests that another move superseded `change`
 /// ([`ApplyReport::superseded`](cooldown_core::ApplyReport::superseded)).
 ///
@@ -6230,36 +5864,6 @@ fn superseded_upgrade(change: &Change, outcomes: &[BatchOutcome]) -> bool {
                 .as_ref()
                 .is_some_and(|attestation| attestation.superseded.contains(&key))
         })
-}
-
-/// Whether committed `outcomes` moved `change`'s package from its source version onto its target
-/// and the final `graph` holds that target for every member `change` declares.
-///
-/// Unlike [`landed_upgrade_changes`], the committed row is matched member-blind: an adapter
-/// reports collateral movement as a transitive row (`direct: false`, members filled in later
-/// from the graph), whose key never carries the members a direct change's key does.
-/// The member requirement is proven against the graph instead, so a move that left one declaring
-/// member behind keeps its hold.
-/// A change no member declares has landed only once its source version is gone from the graph,
-/// the rule [`outcome`]'s copy settlement uses, so a copy that advanced for some dependents only
-/// keeps its hold.
-fn landed_as_collateral(change: &Change, outcomes: &[BatchOutcome], graph: &[Dependency]) -> bool {
-    let key = ChangeKey::of(change).member_blind();
-    let declared = change.direct && !change.members.is_empty();
-    target_reached(graph, change)
-        && (declared
-            || !graph
-                .iter()
-                .any(|node| node.package == change.package && node.current == change.from))
-        && outcomes
-            .iter()
-            .filter(|outcome| outcome.is_committed())
-            .flat_map(|outcome| &outcome.items)
-            .any(|item| {
-                item.applied
-                    && item.edge.is_none()
-                    && ChangeKey::of_item(item).member_blind() == key
-            })
 }
 
 /// The changes of a `fix` round that can leave another project's lock unresolvable: only a declared
@@ -6481,6 +6085,15 @@ fn line_reached(
 /// overshot it, or ignored it, and no requirer is known here. So it is a resolver conflict whose
 /// detail says what the graph holds where the target was expected, never a graph ceiling.
 fn unreached_target_hold(change: &Change, deps: &[Dependency]) -> Skipped {
+    Skipped {
+        change: change.clone(),
+        reason: SkipReason::ResolverConflict,
+        offending: None,
+        detail: Some(unreached_target_detail(change, deps)),
+    }
+}
+
+fn unreached_target_detail(change: &Change, deps: &[Dependency]) -> String {
     let name = &change.package.name;
     let to = &change.to;
     let declaring = (change.direct && !change.members.is_empty()).then_some(&change.members);
@@ -6496,7 +6109,7 @@ fn unreached_target_hold(change: &Change, deps: &[Dependency]) -> Skipped {
     held.sort_unstable();
     let held = held.join(", ");
     let from = &change.from;
-    let detail = match (declaring.is_some(), held.is_empty()) {
+    match (declaring.is_some(), held.is_empty()) {
         (false, false) => format!("requested {to}, resolved {held}"),
         (false, true) => format!("requested {to}, but the resolved graph shows no {name}"),
         (true, false) => format!(
@@ -6507,12 +6120,6 @@ fn unreached_target_hold(change: &Change, deps: &[Dependency]) -> Skipped {
             "{name} {from} did not move to {to} in every member that declares it; the resolved \
              graph shows no {name} there"
         ),
-    };
-    Skipped {
-        change: change.clone(),
-        reason: SkipReason::ResolverConflict,
-        offending: None,
-        detail: Some(detail),
     }
 }
 

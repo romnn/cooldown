@@ -1,6 +1,4 @@
-//! File-backed Node-family trials exercise the current-line fallback: a held cross-major target
-//! retries the highest adoptable target on the current major line through the same rollback and
-//! replay the lower-line fallback uses.
+//! File-backed Node trials exercise current-line fallback and selection of the verified lock.
 
 use super::{step_kind, version_order};
 use crate::app::{
@@ -203,6 +201,8 @@ struct Script {
     float: Option<Float>,
     /// `dom` on its 2.x line requires `child` at exactly its fresh `1.1.0`.
     fresh_child_on_major: bool,
+    /// A target that lands only beside a particular request, even if that request is held.
+    requires: Option<(&'static str, &'static str)>,
     /// A target the resolver accepts once and refuses on every later trial.
     refused_after_first: Option<&'static str>,
     /// A target whose landing makes the next graph read drift the manifest behind cooldown's
@@ -399,7 +399,7 @@ impl FakeNode {
 
     /// The skip the resolver reports for `change` instead of landing it, if any; `earlier` counts
     /// the trials before this one that carried the target refused after the first.
-    fn refusal(&self, change: &Change, earlier: usize) -> Option<Skipped> {
+    fn refusal(&self, change: &Change, earlier: usize, plan: &Plan) -> Option<Skipped> {
         let target = format!("{}@{}", change.package.name, change.to);
         if self
             .script
@@ -420,6 +420,20 @@ impl FakeNode {
                 reason: hold.reason,
                 offending: hold.offending.map(package),
                 detail: hold.detail.map(str::to_string),
+            });
+        }
+        if let Some((dependent, companion)) = self.script.requires
+            && target == dependent
+            && !plan
+                .changes
+                .iter()
+                .any(|item| format!("{}@{}", item.package.name, item.to) == companion)
+        {
+            return Some(Skipped {
+                change: change.clone(),
+                reason: SkipReason::ResolverConflict,
+                offending: None,
+                detail: Some(format!("requires {companion} in the same request")),
             });
         }
         (self.script.refused_after_first == Some(target.as_str()) && earlier > 0).then(|| Skipped {
@@ -939,7 +953,7 @@ impl ToolWrite for FakeNode {
         let starting = versions.clone();
         let mut report = ApplyReport::default();
         for change in &plan.changes {
-            if let Some(refusal) = self.refusal(change, earlier) {
+            if let Some(refusal) = self.refusal(change, earlier, plan) {
                 report.skipped.push(refusal);
                 continue;
             }
@@ -1288,10 +1302,8 @@ async fn held_major_lands_its_current_line_target_beside_the_held_row() -> eyre:
         .and_then(|item| item.skipped.as_ref())
         .and_then(|skipped| skipped.offending.as_deref());
     assert_eq!(held, Some("plugin"));
-    // The initial trial, one current-line attempt on top of the landed companion, and the replay;
-    // the refused major is never retried.
     let trials = fixture.fake.trials();
-    assert_eq!(trials.len(), 3, "{trials:?}");
+    assert_eq!(trials.len(), 2, "{trials:?}");
     assert!(
         trials
             .iter()
@@ -1425,7 +1437,7 @@ async fn coupled_current_line_pair_lands_beside_a_major_without_an_alternative()
 }
 
 /// Without a matured in-line target the settled trial commits exactly as a writer without
-/// fallback commits it: the same rows from one trial, with no restore and no replay.
+/// fallback commits it: the same rows from one trial, with no restore.
 #[tokio::test]
 async fn no_current_line_target_keeps_the_settled_trial_unchanged() -> eyre::Result<()> {
     let mut observed = Vec::new();
@@ -1540,7 +1552,6 @@ async fn a_pin_held_major_lands_its_current_line_target() -> eyre::Result<()> {
             skipped("dom", "1.0.0", "2.0.0", SkipReason::PinHeld, detail),
         ])
     );
-    // The refused major, then its in-line target, which the replay commits.
     let trials = fixture.fake.trials();
     assert!(
         trials
@@ -1620,10 +1631,8 @@ async fn strict_mode_judges_a_superseded_major_by_its_hold_reason() -> eyre::Res
     Ok(())
 }
 
-/// A replay that loses the in-line target fails closed like any replay: the lock is restored and
-/// every accepted candidate reports held beside the major.
 #[tokio::test]
-async fn replay_that_loses_the_current_line_target_restores_the_baseline() -> eyre::Result<()> {
+async fn the_verified_current_line_target_commits_without_another_apply() -> eyre::Result<()> {
     let fixture = fixture(
         dom_and_safe(
             TargetFallback::CurrentLine,
@@ -1636,34 +1645,66 @@ async fn replay_that_loses_the_current_line_target_restores_the_baseline() -> ey
         ),
         &[("dom", "1.0.0"), ("safe", "1.0.0")],
     )?;
-    let before = std::fs::read(fixture.project.root.join(LOCKFILE))?;
 
     let outcome = fixture.workspace.upgrade(&major()).await;
 
     assert!(outcome.errors.is_empty(), "{:?}", outcome.errors);
-    assert_eq!(std::fs::read(fixture.project.root.join(LOCKFILE))?, before);
-    let rows = rows(&outcome.items);
-    assert!(rows.iter().all(|row| !row.applied), "{rows:?}");
-    // The major keeps its peer hold, and the lost in-line target and the companion are held by
-    // the replay's verdict.
     assert_eq!(
-        rows.iter()
-            .map(|row| (row.name.as_str(), row.to.as_str(), row.reason))
-            .collect::<Vec<_>>(),
-        [
-            ("dom", "1.1.0", Some(SkipReason::ResolverConflict)),
-            ("dom", "2.0.0", Some(SkipReason::PeerHeld)),
-            ("safe", "1.1.0", Some(SkipReason::ResolverConflict)),
-        ]
+        std::fs::read(fixture.project.root.join(LOCKFILE))?,
+        br#"{"dom":"1.1.0","safe":"1.1.0"}"#
     );
-    assert_eq!(fixture.fake.trials().len(), 3);
+    assert_eq!(fixture.fake.trials().len(), 2);
+    assert_eq!(
+        rows(&outcome.items)
+            .iter()
+            .filter(|row| row.applied)
+            .count(),
+        2
+    );
     Ok(())
 }
 
-/// A trial whose rollback finds the project changed behind cooldown's back stops recovering: the
-/// drift is kept, no row claims a landing, and the project reports the conflict.
 #[tokio::test]
-async fn restoration_conflict_after_a_current_line_trial_stops_the_project() -> eyre::Result<()> {
+async fn a_move_that_needs_a_held_request_survives_a_worse_trial() -> eyre::Result<()> {
+    let fixture = fixture(
+        dom_and_safe(
+            TargetFallback::CurrentLine,
+            Script {
+                holds: vec![peer_held_dom()],
+                requires: Some(("safe@1.1.0", "dom@2.0.0")),
+                ..Script::default()
+            },
+            true,
+        ),
+        &[("dom", "1.0.0"), ("safe", "1.0.0")],
+    )?;
+
+    let outcome = fixture.workspace.upgrade(&major()).await;
+
+    assert!(outcome.errors.is_empty(), "{:?}", outcome.errors);
+    assert_eq!(
+        std::fs::read(fixture.project.root.join(LOCKFILE))?,
+        br#"{"dom":"1.0.0","safe":"1.1.0"}"#
+    );
+    assert_eq!(fixture.fake.trials().len(), 2);
+    assert_eq!(
+        rows(&outcome.items),
+        sorted(vec![
+            applied("safe", "1.0.0", "1.1.0"),
+            skipped(
+                "dom",
+                "1.0.0",
+                "2.0.0",
+                SkipReason::PeerHeld,
+                "plugin@1.0.0 peer-requires dom@^1.0.0"
+            ),
+        ])
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_foreign_edit_before_install_stops_the_project() -> eyre::Result<()> {
     let fixture = fixture(
         dom_and_safe(
             TargetFallback::CurrentLine,
@@ -1727,9 +1768,9 @@ fn assert_project_error(errors: &[cooldown_core::Diagnostic], items: &[UpgradeRo
 }
 
 /// A current-line trial that fails is reported for the project, while the companion the first
-/// trial verified is still replayed and lands beside the major's hold.
+/// trial verified lands beside the major's hold.
 #[tokio::test]
-async fn a_failed_current_line_trial_keeps_and_replays_the_verified_set() -> eyre::Result<()> {
+async fn a_failed_current_line_trial_keeps_the_verified_set() -> eyre::Result<()> {
     let fixture = fixture(
         dom_and_safe(
             TargetFallback::CurrentLine,
@@ -1762,10 +1803,7 @@ async fn a_failed_current_line_trial_keeps_and_replays_the_verified_set() -> eyr
             applied("safe", "1.0.0", "1.1.0"),
         ])
     );
-    // The initial trial, the failed current-line attempt, and the replay of the verified set.
-    let trials = fixture.fake.trials();
-    assert_eq!(trials.len(), 3, "{trials:?}");
-    assert_eq!(trials.last(), Some(&vec!["safe@1.1.0".to_string()]));
+    assert_eq!(fixture.fake.trials().len(), 2);
     Ok(())
 }
 
@@ -1826,11 +1864,7 @@ async fn a_failed_current_line_trial_keeps_an_earlier_landed_alternative() -> ey
     assert_eq!(locked(&fixture, "alpha")?.as_deref(), Some("1.1.0"));
     assert_eq!(locked(&fixture, "beta")?.as_deref(), Some("1.0.0"));
     assert_eq!(rows(&outcome.items), alpha_and_beta_rows(&["alpha"]));
-    // The initial trial, the failed joint attempt, alpha alone, beta on top of alpha, and the
-    // replay.
-    let trials = fixture.fake.trials();
-    assert_eq!(trials.len(), 5, "{trials:?}");
-    assert_eq!(trials.last(), Some(&vec!["alpha@1.1.0".to_string()]));
+    assert_eq!(fixture.fake.trials().len(), 4);
     Ok(())
 }
 
@@ -1847,13 +1881,13 @@ async fn an_independent_current_line_target_lands_after_failed_trials() -> eyre:
     assert_eq!(locked(&fixture, "beta")?.as_deref(), Some("1.1.0"));
     assert_eq!(rows(&outcome.items), alpha_and_beta_rows(&["beta"]));
     let trials = fixture.fake.trials();
-    assert_eq!(trials.len(), 5, "{trials:?}");
+    assert_eq!(trials.len(), 4, "{trials:?}");
     assert_eq!(trials.last(), Some(&vec!["beta@1.1.0".to_string()]));
     Ok(())
 }
 
 /// With both majors held and every current-line trial failing, nothing is verified: the failure
-/// is reported once, nothing replays, and nothing lands.
+/// is reported once and nothing lands.
 #[tokio::test]
 async fn failed_current_line_trials_with_nothing_verified_land_nothing() -> eyre::Result<()> {
     let fixture = alpha_and_beta(&["alpha@1.1.0", "beta@1.1.0"])?;
@@ -1865,18 +1899,16 @@ async fn failed_current_line_trials_with_nothing_verified_land_nothing() -> eyre
     assert_eq!(locked(&fixture, "alpha")?.as_deref(), Some("1.0.0"));
     assert_eq!(locked(&fixture, "beta")?.as_deref(), Some("1.0.0"));
     assert_eq!(rows(&outcome.items), alpha_and_beta_rows(&[]));
-    // The initial trial and the three failed attempts, and no replay.
+    // The initial trial and the three failed attempts.
     let trials = fixture.fake.trials();
     assert_eq!(trials.len(), 4, "{trials:?}");
     Ok(())
 }
 
-/// A failed current-line trial that leaves a restore conflict still stops the project without a
-/// replay: whether its apply reports recovery evidence it still owns while the rollback itself
-/// succeeds, or the rollback meets an edit made behind cooldown's back, which is kept.
+/// A restore conflict stops the search even if the outer rollback succeeds.
 #[tokio::test]
-async fn a_failed_current_line_trial_with_a_restore_conflict_stops_without_a_replay()
--> eyre::Result<()> {
+async fn a_failed_current_line_trial_with_a_restore_conflict_stops_the_search() -> eyre::Result<()>
+{
     for failure in [Failure::PendingRecovery, Failure::Drift] {
         let fixture = alpha_and_beta_failing(&["alpha@1.1.0"], failure)?;
         let manifest = std::fs::read_to_string(fixture.project.root.join(MANIFEST))?;
@@ -2182,10 +2214,8 @@ async fn a_conservative_refusal_keeps_its_reason() -> eyre::Result<()> {
     Ok(())
 }
 
-/// An in-line fallback the final replay refuses is the nearest move `upgrade` tried, so
-/// `outdated` blocks the row there with the replay's reason, beside the major's own hold (#173).
 #[tokio::test]
-async fn a_fallback_the_replay_refuses_blocks_the_row_there() -> eyre::Result<()> {
+async fn outdated_offers_the_verified_current_line_move() -> eyre::Result<()> {
     let fixture = fixture(
         dom_and_safe(
             TargetFallback::CurrentLine,
@@ -2212,11 +2242,7 @@ async fn a_fallback_the_replay_refuses_blocks_the_row_there() -> eyre::Result<()
             dom.adoptable_target.as_deref(),
             dom.blocked_reason.as_deref()
         ),
-        (
-            OutdatedStatus::Blocked,
-            Some("1.1.0"),
-            Some("the registry moved between trials")
-        )
+        (OutdatedStatus::Adoptable, Some("1.1.0"), None)
     );
     Ok(())
 }
@@ -2652,7 +2678,6 @@ async fn a_current_line_target_lands_past_a_move_it_superseded() -> eyre::Result
 
     assert_eq!(outcome.exit, Exit::Ok, "{:?}", outcome.errors);
     assert_eq!(locked(&fixture, "dom")?.as_deref(), Some("1.1.0"));
-    // The final replay lands the target without the superseded move, and the copy is gone again.
     assert_eq!(locked(&fixture, "safe")?, None);
     // The superseded move has no row beside the target's and the held major's.
     assert_eq!(
@@ -2728,12 +2753,8 @@ async fn a_candidate_that_displaces_an_accepted_move_is_held_naming_it() -> eyre
     Ok(())
 }
 
-/// A held copy whose current-line retry is held too reaches the replay of its landed sibling,
-/// which moves the held copy onto the shared target for only some of its dependents.
-/// The replay withholds the held copy from the writer, so that partial move never reads as the
-/// held copy landing, and the copy keeps its hold.
 #[tokio::test]
-async fn a_held_copy_keeps_its_hold_when_the_sibling_replay_moves_it_partly() -> eyre::Result<()> {
+async fn a_held_copy_keeps_its_hold_when_a_sibling_moves_it_partly() -> eyre::Result<()> {
     let held = |to| HeldCopy {
         name: "dom",
         from: "1.0.0",
@@ -2781,13 +2802,7 @@ async fn a_held_copy_keeps_its_hold_when_the_sibling_replay_moves_it_partly() ->
             ),
         ])
     );
-    // The initial trial, the held copy's current-line retry beside the sibling, and the replay.
-    assert_eq!(
-        fixture.fake.trials().len(),
-        3,
-        "{:?}",
-        fixture.fake.trials()
-    );
+    assert_eq!(fixture.fake.trials().len(), 2);
     Ok(())
 }
 
@@ -2913,9 +2928,7 @@ fn native_refused_safe_failing(failure: Failure) -> eyre::Result<NodeFixture> {
     )
 }
 
-/// A partition trial that aborts after an earlier one verified `other` drops only its own group
-/// (#146): its failure is reported once as a project error, while `other` is still replayed and
-/// lands with no error.
+/// A failed partition reports one project error and leaves the earlier winner intact.
 #[tokio::test]
 async fn an_aborted_partition_trial_keeps_the_candidates_already_verified() -> eyre::Result<()> {
     let allow = RunOpts {
@@ -2965,7 +2978,7 @@ async fn an_aborted_partition_trial_keeps_the_candidates_already_verified() -> e
         outcome.errors
     );
     assert_eq!(outcome.exit, Exit::Environment);
-    // No rollback found the project changed, so the verified candidate could replay.
+    // No rollback found the project changed, so the verified candidate could commit.
     assert!(
         outcome
             .errors
@@ -2981,19 +2994,13 @@ async fn an_aborted_partition_trial_keeps_the_candidates_already_verified() -> e
         "{:?}",
         outcome.errors
     );
-    // The policy-blocked batch, `other` alone, the aborted `other` beside `safe`, and the replay.
-    let trials = fixture.fake.trials();
-    assert_eq!(trials.len(), 4, "{trials:?}");
-    assert_eq!(trials.last(), Some(&vec!["other@1.1.0".to_string()]));
+    assert_eq!(fixture.fake.trials().len(), 3);
     Ok(())
 }
 
-/// A partition trial that leaves a restore conflict still stops the project with nothing
-/// applied and no replay: whether its apply reports recovery evidence it still owns while the
-/// rollback itself succeeds, or the rollback meets an edit made behind cooldown's back, which is
-/// kept.
+/// No earlier winner can be installed after a partition trial loses ownership.
 #[tokio::test]
-async fn a_partition_trial_with_a_restore_conflict_stops_without_a_replay() -> eyre::Result<()> {
+async fn a_partition_trial_with_a_restore_conflict_stops_the_search() -> eyre::Result<()> {
     let allow = RunOpts {
         transitive_mode: TransitiveGate::Allow,
         ..RunOpts::default()

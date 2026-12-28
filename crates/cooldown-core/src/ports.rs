@@ -1069,8 +1069,6 @@ pub enum TargetFallback {
     ///
     /// Every held or rejected candidate enters the lower-target retries, and a candidate with no
     /// lower target keeps its original target in them.
-    /// The accepted subset is replayed from the restored baseline even when no candidate has an
-    /// alternative.
     /// `upgrade --fast` skips the lower targets.
     LowerThenCurrentLine,
 }

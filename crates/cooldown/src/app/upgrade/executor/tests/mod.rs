@@ -8,9 +8,9 @@ use super::{
     admitted_crossings, candidate_scope, collateral_rows, compact_duration, conflict_skip_message,
     conservative_hold, fix_step, floor_at_trial_start, followed_manifest_warning,
     graph_hold_warning, indeterminate_trial, insert_graph_violation, is_downgrade,
-    landed_as_collateral, landed_upgrade_changes, newly_introduced_violations, package_label,
-    planned_changes_landed, preserve_rollback_entries, sort_planned_changes, superseded_upgrade,
-    unauthorized_crossings, upgrade_answered, verify_applied_targets, violation_identity,
+    landed_upgrade_changes, newly_introduced_violations, package_label, planned_changes_landed,
+    preserve_rollback_entries, sort_planned_changes, superseded_upgrade, unauthorized_crossings,
+    upgrade_answered, verify_applied_targets, violation_identity,
 };
 use crate::app::change_key::ChangeKey;
 use crate::app::upgrade::LockedRelease;
@@ -1363,36 +1363,6 @@ fn violation_for(
         package: PackageId::new(tool, name, registry.map(ToString::to_string)),
         version: Version::new(version),
     }
-}
-
-/// A rejected candidate no member declares is credited as collateral only once its source
-/// version left the graph: a copy that advanced for some dependents while another still binds
-/// the source keeps its hold.
-#[test]
-fn a_memberless_candidate_lands_as_collateral_only_once_its_source_is_gone() {
-    let mut change = change("leaf", "1.0.0", "1.2.0");
-    change.direct = false;
-    let mut row = applied_item("leaf", "1.0.0", "1.2.0", false);
-    row.registry = None;
-    let mut committed = BatchOutcome::default();
-    committed.items.push(row);
-    committed.mark_committed(CommittedBatch {
-        violations_after: HashSet::new(),
-        waived_after: HashSet::new(),
-        crossings_after: HashSet::new(),
-        major_steps_after: HashSet::new(),
-        admitted_crossings: HashSet::new(),
-        reconcile_needed: false,
-        allowed: Vec::new(),
-        native_edit: None,
-        verified: None,
-    });
-    let outcomes = [committed];
-    let partial = [dep("leaf", "1.0.0"), dep("leaf", "1.2.0")];
-    let whole = [dep("leaf", "1.2.0")];
-
-    assert!(!landed_as_collateral(&change, &outcomes, &partial));
-    assert!(landed_as_collateral(&change, &outcomes, &whole));
 }
 
 #[test]
