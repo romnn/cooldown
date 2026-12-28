@@ -176,8 +176,10 @@ When one of these rules holds a copy, the skipped row names the entry to edit.
   enabled, an unused patch does not block the update.
 
 When a member declares another version of the same package, cooldown leaves the indirect
-copy alone to protect that declaration. If another upgrade takes the copy along, the report
-shows the move that landed and drops the hold once the old copy is gone.
+copy alone to protect that declaration. If another upgrade moves only some consumers to the
+target, the lock comparison shows their move and the copy stays held. If all consumers move
+to the target, the upgrade counts as applied. If the dependency disappears, both `upgrade`
+and `outdated --transitive` drop the hold.
 
 pnpm re-resolves the whole importer graph jointly, and an exact pin is a request for *every*
 importer that declares the package. pnpm can land it in some importers and leave one behind (a

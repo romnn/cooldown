@@ -1111,8 +1111,7 @@ impl<'a, 'b> ProjectUpgradeExecutor<'a, 'b> {
         // Keep the executor's async state out of project orchestration and tracing wrappers.
         Box::pin(async move {
             let status = self.run_inner().await;
-            self.settle_copies().await;
-            self.settle_holds();
+            self.settle_pass().await;
             self.report_lock();
             status
         })
@@ -1145,19 +1144,23 @@ impl<'a, 'b> ProjectUpgradeExecutor<'a, 'b> {
     /// answered a hold after it was decided.
     ///
     /// A pass that broke off or could not read that graph keeps all of its holds.
-    fn settle_holds(&mut self) {
-        let graph = self.left_graph.take();
-        let rows = self.acc.items.extract_if(.., |item| item.skipped.is_some());
-        let mut held: Vec<UpgradeItem> = rows.collect();
-        if let Some(graph) = &graph {
-            held.retain(|item| {
-                let planned = self.planned_moves.get(&ChangeKey::of_item(item));
-                item.downgrade
-                    || planned.is_none_or(|planned| {
-                        !upgrade_answered(planned, &self.starting_graph, graph)
-                    })
+    async fn settle_pass(&mut self) {
+        if let Some(graph) = &self.left_graph {
+            self.acc.items.retain(|item| {
+                item.skipped.is_none()
+                    || item.downgrade
+                    || self
+                        .planned_moves
+                        .get(&ChangeKey::of_item(item))
+                        .is_none_or(|planned| {
+                            !upgrade_answered(planned, &self.starting_graph, graph)
+                        })
             });
         }
+        // Both reports read the holds that survived the final graph.
+        self.settle_copies().await;
+        let rows = self.acc.items.extract_if(.., |item| item.skipped.is_some());
+        let held: Vec<_> = rows.collect();
         self.note_fast_holds(&held);
         let mut holds = std::mem::take(&mut self.held_warnings);
         holds.extend(held.into_iter().map(|item| {
@@ -1171,6 +1174,7 @@ impl<'a, 'b> ProjectUpgradeExecutor<'a, 'b> {
                 report: HoldReport::Row(Box::new(item)),
             }
         }));
+        let graph = self.left_graph.take();
         let held = self.acc.held.entry(lock_key(self.ctx.pctx)).or_default();
         held.then(Held {
             holds,
@@ -1814,10 +1818,6 @@ impl<'a, 'b> ProjectUpgradeExecutor<'a, 'b> {
                 return ControlFlow::Break(conflict);
             }
         }
-        if lock_changes.is_empty() {
-            return ControlFlow::Continue(());
-        }
-
         self.run_lock_upgrades(lock_changes, state).await
     }
 
@@ -1827,22 +1827,35 @@ impl<'a, 'b> ProjectUpgradeExecutor<'a, 'b> {
     /// Only the best verified trial contributes changes to the report.
     async fn run_lock_upgrades(
         &mut self,
-        lock_changes: Vec<Change>,
+        plan: Vec<Change>,
         state: &mut TrialState,
     ) -> MutationFlow {
+        // A held copy can still move partly in any trial, including reconciliation.
+        // Keep it in the plan the writer observes, outside the candidates it tries.
+        let mut candidates = plan.clone();
+        match self.static_holds(&mut candidates).await {
+            Ok(items) => self.acc.items.extend(items),
+            Err(error) => {
+                self.record_project_error(&error, None);
+                return ControlFlow::Break(MutationTerminated);
+            }
+        }
+        if candidates.is_empty() {
+            return ControlFlow::Continue(());
+        }
         self.ctx
             .progress
-            .candidates(&lock_changes, "checking upgrade policy");
+            .candidates(&candidates, "checking upgrade policy");
         let mut search = UpgradeSearch {
-            plan: lock_changes.clone(),
+            plan,
             baseline: state.clone(),
             graph: Arc::clone(&self.last_gate_graph),
             rollback: TrialRollback::default(),
             best: None,
             rejected: Vec::new(),
         };
-        let result = self.search_upgrade_trials(lock_changes, &mut search).await;
-        self.finish_upgrade_search(search, result, state)
+        let result = self.search_upgrade_trials(&candidates, &mut search).await;
+        self.finish_upgrade_search(search, result, state, &candidates)
     }
 
     /// Names the planned candidates that stayed held under `--fast`, which a run without it may
@@ -1908,6 +1921,7 @@ impl<'a, 'b> ProjectUpgradeExecutor<'a, 'b> {
         mut search: UpgradeSearch,
         result: ControlFlow<BatchOutcome>,
         state: &mut TrialState,
+        candidates: &[Change],
     ) -> MutationFlow {
         self.last_gate_graph = search.graph;
         let outcomes = match (result, search.best) {
@@ -1938,21 +1952,21 @@ impl<'a, 'b> ProjectUpgradeExecutor<'a, 'b> {
             self.record_rejected_upgrade_changes(search.rejected);
         }
         // Fallback changes target versions, but progress owns the original planned keys.
-        self.ctx.progress.candidates_decided(&search.plan);
+        self.ctx.progress.candidates_decided(candidates);
         if flow.is_continue() {
-            self.searched.extend(search.plan.iter().map(ChangeKey::of));
+            self.searched.extend(candidates.iter().map(ChangeKey::of));
         }
         flow
     }
 
     async fn search_upgrade_trials(
         &mut self,
-        changes: Vec<Change>,
+        changes: &[Change],
         search: &mut UpgradeSearch,
     ) -> ControlFlow<BatchOutcome> {
-        match self.try_upgrade_group(&changes, search).await? {
+        match self.try_upgrade_group(changes, search).await? {
             UpgradeTrialResult::Settled(mut trial) => {
-                search.rejected = self.trial_holds(&changes, &mut trial);
+                search.rejected = self.trial_holds(changes, &mut trial);
                 search.best = Some(trial);
             }
             UpgradeTrialResult::Aborted(outcomes) => {
@@ -1960,15 +1974,13 @@ impl<'a, 'b> ProjectUpgradeExecutor<'a, 'b> {
                     self.settle_aborted_trial(&mut search.rollback, outcomes),
                 );
             }
-            UpgradeTrialResult::Blocked(block) if changes.len() == 1 => {
-                search.rejected.extend(
-                    changes
-                        .into_iter()
-                        .map(|change| block.clone().reject(change)),
-                );
-            }
-            UpgradeTrialResult::Blocked(_) => {
-                self.select_safe_upgrade_changes(changes, search).await?;
+            UpgradeTrialResult::Blocked(block) => {
+                if let [change] = changes {
+                    search.rejected.push(block.reject(change.clone()));
+                } else {
+                    self.select_safe_upgrade_changes(changes.to_vec(), search)
+                        .await?;
+                }
             }
         }
         let fallback = self.ctx.writer.target_fallback();
@@ -3004,14 +3016,6 @@ impl<'a, 'b> ProjectUpgradeExecutor<'a, 'b> {
             planned.push(change);
         }
         sort_planned_changes(&mut planned);
-        match self.static_holds(&mut planned).await {
-            Ok(items) => self.acc.items.extend(items),
-            Err(error) => {
-                self.record_project_error(&error, None);
-                planned.clear();
-                deferred.clear();
-            }
-        }
         self.record_first_plan(judged, deferred_copies);
         PlannedUpgrade {
             changes: planned,
@@ -4230,22 +4234,6 @@ impl<'a, 'b> ProjectUpgradeExecutor<'a, 'b> {
         // errors: rendering them as skips would hide a real defect behind "the resolver rejected
         // this change" and a `0 errors` summary.
         self.add_recovery_errors(&mut outcome, mutation.rejected);
-        if let Err(error) = validate_edge_rebinds(&report.edge_rebinds) {
-            self.restore_journal_into_outcome(journal, &expected, &mut outcome);
-            self.add_change_errors(&mut outcome, &error, &changes);
-            return outcome;
-        }
-        let whole = provenance.made_room_for.is_some();
-        if report.applied.is_empty() {
-            // A refused room is told by its held warning, not by skip rows for its parts.
-            if !whole {
-                outcome
-                    .items
-                    .extend(report.skipped.into_iter().map(|skip| self.skip_item(skip)));
-            }
-            self.restore_journal_into_outcome(journal, &expected, &mut outcome);
-            return outcome;
-        }
         let report = match self.verify_apply_report(report, &changes).await {
             Ok(report) => report,
             Err(error) => {
@@ -4255,6 +4243,7 @@ impl<'a, 'b> ProjectUpgradeExecutor<'a, 'b> {
             }
         };
 
+        let whole = provenance.made_room_for.is_some();
         let report = self.classify_batch_report(report, &changes, whole, &mut outcome);
         if !report.planned_applied {
             // No requested target landed, or a room did not land whole: roll any resolver movement
@@ -5036,6 +5025,10 @@ impl<'a, 'b> ProjectUpgradeExecutor<'a, 'b> {
         report: ApplyReport,
         planned: &[Change],
     ) -> cooldown_core::Result<ApplyReport> {
+        validate_edge_rebinds(&report.edge_rebinds)?;
+        if report.applied.is_empty() {
+            return Ok(report);
+        }
         let mut deps = self
             .ctx
             .reader

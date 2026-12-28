@@ -4041,28 +4041,16 @@ async fn a_declared_copy_moved_onto_a_locked_major_needs_the_flag() -> eyre::Res
 #[tokio::test]
 async fn an_unrequested_copy_costs_no_trial_and_can_still_float() -> eyre::Result<()> {
     for companion in [false, true] {
-        let fake = FakeNode::new(
-            TargetFallback::CurrentLine,
-            Script {
-                unrequested: Some(HeldCopy {
-                    name: "sprig",
-                    from: "1.0.0",
-                    to: "1.1.0",
-                }),
-                float: Some(Float {
-                    trigger: "bough",
-                    floated: "sprig",
-                    from: "1.0.0",
-                    to: "1.1.0",
-                }),
-                ..Script::default()
-            },
-        )
-        .with_transitive_advance()
-        .with_releases("sprig", &[("1.0.0", false), ("1.1.0", false)])
-        .with_releases("bough", &[("1.0.0", false), ("1.1.0", false)]);
-        let mut fake = fake;
-        fake.undeclared = &["sprig"];
+        let fake = with_held_sprig(Script {
+            float: Some(Float {
+                trigger: "bough",
+                floated: "sprig",
+                from: "1.0.0",
+                to: "1.1.0",
+            }),
+            ..Script::default()
+        });
+        let fake = fake.with_releases("sprig", &[("1.0.0", false), ("1.1.0", false)]);
         let mut initial = vec![("sprig", "1.0.0"), ("sprig#declared", "1.1.0")];
         if companion {
             initial.push(("bough", "1.0.0"));
@@ -4096,5 +4084,110 @@ async fn an_unrequested_copy_costs_no_trial_and_can_still_float() -> eyre::Resul
             );
         }
     }
+    Ok(())
+}
+
+fn held_sprig() -> HeldCopy {
+    HeldCopy {
+        name: "sprig",
+        from: "1.0.0",
+        to: "1.1.0",
+    }
+}
+
+fn with_held_sprig(script: Script) -> FakeNode {
+    let mut fake = FakeNode::new(
+        TargetFallback::CurrentLine,
+        Script {
+            unrequested: Some(held_sprig()),
+            ..script
+        },
+    )
+    .with_transitive_advance()
+    .with_releases("bough", &[("1.0.0", false), ("1.1.0", false)]);
+    fake.undeclared = &["sprig", "sprig#partial"];
+    fake
+}
+
+async fn held_sprig_preview(script: Script) -> eyre::Result<(NodeFixture, String)> {
+    let fixture = fixture(
+        with_held_sprig(script).with_releases(
+            "sprig",
+            &[("1.0.0", false), ("1.1.0", false), ("2.0.0", false)],
+        ),
+        &[
+            ("sprig", "1.0.0"),
+            ("sprig#declared", "2.0.0"),
+            ("bough", "1.0.0"),
+        ],
+    )?;
+    let opts = RunOpts {
+        transitive: true,
+        ..RunOpts::default()
+    };
+    let preview = fixture.workspace.outdated(&opts).await;
+    let row = preview
+        .items
+        .iter()
+        .find(|row| row.name == "sprig" && row.current == "1.0.0")
+        .ok_or_else(|| eyre::eyre!("missing indirect copy: {:?}", preview.items))?;
+    assert_eq!(row.status, OutdatedStatus::Blocked, "{row:?}");
+    Ok((fixture, row.blocked_reason.clone().unwrap_or_default()))
+}
+
+#[tokio::test]
+async fn a_partial_move_does_not_land_a_statically_held_copy() -> eyre::Result<()> {
+    let (fixture, reason) = held_sprig_preview(Script {
+        partial_float: Some(PartialFloat {
+            trigger: "bough",
+            copy: held_sprig(),
+        }),
+        ..Script::default()
+    })
+    .await?;
+    assert_eq!(reason, "declared on another line");
+    let outcome = fixture.workspace.upgrade(&RunOpts::default()).await;
+    assert!(outcome.errors.is_empty(), "{:?}", outcome.errors);
+    assert_eq!(locked(&fixture, "sprig")?.as_deref(), Some("1.0.0"));
+    assert_eq!(locked(&fixture, "sprig#partial")?.as_deref(), Some("1.1.0"));
+    assert_eq!(
+        rows(&outcome.items),
+        sorted(vec![
+            applied("bough", "1.0.0", "1.1.0"),
+            skipped(
+                "sprig",
+                "1.0.0",
+                "1.1.0",
+                SkipReason::MultiVersionHeld,
+                "declared on another line"
+            )
+        ])
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_removed_copy_no_longer_blames_the_other_declaration() -> eyre::Result<()> {
+    let (fixture, reason) = held_sprig_preview(Script {
+        displacement: Some(Displacement {
+            by: "bough@1.1.0",
+            copy: held_sprig(),
+            leaves: true,
+        }),
+        ..Script::default()
+    })
+    .await?;
+    assert!(reason.contains("follows the packages"), "{reason}");
+    let outcome = fixture.workspace.upgrade(&RunOpts::default()).await;
+    assert!(outcome.errors.is_empty(), "{:?}", outcome.errors);
+    assert_eq!(locked(&fixture, "sprig")?, None);
+    assert_eq!(
+        locked(&fixture, "sprig#declared")?.as_deref(),
+        Some("2.0.0")
+    );
+    assert_eq!(
+        rows(&outcome.items),
+        vec![applied("bough", "1.0.0", "1.1.0")]
+    );
     Ok(())
 }

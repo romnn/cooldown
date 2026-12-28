@@ -4129,14 +4129,13 @@ fn upgrade_keeps_every_members_verified_move_beside_a_held_major() -> eyre::Resu
     let upgrade =
         fixture.cooldown_json(&["upgrade", "--major", "--freeze", "2026-12-21T00:00:00Z"]);
     assert!(upgrade.ok(), "{upgrade:?}");
+    assert_typescript_fallback(&fixture, &upgrade);
     assert!(
-        upgrade.items().iter().any(|item| {
-            item["name"] == "typescript"
-                && item["skipped"]["reason"] == "peer_held"
-                && item["to"]
-                    .as_str()
-                    .is_some_and(|target| target.starts_with("7."))
-        }),
+        upgrade
+            .items()
+            .iter()
+            .filter_map(|row| row["skipped"]["message"].as_str())
+            .all(|message| !message.contains("resolver")),
         "{upgrade:?}"
     );
     for name in ["eslint", "nanoid", "kleur"] {
@@ -4159,6 +4158,35 @@ fn upgrade_keeps_every_members_verified_move_beside_a_held_major() -> eyre::Resu
         );
     }
     assert_bare_pnpm_accepts_the_lock(&fixture, "verified workspace")
+}
+
+fn assert_typescript_fallback(fixture: &Fixture, upgrade: &support::Envelope) {
+    assert!(
+        upgrade.items().iter().any(|item| {
+            item.get("name").and_then(serde_json::Value::as_str) == Some("typescript")
+                && item
+                    .pointer("/skipped/reason")
+                    .and_then(serde_json::Value::as_str)
+                    == Some("peer_held")
+                && item
+                    .get("to")
+                    .and_then(serde_json::Value::as_str)
+                    .is_some_and(|target| target.starts_with("7."))
+        }),
+        "{upgrade:?}"
+    );
+    let current = upgrade
+        .applied_change_for("typescript")
+        .expect("TypeScript landed on its current line");
+    assert_eq!(current.from, "6.0.2");
+    assert!(
+        current.to.starts_with("6.0.") && current.to != current.from,
+        "{upgrade:?}"
+    );
+    assert_eq!(
+        importer_version(&fixture.read_bytes("pnpm-lock.yaml"), ".", "typescript"),
+        Some(current.to)
+    );
 }
 
 /// Three members and the root share a major upgrade.
