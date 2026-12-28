@@ -571,17 +571,26 @@ impl MutationBaseline {
     /// Rechecks the inputs outside the trial's write set, including files absent at capture.
     /// The checked install accounts for the trial's own edits inside the write set.
     ///
+    /// Another trial of the search can own such an input and still have its own edit on disk.
+    /// `journal` holds the file as that trial found it.
+    ///
     /// # Errors
     ///
     /// Returns a conflict for a changed input or a filesystem error if it cannot be read.
-    pub fn validate(&self, trial: &ProjectMutationState) -> Result<()> {
+    pub fn validate(
+        &self,
+        trial: &ProjectMutationState,
+        journal: &ProjectMutationJournal,
+    ) -> Result<()> {
         for input in &self.files {
             if trial.file(&input.path).is_some() {
                 continue;
             }
-            let path = trial.project.path().join(&input.path);
-            let live = read_baseline_file(&path)?;
-            if live != input.contents {
+            let found = match journal.files.iter().find(|file| file.path == input.path) {
+                Some(file) => file.contents.clone(),
+                None => read_baseline_file(&trial.project.path().join(&input.path))?,
+            };
+            if found != input.contents {
                 return Err(CoreError::LockConflict(format!(
                     "{} changed independently during the upgrade search",
                     input.path
@@ -2666,6 +2675,32 @@ mod tests {
         );
         assert!(!lock.exists());
         assert_eq!(std::fs::read_to_string(manifest)?, "foreign edit");
+        Ok(())
+    }
+
+    /// A losing trial's own edit is no foreign edit of the winner's inputs, but an edit that this
+    /// trial already found there is.
+    #[test]
+    fn an_input_that_a_later_trial_owns_is_judged_as_that_trial_found_it() -> eyre::Result<()> {
+        let directory = tempfile::tempdir()?;
+        let root = root(&directory)?;
+        let member = root.join("member.json");
+        std::fs::write(root.join("lock"), "original")?;
+        std::fs::write(&member, "original")?;
+        let inputs = MutationBaseline::read(&root, ["member.json"])?;
+        let winner = ProjectMutationJournal::capture(&root, ["lock"])?.capture_state()?;
+
+        let journal = ProjectMutationJournal::capture(&root, ["lock", "member.json"])?;
+        std::fs::write(&member, "edit of the losing trial")?;
+        inputs.validate(&winner, &journal)?;
+
+        std::fs::write(&member, "foreign edit")?;
+        let journal = ProjectMutationJournal::capture(&root, ["lock", "member.json"])?;
+        std::fs::write(&member, "original")?;
+        std::assert_matches!(
+            inputs.validate(&winner, &journal),
+            Err(CoreError::LockConflict(_))
+        );
         Ok(())
     }
 

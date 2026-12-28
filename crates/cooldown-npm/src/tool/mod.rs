@@ -469,9 +469,11 @@ fn locked_member_paths<L: NodeLock>(project: &Project) -> Result<BTreeSet<String
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(BTreeSet::new()),
         Err(err) => return Err(CoreError::Filesystem(format!("{path}: {err}"))),
     };
-    let mut paths: BTreeSet<String> = L::member_paths(&content).into_iter().collect();
-    paths.extend(L::member_sources(&content).all_paths());
-    Ok(paths)
+    Ok(crate::peers::local_package_paths::<L>(
+        &content,
+        &L::member_sources(&content),
+        &L::local_package_consumers(&content),
+    ))
 }
 
 fn push_journal_rel(

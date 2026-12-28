@@ -5116,6 +5116,43 @@ async fn a_persistently_floated_exact_pin_is_refused_or_stale() -> eyre::Result<
     Ok(())
 }
 
+/// The peer check reads the manifest of a linked package that no workspace glob covers, so the
+/// baseline holds it too, and an edit of it during a run is seen.
+#[test]
+fn the_baseline_holds_every_manifest_the_peer_check_reads() -> eyre::Result<()> {
+    let (_dir, root) = tempdir_root()?;
+    let lock = indoc! {"
+        lockfileVersion: '9.0'
+
+        importers:
+
+          .:
+            dependencies:
+              plugin:
+                specifier: link:vendor/plugin
+                version: link:vendor/plugin
+    "};
+    std::fs::write(root.join("pnpm-lock.yaml"), lock)?;
+    std::fs::write(root.join("package.json"), r#"{ "name": "app" }"#)?;
+    std::fs::create_dir_all(root.join("vendor/plugin"))?;
+    std::fs::write(
+        root.join("vendor/plugin/package.json"),
+        r#"{ "name": "plugin", "peerDependencies": { "react": "^18" } }"#,
+    )?;
+    let project = project(&root);
+    let baseline = baseline::<Pnpm>(&project, &Plan::default())?;
+    let paths: Vec<_> = baseline
+        .files()
+        .iter()
+        .map(|file| manifest::display_rel(file.path()))
+        .collect();
+    assert!(
+        paths.contains(&"vendor/plugin/package.json".to_owned()),
+        "{paths:?}"
+    );
+    Ok(())
+}
+
 /// A lock the run created has no baseline for the importer guards, yet its pins are still
 /// judged: a pinned dependency resolved off its pin is refused.
 #[test]

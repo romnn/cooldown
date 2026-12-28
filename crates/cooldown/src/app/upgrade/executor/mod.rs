@@ -843,7 +843,7 @@ impl TrialRollback {
             .iter()
             .filter_map(|batch| batch.baseline.as_ref())
         {
-            baseline.validate(&winner.files)?;
+            baseline.validate(&winner.files, journal)?;
         }
         // A later trial may have touched more paths, which the winner left at their baseline.
         if winner.files.files().len() < journal.files().len() {
@@ -2141,7 +2141,8 @@ impl<'a, 'b> ProjectUpgradeExecutor<'a, 'b> {
                             if search.rejected.is_empty() {
                                 return ControlFlow::Continue(());
                             }
-                            if individual.is_some() {
+                            // The pass of the last candidate makes the same attempts.
+                            if individual.is_some() || search.rejected.len() == 1 {
                                 break;
                             }
                         }
