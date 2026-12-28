@@ -4057,7 +4057,6 @@ fn a_shortfall_reports_what_its_edges_show_and_blames_no_package() {
         advanced: true,
         settled: Some("3.4.9".to_string()),
         holder: Some("consumer".to_string()),
-        keepers: Vec::new(),
     };
 
     let hold = shortfall_hold(&advance, &settled);
@@ -4069,15 +4068,6 @@ fn a_shortfall_reports_what_its_edges_show_and_blames_no_package() {
             "the transitive advance did not land: the trial settled at 3.4.9, where consumer \
              still binds it"
         )
-    );
-
-    let kept = Shortfall {
-        keepers: vec!["pnpm-workspace.yaml overrides[debug@3]".to_string()],
-        ..Shortfall::default()
-    };
-    assert_eq!(
-        shortfall_hold(&advance, &kept).detail.as_deref(),
-        Some("the trial did not land 3.5.0. pnpm-workspace.yaml overrides[debug@3] asks for 3.4.8")
     );
 
     let unseen = shortfall_hold(

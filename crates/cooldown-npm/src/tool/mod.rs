@@ -2785,7 +2785,6 @@ impl<L: NodeLock> NpmTool<L> {
         // the sibling that landed.
         let rejected = |change: &Change| rejections.iter().any(|skip| skip.change == *change);
         let ledger = L::copy_ledger(before_content, &after_content)?;
-        let mut locked = None;
         for change in &plan.changes {
             let name = change.package.name.as_str();
             if rejected(change) {
@@ -2804,20 +2803,14 @@ impl<L: NodeLock> NpmTool<L> {
                         &evidence.split_holds,
                     ));
                 }
-                Settled::Short(mut shortfall) => {
-                    let locked = match &mut locked {
-                        Some(locked) => locked,
-                        unread => {
-                            unread.insert(eligibility::Locked::read(&project.root, &after_content)?)
-                        }
-                    };
-                    shortfall.keepers = locked.keepers(change, &shortfall);
+                Settled::Short(shortfall) => {
                     report.skipped.push(shortfall_hold(change, &shortfall));
                 }
             }
         }
 
         report.skipped.extend(rejections);
+        name_overrides::<L>(&project.root, &after_content, &mut report.skipped)?;
 
         settle_copies::<L>(
             &mut report,
@@ -3813,8 +3806,6 @@ struct Shortfall {
     settled: Option<String>,
     /// The first dependent package its copy's edges left behind ([`CopyLanding::holder`]).
     holder: Option<String>,
-    /// The project's overrides that keep it there ([`eligibility::Locked::keepers`]).
-    keepers: Vec<String>,
 }
 
 /// Judges one planned change against the settled lock.
@@ -3839,7 +3830,6 @@ fn settled_verdict(change: &Change, ledger: &CopyLedger, members: &MemberLocks<'
                 advanced,
                 settled: landing.settled().map(str::to_string),
                 holder: landing.holder().map(str::to_string),
-                keepers: Vec::new(),
             })
         }
     } else if !reached(members.after, change) {
@@ -4098,6 +4088,24 @@ fn multi_version_hold(
     }
 }
 
+/// Adds to each row the project's overrides that ask for the version its package stayed at.
+fn name_overrides<L: NodeLock>(root: &Utf8Path, lock: &str, rows: &mut [Skipped]) -> Result<()> {
+    if rows.is_empty() {
+        return Ok(());
+    }
+    let locked = eligibility::Locked::read(root, lock)?;
+    let bound = Selectors::read::<L>(Some(lock))?;
+    for row in rows {
+        let entries = locked.asking(&row.change, bound.incoming(&row.change));
+        if !entries.is_empty() {
+            let note = format!("{} asks for {}", entries.join(", "), row.change.from);
+            let detail = row.detail.take().map(|detail| format!("{detail}. {note}"));
+            row.detail = Some(detail.unwrap_or(note));
+        }
+    }
+    Ok(())
+}
+
 /// The held verdict for a candidate the joint resolve left short of its target.
 ///
 /// The lock records no dependent's requirement range, so nothing shows that a requirement capped
@@ -4105,7 +4113,6 @@ fn multi_version_hold(
 /// the copy's own edges show, where it settled and the dependent still binding it there.
 /// An attempted transitive advance ([`Shortfall::advanced`]) says so, since its override either
 /// never matched or the override-free settlement reverted it.
-/// An override of the project that asks for the version it stayed at explains the row.
 fn shortfall_hold(change: &Change, shortfall: &Shortfall) -> Skipped {
     let observed = match (&shortfall.settled, &shortfall.holder) {
         (Some(settled), Some(holder)) => {
@@ -4114,15 +4121,11 @@ fn shortfall_hold(change: &Change, shortfall: &Shortfall) -> Skipped {
         (Some(settled), None) => format!("the trial settled at {settled}"),
         (None, _) => format!("the trial did not land {}", change.to),
     };
-    let mut detail = if shortfall.advanced {
+    let detail = if shortfall.advanced {
         format!("the transitive advance did not land: {observed}")
     } else {
         observed
     };
-    if !shortfall.keepers.is_empty() {
-        let keepers = shortfall.keepers.join(", ");
-        detail = format!("{detail}. {keepers} asks for {}", change.from);
-    }
     Skipped {
         change: change.clone(),
         reason: SkipReason::ResolverConflict,

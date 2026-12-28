@@ -7721,46 +7721,69 @@ async fn every_consumer_must_be_pinned_and_a_patch_must_lose_its_last_user() -> 
     Ok(())
 }
 
-/// After a trial, an override that asks for the version a package stayed at explains it, whatever
-/// form its key has.
+/// After a trial, an override that asks for the version a package stayed at explains its row,
+/// whatever form its key has.
 #[test]
 fn an_override_explains_the_version_a_trial_ended_at() -> eyre::Result<()> {
     let (_dir, root) = tempdir_root()?;
-    let change = transitive("lake", "1.0.0", "1.1.0");
-    let mut shortfall = Shortfall {
-        settled: Some("1.0.0".to_string()),
-        holder: Some("brook".to_string()),
-        ..Shortfall::default()
-    };
+    let settled = indoc! {"
+        lockfileVersion: '9.0'
+        importers:
+          .:
+            dependencies:
+              brook: {specifier: ^2, version: 2.0.0}
+              stone: {specifier: ^1, version: 1.0.0}
+        packages:
+          brook@2.0.0: {}
+          lake@1.0.0: {}
+          lake@1.1.0: {}
+          pond@1.0.0: {}
+          stone@1.0.0: {}
+        snapshots:
+          brook@2.0.0:
+            dependencies: {lake: 1.0.0, pond: 1.0.0}
+          pond@1.0.0:
+            dependencies: {lake: 1.1.0}
+    "};
     for (key, value, explains) in [
-        ("lake", "1.0.0", true),
-        ("lake@1", "1.0.0", true),
-        ("brook>lake", "1.0.0", true),
-        ("brook@2>lake@1", "1.0.0", true),
-        ("brook@>=2 <3>lake@>=1", "1.0.0", true),
-        ("brook@2>lake@1", "^1.0.0", false),
-        ("brook@2>lake@1", "1.0.1", false),
-        ("pond@2>lake@1", "1.0.0", false),
-        ("brook@2>lakes@1", "1.0.0", false),
-        ("lake@1>brook", "1.0.0", false),
+        ("lake", "1.0.0", Some("lake")),
+        ("lake@1", "1.0.0", Some("lake")),
+        ("brook>lake", "1.0.0", Some("lake")),
+        ("brook@2>lake@1", "1.0.0", Some("lake")),
+        ("brook@>=2 <3>lake@>=1", "1.0.0", Some("lake")),
+        ("stone@1", "1.0.0", Some("stone")),
+        ("brook@3>lake@1", "1.0.0", None),
+        ("pond>lake@1", "1.0.0", None),
+        ("brook@2>lake@1", "^1.0.0", None),
+        ("brook@2>lake@1", "1.0.1", None),
+        ("brook@2>lakes@1", "1.0.0", None),
+        ("lake@1>brook", "1.0.0", None),
     ] {
         let overrides = serde_json::json!({ "overrides": { key: value } }).to_string();
         std::fs::write(root.join("pnpm-workspace.yaml"), &overrides)?;
-        let locked = eligibility::Locked::read(&root, &overrides)?;
-        let entry = format!("pnpm-workspace.yaml overrides[{key}]");
-        let expected = if explains { vec![entry] } else { Vec::new() };
-        assert_eq!(
-            locked.keepers(&change, &shortfall),
-            expected,
-            "{key}: {value}"
-        );
+        let lock = format!("overrides: {{'{key}': {value}}}\n{settled}");
+        let mut rows = [
+            transitive("lake", "1.0.0", "1.1.0"),
+            change("stone", "1.0.0", "1.1.0", &[("app", ".")]),
+        ]
+        .map(|change| Skipped {
+            change,
+            reason: SkipReason::ResolverConflict,
+            offending: None,
+            detail: Some("the trial did not land it".to_string()),
+        });
+        name_overrides::<Pnpm>(&root, &lock, &mut rows)?;
+        for row in rows {
+            let expected = if explains == Some(row.change.package.name.as_str()) {
+                format!(
+                    "the trial did not land it. pnpm-workspace.yaml overrides[{key}] asks for 1.0.0"
+                )
+            } else {
+                "the trial did not land it".to_string()
+            };
+            assert_eq!(row.detail, Some(expected), "{key}: {value}");
+        }
     }
-    // The trial moved the package, so the override did not keep it.
-    let overrides = serde_json::json!({ "overrides": { "lake": "1.0.0" } }).to_string();
-    std::fs::write(root.join("pnpm-workspace.yaml"), &overrides)?;
-    shortfall.settled = Some("1.0.5".to_string());
-    let keepers = eligibility::Locked::read(&root, &overrides)?.keepers(&change, &shortfall);
-    assert_eq!(keepers, Vec::<String>::new());
     Ok(())
 }
 
