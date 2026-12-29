@@ -101,7 +101,10 @@ impl GoTool {
             let cache_dir = self.http.cache_dir();
             match self.go.version_lists(&project.root, cache_dir).await {
                 Ok(answers) => {
-                    lists.modules.extend(answers);
+                    // An earlier answer stays, since Go can fail for a module it answered for before.
+                    for (path, versions) in answers {
+                        lists.modules.entry(path).or_insert(versions);
+                    }
                     lists.modules.entry(module.to_owned()).or_default();
                 }
                 Err(CoreError::LockUnreadable(message)) => lists.failure = Some(message),
