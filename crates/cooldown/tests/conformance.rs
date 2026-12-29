@@ -593,7 +593,9 @@ impl ReleaseFetcher for FakeEco {
         Ok(releases.unwrap_or_default())
     }
     async fn full_history(&self, dep: &Dependency) -> Result<Option<Vec<Release>>> {
-        Ok(self.releases.get(&dep.package.name).cloned())
+        let releases = self.releases.get(&dep.package.name);
+        let left_out = self.root.join("later-page").exists();
+        Ok(releases.filter(|_| left_out).cloned())
     }
     /// Dates every wanted release at the instant the `older-date` marker holds, and records the
     /// package in `dated-packages`.
