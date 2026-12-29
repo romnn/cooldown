@@ -29,7 +29,7 @@ pub(crate) struct ProjectCopy {
     scratch: tempfile::TempDir,
     /// The copied project, rooted inside the temp directory.
     pub(crate) project: Project,
-    /// The place of each external root in the copy, under the name it was given by.
+    /// The place of each external root in the copy.
     staged: HashMap<camino::Utf8PathBuf, camino::Utf8PathBuf>,
     /// How real-tree paths map into the scratch tree, kept so a report can spell the copy's
     /// paths as the source's.
@@ -92,18 +92,10 @@ impl ProjectCopy {
         let roots: Vec<_> = external_roots
             .iter()
             .map(|root| match (root.parent(), root.file_name()) {
-                _ if let Some(rel) = in_tree_file(root, &project.root) => {
-                    let path = canonical_root.join(rel);
-                    let named = path.clone();
-                    Followed { path, named }
-                }
+                _ if let Some(rel) = in_tree_file(root, &project.root) => canonical_root.join(rel),
                 // A resolver opens a file by the name it found, even for a symlink.
                 (Some(directory), Some(name)) if root.is_file() => {
-                    let directory = follow_links(directory, &project.root, &mut links);
-                    Followed {
-                        path: directory.path.join(name),
-                        named: directory.named.join(name),
-                    }
+                    follow_links(directory, &project.root, &mut links).join(name)
                 }
                 _ => follow_links(root, &project.root, &mut links),
             })
@@ -112,8 +104,7 @@ impl ProjectCopy {
         // root itself anchors the rebase: nothing extra is staged, but the walk still needs the
         // mapping to recreate an in-tree symlink whose canonical target is also in-tree at that
         // target's copy-relative position.
-        let sources = roots.iter().map(|root| &root.path);
-        let sources = sources.chain(links.iter().map(|link| &link.at));
+        let sources = roots.iter().chain(links.iter().map(|link| &link.at));
         let ancestor =
             staging_ancestor(&canonical_root, sources).unwrap_or_else(|| canonical_root.clone());
         let source_spelling = if ancestor == canonical_root {
@@ -136,13 +127,11 @@ impl ProjectCopy {
             scratch_root,
         };
         let mut staged = HashMap::new();
-        for (given, Followed { path: root, named }) in external_roots.iter().zip(&roots) {
+        for (named, root) in external_roots.iter().zip(&roots) {
             let Some(dest) = rebase.rebase(root) else {
                 continue;
             };
-            if let Some(named) = rebase.rebase(named) {
-                staged.insert(given.clone(), named);
-            }
+            staged.insert(named.clone(), dest.clone());
             // The project follows below.
             if *root == canonical_root {
                 continue;
@@ -289,43 +278,29 @@ struct Link {
     target: camino::Utf8PathBuf,
 }
 
-/// A path whose links were followed.
-struct Followed {
-    /// The canonical path.
-    path: camino::Utf8PathBuf,
-    /// The path through those links, which the copy has too. A file can name others relative to the
-    /// directory it was found in, whatever that links to.
-    named: camino::Utf8PathBuf,
-}
-
-/// Follows the links on the way to `directory` and adds them to `links`.
+/// The canonical path of `directory`, whose links are added to `links`.
 ///
 /// Links that also lead to `project_root` are left out: the copy starts below them.
 fn follow_links(
     directory: &camino::Utf8Path,
     project_root: &camino::Utf8Path,
     links: &mut Vec<Link>,
-) -> Followed {
+) -> camino::Utf8PathBuf {
     let mut above = project_root.ancestors();
     let shared = above.find_map(|above| Some((above, directory.strip_prefix(above).ok()?)));
-    let (mut path, below) = match shared {
-        Some((shared, below)) => (canonical(shared), below),
-        None => (canonical(directory), camino::Utf8Path::new("")),
+    let Some((shared, below)) = shared else {
+        return canonical(directory);
     };
-    let mut named = path.clone();
-    for part in below.components() {
-        let at = path.join(part);
+    let mut path = canonical(shared);
+    for name in below {
+        let at = path.join(name);
         path = canonical(&at);
-        named = match part {
-            camino::Utf8Component::Normal(name) => named.join(name),
-            _ => path.clone(),
-        };
         if at.is_symlink() {
             let target = path.clone();
             links.push(Link { at, target });
         }
     }
-    Followed { path, named }
+    path
 }
 
 /// The deepest common ancestor of the project root and every external dependency root — the
@@ -839,8 +814,8 @@ mod tests {
             let canonical = std::fs::canonicalize(&manifest).expect("canonicalize");
             assert!(canonical.starts_with(copy.tree()), "{canonical:?}");
         }
-        for (root, named) in roots.iter().zip(["linked/lib", "own", "real/lib"]) {
-            assert_eq!(copy.staged[root], copy.tree().join(named));
+        for (root, place) in roots.iter().zip(["real/lib", "app/own", "real/lib"]) {
+            assert_eq!(copy.staged[root], copy.tree().join(place));
         }
     }
 

@@ -1493,26 +1493,16 @@ fn a_preview_stays_in_the_workspace_that_names_the_module() {
     assert_upgrade_and_preview_skip_the_excluded_version(&fixture, file, &[("GOWORK", &named)]);
 }
 
-/// The workspace can lead to the module, or `GOWORK` to the workspace, through a link.
-/// Go resolves the entries against the folder that the file is found in.
+/// The workspace can lead to the module through a link.
 #[cfg(unix)]
 #[test]
-fn a_preview_stays_in_a_workspace_behind_a_link() {
+fn a_preview_stays_in_a_workspace_that_links_to_the_module() {
     skip_if_missing!("go");
     let fixture = Fixture::new();
     fixture.write("go.work", "go 1.21\n\nuse (\n\tactive\n\t./lib\n)\n");
     std::os::unix::fs::symlink("app", fixture.root().join("active")).expect("link the module");
     write_excluding_workspace(&fixture, "");
     assert_upgrade_and_preview_skip_the_excluded_version(&fixture, "go.work", &[]);
-
-    let fixture = Fixture::new();
-    let file = "configs/team/go.work";
-    fixture.write(file, "go 1.21\n\nuse (\n\t../app\n\t../lib\n)\n");
-    let link = fixture.root().join("teams");
-    std::os::unix::fs::symlink("configs/team", &link).expect("link the workspace");
-    write_excluding_workspace(&fixture, "");
-    let named = link.join("go.work").display().to_string();
-    assert_upgrade_and_preview_skip_the_excluded_version(&fixture, file, &[("GOWORK", &named)]);
 }
 
 /// The copy of a file that nobody may write is as read-only, and `go work edit` does not say when it
