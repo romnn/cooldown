@@ -382,6 +382,16 @@ impl ToolWrite for GoTool {
         self.go.beside(&project.root).await
     }
 
+    async fn finish_preview(
+        &self,
+        project: &Project,
+        copy: &Project,
+        staged: &HashMap<Utf8PathBuf, Utf8PathBuf>,
+    ) -> Result<()> {
+        let go = &self.go;
+        go.copy_membership(&project.root, &copy.root, staged).await
+    }
+
     async fn mutation_journal(
         &self,
         project: &Project,

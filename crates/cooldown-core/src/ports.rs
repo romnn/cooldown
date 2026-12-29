@@ -1274,6 +1274,24 @@ pub trait ToolWrite: Send + Sync {
         Ok(Vec::new())
     }
 
+    /// Makes the preview copy of `project` stand for it, once all files are in place.
+    ///
+    /// A file beside the project can name it by an absolute path, which still leads to the original.
+    /// `staged` has the place in the copy of each
+    /// [external root](Self::external_resolve_roots) that is there.
+    ///
+    /// # Errors
+    ///
+    /// Returns the error that keeps the copy from standing for the project.
+    async fn finish_preview(
+        &self,
+        _project: &Project,
+        _copy: &Project,
+        _staged: &std::collections::HashMap<camino::Utf8PathBuf, camino::Utf8PathBuf>,
+    ) -> Result<()> {
+        Ok(())
+    }
+
     /// Captures the current contents of only the files `plan` may mutate.
     ///
     /// The returned [`ProjectMutationJournal`] is the rollback token the application layer restores

@@ -64,6 +64,8 @@ struct WorkJson {
 /// The workspace that lists a module.
 struct Workspace {
     file: Utf8PathBuf,
+    /// The directory of the module, as the file names it.
+    own: Utf8PathBuf,
     /// The directories of its other modules, as the file names them.
     siblings: Vec<Utf8PathBuf>,
     /// Workspace rules take precedence over replacements in member modules.
@@ -158,6 +160,8 @@ pub struct Go {
     bin: String,
     offline: bool,
     settings: Arc<OnceCell<Settings>>,
+    /// The workspace file of each preview copy, by the root of the copied module.
+    copied_workspaces: Arc<parking_lot::Mutex<HashMap<Utf8PathBuf, Option<Utf8PathBuf>>>>,
 }
 
 #[derive(serde::Deserialize)]
@@ -195,6 +199,7 @@ impl Go {
             bin: std::env::var("COOLDOWN_GO").unwrap_or_else(|_| "go".to_string()),
             offline,
             settings: Arc::default(),
+            copied_workspaces: Arc::default(),
         }
     }
 
@@ -252,12 +257,53 @@ impl Go {
         Ok(workspace.map(|workspace| workspace.file))
     }
 
-    /// What `go` reads beside the module at `root`: the workspace file and its checksums, the other
-    /// modules of the workspace, and the directories that `replace` rules name.
+    /// Puts the module copied from `root` to `copy` into the copy of its workspace, or into none if it
+    /// is in none.
+    ///
+    /// `staged` has the place in the copy of what is [`beside`](Self::beside) the module.
+    /// Left to itself, `go` would take the file that `GOWORK` names, which is the original, and an
+    /// absolute path in the copied file still leads to the original of the module.
+    ///
+    /// # Errors
+    ///
+    /// Returns the errors of [`workspace_file`](Self::workspace_file), or those of changing the copy of
+    /// the file.
+    pub(crate) async fn copy_membership(
+        &self,
+        root: &Utf8Path,
+        copy: &Utf8Path,
+        staged: &HashMap<Utf8PathBuf, Utf8PathBuf>,
+    ) -> Result<(), CoreError> {
+        let workspace = self.workspace(root).await?;
+        // A workspace on another Windows drive than the module has no copy.
+        let file = workspace.as_ref().and_then(|it| staged.get(&it.file));
+        // Go compares directories by name, and it sees its own without the prefix that Windows gives
+        // a canonical path.
+        let file = file.map(|file| simplified(file));
+        if let (Some(workspace), Some(file)) = (&workspace, file)
+            && workspace.own.is_absolute()
+        {
+            let dropped = format!("-dropuse={}", workspace.own);
+            let used = format!("-use={}", simplified(copy));
+            // `go` reports no error if it cannot write the file, which has the permissions of the
+            // original.
+            let args = ["work", "edit", "-print", &dropped, &used, file.as_str()];
+            let edited = self.project_in(copy, Some(file)).run(&args).await?;
+            std::fs::remove_file(file)?;
+            std::fs::write(file, edited)?;
+        }
+        let mut copies = self.copied_workspaces.lock();
+        copies.insert(copy.to_owned(), file.map(Utf8Path::to_owned));
+        Ok(())
+    }
+
+    /// What `go` reads beside the module at `root`: the workspace file and its checksums, the modules
+    /// of the workspace, and the directories that `replace` rules name.
     ///
     /// They come from the files that name them, since `go list -m all` may write a `go.work.sum` and
     /// leaves out a directory that only another version of a dependency brings into the build.
     /// One named by an absolute path is left out: a copy of the module reads it in place.
+    /// The module itself is among them, since the workspace can name it through a link.
     ///
     /// # Errors
     ///
@@ -276,6 +322,7 @@ impl Go {
                 .iter()
                 .filter_map(|rule| rule.new.directory());
             directories.extend(replacements.filter_map(|named| relative_to(base, named)));
+            directories.extend(relative_to(base, &workspace.own));
             siblings.extend(
                 workspace
                     .siblings
@@ -308,11 +355,17 @@ impl Go {
     }
 
     async fn workspace(&self, root: &Utf8Path) -> Result<Option<Workspace>, CoreError> {
-        let stdout = self.run(root, &["env", "GOWORK"]).await?;
-        let file = Utf8PathBuf::from(stdout.trim());
-        if file.as_str().is_empty() || file == "off" {
+        let copied = self.copied_workspaces.lock().get(root).cloned();
+        let file = if let Some(copied) = copied {
+            copied
+        } else {
+            let stdout = self.run(root, &["env", "GOWORK"]).await?;
+            let file = stdout.trim();
+            (!file.is_empty() && file != "off").then(|| Utf8PathBuf::from(file))
+        };
+        let Some(file) = file else {
             return Ok(None);
-        }
+        };
         let stdout = self
             .run(root, &["work", "edit", "-json", file.as_str()])
             .await?;
@@ -326,8 +379,9 @@ impl Go {
             let used = resolved(directory, named);
             std::fs::canonicalize(used).is_ok_and(|used| used == root)
         });
-        Ok((!own.is_empty()).then(|| Workspace {
+        Ok(own.into_iter().next().map(|own| Workspace {
             file,
+            own,
             siblings,
             replacements: work.replaces.unwrap_or_default(),
         }))
@@ -468,6 +522,10 @@ impl Go {
             })
             .await
     }
+}
+
+fn simplified(path: &Utf8Path) -> &Utf8Path {
+    Utf8Path::from_path(dunce::simplified(path.as_std_path())).unwrap_or(path)
 }
 
 /// The directory that a file in `base` names as `named`.
