@@ -46,9 +46,16 @@ pub(super) async fn dependencies(
     }
     deps.retain(|dep| dep.direct || scope == DepScope::Graph);
     // One replacement can serve two versions or modules. Of equal rows the direct one stays, else the
-    // project's own requirement, which comes first.
+    // project's own requirement, which comes first. If a requirement names the version as well, it
+    // can move, so the `replace` does not pin it.
     deps.sort_by(|a, b| report_order(a).cmp(&report_order(b)));
-    deps.dedup_by(|dep, kept| dep.package == kept.package && dep.current == kept.current);
+    deps.dedup_by(|dep, kept| {
+        let same = dep.package == kept.package && dep.current == kept.current;
+        if same {
+            kept.pinned &= dep.pinned;
+        }
+        same
+    });
     Ok(deps)
 }
 
@@ -141,14 +148,15 @@ fn own_requirement(
         .map(|target| (target.path.as_str(), target.version.as_deref()));
     // The replacement of the selected version is taken for the required one too, since `go list`
     // does not tell a rule for one version from a rule for all.
-    let (path, version) = match built.or(own) {
-        Some((path, version)) => (path, version?),
+    let (source, version) = match built.or(own) {
+        Some((source, version)) => (source, version?),
         None => (path, required.version.as_str()),
     };
     Some(Dependency {
         direct: !required.indirect,
-        graph_floor: graph.floor(path, version),
-        ..dependency(path, version, registry_of)
+        graph_floor: graph.floor(source, version),
+        pinned: source != path,
+        ..dependency(source, version, registry_of)
     })
 }
 
@@ -166,6 +174,7 @@ fn unowned_version(
     Some(Dependency {
         graph_floor: Some(Version::new(version)),
         graph_ceiling: in_workspace.then(|| Version::new(version)),
+        pinned: module.effective_path() != module.path,
         ..dependency(module.effective_path(), version, registry_of)
     })
 }
@@ -275,7 +284,7 @@ mod tests {
     "};
 
     /// The dependencies of the module `example.com/demo`, each as `name version`, followed by
-    /// `direct`, `>=` its floor and `<=` its ceiling where it has them.
+    /// `direct`, `pinned`, `>=` its floor and `<=` its ceiling where it has them.
     ///
     /// `go_directive` is the `go` line of its `go.mod` and `requires` what it requires (JSON), and a
     /// scripted `go` prints `list` and `graph`, in the workspace `work` if there is one.
@@ -327,9 +336,11 @@ mod tests {
         let deps = dependencies(&go, |_| None, DepScope::Graph).await?;
         let pins = deps.into_iter().map(|dep| {
             let direct = dep.direct.then(|| " direct".to_string());
+            let pinned = dep.pinned.then(|| " pinned".to_string());
             let floor = dep.graph_floor.map(|floor| format!(" >={floor}"));
             let ceiling = dep.graph_ceiling.map(|ceiling| format!(" <={ceiling}"));
-            let bounds: String = [direct, floor, ceiling].into_iter().flatten().collect();
+            let bounds = [direct, pinned, floor, ceiling].into_iter().flatten();
+            let bounds: String = bounds.collect();
             format!("{} {}{bounds}", dep.package.name, dep.current)
         });
         Ok(pins.collect())
@@ -339,12 +350,13 @@ mod tests {
     /// holds is no dependency: nothing of it builds and `go mod tidy` drops any requirement on it.
     #[tokio::test]
     async fn a_module_go_mod_does_not_require_is_no_dependency() -> eyre::Result<()> {
-        // The replaced requirement matches by its own path and is reported under the fork's.
+        // The replaced requirement matches by its own path and is reported under the fork's, which
+        // no requirement can move.
         assert_eq!(
             pins(r#""1.21""#, REQUIRES, LIST, GRAPH, None).await?,
             [
                 "example.com/direct v1.0.0 direct",
-                "example.com/fork v1.2.1 direct",
+                "example.com/fork v1.2.1 direct pinned",
                 "example.com/indirect v1.1.0 >=v1.0.0"
             ]
         );
@@ -360,7 +372,7 @@ mod tests {
                 pins(go_directive, REQUIRES, LIST, GRAPH, None).await?,
                 [
                     "example.com/direct v1.0.0 direct",
-                    "example.com/fork v1.2.1 direct",
+                    "example.com/fork v1.2.1 direct pinned",
                     "example.com/graph-only v0.21.0 >=v0.21.0",
                     "example.com/indirect v1.1.0 >=v1.0.0"
                 ],
@@ -372,7 +384,8 @@ mod tests {
 
     /// In a workspace `go list` prints the versions that its modules select together.
     /// Each module keeps the versions its own `go.mod` requires, except where the build takes a
-    /// module from a directory. What one fork stands for is listed once.
+    /// module from a directory. What one fork stands for is listed once, and is not pinned if the
+    /// module also requires the fork itself.
     /// What only a dependency of a sibling requires is no floor.
     /// Every module also has the versions in the build that no `go.mod` requires, and leaves them
     /// in place, whatever its `go` line.
@@ -381,6 +394,7 @@ mod tests {
         let requires = formatdoc! {r#"
             {REQUIRES},
             {{"Path": "example.com/excluded", "Version": "v1.0.0"}},
+            {{"Path": "example.com/fork-too", "Version": "v1.0.1"}},
             {{"Path": "example.com/forked-too", "Version": "v1.0.0"}},
             {{"Path": "example.com/forked-as-well", "Version": "v1.0.0", "Indirect": true}},
             {{"Path": "example.com/local", "Version": "v1.0.0"}},
@@ -397,6 +411,7 @@ mod tests {
             {"Path": "example.com/other", "Version": "v1.0.0"}
             {"Path": "example.com/pruned", "Version": "v1.1.0"}
             {"Path": "example.com/unowned", "Version": "v1.5.0"}
+            {"Path": "example.com/fork-too", "Version": "v1.2.0"}
             {"Path": "example.com/forked-too", "Version": "v1.1.0",
              "Replace": {"Path": "example.com/fork-too", "Version": "v1.0.1"}}
             {"Path": "example.com/forked-as-well", "Version": "v1.0.0",
@@ -406,10 +421,12 @@ mod tests {
         // those of `demo` on `example.com/indirect` v1.1.0 and on `example.com/excluded`.
         let graph = indoc! {"
             example.com/demo example.com/direct@v1.0.0
+            example.com/demo example.com/fork-too@v1.0.1
             example.com/demo example.com/forked@v1.2.0
             example.com/demo example.com/local@v1.0.0
             example.com/demo example.com/pruned@v1.0.0
             example.com/sibling example.com/direct@v1.3.0
+            example.com/sibling example.com/fork-too@v1.2.0
             example.com/sibling example.com/forked@v1.4.0
             example.com/sibling example.com/local@v1.1.0
             example.com/sibling example.com/other@v1.0.0
@@ -427,7 +444,7 @@ mod tests {
                 [
                     "example.com/direct v1.0.0 direct",
                     "example.com/excluded v1.0.0 direct",
-                    "example.com/fork v1.2.1 direct",
+                    "example.com/fork v1.2.1 direct pinned",
                     "example.com/fork-too v1.0.1 direct",
                     "example.com/indirect v1.0.5 >=v1.0.5 <=v1.0.5",
                     "example.com/indirect v1.1.0 >=v1.0.5",
