@@ -45,6 +45,8 @@
   `check`, `upgrade` and `fix` exit with 4, and `outdated` marks the affected rows as errors.
 - **Go: `outdated` and `upgrade --dry-run` work with a `replace` that names a linked folder,** and with
   packages in a folder named `vendor` or `testdata`.
+- **Go: `upgrade` respects the windows of the other modules in a workspace** when it brings in a version
+  that no `go.mod` requires. Before, the next `check` could fail for one of them.
 - **Go workspace modules still show age findings in `check` when `go mod tidy` fails.**
   `upgrade`, `fix` and `outdated` explain once per module why they cannot plan changes.
 - **Go: `upgrade` no longer picks a retracted version when Go names no versions of a module.**
