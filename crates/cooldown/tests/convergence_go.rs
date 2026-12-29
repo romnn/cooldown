@@ -1206,8 +1206,13 @@ fn an_upgrade_respects_the_policies_of_the_other_workspace_modules() {
     let after = fixture.cooldown_json(&["check"]);
     assert!(after.ok(), "{after:#?}");
 
-    // With a workspace of its own, `docs` does not build with that version.
+    // With a workspace of its own, `docs` does not build with that version, unless `GOWORK` names
+    // the shared one.
     fixture.write("docs/go.work", "go 1.21\n\nuse .\n");
+    let shared = fixture.root().join("go.work");
+    let shared = [("GOWORK", shared.to_str().expect("a UTF-8 path"))];
+    let held = fixture.cooldown_json_env(&upgrade, &shared);
+    assert!(held.applied_names().is_empty(), "{held:#?}");
     let upgraded = fixture.cooldown_json(&upgrade);
     assert_eq!(
         upgraded.applied_names(),

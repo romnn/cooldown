@@ -53,6 +53,7 @@ use cooldown_core::{
     downgrade_candidates, evaluate_advised, evaluate_ceiling_hold_advised, evaluate_fix_advised,
     exceeds_max_major,
 };
+use futures::future::join_all;
 use std::cmp::Ordering;
 use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::ops::ControlFlow;
@@ -5690,19 +5691,26 @@ impl<'a, 'b> ProjectUpgradeExecutor<'a, 'b> {
             return Ok(partners.clone());
         }
         // A trial can run in a copy, but the partners are those of the original.
+        let source = self.ctx.source_root;
         let reader = self.ctx.reader;
-        let roots = reader.build_partners(self.ctx.source_root).await?;
-        let current = self.ctx.pctx;
-        let is_partner = |other: &&ProjectCtx| {
-            // An advisory could shorten a window, and the gate has none for another project.
-            let shortens = advisory_fetch_policy(other)
-                .is_some_and(|policy| policy.mode == cooldown_core::AdvisoryMode::Shorten);
-            other.tool == current.tool
-                && !shortens
-                && (other.project.root.canonicalize_utf8()).is_ok_and(|root| roots.contains(&root))
-        };
-        let projects = self.ws.projects().iter().filter(|_| !roots.is_empty());
-        let partners: Vec<_> = projects.filter(is_partner).collect();
+        let mut partners = Vec::new();
+        if let Some(build) = reader.shared_build(source).await? {
+            let others = self.ws.projects().iter().filter(|other| {
+                // An advisory could shorten a window, and the gate has none for another project.
+                let shortens = advisory_fetch_policy(other)
+                    .is_some_and(|policy| policy.mode == cooldown_core::AdvisoryMode::Shorten);
+                other.tool == self.ctx.pctx.tool && other.project.root != source && !shortens
+            });
+            let others: Vec<_> = others.collect();
+            let asked = others.iter().map(|other| &other.project.root);
+            let asked: Vec<_> = asked.map(|root| reader.shared_build(root)).collect();
+            for (other, answer) in others.into_iter().zip(join_all(asked).await) {
+                // One that cannot be read is in no build that this project has.
+                if answer.is_ok_and(|other_build| other_build.as_ref() == Some(&build)) {
+                    partners.push(other);
+                }
+            }
+        }
         self.build_partners = Some(partners.clone());
         Ok(partners)
     }

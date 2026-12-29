@@ -227,8 +227,8 @@ impl ToolRead for GoTool {
         graph::dependencies(&self.go.project(&project.root).await?, registry_of, scope).await
     }
 
-    async fn build_partners(&self, root: &Utf8Path) -> Result<Vec<Utf8PathBuf>> {
-        self.go.siblings(root).await
+    async fn shared_build(&self, root: &Utf8Path) -> Result<Option<Utf8PathBuf>> {
+        self.go.workspace_file(root).await
     }
 
     async fn native_policy(&self, _project: &Project) -> Result<Option<NativePolicyLayer>> {
