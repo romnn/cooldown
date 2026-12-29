@@ -17,8 +17,8 @@ use cooldown_core::{
     Dependency, FetchContext, LockStatus, LockVerifyReport, NativePolicyLayer, PackageId,
     PackageRegistry, Plan, PreparedMutation, Project, ProjectMarker, ProjectMutationJournal,
     ProjectMutationState, RawRelease, Release, ReleaseFetcher, ReleaseOrder, ReleaseQuality,
-    ResolveInputs, Result, ToolId, ToolRead, ToolWrite, UpdateKind, VerifyReport, Version,
-    failure_detail,
+    ResolveInputs, Result, SkipReason, Skipped, ToolId, ToolRead, ToolWrite, UpdateKind,
+    VerifyReport, Version, failure_detail,
 };
 use cooldown_registry::SharedHttp;
 
@@ -551,9 +551,16 @@ impl SwiftTool {
         state: &mut ProjectMutationState,
     ) -> Result<ApplyReport> {
         let mut report = ApplyReport::default();
-        // Swift finds a package by its identity only among those that an earlier resolve has left in
-        // `.build`, which a preview and a fresh clone do not have. This keeps the locked versions.
-        self.resolve(project, state, &[]).await??;
+        if let Some(reason) = self.refusal(project, state).await? {
+            let held = plan.changes.iter().map(|change| Skipped {
+                change: change.clone(),
+                reason: SkipReason::ResolverConflict,
+                offending: None,
+                detail: Some(reason.clone()),
+            });
+            report.skipped.extend(held);
+            return Ok(report);
+        }
         for change in &plan.changes {
             // Swift pins the package at exactly this version, or fails if Package.swift or another
             // package does not allow it; the identity is the repository's basename.
@@ -570,6 +577,27 @@ impl SwiftTool {
             }
         }
         Ok(report)
+    }
+
+    /// Lets Swift load the locked versions of `project`, or returns why no change can land there.
+    ///
+    /// Swift finds a package by its identity only among those that an earlier resolve has left in
+    /// `.build`, which a preview and a fresh clone do not have.
+    async fn refusal(
+        &self,
+        project: &Project,
+        state: &mut ProjectMutationState,
+    ) -> Result<Option<String>> {
+        // Swift takes the package of the nearest `Package.swift` above, which has another lock.
+        if !project.root.join("Package.swift").is_file() {
+            let reason = "Swift would change another package, since no Package.swift is beside this Package.resolved";
+            return Ok(Some(reason.to_owned()));
+        }
+        match self.resolve(project, state, &[]).await? {
+            Ok(()) => Ok(None),
+            Err(err) if err.is_local_environment_failure() => Err(err),
+            Err(err) => Ok(Some(err.to_string())),
+        }
     }
 
     /// Runs `swift package resolve` with `args`. What it wrote to `Package.resolved` is in `state`,
@@ -614,6 +642,21 @@ mod tests {
     /// `swift` is a script that writes the updated `Package.resolved` and then exits with `status`.
     #[cfg(unix)]
     async fn update_swift_log(root: &Utf8Path, status: u8) -> Result<Finished> {
+        std::fs::write(root.join("Package.swift"), "")?;
+        std::fs::write(root.join("updated.resolved"), UPDATED)?;
+        let script = indoc::formatdoc! {r#"
+            #!/bin/sh
+            [ "$*" = "package resolve" ] && touch loaded && exit
+            [ -f loaded ] && [ "$*" = "package resolve swift-log --version 1.5.0" ] || exit 1
+            cp updated.resolved Package.resolved
+            exit {status}
+        "#};
+        update(root, &script, &["apple/swift-log"]).await
+    }
+
+    /// The finished attempt of moving `packages` to 1.5.0 at `root`, where `swift` is `script`.
+    #[cfg(unix)]
+    async fn update(root: &Utf8Path, script: &str, packages: &[&str]) -> Result<Finished> {
         use std::os::unix::fs::PermissionsExt as _;
 
         /// An observer that ignores every notification.
@@ -621,36 +664,27 @@ mod tests {
         impl cooldown_core::ApplyObserver for Silent {}
 
         std::fs::write(root.join("Package.resolved"), STARTING)?;
-        std::fs::write(root.join("updated.resolved"), UPDATED)?;
-        let script = root.join("swift-fake");
-        std::fs::write(
-            &script,
-            indoc::formatdoc! {r#"
-                #!/bin/sh
-                [ "$*" = "package resolve" ] && touch loaded && exit
-                [ -f loaded ] && [ "$*" = "package resolve swift-log --version 1.5.0" ] || exit 1
-                cp updated.resolved Package.resolved
-                exit {status}
-            "#},
-        )?;
-        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755))?;
+        let program = root.join("swift-fake");
+        std::fs::write(&program, script)?;
+        std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755))?;
         let cache = tempfile::tempdir()?;
         let http = SharedHttp::new(cache.path(), cooldown_registry::HttpOptions::default())?;
         let tool = SwiftTool {
-            swift: Driver::from_program(script.as_str()),
+            swift: Driver::from_program(program.as_str()),
             ..SwiftTool::from_http(http)
         };
         let project = Project::detected(root.to_owned(), SWIFT_ID, root.join("Package.swift"));
+        let changes = packages.iter().map(|name| cooldown_core::Change {
+            package: PackageId::new(SWIFT_ID, *name, Some(GITHUB.to_string())),
+            from: Version::new("1.4.0"),
+            to: Version::new("1.5.0"),
+            kind: UpdateKind::Minor,
+            downgrade: false,
+            direct: true,
+            members: Vec::new(),
+        });
         let plan = Plan {
-            changes: vec![cooldown_core::Change {
-                package: PackageId::new(SWIFT_ID, "apple/swift-log", Some(GITHUB.to_string())),
-                from: Version::new("1.4.0"),
-                to: Version::new("1.5.0"),
-                kind: UpdateKind::Minor,
-                downgrade: false,
-                direct: true,
-                members: Vec::new(),
-            }],
+            changes: changes.collect(),
             ..Plan::default()
         };
         let mutation = PreparedMutation::prepare(&tool, &project, &plan).await?;
@@ -694,6 +728,44 @@ mod tests {
             std::fs::read_to_string(root.join("Package.resolved"))?,
             STARTING
         );
+        Ok(())
+    }
+
+    /// Swift is asked once for a project that it refuses, and never for a lock without a
+    /// `Package.swift` beside it, since it would change the enclosing package.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn no_change_is_tried_in_a_project_that_swift_cannot_load() -> Result<()> {
+        let script = indoc::indoc! {r#"
+            #!/bin/sh
+            echo "$*" >> calls
+            echo "error: invalid manifest" >&2
+            exit 1
+        "#};
+        for (manifest, calls, reason) in [
+            (true, "package resolve\n", "error: invalid manifest"),
+            (
+                false,
+                "",
+                "no Package.swift is beside this Package.resolved",
+            ),
+        ] {
+            let dir = tempfile::tempdir()?;
+            let root = Utf8Path::from_path(dir.path())
+                .ok_or_else(|| CoreError::PathEncoding("non-UTF-8 temporary directory".into()))?;
+            if manifest {
+                std::fs::write(root.join("Package.swift"), "let x =")?;
+            }
+            std::fs::write(root.join("calls"), "")?;
+
+            let packages = ["apple/swift-log", "apple/swift-nio"];
+            let report = update(root, script, &packages).await?.report?;
+
+            assert_eq!(std::fs::read_to_string(root.join("calls"))?, calls);
+            assert!(report.applied.is_empty());
+            let details = report.skipped.iter().filter_map(|it| it.detail.as_deref());
+            assert_eq!(details.filter(|it| it.contains(reason)).count(), 2);
+        }
         Ok(())
     }
 
