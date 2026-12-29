@@ -112,12 +112,15 @@ fn check_leaves_a_pin_the_package_no_longer_reaches_unknown() {
     let local = "swift-argument-parser";
     let manifest = format!("{local}/Package.swift");
     fixture.write(&manifest, &package_without_pins(local, ""));
+    fixture.write(&format!("{local}/Sources/{local}/Local.swift"), "\n");
     for dependency in [String::new(), format!(r#".package(path: "{local}")"#)] {
         fixture.write("Package.swift", &package_without_pins("Demo", &dependency));
 
         let check = fixture.cooldown_json(&["check", "--freeze", FREEZE, "--allow-stale-lock"]);
 
         assert!(check.error_kinds().contains("lock_unknown"), "{check:#?}");
+        let reason = "which the package no longer reaches";
+        assert!(format!("{check:?}").contains(reason), "{check:#?}");
     }
 }
 
@@ -126,7 +129,12 @@ fn package_without_pins(name: &str, dependency: &str) -> String {
     formatdoc! {r#"
         // swift-tools-version:5.9
         import PackageDescription
-        let package = Package(name: "{name}", dependencies: [{dependency}])
+        let package = Package(
+          name: "{name}",
+          products: [.library(name: "{name}", targets: ["{name}"])],
+          dependencies: [{dependency}],
+          targets: [.target(name: "{name}")]
+        )
     "#}
 }
 
@@ -142,8 +150,8 @@ fn an_update_of_a_package_that_is_no_longer_needed_is_skipped() {
     let args = ["upgrade", "--dry-run", "--freeze", MATURED];
     let preview = fixture.cooldown_json_env(&args, &[("XDG_CACHE_HOME", cache_home)]);
 
-    assert_eq!(preview.summary_applied(), 0, "{preview:#?}");
-    assert!(preview.error_kinds().is_empty(), "{preview:#?}");
+    assert_eq!(preview.summary_skipped(), 1, "{preview:#?}");
+    assert_eq!(preview.summary_errors(), 0, "{preview:#?}");
 }
 
 /// A package whose requirement allows any 1.x release and whose `Package.resolved` pins
