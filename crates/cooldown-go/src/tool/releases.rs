@@ -1,6 +1,7 @@
 use super::UnansweredMajors;
 use crate::proxy::{GoProxy, is_selectable, readable};
 use crate::semver;
+use crate::versions::GoVersions;
 use cooldown_core::{
     CoreError, Dependency, MajorKey, RawRelease, Release, ReleaseFilter, ReleaseOrder,
     ReleaseQuality, Result, UpdateKind, Version,
@@ -78,21 +79,16 @@ pub(super) fn build_releases(current: &str, raw: Vec<(String, RawRelease)>) -> V
     releases
 }
 
-/// What Go lists for one module path.
-pub(super) struct PathVersions {
-    pub(super) path: String,
-    /// `None` without an answer.
-    pub(super) versions: Option<Vec<String>>,
-}
-
-/// The releases of `dep` in what Go `lists` for its own path and those of its other majors.
+/// The releases of `dep` on its own path and those of its other majors, `paths`, in what Go `lists`
+/// for them.
 ///
 /// Only Go's list decides about a path: that of a proxy also has the versions that their author
 /// retracted, and pre-module and `+incompatible` tags that Go never selects.
 pub(super) async fn releases(
     proxy: &GoProxy,
     dep: &Dependency,
-    lists: Vec<PathVersions>,
+    paths: &[String],
+    lists: &GoVersions,
     unanswered: &UnansweredMajors,
 ) -> Result<Vec<Release>> {
     let module = &dep.package.name;
@@ -100,21 +96,21 @@ pub(super) async fn releases(
 
     // Each release keeps the path it came from so its major and declaration agree.
     let mut raw: Vec<(String, RawRelease)> = Vec::new();
-    for PathVersions { path, versions } in lists {
-        let Some(versions) = versions else {
+    for path in paths {
+        let Some(Some(versions)) = lists.get(path) else {
             let mut gaps = unanswered.lock();
             let gaps = gaps.entry(module.clone()).or_default();
-            if path == *module {
+            if path == module {
                 gaps.unlisted = true;
             } else {
-                gaps.paths.insert(path);
+                gaps.paths.insert(path.clone());
             }
             continue;
         };
-        let releases = if path == *module {
-            own_path_releases(proxy, module, current, versions).await?
+        let releases = if path == module {
+            own_path_releases(proxy, module, current, versions.clone()).await?
         } else {
-            proxy.releases_for(&path, versions, current).await?
+            proxy.releases_for(path, versions.clone(), current).await?
         };
         raw.extend(releases.into_iter().map(|release| (path.clone(), release)));
     }
