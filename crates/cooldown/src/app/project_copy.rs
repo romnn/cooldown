@@ -4,7 +4,6 @@
 //! Adapters that publish isolated mutations provide their own faithful staging strategy instead.
 
 use cooldown_core::{CoreError, Project, ResolveInputs};
-use std::collections::HashMap;
 
 /// Directory names pruned from every selective copy walk, beside the directories that
 /// [`is_generated`] recognizes: `target`, `venv`, `vendor` and `testdata` are ordinary package names in
@@ -29,8 +28,6 @@ pub(crate) struct ProjectCopy {
     scratch: tempfile::TempDir,
     /// The copied project, rooted inside the temp directory.
     pub(crate) project: Project,
-    /// The place of each external root that is in the copy.
-    staged: HashMap<camino::Utf8PathBuf, camino::Utf8PathBuf>,
     /// How real-tree paths map into the scratch tree, kept so a report can spell the copy's
     /// paths as the source's.
     rebase: StagedRebase,
@@ -126,8 +123,7 @@ impl ProjectCopy {
             ancestor,
             scratch_root,
         };
-        let mut staged = HashMap::new();
-        for (named, root) in external_roots.iter().zip(&roots) {
+        for root in &roots {
             let Some(dest) = rebase.rebase(root) else {
                 continue;
             };
@@ -147,7 +143,6 @@ impl ProjectCopy {
                     Some(&rebase),
                 )?;
             }
-            staged.insert(named.clone(), dest);
         }
         let project_dest = rebase
             .rebase(&canonical_root)
@@ -173,7 +168,6 @@ impl ProjectCopy {
         Ok(ProjectCopy {
             scratch,
             project: copied,
-            staged,
             rebase,
             source_spelling,
         })
@@ -191,10 +185,30 @@ impl ProjectCopy {
     ) -> cooldown_core::Result<Self> {
         let roots = writer.external_resolve_roots(project).await?;
         let copy = Self::create(project, &writer.resolve_inputs(), &roots)?;
+        let staged = roots.into_iter().filter_map(|root| {
+            let place = copy.place(&project.root, &root)?;
+            Some((root, place))
+        });
+        let staged = staged.collect();
         writer
-            .finish_preview(project, &copy.project, &copy.staged)
+            .finish_preview(project, &copy.project, &staged)
             .await?;
         Ok(copy)
+    }
+
+    /// Where the copy has the external root `named`, through the same links, or `None` if it does not.
+    ///
+    /// A file can name others relative to the directory it is found in, whatever that links to.
+    fn place(
+        &self,
+        project_root: &camino::Utf8Path,
+        named: &camino::Utf8Path,
+    ) -> Option<camino::Utf8PathBuf> {
+        let named = match below_shared(project_root, named) {
+            Some((shared, below)) => canonical(shared).join(below),
+            None => canonical(named),
+        };
+        self.rebase.rebase(&named).filter(|place| place.exists())
     }
 
     /// The canonical root of everything copied: the project and what is staged beside it.
@@ -274,6 +288,15 @@ struct Link {
     target: camino::Utf8PathBuf,
 }
 
+/// The deepest directory above `path` that `project_root` is in too, and the path below it.
+fn below_shared<'path>(
+    project_root: &'path camino::Utf8Path,
+    path: &'path camino::Utf8Path,
+) -> Option<(&'path camino::Utf8Path, &'path camino::Utf8Path)> {
+    let mut above = project_root.ancestors();
+    above.find_map(|above| Some((above, path.strip_prefix(above).ok()?)))
+}
+
 /// The canonical path of `directory`, whose links are added to `links`.
 ///
 /// Links that also lead to `project_root` are left out: the copy starts below them.
@@ -282,9 +305,7 @@ fn follow_links(
     project_root: &camino::Utf8Path,
     links: &mut Vec<Link>,
 ) -> camino::Utf8PathBuf {
-    let mut above = project_root.ancestors();
-    let shared = above.find_map(|above| Some((above, directory.strip_prefix(above).ok()?)));
-    let Some((shared, below)) = shared else {
+    let Some((shared, below)) = below_shared(project_root, directory) else {
         return canonical(directory);
     };
     let mut path = canonical(shared);

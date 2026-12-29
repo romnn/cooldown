@@ -1460,67 +1460,127 @@ fn assert_preview_agrees_with_upgrade(fixture: &Fixture) {
 /// compress v1.18.1 is retracted, and the sibling `lib` excludes v1.18.0 for the whole workspace
 /// (#473), and in the other cases the required version as well, so the workspace's list lacks it.
 /// A replacement of that version alone still leaves the next one to choose.
-/// A preview has the workspace in its copy and names the same version (#485), also if the workspace
-/// names the module by its absolute path, or `GOWORK` names a workspace that is not above it (#502).
 #[test]
 fn upgrade_in_a_workspace_picks_a_version_go_lists() {
     skip_if_missing!("go");
     let compress = "github.com/klauspost/compress";
     let exclude = format!("exclude {compress} v1.17.10\n");
     let replace = format!("\nreplace {compress} v1.17.10 => {compress} v1.17.9\n");
-    let above = ("go.work", "./app", "./lib");
-    for (excluded, replaced, (file, app, lib)) in [
-        ("", "", above),
-        (&*exclude, "", above),
-        (&*exclude, &*replace, above),
-        ("", "", ("go.work", "", "./lib")),
-        ("", "", ("work/go.work", "../app", "../lib")),
-    ] {
+    for (excluded, replaced) in [("", ""), (&*exclude, ""), (&*exclude, &*replace)] {
         let fixture = Fixture::new();
-        let absolute = fixture.root().join("app").display().to_string();
-        let app = if app.is_empty() { &absolute } else { app };
-        let work = fixture.root().join(file).display().to_string();
-        // Go's own discovery finds the file above the module.
-        let named = [("GOWORK", &*work)];
-        let envs = if file == "go.work" { &[][..] } else { &named };
-        fixture.write(file, "go 1.21\n");
-        let uses = [app, lib].map(|named| format!("-use={named}"));
-        fixture
-            .run_tool("go", &["work", "edit", &uses[0], &uses[1], file], &[])
-            .expect_success();
-        let work = fixture.read_bytes(file);
-        write_module(&fixture, "app", compress, "v1.17.10");
+        fixture.write("go.work", "go 1.21\n\nuse (\n\t./app\n\t./lib\n)\n");
+        write_excluding_workspace(&fixture, excluded);
         let own = String::from_utf8(fixture.read_bytes("app/go.mod")).expect("UTF-8 go.mod");
         fixture.write("app/go.mod", &format!("{own}{replaced}"));
-        fixture.write(
-            "lib/go.mod",
-            &formatdoc! {"
-                module example.com/lib
-
-                go 1.21
-
-                exclude {compress} v1.18.0
-                {excluded}"
-            },
-        );
-        fixture.write("lib/lib.go", "package lib\n");
-
-        // v1.17.11 is of 2024-10-08, v1.18.1 of 2025-10-02, and v1.18.2 of 2025-12-01.
-        let upgrade = ["upgrade", "--freeze", "2025-11-20T00:00:00Z"];
-        let preview = fixture.cooldown_json_env(&[&upgrade[..], &["--dry-run"]].concat(), envs);
-        assert_eq!(fixture.read_bytes(file), work);
-        let upgraded = fixture.cooldown_json_env(&upgrade, envs);
-
-        assert!(preview.ok(), "{preview:#?}");
-        assert_eq!(preview.summary_applied(), 1, "{preview:#?}");
-        let first = preview.first_item();
-        let target = first.as_ref().and_then(|item| item["to"].as_str());
-        assert_eq!(target, Some("v1.17.11"), "{preview:#?}");
-        assert!(upgraded.ok(), "{upgraded:#?}");
-        let pins = go_mod_pins(&fixture.read_bytes("app/go.mod"));
-        let landed = pins.get(compress).map(String::as_str);
-        assert_eq!(landed, Some("v1.17.11"), "{excluded:?} {replaced:?} {app}");
+        assert_upgrade_and_preview_skip_the_excluded_version(&fixture, "go.work", &[]);
     }
+}
+
+/// A preview is in the workspace of the module also if the `go.work` names the module by its absolute
+/// path, or `GOWORK` names a workspace that is not above the module (#502).
+#[test]
+fn a_preview_stays_in_the_workspace_that_names_the_module() {
+    skip_if_missing!("go");
+    let fixture = Fixture::new();
+    write_workspace_with_absolute_module(&fixture);
+    assert_upgrade_and_preview_skip_the_excluded_version(&fixture, "go.work", &[]);
+
+    let fixture = Fixture::new();
+    let file = "teams/go.work";
+    fixture.write(file, "go 1.21\n\nuse (\n\t../app\n\t../lib\n)\n");
+    write_excluding_workspace(&fixture, "");
+    let named = fixture.root().join(file).display().to_string();
+    assert_upgrade_and_preview_skip_the_excluded_version(&fixture, file, &[("GOWORK", &named)]);
+}
+
+/// The workspace can lead to the module, or `GOWORK` to the workspace, through a link.
+/// Go resolves the entries against the folder that the file is found in.
+#[cfg(unix)]
+#[test]
+fn a_preview_stays_in_a_workspace_behind_a_link() {
+    skip_if_missing!("go");
+    let fixture = Fixture::new();
+    fixture.write("go.work", "go 1.21\n\nuse (\n\t./active\n\t./lib\n)\n");
+    std::os::unix::fs::symlink("app", fixture.root().join("active")).expect("link the module");
+    write_excluding_workspace(&fixture, "");
+    assert_upgrade_and_preview_skip_the_excluded_version(&fixture, "go.work", &[]);
+
+    let fixture = Fixture::new();
+    let file = "configs/team/go.work";
+    fixture.write(file, "go 1.21\n\nuse (\n\t../app\n\t../lib\n)\n");
+    let link = fixture.root().join("teams");
+    std::os::unix::fs::symlink("configs/team", &link).expect("link the workspace");
+    write_excluding_workspace(&fixture, "");
+    let named = link.join("go.work").display().to_string();
+    assert_upgrade_and_preview_skip_the_excluded_version(&fixture, file, &[("GOWORK", &named)]);
+}
+
+/// The copy of a file that nobody may write is as read-only, and `go work edit` does not say when it
+/// cannot write.
+#[cfg(unix)]
+#[test]
+fn a_preview_replaces_its_copy_of_a_read_only_workspace_file() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    skip_if_missing!("go");
+    let fixture = Fixture::new();
+    write_workspace_with_absolute_module(&fixture);
+    let file = fixture.root().join("go.work");
+    std::fs::set_permissions(file, std::fs::Permissions::from_mode(0o444)).expect("a mode");
+    assert_upgrade_and_preview_skip_the_excluded_version(&fixture, "go.work", &[]);
+}
+
+fn write_workspace_with_absolute_module(fixture: &Fixture) {
+    fixture.write("go.work", "go 1.21\n\nuse ./lib\n");
+    let own = format!("-use={}", fixture.root().join("app").display());
+    fixture
+        .run_tool("go", &["work", "edit", &own, "go.work"], &[])
+        .expect_success();
+    write_excluding_workspace(fixture, "");
+}
+
+/// Writes `app`, which requires compress v1.17.10, and `lib`, which excludes v1.18.0 of it and has the
+/// further lines `excluded`.
+fn write_excluding_workspace(fixture: &Fixture, excluded: &str) {
+    let compress = "github.com/klauspost/compress";
+    write_module(fixture, "app", compress, "v1.17.10");
+    fixture.write(
+        "lib/go.mod",
+        &formatdoc! {"
+            module example.com/lib
+
+            go 1.21
+
+            exclude {compress} v1.18.0
+            {excluded}"
+        },
+    );
+    fixture.write("lib/lib.go", "package lib\n");
+}
+
+/// v1.17.11 is of 2024-10-08, v1.18.1 of 2025-10-02, and v1.18.2 of 2025-12-01.
+/// A preview has the workspace in its copy and names the same version (#485). It leaves the original
+/// `workspace` file alone.
+fn assert_upgrade_and_preview_skip_the_excluded_version(
+    fixture: &Fixture,
+    workspace: &str,
+    envs: &[(&str, &str)],
+) {
+    let before = fixture.read_bytes(workspace);
+    let upgrade = ["upgrade", "--freeze", "2025-11-20T00:00:00Z"];
+    let preview = fixture.cooldown_json_env(&[&upgrade[..], &["--dry-run"]].concat(), envs);
+    assert_eq!(fixture.read_bytes(workspace), before);
+    let upgraded = fixture.cooldown_json_env(&upgrade, envs);
+
+    assert!(preview.ok(), "{preview:#?}");
+    assert_eq!(preview.summary_applied(), 1, "{preview:#?}");
+    let first = preview.first_item();
+    let target = first.as_ref().and_then(|item| item["to"].as_str());
+    assert_eq!(target, Some("v1.17.11"), "{preview:#?}");
+    assert!(upgraded.ok(), "{upgraded:#?}");
+    let pins = go_mod_pins(&fixture.read_bytes("app/go.mod"));
+    let landed = pins.get("github.com/klauspost/compress");
+    assert_eq!(landed.map(String::as_str), Some("v1.17.11"));
 }
 
 /// `fix` rolls a dependency back that only the project's own `go.mod` requires, past the older

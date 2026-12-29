@@ -160,9 +160,8 @@ pub struct Go {
     bin: String,
     offline: bool,
     settings: Arc<OnceCell<Settings>>,
-    /// The workspace file of each module asked about, by the root of the module. No command of
-    /// cooldown changes which file that is.
-    workspace_files: Arc<parking_lot::Mutex<HashMap<Utf8PathBuf, Option<Utf8PathBuf>>>>,
+    /// The workspace file of each preview copy, by the root of the copied module.
+    copied_workspaces: Arc<parking_lot::Mutex<HashMap<Utf8PathBuf, Option<Utf8PathBuf>>>>,
 }
 
 #[derive(serde::Deserialize)]
@@ -200,7 +199,7 @@ impl Go {
             bin: std::env::var("COOLDOWN_GO").unwrap_or_else(|_| "go".to_string()),
             offline,
             settings: Arc::default(),
-            workspace_files: Arc::default(),
+            copied_workspaces: Arc::default(),
         }
     }
 
@@ -254,9 +253,6 @@ impl Go {
     /// non-zero, for example on a `go.work` it cannot parse, or [`CoreError::Parse`] if it prints
     /// anything but the file's contents.
     pub async fn workspace_file(&self, root: &Utf8Path) -> Result<Option<Utf8PathBuf>, CoreError> {
-        if let Some(known) = self.workspace_files.lock().get(root) {
-            return Ok(known.clone());
-        }
         let workspace = self.workspace(root).await?;
         Ok(workspace.map(|workspace| workspace.file))
     }
@@ -266,7 +262,7 @@ impl Go {
     ///
     /// `staged` has the place in the copy of what is [`beside`](Self::beside) the module.
     /// Left to itself, `go` would take the file that `GOWORK` names, which is the original, and the
-    /// copied file can name the original of the module by its absolute path.
+    /// copied file can still name the original of the module.
     ///
     /// # Errors
     ///
@@ -282,17 +278,21 @@ impl Go {
         // A workspace on another Windows drive than the module has no copy.
         let file = workspace.as_ref().and_then(|it| staged.get(&it.file));
         if let (Some(workspace), Some(file)) = (&workspace, file)
-            && workspace.own.is_absolute()
+            && !names_directory(file, &workspace.own, copy)
         {
             let dropped = format!("-dropuse={}", workspace.own);
             // Go reads no path with the prefix that Windows gives a canonical one.
             let used = dunce::simplified(copy.as_std_path());
             let used = format!("-use={}", used.display());
-            let args = ["work", "edit", &dropped, &used, file.as_str()];
-            self.project_in(copy, Some(file)).run(&args).await?;
+            // `go` reports no error if it cannot write the file, which has the permissions of the
+            // original.
+            let args = ["work", "edit", "-print", &dropped, &used, file.as_str()];
+            let edited = self.project_in(copy, Some(file)).run(&args).await?;
+            std::fs::remove_file(file)?;
+            std::fs::write(file, edited)?;
         }
-        let mut files = self.workspace_files.lock();
-        files.insert(copy.to_owned(), file.cloned());
+        let mut copies = self.copied_workspaces.lock();
+        copies.insert(copy.to_owned(), file.cloned());
         Ok(())
     }
 
@@ -352,42 +352,26 @@ impl Go {
     }
 
     async fn workspace(&self, root: &Utf8Path) -> Result<Option<Workspace>, CoreError> {
-        let known = self.workspace_files.lock().get(root).cloned();
-        let file = if let Some(known) = known {
-            known
+        let copied = self.copied_workspaces.lock().get(root).cloned();
+        let file = if let Some(copied) = copied {
+            copied
         } else {
             let stdout = self.run(root, &["env", "GOWORK"]).await?;
             let file = stdout.trim();
             (!file.is_empty() && file != "off").then(|| Utf8PathBuf::from(file))
         };
-        let workspace = match file {
-            Some(file) => self.workspace_in(root, file).await?,
-            None => None,
+        let Some(file) = file else {
+            return Ok(None);
         };
-        let file = workspace.as_ref().map(|workspace| workspace.file.clone());
-        self.workspace_files.lock().insert(root.to_owned(), file);
-        Ok(workspace)
-    }
-
-    /// The workspace in `file`, or `None` if it does not list the module at `root`.
-    async fn workspace_in(
-        &self,
-        root: &Utf8Path,
-        file: Utf8PathBuf,
-    ) -> Result<Option<Workspace>, CoreError> {
         let stdout = self
             .run(root, &["work", "edit", "-json", file.as_str()])
             .await?;
         let work: WorkJson = serde_json::from_str(&stdout)
             .map_err(|err| CoreError::Parse(format!("go work edit -json: {err}")))?;
-        let directory = file.parent().unwrap_or(&file);
-        let root = std::fs::canonicalize(root)?;
         let named = work.uses.unwrap_or_default().into_iter();
         let named = named.map(|used| used.disk_path);
-        let (own, siblings): (Vec<_>, Vec<_>) = named.partition(|named| {
-            let used = resolved(directory, named);
-            std::fs::canonicalize(used).is_ok_and(|used| used == root)
-        });
+        let (own, siblings): (Vec<_>, Vec<_>) =
+            named.partition(|named| names_directory(&file, named, root));
         Ok(own.into_iter().next().map(|own| Workspace {
             file,
             own,
@@ -531,6 +515,13 @@ impl Go {
             })
             .await
     }
+}
+
+/// Whether `named` in the workspace `file` is the existing `directory`.
+fn names_directory(file: &Utf8Path, named: &Utf8Path, directory: &Utf8Path) -> bool {
+    let named = resolved(file.parent().unwrap_or(file), named);
+    let canonical = |path: &Utf8Path| std::fs::canonicalize(path).ok();
+    canonical(&named).is_some_and(|named| canonical(directory) == Some(named))
 }
 
 /// The directory that a file in `base` names as `named`.
