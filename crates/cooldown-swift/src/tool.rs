@@ -551,6 +551,9 @@ impl SwiftTool {
         state: &mut ProjectMutationState,
     ) -> Result<ApplyReport> {
         let mut report = ApplyReport::default();
+        // Swift finds a package by its identity only among those that an earlier resolve has left in
+        // `.build`, which a preview and a fresh clone do not have. This keeps the locked versions.
+        self.resolve(project, state, &[]).await??;
         for change in &plan.changes {
             // Swift pins the package at exactly this version, or fails if Package.swift or another
             // package does not allow it; the identity is the repository's basename.
@@ -560,27 +563,32 @@ impl SwiftTool {
                 .rsplit('/')
                 .next()
                 .unwrap_or(&change.package.name);
-            let args = [
-                "package",
-                "resolve",
-                identity,
-                "--version",
-                change.to.as_str(),
-            ]
-            .map(ToOwned::to_owned);
-            let resolved = state
-                .run_native(
-                    &[Utf8Path::new("Package.resolved")],
-                    self.swift.run(&project.root, &args),
-                    Result::is_ok,
-                )
-                .await?;
-            match resolved {
+            let version = [identity, "--version", change.to.as_str()];
+            match self.resolve(project, state, &version).await? {
                 Ok(()) => report.applied.push(change.clone()),
                 Err(e) => report.skipped.push(skipped_on_apply_error(change, e)?),
             }
         }
         Ok(report)
+    }
+
+    /// Runs `swift package resolve` with `args`. What it wrote to `Package.resolved` is in `state`,
+    /// unless it failed.
+    async fn resolve(
+        &self,
+        project: &Project,
+        state: &mut ProjectMutationState,
+        args: &[&str],
+    ) -> Result<Result<()>> {
+        let args = ["package", "resolve"].iter().chain(args);
+        let args: Vec<String> = args.map(ToString::to_string).collect();
+        state
+            .run_native(
+                &[Utf8Path::new("Package.resolved")],
+                self.swift.run(&project.root, &args),
+                Result::is_ok,
+            )
+            .await
     }
 }
 
@@ -619,7 +627,8 @@ mod tests {
             &script,
             indoc::formatdoc! {r#"
                 #!/bin/sh
-                [ "$*" = "package resolve swift-log --version 1.5.0" ] || exit 1
+                [ "$*" = "package resolve" ] && touch loaded && exit
+                [ -f loaded ] && [ "$*" = "package resolve swift-log --version 1.5.0" ] || exit 1
                 cp updated.resolved Package.resolved
                 exit {status}
             "#},

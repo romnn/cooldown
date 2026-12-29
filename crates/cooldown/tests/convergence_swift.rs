@@ -175,6 +175,16 @@ fn assert_moves(command: &str, freeze: &str, from: &str, to: &str) {
     let env = [("XDG_CACHE_HOME", cache_home)];
     let args = [command, "--freeze", freeze];
 
+    // A preview never has the checkouts of the project, and neither has a fresh clone (#547).
+    let pins = fixture.read_bytes("Package.resolved");
+    let preview = fixture.cooldown_json_env(&[&args[..], &["--dry-run"]].concat(), &env);
+    let change = preview
+        .applied_change_for("apple/swift-argument-parser")
+        .expect("a dry run moves the pin");
+    assert_eq!((change.from.as_str(), change.to.as_str()), (from, to));
+    assert_eq!(fixture.read_bytes("Package.resolved"), pins);
+    std::fs::remove_dir_all(fixture.root().join(".build")).expect("the checkouts of the setup");
+
     let moved = fixture.cooldown_json_env(&args, &env);
 
     assert!(moved.ok(), "{moved:#?}");

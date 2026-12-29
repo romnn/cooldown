@@ -42,6 +42,8 @@
 - **Go: the settings that cooldown asks `go` for are no longer written to traces,** since a proxy can
   have a login in its URL. Delete the traces of v0.2.0 if yours has one.
 - **Swift: `fix` finds an older version of a package also on a later page of GitHub's releases.**
+- **Swift: `outdated` and dry runs no longer call every update blocked.** `upgrade` and `fix` work in a
+  fresh clone too, without a `.build` folder.
 - **Breaking:** **`--offline` reports an error when the cache lacks required release data.**
   `check`, `upgrade` and `fix` exit with 4, and `outdated` marks the affected rows as errors.
 - **Go: `outdated` and `upgrade --dry-run` work with a `replace` that names a linked folder,** and with
