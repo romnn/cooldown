@@ -5694,10 +5694,11 @@ impl<'a, 'b> ProjectUpgradeExecutor<'a, 'b> {
         let roots = reader.build_partners(self.ctx.source_root).await?;
         let current = self.ctx.pctx;
         let is_partner = |other: &&ProjectCtx| {
-            // Without the advisories a policy asks for, its verdict could be too strict.
-            let has_advisories = advisory_fetch_policy(current).is_some();
+            // An advisory could shorten a window, and the gate has none for another project.
+            let shortens = advisory_fetch_policy(other)
+                .is_some_and(|policy| policy.mode == cooldown_core::AdvisoryMode::Shorten);
             other.tool == current.tool
-                && (has_advisories || advisory_fetch_policy(other).is_none())
+                && !shortens
                 && (other.project.root.canonicalize_utf8()).is_ok_and(|root| roots.contains(&root))
         };
         let projects = self.ws.projects().iter().filter(|_| !roots.is_empty());
@@ -5762,8 +5763,7 @@ impl<'a, 'b> ProjectUpgradeExecutor<'a, 'b> {
         let refused_by_partner = shared.find_map(|partner| {
             let rctx = Workspace::resolve_ctx(partner, self.ctx.opts);
             let layers = &partner.policy.layers;
-            let advisory = advisory_ctx.as_ref();
-            let pin = check_pin_advised(dep, locked, advisory, layers, &rctx, self.ws.now());
+            let pin = check_pin_advised(dep, locked, None, layers, &rctx, self.ws.now());
             let refused = pin.status == Status::CurrentInCooldown
                 && !self.is_acknowledged(dep, partner.rel_path.as_str());
             refused.then_some(pin)

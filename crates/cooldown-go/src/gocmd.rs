@@ -339,20 +339,22 @@ impl Go {
         let Some(workspace) = self.workspace(root).await? else {
             return Ok(Vec::new());
         };
-        let directory = workspace.file.parent().unwrap_or(&workspace.file);
-        // Go takes the nearest file, so a sibling can have a workspace of its own.
-        let elsewhere = |sibling: &Utf8PathBuf| {
-            let mut above = sibling.ancestors().take_while(|above| *above != directory);
-            above.any(|above| above.join("go.work").is_file())
+        // Unless `GOWORK` names a file, each module builds in the nearest one above it.
+        let file = workspace.file.canonicalize_utf8()?;
+        let nearest = |module: &Utf8Path| {
+            let mut above = module.ancestors().map(|above| above.join("go.work"));
+            above.find(|file| file.is_file())
         };
-        let siblings = workspace
-            .siblings
-            .iter()
-            .map(|named| resolved(directory, named));
-        siblings
-            .filter(|sibling| !elsewhere(sibling))
-            .map(|sibling| Ok(sibling.canonicalize_utf8()?))
-            .collect()
+        let named = nearest(&root.canonicalize_utf8()?).as_ref() != Some(&file);
+        let directory = file.parent().unwrap_or(&file);
+        let mut siblings = Vec::new();
+        for sibling in &workspace.siblings {
+            let sibling = resolved(directory, sibling).canonicalize_utf8()?;
+            if named || nearest(&sibling).as_ref() == Some(&file) {
+                siblings.push(sibling);
+            }
+        }
+        Ok(siblings)
     }
 
     pub(crate) async fn version_lists(
