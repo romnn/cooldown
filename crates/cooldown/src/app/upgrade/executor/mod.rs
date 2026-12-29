@@ -2553,11 +2553,10 @@ impl<'a, 'b> ProjectUpgradeExecutor<'a, 'b> {
         if self.transitive_mode() != TransitiveGate::Enforce {
             return Ok(Vec::new());
         }
-        let start: HashSet<_> = self.starting_graph.iter().map(LockedRelease::of).collect();
-        let shared = self
-            .last_gate_graph
-            .iter()
-            .filter(|dep| dep.graph_ceiling.is_some());
+        let is_shared = |dep: &&Dependency| dep.graph_ceiling.is_some();
+        let start = self.starting_graph.iter().filter(is_shared);
+        let start: HashSet<_> = start.map(LockedRelease::of).collect();
+        let shared = self.last_gate_graph.iter().filter(is_shared);
         let arrived = shared.filter(|dep| !start.contains(&LockedRelease::of(dep)));
         let arrived: Vec<_> = arrived.cloned().collect();
         if arrived.is_empty() {
