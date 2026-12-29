@@ -1770,12 +1770,13 @@ fn offline_go_reads_reuse_the_online_preview() {
     assert_eq!(warnings.len(), 1, "{offline:#?}");
     assert!(warnings[0].package.is_none());
     assert!(warnings[0].message.contains("--offline"));
-    // The ages grow between the two runs.
+    // The ages grow between the two runs, and so does the window, which `--freeze` counts from now.
     let ageless = |report: &support::Envelope| {
         let mut items = report.items().to_vec();
         for item in &mut items {
             let _ = item["candidateAgeDays"].take();
             let _ = item["latest"]["ageDays"].take();
+            let _ = item["window"]["minAgeDays"].take();
         }
         items
     };
