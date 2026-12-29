@@ -1526,6 +1526,8 @@ async fn online_version_probes_survive_missing_rules_and_keep_graph_failures() -
     std::fs::write(base.join("added"), "")?;
     let versions = Some(vec!["v1.0.0".to_string()]);
     assert_eq!(tool.listed_versions(&project, reed).await?, versions);
+    let versions = Some(vec!["v1.0.0".to_string(), "v1.1.0".to_string()]);
+    assert_eq!(tool.listed_versions(&project, moss).await?, versions);
     std::fs::write(base.join("hill/go.mod.json"), "{}")?;
     let replayed = Go::new(true)
         .with_program(script.as_str())

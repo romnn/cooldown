@@ -280,8 +280,7 @@ impl ReleaseFetcher for GoTool {
             .map(|(module, gaps)| {
                 let mut found = Vec::new();
                 if gaps.unlisted {
-                    found
-                        .push("`go list -m -versions` gave no answer, so it stays as it is".into());
+                    found.push("`go list -m -versions` gave no answer".into());
                 }
                 if !gaps.paths.is_empty() {
                     let paths: Vec<_> = gaps.paths.iter().map(String::as_str).collect();
