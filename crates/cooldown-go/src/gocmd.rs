@@ -464,6 +464,18 @@ impl Go {
     }
 }
 
+/// The directory that a file in `base` names as `named`.
+///
+/// `go` drops a `..` with the name before it, even where that name is a link.
+fn resolved(base: &Utf8Path, named: &Utf8Path) -> Utf8PathBuf {
+    lexically_normal(&base.join(named))
+}
+
+/// The directory that a file in `base` names as `named`, or `None` for an absolute path.
+fn relative_to(base: &Utf8Path, named: &Utf8Path) -> Option<Utf8PathBuf> {
+    named.is_relative().then(|| resolved(base, named))
+}
+
 /// Asks Go for the versions of modules in one project, whose `exclude` and `replace` lines have a
 /// say in them.
 ///
@@ -513,18 +525,6 @@ impl VersionLister {
         }
         Ok(lists)
     }
-}
-
-/// The directory that a file in `base` names as `named`.
-///
-/// `go` drops a `..` with the name before it, even where that name is a link.
-fn resolved(base: &Utf8Path, named: &Utf8Path) -> Utf8PathBuf {
-    lexically_normal(&base.join(named))
-}
-
-/// The directory that a file in `base` names as `named`, or `None` for an absolute path.
-fn relative_to(base: &Utf8Path, named: &Utf8Path) -> Option<Utf8PathBuf> {
-    named.is_relative().then(|| resolved(base, named))
 }
 
 async fn output(
