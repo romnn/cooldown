@@ -18,7 +18,7 @@ use cooldown_core::{
     PackageRegistry, Plan, PreparedMutation, Project, ProjectMarker, ProjectMutationJournal,
     ProjectMutationState, RawRelease, Release, ReleaseFetcher, ReleaseOrder, ReleaseQuality,
     ResolveInputs, Result, SkipReason, Skipped, ToolId, ToolRead, ToolWrite, UpdateKind,
-    VerifyReport, Version, failure_detail,
+    VerifyReport, Version, failure_detail, redact,
 };
 use cooldown_registry::SharedHttp;
 
@@ -596,7 +596,8 @@ impl SwiftTool {
         match self.resolve(project, state, &[]).await? {
             Ok(()) => Ok(None),
             Err(err) if err.is_local_environment_failure() => Err(err),
-            Err(err) => Ok(Some(err.to_string())),
+            // The message can name a repository with the login in its URL.
+            Err(err) => Ok(Some(redact::url_secrets(&err.to_string()))),
         }
     }
 
@@ -739,11 +740,11 @@ mod tests {
         let script = indoc::indoc! {r#"
             #!/bin/sh
             echo "$*" >> calls
-            echo "error: invalid manifest" >&2
+            echo "error: cannot fetch https://fern:moss@example.com/log" >&2
             exit 1
         "#};
         for (manifest, calls, reason) in [
-            (true, "package resolve\n", "error: invalid manifest"),
+            (true, "package resolve\n", "error: cannot fetch https://"),
             (
                 false,
                 "",
@@ -762,9 +763,10 @@ mod tests {
             let report = update(root, script, &packages).await?.report?;
 
             assert_eq!(std::fs::read_to_string(root.join("calls"))?, calls);
-            assert!(report.applied.is_empty());
+            assert_eq!(report.applied.len(), 0);
             let details = report.skipped.iter().filter_map(|it| it.detail.as_deref());
-            assert_eq!(details.filter(|it| it.contains(reason)).count(), 2);
+            let named = details.filter(|it| it.contains(reason) && !it.contains("moss"));
+            assert_eq!(named.count(), 2);
         }
         Ok(())
     }
