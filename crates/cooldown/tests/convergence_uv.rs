@@ -1722,9 +1722,23 @@ fn a_copy_that_only_another_package_needs_is_transitive() {
     let allow = check(&["--transitive", "allow"]);
     assert!(allow.ok(), "{allow:#?}");
     let row = allow.first_item().expect("a row for the other copy");
-    let copy = ["current", "status", "direct"].map(|key| row[key].to_string());
-    assert_eq!(copy, [r#""3.7""#, r#""allowed""#, "false"], "{allow:#?}");
+    assert_eq!(row["current"], "3.7", "{allow:#?}");
+    assert_eq!(row["status"], "allowed", "{allow:#?}");
+    assert_eq!(row["direct"], false, "{allow:#?}");
     let enforce = check(&[]);
     assert_eq!(enforce.summary_violations(), 1, "{enforce:#?}");
     assert_eq!(enforce.summary_direct_violations(), 0, "{enforce:#?}");
+
+    // `baseline` acknowledges what `check` reports, also if the project itself is excluded.
+    fixture.write(
+        "cooldown.toml",
+        "[global]\nexclude-packages = [\"harbor\"]\n",
+    );
+    let excluded = check(&[]);
+    assert_eq!(excluded.summary_violations(), 1, "{excluded:#?}");
+    let baseline = ["baseline", "--freeze", "2024-01-01T00:00:00Z"];
+    let recorded = fixture.cooldown_json(&baseline);
+    assert!(recorded.ok(), "{recorded:#?}");
+    let acknowledged = check(&[]);
+    assert!(acknowledged.ok(), "{acknowledged:#?}");
 }

@@ -483,9 +483,9 @@ impl ToolRead for UvTool {
 
     async fn dependencies(&self, project: &Project, scope: DepScope) -> Result<Vec<Dependency>> {
         let lock = read_lock(project)?;
-        let direct: std::collections::HashSet<String> = lock.direct_names().into_iter().collect();
+        let direct = lock.direct_names();
         dependency_rows(project, &lock, scope, |package| {
-            direct.contains(&package.name)
+            direct.contains(package.name.as_str())
         })
     }
 

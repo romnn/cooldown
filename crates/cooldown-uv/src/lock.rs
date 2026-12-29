@@ -6,7 +6,7 @@ use crate::artifact::{artifact_id_from_url, newest_or_none, published_at_for_art
 use camino::{Utf8Path, Utf8PathBuf};
 use cooldown_core::{ArtifactId, CoreError, PackageId, RawArtifact, UnjudgedPackage};
 use jiff::Timestamp;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 /// The `[package.source]` table — where uv resolved a package from.
 ///
@@ -444,10 +444,9 @@ impl UvLock {
     /// The root project's direct dependency names — normal + dev groups + optional extras (PEP 503
     /// normalised by uv already).
     #[must_use]
-    pub fn direct_names(&self) -> Vec<String> {
-        self.declared_entries()
-            .map(|entry| entry.name.clone())
-            .collect()
+    pub fn direct_names(&self) -> HashSet<&str> {
+        let entries = self.declared_entries();
+        entries.map(|entry| entry.name.as_str()).collect()
     }
 
     /// The locked packages that the root project's dependency entries mean.
@@ -912,6 +911,8 @@ mod tests {
         let lock = UvLock::parse(&lock).unwrap();
         let expected = ["idna 3.6", "requests 2.32.3", "ruff 0.1.0", "httpx 0.27.0"];
         assert_eq!(declared(&lock), expected);
+        let names = HashSet::from(["idna", "requests", "ruff", "httpx"]);
+        assert_eq!(lock.direct_names(), names);
     }
 
     #[test]

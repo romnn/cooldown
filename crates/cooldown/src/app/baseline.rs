@@ -276,7 +276,9 @@ impl crate::app::Workspace {
             return Ok(scan);
         };
         let read_guard = self.project_read_guard(pctx).await?;
-        let locked = adapter.dependencies(&pctx.project, DepScope::Graph).await?;
+        let locked = adapter
+            .locked_dependencies(&pctx.project, DepScope::Graph)
+            .await?;
         // The pins an entry may still stand for: all the lock holds, those the run's selection
         // leaves out included, until one is found old enough.
         let mut standing: HashSet<Pin> = locked.iter().map(Pin::from).collect();
