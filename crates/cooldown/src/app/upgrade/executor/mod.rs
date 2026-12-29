@@ -44,13 +44,13 @@ use crate::app::{
 };
 use cooldown_core::{
     ApplyReport, BaselineViolation, Candidate, CeilingReason, Change, DepScope, Dependency,
-    Diagnostic, DiagnosticKind, EdgePolicy, FixHold, FixVerdict, JudgedPin, LockReporting,
-    LockStatus, LockedVersion, MajorKey, MemberRef, NativeAdmissionQuery, NativeAssessment,
-    NativeGateQuery, NativeGateRefusal, PackageId, PinWindows, Plan, ProjectMutationJournal,
-    ProjectMutationState, Release, ResolveContext, SkipReason, Skipped, Status, TargetFallback,
-    UpdateKind, Version, better_downgrade, check_pin_advised, check_step_advised,
-    downgrade_candidates, evaluate_advised, evaluate_ceiling_hold_advised, evaluate_fix_advised,
-    exceeds_max_major,
+    Diagnostic, DiagnosticKind, EdgePolicy, FetchContext, FixHold, FixVerdict, JudgedPin,
+    LockReporting, LockStatus, LockedVersion, MajorKey, MemberRef, NativeAdmissionQuery,
+    NativeAssessment, NativeGateQuery, NativeGateRefusal, PackageId, PinWindows, Plan,
+    ProjectMutationJournal, ProjectMutationState, Release, ResolveContext, SkipReason, Skipped,
+    Status, TargetFallback, UpdateKind, Version, better_downgrade, check_pin_advised,
+    check_step_advised, downgrade_candidates, evaluate_advised, evaluate_ceiling_hold_advised,
+    evaluate_fix_advised, exceeds_max_major,
 };
 use std::cmp::Ordering;
 use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
@@ -3546,6 +3546,48 @@ impl<'a, 'b> ProjectUpgradeExecutor<'a, 'b> {
         );
     }
 
+    /// The releases that a `fix` chooses from for each of `deps`, or the locked one alone where no
+    /// list has it.
+    async fn fetch_fix_releases(
+        &self,
+        deps: &[Dependency],
+        fctx: &FetchContext<'_>,
+    ) -> Vec<FetchedRelease<Vec<Release>>> {
+        let fetched = self
+            .ws
+            .fetch_candidate_releases(
+                self.ctx.reader,
+                deps.to_vec(),
+                fctx,
+                self.ctx.opts.candidate_scope(),
+                self.ctx.progress,
+                self.ctx.opts.fanout(),
+            )
+            .await;
+        // No listed release can be told older than a locked version that is missing there. Its own
+        // date can still be known, as from the lock, and `check` judges it by that.
+        let (listed, unlisted): (Vec<_>, Vec<_>) = fetched.into_iter().partition(|fact| {
+            let locked = |release: &Release| release.version == fact.dependency.current;
+            let releases = fact.result.as_ref();
+            releases.map_or(true, |releases| releases.iter().any(locked))
+        });
+        let locked = self
+            .ws
+            .fetch_locked_releases(
+                self.ctx.reader,
+                unlisted.into_iter().map(|fact| fact.dependency).collect(),
+                fctx,
+                self.ctx.progress,
+                self.ctx.opts.fanout(),
+            )
+            .await;
+        let locked = locked.into_iter().map(|fact| FetchedRelease {
+            result: fact.result.map(|locked| vec![locked]),
+            dependency: fact.dependency,
+        });
+        listed.into_iter().chain(locked).collect()
+    }
+
     /// Pass one of [`plan_fix_changes`](Self::plan_fix_changes): fetch releases, evaluate every
     /// candidate against the *current* resolution, and collect the round's violation set. The set
     /// keys the circular-hold discount in pass two: a graph hold contributed by a requirer that
@@ -3565,40 +3607,7 @@ impl<'a, 'b> ProjectUpgradeExecutor<'a, 'b> {
         errors: &mut Vec<Diagnostic>,
     ) -> (Vec<EvaluatedDep<'p>>, HashSet<(String, String)>) {
         let fctx = Workspace::fetch_context(self.ctx.pctx, self.ctx.opts);
-        let fetched = self
-            .ws
-            .fetch_candidate_releases(
-                self.ctx.reader,
-                deps.to_vec(),
-                &fctx,
-                self.ctx.opts.candidate_scope(),
-                self.ctx.progress,
-                self.ctx.opts.fanout(),
-            )
-            .await;
-        // No listed release can be told older than a locked version that is missing there. Its own
-        // date can still be known, as from the lock, and `check` judges it by that.
-        let (listed, unlisted): (Vec<_>, Vec<_>) = fetched.into_iter().partition(|fact| {
-            let locked = |release: &Release| release.version == fact.dependency.current;
-            let releases = fact.result.as_ref();
-            releases.map_or(true, |releases| releases.iter().any(locked))
-        });
-        let locked = self
-            .ws
-            .fetch_locked_releases(
-                self.ctx.reader,
-                unlisted.into_iter().map(|fact| fact.dependency).collect(),
-                &fctx,
-                self.ctx.progress,
-                self.ctx.opts.fanout(),
-            )
-            .await;
-        let fetched = listed
-            .into_iter()
-            .chain(locked.into_iter().map(|fact| FetchedRelease {
-                result: fact.result.map(|locked| vec![locked]),
-                dependency: fact.dependency,
-            }));
+        let fetched = self.fetch_fix_releases(deps, &fctx).await;
         let mut evaluated = Vec::new();
         let mut violations: HashSet<(String, String)> = HashSet::new();
         for FetchedRelease {
