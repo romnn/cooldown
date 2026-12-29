@@ -12,7 +12,7 @@
 use crate::version;
 use async_trait::async_trait;
 use cooldown_core::{ArtifactId, CoreError, PackageId, PackageRegistry, RawRelease, Version};
-use cooldown_registry::{Listing, Page, SharedHttp, ttl};
+use cooldown_registry::{JoinedPages, Listing, NextPage, Page, SharedHttp, ttl};
 use jiff::Timestamp;
 
 const DEFAULT_BASE: &str = "https://api.github.com";
@@ -33,20 +33,18 @@ pub struct GitHubReleases {
     token: Option<String>,
 }
 
-#[derive(serde::Deserialize, serde::Serialize)]
+#[derive(Default, serde::Deserialize, serde::Serialize)]
+#[serde(default)]
 struct GhRelease {
-    #[serde(default)]
     tag_name: String,
-    #[serde(default)]
     published_at: Option<String>,
-    /// GitHub shows drafts to a token that may edit them.
-    #[serde(default)]
+    #[serde(skip_serializing)]
     draft: bool,
 }
 
 impl GhRelease {
     fn is(&self, version: &Version) -> bool {
-        !self.draft && version::strip_tag_prefix(&self.tag_name) == version.as_str()
+        version::strip_tag_prefix(&self.tag_name) == version.as_str()
     }
 }
 
@@ -81,14 +79,24 @@ impl GitHubReleases {
         GITHUB.to_string()
     }
 
-    /// Every release of `package`, the newest first, of which `locked` is one.
+    /// Every release of `package`, the newest first.
+    ///
+    /// Fails if `locked` is not one of them with its date, since a maintainer can have withdrawn it
+    /// after the lookup that found it too young.
     pub(crate) async fn every_release(
         &self,
         package: &PackageId,
         locked: &Version,
     ) -> Result<Vec<RawRelease>, CoreError> {
-        let releases = self.get_releases(&package.name, locked, Pages::All).await?;
-        Ok(raw_releases(releases))
+        let name = &package.name;
+        let releases = self.get_releases(name, locked, Pages::All).await?;
+        let releases = raw_releases(releases);
+        let found = releases.iter().find(|release| release.version == *locked);
+        if found.is_none_or(|release| release.published_at.is_none()) {
+            let message = format!("GitHub no longer has a release date for {name}@{locked}");
+            return Err(CoreError::transient(message));
+        }
+        Ok(releases)
     }
 
     /// Fetches the releases of `owner/repo`, the newest first.
@@ -103,36 +111,39 @@ impl GitHubReleases {
             self.base.trim_end_matches('/')
         );
         let failed = |error: serde_json::Error| CoreError::Parse(format!("{repo}: {error}"));
-        let parse = &|body: &str| serde_json::from_str::<Vec<GhRelease>>(body).map_err(failed);
-        // Only the last page can have fewer releases, so the length of a cached list says whether it
-        // has them all.
-        let lists = &|releases: &Vec<GhRelease>| {
-            let ended = !releases.len().is_multiple_of(PAGE_SIZE);
-            releases.iter().any(|rel| rel.is(locked)) && (pages == Pages::ToLocked || ended)
-        };
-        // Tags and dates are kept, but no release notes.
+        // Tags and dates are kept, but no release notes, and no drafts, which GitHub shows to a
+        // token that may edit them.
         let read_page = &|number: usize, body: &str| {
-            let releases = parse(body)?;
-            let more = releases.len() == PAGE_SIZE && !lists(&releases);
+            let mut releases: Vec<GhRelease> = serde_json::from_str(body).map_err(failed)?;
+            let is_last = releases.len() < PAGE_SIZE;
+            releases.retain(|rel| !rel.draft);
+            let next = if is_last {
+                NextPage::None
+            } else if pages == Pages::ToLocked && releases.iter().any(|rel| rel.is(locked)) {
+                NextPage::Skip
+            } else {
+                NextPage::Read(format!("{first_page}&page={}", number + 1))
+            };
             let items = releases.iter().map(serde_json::to_value);
             Ok(Page {
                 items: items.collect::<Result<_, _>>().map_err(failed)?,
-                next: more.then(|| format!("{first_page}&page={}", number + 1)),
+                next,
             })
         };
         let fetch = |ttl| async move {
             let token = self.token.as_deref();
             let response = self.http.get_pages(first_page, token, ttl, read_page);
-            Listing::read(first_page, &response.await?, parse)
+            Listing::read(first_page, &response.await?, |body| {
+                serde_json::from_str(body).map_err(failed)
+            })
         };
-        let releases = self
-            .http
-            .listing_with(first_page, ttl::LISTING, fetch, lists);
-        let mut releases = releases.await?;
-        if let Some(releases) = &mut releases {
-            releases.retain(|rel| !rel.draft);
-        }
-        Ok(releases)
+        let answers = |listing: &JoinedPages<GhRelease>| {
+            (pages == Pages::ToLocked || listing.complete)
+                && listing.items.iter().any(|rel| rel.is(locked))
+        };
+        let http = &self.http;
+        let listing = http.listing_with(first_page, ttl::LISTING, fetch, answers);
+        Ok(listing.await?.map(|listing| listing.items))
     }
 }
 
@@ -265,34 +276,31 @@ mod tests {
         Ok(base)
     }
 
-    /// A rollback needs every page, and reads none again. A list of one page is known to be complete.
+    /// A rollback needs every page, and reads none again once it has the last one, which can be empty.
     #[tokio::test]
-    async fn every_page_is_read_for_a_rollback() -> Result<(), CoreError> {
-        let repository = Arc::new(Mutex::new(Repository::default()));
-        repository.lock().expect("lock").publish(1);
-        repository.lock().expect("lock").releases.truncate(50);
-        let cache = tempfile::tempdir()?;
-        let github = GitHubReleases {
-            http: SharedHttp::new(cache.path(), HttpOptions::default())?,
-            base: serve(repository.clone()).await?,
-            token: None,
-        };
-        let demo = PackageId::new(crate::SWIFT_ID, "demo/demo", Some(GITHUB.to_owned()));
-        let asked = || std::mem::take(&mut repository.lock().expect("lock").asked);
+    async fn every_page_is_read_once_for_a_rollback() -> Result<(), CoreError> {
+        for (kept, last) in [(50, 2), (100, 3)] {
+            let repository = Arc::new(Mutex::new(Repository::default()));
+            repository.lock().expect("lock").publish(1);
+            repository.lock().expect("lock").releases.truncate(kept);
+            let cache = tempfile::tempdir()?;
+            let github = GitHubReleases {
+                http: SharedHttp::new(cache.path(), HttpOptions::default())?,
+                base: serve(repository.clone()).await?,
+                token: None,
+            };
+            let demo = PackageId::new(crate::SWIFT_ID, "demo/demo", Some(GITHUB.to_owned()));
+            let asked = || std::mem::take(&mut repository.lock().expect("lock").asked);
 
-        let locked = Version::new("1.0.98");
-        github.releases(&demo, &locked).await?;
-        assert_eq!(asked(), [1]);
-        assert_eq!(github.every_release(&demo, &locked).await?.len(), 49);
-        assert_eq!(asked(), [] as [usize; 0]);
-
-        repository.lock().expect("lock").publish(2);
-        let locked = Version::new("2.0.98");
-        assert_eq!(github.releases(&demo, &locked).await?.len(), 99);
-        assert_eq!(asked(), [1]);
-        for pages in [vec![1, 2], vec![]] {
-            assert_eq!(github.every_release(&demo, &locked).await?.len(), 99 + 49);
-            assert_eq!(asked(), pages);
+            repository.lock().expect("lock").publish(2);
+            let locked = Version::new("2.0.98");
+            assert_eq!(github.releases(&demo, &locked).await?.len(), 99);
+            assert_eq!(asked(), [1]);
+            for pages in [(1..=last).collect(), vec![]] {
+                let releases = github.every_release(&demo, &locked).await?;
+                assert_eq!(releases.len(), 99 + kept - 1);
+                assert_eq!(asked(), pages);
+            }
         }
         Ok(())
     }

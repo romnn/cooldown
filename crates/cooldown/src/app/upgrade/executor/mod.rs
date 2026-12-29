@@ -3631,6 +3631,21 @@ impl<'a, 'b> ProjectUpgradeExecutor<'a, 'b> {
             if fix.current.status == Status::CurrentInCooldown
                 && self.immovable(&dep, authority).is_none()
             {
+                if matches!(self.mode, PlanMode::Fix { .. }) {
+                    match self.ws.full_history(self.ctx.reader, &dep).await {
+                        Ok(Some(history)) => {
+                            // The advisories refer to the order of the releases.
+                            advised = advise(&history);
+                            fix = evaluate(&history, advised.as_ref());
+                            releases = history;
+                        }
+                        Ok(None) => {}
+                        Err(error) => {
+                            errors.push(self.project_diag(&error, Some(&dep.package.name)));
+                            continue;
+                        }
+                    }
+                }
                 let layers = &self.ctx.pctx.policy.layers;
                 let ctx = dep_resolve_ctx(rctx, &dep);
                 let wanted = better_downgrade(&dep, &releases, fix.target.as_ref(), layers, &ctx);
@@ -3650,11 +3665,7 @@ impl<'a, 'b> ProjectUpgradeExecutor<'a, 'b> {
                     )
                     .await
                 {
-                    Ok(true) => {
-                        // Another release can shift the order that the advisories refer to.
-                        advised = advise(&releases);
-                        fix = evaluate(&releases, advised.as_ref());
-                    }
+                    Ok(true) => fix = evaluate(&releases, advised.as_ref()),
                     Ok(false) => {}
                     Err(error) => {
                         errors.push(self.project_diag(&error, Some(&dep.package.name)));

@@ -16,9 +16,9 @@ use cooldown_core::{
     ApplyAttempt, ApplyObserver, ApplyReport, CandidateScope, Capabilities, CoreError, DepScope,
     Dependency, FetchContext, LockStatus, LockVerifyReport, NativePolicyLayer, PackageId,
     PackageRegistry, Plan, PreparedMutation, Project, ProjectMarker, ProjectMutationJournal,
-    ProjectMutationState, RawRelease, Release, ReleaseFetcher, ReleaseFilter, ReleaseOrder,
-    ReleaseQuality, ResolveInputs, Result, ToolId, ToolRead, ToolWrite, UpdateKind, VerifyReport,
-    Version, failure_detail,
+    ProjectMutationState, RawRelease, Release, ReleaseFetcher, ReleaseOrder, ReleaseQuality,
+    ResolveInputs, Result, ToolId, ToolRead, ToolWrite, UpdateKind, VerifyReport, Version,
+    failure_detail,
 };
 use cooldown_registry::SharedHttp;
 
@@ -447,18 +447,10 @@ impl ReleaseFetcher for SwiftTool {
     }
 
     /// GitHub lists releases by date, so a later page can have any older version.
-    async fn date_older(
-        &self,
-        dep: &Dependency,
-        releases: &mut Vec<Release>,
-        _wanted: &ReleaseFilter<'_>,
-        _matured: &ReleaseFilter<'_>,
-        _fetch: &FetchContext<'_>,
-    ) -> Result<bool> {
+    async fn full_history(&self, dep: &Dependency) -> Result<Option<Vec<Release>>> {
         let registry = &self.registry;
         let raw = registry.every_release(&dep.package, &dep.current).await?;
-        *releases = build_releases(dep.current.as_str(), raw);
-        Ok(true)
+        Ok(Some(build_releases(dep.current.as_str(), raw)))
     }
 
     async fn locked_release(&self, dep: &Dependency, _fetch: &FetchContext<'_>) -> Result<Release> {

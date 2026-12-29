@@ -530,13 +530,27 @@ pub trait ReleaseFetcher: Send + Sync {
         false
     }
 
-    /// Adds to `releases` what [`releases`](Self::releases) left out of older versions to save
-    /// requests, and returns whether that can change the answer.
+    /// Every release of the package of `dep`, or `None` if [`releases`](Self::releases) leaves none
+    /// out.
     ///
-    /// `fix` asks for this when the locked version of `dep` is too young.
-    /// An adapter that left out only dates looks them up, newest first, until a version that
-    /// `wanted` accepts, one that `fix` could move to, has `matured`.
+    /// Only `fix` asks for this, when the locked version is too young, since it can take many
+    /// requests.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`CoreError`] if the registry lookup fails.
+    async fn full_history(&self, _dep: &Dependency) -> Result<Option<Vec<Release>>> {
+        Ok(None)
+    }
+
+    /// Dates older versions among `releases` that [`releases`](Self::releases) left without a date,
+    /// newest first, until one that `wanted` accepts has `matured`.
+    /// Returns whether one has.
+    ///
+    /// `fix` asks for this when the locked version of `dep` is too young, with the versions it could
+    /// move to as `wanted`, and asks `matured` about one with its date.
     /// It fills in the caller's copy, so a later round, with another graph, starts afresh.
+    /// Only an adapter that leaves dates out to save requests has any to look up.
     ///
     /// # Errors
     ///
@@ -544,7 +558,7 @@ pub trait ReleaseFetcher: Send + Sync {
     async fn date_older(
         &self,
         _dep: &Dependency,
-        _releases: &mut Vec<Release>,
+        _releases: &mut [Release],
         _wanted: &ReleaseFilter<'_>,
         _matured: &ReleaseFilter<'_>,
         _fetch: &FetchContext<'_>,

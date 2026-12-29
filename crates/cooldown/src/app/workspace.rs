@@ -1558,8 +1558,23 @@ impl Workspace {
         results
     }
 
-    /// Completes the older versions among the `releases` of `dep` (see
-    /// [`ReleaseFetcher::date_older`]).
+    /// Every release of the package of `dep` (see [`ReleaseFetcher::full_history`]).
+    ///
+    /// # Errors
+    ///
+    /// Returns the fetcher's error.
+    pub(crate) async fn full_history(
+        &self,
+        adapter: &dyn ToolRead,
+        dep: &Dependency,
+    ) -> cooldown_core::Result<Option<Vec<Release>>> {
+        match self.adapters.release_fetcher(adapter.id()) {
+            Some(fetcher) => fetcher.full_history(dep).await,
+            None => Ok(None),
+        }
+    }
+
+    /// Dates older versions among the `releases` of `dep` (see [`ReleaseFetcher::date_older`]).
     ///
     /// # Errors
     ///
@@ -1568,7 +1583,7 @@ impl Workspace {
         &self,
         adapter: &dyn ToolRead,
         dep: &Dependency,
-        releases: &mut Vec<Release>,
+        releases: &mut [Release],
         wanted: &ReleaseFilter<'_>,
         matured: &ReleaseFilter<'_>,
         fetch: &FetchContext<'_>,

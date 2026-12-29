@@ -307,7 +307,7 @@ impl ReleaseFetcher for GoTool {
     async fn date_older(
         &self,
         dep: &Dependency,
-        releases: &mut Vec<Release>,
+        releases: &mut [Release],
         wanted: &ReleaseFilter<'_>,
         matured: &ReleaseFilter<'_>,
         fetch: &FetchContext<'_>,
