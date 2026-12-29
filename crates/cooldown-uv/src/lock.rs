@@ -441,14 +441,36 @@ impl UvLock {
             .collect()
     }
 
-    /// The packages that the project and its members declare — normal + dev groups + optional extras.
+    /// The root project's direct dependency names — normal + dev groups + optional extras (PEP 503
+    /// normalised by uv already).
     #[must_use]
-    pub fn declared(&self) -> Vec<&Package> {
+    pub fn direct_names(&self) -> Vec<String> {
+        self.declared_entries()
+            .map(|entry| entry.name.clone())
+            .collect()
+    }
+
+    /// The locked packages that the root project's dependency entries mean.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreError::LockUnreadable`] for an entry that names no single locked package.
+    pub fn declared(&self) -> Result<Vec<&Package>, CoreError> {
         let copies = self.copies();
-        let is_root = |package: &&Package| package.source.as_ref().is_some_and(Source::is_root);
-        let roots = self.packages.iter().filter(is_root);
-        let entries = roots.flat_map(Package::declared);
-        entries.filter_map(|dep| resolve(&copies, dep)).collect()
+        let package = |entry: &Dep| {
+            resolve(&copies, entry).ok_or_else(|| {
+                let name = &entry.name;
+                CoreError::LockUnreadable(format!("uv.lock: no single package is meant by {name}"))
+            })
+        };
+        self.declared_entries().map(package).collect()
+    }
+
+    fn declared_entries(&self) -> impl Iterator<Item = &Dep> {
+        self.packages
+            .iter()
+            .filter(|p| p.source.as_ref().is_some_and(Source::is_root))
+            .flat_map(Package::declared)
     }
 
     /// The MVS-like floor: a package required by a non-root package is held by the graph.
@@ -834,7 +856,7 @@ mod tests {
     /// The names and versions of what the project declares.
     fn declared(lock: &UvLock) -> Vec<String> {
         let version = |package: &Package| package.version.clone().unwrap_or_default();
-        let declared = lock.declared().into_iter();
+        let declared = lock.declared().unwrap().into_iter();
         declared
             .map(|package| format!("{} {}", package.name, version(package)))
             .collect()

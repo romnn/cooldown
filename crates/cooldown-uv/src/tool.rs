@@ -261,6 +261,104 @@ fn project_name(manifest: &Utf8Path) -> Result<Option<String>> {
         .map(ToString::to_string))
 }
 
+/// The registry packages of `lock` as dependencies of `project`.
+fn dependency_rows(
+    project: &Project,
+    lock: &UvLock,
+    scope: DepScope,
+    is_direct: impl Fn(&Package) -> bool,
+) -> Result<Vec<Dependency>> {
+    let floors = lock.graph_floors();
+    let ceilings = lock.graph_ceilings();
+    let declared_bounds = lock.declared_bounds();
+    let exact_pins: std::collections::HashSet<String> = lock
+        .manifests()
+        .iter()
+        .flat_map(|manifest| crate::native::exact_pinned_names(&project.root.join(manifest)))
+        .collect();
+    let local = LocalConstraints::read(&project.manifest)?;
+    // A uv project is a single package, so it is the source for every dependency it declares.
+    let project_member = project_member(project, lock)?;
+    // The manifest's own `[tool.uv]` index keys are as much a reroute as a `uv.toml`: the
+    // lock's per-package URLs predate whatever was added there, and the resolve a shortened
+    // window triggers honors the manifest.
+    let index_rerouted = crate::ambient::reroutes(&project.root)
+        || manifest_declares_custom_index(&project.manifest)?;
+
+    let mut deps = Vec::new();
+    for pkg in &lock.packages {
+        let Some(source) = &pkg.source else { continue };
+        if source.is_root() || !source.is_registry() {
+            continue; // skip the root project and non-registry (path/git) packages
+        }
+        let Some(version) = &pkg.version else {
+            continue;
+        };
+        let is_direct = is_direct(pkg);
+        if scope == DepScope::Direct && !is_direct {
+            continue;
+        }
+        // The project's own exact pin surfaces as `pinned` (held, with a repin target shown); the
+        // ceiling is reserved for caps imposed by *other* requirers, so it is only set when the
+        // dependency is not already pinned (mirroring the cargo adapter).
+        // An override replaces every declared requirement on the package, the project's own
+        // included, so none of them pins, caps, or bounds it.
+        let overridden = local.overrides(&pkg.name);
+        let pinned = !overridden && exact_pins.contains(&pkg.name);
+        // A requirer's `==` pin caps this package only when it is *active*: some pinned version
+        // must equal the version uv resolved here. A marker-gated or otherwise inactive pin
+        // resolves to a different version and imposes no real bound, so it is ignored. The
+        // resolved version is recorded as the ceiling so it is the canonical form that matches a
+        // fetched release (the raw specifier may not be PEP 440-normalized).
+        let graph_ceiling = (!pinned && !overridden)
+            .then(|| ceilings.get(&pkg.name))
+            .flatten()
+            .filter(|pins| {
+                pins.iter()
+                    .any(|pin| crate::version::compare(pin, version).is_eq())
+            })
+            .map(|_| Version::new(version.clone()));
+        // The lock records which index served each package. Only the canonical PyPI index
+        // proves membership in OSV's `PyPI` ecosystem; any other URL (private registry,
+        // mirror, proxy) may shadow a public name, so the package carries no advisory
+        // identity. Index configuration (`[tool.uv]` in the manifest or an ancestor
+        // `pyproject.toml`, project/ancestor/user/system `uv.toml`, `UV_*` variables)
+        // vetoes on top: adopting a shortened window means a future resolve, and that
+        // resolve honors routing the lock predates.
+        // `uv.lock` names are normalized already in practice, but PEP 503 normalization is
+        // idempotent and OSV's `PyPI` documents only match that form.
+        let advisory_identity = source
+            .registry
+            .as_deref()
+            .filter(|url| crate::pypi::is_pypi_index(url))
+            .filter(|_| !index_rerouted)
+            .map(|_| cooldown_adapter_util::pep503_normalize(&pkg.name));
+        deps.push(Dependency {
+            package: pkg.registry_id(),
+            advisory_identity,
+            current: Version::new(version.clone()),
+            current_quality: classify_quality(version),
+            direct: is_direct,
+            artifacts: pkg.artifact_ids(),
+            graph_floor: floors.get(&pkg.name).map(|v| Version::new(v.clone())),
+            graph_ceiling,
+            declared_bound: if is_direct && !overridden {
+                declared_bounds.get(&pkg.name).cloned()
+            } else {
+                None
+            },
+            members: if is_direct {
+                project_member.clone()
+            } else {
+                Vec::new()
+            },
+            pinned,
+            hold_edges: Vec::new(),
+        });
+    }
+    Ok(deps)
+}
+
 #[async_trait]
 impl ToolRead for UvTool {
     fn version_command(&self) -> Option<cooldown_core::trace::ToolVersionCommand> {
@@ -385,96 +483,24 @@ impl ToolRead for UvTool {
 
     async fn dependencies(&self, project: &Project, scope: DepScope) -> Result<Vec<Dependency>> {
         let lock = read_lock(project)?;
-        let declared = lock.declared();
-        let floors = lock.graph_floors();
-        let ceilings = lock.graph_ceilings();
-        let declared_bounds = lock.declared_bounds();
-        let exact_pins: std::collections::HashSet<String> = lock
-            .manifests()
-            .iter()
-            .flat_map(|manifest| crate::native::exact_pinned_names(&project.root.join(manifest)))
-            .collect();
-        let local = LocalConstraints::read(&project.manifest)?;
-        // A uv project is a single package, so it is the source for every dependency it declares.
-        let project_member = project_member(project, &lock)?;
-        // The manifest's own `[tool.uv]` index keys are as much a reroute as a `uv.toml`: the
-        // lock's per-package URLs predate whatever was added there, and the resolve a shortened
-        // window triggers honors the manifest.
-        let index_rerouted = crate::ambient::reroutes(&project.root)
-            || manifest_declares_custom_index(&project.manifest)?;
+        let direct: std::collections::HashSet<String> = lock.direct_names().into_iter().collect();
+        dependency_rows(project, &lock, scope, |package| {
+            direct.contains(&package.name)
+        })
+    }
 
-        let mut deps = Vec::new();
-        for pkg in &lock.packages {
-            let Some(source) = &pkg.source else { continue };
-            if source.is_root() || !source.is_registry() {
-                continue; // skip the root project and non-registry (path/git) packages
-            }
-            let Some(version) = &pkg.version else {
-                continue;
-            };
-            let is_direct = declared.iter().any(|package| std::ptr::eq(*package, pkg));
-            if scope == DepScope::Direct && !is_direct {
-                continue;
-            }
-            // The project's own exact pin surfaces as `pinned` (held, with a repin target shown); the
-            // ceiling is reserved for caps imposed by *other* requirers, so it is only set when the
-            // dependency is not already pinned (mirroring the cargo adapter).
-            // An override replaces every declared requirement on the package, the project's own
-            // included, so none of them pins, caps, or bounds it.
-            let overridden = local.overrides(&pkg.name);
-            let pinned = !overridden && exact_pins.contains(&pkg.name);
-            // A requirer's `==` pin caps this package only when it is *active*: some pinned version
-            // must equal the version uv resolved here. A marker-gated or otherwise inactive pin
-            // resolves to a different version and imposes no real bound, so it is ignored. The
-            // resolved version is recorded as the ceiling so it is the canonical form that matches a
-            // fetched release (the raw specifier may not be PEP 440-normalized).
-            let graph_ceiling = (!pinned && !overridden)
-                .then(|| ceilings.get(&pkg.name))
-                .flatten()
-                .filter(|pins| {
-                    pins.iter()
-                        .any(|pin| crate::version::compare(pin, version).is_eq())
-                })
-                .map(|_| Version::new(version.clone()));
-            // The lock records which index served each package. Only the canonical PyPI index
-            // proves membership in OSV's `PyPI` ecosystem; any other URL (private registry,
-            // mirror, proxy) may shadow a public name, so the package carries no advisory
-            // identity. Index configuration (`[tool.uv]` in the manifest or an ancestor
-            // `pyproject.toml`, project/ancestor/user/system `uv.toml`, `UV_*` variables)
-            // vetoes on top: adopting a shortened window means a future resolve, and that
-            // resolve honors routing the lock predates.
-            // `uv.lock` names are normalized already in practice, but PEP 503 normalization is
-            // idempotent and OSV's `PyPI` documents only match that form.
-            let advisory_identity = source
-                .registry
-                .as_deref()
-                .filter(|url| crate::pypi::is_pypi_index(url))
-                .filter(|_| !index_rerouted)
-                .map(|_| cooldown_adapter_util::pep503_normalize(&pkg.name));
-            deps.push(Dependency {
-                package: pkg.registry_id(),
-                advisory_identity,
-                current: Version::new(version.clone()),
-                current_quality: classify_quality(version),
-                direct: is_direct,
-                artifacts: pkg.artifact_ids(),
-                graph_floor: floors.get(&pkg.name).map(|v| Version::new(v.clone())),
-                graph_ceiling,
-                declared_bound: if is_direct && !overridden {
-                    declared_bounds.get(&pkg.name).cloned()
-                } else {
-                    None
-                },
-                members: if is_direct {
-                    project_member.clone()
-                } else {
-                    Vec::new()
-                },
-                pinned,
-                hold_edges: Vec::new(),
-            });
-        }
-        Ok(deps)
+    /// uv upgrades a package by its name, so a plan takes every copy of a declared one for direct.
+    /// An entry of the project means one copy though.
+    async fn locked_dependencies(
+        &self,
+        project: &Project,
+        scope: DepScope,
+    ) -> Result<Vec<Dependency>> {
+        let lock = read_lock(project)?;
+        let declared = lock.declared()?;
+        dependency_rows(project, &lock, scope, |package| {
+            declared.iter().any(|copy| std::ptr::eq(*copy, package))
+        })
     }
 
     async fn manifest_constraints(&self, project: &Project) -> Result<Vec<Dependency>> {

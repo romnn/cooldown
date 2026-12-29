@@ -1721,6 +1721,9 @@ fn a_copy_that_only_another_package_needs_is_transitive() {
     assert_eq!(hide.summary_checked(), 1, "{hide:#?}");
     let allow = check(&["--transitive", "allow"]);
     assert!(allow.ok(), "{allow:#?}");
+    let row = allow.first_item().expect("a row for the other copy");
+    let copy = ["current", "status", "direct"].map(|key| row[key].to_string());
+    assert_eq!(copy, [r#""3.7""#, r#""allowed""#, "false"], "{allow:#?}");
     let enforce = check(&[]);
     assert_eq!(enforce.summary_violations(), 1, "{enforce:#?}");
     assert_eq!(enforce.summary_direct_violations(), 0, "{enforce:#?}");

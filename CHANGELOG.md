@@ -30,8 +30,8 @@
 - **`upgrade` and `fix` succeed for a project with a package from a registry that cooldown does not
   read.** They exited with 4 on every run. The package stays where it is, and `upgrade` names it.
 - **`fix` reports a package that is too young even if no release list has its locked version.**
-- **uv: a version that only another package needs is transitive,** also if the project declares another
-  version of the same package. So `check --transitive hide` no longer fails for it.
+- **uv: `check` takes a version that only another package needs for transitive,** also if the project
+  declares another version of the same package. So `--transitive hide` no longer fails for it.
 - **uv upgrades packages that PyPI does not have, such as PyTorch CPU builds.**
   Their versions and dates come from the index in `uv.lock`.
 - **uv: a package from an index without upload dates no longer blocks every other upgrade.**

@@ -233,6 +233,23 @@ pub trait ToolRead: Send + Sync {
     /// Returns a [`CoreError`] if the manifest or lock cannot be read or parsed.
     async fn dependencies(&self, project: &Project, scope: DepScope) -> Result<Vec<Dependency>>;
 
+    /// [`dependencies`](Self::dependencies) to judge what is locked, rather than to plan a change.
+    ///
+    /// They differ where the lock has several copies of a package that the project declares, and the
+    /// tool can only upgrade all of them at once.
+    /// Here a copy is [`direct`](Dependency::direct) only if the project's own declaration means it.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`CoreError`] if the manifest or lock cannot be read or parsed.
+    async fn locked_dependencies(
+        &self,
+        project: &Project,
+        scope: DepScope,
+    ) -> Result<Vec<Dependency>> {
+        self.dependencies(project, scope).await
+    }
+
     /// The locked packages [`dependencies`](Self::dependencies) leaves out because they come from
     /// Git, a URL or a registry cooldown does not read.
     ///
