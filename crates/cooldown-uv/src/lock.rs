@@ -442,8 +442,6 @@ impl UvLock {
     }
 
     /// The packages that the project and its members declare — normal + dev groups + optional extras.
-    ///
-    /// Another copy of such a package, which only other packages need, is none of them.
     #[must_use]
     pub fn declared(&self) -> Vec<&Package> {
         let copies = self.copies();

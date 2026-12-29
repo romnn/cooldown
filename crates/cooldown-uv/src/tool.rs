@@ -422,7 +422,7 @@ impl ToolRead for UvTool {
             // An override replaces every declared requirement on the package, the project's own
             // included, so none of them pins, caps, or bounds it.
             let overridden = local.overrides(&pkg.name);
-            let pinned = is_direct && !overridden && exact_pins.contains(&pkg.name);
+            let pinned = !overridden && exact_pins.contains(&pkg.name);
             // A requirer's `==` pin caps this package only when it is *active*: some pinned version
             // must equal the version uv resolved here. A marker-gated or otherwise inactive pin
             // resolves to a different version and imposes no real bound, so it is ignored. The
@@ -807,13 +807,8 @@ impl UvTool {
         let trial = trial_args(project, before, plan);
         let upgrade = plan.changes.iter().any(|change| !change.downgrade);
         let local = LocalConstraints::read(&project.manifest)?;
-        // A requirement on one copy of a package says nothing about a copy that others need.
-        let declared = before.declared();
-        let declares_a_copy =
-            |name: &str| declared.iter().any(|package| package.name.as_str() == name);
         let widenable = |change: &Change| {
-            (change.direct || !declares_a_copy(&change.package.name))
-                && !local.overrides(&change.package.name)
+            !local.overrides(&change.package.name)
                 && local
                     .excluding(&change.package.name, change.to.as_str())
                     .is_none()
