@@ -46,9 +46,16 @@ pub(super) async fn dependencies(
     }
     deps.retain(|dep| dep.direct || scope == DepScope::Graph);
     // One replacement can serve two versions or modules. Of equal rows the direct one stays, else the
-    // project's own requirement, which comes first.
+    // project's own requirement, which comes first. If a requirement names the version as well, it
+    // can move, so the `replace` does not pin it.
     deps.sort_by(|a, b| report_order(a).cmp(&report_order(b)));
-    deps.dedup_by(|dep, kept| dep.package == kept.package && dep.current == kept.current);
+    deps.dedup_by(|dep, kept| {
+        let same = dep.package == kept.package && dep.current == kept.current;
+        if same {
+            kept.pinned &= dep.pinned;
+        }
+        same
+    });
     Ok(deps)
 }
 
@@ -377,7 +384,8 @@ mod tests {
 
     /// In a workspace `go list` prints the versions that its modules select together.
     /// Each module keeps the versions its own `go.mod` requires, except where the build takes a
-    /// module from a directory. What one fork stands for is listed once.
+    /// module from a directory. What one fork stands for is listed once, and is not pinned if the
+    /// module also requires the fork itself.
     /// What only a dependency of a sibling requires is no floor.
     /// Every module also has the versions in the build that no `go.mod` requires, and leaves them
     /// in place, whatever its `go` line.
@@ -386,6 +394,7 @@ mod tests {
         let requires = formatdoc! {r#"
             {REQUIRES},
             {{"Path": "example.com/excluded", "Version": "v1.0.0"}},
+            {{"Path": "example.com/fork-too", "Version": "v1.0.1"}},
             {{"Path": "example.com/forked-too", "Version": "v1.0.0"}},
             {{"Path": "example.com/forked-as-well", "Version": "v1.0.0", "Indirect": true}},
             {{"Path": "example.com/local", "Version": "v1.0.0"}},
@@ -402,6 +411,7 @@ mod tests {
             {"Path": "example.com/other", "Version": "v1.0.0"}
             {"Path": "example.com/pruned", "Version": "v1.1.0"}
             {"Path": "example.com/unowned", "Version": "v1.5.0"}
+            {"Path": "example.com/fork-too", "Version": "v1.2.0"}
             {"Path": "example.com/forked-too", "Version": "v1.1.0",
              "Replace": {"Path": "example.com/fork-too", "Version": "v1.0.1"}}
             {"Path": "example.com/forked-as-well", "Version": "v1.0.0",
@@ -411,10 +421,12 @@ mod tests {
         // those of `demo` on `example.com/indirect` v1.1.0 and on `example.com/excluded`.
         let graph = indoc! {"
             example.com/demo example.com/direct@v1.0.0
+            example.com/demo example.com/fork-too@v1.0.1
             example.com/demo example.com/forked@v1.2.0
             example.com/demo example.com/local@v1.0.0
             example.com/demo example.com/pruned@v1.0.0
             example.com/sibling example.com/direct@v1.3.0
+            example.com/sibling example.com/fork-too@v1.2.0
             example.com/sibling example.com/forked@v1.4.0
             example.com/sibling example.com/local@v1.1.0
             example.com/sibling example.com/other@v1.0.0
@@ -433,7 +445,7 @@ mod tests {
                     "example.com/direct v1.0.0 direct",
                     "example.com/excluded v1.0.0 direct",
                     "example.com/fork v1.2.1 direct pinned",
-                    "example.com/fork-too v1.0.1 direct pinned",
+                    "example.com/fork-too v1.0.1 direct",
                     "example.com/indirect v1.0.5 >=v1.0.5 <=v1.0.5",
                     "example.com/indirect v1.1.0 >=v1.0.5",
                     "example.com/pruned v1.0.0 direct",
