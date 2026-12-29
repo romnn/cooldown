@@ -119,17 +119,19 @@ impl ProjectCopy {
             }
             None => scratch_root,
         };
-        let rebase = StagedRebase {
+        let mut rebase = StagedRebase {
             ancestor,
             scratch_root,
+            roots: Vec::new(),
         };
+        rebase.roots = roots
+            .iter()
+            .filter_map(|root| rebase.rebase(root))
+            .collect();
         for root in &roots {
             let Some(dest) = rebase.rebase(root) else {
                 continue;
             };
-            if walk_reaches(&canonical_root, root, inputs) {
-                continue;
-            }
             // A single-file root (a local wheel/sdist archive) is reproduced verbatim:
             // the selective tree copy would filter it out as neither manifest nor source,
             // yet the archive itself is exactly what the resolver reads.
@@ -157,14 +159,7 @@ impl ProjectCopy {
             Some(&rebase),
         )?;
 
-        for Link { at, target } in &links {
-            if let Some(at) = rebase.rebase(at).filter(|at| !at.is_symlink())
-                && let Some(parent) = at.parent()
-            {
-                std::fs::create_dir_all(parent)?;
-                rebase.link(target, at.as_std_path());
-            }
-        }
+        rebase.stage_links(&links)?;
 
         let copied_manifest = project_dest.join(manifest_rel);
         let copied = Project {
@@ -215,6 +210,9 @@ impl ProjectCopy {
 struct StagedRebase {
     ancestor: camino::Utf8PathBuf,
     scratch_root: camino::Utf8PathBuf,
+    /// The positions of the external roots in the copy.
+    /// Each is staged by itself, so the walk of a directory around it leaves it out.
+    roots: Vec<camino::Utf8PathBuf>,
 }
 
 impl StagedRebase {
@@ -228,6 +226,19 @@ impl StagedRebase {
         } else {
             self.scratch_root.join(rel)
         })
+    }
+
+    /// Creates those of the `links` that no walk has come across.
+    fn stage_links(&self, links: &[Link]) -> std::io::Result<()> {
+        for Link { at, target } in links {
+            if let Some(at) = self.rebase(at).filter(|at| !at.is_symlink())
+                && let Some(parent) = at.parent()
+            {
+                std::fs::create_dir_all(parent)?;
+                self.link(target, at.as_std_path());
+            }
+        }
+        Ok(())
     }
 
     /// Creates a link at `link` in the copy to the staged position of the canonical `target`, if it
@@ -360,7 +371,8 @@ fn copy_project_tree_inner(
         let to = dest.join(&name);
         let child_rel = rel.join(&name);
         if file_type.is_dir() {
-            if should_prune_dir(&from, &child_rel, inputs) {
+            let is_root = rebase.is_some_and(|rebase| rebase.roots.iter().any(|root| *root == to));
+            if is_root || should_prune_dir(&from, &child_rel, inputs) {
                 continue;
             }
             copy_project_tree_inner(&from, &to, &child_rel, inputs, rebase)?;
@@ -437,23 +449,6 @@ fn create_symlink(
     } else {
         std::os::windows::fs::symlink_file(staged, link)
     }
-}
-
-/// Whether the walk of the project at `project_root` copies the directory `root`, which has to be
-/// canonical, as `project_root` does.
-fn walk_reaches(
-    project_root: &camino::Utf8Path,
-    root: &camino::Utf8Path,
-    inputs: &ResolveInputs,
-) -> bool {
-    root.is_dir()
-        && root.strip_prefix(project_root).is_ok_and(|rel| {
-            let mut directories = rel.ancestors().filter(|rel| !rel.as_str().is_empty());
-            directories.all(|rel| {
-                let directory = project_root.join(rel);
-                !should_prune_dir(directory.as_std_path(), rel.as_std_path(), inputs)
-            })
-        })
 }
 
 fn should_prune_dir(dir: &std::path::Path, rel: &std::path::Path, inputs: &ResolveInputs) -> bool {
