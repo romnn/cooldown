@@ -3613,26 +3613,28 @@ impl<'a, 'b> ProjectUpgradeExecutor<'a, 'b> {
                     continue;
                 }
             };
-            let advised =
-                advisories.and_then(|project| project.classify(self.ctx.reader, &dep, &releases));
-            let advisory_ctx = advised.as_ref().map(ClassifiedAdvisories::context);
-            let evaluate = |releases: &[Release]| {
+            let advise = |releases: &[Release]| {
+                advisories.and_then(|project| project.classify(self.ctx.reader, &dep, releases))
+            };
+            let evaluate = |releases: &[Release], advised: Option<&ClassifiedAdvisories>| {
                 evaluate_fix_advised(
                     &dep,
                     releases,
-                    advisory_ctx.as_ref(),
+                    advised.map(ClassifiedAdvisories::context).as_ref(),
                     &self.ctx.pctx.policy.layers,
                     &dep_resolve_ctx(rctx, &dep),
                     self.ws.now(),
                 )
             };
-            let mut fix = evaluate(&releases);
+            let mut advised = advise(&releases);
+            let mut fix = evaluate(&releases, advised.as_ref());
             if fix.current.status == Status::CurrentInCooldown
                 && self.immovable(&dep, authority).is_none()
             {
                 let layers = &self.ctx.pctx.policy.layers;
                 let ctx = dep_resolve_ctx(rctx, &dep);
                 let wanted = better_downgrade(&dep, &releases, fix.target.as_ref(), layers, &ctx);
+                let advisory_ctx = advised.as_ref().map(ClassifiedAdvisories::context);
                 let windows =
                     PinWindows::new(&dep, advisory_ctx.as_ref(), layers, &ctx, self.ws.now());
                 let matured = |release: &Release| windows.admits(release);
@@ -3648,7 +3650,11 @@ impl<'a, 'b> ProjectUpgradeExecutor<'a, 'b> {
                     )
                     .await
                 {
-                    Ok(true) => fix = evaluate(&releases),
+                    Ok(true) => {
+                        // Another release can shift the order that the advisories refer to.
+                        advised = advise(&releases);
+                        fix = evaluate(&releases, advised.as_ref());
+                    }
                     Ok(false) => {}
                     Err(error) => {
                         errors.push(self.project_diag(&error, Some(&dep.package.name)));

@@ -455,7 +455,8 @@ impl ReleaseFetcher for SwiftTool {
         _matured: &ReleaseFilter<'_>,
         _fetch: &FetchContext<'_>,
     ) -> Result<bool> {
-        let raw = self.registry.every_release(&dep.package).await?;
+        let registry = &self.registry;
+        let raw = registry.every_release(&dep.package, &dep.current).await?;
         *releases = build_releases(dep.current.as_str(), raw);
         Ok(true)
     }
