@@ -261,8 +261,8 @@ impl Go {
     /// is in none.
     ///
     /// `staged` has the place in the copy of what is [`beside`](Self::beside) the module.
-    /// Left to itself, `go` would take the file that `GOWORK` names, which is the original, and the
-    /// copied file can still name the original of the module.
+    /// Left to itself, `go` would take the file that `GOWORK` names, which is the original, and an
+    /// absolute path in the copied file still leads to the original of the module.
     ///
     /// # Errors
     ///
@@ -278,7 +278,7 @@ impl Go {
         // A workspace on another Windows drive than the module has no copy.
         let file = workspace.as_ref().and_then(|it| staged.get(&it.file));
         if let (Some(workspace), Some(file)) = (&workspace, file)
-            && !names_directory(file, &workspace.own, copy)
+            && workspace.own.is_absolute()
         {
             let dropped = format!("-dropuse={}", workspace.own);
             // Go reads no path with the prefix that Windows gives a canonical one.
@@ -296,12 +296,13 @@ impl Go {
         Ok(())
     }
 
-    /// What `go` reads beside the module at `root`: the workspace file and its checksums, the other
-    /// modules of the workspace, and the directories that `replace` rules name.
+    /// What `go` reads beside the module at `root`: the workspace file and its checksums, the modules
+    /// of the workspace, and the directories that `replace` rules name.
     ///
     /// They come from the files that name them, since `go list -m all` may write a `go.work.sum` and
     /// leaves out a directory that only another version of a dependency brings into the build.
     /// One named by an absolute path is left out: a copy of the module reads it in place.
+    /// The module itself is among them, since the workspace can name it through a link.
     ///
     /// # Errors
     ///
@@ -320,6 +321,7 @@ impl Go {
                 .iter()
                 .filter_map(|rule| rule.new.directory());
             directories.extend(replacements.filter_map(|named| relative_to(base, named)));
+            directories.extend(relative_to(base, &workspace.own));
             siblings.extend(
                 workspace
                     .siblings
@@ -368,10 +370,14 @@ impl Go {
             .await?;
         let work: WorkJson = serde_json::from_str(&stdout)
             .map_err(|err| CoreError::Parse(format!("go work edit -json: {err}")))?;
+        let directory = file.parent().unwrap_or(&file);
+        let root = std::fs::canonicalize(root)?;
         let named = work.uses.unwrap_or_default().into_iter();
         let named = named.map(|used| used.disk_path);
-        let (own, siblings): (Vec<_>, Vec<_>) =
-            named.partition(|named| names_directory(&file, named, root));
+        let (own, siblings): (Vec<_>, Vec<_>) = named.partition(|named| {
+            let used = resolved(directory, named);
+            std::fs::canonicalize(used).is_ok_and(|used| used == root)
+        });
         Ok(own.into_iter().next().map(|own| Workspace {
             file,
             own,
@@ -515,13 +521,6 @@ impl Go {
             })
             .await
     }
-}
-
-/// Whether `named` in the workspace `file` is the existing `directory`.
-fn names_directory(file: &Utf8Path, named: &Utf8Path, directory: &Utf8Path) -> bool {
-    let named = resolved(file.parent().unwrap_or(file), named);
-    let canonical = |path: &Utf8Path| std::fs::canonicalize(path).ok();
-    canonical(&named).is_some_and(|named| canonical(directory) == Some(named))
 }
 
 /// The directory that a file in `base` names as `named`.

@@ -1500,7 +1500,7 @@ fn a_preview_stays_in_the_workspace_that_names_the_module() {
 fn a_preview_stays_in_a_workspace_behind_a_link() {
     skip_if_missing!("go");
     let fixture = Fixture::new();
-    fixture.write("go.work", "go 1.21\n\nuse (\n\t./active\n\t./lib\n)\n");
+    fixture.write("go.work", "go 1.21\n\nuse (\n\tactive\n\t./lib\n)\n");
     std::os::unix::fs::symlink("app", fixture.root().join("active")).expect("link the module");
     write_excluding_workspace(&fixture, "");
     assert_upgrade_and_preview_skip_the_excluded_version(&fixture, "go.work", &[]);

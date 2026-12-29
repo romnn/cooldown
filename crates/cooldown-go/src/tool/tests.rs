@@ -720,6 +720,7 @@ async fn what_go_reads_beside_a_module_is_named_by_its_files() -> eyre::Result<(
         [
             "go.work.sum",
             "go.work",
+            "app",
             "from-app",
             "from-sibling",
             "from-work",
