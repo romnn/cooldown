@@ -178,7 +178,7 @@ impl ToolRead for SwiftTool {
                 continue;
             }
             // OSV's `SwiftURL` ecosystem names packages by repository URL, and the resolved
-            // pin's identity *is* its GitHub URL — origin provable by construction. The OSV
+            // pin's location *is* its GitHub URL — origin provable by construction. The OSV
             // query API is case-sensitive and its SwiftURL entries use the lowercase URL, so
             // the query must lowercase (GitHub URLs are case-insensitive, so this loses
             // nothing); the response side additionally matches case-insensitively (see the
@@ -408,36 +408,40 @@ async fn unreached_pin(
     let resolved = serde_json::from_slice::<serde_json::Value>(&graph.stdout)
         .ok()
         .filter(|_| graph.status.success())
-        .map(|tree| resolved_identities(&tree));
+        .map(|tree| resolved_versions(&tree));
     let Some(resolved) = resolved else {
         return Ok(Some(failure_detail(&graph)));
     };
     let pinned = lock::parse_resolved(&String::from_utf8_lossy(lock))?;
     Ok(pinned
         .into_iter()
-        .find(|pin| !resolved.contains(&pin.identity))
+        .find(|pin| resolved.get(&pin.identity) != Some(&pin.version))
         .map(|pin| {
             let repo = pin.repo;
             format!("Package.resolved pins {repo}, which the package no longer reaches")
         }))
 }
 
-/// The identity of every package below the root of the dependency `tree` that
-/// `swift package show-dependencies --format json` prints, whose URLs can be those of mirrors.
-fn resolved_identities(tree: &serde_json::Value) -> HashSet<String> {
-    let mut identities = HashSet::new();
+/// The version of every package below the root of the dependency `tree` that
+/// `swift package show-dependencies --format json` prints, by its identity.
+///
+/// The URL there can be that of a mirror. A local package has the version `unspecified`.
+fn resolved_versions(tree: &serde_json::Value) -> HashMap<String, String> {
+    let mut versions = HashMap::new();
     let mut pending: Vec<&serde_json::Value> = tree["dependencies"]
         .as_array()
         .into_iter()
         .flatten()
         .collect();
     while let Some(package) = pending.pop() {
-        if let Some(identity) = package["identity"].as_str() {
-            identities.insert(identity.to_owned());
+        if let (Some(identity), Some(version)) =
+            (package["identity"].as_str(), package["version"].as_str())
+        {
+            versions.insert(identity.to_owned(), version.to_owned());
         }
         pending.extend(package["dependencies"].as_array().into_iter().flatten());
     }
-    identities
+    versions
 }
 
 #[async_trait]
@@ -551,14 +555,9 @@ impl ToolWrite for SwiftTool {
     }
 
     async fn build(&self, project: &Project) -> Result<VerifyReport> {
-        let out = self.swift(project, &["build"]).await?;
-        let ok = out.status.success();
-        let detail = if ok {
-            "swift build succeeded".to_owned()
-        } else {
-            failure_detail(&out)
-        };
-        Ok(VerifyReport { ok, detail })
+        self.swift_in(project)
+            .verify(&project.root, &["build".into()], "swift build succeeded")
+            .await
     }
 }
 
@@ -583,11 +582,13 @@ impl SwiftTool {
             report.skipped.extend(changes.map(|it| held(it, &reason)));
             return Ok(report);
         }
-        let lock = state.file(Utf8Path::new("Package.resolved"));
-        let lock = lock.and_then(cooldown_core::ProjectMutationFile::contents);
-        let pins = lock::parse_resolved(&String::from_utf8_lossy(lock.unwrap_or_default()))?;
         for change in &plan.changes {
-            let Some(pin) = pins.iter().find(|pin| pin.repo == change.package.name) else {
+            // Swift removes the lock of a package that has no pins left.
+            let lock = state.file(Utf8Path::new("Package.resolved"));
+            let lock = lock.and_then(cooldown_core::ProjectMutationFile::contents);
+            let pins = lock.map(|lock| lock::parse_resolved(&String::from_utf8_lossy(lock)));
+            let mut pins = pins.transpose()?.unwrap_or_default().into_iter();
+            let Some(pin) = pins.find(|pin| pin.repo == change.package.name) else {
                 let reason = "the package no longer reaches it";
                 report.skipped.push(held(change, reason));
                 continue;
@@ -633,31 +634,26 @@ impl SwiftTool {
         state: &mut ProjectMutationState,
         args: &[&str],
     ) -> Result<Result<()>> {
-        let args = [&["package", "resolve"], args].concat();
-        let resolve = async {
-            let out = self.swift(project, &args).await?;
-            if out.status.success() {
-                Ok(())
-            } else {
-                Err(self.swift.failure(&out))
-            }
-        };
+        let args = ["package", "resolve"].iter().chain(args);
+        let args: Vec<String> = args.map(ToString::to_string).collect();
         state
-            .run_native(&[Utf8Path::new("Package.resolved")], resolve, Result::is_ok)
+            .run_native(
+                &[Utf8Path::new("Package.resolved")],
+                self.swift_in(project).run(&project.root, &args),
+                Result::is_ok,
+            )
             .await
     }
 
-    /// Runs `swift` with `args` in `project`, whose build folder a variable can name.
-    ///
-    /// A preview has its own, so that it leaves the one of the project alone.
-    async fn swift(&self, project: &Project, args: &[&str]) -> Result<std::process::Output> {
-        let is_preview = self.previews.lock().contains(&project.root);
-        let env = is_preview.then_some(("SWIFTPM_BUILD_DIR", ".build"));
-        let args: Vec<String> = args.iter().map(ToString::to_string).collect();
-        let swift = &self.swift;
-        swift
-            .output_with_env(&project.root, &args, env.as_slice())
-            .await
+    /// Swift for `project`, whose build folder `SWIFTPM_BUILD_DIR` can name, before any argument.
+    /// A preview has to leave that folder alone.
+    fn swift_in(&self, project: &Project) -> Driver {
+        let swift = self.swift.clone();
+        if self.previews.lock().contains(&project.root) {
+            swift.with_env("SWIFTPM_BUILD_DIR", ".build")
+        } else {
+            swift
+        }
     }
 }
 

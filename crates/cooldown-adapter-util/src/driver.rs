@@ -486,6 +486,7 @@ async fn read_output<R: tokio::io::AsyncRead + Unpin>(
 #[derive(Clone)]
 pub struct Driver {
     bin: String,
+    env: Vec<(&'static str, &'static str)>,
 }
 
 impl Driver {
@@ -495,6 +496,7 @@ impl Driver {
         let env_key = format!("COOLDOWN_{}", bin.to_uppercase().replace('-', "_"));
         Driver {
             bin: std::env::var(&env_key).unwrap_or_else(|_| bin.to_string()),
+            env: Vec::new(),
         }
     }
 
@@ -505,7 +507,15 @@ impl Driver {
     pub fn from_program(program: impl Into<String>) -> Self {
         Driver {
             bin: program.into(),
+            env: Vec::new(),
         }
+    }
+
+    /// This handle with the variable `name` set to `value` in every command it runs.
+    #[must_use]
+    pub fn with_env(mut self, name: &'static str, value: &'static str) -> Self {
+        self.env.push((name, value));
+        self
     }
 
     /// The resolved binary name (after any `COOLDOWN_<BIN>` override).
@@ -527,7 +537,7 @@ impl Driver {
         let out = observed_output(
             Command::new(resolve_program(&self.bin))
                 .args(args)
-                .envs(env.iter().copied())
+                .envs(self.env.iter().chain(env).copied())
                 .current_dir(dir.as_std_path()),
             &self.bin,
             || format!("{} {}", self.bin, args.join(" ")),

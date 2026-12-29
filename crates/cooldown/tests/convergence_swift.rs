@@ -104,22 +104,46 @@ fn check_reports_pins_the_manifest_outgrew_as_stale() {
 /// A pin the manifest no longer reaches, which Swift's forced resolve leaves in place and cooldown
 /// would still evaluate, leaves the pins unjudged: `lock_unknown`, which `--allow-stale-lock` does
 /// not waive.
+/// A local package can have the name of the pinned one.
 #[test]
 fn check_leaves_a_pin_the_package_no_longer_reaches_unknown() {
     skip_if_missing!("swift");
     let fixture = fixture();
-    fixture.write(
-        "Package.swift",
-        indoc! {r#"
-            // swift-tools-version:5.9
-            import PackageDescription
-            let package = Package(name: "Demo", targets: [.target(name: "Demo")])
-        "#},
-    );
+    let local = "swift-argument-parser";
+    let manifest = format!("{local}/Package.swift");
+    fixture.write(&manifest, &package_without_pins(local, ""));
+    for dependency in [String::new(), format!(r#".package(path: "{local}")"#)] {
+        fixture.write("Package.swift", &package_without_pins("Demo", &dependency));
 
-    let check = fixture.cooldown_json(&["check", "--freeze", FREEZE, "--allow-stale-lock"]);
+        let check = fixture.cooldown_json(&["check", "--freeze", FREEZE, "--allow-stale-lock"]);
 
-    assert!(check.error_kinds().contains("lock_unknown"), "{check:#?}");
+        assert!(check.error_kinds().contains("lock_unknown"), "{check:#?}");
+    }
+}
+
+/// The manifest of the package `name`, which has at most a local `dependency`.
+fn package_without_pins(name: &str, dependency: &str) -> String {
+    formatdoc! {r#"
+        // swift-tools-version:5.9
+        import PackageDescription
+        let package = Package(name: "{name}", dependencies: [{dependency}])
+    "#}
+}
+
+/// Swift removes the lock when the last package goes.
+#[test]
+fn an_update_of_a_package_that_is_no_longer_needed_is_skipped() {
+    skip_if_missing!("swift");
+    let fixture = pinned_at("1.3.0");
+    fixture.write("Package.swift", &package_without_pins("Demo", ""));
+    let cache_home = release_cache();
+    let cache_home = cache_home.path().to_str().expect("UTF-8 cache path");
+
+    let args = ["upgrade", "--dry-run", "--freeze", MATURED];
+    let preview = fixture.cooldown_json_env(&args, &[("XDG_CACHE_HOME", cache_home)]);
+
+    assert_eq!(preview.summary_applied(), 0, "{preview:#?}");
+    assert!(preview.error_kinds().is_empty(), "{preview:#?}");
 }
 
 /// A package whose requirement allows any 1.x release and whose `Package.resolved` pins
@@ -234,14 +258,13 @@ fn a_preview_leaves_the_build_folder_that_a_variable_names_alone() {
     .map(|(name, path)| (name, path.to_str().expect("UTF-8 path")));
     let resolve = ["package", "resolve"];
     fixture.run_tool("swift", &resolve, &env).expect_success();
-    let state = || std::fs::read_to_string(folder.path().join("workspace-state.json"));
-    let before = state().expect("the state of the build folder");
+    let before = project_files(folder.path());
 
     let args = ["upgrade", "--dry-run", "--freeze", MATURED];
     let preview = fixture.cooldown_json_env(&args, &env);
 
     assert_eq!(preview.summary_applied(), 1, "{preview:#?}");
-    assert_eq!(state().expect("the state of the build folder"), before);
+    assert!(project_files(folder.path()) == before, "the folder changed");
 }
 
 /// Only the mirror can be reached, and Swift knows the package by the name of the mirror (#551).
@@ -285,12 +308,14 @@ fn an_update_comes_from_the_mirror_of_the_package() {
     for run in [&["upgrade", "--dry-run"][..], &["upgrade"]] {
         let args = [run, &["--freeze", MATURED]].concat();
         let moved = fixture.cooldown_json_env(&args, &env);
-        assert_eq!(moved.summary_applied(), 1, "{moved:#?}");
-        assert!(
-            !moved.warning_kinds().contains("lock_unknown"),
-            "{moved:#?}"
-        );
+        let change = moved.applied_change_for("apple/swift-argument-parser");
+        let change = change.expect("the update from the mirror");
+        assert_eq!((&*change.from, &*change.to), ("1.3.0", "1.3.1"));
+        assert!(moved.ok(), "{moved:#?}");
     }
+    let check = fixture.cooldown_json_env(&["check", "--freeze", MATURED], &env);
+    assert!(check.ok(), "{check:#?}");
+    assert_eq!(check.summary_checked(), 1, "{check:#?}");
 }
 
 /// 1.3.1 was released after this cutoff.

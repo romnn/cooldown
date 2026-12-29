@@ -3,8 +3,8 @@
 ## Unreleased
 
 - **Swift: `outdated` and dry runs leave the build folder that `SWIFTPM_BUILD_DIR` names alone.**
-- **Swift: `outdated`, `upgrade` and `fix` use the mirrors of a package,** also a mirror under another
-  name.
+- **Swift: an update from a package mirror is no longer called blocked,** also when the mirror's
+  repository has another name.
 
 ## v0.3.0
 
