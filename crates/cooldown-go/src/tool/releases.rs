@@ -88,23 +88,13 @@ pub(super) async fn releases(
     let module = &dep.package.name;
     let current = dep.current.as_str();
 
-    // The module's own-path version set: prefer what Go itself reports (`go list -m -versions`),
-    // which already omits the ancient pre-module and `+incompatible` tags a module-aware module would
-    // never resolve to (k8s.io/client-go lists only its `v0.x` line, not `v1.5.2` or
-    // `v11.0.0+incompatible`). Fall back to the proxy's raw `@v/list` (then `@latest`) when Go reports
-    // no versions for this module (or its probe failed) so discovery still works.
-    let own_versions = match go_versions {
-        Some(versions) if !versions.is_empty() => versions.to_vec(),
-        _ => {
-            let mut listed = proxy.list(module).await?;
-            if listed.is_empty()
-                && let Some(latest) = proxy.latest(module).await?
-            {
-                listed.push(latest.version);
-            }
-            listed
-        }
-    };
+    // Only Go's own list decides about the module's own path: that of a proxy also has the versions
+    // that their author retracted, and pre-module and `+incompatible` tags that Go never selects.
+    if go_versions.is_none() {
+        let mut gaps = unanswered.lock();
+        gaps.entry(module.clone()).or_default().unlisted = true;
+    }
+    let own_versions = go_versions.unwrap_or_default().to_vec();
     let own_path = own_path_releases(proxy, module, current, own_versions).await?;
     // Each release keeps the path it came from so its major and declaration agree.
     let mut raw: Vec<(String, RawRelease)> = own_path

@@ -610,7 +610,7 @@ async fn an_edit_saved_during_the_version_lookup_is_kept() -> eyre::Result<()> {
         versions,
         HashMap::from([(
             "example.com/dep".to_string(),
-            vec!["v1.0.0".to_string(), "v1.1.0".to_string()]
+            Some(vec!["v1.0.0".to_string(), "v1.1.0".to_string()])
         )])
     );
     assert_eq!(
@@ -774,11 +774,15 @@ async fn the_proxies_go_env_names_are_asked_and_none_for_a_private_module() -> e
               "list -m -json all")
                 echo '{{"Path":"example.com/public","Version":"v1.0.0"}}'
                 echo '{{"Path":"corp.example/secret/v2","Version":"v2.0.0"}}' ;;
+              "list -m -e -versions "*)
+                echo '{{"Path":"example.com/public","Versions":["v1.0.0"]}}'
+                echo '{{"Path":"corp.example/secret/v2","Versions":["v2.0.0"]}}' ;;
               *) exit 1 ;;
             esac
         "#, proxy = server.base_url},
     )?;
     std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755))?;
+    std::fs::write(root.join("go.mod"), "")?;
     let cache = tempfile::tempdir()?;
     let tool = GoTool {
         go: Go::new(false).with_program(script.as_str()),
@@ -1029,6 +1033,29 @@ fn client(url: &str, cache: &tempfile::TempDir, offline: bool) -> Result<GoProxy
     ))
 }
 
+/// Only Go knows which versions of a module are retracted. A proxy lists them all, so without Go's
+/// answer the module stays where it is.
+#[tokio::test]
+async fn the_list_of_a_proxy_offers_no_version_that_go_does_not_name() -> eyre::Result<()> {
+    let module = "example.com/fern";
+    let own = Some(module);
+    let server = TestServer::new(declaring_routes(
+        module,
+        &[("v1.0.0", own), ("v1.1.0", own)],
+    ));
+    let fixture = ProxyFixture::new(&server, HttpOptions::default())?;
+    let locked = dep(module, "v1.0.0");
+    for (native, unlisted) in [(Some(&[][..]), false), (None, true)] {
+        let scope = CandidateScope::CurrentMajorOnly;
+        let (proxy, gaps) = (&fixture.proxy, &fixture.unanswered);
+        let releases = releases::releases(proxy, &locked, scope, native, gaps).await?;
+        assert_eq!(release_versions(&releases), ["v1.0.0"]);
+        let reported = gaps.lock().get(module).is_some_and(|gaps| gaps.unlisted);
+        assert_eq!(reported, unlisted, "{native:?}");
+    }
+    Ok(())
+}
+
 /// An offline run needs the module's own list, dates and declarations.
 /// An uncached answer for another major leaves a gap but keeps the known releases.
 #[tokio::test]
@@ -1045,14 +1072,12 @@ async fn offline_releases_come_from_the_cached_list() -> eyre::Result<()> {
     let scope = CandidateScope::AllowCrossMajor;
     let locked = dep(module, "v1.1.0");
     let unanswered = UnansweredMajors::default();
-    let candidates = async || releases::releases(&offline, &locked, scope, None, &unanswered).await;
+    let native = ["v1.0.0", "v1.1.0", "v1.2.0"].map(str::to_string);
+    let native = Some(&native[..]);
+    let candidates =
+        async || releases::releases(&offline, &locked, scope, native, &unanswered).await;
 
     // Warm one answer at a time so each failure identifies the missing file.
-    std::assert_matches!(
-        candidates().await,
-        Err(CoreError::OfflineMiss(url)) if url.ends_with("@v/list")
-    );
-    online.list(module).await?;
     online.info(module, "v1.1.0").await?;
     std::assert_matches!(
         candidates().await,
@@ -1069,8 +1094,14 @@ async fn offline_releases_come_from_the_cached_list() -> eyre::Result<()> {
         Err(CoreError::OfflineMiss(url)) if url.ends_with("v1.2.0.mod")
     );
 
-    let warmed =
-        releases::releases(&online, &locked, scope, None, &UnansweredMajors::default()).await?;
+    let warmed = releases::releases(
+        &online,
+        &locked,
+        scope,
+        native,
+        &UnansweredMajors::default(),
+    )
+    .await?;
     let mut listed = candidates().await?;
     assert_eq!(release_versions(&warmed), ["v1.0.0", "v1.1.0", "v1.2.0"]);
     assert_eq!(release_versions(&listed), release_versions(&warmed));
@@ -1084,7 +1115,7 @@ async fn offline_releases_come_from_the_cached_list() -> eyre::Result<()> {
 
     // A pin newer than the cached list needs its own lookup.
     std::assert_matches!(
-        releases::releases(&offline, &dep(module, "v1.3.0"), scope, None, &unanswered).await,
+        releases::releases(&offline, &dep(module, "v1.3.0"), scope, native, &unanswered).await,
         Err(CoreError::OfflineMiss(url)) if url.ends_with("v1.3.0.info")
     );
     Ok(())
@@ -1104,9 +1135,6 @@ async fn an_offline_run_does_without_answers_that_cannot_matter() -> eyre::Resul
         &[("v1.0.0", Some(BASE)), ("v2.0.0+incompatible", None)],
     );
     routes.extend(declaring_routes(V4, &[("v4.1.0", Some(V4))]));
-    routes.insert(format!("/{UNTAGGED}/@v/list"), (200, ""));
-    let latest = leak(format!(r#"{{"Version":"{PSEUDO}"}}"#));
-    routes.insert(format!("/{UNTAGGED}/@latest"), (200, latest));
     let server = TestServer::new(routes);
     let cache = tempfile::tempdir()?;
     let online = client(&server.base_url, &cache, false)?;
@@ -1115,23 +1143,25 @@ async fn an_offline_run_does_without_answers_that_cannot_matter() -> eyre::Resul
         online.info(module, version).await?;
         online.declared_path(module, version).await?;
     }
-    online.list(UNTAGGED).await?;
-    online.latest(UNTAGGED).await?;
 
     let offline = client(&server.base_url, &cache, true)?;
-    let native = ["v1.0.0", "v2.0.0+incompatible"].map(str::to_string);
     for (module, locked, native, listed) in [
-        (BASE, "v1.0.0", None, &["v1.0.0", "v4.1.0"][..]),
-        (BASE, "v1.0.0", Some(&native[..]), &["v1.0.0", "v4.1.0"]),
-        (V4, "v4.1.0", None, &["v1.0.0", "v4.1.0"]),
-        (UNTAGGED, PSEUDO, None, &[PSEUDO]),
+        (
+            BASE,
+            "v1.0.0",
+            &["v1.0.0", "v2.0.0+incompatible"][..],
+            &["v1.0.0", "v4.1.0"][..],
+        ),
+        (V4, "v4.1.0", &["v4.1.0"], &["v1.0.0", "v4.1.0"]),
+        (UNTAGGED, PSEUDO, &[], &[PSEUDO]),
     ] {
+        let native: Vec<_> = native.iter().map(ToString::to_string).collect();
         let scope = CandidateScope::AllowCrossMajor;
         let releases = releases::releases(
             &offline,
             &dep(module, locked),
             scope,
-            native,
+            Some(&native),
             &UnansweredMajors::default(),
         )
         .await?;
@@ -1142,7 +1172,7 @@ async fn an_offline_run_does_without_answers_that_cannot_matter() -> eyre::Resul
     Ok(())
 }
 
-/// Registry-only discovery with a fresh cache and no native Go version list.
+/// Discovery with a fresh cache, where the proxy's list stands in for Go's.
 struct ProxyFixture {
     proxy: GoProxy,
     unanswered: UnansweredMajors,
@@ -1176,7 +1206,15 @@ impl ProxyFixture {
         dependency: &Dependency,
         scope: CandidateScope,
     ) -> Result<Vec<Release>> {
-        releases::releases(&self.proxy, dependency, scope, None, &self.unanswered).await
+        let listed = self.proxy.list(&dependency.package.name).await?;
+        releases::releases(
+            &self.proxy,
+            dependency,
+            scope,
+            Some(&listed),
+            &self.unanswered,
+        )
+        .await
     }
 }
 
@@ -1426,7 +1464,10 @@ fn workspace_go(base: &camino::Utf8Path, proxy: &str) -> eyre::Result<Utf8PathBu
               "list -m -json all")
                 test ! -f ../graph-error
                 echo '{{"Path":"example.org/moss","Version":"v1.0.0"}}'
-                echo '{{"Path":"example.org/lichen","Version":"v1.0.0"}}' ;;
+                echo '{{"Path":"example.org/lichen","Version":"v1.0.0"}}'
+                test ! -f ../added || echo '{{"Path":"example.org/reed","Version":"v1.0.0"}}' ;;
+              *-versions*example.org/reed)
+                echo '{{"Path":"example.org/reed","Versions":["v1.0.0"]}}' ;;
               *-versions*)
                 echo '{{"Path":"example.org/moss","Versions":["v1.0.0","v1.1.0"]}}'
                 echo '{{"Path":"example.org/lichen","Error":{{"Err":"unavailable"}}}}' ;;
@@ -1452,8 +1493,7 @@ fn workspace_project(root: Utf8PathBuf) -> Project {
 
 #[cfg(unix)]
 #[tokio::test]
-async fn online_version_probes_survive_missing_rules_and_cache_graph_failures() -> eyre::Result<()>
-{
+async fn online_version_probes_survive_missing_rules_and_keep_graph_failures() -> eyre::Result<()> {
     let directory = tempfile::tempdir()?;
     let base = Utf8PathBuf::try_from(directory.path().to_path_buf())?;
     let root = base.join("pond");
@@ -1473,21 +1513,34 @@ async fn online_version_probes_survive_missing_rules_and_cache_graph_failures() 
     };
     let project = workspace_project(root);
     // The sibling has no readable manifest, so the list belongs to this run alone.
-    let lists = client()?.project_version_lists(&project).await?;
-    assert_eq!(lists["example.org/moss"], ["v1.0.0", "v1.1.0"]);
+    let tool = client()?;
+    let (moss, lichen, reed) = ("example.org/moss", "example.org/lichen", "example.org/reed");
+    let versions = Some(vec!["v1.0.0".to_string(), "v1.1.0".to_string()]);
+    assert_eq!(tool.listed_versions(&project, moss).await?, versions);
+    // One question covers every module, also one that Go gives no answer for.
+    let failure = base.join("graph-error");
+    std::fs::write(&failure, "")?;
+    assert_eq!(tool.listed_versions(&project, lichen).await?, None);
+    std::fs::remove_file(&failure)?;
+    // A trial can bring in a module that the first question did not cover.
+    std::fs::write(base.join("added"), "")?;
+    let versions = Some(vec!["v1.0.0".to_string()]);
+    assert_eq!(tool.listed_versions(&project, reed).await?, versions);
+    let versions = Some(vec!["v1.0.0".to_string(), "v1.1.0".to_string()]);
+    assert_eq!(tool.listed_versions(&project, moss).await?, versions);
     std::fs::write(base.join("hill/go.mod.json"), "{}")?;
     let replayed = Go::new(true)
         .with_program(script.as_str())
         .version_lists(&project.root, cache.path())
         .await?;
-    assert!(replayed.is_empty());
+    assert!(replayed.values().all(Option::is_none), "{replayed:?}");
 
     let tool = client()?;
-    let failure = base.join("graph-error");
     std::fs::write(&failure, "")?;
-    assert!(tool.project_version_lists(&project).await?.is_empty());
+    assert!(tool.listed_versions(&project, moss).await.is_err());
+    // The other modules of the project get the same answer without another attempt.
     std::fs::remove_file(failure)?;
-    assert!(tool.project_version_lists(&project).await?.is_empty());
+    assert!(tool.listed_versions(&project, lichen).await.is_err());
     Ok(())
 }
 

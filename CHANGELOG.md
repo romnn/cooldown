@@ -43,6 +43,9 @@
   `check`, `upgrade` and `fix` exit with 4, and `outdated` marks the affected rows as errors.
 - **Go workspace modules still show age findings in `check` when `go mod tidy` fails.**
   `upgrade`, `fix` and `outdated` explain once per module why they cannot plan changes.
+- **Go: `upgrade` no longer picks a retracted version when Go names no versions of a module.**
+  The module stays where it is, with a warning if Go gave no answer. If Go cannot list the versions of a
+  project at all, its modules are errors.
 - **Go keeps looking for other major versions when a proxy request fails or times out.**
   A warning names the paths it could not check.
 
