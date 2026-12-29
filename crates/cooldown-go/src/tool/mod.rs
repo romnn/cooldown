@@ -11,6 +11,7 @@ mod tests;
 use crate::gocmd::Go;
 use crate::mutation;
 use crate::proxy::GoProxy;
+use crate::versions::GoVersions;
 use async_trait::async_trait;
 use camino::Utf8PathBuf;
 use cooldown_core::{
@@ -40,11 +41,10 @@ struct MajorGaps {
     out_of_time: bool,
 }
 
-/// Go's answers about the modules of one project (`go list -m -versions`).
+/// Go's answers about the modules of one project.
 #[derive(Default)]
 struct VersionLists {
-    /// The versions of each module asked for, or `None` where Go gave no answer.
-    modules: HashMap<String, Option<Vec<String>>>,
+    modules: GoVersions,
     /// The message of a failure, which would repeat for each module.
     failure: Option<String>,
 }
@@ -101,9 +101,6 @@ impl GoTool {
             let cache_dir = self.http.cache_dir();
             match self.go.version_lists(&project.root, cache_dir).await {
                 Ok(answers) => {
-                    let answers = answers
-                        .into_iter()
-                        .map(|(path, versions)| (path, Some(versions)));
                     lists.modules.extend(answers);
                     lists.modules.entry(module.to_owned()).or_default();
                 }
@@ -111,11 +108,11 @@ impl GoTool {
                 Err(err) => lists.failure = Some(err.to_string()),
             }
         }
-        match (lists.modules.get(module), &lists.failure) {
-            (Some(versions), _) => Ok(versions.clone()),
-            (None, Some(message)) => Err(CoreError::LockUnreadable(message.clone())),
-            (None, None) => Ok(None),
-        }
+        let versions = lists.modules.get(module).cloned();
+        versions.ok_or_else(|| {
+            let failure = lists.failure.clone();
+            CoreError::LockUnreadable(failure.unwrap_or_default())
+        })
     }
 }
 

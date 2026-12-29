@@ -7,7 +7,8 @@ use cooldown_registry::{CacheEntry, cache};
 use std::collections::{BTreeSet, HashMap};
 use std::path::Path;
 
-pub(crate) type GoVersions = HashMap<String, Vec<String>>;
+/// The versions that Go lists for each module asked for, or `None` where it gave no answer.
+pub(crate) type GoVersions = HashMap<String, Option<Vec<String>>>;
 
 #[derive(Default)]
 pub(crate) struct VersionRules {

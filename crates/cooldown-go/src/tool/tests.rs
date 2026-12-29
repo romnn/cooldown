@@ -610,7 +610,7 @@ async fn an_edit_saved_during_the_version_lookup_is_kept() -> eyre::Result<()> {
         versions,
         HashMap::from([(
             "example.com/dep".to_string(),
-            vec!["v1.0.0".to_string(), "v1.1.0".to_string()]
+            Some(vec!["v1.0.0".to_string(), "v1.1.0".to_string()])
         )])
     );
     assert_eq!(
@@ -1135,9 +1135,6 @@ async fn an_offline_run_does_without_answers_that_cannot_matter() -> eyre::Resul
         &[("v1.0.0", Some(BASE)), ("v2.0.0+incompatible", None)],
     );
     routes.extend(declaring_routes(V4, &[("v4.1.0", Some(V4))]));
-    routes.insert(format!("/{UNTAGGED}/@v/list"), (200, ""));
-    let latest = leak(format!(r#"{{"Version":"{PSEUDO}"}}"#));
-    routes.insert(format!("/{UNTAGGED}/@latest"), (200, latest));
     let server = TestServer::new(routes);
     let cache = tempfile::tempdir()?;
     let online = client(&server.base_url, &cache, false)?;
@@ -1146,8 +1143,6 @@ async fn an_offline_run_does_without_answers_that_cannot_matter() -> eyre::Resul
         online.info(module, version).await?;
         online.declared_path(module, version).await?;
     }
-    online.list(UNTAGGED).await?;
-    online.latest(UNTAGGED).await?;
 
     let offline = client(&server.base_url, &cache, true)?;
     for (module, locked, native, listed) in [
@@ -1522,7 +1517,11 @@ async fn online_version_probes_survive_missing_rules_and_keep_graph_failures() -
     let (moss, lichen, reed) = ("example.org/moss", "example.org/lichen", "example.org/reed");
     let versions = Some(vec!["v1.0.0".to_string(), "v1.1.0".to_string()]);
     assert_eq!(tool.listed_versions(&project, moss).await?, versions);
+    // One question covers every module, also one that Go gives no answer for.
+    let failure = base.join("graph-error");
+    std::fs::write(&failure, "")?;
     assert_eq!(tool.listed_versions(&project, lichen).await?, None);
+    std::fs::remove_file(&failure)?;
     // A trial can bring in a module that the first question did not cover.
     std::fs::write(base.join("added"), "")?;
     let versions = Some(vec!["v1.0.0".to_string()]);
@@ -1532,10 +1531,9 @@ async fn online_version_probes_survive_missing_rules_and_keep_graph_failures() -
         .with_program(script.as_str())
         .version_lists(&project.root, cache.path())
         .await?;
-    assert!(replayed.is_empty());
+    assert!(replayed.values().all(Option::is_none), "{replayed:?}");
 
     let tool = client()?;
-    let failure = base.join("graph-error");
     std::fs::write(&failure, "")?;
     assert!(tool.listed_versions(&project, moss).await.is_err());
     // The other modules of the project get the same answer without another attempt.
