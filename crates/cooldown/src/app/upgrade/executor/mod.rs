@@ -3562,7 +3562,7 @@ impl<'a, 'b> ProjectUpgradeExecutor<'a, 'b> {
             &change,
             Some(SkippedInfo {
                 reason: SkipReason::PinHeld,
-                message: pin_hold_message(dep, target),
+                message: pin_hold_message(dep, target, self.ctx.reader.pinned_in()),
                 offending: None,
             }),
         );
@@ -6115,19 +6115,16 @@ fn conservative_hold(reason: SkipReason, mode: PlanMode) -> bool {
 }
 
 /// The skip message for a direct dependency an authored exact pin holds below `target`: the pin,
-/// the members declaring it, and what adopting the target takes.
-fn pin_hold_message(dep: &Dependency, target: &Version) -> String {
-    let declared_in = if dep.members.is_empty() {
-        "its manifest".to_string()
+/// the members declaring it, or else `place`, and what adopting the target takes.
+fn pin_hold_message(dep: &Dependency, target: &Version, place: &str) -> String {
+    let members: Vec<_> = dep.members.iter().map(|it| it.name.as_str()).collect();
+    let declared_in = if members.is_empty() {
+        place.to_string()
     } else {
-        dep.members
-            .iter()
-            .map(|member| member.name.as_str())
-            .collect::<Vec<_>>()
-            .join(", ")
+        members.join(", ")
     };
     format!(
-        "pinned to exactly {current} in {declared_in}; loosen the requirement to adopt {target}",
+        "pinned to exactly {current} in {declared_in}; raise the pin to adopt {target}",
         current = dep.current,
     )
 }

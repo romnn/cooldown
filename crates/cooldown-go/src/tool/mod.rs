@@ -219,6 +219,11 @@ impl ToolRead for GoTool {
         }
     }
 
+    /// A requirement is a minimum, so only a `replace` pins a version.
+    fn pinned_in(&self) -> &'static str {
+        "a `replace`"
+    }
+
     /// `dependencies` lists a module that no proxy serves with an unknown age.
     async fn unjudged(&self, _project: &Project) -> Result<Vec<cooldown_core::UnjudgedPackage>> {
         Ok(Vec::new())

@@ -4978,7 +4978,7 @@ async fn upgrade_reports_a_direct_dependency_its_exact_pin_holds() {
         held.skipped,
         Some(SkippedInfo {
             reason: SkipReason::PinHeld,
-            message: "pinned to exactly v1.0.0 in app, cli; loosen the requirement to adopt v1.1.0"
+            message: "pinned to exactly v1.0.0 in app, cli; raise the pin to adopt v1.1.0"
                 .to_string(),
             offending: None,
         })
@@ -5050,8 +5050,7 @@ async fn upgrade_reports_an_adapter_found_pin_once_beside_a_planner_found_one() 
         messages("pinned"),
         [(
             SkipReason::PinHeld,
-            "pinned to exactly v1.0.0 in app, cli; loosen the requirement to adopt v1.1.0"
-                .to_string()
+            "pinned to exactly v1.0.0 in app, cli; raise the pin to adopt v1.1.0".to_string()
         )]
     );
 }

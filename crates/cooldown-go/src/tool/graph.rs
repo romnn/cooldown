@@ -141,14 +141,15 @@ fn own_requirement(
         .map(|target| (target.path.as_str(), target.version.as_deref()));
     // The replacement of the selected version is taken for the required one too, since `go list`
     // does not tell a rule for one version from a rule for all.
-    let (path, version) = match built.or(own) {
-        Some((path, version)) => (path, version?),
+    let (source, version) = match built.or(own) {
+        Some((source, version)) => (source, version?),
         None => (path, required.version.as_str()),
     };
     Some(Dependency {
         direct: !required.indirect,
-        graph_floor: graph.floor(path, version),
-        ..dependency(path, version, registry_of)
+        graph_floor: graph.floor(source, version),
+        pinned: source != path,
+        ..dependency(source, version, registry_of)
     })
 }
 
@@ -166,6 +167,7 @@ fn unowned_version(
     Some(Dependency {
         graph_floor: Some(Version::new(version)),
         graph_ceiling: in_workspace.then(|| Version::new(version)),
+        pinned: module.effective_path() != module.path,
         ..dependency(module.effective_path(), version, registry_of)
     })
 }
@@ -275,7 +277,7 @@ mod tests {
     "};
 
     /// The dependencies of the module `example.com/demo`, each as `name version`, followed by
-    /// `direct`, `>=` its floor and `<=` its ceiling where it has them.
+    /// `direct`, `pinned`, `>=` its floor and `<=` its ceiling where it has them.
     ///
     /// `go_directive` is the `go` line of its `go.mod` and `requires` what it requires (JSON), and a
     /// scripted `go` prints `list` and `graph`, in the workspace `work` if there is one.
@@ -327,9 +329,11 @@ mod tests {
         let deps = dependencies(&go, |_| None, DepScope::Graph).await?;
         let pins = deps.into_iter().map(|dep| {
             let direct = dep.direct.then(|| " direct".to_string());
+            let pinned = dep.pinned.then(|| " pinned".to_string());
             let floor = dep.graph_floor.map(|floor| format!(" >={floor}"));
             let ceiling = dep.graph_ceiling.map(|ceiling| format!(" <={ceiling}"));
-            let bounds: String = [direct, floor, ceiling].into_iter().flatten().collect();
+            let bounds = [direct, pinned, floor, ceiling].into_iter().flatten();
+            let bounds: String = bounds.collect();
             format!("{} {}{bounds}", dep.package.name, dep.current)
         });
         Ok(pins.collect())
@@ -339,12 +343,13 @@ mod tests {
     /// holds is no dependency: nothing of it builds and `go mod tidy` drops any requirement on it.
     #[tokio::test]
     async fn a_module_go_mod_does_not_require_is_no_dependency() -> eyre::Result<()> {
-        // The replaced requirement matches by its own path and is reported under the fork's.
+        // The replaced requirement matches by its own path and is reported under the fork's, which
+        // no requirement can move.
         assert_eq!(
             pins(r#""1.21""#, REQUIRES, LIST, GRAPH, None).await?,
             [
                 "example.com/direct v1.0.0 direct",
-                "example.com/fork v1.2.1 direct",
+                "example.com/fork v1.2.1 direct pinned",
                 "example.com/indirect v1.1.0 >=v1.0.0"
             ]
         );
@@ -360,7 +365,7 @@ mod tests {
                 pins(go_directive, REQUIRES, LIST, GRAPH, None).await?,
                 [
                     "example.com/direct v1.0.0 direct",
-                    "example.com/fork v1.2.1 direct",
+                    "example.com/fork v1.2.1 direct pinned",
                     "example.com/graph-only v0.21.0 >=v0.21.0",
                     "example.com/indirect v1.1.0 >=v1.0.0"
                 ],
@@ -427,8 +432,8 @@ mod tests {
                 [
                     "example.com/direct v1.0.0 direct",
                     "example.com/excluded v1.0.0 direct",
-                    "example.com/fork v1.2.1 direct",
-                    "example.com/fork-too v1.0.1 direct",
+                    "example.com/fork v1.2.1 direct pinned",
+                    "example.com/fork-too v1.0.1 direct pinned",
                     "example.com/indirect v1.0.5 >=v1.0.5 <=v1.0.5",
                     "example.com/indirect v1.1.0 >=v1.0.5",
                     "example.com/pruned v1.0.0 direct",

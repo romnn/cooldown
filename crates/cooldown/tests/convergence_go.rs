@@ -1456,6 +1456,46 @@ fn assert_preview_agrees_with_upgrade(fixture: &Fixture) {
     assert_eq!(landed, Some("v1.0.6"));
 }
 
+/// `go get` cannot move a module that a `replace` puts in place of another one, whichever file has
+/// the rule. So `upgrade` leaves it there and names the `replace` (#505).
+/// uuid v1.5.0 is of 2023-12-12, and v1.6.0 of 2024-01-23.
+#[test]
+fn an_upgrade_leaves_a_module_that_a_replace_pins() {
+    skip_if_missing!("go");
+    let rule = "\nreplace github.com/satori/go.uuid => github.com/google/uuid v1.5.0\n";
+    for file in ["app/go.mod", "go.work"] {
+        let fixture = Fixture::new();
+        fixture.write("go.work", "go 1.21\n\nuse ./app\n");
+        let requires = "require github.com/satori/go.uuid v1.2.0";
+        let manifest = format!("module example.com/app\n\ngo 1.21\n\n{requires}\n");
+        fixture.write("app/go.mod", &manifest);
+        let import = "package app\n\nimport _ \"github.com/satori/go.uuid\"\n";
+        fixture.write("app/app.go", import);
+        let text = String::from_utf8(fixture.read_bytes(file)).expect("a UTF-8 file");
+        fixture.write(file, &format!("{text}{rule}"));
+        // `go mod tidy` ignores the `go.work`, and the build needs the checksum of the replacement.
+        for command in ["tidy", "download"] {
+            fixture
+                .run_tool("go", &["-C", "app", "mod", command], &[])
+                .expect_success();
+        }
+        let before = fixture.read_bytes("app/go.mod");
+
+        let freeze = ["--freeze", "2024-03-01T00:00:00Z"];
+        let outdated = fixture.cooldown_json(&[&["outdated"][..], &freeze].concat());
+        let row = outdated.first_item().expect("a row");
+        assert_eq!(row["name"], "github.com/google/uuid", "{outdated:#?}");
+        assert_eq!(row["status"], "held", "{outdated:#?}");
+        // The project itself holds the version, which is no failure.
+        let held = fixture.cooldown_json(&[&["upgrade", "--strict"][..], &freeze].concat());
+        assert!(held.ok(), "{held:#?}");
+        let row = held.first_item().expect("a row");
+        let message = "pinned to exactly v1.5.0 in a `replace`; raise the pin to adopt v1.6.0";
+        assert_eq!(row["skipped"]["message"], message, "{held:#?}");
+        assert_eq!(fixture.read_bytes("app/go.mod"), before);
+    }
+}
+
 /// An `upgrade` in a workspace picks among the versions `go` lists there, not all the proxy has.
 /// compress v1.18.1 is retracted, and the sibling `lib` excludes v1.18.0 for the whole workspace
 /// (#473), and in the other cases the required version as well, so the workspace's list lacks it.

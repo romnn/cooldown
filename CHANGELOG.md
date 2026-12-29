@@ -53,6 +53,8 @@
 - **Go: `upgrade` no longer picks a retracted version when Go names no versions of a module.**
   The module stays where it is, with a warning if Go gave no answer. If Go cannot list the versions of a
   project at all, its modules are errors.
+- **Go: `upgrade` leaves a module that a `replace` puts in place of another one, and names the `replace`.**
+  Such a row no longer fails `upgrade --strict`.
 - **Go keeps looking for other major versions when a proxy request fails or times out.**
   A warning names the paths it could not check.
 

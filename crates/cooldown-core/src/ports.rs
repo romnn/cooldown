@@ -199,6 +199,12 @@ pub trait ToolRead: Send + Sync {
         version.to_string()
     }
 
+    /// Where a [`pinned`](Dependency::pinned) dependency without members has its pin, as a message
+    /// names the place.
+    fn pinned_in(&self) -> &'static str {
+        "its manifest"
+    }
+
     /// Confirms the advisory identities [`dependencies`](Self::dependencies) granted, with
     /// evidence only worth gathering when the advisory feed is about to be consulted — for npm,
     /// the package manager's *effective* registry routing, whose global and builtin layers no
