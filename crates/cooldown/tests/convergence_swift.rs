@@ -20,6 +20,9 @@ use support::{Fixture, project_files};
 /// The cutoff the tests evaluate under.
 const FREEZE: &str = "2026-01-01T00:00:00Z";
 
+/// A cutoff at which 1.3.1 has cooled down, and 1.4.0 is not out yet.
+const MATURED: &str = "2024-05-01T00:00:00Z";
+
 /// A package depending on `swift-argument-parser` with the given `SwiftPM` requirement.
 fn package_swift(requirement: &str) -> String {
     formatdoc! {r#"
@@ -214,7 +217,80 @@ fn assert_moves(command: &str, freeze: &str, from: &str, to: &str) {
 #[test]
 fn upgrade_lands_the_matured_release_below_the_newest_one() {
     skip_if_missing!("swift");
-    assert_moves("upgrade", "2024-05-01T00:00:00Z", "1.3.0", "1.3.1");
+    assert_moves("upgrade", MATURED, "1.3.0", "1.3.1");
+}
+
+/// A preview works in a build folder of its own (#550).
+#[test]
+fn a_preview_leaves_the_build_folder_that_a_variable_names_alone() {
+    skip_if_missing!("swift");
+    let fixture = pinned_at("1.3.0");
+    let folder = tempfile::tempdir().expect("build folder");
+    let cache_home = release_cache();
+    let env = [
+        ("SWIFTPM_BUILD_DIR", folder.path()),
+        ("XDG_CACHE_HOME", cache_home.path()),
+    ]
+    .map(|(name, path)| (name, path.to_str().expect("UTF-8 path")));
+    let resolve = ["package", "resolve"];
+    fixture.run_tool("swift", &resolve, &env).expect_success();
+    let state = || std::fs::read_to_string(folder.path().join("workspace-state.json"));
+    let before = state().expect("the state of the build folder");
+
+    let args = ["upgrade", "--dry-run", "--freeze", MATURED];
+    let preview = fixture.cooldown_json_env(&args, &env);
+
+    assert_eq!(preview.summary_applied(), 1, "{preview:#?}");
+    assert_eq!(state().expect("the state of the build folder"), before);
+}
+
+/// Only the mirror can be reached, and Swift knows the package by the name of the mirror (#551).
+#[test]
+fn an_update_comes_from_the_mirror_of_the_package() {
+    skip_if_missing!("swift");
+    let original = "https://github.com/apple/swift-argument-parser";
+    let mirror = "https://mirror.invalid/parser";
+    let git = tempfile::tempdir().expect("git configuration");
+    let config = git.path().join("config");
+    let rules = formatdoc! {r#"
+        [url "{original}"]
+          insteadOf = {mirror}
+        [url "https://blocked.invalid/"]
+          insteadOf = {original}
+    "#};
+    std::fs::write(&config, rules).expect("write the git configuration");
+    let cache_home = release_cache();
+    let env = [
+        ("GIT_CONFIG_GLOBAL", config.as_path()),
+        ("XDG_CACHE_HOME", cache_home.path()),
+    ]
+    .map(|(name, path)| (name, path.to_str().expect("UTF-8 path")));
+    let fixture = package(r#"from: "1.3.0""#);
+    for args in [
+        &[
+            "config",
+            "set-mirror",
+            "--original",
+            original,
+            "--mirror",
+            mirror,
+        ][..],
+        &["resolve"],
+        &["resolve", "parser", "--version", "1.3.0"],
+    ] {
+        let args = [&["package"], args].concat();
+        fixture.run_tool("swift", &args, &env).expect_success();
+    }
+
+    for run in [&["upgrade", "--dry-run"][..], &["upgrade"]] {
+        let args = [run, &["--freeze", MATURED]].concat();
+        let moved = fixture.cooldown_json_env(&args, &env);
+        assert_eq!(moved.summary_applied(), 1, "{moved:#?}");
+        assert!(
+            !moved.warning_kinds().contains("lock_unknown"),
+            "{moved:#?}"
+        );
+    }
 }
 
 /// 1.3.1 was released after this cutoff.

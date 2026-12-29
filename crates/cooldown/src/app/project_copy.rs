@@ -1208,11 +1208,10 @@ mod tests {
         std::fs::create_dir_all(s.join(".yarn/cache")).expect("mkdir");
         std::fs::write(s.join(".yarn/cache/left-pad.zip"), "cache").expect("write");
         std::fs::create_dir_all(s.join(".swiftpm/configuration")).expect("mkdir");
-        std::fs::write(
-            s.join(".swiftpm/configuration/registries.json"),
-            "{\"registries\":{}}\n",
-        )
-        .expect("write");
+        for config in ["mirrors.json", "registries.json"] {
+            let path = s.join(".swiftpm/configuration").join(config);
+            std::fs::write(path, "{}\n").expect("write");
+        }
 
         copy_project_tree(s, dest.path(), &ResolveInputs::DEFAULT, None).expect("copy");
         let d = dest.path();
@@ -1221,6 +1220,7 @@ mod tests {
         assert!(!d.join(".cargo/bin/cargo-helper").exists());
         assert!(d.join(".yarn/releases/yarn-4.0.0.cjs").exists());
         assert!(!d.join(".yarn/cache/left-pad.zip").exists());
+        assert!(d.join(".swiftpm/configuration/mirrors.json").exists());
         assert!(d.join(".swiftpm/configuration/registries.json").exists());
     }
 

@@ -13,14 +13,15 @@ use cooldown_adapter_util::{
     skipped_on_apply_error,
 };
 use cooldown_core::{
-    ApplyAttempt, ApplyObserver, ApplyReport, CandidateScope, Capabilities, CoreError, DepScope,
-    Dependency, FetchContext, LockStatus, LockVerifyReport, NativePolicyLayer, PackageId,
+    ApplyAttempt, ApplyObserver, ApplyReport, CandidateScope, Capabilities, Change, CoreError,
+    DepScope, Dependency, FetchContext, LockStatus, LockVerifyReport, NativePolicyLayer, PackageId,
     PackageRegistry, Plan, PreparedMutation, Project, ProjectMarker, ProjectMutationJournal,
     ProjectMutationState, RawRelease, Release, ReleaseFetcher, ReleaseOrder, ReleaseQuality,
     ResolveInputs, Result, SkipReason, Skipped, ToolId, ToolRead, ToolWrite, UpdateKind,
     VerifyReport, Version, failure_detail, redact,
 };
 use cooldown_registry::SharedHttp;
+use std::collections::{HashMap, HashSet};
 
 /// The [`ToolId`] for the Swift Package Manager adapter (`"swift"`).
 pub const SWIFT_ID: ToolId = ToolId("swift");
@@ -29,6 +30,8 @@ pub const SWIFT_ID: ToolId = ToolId("swift");
 pub struct SwiftTool {
     registry: GitHubReleases,
     swift: Driver,
+    /// The roots of the preview copies.
+    previews: parking_lot::Mutex<HashSet<Utf8PathBuf>>,
 }
 
 impl SwiftTool {
@@ -38,6 +41,7 @@ impl SwiftTool {
         SwiftTool {
             registry,
             swift: Driver::new("swift"),
+            previews: parking_lot::Mutex::default(),
         }
     }
 
@@ -165,7 +169,8 @@ impl ToolRead for SwiftTool {
             .map(|manifest| lock::direct_repos(&manifest))
             .filter(|repos| !repos.is_empty());
         let mut deps = Vec::new();
-        for (repo, ver) in lock::parse_resolved(&content)? {
+        for pin in lock::parse_resolved(&content)? {
+            let lock::GithubPin { repo, version, .. } = pin;
             let is_direct = direct
                 .as_ref()
                 .is_none_or(|repos| repos.contains(&repo.to_lowercase()));
@@ -183,8 +188,8 @@ impl ToolRead for SwiftTool {
             deps.push(Dependency {
                 package: PackageId::new(SWIFT_ID, repo, Some(GITHUB.to_string())),
                 advisory_identity,
-                current: Version::new(ver.clone()),
-                current_quality: classify_quality(&ver),
+                current_quality: classify_quality(&version),
+                current: Version::new(version),
                 direct: is_direct,
                 artifacts: Vec::new(),
                 graph_floor: None,
@@ -403,35 +408,36 @@ async fn unreached_pin(
     let resolved = serde_json::from_slice::<serde_json::Value>(&graph.stdout)
         .ok()
         .filter(|_| graph.status.success())
-        .map(|tree| resolved_repositories(&tree));
+        .map(|tree| resolved_identities(&tree));
     let Some(resolved) = resolved else {
         return Ok(Some(failure_detail(&graph)));
     };
     let pinned = lock::parse_resolved(&String::from_utf8_lossy(lock))?;
     Ok(pinned
         .into_iter()
-        .find(|(repo, _)| !resolved.contains(repo))
-        .map(|(repo, _)| {
+        .find(|pin| !resolved.contains(&pin.identity))
+        .map(|pin| {
+            let repo = pin.repo;
             format!("Package.resolved pins {repo}, which the package no longer reaches")
         }))
 }
 
-/// The GitHub repository, `owner/repo`, of every package below the root of the dependency `tree`
-/// `swift package show-dependencies --format json` prints.
-fn resolved_repositories(tree: &serde_json::Value) -> std::collections::HashSet<String> {
-    let mut repositories = std::collections::HashSet::new();
+/// The identity of every package below the root of the dependency `tree` that
+/// `swift package show-dependencies --format json` prints, whose URLs can be those of mirrors.
+fn resolved_identities(tree: &serde_json::Value) -> HashSet<String> {
+    let mut identities = HashSet::new();
     let mut pending: Vec<&serde_json::Value> = tree["dependencies"]
         .as_array()
         .into_iter()
         .flatten()
         .collect();
     while let Some(package) = pending.pop() {
-        if let Some(repo) = package["url"].as_str().and_then(lock::github_repo) {
-            repositories.insert(repo);
+        if let Some(identity) = package["identity"].as_str() {
+            identities.insert(identity.to_owned());
         }
         pending.extend(package["dependencies"].as_array().into_iter().flatten());
     }
-    repositories
+    identities
 }
 
 #[async_trait]
@@ -502,6 +508,16 @@ impl ToolWrite for SwiftTool {
         }
     }
 
+    async fn finish_preview(
+        &self,
+        _project: &Project,
+        copy: &Project,
+        _staged: &HashMap<Utf8PathBuf, Utf8PathBuf>,
+    ) -> Result<()> {
+        self.previews.lock().insert(copy.root.clone());
+        Ok(())
+    }
+
     async fn mutation_journal(
         &self,
         project: &Project,
@@ -535,9 +551,14 @@ impl ToolWrite for SwiftTool {
     }
 
     async fn build(&self, project: &Project) -> Result<VerifyReport> {
-        self.swift
-            .verify(&project.root, &["build".into()], "swift build succeeded")
-            .await
+        let out = self.swift(project, &["build"]).await?;
+        let ok = out.status.success();
+        let detail = if ok {
+            "swift build succeeded".to_owned()
+        } else {
+            failure_detail(&out)
+        };
+        Ok(VerifyReport { ok, detail })
     }
 }
 
@@ -551,26 +572,29 @@ impl SwiftTool {
         state: &mut ProjectMutationState,
     ) -> Result<ApplyReport> {
         let mut report = ApplyReport::default();
+        let held = |change: &Change, reason: &str| Skipped {
+            change: change.clone(),
+            reason: SkipReason::ResolverConflict,
+            offending: None,
+            detail: Some(reason.to_owned()),
+        };
         if let Some(reason) = self.refusal(project, state).await? {
-            let held = plan.changes.iter().map(|change| Skipped {
-                change: change.clone(),
-                reason: SkipReason::ResolverConflict,
-                offending: None,
-                detail: Some(reason.clone()),
-            });
-            report.skipped.extend(held);
+            let changes = plan.changes.iter();
+            report.skipped.extend(changes.map(|it| held(it, &reason)));
             return Ok(report);
         }
+        let lock = state.file(Utf8Path::new("Package.resolved"));
+        let lock = lock.and_then(cooldown_core::ProjectMutationFile::contents);
+        let pins = lock::parse_resolved(&String::from_utf8_lossy(lock.unwrap_or_default()))?;
         for change in &plan.changes {
+            let Some(pin) = pins.iter().find(|pin| pin.repo == change.package.name) else {
+                let reason = "the package no longer reaches it";
+                report.skipped.push(held(change, reason));
+                continue;
+            };
             // Swift pins the package at exactly this version, or fails if Package.swift or another
-            // package does not allow it; the identity is the repository's basename.
-            let identity = change
-                .package
-                .name
-                .rsplit('/')
-                .next()
-                .unwrap_or(&change.package.name);
-            let version = [identity, "--version", change.to.as_str()];
+            // package does not allow it.
+            let version = [&pin.identity, "--version", change.to.as_str()];
             match self.resolve(project, state, &version).await? {
                 Ok(()) => report.applied.push(change.clone()),
                 Err(e) => report.skipped.push(skipped_on_apply_error(change, e)?),
@@ -609,14 +633,30 @@ impl SwiftTool {
         state: &mut ProjectMutationState,
         args: &[&str],
     ) -> Result<Result<()>> {
-        let args = ["package", "resolve"].iter().chain(args);
-        let args: Vec<String> = args.map(ToString::to_string).collect();
+        let args = [&["package", "resolve"], args].concat();
+        let resolve = async {
+            let out = self.swift(project, &args).await?;
+            if out.status.success() {
+                Ok(())
+            } else {
+                Err(self.swift.failure(&out))
+            }
+        };
         state
-            .run_native(
-                &[Utf8Path::new("Package.resolved")],
-                self.swift.run(&project.root, &args),
-                Result::is_ok,
-            )
+            .run_native(&[Utf8Path::new("Package.resolved")], resolve, Result::is_ok)
+            .await
+    }
+
+    /// Runs `swift` with `args` in `project`, whose build folder a variable can name.
+    ///
+    /// A preview has its own, so that it leaves the one of the project alone.
+    async fn swift(&self, project: &Project, args: &[&str]) -> Result<std::process::Output> {
+        let is_preview = self.previews.lock().contains(&project.root);
+        let env = is_preview.then_some(("SWIFTPM_BUILD_DIR", ".build"));
+        let args: Vec<String> = args.iter().map(ToString::to_string).collect();
+        let swift = &self.swift;
+        swift
+            .output_with_env(&project.root, &args, env.as_slice())
             .await
     }
 }
@@ -634,10 +674,17 @@ mod tests {
         postimage: ProjectMutationState,
     }
 
+    /// Swift knows `apple/swift-log` by the name of its mirror.
     #[cfg(unix)]
-    const STARTING: &str = "swift-log 1.4.0\n";
+    const STARTING: &str = indoc::indoc! {r#"
+        {"pins": [{
+          "identity": "log-mirror",
+          "location": "https://github.com/apple/swift-log",
+          "state": {"version": "1.4.0"}
+        }]}
+    "#};
     #[cfg(unix)]
-    const UPDATED: &str = "swift-log 1.5.0\n";
+    const UPDATED: &str = "the updated pins\n";
 
     /// The finished attempt of moving `apple/swift-log` to 1.5.0 in a package at `root` whose
     /// `swift` is a script that writes the updated `Package.resolved` and then exits with `status`.
@@ -648,7 +695,7 @@ mod tests {
         let script = indoc::formatdoc! {r#"
             #!/bin/sh
             [ "$*" = "package resolve" ] && touch loaded && exit
-            [ -f loaded ] && [ "$*" = "package resolve swift-log --version 1.5.0" ] || exit 1
+            [ -f loaded ] && [ "$*" = "package resolve log-mirror --version 1.5.0" ] || exit 1
             cp updated.resolved Package.resolved
             exit {status}
         "#};

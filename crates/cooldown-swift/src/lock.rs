@@ -24,6 +24,8 @@ struct LegacyObject {
 #[derive(serde::Deserialize)]
 struct Pin {
     #[serde(default)]
+    identity: Option<String>,
+    #[serde(default)]
     location: Option<String>,
     #[serde(default, rename = "repositoryURL")]
     repository_url: Option<String>,
@@ -37,13 +39,23 @@ struct PinState {
     version: Option<String>,
 }
 
-/// Parses `Package.resolved` into version-pinned `(owner/repo, version)` pairs for GitHub-hosted
-/// dependencies.
+/// A pin of a version of a package on GitHub.
+#[derive(Debug, PartialEq, Eq)]
+pub struct GithubPin {
+    /// The name Swift knows the package by, which a mirror of the repository can change.
+    pub identity: String,
+    /// The repository, as `owner/repo`.
+    pub repo: String,
+    /// The pinned version.
+    pub version: String,
+}
+
+/// Parses `Package.resolved` into the version pins of GitHub-hosted dependencies.
 ///
 /// # Errors
 ///
 /// Returns a [`CoreError`] if the file is not valid JSON.
-pub fn parse_resolved(content: &str) -> Result<Vec<(String, String)>> {
+pub fn parse_resolved(content: &str) -> Result<Vec<GithubPin>> {
     let pins = pins(content)?;
     let mut out = Vec::new();
     for pin in pins {
@@ -52,7 +64,16 @@ pub fn parse_resolved(content: &str) -> Result<Vec<(String, String)>> {
         if let (Some(loc), Some(ver)) = (location, version)
             && let Some(repo) = github_repo(&loc)
         {
-            out.push((repo, ver));
+            // The legacy format leaves out the identity, which Swift takes from the URL.
+            let identity = pin.identity.unwrap_or_else(|| {
+                let name = repo.rsplit('/').next().unwrap_or(&repo);
+                name.to_lowercase()
+            });
+            out.push(GithubPin {
+                identity,
+                repo,
+                version: ver,
+            });
         }
     }
     Ok(out)
@@ -187,7 +208,7 @@ mod tests {
             {
                 "pins": [
                     {
-                        "identity": "swift-argument-parser",
+                        "identity": "argument-parser-mirror",
                         "kind": "remoteSourceControl",
                         "location": "https://github.com/apple/swift-argument-parser.git",
                         "state": { "version": "1.2.0" }
@@ -209,10 +230,11 @@ mod tests {
             }"#};
         assert_eq!(
             parse_resolved(resolved).unwrap(),
-            vec![(
-                "apple/swift-argument-parser".to_string(),
-                "1.2.0".to_string()
-            )]
+            vec![GithubPin {
+                identity: "argument-parser-mirror".to_string(),
+                repo: "apple/swift-argument-parser".to_string(),
+                version: "1.2.0".to_string(),
+            }]
         );
     }
 
@@ -233,7 +255,11 @@ mod tests {
             }"#};
         assert_eq!(
             parse_resolved(resolved).unwrap(),
-            vec![("Alamofire/Alamofire".to_string(), "5.6.0".to_string())]
+            vec![GithubPin {
+                identity: "alamofire".to_string(),
+                repo: "Alamofire/Alamofire".to_string(),
+                version: "5.6.0".to_string(),
+            }]
         );
     }
 

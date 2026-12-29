@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- **Swift: `outdated` and dry runs leave the build folder that `SWIFTPM_BUILD_DIR` names alone.**
+- **Swift: `outdated`, `upgrade` and `fix` use the mirrors of a package,** also a mirror under another
+  name.
+
 ## v0.3.0
 
 - **`upgrade` and `fix` take less time in large Cargo workspaces.**
