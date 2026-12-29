@@ -1193,16 +1193,15 @@ fn an_upgrade_respects_the_policies_of_the_other_workspace_modules() {
 
     // The newest cobra needs go-md2man v2.0.6 of 2024.
     let upgrade = ["upgrade", "--package", cobra];
-    for run in [&[&upgrade[..], &["--dry-run"]].concat()[..], &upgrade] {
-        let held = fixture.cooldown_json(run);
+    let assert_held = |held: &support::Envelope| {
         assert!(held.ok() && held.applied_names().is_empty(), "{held:#?}");
         let row = held.items().iter().find(|row| row["name"] == cobra);
-        assert_eq!(
-            row.expect("a row")["skipped"]["offending"],
-            md2man,
-            "{held:#?}"
-        );
-    }
+        let offending = &row.expect("a row")["skipped"]["offending"];
+        assert_eq!(offending, md2man, "{held:#?}");
+    };
+    let preview = [&upgrade[..], &["--dry-run"]].concat();
+    assert_held(&fixture.cooldown_json(&preview));
+    assert_held(&fixture.cooldown_json(&upgrade));
     let after = fixture.cooldown_json(&["check"]);
     assert!(after.ok(), "{after:#?}");
 
@@ -1211,8 +1210,7 @@ fn an_upgrade_respects_the_policies_of_the_other_workspace_modules() {
     fixture.write("docs/go.work", "go 1.21\n\nuse .\n");
     let shared = fixture.root().join("go.work");
     let shared = [("GOWORK", shared.to_str().expect("a UTF-8 path"))];
-    let held = fixture.cooldown_json_env(&upgrade, &shared);
-    assert!(held.applied_names().is_empty(), "{held:#?}");
+    assert_held(&fixture.cooldown_json_env(&upgrade, &shared));
     let upgraded = fixture.cooldown_json(&upgrade);
     assert_eq!(
         upgraded.applied_names(),
