@@ -476,35 +476,41 @@ pub(crate) fn is_managed_tree(dir: &Utf8Path) -> bool {
     let (Some(name), Some(parent)) = (dir.file_name(), dir.parent()) else {
         return false;
     };
-    let beside = |manifests: &[&str]| {
-        manifests
-            .iter()
-            .any(|manifest| parent.join(manifest).is_file())
-    };
-    // Whether `dir` sits in a `holder` directory beside one of `manifests`.
-    let held = |holder: &str, manifests: &[&str]| {
-        parent.file_name() == Some(holder)
-            && parent.parent().is_some_and(|owner| {
-                manifests
-                    .iter()
-                    .any(|manifest| owner.join(manifest).is_file())
-            })
-    };
     match name {
         "node_modules" => true,
         // Mix fetches into `deps` and builds into `_build`, an umbrella's included.
-        "deps" | "_build" => beside(&["mix.exs"]),
+        "deps" | "_build" => parent.join("mix.exs").is_file(),
+        // `cargo package` unpacks each crate it packages, manifest and lock included.
+        "package" => is_held(parent, "target", &["Cargo.toml"]),
+        // A Maven build can unpack dependencies, `pom.xml` and all, under `target/dependency`.
+        "dependency" => is_held(parent, "target", &["pom.xml"]),
+        _ => is_vendored(dir),
+    }
+}
+
+/// Whether `dir` holds dependencies that a tool copied into the project's `vendor` directory.
+pub(crate) fn is_vendored(dir: &Utf8Path) -> bool {
+    let (Some(name), Some(parent)) = (dir.file_name(), dir.parent()) else {
+        return false;
+    };
+    match name {
         // `go mod vendor` and `go work vendor` record what they copied in `modules.txt`.
         "vendor" => dir.join("modules.txt").is_file(),
-        // `cargo package` unpacks each crate it packages, manifest and lock included.
-        "package" => held("target", &["Cargo.toml"]),
-        // A Maven build can unpack dependencies, `pom.xml` and all, under `target/dependency`.
-        "dependency" => held("target", &["pom.xml"]),
         // Bundler installs gems into `vendor/bundle` and caches them, Git sources included, in
         // `vendor/cache`; a gem can ship its own `Gemfile.lock`.
-        "bundle" | "cache" => held("vendor", &["Gemfile", "gems.rb"]),
+        "bundle" | "cache" => is_held(parent, "vendor", &["Gemfile", "gems.rb"]),
         _ => false,
     }
+}
+
+/// Whether `parent` is a `holder` directory beside one of `manifests`.
+fn is_held(parent: &Utf8Path, holder: &str, manifests: &[&str]) -> bool {
+    parent.file_name() == Some(holder)
+        && parent.parent().is_some_and(|owner| {
+            manifests
+                .iter()
+                .any(|manifest| owner.join(manifest).is_file())
+        })
 }
 
 /// Whether `path` (a directory) is excluded, matching its path relative to `root` against the

@@ -41,6 +41,8 @@
   have a login in its URL. Delete the traces of v0.2.0 if yours has one.
 - **Breaking:** **`--offline` reports an error when the cache lacks required release data.**
   `check`, `upgrade` and `fix` exit with 4, and `outdated` marks the affected rows as errors.
+- **Go: `outdated` and `upgrade --dry-run` work with a `replace` that names a linked folder,** and with
+  packages in a folder named `vendor` or `testdata`.
 - **Go workspace modules still show age findings in `check` when `go mod tidy` fails.**
   `upgrade`, `fix` and `outdated` explain once per module why they cannot plan changes.
 - **Go: `upgrade` no longer picks a retracted version when Go names no versions of a module.**
