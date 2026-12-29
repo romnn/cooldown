@@ -3377,8 +3377,8 @@ mod tests {
         Ok(())
     }
 
-    /// Every local source of the lock is a root: the preview copy decides which of them its walk of
-    /// the project does not reach.
+    /// Every local source of the lock is a root, also one in the project, which the walk of the preview
+    /// copy can skip.
     /// The project itself and stale entries pointing at removed paths contribute nothing.
     #[tokio::test]
     async fn external_resolve_roots_read_local_sources_from_the_lock() {

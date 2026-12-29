@@ -119,15 +119,10 @@ impl ProjectCopy {
             }
             None => scratch_root,
         };
-        let mut rebase = StagedRebase {
+        let rebase = StagedRebase {
             ancestor,
             scratch_root,
-            roots: Vec::new(),
         };
-        rebase.roots = roots
-            .iter()
-            .filter_map(|root| rebase.rebase(root))
-            .collect();
         for root in &roots {
             let Some(dest) = rebase.rebase(root) else {
                 continue;
@@ -210,9 +205,6 @@ impl ProjectCopy {
 struct StagedRebase {
     ancestor: camino::Utf8PathBuf,
     scratch_root: camino::Utf8PathBuf,
-    /// The positions of the external roots in the copy.
-    /// Each is staged by itself, so the walk of a directory around it leaves it out.
-    roots: Vec<camino::Utf8PathBuf>,
 }
 
 impl StagedRebase {
@@ -371,8 +363,7 @@ fn copy_project_tree_inner(
         let to = dest.join(&name);
         let child_rel = rel.join(&name);
         if file_type.is_dir() {
-            let is_root = rebase.is_some_and(|rebase| rebase.roots.iter().any(|root| *root == to));
-            if is_root || should_prune_dir(&from, &child_rel, inputs) {
+            if should_prune_dir(&from, &child_rel, inputs) {
                 continue;
             }
             copy_project_tree_inner(&from, &to, &child_rel, inputs, rebase)?;
