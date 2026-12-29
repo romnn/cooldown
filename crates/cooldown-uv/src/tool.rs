@@ -46,8 +46,9 @@ pub struct UvTool {
     http: SharedHttp,
     pypi: PyPi,
     uv: Uv,
-    /// The packages that PyPI does not have as locked, and whose index left releases undated.
-    undated: parking_lot::Mutex<BTreeSet<String>>,
+    /// The packages that PyPI does not have as locked and whose index does not tell enough, each
+    /// with what is missing.
+    index_gaps: parking_lot::Mutex<BTreeSet<(String, String)>>,
 }
 
 impl UvTool {
@@ -58,7 +59,7 @@ impl UvTool {
             uv: Uv::new(http.options().offline),
             pypi: PyPi::new(http.clone()),
             http,
-            undated: parking_lot::Mutex::default(),
+            index_gaps: parking_lot::Mutex::default(),
         }
     }
 
@@ -72,27 +73,31 @@ impl UvTool {
         dep: &Dependency,
         pypi: Result<Vec<RawRelease>>,
     ) -> Result<Vec<RawRelease>> {
-        let locked = |release: &RawRelease| {
-            version::same_version(release.version.as_str(), dep.current.as_str())
+        let current = dep.current.as_str();
+        let locked =
+            |release: &RawRelease| version::same_version(release.version.as_str(), current);
+        let pypi = match pypi {
+            Ok(releases) if releases.iter().any(locked) => return Ok(releases),
+            Err(CoreError::NotFound(_)) => None,
+            pypi => Some(pypi?),
         };
-        match &pypi {
-            Ok(releases) if !releases.iter().any(locked) => {}
-            Err(CoreError::NotFound(_)) => {}
-            _ => return pypi,
-        }
         let name = &dep.package.name;
-        let listing = simple::releases(&self.http, index, name, &dep.current, &[]).await;
-        let undated = |release: &RawRelease| {
-            release.published_at.is_none()
-                && version::compare(release.version.as_str(), dep.current.as_str()).is_ge()
+        let err = match simple::releases(&self.http, index, name, &dep.current, &[]).await {
+            Ok(listed) => {
+                if listed.iter().any(|release| {
+                    release.published_at.is_none()
+                        && version::compare(release.version.as_str(), current).is_ge()
+                }) {
+                    self.index_gap(dep, UNDATED);
+                }
+                return Ok(listed);
+            }
+            // Nothing but the index knows a private package, so its outage is no answer.
+            Err(err) if pypi.is_none() && err.is_transient() => return Err(err),
+            Err(err) => err,
         };
-        if !listing
-            .as_ref()
-            .is_ok_and(|listed| !listed.iter().any(undated))
-        {
-            self.undated.lock().insert(name.clone());
-        }
-        listing.or_else(|err| pypi.map_err(|_| err))
+        self.index_gap(dep, &unread(&err));
+        Ok(pypi.unwrap_or_default())
     }
 
     /// The date that `index` gives the locked `artifacts` of `dep`.
@@ -103,16 +108,32 @@ impl UvTool {
         artifacts: &[cooldown_core::ArtifactId],
     ) -> Option<Timestamp> {
         let name = &dep.package.name;
-        let listing = simple::releases(&self.http, index, name, &dep.current, artifacts).await;
-        let mut listed = listing.iter().flatten();
+        let listed = simple::releases(&self.http, index, name, &dep.current, artifacts)
+            .await
+            .inspect_err(|err| self.index_gap(dep, &unread(err)))
+            .ok()?;
         let date = listed
+            .iter()
             .find(|release| version::same_version(release.version.as_str(), dep.current.as_str()))
             .and_then(|release| published_at_for_artifacts(&release.artifacts, artifacts));
         if date.is_none() {
-            self.undated.lock().insert(name.clone());
+            self.index_gap(dep, UNDATED);
         }
         date
     }
+
+    fn index_gap(&self, dep: &Dependency, gap: &str) {
+        let gap = cooldown_core::redact::url_secrets(gap);
+        let name = dep.package.name.clone();
+        self.index_gaps.lock().insert((name, gap));
+    }
+}
+
+/// What an index leaves out that serves its files without upload dates.
+const UNDATED: &str = "its index gives cooldown no upload dates";
+
+fn unread(err: &CoreError) -> String {
+    format!("cooldown cannot read its index ({err})")
 }
 
 fn classify_quality(v: &str) -> ReleaseQuality {
@@ -529,15 +550,13 @@ impl ToolRead for UvTool {
 #[async_trait]
 impl ReleaseFetcher for UvTool {
     fn release_warnings(&self) -> Vec<Diagnostic> {
-        let warning = |name: &String| {
-            let message = format!(
-                "{name}: its index gives cooldown no upload dates, so updates can be missing"
-            );
+        let warning = |(name, gap): &(String, String)| {
+            let message = format!("updates can be missing, since {gap}");
             Diagnostic::new(DiagnosticKind::UnknownAge, message)
                 .with_tool(UV_ID.as_str())
                 .with_package(name)
         };
-        self.undated.lock().iter().map(warning).collect()
+        self.index_gaps.lock().iter().map(warning).collect()
     }
 
     async fn releases(
@@ -1665,8 +1684,12 @@ mod tests {
                 let head: Vec<_> = request.take_while(|line| !line.is_empty()).collect();
                 let path = head.first().and_then(|line| line.split(' ').nth(1));
                 let page = pages.iter().find(|(page, _)| Some(*page) == path);
-                let (status, body) =
-                    page.map_or(("404 Not Found", ""), |(_, body)| ("200 OK", body));
+                let (status, body) = match (page, path) {
+                    (Some((_, body)), _) => ("200 OK", *body),
+                    (None, Some(path)) if path.starts_with("/refused/") => ("401 Unauthorized", ""),
+                    (None, Some(path)) if path.starts_with("/down/") => ("400 Bad Request", ""),
+                    _ => ("404 Not Found", ""),
+                };
                 let length = body.len();
                 let _ = write!(
                     stream,
@@ -1741,7 +1764,7 @@ mod tests {
                     versions.collect::<Vec<_>>()
                 });
             let warned = !tool.release_warnings().is_empty();
-            tool.undated.lock().clear();
+            tool.index_gaps.lock().clear();
             let dated = tool
                 .locked_release(&dep, &fetch)
                 .await?
@@ -1770,8 +1793,15 @@ mod tests {
         let (versions, dated, warned) = ask("simple", "own", "1.0").await?;
         assert_eq!(versions?, ["0.9", "1.0"]);
         assert!(!dated && warned);
-        let (versions, ..) = ask("login", "own", "1.0").await?;
-        std::assert_matches!(versions, Err(CoreError::Parse(_)));
+        // Nobody tells cooldown the releases of a private package behind a login.
+        for index in ["login", "refused"] {
+            let (versions, dated, warned) = ask(index, "own", "1.0").await?;
+            assert_eq!(versions?, Vec::<String>::new());
+            assert!(!dated && warned);
+        }
+        // An index that is down says nothing about them.
+        let (versions, ..) = ask("down", "own", "1.0").await?;
+        std::assert_matches!(versions, Err(CoreError::Transient(_)));
         Ok(())
     }
 

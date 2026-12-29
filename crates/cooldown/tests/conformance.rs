@@ -5538,6 +5538,35 @@ async fn fix_strict_fails_when_a_violation_is_left_unresolved() {
     assert_eq!(out.warnings[0].kind, DiagnosticKind::Held);
 }
 
+/// The lock can date a package that no registry lists for cooldown, such as a private one. `check`
+/// rejects it when it is too young, so `fix` holds it instead of finding nothing to do.
+#[tokio::test]
+async fn fix_holds_a_violation_whose_releases_nobody_lists() {
+    let TmpRoot { guard: _g, root } = tmp_root();
+    let young = release_named(&too_fresh_fix_releases(), "v1.0.2");
+    let locked = HashMap::from([("a".to_string(), young)]);
+    let ws = workspace(
+        fake(
+            root,
+            vec![dep("a", "v1.0.2", true)],
+            Vec::new(),
+            HashMap::new(),
+            locked,
+        ),
+        Baseline::default(),
+    );
+    let mut opts = opts();
+    opts.strict = true;
+
+    let out = ws.fix(&opts).await;
+
+    assert_eq!(out.exit, Exit::Policy);
+    assert_eq!(out.items, []);
+    assert_eq!(out.warnings.len(), 1);
+    assert_eq!(out.warnings[0].kind, DiagnosticKind::Held);
+    assert_eq!(out.warnings[0].package.as_deref(), Some("a"));
+}
+
 #[tokio::test]
 async fn fix_downgrades_exact_pin_when_opted_in() {
     let TmpRoot { guard: _g, root } = tmp_root();

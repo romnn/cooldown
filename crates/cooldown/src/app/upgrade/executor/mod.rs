@@ -53,7 +53,7 @@ use cooldown_core::{
     exceeds_max_major,
 };
 use std::cmp::Ordering;
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::ops::ControlFlow;
 use std::sync::Arc;
 
@@ -3202,6 +3202,7 @@ impl<'a, 'b> ProjectUpgradeExecutor<'a, 'b> {
             }
         }
         if self.acc.facts.is_none() {
+            self.warn_of_unknown_ages(&judged);
             return;
         }
         // A row speaks about the starting copy, whichever pass moves it. So the window, the age
@@ -3223,6 +3224,41 @@ impl<'a, 'b> ProjectUpgradeExecutor<'a, 'b> {
             .collect();
         if let Some(facts) = &mut self.acc.facts {
             facts.copies = Some(copies);
+        }
+    }
+
+    /// Names the declared packages that the plan leaves out because no registry lists the locked
+    /// version for cooldown, such as those of a private one.
+    ///
+    /// `outdated` has a row for each of them.
+    fn warn_of_unknown_ages(&mut self, judged: &[FetchedRelease<Judged>]) {
+        let copies: BTreeSet<_> = judged
+            .iter()
+            .filter(|fact| {
+                // An undated newer release is a candidate, and says nothing about the locked one.
+                let unknown = |judged: &Judged| {
+                    judged.verdict.status == Status::UnknownAge
+                        && judged.verdict.candidates.is_empty()
+                };
+                fact.dependency.direct && fact.result.as_ref().is_ok_and(unknown)
+            })
+            .map(|fact| {
+                let dep = &fact.dependency;
+                format!("{} {}", dep.package.name, dep.current)
+            })
+            .collect();
+        if copies.is_empty() {
+            return;
+        }
+        let copies = copies.into_iter().collect::<Vec<_>>().join(", ");
+        let warning = Diagnostic::new(
+            DiagnosticKind::UnknownAge,
+            format!("no upgrade is planned for packages of unknown age: {copies}"),
+        )
+        .with_tool(self.ctx.tool_name())
+        .with_project(self.project_label());
+        if !self.acc.warnings.contains(&warning) {
+            self.acc.warnings.push(warning);
         }
     }
 
@@ -3540,6 +3576,29 @@ impl<'a, 'b> ProjectUpgradeExecutor<'a, 'b> {
                 self.ctx.opts.fanout(),
             )
             .await;
+        // No listed release can be told older than a locked version that is missing there. Its own
+        // date can still be known, as from the lock, and `check` judges it by that.
+        let (listed, unlisted): (Vec<_>, Vec<_>) = fetched.into_iter().partition(|fact| {
+            let locked = |release: &Release| release.version == fact.dependency.current;
+            let releases = fact.result.as_ref();
+            releases.map_or(true, |releases| releases.iter().any(locked))
+        });
+        let locked = self
+            .ws
+            .fetch_locked_releases(
+                self.ctx.reader,
+                unlisted.into_iter().map(|fact| fact.dependency).collect(),
+                &fctx,
+                self.ctx.progress,
+                self.ctx.opts.fanout(),
+            )
+            .await;
+        let fetched = listed
+            .into_iter()
+            .chain(locked.into_iter().map(|fact| FetchedRelease {
+                result: fact.result.map(|locked| vec![locked]),
+                dependency: fact.dependency,
+            }));
         let mut evaluated = Vec::new();
         let mut violations: HashSet<(String, String)> = HashSet::new();
         for FetchedRelease {

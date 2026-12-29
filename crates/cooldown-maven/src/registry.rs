@@ -115,6 +115,8 @@ impl MavenCentral {
     /// The releases of `coord` the repository metadata lists, plus `pin` when it is missing, each
     /// dated by its own POM.
     ///
+    /// There are none when Central has no metadata for `coord`.
+    ///
     /// A POM that gives no usable date, such as a missing or relocated one, leaves only its own
     /// version undated.
     /// A POM that cannot be read fails the whole listing instead: an undated version is never
@@ -125,12 +127,11 @@ impl MavenCentral {
     ///
     /// # Errors
     ///
-    /// Returns [`CoreError::NotFound`] when Central has no metadata for `coord`, the errors of
-    /// reading the metadata, and those of reading any version's POM.
+    /// Returns the errors of reading the metadata, and those of reading any version's POM.
     async fn listing(&self, coord: &str, pin: &str) -> Result<Vec<RawRelease>, CoreError> {
         let coordinate = coordinate(coord)?;
         let Some(mut versions) = self.listed_versions(coordinate).await? else {
-            return Err(CoreError::NotFound(coord.to_string()));
+            return Ok(Vec::new());
         };
         if !is_snapshot(pin) && !versions.iter().any(|listed| listed == pin) {
             versions.push(pin.to_string());
@@ -654,18 +655,18 @@ mod tests {
         assert_eq!(listed.len(), 4);
     }
 
-    /// An artifact Central has no metadata for is not found.
+    /// An artifact Central has no metadata for has no releases, not even the pin.
     #[tokio::test]
-    async fn an_artifact_without_metadata_is_not_found() {
+    async fn an_artifact_without_metadata_has_no_releases() {
         let central = serve(|_| not_found()).await;
         let cache = tempfile::tempdir().expect("cache");
 
-        let error = client(&central, &cache)
+        let releases = client(&central, &cache)
             .releases(&package(), &listed())
             .await
-            .expect_err("no metadata");
+            .expect("no failure");
 
-        assert!(matches!(error, CoreError::NotFound(_)), "{error}");
+        assert!(releases.is_empty(), "{releases:?}");
     }
 
     /// A pin is dated by its own POM alone, without the metadata, and a pin without a POM has

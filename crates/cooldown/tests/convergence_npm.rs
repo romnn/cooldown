@@ -824,6 +824,60 @@ fn upgrade_preserves_a_tilde_range_when_landing_an_npm_major() {
     assert_eq!(lock_after, fixture.read_bytes("package-lock.json"));
 }
 
+/// A package from a registry cooldown does not read, here JSR's npm registry, has an unknown age.
+/// It stays where it is and is named, while the other upgrades land and the run succeeds.
+#[test]
+fn upgrade_leaves_a_package_of_another_registry_alone() {
+    skip_if_missing!("npm");
+    let manifest = |range: &str| {
+        formatdoc! {r#"
+            {{
+              "name": "cooldown-npm-other-registry",
+              "version": "0.1.0",
+              "private": true,
+              "dependencies": {{ "@jsr/std__path": "{range}1.0.8", "is-number": "{range}6.0.0" }}
+            }}
+        "#}
+    };
+    let fixture = Fixture::new().tag_independent();
+    fixture.write(
+        ".npmrc",
+        &format!("{NPMRC}@jsr:registry=https://npm.jsr.io\n"),
+    );
+    // The exact versions seed the lock, and the ranges then leave room for upgrades.
+    for range in ["", "^"] {
+        fixture.write("package.json", &manifest(range));
+        fixture
+            .run_tool(
+                "npm",
+                &["install", "--package-lock-only", "--ignore-scripts"],
+                &[],
+            )
+            .expect_success();
+    }
+
+    let outdated = fixture.cooldown_json(&["outdated", "--major", "--freeze", FREEZE]);
+    assert_eq!(
+        outdated.outdated_with_status("unknown_age"),
+        ["@jsr/std__path".to_string()].into()
+    );
+    assert_eq!(outdated.summary_errors(), 0, "{outdated:?}");
+
+    let report = fixture.cooldown_json(&["upgrade", "--major", "--freeze", FREEZE]);
+    assert!(report.ok(), "{report:?}");
+    assert_eq!(report.applied_names(), ["is-number".to_string()].into());
+    assert_eq!(
+        package_lock_version(&fixture, "@jsr/std__path").as_deref(),
+        Some("1.0.8")
+    );
+    let warnings = report.warnings_of_kind("unknown_age");
+    assert_eq!(warnings.len(), 1, "{report:?}");
+    assert!(
+        warnings[0].message.ends_with(": @jsr/std__path 1.0.8"),
+        "{warnings:?}"
+    );
+}
+
 /// A plain npm relock must recopy cooldown's restored root range instead of retaining the exact
 /// pin's saved caret range in `package-lock.json`.
 #[test]

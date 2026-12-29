@@ -52,6 +52,8 @@ struct LockedVersion {
     kind: Kind,
     name: String,
     version: String,
+    /// The index or URL a Python package comes from, unless it is PyPI.
+    index: Option<String>,
 }
 
 /// What every binding of one [`LockedVersion`] says of it.
@@ -231,6 +233,8 @@ impl ToolRead for PixiTool {
                     kind: slot.kind,
                     name: slot.name.clone(),
                     version: binding.version.clone(),
+                    index: (slot.kind == Kind::Pypi && binding.source != lock::PUBLIC_PYPI)
+                        .then(|| binding.source.clone()),
                 })
                 .or_default();
             bound.capped |= binding.capped;
@@ -244,6 +248,7 @@ impl ToolRead for PixiTool {
                 kind,
                 name,
                 version: current,
+                index,
             } = locked;
             // A package is direct wherever the manifest declares it, though cooldown lands only
             // what the top-level tables pin.
@@ -254,7 +259,8 @@ impl ToolRead for PixiTool {
                 continue;
             }
             deps.push(Dependency {
-                package: PackageId::new(PIXI_ID, name, Some(registry_of(kind).to_owned())),
+                package: PackageId::new(PIXI_ID, name, Some(registry_of(kind).to_owned()))
+                    .with_index(index.as_deref()),
                 // No advisory-database ecosystem maps conda channels (see `capabilities`), so no
                 // package carries an advisory identity.
                 advisory_identity: None,
@@ -295,10 +301,15 @@ impl ReleaseFetcher for PixiTool {
             // The client reads conda-forge only, which may have another package of that name.
             return Ok(vec![locked_release(dep, locked_age(&dep.artifacts))]);
         }
-        let raw: Vec<RawRelease> = self
+        let listed = self
             .registry(dep)
             .releases(&dep.package, &dep.current)
-            .await?;
+            .await;
+        let raw: Vec<RawRelease> = match listed {
+            // Another index can have a private package, which PyPI does not know.
+            Err(CoreError::NotFound(_)) if dep.package.index().is_some() => Vec::new(),
+            listed => listed?,
+        };
         let versions = versions_of(registry);
         let mut releases = build_registry_releases(dep.current.as_str(), raw, versions);
         if registry == Some(CONDA) {
@@ -468,6 +479,55 @@ mod tests {
         assert_eq!(locked_age(&dated), Some(newer));
         let undated = observed(&[binding("a", Some(newer)), binding("b", None)]);
         assert_eq!(locked_age(&undated), None);
+        Ok(())
+    }
+
+    /// Only the lock tells a private package of another index from one that PyPI lost.
+    #[tokio::test]
+    async fn a_python_package_says_which_index_it_comes_from() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let root = Utf8Path::from_path(dir.path())
+            .ok_or_else(|| CoreError::PathEncoding("non-UTF-8 temporary directory".into()))?;
+        std::fs::write(
+            root.join(LOCKFILE),
+            indoc::indoc! {"
+                version: 7
+                environments:
+                  default:
+                    packages:
+                      linux-64:
+                      - pypi: https://files.pythonhosted.org/packages/aa/idna-3.6-py3-none-any.whl
+                      - pypi: https://quay.example/files/lantern-1.0-py3-none-any.whl
+                      osx-64:
+                      - pypi: https://quay.example/files/idna-3.6-py3-none-any.whl
+                packages:
+                - pypi: https://files.pythonhosted.org/packages/aa/idna-3.6-py3-none-any.whl
+                  name: idna
+                  version: '3.6'
+                - pypi: https://quay.example/files/idna-3.6-py3-none-any.whl
+                  name: idna
+                  version: '3.6'
+                  index: https://quay.example/simple
+                - pypi: https://quay.example/files/lantern-1.0-py3-none-any.whl
+                  name: lantern
+                  version: '1.0'
+                  index: https://quay.example/simple
+            "},
+        )?;
+        let http = SharedHttp::new(
+            root.join("cache"),
+            cooldown_registry::HttpOptions::default(),
+        )?;
+        let tool = PixiTool::from_http(http);
+        let project = Project::detected(root.to_owned(), PIXI_ID, root.join(LOCKFILE));
+
+        let deps = tool.dependencies(&project, DepScope::Graph).await?;
+        let indexes: Vec<_> = deps
+            .iter()
+            .map(|dep| (dep.package.name.as_str(), dep.package.index()))
+            .collect();
+        let quay = Some("https://quay.example/simple");
+        assert_eq!(indexes, [("idna", None), ("idna", quay), ("lantern", quay)]);
         Ok(())
     }
 

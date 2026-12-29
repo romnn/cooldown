@@ -4,7 +4,7 @@ use crate::artifact::{artifact_id_from_filename, newest_or_none, offers_every};
 use crate::{artifact, version};
 use cooldown_adapter_util::pep503_normalize;
 use cooldown_core::{ArtifactId, CoreError, RawArtifact, RawRelease, Result, Version};
-use cooldown_registry::SharedHttp;
+use cooldown_registry::{Listing, SharedHttp, ttl};
 use html5gum::{Token, Tokenizer};
 use percent_encoding::percent_decode_str;
 use std::collections::BTreeMap;
@@ -130,9 +130,21 @@ pub(crate) async fn releases(
                 && offers_every(&release.artifacts, required)
         })
     };
-    let http = http.with_accept(ACCEPT);
-    let parse = |body: &str| parse(&name, body);
-    let releases = http.get_listing(url.as_str(), parse, lists).await?;
+    let http = &http.with_accept(ACCEPT);
+    let page = url.as_str();
+    let parse = &|body: &str| parse(&name, body);
+    let fetch = |ttl| async move {
+        let response = http.get(page, ttl).await?;
+        // Asking again changes nothing, unlike after any other failure.
+        if matches!(response.status, 401 | 403) {
+            let status = response.status;
+            return Err(CoreError::Config(format!(
+                "{page}: HTTP {status}, and cooldown does not use uv's login"
+            )));
+        }
+        Listing::read(page, &response, parse)
+    };
+    let releases = http.listing_with(page, ttl::LISTING, fetch, lists).await?;
     releases.ok_or_else(|| {
         CoreError::NotFound(format!(
             "{name} at {url}. Check the index in uv.lock. Flat indexes are unsupported"
