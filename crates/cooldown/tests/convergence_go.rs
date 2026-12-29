@@ -1063,21 +1063,29 @@ fn write_module(fixture: &Fixture, name: &str, dependency: &str, version: &str) 
         .expect_success();
 }
 
-/// The copy that a preview works on has a package in a directory named `target` (#490).
+/// The copy that a preview works on has the packages the module imports, also from a directory that
+/// another tool would generate (#490) or that `./...` does not match (#504).
+/// What `go mod vendor` copied is left out, and Go does not read it either.
 #[test]
-fn a_preview_reads_a_package_named_target() {
+fn a_preview_reads_packages_whatever_their_directory_is_named() {
     skip_if_missing!("go");
     let fixture = Fixture::new();
     write_module(&fixture, "app", "github.com/spf13/pflag", "v1.0.5");
-    fixture.write("app/internal/target/target.go", "package target\n");
-    fixture.write(
-        "app/target.go",
-        indoc! {r#"
-            package app
+    let directories = ["internal/target", "internal/vendor", "testdata/helper"];
+    for (number, directory) in directories.iter().enumerate() {
+        fixture.write(&format!("app/{directory}/package.go"), "package imported\n");
+        fixture.write(
+            &format!("app/import{number}.go"),
+            &formatdoc! {r#"
+                package app
 
-            import _ "example.com/app/internal/target"
-        "#},
-    );
+                import _ "example.com/app/{directory}"
+            "#},
+        );
+    }
+    fixture
+        .run_tool("go", &["-C", "app", "mod", "vendor"], &[("GOFLAGS", "")])
+        .expect_success();
 
     // pflag v1.0.6 is of 2025-01-09.
     let freeze = ["--freeze", "2025-02-01T00:00:00Z"];
@@ -1338,6 +1346,24 @@ fn a_preview_reads_a_module_that_a_replace_takes_from_a_directory() {
     let fixture = Fixture::new();
     fixture.write("lib/go.mod", "module example.com/lib\n\ngo 1.21\n");
     fixture.write("lib/lib.go", "package lib\n");
+    assert_preview_agrees_with_upgrade(&fixture);
+}
+
+/// The `replace` can name a link to the directory (#503).
+#[cfg(unix)]
+#[test]
+fn a_preview_reads_a_module_that_a_replace_takes_from_a_link() {
+    skip_if_missing!("go");
+    let fixture = Fixture::new();
+    fixture.write("modules/lib/go.mod", "module example.com/lib\n\ngo 1.21\n");
+    fixture.write("modules/lib/lib.go", "package lib\n");
+    std::os::unix::fs::symlink("modules/lib", fixture.root().join("lib")).expect("link the module");
+    assert_preview_agrees_with_upgrade(&fixture);
+}
+
+/// Asserts that a preview of `app`, which takes a module from `../lib`, finds the target that
+/// `upgrade` lands.
+fn assert_preview_agrees_with_upgrade(fixture: &Fixture) {
     fixture.write(
         "app/go.mod",
         indoc! {"

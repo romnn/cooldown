@@ -1096,8 +1096,6 @@ pub const PREVIEW_PRUNED_DIRS: &[&str] = &[
     ".svn",
     "__pycache__",
     "node_modules",
-    "vendor",
-    "testdata",
 ];
 
 /// Whether the selective preview copy would drop an in-tree directory at `rel`
@@ -3515,7 +3513,7 @@ mod tests {
     async fn external_resolve_roots_include_in_tree_directory_sources_the_copy_prunes() {
         let base = tempfile::tempdir().expect("tempdir");
         let base_path = base.path();
-        std::fs::create_dir_all(base_path.join("project/vendor/mylib")).expect("mkdir");
+        std::fs::create_dir_all(base_path.join("project/node_modules/mylib")).expect("mkdir");
         std::fs::create_dir_all(base_path.join("project/.deps/hidden")).expect("mkdir");
         std::fs::create_dir_all(base_path.join("project/sub")).expect("mkdir");
         let root = Utf8PathBuf::from_path_buf(base_path.join("project")).expect("utf8 path");
@@ -3532,7 +3530,7 @@ mod tests {
             [[package]]
             name = "mylib"
             version = "0.1.0"
-            source = { directory = "vendor/mylib" }
+            source = { directory = "node_modules/mylib" }
 
             [[package]]
             name = "hidden"
@@ -3568,8 +3566,8 @@ mod tests {
         };
         assert_eq!(
             roots,
-            vec![canonical(".deps/hidden"), canonical("vendor/mylib")],
-            "directory sources the copy prunes (vendor/, a top-level dot-dir) are staged; an \
+            vec![canonical(".deps/hidden"), canonical("node_modules/mylib")],
+            "directory sources the copy prunes (node_modules/, a top-level dot-dir) are staged; an \
              unpruned in-tree directory contributes nothing"
         );
     }

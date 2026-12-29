@@ -5,8 +5,9 @@
 
 use cooldown_core::{CoreError, Project, ResolveInputs};
 
-/// Directory names pruned from every selective copy walk, beside the caches that [`is_cache`]
-/// recognizes: `target` and `venv` are ordinary package names in Go, for example. Mirrored by
+/// Directory names pruned from every selective copy walk, beside the directories that
+/// [`is_generated`] recognizes: `target`, `venv`, `vendor` and `testdata` are ordinary package names in
+/// Go, for example. Mirrored by
 /// `cooldown_uv::PREVIEW_PRUNED_DIRS`, which the uv adapter uses to surface in-tree directory
 /// sources the copy would otherwise drop; a test below pins the two lists equal.
 const SKIP_DIRS: &[&str] = &[
@@ -17,8 +18,6 @@ const SKIP_DIRS: &[&str] = &[
     ".svn",
     "__pycache__",
     "node_modules",
-    "vendor",
-    "testdata",
 ];
 
 /// A project copied into a throwaway temp directory.
@@ -86,27 +85,14 @@ impl ProjectCopy {
         // one way this canonicalization spells them: an adapter may hand a root through a link,
         // or on Windows without the verbatim `\\?\` prefix this adds, and a root spelled
         // otherwise would match no prefix and be silently left out of the copy.
-        let canonical = |path: &camino::Utf8Path| {
-            std::fs::canonicalize(path.as_std_path())
-                .ok()
-                .and_then(|path| camino::Utf8PathBuf::from_path_buf(path).ok())
-                .unwrap_or_else(|| path.to_owned())
-        };
         let canonical_root = canonical(&project.root);
-        // A resolver opens a file by the name it found, even for a symlink.
-        // Canonicalize its directory only, keeping in-tree paths through linked directories too.
+        let mut links = Vec::new();
+        // An in-tree file keeps its path through linked directories.
         let roots: Vec<_> = external_roots
             .iter()
-            .map(|root| {
-                if let Some(rel) = in_tree_file(root, &project.root) {
-                    canonical_root.join(rel)
-                } else if root.is_file()
-                    && let (Some(parent), Some(name)) = (root.parent(), root.file_name())
-                {
-                    canonical(parent).join(name)
-                } else {
-                    canonical(root)
-                }
+            .map(|root| match in_tree_file(root, &project.root) {
+                Some(rel) => canonical_root.join(rel),
+                None => follow_links(root, &project.root, &mut links),
             })
             .collect();
         let external_roots = roots.as_slice();
@@ -114,8 +100,10 @@ impl ProjectCopy {
         // root itself anchors the rebase: nothing extra is staged, but the walk still needs the
         // mapping to recreate an in-tree symlink whose canonical target is also in-tree at that
         // target's copy-relative position.
-        let ancestor = staging_ancestor(&canonical_root, external_roots)
-            .unwrap_or_else(|| canonical_root.clone());
+        let mut staged = roots.clone();
+        staged.extend(links.iter().map(|link| link.at.clone()));
+        let ancestor =
+            staging_ancestor(&canonical_root, &staged).unwrap_or_else(|| canonical_root.clone());
         let source_spelling = if ancestor == canonical_root {
             project.root.clone()
         } else {
@@ -165,6 +153,15 @@ impl ProjectCopy {
             inputs,
             Some(&rebase),
         )?;
+
+        for Link { at, target } in &links {
+            if let Some(at) = rebase.rebase(at).filter(|at| !at.is_symlink())
+                && let Some(parent) = at.parent()
+            {
+                std::fs::create_dir_all(parent)?;
+                rebase.link(target, at.as_std_path());
+            }
+        }
 
         let copied_manifest = project_dest.join(manifest_rel);
         let copied = Project {
@@ -229,6 +226,66 @@ impl StagedRebase {
             self.scratch_root.join(rel)
         })
     }
+
+    /// Creates a link at `link` in the copy to the staged position of the canonical `target`, if it
+    /// has one.
+    ///
+    /// Best-effort, like unreadable entries: a preview that cannot create the link (e.g. missing
+    /// symlink privilege on Windows) degrades to the dangling-reference failure it would have hit
+    /// anyway.
+    fn link(&self, target: &camino::Utf8Path, link: &std::path::Path) {
+        if let Some(staged) = self.rebase(target)
+            && let Err(err) = create_symlink(staged.as_std_path(), target.as_std_path(), link)
+        {
+            tracing::debug!(path = %link.display(), error = %err, "skipping symlink while staging project copy");
+        }
+    }
+}
+
+fn canonical(path: &camino::Utf8Path) -> camino::Utf8PathBuf {
+    std::fs::canonicalize(path.as_std_path())
+        .ok()
+        .and_then(|path| camino::Utf8PathBuf::from_path_buf(path).ok())
+        .unwrap_or_else(|| path.to_owned())
+}
+
+/// A link to a directory on the way to a staged root, which the copy needs under the same name.
+struct Link {
+    /// The link itself, in its canonical directory.
+    at: camino::Utf8PathBuf,
+    /// The canonical path of the directory.
+    target: camino::Utf8PathBuf,
+}
+
+/// The canonical path of `root`, with the links that lead there from where it leaves the way to
+/// `project_root` added to `links`.
+///
+/// A linked file keeps its own name, since a resolver opens a file by the name it found.
+fn follow_links(
+    root: &camino::Utf8Path,
+    project_root: &camino::Utf8Path,
+    links: &mut Vec<Link>,
+) -> camino::Utf8PathBuf {
+    let mut above = project_root.ancestors();
+    let shared = above.find(|above| root.starts_with(above));
+    let Some((shared, below)) = shared.and_then(|it| Some((it, root.strip_prefix(it).ok()?)))
+    else {
+        return canonical(root);
+    };
+    let mut path = canonical(shared);
+    for name in below {
+        let at = path.join(name);
+        path = if at.is_file() {
+            at.clone()
+        } else {
+            canonical(&at)
+        };
+        if at.is_symlink() && path != at {
+            let target = path.clone();
+            links.push(Link { at, target });
+        }
+    }
+    path
 }
 
 /// The deepest common ancestor of the project root and every external dependency root — the
@@ -265,8 +322,7 @@ fn staging_ancestor(
 /// Recursively copies the inputs selected by a generic preview adapter into `dest`.
 ///
 /// Only the directory structure needed to place selected files is recreated.
-/// Virtual environments, VCS metadata, dependency stores, build output, and vendored/testdata trees
-/// are pruned.
+/// Virtual environments, VCS metadata, dependency stores, build output, and vendored trees are pruned.
 /// Dot-prefixed directories are traversed only for explicit [`ResolveInputs::path_prefixes`].
 /// With a `rebase` context, a symlink whose canonical target falls under the staging ancestor is
 /// recreated pointing at the staged position of that target; other symlinks are skipped.
@@ -311,7 +367,7 @@ fn copy_project_tree_inner(
         let to = dest.join(&name);
         let child_rel = rel.join(&name);
         if file_type.is_dir() {
-            if should_prune_dir(&name, &child_rel, inputs) || is_cache(&from) {
+            if should_prune_dir(&name, &child_rel, inputs) || is_generated(&from) {
                 continue;
             }
             copy_project_tree_inner(&from, &to, &child_rel, inputs, rebase)?;
@@ -343,13 +399,8 @@ fn copy_project_tree_inner(
             if let Some(rebase) = rebase
                 && let Ok(target) = std::fs::canonicalize(&from)
                 && let Ok(target) = camino::Utf8PathBuf::from_path_buf(target)
-                && let Some(staged) = rebase.rebase(&target)
-                && let Err(err) = create_symlink(staged.as_std_path(), target.as_std_path(), &to)
             {
-                // Best-effort, like unreadable entries: a preview that cannot create the link
-                // (e.g. missing symlink privilege on Windows) degrades to the dangling-reference
-                // failure it would have hit anyway.
-                tracing::debug!(path = %to.display(), error = %err, "skipping symlink while staging project copy");
+                rebase.link(&target, &to);
             }
         }
         // Other special entries (sockets, FIFOs) are irrelevant to resolution and are skipped.
@@ -408,10 +459,12 @@ fn should_prune_dir(name: &std::ffi::OsStr, rel: &std::path::Path, inputs: &Reso
     false
 }
 
-/// Whether `dir` says that it is a build directory, such as Cargo's `target`, or a Python virtual
-/// environment.
-fn is_cache(dir: &std::path::Path) -> bool {
-    dir.join("CACHEDIR.TAG").is_file() || dir.join("pyvenv.cfg").is_file()
+/// Whether `dir` says that a tool made it: a build directory, such as Cargo's `target`, a Python
+/// virtual environment, or what `go mod vendor` copied.
+fn is_generated(dir: &std::path::Path) -> bool {
+    dir.join("CACHEDIR.TAG").is_file()
+        || dir.join("pyvenv.cfg").is_file()
+        || dir.ends_with("vendor") && dir.join("modules.txt").is_file()
 }
 
 /// Whether a file is one the resolver reads: an exact manifest/lock/config basename, or a source file
@@ -609,9 +662,8 @@ mod tests {
     }
 
     /// An *in-tree* `path` archive (`vendor/pkg-1.0.tar.gz` under the project root) is staged at
-    /// its project-relative position: the selective tree copy drops it — its extension matches no
-    /// resolver input, and `vendor/` is a pruned directory besides — yet the archive is exactly
-    /// what the copy's resolve reads.
+    /// its project-relative position: the selective tree copy drops it, since its extension matches
+    /// no resolver input, yet the archive is exactly what the copy's resolve reads.
     #[test]
     fn copy_stages_an_in_tree_archive_root_at_its_project_relative_position() {
         let repo = tempfile::tempdir().expect("repo");
@@ -708,6 +760,43 @@ mod tests {
         camino::Utf8PathBuf::from(plain)
     }
 
+    /// A root that is named through links beside the project is in the copy under that name too,
+    /// wherever the links lead.
+    #[cfg(unix)]
+    #[test]
+    fn copy_has_a_root_under_the_link_that_names_it() {
+        let repo = tempfile::tempdir().expect("repo");
+        let base = camino::Utf8Path::from_path(repo.path()).expect("UTF-8 fixture path");
+        for directory in ["app/own", "real/lib"] {
+            std::fs::create_dir_all(base.join(directory)).expect("mkdir");
+            std::fs::write(base.join(directory).join("go.mod"), directory).expect("write");
+        }
+        std::fs::write(base.join("app/go.mod"), "app").expect("write");
+        for (target, link) in [("real", "linked"), ("app/own", "own")] {
+            std::os::unix::fs::symlink(target, base.join(link)).expect("link");
+        }
+        let project = Project {
+            root: base.join("app"),
+            kind: ToolId("test"),
+            manifest: base.join("app/go.mod"),
+            exclude_newer: None,
+            exclude_newer_package: std::collections::BTreeMap::new(),
+            generated_members: cooldown_core::GeneratedMembers::undeclared(),
+        };
+
+        let roots = [base.join("linked/lib"), base.join("own")];
+        let copy =
+            ProjectCopy::create(&project, &ResolveInputs::DEFAULT, &roots).expect("copy project");
+
+        for (named, contents) in [("linked/lib", "real/lib"), ("own", "app/own")] {
+            let manifest = copy.project.root.join("..").join(named).join("go.mod");
+            let copied = std::fs::read_to_string(&manifest).expect("a manifest in the copy");
+            assert_eq!(copied, contents);
+            let canonical = std::fs::canonicalize(&manifest).expect("canonicalize");
+            assert!(canonical.starts_with(copy.tree()), "{canonical:?}");
+        }
+    }
+
     /// An in-tree symlink whose target lives outside the project (`libs/shared` linking to a
     /// sibling checkout) resolves inside the copy: the canonical target is staged at its
     /// ancestor-relative position and the link itself is recreated pointing at that staged
@@ -781,7 +870,7 @@ mod tests {
         assert_eq!(super::SKIP_DIRS, cooldown_uv::PREVIEW_PRUNED_DIRS);
     }
 
-    /// GAP end to end: a lock's in-tree `directory = "vendor/mylib"` source sits under a pruned
+    /// GAP end to end: a lock's in-tree `directory = "node_modules/mylib"` source sits under a pruned
     /// directory, so the selective walk alone would drop its manifest from the copy. The uv
     /// adapter surfaces it as a root, the copy stages it at its project-relative position, and a
     /// scripted fake uv standing in for `uv lock` finds the distribution inside the copy.
@@ -792,9 +881,13 @@ mod tests {
         use std::os::unix::fs::PermissionsExt as _;
         let repo = tempfile::tempdir().expect("repo");
         let base = repo.path();
-        std::fs::create_dir_all(base.join("app/vendor/mylib")).expect("mkdir");
+        std::fs::create_dir_all(base.join("app/node_modules/mylib")).expect("mkdir");
         std::fs::write(base.join("app/pyproject.toml"), "[project]").expect("write");
-        std::fs::write(base.join("app/vendor/mylib/pyproject.toml"), "[project]").expect("write");
+        std::fs::write(
+            base.join("app/node_modules/mylib/pyproject.toml"),
+            "[project]",
+        )
+        .expect("write");
         let lock = indoc::indoc! {r#"
             version = 1
             revision = 3
@@ -807,7 +900,7 @@ mod tests {
             [[package]]
             name = "mylib"
             version = "0.1.0"
-            source = { directory = "vendor/mylib" }
+            source = { directory = "node_modules/mylib" }
         "#};
         std::fs::write(base.join("app/uv.lock"), lock).expect("write lock");
         let root = camino::Utf8PathBuf::from_path_buf(
@@ -837,7 +930,7 @@ mod tests {
             .expect("resolve roots");
         assert_eq!(
             roots,
-            vec![root.join("vendor/mylib")],
+            vec![root.join("node_modules/mylib")],
             "the pruned-location directory source is surfaced as a root"
         );
         let copy =
@@ -845,9 +938,9 @@ mod tests {
         assert!(
             copy.project
                 .root
-                .join("vendor/mylib/pyproject.toml")
+                .join("node_modules/mylib/pyproject.toml")
                 .exists(),
-            "the copy stages the vendored member's manifest at its project-relative position"
+            "the copy stages the member's manifest at its project-relative position"
         );
 
         // A fake `uv lock` reading the lock's local sources from its working directory: it fails
@@ -860,8 +953,8 @@ mod tests {
                 #!/bin/sh
                 [ -f pyproject.toml ] || { echo "no project" >&2; exit 1; }
                 [ -f uv.lock ] || { echo "no lock" >&2; exit 1; }
-                [ -f vendor/mylib/pyproject.toml ] || {
-                  echo "Distribution not found at: vendor/mylib" >&2; exit 1;
+                [ -f node_modules/mylib/pyproject.toml ] || {
+                  echo "Distribution not found at: node_modules/mylib" >&2; exit 1;
                 }
                 exit 0
             "#},
