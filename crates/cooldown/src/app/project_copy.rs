@@ -29,7 +29,8 @@ pub(crate) struct ProjectCopy {
     scratch: tempfile::TempDir,
     /// The copied project, rooted inside the temp directory.
     pub(crate) project: Project,
-    /// The place of each external root in the copy.
+    /// The place of each external root in the copy. One that was reached through a link is left out:
+    /// a file there can name others from where the link is, or from where it leads.
     staged: HashMap<camino::Utf8PathBuf, camino::Utf8PathBuf>,
     /// How real-tree paths map into the scratch tree, kept so a report can spell the copy's
     /// paths as the source's.
@@ -88,23 +89,21 @@ impl ProjectCopy {
         // otherwise would match no prefix and be silently left out of the copy.
         let canonical_root = canonical(&project.root);
         let mut links = Vec::new();
-        // An in-tree file keeps its path through linked directories.
         let roots: Vec<_> = external_roots
             .iter()
-            .map(|root| match (root.parent(), root.file_name()) {
-                _ if let Some(rel) = in_tree_file(root, &project.root) => canonical_root.join(rel),
-                // A resolver opens a file by the name it found, even for a symlink.
-                (Some(directory), Some(name)) if root.is_file() => {
-                    follow_links(directory, &project.root, &mut links).join(name)
-                }
-                _ => follow_links(root, &project.root, &mut links),
+            .map(|root| {
+                let known = links.len();
+                let path = source_path(root, &project.root, &canonical_root, &mut links);
+                let linked = links.len() > known;
+                SourceRoot { path, linked }
             })
             .collect();
         // Without external roots — or when they share no prefix with the project — the project
         // root itself anchors the rebase: nothing extra is staged, but the walk still needs the
         // mapping to recreate an in-tree symlink whose canonical target is also in-tree at that
         // target's copy-relative position.
-        let sources = roots.iter().chain(links.iter().map(|link| &link.at));
+        let sources = roots.iter().map(|root| &root.path);
+        let sources = sources.chain(links.iter().map(|link| &link.at));
         let ancestor =
             staging_ancestor(&canonical_root, sources).unwrap_or_else(|| canonical_root.clone());
         let source_spelling = if ancestor == canonical_root {
@@ -127,11 +126,13 @@ impl ProjectCopy {
             scratch_root,
         };
         let mut staged = HashMap::new();
-        for (named, root) in external_roots.iter().zip(&roots) {
+        for (named, SourceRoot { path: root, linked }) in external_roots.iter().zip(&roots) {
             let Some(dest) = rebase.rebase(root) else {
                 continue;
             };
-            staged.insert(named.clone(), dest.clone());
+            if !linked {
+                staged.insert(named.clone(), dest.clone());
+            }
             // The project follows below.
             if *root == canonical_root {
                 continue;
@@ -268,6 +269,31 @@ fn canonical(path: &camino::Utf8Path) -> camino::Utf8PathBuf {
         .ok()
         .and_then(|path| camino::Utf8PathBuf::from_path_buf(path).ok())
         .unwrap_or_else(|| path.to_owned())
+}
+
+/// An external root in the source tree.
+struct SourceRoot {
+    /// Its canonical path, except that a file keeps its own name.
+    path: camino::Utf8PathBuf,
+    /// Whether a link is on the way to it.
+    linked: bool,
+}
+
+fn source_path(
+    root: &camino::Utf8Path,
+    project_root: &camino::Utf8Path,
+    canonical_root: &camino::Utf8Path,
+    links: &mut Vec<Link>,
+) -> camino::Utf8PathBuf {
+    match (root.parent(), root.file_name()) {
+        // An in-tree file keeps its path through linked directories.
+        _ if let Some(rel) = in_tree_file(root, project_root) => canonical_root.join(rel),
+        // A resolver opens a file by the name it found, even for a symlink.
+        (Some(directory), Some(name)) if root.is_file() => {
+            follow_links(directory, project_root, links).join(name)
+        }
+        _ => follow_links(root, project_root, links),
+    }
 }
 
 /// A link to a directory on the way to a staged root, which the copy needs under the same name.
@@ -546,6 +572,7 @@ fn rel_slash(rel: &std::path::Path) -> Option<String> {
 mod tests {
     use super::{ProjectCopy, copy_project_tree, staging_ancestor};
     use cooldown_core::{Project, ResolveInputs, ToolId};
+    use std::collections::HashMap;
 
     #[test]
     fn copied_project_uses_a_canonical_root() {
@@ -772,8 +799,7 @@ mod tests {
     }
 
     /// A root that is named through links beside the project is in the copy under that name too,
-    /// wherever the links lead, and its place is in the copy also if the name leaves the project with
-    /// `..`.
+    /// wherever the links lead. Only a root without a link on the way has one clear place.
     #[cfg(unix)]
     #[test]
     fn copy_has_a_root_under_the_link_that_names_it() {
@@ -814,9 +840,11 @@ mod tests {
             let canonical = std::fs::canonicalize(&manifest).expect("canonicalize");
             assert!(canonical.starts_with(copy.tree()), "{canonical:?}");
         }
-        for (root, place) in roots.iter().zip(["real/lib", "app/own", "real/lib"]) {
-            assert_eq!(copy.staged[root], copy.tree().join(place));
-        }
+        let place = copy.tree().join("real/lib");
+        assert_eq!(
+            copy.staged,
+            HashMap::from([(around.join("real/lib"), place)])
+        );
     }
 
     /// An in-tree symlink whose target lives outside the project (`libs/shared` linking to a

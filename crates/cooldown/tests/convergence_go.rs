@@ -1765,7 +1765,16 @@ fn offline_go_reads_reuse_the_online_preview() {
     assert_eq!(warnings.len(), 1, "{offline:#?}");
     assert!(warnings[0].package.is_none());
     assert!(warnings[0].message.contains("--offline"));
-    assert_eq!(offline.items(), online.items());
+    // The ages grow between the two runs.
+    let ageless = |report: &support::Envelope| {
+        let mut items = report.items().to_vec();
+        for item in &mut items {
+            let _ = item["candidateAgeDays"].take();
+            let _ = item["latest"]["ageDays"].take();
+        }
+        items
+    };
+    assert_eq!(ageless(&offline), ageless(&online));
     let checked = run(&["check", "--offline", "--freeze", "2025-02-01T00:00:00Z"]);
     assert_eq!(checked.summary_checked(), 2);
     assert_eq!(fixture.read_bytes("briar/go.sum"), sum);
