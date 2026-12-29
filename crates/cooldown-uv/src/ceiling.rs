@@ -574,7 +574,7 @@ fn extras_in_marker(marker: Option<&str>) -> BTreeSet<String> {
 
 /// Whether `package` has a resolved edge to `name`: a plain, group, or extra dependency.
 fn reaches(package: &Package, name: &str) -> bool {
-    package.all_direct_dep_names().any(|dep| dep == name)
+    package.declared().any(|dep| dep.name == name)
 }
 
 /// Whether the canonical PyPI index served `package`, so its release metadata is where the

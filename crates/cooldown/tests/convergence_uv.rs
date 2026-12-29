@@ -1686,3 +1686,54 @@ fn an_index_without_upload_dates_blocks_no_other_upgrade() -> std::io::Result<()
     assert_eq!(pins["lantern"], "1.0.0");
     Ok(())
 }
+
+/// The project declares `idna` for old Python versions, and `requests` needs another copy on newer
+/// ones. That copy is no direct dependency, and its upgrade leaves the project's own pin alone.
+#[test]
+fn a_copy_that_only_another_package_needs_is_transitive() {
+    skip_if_missing!("uv");
+    let fixture = Fixture::new();
+    let manifest = |constraint: &str| {
+        formatdoc! {r#"
+            [project]
+            name = "harbor"
+            version = "0.1.0"
+            requires-python = ">=3.10"
+            dependencies = [
+                "idna==3.6 ; python_version < '3.12'",
+                "requests==2.32.3 ; python_version >= '3.12'",
+            ]
+
+            [tool.uv]
+            constraint-dependencies = ["idna{constraint} ; python_version >= '3.12'"]
+        "#}
+    };
+    fixture.write("pyproject.toml", &manifest("==3.7"));
+    fixture.run_tool("uv", &["lock"], &[]).expect_success();
+    let manifest = manifest(">=3.7");
+    fixture.write("pyproject.toml", &manifest);
+    fixture.run_tool("uv", &["lock"], &[]).expect_success();
+
+    // idna 3.6 is of November 2023, 3.7 of April 2024, and 3.10 of September 2024.
+    let run =
+        |arguments: &[&str]| fixture.cooldown_json(&[arguments, &["--package", "idna"]].concat());
+    let check = ["check", "--freeze", "2024-01-01T00:00:00Z"];
+    let hide = run(&[&check[..], &["--transitive", "hide"]].concat());
+    assert!(hide.ok(), "{hide:#?}");
+    assert_eq!(hide.summary_checked(), 1, "{hide:#?}");
+    let allow = run(&[&check[..], &["--transitive", "allow"]].concat());
+    assert!(allow.ok(), "{allow:#?}");
+    let enforce = run(&check);
+    assert_eq!(enforce.summary_violations(), 1, "{enforce:#?}");
+    assert_eq!(enforce.summary_direct_violations(), 0, "{enforce:#?}");
+
+    let upgraded = run(&["upgrade", "--freeze", "2024-12-01T00:00:00Z"]);
+    assert!(upgraded.ok(), "{upgraded:#?}");
+    let lock = fixture.read_bytes("uv.lock");
+    let lock = String::from_utf8_lossy(&lock);
+    for version in ["3.6", "3.10"] {
+        let copy = format!("name = \"idna\"\nversion = \"{version}\"\n");
+        assert!(lock.contains(&copy), "{version}: {upgraded:#?}");
+    }
+    assert_eq!(fixture.read_bytes("pyproject.toml"), manifest.as_bytes());
+}

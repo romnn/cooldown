@@ -215,13 +215,12 @@ impl Package {
         served && files.peek().is_some() && files.all(|file| file.upload_time.is_none())
     }
 
-    /// Yields every declared direct dependency name: normal + dev-group + optional-extra.
-    pub fn all_direct_dep_names(&self) -> impl Iterator<Item = &str> {
+    /// Yields every declared direct dependency: normal + dev-group + optional-extra.
+    pub(crate) fn declared(&self) -> impl Iterator<Item = &Dep> {
         self.dependencies
             .iter()
             .chain(self.dev_dependencies.values().flatten())
             .chain(self.optional_dependencies.values().flatten())
-            .map(|d| d.name.as_str())
     }
 }
 
@@ -442,18 +441,16 @@ impl UvLock {
             .collect()
     }
 
-    /// The root project's direct dependency names — normal + dev groups + optional extras (PEP 503
-    /// normalised by uv already).
+    /// The packages that the project and its members declare — normal + dev groups + optional extras.
+    ///
+    /// Another copy of such a package, which only other packages need, is none of them.
     #[must_use]
-    pub fn direct_names(&self) -> Vec<String> {
-        self.packages
-            .iter()
-            .filter(|p| p.source.as_ref().is_some_and(Source::is_root))
-            .flat_map(|p| {
-                p.all_direct_dep_names()
-                    .map(std::string::ToString::to_string)
-            })
-            .collect()
+    pub fn declared(&self) -> Vec<&Package> {
+        let copies = self.copies();
+        let is_root = |package: &&Package| package.source.as_ref().is_some_and(Source::is_root);
+        let roots = self.packages.iter().filter(is_root);
+        let entries = roots.flat_map(Package::declared);
+        entries.filter_map(|dep| resolve(&copies, dep)).collect()
     }
 
     /// The MVS-like floor: a package required by a non-root package is held by the graph.
@@ -546,6 +543,47 @@ impl UvLock {
     }
 }
 
+/// The one locked package the entry `dep` names under uv's own rules, or `None` when it names
+/// none or several.
+///
+/// An entry may leave out its package's source only where the name alone names one package, and
+/// its version only then too, or when its source is a project directory, whose package may have
+/// no version.
+pub(crate) fn resolve<'lock>(
+    by_name: &BTreeMap<&str, Vec<&'lock Package>>,
+    dep: &Dep,
+) -> Option<&'lock Package> {
+    let packages = by_name.get(dep.name.as_str())?;
+    let only = match packages.as_slice() {
+        [only] => Some(*only),
+        _ => None,
+    };
+    let source = match (&dep.source, only) {
+        (Some(source), _) => Some(source),
+        (None, Some(only)) => only.source.as_ref(),
+        (None, None) => return None,
+    };
+    let version = match (&dep.version, only) {
+        (Some(version), _) => Some(version),
+        (None, Some(only)) => only.version.as_ref(),
+        (None, None) if source.is_some_and(is_project_directory) => None,
+        (None, None) => return None,
+    };
+    let mut matching = packages
+        .iter()
+        .copied()
+        .filter(|package| package.source.as_ref() == source && package.version.as_ref() == version);
+    let (Some(package), None) = (matching.next(), matching.next()) else {
+        return None;
+    };
+    Some(package)
+}
+
+/// Whether `source` is a directory uv builds the package from: a path, editable or virtual one.
+fn is_project_directory(source: &Source) -> bool {
+    source.directory.is_some() || source.editable.is_some() || source.r#virtual.is_some()
+}
+
 /// The version from a lone exact specifier (`==X` or the arbitrary-equality `===X`), or `None` for
 /// anything else — unconstrained, a range, a compound specifier (`>=6,<7`), or a prefix wildcard
 /// (`==1.2.*`). Only a single exact operator names a ceiling without consulting the available-version
@@ -568,7 +606,7 @@ fn exact_pin(specifier: Option<&str>) -> Option<&str> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use indoc::indoc;
+    use indoc::{formatdoc, indoc};
 
     #[test]
     fn is_project_root_distinguishes_self_from_path_deps() {
@@ -630,7 +668,7 @@ mod tests {
     fn parses_and_derives_direct() {
         let lock = UvLock::parse(SAMPLE).unwrap();
         assert_eq!(lock.packages.len(), 3);
-        assert_eq!(lock.direct_names(), vec!["requests".to_string()]);
+        assert_eq!(declared(&lock), ["requests 2.34.2"]);
     }
 
     /// A path dependency is no member, so its manifest is not the project's to edit.
@@ -795,25 +833,65 @@ mod tests {
         );
     }
 
+    /// The names and versions of what the project declares.
+    fn declared(lock: &UvLock) -> Vec<String> {
+        let version = |package: &Package| package.version.clone().unwrap_or_default();
+        let declared = lock.declared().into_iter();
+        declared
+            .map(|package| format!("{} {}", package.name, version(package)))
+            .collect()
+    }
+
+    /// Normal, dev and optional dependencies are declared. Of a package with several copies, only
+    /// the one that an entry of the project refers to is.
     #[test]
-    fn direct_includes_dev_and_optional_groups() {
-        let lock = UvLock::parse(indoc! {r#"
+    fn declared_packages_are_told_apart_by_copy() {
+        let pypi = r#"source = { registry = "https://pypi.org/simple" }"#;
+        let lock = formatdoc! {r#"
             [[package]]
             name = "demo"
             version = "0.1.0"
-            source = { virtual = "." }
-            dependencies = [{ name = "requests" }]
+            source = {{ virtual = "." }}
+            dependencies = [
+                {{ name = "idna", version = "3.6", {pypi} }},
+                {{ name = "requests" }},
+            ]
 
             [package.dev-dependencies]
-            dev = [{ name = "pytest" }, { name = "ruff" }]
+            dev = [{{ name = "ruff" }}]
 
             [package.optional-dependencies]
-            http2 = [{ name = "httpx" }]
-        "#})
-        .unwrap();
-        let mut direct = lock.direct_names();
-        direct.sort();
-        assert_eq!(direct, vec!["httpx", "pytest", "requests", "ruff"]);
+            http2 = [{{ name = "httpx" }}]
+
+            [[package]]
+            name = "idna"
+            version = "3.6"
+            {pypi}
+
+            [[package]]
+            name = "idna"
+            version = "3.7"
+            {pypi}
+
+            [[package]]
+            name = "requests"
+            version = "2.32.3"
+            {pypi}
+            dependencies = [{{ name = "idna", version = "3.7", {pypi} }}]
+
+            [[package]]
+            name = "ruff"
+            version = "0.1.0"
+            {pypi}
+
+            [[package]]
+            name = "httpx"
+            version = "0.27.0"
+            {pypi}
+        "#};
+        let lock = UvLock::parse(&lock).unwrap();
+        let expected = ["idna 3.6", "requests 2.32.3", "ruff 0.1.0", "httpx 0.27.0"];
+        assert_eq!(declared(&lock), expected);
     }
 
     #[test]

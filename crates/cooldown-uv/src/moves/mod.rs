@@ -25,7 +25,7 @@
 //! source and archive hashes, is a release that departed or arrived, whether or not a move ends at
 //! it.
 
-use crate::lock::{Dep, Package, Source, UvLock, alternate_index};
+use crate::lock::{Dep, Package, Source, UvLock, alternate_index, resolve};
 use crate::pypi::PYPI;
 use crate::tool::UV_ID;
 use crate::version;
@@ -330,47 +330,6 @@ fn sections(package: &Package) -> impl Iterator<Item = (Section<'_>, &Dep)> {
         .iter()
         .flat_map(|(group, deps)| deps.iter().map(move |dep| (Section::Group(group), dep)));
     runtime.chain(extras).chain(groups)
-}
-
-/// The one locked package the entry `dep` names under uv's own rules, or `None` when it names
-/// none or several.
-///
-/// An entry may leave out its package's source only where the name alone names one package, and
-/// its version only then too, or when its source is a project directory, whose package may have
-/// no version.
-fn resolve<'lock>(
-    by_name: &BTreeMap<&str, Vec<&'lock Package>>,
-    dep: &Dep,
-) -> Option<&'lock Package> {
-    let packages = by_name.get(dep.name.as_str())?;
-    let only = match packages.as_slice() {
-        [only] => Some(*only),
-        _ => None,
-    };
-    let source = match (&dep.source, only) {
-        (Some(source), _) => Some(source),
-        (None, Some(only)) => only.source.as_ref(),
-        (None, None) => return None,
-    };
-    let version = match (&dep.version, only) {
-        (Some(version), _) => Some(version),
-        (None, Some(only)) => only.version.as_ref(),
-        (None, None) if source.is_some_and(is_project_directory) => None,
-        (None, None) => return None,
-    };
-    let mut matching = packages
-        .iter()
-        .copied()
-        .filter(|package| package.source.as_ref() == source && package.version.as_ref() == version);
-    let (Some(package), None) = (matching.next(), matching.next()) else {
-        return None;
-    };
-    Some(package)
-}
-
-/// Whether `source` is a directory uv builds the package from: a path, editable or virtual one.
-fn is_project_directory(source: &Source) -> bool {
-    source.directory.is_some() || source.editable.is_some() || source.r#virtual.is_some()
 }
 
 /// The two releases a group of requirements moved between.
