@@ -708,6 +708,7 @@ dependencies = [
  "cooldown-registry",
  "indoc",
  "jiff",
+ "parking_lot",
  "semver",
  "serde",
  "serde_json",

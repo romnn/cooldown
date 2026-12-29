@@ -1958,6 +1958,7 @@ impl ResolveInputs {
     pub const PATH_PREFIXES: &'static [&'static str] = &[
         ".cargo/config",
         ".cargo/config.toml",
+        ".swiftpm/configuration/mirrors.json",
         ".swiftpm/configuration/registries.json",
         ".yarn/releases",
         ".yarn/plugins",
