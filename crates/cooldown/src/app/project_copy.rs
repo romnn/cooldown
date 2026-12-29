@@ -572,7 +572,6 @@ fn rel_slash(rel: &std::path::Path) -> Option<String> {
 mod tests {
     use super::{ProjectCopy, copy_project_tree, staging_ancestor};
     use cooldown_core::{Project, ResolveInputs, ToolId};
-    use std::collections::HashMap;
 
     #[test]
     fn copied_project_uses_a_canonical_root() {
@@ -841,10 +840,8 @@ mod tests {
             assert!(canonical.starts_with(copy.tree()), "{canonical:?}");
         }
         let place = copy.tree().join("real/lib");
-        assert_eq!(
-            copy.staged,
-            HashMap::from([(around.join("real/lib"), place)])
-        );
+        let staged = std::collections::HashMap::from([(around.join("real/lib"), place)]);
+        assert_eq!(copy.staged, staged);
     }
 
     /// An in-tree symlink whose target lives outside the project (`libs/shared` linking to a
