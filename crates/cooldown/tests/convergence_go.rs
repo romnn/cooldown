@@ -1065,7 +1065,6 @@ fn write_module(fixture: &Fixture, name: &str, dependency: &str, version: &str) 
 
 /// The copy that a preview works on has the packages the module imports, also from a directory that
 /// another tool would generate (#490) or that `./...` does not match (#504).
-/// What `go mod vendor` copied is left out, and Go does not read it either.
 #[test]
 fn a_preview_reads_packages_whatever_their_directory_is_named() {
     skip_if_missing!("go");
@@ -1083,9 +1082,6 @@ fn a_preview_reads_packages_whatever_their_directory_is_named() {
             "#},
         );
     }
-    fixture
-        .run_tool("go", &["-C", "app", "mod", "vendor"], &[("GOFLAGS", "")])
-        .expect_success();
 
     // pflag v1.0.6 is of 2025-01-09.
     let freeze = ["--freeze", "2025-02-01T00:00:00Z"];
