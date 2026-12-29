@@ -4,6 +4,7 @@
 //! Adapters that publish isolated mutations provide their own faithful staging strategy instead.
 
 use cooldown_core::{CoreError, Project, ResolveInputs};
+use std::collections::HashMap;
 
 /// Directory names pruned from every selective copy walk, beside the directories that
 /// [`is_generated`] recognizes: `target`, `venv`, `vendor` and `testdata` are ordinary package names in
@@ -28,6 +29,8 @@ pub(crate) struct ProjectCopy {
     scratch: tempfile::TempDir,
     /// The copied project, rooted inside the temp directory.
     pub(crate) project: Project,
+    /// The place of each external root that is in the copy.
+    staged: HashMap<camino::Utf8PathBuf, camino::Utf8PathBuf>,
     /// How real-tree paths map into the scratch tree, kept so a report can spell the copy's
     /// paths as the source's.
     rebase: StagedRebase,
@@ -123,7 +126,8 @@ impl ProjectCopy {
             ancestor,
             scratch_root,
         };
-        for root in &roots {
+        let mut staged = HashMap::new();
+        for (named, root) in external_roots.iter().zip(&roots) {
             let Some(dest) = rebase.rebase(root) else {
                 continue;
             };
@@ -143,6 +147,7 @@ impl ProjectCopy {
                     Some(&rebase),
                 )?;
             }
+            staged.insert(named.clone(), dest);
         }
         let project_dest = rebase
             .rebase(&canonical_root)
@@ -168,6 +173,7 @@ impl ProjectCopy {
         Ok(ProjectCopy {
             scratch,
             project: copied,
+            staged,
             rebase,
             source_spelling,
         })
@@ -177,13 +183,18 @@ impl ProjectCopy {
     ///
     /// # Errors
     ///
-    /// Returns the error that keeps `writer` from naming its roots, or that stops the copy.
+    /// Returns the error that keeps `writer` from naming its roots or from finishing the copy, or
+    /// that stops the copy.
     pub(crate) async fn for_preview(
         project: &Project,
         writer: &dyn cooldown_core::ToolWrite,
     ) -> cooldown_core::Result<Self> {
         let roots = writer.external_resolve_roots(project).await?;
-        Self::create(project, &writer.resolve_inputs(), &roots)
+        let copy = Self::create(project, &writer.resolve_inputs(), &roots)?;
+        writer
+            .finish_preview(project, &copy.project, &copy.staged)
+            .await?;
+        Ok(copy)
     }
 
     /// The canonical root of everything copied: the project and what is staged beside it.

@@ -479,14 +479,15 @@ async fn the_reported_workspace_is_leased_and_journaled() -> eyre::Result<()> {
     let directory = tempfile::tempdir()?;
     let workspace = Utf8PathBuf::from_path_buf(std::fs::canonicalize(directory.path())?)
         .map_err(|path| eyre::eyre!("temporary path is not UTF-8: {}", path.display()))?;
-    let (tool, project) = workspace_tool(&workspace)?;
     let work = workspace.join("go.work");
 
+    // A run asks once for the workspace of a module, so each case has its own tool.
     // A workspace with the module, also behind a `..` that `go` drops with the link before it
     let elsewhere = tempfile::tempdir()?;
     std::os::unix::fs::symlink(elsewhere.path(), workspace.join("link"))?;
     std::fs::write(workspace.join("reported"), format!("{work}\n"))?;
     for module in ["./app", "./link/../app"] {
+        let (tool, project) = workspace_tool(&workspace)?;
         let listed =
             format!(r#"{{"Use": [{{"DiskPath": "./other"}}, {{"DiskPath": "{module}"}}]}}"#);
         std::fs::write(workspace.join("listed"), listed)?;
@@ -504,6 +505,7 @@ async fn the_reported_workspace_is_leased_and_journaled() -> eyre::Result<()> {
         (work.as_str(), r#"{"Use": null}"#),
         ("off", ""),
     ] {
+        let (tool, project) = workspace_tool(&workspace)?;
         std::fs::write(workspace.join("reported"), reported)?;
         std::fs::write(workspace.join("listed"), listed)?;
         assert_eq!(
@@ -514,8 +516,8 @@ async fn the_reported_workspace_is_leased_and_journaled() -> eyre::Result<()> {
         let journal = tool.mutation_journal(&project, &Plan::default()).await?;
         assert_eq!(journal.shared_files().count(), 0);
         tool.check_update(&project).await?;
+        assert!(!project.root.join("probes").exists());
     }
-    assert!(!project.root.join("probes").exists());
     Ok(())
 }
 

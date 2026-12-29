@@ -59,8 +59,6 @@ pub struct GoTool {
     /// What Go lists for each project root, since the `exclude` and `replace` lines in effect there
     /// decide about it.
     version_lists: Mutex<HashMap<Utf8PathBuf, VersionLists>>,
-    /// The workspace file of each module asked about, which no command of cooldown changes.
-    workspace_files: parking_lot::Mutex<HashMap<Utf8PathBuf, Option<Utf8PathBuf>>>,
 }
 
 impl GoTool {
@@ -73,7 +71,6 @@ impl GoTool {
             proxy: OnceCell::new(),
             unanswered: UnansweredMajors::default(),
             version_lists: Mutex::new(HashMap::new()),
-            workspace_files: parking_lot::Mutex::default(),
         }
     }
 
@@ -231,13 +228,7 @@ impl ToolRead for GoTool {
     }
 
     async fn shared_build(&self, root: &Utf8Path) -> Result<Option<Utf8PathBuf>> {
-        if let Some(known) = self.workspace_files.lock().get(root) {
-            return Ok(known.clone());
-        }
-        let file = self.go.workspace_file(root).await?;
-        let mut files = self.workspace_files.lock();
-        files.insert(root.to_owned(), file.clone());
-        Ok(file)
+        self.go.workspace_file(root).await
     }
 
     async fn native_policy(&self, _project: &Project) -> Result<Option<NativePolicyLayer>> {
@@ -375,6 +366,16 @@ impl ToolWrite for GoTool {
 
     async fn external_resolve_roots(&self, project: &Project) -> Result<Vec<Utf8PathBuf>> {
         self.go.beside(&project.root).await
+    }
+
+    async fn finish_preview(
+        &self,
+        project: &Project,
+        copy: &Project,
+        staged: &HashMap<Utf8PathBuf, Utf8PathBuf>,
+    ) -> Result<()> {
+        let go = &self.go;
+        go.copy_membership(&project.root, &copy.root, staged).await
     }
 
     async fn mutation_journal(
