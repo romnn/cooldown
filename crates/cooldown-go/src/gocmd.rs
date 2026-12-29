@@ -387,11 +387,17 @@ impl Go {
         }))
     }
 
-    pub(crate) async fn version_lists(
+    /// Asks Go for the versions of the modules in the graph of the project at `root`.
+    ///
+    /// # Errors
+    ///
+    /// Returns the errors of reading the graph and of [`VersionLister::versions`], and offline also
+    /// those of reading the rules that decide which saved answer applies.
+    pub(crate) async fn version_lister(
         &self,
         root: &Utf8Path,
         cache_dir: &std::path::Path,
-    ) -> Result<GoVersions, CoreError> {
+    ) -> Result<VersionLister, CoreError> {
         let workspace = self.workspace(root).await?;
         let project = self.project_in(root, workspace.as_ref().map(|work| work.file.as_path()));
         let facts = project
@@ -399,8 +405,7 @@ impl Go {
             .await
             .and_then(|json| gomod::from_json(&json));
         let paths = project.version_paths(facts.as_ref().ok()).await?;
-        // Read before Go answers, so an edit made meanwhile cannot save the answer under rules that
-        // Go did not see.
+        // Read once, since that takes a `go` process for each sibling.
         let rules = async {
             let mut rules = VersionRules::default();
             rules.module(facts?);
@@ -419,31 +424,20 @@ impl Go {
                 }
                 rules.workspace(workspace.replacements);
             }
-            Ok::<_, CoreError>((rules, self.proxy_settings(root).await?))
+            Ok::<_, CoreError>((rules, self.proxy_settings(root).await?.clone()))
         }
         .await;
-        if self.offline {
-            let (rules, proxy) = rules?;
-            let mut lists = HashMap::new();
-            for path in paths {
-                let versions = crate::versions::read(cache_dir, &rules.key(proxy, &path)?);
-                lists.insert(path, versions);
-            }
-            return Ok(lists);
-        }
-
-        let lists = project.list_versions(&paths).await?;
-        // A cache failure must leave Go's answer usable for this run.
-        if let Ok((rules, proxy)) = rules {
-            for (path, versions) in &lists {
-                if let Some(versions) = versions
-                    && let Ok(key) = rules.key(proxy, path)
-                {
-                    let _ = crate::versions::save(cache_dir, &key, versions);
-                }
-            }
-        }
-        Ok(lists)
+        let rules = match rules {
+            Err(err) if self.offline => return Err(err),
+            rules => rules.ok(),
+        };
+        let mut lister = VersionLister {
+            project,
+            rules,
+            graph: GoVersions::new(),
+        };
+        lister.graph = lister.versions(&paths, cache_dir).await?;
+        Ok(lister)
     }
 
     async fn environment(
@@ -538,6 +532,57 @@ fn resolved(base: &Utf8Path, named: &Utf8Path) -> Utf8PathBuf {
 /// The directory that a file in `base` names as `named`, or `None` for an absolute path.
 fn relative_to(base: &Utf8Path, named: &Utf8Path) -> Option<Utf8PathBuf> {
     named.is_relative().then(|| resolved(base, named))
+}
+
+/// Asks Go for the versions of modules in one project, whose `exclude` and `replace` lines have a
+/// say in them.
+///
+/// Go's answers are saved on disk, and an offline run gives the saved ones.
+pub(crate) struct VersionLister {
+    project: GoProject,
+    /// What the answers depend on, or `None` where that is unreadable. No answer is saved then.
+    rules: Option<(VersionRules, ProxySettings)>,
+    /// The answers about the modules in the graph of the project, which are not asked for again.
+    pub(crate) graph: GoVersions,
+}
+
+impl VersionLister {
+    /// The versions of each module in `paths`, or `None` for one without an answer.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreError::ToolSpawn`] or [`CoreError::Tool`] if `go list` does not run through,
+    /// and [`CoreError::LockUnreadable`] if its output is unreadable.
+    pub(crate) async fn versions(
+        &self,
+        paths: &[String],
+        cache_dir: &std::path::Path,
+    ) -> Result<GoVersions, CoreError> {
+        let key = |path: &str| {
+            let (rules, proxy) = self.rules.as_ref()?;
+            rules.key(proxy, path).ok()
+        };
+        let mut lists = GoVersions::new();
+        let mut asked = Vec::new();
+        for path in paths {
+            if let Some(known) = self.graph.get(path) {
+                lists.insert(path.clone(), known.clone());
+            } else if self.project.go.offline {
+                let saved = key(path).and_then(|key| crate::versions::read(cache_dir, &key));
+                lists.insert(path.clone(), saved);
+            } else {
+                asked.push(path.clone());
+            }
+        }
+        for (path, versions) in self.project.list_versions(&asked).await? {
+            if let (Some(versions), Some(key)) = (&versions, key(&path)) {
+                // A cache failure must leave Go's answer usable for this run.
+                let _ = crate::versions::save(cache_dir, &key, versions);
+            }
+            lists.insert(path, versions);
+        }
+        Ok(lists)
+    }
 }
 
 async fn output(

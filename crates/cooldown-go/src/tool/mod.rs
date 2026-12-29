@@ -8,10 +8,9 @@ mod releases;
 #[cfg(test)]
 mod tests;
 
-use crate::gocmd::Go;
+use crate::gocmd::{Go, VersionLister};
 use crate::mutation;
 use crate::proxy::GoProxy;
-use crate::versions::GoVersions;
 use async_trait::async_trait;
 use camino::{Utf8Path, Utf8PathBuf};
 use cooldown_core::{
@@ -23,6 +22,7 @@ use cooldown_core::{
 };
 use cooldown_registry::SharedHttp;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::sync::Arc;
 use tokio::sync::{Mutex, OnceCell};
 
 /// The [`ToolId`] for the Go adapter.
@@ -44,7 +44,7 @@ struct MajorGaps {
 /// Go's answers about the modules of one project.
 #[derive(Default)]
 struct VersionLists {
-    modules: GoVersions,
+    lister: Option<Arc<VersionLister>>,
     /// The message of a failure, which would repeat for each module.
     failure: Option<String>,
 }
@@ -89,36 +89,41 @@ impl GoTool {
             .await
     }
 
-    /// The versions that Go lists for `module` in `project`, or `None` without an answer.
+    /// The versions that Go lists in `project`, `module` among them.
     ///
     /// The first question covers every module of the project, and another one follows only for a
     /// module that a trial brought in.
-    async fn listed_versions(
-        &self,
-        project: &Project,
-        module: &str,
-    ) -> Result<Option<Vec<String>>> {
+    async fn listed_versions(&self, project: &Project, module: &str) -> Result<Arc<VersionLister>> {
         let mut cache = self.version_lists.lock().await;
         let lists = cache.entry(project.root.clone()).or_default();
-        if !lists.modules.contains_key(module) && lists.failure.is_none() {
-            let cache_dir = self.http.cache_dir();
-            match self.go.version_lists(&project.root, cache_dir).await {
-                Ok(answers) => {
-                    // An earlier answer stays, since Go can fail for a module it answered for before.
-                    for (path, versions) in answers {
-                        lists.modules.entry(path).or_insert(versions);
-                    }
-                    lists.modules.entry(module.to_owned()).or_default();
+        let known = |lister: &&Arc<VersionLister>| lister.graph.contains_key(module);
+        if let Some(lister) = lists.lister.as_ref().filter(known) {
+            return Ok(Arc::clone(lister));
+        }
+        if let Some(failure) = &lists.failure {
+            return Err(CoreError::LockUnreadable(failure.clone()));
+        }
+        let cache_dir = self.http.cache_dir();
+        match self.go.version_lister(&project.root, cache_dir).await {
+            Ok(mut lister) => {
+                // An earlier answer stays, since Go can fail for a module it answered for before.
+                if let Some(earlier) = &lists.lister {
+                    lister.graph.extend(earlier.graph.clone());
                 }
-                Err(CoreError::LockUnreadable(message)) => lists.failure = Some(message),
-                Err(err) => lists.failure = Some(err.to_string()),
+                lister.graph.entry(module.to_owned()).or_default();
+                let lister = Arc::new(lister);
+                lists.lister = Some(Arc::clone(&lister));
+                Ok(lister)
+            }
+            Err(err) => {
+                let message = match err {
+                    CoreError::LockUnreadable(message) => message,
+                    err => err.to_string(),
+                };
+                lists.failure = Some(message.clone());
+                Err(CoreError::LockUnreadable(message))
             }
         }
-        let versions = lists.modules.get(module).cloned();
-        versions.ok_or_else(|| {
-            let failure = lists.failure.clone();
-            CoreError::LockUnreadable(failure.unwrap_or_default())
-        })
     }
 }
 
@@ -262,23 +267,22 @@ impl ReleaseFetcher for GoTool {
         fetch: &FetchContext<'_>,
         candidates: CandidateScope,
     ) -> Result<Vec<Release>> {
-        let go_versions = self
-            .listed_versions(fetch.project, &dep.package.name)
-            .await?;
-        if self.http.options().offline && go_versions.is_none() {
+        let module = &dep.package.name;
+        let lister = self.listed_versions(fetch.project, module).await?;
+        let offline = self.http.options().offline;
+        if offline && lister.graph.get(module).is_none_or(Option::is_none) {
             return Err(CoreError::OfflineMiss(format!(
-                "Go version list for {}",
-                dep.package.name
+                "Go version list for {module}"
             )));
         }
-        releases::releases(
-            self.proxy(fetch.project).await?,
-            dep,
-            candidates,
-            go_versions.as_deref(),
-            &self.unanswered,
-        )
-        .await
+        let proxy = self.proxy(fetch.project).await?;
+        let mut paths = vec![module.clone()];
+        // The other majors of a private module are private too, whether or not `GONOPROXY` names them.
+        if candidates == CandidateScope::AllowCrossMajor && !proxy.is_unproxied(module) {
+            paths.extend(releases::other_majors(proxy, module, &self.unanswered).await?);
+        }
+        let lists = lister.versions(&paths, self.http.cache_dir()).await?;
+        releases::releases(proxy, dep, &paths, &lists, &self.unanswered).await
     }
 
     fn release_warnings(&self) -> Vec<Diagnostic> {

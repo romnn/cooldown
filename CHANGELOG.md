@@ -60,6 +60,8 @@
   project at all, its modules are errors.
 - **Go: `upgrade` leaves a module that a `replace` puts in place of another one, and names the `replace`.**
   Such a row no longer fails `upgrade --strict`.
+- **Go: `upgrade --major` no longer picks a retracted version of another major.** Go names the versions of
+  every major now, and the proxy only shows which majors exist.
 - **Go keeps looking for other major versions when a proxy request fails or times out.**
   A warning names the paths it could not check.
 

@@ -1,9 +1,10 @@
 use super::UnansweredMajors;
 use crate::proxy::{GoProxy, is_selectable, readable};
 use crate::semver;
+use crate::versions::GoVersions;
 use cooldown_core::{
-    CandidateScope, CoreError, Dependency, MajorKey, RawRelease, Release, ReleaseFilter,
-    ReleaseOrder, ReleaseQuality, Result, UpdateKind, Version,
+    CoreError, Dependency, MajorKey, RawRelease, Release, ReleaseFilter, ReleaseOrder,
+    ReleaseQuality, Result, UpdateKind, Version,
 };
 use std::{cmp::Ordering, time::Duration};
 
@@ -78,32 +79,40 @@ pub(super) fn build_releases(current: &str, raw: Vec<(String, RawRelease)>) -> V
     releases
 }
 
+/// The releases of `dep` on its own path and those of its other majors, `paths`, in what Go `lists`
+/// for them.
+///
+/// Only Go's list decides about a path: that of a proxy also has the versions that their author
+/// retracted, and pre-module and `+incompatible` tags that Go never selects.
 pub(super) async fn releases(
     proxy: &GoProxy,
     dep: &Dependency,
-    candidates: CandidateScope,
-    go_versions: Option<&[String]>,
+    paths: &[String],
+    lists: &GoVersions,
     unanswered: &UnansweredMajors,
 ) -> Result<Vec<Release>> {
     let module = &dep.package.name;
     let current = dep.current.as_str();
 
-    // Only Go's own list decides about the module's own path: that of a proxy also has the versions
-    // that their author retracted, and pre-module and `+incompatible` tags that Go never selects.
-    if go_versions.is_none() {
-        let mut gaps = unanswered.lock();
-        gaps.entry(module.clone()).or_default().unlisted = true;
-    }
-    let own_versions = go_versions.unwrap_or_default().to_vec();
-    let own_path = own_path_releases(proxy, module, current, own_versions).await?;
     // Each release keeps the path it came from so its major and declaration agree.
-    let mut raw: Vec<(String, RawRelease)> = own_path
-        .into_iter()
-        .map(|release| (module.clone(), release))
-        .collect();
-    // The other majors of a private module are private too, whether or not `GONOPROXY` names them.
-    if candidates == CandidateScope::AllowCrossMajor && !proxy.is_unproxied(module) {
-        discover_major_paths(proxy, dep, unanswered, &mut raw).await?;
+    let mut raw: Vec<(String, RawRelease)> = Vec::new();
+    for path in paths {
+        let Some(Some(versions)) = lists.get(path) else {
+            let mut gaps = unanswered.lock();
+            let gaps = gaps.entry(module.clone()).or_default();
+            if path == module {
+                gaps.unlisted = true;
+            } else {
+                gaps.paths.insert(path.clone());
+            }
+            continue;
+        };
+        let releases = if path == module {
+            own_path_releases(proxy, module, current, versions.clone()).await?
+        } else {
+            proxy.releases_for(path, versions.clone(), current).await?
+        };
+        raw.extend(releases.into_iter().map(|release| (path.clone(), release)));
     }
 
     let mut raw = drop_foreign_declarations(proxy, dep, current, raw).await?;
@@ -299,7 +308,7 @@ fn path_current_major(module: &str) -> Option<ModulePathMajor> {
 }
 
 enum MajorListing {
-    Found(Vec<String>),
+    Found,
     Absent,
     Unanswered,
 }
@@ -313,7 +322,7 @@ async fn list_major_discovery_path(
     let timeout = remaining.min(MAJOR_PROBE_TIMEOUT);
     match tokio::time::timeout(timeout, proxy.list(path)).await {
         Ok(Ok(list)) if list.is_empty() => Ok(MajorListing::Absent),
-        Ok(Ok(list)) => Ok(MajorListing::Found(list)),
+        Ok(Ok(_)) => Ok(MajorListing::Found),
         Ok(Err(err @ (CoreError::Transient(_) | CoreError::OfflineMiss(_)))) => {
             tracing::debug!(%path, %err, "major-path discovery probe got no answer");
             Ok(MajorListing::Unanswered)
@@ -330,24 +339,24 @@ async fn list_major_discovery_path(
     }
 }
 
-/// Check every lower major for `fix --major`, then up to eight higher majors.
+/// The module paths of the other majors of `module` that exist.
+///
+/// It checks every lower major for `fix --major`, then up to eight higher majors.
 /// Two consecutive confirmed gaps end the upward search early.
 /// Each direction has its own time limit for guesses, so a proxy that hangs on older majors
 /// cannot hide a newer one.
-/// The dates of known releases do not count towards it.
-async fn discover_major_paths(
+pub(super) async fn other_majors(
     proxy: &GoProxy,
-    dep: &Dependency,
+    module: &str,
     unanswered: &UnansweredMajors,
-    raw: &mut Vec<(String, RawRelease)>,
-) -> Result<()> {
-    let module = &dep.package.name;
+) -> Result<Vec<String>> {
+    let mut found = Vec::new();
     let Some(ModulePathMajor {
         prefix,
         current_major,
     }) = path_current_major(module)
     else {
-        return Ok(());
+        return Ok(found);
     };
     let lower: Vec<u32> = (1..current_major).rev().collect();
     let higher = (current_major..=u32::MAX).skip(1).take(8).collect();
@@ -357,7 +366,7 @@ async fn discover_major_paths(
         for major in majors {
             if remaining.is_zero() {
                 let mut gaps = unanswered.lock();
-                gaps.entry(module.clone()).or_default().out_of_time = true;
+                gaps.entry(module.to_owned()).or_default().out_of_time = true;
                 break;
             }
             // Only gopkg.in gives v1 its own suffix.
@@ -370,24 +379,20 @@ async fn discover_major_paths(
             let listing = list_major_discovery_path(proxy, &path, remaining).await?;
             remaining = remaining.saturating_sub(start.elapsed());
             previous_absent = match listing {
-                MajorListing::Found(versions) => {
-                    for release in proxy
-                        .releases_for(&path, versions, dep.current.as_str())
-                        .await?
-                    {
-                        raw.push((path.clone(), release));
-                    }
+                MajorListing::Found => {
+                    found.push(path);
                     false
                 }
                 MajorListing::Absent if previous_absent => break,
                 MajorListing::Absent => major > current_major,
                 MajorListing::Unanswered => {
                     let mut gaps = unanswered.lock();
-                    gaps.entry(module.clone()).or_default().paths.insert(path);
+                    let gaps = gaps.entry(module.to_owned()).or_default();
+                    gaps.paths.insert(path);
                     false
                 }
             };
         }
     }
-    Ok(())
+    Ok(found)
 }
