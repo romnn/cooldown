@@ -1489,7 +1489,7 @@ fn a_preview_stays_in_the_workspace_that_names_the_module() {
     let file = "teams/go.work";
     fixture.write(file, "go 1.21\n\nuse (\n\t../app\n\t../lib\n)\n");
     write_excluding_workspace(&fixture, "");
-    let named = fixture.root().join(file).display().to_string();
+    let named = canonical_root(&fixture).join(file).display().to_string();
     assert_upgrade_and_preview_skip_the_excluded_version(&fixture, file, &[("GOWORK", &named)]);
 }
 
@@ -1520,9 +1520,14 @@ fn a_preview_replaces_its_copy_of_a_read_only_workspace_file() {
     assert_upgrade_and_preview_skip_the_excluded_version(&fixture, "go.work", &[]);
 }
 
+/// The temporary directory of macOS is behind a link, and that of Windows can have a short name.
+fn canonical_root(fixture: &Fixture) -> std::path::PathBuf {
+    dunce::canonicalize(fixture.root()).expect("the fixture's root")
+}
+
 fn write_workspace_with_absolute_module(fixture: &Fixture) {
     fixture.write("go.work", "go 1.21\n\nuse ./lib\n");
-    let own = format!("-use={}", fixture.root().join("app").display());
+    let own = format!("-use={}", canonical_root(fixture).join("app").display());
     fixture
         .run_tool("go", &["work", "edit", &own, "go.work"], &[])
         .expect_success();

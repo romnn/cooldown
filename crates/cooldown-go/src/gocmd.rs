@@ -277,13 +277,14 @@ impl Go {
         let workspace = self.workspace(root).await?;
         // A workspace on another Windows drive than the module has no copy.
         let file = workspace.as_ref().and_then(|it| staged.get(&it.file));
+        // Go compares directories by name, and it sees its own without the prefix that Windows gives
+        // a canonical path.
+        let file = file.map(|file| simplified(file));
         if let (Some(workspace), Some(file)) = (&workspace, file)
             && workspace.own.is_absolute()
         {
             let dropped = format!("-dropuse={}", workspace.own);
-            // Go reads no path with the prefix that Windows gives a canonical one.
-            let used = dunce::simplified(copy.as_std_path());
-            let used = format!("-use={}", used.display());
+            let used = format!("-use={}", simplified(copy));
             // `go` reports no error if it cannot write the file, which has the permissions of the
             // original.
             let args = ["work", "edit", "-print", &dropped, &used, file.as_str()];
@@ -292,7 +293,7 @@ impl Go {
             std::fs::write(file, edited)?;
         }
         let mut copies = self.copied_workspaces.lock();
-        copies.insert(copy.to_owned(), file.cloned());
+        copies.insert(copy.to_owned(), file.map(Utf8Path::to_owned));
         Ok(())
     }
 
@@ -521,6 +522,10 @@ impl Go {
             })
             .await
     }
+}
+
+fn simplified(path: &Utf8Path) -> &Utf8Path {
+    Utf8Path::from_path(dunce::simplified(path.as_std_path())).unwrap_or(path)
 }
 
 /// The directory that a file in `base` names as `named`.
