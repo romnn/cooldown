@@ -32,6 +32,7 @@ use self::transitive_gate::{
     package_label,
 };
 pub(super) use self::transitive_gate::{unauthorized_crossings, violation_identity};
+use crate::app::ProjectCtx;
 use crate::app::advisories::{
     AdvisoryPackages, ClassifiedAdvisories, ProjectAdvisories, advisory_fetch_policy,
 };
@@ -52,6 +53,7 @@ use cooldown_core::{
     downgrade_candidates, evaluate_advised, evaluate_ceiling_hold_advised, evaluate_fix_advised,
     exceeds_max_major,
 };
+use futures::future::join_all;
 use std::cmp::Ordering;
 use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::ops::ControlFlow;
@@ -2517,8 +2519,9 @@ impl<'a, 'b> ProjectUpgradeExecutor<'a, 'b> {
             .collect()
     }
 
-    /// What rejects a trial that would commit, judged on its settled bytes: a version the writer's
-    /// native gate refuses, or another project's lock it leaves unresolvable.
+    /// What rejects a trial that would commit, judged on its settled bytes: a version that another
+    /// project of the build or the writer's native gate refuses, or another project's lock it leaves
+    /// unresolvable.
     ///
     /// Either holds candidates exactly as a cooldown violation does, so isolation and fallback can
     /// still land the others.
@@ -2526,6 +2529,13 @@ impl<'a, 'b> ProjectUpgradeExecutor<'a, 'b> {
         &mut self,
         rollback: &mut TrialRollback,
     ) -> cooldown_core::Result<Option<TrialBlock>> {
+        let refused = self.refused_by_partners().await?;
+        if !refused.is_empty() {
+            return Ok(Some(TrialBlock::Policy(PolicyResidual {
+                cooldown: refused,
+                ..PolicyResidual::default()
+            })));
+        }
         if let Some(refused) = self.native_trial_verdict(rollback).await? {
             return Ok(Some(TrialBlock::Policy(PolicyResidual {
                 cooldown: refused,
@@ -2533,6 +2543,86 @@ impl<'a, 'b> ProjectUpgradeExecutor<'a, 'b> {
             })));
         }
         Ok(self.other_lock_refusal().await?.map(TrialBlock::Held))
+    }
+
+    /// The versions that the trial brings into a build shared with other projects and that the
+    /// policy of one of them forbids.
+    ///
+    /// No project requires these versions itself, so the next `check` judges them for each.
+    async fn refused_by_partners(&mut self) -> cooldown_core::Result<Vec<BaselineViolation>> {
+        if self.transitive_mode() != TransitiveGate::Enforce {
+            return Ok(Vec::new());
+        }
+        let is_shared = |dep: &&Dependency| dep.graph_ceiling.is_some();
+        let start = self.starting_graph.iter().filter(is_shared);
+        let start: HashSet<_> = start.map(LockedRelease::of).collect();
+        let shared = self.last_gate_graph.iter().filter(is_shared);
+        let arrived = shared.filter(|dep| !start.contains(&LockedRelease::of(dep)));
+        let arrived: Vec<_> = arrived.cloned().collect();
+        if arrived.is_empty() {
+            return Ok(Vec::new());
+        }
+        let partners = self.build_partners().await?;
+        let fctx = Workspace::fetch_context(self.ctx.pctx, self.ctx.opts);
+        let fetched = self
+            .ws
+            .fetch_locked_releases(
+                self.ctx.reader,
+                arrived,
+                &fctx,
+                self.ctx.progress,
+                self.ctx.opts.fanout(),
+            )
+            .await;
+        let mut refused = Vec::new();
+        for FetchedRelease {
+            dependency: dep,
+            result,
+        } in fetched
+        {
+            let locked = result?;
+            let verdict = partners.iter().find_map(|partner| {
+                let rctx = Workspace::resolve_ctx(partner, self.ctx.opts);
+                let layers = &partner.policy.layers;
+                let pin = check_pin_advised(&dep, &locked, None, layers, &rctx, self.ws.now());
+                let refused = pin.status == Status::CurrentInCooldown
+                    && !self.is_acknowledged(&dep, partner.rel_path.as_str());
+                refused.then_some(pin)
+            });
+            if let Some(verdict) = verdict {
+                self.record_violation_age(&dep, &verdict);
+                refused.push(BaselineViolation {
+                    package: dep.package,
+                    version: dep.current,
+                });
+            }
+        }
+        Ok(refused)
+    }
+
+    /// The other projects of the run that share one build with this one.
+    async fn build_partners(&self) -> cooldown_core::Result<Vec<&'a ProjectCtx>> {
+        // A trial can run in a copy, but the partners are those of the original.
+        let source = self.ctx.source_root;
+        let reader = self.ctx.reader;
+        let Some(build) = reader.shared_build(source).await? else {
+            return Ok(Vec::new());
+        };
+        let others = self.ws.projects().iter().filter(|other| {
+            // An advisory could shorten a window, and the run has none for another project.
+            let shortens = advisory_fetch_policy(other)
+                .is_some_and(|policy| policy.mode == cooldown_core::AdvisoryMode::Shorten);
+            other.tool == self.ctx.pctx.tool && other.project.root != source && !shortens
+        });
+        let others: Vec<_> = others.collect();
+        let asked = others.iter().map(|other| &other.project.root);
+        let asked: Vec<_> = asked.map(|root| reader.shared_build(root)).collect();
+        let answers = others.into_iter().zip(join_all(asked).await);
+        // A project that cannot be read is in no build that this one has.
+        let partners = answers.filter(|(_, other_build)| {
+            (other_build.as_ref()).is_ok_and(|other_build| other_build.as_ref() == Some(&build))
+        });
+        Ok(partners.map(|(other, _)| other).collect())
     }
 
     /// How the project's files, as the pass has them now, leave another project's lock
@@ -3771,7 +3861,7 @@ impl<'a, 'b> ProjectUpgradeExecutor<'a, 'b> {
             .starting_pins
             .get(&declaration_id(dep))
             .is_some_and(|pins| pins.iter().any(|pin| pin.version == dep.current));
-        if self.is_acknowledged(dep) {
+        if self.is_acknowledged(dep, self.project_label()) {
             Some(room::Immovable::Acknowledged)
         } else if locked_before_the_run
             && !Workspace::package_in_scope(self.ctx.opts, &dep.package.name)
@@ -3786,11 +3876,11 @@ impl<'a, 'b> ProjectUpgradeExecutor<'a, 'b> {
         }
     }
 
-    /// Whether the baseline acknowledges the locked version of `dep`.
-    fn is_acknowledged(&self, dep: &Dependency) -> bool {
+    /// Whether the baseline acknowledges the locked version of `dep` in `project`.
+    fn is_acknowledged(&self, dep: &Dependency, project: &str) -> bool {
         self.ws.baseline.is_acknowledged(
             self.ctx.tool_name(),
-            self.project_label(),
+            project,
             &dep.package.name,
             dep.current.as_str(),
             dep.package.registry.as_deref(),
@@ -5725,7 +5815,7 @@ impl<'a, 'b> ProjectUpgradeExecutor<'a, 'b> {
             .young
             .as_ref()
             .or((pin.status == Status::CurrentInCooldown).then_some(&pin));
-        let acknowledged = too_young.is_some() && self.is_acknowledged(dep);
+        let acknowledged = too_young.is_some() && self.is_acknowledged(dep, self.project_label());
         self.record_advisory_evidence(dep, locked, &pin, advisory_ctx.as_ref());
         if let Some(verdict) = too_young
             && !acknowledged

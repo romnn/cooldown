@@ -13,7 +13,7 @@ use crate::mutation;
 use crate::proxy::GoProxy;
 use crate::versions::GoVersions;
 use async_trait::async_trait;
-use camino::Utf8PathBuf;
+use camino::{Utf8Path, Utf8PathBuf};
 use cooldown_core::{
     ApplyAttempt, ApplyObserver, ApplyReport, CandidateScope, Capabilities, CoreError, DepScope,
     Dependency, Diagnostic, DiagnosticKind, FetchContext, LockVerifyReport, NativePolicyLayer,
@@ -59,6 +59,8 @@ pub struct GoTool {
     /// What Go lists for each project root, since the `exclude` and `replace` lines in effect there
     /// decide about it.
     version_lists: Mutex<HashMap<Utf8PathBuf, VersionLists>>,
+    /// The workspace file of each module asked about, which no command of cooldown changes.
+    workspace_files: parking_lot::Mutex<HashMap<Utf8PathBuf, Option<Utf8PathBuf>>>,
 }
 
 impl GoTool {
@@ -71,6 +73,7 @@ impl GoTool {
             proxy: OnceCell::new(),
             unanswered: UnansweredMajors::default(),
             version_lists: Mutex::new(HashMap::new()),
+            workspace_files: parking_lot::Mutex::default(),
         }
     }
 
@@ -225,6 +228,16 @@ impl ToolRead for GoTool {
         let proxy = self.proxy(project).await?;
         let registry_of = |module: &str| proxy.registry_name(module);
         graph::dependencies(&self.go.project(&project.root).await?, registry_of, scope).await
+    }
+
+    async fn shared_build(&self, root: &Utf8Path) -> Result<Option<Utf8PathBuf>> {
+        if let Some(known) = self.workspace_files.lock().get(root) {
+            return Ok(known.clone());
+        }
+        let file = self.go.workspace_file(root).await?;
+        let mut files = self.workspace_files.lock();
+        files.insert(root.to_owned(), file.clone());
+        Ok(file)
     }
 
     async fn native_policy(&self, _project: &Project) -> Result<Option<NativePolicyLayer>> {
