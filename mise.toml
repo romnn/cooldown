@@ -77,6 +77,6 @@ lockfile_platforms = [
   "windows-x64",
 ]
 
-# Maven Central has the same archives as archive.apache.org, which is often slow or down.
+# Maven Central has the same archives as archive.apache.org, which can be down.
 [settings.url_replacements]
 'regex:^https://archive\.apache\.org/dist/maven/maven-3/([^/]+)/binaries/' = "https://repo.maven.apache.org/maven2/org/apache/maven/apache-maven/$1/"
