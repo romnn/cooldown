@@ -5,8 +5,8 @@ use crate::versions::GoVersions;
 use camino::Utf8PathBuf;
 use color_eyre::eyre;
 use cooldown_core::{
-    CandidateScope, Change, CoreError, Dependency, MajorKey, PackageId, Plan, RawRelease,
-    ReleaseQuality, UpdateKind, Version,
+    Change, CoreError, Dependency, MajorKey, PackageId, Plan, RawRelease, ReleaseQuality,
+    UpdateKind, Version,
 };
 use cooldown_registry::{HttpOptions, SharedHttp};
 use indoc::{formatdoc, indoc, writedoc};
