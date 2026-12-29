@@ -32,6 +32,7 @@
 - **`fix` reports a package that is too young even if no release list has its locked version.**
 - **uv upgrades packages that PyPI does not have, such as PyTorch CPU builds.**
   Their versions and dates come from the index in `uv.lock`.
+- **uv: a package from an index without upload dates no longer blocks every other upgrade.**
 - **Breaking:** **Go uses only local caches with `--offline`.**
   If you select a Go project, `upgrade` and `fix` exit with 2 before changing any project.
 - **Traces hold no logins from URLs in manifests and locks,** such as an index in `pyproject.toml`.

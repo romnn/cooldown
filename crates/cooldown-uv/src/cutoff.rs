@@ -99,7 +99,8 @@ pub(crate) fn for_package(project: &Project, name: &str) -> Option<String> {
     }
 }
 
-pub(crate) fn args(project: &Project, plan: &Plan) -> Vec<String> {
+/// The packages of a trial resolve of `plan` whose cutoff is not the project's.
+pub(crate) fn of_trial(project: &Project, plan: &Plan) -> BTreeMap<String, PackageCutoff> {
     // An upgrade can introduce a package that needs its own window to resolve.
     let mut packages = package_cutoffs(&project.exclude_newer_package);
     // A retry keeps the original plan's cutoffs, including targets it left out.
@@ -133,6 +134,11 @@ pub(crate) fn args(project: &Project, plan: &Plan) -> Vec<String> {
             );
         }
     }
+    packages
+}
+
+/// The cutoff arguments of a resolve in which `packages` have their own cutoff.
+pub(crate) fn args(project: &Project, packages: &BTreeMap<String, PackageCutoff>) -> Vec<String> {
     let mut args = Vec::new();
     if let Some(default) = &project.exclude_newer {
         args.extend(["--exclude-newer".into(), default.clone()]);
@@ -230,7 +236,7 @@ mod tests {
             ),
         ]);
         assert_eq!(
-            super::args(&project, &Plan::default()),
+            super::args(&project, &super::of_trial(&project, &Plan::default())),
             [
                 "--exclude-newer",
                 "14 days",

@@ -5,12 +5,12 @@
 
 use crate::artifact::{candidate_published_at, published_at_for_artifacts};
 use crate::constraints::LocalConstraints;
-use crate::cutoff::{self, cutoff_at, package_cutoffs};
+use crate::cutoff::{self, PackageCutoff, cutoff_at, package_cutoffs};
 use crate::lock::{Package, UvLock};
 use crate::manifest;
 use crate::native::{parse_native, uv_table};
 use crate::pypi::{PYPI, PyPi};
-use crate::uvcmd::Uv;
+use crate::uvcmd::{Uv, pins};
 use crate::{simple, version};
 use async_trait::async_trait;
 use camino::{Utf8Component, Utf8Path, Utf8PathBuf};
@@ -696,6 +696,43 @@ fn upgrade_bounds(lock: &UvLock, changes: &[Change]) -> Vec<String> {
     args
 }
 
+/// The arguments of the resolve that tries `plan`.
+///
+/// uv finds no release without an upload time under a cutoff, not even the locked one.
+/// So a package with such a copy resolves without one: at its locked builds, or up to the target if
+/// the plan moves it.
+fn trial_args(project: &Project, lock: &UvLock, plan: &Plan) -> Vec<String> {
+    let mut args = upgrade_bounds(lock, &plan.changes);
+    let mut cutoffs = cutoff::of_trial(project, plan);
+    for (name, copies) in lock.undated() {
+        let exempt = match cutoffs.get(name) {
+            Some(cutoff) => *cutoff == PackageCutoff::Disabled,
+            None => project.exclude_newer.is_none(),
+        };
+        if exempt {
+            continue;
+        }
+        if plan
+            .changes
+            .iter()
+            .any(|change| change.package.name == name)
+        {
+            // A copy with upload times still needs the cutoff.
+            if !copies.iter().all(|copy| copy.undated()) {
+                continue;
+            }
+        } else {
+            let Some(pins) = pins(lock, &copies) else {
+                continue;
+            };
+            args.extend(pins);
+        }
+        cutoffs.insert(name.to_string(), PackageCutoff::Disabled);
+    }
+    args.extend(cutoff::args(project, &cutoffs));
+    args
+}
+
 /// A net version change `apply` derived from the before/after lock diff for a package the plan did not
 /// itself name — collateral movement the whole-graph re-resolve forced. Reported so no package's
 /// version change is ever silent: a forced downgrade of a non-candidate (e.g. `typer` regressing
@@ -764,9 +801,10 @@ impl UvTool {
         &self,
         project: &Project,
         plan: &Plan,
-        bounds: &[String],
+        before: &UvLock,
         state: &mut ProjectMutationState,
     ) -> Result<UvLock> {
+        let trial = trial_args(project, before, plan);
         let upgrade = plan.changes.iter().any(|change| !change.downgrade);
         let local = LocalConstraints::read(&project.manifest)?;
         let widenable = |change: &Change| {
@@ -788,7 +826,7 @@ impl UvTool {
                 widen_declarations(project, state, floor)?;
             }
         }
-        let resolve = || self.uv.lock_resolve(project, bounds, plan);
+        let resolve = || self.uv.lock_resolve(&project.root, &trial);
         let mut selected = Self::lock_once(state, resolve()).await?;
 
         if upgrade && matches!(plan.rewrite, RewriteMode::Auto) {
@@ -955,11 +993,10 @@ impl UvTool {
         };
 
         let before = locked_versions(&lock);
-        let bounds = upgrade_bounds(&lock, &lock_plan.changes);
         // A refusal of either resolve reaches the caller, which restores the journal
         // and isolates the candidates uv could not lock.
         let after_lock = self
-            .whole_graph_resolve(project, &lock_plan, &bounds, state)
+            .whole_graph_resolve(project, &lock_plan, &lock, state)
             .await?;
         let after = locked_versions(&after_lock);
         let local = LocalConstraints::read(&project.manifest)?;
@@ -1663,7 +1700,7 @@ mod tests {
                 std::fs::read_to_string(root.join("commands.log"))?,
                 formatdoc! {"
                     lock -P httpx<={to} --exclude-newer 7 days
-                    lock -P httpx=={to}
+                    lock -P httpx==={to}
                 "}
             );
         }
@@ -1885,7 +1922,7 @@ mod tests {
             indoc! {"
             lock
             lock
-            lock -P httpx==0.27.0; python_full_version < '3.11' -P httpx==0.28.1; python_full_version >= '3.11'
+            lock -P httpx===0.27.0; python_full_version < '3.11' -P httpx===0.28.1; python_full_version >= '3.11'
         "}
         );
         Ok(())
@@ -1932,6 +1969,120 @@ mod tests {
                 STARTING_LOCK
             );
         }
+        Ok(())
+    }
+
+    const UNDATED_LOCK: &str = indoc! {r#"
+        version = 1
+        revision = 3
+        resolution-markers = ["sys_platform == 'linux'", "sys_platform != 'linux'"]
+        [[package]]
+        name = "dated"
+        version = "1"
+        source = { registry = "https://pypi.org/simple" }
+        wheels = [
+            { url = "https://x/dated-1-py3-none-any.whl", upload-time = "2024-01-01T00:00:00Z" },
+            { url = "https://x/dated-1-py2-none-any.whl" },
+        ]
+        [[package]]
+        name = "ferry"
+        version = "1"
+        source = { registry = "https://quay.example/simple" }
+        resolution-markers = ["sys_platform == 'linux'"]
+        wheels = [{ url = "https://x/ferry-1-py3-none-any.whl" }]
+        [[package]]
+        name = "ferry"
+        version = "2"
+        source = { registry = "https://quay.example/simple" }
+        resolution-markers = ["sys_platform != 'linux'"]
+        wheels = [{ url = "https://x/ferry-2-py3-none-any.whl" }]
+        [[package]]
+        name = "forked"
+        version = "1"
+        source = { registry = "https://quay.example/simple" }
+        wheels = [{ url = "https://x/forked-1-py3-none-any.whl" }]
+        [[package]]
+        name = "forked"
+        version = "2"
+        source = { registry = "https://quay.example/simple" }
+        wheels = [{ url = "https://x/forked-2-py3-none-any.whl" }]
+        [[package]]
+        name = "folder"
+        version = "1"
+        source = { registry = "../wheels" }
+        wheels = [{ path = "folder-1-py3-none-any.whl" }]
+        [[package]]
+        name = "lantern"
+        version = "1"
+        source = { registry = "https://quay.example/simple" }
+        sdist = { url = "https://x/lantern-1.tar.gz" }
+    "#};
+
+    fn undated_trial_plan() -> Plan {
+        let mut target = change("lantern", "1", "3");
+        target.package = target
+            .package
+            .with_index(Some("https://quay.example/simple"));
+        Plan {
+            changes: vec![target],
+            ..Plan::default()
+        }
+    }
+
+    fn undated_trial(project: &Project, lock: &str, plan: &Plan) -> eyre::Result<String> {
+        Ok(trial_args(project, &UvLock::parse(lock)?, plan).join(" "))
+    }
+
+    /// Packages without upload times resolve without a cutoff, at their locked builds or up to the
+    /// target.
+    #[test]
+    fn a_package_without_upload_times_is_bounded_instead_of_cut_off() -> eyre::Result<()> {
+        let mut plan = undated_trial_plan();
+        let mut project = Project::detected(".".into(), UV_ID, "pyproject.toml".into());
+        project.exclude_newer = Some("7 days".into());
+
+        // Nothing tells the copies of `forked` apart, so no pin could replace its cutoff.
+        let args = undated_trial(&project, UNDATED_LOCK, &plan)?;
+        assert_eq!(
+            args,
+            "-P lantern<=3 \
+             -P ferry===1; sys_platform == 'linux' -P ferry===2; sys_platform != 'linux' \
+             --exclude-newer 7 days \
+             --exclude-newer-package ferry=false --exclude-newer-package lantern=false"
+        );
+
+        // With upload times for one of its copies, a planned package keeps its cutoff.
+        let undated = r#"url = "https://x/ferry-1-py3-none-any.whl""#;
+        let dated = format!(r#"{undated}, upload-time = "2024-01-01T00:00:00Z""#);
+        let mixed = UNDATED_LOCK.replace(undated, &dated);
+        assert_eq!(undated_trial(&project, &mixed, &plan)?, args);
+        plan.changes.push(change("ferry", "1", "3"));
+        let args = undated_trial(&project, &mixed, &plan)?;
+        assert!(
+            !args.contains("ferry=false") && !args.contains("ferry==="),
+            "{args}"
+        );
+        plan.changes.pop();
+
+        // An older lock can miss upload times.
+        let older = UNDATED_LOCK.replace("revision = 3", "revision = 2");
+        let args = undated_trial(&project, &older, &plan)?;
+        assert!(!args.contains("=false") && !args.contains("==="), "{args}");
+
+        // Where the policy switched the cutoff off itself, uv may choose any version.
+        let exempt = cooldown_core::WindowSpec::Latest;
+        project.exclude_newer_package.insert("ferry".into(), exempt);
+        let args = undated_trial(&project, UNDATED_LOCK, &plan)?;
+        assert!(
+            args.contains("ferry=false") && !args.contains("ferry==="),
+            "{args}"
+        );
+        project.exclude_newer = None;
+        let args = undated_trial(&project, UNDATED_LOCK, &plan)?;
+        assert!(
+            !args.contains("lantern=false") && !args.contains("==="),
+            "{args}"
+        );
         Ok(())
     }
 
