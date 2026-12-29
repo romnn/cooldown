@@ -107,7 +107,7 @@ impl SharedHttp {
             }
         }
         Err(CoreError::transient(format!(
-            "{}: the registry cannot be reached, and the cached copy lacks the locked version",
+            "{}: the registry cannot be reached, and the cached copy lacks what is needed",
             crate::shown_url(url)?
         )))
     }

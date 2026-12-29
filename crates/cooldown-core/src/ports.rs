@@ -543,6 +543,19 @@ pub trait ReleaseFetcher: Send + Sync {
         false
     }
 
+    /// Every release of the package of `dep`, or `None` if [`releases`](Self::releases) leaves none
+    /// out.
+    ///
+    /// Only `fix` asks for this, when the locked version is too young, since it can take many
+    /// requests.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`CoreError`] if the registry lookup fails.
+    async fn full_history(&self, _dep: &Dependency) -> Result<Option<Vec<Release>>> {
+        Ok(None)
+    }
+
     /// Dates older versions among `releases` that [`releases`](Self::releases) left without a date,
     /// newest first, until one that `wanted` accepts has `matured`.
     /// Returns whether one has.

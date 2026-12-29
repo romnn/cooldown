@@ -45,13 +45,13 @@ use crate::app::{
 };
 use cooldown_core::{
     ApplyReport, BaselineViolation, Candidate, CeilingReason, Change, DepScope, Dependency,
-    Diagnostic, DiagnosticKind, EdgePolicy, FixHold, FixVerdict, JudgedPin, LockReporting,
-    LockStatus, LockedVersion, MajorKey, MemberRef, NativeAdmissionQuery, NativeAssessment,
-    NativeGateQuery, NativeGateRefusal, PackageId, PinWindows, Plan, ProjectMutationJournal,
-    ProjectMutationState, Release, ResolveContext, SkipReason, Skipped, Status, TargetFallback,
-    UpdateKind, Version, better_downgrade, check_pin_advised, check_step_advised,
-    downgrade_candidates, evaluate_advised, evaluate_ceiling_hold_advised, evaluate_fix_advised,
-    exceeds_max_major,
+    Diagnostic, DiagnosticKind, EdgePolicy, FetchContext, FixHold, FixVerdict, JudgedPin,
+    LockReporting, LockStatus, LockedVersion, MajorKey, MemberRef, NativeAdmissionQuery,
+    NativeAssessment, NativeGateQuery, NativeGateRefusal, PackageId, PinWindows, Plan,
+    ProjectMutationJournal, ProjectMutationState, Release, ResolveContext, SkipReason, Skipped,
+    Status, TargetFallback, UpdateKind, Version, better_downgrade, check_pin_advised,
+    check_step_advised, downgrade_candidates, evaluate_advised, evaluate_ceiling_hold_advised,
+    evaluate_fix_advised, exceeds_max_major,
 };
 use futures::future::join_all;
 use std::cmp::Ordering;
@@ -3636,6 +3636,48 @@ impl<'a, 'b> ProjectUpgradeExecutor<'a, 'b> {
         );
     }
 
+    /// The releases that a `fix` chooses from for each of `deps`, or the locked one alone where no
+    /// list has it.
+    async fn fetch_fix_releases(
+        &self,
+        deps: &[Dependency],
+        fctx: &FetchContext<'_>,
+    ) -> Vec<FetchedRelease<Vec<Release>>> {
+        let fetched = self
+            .ws
+            .fetch_candidate_releases(
+                self.ctx.reader,
+                deps.to_vec(),
+                fctx,
+                self.ctx.opts.candidate_scope(),
+                self.ctx.progress,
+                self.ctx.opts.fanout(),
+            )
+            .await;
+        // No listed release can be told older than a locked version that is missing there. Its own
+        // date can still be known, as from the lock, and `check` judges it by that.
+        let (listed, unlisted): (Vec<_>, Vec<_>) = fetched.into_iter().partition(|fact| {
+            let locked = |release: &Release| release.version == fact.dependency.current;
+            let releases = fact.result.as_ref();
+            releases.map_or(true, |releases| releases.iter().any(locked))
+        });
+        let locked = self
+            .ws
+            .fetch_locked_releases(
+                self.ctx.reader,
+                unlisted.into_iter().map(|fact| fact.dependency).collect(),
+                fctx,
+                self.ctx.progress,
+                self.ctx.opts.fanout(),
+            )
+            .await;
+        let locked = locked.into_iter().map(|fact| FetchedRelease {
+            result: fact.result.map(|locked| vec![locked]),
+            dependency: fact.dependency,
+        });
+        listed.into_iter().chain(locked).collect()
+    }
+
     /// Pass one of [`plan_fix_changes`](Self::plan_fix_changes): fetch releases, evaluate every
     /// candidate against the *current* resolution, and collect the round's violation set. The set
     /// keys the circular-hold discount in pass two: a graph hold contributed by a requirer that
@@ -3655,40 +3697,7 @@ impl<'a, 'b> ProjectUpgradeExecutor<'a, 'b> {
         errors: &mut Vec<Diagnostic>,
     ) -> (Vec<EvaluatedDep<'p>>, HashSet<(String, String)>) {
         let fctx = Workspace::fetch_context(self.ctx.pctx, self.ctx.opts);
-        let fetched = self
-            .ws
-            .fetch_candidate_releases(
-                self.ctx.reader,
-                deps.to_vec(),
-                &fctx,
-                self.ctx.opts.candidate_scope(),
-                self.ctx.progress,
-                self.ctx.opts.fanout(),
-            )
-            .await;
-        // No listed release can be told older than a locked version that is missing there. Its own
-        // date can still be known, as from the lock, and `check` judges it by that.
-        let (listed, unlisted): (Vec<_>, Vec<_>) = fetched.into_iter().partition(|fact| {
-            let locked = |release: &Release| release.version == fact.dependency.current;
-            let releases = fact.result.as_ref();
-            releases.map_or(true, |releases| releases.iter().any(locked))
-        });
-        let locked = self
-            .ws
-            .fetch_locked_releases(
-                self.ctx.reader,
-                unlisted.into_iter().map(|fact| fact.dependency).collect(),
-                &fctx,
-                self.ctx.progress,
-                self.ctx.opts.fanout(),
-            )
-            .await;
-        let fetched = listed
-            .into_iter()
-            .chain(locked.into_iter().map(|fact| FetchedRelease {
-                result: fact.result.map(|locked| vec![locked]),
-                dependency: fact.dependency,
-            }));
+        let fetched = self.fetch_fix_releases(deps, &fctx).await;
         let mut evaluated = Vec::new();
         let mut violations: HashSet<(String, String)> = HashSet::new();
         for FetchedRelease {
@@ -3703,26 +3712,43 @@ impl<'a, 'b> ProjectUpgradeExecutor<'a, 'b> {
                     continue;
                 }
             };
-            let advised =
-                advisories.and_then(|project| project.classify(self.ctx.reader, &dep, &releases));
-            let advisory_ctx = advised.as_ref().map(ClassifiedAdvisories::context);
-            let evaluate = |releases: &[Release]| {
+            let advise = |releases: &[Release]| {
+                advisories.and_then(|project| project.classify(self.ctx.reader, &dep, releases))
+            };
+            let evaluate = |releases: &[Release], advised: Option<&ClassifiedAdvisories>| {
                 evaluate_fix_advised(
                     &dep,
                     releases,
-                    advisory_ctx.as_ref(),
+                    advised.map(ClassifiedAdvisories::context).as_ref(),
                     &self.ctx.pctx.policy.layers,
                     &dep_resolve_ctx(rctx, &dep),
                     self.ws.now(),
                 )
             };
-            let mut fix = evaluate(&releases);
+            let mut advised = advise(&releases);
+            let mut fix = evaluate(&releases, advised.as_ref());
             if fix.current.status == Status::CurrentInCooldown
                 && self.immovable(&dep, authority).is_none()
             {
+                if matches!(self.mode, PlanMode::Fix { .. }) {
+                    match self.ws.full_history(self.ctx.reader, &dep).await {
+                        Ok(Some(history)) => {
+                            // The advisories refer to the order of the releases.
+                            advised = advise(&history);
+                            fix = evaluate(&history, advised.as_ref());
+                            releases = history;
+                        }
+                        Ok(None) => {}
+                        Err(error) => {
+                            errors.push(self.project_diag(&error, Some(&dep.package.name)));
+                            continue;
+                        }
+                    }
+                }
                 let layers = &self.ctx.pctx.policy.layers;
                 let ctx = dep_resolve_ctx(rctx, &dep);
                 let wanted = better_downgrade(&dep, &releases, fix.target.as_ref(), layers, &ctx);
+                let advisory_ctx = advised.as_ref().map(ClassifiedAdvisories::context);
                 let windows =
                     PinWindows::new(&dep, advisory_ctx.as_ref(), layers, &ctx, self.ws.now());
                 let matured = |release: &Release| windows.admits(release);
@@ -3738,7 +3764,7 @@ impl<'a, 'b> ProjectUpgradeExecutor<'a, 'b> {
                     )
                     .await
                 {
-                    Ok(true) => fix = evaluate(&releases),
+                    Ok(true) => fix = evaluate(&releases, advised.as_ref()),
                     Ok(false) => {}
                     Err(error) => {
                         errors.push(self.project_diag(&error, Some(&dep.package.name)));

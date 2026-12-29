@@ -446,6 +446,13 @@ impl ReleaseFetcher for SwiftTool {
         Ok(build_releases(dep.current.as_str(), raw))
     }
 
+    /// GitHub lists releases by date, so a later page can have any older version.
+    async fn full_history(&self, dep: &Dependency) -> Result<Option<Vec<Release>>> {
+        let registry = &self.registry;
+        let raw = registry.every_release(&dep.package, &dep.current).await?;
+        Ok(Some(build_releases(dep.current.as_str(), raw)))
+    }
+
     async fn locked_release(&self, dep: &Dependency, _fetch: &FetchContext<'_>) -> Result<Release> {
         let time = self
             .registry

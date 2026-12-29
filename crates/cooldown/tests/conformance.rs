@@ -582,11 +582,20 @@ impl ReleaseFetcher for FakeEco {
                 format!("reconcile release probe failed for {}", dep.package.name).into(),
             ));
         }
-        Ok(self
-            .releases
-            .get(&dep.package.name)
-            .cloned()
-            .unwrap_or_default())
+        let mut releases = self.releases.get(&dep.package.name).cloned();
+        // The `later-page` marker names a version that only the full history has.
+        if let (Some(releases), Ok(later)) = (
+            &mut releases,
+            std::fs::read_to_string(self.root.join("later-page")),
+        ) {
+            releases.retain(|release| release.version.as_str() != later);
+        }
+        Ok(releases.unwrap_or_default())
+    }
+    async fn full_history(&self, dep: &Dependency) -> Result<Option<Vec<Release>>> {
+        let releases = self.releases.get(&dep.package.name);
+        let left_out = self.root.join("later-page").exists();
+        Ok(releases.filter(|_| left_out).cloned())
     }
     /// Dates every wanted release at the instant the `older-date` marker holds, and records the
     /// package in `dated-packages`.
@@ -1819,6 +1828,31 @@ async fn fix_dates_the_older_versions_of_what_it_may_move() {
     assert_eq!(applied, [("young".to_string(), "v1.0.0".to_string())]);
     let dated = std::fs::read_to_string(root.join("dated-packages")).unwrap();
     assert_eq!(dated, "young\n");
+}
+
+/// The first pages already have a matured older version, but a later page has a newer one.
+#[tokio::test]
+async fn fix_picks_from_the_full_history() {
+    let TmpRoot { guard: _g, root } = tmp_root();
+    std::fs::write(root.join("later-page"), "v1.0.1").unwrap();
+    let releases = too_fresh_fix_releases();
+    let locked = release_named(&releases, "v1.0.2");
+    let name = "young".to_string();
+    let eco = fake(
+        root.clone(),
+        vec![dep("young", "v1.0.2", true)],
+        Vec::new(),
+        HashMap::from([(name.clone(), releases)]),
+        HashMap::from([(name, locked)]),
+    );
+
+    let out = workspace(eco, Baseline::default()).fix(&opts()).await;
+
+    let moved: Vec<_> = changes(&out.items)
+        .into_iter()
+        .map(|item| (item.to, item.applied))
+        .collect();
+    assert_eq!(moved, [("v1.0.1".to_string(), true)]);
 }
 
 fn release_named(releases: &[Release], version: &str) -> Release {

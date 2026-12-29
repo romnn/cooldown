@@ -412,9 +412,9 @@ impl SharedHttp {
     /// Performs a `GET` of a listing that the server splits into pages, of which `url` is the
     /// first, as [`get`](Self::get) does for a single document.
     ///
-    /// `read` gets the number and the body of each page, and says which items to keep and where the
-    /// next page is.
-    /// The delivered body is a JSON array of those items.
+    /// `read` gets the number and the body of each page, and says which items to keep and what
+    /// follows.
+    /// The delivered body is [`JoinedPages`] of those items as JSON.
     /// It is cached and replaced as a whole: a new item moves others to later pages, so pages
     /// fetched at different times do not continue each other.
     ///
@@ -438,7 +438,7 @@ impl SharedHttp {
             key.set_username(token).map_err(|()| invalid())?;
         }
         // The document at `url` itself is the first page.
-        key.set_fragment(Some("pages"));
+        key.set_fragment(Some("joined-pages"));
         let get = RequestKind::Pages { token, read };
         let (response, _) = self.request(url, key.as_str(), ttl, get, false).await?;
         Ok(response)
@@ -664,8 +664,8 @@ impl SharedHttp {
         }
     }
 
-    /// Requests each page of a listing from the first, at `url`, to the last that `read` asks for,
-    /// and joins what it keeps.
+    /// Requests the pages of a listing from the first, at `url`, for as long as `read` wants the
+    /// next one, and joins what it keeps.
     async fn send_pages(
         &self,
         url: &str,
@@ -673,6 +673,7 @@ impl SharedHttp {
         read: &ReadPage<'_>,
     ) -> Result<Answer, SendError> {
         let mut items = Vec::new();
+        let mut complete = false;
         let mut url = url.to_owned();
         for number in 1.. {
             let answer = self.send(&url, &shown_url(&url)?, None, request).await?;
@@ -682,13 +683,17 @@ impl SharedHttp {
             let page = read(number, &answer.body)?;
             items.extend(page.items);
             match page.next {
-                Some(next) => url = next,
-                None => break,
+                NextPage::Read(next) => url = next,
+                NextPage::Skip => break,
+                NextPage::None => {
+                    complete = true;
+                    break;
+                }
             }
         }
         Ok(Answer {
             status: 200,
-            body: serde_json::Value::Array(items).to_string(),
+            body: serde_json::json!({ "items": items, "complete": complete }).to_string(),
             etag: None,
             last_modified: None,
         })
@@ -939,8 +944,27 @@ fn stale_or(cached: Option<CacheEntry>, error: String) -> Result<Delivered, Core
 pub struct Page {
     /// The items to keep, in order.
     pub items: Vec<serde_json::Value>,
-    /// The URL of the next page to read, unless this one is the last.
-    pub next: Option<String>,
+    /// What follows this page.
+    pub next: NextPage,
+}
+
+/// What follows a page of a listing.
+pub enum NextPage {
+    /// A page to read, at this URL.
+    Read(String),
+    /// A page that is not needed.
+    Skip,
+    /// Nothing, as the page is the last.
+    None,
+}
+
+/// The pages of a listing that were read, as one document (see [`SharedHttp::get_pages`]).
+#[derive(Debug, serde::Deserialize)]
+pub struct JoinedPages<T> {
+    /// The items kept of every page, in order.
+    pub items: Vec<T>,
+    /// Whether the last page is among them.
+    pub complete: bool,
 }
 
 /// Reads the page with the given number, counted from one, from its body.
@@ -1634,7 +1658,10 @@ pub(crate) mod tests {
             let words = body.split_whitespace().filter(|word| *word != "secret");
             Ok(Page {
                 items: words.map(serde_json::Value::from).collect(),
-                next: (number == 1).then(|| next.clone()),
+                next: match number {
+                    1 => NextPage::Read(next.clone()),
+                    _ => NextPage::None,
+                },
             })
         }
     }
@@ -1660,17 +1687,19 @@ pub(crate) mod tests {
         let http = SharedHttp::new(cache.path(), HttpOptions::default())?;
         let get = |ttl| http.get_pages(&base, None, ttl, &read);
         let hour = Duration::from_hours(1);
-        let old = r#"["c","b","a"]"#;
+        let joined =
+            |items: &[&str]| serde_json::json!({ "items": items, "complete": true }).to_string();
+        let old = &joined(&["c", "b", "a"]);
 
-        assert_eq!(get(hour).await?.body, old);
+        assert_eq!(&get(hour).await?.body, old);
         let copy = get(hour).await?;
-        assert_eq!((copy.body.as_str(), copy.answered), (old, false));
+        assert_eq!((&copy.body, copy.answered), (old, false));
         assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 2);
 
         // The first page has a new item, but the connection fails on the second.
         *state.lock() = (ok("d c"), String::new());
         let fallback = get(Duration::ZERO).await?;
-        assert_eq!((fallback.body.as_str(), fallback.stale), (old, true));
+        assert_eq!((&fallback.body, fallback.stale), (old, true));
 
         // The server refuses the second page, and its explanation breaks off.
         let refusal = ok("secret explanation").replace("200 OK", "403 Forbidden");
@@ -1678,11 +1707,12 @@ pub(crate) mod tests {
         *state.lock() = (ok("d c"), refusal);
         let refused = get(Duration::ZERO).await?;
         assert_eq!((refused.status, refused.body.as_str()), (403, ""));
-        assert_eq!(get(hour).await?.body, old);
+        assert_eq!(&get(hour).await?.body, old);
 
         *state.lock() = (ok("d c"), ok("b a"));
-        assert_eq!(get(Duration::ZERO).await?.body, r#"["d","c","b","a"]"#);
-        assert_eq!(get(hour).await?.body, r#"["d","c","b","a"]"#);
+        let new = joined(&["d", "c", "b", "a"]);
+        assert_eq!(get(Duration::ZERO).await?.body, new);
+        assert_eq!(get(hour).await?.body, new);
         Ok(())
     }
 
@@ -1704,12 +1734,13 @@ pub(crate) mod tests {
 
         for _ in 0..2 {
             for (token, kept) in [
-                (Some("first-token"), r#"["first","first"]"#),
-                (Some("second-token"), r#"["second","second"]"#),
-                (None, r#"["anyone","anyone"]"#),
+                (Some("first-token"), "first"),
+                (Some("second-token"), "second"),
+                (None, "anyone"),
             ] {
                 let pages = http.get_pages(&base, token, Duration::from_hours(1), &read);
-                assert_eq!(pages.await?.body, kept);
+                let kept = serde_json::json!({ "items": [kept, kept], "complete": true });
+                assert_eq!(pages.await?.body, kept.to_string());
             }
         }
 
