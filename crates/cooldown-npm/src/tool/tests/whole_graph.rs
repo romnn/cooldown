@@ -7721,6 +7721,36 @@ async fn every_consumer_must_be_pinned_and_a_patch_must_lose_its_last_user() -> 
     Ok(())
 }
 
+#[test]
+fn a_row_mentions_an_override_that_asks_for_the_old_version() {
+    for (key, value, asks) in [
+        ("@glen/lake", "1.0.0", true),
+        ("@glen/lake@1", "1.0.0", true),
+        ("brook>@glen/lake", "1.0.0", true),
+        ("@glen/brook@2>@glen/lake@1", "1.0.0", true),
+        ("brook@>=2 <3>@glen/lake@>=1", "1.0.0", true),
+        ("@glen/lake@1", "^1.0.0", false),
+        ("@glen/lake@1", "1.0.1", false),
+        ("@glen/lakes@1", "1.0.0", false),
+        ("@glen/lake@1>brook", "1.0.0", false),
+    ] {
+        let lock = format!("lockfileVersion: '9.0'\noverrides: {{'{key}': {value}}}\n");
+        let mut rows = [Skipped {
+            change: transitive("@glen/lake", "1.0.0", "1.1.0"),
+            reason: SkipReason::ResolverConflict,
+            offending: None,
+            detail: Some("it did not land".to_string()),
+        }];
+        eligibility::note_overrides(&lock, &mut rows);
+        let expected = if asks {
+            "it did not land. pnpm-lock.yaml has an override that asks for @glen/lake 1.0.0"
+        } else {
+            "it did not land"
+        };
+        assert_eq!(rows[0].detail.as_deref(), Some(expected), "{key}: {value}");
+    }
+}
+
 #[tokio::test]
 async fn one_listing_per_root_and_settings_content_including_native_writes() -> eyre::Result<()> {
     let (_dir, root) = tempdir_root()?;

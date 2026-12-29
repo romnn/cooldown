@@ -2809,6 +2809,7 @@ impl<L: NodeLock> NpmTool<L> {
             }
         }
 
+        eligibility::note_overrides(&after_content, &mut report.skipped);
         report.skipped.extend(rejections);
 
         settle_copies::<L>(

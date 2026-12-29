@@ -267,6 +267,44 @@ impl Locked {
     }
 }
 
+/// Adds to each row of a trial that the settled `lock` has an override for its starting version.
+///
+/// The lock does not say which override pnpm applied to which dependent, so the row claims no more
+/// than that.
+pub(super) fn note_overrides(lock: &str, rows: &mut [Skipped]) {
+    // A note is not worth failing a resolve that landed.
+    let Ok(Locked { overrides, .. }) = lock::parse_pnpm_yaml(lock) else {
+        return;
+    };
+    for row in rows {
+        let (name, from) = (&row.change.package.name, row.change.from.as_str());
+        let asks = overrides.iter().any(|(key, value)| {
+            overridden(key) == name && value.as_str().and_then(exact_pin_version) == Some(from)
+        });
+        if asks && let Some(detail) = row.detail.take() {
+            let note = format!("pnpm-lock.yaml has an override that asks for {name} {from}");
+            row.detail = Some(format!("{detail}. {note}"));
+        }
+    }
+}
+
+/// The package that an override key such as `chalk@4>ansi-styles@4` is about.
+///
+/// As in pnpm, the first `>` that is no part of a range ends the parent.
+fn overridden(key: &str) -> &str {
+    let child = key.match_indices('>').find_map(|(at, _)| {
+        let parent = key.get(..at)?;
+        if parent.is_empty() || parent.ends_with([' ', '|', '@']) {
+            return None;
+        }
+        key.get(at + 1..)
+    });
+    let child = child.unwrap_or(key);
+    // A scope starts with an `@` of its own.
+    let range = child.match_indices('@').find(|(at, _)| *at > 0);
+    range.and_then(|(at, _)| child.get(..at)).unwrap_or(child)
+}
+
 #[derive(Default)]
 struct Authored {
     workspace: Value,
