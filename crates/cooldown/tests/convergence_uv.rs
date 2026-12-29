@@ -1686,3 +1686,59 @@ fn an_index_without_upload_dates_blocks_no_other_upgrade() -> std::io::Result<()
     assert_eq!(pins["lantern"], "1.0.0");
     Ok(())
 }
+
+/// The project declares `idna` for old Python versions, and `requests` needs another copy on newer
+/// ones, which is no direct dependency.
+#[test]
+fn a_copy_that_only_another_package_needs_is_transitive() {
+    skip_if_missing!("uv");
+    let fixture = Fixture::new();
+    fixture.write(
+        "pyproject.toml",
+        indoc! {r#"
+            [project]
+            name = "harbor"
+            version = "0.1.0"
+            requires-python = ">=3.10"
+            dependencies = [
+                "idna==3.6 ; python_version < '3.12'",
+                "requests==2.32.3 ; python_version >= '3.12'",
+            ]
+
+            [tool.uv]
+            constraint-dependencies = ["idna==3.7 ; python_version >= '3.12'"]
+        "#},
+    );
+    fixture.run_tool("uv", &["lock"], &[]).expect_success();
+
+    // idna 3.6 is of November 2023, and 3.7 of April 2024.
+    let check = |arguments: &[&str]| {
+        let idna = ["--package", "idna", "--freeze", "2024-01-01T00:00:00Z"];
+        fixture.cooldown_json(&[&["check"][..], &idna, arguments].concat())
+    };
+    let hide = check(&["--transitive", "hide"]);
+    assert!(hide.ok(), "{hide:#?}");
+    assert_eq!(hide.summary_checked(), 1, "{hide:#?}");
+    let allow = check(&["--transitive", "allow"]);
+    assert!(allow.ok(), "{allow:#?}");
+    let row = allow.first_item().expect("a row for the other copy");
+    assert_eq!(row["current"], "3.7", "{allow:#?}");
+    assert_eq!(row["status"], "allowed", "{allow:#?}");
+    assert_eq!(row["direct"], false, "{allow:#?}");
+    let enforce = check(&[]);
+    assert_eq!(enforce.summary_violations(), 1, "{enforce:#?}");
+    assert_eq!(enforce.summary_direct_violations(), 0, "{enforce:#?}");
+
+    // `baseline` acknowledges what `check` reports, also if the project itself is excluded.
+    fixture.write(
+        "cooldown.toml",
+        "[global]\nexclude-packages = [\"harbor\"]\n",
+    );
+    let excluded = check(&[]);
+    assert_eq!(excluded.summary_violations(), 1, "{excluded:#?}");
+    let baseline = ["baseline", "--freeze", "2024-01-01T00:00:00Z"];
+    let recorded = fixture.cooldown_json(&baseline);
+    assert!(recorded.ok(), "{recorded:#?}");
+    let acknowledged = check(&[]);
+    assert!(acknowledged.ok(), "{acknowledged:#?}");
+}

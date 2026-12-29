@@ -448,11 +448,13 @@ impl<'a> CheckRunner<'a> {
         pctx: &super::ProjectCtx,
         read: &ReadProjectCtx<'_>,
     ) -> Option<Vec<Dependency>> {
-        let deps = match self
-            .ws
-            .dependencies_in_scope(read.adapter, pctx, self.scope, self.opts)
-            .await
-        {
+        let locked = read.adapter.locked_dependencies(&pctx.project, self.scope);
+        let scoped = async {
+            self.ws
+                .scope_read_dependencies(read.adapter, pctx, self.opts, locked.await?)
+                .await
+        };
+        let deps = match scoped.await {
             Ok(scoped) => {
                 self.acc.warnings.extend(scoped.notices);
                 scoped.deps
