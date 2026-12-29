@@ -254,15 +254,11 @@ impl Go {
     /// non-zero, for example on a `go.work` it cannot parse, or [`CoreError::Parse`] if it prints
     /// anything but the file's contents.
     pub async fn workspace_file(&self, root: &Utf8Path) -> Result<Option<Utf8PathBuf>, CoreError> {
-        if let Some(known) = self.known_workspace_file(root) {
-            return Ok(known);
+        if let Some(known) = self.workspace_files.lock().get(root) {
+            return Ok(known.clone());
         }
         let workspace = self.workspace(root).await?;
         Ok(workspace.map(|workspace| workspace.file))
-    }
-
-    fn known_workspace_file(&self, root: &Utf8Path) -> Option<Option<Utf8PathBuf>> {
-        self.workspace_files.lock().get(root).cloned()
     }
 
     /// Puts the module copied from `root` to `copy` into the copy of its workspace, or into none if it
@@ -356,13 +352,13 @@ impl Go {
     }
 
     async fn workspace(&self, root: &Utf8Path) -> Result<Option<Workspace>, CoreError> {
-        let file = match self.known_workspace_file(root) {
-            Some(file) => file,
-            None => {
-                let stdout = self.run(root, &["env", "GOWORK"]).await?;
-                let file = stdout.trim();
-                (!file.is_empty() && file != "off").then(|| Utf8PathBuf::from(file))
-            }
+        let known = self.workspace_files.lock().get(root).cloned();
+        let file = if let Some(known) = known {
+            known
+        } else {
+            let stdout = self.run(root, &["env", "GOWORK"]).await?;
+            let file = stdout.trim();
+            (!file.is_empty() && file != "off").then(|| Utf8PathBuf::from(file))
         };
         let workspace = match file {
             Some(file) => self.workspace_in(root, file).await?,
