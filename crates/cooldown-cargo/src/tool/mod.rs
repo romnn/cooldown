@@ -36,7 +36,7 @@ use crate::edges;
 use crate::index::{CRATES_IO, CratesIoIndex};
 use crate::locked_reads::{LockedReader, LockedReads};
 use crate::lockfile::{
-    CargoLock, EntryIndex, LockPackageId, LockedVersions, PlannedNodeMove, SlotKey,
+    CargoLock, EntryIndex, LockPackage, LockPackageId, LockedVersions, PlannedNodeMove, SlotKey,
     rewrite_planned_nodes,
 };
 use crate::manifest;
@@ -4827,6 +4827,7 @@ impl CargoTool {
         if moves.is_empty() {
             return Ok(false);
         }
+        let pinned_lock = read_lock(project)?;
         let pinned = checkpoint(project, owned, [Utf8PathBuf::from("Cargo.lock")])?;
         owned.write_owned(Utf8Path::new("Cargo.lock"), before.as_bytes())?;
         let mut stats = PinBatchStats::default();
@@ -4848,13 +4849,21 @@ impl CargoTool {
         memo_stats.include(&stats.memo);
         match seeded {
             SeedOutcome::Landed(seeded) => {
+                // The run can still refuse a release, so the seed may hold none of its own: what it
+                // has then counts against the pin too, or was there before.
+                let known: HashSet<LockPackageId> = [&seeded.before, &pinned_lock]
+                    .into_iter()
+                    .flat_map(|lock| lock.package.iter().filter_map(LockPackage::id))
+                    .collect();
+                let mut held = seeded.after.package.iter().filter_map(LockPackage::id);
                 // The seed keeps copies that the pin dropped, which the end of the apply can
                 // forbid, so they are judged here as they are there.
+                let start = run_start_lock(plan, journal)?;
                 if reached(&seeded.after.crates_io_locked_versions(), change)
-                    && !seed_has_drive_by(&seeded.before, &seeded.after, &moves)
+                    && held.all(|package| known.contains(&package))
                     && guard_gated_copies(
-                        run_start_lock(plan, journal)?.as_ref(),
-                        &seeded.after,
+                        &start.as_ref().map(resolved_copies).unwrap_or_default(),
+                        &resolved_copies(&seeded.after),
                         &plan.single_copy,
                     )
                     .is_ok()
@@ -5669,8 +5678,11 @@ fn needs_apply_graph(changes: &[Change], after: &LockedVersions) -> bool {
         .any(|change| needs_member_graph(change) || !reached(after, change))
 }
 
-fn resolved_copies(lock: &CargoLock) -> BTreeMap<(Option<String>, String), BTreeSet<String>> {
-    let mut copies: BTreeMap<(Option<String>, String), BTreeSet<String>> = BTreeMap::new();
+/// The distinct versions a lock holds of each crate, by source and name.
+type ResolvedCopies = BTreeMap<(Option<String>, String), BTreeSet<String>>;
+
+fn resolved_copies(lock: &CargoLock) -> ResolvedCopies {
+    let mut copies = ResolvedCopies::new();
     for package in &lock.package {
         if let Some(version) = &package.version {
             copies
@@ -5833,46 +5845,24 @@ fn requirer_lines(
     bound
 }
 
-/// The distinct versions that `lock` holds of each crate `single_copy` gates, by source and name.
-fn gated_copies<'lock>(
-    lock: &'lock CargoLock,
-    single_copy: &cooldown_core::SingleCopyPolicy,
-) -> BTreeMap<(Option<&'lock str>, &'lock str), BTreeSet<&'lock str>> {
-    let mut copies: BTreeMap<_, BTreeSet<_>> = BTreeMap::new();
-    for package in &lock.package {
-        if let Some(version) = &package.version
-            && single_copy.gate_of(&package.name).is_some()
-        {
-            copies
-                .entry((package.source.as_deref(), package.name.as_str()))
-                .or_default()
-                .insert(version.as_str());
-        }
-    }
-    copies
-}
-
 /// Refuses `after` when it holds a crate that `single_copy` gates at more versions than `start`
 /// holds, and more than one.
 ///
-/// `start` is the [lock the run started from](run_start_lock), also for a step that asks before
-/// the end of its apply.
+/// `start` are the copies of the [lock the run started from](run_start_lock), also for a step that
+/// asks before the end of its apply.
 fn guard_gated_copies(
-    start: Option<&CargoLock>,
-    after: &CargoLock,
+    start: &ResolvedCopies,
+    after: &ResolvedCopies,
     single_copy: &cooldown_core::SingleCopyPolicy,
 ) -> Result<()> {
-    let allowed = start
-        .map(|start| gated_copies(start, single_copy))
-        .unwrap_or_default();
-    for (identity, versions) in gated_copies(after, single_copy) {
+    for (identity, versions) in after {
         let (_, name) = identity;
         if let Some(gate) = single_copy.gate_of(name)
-            && versions.len() > allowed.get(&identity).map_or(1, BTreeSet::len)
+            && versions.len() > start.get(identity).map_or(1, BTreeSet::len)
         {
             return Err(CoreError::UnacceptableResolve(format!(
                 "would resolve {name} at another version ({}), which {gate} forbids; upgrade its dependents together so the copies converge",
-                versions.into_iter().collect::<Vec<_>>().join(" and ")
+                versions.iter().cloned().collect::<Vec<_>>().join(" and ")
             )));
         }
     }
@@ -5887,12 +5877,12 @@ fn guard_resolved_copies(
     single_copy: &cooldown_core::SingleCopyPolicy,
     generated: &GeneratedMembers,
 ) -> Result<()> {
-    guard_gated_copies(before, after, single_copy)?;
+    let after_copies = resolved_copies(after);
+    let before_copies = before.map(resolved_copies).unwrap_or_default();
+    guard_gated_copies(&before_copies, &after_copies, single_copy)?;
     let Some(graph) = graph else {
         return Ok(());
     };
-    let after_copies = resolved_copies(after);
-    let before_copies = before.map(resolved_copies).unwrap_or_default();
     for identity in new_direct_lines(before, after, generated) {
         let (source, name) = &identity;
         if graph

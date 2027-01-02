@@ -778,6 +778,81 @@ fn copies_lock(pkg: &str, wide_binds: &str, copies: &[&str]) -> String {
     "#}
 }
 
+/// The lock that a step leaves which pins `planned` from `step_start`, where the pin writes `pinned`
+/// and the seed `seeded`, in a run that started from `run_start` and lets no crate gain a copy.
+async fn lock_after_step(
+    run_start: &str,
+    step_start: &str,
+    planned: &Change,
+    pinned: &str,
+    seeded: &str,
+) -> eyre::Result<String> {
+    let fixture = DeclaredFixture::with_locks(step_start, pinned)?;
+    let root = &fixture.project.root;
+    std::fs::write(root.join("fake-cargo"), REBINDING)?;
+    std::fs::write(root.join("seeded.lock"), seeded)?;
+    let plan = Plan {
+        single_copy: cooldown_core::SingleCopyPolicy {
+            every_name: true,
+            ..cooldown_core::SingleCopyPolicy::default()
+        },
+        initial_lock_snapshot: Some(Arc::from(run_start.as_bytes())),
+        ..plan_of(std::slice::from_ref(planned))
+    };
+    let journal = fixture
+        .tool
+        .mutation_journal(&fixture.project, &plan)
+        .await?;
+    let mut owned = journal.state_for(&journal)?;
+
+    let outcome = fixture
+        .tool
+        .update_precise(
+            PinScope {
+                project: &fixture.project,
+                plan: &plan,
+                journal: &journal,
+                observer: None,
+            },
+            planned,
+            planned.from.as_str(),
+            &mut owned,
+            &mut MemoStats::default(),
+        )
+        .await?;
+
+    // The step lands either way, on the lock the end of the apply accepts.
+    assert!(
+        matches!(outcome, PrecisePinOutcome::Completed),
+        "{outcome:?}"
+    );
+    fixture.read("Cargo.lock")
+}
+
+/// The cooldown can still refuse a release after the step, so a seed that brings one of its own, such
+/// as what the newer `dep` needs for a feature, gives way to the pin.
+#[tokio::test]
+async fn a_seed_with_a_release_of_its_own_gives_way_to_the_pin() -> eyre::Result<()> {
+    let both = &["0.30.1", "0.32.0"];
+    let start = copies_lock("1.0.0", "0.32.0", both);
+    let pinned = copies_lock("1.1.0", "0.30.1", both);
+    let clean = copies_lock("1.1.0", "0.32.0", both);
+    let grown = clean.clone()
+        + indoc! {r#"
+
+            [[package]]
+            name = "young"
+            version = "1.0.0"
+            source = "registry+https://github.com/rust-lang/crates.io-index"
+        "#};
+    let planned = change("pkg", "1.0.0", "1.1.0", false);
+    for (seeded, landed) in [(&clean, &clean), (&grown, &pinned)] {
+        let lock = lock_after_step(&start, &start, &planned, &pinned, seeded).await?;
+        assert_eq!(&lock, landed);
+    }
+    Ok(())
+}
+
 /// Under `--fail-on-new-duplicate`, a seed stands exactly where the end of the apply accepts the
 /// copies it keeps, and the end counts them against the lock the run started from.
 /// A copy that the run added before this step is refused there, so the pin that drops it stays.
@@ -823,47 +898,9 @@ async fn a_seed_keeps_the_copies_the_run_started_with() -> eyre::Result<()> {
             seeded,
             seed_stands,
         } = case;
-        let fixture = DeclaredFixture::with_locks(&step_start, &pinned)?;
-        let root = &fixture.project.root;
-        std::fs::write(root.join("fake-cargo"), REBINDING)?;
-        std::fs::write(root.join("seeded.lock"), &seeded)?;
-        let plan = Plan {
-            single_copy: cooldown_core::SingleCopyPolicy {
-                every_name: true,
-                ..cooldown_core::SingleCopyPolicy::default()
-            },
-            initial_lock_snapshot: Some(Arc::from(run_start.as_bytes())),
-            ..plan_of(std::slice::from_ref(&planned))
-        };
-        let journal = fixture
-            .tool
-            .mutation_journal(&fixture.project, &plan)
-            .await?;
-        let mut owned = journal.state_for(&journal)?;
-
-        let outcome = fixture
-            .tool
-            .update_precise(
-                PinScope {
-                    project: &fixture.project,
-                    plan: &plan,
-                    journal: &journal,
-                    observer: None,
-                },
-                &planned,
-                planned.from.as_str(),
-                &mut owned,
-                &mut MemoStats::default(),
-            )
-            .await?;
-
-        // The step lands either way, on the lock the end of the apply accepts.
-        assert!(
-            matches!(outcome, PrecisePinOutcome::Completed),
-            "{outcome:?}"
-        );
+        let lock = lock_after_step(&run_start, &step_start, &planned, &pinned, &seeded).await?;
         let landed = if seed_stands { seeded } else { pinned };
-        assert_eq!(fixture.read("Cargo.lock")?, landed, "{seed_stands}");
+        assert_eq!(lock, landed, "{seed_stands}");
     }
     Ok(())
 }
