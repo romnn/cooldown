@@ -742,6 +742,17 @@ impl UpgradeSearch {
         }
         Ok(improved)
     }
+
+    /// Drops the holds that the verified resolution answers, by the rule of the final report.
+    fn drop_answered(&mut self, planned: &HashMap<ChangeKey, PlannedMove>) {
+        if let Some(best) = &self.best {
+            self.rejected.retain(|item| {
+                !planned
+                    .get(&ChangeKey::of(&item.change))
+                    .is_some_and(|planned| upgrade_answered(planned, &self.graph, &best.graph))
+            });
+        }
+    }
 }
 
 /// What one residual-gate pass found in the locked graph.
@@ -2363,9 +2374,7 @@ impl<'a, 'b> ProjectUpgradeExecutor<'a, 'b> {
         search: &mut UpgradeSearch,
         alternatives: Vec<Change>,
     ) -> ControlFlow<BatchOutcome> {
-        if let Some(best) = &search.best {
-            search.rejected.retain(|item| !best.settled(&item.change));
-        }
+        search.drop_answered(&self.planned_moves);
         let companions: Vec<Change> = search
             .rejected
             .iter()
@@ -2387,8 +2396,8 @@ impl<'a, 'b> ProjectUpgradeExecutor<'a, 'b> {
                 retry.push(change);
             }
         }
-        // The final report drops the holds of the companions that land.
         let _ = self.try_additions(search, &retry, &[]).await?;
+        search.drop_answered(&self.planned_moves);
         ControlFlow::Continue(())
     }
 
