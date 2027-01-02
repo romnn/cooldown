@@ -89,9 +89,15 @@ impl<'s> SpeculativeLockTransaction<'s> {
         let resolved = self
             .owned
             .run_native(&[Utf8Path::new("Cargo.lock")], command, |_| true)
-            .await?;
-        self.staged_lock = Some(std::fs::read_to_string(&self.lock_path)?);
-        Ok(resolved)
+            .await;
+        // A conflict over another file still leaves the lock Cargo wrote, which a rollback takes back.
+        let lock = lock_entry(self.owned)?;
+        let lock = lock.contents().unwrap_or_default();
+        self.staged_lock = Some(
+            String::from_utf8(lock.to_vec())
+                .map_err(|error| CoreError::LockUnreadable(error.to_string()))?,
+        );
+        resolved
     }
 
     /// The candidate awaiting a decision.

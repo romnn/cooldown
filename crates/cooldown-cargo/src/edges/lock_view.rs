@@ -3,7 +3,7 @@
 //! observation diff need.
 
 use super::{LockPackageId, PackageKey};
-use crate::lockfile::{CargoLock, entry_source_names};
+use crate::lockfile::{CRATES_IO_SOURCE, CargoLock, entry_source_names};
 use crate::version;
 use cooldown_core::EdgeReason;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -118,7 +118,7 @@ fn survey_packages(lock: &CargoLock) -> PackageSurvey<'_> {
                 package_version,
                 package.source.as_deref(),
             ));
-        if package.source.as_deref() == Some(crate::cargocmd::CRATES_IO_SOURCE) {
+        if package.source.as_deref() == Some(CRATES_IO_SOURCE) {
             crates_io_versions
                 .entry(package.name.clone())
                 .or_default()
@@ -268,6 +268,19 @@ impl LockEdgeView {
         self.bindings
             .get(&(dependent.clone(), dependency.to_string()))
             .map(String::as_str)
+    }
+
+    /// Whether `dependent`'s edge to `dependency` binds the crates.io block of `version`.
+    ///
+    /// A block of the same version from another source is another target.
+    pub(crate) fn binds(&self, dependent: &LockPackageId, dependency: &str, version: &str) -> bool {
+        self.binding(dependent, dependency)
+            .and_then(|bound| self.dependency_target(dependency, bound))
+            == Some(LockPackageId::new(
+                dependency,
+                version,
+                Some(CRATES_IO_SOURCE),
+            ))
     }
 
     /// The crates.io versions of `name` present in this lock.

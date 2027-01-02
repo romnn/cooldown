@@ -93,19 +93,25 @@ pub(crate) async fn enforce(
     let verifier = Verifier {
         reader,
         project,
-        before,
         observer,
     };
     let application =
         apply_rewrites(verifier, owned, &lock_path, &resolver_text, &mut guarded).await?;
 
-    let (corrected, final_text, verified_graph) = match application.committed {
-        CommittedRewrites::Unchanged => (Vec::new(), None, None),
+    let (corrected, final_view, verified_graph) = match application.committed {
+        CommittedRewrites::Unchanged => (Vec::new(), resolver_view, None),
         CommittedRewrites::Changed {
-            corrected,
+            mut corrected,
             lock_text,
             graph,
-        } => (corrected, Some(lock_text), Some(*graph)),
+        } => {
+            let final_view = LockEdgeView::from_lock(&CargoLock::parse(&lock_text)?);
+            // A corrected binding can switch off the feature that another corrected one came with.
+            corrected.retain(|rewrite| {
+                final_view.binds(&rewrite.dependent, &rewrite.dependency, &rewrite.to)
+            });
+            (corrected, final_view, Some(*graph))
+        }
     };
     let graph = verified_graph.or(graph);
     let corrected_action = match policy {
@@ -137,10 +143,6 @@ pub(crate) async fn enforce(
 
     let mut unverifiable = false;
     if let Some(before_view) = &before_view {
-        let final_view = match final_text {
-            Some(final_text) => LockEdgeView::from_lock(&CargoLock::parse(&final_text)?),
-            None => resolver_view,
-        };
         let covered: BTreeSet<_> = outcomes.iter().filter_map(outcome_edge_key).collect();
         let requirements = graph.as_ref().map(RequirementIndex::new);
         let observation = observe_bindings(before_view, &final_view);
@@ -302,16 +304,10 @@ fn is_correction(action: EdgeBindingAction) -> bool {
     )
 }
 
-/// Whether the final lock still binds `outcome`'s edge to its complete target: a correction always
-/// binds a crates.io block, so a block of the same version from another source is another target.
+/// Whether the final lock still binds `outcome`'s edge to its target.
 fn outcome_matches_final_binding(final_view: &LockEdgeView, outcome: &EdgeRebind) -> bool {
     let (dependent, dependency) = rebind_edge_key(outcome);
-    let target =
-        super::LockPackageId::new(&dependency, outcome.to.as_str(), Some(CRATES_IO_SOURCE));
-    final_view
-        .binding(&dependent, &dependency)
-        .and_then(|bound| final_view.dependency_target(&dependency, bound))
-        == Some(target)
+    final_view.binds(&dependent, &dependency, outcome.to.as_str())
 }
 
 fn residual_outcomes(

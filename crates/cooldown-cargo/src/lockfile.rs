@@ -2,7 +2,6 @@
 
 use crate::version;
 use cooldown_core::{CoreError, GeneratedMembers, Result, UnjudgedPackage};
-use indoc::formatdoc;
 use parking_lot::Mutex;
 use sha2::{Digest as _, Sha256};
 use std::cmp::Ordering;
@@ -590,39 +589,11 @@ impl CargoLock {
             .collect()
     }
 
-    /// The lock blocks of the crates.io packages that `later` dropped, from release lines it has no
-    /// other version of.
-    pub(crate) fn blocks_dropped_by(&self, later: &CargoLock) -> String {
-        let kept = later.crates_io_locked_slots();
-        let mut blocks = String::new();
-        for package in self.package.iter().filter(|package| package.is_crates_io()) {
-            let Some(version) = &package.version else {
-                continue;
-            };
-            let slot = (package.name.clone(), version::major_key(version).0);
-            if kept.contains_key(&slot) {
-                continue;
-            }
-            let entries: Vec<String> = package
-                .dependencies
-                .iter()
-                .map(|entry| format!(r#""{entry}""#))
-                .collect();
-            blocks.push_str(&formatdoc! {r#"
-
-                [[package]]
-                name = "{name}"
-                version = "{version}"
-                source = "{CRATES_IO_SOURCE}"
-                dependencies = [{entries}]
-            "#, name = package.name, entries = entries.join(", ")});
-        }
-        blocks
-    }
-
     /// Whether the lock is what Cargo made of `candidate` by listing other entries: it has no package
-    /// that `candidate` lacks, and every dependency that a package has in both binds the same
-    /// packages.
+    /// that `candidate` lacks, and no package binds another version of a dependency.
+    ///
+    /// A package can have more or fewer copies of one dependency, since a feature can switch a
+    /// renamed one on or off.
     pub(crate) fn only_completes(&self, candidate: &CargoLock) -> bool {
         let packages = |lock: &CargoLock| -> HashSet<LockPackageId> {
             lock.package.iter().filter_map(LockPackage::id).collect()
@@ -641,9 +612,11 @@ impl CargoLock {
         };
         let (before, after) = (bindings(candidate), bindings(self));
         packages(self).is_subset(&packages(candidate))
-            && before
-                .iter()
-                .all(|(edge, bound)| after.get(edge).is_none_or(|now| now == bound))
+            && before.iter().all(|(edge, bound)| {
+                after
+                    .get(edge)
+                    .is_none_or(|now| now.is_subset(bound) || bound.is_subset(now))
+            })
     }
 
     /// Every crates.io version the lock carries of `name`.
@@ -1296,65 +1269,33 @@ mod tests {
         Ok(CargoLock::parse(&text)?)
     }
 
-    /// Only a release line that the later lock has no version of is offered back, so a package that
-    /// moved within its line is not.
-    #[test]
-    fn a_dropped_release_line_keeps_its_block() -> eyre::Result<()> {
-        let before = lock_of(
-            &["derive 0.28.1", "moved"],
-            &[
-                ("derive", "0.26.4", &[]),
-                ("derive", "0.28.1", &["syn"]),
-                ("moved", "1.0.0", &[]),
-                ("syn", "2.0.0", &[]),
-            ],
-        )?;
-        let after = lock_of(
-            &["derive", "moved"],
-            &[
-                ("derive", "0.26.4", &[]),
-                ("moved", "1.1.0", &[]),
-                ("syn", "2.0.0", &[]),
-            ],
-        )?;
-        assert_eq!(
-            before.blocks_dropped_by(&after),
-            indoc! {r#"
-
-                [[package]]
-                name = "derive"
-                version = "0.28.1"
-                source = "registry+https://github.com/rust-lang/crates.io-index"
-                dependencies = ["syn"]
-            "#}
-        );
-        Ok(())
-    }
-
-    /// Cargo may list other entries where a binding changes the features of a package, but not bind
-    /// an entry elsewhere or bring a package of its own.
+    /// Cargo may list other entries where a binding changes the features of a package, also a second
+    /// copy of a dependency, but not bind another version or bring a package of its own.
     #[test]
     fn a_completed_lock_moves_no_binding_and_brings_no_package() -> eyre::Result<()> {
-        let nix = |older: &'static [&'static str], newer: &'static [&'static str], extra| {
-            let mut packages: Vec<(&str, &str, &[&str])> = vec![
+        type Packages<'a> = Vec<(&'a str, &'a str, &'a [&'a str])>;
+        let nix = |older: &'static [&'static str], newer: &'static [&'static str]| -> Packages {
+            vec![
                 ("nix", "0.30.1", older),
                 ("nix", "0.32.0", newer),
+                ("memoffset", "0.8.0", &[]),
                 ("memoffset", "0.9.1", &[]),
                 ("wide", "1.0.0", &["nix 0.32.0"]),
-            ];
-            packages.extend(extra);
-            packages
+            ]
         };
         let app = ["nix 0.30.1", "wide"];
-        let candidate = lock_of(&app, &nix(&["memoffset"], &[], None))?;
-        let completed = lock_of(&app, &nix(&[], &["memoffset"], None))?;
-        assert!(completed.only_completes(&candidate));
+        let candidate = lock_of(&app, &nix(&["memoffset 0.9.1"], &["memoffset 0.8.0"]))?;
+        let completes = |app: &[&str], packages: &Packages| -> eyre::Result<bool> {
+            Ok(lock_of(app, packages)?.only_completes(&candidate))
+        };
 
-        let rebound = lock_of(&["nix 0.32.0", "wide"], &nix(&[], &["memoffset"], None))?;
-        assert!(!rebound.only_completes(&candidate));
-        let young: (&str, &str, &[&str]) = ("young", "1.0.0", &[]);
-        let grown = lock_of(&app, &nix(&[], &["memoffset", "young"], Some(young)))?;
-        assert!(!grown.only_completes(&candidate));
+        let both: &[&str] = &["memoffset 0.8.0", "memoffset 0.9.1"];
+        assert!(completes(&app, &nix(&[], both))?);
+        assert!(!completes(&app, &nix(&[], &["memoffset 0.9.1"]))?);
+        assert!(!completes(&["nix 0.32.0", "wide"], &nix(&[], both))?);
+        let mut grown = nix(&[], both);
+        grown.push(("young", "1.0.0", &[]));
+        assert!(!completes(&app, &grown)?);
         Ok(())
     }
 

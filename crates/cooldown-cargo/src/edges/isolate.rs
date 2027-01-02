@@ -13,7 +13,7 @@ use camino::Utf8Path;
 use cooldown_core::{ApplyObserver, CoreError, EdgeReason, Project, ProjectMutationState, Result};
 use std::collections::{BTreeSet, VecDeque};
 
-/// Bounds every Cargo validation spawned after the initial all-rewrites candidate fails.
+/// Bounds the candidates Cargo validates after the initial all-rewrites candidate fails.
 const MAX_ISOLATION_PROBES: usize = 64;
 
 pub(super) enum CommittedRewrites {
@@ -34,8 +34,6 @@ pub(super) struct RewriteApplication {
 pub(super) struct Verifier<'a> {
     pub(super) reader: LockedReader<'a>,
     pub(super) project: &'a Project,
-    /// The lock before the resolve that the corrections undo, when there is one.
-    pub(super) before: Option<&'a CargoLock>,
     pub(super) observer: Option<&'a dyn ApplyObserver>,
 }
 
@@ -45,7 +43,7 @@ impl Verifier<'_> {
     ///
     /// A binding decides which features the package it names has, and so which entries Cargo lists
     /// there.
-    /// Where that leaves the candidate stale, Cargo completes it.
+    /// Where that leaves the candidate stale, Cargo completes it, from the packages it has.
     async fn verify(
         &self,
         transaction: &mut SpeculativeLockTransaction<'_>,
@@ -57,15 +55,9 @@ impl Verifier<'_> {
                 transaction.accept()?;
                 return Ok(Some((candidate, graph)));
             }
-            Err(CoreError::StaleLock(_)) => transaction.reject()?,
+            Err(CoreError::StaleLock(_)) => {}
             Err(error) => return Err(error),
         }
-        let lock = CargoLock::parse(&candidate)?;
-        let dropped = self
-            .before
-            .map_or_else(String::new, |before| before.blocks_dropped_by(&lock));
-        let offered = candidate + &dropped;
-        transaction.stage(&offered)?;
         self.notify();
         let Project {
             root,
@@ -84,7 +76,7 @@ impl Verifier<'_> {
             Err(error) => return Err(error),
         };
         let completed = transaction.staged()?.to_owned();
-        if !CargoLock::parse(&completed)?.only_completes(&CargoLock::parse(&offered)?) {
+        if !CargoLock::parse(&completed)?.only_completes(&CargoLock::parse(&candidate)?) {
             transaction.reject()?;
             return Ok(None);
         }
@@ -472,6 +464,30 @@ mod tests {
         )?;
         let owned = journal.state_for(&journal)?;
         Ok((directory, project, lock_path, owned))
+    }
+
+    /// A manifest someone saves while Cargo completes a candidate is a conflict, and the lock that
+    /// Cargo wrote is taken back all the same.
+    #[tokio::test]
+    async fn a_completed_candidate_is_rolled_back_past_a_manifest_edit() -> eyre::Result<()> {
+        let (_directory, project, lock_path, mut owned) = transaction_fixture()?;
+        let manifest = project.root.join("Cargo.toml");
+        let mut transaction =
+            SpeculativeLockTransaction::begin(&mut owned, &lock_path, "resolver", "candidate")?;
+        let resolved = transaction
+            .resolve(async {
+                std::fs::write(&lock_path, "completed")?;
+                std::fs::write(&manifest, EDITED_MANIFEST)?;
+                Ok(())
+            })
+            .await;
+        std::assert_matches!(resolved, Err(CoreError::LockConflict(_)));
+        assert_eq!(transaction.staged()?, "completed");
+
+        transaction.rollback()?;
+        assert_eq!(std::fs::read_to_string(&lock_path)?, "resolver");
+        assert_eq!(std::fs::read_to_string(&manifest)?, EDITED_MANIFEST);
+        Ok(())
     }
 
     /// A manifest someone saves while Cargo verifies a candidate stays theirs, and the rejected
