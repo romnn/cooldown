@@ -665,12 +665,23 @@ struct RejectedUpgrade {
     block: TrialBlock,
 }
 
+impl RejectedUpgrade {
+    /// Whether the resolver held the candidate, which other moves beside it can change.
+    fn held_by_resolver(&self) -> bool {
+        matches!(&self.block, TrialBlock::Held(skip) if matches!(
+            skip.reason, SkipReason::ResolverConflict | SkipReason::GraphCeilingHeld
+        ))
+    }
+}
+
 /// The alternative targets of one planned change, in the order they are retried.
 struct FallbackTargets {
     /// Older targets on the planned target's line, newest first.
     lower: Vec<Change>,
     /// The newest target on the current version's line, when the planned target leaves it.
     current_line: Option<Change>,
+    /// Whether the planned target leaves the current version's line.
+    leaves_line: bool,
 }
 
 struct UpgradeSearch {
@@ -730,6 +741,17 @@ impl UpgradeSearch {
             self.best = Some(trial);
         }
         Ok(improved)
+    }
+
+    /// Drops the holds that the verified resolution answers, by the rule of the final report.
+    fn drop_answered(&mut self, planned: &HashMap<ChangeKey, PlannedMove>) {
+        if let Some(best) = &self.best {
+            self.rejected.retain(|item| {
+                !planned
+                    .get(&ChangeKey::of(&item.change))
+                    .is_some_and(|planned| upgrade_answered(planned, &self.graph, &best.graph))
+            });
+        }
     }
 }
 
@@ -2138,11 +2160,7 @@ impl<'a, 'b> ProjectUpgradeExecutor<'a, 'b> {
             let earlier = std::mem::take(&mut stale_holds);
             let retry = search
                 .rejected
-                .extract_if(..earlier, |hold| {
-                    matches!(&hold.block, TrialBlock::Held(skip) if matches!(
-                        skip.reason, SkipReason::ResolverConflict | SkipReason::GraphCeilingHeld
-                    ))
-                })
+                .extract_if(..earlier, |hold| hold.held_by_resolver())
                 .map(|hold| hold.change)
                 .collect();
             groups.push(retry);
@@ -2343,6 +2361,43 @@ impl<'a, 'b> ProjectUpgradeExecutor<'a, 'b> {
                 search.rejected.push(block.reject(fix.clone()));
             }
         }
+        self.try_current_line_companions(search, alternatives).await
+    }
+
+    /// Tries the current-line `alternatives` once more, together with the candidates the resolver
+    /// held at a target that is on their current line already.
+    ///
+    /// Crates that are released together resolve only together, so either can need the other.
+    /// A companion can also spoil the attempt, so it comes after those without one.
+    async fn try_current_line_companions(
+        &mut self,
+        search: &mut UpgradeSearch,
+        alternatives: Vec<Change>,
+    ) -> ControlFlow<BatchOutcome> {
+        search.drop_answered(&self.planned_moves);
+        let companions: Vec<Change> = search
+            .rejected
+            .iter()
+            .filter(|item| {
+                item.held_by_resolver()
+                    && self
+                        .fallback_changes
+                        .get(&ChangeKey::of(&item.change))
+                        .is_some_and(|targets| !targets.leaves_line)
+            })
+            .map(|item| item.change.clone())
+            .collect();
+        if alternatives.is_empty() || companions.is_empty() {
+            return ControlFlow::Continue(());
+        }
+        let mut retry = search.accepted().to_vec();
+        for change in alternatives.into_iter().chain(companions) {
+            if !contains_upgrade(&retry, &change) {
+                retry.push(change);
+            }
+        }
+        let _ = self.try_additions(search, &retry, &[]).await?;
+        search.drop_answered(&self.planned_moves);
         ControlFlow::Continue(())
     }
 
@@ -2736,6 +2791,7 @@ impl<'a, 'b> ProjectUpgradeExecutor<'a, 'b> {
         let targets = FallbackTargets {
             lower: lower.into_iter().map(&mut plan).collect(),
             current_line: current_line.map(plan),
+            leaves_line: crosses_line(releases, &change.from, &change.to),
         };
         self.fallback_changes.insert(ChangeKey::of(change), targets);
     }
