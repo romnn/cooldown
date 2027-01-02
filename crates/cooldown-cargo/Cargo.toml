@@ -17,6 +17,7 @@ cooldown-core.workspace = true
 cooldown-adapter-util.workspace = true
 cooldown-toml-util.workspace = true
 cooldown-registry.workspace = true
+indoc.workspace = true
 jiff.workspace = true
 libc.workspace = true
 serde.workspace = true
@@ -38,6 +39,5 @@ zstd.workspace = true
 
 [dev-dependencies]
 color-eyre.workspace = true
-indoc.workspace = true
 tokio = { workspace = true, features = ["rt", "macros"] }
 strum.workspace = true

@@ -2,6 +2,7 @@
 
 use crate::version;
 use cooldown_core::{CoreError, GeneratedMembers, Result, UnjudgedPackage};
+use indoc::formatdoc;
 use parking_lot::Mutex;
 use sha2::{Digest as _, Sha256};
 use std::cmp::Ordering;
@@ -587,6 +588,62 @@ impl CargoLock {
                 })
             })
             .collect()
+    }
+
+    /// The lock blocks of the crates.io packages that `later` dropped, from release lines it has no
+    /// other version of.
+    pub(crate) fn blocks_dropped_by(&self, later: &CargoLock) -> String {
+        let kept = later.crates_io_locked_slots();
+        let mut blocks = String::new();
+        for package in self.package.iter().filter(|package| package.is_crates_io()) {
+            let Some(version) = &package.version else {
+                continue;
+            };
+            let slot = (package.name.clone(), version::major_key(version).0);
+            if kept.contains_key(&slot) {
+                continue;
+            }
+            let entries: Vec<String> = package
+                .dependencies
+                .iter()
+                .map(|entry| format!(r#""{entry}""#))
+                .collect();
+            blocks.push_str(&formatdoc! {r#"
+
+                [[package]]
+                name = "{name}"
+                version = "{version}"
+                source = "{CRATES_IO_SOURCE}"
+                dependencies = [{entries}]
+            "#, name = package.name, entries = entries.join(", ")});
+        }
+        blocks
+    }
+
+    /// Whether the lock is what Cargo made of `candidate` by listing other entries: it has no package
+    /// that `candidate` lacks, and every dependency that a package has in both binds the same
+    /// packages.
+    pub(crate) fn only_completes(&self, candidate: &CargoLock) -> bool {
+        let packages = |lock: &CargoLock| -> HashSet<LockPackageId> {
+            lock.package.iter().filter_map(LockPackage::id).collect()
+        };
+        let bindings = |lock: &CargoLock| {
+            let mut bindings: HashMap<_, BTreeSet<LockPackageId>> = HashMap::new();
+            for LockEdge { requirer, endpoint } in lock.edges() {
+                if let (Some(requirer), Some(endpoint)) = (requirer.id(), endpoint.id()) {
+                    bindings
+                        .entry((requirer, endpoint.name.clone()))
+                        .or_default()
+                        .insert(endpoint);
+                }
+            }
+            bindings
+        };
+        let (before, after) = (bindings(candidate), bindings(self));
+        packages(self).is_subset(&packages(candidate))
+            && before
+                .iter()
+                .all(|(edge, bound)| after.get(edge).is_none_or(|now| now == bound))
     }
 
     /// Every crates.io version the lock carries of `name`.
@@ -1206,6 +1263,99 @@ mod tests {
             to: "0.9.0".to_string(),
         }];
         assert_eq!(rewrite_planned_nodes(lock, &moves), None);
+    }
+
+    /// A lock of `app`, whose entries are `app`, and the crates.io `packages` given as
+    /// `(name, version, entries)`.
+    fn lock_of(app: &[&str], packages: &[(&str, &str, &[&str])]) -> eyre::Result<CargoLock> {
+        let entries = |entries: &[&str]| -> String {
+            let quoted: Vec<_> = entries
+                .iter()
+                .map(|entry| format!(r#""{entry}""#))
+                .collect();
+            quoted.join(", ")
+        };
+        let mut text = formatdoc! {r#"
+            version = 4
+
+            [[package]]
+            name = "app"
+            version = "0.1.0"
+            dependencies = [{}]
+        "#, entries(app)};
+        for (name, version, dependencies) in packages {
+            text.push_str(&formatdoc! {r#"
+
+                [[package]]
+                name = "{name}"
+                version = "{version}"
+                source = "registry+https://github.com/rust-lang/crates.io-index"
+                dependencies = [{}]
+            "#, entries(dependencies)});
+        }
+        Ok(CargoLock::parse(&text)?)
+    }
+
+    /// Only a release line that the later lock has no version of is offered back, so a package that
+    /// moved within its line is not.
+    #[test]
+    fn a_dropped_release_line_keeps_its_block() -> eyre::Result<()> {
+        let before = lock_of(
+            &["derive 0.28.1", "moved"],
+            &[
+                ("derive", "0.26.4", &[]),
+                ("derive", "0.28.1", &["syn"]),
+                ("moved", "1.0.0", &[]),
+                ("syn", "2.0.0", &[]),
+            ],
+        )?;
+        let after = lock_of(
+            &["derive", "moved"],
+            &[
+                ("derive", "0.26.4", &[]),
+                ("moved", "1.1.0", &[]),
+                ("syn", "2.0.0", &[]),
+            ],
+        )?;
+        assert_eq!(
+            before.blocks_dropped_by(&after),
+            indoc! {r#"
+
+                [[package]]
+                name = "derive"
+                version = "0.28.1"
+                source = "registry+https://github.com/rust-lang/crates.io-index"
+                dependencies = ["syn"]
+            "#}
+        );
+        Ok(())
+    }
+
+    /// Cargo may list other entries where a binding changes the features of a package, but not bind
+    /// an entry elsewhere or bring a package of its own.
+    #[test]
+    fn a_completed_lock_moves_no_binding_and_brings_no_package() -> eyre::Result<()> {
+        let nix = |older: &'static [&'static str], newer: &'static [&'static str], extra| {
+            let mut packages: Vec<(&str, &str, &[&str])> = vec![
+                ("nix", "0.30.1", older),
+                ("nix", "0.32.0", newer),
+                ("memoffset", "0.9.1", &[]),
+                ("wide", "1.0.0", &["nix 0.32.0"]),
+            ];
+            packages.extend(extra);
+            packages
+        };
+        let app = ["nix 0.30.1", "wide"];
+        let candidate = lock_of(&app, &nix(&["memoffset"], &[], None))?;
+        let completed = lock_of(&app, &nix(&[], &["memoffset"], None))?;
+        assert!(completed.only_completes(&candidate));
+
+        let rebound = lock_of(&["nix 0.32.0", "wide"], &nix(&[], &["memoffset"], None))?;
+        assert!(!rebound.only_completes(&candidate));
+        let young: (&str, &str, &[&str]) = ("young", "1.0.0", &[]);
+        let grown = lock_of(&app, &nix(&[], &["memoffset", "young"], Some(young)))?;
+        assert!(!grown.only_completes(&candidate));
+        Ok(())
     }
 
     #[test]

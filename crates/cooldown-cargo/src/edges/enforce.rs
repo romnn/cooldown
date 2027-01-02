@@ -1,6 +1,6 @@
 //! Proposes, guards, verifies, commits, and reports edge-policy outcomes.
 
-use super::isolate::{CommittedRewrites, apply_rewrites};
+use super::isolate::{CommittedRewrites, Verifier, apply_rewrites};
 use super::observe::observe_bindings;
 use super::{BindingChange, EdgeRewrite, LockEdgeView, RequirementIndex, guard_rewrites};
 use crate::CARGO_ID;
@@ -48,8 +48,9 @@ enum BindingOutcome {
 
 /// Enforces `policy` over the resolver-produced lock and reports every committed or limited move.
 ///
-/// Every lock the correction installs or puts back is a checked write through `owned`, while
-/// Cargo verifies each candidate with locked reads that write nothing.
+/// Every lock the correction installs or puts back is a checked write through `owned`.
+/// Cargo verifies each candidate with a locked read, and completes one whose bindings need other
+/// entries.
 #[expect(
     clippy::too_many_arguments,
     reason = "the correction's read-only inputs come from two callers with different contexts, \
@@ -89,16 +90,14 @@ pub(crate) async fn enforce(
         }
     };
     let mut guarded = guard_rewrites(&resolver_view, proposed);
-    let application = apply_rewrites(
+    let verifier = Verifier {
         reader,
         project,
-        owned,
-        &lock_path,
-        &resolver_text,
-        &mut guarded,
+        before,
         observer,
-    )
-    .await?;
+    };
+    let application =
+        apply_rewrites(verifier, owned, &lock_path, &resolver_text, &mut guarded).await?;
 
     let (corrected, final_text, verified_graph) = match application.committed {
         CommittedRewrites::Unchanged => (Vec::new(), None, None),

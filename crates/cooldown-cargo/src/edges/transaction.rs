@@ -2,6 +2,7 @@
 
 use camino::Utf8Path;
 use cooldown_core::{CoreError, ProjectMutationFile, ProjectMutationState, Result};
+use std::future::Future;
 
 /// A reversible lock correction whose entire lifetime stays inside a disposable project copy.
 ///
@@ -74,6 +75,30 @@ impl<'s> SpeculativeLockTransaction<'s> {
         )?;
         self.staged_lock = Some(candidate_lock.to_string());
         Ok(())
+    }
+
+    /// Runs `command`, a Cargo resolve of the staged candidate, whose lock becomes the candidate.
+    ///
+    /// # Errors
+    ///
+    /// Returns what [`ProjectMutationState::run_native`] returns, the command's own result inside.
+    pub(super) async fn resolve<T>(
+        &mut self,
+        command: impl Future<Output = Result<T>>,
+    ) -> Result<Result<T>> {
+        let resolved = self
+            .owned
+            .run_native(&[Utf8Path::new("Cargo.lock")], command, |_| true)
+            .await?;
+        self.staged_lock = Some(std::fs::read_to_string(&self.lock_path)?);
+        Ok(resolved)
+    }
+
+    /// The candidate awaiting a decision.
+    pub(super) fn staged(&self) -> Result<&str> {
+        self.staged_lock
+            .as_deref()
+            .ok_or_else(|| CoreError::System("no staged Cargo.lock candidate to read".to_string()))
     }
 
     /// Accepts the staged bytes only when they are still the verified live lock.

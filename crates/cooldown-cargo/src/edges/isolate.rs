@@ -6,11 +6,11 @@ use super::transaction::SpeculativeLockTransaction;
 use super::{
     EdgeRewrite, GuardedRewrites, LockEdgeView, RejectedRewrite, guard_rewrites, rewrite_lock_text,
 };
-use crate::cargocmd::ResolvedGraph;
+use crate::cargocmd::{ResolvedGraph, seed_resolver_rejection};
 use crate::locked_reads::LockedReader;
 use crate::lockfile::CargoLock;
 use camino::Utf8Path;
-use cooldown_core::{ApplyObserver, EdgeReason, Project, ProjectMutationState, Result};
+use cooldown_core::{ApplyObserver, CoreError, EdgeReason, Project, ProjectMutationState, Result};
 use std::collections::{BTreeSet, VecDeque};
 
 /// Bounds every Cargo validation spawned after the initial all-rewrites candidate fails.
@@ -29,14 +29,82 @@ pub(super) struct RewriteApplication {
     pub(super) committed: CommittedRewrites,
 }
 
+/// Has Cargo judge corrected locks of one project.
+#[derive(Clone, Copy)]
+pub(super) struct Verifier<'a> {
+    pub(super) reader: LockedReader<'a>,
+    pub(super) project: &'a Project,
+    /// The lock before the resolve that the corrections undo, when there is one.
+    pub(super) before: Option<&'a CargoLock>,
+    pub(super) observer: Option<&'a dyn ApplyObserver>,
+}
+
+impl Verifier<'_> {
+    /// Accepts the staged `candidate` and returns the lock it became with its graph, or takes it
+    /// back and returns `None` when Cargo does not accept it.
+    ///
+    /// A binding decides which features the package it names has, and so which entries Cargo lists
+    /// there.
+    /// Where that leaves the candidate stale, Cargo completes it.
+    async fn verify(
+        &self,
+        transaction: &mut SpeculativeLockTransaction<'_>,
+        candidate: String,
+    ) -> Result<Option<(String, ResolvedGraph)>> {
+        self.notify();
+        match self.reader.graph(self.project).await {
+            Ok(graph) => {
+                transaction.accept()?;
+                return Ok(Some((candidate, graph)));
+            }
+            Err(CoreError::StaleLock(_)) => transaction.reject()?,
+            Err(error) => return Err(error),
+        }
+        let lock = CargoLock::parse(&candidate)?;
+        let dropped = self
+            .before
+            .map_or_else(String::new, |before| before.blocks_dropped_by(&lock));
+        let offered = candidate + &dropped;
+        transaction.stage(&offered)?;
+        self.notify();
+        let Project {
+            root,
+            generated_members,
+            ..
+        } = self.project;
+        let resolved = transaction
+            .resolve(self.reader.cargo.metadata(root, generated_members))
+            .await?;
+        let graph = match resolved {
+            Ok(graph) => graph,
+            Err(error) if seed_resolver_rejection(&error) => {
+                transaction.reject()?;
+                return Ok(None);
+            }
+            Err(error) => return Err(error),
+        };
+        let completed = transaction.staged()?.to_owned();
+        if !CargoLock::parse(&completed)?.only_completes(&CargoLock::parse(&offered)?) {
+            transaction.reject()?;
+            return Ok(None);
+        }
+        transaction.accept()?;
+        Ok(Some((completed, graph)))
+    }
+
+    fn notify(&self) {
+        if let Some(observer) = self.observer {
+            observer.resolver_started(None);
+        }
+    }
+}
+
 pub(super) async fn apply_rewrites(
-    reader: LockedReader<'_>,
-    project: &Project,
+    verifier: Verifier<'_>,
     owned: &mut ProjectMutationState,
     lock_path: &Utf8Path,
     resolver_text: &str,
     guarded: &mut GuardedRewrites,
-    observer: Option<&dyn ApplyObserver>,
 ) -> Result<RewriteApplication> {
     if guarded.accepted.is_empty() {
         return Ok(RewriteApplication {
@@ -52,13 +120,11 @@ pub(super) async fn apply_rewrites(
     let mut transaction =
         SpeculativeLockTransaction::begin(owned, lock_path, resolver_text, &rewritten)?;
     let result = apply_transaction(
-        reader,
-        project,
+        verifier,
         resolver_text,
         guarded,
         rewritten,
         &mut transaction,
-        observer,
     )
     .await;
     match result {
@@ -68,47 +134,24 @@ pub(super) async fn apply_rewrites(
 }
 
 async fn apply_transaction(
-    reader: LockedReader<'_>,
-    project: &Project,
+    verifier: Verifier<'_>,
     resolver_text: &str,
     guarded: &mut GuardedRewrites,
     rewritten: String,
     transaction: &mut SpeculativeLockTransaction<'_>,
-    observer: Option<&dyn ApplyObserver>,
 ) -> Result<RewriteApplication> {
-    if let Some(observer) = observer {
-        observer.resolver_started(None);
-    }
-    match reader.graph(project).await {
-        Ok(graph) => {
-            transaction.accept()?;
-            transaction.commit()?;
-            Ok(RewriteApplication {
-                committed: CommittedRewrites::Changed {
-                    corrected: std::mem::take(&mut guarded.accepted),
-                    lock_text: rewritten,
-                    graph: Box::new(graph),
-                },
-            })
-        }
+    let committed = match verifier.verify(transaction, rewritten).await? {
+        Some((lock_text, graph)) => CommittedRewrites::Changed {
+            corrected: std::mem::take(&mut guarded.accepted),
+            lock_text,
+            graph: Box::new(graph),
+        },
         // A lock cargo will not accept is this candidate's verdict, not a run failure: fall back
         // to isolating the rewrites one at a time.
-        Err(cooldown_core::CoreError::StaleLock(_)) => {
-            transaction.reject()?;
-            let committed = isolate_rewrites(
-                reader,
-                project,
-                resolver_text,
-                guarded,
-                transaction,
-                observer,
-            )
-            .await?;
-            transaction.commit()?;
-            Ok(RewriteApplication { committed })
-        }
-        Err(error) => Err(error),
-    }
+        None => isolate_rewrites(verifier, resolver_text, guarded, transaction).await?,
+    };
+    transaction.commit()?;
+    Ok(RewriteApplication { committed })
 }
 
 fn rollback_after_error<T>(
@@ -135,12 +178,10 @@ fn released_failure(error: cooldown_core::CoreError) -> cooldown_core::CoreError
 }
 
 async fn isolate_rewrites(
-    reader: LockedReader<'_>,
-    project: &Project,
+    verifier: Verifier<'_>,
     resolver_text: &str,
     guarded: &mut GuardedRewrites,
     transaction: &mut SpeculativeLockTransaction<'_>,
-    observer: Option<&dyn ApplyObserver>,
 ) -> Result<CommittedRewrites> {
     let mut corrected = Vec::new();
     let mut current_text = resolver_text.to_string();
@@ -151,13 +192,11 @@ async fn isolate_rewrites(
         super::rewrite::rewrite_components(std::mem::take(&mut guarded.accepted)).into();
     while let Some(component) = components.pop_front() {
         match try_isolation_candidate(
-            reader,
-            project,
+            verifier,
             transaction,
             &current_text,
             &component,
             &mut isolation_probes,
-            observer,
         )
         .await?
         {
@@ -168,13 +207,11 @@ async fn isolate_rewrites(
             }
             IsolationCandidate::Rejected(reason) if component.len() > 1 => {
                 match verified_subset(
-                    reader,
-                    project,
+                    verifier,
                     transaction,
                     &current_text,
                     &component,
                     &mut isolation_probes,
-                    observer,
                 )
                 .await?
                 {
@@ -248,13 +285,11 @@ enum IsolationCandidate {
 }
 
 async fn verified_subset(
-    reader: LockedReader<'_>,
-    project: &Project,
+    verifier: Verifier<'_>,
     transaction: &mut SpeculativeLockTransaction<'_>,
     current_text: &str,
     component: &[EdgeRewrite],
     probes_remaining: &mut usize,
-    observer: Option<&dyn ApplyObserver>,
 ) -> Result<SubsetSearch> {
     let view = LockEdgeView::from_lock(&CargoLock::parse(current_text)?);
     let units = balanced_retry_units(&view, component);
@@ -269,13 +304,11 @@ async fn verified_subset(
             continue;
         }
         match try_isolation_candidate(
-            reader,
-            project,
+            verifier,
             transaction,
             current_text,
             &accepted,
             probes_remaining,
-            observer,
         )
         .await?
         {
@@ -357,66 +390,24 @@ fn partition_subsets(size: usize) -> Vec<Vec<usize>> {
 }
 
 async fn try_isolation_candidate(
-    reader: LockedReader<'_>,
-    project: &Project,
+    verifier: Verifier<'_>,
     transaction: &mut SpeculativeLockTransaction<'_>,
     current_text: &str,
     rewrites: &[EdgeRewrite],
     probes_remaining: &mut usize,
-    observer: Option<&dyn ApplyObserver>,
 ) -> Result<IsolationCandidate> {
     if *probes_remaining == 0 {
         return Ok(IsolationCandidate::Exhausted);
     }
     *probes_remaining -= 1;
-    Ok(
-        match try_candidate(
-            reader,
-            project,
-            transaction,
-            current_text,
-            rewrites,
-            observer,
-        )
-        .await?
-        {
-            Ok((lock_text, graph)) => IsolationCandidate::Verified(lock_text, Box::new(graph)),
-            Err(reason) => IsolationCandidate::Rejected(reason),
-        },
-    )
-}
-
-async fn try_candidate(
-    reader: LockedReader<'_>,
-    project: &Project,
-    transaction: &mut SpeculativeLockTransaction<'_>,
-    current_text: &str,
-    rewrites: &[EdgeRewrite],
-    observer: Option<&dyn ApplyObserver>,
-) -> Result<Result<(String, ResolvedGraph), EdgeReason>> {
-    let Some(candidate_text) = rewrite_lock_text(current_text, rewrites) else {
-        return Ok(Err(EdgeReason::TextMismatch));
+    let Some(candidate) = rewrite_lock_text(current_text, rewrites) else {
+        return Ok(IsolationCandidate::Rejected(EdgeReason::TextMismatch));
     };
-    transaction.stage(&candidate_text)?;
-    if let Some(observer) = observer {
-        observer.resolver_started(None);
-    }
-    match reader.graph(project).await {
-        Ok(graph) => {
-            transaction.accept()?;
-            Ok(Ok((candidate_text, graph)))
-        }
-        // The staged lock is one cargo refuses: the candidate failed verification, which the
-        // caller reports as such rather than failing the run.
-        Err(cooldown_core::CoreError::StaleLock(_)) => {
-            transaction.reject()?;
-            Ok(Err(EdgeReason::VerificationFailed))
-        }
-        Err(error) => {
-            transaction.reject()?;
-            Err(error)
-        }
-    }
+    transaction.stage(&candidate)?;
+    Ok(match verifier.verify(transaction, candidate).await? {
+        Some((lock_text, graph)) => IsolationCandidate::Verified(lock_text, Box::new(graph)),
+        None => IsolationCandidate::Rejected(EdgeReason::VerificationFailed),
+    })
 }
 
 fn reject(guarded: &mut GuardedRewrites, rewrite: EdgeRewrite, reason: EdgeReason) {
@@ -439,7 +430,7 @@ mod tests {
     use crate::lockfile::LockPackageId;
     use camino::Utf8PathBuf;
     use color_eyre::eyre;
-    use cooldown_core::{CoreError, ToolId};
+    use cooldown_core::ToolId;
     use indoc::indoc;
 
     const MANIFEST: &str = indoc! {r#"
