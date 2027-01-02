@@ -55,8 +55,8 @@ impl ResolveBaseline {
         self.declared.declares(name, version, CRATES_IO_SOURCE)
     }
 
-    /// Whether `after` binds a package the step kept to another compatibility line of a dependency,
-    /// where no change of `plan` moves that binding.
+    /// Whether `after` binds a package the step kept to another compatibility line of a crates.io
+    /// dependency, where no change of `plan` moves that binding.
     pub(super) fn rebinds(&self, after: &CargoLock, plan: &[Change]) -> bool {
         let after = bound_versions(after);
         bound_versions(&self.lock).iter().any(|(edge, before)| {
@@ -297,11 +297,13 @@ impl ResolveBaseline {
     }
 }
 
-/// The versions that the entries of each package bind, per name of a dependency.
+/// The crates.io versions that the entries of each package bind, per name of a dependency.
 fn bound_versions(lock: &CargoLock) -> HashMap<(LockPackageId, &str), BTreeSet<&str>> {
     let mut versions: HashMap<_, BTreeSet<_>> = HashMap::new();
     for LockEdge { requirer, endpoint } in lock.edges() {
-        if let (Some(requirer), Some(version)) = (requirer.id(), &endpoint.version) {
+        if let (Some(requirer), Some(version), true) =
+            (requirer.id(), &endpoint.version, endpoint.is_crates_io())
+        {
             versions
                 .entry((requirer, endpoint.name.as_str()))
                 .or_default()
@@ -446,7 +448,7 @@ impl fmt::Display for Violation {
 mod tests {
     use super::{ResolveBaseline, Violation};
     use crate::index::CRATES_IO;
-    use crate::lockfile::{CargoLock, LockPackageId, PackageKey};
+    use crate::lockfile::{CargoLock, LockPackage, LockPackageId, PackageKey};
     use cooldown_core::{Change, GeneratedMembers, PackageId, Plan, UpdateKind, Version};
     use indoc::{formatdoc, writedoc};
     use std::fmt::Write as _;
@@ -711,6 +713,45 @@ mod tests {
         assert_eq!(violation(&before, &stayed, &plan), None);
         let reached = lock(&[], &[("pest", "2.9.3"), ("pest_derive", "2.9.3")]);
         assert_eq!(violation(&before, &reached, &plan), None);
+    }
+
+    /// A kept package bound to another line of a dependency was rebound, unless the plan moves that
+    /// very binding or the dependency only moved within its line.
+    /// A dependency of the same name from another source says nothing about it.
+    #[test]
+    fn a_binding_on_another_line_is_a_rebind_unless_the_plan_moves_it() {
+        let generated = GeneratedMembers::undeclared();
+        let rebinds = |before: &CargoLock, after: &CargoLock, plan: &[Change]| {
+            ResolveBaseline::capture(before, &generated).rebinds(after, plan)
+        };
+        let both = [("dep", "1.0.0"), ("dep", "2.0.0")];
+        let newer = lock(&["dep 2.0.0"], &both);
+        let older = lock(&["dep 1.0.0"], &both);
+        assert!(rebinds(&newer, &older, &[]));
+        assert!(rebinds(&newer, &older, &[planned("dep", "2.0.0", "2.1.0")]));
+        assert!(!rebinds(
+            &newer,
+            &older,
+            &[planned("dep", "2.0.0", "1.0.0")]
+        ));
+        assert!(!rebinds(&newer, &newer, &[]));
+        let within = lock(&["dep"], &[("dep", "2.1.0")]);
+        assert!(!rebinds(&newer, &within, &[]));
+
+        let forked = |registry: &str| {
+            let fork = "dep 2.0.0 (git+https://example.com/dep)";
+            let registry =
+                format!("dep {registry} (registry+https://github.com/rust-lang/crates.io-index)");
+            let mut lock = lock(&[&registry, fork], &both);
+            lock.package.push(LockPackage {
+                name: "dep".to_owned(),
+                version: Some("2.0.0".to_owned()),
+                source: Some("git+https://example.com/dep#abcdef".to_owned()),
+                dependencies: Vec::new(),
+            });
+            lock
+        };
+        assert!(rebinds(&forked("2.0.0"), &forked("1.0.0"), &[]));
     }
 
     /// The protected set is concrete: a workspace that declares `syn` 1 while `syn` 2 is only

@@ -4844,16 +4844,32 @@ impl CargoTool {
                 observer.map(|observer| (observer, change)),
                 &mut stats,
             )
-            .await?
-            .into_landed();
+            .await?;
         memo_stats.include(&stats.memo);
-        if let Some(seeded) = seeded {
-            if reached(&seeded.after.crates_io_locked_versions(), change)
-                && !seed_has_drive_by(&seeded.before, &seeded.after, &moves)
-            {
-                return Ok(true);
+        match seeded {
+            SeedOutcome::Landed(seeded) => {
+                // The seed keeps copies that the pin dropped, which the final guard can forbid.
+                let guarded = guard_resolved_copies(
+                    Some(&seeded.before),
+                    &seeded.after,
+                    None,
+                    &plan.single_copy,
+                    &project.generated_members,
+                );
+                if reached(&seeded.after.crates_io_locked_versions(), change)
+                    && !seed_has_drive_by(&seeded.before, &seeded.after, &moves)
+                    && guarded.is_ok()
+                {
+                    return Ok(true);
+                }
+                restore_checkpoint(project, journal, owned, &seeded.snapshot)?;
             }
-            restore_checkpoint(project, journal, owned, &seeded.snapshot)?;
+            SeedOutcome::Violated(violation) => self.note_refusal_constraints(
+                &project.root,
+                change,
+                violation.planned_constraint(change).map(str::to_owned),
+            ),
+            SeedOutcome::Refused => {}
         }
         restore_checkpoint(project, journal, owned, &pinned)?;
         Ok(false)

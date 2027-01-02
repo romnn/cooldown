@@ -5,8 +5,8 @@
 - **Swift: `outdated` and dry runs leave the build folder that `SWIFTPM_BUILD_DIR` names alone.**
 - **Swift: an update from a package mirror is no longer called blocked,** also when the mirror's
   repository has another name.
-- **Cargo: an upgrade of one crate no longer moves another crate to an older release of its
-  dependency,** and is no longer skipped because Cargo would do so to a workspace member.
+- **Cargo: an upgrade leaves the dependency versions of other crates alone wherever Cargo accepts
+  that.** Before, it could move them to an older release, or be skipped for doing so to a workspace member.
 
 ## v0.3.0
 
