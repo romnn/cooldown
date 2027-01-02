@@ -2827,6 +2827,64 @@ async fn a_held_major_falls_back_together_with_a_companion_on_the_current_line()
     Ok(())
 }
 
+/// A `sibling` whose update on the current line lifts `child` above its `max-major` spoils the
+/// attempt it joins, which does not cost `parent` its own update there.
+#[tokio::test]
+async fn a_spoiling_companion_does_not_cost_the_current_line() -> eyre::Result<()> {
+    let CargoFixture {
+        directory: _directory,
+        workspace,
+        project,
+    } = fixture_with(
+        Resolver::Scripted {
+            held: &["parent@2.0.0"],
+        },
+        0,
+        true,
+        Vec::new(),
+        Overrides {
+            floats: &[("sibling@1.1.0", "child", "2.0.0")],
+            releases: [
+                ("parent", vec!["1.0.0", "1.1.0", "2.0.0"]),
+                ("sibling", vec!["1.0.0", "1.1.0"]),
+                ("child", vec!["1.0.0", "2.0.0"]),
+            ]
+            .map(|(name, versions)| {
+                let releases = versions.iter().map(|version| release(version, false));
+                (name.to_owned(), releases.collect())
+            })
+            .into(),
+            layers: vec![child_max_major_layer(Utf8Path::new("."))?],
+            ..Overrides::default()
+        },
+    )?;
+
+    let outcome = workspace
+        .upgrade(&RunOpts {
+            allow_major: true,
+            ..RunOpts::default()
+        })
+        .await;
+
+    assert_eq!(outcome.exit, Exit::Ok, "{:?}", outcome.errors);
+    let versions = lock(&project)?;
+    assert_eq!(versions["parent"], "1.1.0");
+    assert_eq!(versions["sibling"], "1.0.0");
+    let trials = std::fs::read_to_string(project.root.join("trials"))?;
+    assert!(
+        trials.contains("1.0.0:parent@1.1.0,sibling@1.1.0\n"),
+        "{trials}"
+    );
+    assert_eq!(
+        item(&outcome, "sibling")?
+            .skipped
+            .as_ref()
+            .map(|skipped| skipped.reason),
+        Some(SkipReason::MaxMajorHeld)
+    );
+    Ok(())
+}
+
 /// A rejected exact companion keeps its original target when it has no lower alternative.
 #[tokio::test]
 async fn joint_fallback_keeps_a_companion_without_lower_alternatives() -> eyre::Result<()> {

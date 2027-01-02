@@ -665,15 +665,6 @@ struct RejectedUpgrade {
     block: TrialBlock,
 }
 
-impl RejectedUpgrade {
-    /// Whether the resolver held the candidate, which other moves beside it can change.
-    fn held_by_resolver(&self) -> bool {
-        matches!(&self.block, TrialBlock::Held(skip) if matches!(
-            skip.reason, SkipReason::ResolverConflict | SkipReason::GraphCeilingHeld
-        ))
-    }
-}
-
 /// The alternative targets of one planned change, in the order they are retried.
 struct FallbackTargets {
     /// Older targets on the planned target's line, newest first.
@@ -2149,7 +2140,11 @@ impl<'a, 'b> ProjectUpgradeExecutor<'a, 'b> {
             let earlier = std::mem::take(&mut stale_holds);
             let retry = search
                 .rejected
-                .extract_if(..earlier, |hold| hold.held_by_resolver())
+                .extract_if(..earlier, |hold| {
+                    matches!(&hold.block, TrialBlock::Held(skip) if matches!(
+                        skip.reason, SkipReason::ResolverConflict | SkipReason::GraphCeilingHeld
+                    ))
+                })
                 .map(|hold| hold.change)
                 .collect();
             groups.push(retry);
@@ -2325,18 +2320,25 @@ impl<'a, 'b> ProjectUpgradeExecutor<'a, 'b> {
         if alternatives.is_empty() {
             return ControlFlow::Continue(());
         }
-        let mut joint = alternatives.clone();
-        joint.extend(self.current_line_companions(&search.rejected));
+        // A companion can also spoil the attempt, so the alternatives get one without it too.
+        let mut with_companions = alternatives.clone();
+        with_companions.extend(self.current_line_companions(&search.rejected));
+        let joint = (with_companions.len() > alternatives.len())
+            .then_some(with_companions.as_slice())
+            .into_iter()
+            .chain(std::iter::once(alternatives.as_slice()));
         let individual = alternatives
             .iter()
-            .filter(|_| joint.len() > 1)
+            .filter(|_| alternatives.len() > 1)
             .map(std::slice::from_ref);
-        for group in std::iter::once(joint.as_slice()).chain(individual) {
+        for group in joint.chain(individual) {
             let accepted = search.accepted();
             let mut retry = accepted.to_vec();
             for change in group {
                 if !contains_upgrade(accepted, change) {
-                    self.observe_fallback(change);
+                    if contains_upgrade(&alternatives, change) {
+                        self.observe_fallback(change);
+                    }
                     retry.push(change.clone());
                 }
             }
@@ -2382,10 +2384,11 @@ impl<'a, 'b> ProjectUpgradeExecutor<'a, 'b> {
             .collect()
     }
 
-    /// The candidates the resolver held whose planned target is already on their current line.
+    /// The rejected candidates whose planned target is already on their current line.
     ///
     /// Crates that are released together resolve only together, so one of them can need the
     /// current-line alternative of another.
+    /// No other move helps a candidate that a policy or the project's own declaration holds.
     fn current_line_companions<'s>(
         &'s self,
         rejected: &'s [RejectedUpgrade],
@@ -2393,7 +2396,7 @@ impl<'a, 'b> ProjectUpgradeExecutor<'a, 'b> {
         rejected
             .iter()
             .filter(|item| {
-                item.held_by_resolver()
+                !matches!(&item.block, TrialBlock::Held(skip) if conservative_hold(skip.reason, self.mode))
                     && self
                         .fallback_changes
                         .get(&ChangeKey::of(&item.change))
