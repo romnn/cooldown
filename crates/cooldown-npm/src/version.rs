@@ -274,11 +274,15 @@ fn normalized_requirement(spec: &str) -> Option<String> {
         return Some(format!("={version}"));
     }
     let spec = spec.trim();
-    // npm separates comparators by spaces, so a comma is not the separator it is to the Rust parser.
-    if spec.contains("||") || spec.contains(" - ") || spec.contains(',') {
+    if spec.contains("||") || spec.contains(" - ") {
         return None;
     }
-    let mut tokens = spec.split_whitespace().peekable();
+    // npm separates comparators by spaces, and drops one with a comma, which the Rust parser would
+    // split into two.
+    let mut tokens = spec
+        .split_whitespace()
+        .filter(|token| !token.contains(','))
+        .peekable();
     let mut clauses = Vec::new();
     while let Some(token) = tokens.next() {
         if matches!(token, "<" | "<=" | ">" | ">=" | "=" | "~" | "^")
@@ -801,8 +805,10 @@ mod tests {
         // A hyphen-range branch is not representable: exclusion is never proven through it.
         assert_eq!(range_match("^16.0.0 || 17.0.0 - 17.4.0", "18.0.0"), Unknown);
         assert_eq!(range_match("16.11.4 - 17.0.0", "18.0.0"), Unknown);
-        // npm drops a comparator it cannot read, such as one with a comma, and keeps the others.
-        assert_eq!(range_match(">=1.0.0,<=2.0.0 <3.0.0", "2.1.0"), Unknown);
+        // npm drops a comparator with a comma and keeps the others.
+        assert_eq!(range_match(">=1.0.0,<=2.0.0 <3.0.0", "2.1.0"), Matches);
+        assert_eq!(range_match(">=1.0.0,<=2.0.0 <3.0.0", "3.1.0"), Excludes);
+        assert_eq!(range_match(">=1.0.0,<=2.0.0", "2.1.0"), Unknown);
         // npm's empty range means "anything"; it is unrepresentable here and proves nothing.
         assert_eq!(range_match("", "1.0.0"), Unknown);
         assert_eq!(range_match("workspace:*", "1.0.0"), Unknown);
