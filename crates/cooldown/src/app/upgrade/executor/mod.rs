@@ -690,7 +690,11 @@ struct UpgradeSearch {
     graph: Arc<Vec<Dependency>>,
     rollback: TrialRollback,
     best: Option<Box<VerifiedTrial>>,
+    /// The candidates still without a landed target, which the fallbacks retry.
     rejected: Vec<RejectedUpgrade>,
+    /// The candidates of which an older release landed: nothing retries them, and the report still
+    /// says why the planned one was refused.
+    lowered: Vec<RejectedUpgrade>,
 }
 
 impl UpgradeSearch {
@@ -1996,6 +2000,7 @@ impl<'a, 'b> ProjectUpgradeExecutor<'a, 'b> {
             rollback: TrialRollback::default(),
             best: None,
             rejected,
+            lowered: Vec::new(),
         };
         let result = self.search_upgrade_trials(&candidates, &mut search).await;
         self.finish_upgrade_search(search, result, state, &candidates)
@@ -2094,6 +2099,7 @@ impl<'a, 'b> ProjectUpgradeExecutor<'a, 'b> {
         let flow = self.merge_batch_outcomes(outcomes);
         if !conflict {
             self.record_rejections(search.rejected);
+            self.record_rejections(search.lowered);
         }
         // Fallback changes target versions, but progress owns the original planned keys.
         self.ctx.progress.candidates_decided(candidates);
@@ -2299,13 +2305,15 @@ impl<'a, 'b> ProjectUpgradeExecutor<'a, 'b> {
                         if matches!(search.consider(trial, &self.planned_moves), Ok(true))
                             && let Some(best) = &search.best
                         {
-                            search.rejected.retain(|item| {
-                                !best
-                                    .landed
+                            let moved = search.rejected.extract_if(.., |item| {
+                                best.landed
                                     .iter()
                                     .chain(&best.superseded)
                                     .any(|change| same_upgrade_candidate(change, &item.change))
                             });
+                            search
+                                .lowered
+                                .extend(moved.filter(|item| !best.settled(&item.change)));
                             if search.rejected.is_empty() {
                                 return ControlFlow::Continue(());
                             }

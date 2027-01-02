@@ -2698,7 +2698,8 @@ struct HeldMajor {
 }
 
 /// #416: a held major first gives way to an older release of its own line, and when none of those
-/// lands either, to the release a run without majors would take, beside the held major's row.
+/// lands either, to the release a run without majors would take.
+/// The held major keeps its row in both cases.
 /// `--fast` skips the older releases, not the current line, so majors never land less than none.
 #[tokio::test]
 async fn a_held_major_falls_back_to_its_own_line_and_then_the_current_one() -> eyre::Result<()> {
@@ -2717,7 +2718,7 @@ async fn a_held_major_falls_back_to_its_own_line_and_then_the_current_one() -> e
             refused: &["parent@2.1.0"],
             fast: false,
             landed: "2.0.0",
-            rows: vec![applied("2.0.0")],
+            rows: vec![applied("2.0.0"), held()],
         },
         HeldMajor {
             refused: &["parent@2.1.0", "parent@2.0.0"],
@@ -2849,18 +2850,19 @@ async fn joint_fallback_keeps_a_companion_without_lower_alternatives() -> eyre::
     let versions = lock(&project)?;
     assert_eq!(versions.get("parent").map(String::as_str), Some("1.3.0"));
     assert_eq!(versions.get("sibling").map(String::as_str), Some("1.4.0"));
-    for name in ["parent", "sibling"] {
-        assert!(
-            outcome
-                .items
-                .iter()
-                .filter_map(UpgradeRow::change)
-                .filter(|item| item.name == name)
-                .all(|item| item.applied),
-            "{:?}",
-            outcome.items
-        );
-    }
+    assert_eq!(
+        rows(&outcome),
+        [
+            row("parent", "1.0.0", "1.3.0", None),
+            row(
+                "parent",
+                "1.0.0",
+                "1.4.0",
+                Some(SkipReason::TransitiveInCooldown)
+            ),
+            row("sibling", "1.0.0", "1.4.0", None),
+        ]
+    );
     let trials = std::fs::read_to_string(project.root.join("trials"))?;
     assert!(
         trials
@@ -2981,6 +2983,11 @@ fn row(name: &str, from: &str, to: &str, held: Option<SkipReason>) -> Row {
         held.is_none(),
         held,
     )
+}
+
+/// The row of a target that the resolver refused.
+fn refused(name: &str, from: &str, to: &str) -> Row {
+    row(name, from, to, Some(SkipReason::ResolverConflict))
 }
 
 /// The trials that carried `target`.
@@ -3142,6 +3149,7 @@ async fn a_failed_fallback_trial_rejects_only_its_own_alternative() -> eyre::Res
         rows(&outcome),
         [
             row("parent", "1.0.0", "1.2.0", None),
+            refused("parent", "1.0.0", "1.4.0"),
             row("sibling", "1.0.0", "1.4.0", None),
         ]
     );
@@ -3193,6 +3201,7 @@ async fn failed_fallback_trials_keep_an_earlier_better_fallback() -> eyre::Resul
                 Some(SkipReason::ResolverConflict)
             ),
             row("sibling", "1.0.0", "1.3.0", None),
+            refused("sibling", "1.0.0", "1.4.0"),
         ]
     );
     let trials = std::fs::read_to_string(project.root.join("trials"))?;
@@ -3238,6 +3247,7 @@ async fn an_independent_fallback_lands_after_failed_trials() -> eyre::Result<()>
         rows(&outcome),
         [
             row("parent", "1.0.0", "1.3.0", None),
+            refused("parent", "1.0.0", "1.4.0"),
             row(
                 "sibling",
                 "1.0.0",
@@ -3884,9 +3894,13 @@ async fn a_collateral_major_crossing_falls_back_to_a_lower_target() -> eyre::Res
     let versions = lock(&project)?;
     assert_eq!(versions.get("parent").map(String::as_str), Some("1.3.0"));
     assert_eq!(versions.get("child").map(String::as_str), Some("1.0.0"));
-    let parent = item(&outcome, "parent")?;
-    assert!(parent.applied);
-    assert_eq!(parent.to, "1.3.0");
+    assert_eq!(
+        rows(&outcome),
+        [
+            row("parent", "1.0.0", "1.3.0", None),
+            row("parent", "1.0.0", "1.4.0", Some(SkipReason::MaxMajorHeld)),
+        ]
+    );
     Ok(())
 }
 
@@ -4604,7 +4618,13 @@ async fn a_fallback_superseding_an_accepted_transitive_lands() -> eyre::Result<(
 
     let outcome = workspace.upgrade(&RunOpts::default()).await;
     assert_eq!(outcome.exit, Exit::Ok, "{:?}", outcome.errors);
-    assert_eq!(rows(&outcome), [row("parent", "1.0.0", "1.1.0", None)]);
+    assert_eq!(
+        rows(&outcome),
+        [
+            row("parent", "1.0.0", "1.1.0", None),
+            refused("parent", "1.0.0", "1.2.0"),
+        ]
+    );
     assert_eq!(
         lock(&project)?,
         BTreeMap::from([("parent".to_string(), "1.1.0".to_string())])
@@ -4613,7 +4633,8 @@ async fn a_fallback_superseding_an_accepted_transitive_lands() -> eyre::Result<(
 }
 
 /// A held transitive whose fallback the winning joint fallback superseded is settled with it:
-/// `parent` 1.2.0 drops `child`, so `child` keeps no held row, and `--strict` stays satisfied.
+/// `parent` 1.2.0 drops `child`, so `child` keeps no held row.
+/// The refused 1.3.0 of `parent` keeps its own, which fails `--strict`.
 #[tokio::test]
 async fn a_winning_fallback_settles_the_rejection_it_superseded() -> eyre::Result<()> {
     let CargoFixture {
@@ -4647,8 +4668,14 @@ async fn a_winning_fallback_settles_the_rejection_it_superseded() -> eyre::Resul
             ..RunOpts::default()
         })
         .await;
-    assert_eq!(outcome.exit, Exit::Ok, "{:?}", rows(&outcome));
-    assert_eq!(rows(&outcome), [row("parent", "1.0.0", "1.2.0", None)]);
+    assert_eq!(outcome.exit, Exit::Policy, "{:?}", rows(&outcome));
+    assert_eq!(
+        rows(&outcome),
+        [
+            row("parent", "1.0.0", "1.2.0", None),
+            refused("parent", "1.0.0", "1.3.0"),
+        ]
+    );
     assert_eq!(
         lock(&project)?,
         BTreeMap::from([("parent".to_string(), "1.2.0".to_string())])
