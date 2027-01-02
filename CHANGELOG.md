@@ -7,9 +7,8 @@
   repository has another name.
 - **`upgrade --major` installs an update on the current line when a crate that is released together
   with it cannot take the new major yet.** Before, both stayed, also for a security fix.
-||||||| parent of 8bc5050 (fix(upgrade): keep the refused release in the report when an older one lands)
 - **Cargo: `upgrade` says why it refused a newer release if it installs an older one instead.**
-  `--strict` fails for such a release like for any other held update.
+  `--strict` judges the refused release like any other held update.
 
 ## v0.3.0
 

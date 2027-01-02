@@ -2305,15 +2305,20 @@ impl<'a, 'b> ProjectUpgradeExecutor<'a, 'b> {
                         if matches!(search.consider(trial, &self.planned_moves), Ok(true))
                             && let Some(best) = &search.best
                         {
-                            let moved = search.rejected.extract_if(.., |item| {
-                                best.landed
+                            let among = |moves: &[Change], item: &RejectedUpgrade| {
+                                moves
                                     .iter()
-                                    .chain(&best.superseded)
                                     .any(|change| same_upgrade_candidate(change, &item.change))
-                            });
+                            };
+                            search
+                                .rejected
+                                .retain(|item| !among(&best.superseded, item));
+                            let landed = search
+                                .rejected
+                                .extract_if(.., |item| among(&best.landed, item));
                             search
                                 .lowered
-                                .extend(moved.filter(|item| !best.settled(&item.change)));
+                                .extend(landed.filter(|item| !best.settled(&item.change)));
                             if search.rejected.is_empty() {
                                 return ControlFlow::Continue(());
                             }
