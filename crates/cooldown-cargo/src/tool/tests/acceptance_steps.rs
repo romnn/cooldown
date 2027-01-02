@@ -634,26 +634,31 @@ async fn a_replayed_pin_is_judged_against_the_plan_of_its_step() -> eyre::Result
     Ok(())
 }
 
+/// The fake `cargo` of a pin that changes more than a seed: every precise pin lands `moved.lock`,
+/// while an unlocked resolve keeps the lock it finds.
+/// A `refuse-seed` file makes that resolve fail, and a `seeded.lock` is what it writes instead.
+const REBINDING: &str = indoc! {r#"
+    #!/bin/sh
+    set -eu
+    case "$1" in
+      update) cp moved.lock Cargo.lock ;;
+      metadata)
+        if [ -f refuse-seed ]; then
+          echo 'error: failed to select a version for `dep`.' >&2
+          exit 101
+        fi
+        if [ -f seeded.lock ]; then cp seeded.lock Cargo.lock; fi
+        echo '{"packages": [], "workspace_members": [], "workspace_root": "", "resolve": null}'
+        ;;
+    esac
+"#};
+
 /// A pin of `pkg` that rebinds `wide` from one locked line of `dep` to the other gives way to a seed,
 /// which changes `pkg` alone.
 /// Where Cargo refuses the seed, the pin is judged as it landed: a member that lost its binding
 /// refuses it, while the rebind of a registry crate is left for the edge policy.
 #[tokio::test]
 async fn a_pin_that_rebinds_another_crate_gives_way_to_a_seed() -> eyre::Result<()> {
-    const PINNING: &str = indoc! {r#"
-        #!/bin/sh
-        set -eu
-        case "$1" in
-          update) cp moved.lock Cargo.lock ;;
-          metadata)
-            if [ -f refuse-seed ]; then
-              echo 'error: failed to select a version for `dep`.' >&2
-              exit 101
-            fi
-            echo '{"packages": [], "workspace_members": [], "workspace_root": "", "resolve": null}'
-            ;;
-        esac
-    "#};
     let lock = |source: &str, pkg: &str, dep: &str| {
         formatdoc! {r#"
             version = 4
@@ -702,7 +707,7 @@ async fn a_pin_that_rebinds_another_crate_gives_way_to_a_seed() -> eyre::Result<
         let original = lock(source, "1.0.0", "0.32.0");
         let fixture = DeclaredFixture::with_locks(&original, &lock(source, "1.1.0", "0.30.1"))?;
         let root = &fixture.project.root;
-        std::fs::write(root.join("fake-cargo"), PINNING)?;
+        std::fs::write(root.join("fake-cargo"), REBINDING)?;
         if refuse_seed {
             std::fs::write(root.join("refuse-seed"), "")?;
         }
@@ -733,6 +738,132 @@ async fn a_pin_that_rebinds_another_crate_gives_way_to_a_seed() -> eyre::Result<
         } else {
             assert!(details.is_empty(), "{details:?}");
         }
+    }
+    Ok(())
+}
+
+/// A lock of `app` with `pkg` and the registry crate `wide`, which binds `dep` at `wide_binds`,
+/// beside every one of the `copies` of `dep`.
+fn copies_lock(pkg: &str, wide_binds: &str, copies: &[&str]) -> String {
+    let copies: String = copies
+        .iter()
+        .map(|version| {
+            formatdoc! {r#"
+                [[package]]
+                name = "dep"
+                version = "{version}"
+                source = "registry+https://github.com/rust-lang/crates.io-index"
+
+            "#}
+        })
+        .collect();
+    formatdoc! {r#"
+        version = 4
+
+        [[package]]
+        name = "app"
+        version = "0.1.0"
+        dependencies = ["pkg", "wide"]
+
+        {copies}[[package]]
+        name = "pkg"
+        version = "{pkg}"
+        source = "registry+https://github.com/rust-lang/crates.io-index"
+
+        [[package]]
+        name = "wide"
+        version = "1.0.0"
+        source = "registry+https://github.com/rust-lang/crates.io-index"
+        dependencies = ["dep {wide_binds}"]
+    "#}
+}
+
+/// Under `--fail-on-new-duplicate`, a seed stands exactly where the end of the apply accepts the
+/// copies it keeps, and the end counts them against the lock the run started from.
+/// A copy that the run added before this step is refused there, so the pin that drops it stays.
+/// A copy that the run removed before this step may come back, so the seed that restores it stands.
+#[tokio::test]
+async fn a_seed_keeps_the_copies_the_run_started_with() -> eyre::Result<()> {
+    struct Case {
+        run_start: String,
+        step_start: String,
+        planned: Change,
+        pinned: String,
+        seeded: String,
+        seed_stands: bool,
+    }
+    // `wide` admits both lines of `dep`, and the pin of `pkg` moves it to the older one.
+    let (older, newer, both) = (&["0.30.1"], &["0.32.0"], &["0.30.1", "0.32.0"]);
+    let cases = [
+        // The run added the newer copy before this step: the seed keeps it and the pin drops it.
+        Case {
+            run_start: copies_lock("1.0.0", "0.30.1", older),
+            step_start: copies_lock("1.0.0", "0.32.0", both),
+            planned: change("pkg", "1.0.0", "1.1.0", false),
+            pinned: copies_lock("1.1.0", "0.30.1", older),
+            seeded: copies_lock("1.1.0", "0.32.0", both),
+            seed_stands: false,
+        },
+        // The run removed the older copy before this step, and the earlier `pkg` needs it again.
+        Case {
+            run_start: copies_lock("1.1.0", "0.32.0", both),
+            step_start: copies_lock("1.1.0", "0.32.0", newer),
+            planned: change("pkg", "1.1.0", "1.0.0", true),
+            pinned: copies_lock("1.0.0", "0.30.1", older),
+            seeded: copies_lock("1.0.0", "0.32.0", both),
+            seed_stands: true,
+        },
+    ];
+    for case in cases {
+        let Case {
+            run_start,
+            step_start,
+            planned,
+            pinned,
+            seeded,
+            seed_stands,
+        } = case;
+        let fixture = DeclaredFixture::with_locks(&step_start, &pinned)?;
+        let root = &fixture.project.root;
+        std::fs::write(root.join("fake-cargo"), REBINDING)?;
+        std::fs::write(root.join("seeded.lock"), &seeded)?;
+        let plan = Plan {
+            single_copy: cooldown_core::SingleCopyPolicy {
+                every_name: true,
+                ..cooldown_core::SingleCopyPolicy::default()
+            },
+            initial_lock_snapshot: Some(Arc::from(run_start.as_bytes())),
+            ..plan_of(std::slice::from_ref(&planned))
+        };
+        let journal = fixture
+            .tool
+            .mutation_journal(&fixture.project, &plan)
+            .await?;
+        let mut owned = journal.state_for(&journal)?;
+
+        let outcome = fixture
+            .tool
+            .update_precise(
+                PinScope {
+                    project: &fixture.project,
+                    plan: &plan,
+                    journal: &journal,
+                    observer: None,
+                },
+                &planned,
+                planned.from.as_str(),
+                &mut owned,
+                &mut MemoStats::default(),
+            )
+            .await?;
+
+        // The step lands either way, on the lock the end of the apply accepts.
+        assert!(
+            matches!(outcome, PrecisePinOutcome::Completed),
+            "{outcome:?}"
+        );
+        let landed = if seed_stands { seeded } else { pinned };
+        assert_eq!(fixture.read("Cargo.lock")?, landed, "{seed_stands}");
     }
     Ok(())
 }

@@ -4848,17 +4848,16 @@ impl CargoTool {
         memo_stats.include(&stats.memo);
         match seeded {
             SeedOutcome::Landed(seeded) => {
-                // The seed keeps copies that the pin dropped, which the final guard can forbid.
-                let guarded = guard_resolved_copies(
-                    Some(&seeded.before),
-                    &seeded.after,
-                    None,
-                    &plan.single_copy,
-                    &project.generated_members,
-                );
+                // The seed keeps copies that the pin dropped, which the end of the apply can
+                // forbid, so they are judged here as they are there.
                 if reached(&seeded.after.crates_io_locked_versions(), change)
                     && !seed_has_drive_by(&seeded.before, &seeded.after, &moves)
-                    && guarded.is_ok()
+                    && guard_gated_copies(
+                        run_start_lock(plan, journal)?.as_ref(),
+                        &seeded.after,
+                        &plan.single_copy,
+                    )
+                    .is_ok()
                 {
                     return Ok(true);
                 }
@@ -5138,14 +5137,7 @@ impl CargoTool {
         let after_lock = read_lock(project)?;
         journal.validate_project(&project.root)?;
         let graph = self
-            .guard_after_resolve(
-                project,
-                before_lock.as_ref(),
-                &after_lock,
-                graph,
-                plan,
-                observer,
-            )
+            .guard_after_resolve(project, journal, &after_lock, graph, plan, observer)
             .await?;
         let crates_io_after = after_lock.crates_io_locked_versions();
         classify_planned_changes(
@@ -5270,22 +5262,14 @@ impl CargoTool {
     async fn guard_after_resolve(
         &self,
         project: &Project,
-        before: Option<&CargoLock>,
+        journal: &ProjectMutationJournal,
         after: &CargoLock,
         mut graph: Option<ResolvedGraph>,
         plan: &Plan,
         observer: Option<&dyn ApplyObserver>,
     ) -> Result<Option<ResolvedGraph>> {
-        let initial = plan
-            .initial_lock_snapshot
-            .as_deref()
-            .map(|bytes| {
-                let text = std::str::from_utf8(bytes)
-                    .map_err(|err| CoreError::LockUnreadable(err.to_string()))?;
-                CargoLock::parse(text)
-            })
-            .transpose()?;
-        let before = initial.as_ref().or(before);
+        let start = run_start_lock(plan, journal)?;
+        let before = start.as_ref();
         // Authored direct intent comes from Cargo's resolved edges, including renamed and
         // workspace-inherited declarations, after generated projections and edge policy settle.
         if !plan.allow_direct_splits
@@ -5584,6 +5568,20 @@ fn journaled_lock(journal: &ProjectMutationJournal) -> Option<CargoLock> {
         .and_then(|content| CargoLock::parse(content).ok())
 }
 
+/// The lock the run started from, which new copies and lines of a crate are counted against.
+///
+/// The plan carries it once earlier batches of the run changed the lock, and otherwise it is the
+/// lock that `journal` captured before this apply.
+/// A step that judges a lock the way the end of its apply does takes the lock from here as well.
+fn run_start_lock(plan: &Plan, journal: &ProjectMutationJournal) -> Result<Option<CargoLock>> {
+    let Some(bytes) = plan.initial_lock_snapshot.as_deref() else {
+        return Ok(journaled_lock(journal));
+    };
+    let text =
+        std::str::from_utf8(bytes).map_err(|err| CoreError::LockUnreadable(err.to_string()))?;
+    CargoLock::parse(text).map(Some)
+}
+
 /// The generated manifests whose journaled preimage differs from what is on disk after the
 /// apply: every projection a landed move was followed into, which its generator now has to
 /// rewrite.
@@ -5835,6 +5833,52 @@ fn requirer_lines(
     bound
 }
 
+/// The distinct versions that `lock` holds of each crate `single_copy` gates, by source and name.
+fn gated_copies<'lock>(
+    lock: &'lock CargoLock,
+    single_copy: &cooldown_core::SingleCopyPolicy,
+) -> BTreeMap<(Option<&'lock str>, &'lock str), BTreeSet<&'lock str>> {
+    let mut copies: BTreeMap<_, BTreeSet<_>> = BTreeMap::new();
+    for package in &lock.package {
+        if let Some(version) = &package.version
+            && single_copy.gate_of(&package.name).is_some()
+        {
+            copies
+                .entry((package.source.as_deref(), package.name.as_str()))
+                .or_default()
+                .insert(version.as_str());
+        }
+    }
+    copies
+}
+
+/// Refuses `after` when it holds a crate that `single_copy` gates at more versions than `start`
+/// holds, and more than one.
+///
+/// `start` is the [lock the run started from](run_start_lock), also for a step that asks before
+/// the end of its apply.
+fn guard_gated_copies(
+    start: Option<&CargoLock>,
+    after: &CargoLock,
+    single_copy: &cooldown_core::SingleCopyPolicy,
+) -> Result<()> {
+    let allowed = start
+        .map(|start| gated_copies(start, single_copy))
+        .unwrap_or_default();
+    for (identity, versions) in gated_copies(after, single_copy) {
+        let (_, name) = identity;
+        if let Some(gate) = single_copy.gate_of(name)
+            && versions.len() > allowed.get(&identity).map_or(1, BTreeSet::len)
+        {
+            return Err(CoreError::UnacceptableResolve(format!(
+                "would resolve {name} at another version ({}), which {gate} forbids; upgrade its dependents together so the copies converge",
+                versions.into_iter().collect::<Vec<_>>().join(" and ")
+            )));
+        }
+    }
+    Ok(())
+}
+
 /// Refuses new incompatible direct lines and policy-gated growth in distinct resolved versions.
 fn guard_resolved_copies(
     before: Option<&CargoLock>,
@@ -5843,25 +5887,12 @@ fn guard_resolved_copies(
     single_copy: &cooldown_core::SingleCopyPolicy,
     generated: &GeneratedMembers,
 ) -> Result<()> {
-    let after_copies = resolved_copies(after);
-    let before_copies = before.map(resolved_copies).unwrap_or_default();
-    for (identity, versions) in &after_copies {
-        let (_, name) = identity;
-        if let Some(gate) = single_copy.gate_of(name)
-            && versions.len()
-                > before_copies
-                    .get(identity)
-                    .map_or(1, |before| before.len().max(1))
-        {
-            return Err(CoreError::UnacceptableResolve(format!(
-                "would resolve {name} at another version ({}), which {gate} forbids; upgrade its dependents together so the copies converge",
-                versions.iter().cloned().collect::<Vec<_>>().join(" and ")
-            )));
-        }
-    }
+    guard_gated_copies(before, after, single_copy)?;
     let Some(graph) = graph else {
         return Ok(());
     };
+    let after_copies = resolved_copies(after);
+    let before_copies = before.map(resolved_copies).unwrap_or_default();
     for identity in new_direct_lines(before, after, generated) {
         let (source, name) = &identity;
         if graph
@@ -6830,30 +6861,37 @@ mod tests {
             version = "2.0.0"
             source = "registry+https://github.com/rust-lang/crates.io-index"
         "#};
-        let before = duplicate_guard_lock(&[("dep", "2.0.0")])?;
+        // The batch starts from a lock that an earlier one left with a single copy.
+        std::fs::write(
+            root.join("Cargo.lock"),
+            indoc! {r#"
+                version = 3
+                [[package]]
+                name = "dep"
+                version = "2.0.0"
+                source = "registry+https://github.com/rust-lang/crates.io-index"
+            "#},
+        )?;
+        let journal = ProjectMutationJournal::capture(root, [Utf8Path::new("Cargo.lock")])?;
         let after = CargoLock::parse(initial)?;
-        let graph = hakari_workspace(root);
-        let policy = cooldown_core::SingleCopyPolicy {
-            every_name: true,
-            ..cooldown_core::SingleCopyPolicy::default()
-        };
-        assert!(matches!(
-            guard_resolved_copies(
-                Some(&before),
-                &after,
-                Some(&graph),
-                &policy,
-                &GeneratedMembers::undeclared()
-            ),
-            Err(CoreError::UnacceptableResolve(_))
-        ));
-        let plan = Plan {
-            single_copy: policy,
-            initial_lock_snapshot: Some(Arc::from(initial.as_bytes())),
+        let mut plan = Plan {
+            single_copy: cooldown_core::SingleCopyPolicy {
+                every_name: true,
+                ..cooldown_core::SingleCopyPolicy::default()
+            },
             ..Plan::default()
         };
-        tool.guard_after_resolve(&project, Some(&before), &after, Some(graph), &plan, None)
-            .await?;
+        let guard = async |plan: &Plan| {
+            let graph = Some(hakari_workspace(root));
+            tool.guard_after_resolve(&project, &journal, &after, graph, plan, None)
+                .await
+        };
+        assert!(matches!(
+            guard(&plan).await,
+            Err(CoreError::UnacceptableResolve(_))
+        ));
+        plan.initial_lock_snapshot = Some(Arc::from(initial.as_bytes()));
+        guard(&plan).await?;
         Ok(())
     }
 
