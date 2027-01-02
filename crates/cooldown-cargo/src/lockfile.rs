@@ -606,8 +606,9 @@ impl CargoLock {
     /// Whether the lock is what Cargo made of `candidate` by listing other entries: it has no package
     /// that `candidate` lacks, and no package binds another version of a dependency.
     ///
-    /// A package can have more or fewer copies of one dependency, since a feature can switch a
-    /// renamed one on or off.
+    /// A package can have another copy of a dependency, since a feature can switch a renamed one on.
+    /// It can lose its only copy, but not one of several: Cargo can also have bound both
+    /// requirements to the copy that is left.
     pub(crate) fn only_completes(&self, candidate: &CargoLock) -> bool {
         let packages = |lock: &CargoLock| -> HashSet<LockPackageId> {
             lock.package.iter().filter_map(LockPackage::id).collect()
@@ -626,11 +627,9 @@ impl CargoLock {
         };
         let (before, after) = (bindings(candidate), bindings(self));
         packages(self).is_subset(&packages(candidate))
-            && before.iter().all(|(edge, bound)| {
-                after
-                    .get(edge)
-                    .is_none_or(|now| now.is_subset(bound) || bound.is_subset(now))
-            })
+            && before
+                .iter()
+                .all(|(edge, bound)| after.get(edge).is_none_or(|now| bound.is_subset(now)))
     }
 
     /// Every crates.io version the lock carries of `name`.
@@ -1310,6 +1309,11 @@ mod tests {
         let mut grown = nix(&[], both);
         grown.push(("young", "1.0.0", &[]));
         assert!(!completes(&app, &grown)?);
+
+        // Cargo binds a wide requirement and an exact one to the copy of the exact one.
+        let two = lock_of(&["nix 0.30.1", "nix 0.32.0", "wide"], &nix(&[], both))?;
+        let merged = lock_of(&["nix 0.32.0", "wide"], &nix(&[], both))?;
+        assert!(!merged.only_completes(&two));
         Ok(())
     }
 
