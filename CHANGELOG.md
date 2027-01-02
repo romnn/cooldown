@@ -5,6 +5,8 @@
 - **Swift: `outdated` and dry runs leave the build folder that `SWIFTPM_BUILD_DIR` names alone.**
 - **Swift: an update from a package mirror is no longer called blocked,** also when the mirror's
   repository has another name.
+- **pnpm: a skipped update names the override whose range excludes it,** and no longer costs a
+  resolve of its own. A release that the range allows is still installed.
 
 ## v0.3.0
 

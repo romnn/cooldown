@@ -18,6 +18,13 @@ pub(super) struct Locked {
     authored: Authored,
 }
 
+/// The overrides that keep every consumer of a copy off a target.
+struct OverrideHold {
+    entries: String,
+    /// Whether each of them names the locked version alone.
+    exact: bool,
+}
+
 struct Declaration<'a> {
     path: &'a str,
     slot: &'a str,
@@ -133,11 +140,19 @@ impl Locked {
             );
         }
 
-        if let Some(entries) = self.pins(incoming, from) {
-            return hold(
-                SkipReason::NotEligible,
-                format!("{entries} pins {name} to {from}. Edit the override to move it"),
-            );
+        if let Some(OverrideHold { entries, exact }) = self.override_hold(incoming, change) {
+            // A range can still admit another release, such as one on the current line.
+            return if exact {
+                hold(
+                    SkipReason::NotEligible,
+                    format!("{entries} pins {name} to {from}. Edit the override to move it"),
+                )
+            } else {
+                hold(
+                    SkipReason::DeclaredBoundHeld,
+                    format!("{entries} excludes {name}@{}", change.to),
+                )
+            };
         }
         let patch = format!("{name}@{from}");
         // The lock cannot predict a new consumer of this patch arriving in the same resolve.
@@ -219,11 +234,12 @@ impl Locked {
 
     // A parent selector takes precedence over a global one. If selectors overlap
     // and the lock cannot distinguish their effects, let pnpm decide.
-    fn pins(&self, incoming: &[CopyBinding], from: &str) -> Option<String> {
+    fn override_hold(&self, incoming: &[CopyBinding], change: &Change) -> Option<OverrideHold> {
         if self.overrides.is_empty() {
             return None;
         }
-        let mut pins = BTreeSet::new();
+        let mut entries = BTreeSet::new();
+        let mut exact = true;
         for edge in incoming {
             let child = format!(">{}", edge.slot);
             let qualified = format!("{}@", edge.slot);
@@ -258,12 +274,19 @@ impl Locked {
             }
             let key = selected.unwrap_or(&edge.slot);
             let value = self.overrides.get(key)?.as_str()?;
-            if exact_pin_version(value) != Some(from) {
+            // A value that excludes the locked version too is not what put it there.
+            if range_match(value, change.from.as_str()) != RangeMatch::Matches
+                || range_match(value, change.to.as_str()) != RangeMatch::Excludes
+            {
                 return None;
             }
-            pins.insert(self.authored.entry("overrides", key, Some(value))?);
+            exact &= exact_pin_version(value).is_some();
+            entries.insert(self.authored.entry("overrides", key, Some(value))?);
         }
-        (!pins.is_empty()).then(|| pins.into_iter().collect::<Vec<_>>().join(", "))
+        (!entries.is_empty()).then(|| OverrideHold {
+            entries: entries.into_iter().collect::<Vec<_>>().join(", "),
+            exact,
+        })
     }
 }
 

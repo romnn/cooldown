@@ -7721,6 +7721,51 @@ async fn every_consumer_must_be_pinned_and_a_patch_must_lose_its_last_user() -> 
     Ok(())
 }
 
+/// An override with a range holds only the targets it excludes, and gives no reason that would keep
+/// the update from a release it admits.
+#[tokio::test]
+async fn an_override_with_a_range_holds_a_target_outside_it() -> eyre::Result<()> {
+    let (_dir, root) = tempdir_root()?;
+    let lock = indoc! {"
+        lockfileVersion: '9.0'
+        importers:
+          .:
+            dependencies:
+              stone: {specifier: ^1, version: 1.0.0}
+        packages:
+          stone@1.0.0: {}
+        snapshots:
+          stone@1.0.0: {}
+    "};
+    let tool = tool_with(&fake_pnpm(&root, "")?)?;
+    for (value, target, held) in [
+        ("^1.0.0", "2.0.0", Some(SkipReason::DeclaredBoundHeld)),
+        ("^1.0.0", "1.1.0", None),
+        ("1.0.0", "2.0.0", Some(SkipReason::NotEligible)),
+        // pnpm did not take the locked version from this entry.
+        ("^3.0.0", "2.0.0", None),
+        // cooldown cannot read a tag as a range.
+        ("latest", "2.0.0", None),
+    ] {
+        let config = format!("overrides: {{stone: {value}}}\n");
+        std::fs::write(root.join("pnpm-workspace.yaml"), &config)?;
+        std::fs::write(root.join("pnpm-lock.yaml"), format!("{config}{lock}"))?;
+        let mut changes = vec![change("stone", "1.0.0", target, &[("app", ".")])];
+        let skipped = tool
+            .static_holds(&project(&root), &mut changes, &[])
+            .await?;
+        let reasons: Vec<_> = skipped.iter().map(|skip| skip.reason).collect();
+        assert_eq!(reasons, Vec::from_iter(held), "{value} to {target}");
+        if held == Some(SkipReason::DeclaredBoundHeld) {
+            assert_eq!(
+                skipped[0].detail.as_deref(),
+                Some("pnpm-workspace.yaml overrides[stone] excludes stone@2.0.0")
+            );
+        }
+    }
+    Ok(())
+}
+
 #[test]
 fn a_row_mentions_an_override_that_asks_for_the_old_version() {
     for (key, value, asks) in [

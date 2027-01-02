@@ -4009,9 +4009,12 @@ fn upgrade_leaves_the_manifest_of_a_package_an_override_holds() -> eyre::Result<
         "{:?}",
         report.applied_names()
     );
-    // The row says where pnpm left the package rather than blaming a dependent.
+    // The row names the entry, and pnpm is not asked for the version it excludes.
     let detail = report.skip_detail_for("is-number").unwrap_or_default();
-    assert!(detail.contains("left root at 6.0.0 instead of"), "{detail}");
+    assert!(
+        detail.contains("pnpm-workspace.yaml overrides[is-number] excludes is-number@7"),
+        "{detail}"
+    );
     let manifest = String::from_utf8(fixture.read_bytes("package.json"))?;
     assert!(manifest.contains(r#""is-number": "^6.0.0""#), "{manifest}");
     assert_bare_pnpm_accepts_the_lock(&fixture, "bare pnpm reads the upgraded project")
