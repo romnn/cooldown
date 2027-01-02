@@ -7,6 +7,8 @@
   repository has another name.
 - **`upgrade --major` installs an update on the current line when a crate that is released together
   with it cannot take the new major yet.** Before, both stayed, also for a security fix.
+- **Cargo: `upgrade` says why it refused a newer release if it installs an older one instead.**
+  `--strict` judges the refused release like any other held update.
 
 ## v0.3.0
 

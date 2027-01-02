@@ -366,8 +366,9 @@ transitive gates and lock verification.
   `--fast` skips those retries.
 - **Older-version fallback.** When the resolve cannot land a candidate's target, a full run
   retries up to three older matured versions on the same line, first for all held candidates
-  together and then for each alone. `--fast` skips those retries. It still tries the newest release
-  on the current line for a held [major](#major-versions).
+  together and then for each alone. If one lands, the refused target keeps its `skipped` row with the
+  reason. `--fast` skips those retries. It still tries the newest release on the current line for a
+  held [major](#major-versions).
 - **Joint widen culprits.** When a joint resolve of several widened requirements breaks the
   acceptance rule, a full run drops the candidates the first violation names and resolves again,
   one round per culprit. `--fast` drops every culprit the resolve names at once. Each dropped
