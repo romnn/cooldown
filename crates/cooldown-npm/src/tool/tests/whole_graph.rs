@@ -7721,6 +7721,173 @@ async fn every_consumer_must_be_pinned_and_a_patch_must_lose_its_last_user() -> 
     Ok(())
 }
 
+/// Writes a lock with `overrides` in which the importer declares `stone` and `brook`, and `brook`
+/// requires `lake` through `edge`.
+fn write_overridden_lock(root: &Utf8Path, overrides: &str, edge: &str) -> eyre::Result<()> {
+    let lock = formatdoc! {"
+        lockfileVersion: '9.0'
+        overrides: {{{overrides}}}
+        importers:
+          .:
+            dependencies:
+              stone: {{specifier: ^1, version: 1.0.0}}
+              brook: {{specifier: ^2, version: 2.0.0}}
+        packages:
+          stone@1.0.0: {{}}
+          brook@2.0.0: {{}}
+          lake@1.0.0: {{}}
+        snapshots:
+          stone@1.0.0: {{}}
+          brook@2.0.0:
+            dependencies:
+              {edge}
+          lake@1.0.0: {{}}
+    "};
+    Ok(std::fs::write(root.join("pnpm-lock.yaml"), lock)?)
+}
+
+/// The override for a package alone holds the target that its range excludes and names itself,
+/// with a reason that lets the run try the release on the current line, which stays in the plan.
+#[tokio::test]
+async fn an_override_range_holds_the_target_it_excludes_and_names_its_entry() -> eyre::Result<()> {
+    let (_dir, root) = tempdir_root()?;
+    std::fs::write(
+        root.join("pnpm-workspace.yaml"),
+        "overrides: {stone: ^1.0.0}",
+    )?;
+    write_overridden_lock(&root, "stone: ^1.0.0", "lake: 1.0.0")?;
+    let tool = tool_with(&fake_pnpm(&root, "")?)?;
+    // A run asks about a target and its alternative on the current line together.
+    let current_line = change("stone", "1.0.0", "1.1.0", &[("app", ".")]);
+    let mut changes = vec![
+        change("stone", "1.0.0", "2.0.0", &[("app", ".")]),
+        current_line.clone(),
+    ];
+    let skipped = tool
+        .static_holds(&project(&root), &mut changes, &[])
+        .await?;
+    assert_eq!(changes, [current_line]);
+    let [hold] = skipped.as_slice() else {
+        eyre::bail!("{skipped:?}");
+    };
+    assert_eq!(hold.change.to, Version::new("2.0.0"));
+    assert_eq!(hold.reason, SkipReason::DeclaredBoundHeld);
+    assert_eq!(
+        hold.detail.as_deref(),
+        Some("pnpm-workspace.yaml overrides[stone] excludes stone@2.0.0")
+    );
+    Ok(())
+}
+
+/// An override that pins a package to its locked version keeps its reason and its text, also
+/// beside an override in another file that the lock has not recorded.
+#[tokio::test]
+async fn an_exact_override_stays_not_eligible_beside_an_entry_the_lock_lacks() -> eyre::Result<()> {
+    let (_dir, root) = tempdir_root()?;
+    std::fs::write(
+        root.join("pnpm-workspace.yaml"),
+        "overrides: {stone: 1.0.0}",
+    )?;
+    std::fs::write(
+        root.join("package.json"),
+        r#"{"name": "app", "pnpm": {"overrides": {"reed": "1.0.0"}}}"#,
+    )?;
+    write_overridden_lock(&root, "stone: 1.0.0", "lake: 1.0.0")?;
+    let tool = tool_with(&fake_pnpm(&root, "")?)?;
+    let mut changes = vec![change("stone", "1.0.0", "2.0.0", &[("app", ".")])];
+    let skipped = tool
+        .static_holds(&project(&root), &mut changes, &[])
+        .await?;
+    assert_eq!(changes, [] as [Change; 0]);
+    let [hold] = skipped.as_slice() else {
+        eyre::bail!("{skipped:?}");
+    };
+    assert_eq!(hold.reason, SkipReason::NotEligible);
+    assert_eq!(
+        hold.detail.as_deref(),
+        Some(
+            "pnpm-workspace.yaml overrides[stone] pins stone to 1.0.0. Edit the override to move it"
+        )
+    );
+    Ok(())
+}
+
+/// An override with a range holds nothing unless it alone decides the next resolve, so pnpm is
+/// still asked for every target that it could land.
+#[tokio::test]
+async fn an_override_range_that_may_not_decide_the_next_resolve_holds_nothing() -> eyre::Result<()>
+{
+    let (_dir, root) = tempdir_root()?;
+    let tool = tool_with(&fake_pnpm(&root, "")?)?;
+    let plain = "lake: ^1.0.0";
+    let scoped = "brook@2.0.0>lake: ^1.0.0";
+    let by_name = "lake: 1.0.0";
+    let bare = "{}";
+    for (locked, workspace, package, edge, holds) in [
+        // The lock and the only list of overrides name `lake` in the one entry.
+        (plain, plain, bare, by_name, true),
+        // An entry that pnpm has not locked yet takes precedence for `brook`.
+        (
+            plain,
+            "lake: ^1.0.0, brook>lake: ^2.0.0",
+            bare,
+            by_name,
+            false,
+        ),
+        // A move of `brook` in the same run takes its dependency out of a scoped entry.
+        (scoped, scoped, bare, by_name, false),
+        // pnpm 10 reads a list of `package.json` in place of the one in `pnpm-workspace.yaml`.
+        (
+            plain,
+            plain,
+            r#"{"pnpm": {"overrides": {"reed": "1.0.0"}}}"#,
+            by_name,
+            false,
+        ),
+        // pnpm 9 and 10 read `resolutions` as overrides too, and this one asks for another range.
+        (
+            plain,
+            plain,
+            r#"{"resolutions": {"lake": "^2.0.0"}}"#,
+            by_name,
+            false,
+        ),
+        // pnpm did not take the locked version from the entry.
+        ("lake: ^3.0.0", "lake: ^3.0.0", bare, by_name, false),
+        // cooldown cannot read a hyphen range, and this one admits the target.
+        (
+            "lake: ^1.0.0 || 1.5.0 - 2.5.0",
+            "lake: ^1.0.0 || 1.5.0 - 2.5.0",
+            bare,
+            by_name,
+            false,
+        ),
+        // The entry does not reach a dependent that asks for `lake` under another name.
+        (plain, plain, bare, "pool: lake@1.0.0", false),
+    ] {
+        std::fs::write(
+            root.join("pnpm-workspace.yaml"),
+            format!("overrides: {{{workspace}}}"),
+        )?;
+        std::fs::write(root.join("package.json"), package)?;
+        write_overridden_lock(&root, locked, edge)?;
+        let target = transitive("lake", "1.0.0", "2.0.0");
+        let mut changes = vec![target.clone()];
+        let skipped = tool
+            .static_holds(&project(&root), &mut changes, &[])
+            .await?;
+        let reasons: Vec<_> = skipped.iter().map(|hold| hold.reason).collect();
+        let case = format!("{workspace}, {package}, {edge}");
+        if holds {
+            assert_eq!(reasons, [SkipReason::DeclaredBoundHeld], "{case}");
+        } else {
+            assert_eq!(reasons, [], "{case}");
+            assert_eq!(changes, [target], "{case}");
+        }
+    }
+    Ok(())
+}
+
 #[test]
 fn a_row_mentions_an_override_that_asks_for_the_old_version() {
     for (key, value, asks) in [

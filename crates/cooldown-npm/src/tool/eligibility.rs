@@ -139,6 +139,13 @@ impl Locked {
                 format!("{entries} pins {name} to {from}. Edit the override to move it"),
             );
         }
+        // A range can still admit another release, such as one on the current line.
+        if let Some(entry) = self.bound(incoming, change) {
+            return hold(
+                SkipReason::DeclaredBoundHeld,
+                format!("{entry} excludes {name}@{}", change.to),
+            );
+        }
         let patch = format!("{name}@{from}");
         // The lock cannot predict a new consumer of this patch arriving in the same resolve.
         if patch_required
@@ -265,6 +272,37 @@ impl Locked {
         }
         (!pins.is_empty()).then(|| pins.into_iter().collect::<Vec<_>>().join(", "))
     }
+
+    /// Where the override for the package of `change` alone is authored, if its range excludes
+    /// the target in whatever resolve comes next.
+    ///
+    /// An override decides the next resolve, but the lock records the last one, and not which
+    /// entry reached which dependent.
+    /// So this chooses between no entries.
+    /// It holds only when every authored list names the package in one entry, under the plain name
+    /// of the package and with the locked range, and every dependent asks for the package by that
+    /// name.
+    /// pnpm then gives the range to each request for the package, whichever list it reads and
+    /// whatever else the run moves.
+    /// Every other override is left for pnpm to apply.
+    fn bound(&self, incoming: &[CopyBinding], change: &Change) -> Option<String> {
+        let name = change.package.name.as_str();
+        // An entry in a list that this pnpm does not read never reaches the lock.
+        let range = self.overrides.get(name)?.as_str()?;
+        let mut authored = self.authored.override_lists();
+        let alone = authored.all(|list| {
+            list.get(name).and_then(Value::as_str) == Some(range)
+                && list.keys().filter(|key| overridden(key) == name).count() == 1
+        });
+        let by_name = incoming.iter().all(|edge| edge.slot == name);
+        // The locked version lies in the range wherever pnpm applied the entry to this copy.
+        let excluded = range_match(range, change.from.as_str()) == RangeMatch::Matches
+            && range_match(range, change.to.as_str()) == RangeMatch::Excludes;
+        if !(alone && by_name && excluded) {
+            return None;
+        }
+        self.authored.entry("overrides", name, Some(range))
+    }
 }
 
 /// Adds to each row of a trial that the settled `lock` has an override for its starting version.
@@ -309,9 +347,26 @@ fn overridden(key: &str) -> &str {
 struct Authored {
     workspace: Value,
     manifest: Value,
+    /// The `resolutions` of `package.json`, which pnpm 9 and 10 read as overrides.
+    resolutions: Value,
 }
 
 impl Authored {
+    /// Every list of overrides that some version of pnpm reads.
+    ///
+    /// pnpm 9 reads those of `package.json` and pnpm 11 that of `pnpm-workspace.yaml`.
+    /// pnpm 10 reads all of them, and lets a list of `package.json` replace the other one whole.
+    fn override_lists(&self) -> impl Iterator<Item = &serde_json::Map<String, Value>> {
+        [
+            self.workspace.get("overrides"),
+            self.manifest.get("overrides"),
+            Some(&self.resolutions),
+        ]
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_object)
+    }
+
     fn entry(&self, section: &str, key: &str, value: Option<&str>) -> Option<String> {
         let workspace = self.workspace.get(section).and_then(|map| map.get(key));
         let manifest = self.manifest.get(section).and_then(|map| map.get(key));
@@ -344,12 +399,13 @@ impl Authored {
         } else {
             Value::Null
         };
-        let manifest = crate::manifest::read_manifest(&root.join("package.json"))?
-            .and_then(|mut value| value.get_mut("pnpm").map(Value::take))
-            .unwrap_or_default();
+        let mut package =
+            crate::manifest::read_manifest(&root.join("package.json"))?.unwrap_or_default();
+        let mut field = |name| package.get_mut(name).map(Value::take).unwrap_or_default();
         Ok(Self {
             workspace,
-            manifest,
+            manifest: field("pnpm"),
+            resolutions: field("resolutions"),
         })
     }
 }

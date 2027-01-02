@@ -169,9 +169,11 @@ When one of these rules holds a copy, the skipped row names the entry to edit.
   in `pnpm-workspace.yaml`. If a member also declares the copy directly, cooldown tries the
   update unless a catalog range for that copy excludes the target. When a range rules out
   a major upgrade, cooldown can still try a mature release on the current line.
-- **Overrides.** An override holds a copy only when every consumer is pinned to the current
-  version. A matching parent entry such as `grove>leaf` takes precedence over `leaf` for that
-  parent. A `$name` reference follows its declaration.
+- **Overrides.** An exact override holds a copy only when every consumer is pinned to the
+  current version. A matching parent entry such as `grove>leaf` takes precedence over `leaf` for
+  that parent. A `$name` reference follows its declaration. A range holds the targets it
+  excludes, but only as the single entry for a package under its plain name, such as
+  `leaf: ^1.2.0`. cooldown can then still try a mature release on the current line.
 - **Patches.** Update or remove an exact `patchedDependencies` entry if moving the copy would
   leave the patch unused. Another consumer can keep it in use. With `allowUnusedPatches`
   enabled, an unused patch does not block the update.
