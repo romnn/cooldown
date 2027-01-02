@@ -10,7 +10,7 @@ use cooldown_core::fs::ManifestFamily;
 use cooldown_core::{
     Diagnostic, DiagnosticKind, NativeEncoding, NativeExemptions, PolicyContext, ResolvedPolicy,
     SyncReport, SyncScope, ToolId, ToolWrite, WindowSpec, native_default_resolution,
-    native_exemptions, omitted_native_fields,
+    native_exemptions, omitted_native_fields, resolve_advisory_policy,
 };
 
 enum SyncAccessGuard {
@@ -305,7 +305,6 @@ impl Workspace {
             package_windows: writer.native_package_windows(),
             // The exemptions reach the writer below, which writes or reports each one.
             writer_exemptions: true,
-            admitted_versions: writer.requires_sync_admission_evaluation(&pctx.project),
         };
         let window = native_default_window(&encoding, tool, self.now());
         let context = PolicyContext {
@@ -422,7 +421,6 @@ impl Workspace {
             package_windows: writer.native_package_windows(),
             // A repo-level file carries no package-wide exemption (see `ResolvedPolicy`).
             writer_exemptions: false,
-            admitted_versions: false,
         };
         let window = native_default_window(&encoding, tool, self.now());
         // Every project that reads the repo-level file is a consumer whose policy it must carry,
@@ -434,7 +432,8 @@ impl Workspace {
                 project: &project.rel_path,
             })
             .collect();
-        let notices = omitted_policy_notices(&consumers, tool, &encoding, self.now());
+        let mut notices = omitted_policy_notices(&consumers, tool, &encoding, self.now());
+        notices.extend(security_window_notices(&consumers, tool));
         let policy = ResolvedPolicy {
             admission_bound: None,
             admitted_versions: Some(Vec::new()),
@@ -539,6 +538,33 @@ fn omitted_policy_notices(
         .iter()
         .map(|field| Diagnostic::new(DiagnosticKind::Config, field.notice(tool)))
         .collect()
+}
+
+/// One notice per `[advisories]` security window in `contexts`, which no repo-level file of a
+/// `tool` can carry.
+///
+/// A project-level file lists the exact versions cooldown admits instead, security fixes included.
+fn security_window_notices(contexts: &[PolicyContext<'_>], tool: ToolId) -> Vec<Diagnostic> {
+    let mut notices = Vec::new();
+    for context in contexts {
+        let policy = resolve_advisory_policy(context.layers);
+        if !policy.shortens() {
+            continue;
+        }
+        let notice = Diagnostic::new(
+            DiagnosticKind::Config,
+            format!(
+                "the security window `[advisories] min-age = \"{}\"` from `{}` is not represented in \
+                 {tool}'s native config, so a bare {tool} command does not apply it",
+                window_display(&WindowSpec::MinAge(policy.min_age)),
+                policy.min_age_origin.token(),
+            ),
+        );
+        if !notices.contains(&notice) {
+            notices.push(notice);
+        }
+    }
+    notices
 }
 
 /// Takes the project's lease of `family`, the tool's declared lease family, for one sync.
@@ -673,6 +699,7 @@ mod tests {
     use color_eyre::eyre;
     use cooldown_core::ToolId;
     use cooldown_core::config::builtin_default_layer;
+    use indoc::indoc;
     use std::sync::Arc;
 
     const CARGO: ToolId = ToolId("cargo");
@@ -769,6 +796,72 @@ mod tests {
             )
             .with_tool(CARGO.as_str())
             .with_project(".")]
+        );
+        Ok(())
+    }
+
+    /// Each security window that a consumer of the repo-level file resolves to is reported once,
+    /// and a feed that only flags has none.
+    #[tokio::test]
+    async fn a_repo_scoped_sync_reports_each_security_window() -> eyre::Result<()> {
+        let directory = tempfile::tempdir()?;
+        let root = Utf8PathBuf::from_path_buf(directory.path().to_owned())
+            .map_err(|path| eyre::eyre!("temporary path is not UTF-8: {}", path.display()))?;
+        let mut adapters = AdapterSet::new();
+        adapters.register_target_verified_mutator(Arc::new(TestAdapter {
+            write_id: CARGO,
+            refresh: false,
+            repo_sync: true,
+        }))?;
+        let repo_layers = vec![
+            builtin_default_layer(),
+            repo_config(indoc! {r#"
+                [advisories]
+                enabled = true
+                mode = "shorten"
+                min-age = "1d"
+            "#})?,
+        ];
+        let mut projects = Vec::new();
+        for (name, advisories) in [
+            ("same", ""),
+            ("longer", r#"advisories.min-age = "3d""#),
+            ("flagging", r#"advisories.mode = "flag""#),
+        ] {
+            std::fs::create_dir(root.join(name))?;
+            let mut project = project_ctx(CARGO, root.join(name).as_str());
+            project.rel_path = Utf8PathBuf::from(name);
+            project.policy.layers.clone_from(&repo_layers);
+            project
+                .policy
+                .layers
+                .push(cooldown_core::config::parse_config(
+                    advisories,
+                    cooldown_core::Origin::Repo(format!("{name}/cooldown.toml").into()),
+                )?);
+            projects.push(project);
+        }
+        let ws = Workspace::new(
+            adapters,
+            projects,
+            "2026-06-17T00:00:00Z".parse()?,
+            Baseline::default(),
+            root.clone(),
+            repo_layers,
+        );
+
+        let out = ws.sync(&RunOpts::default()).await;
+
+        let messages: Vec<_> = out.warnings.iter().map(|it| it.message.as_str()).collect();
+        assert_eq!(
+            messages,
+            [
+                "the security window `[advisories] min-age = \"1d\"` from `repo:cooldown.toml` is not \
+                 represented in cargo's native config, so a bare cargo command does not apply it",
+                "the security window `[advisories] min-age = \"3d\"` from `repo:longer/cooldown.toml` \
+                 is not represented in cargo's native config, so a bare cargo command does not \
+                 apply it",
+            ]
         );
         Ok(())
     }

@@ -5897,9 +5897,10 @@ impl ToolWrite for CargoTool {
         |character| character.is_ascii_alphanumeric() || matches!(character, '-' | '_')
     }
 
-    fn age_without_exceptions(&self, project: &Project) -> Result<Option<jiff::SignedDuration>> {
-        let settings = ResolverSettings::discover(&project.root, &CargoEnvironment::current())?;
-        Ok(settings.effective_crates_io_age()?.map(|found| found.age))
+    fn age_without_exceptions(&self, project: &Project) -> Option<jiff::SignedDuration> {
+        let settings =
+            ResolverSettings::discover(&project.root, &CargoEnvironment::current()).ok()?;
+        Some(settings.effective_crates_io_age().ok()??.age)
     }
 
     async fn write_repo_native(

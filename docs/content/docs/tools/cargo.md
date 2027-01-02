@@ -116,10 +116,10 @@ Cargo's age has no exception for a security fix. With
 
 - `cargo build`, `cargo metadata --locked` and an update of another crate (`cargo update <crate>`)
   keep it.
-- A plain `cargo update` moves it back to the older, vulnerable release. Cargo exits with 0, and
-  `cooldown check` passes afterwards.
-- If `Cargo.toml` requires the fix, as after `upgrade --rewrite`, a plain `cargo update` fails with
-  `version … is too new`.
+- A plain `cargo update` resolves without it. Cargo can then move back to the older, vulnerable
+  release. It exits with 0, and `cooldown check` passes afterwards.
+- If `Cargo.toml` requires the fix, as after `upgrade --rewrite`, and no release that is old enough
+  satisfies the requirement, a plain `cargo update` fails with `version … is too new`.
 
 Update with `cooldown upgrade` instead, which keeps the fix, or let Cargo ignore the age once with
 `CARGO_RESOLVER_INCOMPATIBLE_PUBLISH_AGE=allow cargo update`, which admits every young release.

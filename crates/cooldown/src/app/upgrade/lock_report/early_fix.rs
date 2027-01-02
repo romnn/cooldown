@@ -1,60 +1,44 @@
-//! The warnings that the tool itself still refuses a security fix the run landed early, decided
-//! from the lock the run leaves.
+//! The warnings that the tool can take back a security fix the run landed early.
 
-use super::{LockBytes, ProjectLock};
-use camino::Utf8PathBuf;
-use cooldown_core::{Diagnostic, DiagnosticKind, FileImages, PackageId, ToolWrite, Version};
+use super::{ProjectLock, is_applied_version_row, of_project};
+use crate::app::UpgradeItem;
+use cooldown_core::{Diagnostic, DiagnosticKind, PackageId, Version};
 use jiff::{SignedDuration, Timestamp};
+use std::collections::BTreeSet;
 
-/// A release that the run planned because the security window admits it.
-#[derive(Debug, Clone, PartialEq)]
-pub(in crate::app::upgrade) struct EarlyFix {
-    pub(in crate::app::upgrade) package: PackageId,
-    pub(in crate::app::upgrade) version: Version,
-    pub(in crate::app::upgrade) published_at: Timestamp,
-}
-
-/// One warning for each early fix of `evidence` that `last`, the lock the run leaves, holds and
-/// that is younger than `age`, which the tool requires of every release.
+/// One warning for each security fix that a row of `evidence`'s project lands before the `age` that
+/// the tool is configured to require of every release.
 pub(super) fn early_fix_warnings(
+    items: &[UpgradeItem],
     evidence: &ProjectLock,
-    last: Option<&LockBytes>,
-    writer: &dyn ToolWrite,
     age: SignedDuration,
     now: Timestamp,
 ) -> Vec<Diagnostic> {
-    let Some(last) = last else {
-        return Vec::new();
-    };
-    let image = FileImages::from([(Utf8PathBuf::from(evidence.lock), last.clone())]);
-    let tool = evidence.tool;
-    let mut warned: Vec<&EarlyFix> = Vec::new();
-    for fix in &evidence.early_fixes {
-        let held = writer.locks_advisory_release(&image, &fix.package.name, &fix.version);
-        if held == Some(true) && !warned.contains(&fix) {
-            warned.push(fix);
-        }
-    }
-    warned
-        .into_iter()
-        .filter_map(|fix| {
-            let accepted = fix.published_at.checked_add(age).ok()?;
-            (accepted > now).then(|| {
+    let ProjectLock { tool, project, .. } = evidence;
+    let mut warned = BTreeSet::new();
+    items
+        .iter()
+        .filter(|item| of_project(item, *tool, project) && is_applied_version_row(item))
+        .filter_map(|item| {
+            let package = PackageId::new(*tool, item.name.clone(), item.registry.clone());
+            let landed = (package, Version::new(item.to.clone()));
+            let accepted = evidence.early_fixes.get(&landed)?.checked_add(age).ok()?;
+            (accepted > now && warned.insert((&item.name, &item.to))).then(|| {
                 Diagnostic::new(
                     DiagnosticKind::StricterNative,
                     format!(
-                        "{tool} has no exception for a security fix and requires an age of {age}d: \
-                         until {accepted}, a plain {tool} update takes {name} back from {version}, \
-                         or fails where a requirement needs it",
+                        "{tool} is configured to require an age of {age}d, with no exception for a \
+                         security fix: until {accepted}, a plain {tool} update can take {name} back \
+                         from {version}, or fail",
                         age = cooldown_core::duration::duration_as_days(age),
                         accepted = accepted.strftime("%Y-%m-%d"),
-                        name = fix.package.name,
-                        version = fix.version,
+                        name = item.name,
+                        version = item.to,
                     ),
                 )
-                .with_package(&fix.package.name)
+                .with_package(&item.name)
                 .with_tool(tool.as_str())
-                .with_project(evidence.project.clone())
+                .with_project(project.clone())
             })
         })
         .collect()

@@ -199,7 +199,7 @@ fn a_fix_younger_than_cargos_own_age_is_warned_of() {
     };
     assert_eq!(warning.package.as_deref(), Some("bytes"));
     assert!(
-        warning.message.contains("takes bytes back from 1.11.1"),
+        warning.message.contains("take bytes back from 1.11.1"),
         "{warning:?}"
     );
 }
