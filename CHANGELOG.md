@@ -5,6 +5,8 @@
 - **Swift: `outdated` and dry runs leave the build folder that `SWIFTPM_BUILD_DIR` names alone.**
 - **Swift: an update from a package mirror is no longer called blocked,** also when the mirror's
   repository has another name.
+- **`upgrade --major` installs an update on the current line when a crate that is released together
+  with it cannot take the new major yet.** Before, both stayed, also for a security fix.
 
 ## v0.3.0
 

@@ -2770,6 +2770,63 @@ async fn a_held_major_falls_back_to_its_own_line_and_then_the_current_one() -> e
     Ok(())
 }
 
+/// Crates that are released together can get targets on different lines, such as `parent` on its
+/// next major while the `sibling` of that release is still too young.
+/// The current line then takes both, and only the major stays held.
+#[tokio::test]
+async fn a_held_major_falls_back_together_with_a_companion_on_the_current_line() -> eyre::Result<()>
+{
+    let CargoFixture {
+        directory: _directory,
+        workspace,
+        project,
+    } = fixture_with(
+        Resolver::CoupledPatchFrom(2),
+        0,
+        true,
+        Vec::new(),
+        Overrides {
+            releases: ["parent", "sibling"]
+                .map(|name| {
+                    let releases = vec![
+                        release("49.0.0", false),
+                        release("49.0.1", false),
+                        release("50.0.0", name == "sibling"),
+                    ];
+                    (name.to_owned(), releases)
+                })
+                .into(),
+            ..Overrides::default()
+        },
+    )?;
+
+    let outcome = workspace
+        .upgrade(&RunOpts {
+            allow_major: true,
+            ..RunOpts::default()
+        })
+        .await;
+
+    assert_eq!(outcome.exit, Exit::Ok, "{:?}", outcome.errors);
+    let versions = lock(&project)?;
+    assert_eq!(versions["parent"], "49.0.1");
+    assert_eq!(versions["sibling"], "49.0.1");
+    assert_eq!(
+        rows(&outcome),
+        [
+            row("parent", "49.0.0", "49.0.1", None),
+            row(
+                "parent",
+                "49.0.0",
+                "50.0.0",
+                Some(SkipReason::ResolverConflict)
+            ),
+            row("sibling", "49.0.0", "49.0.1", None),
+        ]
+    );
+    Ok(())
+}
+
 /// A rejected exact companion keeps its original target when it has no lower alternative.
 #[tokio::test]
 async fn joint_fallback_keeps_a_companion_without_lower_alternatives() -> eyre::Result<()> {

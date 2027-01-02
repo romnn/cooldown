@@ -1113,8 +1113,10 @@ pub enum TargetFallback {
     /// A rejected cross-major candidate thus still adopts, as best effort, what a run without
     /// `--major` would have, and its major target stays reported as held with its original
     /// reason.
-    /// The retries carry only these in-line targets on top of the accepted subset: one joint
-    /// attempt, then one attempt per candidate when there are several.
+    /// The retries carry these in-line targets on top of the accepted subset: one joint attempt,
+    /// then one attempt per candidate.
+    /// The joint attempt also carries the candidates the resolver held at a target on their
+    /// current line, since crates that are released together resolve only together.
     /// A candidate held as not eligible has no in-line target, because its missing editable
     /// requirement holds every target alike.
     /// When no rejected candidate has an in-line target, the run's outcome is exactly what it
