@@ -4849,10 +4849,11 @@ impl CargoTool {
         memo_stats.include(&stats.memo);
         match seeded {
             SeedOutcome::Landed(seeded) => {
-                // The run can still refuse a release, so the seed may hold none of its own: what it
-                // has then counts against the pin too, or was there before.
-                let known: HashSet<LockPackageId> = [&seeded.before, &pinned_lock]
-                    .into_iter()
+                // The run can still refuse a release, so the seed may hold none of its own: each is in
+                // the lock of the pin too, or in the last one the run accepted, before this apply.
+                let known: HashSet<LockPackageId> = journaled_lock(journal)
+                    .iter()
+                    .chain([&pinned_lock])
                     .flat_map(|lock| lock.package.iter().filter_map(LockPackage::id))
                     .collect();
                 let mut held = seeded.after.package.iter().filter_map(LockPackage::id);

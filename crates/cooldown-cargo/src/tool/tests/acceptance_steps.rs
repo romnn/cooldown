@@ -778,25 +778,26 @@ fn copies_lock(pkg: &str, wide_binds: &str, copies: &[&str]) -> String {
     "#}
 }
 
-/// The lock that a step leaves which pins `planned` from `step_start`, where the pin writes `pinned`
-/// and the seed `seeded`, in a run that started from `run_start` and lets no crate gain a copy.
+/// The lock that a step leaves which pins `planned`, where the pin writes `pinned` and the seed
+/// `seeded`.
+/// The apply started from `accepted`, and its earlier steps left `step_start`.
 async fn lock_after_step(
-    run_start: &str,
+    accepted: &str,
     step_start: &str,
     planned: &Change,
     pinned: &str,
     seeded: &str,
+    fail_on_new_duplicate: bool,
 ) -> eyre::Result<String> {
-    let fixture = DeclaredFixture::with_locks(step_start, pinned)?;
+    let fixture = DeclaredFixture::with_locks(accepted, pinned)?;
     let root = &fixture.project.root;
     std::fs::write(root.join("fake-cargo"), REBINDING)?;
     std::fs::write(root.join("seeded.lock"), seeded)?;
     let plan = Plan {
         single_copy: cooldown_core::SingleCopyPolicy {
-            every_name: true,
+            every_name: fail_on_new_duplicate,
             ..cooldown_core::SingleCopyPolicy::default()
         },
-        initial_lock_snapshot: Some(Arc::from(run_start.as_bytes())),
         ..plan_of(std::slice::from_ref(planned))
     };
     let journal = fixture
@@ -804,6 +805,7 @@ async fn lock_after_step(
         .mutation_journal(&fixture.project, &plan)
         .await?;
     let mut owned = journal.state_for(&journal)?;
+    owned.write_owned(Utf8Path::new("Cargo.lock"), step_start.as_bytes())?;
 
     let outcome = fixture
         .tool
@@ -829,13 +831,14 @@ async fn lock_after_step(
     fixture.read("Cargo.lock")
 }
 
-/// The cooldown can still refuse a release after the step, so a seed that brings one of its own, such
-/// as what the newer `dep` needs for a feature, gives way to the pin.
+/// The cooldown can still refuse a release after the apply, so a seed that has one of its own gives
+/// way to the pin: one that it brings, such as for a feature of the newer `dep`, or one that an
+/// earlier step of the apply brought and the pin drops.
 #[tokio::test]
 async fn a_seed_with_a_release_of_its_own_gives_way_to_the_pin() -> eyre::Result<()> {
-    let both = &["0.30.1", "0.32.0"];
-    let start = copies_lock("1.0.0", "0.32.0", both);
-    let pinned = copies_lock("1.1.0", "0.30.1", both);
+    let (older, both) = (&["0.30.1"], &["0.30.1", "0.32.0"]);
+    let step_start = copies_lock("1.0.0", "0.32.0", both);
+    let pinned = copies_lock("1.1.0", "0.30.1", older);
     let clean = copies_lock("1.1.0", "0.32.0", both);
     let grown = clean.clone()
         + indoc! {r#"
@@ -845,9 +848,14 @@ async fn a_seed_with_a_release_of_its_own_gives_way_to_the_pin() -> eyre::Result
             version = "1.0.0"
             source = "registry+https://github.com/rust-lang/crates.io-index"
         "#};
+    let without_newer = copies_lock("1.0.0", "0.30.1", older);
     let planned = change("pkg", "1.0.0", "1.1.0", false);
-    for (seeded, landed) in [(&clean, &clean), (&grown, &pinned)] {
-        let lock = lock_after_step(&start, &start, &planned, &pinned, seeded).await?;
+    for (accepted, seeded, landed) in [
+        (&step_start, &clean, &clean),
+        (&step_start, &grown, &pinned),
+        (&without_newer, &clean, &pinned),
+    ] {
+        let lock = lock_after_step(accepted, &step_start, &planned, &pinned, seeded, false).await?;
         assert_eq!(&lock, landed);
     }
     Ok(())
@@ -898,7 +906,8 @@ async fn a_seed_keeps_the_copies_the_run_started_with() -> eyre::Result<()> {
             seeded,
             seed_stands,
         } = case;
-        let lock = lock_after_step(&run_start, &step_start, &planned, &pinned, &seeded).await?;
+        let lock =
+            lock_after_step(&run_start, &step_start, &planned, &pinned, &seeded, true).await?;
         let landed = if seed_stands { seeded } else { pinned };
         assert_eq!(lock, landed, "{seed_stands}");
     }
