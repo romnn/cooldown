@@ -25,12 +25,12 @@
 use super::{landed, new_direct_lines, reached};
 use crate::index::CRATES_IO;
 use crate::lockfile::{
-    CRATES_IO_SOURCE, CargoLock, DeclaredEndpoint, DeclaredEndpoints, LockPackage, LockPackageId,
-    LockedVersions, PackageKey,
+    CRATES_IO_SOURCE, CargoLock, DeclaredEndpoint, DeclaredEndpoints, LockEdge, LockPackage,
+    LockPackageId, LockedVersions, PackageKey,
 };
 use crate::version;
 use cooldown_core::{Change, GeneratedMembers, Plan};
-use std::collections::{BTreeSet, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fmt;
 
 /// The lock one resolve step starts from, captured before the step edits any lock or manifest.
@@ -53,6 +53,28 @@ impl ResolveBaseline {
     /// Whether an authored package declares the crates.io node `name@version`.
     pub(super) fn declares_crates_io(&self, name: &str, version: &str) -> bool {
         self.declared.declares(name, version, CRATES_IO_SOURCE)
+    }
+
+    /// Whether `after` binds a package the step kept to another compatibility line of a dependency,
+    /// where no change of `plan` moves that binding.
+    pub(super) fn rebinds(&self, after: &CargoLock, plan: &[Change]) -> bool {
+        let after = bound_versions(after);
+        bound_versions(&self.lock).iter().any(|(edge, before)| {
+            let Some(after) = after.get(edge) else {
+                return false;
+            };
+            before.iter().any(|from| {
+                let line = version::major_key(from);
+                !after.iter().any(|to| {
+                    version::major_key(to) == line
+                        || plan.iter().any(|change| {
+                            change.package.name == edge.1
+                                && change.from.as_str() == *from
+                                && change.to.as_str() == *to
+                        })
+                })
+            })
+        })
     }
 
     /// The crates.io version that `after` binds `change`'s own declaration at past its target,
@@ -273,6 +295,20 @@ impl ResolveBaseline {
         self.versions
             .holds(&(name.to_string(), version::major_key(version).0), version)
     }
+}
+
+/// The versions that the entries of each package bind, per name of a dependency.
+fn bound_versions(lock: &CargoLock) -> HashMap<(LockPackageId, &str), BTreeSet<&str>> {
+    let mut versions: HashMap<_, BTreeSet<_>> = HashMap::new();
+    for LockEdge { requirer, endpoint } in lock.edges() {
+        if let (Some(requirer), Some(version)) = (requirer.id(), &endpoint.version) {
+            versions
+                .entry((requirer, endpoint.name.as_str()))
+                .or_default()
+                .insert(version.as_str());
+        }
+    }
+    versions
 }
 
 /// The binding `declared` may become under the plan: the same dependent bound to the target of the

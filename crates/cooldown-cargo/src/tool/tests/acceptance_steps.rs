@@ -604,6 +604,7 @@ async fn a_replayed_pin_is_judged_against_the_plan_of_its_step() -> eyre::Result
                 &planned,
                 "1.0.0",
                 &mut owned,
+                &mut MemoStats::default(),
             )
             .await
     };
@@ -619,6 +620,8 @@ async fn a_replayed_pin_is_judged_against_the_plan_of_its_step() -> eyre::Result
         fixture.read("Cargo.lock")?,
         lock(DECLARING, "1.0.0", "1.0.0")
     );
+    // The pin, and the seed tried in its place.
+    assert_eq!(fixture.read("invocations")?.lines().count(), 2);
 
     // The plan that moves `declared` too keeps the replayed landing, without running Cargo again.
     let landed = pin(&together).await?;
@@ -627,6 +630,109 @@ async fn a_replayed_pin_is_judged_against_the_plan_of_its_step() -> eyre::Result
         fixture.read("Cargo.lock")?,
         lock(DECLARING, "1.2.0", "0.9.0")
     );
-    assert_eq!(fixture.read("invocations")?.lines().count(), 1);
+    assert_eq!(fixture.read("invocations")?.lines().count(), 2);
+    Ok(())
+}
+
+/// A pin of `pkg` that rebinds `wide` from one locked line of `dep` to the other gives way to a seed,
+/// which changes `pkg` alone.
+/// Where Cargo refuses the seed, the pin is judged as it landed: a member that lost its binding
+/// refuses it, while the rebind of a registry crate is left for the edge policy.
+#[tokio::test]
+async fn a_pin_that_rebinds_another_crate_gives_way_to_a_seed() -> eyre::Result<()> {
+    const PINNING: &str = indoc! {r#"
+        #!/bin/sh
+        set -eu
+        case "$1" in
+          update) cp moved.lock Cargo.lock ;;
+          metadata)
+            if [ -f refuse-seed ]; then
+              echo 'error: failed to select a version for `dep`.' >&2
+              exit 101
+            fi
+            echo '{"packages": [], "workspace_members": [], "workspace_root": "", "resolve": null}'
+            ;;
+        esac
+    "#};
+    let lock = |source: &str, pkg: &str, dep: &str| {
+        formatdoc! {r#"
+            version = 4
+
+            [[package]]
+            name = "app"
+            version = "0.1.0"
+            dependencies = ["pkg", "narrow", "wide"]
+
+            [[package]]
+            name = "dep"
+            version = "0.30.1"
+            source = "registry+https://github.com/rust-lang/crates.io-index"
+
+            [[package]]
+            name = "dep"
+            version = "0.32.0"
+            source = "registry+https://github.com/rust-lang/crates.io-index"
+
+            [[package]]
+            name = "narrow"
+            version = "1.0.0"
+            source = "registry+https://github.com/rust-lang/crates.io-index"
+            dependencies = ["dep 0.30.1"]
+
+            [[package]]
+            name = "pkg"
+            version = "{pkg}"
+            source = "registry+https://github.com/rust-lang/crates.io-index"
+
+            [[package]]
+            name = "wide"
+            version = "1.0.0"
+            {source}dependencies = ["dep {dep}"]
+        "#}
+    };
+    let member = "";
+    let registry = "source = \"registry+https://github.com/rust-lang/crates.io-index\"\n";
+    let planned = change("pkg", "1.0.0", "1.1.0", true);
+    for (source, refuse_seed, expected) in [
+        (member, false, Some("0.32.0")),
+        (registry, false, Some("0.32.0")),
+        (member, true, None),
+        (registry, true, Some("0.30.1")),
+    ] {
+        let original = lock(source, "1.0.0", "0.32.0");
+        let fixture = DeclaredFixture::with_locks(&original, &lock(source, "1.1.0", "0.30.1"))?;
+        let root = &fixture.project.root;
+        std::fs::write(root.join("fake-cargo"), PINNING)?;
+        if refuse_seed {
+            std::fs::write(root.join("refuse-seed"), "")?;
+        }
+        let journal = fixture
+            .tool
+            .mutation_journal(&fixture.project, &DeclaredFixture::plan(&planned))
+            .await?;
+        let mut rejections = PinRejections::new();
+        fixture
+            .tool
+            .pin_batch(
+                &fixture.project,
+                std::slice::from_ref(&planned),
+                &journal,
+                None,
+                &mut rejections,
+            )
+            .await?;
+
+        let landed = expected.map_or(original, |dep| lock(source, "1.1.0", dep));
+        assert_eq!(fixture.read("Cargo.lock")?, landed, "{source:?}");
+        let details: Vec<_> = rejections.values().map(|detail| &detail.text).collect();
+        if expected.is_none() {
+            assert_eq!(
+                details,
+                ["would move directly declared dep 0.32.0 to 0.30.1"]
+            );
+        } else {
+            assert!(details.is_empty(), "{details:?}");
+        }
+    }
     Ok(())
 }

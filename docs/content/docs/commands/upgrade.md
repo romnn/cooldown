@@ -414,6 +414,10 @@ and `cargo metadata --locked` accepts either binding. `--cargo-edge-policy` deci
   higher, MSRV-incompatible version where `canonicalize` keeps the compatible one.
 - **`none`** — leave bindings exactly as the resolver produced them.
 
+Under `preserve` and `canonicalize`, an upgrade for which cargo would rebind other crates is first
+tried without that: `cooldown` changes only the upgraded crate in the lock and lets cargo complete it.
+So the earlier copy stays too, even if no other crate needs it.
+
 Every rebind is reported as its own row naming the dependent whose edge moved, with one of these
 statuses:
 

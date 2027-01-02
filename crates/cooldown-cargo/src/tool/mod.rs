@@ -4227,7 +4227,7 @@ impl CargoTool {
                 stats.resolves += 1;
                 stats.per_crate += 1;
                 let updated = self
-                    .update_precise(pass.scope, change, &current, owned)
+                    .update_precise(pass.scope, change, &current, owned, &mut stats.memo)
                     .await;
                 let validated = journal.validate_project(&project.root);
                 stats.memo_disqualified |= updated.is_err() || validated.is_err();
@@ -4709,12 +4709,15 @@ impl CargoTool {
     /// it made breaks the [acceptance rule](acceptance): Cargo floats a dependency of the target to
     /// the newest version its requirements admit, which can be a directly declared crate or a
     /// planned crate past its own target.
+    /// A pin that [rebinds](ResolveBaseline::rebinds) other crates is first
+    /// [replaced by a seed](Self::seed_instead) where that lands too.
     async fn update_precise(
         &self,
         scope: PinScope<'_>,
         change: &Change,
         current: &str,
         owned: &mut ProjectMutationState,
+        memo_stats: &mut MemoStats,
     ) -> Result<PrecisePinOutcome> {
         let PinScope {
             project,
@@ -4740,13 +4743,23 @@ impl CargoTool {
             Ok(()) => self.repin_overshoot(scope, change, owned).await,
             Err(err) => Err(err),
         };
+        if pinned.is_ok() {
+            journal.validate_project(&project.root)?;
+            if plan.edge_policy != EdgePolicy::None
+                && baseline.rebinds(&read_lock(project)?, &plan.changes)
+                && self
+                    .seed_instead(scope, change, &before_text, owned, memo_stats)
+                    .await?
+            {
+                return Ok(PrecisePinOutcome::Completed);
+            }
+        }
         let mut restore = || -> Result<()> {
             journal.validate_project(&project.root)?;
             owned.write_owned(Utf8Path::new("Cargo.lock"), before_text.as_bytes())
         };
         match pinned {
             Ok(()) => {
-                journal.validate_project(&project.root)?;
                 let Some(violation) = baseline.violation(&read_lock(project)?, generated, plan)
                 else {
                     return Ok(PrecisePinOutcome::Completed);
@@ -4786,6 +4799,64 @@ impl CargoTool {
                 })
             }
         }
+    }
+
+    /// Lands `change` as a seed of `before`, the lock its precise pin started from, and returns
+    /// whether it did; otherwise the lock that pin left stays.
+    ///
+    /// A precise pin also unlocks what the crate depends on, and Cargo then binds the wide
+    /// requirements of other crates anew.
+    /// A seed keeps every binding that the requirements still admit, but cannot land a move that
+    /// needs another locked version to give way.
+    async fn seed_instead(
+        &self,
+        scope: PinScope<'_>,
+        change: &Change,
+        before: &str,
+        owned: &mut ProjectMutationState,
+        memo_stats: &mut MemoStats,
+    ) -> Result<bool> {
+        let PinScope {
+            project,
+            plan,
+            journal,
+            observer,
+        } = scope;
+        let changes = [change];
+        let moves = seed_moves(&CargoLock::parse(before)?, &changes);
+        if moves.is_empty() {
+            return Ok(false);
+        }
+        let pinned = checkpoint(project, owned, [Utf8PathBuf::from("Cargo.lock")])?;
+        owned.write_owned(Utf8Path::new("Cargo.lock"), before.as_bytes())?;
+        let mut stats = PinBatchStats::default();
+        let seeded = self
+            .seed_resolve(
+                project,
+                SeedGroup {
+                    moves: &moves,
+                    changes: &changes,
+                    plan,
+                    release_lockstep: false,
+                },
+                journal,
+                owned,
+                observer.map(|observer| (observer, change)),
+                &mut stats,
+            )
+            .await?
+            .into_landed();
+        memo_stats.include(&stats.memo);
+        if let Some(seeded) = seeded {
+            if reached(&seeded.after.crates_io_locked_versions(), change)
+                && !seed_has_drive_by(&seeded.before, &seeded.after, &moves)
+            {
+                return Ok(true);
+            }
+            restore_checkpoint(project, journal, owned, &seeded.snapshot)?;
+        }
+        restore_checkpoint(project, journal, owned, &pinned)?;
+        Ok(false)
     }
 
     /// Re-pins `change` to its target when the pin just run left it on another version of its

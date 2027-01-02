@@ -10,10 +10,10 @@ use std::os::unix::fs::PermissionsExt as _;
 /// `dep` into two lines, the way cargo keeps the old line for the requirer left behind.
 /// A precise pin of `dep` 2.0.0 is refused while `app` still declares `dep = "1"`.
 /// Every move of `fresh` is refused, and a seed carrying one fails without naming it.
-/// With an `overshoot` file, a resolve unifying both requirers lands `dep` 2.1.0 instead, unless
-/// the lock already binds both at 2.0.0.
-/// Pinning that copy back to 2.0.0 is then refused for `holder`, unless a `repairable` file lets
-/// it land.
+/// With an `overshoot` file, a resolve unifying both requirers lands `dep` 2.1.0 instead, and
+/// pinning that copy back to 2.0.0 is refused for `holder`.
+/// A `repairable` file lets that pin land, and a resolve then keeps a lock that already binds both
+/// at 2.0.0.
 /// A locked read leaves the lock alone, and every read reports the `dep` that `app` binds.
 const SCRIPT: &str = indoc! {r#"
     #!/bin/sh
@@ -69,7 +69,7 @@ const SCRIPT: &str = indoc! {r#"
     esac
     resolved="lock-$holder-$app"
     if [ "$resolved" = lock-1.1.0-2 ] && [ -f overshoot ] && [ "$target" != 2.0.0 ] \
-      && ! cmp -s Cargo.lock lock-1.1.0-2; then
+      && { [ ! -f repairable ] || ! cmp -s Cargo.lock lock-1.1.0-2; }; then
       resolved=overshot.lock
     fi
     case "$*" in
