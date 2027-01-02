@@ -7862,6 +7862,14 @@ async fn an_override_range_that_may_not_decide_the_next_resolve_holds_nothing() 
             by_name,
             false,
         ),
+        // pnpm reads only `<3.0.0` here, since it drops a comparator that has a comma.
+        (
+            "lake: '>=1.0.0,<=1.5.0 <3.0.0'",
+            "lake: '>=1.0.0,<=1.5.0 <3.0.0'",
+            bare,
+            by_name,
+            false,
+        ),
         // The entry does not reach a dependent that asks for `lake` under another name.
         (plain, plain, bare, "pool: lake@1.0.0", false),
     ] {

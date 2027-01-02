@@ -296,7 +296,9 @@ impl Locked {
         });
         let by_name = incoming.iter().all(|edge| edge.slot == name);
         // The locked version lies in the range wherever pnpm applied the entry to this copy.
-        let excluded = range_match(range, change.from.as_str()) == RangeMatch::Matches
+        // pnpm drops a comparator that has a comma, which `range_match` would read as two.
+        let excluded = !range.contains(',')
+            && range_match(range, change.from.as_str()) == RangeMatch::Matches
             && range_match(range, change.to.as_str()) == RangeMatch::Excludes;
         if !(alone && by_name && excluded) {
             return None;
