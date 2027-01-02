@@ -5938,6 +5938,10 @@ impl<'a, 'b> ProjectUpgradeExecutor<'a, 'b> {
                 pin_security_key(&dep.package, &dep.current),
                 security.clone(),
             );
+            if let (Some(lock), Some(published_at)) = (&mut self.lock, locked.published_at) {
+                let release = (dep.package.name.clone(), dep.current.to_string());
+                lock.fixing_releases.insert(release, published_at);
+            }
         }
         // The other half of the fix-loss evidence: advisories that positively affect this
         // locked version. With only the locked release fetched here, range boundaries are

@@ -1,6 +1,7 @@
 use super::{
     AbandonedFix, EdgeAudit, LockRows, LockTrail, ProjectLock, RowEvidence, SecurityFacts,
-    TrailBreak, VerifiedBatch, digest, fix_loss_warnings, lock_rows, report_unpaired,
+    TrailBreak, VerifiedBatch, digest, early_fix_warnings, fix_loss_warnings, lock_rows,
+    report_unpaired,
 };
 use crate::app::change_key::ChangeKey;
 use crate::app::upgrade::UpgradeAccum;
@@ -478,13 +479,11 @@ fn an_uncompared_lock_warns_in_fixed_words() {
     }
 }
 
-/// A writer whose lock holds the releases `held`, by `name@version`, answering for no other.
-struct HeldReleases {
-    held: &'static [&'static str],
-}
+/// A writer whose lock lists its releases as `name@version`, one a word.
+struct ListedReleases;
 
 #[async_trait::async_trait]
-impl ToolWrite for HeldReleases {
+impl ToolWrite for ListedReleases {
     fn mutation_tool(&self) -> ToolId {
         CARGO
     }
@@ -520,11 +519,14 @@ impl ToolWrite for HeldReleases {
 
     fn locks_advisory_release(
         &self,
-        _image: &FileImages,
+        image: &FileImages,
         name: &str,
         version: &Version,
     ) -> Option<bool> {
-        Some(self.held.contains(&format!("{name}@{version}").as_str()))
+        let lock = image.get(Utf8Path::new(LOCK))?.as_deref()?;
+        let release = format!("{name}@{version}");
+        let mut listed = std::str::from_utf8(lock).ok()?.split_whitespace();
+        Some(listed.any(|entry| entry == release))
     }
 }
 
@@ -537,6 +539,44 @@ fn departure(fixed: &str, step: &str) -> AbandonedFix {
     }
 }
 
+/// A fix that the run brought into the lock is warned of while it is younger than the age the tool
+/// requires.
+/// A fix that another member had locked before, or that the last lock no longer holds, is not.
+#[test]
+fn an_early_fix_is_warned_of_while_the_tool_refuses_it() -> eyre::Result<()> {
+    let root = Root::new()?;
+    let mut lock = evidence(&root);
+    lock.trail = Some(LockTrail::Closed {
+        first: lock_only("parent@1.0.0 child@1.0.0 shared@2.0.0"),
+        last: lock_only("parent@1.1.0 child@1.0.2 shared@2.0.0"),
+    });
+    for (name, version) in [("child", "1.0.2"), ("shared", "2.0.0"), ("left", "1.5.0")] {
+        lock.fixing_releases.insert(
+            (name.to_owned(), version.to_owned()),
+            "2026-06-10T18:00:00Z".parse()?,
+        );
+    }
+    let messages = |days: i64| -> eyre::Result<Vec<String>> {
+        let age = jiff::SignedDuration::from_hours(24 * days);
+        let now = "2026-06-17T18:00:00Z".parse()?;
+        let warnings = early_fix_warnings(&lock, &ListedReleases, age, now);
+        Ok(warnings
+            .into_iter()
+            .map(|warning| warning.message)
+            .collect())
+    };
+
+    assert_eq!(
+        messages(14)?,
+        [
+            "cargo is configured to require an age of 14d, with no exception for a security fix: \
+          until 2026-06-24 18:00 UTC, a plain cargo update can take child back from 1.0.2, or fail"
+        ]
+    );
+    assert_eq!(messages(7)?, [""; 0]);
+    Ok(())
+}
+
 /// One warning per fixed release carries every step that left it, each step once, and a release
 /// the last lock still holds, or no read could check, is warned of accordingly.
 #[test]
@@ -546,7 +586,7 @@ fn a_fix_is_warned_of_once_per_release_from_the_last_lock() -> eyre::Result<()> 
     let mut lock = evidence(&root);
     lock.trail = Some(LockTrail::Closed {
         first: lock_only("before"),
-        last: lock_only("after"),
+        last: lock_only("t@2.0.0"),
     });
     // Two copies left 1.0.2, fixing A and B, each toward a release another advisory affects; a
     // rerun repeats the first step; 2.0.0 was left too but is still locked.
@@ -561,10 +601,9 @@ fn a_fix_is_warned_of_once_per_release_from_the_last_lock() -> eyre::Result<()> 
         departure("1.0.2", to_2),
         departure("1.0.2", to_1),
     ];
-    let writer = HeldReleases { held: &["t@2.0.0"] };
 
     let messages = |lock: &ProjectLock, dry_run: bool| -> Vec<String> {
-        fix_loss_warnings(lock, lock.last_lock(), &writer, dry_run)
+        fix_loss_warnings(lock, lock.last_lock(), &ListedReleases, dry_run)
             .into_iter()
             .map(|warning| warning.message)
             .collect()
