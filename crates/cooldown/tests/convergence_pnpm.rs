@@ -4009,7 +4009,7 @@ fn upgrade_leaves_the_manifest_of_a_package_an_override_holds() -> eyre::Result<
         "{:?}",
         report.applied_names()
     );
-    // The row names the entry, and pnpm is not asked for the version it excludes.
+    // The row names the entry rather than where pnpm left the package.
     let detail = report.skip_detail_for("is-number").unwrap_or_default();
     assert!(
         detail.contains("pnpm-workspace.yaml overrides[is-number] excludes is-number@7"),
