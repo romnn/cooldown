@@ -2,6 +2,7 @@
 
 use camino::Utf8Path;
 use cooldown_core::{CoreError, ProjectMutationFile, ProjectMutationState, Result};
+use std::future::Future;
 
 /// A reversible lock correction whose entire lifetime stays inside a disposable project copy.
 ///
@@ -35,7 +36,7 @@ impl<'s> SpeculativeLockTransaction<'s> {
             original_lock,
             "starting an edge-correction probe",
         )?;
-        let original_entry = lock_entry(owned)?;
+        let original_entry = lock_entry(owned)?.clone();
         write_lock(owned, candidate_lock)?;
         ensure_lock_equals(
             lock_path,
@@ -76,6 +77,35 @@ impl<'s> SpeculativeLockTransaction<'s> {
         Ok(())
     }
 
+    /// Runs `command`, a Cargo resolve of the staged candidate, whose lock becomes the candidate.
+    ///
+    /// # Errors
+    ///
+    /// Returns what [`ProjectMutationState::run_native`] returns, the command's own result inside.
+    pub(super) async fn resolve<T>(
+        &mut self,
+        command: impl Future<Output = Result<T>>,
+    ) -> Result<Result<T>> {
+        let resolved = self
+            .owned
+            .run_native(&[Utf8Path::new("Cargo.lock")], command, |_| true)
+            .await;
+        // A conflict over another file still leaves the lock Cargo wrote, which a rollback takes back.
+        let lock = lock_entry(self.owned)?.contents().unwrap_or_default();
+        self.staged_lock = Some(
+            String::from_utf8(lock.to_vec())
+                .map_err(|error| CoreError::LockUnreadable(error.to_string()))?,
+        );
+        resolved
+    }
+
+    /// The candidate awaiting a decision.
+    pub(super) fn staged(&self) -> Result<&str> {
+        self.staged_lock
+            .as_deref()
+            .ok_or_else(|| CoreError::System("no staged Cargo.lock candidate to read".to_string()))
+    }
+
     /// Accepts the staged bytes only when they are still the verified live lock.
     pub(super) fn accept(&mut self) -> Result<()> {
         let candidate = self.staged_lock.as_ref().ok_or_else(|| {
@@ -87,7 +117,7 @@ impl<'s> SpeculativeLockTransaction<'s> {
             "accepting the verified edge correction",
         )?;
         self.current_lock.clone_from(candidate);
-        self.current_entry = lock_entry(self.owned)?;
+        self.current_entry = lock_entry(self.owned)?.clone();
         self.staged_lock = None;
         Ok(())
     }
@@ -158,16 +188,12 @@ fn write_lock(owned: &mut ProjectMutationState, lock: &str) -> Result<()> {
 }
 
 /// What `owned` expects the lock to hold.
-fn lock_entry(owned: &ProjectMutationState) -> Result<ProjectMutationFile> {
-    owned
-        .file(Utf8Path::new("Cargo.lock"))
-        .cloned()
-        .ok_or_else(|| {
-            CoreError::LockConflict(
-                "Cargo.lock is not in the mutation write set; corrected none of its edges"
-                    .to_string(),
-            )
-        })
+fn lock_entry(owned: &ProjectMutationState) -> Result<&ProjectMutationFile> {
+    owned.file(Utf8Path::new("Cargo.lock")).ok_or_else(|| {
+        CoreError::LockConflict(
+            "Cargo.lock is not in the mutation write set; corrected none of its edges".to_string(),
+        )
+    })
 }
 
 fn ensure_lock_equals(lock_path: &Utf8Path, expected: &str, transition: &str) -> Result<()> {

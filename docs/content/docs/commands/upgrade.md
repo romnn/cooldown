@@ -466,7 +466,9 @@ as it found them: it writes nothing over that edit and reports no edge row, a wa
 a corrective policy is incomplete under `--strict`. Only the last audit is reported, and only while it describes
 the lock the run leaves: a lock written after it, such as by a build, gets no edge rows and a
 warning, and a corrective policy is then incomplete under `--strict`. Corrections are applied as targeted lock edits and re-verified with
-`cargo metadata --locked`. A concrete correction rejected by the orphan guard or verification is
+`cargo metadata --locked`. If a correction changes which features a dependency needs, cargo updates
+the entries that follow from it. `cooldown` keeps the result only if cargo moved no other binding and
+brought in no package that the lock lacked. A concrete correction rejected by the orphan guard or verification is
 `held`, with `to` naming the withheld target; when the resolver also moved that edge, a separate
 `rebound` row records the committed move. If a renamed multi-version or source-qualified lock
 entry moves but cannot be mapped safely to one declared requirement, it is `unaddressable` rather

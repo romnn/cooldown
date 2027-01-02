@@ -571,3 +571,91 @@ fn an_upgraded_dependent_keeps_its_binding_or_reports_the_rebind() {
             .expect_success();
     }
 }
+
+/// Cargo lists `memoffset` only for the copy of `nix` that `sedge` uses with the `socket` feature, so
+/// a corrected binding needs another entry of both copies.
+#[test]
+fn a_corrected_binding_brings_the_entries_of_its_features() {
+    skip_if_missing!("cargo");
+    let horizon = CargoAsOf {
+        seed: "2027-01-02T00:00:00Z",
+        run: "2027-01-02T00:00:00Z",
+    };
+    let fixture = Fixture::cargo(horizon);
+    fixture
+        .write(
+            "Cargo.toml",
+            indoc! {r#"
+                [package]
+                name = "reed"
+                version = "0.1.0"
+                edition = "2021"
+
+                [dependencies]
+                sedge = { path = "sedge" }
+                newer = { package = "nix", version = "=0.32.0", default-features = false }
+                older = { package = "nix", version = "=0.30.1", default-features = false }
+
+                [workspace]
+                members = ["sedge"]
+            "#},
+        )
+        .write("src/lib.rs", "")
+        .write(
+            "sedge/Cargo.toml",
+            indoc! {r#"
+                [package]
+                name = "sedge"
+                version = "0.1.0"
+                edition = "2021"
+
+                [dependencies]
+                nix = { version = ">=0.30, <0.33", features = ["socket"] }
+            "#},
+        )
+        .write("sedge/src/lib.rs", "");
+    fixture
+        .run_tool("cargo", &["generate-lockfile"], &[])
+        .expect_success();
+    let wanted = fixture.read_bytes("Cargo.lock");
+    assert_eq!(
+        edge_binding(&wanted, "sedge", "nix").as_deref(),
+        Some("0.32.0")
+    );
+    // Cargo itself moves `memoffset` to the older copy once `sedge` binds it.
+    seed_edge_binding(&fixture, "sedge", "nix", "0.30.1");
+    fixture
+        .run_tool("cargo", &["metadata", "--format-version", "1"], &[])
+        .expect_success();
+    assert_eq!(
+        edge_binding(&fixture.read_bytes("Cargo.lock"), "sedge", "nix").as_deref(),
+        Some("0.30.1")
+    );
+
+    let report = fixture.cooldown_json(&[
+        "upgrade",
+        "--freeze",
+        horizon.run,
+        "--cargo-edge-policy",
+        "canonicalize",
+    ]);
+
+    assert!(report.ok(), "{report:?}");
+    assert_eq!(
+        String::from_utf8_lossy(&fixture.read_bytes("Cargo.lock")),
+        String::from_utf8_lossy(&wanted)
+    );
+    let actions: Vec<_> = report
+        .edge_rows()
+        .iter()
+        .map(|row| (row.dependent.clone(), row.action.clone(), row.to.clone()))
+        .collect();
+    assert_eq!(
+        actions,
+        [(
+            "sedge".to_owned(),
+            "canonicalized".to_owned(),
+            "0.32.0".to_owned()
+        )]
+    );
+}

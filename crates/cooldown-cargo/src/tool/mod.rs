@@ -6180,8 +6180,8 @@ impl ToolWrite for CargoTool {
             None,
         )
         .await?;
-        let final_view = edges::LockEdgeView::from_lock(&read_lock(project)?);
-        edges::enforce::reconcile_committed_outcomes(&final_view, &mut result.rebinds, committed);
+        let final_lock = read_lock(project)?;
+        edges::enforce::reconcile_committed_outcomes(&final_lock, &mut result.rebinds, committed);
         Ok(EdgeNormalizationReport {
             rebinds: result.rebinds,
             warnings: Vec::new(),

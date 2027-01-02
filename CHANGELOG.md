@@ -5,6 +5,8 @@
 - **Swift: `outdated` and dry runs leave the build folder that `SWIFTPM_BUILD_DIR` names alone.**
 - **Swift: an update from a package mirror is no longer called blocked,** also when the mirror's
   repository has another name.
+- **Cargo: a crate keeps or gets its better binding also if that changes the features of the
+  dependency.** `preserve` and `canonicalize` left such a crate on the older copy.
 
 ## v0.3.0
 
