@@ -412,6 +412,20 @@ impl<'lock> EntryIndex<'lock> {
             .filter_map(|(name, targets)| Some((name, targets?)))
             .collect()
     }
+
+    /// Whether `dependent` has one entry of `dependency`, which binds the crates.io block of
+    /// `version`.
+    pub(crate) fn binds(&self, dependent: &LockPackageId, dependency: &str, version: &str) -> bool {
+        let target = LockPackageId::new(dependency, version, Some(CRATES_IO_SOURCE));
+        self.lock
+            .package
+            .iter()
+            .filter(|package| package.name == dependent.name)
+            .find(|package| package.id().as_ref() == Some(dependent))
+            .is_some_and(|package| {
+                self.entry_targets(package).get(dependency) == Some(&vec![target])
+            })
+    }
 }
 
 /// One resolved dependency edge of a lock.
@@ -420,16 +434,6 @@ pub(crate) struct LockEdge<'lock> {
     pub(crate) requirer: &'lock LockPackage,
     /// The block the entry binds.
     pub(crate) endpoint: &'lock LockPackage,
-}
-
-impl LockEdge<'_> {
-    /// Whether the edge is `dependent`'s and binds the crates.io block of `dependency` at `version`.
-    pub(crate) fn binds(&self, dependent: &LockPackageId, dependency: &str, version: &str) -> bool {
-        self.endpoint.is_crates_io()
-            && self.endpoint.name == dependency
-            && self.endpoint.version.as_deref() == Some(version)
-            && self.requirer.id().as_ref() == Some(dependent)
-    }
 }
 
 /// One dependency an authored local package declares, as the exact node its lock entry binds.

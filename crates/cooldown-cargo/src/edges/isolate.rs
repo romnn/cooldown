@@ -8,7 +8,7 @@ use super::{
 };
 use crate::cargocmd::{ResolvedGraph, seed_resolver_rejection};
 use crate::locked_reads::LockedReader;
-use crate::lockfile::CargoLock;
+use crate::lockfile::{CargoLock, EntryIndex};
 use camino::Utf8Path;
 use cooldown_core::{ApplyObserver, CoreError, EdgeReason, Project, ProjectMutationState, Result};
 use std::collections::{BTreeSet, VecDeque};
@@ -149,13 +149,10 @@ async fn apply_transaction(
     } = &mut committed
     {
         let lock = CargoLock::parse(lock_text)?;
-        let edges = lock.edges();
+        let entries = EntryIndex::new(&lock);
         // A corrected binding can switch off the feature that another corrected one came with.
-        corrected.retain(|rewrite| {
-            edges
-                .iter()
-                .any(|edge| edge.binds(&rewrite.dependent, &rewrite.dependency, &rewrite.to))
-        });
+        corrected
+            .retain(|rewrite| entries.binds(&rewrite.dependent, &rewrite.dependency, &rewrite.to));
     }
     transaction.commit()?;
     Ok(RewriteApplication { committed })

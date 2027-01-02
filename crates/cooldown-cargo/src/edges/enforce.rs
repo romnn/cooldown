@@ -6,7 +6,7 @@ use super::{BindingChange, EdgeRewrite, LockEdgeView, RequirementIndex, guard_re
 use crate::CARGO_ID;
 use crate::cargocmd::{CRATES_IO_SOURCE, ResolvedGraph};
 use crate::locked_reads::LockedReader;
-use crate::lockfile::{CargoLock, LockEdge};
+use crate::lockfile::{CargoLock, EntryIndex};
 use cooldown_core::{
     ApplyObserver, EdgeBindingAction, EdgePolicy, EdgeReason, EdgeRebind, PackageId, Project,
     ProjectMutationState, Result, Version,
@@ -251,7 +251,7 @@ pub(crate) fn reconcile_committed_outcomes(
     final_outcomes: &mut Vec<EdgeRebind>,
     committed: &[EdgeRebind],
 ) {
-    let final_edges = final_lock.edges();
+    let final_entries = EntryIndex::new(final_lock);
     let mut latest_state = BTreeMap::new();
     for outcome in committed {
         if outcome.action != EdgeBindingAction::Held {
@@ -267,7 +267,7 @@ pub(crate) fn reconcile_committed_outcomes(
     for (key, outcome) in latest_state {
         if !is_correction(outcome.action)
             || final_corrections.contains(&key)
-            || !outcome_matches_final_binding(&final_edges, outcome)
+            || !outcome_matches_final_binding(&final_entries, outcome)
         {
             continue;
         }
@@ -302,12 +302,10 @@ fn is_correction(action: EdgeBindingAction) -> bool {
     )
 }
 
-/// Whether one of the final lock's edges still binds `outcome`'s target.
-fn outcome_matches_final_binding(final_edges: &[LockEdge<'_>], outcome: &EdgeRebind) -> bool {
+/// Whether the final lock still binds `outcome`'s edge to its target.
+fn outcome_matches_final_binding(final_entries: &EntryIndex<'_>, outcome: &EdgeRebind) -> bool {
     let (dependent, dependency) = rebind_edge_key(outcome);
-    final_edges
-        .iter()
-        .any(|edge| edge.binds(&dependent, &dependency, outcome.to.as_str()))
+    final_entries.binds(&dependent, &dependency, outcome.to.as_str())
 }
 
 fn residual_outcomes(
