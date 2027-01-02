@@ -665,6 +665,15 @@ struct RejectedUpgrade {
     block: TrialBlock,
 }
 
+impl RejectedUpgrade {
+    /// Whether the resolver held the candidate, which other moves beside it can change.
+    fn held_by_resolver(&self) -> bool {
+        matches!(&self.block, TrialBlock::Held(skip) if matches!(
+            skip.reason, SkipReason::ResolverConflict | SkipReason::GraphCeilingHeld
+        ))
+    }
+}
+
 /// The alternative targets of one planned change, in the order they are retried.
 struct FallbackTargets {
     /// Older targets on the planned target's line, newest first.
@@ -2140,11 +2149,7 @@ impl<'a, 'b> ProjectUpgradeExecutor<'a, 'b> {
             let earlier = std::mem::take(&mut stale_holds);
             let retry = search
                 .rejected
-                .extract_if(..earlier, |hold| {
-                    matches!(&hold.block, TrialBlock::Held(skip) if matches!(
-                        skip.reason, SkipReason::ResolverConflict | SkipReason::GraphCeilingHeld
-                    ))
-                })
+                .extract_if(..earlier, |hold| hold.held_by_resolver())
                 .map(|hold| hold.change)
                 .collect();
             groups.push(retry);
@@ -2317,28 +2322,16 @@ impl<'a, 'b> ProjectUpgradeExecutor<'a, 'b> {
         search: &mut UpgradeSearch,
     ) -> ControlFlow<BatchOutcome> {
         let alternatives = self.current_line_alternatives(&search.rejected);
-        if alternatives.is_empty() {
-            return ControlFlow::Continue(());
-        }
-        // A companion can also spoil the attempt, so the alternatives get one without it too.
-        let mut with_companions = alternatives.clone();
-        with_companions.extend(self.current_line_companions(&search.rejected));
-        let joint = (with_companions.len() > alternatives.len())
-            .then_some(with_companions.as_slice())
-            .into_iter()
-            .chain(std::iter::once(alternatives.as_slice()));
         let individual = alternatives
             .iter()
             .filter(|_| alternatives.len() > 1)
             .map(std::slice::from_ref);
-        for group in joint.chain(individual) {
+        for group in std::iter::once(alternatives.as_slice()).chain(individual) {
             let accepted = search.accepted();
             let mut retry = accepted.to_vec();
             for change in group {
                 if !contains_upgrade(accepted, change) {
-                    if contains_upgrade(&alternatives, change) {
-                        self.observe_fallback(change);
-                    }
+                    self.observe_fallback(change);
                     retry.push(change.clone());
                 }
             }
@@ -2356,9 +2349,45 @@ impl<'a, 'b> ProjectUpgradeExecutor<'a, 'b> {
             {
                 search.rejected.push(block.reject(fix.clone()));
             }
-            if let Some(best) = &search.best {
-                search.rejected.retain(|item| !best.settled(&item.change));
+        }
+        self.try_current_line_companions(search, alternatives).await
+    }
+
+    /// Tries the current-line `alternatives` once more, together with the candidates the resolver
+    /// held at a target that is on their current line already.
+    ///
+    /// Crates that are released together resolve only together, so either can need the other.
+    /// A companion can also spoil the attempt, so it comes after those without one.
+    async fn try_current_line_companions(
+        &mut self,
+        search: &mut UpgradeSearch,
+        alternatives: Vec<Change>,
+    ) -> ControlFlow<BatchOutcome> {
+        let companions: Vec<Change> = search
+            .rejected
+            .iter()
+            .filter(|item| {
+                item.held_by_resolver()
+                    && self
+                        .fallback_changes
+                        .get(&ChangeKey::of(&item.change))
+                        .is_some_and(|targets| !targets.leaves_line)
+            })
+            .map(|item| item.change.clone())
+            .collect();
+        if alternatives.is_empty() || companions.is_empty() {
+            return ControlFlow::Continue(());
+        }
+        let mut retry = search.accepted().to_vec();
+        for change in alternatives.into_iter().chain(companions) {
+            if !contains_upgrade(&retry, &change) {
+                retry.push(change);
             }
+        }
+        if matches!(self.try_additions(search, &retry, &[]).await?, Ok(true))
+            && let Some(best) = &search.best
+        {
+            search.rejected.retain(|item| !best.settled(&item.change));
         }
         ControlFlow::Continue(())
     }
@@ -2382,27 +2411,6 @@ impl<'a, 'b> ProjectUpgradeExecutor<'a, 'b> {
                     .and_then(|targets| targets.current_line.clone())
             })
             .collect()
-    }
-
-    /// The rejected candidates whose planned target is already on their current line.
-    ///
-    /// Crates that are released together resolve only together, so one of them can need the
-    /// current-line alternative of another.
-    /// No other move helps a candidate that a policy or the project's own declaration holds.
-    fn current_line_companions<'s>(
-        &'s self,
-        rejected: &'s [RejectedUpgrade],
-    ) -> impl Iterator<Item = Change> + 's {
-        rejected
-            .iter()
-            .filter(|item| {
-                !matches!(&item.block, TrialBlock::Held(skip) if conservative_hold(skip.reason, self.mode))
-                    && self
-                        .fallback_changes
-                        .get(&ChangeKey::of(&item.change))
-                        .is_some_and(|targets| !targets.leaves_line)
-            })
-            .map(|item| item.change.clone())
     }
 
     #[tracing::instrument(skip_all, fields(project = %self.ctx.pctx.rel_path, tool = %self.ctx.pctx.tool))]
