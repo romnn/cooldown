@@ -305,6 +305,7 @@ impl Workspace {
             package_windows: writer.native_package_windows(),
             // The exemptions reach the writer below, which writes or reports each one.
             writer_exemptions: true,
+            admitted_versions: writer.requires_sync_admission_evaluation(&pctx.project),
         };
         let window = native_default_window(&encoding, tool, self.now());
         let context = PolicyContext {
@@ -421,6 +422,7 @@ impl Workspace {
             package_windows: writer.native_package_windows(),
             // A repo-level file carries no package-wide exemption (see `ResolvedPolicy`).
             writer_exemptions: false,
+            admitted_versions: false,
         };
         let window = native_default_window(&encoding, tool, self.now());
         // Every project that reads the repo-level file is a consumer whose policy it must carry,

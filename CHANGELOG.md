@@ -5,6 +5,8 @@
 - **Swift: `outdated` and dry runs leave the build folder that `SWIFTPM_BUILD_DIR` names alone.**
 - **Swift: an update from a package mirror is no longer called blocked,** also when the mirror's
   repository has another name.
+- **Cargo: `upgrade` warns if a plain `cargo update` would take back a security fix that it
+  installed early,** and `sync` warns that Cargo or uv does not apply the `[advisories] min-age`.
 
 ## v0.3.0
 

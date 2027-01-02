@@ -154,6 +154,56 @@ fn shorten_mode_makes_the_fix_adoptable_through_the_security_window() {
     assert!(control.security_for("time").is_none());
 }
 
+/// Cargo's own age has no exception for a security fix, so a plain `cargo update` takes back one
+/// that landed on the security window.
+/// Both commands that lead there say so.
+#[test]
+fn a_fix_younger_than_cargos_own_age_is_warned_of() {
+    crate::skip_if_missing!("cargo");
+    let manifest = indoc! {r#"
+        [package]
+        name = "advisory-fixture"
+        version = "0.1.0"
+        edition = "2021"
+
+        [dependencies]
+        bytes = "=1.11.0"
+    "#};
+    let fixture = fixture(
+        manifest,
+        indoc! {r#"
+            min-age = "9999d"
+
+            [advisories]
+            enabled = true
+            mode = "shorten"
+            min-age = "1d"
+            severity = "low"
+        "#},
+    );
+    fixture.write("Cargo.toml", &manifest.replace("=1.11.0", "1.11.0"));
+
+    let synced = fixture.cooldown_json(&["sync"]);
+    assert!(
+        synced.warning_messages().iter().any(|message| {
+            message.contains(r#"`[advisories] min-age = "1d"`"#)
+                && message.contains("a bare cargo command does not apply it")
+        }),
+        "{synced:?}"
+    );
+
+    let upgraded = fixture.cooldown_json(&["upgrade"]);
+    let warnings = upgraded.warnings_of_kind("stricter_native");
+    let [warning] = warnings.as_slice() else {
+        panic!("one warning for the fix in 1.11.1: {upgraded:?}; {OSV_HISTORY}");
+    };
+    assert_eq!(warning.package.as_deref(), Some("bytes"));
+    assert!(
+        warning.message.contains("takes bytes back from 1.11.1"),
+        "{warning:?}"
+    );
+}
+
 /// The check side: a locked version that IS the advisory's fix is tallied `security-relevant`
 /// while the gate stays green — the pin a security bump just produced is a signal, never a
 /// violation.

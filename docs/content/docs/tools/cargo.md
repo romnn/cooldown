@@ -108,6 +108,22 @@ resolve but is not read as policy.
 [`cooldown sync`]({{< ref "../commands/other.md#cargo" >}}) writes the policy's default window into
 the repository's Cargo configuration as `min-publish-age`.
 
+#### Security fixes and Cargo's age
+
+Cargo's age has no exception for a security fix. With
+[`[advisories]` in `shorten` mode]({{< ref "../configuration/advisories.md#shorten--a-separate-security-window" >}}),
+`upgrade` can install a fix that is younger than that age, and then warns. Until the fix is old enough:
+
+- `cargo build`, `cargo metadata --locked` and an update of another crate (`cargo update <crate>`)
+  keep it.
+- A plain `cargo update` moves it back to the older, vulnerable release. Cargo exits with 0, and
+  `cooldown check` passes afterwards.
+- If `Cargo.toml` requires the fix, as after `upgrade --rewrite`, a plain `cargo update` fails with
+  `version … is too new`.
+
+Update with `cooldown upgrade` instead, which keeps the fix, or let Cargo ignore the age once with
+`CARGO_RESOLVER_INCOMPATIBLE_PUBLISH_AGE=allow cargo update`, which admits every young release.
+
 ### Rust versions
 
 With resolver 3, the default since the 2024 edition, Cargo prefers the newest release that supports

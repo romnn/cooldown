@@ -67,6 +67,7 @@ fn project_scope(
         package_name_char: name_char_of(target),
         package_windows,
         writer_exemptions: true,
+        admitted_versions: true,
     };
     omitted_native_fields(
         &[PolicyContext { layers, project }],
@@ -93,8 +94,43 @@ fn repo_scope(repo: &[PolicyLayer], consumers: &[PolicyContext<'_>]) -> Vec<Omit
         package_name_char: name_char_of(UV),
         package_windows: true,
         writer_exemptions: false,
+        admitted_versions: false,
     };
     omitted_native_fields(consumers, UV, &encoding, now())
+}
+
+/// No native config has a place for the security window, but a list of the exact versions cooldown
+/// admits keeps an early fix installed.
+/// Only a feed that shortens a window has one.
+#[test]
+fn a_security_window_is_reported_without_a_list_of_admitted_versions() {
+    let layers = |mode: &str, source: &str| {
+        repo_layers(&formatdoc! {r#"
+            min-age = "7d"
+
+            [advisories]
+            enabled = true
+            source = "{source}"
+            mode = "{mode}"
+            min-age = "12h"
+        "#})
+    };
+    let shortening = layers("shorten", "osv");
+    let omitted = repo_scope(&shortening, &[consumer(".", &shortening)]);
+    let notices: Vec<_> = omitted.iter().map(|field| field.notice(UV)).collect();
+    assert_eq!(
+        notices,
+        [
+            r#"the security window `[advisories] min-age = "12h"` from `repo:cooldown.toml` is not "#
+                .to_owned()
+                + "represented in uv's native config, so a bare uv command does not apply it"
+        ]
+    );
+    assert_eq!(project_scope(&shortening, ".", PNPM, false), []);
+
+    for layers in [layers("flag", "osv"), layers("shorten", "none")] {
+        assert_eq!(repo_scope(&layers, &[consumer(".", &layers)]), []);
+    }
 }
 
 /// The default and floor the written default folds in are encoded: the bare ones, the tool's,
@@ -506,6 +542,7 @@ fn cargo_repo_scope_in(
         package_name_char: name_char_of(CARGO),
         package_windows: false,
         writer_exemptions: false,
+        admitted_versions: false,
     };
     omitted_native_fields(consumers, CARGO, &encoding, now())
 }

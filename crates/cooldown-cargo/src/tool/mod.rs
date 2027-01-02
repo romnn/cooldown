@@ -43,7 +43,7 @@ use crate::manifest;
 use crate::msrv;
 use crate::native::native_policy_layer;
 use crate::observed_lock::ObservedCargoLock;
-use crate::publish_age::CargoEnvironment;
+use crate::publish_age::{CargoEnvironment, ResolverSettings};
 use crate::rejection_memo::{
     DiagnosticOrigin, MemoKey, MemoMetadataMode, MemoOperation, MemoRejection, PinRejections,
     RejectionDetail, RejectionEffect, RejectionMemo, SplitHeal, TargetReach,
@@ -5895,6 +5895,11 @@ impl ToolWrite for CargoTool {
     /// A crate name holds ASCII letters, digits, `-` and `_`.
     fn package_name_char(&self) -> fn(char) -> bool {
         |character| character.is_ascii_alphanumeric() || matches!(character, '-' | '_')
+    }
+
+    fn age_without_exceptions(&self, project: &Project) -> Result<Option<jiff::SignedDuration>> {
+        let settings = ResolverSettings::discover(&project.root, &CargoEnvironment::current())?;
+        Ok(settings.effective_crates_io_age()?.map(|found| found.age))
     }
 
     async fn write_repo_native(

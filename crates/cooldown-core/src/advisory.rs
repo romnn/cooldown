@@ -620,6 +620,16 @@ pub struct ResolvedAdvisoryPolicy {
     pub trace: Vec<TraceStep>,
 }
 
+impl ResolvedAdvisoryPolicy {
+    /// Whether a fix can resolve against the security window ([`min_age`](Self::min_age)).
+    #[must_use]
+    pub fn shortens(&self) -> bool {
+        self.enabled
+            && self.source != AdvisorySourceKind::None
+            && self.mode == AdvisoryMode::Shorten
+    }
+}
+
 /// The built-in security window: one day.
 const DEFAULT_SECURITY_WINDOW: SignedDuration = SignedDuration::from_hours(24);
 

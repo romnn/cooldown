@@ -1792,6 +1792,20 @@ pub trait ToolWrite: Send + Sync {
         false
     }
 
+    /// The publish age that the tool itself requires of every release in `project`, with no
+    /// exception for a single one.
+    ///
+    /// The application warns of each security fix a run lands before that age, since a later plain
+    /// run of the tool can take it back.
+    /// The default, `None`, is for a tool that requires no such age.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`CoreError`] when the tool's configuration cannot be read.
+    fn age_without_exceptions(&self, _project: &Project) -> Result<Option<SignedDuration>> {
+        Ok(None)
+    }
+
     /// The policy registry every dependency this adapter age-evaluates carries, such as
     /// `crates.io` for Cargo.
     ///

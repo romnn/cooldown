@@ -36,6 +36,7 @@
 //! A change between two of cooldown's steps, or after its last one, breaks the trail, and the
 //! lock's moves are then reported as uncomparable rather than credited to the run.
 
+mod early_fix;
 mod edge_rows;
 mod fix_loss;
 
@@ -43,6 +44,7 @@ use super::UpgradeAccum;
 use crate::app::change_key::ChangeKey;
 use crate::app::{
     LockEntry, ProjectCtx, RunOpts, SecurityInfo, UpgradeItem, UpgradeRow, Workspace,
+    diag_from_error,
 };
 use camino::{Utf8Path, Utf8PathBuf};
 use cooldown_core::{
@@ -50,6 +52,8 @@ use cooldown_core::{
     LockComparison, LockRelease, LockReporting, PackageId, ProjectMutationFile, ToolId, ToolRead,
     ToolWrite, UpdateKind, Version,
 };
+pub(super) use early_fix::EarlyFix;
+use early_fix::early_fix_warnings;
 use edge_rows::{EdgeRow, edge_items};
 pub(super) use fix_loss::{AbandonedFix, fix_loss_warning, fix_loss_warnings};
 use std::collections::hash_map::Entry;
@@ -470,6 +474,8 @@ pub(super) struct ProjectLock {
     pub(super) security: SecurityFacts,
     /// The fixes committed changes moved away from, in the order of their batches.
     pub(super) abandoned_fixes: Vec<AbandonedFix>,
+    /// The releases that the security window let the run plan.
+    pub(super) early_fixes: Vec<EarlyFix>,
     /// The rows of the room batches that committed, each landed whole: the moves the run verified
     /// that may pair ends the lock's comparison cannot, and the packages they made room for
     /// ([`lock_rows`]).
@@ -490,6 +496,7 @@ impl ProjectLock {
             floors: Vec::new(),
             security: SecurityFacts::default(),
             abandoned_fixes: Vec::new(),
+            early_fixes: Vec::new(),
             rooms: Vec::new(),
         }
     }
@@ -701,6 +708,7 @@ impl UpgradeAccum {
         earlier.floors.extend(later.floors);
         earlier.security.extend(later.security);
         earlier.abandoned_fixes.extend(later.abandoned_fixes);
+        earlier.early_fixes.extend(later.early_fixes);
         earlier.rooms.extend(later.rooms);
         self.locks.push(earlier);
     }
@@ -785,6 +793,22 @@ impl Workspace {
                     let last = evidence.last_lock();
                     acc.warnings
                         .extend(fix_loss_warnings(evidence, last, writer, opts.dry_run));
+                    match writer.age_without_exceptions(&pctx.project) {
+                        Ok(Some(age)) => acc.warnings.extend(early_fix_warnings(
+                            evidence,
+                            last,
+                            writer,
+                            age,
+                            self.now(),
+                        )),
+                        Ok(None) => {}
+                        Err(error) => acc.errors.push(diag_from_error(
+                            &error,
+                            pctx.tool,
+                            pctx.rel_path.as_str(),
+                            None,
+                        )),
+                    }
                 }
                 diagnostics
             } else {

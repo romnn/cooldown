@@ -12,6 +12,7 @@ use super::super::model::{
 };
 use super::super::resolve::resolve;
 use super::{PolicyContext, native_default_resolution};
+use crate::advisory::resolve_advisory_policy;
 use crate::model::ToolId;
 use camino::Utf8Path;
 use jiff::{SignedDuration, Timestamp};
@@ -48,6 +49,12 @@ pub struct NativeEncoding<'a> {
     ///
     /// Without it, every exemption the native config does not otherwise carry is reported here.
     pub writer_exemptions: bool,
+    /// Whether the native config lists the exact young versions that cooldown admits
+    /// ([`ToolWrite::requires_sync_admission_evaluation`](crate::ToolWrite::requires_sync_admission_evaluation)).
+    ///
+    /// A security fix that landed early then stays installed, so the security window is not
+    /// reported.
+    pub admitted_versions: bool,
 }
 
 /// One of the per-kind window fields of a rule.
@@ -91,17 +98,20 @@ pub enum GatingField {
     /// An exemption from the cooldown window: `allow`, or a `default` window of `latest` or of
     /// zero, which `latest` is sugar for.
     Exemption,
+    /// The `[advisories] min-age` of a feed that shortens the window of a security fix.
+    SecurityWindow(SignedDuration),
 }
 
 impl GatingField {
-    /// The field's name: a [`WindowField::name`] or `floor`, as an `explain` trace step names it,
-    /// or `exemption`, which only this report uses.
+    /// The field's name: a [`WindowField::name`], `floor` or `advisories.min-age`, as an `explain`
+    /// trace step names it, or `exemption`, which only this report uses.
     #[must_use]
     pub fn name(&self) -> &'static str {
         match self {
             GatingField::Window { kind, .. } => kind.name(),
             GatingField::Floor(_) => "floor",
             GatingField::Exemption => "exemption",
+            GatingField::SecurityWindow(_) => "advisories.min-age",
         }
     }
 
@@ -122,6 +132,10 @@ impl GatingField {
             }
             GatingField::Floor(floor) => format!(r#"`floor = "{}"`"#, duration_text(*floor)),
             GatingField::Exemption => "the cooldown exemption".to_string(),
+            GatingField::SecurityWindow(window) => format!(
+                r#"the security window `[advisories] min-age = "{}"`"#,
+                duration_text(*window)
+            ),
         }
     }
 }
@@ -224,6 +238,10 @@ impl OmittedField {
 /// Nor is a [`Origin::Native`] layer, the tool's own config read back: the tool applies it by
 /// itself, whether it is the file `sync` writes or a consumer's nearer config that shadows it.
 ///
+/// The security window of an `[advisories]` policy in `shorten` mode is a gating field too, one no
+/// native config has a place for.
+/// It is reported unless [`NativeEncoding::admitted_versions`] is set.
+///
 /// An encoded freeze is reported anyway when a binding floor replaces it in the written value,
 /// with [`OmissionReason::FreezeUnderFloor`]: the written default, and for a tool with package
 /// windows each literal package window, is checked.
@@ -254,6 +272,7 @@ impl OmittedField {
 ///     package_name_char: |_| true,
 ///     package_windows: false,
 ///     writer_exemptions: true,
+///     admitted_versions: true,
 /// };
 /// let context = PolicyContext {
 ///     layers: &layers,
@@ -314,7 +333,7 @@ pub fn omitted_native_fields(
                                         Selector::Package { glob, .. } if glob.is_literal()
                                     )
                             }
-                            GatingField::Window { .. } => false,
+                            GatingField::Window { .. } | GatingField::SecurityWindow(_) => false,
                         };
                     if !encoded {
                         record(
@@ -328,6 +347,20 @@ pub fn omitted_native_fields(
                         );
                     }
                 }
+            }
+        }
+        if !encoding.admitted_versions {
+            let advisories = resolve_advisory_policy(context.layers);
+            if advisories.shortens() {
+                record(
+                    &mut omitted,
+                    OmittedField {
+                        origin: advisories.min_age_origin,
+                        selector: Selector::Default,
+                        field: GatingField::SecurityWindow(advisories.min_age),
+                        reason: None,
+                    },
+                );
             }
         }
     }

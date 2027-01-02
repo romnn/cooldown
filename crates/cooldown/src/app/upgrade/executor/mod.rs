@@ -1,5 +1,5 @@
 use super::lock_report::{
-    AbandonedFix, ProjectLock, TrailBreak, VerifiedBatch, fix_loss_warning, kept_lock,
+    AbandonedFix, EarlyFix, ProjectLock, TrailBreak, VerifiedBatch, fix_loss_warning, kept_lock,
 };
 use super::{
     Held, Hold, HoldReport, LockedRelease, ProjectExecution, UpgradeAccum, UpgradeCtx, lock_key,
@@ -2771,6 +2771,19 @@ impl<'a, 'b> ProjectUpgradeExecutor<'a, 'b> {
                 key.clone(),
                 crate::app::workspace::security_info(relevance, &change.to),
             );
+            let published_at = releases
+                .iter()
+                .find(|release| release.version == *target)
+                .and_then(|release| release.published_at);
+            if relevance.applied
+                && let (Some(lock), Some(published_at)) = (&mut self.lock, published_at)
+            {
+                lock.early_fixes.push(EarlyFix {
+                    package: change.package.clone(),
+                    version: change.to.clone(),
+                    published_at,
+                });
+            }
         }
         self.cutoff_by_change
             .insert(key, admitting_cutoff(&candidate.window, self.ws.now()));

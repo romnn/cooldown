@@ -1,6 +1,7 @@
 use super::{
-    AbandonedFix, EdgeAudit, LockRows, LockTrail, ProjectLock, RowEvidence, SecurityFacts,
-    TrailBreak, VerifiedBatch, digest, fix_loss_warnings, lock_rows, report_unpaired,
+    AbandonedFix, EarlyFix, EdgeAudit, LockRows, LockTrail, ProjectLock, RowEvidence,
+    SecurityFacts, TrailBreak, VerifiedBatch, digest, early_fix_warnings, fix_loss_warnings,
+    lock_rows, report_unpaired,
 };
 use crate::app::change_key::ChangeKey;
 use crate::app::upgrade::UpgradeAccum;
@@ -535,6 +536,47 @@ fn departure(fixed: &str, step: &str) -> AbandonedFix {
         fixed: Version::new(fixed),
         step: step.to_owned(),
     }
+}
+
+/// A fix is warned of once while the last lock holds it and it is younger than the age that the
+/// tool requires.
+#[test]
+fn an_early_fix_is_warned_of_while_the_tool_refuses_it() -> eyre::Result<()> {
+    let root = Root::new()?;
+    let mut lock = evidence(&root);
+    lock.trail = Some(LockTrail::Closed {
+        first: lock_only("before"),
+        last: lock_only("after"),
+    });
+    let fix = |version: &str| -> eyre::Result<EarlyFix> {
+        Ok(EarlyFix {
+            package: PackageId::new(CARGO, "t", None),
+            version: Version::new(version),
+            published_at: "2026-06-10T00:00:00Z".parse()?,
+        })
+    };
+    // Another member plans the same fix, and the resolver refused 1.0.3.
+    lock.early_fixes = vec![fix("1.0.2")?, fix("1.0.2")?, fix("1.0.3")?];
+    let writer = HeldReleases { held: &["t@1.0.2"] };
+    let messages = |days: i64| -> eyre::Result<Vec<String>> {
+        let age = jiff::SignedDuration::from_hours(24 * days);
+        let now = "2026-06-17T00:00:00Z".parse()?;
+        let warnings = early_fix_warnings(&lock, lock.last_lock(), &writer, age, now);
+        Ok(warnings
+            .into_iter()
+            .map(|warning| warning.message)
+            .collect())
+    };
+
+    assert_eq!(
+        messages(14)?,
+        [
+            "cargo has no exception for a security fix and requires an age of 14d: until 2026-06-24, \
+          a plain cargo update takes t back from 1.0.2, or fails where a requirement needs it"
+        ]
+    );
+    assert_eq!(messages(7)?, [""; 0]);
+    Ok(())
 }
 
 /// One warning per fixed release carries every step that left it, each step once, and a release
