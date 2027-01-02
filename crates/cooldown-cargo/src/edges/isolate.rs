@@ -132,7 +132,7 @@ async fn apply_transaction(
     rewritten: String,
     transaction: &mut SpeculativeLockTransaction<'_>,
 ) -> Result<RewriteApplication> {
-    let committed = match verifier.verify(transaction, rewritten).await? {
+    let mut committed = match verifier.verify(transaction, rewritten).await? {
         Some((lock_text, graph)) => CommittedRewrites::Changed {
             corrected: std::mem::take(&mut guarded.accepted),
             lock_text,
@@ -142,6 +142,21 @@ async fn apply_transaction(
         // to isolating the rewrites one at a time.
         None => isolate_rewrites(verifier, resolver_text, guarded, transaction).await?,
     };
+    if let CommittedRewrites::Changed {
+        corrected,
+        lock_text,
+        ..
+    } = &mut committed
+    {
+        let lock = CargoLock::parse(lock_text)?;
+        let edges = lock.edges();
+        // A corrected binding can switch off the feature that another corrected one came with.
+        corrected.retain(|rewrite| {
+            edges
+                .iter()
+                .any(|edge| edge.binds(&rewrite.dependent, &rewrite.dependency, &rewrite.to))
+        });
+    }
     transaction.commit()?;
     Ok(RewriteApplication { committed })
 }

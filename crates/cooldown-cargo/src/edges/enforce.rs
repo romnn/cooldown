@@ -6,7 +6,7 @@ use super::{BindingChange, EdgeRewrite, LockEdgeView, RequirementIndex, guard_re
 use crate::CARGO_ID;
 use crate::cargocmd::{CRATES_IO_SOURCE, ResolvedGraph};
 use crate::locked_reads::LockedReader;
-use crate::lockfile::CargoLock;
+use crate::lockfile::{CargoLock, LockEdge};
 use cooldown_core::{
     ApplyObserver, EdgeBindingAction, EdgePolicy, EdgeReason, EdgeRebind, PackageId, Project,
     ProjectMutationState, Result, Version,
@@ -98,20 +98,13 @@ pub(crate) async fn enforce(
     let application =
         apply_rewrites(verifier, owned, &lock_path, &resolver_text, &mut guarded).await?;
 
-    let (corrected, final_view, verified_graph) = match application.committed {
-        CommittedRewrites::Unchanged => (Vec::new(), resolver_view, None),
+    let (corrected, final_text, verified_graph) = match application.committed {
+        CommittedRewrites::Unchanged => (Vec::new(), None, None),
         CommittedRewrites::Changed {
-            mut corrected,
+            corrected,
             lock_text,
             graph,
-        } => {
-            let final_view = LockEdgeView::from_lock(&CargoLock::parse(&lock_text)?);
-            // A corrected binding can switch off the feature that another corrected one came with.
-            corrected.retain(|rewrite| {
-                final_view.binds(&rewrite.dependent, &rewrite.dependency, &rewrite.to)
-            });
-            (corrected, final_view, Some(*graph))
-        }
+        } => (corrected, Some(lock_text), Some(*graph)),
     };
     let graph = verified_graph.or(graph);
     let corrected_action = match policy {
@@ -143,6 +136,10 @@ pub(crate) async fn enforce(
 
     let mut unverifiable = false;
     if let Some(before_view) = &before_view {
+        let final_view = match final_text {
+            Some(final_text) => LockEdgeView::from_lock(&CargoLock::parse(&final_text)?),
+            None => resolver_view,
+        };
         let covered: BTreeSet<_> = outcomes.iter().filter_map(outcome_edge_key).collect();
         let requirements = graph.as_ref().map(RequirementIndex::new);
         let observation = observe_bindings(before_view, &final_view);
@@ -250,10 +247,11 @@ pub(crate) fn ensure_no_pending(project: &Project) -> Result<()> {
 /// replaces the generic run-level observation for that edge while final held attempts remain
 /// visible beside it.
 pub(crate) fn reconcile_committed_outcomes(
-    final_view: &LockEdgeView,
+    final_lock: &CargoLock,
     final_outcomes: &mut Vec<EdgeRebind>,
     committed: &[EdgeRebind],
 ) {
+    let final_edges = final_lock.edges();
     let mut latest_state = BTreeMap::new();
     for outcome in committed {
         if outcome.action != EdgeBindingAction::Held {
@@ -269,7 +267,7 @@ pub(crate) fn reconcile_committed_outcomes(
     for (key, outcome) in latest_state {
         if !is_correction(outcome.action)
             || final_corrections.contains(&key)
-            || !outcome_matches_final_binding(final_view, outcome)
+            || !outcome_matches_final_binding(&final_edges, outcome)
         {
             continue;
         }
@@ -304,10 +302,12 @@ fn is_correction(action: EdgeBindingAction) -> bool {
     )
 }
 
-/// Whether the final lock still binds `outcome`'s edge to its target.
-fn outcome_matches_final_binding(final_view: &LockEdgeView, outcome: &EdgeRebind) -> bool {
+/// Whether one of the final lock's edges still binds `outcome`'s target.
+fn outcome_matches_final_binding(final_edges: &[LockEdge<'_>], outcome: &EdgeRebind) -> bool {
     let (dependent, dependency) = rebind_edge_key(outcome);
-    final_view.binds(&dependent, &dependency, outcome.to.as_str())
+    final_edges
+        .iter()
+        .any(|edge| edge.binds(&dependent, &dependency, outcome.to.as_str()))
 }
 
 fn residual_outcomes(
@@ -448,6 +448,7 @@ mod tests {
     };
     use super::*;
     use crate::cargocmd::Cargo;
+    use color_eyre::eyre;
     use indoc::{formatdoc, indoc};
     use strum::IntoEnumIterator as _;
 
@@ -1106,7 +1107,7 @@ mod tests {
     }
 
     #[test]
-    fn surviving_batch_correction_replaces_the_generic_final_observation() {
+    fn surviving_batch_correction_replaces_the_generic_final_observation() -> eyre::Result<()> {
         let final_text = SIMPLE_LOCK.replace(r#""dep 1.0.0","#, r#""dep 2.0.0","#);
         let correction = rebind(EdgeBindingAction::Canonicalized, "1.0.0", "2.0.0");
         let held = rebind(EdgeBindingAction::Held, "2.0.0", "1.0.0");
@@ -1116,19 +1117,20 @@ mod tests {
         ];
 
         reconcile_committed_outcomes(
-            &view(&final_text),
+            &CargoLock::parse(&final_text)?,
             &mut final_outcomes,
             std::slice::from_ref(&correction),
         );
 
         assert_eq!(final_outcomes, vec![held, correction]);
+        Ok(())
     }
 
     /// A correction survives only while the final lock binds its edge to the complete target it
     /// chose: once the `2.0.0` the edge binds is a git block, the crates.io correction to `2.0.0`
     /// is gone, though the entry still spells the same version.
     #[test]
-    fn a_correction_whose_target_changed_source_is_dropped() {
+    fn a_correction_whose_target_changed_source_is_dropped() -> eyre::Result<()> {
         let final_text = SIMPLE_LOCK
             .replace(
                 indoc! {r#"
@@ -1149,18 +1151,51 @@ mod tests {
         let mut final_outcomes = Vec::new();
 
         reconcile_committed_outcomes(
-            &view(&final_text),
+            &CargoLock::parse(&final_text)?,
             &mut final_outcomes,
             &[rebind(EdgeBindingAction::Canonicalized, "1.0.0", "2.0.0")],
         );
 
         assert_eq!(final_outcomes, []);
+        Ok(())
+    }
+
+    /// Cargo leaves the version out of an entry once the lock has one copy of the package, which is
+    /// still the correction's target.
+    #[test]
+    fn a_correction_to_the_only_copy_left_survives() -> eyre::Result<()> {
+        let final_text = indoc! {r#"
+            version = 4
+
+            [[package]]
+            name = "app"
+            version = "0.1.0"
+            dependencies = [
+             "dep",
+            ]
+
+            [[package]]
+            name = "dep"
+            version = "2.0.0"
+            source = "registry+https://github.com/rust-lang/crates.io-index"
+        "#};
+        let correction = rebind(EdgeBindingAction::Canonicalized, "1.0.0", "2.0.0");
+        let mut final_outcomes = Vec::new();
+
+        reconcile_committed_outcomes(
+            &CargoLock::parse(final_text)?,
+            &mut final_outcomes,
+            std::slice::from_ref(&correction),
+        );
+
+        assert_eq!(final_outcomes, [correction]);
+        Ok(())
     }
 
     /// A correction an earlier pass committed says nothing once a later pass removed its
     /// dependent: the final lock holds no such binding, so no row reports it.
     #[test]
-    fn a_correction_whose_dependent_left_the_lock_is_dropped() {
+    fn a_correction_whose_dependent_left_the_lock_is_dropped() -> eyre::Result<()> {
         let final_text = SIMPLE_LOCK.replace(
             indoc! {r#"
                 [[package]]
@@ -1177,27 +1212,29 @@ mod tests {
         let mut final_outcomes = Vec::new();
 
         reconcile_committed_outcomes(
-            &view(&final_text),
+            &CargoLock::parse(&final_text)?,
             &mut final_outcomes,
             &[rebind(EdgeBindingAction::Canonicalized, "1.0.0", "2.0.0")],
         );
 
         assert_eq!(final_outcomes, []);
+        Ok(())
     }
 
     #[test]
-    fn a_later_committed_rebound_invalidates_an_earlier_correction() {
+    fn a_later_committed_rebound_invalidates_an_earlier_correction() -> eyre::Result<()> {
         let final_text = SIMPLE_LOCK.replace(r#""dep 1.0.0","#, r#""dep 2.0.0","#);
         let correction = rebind(EdgeBindingAction::Canonicalized, "1.0.0", "2.0.0");
         let rebound = rebind(EdgeBindingAction::Rebound, "1.0.0", "2.0.0");
         let mut final_outcomes = vec![rebound.clone()];
 
         reconcile_committed_outcomes(
-            &view(&final_text),
+            &CargoLock::parse(&final_text)?,
             &mut final_outcomes,
             &[correction, rebound.clone()],
         );
 
         assert_eq!(final_outcomes, vec![rebound]);
+        Ok(())
     }
 }

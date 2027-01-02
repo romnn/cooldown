@@ -422,6 +422,16 @@ pub(crate) struct LockEdge<'lock> {
     pub(crate) endpoint: &'lock LockPackage,
 }
 
+impl LockEdge<'_> {
+    /// Whether the edge is `dependent`'s and binds the crates.io block of `dependency` at `version`.
+    pub(crate) fn binds(&self, dependent: &LockPackageId, dependency: &str, version: &str) -> bool {
+        self.endpoint.is_crates_io()
+            && self.endpoint.name == dependency
+            && self.endpoint.version.as_deref() == Some(version)
+            && self.requirer.id().as_ref() == Some(dependent)
+    }
+}
+
 /// One dependency an authored local package declares, as the exact node its lock entry binds.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) struct DeclaredEndpoint {

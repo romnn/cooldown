@@ -36,7 +36,7 @@ impl<'s> SpeculativeLockTransaction<'s> {
             original_lock,
             "starting an edge-correction probe",
         )?;
-        let original_entry = lock_entry(owned)?;
+        let original_entry = lock_entry(owned)?.clone();
         write_lock(owned, candidate_lock)?;
         ensure_lock_equals(
             lock_path,
@@ -91,8 +91,7 @@ impl<'s> SpeculativeLockTransaction<'s> {
             .run_native(&[Utf8Path::new("Cargo.lock")], command, |_| true)
             .await;
         // A conflict over another file still leaves the lock Cargo wrote, which a rollback takes back.
-        let lock = lock_entry(self.owned)?;
-        let lock = lock.contents().unwrap_or_default();
+        let lock = lock_entry(self.owned)?.contents().unwrap_or_default();
         self.staged_lock = Some(
             String::from_utf8(lock.to_vec())
                 .map_err(|error| CoreError::LockUnreadable(error.to_string()))?,
@@ -118,7 +117,7 @@ impl<'s> SpeculativeLockTransaction<'s> {
             "accepting the verified edge correction",
         )?;
         self.current_lock.clone_from(candidate);
-        self.current_entry = lock_entry(self.owned)?;
+        self.current_entry = lock_entry(self.owned)?.clone();
         self.staged_lock = None;
         Ok(())
     }
@@ -189,16 +188,12 @@ fn write_lock(owned: &mut ProjectMutationState, lock: &str) -> Result<()> {
 }
 
 /// What `owned` expects the lock to hold.
-fn lock_entry(owned: &ProjectMutationState) -> Result<ProjectMutationFile> {
-    owned
-        .file(Utf8Path::new("Cargo.lock"))
-        .cloned()
-        .ok_or_else(|| {
-            CoreError::LockConflict(
-                "Cargo.lock is not in the mutation write set; corrected none of its edges"
-                    .to_string(),
-            )
-        })
+fn lock_entry(owned: &ProjectMutationState) -> Result<&ProjectMutationFile> {
+    owned.file(Utf8Path::new("Cargo.lock")).ok_or_else(|| {
+        CoreError::LockConflict(
+            "Cargo.lock is not in the mutation write set; corrected none of its edges".to_string(),
+        )
+    })
 }
 
 fn ensure_lock_equals(lock_path: &Utf8Path, expected: &str, transition: &str) -> Result<()> {
