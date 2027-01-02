@@ -7721,6 +7721,59 @@ async fn every_consumer_must_be_pinned_and_a_patch_must_lose_its_last_user() -> 
     Ok(())
 }
 
+/// An override speaks for the next resolve only while nothing can put another one in its place: an
+/// entry that pnpm has not locked yet, or a planned move of the parent out of its selector.
+#[tokio::test]
+async fn an_override_another_one_can_replace_holds_nothing() -> eyre::Result<()> {
+    let (_dir, root) = tempdir_root()?;
+    let lock = indoc! {"
+        lockfileVersion: '9.0'
+        importers:
+          .:
+            dependencies:
+              brook: {specifier: ^2, version: 2.0.0}
+        packages:
+          brook@2.0.0: {}
+          lake@1.0.0: {}
+        snapshots:
+          brook@2.0.0:
+            dependencies:
+              lake: 1.0.0
+          lake@1.0.0: {}
+    "};
+    let tool = tool_with(&fake_pnpm(&root, "")?)?;
+    let (plain, scoped) = ("lake: ^1.0.0", "brook@2.0.0>lake: ^1.0.0");
+    for (locked, authored, brook, held) in [
+        (plain, plain, None, true),
+        (plain, "lake: ^1.0.0, brook>lake: ^2.0.0", None, false),
+        (scoped, scoped, None, true),
+        (scoped, scoped, Some("2.1.0"), false),
+    ] {
+        std::fs::write(
+            root.join("pnpm-workspace.yaml"),
+            format!("overrides: {{{authored}}}\n"),
+        )?;
+        std::fs::write(
+            root.join("pnpm-lock.yaml"),
+            format!("overrides: {{{locked}}}\n{lock}"),
+        )?;
+        let mut changes = vec![transitive("lake", "1.0.0", "2.0.0")];
+        changes.extend(brook.map(|to| change("brook", "2.0.0", to, &[("app", ".")])));
+        let skipped = tool
+            .static_holds(&project(&root), &mut changes, &[])
+            .await?;
+        let lake = skipped
+            .iter()
+            .find(|skip| skip.change.package.name == "lake");
+        assert_eq!(
+            lake.is_some_and(|skip| skip.reason == SkipReason::DeclaredBoundHeld),
+            held,
+            "{authored}, {brook:?}: {skipped:?}"
+        );
+    }
+    Ok(())
+}
+
 /// An override with a range holds only the targets it excludes, and gives no reason that would keep
 /// the update from a release it admits.
 #[tokio::test]

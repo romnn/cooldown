@@ -70,11 +70,12 @@ impl Locked {
             }
         }
         let mut held = Vec::new();
+        let planned = changes.clone();
         changes.retain(|change| {
             let owners = declarations
                 .get(change.package.name.as_str())
                 .map_or(&[][..], Vec::as_slice);
-            let Some(skip) = self.hold(change, owners, &selectors, patch_required) else {
+            let Some(skip) = self.hold(change, &planned, owners, &selectors, patch_required) else {
                 return true;
             };
             held.push(skip);
@@ -86,6 +87,7 @@ impl Locked {
     fn hold(
         &self,
         change: &Change,
+        planned: &[Change],
         owners: &[Declaration<'_>],
         selectors: &Selectors,
         patch_required: bool,
@@ -140,7 +142,8 @@ impl Locked {
             );
         }
 
-        if let Some(OverrideHold { entries, exact }) = self.override_hold(incoming, change) {
+        if let Some(OverrideHold { entries, exact }) = self.override_hold(incoming, change, planned)
+        {
             // A range can still admit another release, such as one on the current line.
             return if exact {
                 hold(
@@ -234,8 +237,15 @@ impl Locked {
 
     // A parent selector takes precedence over a global one. If selectors overlap
     // and the lock cannot distinguish their effects, let pnpm decide.
-    fn override_hold(&self, incoming: &[CopyBinding], change: &Change) -> Option<OverrideHold> {
-        if self.overrides.is_empty() {
+    fn override_hold(
+        &self,
+        incoming: &[CopyBinding],
+        change: &Change,
+        planned: &[Change],
+    ) -> Option<OverrideHold> {
+        // An entry that pnpm has not locked yet can take precedence over the others.
+        let mut authored = self.authored.keys("overrides");
+        if self.overrides.is_empty() || authored.any(|key| !self.overrides.contains_key(key)) {
             return None;
         }
         let mut entries = BTreeSet::new();
@@ -262,7 +272,13 @@ impl Locked {
                     else {
                         continue;
                     };
+                    // The plan can move the parent out of its selector.
+                    let moved = planned.iter().find(|parent| {
+                        parent.package.name == *name && parent.from.as_str() == version
+                    });
+                    let moved = moved.map(|parent| range_match(range, parent.to.as_str()));
                     match range_match(range, version) {
+                        now if moved.is_some_and(|moved| moved != now) => return None,
                         RangeMatch::Excludes => continue,
                         RangeMatch::Unknown => return None,
                         RangeMatch::Matches => {}
@@ -335,6 +351,14 @@ struct Authored {
 }
 
 impl Authored {
+    /// The keys of `section` in both files.
+    fn keys(&self, section: &str) -> impl Iterator<Item = &String> {
+        [&self.workspace, &self.manifest]
+            .into_iter()
+            .filter_map(move |file| file.get(section)?.as_object())
+            .flat_map(serde_json::Map::keys)
+    }
+
     fn entry(&self, section: &str, key: &str, value: Option<&str>) -> Option<String> {
         let workspace = self.workspace.get(section).and_then(|map| map.get(key));
         let manifest = self.manifest.get(section).and_then(|map| map.get(key));
