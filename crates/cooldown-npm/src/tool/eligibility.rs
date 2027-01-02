@@ -18,13 +18,6 @@ pub(super) struct Locked {
     authored: Authored,
 }
 
-/// The overrides that keep every consumer of a copy off a target.
-struct OverrideHold {
-    entries: String,
-    /// Whether each of them names the locked version alone.
-    exact: bool,
-}
-
 struct Declaration<'a> {
     path: &'a str,
     slot: &'a str,
@@ -70,12 +63,11 @@ impl Locked {
             }
         }
         let mut held = Vec::new();
-        let planned = changes.clone();
         changes.retain(|change| {
             let owners = declarations
                 .get(change.package.name.as_str())
                 .map_or(&[][..], Vec::as_slice);
-            let Some(skip) = self.hold(change, &planned, owners, &selectors, patch_required) else {
+            let Some(skip) = self.hold(change, owners, &selectors, patch_required) else {
                 return true;
             };
             held.push(skip);
@@ -87,7 +79,6 @@ impl Locked {
     fn hold(
         &self,
         change: &Change,
-        planned: &[Change],
         owners: &[Declaration<'_>],
         selectors: &Selectors,
         patch_required: bool,
@@ -142,20 +133,18 @@ impl Locked {
             );
         }
 
-        if let Some(OverrideHold { entries, exact }) = self.override_hold(incoming, change, planned)
-        {
-            // A range can still admit another release, such as one on the current line.
-            return if exact {
-                hold(
-                    SkipReason::NotEligible,
-                    format!("{entries} pins {name} to {from}. Edit the override to move it"),
-                )
-            } else {
-                hold(
-                    SkipReason::DeclaredBoundHeld,
-                    format!("{entries} excludes {name}@{}", change.to),
-                )
-            };
+        if let Some(entries) = self.pins(incoming, from) {
+            return hold(
+                SkipReason::NotEligible,
+                format!("{entries} pins {name} to {from}. Edit the override to move it"),
+            );
+        }
+        // A range can still admit another release, such as one on the current line.
+        if let Some(entry) = self.bound(incoming, change) {
+            return hold(
+                SkipReason::DeclaredBoundHeld,
+                format!("{entry} excludes {name}@{}", change.to),
+            );
         }
         let patch = format!("{name}@{from}");
         // The lock cannot predict a new consumer of this patch arriving in the same resolve.
@@ -237,19 +226,11 @@ impl Locked {
 
     // A parent selector takes precedence over a global one. If selectors overlap
     // and the lock cannot distinguish their effects, let pnpm decide.
-    fn override_hold(
-        &self,
-        incoming: &[CopyBinding],
-        change: &Change,
-        planned: &[Change],
-    ) -> Option<OverrideHold> {
-        // An entry that pnpm has not locked yet can take precedence over the others.
-        let mut authored = self.authored.keys("overrides");
-        if self.overrides.is_empty() || authored.any(|key| !self.overrides.contains_key(key)) {
+    fn pins(&self, incoming: &[CopyBinding], from: &str) -> Option<String> {
+        if self.overrides.is_empty() {
             return None;
         }
-        let mut entries = BTreeSet::new();
-        let mut exact = true;
+        let mut pins = BTreeSet::new();
         for edge in incoming {
             let child = format!(">{}", edge.slot);
             let qualified = format!("{}@", edge.slot);
@@ -272,13 +253,7 @@ impl Locked {
                     else {
                         continue;
                     };
-                    // The plan can move the parent out of its selector.
-                    let moved = planned.iter().find(|parent| {
-                        parent.package.name == *name && parent.from.as_str() == version
-                    });
-                    let moved = moved.map(|parent| range_match(range, parent.to.as_str()));
                     match range_match(range, version) {
-                        now if moved.is_some_and(|moved| moved != now) => return None,
                         RangeMatch::Excludes => continue,
                         RangeMatch::Unknown => return None,
                         RangeMatch::Matches => {}
@@ -290,19 +265,43 @@ impl Locked {
             }
             let key = selected.unwrap_or(&edge.slot);
             let value = self.overrides.get(key)?.as_str()?;
-            // A value that excludes the locked version too is not what put it there.
-            if range_match(value, change.from.as_str()) != RangeMatch::Matches
-                || range_match(value, change.to.as_str()) != RangeMatch::Excludes
-            {
+            if exact_pin_version(value) != Some(from) {
                 return None;
             }
-            exact &= exact_pin_version(value).is_some();
-            entries.insert(self.authored.entry("overrides", key, Some(value))?);
+            pins.insert(self.authored.entry("overrides", key, Some(value))?);
         }
-        (!entries.is_empty()).then(|| OverrideHold {
-            entries: entries.into_iter().collect::<Vec<_>>().join(", "),
-            exact,
-        })
+        (!pins.is_empty()).then(|| pins.into_iter().collect::<Vec<_>>().join(", "))
+    }
+
+    /// Where the override for the package of `change` alone is authored, if its range excludes
+    /// the target in whatever resolve comes next.
+    ///
+    /// An override decides the next resolve, but the lock records the last one, and not which
+    /// entry reached which dependent.
+    /// So this chooses between no entries.
+    /// It holds only when every authored list names the package in one entry, under the plain name
+    /// of the package and with the locked range, and every dependent asks for the package by that
+    /// name.
+    /// pnpm then gives the range to each request for the package, whichever list it reads and
+    /// whatever else the run moves.
+    /// Every other override is left for pnpm to apply.
+    fn bound(&self, incoming: &[CopyBinding], change: &Change) -> Option<String> {
+        let name = change.package.name.as_str();
+        // An entry in a list that this pnpm does not read never reaches the lock.
+        let range = self.overrides.get(name)?.as_str()?;
+        let mut authored = self.authored.override_lists();
+        let alone = authored.all(|list| {
+            list.get(name).and_then(Value::as_str) == Some(range)
+                && list.keys().filter(|key| overridden(key) == name).count() == 1
+        });
+        let by_name = incoming.iter().all(|edge| edge.slot == name);
+        // The locked version lies in the range wherever pnpm applied the entry to this copy.
+        let excluded = range_match(range, change.from.as_str()) == RangeMatch::Matches
+            && range_match(range, change.to.as_str()) == RangeMatch::Excludes;
+        if !(alone && by_name && excluded) {
+            return None;
+        }
+        self.authored.entry("overrides", name, Some(range))
     }
 }
 
@@ -348,15 +347,24 @@ fn overridden(key: &str) -> &str {
 struct Authored {
     workspace: Value,
     manifest: Value,
+    /// The `resolutions` of `package.json`, which pnpm 9 and 10 read as overrides.
+    resolutions: Value,
 }
 
 impl Authored {
-    /// The keys of `section` in both files.
-    fn keys(&self, section: &str) -> impl Iterator<Item = &String> {
-        [&self.workspace, &self.manifest]
-            .into_iter()
-            .filter_map(move |file| file.get(section)?.as_object())
-            .flat_map(serde_json::Map::keys)
+    /// Every list of overrides that some version of pnpm reads.
+    ///
+    /// pnpm 9 reads those of `package.json` and pnpm 11 that of `pnpm-workspace.yaml`.
+    /// pnpm 10 reads all of them, and lets a list of `package.json` replace the other one whole.
+    fn override_lists(&self) -> impl Iterator<Item = &serde_json::Map<String, Value>> {
+        [
+            self.workspace.get("overrides"),
+            self.manifest.get("overrides"),
+            Some(&self.resolutions),
+        ]
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_object)
     }
 
     fn entry(&self, section: &str, key: &str, value: Option<&str>) -> Option<String> {
@@ -391,12 +399,13 @@ impl Authored {
         } else {
             Value::Null
         };
-        let manifest = crate::manifest::read_manifest(&root.join("package.json"))?
-            .and_then(|mut value| value.get_mut("pnpm").map(Value::take))
-            .unwrap_or_default();
+        let mut package =
+            crate::manifest::read_manifest(&root.join("package.json"))?.unwrap_or_default();
+        let mut field = |name| package.get_mut(name).map(Value::take).unwrap_or_default();
         Ok(Self {
             workspace,
-            manifest,
+            manifest: field("pnpm"),
+            resolutions: field("resolutions"),
         })
     }
 }
