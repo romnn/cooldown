@@ -2363,6 +2363,9 @@ impl<'a, 'b> ProjectUpgradeExecutor<'a, 'b> {
         search: &mut UpgradeSearch,
         alternatives: Vec<Change>,
     ) -> ControlFlow<BatchOutcome> {
+        if let Some(best) = &search.best {
+            search.rejected.retain(|item| !best.settled(&item.change));
+        }
         let companions: Vec<Change> = search
             .rejected
             .iter()
@@ -2384,11 +2387,8 @@ impl<'a, 'b> ProjectUpgradeExecutor<'a, 'b> {
                 retry.push(change);
             }
         }
-        if matches!(self.try_additions(search, &retry, &[]).await?, Ok(true))
-            && let Some(best) = &search.best
-        {
-            search.rejected.retain(|item| !best.settled(&item.change));
-        }
+        // The final report drops the holds of the companions that land.
+        let _ = self.try_additions(search, &retry, &[]).await?;
         ControlFlow::Continue(())
     }
 

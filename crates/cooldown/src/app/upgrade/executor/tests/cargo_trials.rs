@@ -2814,7 +2814,10 @@ async fn a_held_major_falls_back_together_with_a_companion_on_the_current_line()
     // The companion joins only after the attempt without it.
     let trials = std::fs::read_to_string(project.root.join("trials"))?;
     assert!(
-        trials.ends_with("49.0.0:parent@49.0.1\n49.0.0:parent@49.0.1,sibling@49.0.1\n"),
+        trials.ends_with(indoc! {"
+            49.0.0:parent@49.0.1
+            49.0.0:parent@49.0.1,sibling@49.0.1
+        "}),
         "{trials}"
     );
     assert_eq!(
