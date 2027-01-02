@@ -955,9 +955,6 @@ pub(super) struct ProjectUpgradeExecutor<'a, 'b> {
     /// every `from` version, the post-batch pass every `to`. Entries for versions no longer
     /// locked are never looked up again; they are not pruned.
     pin_security: HashMap<PinSecurityKey, cooldown_core::SecurityRelevance>,
-    /// The publish time of each pin in [`pin_security`](Self::pin_security) that the security
-    /// window admits.
-    early_fixes: HashMap<PinSecurityKey, jiff::Timestamp>,
     /// Advisories that positively affect a locked pin (an enumerated-affected or orderable-range
     /// match), captured alongside [`pin_security`](Self::pin_security) on every gate pass.
     ///
@@ -1108,7 +1105,6 @@ impl<'a, 'b> ProjectUpgradeExecutor<'a, 'b> {
             pin_policy,
             fallback_changes: HashMap::new(),
             pin_security: HashMap::new(),
-            early_fixes: HashMap::new(),
             pin_affected: HashMap::new(),
             last_gate_graph: Arc::default(),
             starting_graph: Arc::default(),
@@ -1328,11 +1324,6 @@ impl<'a, 'b> ProjectUpgradeExecutor<'a, 'b> {
             let security = crate::app::workspace::security_info(relevance, &version);
             let package = PackageId::new(tool, name.clone(), registry.clone());
             lock.security.note_pin(package, version, security);
-        }
-        for ((name, version, registry), published_at) in self.early_fixes.drain() {
-            let package = PackageId::new(tool, name, registry);
-            lock.early_fixes
-                .insert((package, Version::new(version)), published_at);
         }
         if matches!(self.ctx.access, ProjectExecution::Copy { .. }) {
             let paired = matches!(
@@ -5943,11 +5934,14 @@ impl<'a, 'b> ProjectUpgradeExecutor<'a, 'b> {
         // this (package, version) may have no planned provenance and reports from this
         // evidence.
         if let Some(security) = &pin.security {
-            let key = pin_security_key(&dep.package, &dep.current);
-            if let Some(published_at) = locked.published_at.filter(|_| security.applied) {
-                self.early_fixes.insert(key.clone(), published_at);
+            self.pin_security.insert(
+                pin_security_key(&dep.package, &dep.current),
+                security.clone(),
+            );
+            if let (Some(lock), Some(published_at)) = (&mut self.lock, locked.published_at) {
+                let release = (dep.package.name.clone(), dep.current.to_string());
+                lock.fixing_releases.insert(release, published_at);
             }
-            self.pin_security.insert(key, security.clone());
         }
         // The other half of the fix-loss evidence: advisories that positively affect this
         // locked version. With only the locked release fetched here, range boundaries are

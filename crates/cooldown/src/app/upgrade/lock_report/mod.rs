@@ -55,7 +55,7 @@ use early_fix::early_fix_warnings;
 use edge_rows::{EdgeRow, edge_items};
 pub(super) use fix_loss::{AbandonedFix, fix_loss_warning, fix_loss_warnings};
 use std::collections::hash_map::Entry;
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 /// The contents of a lock, `None` for an absent one.
 type LockBytes = Option<Vec<u8>>;
@@ -472,8 +472,9 @@ pub(super) struct ProjectLock {
     pub(super) security: SecurityFacts,
     /// The fixes committed changes moved away from, in the order of their batches.
     pub(super) abandoned_fixes: Vec<AbandonedFix>,
-    /// The publish time of each release that the gate admitted on the security window.
-    pub(super) early_fixes: HashMap<(PackageId, Version), jiff::Timestamp>,
+    /// The publish time of each release the gate saw locked that fixes an advisory, by name and
+    /// version.
+    pub(super) fixing_releases: BTreeMap<(String, String), jiff::Timestamp>,
     /// The rows of the room batches that committed, each landed whole: the moves the run verified
     /// that may pair ends the lock's comparison cannot, and the packages they made room for
     /// ([`lock_rows`]).
@@ -494,7 +495,7 @@ impl ProjectLock {
             floors: Vec::new(),
             security: SecurityFacts::default(),
             abandoned_fixes: Vec::new(),
-            early_fixes: HashMap::new(),
+            fixing_releases: BTreeMap::new(),
             rooms: Vec::new(),
         }
     }
@@ -706,7 +707,7 @@ impl UpgradeAccum {
         earlier.floors.extend(later.floors);
         earlier.security.extend(later.security);
         earlier.abandoned_fixes.extend(later.abandoned_fixes);
-        earlier.early_fixes.extend(later.early_fixes);
+        earlier.fixing_releases.extend(later.fixing_releases);
         earlier.rooms.extend(later.rooms);
         self.locks.push(earlier);
     }
@@ -792,12 +793,8 @@ impl Workspace {
                     acc.warnings
                         .extend(fix_loss_warnings(evidence, last, writer, opts.dry_run));
                     if let Some(age) = writer.age_without_exceptions(&pctx.project) {
-                        acc.warnings.extend(early_fix_warnings(
-                            &acc.items,
-                            evidence,
-                            age,
-                            self.now(),
-                        ));
+                        acc.warnings
+                            .extend(early_fix_warnings(evidence, writer, age, self.now()));
                     }
                 }
                 diagnostics

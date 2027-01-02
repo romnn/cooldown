@@ -367,8 +367,8 @@ Cargo has one age per registry and nothing more, so `sync` cannot write everythi
 - A package rule has no Cargo equivalent, so a plain cargo command applies the default age to that
   package too; `sync` reports each such window or `floor` as a `config` warning.
 - The [security window]({{< ref "../configuration/advisories.md#shorten--a-separate-security-window" >}})
-  has none either, which `sync` reports too. A security fix that `upgrade` installs early does not
-  last, see [Security fixes and Cargo's age]({{< ref "../tools/cargo.md#security-fixes-and-cargos-age" >}}).
+  has none either, which `sync` reports too. While Cargo enforces the age, a plain `cargo update` can
+  take back a security fix that `upgrade` installed early, see [Security fixes and Cargo's age]({{< ref "../tools/cargo.md#security-fixes-and-cargos-age" >}}).
 - Cargo enforces no age at all while `resolver.incompatible-publish-age` is `allow`; `sync` writes
   the age anyway and warns that Cargo will ignore it.
 

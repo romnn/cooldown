@@ -36,7 +36,7 @@ settings.
   override, without breaking the executor. cooldown can therefore land a release a bare `cargo`
   refuses, when a higher-priority window admits it.
 - A `cargo` command the user runs keeps enforcing the age natively. Cargo exempts the versions
-  already in the lock from it, except in a full `cargo update`, which takes back a younger release
+  already in the lock from it, except in a full `cargo update`, which can take back a younger release
   that cooldown landed.
 - The policy reader does not follow a Cargo config `include`, so it misses an age set in an
   included file. Dependency enumeration, lock verification, and staging refuse a config with an
