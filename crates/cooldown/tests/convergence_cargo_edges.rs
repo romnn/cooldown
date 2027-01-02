@@ -9,13 +9,13 @@
 //! The tests seed the *bad* binding deliberately (a lock-text edit, exactly how the regression was
 //! produced and later hand-fixed) and assert what each policy does about it.
 //!
-//! Cargo's rebinding churn itself is chaotic — it depends on resolver traversal order in large
-//! graphs and cannot be forced deterministically from a small fixture — so the *churn-restoration*
-//! path of `preserve` is covered by the deterministic unit tests in `cooldown-cargo`'s `edges`
-//! modules; here the real-resolver suite covers what is deterministic end to end: healing under
-//! `canonicalize` (with and without a planned version change), the preserve/none defaults leaving
-//! a pre-existing binding alone, `[tool.cargo]` config plumbing, lock verifiability, and
-//! convergence.
+//! Most of Cargo's rebinding churn is chaotic — it depends on resolver traversal order in large
+//! graphs — so the *churn-restoration* path of `preserve` is covered by the deterministic unit
+//! tests in `cooldown-cargo`'s `edges` modules; here the real-resolver suite covers what is
+//! deterministic end to end: healing under `canonicalize` (with and without a planned version
+//! change), the preserve/none defaults leaving a pre-existing binding alone, `[tool.cargo]` config
+//! plumbing, lock verifiability, convergence, and a precise pin that rebinds crates it does not
+//! move.
 
 #![allow(
     clippy::unwrap_used,
@@ -562,6 +562,101 @@ fn an_upgraded_dependent_keeps_its_binding_or_reports_the_rebind() {
                     && row.to == expected),
             "{report:?}"
         );
+        fixture
+            .run_tool(
+                "cargo",
+                &["metadata", "--locked", "--format-version", "1"],
+                &[],
+            )
+            .expect_success();
+    }
+}
+
+/// The project of a wide `nix` requirement beside a `nix` 0.30 that another crate needs, where Cargo
+/// rebinds the wide one to 0.30 when it pins `zip`.
+const REBINDING_MANIFEST: &str = indoc! {r#"
+    [package]
+    name = "reed"
+    version = "0.1.0"
+    edition = "2021"
+
+    [dependencies]
+    ctrlc = "=3.5.4"
+    zip = { version = "=9.9.0", default-features = false }
+    tracing-perfetto-sdk-layer = "=0.13.1"
+"#};
+
+/// A member whose `nix` feature adds an entry to the copy it binds.
+const WIDE_MEMBER: &str = indoc! {r#"
+    [package]
+    name = "sedge"
+    version = "0.1.0"
+    edition = "2021"
+
+    [dependencies]
+    nix = { version = ">=0.30, <0.33", features = ["socket"] }
+"#};
+
+/// An upgrade changes the crate it is for, and no binding of another crate.
+///
+/// Without the member, only `ctrlc` and `zip` keep the newer `nix` in the lock, which then left it.
+/// The member's own binding may not move at all, so the upgrade was refused.
+#[test]
+fn an_upgrade_leaves_the_bindings_of_other_crates_alone() {
+    skip_if_missing!("cargo");
+    let horizon = CargoAsOf {
+        seed: "2027-01-02T00:00:00Z",
+        run: "2027-01-02T00:00:00Z",
+    };
+    for member in [false, true] {
+        let fixture = Fixture::cargo(horizon);
+        let mut manifest = REBINDING_MANIFEST.to_owned();
+        if member {
+            manifest.push_str(indoc! {r#"
+                sedge = { path = "sedge" }
+                nix = { version = "=0.32.0", default-features = false }
+
+                [workspace]
+                members = ["sedge"]
+            "#});
+            fixture
+                .write("sedge/Cargo.toml", WIDE_MEMBER)
+                .write("sedge/src/lib.rs", "");
+        }
+        fixture
+            .write("Cargo.toml", &manifest)
+            .write("src/lib.rs", "");
+        fixture
+            .run_tool("cargo", &["generate-lockfile"], &[])
+            .expect_success();
+        fixture.write("Cargo.toml", &manifest.replace(r#""=9.9.0""#, r#""9.9.0""#));
+        let read = || String::from_utf8(fixture.read_bytes("Cargo.lock")).expect("utf8 lock");
+        let before = read();
+        let wide = if member { "sedge" } else { "ctrlc" };
+        let binding = |lock: &str| edge_binding(lock.as_bytes(), wide, "nix");
+        assert_eq!(binding(&before).as_deref(), Some("0.32.0"));
+
+        let report = fixture.cooldown_json(&["upgrade", "--freeze", horizon.run]);
+
+        let landed = report.applied_change_for("zip").expect("zip upgrades").to;
+        assert_eq!(
+            report.applied_names().into_iter().collect::<Vec<_>>(),
+            ["zip"],
+            "{report:?}"
+        );
+        assert!(report.edge_rows().is_empty(), "{:?}", report.edge_rows());
+        // Every other line of the lock is as it was.
+        let after = read();
+        let changed: Vec<&str> = before
+            .lines()
+            .zip(after.lines())
+            .filter(|(before, after)| before != after)
+            .map(|(_, after)| after)
+            .collect();
+        assert_eq!(before.lines().count(), after.lines().count());
+        assert_eq!(changed.len(), 2, "{changed:?}");
+        assert_eq!(changed[0], format!(r#"version = "{landed}""#));
+        assert!(changed[1].starts_with("checksum = "), "{changed:?}");
         fixture
             .run_tool(
                 "cargo",

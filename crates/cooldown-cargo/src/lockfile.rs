@@ -767,8 +767,11 @@ pub(crate) struct PlannedNodeMove {
 
 /// Rewrites each moved node's `[[package]]` block in the raw lock text so a single resolver
 /// reconcile can land a co-moving family atomically: the `version` field becomes the target, and
-/// the now-wrong `checksum` and stale `dependencies` array are dropped for the resolver to refill
-/// from the target's real manifest. Every other byte is preserved.
+/// the now-wrong `checksum` is dropped for the resolver to refill. Every other byte is preserved.
+///
+/// Entries that name a moved node by its version follow it, and the node keeps its own entries.
+/// The resolver takes an entry as the version to keep wherever the requirement admits it, and
+/// without one binds a wide requirement to any locked version that matches.
 ///
 /// Only crates.io blocks are touched, matched by exact `(name, from)`. Returns `None` — atomicity
 /// abstains — when any move's block is missing, so a half-rewritten seed never reaches the
@@ -777,6 +780,15 @@ pub(crate) fn rewrite_planned_nodes(lock_text: &str, moves: &[PlannedNodeMove]) 
     // Parse once to locate each move's block by identity; the surgery itself stays line-based so
     // untouched blocks survive byte-identical.
     let mut remaining: Vec<&PlannedNodeMove> = moves.iter().collect();
+    let entries: HashMap<String, String> = moves
+        .iter()
+        .flat_map(|planned| {
+            let entry =
+                |version: &str, source: &str| format!(r#" "{} {version}{source}","#, planned.name);
+            [String::new(), format!(" ({CRATES_IO_SOURCE})")]
+                .map(|source| (entry(&planned.from, &source), entry(&planned.to, &source)))
+        })
+        .collect();
     let mut output = String::with_capacity(lock_text.len());
     let mut lines = lock_text.lines().peekable();
     while let Some(line) = lines.next() {
@@ -816,36 +828,17 @@ pub(crate) fn rewrite_planned_nodes(lock_text: &str, moves: &[PlannedNodeMove]) 
                     })
                     .flatten()
             });
-        let Some(index) = matched else {
-            for entry in block {
-                output.push_str(entry);
-                output.push('\n');
-            }
-            continue;
-        };
-        let planned = remaining.swap_remove(index);
-        let mut in_dependencies = false;
+        let planned = matched.map(|index| remaining.swap_remove(index));
         for entry in block {
-            if in_dependencies {
-                if entry.trim_start().starts_with(']') {
-                    in_dependencies = false;
+            match planned {
+                Some(_) if entry.starts_with("checksum = ") => continue,
+                Some(planned) if entry.starts_with(r#"version = ""#) => {
+                    output.push_str(r#"version = ""#);
+                    output.push_str(&planned.to);
+                    output.push('"');
                 }
-                continue;
+                _ => output.push_str(entries.get(entry).map_or(entry, String::as_str)),
             }
-            if entry.starts_with("checksum = ") || entry.trim() == "dependencies = []" {
-                continue;
-            }
-            if entry.starts_with("dependencies = [") {
-                in_dependencies = true;
-                continue;
-            }
-            if entry.starts_with(r#"version = ""#) {
-                output.push_str(r#"version = ""#);
-                output.push_str(&planned.to);
-                output.push_str("\"\n");
-                continue;
-            }
-            output.push_str(entry);
             output.push('\n');
         }
     }
@@ -1083,11 +1076,12 @@ mod tests {
         dependencies = []
     "#};
 
-    /// The atomic seed: every moved node's version is rewritten while its stale checksum and
-    /// dependency edges are dropped for the reconcile to refill; untouched blocks (the `app`
-    /// workspace member here) survive byte-identical.
+    /// The atomic seed: every moved node's version is rewritten while its stale checksum is dropped
+    /// for the reconcile to refill.
+    /// The nodes keep their entries, and untouched blocks (the `app` workspace member here) survive
+    /// byte-identical.
     #[test]
-    fn rewrite_planned_nodes_seeds_targets_and_drops_stale_fields() {
+    fn rewrite_planned_nodes_seeds_targets_and_drops_stale_checksums() {
         let moves = [
             PlannedNodeMove {
                 name: "icu_normalizer".to_string(),
@@ -1122,6 +1116,10 @@ mod tests {
             name = "icu_normalizer"
             version = "2.2.0"
             source = "registry+https://github.com/rust-lang/crates.io-index"
+            dependencies = [
+             "icu_normalizer_data",
+             "icu_provider",
+            ]
 
             [[package]]
             name = "icu_normalizer_data"
@@ -1132,8 +1130,44 @@ mod tests {
             name = "icu_provider"
             version = "2.2.0"
             source = "registry+https://github.com/rust-lang/crates.io-index"
+            dependencies = []
         "#};
         assert_eq!(seeded, expected);
+    }
+
+    /// An entry that names a moved node by its version follows it, with or without the source, while
+    /// one that names another version of the crate, or that version from another source, stays.
+    #[test]
+    fn rewrite_planned_nodes_moves_the_entries_that_name_a_moved_version() {
+        let lock = |nix: &str| {
+            formatdoc! {r#"
+                version = 4
+
+                [[package]]
+                name = "app"
+                version = "0.1.0"
+                dependencies = [
+                 "nix 0.30.1",
+                 "nix {nix}",
+                 "nix {nix} (registry+https://github.com/rust-lang/crates.io-index)",
+                 "nix 0.32.0 (git+https://example.com/nix)",
+                ]
+
+                [[package]]
+                name = "nix"
+                version = "{nix}"
+                source = "registry+https://github.com/rust-lang/crates.io-index"
+            "#}
+        };
+        let moves = [PlannedNodeMove {
+            name: "nix".to_string(),
+            from: "0.32.0".to_string(),
+            to: "0.32.1".to_string(),
+        }];
+        assert_eq!(
+            rewrite_planned_nodes(&lock("0.32.0"), &moves),
+            Some(lock("0.32.1"))
+        );
     }
 
     /// A `[[patch.unused]]` tail (cargo serializes it after the last package, with its own

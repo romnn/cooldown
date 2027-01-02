@@ -36,7 +36,7 @@ use crate::edges;
 use crate::index::{CRATES_IO, CratesIoIndex};
 use crate::locked_reads::{LockedReader, LockedReads};
 use crate::lockfile::{
-    CargoLock, EntryIndex, LockPackageId, LockedVersions, PlannedNodeMove, SlotKey,
+    CargoLock, EntryIndex, LockPackage, LockPackageId, LockedVersions, PlannedNodeMove, SlotKey,
     rewrite_planned_nodes,
 };
 use crate::manifest;
@@ -4227,7 +4227,7 @@ impl CargoTool {
                 stats.resolves += 1;
                 stats.per_crate += 1;
                 let updated = self
-                    .update_precise(pass.scope, change, &current, owned)
+                    .update_precise(pass.scope, change, &current, owned, &mut stats.memo)
                     .await;
                 let validated = journal.validate_project(&project.root);
                 stats.memo_disqualified |= updated.is_err() || validated.is_err();
@@ -4709,12 +4709,15 @@ impl CargoTool {
     /// it made breaks the [acceptance rule](acceptance): Cargo floats a dependency of the target to
     /// the newest version its requirements admit, which can be a directly declared crate or a
     /// planned crate past its own target.
+    /// A pin that [rebinds](ResolveBaseline::rebinds) other crates is first
+    /// [replaced by a seed](Self::seed_instead) where that lands too.
     async fn update_precise(
         &self,
         scope: PinScope<'_>,
         change: &Change,
         current: &str,
         owned: &mut ProjectMutationState,
+        memo_stats: &mut MemoStats,
     ) -> Result<PrecisePinOutcome> {
         let PinScope {
             project,
@@ -4740,13 +4743,23 @@ impl CargoTool {
             Ok(()) => self.repin_overshoot(scope, change, owned).await,
             Err(err) => Err(err),
         };
+        if pinned.is_ok() {
+            journal.validate_project(&project.root)?;
+            if plan.edge_policy != EdgePolicy::None
+                && baseline.rebinds(&read_lock(project)?, &plan.changes)
+                && self
+                    .seed_instead(scope, change, &before_text, owned, memo_stats)
+                    .await?
+            {
+                return Ok(PrecisePinOutcome::Completed);
+            }
+        }
         let mut restore = || -> Result<()> {
             journal.validate_project(&project.root)?;
             owned.write_owned(Utf8Path::new("Cargo.lock"), before_text.as_bytes())
         };
         match pinned {
             Ok(()) => {
-                journal.validate_project(&project.root)?;
                 let Some(violation) = baseline.violation(&read_lock(project)?, generated, plan)
                 else {
                     return Ok(PrecisePinOutcome::Completed);
@@ -4786,6 +4799,89 @@ impl CargoTool {
                 })
             }
         }
+    }
+
+    /// Lands `change` as a seed of `before`, the lock its precise pin started from, and returns
+    /// whether it did; otherwise the lock that pin left stays.
+    ///
+    /// A precise pin also unlocks what the crate depends on, and Cargo then binds the wide
+    /// requirements of other crates anew.
+    /// A seed keeps every binding that the requirements still admit, but cannot land a move that
+    /// needs another locked version to give way.
+    async fn seed_instead(
+        &self,
+        scope: PinScope<'_>,
+        change: &Change,
+        before: &str,
+        owned: &mut ProjectMutationState,
+        memo_stats: &mut MemoStats,
+    ) -> Result<bool> {
+        let PinScope {
+            project,
+            plan,
+            journal,
+            observer,
+        } = scope;
+        let changes = [change];
+        let moves = seed_moves(&CargoLock::parse(before)?, &changes);
+        if moves.is_empty() {
+            return Ok(false);
+        }
+        let pinned_lock = read_lock(project)?;
+        let pinned = checkpoint(project, owned, [Utf8PathBuf::from("Cargo.lock")])?;
+        owned.write_owned(Utf8Path::new("Cargo.lock"), before.as_bytes())?;
+        let mut stats = PinBatchStats::default();
+        let seeded = self
+            .seed_resolve(
+                project,
+                SeedGroup {
+                    moves: &moves,
+                    changes: &changes,
+                    plan,
+                    release_lockstep: false,
+                },
+                journal,
+                owned,
+                observer.map(|observer| (observer, change)),
+                &mut stats,
+            )
+            .await?;
+        memo_stats.include(&stats.memo);
+        match seeded {
+            SeedOutcome::Landed(seeded) => {
+                // The run can still refuse a release, so the seed may hold none of its own: each is in
+                // the lock of the pin too, or in the last one the run accepted, before this apply.
+                let known: HashSet<LockPackageId> = journaled_lock(journal)
+                    .iter()
+                    .chain([&pinned_lock])
+                    .flat_map(|lock| lock.package.iter().filter_map(LockPackage::id))
+                    .collect();
+                let mut held = seeded.after.package.iter().filter_map(LockPackage::id);
+                // The seed keeps copies that the pin dropped, which the end of the apply can
+                // forbid, so they are judged here as they are there.
+                let start = run_start_lock(plan, journal)?;
+                if reached(&seeded.after.crates_io_locked_versions(), change)
+                    && held.all(|package| known.contains(&package))
+                    && guard_gated_copies(
+                        &start.as_ref().map(resolved_copies).unwrap_or_default(),
+                        &resolved_copies(&seeded.after),
+                        &plan.single_copy,
+                    )
+                    .is_ok()
+                {
+                    return Ok(true);
+                }
+                restore_checkpoint(project, journal, owned, &seeded.snapshot)?;
+            }
+            SeedOutcome::Violated(violation) => self.note_refusal_constraints(
+                &project.root,
+                change,
+                violation.planned_constraint(change).map(str::to_owned),
+            ),
+            SeedOutcome::Refused => {}
+        }
+        restore_checkpoint(project, journal, owned, &pinned)?;
+        Ok(false)
     }
 
     /// Re-pins `change` to its target when the pin just run left it on another version of its
@@ -5051,14 +5147,7 @@ impl CargoTool {
         let after_lock = read_lock(project)?;
         journal.validate_project(&project.root)?;
         let graph = self
-            .guard_after_resolve(
-                project,
-                before_lock.as_ref(),
-                &after_lock,
-                graph,
-                plan,
-                observer,
-            )
+            .guard_after_resolve(project, journal, &after_lock, graph, plan, observer)
             .await?;
         let crates_io_after = after_lock.crates_io_locked_versions();
         classify_planned_changes(
@@ -5183,22 +5272,14 @@ impl CargoTool {
     async fn guard_after_resolve(
         &self,
         project: &Project,
-        before: Option<&CargoLock>,
+        journal: &ProjectMutationJournal,
         after: &CargoLock,
         mut graph: Option<ResolvedGraph>,
         plan: &Plan,
         observer: Option<&dyn ApplyObserver>,
     ) -> Result<Option<ResolvedGraph>> {
-        let initial = plan
-            .initial_lock_snapshot
-            .as_deref()
-            .map(|bytes| {
-                let text = std::str::from_utf8(bytes)
-                    .map_err(|err| CoreError::LockUnreadable(err.to_string()))?;
-                CargoLock::parse(text)
-            })
-            .transpose()?;
-        let before = initial.as_ref().or(before);
+        let start = run_start_lock(plan, journal)?;
+        let before = start.as_ref();
         // Authored direct intent comes from Cargo's resolved edges, including renamed and
         // workspace-inherited declarations, after generated projections and edge policy settle.
         if !plan.allow_direct_splits
@@ -5497,6 +5578,20 @@ fn journaled_lock(journal: &ProjectMutationJournal) -> Option<CargoLock> {
         .and_then(|content| CargoLock::parse(content).ok())
 }
 
+/// The lock the run started from, which new copies and lines of a crate are counted against.
+///
+/// The plan carries it once earlier batches of the run changed the lock, and otherwise it is the
+/// lock that `journal` captured before this apply.
+/// A step that judges a lock the way the end of its apply does takes the lock from here as well.
+fn run_start_lock(plan: &Plan, journal: &ProjectMutationJournal) -> Result<Option<CargoLock>> {
+    let Some(bytes) = plan.initial_lock_snapshot.as_deref() else {
+        return Ok(journaled_lock(journal));
+    };
+    let text =
+        std::str::from_utf8(bytes).map_err(|err| CoreError::LockUnreadable(err.to_string()))?;
+    CargoLock::parse(text).map(Some)
+}
+
 /// The generated manifests whose journaled preimage differs from what is on disk after the
 /// apply: every projection a landed move was followed into, which its generator now has to
 /// rewrite.
@@ -5584,8 +5679,11 @@ fn needs_apply_graph(changes: &[Change], after: &LockedVersions) -> bool {
         .any(|change| needs_member_graph(change) || !reached(after, change))
 }
 
-fn resolved_copies(lock: &CargoLock) -> BTreeMap<(Option<String>, String), BTreeSet<String>> {
-    let mut copies: BTreeMap<(Option<String>, String), BTreeSet<String>> = BTreeMap::new();
+/// The distinct versions a lock holds of each crate, by source and name.
+type ResolvedCopies = BTreeMap<(Option<String>, String), BTreeSet<String>>;
+
+fn resolved_copies(lock: &CargoLock) -> ResolvedCopies {
+    let mut copies = ResolvedCopies::new();
     for package in &lock.package {
         if let Some(version) = &package.version {
             copies
@@ -5748,6 +5846,30 @@ fn requirer_lines(
     bound
 }
 
+/// Refuses `after` when it holds a crate that `single_copy` gates at more versions than `start`
+/// holds, and more than one.
+///
+/// `start` are the copies of the [lock the run started from](run_start_lock), also for a step that
+/// asks before the end of its apply.
+fn guard_gated_copies(
+    start: &ResolvedCopies,
+    after: &ResolvedCopies,
+    single_copy: &cooldown_core::SingleCopyPolicy,
+) -> Result<()> {
+    for (identity, versions) in after {
+        let (_, name) = identity;
+        if let Some(gate) = single_copy.gate_of(name)
+            && versions.len() > start.get(identity).map_or(1, BTreeSet::len)
+        {
+            return Err(CoreError::UnacceptableResolve(format!(
+                "would resolve {name} at another version ({}), which {gate} forbids; upgrade its dependents together so the copies converge",
+                versions.iter().cloned().collect::<Vec<_>>().join(" and ")
+            )));
+        }
+    }
+    Ok(())
+}
+
 /// Refuses new incompatible direct lines and policy-gated growth in distinct resolved versions.
 fn guard_resolved_copies(
     before: Option<&CargoLock>,
@@ -5758,20 +5880,7 @@ fn guard_resolved_copies(
 ) -> Result<()> {
     let after_copies = resolved_copies(after);
     let before_copies = before.map(resolved_copies).unwrap_or_default();
-    for (identity, versions) in &after_copies {
-        let (_, name) = identity;
-        if let Some(gate) = single_copy.gate_of(name)
-            && versions.len()
-                > before_copies
-                    .get(identity)
-                    .map_or(1, |before| before.len().max(1))
-        {
-            return Err(CoreError::UnacceptableResolve(format!(
-                "would resolve {name} at another version ({}), which {gate} forbids; upgrade its dependents together so the copies converge",
-                versions.iter().cloned().collect::<Vec<_>>().join(" and ")
-            )));
-        }
-    }
+    guard_gated_copies(&before_copies, &after_copies, single_copy)?;
     let Some(graph) = graph else {
         return Ok(());
     };
@@ -6743,30 +6852,37 @@ mod tests {
             version = "2.0.0"
             source = "registry+https://github.com/rust-lang/crates.io-index"
         "#};
-        let before = duplicate_guard_lock(&[("dep", "2.0.0")])?;
+        // The batch starts from a lock that an earlier one left with a single copy.
+        std::fs::write(
+            root.join("Cargo.lock"),
+            indoc! {r#"
+                version = 3
+                [[package]]
+                name = "dep"
+                version = "2.0.0"
+                source = "registry+https://github.com/rust-lang/crates.io-index"
+            "#},
+        )?;
+        let journal = ProjectMutationJournal::capture(root, [Utf8Path::new("Cargo.lock")])?;
         let after = CargoLock::parse(initial)?;
-        let graph = hakari_workspace(root);
-        let policy = cooldown_core::SingleCopyPolicy {
-            every_name: true,
-            ..cooldown_core::SingleCopyPolicy::default()
-        };
-        assert!(matches!(
-            guard_resolved_copies(
-                Some(&before),
-                &after,
-                Some(&graph),
-                &policy,
-                &GeneratedMembers::undeclared()
-            ),
-            Err(CoreError::UnacceptableResolve(_))
-        ));
-        let plan = Plan {
-            single_copy: policy,
-            initial_lock_snapshot: Some(Arc::from(initial.as_bytes())),
+        let mut plan = Plan {
+            single_copy: cooldown_core::SingleCopyPolicy {
+                every_name: true,
+                ..cooldown_core::SingleCopyPolicy::default()
+            },
             ..Plan::default()
         };
-        tool.guard_after_resolve(&project, Some(&before), &after, Some(graph), &plan, None)
-            .await?;
+        let guard = async |plan: &Plan| {
+            let graph = Some(hakari_workspace(root));
+            tool.guard_after_resolve(&project, &journal, &after, graph, plan, None)
+                .await
+        };
+        assert!(matches!(
+            guard(&plan).await,
+            Err(CoreError::UnacceptableResolve(_))
+        ));
+        plan.initial_lock_snapshot = Some(Arc::from(initial.as_bytes()));
+        guard(&plan).await?;
         Ok(())
     }
 
